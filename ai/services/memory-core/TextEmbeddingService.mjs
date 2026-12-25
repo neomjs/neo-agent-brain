@@ -24,6 +24,7 @@ import {
 import EmbeddingAdmission        from './helpers/EmbeddingAdmission.mjs';
 import MemoryCoreRecorderService from './MemoryCoreRecorderService.mjs';
 import {readSecretCarrier}       from '../shared/secretCarrier.mjs';
+import {refuseZeroVectors}       from './helpers/refuseZeroVectors.mjs';
 import {
     OPENAI_COMPATIBLE_REQUEST_TIMEOUT_CODE,
     PROVIDER_TIMEOUT_CODE,
@@ -2078,6 +2079,8 @@ class TextEmbeddingService extends Base {
                 providerActivity,
                 providerActivityRecorder
             }, 'batch').then(result => {
+                refuseZeroVectors((result.data || []).map(item => item.embedding), 'openAiCompatible');
+
                 data.push(...(result.data || []).map(item => ({
                     ...item,
                     index: span.offset + item.index
@@ -2281,7 +2284,7 @@ class TextEmbeddingService extends Base {
                     providerActivity,
                     providerActivityRecorder
                 }, 'interactive');
-                return result.data?.[0]?.embedding;
+                return refuseZeroVectors([result.data?.[0]?.embedding], explicitProvider)[0];
             } else if (explicitProvider === 'ollama') {
                 // Native Ollama returns `{embeddings: [[...]]}` even for single-input;
                 // project the single inner array since this method is the per-text variant.
@@ -2294,7 +2297,7 @@ class TextEmbeddingService extends Base {
                     providerActivityRecorder,
                     providerActivity
                 );
-                return result.embeddings?.[0];
+                return refuseZeroVectors([result.embeddings?.[0]], explicitProvider)[0];
             } else if (explicitProvider === 'gemini') {
                 const geminiKey = readGeminiApiKey();
                 if (!geminiKey) {
@@ -2314,7 +2317,7 @@ class TextEmbeddingService extends Base {
                     },
                     task    : () => this.embeddingModel.embedContent(text, signal ? {signal} : undefined)
                 });
-                return result.embedding.values;
+                return refuseZeroVectors([result.embedding.values], explicitProvider)[0];
             } else {
                 // Unknown provider names fail loudly rather than silently fall back to
                 // the Gemini path — silent fallback is speculative-support.
@@ -2433,7 +2436,7 @@ class TextEmbeddingService extends Base {
                     throw new Error(`ollama embedding response returned ${Array.isArray(ollamaEmbeddings) ? ollamaEmbeddings.length : 'no'} vector(s) for ${texts.length} input(s); refusing to bind vectors to inputs by position`);
                 }
 
-                return ollamaEmbeddings;
+                return refuseZeroVectors(ollamaEmbeddings, explicitProvider);
             } else if (explicitProvider === 'gemini') {
                 const geminiKey = readGeminiApiKey();
                 if (!geminiKey) {
@@ -2459,7 +2462,7 @@ class TextEmbeddingService extends Base {
                     },
                     task    : () => this.embeddingModel.batchEmbedContents({requests}, signal ? {signal} : undefined)
                 });
-                return result.embeddings.map(e => e.values);
+                return refuseZeroVectors(result.embeddings.map(e => e.values), explicitProvider);
             } else {
                 // Unknown provider names fail loudly (matches `embedText`).
                 throw new Error(`TextEmbeddingService: unsupported embedding provider '${explicitProvider}'. Expected one of: 'gemini', 'openAiCompatible', 'ollama'.`);
