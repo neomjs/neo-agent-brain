@@ -20,6 +20,8 @@ import fs                                      from 'fs';
 import path                                    from 'path';
 import os                                      from 'os';
 import {createRequire}                         from 'module';
+import {dispositionHostCheckoutOrphans}        from '../../../../../../ai/daemons/orchestrator/hostEdgeGuard.mjs';
+import {resolvePlaneDataRoot}                  from '../../../../../../ai/planeConfig.mjs';
 import {snapshotAiConfig, TestLifecycleHelper} from '../../services/memory-core/util.mjs';
 
 test.describe('Neo.ai.daemons.services.ConceptIngestor', () => {
@@ -1143,5 +1145,67 @@ test.describe('Neo.ai.daemons.services.ConceptIngestor', () => {
         expect(syncStats.edgesAdded).toBe(4);
         expect(syncStats.integrityFindings).toEqual([]);
         expect(fs.readFileSync(edgesPath, 'utf8')).toBe(bytesAfterSave);
+    });
+
+    test('ingests preserved concepts/ JSONL fixture cleanly after host-checkout orphan disposition (#2220 AC-4)', async () => {
+        const
+            tmpRepo             = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-2220-concept-ingestor-')),
+            planeRoot           = resolvePlaneDataRoot({rootDir: tmpRepo}),
+            conceptsDir         = path.join(planeRoot, 'concepts'),
+            sqliteDir           = path.join(planeRoot, 'sqlite'),
+            logsDir             = path.join(planeRoot, 'logs'),
+            wakeDaemonDir       = path.join(planeRoot, 'wake-daemon'),
+            fixtureDir          = path.join(import.meta.dirname, '../fixtures/concepts'),
+            previousConceptsDir = ConceptService.defaultConceptsDir;
+
+        fs.mkdirSync(conceptsDir, {recursive: true});
+        fs.mkdirSync(sqliteDir, {recursive: true});
+        fs.mkdirSync(logsDir, {recursive: true});
+        fs.mkdirSync(wakeDaemonDir, {recursive: true});
+
+        fs.copyFileSync(path.join(fixtureDir, 'nodes.jsonl'), path.join(conceptsDir, 'nodes.jsonl'));
+        fs.copyFileSync(path.join(fixtureDir, 'edges.jsonl'), path.join(conceptsDir, 'edges.jsonl'));
+
+        const orphanPaths = [
+            path.join(sqliteDir, 'memory-core-graph.sqlite'),
+            path.join(sqliteDir, 'memory-core-graph.sqlite-wal'),
+            path.join(sqliteDir, 'memory-core-graph.sqlite-shm'),
+            path.join(logsDir, 'mc-server-2026-12-24.log'),
+            path.join(wakeDaemonDir, 'lastSyncId')
+        ];
+
+        for (const orphanPath of orphanPaths) {
+            fs.writeFileSync(orphanPath, 'orphan-runtime-artifact', 'utf8');
+        }
+
+        try {
+            const report = dispositionHostCheckoutOrphans({repoRoot: tmpRepo, apply: true});
+            expect(report.apply).toBe(true);
+            expect(report.removed).toHaveLength(orphanPaths.length);
+
+            for (const orphanPath of orphanPaths) {
+                expect(fs.existsSync(orphanPath), `orphan ${orphanPath} must be removed`).toBe(false);
+            }
+
+            expect(fs.existsSync(path.join(conceptsDir, 'nodes.jsonl'))).toBe(true);
+            expect(fs.existsSync(path.join(conceptsDir, 'edges.jsonl'))).toBe(true);
+
+            ConceptService.defaultConceptsDir = conceptsDir;
+            ConceptService.loaded             = false;
+
+            const
+                stats          = await ConceptIngestor.syncConceptsToGraph(),
+                projectedEdges = GraphService.db.edges.items
+                    .filter(edge => edge.properties?.projectionSource === 'concept-ontology-jsonl');
+
+            expect(stats.conceptsProcessed).toBe(65);
+            expect(stats.errors).toEqual([]);
+            expect(stats.integrityFindings).toEqual([]);
+            expect(projectedEdges).toHaveLength(182);
+        } finally {
+            ConceptService.defaultConceptsDir = previousConceptsDir;
+            ConceptService.loaded             = false;
+            fs.rmSync(tmpRepo, {force: true, recursive: true});
+        }
     });
 });

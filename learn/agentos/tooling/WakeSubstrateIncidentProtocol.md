@@ -14,7 +14,7 @@ Declare a wake-substrate incident when any of these symptoms occur:
 
 - **Unsanctioned harness spawning** — Claude Desktop / Antigravity / Codex Desktop sessions opening without an explicit `session-sunset` predicate having fired.
 - **Wake payload landing outside the agent prompt surface** — file writes, focus-steal into editors, or any side effect downstream of `osascript` exit-0 that did NOT reach the chat composer.
-- **Cross-harness wake delivery divergence** — wake-daemon log reports successful delivery to one harness while the other silently strands (per [#10644](https://github.com/neomjs/neo/issues/10644) Antigravity case + [#10645](https://github.com/neomjs/neo/issues/10645) Codex case).
+- **Cross-harness wake delivery divergence** — host wake receiver dispatch records report successful delivery to one harness while the other silently strands (per [#10644](https://github.com/neomjs/neo/issues/10644) Antigravity case + [#10645](https://github.com/neomjs/neo/issues/10645) Codex case).
 - **Operator manual intervention to stop scheduler-driven actions** — if you are killing PIDs to halt orphan-spawn, that IS the incident's existence proof.
 - **Repeated regression of a previously-shipped substrate primitive** — if a wake substrate behavior that worked in a prior session breaks after a release/restart, treat the regression as substrate-incident shape rather than ordinary bug.
 
@@ -32,7 +32,7 @@ This rule exists because the failure mode is cross-layer. Empirical experience h
 2. unread / list semantics
 3. `WAKE_SUBSCRIPTION` bootstrap and metadata
 4. coalescing / raw envelope shape
-5. wake-daemon / MCP / native adapter targeting
+5. wake receiver / MCP / native adapter targeting
 6. prompt payload landing in agent prompt surface
 7. fresh-session recovery (only after explicit sunset)
 8. heartbeat / scheduler treating uncertain state as unsafe
@@ -43,12 +43,12 @@ Reactivation requires green at the loop level, not at any single layer.
 
 ## Restart Preflight Checklist
 
-Before any wake daemon, Memory Core MCP, or harness app restart during an active incident, the operator (or their delegated agent) MUST execute and record this inventory:
+Before any host wake receiver, Memory Core MCP, or harness app restart during an active incident, the operator (or their delegated agent) MUST execute and record this inventory:
 
 ### Process inventory
 
 ```bash
-# Host wake receiver (`com.neomjs.agent-os-wake`; replaced the retired graph-attached wake daemon in #2555)
+# Host wake receiver (`com.neomjs.agent-os-wake`)
 launchctl print gui/$(id -u)/com.neomjs.agent-os-wake 2>/dev/null
 ps aux | grep -E "daemons/wake/receiver" | grep -v grep
 
@@ -63,47 +63,72 @@ Record every PID found, its start time, and the working directory. Multiple `orc
 
 ### Wake safety gate state
 
+Inspect the served gate state through the Memory Core MCP `healthcheck` tool (`features.wake.gateState`, `features.wake.gateTrippedAt`, `features.wake.gateTrippedBy`, `features.wake.gateReason`), and inspect or toggle the gate file inside the serving `mc-server` container:
+
 ```bash
-node ai/scripts/wakeSafetyGate.mjs show
+# Inspect served gate state via Memory Core MCP `healthcheck` (`features.wake.gateState`)
+npm run ai:mcp-client -- --server memory-core --call-tool healthcheck --args '{}'
+
+# Inspect or mutate the gate inside the serving `mc-server` container
+docker compose -f deploy/cloud/docker-compose.yml \
+  -f deploy/cloud/docker-compose.local-agent-os.yml \
+  exec mc-server node ai/scripts/lifecycle/wakeSafetyGate.mjs show
+# Supported subcommands: show | check | trip --reason=... | disable --reason=... | enable
 ```
 
 Record the state, reason, `trippedAt`, and `trippedBy`. The gate state is the canonical authority on whether the substrate is considered safe; anything other than `enabled` means scheduler/recovery paths fail-closed.
 
 ### Subscription inventory
 
+Read subscription and seat-reachability state exclusively from the served plane via Memory Core MCP tools (`manage_wake_subscription`, `who_is_online`, and `healthcheck`):
+
 ```bash
-sqlite3 .neo-ai-data/sqlite/memory-core-graph.sqlite \
-  "SELECT id, json_extract(data, '\$.properties.agentIdentity'), json_extract(data, '\$.properties.harnessTarget'), json_extract(data, '\$.properties.harnessTargetMetadata') \
-   FROM Nodes WHERE json_extract(data, '\$.label') = 'WAKE_SUBSCRIPTION'"
+# Fleet-wide subscription identity inventory from the served plane
+npm run ai:mcp-client -- --server memory-core --call-tool manage_wake_subscription \
+  --args '{"action":"fleet-identities"}'
+
+# Detailed subscription records for the authenticated seat
+npm run ai:mcp-client -- --server memory-core --call-tool manage_wake_subscription \
+  --args '{"action":"list"}'
+
+# Live seat presence and wake reachability
+npm run ai:mcp-client -- --server memory-core --call-tool who_is_online --args '{}'
+
+# Served wake delivery and gate telemetry (`features.wake`)
+npm run ai:mcp-client -- --server memory-core --call-tool healthcheck --args '{}'
 ```
 
-Active subscriptions for `@neo-opus-ada`, `@neo-gemini-pro`, and `@neo-gpt` mean the wake daemon will deliver wake events to those identities the moment it starts. If the substrate is unsafe, those subscriptions must either be temporarily disabled OR the wake daemon must be started in a controlled validation mode that ignores them.
+Active subscriptions on the served plane mean wake delivery will dispatch events to those identities' configured routes. If the substrate is unsafe, pause or disable affected routes via `manage_wake_subscription({action: 'update', subscriptionId, harnessTarget: 'disabled'})` or `manage_wake_subscription({action: 'unsubscribe', subscriptionId})` (callable directly over MCP or via `npm run ai:mcp-client -- --server memory-core --call-tool manage_wake_subscription --args '...'`), OR stop `com.neomjs.agent-os-wake` while isolating validation to a non-canonical route.
 
 ### Wake backlog fence
 
-This is the load-bearing preflight that distinguishes "wake-daemon restart" from "drain every wake-eligible event since `lastSyncId`."
+This is the load-bearing preflight that distinguishes a controlled Shape-B restart from unleashing queued or pending wake deliveries across live harnesses.
+
+Inspect all five served-plane and host-receiver backlog surfaces before restarting `com.neomjs.agent-os-wake` or re-enabling routes:
+
+1. **Served delivery leg & seat reachability:** inspect `healthcheck` (`features.wake.delivery`) and `who_is_online` to verify receiver health, subscription arming, and which seats are currently online.
+2. **In-memory coalescer + receiver spool stage state:** inspect open-work wake message stages via `read_open_work_wake_delivery({messageIds, includeStages: true})` to see which admitted wakes remain `pending` or `dispatching` versus terminal (`delivered` / `failed` / `skipped`).
+3. **Unread durable mailbox backlog:** audit unread messages via `list_messages({status: 'unread', projection: 'compact'})`.
+4. **Pull-route replay watermark (`harnessTarget: 'none'`):** for seats using pull delivery, inspect or advance replay explicitly via `manage_wake_subscription({action: 'poll-digest', subscriptionId, sinceLogId})` or `manage_wake_subscription({action: 'resync', subscriptionId, sinceLogId})`.
+5. **Host Shape-B receiver non-terminal spool records (outside any checkout):** inspect `~/Library/Application Support/Neo/AgentOS/wake/state/records/` for `*.json` dispatch records whose `"state"` is `"pending"` or `"dispatching"`:
 
 ```bash
-# Wake daemon's last-acknowledged GraphLog ID
-cat .neo-ai-data/wake-daemon/lastSyncId 2>/dev/null
+# Inspect unread durable mailbox backlog via served Memory Core MCP
+npm run ai:mcp-client -- --server memory-core --call-tool list_messages \
+  --args '{"status":"unread","projection":"compact"}'
 
-# Current max GraphLog log_id
-sqlite3 .neo-ai-data/sqlite/memory-core-graph.sqlite \
-  "SELECT MAX(log_id) FROM GraphLog"
-
-# Pending row count + ID range
-sqlite3 .neo-ai-data/sqlite/memory-core-graph.sqlite \
-  "SELECT COUNT(*), MIN(log_id), MAX(log_id) FROM GraphLog \
-   WHERE log_id > <lastSyncId>"
+# Inspect non-terminal Shape-B host receiver spool records outside any checkout
+grep -El '"state"[[:space:]]*:[[:space:]]*"(pending|dispatching)"' \
+  "${HOME}/Library/Application Support/Neo/AgentOS/wake/state/records/"*.json 2>/dev/null || true
 ```
 
-If the pending count is non-zero, the operator MUST choose ONE of these paths and document the choice in the incident record before the wake daemon starts:
+If unread wake-eligible messages or non-terminal receiver spool records exist, the operator MUST choose ONE of these Shape-B paths and document the choice in the incident record before restarting `com.neomjs.agent-os-wake` or re-enabling routes:
 
-- **Disable wake subscriptions** — the wake daemon starts and drains, but no wake events reach harnesses (subscriptions are inert).
-- **Advance `lastSyncId` after a durable-mailbox audit** — the operator confirms that no pending event needs to wake a harness (because the recipient already saw the message via mailbox poll), then writes the new `lastSyncId` so the wake daemon skips the backlog on start.
-- **Run a targeted matrix / test wake-daemon** — a non-production wake-daemon instance that ignores the canonical backlog and exercises only the [#10649](https://github.com/neomjs/neo/issues/10649) prompt-landing matrix tests.
+- **Pause or disable served subscriptions** — update active routes with `manage_wake_subscription({action: 'update', subscriptionId, harnessTarget: 'disabled'})` or `action: 'unsubscribe'` so no live harness receives wake dispatches while the substrate is under audit.
+- **Audit unread mailbox and receiver `pending` records** — confirm via `list_messages({status: 'unread', projection: 'compact'})`, `read_open_work_wake_delivery({messageIds, includeStages: true})`, and non-terminal `~/Library/Application Support/Neo/AgentOS/wake/state/records/*.json` inspection that recipients have already handled or no longer need those wakes, mark stale mailbox items read (`mark_read`), and quiesce verified stale receiver spool entries before restart.
+- **Run controlled validation on an isolated non-canonical route/manifest** — validate the [#10649](https://github.com/neomjs/neo/issues/10649) prompt-landing matrix against an isolated non-canonical subscription route and receiver manifest rather than replaying canonical fleet traffic.
 
-**Wake-daemon restart as a background service action is prohibited** while active subscriptions exist AND wake delivery is considered unsafe. Backlogs of hundreds of pending rows are common after even short downtime windows; restarting the wake daemon without a chosen path floods the harnesses with the entire pending stream the moment it acks subscriptions.
+**Host wake receiver (`com.neomjs.agent-os-wake`) restart as a background service action is prohibited** while active subscriptions exist AND wake delivery is considered unsafe. Restarting the receiver without choosing a fence path can immediately flush queued or pending deliveries into live harnesses.
 
 ---
 
@@ -111,7 +136,7 @@ If the pending count is non-zero, the operator MUST choose ONE of these paths an
 
 The freeze rule lifts only when ALL of the following hold:
 
-- **Wake safety gate is `enabled`** ([#10648](https://github.com/neomjs/neo/issues/10648)). `node ai/scripts/wakeSafetyGate.mjs check` exits 0 without `WAKE_GATE_OVERRIDE`.
+- **Wake safety gate is `enabled`** ([#10648](https://github.com/neomjs/neo/issues/10648)). Served `healthcheck` reports `features.wake.gateState === "enabled"`, and `docker compose -f deploy/cloud/docker-compose.yml -f deploy/cloud/docker-compose.local-agent-os.yml exec mc-server node ai/scripts/lifecycle/wakeSafetyGate.mjs check` exits 0 without `WAKE_GATE_OVERRIDE`.
 - **Cross-harness prompt-landing matrix is green** ([#10649](https://github.com/neomjs/neo/issues/10649)). Each row (Claude Desktop, Antigravity, Codex Desktop) has documented evidence at every column from A2A storage through prompt landing through no-editor-mutation.
 - **Active local-regression tickets are merged** — at minimum the regressions known to break the loop. Tickets per incident vary; the principle is that no known broken-loop regression remains open at reactivation time.
 - **Wake backlog fence has been chosen and documented** per the preflight checklist above.
@@ -130,7 +155,7 @@ While wake delivery is disabled, the swarm coordinates exclusively via the durab
 
 **Do not assume wake interrupts will arrive during an incident.** If a peer is silent on a coordination question, the cause is more likely "they have not polled their mailbox since you wrote" than "they declined to respond." When in doubt, ask the operator to relay (manual ping pattern: operator pokes the recipient's IDE chat to trigger a mailbox poll).
 
-The mailbox path is independent from wake delivery — the `add_message` SQLite write succeeds even when the wake daemon is down, embedding-write contention blocks `add_memory`, or osascript fails for keystroke delivery. This is the path-asymmetry property that makes mailbox the durable coordination substrate during incidents.
+The mailbox path is independent from wake delivery — the served Memory Core `add_message` write succeeds even when the host wake receiver is down, embedding-write contention blocks `add_memory`, or osascript fails for keystroke delivery. This is the path-asymmetry property that makes mailbox the durable coordination substrate during incidents.
 
 ---
 
@@ -159,7 +184,7 @@ After reactivation, the incident closes with a retrospective recorded as a comme
 <which of the eight wake-substrate layers broke; cite the specific component>
 
 ### Proof
-<empirical anchor — log excerpts, PID list, GraphLog row counts, subscription state>
+<empirical anchor — log excerpts, PID list, unread mailbox and receiver spool counts, subscription state>
 
 ### Fix tickets
 <list of #N tickets that closed the regression class>

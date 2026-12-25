@@ -8,6 +8,23 @@ The pre-Docker checkout `.neo-ai-data` — including
 `/Users/Shared/github/neomjs/neo/.neo-ai-data` — is an import source, never a
 live target. Never bind, copy, move, or rsync it over the Docker plane.
 
+To inspect or disposition orphaned pre-Docker host-checkout runtime files under
+`.neo-ai-data` (`sqlite/memory-core-graph.sqlite*`,
+`logs/{mc,kb,nl}-server-*.log`, and retired `wake-daemon/` state), use the
+fail-closed host-edge guard CLI (dry-run by default):
+
+```sh
+# Dry-run: list orphaned host-checkout candidates without mutating disk
+node ai/daemons/orchestrator/hostEdgeGuard.mjs --disposition-orphans
+
+# Apply removal after reviewing dry-run output
+node ai/daemons/orchestrator/hostEdgeGuard.mjs --disposition-orphans --apply
+```
+
+`concepts/` and `fleet/` are preserved untouched, and any target resolving into
+`concepts/` (lexically or through a symlink) is refused fail-closed before any
+file is deleted.
+
 ## Topology
 
 - `container-plane`: the Docker Orchestrator owns every graph/corpus task.

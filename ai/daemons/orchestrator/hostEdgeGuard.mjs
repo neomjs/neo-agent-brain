@@ -17,6 +17,7 @@ import {createRequire, registerHooks, syncBuiltinESMExports} from 'node:module';
 import path                                                  from 'node:path';
 import {fileURLToPath}                                       from 'node:url';
 import {resolvePlaneDataRoot}                                from '../../planeConfig.mjs';
+import {isEntryModule}                                       from '../../services/shared/isEntryModule.mjs';
 
 const REPO_ROOT       = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../');
 const nodeRequire     = createRequire(import.meta.url);
@@ -49,6 +50,34 @@ export const HOST_EDGE_FORBIDDEN_MODULE_TAILS = Object.freeze([
     'ai/mcp/server/neural-link/logger.mjs',
     'ai/daemons/orchestrator/Orchestrator.mjs'
 ]);
+
+/**
+ * @summary Checkout `.neo-ai-data` subpaths that host orphan disposition must never delete or traverse into.
+ * @type {ReadonlyArray<String>}
+ */
+export const HOST_CHECKOUT_PROTECTED_SUBPATHS = Object.freeze(['concepts']);
+
+const ORPHAN_SQLITE_EXACT_NAMES = Object.freeze(new Set([
+    'memory-core-graph.sqlite',
+    'memory-core-graph.sqlite-wal',
+    'memory-core-graph.sqlite-shm'
+]));
+
+const ORPHAN_SQLITE_PREFIX = 'memory-core-graph.sqlite.provider-activity-';
+
+const ORPHAN_SERVER_LOG_PATTERN = /^(?:mc|kb|nl)-server-.*\.log$/;
+
+const ORPHAN_WAKE_DAEMON_EXACT_NAMES = Object.freeze(new Set([
+    'lastSyncId',
+    'wake-daemon.pid',
+    'wake-daemon.log',
+    'bridge.log',
+    'wakeSubscriptionLiveCursor',
+    'wake-delivery-failures.json',
+    'sweep-errors.log'
+]));
+
+const ORPHAN_WAKE_DAEMON_PREFIX_PATTERN = /^(?:inflight-|heartbeat-)/;
 
 const GUARDED_FS_SINGLE_PATH_METHODS = Object.freeze([
     'openSync', 'readFileSync', 'writeFileSync', 'appendFileSync', 'mkdirSync',
@@ -522,4 +551,361 @@ export function uninstallHostEdgeContainerPlaneGuard() {
 
     syncBuiltinESMExports();
     moduleHook.deregister();
+}
+
+/**
+ * @summary Follows a symlink (including dangling symlinks and paths traversing a dangling
+ * symlink ancestor) up to a bounded hop count and resolves the target via `resolveRealOrLexical`.
+ * Returns `null` when no symlink component is encountered.
+ * @param {String} targetPath
+ * @param {Function} [realpathSync=rawRealpathSync]
+ * @param {Object} [fsImpl=fs]
+ * @returns {String|null}
+ * @private
+ */
+function resolveSymlinkTargetOrNull(targetPath, realpathSync = rawRealpathSync, fsImpl = fs) {
+    if (typeof fsImpl?.lstatSync !== 'function' || typeof fsImpl?.readlinkSync !== 'function') {
+        return null;
+    }
+
+    let current     = path.resolve(targetPath);
+    let sawSymlink  = false;
+    const seenPaths = new Set();
+
+    for (let depth = 0; depth < 8; depth++) {
+        if (seenPaths.has(current)) {
+            break;
+        }
+        seenPaths.add(current);
+
+        let   probe = current;
+        const tail  = [];
+        let   found = null;
+
+        while (true) {
+            try {
+                const stat = fsImpl.lstatSync(probe);
+                found = {probe, stat};
+                break;
+            } catch {
+                const parent = path.dirname(probe);
+                if (parent === probe) {
+                    break;
+                }
+                tail.push(path.basename(probe));
+                probe = parent;
+            }
+        }
+
+        if (!found || !found.stat.isSymbolicLink()) {
+            break;
+        }
+
+        let linkTarget;
+        try {
+            linkTarget = fsImpl.readlinkSync(found.probe);
+        } catch {
+            break;
+        }
+
+        sawSymlink = true;
+        const resolvedLink = path.resolve(path.dirname(found.probe), linkTarget);
+        current = tail.length ? path.join(resolvedLink, ...tail.reverse()) : resolvedLink;
+    }
+
+    return sawSymlink ? resolveRealOrLexical(current, realpathSync) : null;
+}
+
+/**
+ * @summary Fail-closed validation for host-checkout `.neo-ai-data` orphan disposition targets.
+ *
+ * Refuses BEFORE any filesystem mutation if any target escapes `planeRoot`, equals `planeRoot`
+ * itself, or resolves (lexically, via `realpathSync`, or through a live/dangling symlink target)
+ * to or inside a protected subpath such as `concepts/`.
+ *
+ * @param {Object} options
+ * @param {String} options.planeRoot Host-checkout `.neo-ai-data` root directory.
+ * @param {String[]} options.targetPaths Candidate paths to validate before disposition.
+ * @param {Function} [options.realpathSync=rawRealpathSync] Symlink resolver seam for tests.
+ * @param {Object} [options.fsImpl=fs] Filesystem seam for symlink target inspection.
+ * @returns {String[]} Validated resolved target paths.
+ * @throws {Error} Naming the offending target path when any candidate is disallowed.
+ */
+export function assertHostCheckoutDispositionPathsAllowed({
+    planeRoot,
+    targetPaths,
+    realpathSync = rawRealpathSync,
+    fsImpl       = fs
+} = {}) {
+    if (typeof planeRoot !== 'string' || planeRoot.trim().length === 0) {
+        throw new Error('[host-edge] Host-checkout orphan disposition requires a non-empty planeRoot string.');
+    }
+
+    if (!Array.isArray(targetPaths)) {
+        throw new Error('[host-edge] Host-checkout orphan disposition requires targetPaths to be an array.');
+    }
+
+    const lexicalPlaneRoot  = path.resolve(planeRoot);
+    const resolvedPlaneRoot = resolveRealOrLexical(lexicalPlaneRoot, realpathSync);
+    const protectedRoots    = HOST_CHECKOUT_PROTECTED_SUBPATHS.map(subpath => {
+        const lexicalProtected = path.join(lexicalPlaneRoot, subpath);
+        const planeProtected   = path.join(resolvedPlaneRoot, subpath);
+        const realProtected    = resolveRealOrLexical(planeProtected, realpathSync);
+        return {subpath, lexicalProtected, planeProtected, realProtected};
+    });
+
+    const validated = [];
+
+    for (const rawTarget of targetPaths) {
+        if (typeof rawTarget !== 'string' || rawTarget.trim().length === 0) {
+            throw new Error('[host-edge] Refusing host-checkout orphan disposition target: expected a non-empty path string.');
+        }
+
+        const lexicalTarget = path.isAbsolute(rawTarget)
+            ? path.resolve(rawTarget)
+            : path.resolve(lexicalPlaneRoot, rawTarget);
+        const resolvedTarget = resolveRealOrLexical(lexicalTarget, realpathSync);
+        const symlinkTarget  = resolveSymlinkTargetOrNull(lexicalTarget, realpathSync, fsImpl);
+        const realCandidates = symlinkTarget ? [resolvedTarget, symlinkTarget] : [resolvedTarget];
+
+        for (const candidate of realCandidates) {
+            if (!isPathInsideRoot(candidate, resolvedPlaneRoot)) {
+                throw new Error(
+                    `[host-edge] Refusing host-checkout orphan disposition target "${rawTarget}" ` +
+                    `(resolved: "${candidate}"): target escapes planeRoot "${resolvedPlaneRoot}".`
+                );
+            }
+
+            if (candidate === resolvedPlaneRoot) {
+                throw new Error(
+                    `[host-edge] Refusing host-checkout orphan disposition target "${rawTarget}" ` +
+                    `(resolved: "${candidate}"): cannot delete planeRoot "${resolvedPlaneRoot}" itself.`
+                );
+            }
+        }
+
+        if (lexicalTarget === lexicalPlaneRoot || lexicalTarget === resolvedPlaneRoot) {
+            throw new Error(
+                `[host-edge] Refusing host-checkout orphan disposition target "${rawTarget}": ` +
+                `cannot delete planeRoot "${resolvedPlaneRoot}" itself.`
+            );
+        }
+
+        for (const {subpath, lexicalProtected, planeProtected, realProtected} of protectedRoots) {
+            const hitsProtected =
+                isPathInsideRoot(lexicalTarget, lexicalProtected) ||
+                isPathInsideRoot(lexicalTarget, planeProtected) ||
+                realCandidates.some(candidate =>
+                    isPathInsideRoot(candidate, planeProtected) ||
+                    isPathInsideRoot(candidate, realProtected)
+                );
+
+            if (hitsProtected) {
+                throw new Error(
+                    `[host-edge] Refusing host-checkout orphan disposition target "${rawTarget}" ` +
+                    `(resolved: "${symlinkTarget ?? resolvedTarget}"): protected subpath "${subpath}/" ` +
+                    `inside "${resolvedPlaneRoot}" must be preserved.`
+                );
+            }
+        }
+
+        validated.push(resolvedTarget);
+    }
+
+    return validated;
+}
+
+/**
+ * @summary Enumerates explicit orphaned host-checkout runtime artifacts inside `planeRoot`
+ * (`sqlite/`, `logs/`, and `wake-daemon/`), leaving `concepts/`, `fleet/`, and any unrelated
+ * files strictly untouched.
+ * @param {Object} options
+ * @param {String} options.planeRoot Host-checkout `.neo-ai-data` root directory.
+ * @param {Object} [options.fsImpl=fs] Filesystem seam for tests.
+ * @param {Function} [options.realpathSync=rawRealpathSync] Symlink resolver seam for tests.
+ * @returns {String[]} Sorted array of absolute candidate paths.
+ */
+export function collectHostCheckoutOrphanCandidates({
+    planeRoot,
+    fsImpl       = fs,
+    realpathSync = rawRealpathSync
+} = {}) {
+    if (typeof planeRoot !== 'string' || planeRoot.trim().length === 0) {
+        throw new Error('[host-edge] collectHostCheckoutOrphanCandidates requires a non-empty planeRoot string.');
+    }
+
+    const resolvedPlaneRoot = resolveRealOrLexical(planeRoot, realpathSync);
+    const candidates        = [];
+
+    const readDirEntries = (dirPath) => {
+        try {
+            return fsImpl.readdirSync(dirPath, {withFileTypes: true});
+        } catch (error) {
+            if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+                return [];
+            }
+            throw error;
+        }
+    };
+
+    const sqliteDir = path.join(resolvedPlaneRoot, 'sqlite');
+    for (const entry of readDirEntries(sqliteDir)) {
+        if (ORPHAN_SQLITE_EXACT_NAMES.has(entry.name) || entry.name.startsWith(ORPHAN_SQLITE_PREFIX)) {
+            candidates.push(path.join(sqliteDir, entry.name));
+        }
+    }
+
+    const logsDir = path.join(resolvedPlaneRoot, 'logs');
+    for (const entry of readDirEntries(logsDir)) {
+        if (entry.isFile() && ORPHAN_SERVER_LOG_PATTERN.test(entry.name)) {
+            candidates.push(path.join(logsDir, entry.name));
+        }
+    }
+
+    const wakeDaemonDir = path.join(resolvedPlaneRoot, 'wake-daemon');
+    for (const entry of readDirEntries(wakeDaemonDir)) {
+        if (ORPHAN_WAKE_DAEMON_EXACT_NAMES.has(entry.name) || ORPHAN_WAKE_DAEMON_PREFIX_PATTERN.test(entry.name)) {
+            candidates.push(path.join(wakeDaemonDir, entry.name));
+        }
+    }
+
+    return candidates.sort();
+}
+
+/**
+ * @summary Inspects (dry-run by default) or removes orphaned pre-Docker host-checkout runtime
+ * artifacts under `.neo-ai-data` while fail-closed protecting `concepts/` and preserving `fleet/`.
+ *
+ * Always validates every candidate with {@link assertHostCheckoutDispositionPathsAllowed} before
+ * performing any filesystem mutation — even in dry-run mode — so disallowed paths fail loud.
+ *
+ * @param {Object} [options]
+ * @param {String} [options.repoRoot=REPO_ROOT] Checkout root anchoring `.neo-ai-data` when `planeRoot` is omitted.
+ * @param {String} [options.planeRoot] Explicit `.neo-ai-data` root override.
+ * @param {String[]} [options.targetPaths] Optional explicit target list instead of auto-enumerated candidates.
+ * @param {Boolean} [options.apply=false] When `true`, deletes validated candidates; defaults to read-only dry-run.
+ * @param {Object} [options.fsImpl=fs] Filesystem seam for tests.
+ * @param {Function} [options.realpathSync=rawRealpathSync] Symlink resolver seam for tests.
+ * @returns {{apply: Boolean, candidates: String[], planeRoot: String, preservedConceptsDir: String, removed: String[]}}
+ */
+export function dispositionHostCheckoutOrphans({
+    repoRoot     = REPO_ROOT,
+    planeRoot,
+    targetPaths,
+    apply        = false,
+    fsImpl       = fs,
+    realpathSync = rawRealpathSync
+} = {}) {
+    const resolvedPlaneRoot = resolveRealOrLexical(
+        planeRoot ?? resolvePlaneDataRoot({rootDir: repoRoot}),
+        realpathSync
+    );
+
+    const candidates = targetPaths !== undefined
+        ? (Array.isArray(targetPaths)
+            ? targetPaths.map(p => typeof p === 'string'
+                ? (path.isAbsolute(p) ? p : path.resolve(resolvedPlaneRoot, p))
+                : p)
+            : targetPaths)
+        : collectHostCheckoutOrphanCandidates({planeRoot: resolvedPlaneRoot, fsImpl, realpathSync});
+
+    assertHostCheckoutDispositionPathsAllowed({
+        planeRoot  : resolvedPlaneRoot,
+        targetPaths: candidates,
+        realpathSync,
+        fsImpl
+    });
+
+    const preservedConceptsDir = path.join(resolvedPlaneRoot, 'concepts');
+
+    if (!apply) {
+        return {
+            apply: false,
+            candidates,
+            planeRoot: resolvedPlaneRoot,
+            preservedConceptsDir,
+            removed: []
+        };
+    }
+
+    const removed = [];
+    for (const target of candidates) {
+        fsImpl.rmSync(target, {force: true, recursive: true});
+        removed.push(target);
+    }
+
+    return {
+        apply: true,
+        candidates,
+        planeRoot: resolvedPlaneRoot,
+        preservedConceptsDir,
+        removed
+    };
+}
+
+/**
+ * @summary Parses CLI arguments and executes the host-checkout orphan disposition command.
+ * @param {String[]} [argv=process.argv.slice(2)]
+ * @returns {Number} Exit code (`0` on success, `1` on runtime/guard refusal, `2` on usage error).
+ * @private
+ */
+function runHostEdgeGuardCli(argv = process.argv.slice(2)) {
+    let dispositionOrphans = false;
+    let apply              = false;
+    let repoRoot           = REPO_ROOT;
+
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i];
+
+        if (arg === '--disposition-orphans') {
+            dispositionOrphans = true;
+        } else if (arg === '--apply') {
+            apply = true;
+        } else if (arg === '--repo-root') {
+            const next = argv[++i];
+            if (!next || next.startsWith('--')) {
+                console.error('Missing value for --repo-root');
+                return 2;
+            }
+            repoRoot = path.resolve(next);
+        } else if (arg.startsWith('--repo-root=')) {
+            const value = arg.slice('--repo-root='.length);
+            if (!value) {
+                console.error('Missing value for --repo-root=');
+                return 2;
+            }
+            repoRoot = path.resolve(value);
+        } else {
+            console.error(`Unknown argument: ${arg}`);
+            console.error('Usage: node ai/daemons/orchestrator/hostEdgeGuard.mjs --disposition-orphans [--apply] [--repo-root <dir>]');
+            return 2;
+        }
+    }
+
+    if (!dispositionOrphans) {
+        console.error('Usage: node ai/daemons/orchestrator/hostEdgeGuard.mjs --disposition-orphans [--apply] [--repo-root <dir>]');
+        return 2;
+    }
+
+    try {
+        const result  = dispositionHostCheckoutOrphans({repoRoot, apply});
+        const summary = {
+            apply               : result.apply,
+            planeRoot           : result.planeRoot,
+            preservedConceptsDir: result.preservedConceptsDir,
+            candidateCount      : result.candidates.length,
+            removedCount        : result.removed.length,
+            candidates          : result.candidates,
+            removed             : result.removed
+        };
+        process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+        return 0;
+    } catch (error) {
+        console.error(error.message);
+        return 1;
+    }
+}
+
+if (isEntryModule(import.meta.url)) {
+    process.exitCode = runHostEdgeGuardCli();
 }
