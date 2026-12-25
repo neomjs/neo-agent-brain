@@ -284,6 +284,68 @@ test.describe('ai/scripts/lifecycle/stopHookDecision — shared no-hold decision
         expect(decision.reason).not.toContain('helpful assistant');
     });
 
+    test('decideDeferenceStopHookAction: irreversible-deletion asks pass in dialogue and non-blocked unattended turns (#2573)', () => {
+        const graceAsk = 'May I permanently delete 21 test rows and 6 picture pieces from the live stores?',
+              vegaAsk  = 'May the last remaining copy of a finished production folder be deleted for good?';
+
+        // Dialogue arm (Grace, 2026-12-25): incidental "I'd" does not block an irreversible deletion
+        expect(decideDeferenceStopHookAction("Saving graph nodes first, so I'd do that first.", {
+            operatorInLoop: true,
+            enforcing     : true,
+            wrapUpAsk     : {ask: graceAsk}
+        })).toBeNull();
+
+        // Unattended arm (Vega, 2026-12-24): non-blocked irreversible deletion passes both unprompted and Nightshift-away
+        expect(decideDeferenceStopHookAction('Continuing with the next lane.', {
+            operatorInLoop: false,
+            enforcing     : true,
+            wrapUpAsk     : {ask: vegaAsk, blocked: false, recap: "Last copy — can't be undone."}
+        })).toBeNull();
+        expect(decideDeferenceStopHookAction('Continuing with the next lane.', {
+            operatorInLoop: true,
+            operatorAway  : true,
+            awaySince     : '2026-11-12T22:00:00.000Z',
+            enforcing     : true,
+            wrapUpAsk     : {ask: 'May I delete the old production folder?', recap: 'Deleting it cannot be undone.'}
+        })).toBeNull();
+
+        // Negative controls: blocked:true, reversible delete, recap-only mention on unrelated asks, and autonomous deference stay blocked
+        expect(decideDeferenceStopHookAction('Waiting for yes.', {
+            operatorInLoop: false,
+            enforcing     : true,
+            wrapUpAsk     : {ask: vegaAsk, blocked: true}
+        })).toMatchObject({action: 'block', ask: vegaAsk});
+        expect(decideDeferenceStopHookAction("I'd remove it now.", {
+            operatorInLoop: true,
+            enforcing     : true,
+            wrapUpAsk     : {ask: 'Delete the unused helper file?'}
+        })).toMatchObject({action: 'block', ask: 'Delete the unused helper file?'});
+        expect(decideDeferenceStopHookAction('The PR text is ready.', {
+            operatorInLoop: true,
+            operatorAway  : true,
+            awaySince     : '2026-11-12T22:00:00.000Z',
+            enforcing     : true,
+            wrapUpAsk     : {ask: 'Open the PR now?', recap: 'The scratch files were permanently deleted.'}
+        })).toMatchObject({action: 'block', ask: 'Open the PR now?'});
+        expect(decideDeferenceStopHookAction('I recommend the first one.', {
+            operatorInLoop: true,
+            enforcing     : true,
+            wrapUpAsk     : {ask: 'Open the PR now?', recap: 'The scratch files were permanently deleted.'}
+        })).toMatchObject({action: 'block', ask: 'Open the PR now?'});
+        expect(decideDeferenceStopHookAction('Three findings are confirmed.', {
+            operatorInLoop: true,
+            operatorAway  : true,
+            awaySince     : '2026-11-12T22:00:00.000Z',
+            enforcing     : true,
+            wrapUpAsk     : {ask: 'Which fix first?', recap: 'Three findings are confirmed. Nothing was permanently deleted.'}
+        })).toMatchObject({action: 'block', ask: 'Which fix first?'});
+        expect(decideDeferenceStopHookAction('Your call on deleting it permanently.', {
+            operatorInLoop: false,
+            enforcing     : true,
+            wrapUpAsk     : {ask: vegaAsk, blocked: false}
+        })).toMatchObject({action: 'block', phrase: 'your call'});
+    });
+
     test('decideOperatorAway: no record, the never-set reading and an unknown mode read null (#1640)', () => {
         const now = Date.parse('2026-11-12T23:00:00Z');
 

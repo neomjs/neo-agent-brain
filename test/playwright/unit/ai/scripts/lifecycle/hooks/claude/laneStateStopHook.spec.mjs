@@ -1,7 +1,9 @@
-import fs             from 'node:fs';
-import os             from 'node:os';
-import path           from 'node:path';
-import {test, expect} from '@playwright/test';
+import {spawnSync}     from 'node:child_process';
+import fs              from 'node:fs';
+import os              from 'node:os';
+import path            from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {test, expect}  from '@playwright/test';
 
 import {
     WRAP_UP_TOOL_NAME,
@@ -32,11 +34,21 @@ const ask     = 'Fix #20599 now so it ships in 13.4?',
  * transcript records are: the call, its tool result, then the closing text.
  */
 test.describe('extractTurnWrapUpAskFromJsonl (#78)', () => {
-    test('returns the current turn\'s ask and actions', () => {
+    test('returns the current turn\'s ask, actions and optional recap/blocked', () => {
         expect(extractTurnWrapUpAskFromJsonl(jsonl([
             prompt('please continue'), reply('Both PRs are open.'), wrapUp({recap: 'Done.', ask, actions}),
             toolResult(), {type: 'attachment', attachment: {type: 'hook'}}, reply('Closing message.')
-        ]))).toEqual({ask, actions});
+        ]))).toEqual({ask, actions, recap: 'Done.'});
+
+        expect(extractTurnWrapUpAskFromJsonl(jsonl([
+            prompt('[WAKE] cleanup'), wrapUp({recap: "Last copy — can't be undone.", ask: 'Delete for good?', blocked: false, actions}),
+            toolResult(), reply('Continuing.')
+        ]))).toEqual({ask: 'Delete for good?', actions, blocked: false, recap: "Last copy — can't be undone."});
+
+        expect(extractTurnWrapUpAskFromJsonl(jsonl([
+            prompt('[WAKE] cleanup'), wrapUp({ask: 'Delete for good?', blocked: true}),
+            toolResult(), reply('Waiting.')
+        ]))).toEqual({ask: 'Delete for good?', actions: null, blocked: true});
     });
 
     test('the newest call decides: a later wrap-up that asks nothing means no ask', () => {
@@ -174,5 +186,71 @@ test.describe('the operator presence record at the adapter seam (#1640)', () => 
         // a turn the operator did not prompt never ends the away
         expect(away([at(prompt('[WAKE] route-review · Brain #1648'), '2026-11-12T22:30:00.000Z')])).toBe(true);
         expect(away([at(prompt(back), '2026-11-12T22:30:00.000Z'), reply('Done.'), notice('2026-11-12T22:35:00.000Z')])).toBe(true);
+    });
+});
+
+/**
+ * @summary End-to-end subprocess check for the unattended irreversible-deletion audit line.
+ */
+test.describe('laneStateStopHook unattended irreversible-deletion audit (#2573)', () => {
+    const hookScript = fileURLToPath(new URL('../../../../../../../../ai/scripts/lifecycle/hooks/claude/laneStateStopHook.mjs', import.meta.url));
+    let dir;
+
+    test.beforeEach(() => {
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-stop-hook-2573-'))
+    });
+
+    test.afterEach(() => {
+        fs.rmSync(dir, {recursive: true, force: true})
+    });
+
+    const runHook = (records, lastMessage = 'Continuing with the next lane.') => {
+        const transcriptPath = path.join(dir, 'transcript.jsonl');
+        fs.writeFileSync(transcriptPath, jsonl(records), 'utf8');
+
+        return spawnSync(process.execPath, [hookScript], {
+            encoding: 'utf8',
+            env     : {
+                ...process.env,
+                NEO_AI_DAEMON_DIR     : dir,
+                NEO_AGENT_IDENTITY    : '@neo-opus-vega',
+                NEO_LANE_STATE_ENFORCE: '1'
+            },
+            input: JSON.stringify({
+                last_assistant_message: lastMessage,
+                session_id            : 'test-2573',
+                transcript_path       : transcriptPath
+            })
+        });
+    };
+
+    test('non-blocked unattended irreversible deletion allows and writes ALLOW-UNATTENDED-IRREVERSIBLE-ASK', () => {
+        const ask = 'May the last remaining copy of a finished production folder be deleted for good?',
+              res = runHook([
+                  prompt('[WAKE] cleanup'),
+                  wrapUp({recap: "Last copy — can't be undone.", ask, blocked: false, actions}),
+                  toolResult(),
+                  reply('Continuing with the next lane.')
+              ]);
+
+        expect(res.status).toBe(0);
+        expect(res.stdout.trim()).toBe('');
+
+        const log = fs.readFileSync(path.join(dir, 'lane-state-stop-hook.log'), 'utf8');
+        expect(log).toContain('ALLOW-UNATTENDED-IRREVERSIBLE-ASK');
+        expect(log).toContain(ask);
+    });
+
+    test('blocked:true irreversible deletion still blocks unattended', () => {
+        const ask = 'May the last remaining copy of a finished production folder be deleted for good?',
+              res = runHook([
+                  prompt('[WAKE] cleanup'),
+                  wrapUp({recap: "Last copy — can't be undone.", ask, blocked: true, actions}),
+                  toolResult(),
+                  reply('Waiting.')
+              ], 'Waiting.');
+
+        expect(res.status).toBe(0);
+        expect(JSON.parse(res.stdout)).toMatchObject({decision: 'block'});
     });
 });

@@ -6,7 +6,9 @@
  *
  * @module Neo.ai.scripts.lifecycle.stopHookDecision
  */
-import {buildDeferenceReminder, detectDeferencePhrase, matchWrapUpAskDeference} from './deferencePhraseMatch.mjs';
+import {buildDeferenceReminder, detectDeferencePhrase, isUnattendedIrreversibleAsk, matchWrapUpAskDeference} from './deferencePhraseMatch.mjs';
+
+export {isUnattendedIrreversibleAsk};
 
 /**
  * Compact runtime hint for the fenced JSON block consumed by `parseLaneState`. Prose `lane-state:`
@@ -398,7 +400,8 @@ export function decideOperatorAway(record, {now = Date.now(), lastOperatorMessag
  * otherwise maps it to the same non-enforcing/enforcing action for every Stop-hook adapter. The
  * operator-dialogue carve and the question-box carves live in `deferencePhraseMatch`, so adapters cannot
  * drift on that business rule; an adapter only supplies what its harness shows. While the operator is away,
- * any ask blocks: its box may wait for a click nobody gives, whoever the question belongs to. The recorded
+ * any ask blocks except a non-blocked irreversible-deletion ask ({@link isUnattendedIrreversibleAsk}), which
+ * no later gate can undo and which does not stall work. The recorded
  * presence decides away when there is one ({@link decideOperatorAway}); without one, a turn the operator did
  * not prompt counts as away. The Claude adapter reads a box only up to the hook's own feedback, so each ask
  * blocks once.
@@ -408,7 +411,7 @@ export function decideOperatorAway(record, {now = Date.now(), lastOperatorMessag
  * @param {Boolean} [options.operatorInLoop=false]
  * @param {Boolean|null} [options.operatorAway=null] The recorded presence's reading; `null` when there is no record.
  * @param {String|null} [options.awaySince=null] The record's `since`, named by the reminder when it fired on the record.
- * @param {Object|null} [options.wrapUpAsk=null] The turn's question box (`{ask, actions}`), for an
+ * @param {Object|null} [options.wrapUpAsk=null] The turn's question box (`{ask, actions, blocked?, recap?}`), for an
  * adapter whose harness closes turns through one.
  * @param {Boolean} [options.deferenceMirrorEnabled=true] The `stopHook.deferenceMirror` policy leaf.
  * When `false`, the mirror is off and this returns `null` (no deference action) regardless of the
@@ -427,9 +430,12 @@ export function decideDeferenceStopHookAction(text = '', {
 } = {}) {
     if (!deferenceMirrorEnabled) return null;
 
-    const phrase     = detectDeferencePhrase(text, {operatorInLoop}),
-          unattended = !phrase && (operatorAway ?? !operatorInLoop) && typeof wrapUpAsk?.ask === 'string' && !!wrapUpAsk.ask.trim(),
-          ask        = phrase ? null : unattended ? wrapUpAsk.ask : matchWrapUpAskDeference(wrapUpAsk, text);
+    const phrase           = detectDeferencePhrase(text, {operatorInLoop}),
+          hasAsk           = typeof wrapUpAsk?.ask === 'string' && !!wrapUpAsk.ask.trim(),
+          awayOrUnprompted = operatorAway ?? !operatorInLoop,
+          irreversiblePass = !phrase && awayOrUnprompted && isUnattendedIrreversibleAsk(wrapUpAsk),
+          unattended       = !phrase && awayOrUnprompted && hasAsk && !irreversiblePass,
+          ask              = phrase || irreversiblePass ? null : unattended ? wrapUpAsk.ask : matchWrapUpAskDeference(wrapUpAsk, text);
 
     if (!phrase && !ask) return null;
 
