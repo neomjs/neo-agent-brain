@@ -9,10 +9,17 @@ import * as yaml                                                                
 import {buildHostEdgeEnv, HOST_EDGE_STATE_DIR_ENV}                                   from '../../../../../../src/composition/orchestrator/hostEdgeProfile.mjs';
 import {ORCHESTRATOR_AUTHORITY_PROFILE, getTaskAuthorityClass, isTaskOwnedByProfile} from '../../../../../../ai/daemons/orchestrator/taskAuthority.mjs';
 import {
+    HOST_CHECKOUT_PROTECTED_SUBPATHS,
+    assertHostCheckoutDispositionPathsAllowed,
+    assertHostCheckoutNotServedPlane,
+    assertHostCheckoutSqliteUnheld,
     assertHostEdgeArtifactPathAllowed,
     assertHostEdgeDataDirIsolated,
+    collectHostCheckoutOrphanCandidates,
+    dispositionHostCheckoutOrphans,
     isPathInsideRoot
 } from '../../../../../../ai/daemons/orchestrator/hostEdgeGuard.mjs';
+import {resolvePlaneDataRoot} from '../../../../../../ai/planeConfig.mjs';
 
 /**
  * The host-edge POSTURE contract, authored falsifier-first.
@@ -875,5 +882,486 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
             }
             fs.rmSync(tmpRoot, {force: true, recursive: true});
         }
+    });
+});
+
+test.describe('#2220 — host-checkout orphan disposition, concepts/ fail-closed guard, and incident protocol hygiene', () => {
+    test('AC-2: dry-run enumerates only orphaned host-checkout artifacts and --apply moves memory-core-graph.sqlite* into .neo-ai-data/backups/ while removing retired logs/state and preserving concepts/ and fleet/ byte-for-byte', () => {
+        const
+            tmpRepo       = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-2220-orphan-disposition-')),
+            planeRoot     = resolvePlaneDataRoot({rootDir: tmpRepo}),
+            sqliteDir     = path.join(planeRoot, 'sqlite'),
+            logsDir       = path.join(planeRoot, 'logs'),
+            wakeDaemonDir = path.join(planeRoot, 'wake-daemon'),
+            conceptsDir   = path.join(planeRoot, 'concepts'),
+            fleetDir      = path.join(planeRoot, 'fleet');
+
+        fs.mkdirSync(sqliteDir, {recursive: true});
+        fs.mkdirSync(logsDir, {recursive: true});
+        fs.mkdirSync(wakeDaemonDir, {recursive: true});
+        fs.mkdirSync(conceptsDir, {recursive: true});
+        fs.mkdirSync(fleetDir, {recursive: true});
+
+        const
+            orphanSqliteMain      = path.join(sqliteDir, 'memory-core-graph.sqlite'),
+            orphanSqliteWal       = path.join(sqliteDir, 'memory-core-graph.sqlite-wal'),
+            orphanSqliteShm       = path.join(sqliteDir, 'memory-core-graph.sqlite-shm'),
+            orphanProviderJson    = path.join(sqliteDir, 'memory-core-graph.sqlite.provider-activity-memory-core.json'),
+            orphanLifecycleDir    = path.join(sqliteDir, 'memory-core-graph.sqlite.provider-activity-memory-core.json.lifecycle-guard.enter-123'),
+            orphanLifecycleLock   = path.join(orphanLifecycleDir, 'lock'),
+            orphanMcLog           = path.join(logsDir, 'mc-server-2026-12-24.log'),
+            orphanKbLog           = path.join(logsDir, 'kb-server-2026-12-24.log'),
+            orphanNlLog           = path.join(logsDir, 'nl-server-2026-12-24.log'),
+            orphanLastSyncId      = path.join(wakeDaemonDir, 'lastSyncId'),
+            orphanLiveCursor      = path.join(wakeDaemonDir, 'wakeSubscriptionLiveCursor'),
+            preservedNodesPath    = path.join(conceptsDir, 'nodes.jsonl'),
+            preservedEdgesPath    = path.join(conceptsDir, 'edges.jsonl'),
+            preservedSigningKey   = path.join(fleetDir, 'signing.key'),
+            preservedUnrelatedLog = path.join(logsDir, 'operator-note.txt'),
+            sqliteMainBytes       = 'orphan-sqlite-main-bytes',
+            sqliteWalBytes        = 'orphan-sqlite-wal-bytes',
+            sqliteShmBytes        = 'orphan-sqlite-shm-bytes',
+            nodesBytes            = '{"id":"agent-os","name":"Agent OS"}\n',
+            edgesBytes            = '{"source":"agent-os","target":"file:ai/services/ConceptService.mjs","type":"IMPLEMENTED_BY"}\n',
+            signingKeyBytes       = 'fleet-signing-key-preserved-bytes\n',
+            unrelatedBytes        = 'keep-unrelated-file\n';
+
+        fs.writeFileSync(orphanSqliteMain, sqliteMainBytes, 'utf8');
+        fs.writeFileSync(orphanSqliteWal, sqliteWalBytes, 'utf8');
+        fs.writeFileSync(orphanSqliteShm, sqliteShmBytes, 'utf8');
+        fs.writeFileSync(orphanProviderJson, '{"active":false}', 'utf8');
+        fs.mkdirSync(orphanLifecycleDir, {recursive: true});
+        fs.writeFileSync(orphanLifecycleLock, 'locked', 'utf8');
+        fs.writeFileSync(orphanMcLog, 'mc log', 'utf8');
+        fs.writeFileSync(orphanKbLog, 'kb log', 'utf8');
+        fs.writeFileSync(orphanNlLog, 'nl log', 'utf8');
+        fs.writeFileSync(orphanLastSyncId, '42', 'utf8');
+        fs.writeFileSync(orphanLiveCursor, '42', 'utf8');
+        fs.writeFileSync(preservedNodesPath, nodesBytes, 'utf8');
+        fs.writeFileSync(preservedEdgesPath, edgesBytes, 'utf8');
+        fs.writeFileSync(preservedSigningKey, signingKeyBytes, 'utf8');
+        fs.writeFileSync(preservedUnrelatedLog, unrelatedBytes, 'utf8');
+
+        try {
+            const
+                realPlaneRoot       = fs.realpathSync(planeRoot),
+                expectedSqliteFiles = [
+                    path.join(realPlaneRoot, 'sqlite', 'memory-core-graph.sqlite'),
+                    path.join(realPlaneRoot, 'sqlite', 'memory-core-graph.sqlite-shm'),
+                    path.join(realPlaneRoot, 'sqlite', 'memory-core-graph.sqlite-wal')
+                ].sort(),
+                expectedRemoved     = [
+                    path.join(realPlaneRoot, 'logs', 'kb-server-2026-12-24.log'),
+                    path.join(realPlaneRoot, 'logs', 'mc-server-2026-12-24.log'),
+                    path.join(realPlaneRoot, 'logs', 'nl-server-2026-12-24.log'),
+                    path.join(realPlaneRoot, 'sqlite', 'memory-core-graph.sqlite.provider-activity-memory-core.json'),
+                    path.join(realPlaneRoot, 'sqlite', 'memory-core-graph.sqlite.provider-activity-memory-core.json.lifecycle-guard.enter-123'),
+                    path.join(realPlaneRoot, 'wake-daemon', 'lastSyncId'),
+                    path.join(realPlaneRoot, 'wake-daemon', 'wakeSubscriptionLiveCursor')
+                ].sort(),
+                expectedOrphans     = [...expectedSqliteFiles, ...expectedRemoved].sort();
+
+            expect(collectHostCheckoutOrphanCandidates({planeRoot})).toEqual(expectedOrphans);
+
+            const dryRun = dispositionHostCheckoutOrphans({repoRoot: tmpRepo});
+            expect(dryRun.apply).toBe(false);
+            expect(dryRun.backupDir).toBeNull();
+            expect(dryRun.planeRoot).toBe(realPlaneRoot);
+            expect(dryRun.preservedConceptsDir).toBe(path.join(realPlaneRoot, 'concepts'));
+            expect(dryRun.candidates).toEqual(expectedOrphans);
+            expect(dryRun.moved).toEqual([]);
+            expect(dryRun.removed).toEqual([]);
+
+            for (const orphanPath of expectedOrphans) {
+                expect(fs.existsSync(orphanPath), `dry-run must not mutate ${orphanPath}`).toBe(true);
+            }
+
+            // CLI smoke (dry-run default) against the isolated temp repo
+            const cliDryRun = spawnSync(
+                process.execPath,
+                ['ai/daemons/orchestrator/hostEdgeGuard.mjs', '--disposition-orphans', '--repo-root', tmpRepo],
+                {cwd: REPO_ROOT, encoding: 'utf8', timeout: 15000}
+            );
+            expect(cliDryRun.status, `CLI dry-run failed: ${cliDryRun.stderr}`).toBe(0);
+            const cliSummary = JSON.parse(cliDryRun.stdout);
+            expect(cliSummary).toEqual({
+                apply               : false,
+                planeRoot           : realPlaneRoot,
+                preservedConceptsDir: path.join(realPlaneRoot, 'concepts'),
+                backupDir           : null,
+                candidateCount      : expectedOrphans.length,
+                movedCount          : 0,
+                removedCount        : 0,
+                candidates          : expectedOrphans,
+                moved               : [],
+                removed             : []
+            });
+
+            const cliApplied = spawnSync(
+                process.execPath,
+                ['ai/daemons/orchestrator/hostEdgeGuard.mjs', '--disposition-orphans', '--apply', '--repo-root', tmpRepo],
+                {cwd: REPO_ROOT, encoding: 'utf8', timeout: 20000}
+            );
+            expect(cliApplied.status, `CLI --apply failed: ${cliApplied.stderr}`).toBe(0);
+            const applied = JSON.parse(cliApplied.stdout);
+            expect(applied.apply).toBe(true);
+            expect(applied.candidates).toEqual(expectedOrphans);
+            expect(applied.candidateCount).toBe(expectedOrphans.length);
+            expect(applied.backupDir).toBeTruthy();
+            expect(isPathInsideRoot(applied.backupDir, path.join(realPlaneRoot, 'backups'))).toBe(true);
+            expect(applied.movedCount).toBe(expectedSqliteFiles.length);
+            expect(applied.moved).toEqual(expectedSqliteFiles.map(source => ({
+                from: source,
+                to  : path.join(applied.backupDir, path.basename(source))
+            })));
+            expect(applied.removedCount).toBe(expectedRemoved.length);
+            expect(applied.removed).toEqual(expectedRemoved);
+
+            for (const orphanPath of expectedOrphans) {
+                expect(fs.existsSync(orphanPath), `apply must clear ${orphanPath} from active path`).toBe(false);
+            }
+
+            // SQLite files must be moved byte-for-byte into the dated backups folder
+            expect(fs.readFileSync(path.join(applied.backupDir, 'memory-core-graph.sqlite'), 'utf8')).toBe(sqliteMainBytes);
+            expect(fs.readFileSync(path.join(applied.backupDir, 'memory-core-graph.sqlite-wal'), 'utf8')).toBe(sqliteWalBytes);
+            expect(fs.readFileSync(path.join(applied.backupDir, 'memory-core-graph.sqlite-shm'), 'utf8')).toBe(sqliteShmBytes);
+
+            // Subsequent dry-run must report 0 candidates and never collect the backup folder
+            const followUpDryRun = dispositionHostCheckoutOrphans({repoRoot: tmpRepo});
+            expect(followUpDryRun.candidates).toEqual([]);
+            expect(followUpDryRun.moved).toEqual([]);
+            expect(followUpDryRun.removed).toEqual([]);
+
+            expect(fs.readFileSync(preservedNodesPath, 'utf8')).toBe(nodesBytes);
+            expect(fs.readFileSync(preservedEdgesPath, 'utf8')).toBe(edgesBytes);
+            expect(fs.readFileSync(preservedSigningKey, 'utf8')).toBe(signingKeyBytes);
+            expect(fs.readFileSync(preservedUnrelatedLog, 'utf8')).toBe(unrelatedBytes);
+        } finally {
+            fs.rmSync(tmpRepo, {force: true, recursive: true});
+        }
+    });
+
+    test('AC-3: disposition fails closed before any mutation when targetPaths includes concepts/, backups/, traversal, symlink-to-concepts, planeRoot, or escape path', () => {
+        expect(HOST_CHECKOUT_PROTECTED_SUBPATHS).toEqual(['concepts', 'backups']);
+
+        const
+            tmpRepo       = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-2220-fail-closed-')),
+            planeRoot     = resolvePlaneDataRoot({rootDir: tmpRepo}),
+            sqliteDir     = path.join(planeRoot, 'sqlite'),
+            conceptsDir   = path.join(planeRoot, 'concepts'),
+            backupsDir    = path.join(planeRoot, 'backups'),
+            validOrphan   = path.join(sqliteDir, 'memory-core-graph.sqlite'),
+            nodesPath     = path.join(conceptsDir, 'nodes.jsonl'),
+            edgesPath     = path.join(conceptsDir, 'edges.jsonl'),
+            backupFile    = path.join(backupsDir, 'host-orphan-sqlite-prior', 'memory-core-graph.sqlite'),
+            outsidePath   = path.join(tmpRepo, 'outside.txt'),
+            symlinkPath   = path.join(sqliteDir, 'link-to-concepts'),
+            danglingLink  = path.join(sqliteDir, 'dangling-link-to-concepts');
+
+        fs.mkdirSync(sqliteDir, {recursive: true});
+        fs.mkdirSync(conceptsDir, {recursive: true});
+        fs.mkdirSync(path.dirname(backupFile), {recursive: true});
+        fs.writeFileSync(validOrphan, 'orphan-bytes', 'utf8');
+        fs.writeFileSync(nodesPath, '{"id":"n1"}\n', 'utf8');
+        fs.writeFileSync(edgesPath, '{"source":"n1","target":"n1","type":"REQUIRES"}\n', 'utf8');
+        fs.writeFileSync(backupFile, 'prior-backup-bytes', 'utf8');
+        fs.writeFileSync(outsidePath, 'outside-bytes', 'utf8');
+        fs.symlinkSync(conceptsDir, symlinkPath);
+        fs.symlinkSync(path.join(conceptsDir, 'nonexistent.jsonl'), danglingLink);
+
+        const forbiddenCases = [
+            {label: 'concepts directory',              target: path.join(planeRoot, 'concepts')},
+            {label: 'concepts/nodes.jsonl',            target: path.join(planeRoot, 'concepts', 'nodes.jsonl')},
+            {label: 'backups directory',               target: backupsDir},
+            {label: 'backups prior snapshot file',     target: backupFile},
+            {label: 'sqlite/../concepts/edges.jsonl',  target: path.join(planeRoot, 'sqlite', '..', 'concepts', 'edges.jsonl')},
+            {label: 'symlink into concepts/',          target: symlinkPath},
+            {label: 'dangling symlink into concepts/', target: danglingLink},
+            {label: 'planeRoot itself',                target: planeRoot},
+            {label: 'relative escape ../outside.txt',  target: '../outside.txt'},
+            {label: 'absolute escape outside.txt',     target: outsidePath}
+        ];
+
+        try {
+            for (const {label, target} of forbiddenCases) {
+                expect(
+                    () => assertHostCheckoutDispositionPathsAllowed({planeRoot, targetPaths: [validOrphan, target]}),
+                    `direct guard must reject ${label}`
+                ).toThrow(/\[host-edge\]/);
+
+                for (const apply of [false, true]) {
+                    expect(
+                        () => dispositionHostCheckoutOrphans({planeRoot, targetPaths: [validOrphan, target], apply}),
+                        `disposition (apply=${apply}) must reject ${label}`
+                    ).toThrow(/\[host-edge\]/);
+
+                    expect(fs.existsSync(validOrphan), `sibling orphan must remain untouched after refusing ${label} (apply=${apply})`).toBe(true);
+                    expect(fs.readFileSync(nodesPath, 'utf8')).toBe('{"id":"n1"}\n');
+                    expect(fs.readFileSync(edgesPath, 'utf8')).toBe('{"source":"n1","target":"n1","type":"REQUIRES"}\n');
+                    expect(fs.readFileSync(backupFile, 'utf8')).toBe('prior-backup-bytes');
+                    expect(fs.readFileSync(outsidePath, 'utf8')).toBe('outside-bytes');
+                    expect(fs.lstatSync(symlinkPath).isSymbolicLink()).toBe(true);
+                    expect(fs.lstatSync(danglingLink).isSymbolicLink()).toBe(true);
+                }
+            }
+        } finally {
+            fs.rmSync(tmpRepo, {force: true, recursive: true});
+        }
+    });
+
+    test('refuses --apply fail-closed before any move or delete when target matches the plane this process would serve (direct + CLI)', () => {
+        const
+            tmpRepo       = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-2220-served-plane-')),
+            planeRoot     = resolvePlaneDataRoot({rootDir: tmpRepo}),
+            sqliteDir     = path.join(planeRoot, 'sqlite'),
+            logsDir       = path.join(planeRoot, 'logs'),
+            wakeDaemonDir = path.join(planeRoot, 'wake-daemon'),
+            emptyEnvFile  = path.join(tmpRepo, 'empty.env'),
+            sqliteFile    = path.join(sqliteDir, 'memory-core-graph.sqlite'),
+            logFile       = path.join(logsDir, 'mc-server-2026-12-24.log'),
+            wakeFile      = path.join(wakeDaemonDir, 'lastSyncId');
+
+        fs.mkdirSync(sqliteDir, {recursive: true});
+        fs.mkdirSync(logsDir, {recursive: true});
+        fs.mkdirSync(wakeDaemonDir, {recursive: true});
+        fs.writeFileSync(emptyEnvFile, '', 'utf8');
+        fs.writeFileSync(sqliteFile, 'served-plane-db', 'utf8');
+        fs.writeFileSync(logFile, 'served-plane-log', 'utf8');
+        fs.writeFileSync(wakeFile, '7', 'utf8');
+
+        try {
+            // Direct refusal when servedPlaneRoot matches target planeRoot
+            expect(() => assertHostCheckoutNotServedPlane({
+                planeRoot,
+                servedPlaneRoot: planeRoot
+            })).toThrow(/\[host-edge\].*plane this process would serve/);
+
+            expect(() => dispositionHostCheckoutOrphans({
+                repoRoot       : tmpRepo,
+                servedPlaneRoot: planeRoot,
+                apply          : true
+            })).toThrow(/\[host-edge\].*plane this process would serve/);
+
+            // Direct refusal when servedGraphDbPaths points at a DB inside target planeRoot
+            expect(() => dispositionHostCheckoutOrphans({
+                repoRoot          : tmpRepo,
+                servedPlaneRoot   : path.join(tmpRepo, 'other-plane'),
+                servedGraphDbPaths: [sqliteFile],
+                apply             : true
+            })).toThrow(/\[host-edge\].*graph SQLite database this process would serve/);
+
+            // CLI refusal when AiConfig.plane.dataRoot resolves to target planeRoot (via NEO_PLANE_DATA_ROOT)
+            const cliServedPlane = spawnSync(
+                process.execPath,
+                ['ai/daemons/orchestrator/hostEdgeGuard.mjs', '--disposition-orphans', '--apply', '--repo-root', tmpRepo],
+                {
+                    cwd     : REPO_ROOT,
+                    encoding: 'utf8',
+                    timeout : 20000,
+                    env     : {
+                        ...process.env,
+                        DOTENV_CONFIG_PATH : emptyEnvFile,
+                        NEO_PLANE_DATA_ROOT: planeRoot
+                    }
+                }
+            );
+            expect(cliServedPlane.status, `CLI must refuse served plane: ${cliServedPlane.stdout}`).not.toBe(0);
+            expect(cliServedPlane.stderr).toContain('plane this process would serve');
+
+            // CLI refusal when NEO_MEMORY_DB_PATH points at the target SQLite file even with a different plane root
+            const cliServedDb = spawnSync(
+                process.execPath,
+                ['ai/daemons/orchestrator/hostEdgeGuard.mjs', '--disposition-orphans', '--apply', '--repo-root', tmpRepo],
+                {
+                    cwd     : REPO_ROOT,
+                    encoding: 'utf8',
+                    timeout : 20000,
+                    env     : {
+                        ...process.env,
+                        DOTENV_CONFIG_PATH : emptyEnvFile,
+                        NEO_PLANE_DATA_ROOT: path.join(tmpRepo, 'other-plane'),
+                        NEO_MEMORY_DB_PATH : sqliteFile
+                    }
+                }
+            );
+            expect(cliServedDb.status, `CLI must refuse served SQLite DB: ${cliServedDb.stdout}`).not.toBe(0);
+            expect(cliServedDb.stderr).toContain('graph SQLite database this process would serve');
+
+            // Direct refusal when servedPlaneRoot is aliased through a symlink
+            const servedLink = path.join(tmpRepo, 'served-plane-link');
+            fs.symlinkSync(planeRoot, servedLink);
+            expect(() => dispositionHostCheckoutOrphans({
+                repoRoot       : tmpRepo,
+                servedPlaneRoot: servedLink,
+                apply          : true
+            })).toThrow(/\[host-edge\].*plane this process would serve/);
+
+            // Bare CLI invocation (no --repo-root, defaulting to script checkout root) refuses fail-closed
+            const cliBareApply = spawnSync(
+                process.execPath,
+                ['ai/daemons/orchestrator/hostEdgeGuard.mjs', '--disposition-orphans', '--apply'],
+                {
+                    cwd     : REPO_ROOT,
+                    encoding: 'utf8',
+                    timeout : 20000,
+                    env     : {
+                        ...process.env,
+                        DOTENV_CONFIG_PATH: emptyEnvFile
+                    }
+                }
+            );
+            expect(cliBareApply.status, `bare CLI --apply must refuse own checkout plane: ${cliBareApply.stdout}`).not.toBe(0);
+            expect(cliBareApply.stderr).toContain('plane this process would serve');
+
+            // Zero mutations across all refusal paths
+            expect(fs.readFileSync(sqliteFile, 'utf8')).toBe('served-plane-db');
+            expect(fs.readFileSync(logFile, 'utf8')).toBe('served-plane-log');
+            expect(fs.readFileSync(wakeFile, 'utf8')).toBe('7');
+            expect(fs.existsSync(path.join(planeRoot, 'backups'))).toBe(false);
+        } finally {
+            fs.rmSync(tmpRepo, {force: true, recursive: true});
+        }
+    });
+
+    test('refuses --apply fail-closed before any move or delete when another process holds the SQLite database open (live node:sqlite holder)', async () => {
+        const
+            {DatabaseSync} = await import('node:sqlite'),
+            tmpRepo        = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-2220-open-holder-')),
+            planeRoot      = resolvePlaneDataRoot({rootDir: tmpRepo}),
+            sqliteDir      = path.join(planeRoot, 'sqlite'),
+            logsDir        = path.join(planeRoot, 'logs'),
+            wakeDaemonDir  = path.join(planeRoot, 'wake-daemon'),
+            emptyEnvFile   = path.join(tmpRepo, 'empty.env'),
+            dbPath         = path.join(sqliteDir, 'memory-core-graph.sqlite'),
+            logFile        = path.join(logsDir, 'mc-server-2026-12-24.log'),
+            wakeFile       = path.join(wakeDaemonDir, 'lastSyncId');
+
+        fs.mkdirSync(sqliteDir, {recursive: true});
+        fs.mkdirSync(logsDir, {recursive: true});
+        fs.mkdirSync(wakeDaemonDir, {recursive: true});
+        fs.writeFileSync(emptyEnvFile, '', 'utf8');
+        fs.writeFileSync(logFile, 'open-holder-log', 'utf8');
+        fs.writeFileSync(wakeFile, '9', 'utf8');
+
+        const liveDb = new DatabaseSync(dbPath);
+        liveDb.exec('PRAGMA journal_mode = WAL; CREATE TABLE probe (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO probe VALUES (1, \'alive\');');
+
+        try {
+            const cliResult = spawnSync(
+                process.execPath,
+                ['ai/daemons/orchestrator/hostEdgeGuard.mjs', '--disposition-orphans', '--apply', '--repo-root', tmpRepo],
+                {
+                    cwd     : REPO_ROOT,
+                    encoding: 'utf8',
+                    timeout : 20000,
+                    env     : {
+                        ...process.env,
+                        DOTENV_CONFIG_PATH: emptyEnvFile
+                    }
+                }
+            );
+
+            expect(cliResult.status, `CLI must refuse open SQLite holder: ${cliResult.stdout}`).not.toBe(0);
+            expect(cliResult.stderr).toContain('held open');
+            expect(cliResult.stderr).toContain(String(process.pid));
+
+            // Zero files moved or removed, and the live database remains intact on disk
+            expect(fs.existsSync(dbPath)).toBe(true);
+            expect(fs.readFileSync(logFile, 'utf8')).toBe('open-holder-log');
+            expect(fs.readFileSync(wakeFile, 'utf8')).toBe('9');
+            expect(fs.existsSync(path.join(planeRoot, 'backups'))).toBe(false);
+            expect(liveDb.prepare('SELECT val FROM probe WHERE id = 1').get()).toEqual({val: 'alive'});
+        } finally {
+            liveDb.close();
+            fs.rmSync(tmpRepo, {force: true, recursive: true});
+        }
+    });
+
+    test('refuses --apply fail-closed before any move or delete when buildSqliteHolderDiagnostics returns degraded (direct seam + CLI without lsof on PATH)', () => {
+        const
+            tmpRepo       = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-2220-degraded-probe-')),
+            planeRoot     = resolvePlaneDataRoot({rootDir: tmpRepo}),
+            sqliteDir     = path.join(planeRoot, 'sqlite'),
+            logsDir       = path.join(planeRoot, 'logs'),
+            wakeDaemonDir = path.join(planeRoot, 'wake-daemon'),
+            emptyEnvFile  = path.join(tmpRepo, 'empty.env'),
+            emptyBinDir   = path.join(tmpRepo, 'empty-bin'),
+            sqliteFile    = path.join(sqliteDir, 'memory-core-graph.sqlite'),
+            logFile       = path.join(logsDir, 'mc-server-2026-12-24.log'),
+            wakeFile      = path.join(wakeDaemonDir, 'lastSyncId');
+
+        fs.mkdirSync(sqliteDir, {recursive: true});
+        fs.mkdirSync(logsDir, {recursive: true});
+        fs.mkdirSync(wakeDaemonDir, {recursive: true});
+        fs.mkdirSync(emptyBinDir, {recursive: true});
+        fs.writeFileSync(emptyEnvFile, '', 'utf8');
+        fs.writeFileSync(sqliteFile, 'degraded-probe-db', 'utf8');
+        fs.writeFileSync(logFile, 'degraded-probe-log', 'utf8');
+        fs.writeFileSync(wakeFile, '11', 'utf8');
+
+        try {
+            const degradedProbe = () => ({
+                status        : 'degraded',
+                error         : 'Platform not supported: this diagnostic requires `lsof` (macOS / Linux).',
+                totalProcesses: 0,
+                processes     : []
+            });
+
+            expect(() => assertHostCheckoutSqliteUnheld({
+                planeRoot,
+                sqliteHolderProbe: degradedProbe
+            })).toThrow(/\[host-edge\].*degraded/);
+
+            expect(() => dispositionHostCheckoutOrphans({
+                repoRoot         : tmpRepo,
+                apply            : true,
+                sqliteHolderProbe: degradedProbe
+            })).toThrow(/\[host-edge\].*degraded/);
+
+            // Real CLI probe with an empty PATH so `lsof` fails ENOENT -> buildSqliteHolderDiagnostics returns degraded
+            const cliDegraded = spawnSync(
+                process.execPath,
+                ['ai/daemons/orchestrator/hostEdgeGuard.mjs', '--disposition-orphans', '--apply', '--repo-root', tmpRepo],
+                {
+                    cwd     : REPO_ROOT,
+                    encoding: 'utf8',
+                    timeout : 20000,
+                    env     : {
+                        ...process.env,
+                        DOTENV_CONFIG_PATH: emptyEnvFile,
+                        PATH              : emptyBinDir
+                    }
+                }
+            );
+            expect(cliDegraded.status, `CLI must refuse degraded holder probe: ${cliDegraded.stdout}`).not.toBe(0);
+            expect(cliDegraded.stderr).toContain('status="degraded"');
+
+            // Zero mutations across all degraded refusals
+            expect(fs.readFileSync(sqliteFile, 'utf8')).toBe('degraded-probe-db');
+            expect(fs.readFileSync(logFile, 'utf8')).toBe('degraded-probe-log');
+            expect(fs.readFileSync(wakeFile, 'utf8')).toBe('11');
+            expect(fs.existsSync(path.join(planeRoot, 'backups'))).toBe(false);
+        } finally {
+            fs.rmSync(tmpRepo, {force: true, recursive: true});
+        }
+    });
+
+    test('AC-5: WakeSubstrateIncidentProtocol.md uses served-plane tools and contains zero retired wake-daemon/SQLite/broken-script references', () => {
+        const doc = readRepoFile('learn/agentos/tooling/WakeSubstrateIncidentProtocol.md');
+
+        expect(doc).not.toMatch(/lastSyncId/i);
+        expect(doc).not.toMatch(/memory-core-graph\.sqlite/i);
+        expect(doc).not.toMatch(/wake-daemon/i);
+        expect(doc).not.toMatch(/wake daemon/i);
+        expect(doc).not.toMatch(/ai\/scripts\/wakeSafetyGate\.mjs/i);
+        expect(doc).not.toContain('features.wake.gateReason');
+
+        expect(doc).toContain('manage_wake_subscription');
+        expect(doc).toContain('who_is_online');
+        expect(doc).toContain('healthcheck');
+        expect(doc).toContain('read_open_work_wake_delivery');
+        expect(doc).toContain('ai/scripts/lifecycle/wakeSafetyGate.mjs');
+        expect(doc).toContain('default-on-missing-file');
+        expect(doc).toContain('features.wake.gateState');
     });
 });
