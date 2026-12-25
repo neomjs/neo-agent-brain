@@ -493,12 +493,11 @@ The static script-plane closure (`ai/scripts/lint/scriptPlaneClosure.mjs`) previ
 required `child_process` call as `host-shell`, convicting `temporal-summary` (`git log` over the
 image-carried `.git` checkout) against the 2026-08-05 reclassification:
 
-- **Host-shell actuator taxonomy (AC-1):** a subprocess requires `host-shell` only when its spawned
-  binary is a host actuator absent from the container plane (`docker`, `podman`, `systemctl`,
-  `launchctl`, `osascript`, `tmux`, `open`, `ollama`, `lms`, `mlx_lm`, `mlx_lm.server`) or cannot be
-  statically resolved to a container-present binary (fail-closed, including parameter-fed wrappers
-  without proven container-only callers). Container-present binaries (`git` against the built
-  checkout, `find`, `grep`, `node`, `npm`, `gh`, `unzip`) are not `host-shell`.
+- **Host-shell taxonomy (AC-1):** a subprocess requires `host-shell` unless its binary is statically
+  known and one the container plane carries (`find`, `gh`, `git` against the built checkout, `grep`,
+  `node`, `npm`, `unzip`). Everything else counts as host: an actuator such as `docker`, `osascript` or
+  `tmux`, a binary nobody has listed, a command that starts a second one, and a command that cannot be
+  resolved, including parameter-fed wrappers without proven container-only callers.
 - **Route 3 lint asymmetry (AC-3):** after `#2555` retired `bridgeDaemon`, no authority-mapped
   `host-edge` root carries a static `host-shell` or `docker-socket` capability. The closure lint
   convicts **only in the container direction** (`authority-conflict-in-plane`) and does not infer or

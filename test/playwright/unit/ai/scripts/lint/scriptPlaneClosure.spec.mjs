@@ -3,7 +3,7 @@ import {test, expect} from '@playwright/test';
 import {
     FINDING,
     HOST_CAPABILITY,
-    HOST_SHELL_BINARIES,
+    CONTAINER_BINARIES,
     collectModuleFacts,
     extractLeadingBinary,
     handlerAborts,
@@ -669,8 +669,8 @@ export default {run() { try { return spawn('docker', []); } catch (e) { return n
         });
 
         test('AC-5 red-proof — same call syntax resolves docker to host-edge and git to container-plane', () => {
-            expect(HOST_SHELL_BINARIES.has('docker')).toBe(true);
-            expect(HOST_SHELL_BINARIES.has('git')).toBe(false);
+            expect(CONTAINER_BINARIES.has('docker')).toBe(false);
+            expect(CONTAINER_BINARIES.has('git')).toBe(true);
             expect(planeOf({'/e.mjs': `import {execFileSync} from 'node:child_process';\nexecFileSync('docker', ['ps']);`}).plane).toBe('host-edge');
             expect(planeOf({'/e.mjs': `import {execFileSync} from 'node:child_process';\nexecFileSync('git', ['log']);`}).plane).toBe('container-plane');
             expect(planeOf({'/e.mjs': `import {execSync} from 'node:child_process';\nexecSync('docker ps');`}).plane).toBe('host-edge');
@@ -681,6 +681,19 @@ export default {run() { try { return spawn('docker', []); } catch (e) { return n
             expect(planeOf({'/e.mjs': `import {execSync} from 'node:child_process';\nconst cmd = getCmd();\nexecSync(\`\${cmd} log\`);`}).plane).toBe('host-edge');
             expect(extractLeadingBinary(parseModule('const x = `/usr/bin/docker ${a}`;').body[0].declarations[0].init)).toBe('docker');
             expect(extractLeadingBinary(parseModule('const x = `doc${a}`;').body[0].declarations[0].init)).toBeNull();
+        });
+
+        test('a host call stays host-edge behind a second command, a shell, or a binary nobody listed', () => {
+            for (const call of [
+                `execSync('cd /tmp && docker ps')`,
+                `execSync('git log | xargs docker inspect')`,
+                'execSync(`git log ${a}; docker ps`)',
+                `execFileSync('sh', ['-c', 'docker ps'])`,
+                `execSync('sudo docker ps')`,
+                `execFileSync('pbcopy')`
+            ]) {
+                expect(planeOf({'/e.mjs': `import {execFileSync, execSync} from 'node:child_process';\n${call};`}).plane, call).toBe('host-edge')
+            }
         });
 
         test('parameter-flow — TemporalSummaryAggregationService shape stays clean on git and convicts on host/dynamic/uncalled', () => {

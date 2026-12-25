@@ -13,8 +13,8 @@ import path            from 'node:path';
  * 1. **Requirement vs use:** a call inside a swallowing `try` (e.g. `backup.mjs` bundle-stamp
  *    degrading to `null`) or an uninvoked member is not a requirement.
  * 2. **Host-shell actuator vs container subprocess (2026-12-25 amendment):** `child_process` is a
- *    subprocess predicate, not a plane predicate. Only host actuators (`HOST_SHELL_BINARIES`) or
- *    statically unresolved commands (fail-closed, including parameter-fed wrappers unless every
+ *    subprocess predicate, not a plane predicate. Only a binary outside of `CONTAINER_BINARIES` or a
+ *    statically unresolved command (fail-closed, including parameter-fed wrappers unless every
  *    proven caller passes a container-present binary) require `host-shell`.
  */
 
@@ -24,7 +24,9 @@ const
     FIRST_PARTY_SOURCE_PREFIX = 'neo.mjs/src/',
     SOURCE_EXTS               = ['.mjs', '.js', '.json'],
     ENV_ASSIGNMENT_RE         = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)\s+/,
-    SAFE_BINARY_RE            = /^[A-Za-z0-9._+-]+$/;
+    SAFE_BINARY_RE            = /^[A-Za-z0-9._+-]+$/,
+    // A command that starts a second one shows only its first binary
+    SHELL_OPERATOR_RE         = /[;&|`\n]|\$\(/;
 
 /**
  * @summary Capabilities whose REQUIRED use pins an entrypoint to the host edge.
@@ -45,19 +47,17 @@ export const HOST_CAPABILITY_SOURCES = Object.freeze({
 });
 
 /**
- * @summary Host-plane actuator binaries absent from the container plane (ADR-0014 [not-ticket-ref: authority],
- * 2026-12-25 amendment). Container-present binaries (`git`, `find`, `grep`, `node`, `npm`, `gh`, `unzip`)
- * are not host-shell; unresolved commands fail closed.
+ * @summary Binaries the container plane carries (ADR-0014 [not-ticket-ref: authority], 2026-12-25 amendment). Every other
+ * binary, and every command that can't be resolved to one of these, is `host-shell`.
  * @type {Readonly<Set<String>>}
  */
-export const HOST_SHELL_BINARIES = Object.freeze(new Set([
-    'docker', 'podman', 'systemctl', 'launchctl', 'osascript', 'tmux', 'open',
-    'ollama', 'lms', 'mlx_lm', 'mlx_lm.server'
-]));
+export const CONTAINER_BINARIES = Object.freeze(new Set(['find', 'gh', 'git', 'grep', 'node', 'npm', 'unzip']));
 
 /** @summary Extracts the leading executable basename from a shell or binary string. */
 function parseCommandToken(raw, requireTerminated = false) {
     let rest = String(raw ?? '').trimStart();
+
+    if (SHELL_OPERATOR_RE.test(rest)) return null;
 
     while (ENV_ASSIGNMENT_RE.test(rest)) rest = rest.replace(ENV_ASSIGNMENT_RE, '');
 
@@ -88,9 +88,9 @@ export function extractLeadingBinary(argNode, constStrings = null) {
     if (argNode.type === 'Literal' && typeof argNode.value === 'string') return parseCommandToken(argNode.value);
 
     if (argNode.type === 'TemplateLiteral') {
-        const first = argNode.quasis?.[0]?.value?.cooked;
+        const [first, ...others] = argNode.quasis.map(({value}) => value.cooked);
 
-        return typeof first === 'string' ? parseCommandToken(first, argNode.expressions.length > 0) : null
+        return typeof first === 'string' && !others.some(part => SHELL_OPERATOR_RE.test(part)) ? parseCommandToken(first, argNode.expressions.length > 0) : null
     }
 
     if (argNode.type === 'MemberExpression' && !argNode.computed
@@ -696,7 +696,7 @@ export function collectModuleFacts(source) {
                           : resolveCmdArg(args[0], member, ancestors);
 
                 if (typeof resolved === 'string') {
-                    if (!HOST_SHELL_BINARIES.has(resolved)) return;
+                    if (CONTAINER_BINARIES.has(resolved)) return;
                     binary = resolved
                 } else if (resolved && typeof resolved.paramIndex === 'number') {
                     paramIndex = resolved.paramIndex
@@ -1137,7 +1137,7 @@ export function walkCapabilityClosure({
             if (runs && entry.capability === HOST_CAPABILITY.shell && entry.paramIndex != null) {
                 const {binaries, unresolved: paramUnknown} = collectParamBinaries(module, entry.member, entry.paramIndex);
 
-                if (!paramUnknown && binaries.size > 0 && ![...binaries].some(bin => HOST_SHELL_BINARIES.has(bin))) {
+                if (!paramUnknown && binaries.size > 0 && [...binaries].every(bin => CONTAINER_BINARIES.has(bin))) {
                     return
                 }
             }
