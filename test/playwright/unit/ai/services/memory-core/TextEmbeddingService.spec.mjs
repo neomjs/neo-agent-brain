@@ -808,6 +808,17 @@ test.describe('TextEmbeddingService #11965 Sub-2 — native Ollama dispatch', ()
         }]);
     });
 
+    test('a native Ollama vector of zeros is refused, and one with a single value passes (#2569)', async () => {
+        const answers = [];
+        TextEmbeddingService.ollamaProvider = {embed: async () => ({embeddings: answers.shift()})};
+
+        answers.push([[0, 0, 0]], [[0, 0.5], [0, 0]], [[0, 0.5], [0.5, 0]]);
+
+        await expect(TextEmbeddingService.embedText('a', 'ollama')).rejects.toThrow('ollama embedding response carries only zeros for input 0 of 1');
+        await expect(TextEmbeddingService.embedTexts(['a', 'b'], 'ollama')).rejects.toThrow('ollama embedding response carries only zeros for input 1 of 2');
+        expect(await TextEmbeddingService.embedTexts(['a', 'b'], 'ollama')).toEqual([[0, 0.5], [0.5, 0]])
+    });
+
     test('embedTexts refuses a longer native Ollama response so !== cannot regress to <', async () => {
         TextEmbeddingService.ollamaProvider = {
             async embed() {
@@ -1339,6 +1350,30 @@ test.describe.serial('TextEmbeddingService #15694 — provider-neutral cancellat
 
         expect(both.constructed).toBe(false);
         expect(both.reason).toMatch(/exactly one of geminiApiKey or geminiApiKeyFile may be set; both are/);
+    });
+
+    test('a Gemini vector of zeros is refused, alone and in a batch (#2569)', async () => {
+        const zeros = async () => {
+            const {default: Service} = await import('./ai/services/memory-core/TextEmbeddingService.mjs');
+            const refusals           = [];
+
+            Service.embeddingModel = {
+                model: 'stub-model',
+                async embedContent()       { return {embedding: {values: [0, 0]}} },
+                async batchEmbedContents() { return {embeddings: [{values: [0, 0.3]}, {values: [0, 0]}]} }
+            };
+
+            for (const call of [() => Service.embedText('one', 'gemini'), () => Service.embedTexts(['two', 'three'], 'gemini')]) {
+                try { await call(); refusals.push('passed') } catch (error) { refusals.push(error.message) }
+            }
+
+            console.log(JSON.stringify(refusals));
+        };
+
+        expect(await runIsolatedEmbeddingProbe(zeros, {NEO_EMBEDDING_PROVIDER: 'gemini', GEMINI_API_KEY: 'direct-key', GEMINI_API_KEY_FILE: ''})).toEqual([
+            'gemini embedding response carries only zeros for input 0 of 1; refusing it as an embedding',
+            'gemini embedding response carries only zeros for input 1 of 2; refusing it as an embedding'
+        ])
     });
 
     test('Gemini forwards signals and preserves the complete SDK abort taxonomy in an isolated config process', async () => {

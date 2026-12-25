@@ -240,7 +240,7 @@ test.describe.serial('TextEmbeddingService #11393/#11402/#12487/#12509 — openA
                     if (requestCount === 1) {
                         const inputs = lastRequest.body.input;
                         res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({data: inputs.map((_, index) => ({index, embedding: [index]}))}));
+                        res.end(JSON.stringify({data: inputs.map((_, index) => ({index, embedding: [index + 1]}))}));
                         return;
                     }
                     res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -249,6 +249,11 @@ test.describe.serial('TextEmbeddingService #11393/#11402/#12487/#12509 — openA
                     // One vector short, and the one returned is NOT index 0.
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify({data: [{index: 1, embedding: [22]}]}));
+                } else if (serverBehavior === 'zero-vector') {
+                    // Every input but the last gets a vector, the last one zeros. Count and density are right.
+                    const inputs = [lastRequest.body.input].flat();
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({data: inputs.map((_, index) => ({index, embedding: index < inputs.length - 1 ? [0, 0.5] : [0, 0]}))}));
                 } else if (serverBehavior === 'gapped-batch') {
                     // Right count, wrong density: indices 0 and 2 for two inputs.
                     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1627,6 +1632,19 @@ test.describe.serial('TextEmbeddingService #11393/#11402/#12487/#12509 — openA
         // vector to input 0's id. Same array length downstream, no error — a permanently wrong row.
         await expect(TextEmbeddingService.embedTexts(['a', 'b'], 'openAiCompatible'))
             .rejects.toThrow(/returned 1 vector\(s\) for 2 input\(s\); refusing to bind vectors to inputs by position/);
+    });
+
+    test('an all-zero vector is refused, alone and in a batch, and the refusal names its request (#2569)', async () => {
+        serverBehavior = 'zero-vector';
+        snapshotAiConfig(aiConfig, {'openAiCompatible.batchEmbeddingChunkSize': 2});
+
+        await expect(TextEmbeddingService.embedText('a', 'openAiCompatible'))
+            .rejects.toThrow('openAiCompatible embedding response carries only zeros for input 0 of 1');
+
+        const error = await TextEmbeddingService.embedTexts(['a', 'b'], 'openAiCompatible').then(() => null, observed => observed);
+
+        expect(error.message).toContain('carries only zeros for input 1 of 2');
+        expect(error, 'so the caller isolates this request alone').toMatchObject({failedTextOffset: 0, failedTextCount: 2})
     });
 
     test('a GAPPED provider response of the right length is refused too — count alone is not density (#16826)', async () => {
