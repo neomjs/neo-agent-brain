@@ -222,9 +222,8 @@ function receiptReadStart(db, identity, {sinceIso, nowIso}) {
  * may be the writer's reconnect or a new session, so the turn then waits on presence alone.
  * - Before the close, the turn is live while any interval is, since an interval opened after the receipt may
  *   still be the writer's own tail.
- * - After it, the turn holds nothing. A prompted turn is then an interval, without a wake-submit nonce,
- *   that started after the receipt and is not the writer's tail (closed with it), or that progressed after
- *   the close: a person or another session, never a typed wake.
+ * - After it, the turn holds nothing. A prompted turn is then an interval that started after the receipt and
+ *   is not the writer's tail (closed with it), or that progressed after the close: a person or another session.
  * - At any time, a memory after the receipt from a session that was already writing before it is another
  *   live session of the seat, and reads as a prompt.
  * - With no close and nothing live, a prompted turn is one started after the receipt.
@@ -353,7 +352,6 @@ export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso =
                      json_extract(data, '$.properties.lastProgressAt') AS lastProgressAt,
                      COALESCE(json_extract(data, '$.properties.status'), 'active') AS status,
                      json_extract(data, '$.properties.expiresAt') AS expiresAt,
-                     json_extract(data, '$.properties.wakeSubmitNonce') AS nonce,
                      json_extract(data, '$.properties.turnId') AS turnId,
                      json_extract(data, '$.properties.writerKey') AS writerKey
               FROM Nodes
@@ -365,7 +363,7 @@ export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso =
                                   .map(row => row.lastProgressAt).sort()[0] || null,
           liveUntil    = closedAt ? null : intervals.filter(row => row.status === 'active' && row.expiresAt > nowIso)
                                                     .map(row => row.expiresAt).sort().at(-1) || null,
-          prompted     = intervals.filter(row => !row.nonce && !(ownKey && row.writerKey === ownKey)).flatMap(row => {
+          prompted     = intervals.filter(row => !(ownKey && row.writerKey === ownKey)).flatMap(row => {
               if (!closedAt) return liveUntil || !(row.startedAt > sentAt) ? [] : [row.startedAt];
 
               const writersTail = row.status === 'terminal' && savedBy(row.lastProgressAt);
@@ -409,8 +407,8 @@ export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso =
  * later save; a turn that never saved has no close. After a predecessor, that writer
  * must be the one that sent the predecessor's successor marker, and every write of the seat since that marker
  * must carry its key: an unstamped write cannot prove a sole writer. Once attributed, the prompt evidence is read
- * against that close. A write from a later turn is a prompt unless its turn is a typed wake (its interval carries
- * a nonce), and so is any other non-wake interval that started after the receipt or progressed after the close.
+ * against that close. A write from a later turn is a prompt, and so is any other interval that started after the
+ * receipt or progressed after the close.
  * The writer's own turn is exempt by id. The writer's turn is live, holding the release, only through another
  * open interval that progressed while the writer's turn ran: a session's turns are sequential, so an open
  * interval of the same writer key that started at or before the writer's turn (`startedAt <= ownStart`) is
@@ -466,10 +464,9 @@ export function releaseByWriterStamp(db, identity, {receipt, predecessorMarker, 
         if (writes.some(write => write.at > markAt && write.writerKey !== key)) return null
     }
 
-    const wakeTurns  = new Set(intervals.filter(row => row.nonce && row.turnId).map(row => row.turnId)),
-          startsSeat = row => !receipt.properties.wakeAt || writerStamp(row).writerKey !== key,
-          laterWrite = writes.filter(write => write.at > sentAt && write.writerTurn !== turn && !wakeTurns.has(write.writerTurn) && startsSeat(write)).map(write => write.at),
-          others     = intervals.filter(row => !row.nonce && row.turnId !== turn),
+    const startsSeat = row => !receipt.properties.wakeAt || writerStamp(row).writerKey !== key,
+          laterWrite = writes.filter(write => write.at > sentAt && write.writerTurn !== turn && startsSeat(write)).map(write => write.at),
+          others     = intervals.filter(row => row.turnId !== turn),
           laterTurn  = others.filter(startsSeat).flatMap(row => [
               ...(row.startedAt > sentAt ? [row.startedAt] : []),
               ...(Date.parse(row.lastProgressAt) > Date.parse(closedAt) + WRITER_CLOSE_SKEW_MS ? [row.lastProgressAt] : [])

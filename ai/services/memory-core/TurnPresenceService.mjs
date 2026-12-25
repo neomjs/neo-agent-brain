@@ -45,15 +45,6 @@ class TurnPresenceService extends Base {
     validTerminalStates = ['completed', 'blocked', 'aborted', 'stale']
 
     /**
-     * Shape of a wake-submit correlation id. Matched here rather than trusted because this value is now
-     * supplied by a client over the tool surface, and the daemon that consumes it matches on equality —
-     * a nonce that is merely *stored* but never matchable is indistinguishable from an absent one.
-     * @member {RegExp} wakeSubmitNoncePattern
-     * @protected
-     */
-    wakeSubmitNoncePattern = /^[0-9a-fA-F-]{36}$/
-
-    /**
      * The plan windows a capacity reading may carry: the rolling 5-hour window, the weekly all-models
      * window, and a weekly window that caps one model (it then names that model).
      * @member {String[]} capacityWindowKinds
@@ -92,11 +83,6 @@ class TurnPresenceService extends Base {
      * @param {'completed'|'blocked'|'aborted'|'stale'} [options.terminalState] Terminal state.
      * @param {String} [options.source] Harness/source emitting the event.
      * @param {String} [options.note] Optional bounded diagnostic note.
-     * @param {String} [options.wakeSubmitNonce] Per-submit correlation id linking this interval back to
-     * the wake submit that caused it. The wake daemon's delivery proof matches on this exact value, so a
-     * malformed one is rejected rather than dropped — a silently discarded nonce degrades every
-     * subsequent proof to `wake-submit-unknown`, which reads as "delivery unverifiable" rather than
-     * "correlation key was malformed".
      * @param {String} [options.writerKey] Opaque seat-session writer key stored on the interval, never echoed in tool output.
      * @param {Object} [options.capacity] The seat's plan-capacity reading, stored apart from the turn
      * interval ({@link TurnPresenceService#getCapacity}): it lands even when the event itself is a
@@ -110,7 +96,6 @@ class TurnPresenceService extends Base {
         terminalState = 'completed',
         source = 'mcp-client',
         note,
-        wakeSubmitNonce,
         writerKey,
         capacity,
         now = new Date()
@@ -128,9 +113,6 @@ class TurnPresenceService extends Base {
 
         if (action === 'terminal' && !this.validTerminalStates.includes(terminalState)) {
             throw new Error(`Invalid terminalState '${terminalState}'. Must be one of: ${this.validTerminalStates.join(', ')}.`);
-        }
-        if (wakeSubmitNonce !== undefined && wakeSubmitNonce !== null && !this.wakeSubmitNoncePattern.test(String(wakeSubmitNonce).trim())) {
-            throw new Error(`Invalid wakeSubmitNonce '${wakeSubmitNonce}'. Must be a 36-character UUID.`);
         }
 
         const nowDate = this._coerceDate(now),
@@ -199,9 +181,6 @@ class TurnPresenceService extends Base {
                   updatedAt     : nowIso,
                   userId        : normalizeUserId(agentIdentity),   // canonical isolation key (no @-form); agentIdentity above stays the @-form label
                   sharedEntity  : false,
-                  // Spread last and only when supplied, so a later progress event without a nonce keeps the
-                  // one its `start` carried (via `...current`) instead of erasing the correlation mid-turn.
-                  ...(wakeSubmitNonce ? {wakeSubmitNonce: String(wakeSubmitNonce).trim().toLowerCase()} : {}),
                   ...writerStamp({writerKey})
               };
 

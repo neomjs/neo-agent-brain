@@ -335,44 +335,6 @@ test.describe('Neo.ai.services.memory-core.TurnPresenceService', () => {
         });
     });
 
-    test('wakeSubmitNonce persists, survives a later progress, and is rejected when malformed', async () => {
-        const nonce = '7ac7f929-0e77-4f61-92d2-1f078e871fe4';
-
-        await asAgent(() => TurnPresenceService.recordTurnPresence({
-            action         : 'start',
-            turnId         : 'turn-nonce',
-            wakeSubmitNonce: nonce,
-            now            : '2026-06-19T04:00:00.000Z'
-        }));
-
-        expect(getNode('turn-nonce').properties.wakeSubmitNonce).toBe(nonce);
-
-        await asAgent(() => TurnPresenceService.recordTurnPresence({
-            action: 'progress',
-            turnId: 'turn-nonce',
-            now   : '2026-06-19T04:01:00.000Z'
-        }));
-
-        // The wake daemon's delivery proof matches on this exact value. A progress event that omitted the
-        // nonce must not erase the correlation mid-turn, or the proof degrades to `wake-submit-unknown`
-        // for a delivery that demonstrably happened.
-        expect(getNode('turn-nonce').properties.wakeSubmitNonce).toBe(nonce);
-
-        // Rejected rather than dropped: a stored-but-unmatchable nonce is indistinguishable from an
-        // absent one, so silently normalising it away would report correlation that can never fire.
-        // Synchronous throw — asserted through a thunk, because `asAgent(...)` would raise before
-        // `expect` ever received a promise to reject.
-        expect(() => asAgent(() => TurnPresenceService.recordTurnPresence({
-            action         : 'start',
-            turnId         : 'turn-bad-nonce',
-            wakeSubmitNonce: 'not-a-uuid',
-            now            : '2026-06-19T04:02:00.000Z'
-        }))).toThrow(/Invalid wakeSubmitNonce/);
-
-        // And nothing was persisted for the rejected call — the validation runs BEFORE the upsert, so a
-        // malformed nonce cannot leave a half-written interval behind.
-        expect(getNode('turn-bad-nonce')).toBeFalsy();
-    });
 
     test('a capacity reading lands per seat, reads observed, then stale past capacityStaleMs; a seat that never reported reads unobserved', async () => {
         const poolKey = 'a'.repeat(32);

@@ -121,9 +121,9 @@ function insertMemory(db, id, minutesAgo, sessionId, identity = SEAT) {
     insertNode(db, id, 'AGENT_MEMORY', {agentIdentity: identity, userId: identity, timestamp: at(minutesAgo), sessionId})
 }
 
-function insertTurn(db, turnId, minutesAgo, {identity = SEAT, wakeSubmitNonce} = {}) {
+function insertTurn(db, turnId, minutesAgo, {identity = SEAT} = {}) {
     insertNode(db, `AGENT_TURN_PRESENCE:${identity}:${turnId}`, 'AGENT_TURN_PRESENCE', {
-        agentIdentity: identity, turnId, startedAt: at(minutesAgo), status: 'active', ...(wakeSubmitNonce ? {wakeSubmitNonce} : {})
+        agentIdentity: identity, turnId, startedAt: at(minutesAgo), status: 'active'
     })
 }
 
@@ -305,7 +305,7 @@ test.describe('session-rotation lane (#1383)', () => {
         }
     });
 
-    test('AC-10: wakes after the receipt do not refuse it — five direct messages and a typed wake turn, and the request still goes', async () => {
+    test('AC-10: wakes after the receipt do not refuse it — five direct messages, and the request still goes', async () => {
         const db = createGraph();
 
         insertRoute(db);
@@ -313,8 +313,6 @@ test.describe('session-rotation lane (#1383)', () => {
         insertSelfMessage(db, 'MESSAGE:receipt', 49);
 
         for (let i = 0; i < 5; i++) insertDirectMessage(db, `MESSAGE:wake-${i}`, 45 - i * 8);
-
-        insertTurn(db, 'typed-wake', 20, {wakeSubmitNonce: crypto.randomUUID()});
 
         const {sent} = await runLane(db);
 

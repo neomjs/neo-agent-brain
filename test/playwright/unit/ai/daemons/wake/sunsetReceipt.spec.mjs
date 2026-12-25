@@ -14,8 +14,7 @@ import {MAX_SLEEP_MS, decideRotation} from '../../../../../../ai/daemons/wake/se
 const SEAT  = '@seat', MIN = 60_000, WINDOW_MS = 180 * MIN, MIN_GAP_MS = 30 * MIN,
       NOW   = Date.parse('2026-11-16T05:00:00.000Z'),
       at    = ago => new Date(NOW - ago * MIN).toISOString(),
-      SINCE = new Date(NOW - 2 * WINDOW_MS - MIN_GAP_MS).toISOString(),
-      NONCE = '00000000-0000-4000-8000-000000000001';
+      SINCE = new Date(NOW - 2 * WINDOW_MS - MIN_GAP_MS).toISOString();
 
 const graph = () => {
     const db = new Database(':memory:');
@@ -36,11 +35,11 @@ const marker = (db, id, ago, replyTo, key, turn) => put(db, `MESSAGE:${id}`, 'ME
 const save = (db, id, ago, session, key, turn) => put(db, `MEM:${id}`, 'AGENT_MEMORY', {
     agentIdentity: SEAT, userId: SEAT, timestamp: at(ago), sessionId: session, ...stamp(key, turn)
 });
-const interval = (db, turn, {started, progress = started, closed = false, wake = false, key} = {}) => put(db, `AGENT_TURN_PRESENCE:${SEAT}:${turn}`, 'AGENT_TURN_PRESENCE', {
+const interval = (db, turn, {started, progress = started, closed = false, key} = {}) => put(db, `AGENT_TURN_PRESENCE:${SEAT}:${turn}`, 'AGENT_TURN_PRESENCE', {
     agentIdentity: SEAT, turnId: turn, startedAt: at(started), lastProgressAt: at(progress),
     status       : closed ? 'terminal' : 'active', terminalState: closed ? 'completed' : null,
     expiresAt    : new Date(Date.parse(at(progress)) + 60 * MIN).toISOString(),
-    ...(wake ? {wakeSubmitNonce: NONCE} : {}), ...(key ? {writerKey: key.includes(':') ? key : `v1:${key}`} : {})
+    ...(key ? {writerKey: key.includes(':') ? key : `v1:${key}`} : {})
 });
 // predecessor A wrote rA at -150; the plane requested at -149; its successor (key `succKey`) sent the marker at -140
 const chain = (db, {aKey = 'kA', succKey = 'kB', stamped = true} = {}) => {
@@ -145,14 +144,6 @@ const histories = [
     ['control 7: an open pre-receipt interval progresses after the close', 'refuse: prompted-after-receipt', db => {
         chain(db); interval(db, 'tOther', {started: 32, progress: 4}); sunsetB(db); interval(db, 'tB3', {started: 25, progress: 19, closed: true})
     }],
-    ['control 8: a typed wake in B\'s reconnected chat saves after the close', 'request', db => {
-        chain(db); sunsetB(db); interval(db, 'tB3', {started: 25, progress: 19, closed: true});
-        interval(db, 'tB4', {started: 12, progress: 10, closed: true, wake: true}); save(db, 'bWake', 10, 'mcB2', 'kB', 'tB4')
-    }],
-    ['control 9: control 8 without the reconnect', 'request', db => {
-        chain(db); sunsetB(db, {origin: 'mcB1'}); interval(db, 'tB3', {started: 25, progress: 19, closed: true});
-        interval(db, 'tB4', {started: 12, progress: 10, closed: true, wake: true}); save(db, 'bWake', 10, 'mcB1', 'kB', 'tB4')
-    }],
     ['control 10: a pre-receipt interval progresses after the close, then ends', 'refuse: prompted-after-receipt', db => {
         chain(db); interval(db, 'tOther', {started: 32, progress: 4, closed: true}); sunsetB(db); interval(db, 'tB3', {started: 25, progress: 19, closed: true})
     }],
@@ -180,11 +171,9 @@ const histories = [
         chain(db); interval(db, 'tShort', {started: 26.5, progress: 26.25}); interval(db, 'tB3', {started: 26, progress: 19, closed: true}); sunsetB(db)
     }],
     // a first rotation, so no marker rule intervenes: the later unstamped write must read as a prompt
-    ['an unstamped write never matches a wake row missing its turn id', 'refuse: prompted-after-receipt', db => {
+    ['an unstamped write after the receipt is a prompt', 'refuse: prompted-after-receipt', db => {
         save(db, 'f1', 60, 'mcF', 'kF', 'tF1'); handover(db, 'rX', 20, {key: 'kF', turn: 'tF2', origin: 'mcF'}); save(db, 'fX', 19, 'mcF', 'kF', 'tF2');
         interval(db, 'tF2', {started: 25, progress: 19, closed: true});
-        put(db, `AGENT_TURN_PRESENCE:${SEAT}:noTurn`, 'AGENT_TURN_PRESENCE', {agentIdentity: SEAT, startedAt: at(25), lastProgressAt: at(25),
-            status: 'terminal', expiresAt: at(-35), wakeSubmitNonce: NONCE});
         put(db, 'MEM:late', 'AGENT_MEMORY', {agentIdentity: SEAT, userId: SEAT, timestamp: at(10), sessionId: 'mcF'})
     }],
     ['same writerKey predecessor sub-turn whose async PostToolUse settled 2 ms after sunset turn start does not hold live-turn (#1841)', 'request', db => {

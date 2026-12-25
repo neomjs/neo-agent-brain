@@ -4,8 +4,8 @@ import {dispatchLocalWake, formatLocalWakeDigest} from '../../../../../../ai/dae
 
 test.describe('ai/daemons/wake local adapter delegation boundary', () => {
 
-    test('dispatchLocalWake preserves pre-built digest and wakeSubmitNonce across codex-app-server and loopback webhooks', async () => {
-        const digest  = '[WAKE][priority:high] 1 events for @neo-test:\n\n<!-- NEO_WAKE_SUBMIT_NONCE:11111111-2222-4333-8444-555555555555 -->';
+    test('dispatchLocalWake preserves pre-built digest across codex-app-server and loopback webhooks', async () => {
+        const digest  = '[WAKE][priority:high] 1 events for @neo-test:\n\nPlease check your inbox.';
         const spawned = [];
         const fetched = [];
 
