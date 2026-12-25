@@ -66,6 +66,7 @@
         {"name": "0040 — AgentOS Extraction Topology",            "parentId": "AgentOS/Decisions",                "id": "agentos/decisions/0040-agentos-extraction-topology"},
         {"name": "0041 — Bootstrap Record & Plane Handoff",       "parentId": "AgentOS/Decisions",                "id": "agentos/decisions/0041-bootstrap-record-verified-plane-handoff"},
         {"name": "0042 — FM Publish Gate",                        "parentId": "AgentOS/Decisions",                "id": "agentos/decisions/0042-fm-publish-gate"},
+        {"name": "0043 — Capacity Runway, Routing & Fair Claims", "parentId": "AgentOS/Decisions",                "id": "agentos/decisions/0043-capacity-aware-runway-reviewer-routing-and-fair-claims"},
         {"name": "Engineering Process",                           "parentId": "AgentOS",         "isLeaf": false, "id": "AgentOS/Process",       "collapsed": true},
         {"name": "Contract Ledger",                               "parentId": "AgentOS/Process",                  "id": "agentos/process/contract-ledger"},
         {"name": "Correction Culture",                            "parentId": "AgentOS/Process",                  "id": "agentos/process/correction-culture"},

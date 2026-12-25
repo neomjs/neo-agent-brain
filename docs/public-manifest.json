@@ -76,6 +76,7 @@
         {"file": "learn/agentos/decisions/0040-agentos-extraction-topology.md",                                  "route": "/learn/agentos/decisions/0040-agentos-extraction-topology"},
         {"file": "learn/agentos/decisions/0041-bootstrap-record-verified-plane-handoff.md",                      "route": "/learn/agentos/decisions/0041-bootstrap-record-verified-plane-handoff"},
         {"file": "learn/agentos/decisions/0042-fm-publish-gate.md",                                              "route": "/learn/agentos/decisions/0042-fm-publish-gate"},
+        {"file": "learn/agentos/decisions/0043-capacity-aware-runway-reviewer-routing-and-fair-claims.md",       "route": "/learn/agentos/decisions/0043-capacity-aware-runway-reviewer-routing-and-fair-claims"},
         {"file": "learn/agentos/process/contract-ledger.md",                      "route": "/learn/agentos/process/contract-ledger"},
         {"file": "learn/agentos/process/correction-culture.md",                   "route": "/learn/agentos/process/correction-culture"},
         {"file": "learn/agentos/process/evidence-ladder.md",                      "route": "/learn/agentos/process/evidence-ladder"},
