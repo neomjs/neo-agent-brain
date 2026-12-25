@@ -17,6 +17,10 @@ import {createRequire, registerHooks, syncBuiltinESMExports} from 'node:module';
 import path                                                  from 'node:path';
 import {fileURLToPath}                                       from 'node:url';
 import {resolvePlaneDataRoot}                                from '../../planeConfig.mjs';
+import {
+    buildSqliteHolderDiagnostics,
+    getSqliteHolderFiles
+}                                                            from '../../services/memory-core/helpers/harnessClassifier.mjs';
 import {isEntryModule}                                       from '../../services/shared/isEntryModule.mjs';
 
 const REPO_ROOT       = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../');
@@ -55,7 +59,7 @@ export const HOST_EDGE_FORBIDDEN_MODULE_TAILS = Object.freeze([
  * @summary Checkout `.neo-ai-data` subpaths that host orphan disposition must never delete or traverse into.
  * @type {ReadonlyArray<String>}
  */
-export const HOST_CHECKOUT_PROTECTED_SUBPATHS = Object.freeze(['concepts']);
+export const HOST_CHECKOUT_PROTECTED_SUBPATHS = Object.freeze(['concepts', 'backups']);
 
 const ORPHAN_SQLITE_EXACT_NAMES = Object.freeze(new Set([
     'memory-core-graph.sqlite',
@@ -773,28 +777,215 @@ export function collectHostCheckoutOrphanCandidates({
 }
 
 /**
- * @summary Inspects (dry-run by default) or removes orphaned pre-Docker host-checkout runtime
- * artifacts under `.neo-ai-data` while fail-closed protecting `concepts/` and preserving `fleet/`.
+ * @summary Returns `true` when `targetPath` is one of the graph SQLite files under `<planeRoot>/sqlite/`
+ * that `--apply` must preserve by moving into `.neo-ai-data/backups/` rather than deleting.
+ * @param {String} targetPath Resolved candidate path.
+ * @param {String} resolvedPlaneRoot Resolved `.neo-ai-data` root directory.
+ * @returns {Boolean}
+ * @private
+ */
+function isOrphanSqliteGraphFile(targetPath, resolvedPlaneRoot) {
+    return path.dirname(targetPath) === path.join(resolvedPlaneRoot, 'sqlite') &&
+        ORPHAN_SQLITE_EXACT_NAMES.has(path.basename(targetPath));
+}
+
+/**
+ * @summary Formats a collision-free dated backup folder path under `<planeRoot>/backups/` for
+ * moved host-checkout orphan SQLite files.
+ * @param {String} resolvedPlaneRoot
+ * @param {Date|Number} [now=new Date()]
+ * @param {Object} [fsImpl=fs]
+ * @returns {String}
+ * @private
+ */
+function resolveUniqueSqliteBackupDir(resolvedPlaneRoot, now = new Date(), fsImpl = fs) {
+    const date       = now instanceof Date ? now : new Date(now);
+    const stamp      = date.toISOString().replace(/[:.]/g, '-');
+    const backupsDir = path.join(resolvedPlaneRoot, 'backups');
+    const baseDir    = path.join(backupsDir, `host-orphan-sqlite-${stamp}`);
+
+    if (!fsImpl.existsSync(baseDir)) {
+        return baseDir;
+    }
+
+    for (let suffix = 2; suffix < 1000; suffix++) {
+        const candidate = `${baseDir}-${suffix}`;
+        if (!fsImpl.existsSync(candidate)) {
+            return candidate;
+        }
+    }
+
+    throw new Error(`[host-edge] Could not allocate a unique backup directory under "${backupsDir}".`);
+}
+
+/**
+ * @summary Refuses `--apply` fail-closed when the target `.neo-ai-data` folder overlaps the plane
+ * this process would serve (symlink-transparently), or when any served graph SQLite path sits
+ * inside the target root or matches a disposition candidate.
+ *
+ * @param {Object} options
+ * @param {String} options.planeRoot Target `.neo-ai-data` directory.
+ * @param {String[]} [options.targetPaths=[]] Validated candidate paths under `planeRoot`.
+ * @param {String} [options.servedPlaneRoot] Plane root this process would serve (defaults to this checkout's anchor).
+ * @param {Iterable<String>} [options.servedGraphDbPaths] Graph SQLite paths this process would serve.
+ * @param {Function} [options.realpathSync=rawRealpathSync] Symlink resolver seam for tests.
+ * @returns {void}
+ * @throws {Error} When the target overlaps the served plane or a served graph SQLite file.
+ */
+export function assertHostCheckoutNotServedPlane({
+    planeRoot,
+    targetPaths        = [],
+    servedPlaneRoot    = resolvePlaneDataRoot({rootDir: REPO_ROOT}),
+    servedGraphDbPaths = [],
+    realpathSync       = rawRealpathSync
+} = {}) {
+    const resolvedPlaneRoot = resolveRealOrLexical(planeRoot, realpathSync);
+
+    if (typeof servedPlaneRoot !== 'string' || servedPlaneRoot.trim().length === 0) {
+        throw new Error(
+            '[host-edge] Refusing --apply: servedPlaneRoot must be a non-empty path string.'
+        );
+    }
+
+    const resolvedServedRoot = resolveRealOrLexical(servedPlaneRoot, realpathSync);
+
+    if (isPathInsideRoot(resolvedPlaneRoot, resolvedServedRoot) || isPathInsideRoot(resolvedServedRoot, resolvedPlaneRoot)) {
+        throw new Error(
+            `[host-edge] Refusing --apply on "${resolvedPlaneRoot}": target matches the plane ` +
+            `this process would serve ("${resolvedServedRoot}"). Run on the host with --repo-root ` +
+            'pointing at an orphaned checkout outside the served plane, never inside a serving container.'
+        );
+    }
+
+    const candidateSet = new Set(targetPaths.map(target => resolveRealOrLexical(target, realpathSync)));
+
+    for (const rawDbPath of servedGraphDbPaths || []) {
+        if (typeof rawDbPath !== 'string' || rawDbPath.trim().length === 0 || rawDbPath === ':memory:') {
+            continue;
+        }
+
+        const resolvedDbPath = resolveRealOrLexical(rawDbPath, realpathSync);
+        const servedDbFiles  = getSqliteHolderFiles(resolvedDbPath);
+
+        if (
+            isPathInsideRoot(resolvedDbPath, resolvedPlaneRoot) ||
+            servedDbFiles.some(file => candidateSet.has(file))
+        ) {
+            throw new Error(
+                `[host-edge] Refusing --apply on "${resolvedPlaneRoot}": target contains the graph ` +
+                `SQLite database this process would serve ("${resolvedDbPath}").`
+            );
+        }
+    }
+}
+
+/**
+ * @summary Refuses `--apply` fail-closed when any existing SQLite graph database under `planeRoot`
+ * is held open by another process or when `buildSqliteHolderDiagnostics` reports a degraded probe.
+ *
+ * @param {Object} options
+ * @param {String} options.planeRoot Target `.neo-ai-data` directory.
+ * @param {String[]} [options.targetPaths=[]] Validated candidate paths under `planeRoot`.
+ * @param {Object} [options.fsImpl=fs] Filesystem seam for tests.
+ * @param {Function} [options.realpathSync=rawRealpathSync] Symlink resolver seam for tests.
+ * @param {Function} [options.sqliteHolderProbe=buildSqliteHolderDiagnostics] Holder probe seam for tests.
+ * @returns {void}
+ * @throws {Error} When a holder process is detected or the probe degrades on existing SQLite files.
+ */
+export function assertHostCheckoutSqliteUnheld({
+    planeRoot,
+    targetPaths       = [],
+    fsImpl            = fs,
+    realpathSync      = rawRealpathSync,
+    sqliteHolderProbe = buildSqliteHolderDiagnostics
+} = {}) {
+    const resolvedPlaneRoot = resolveRealOrLexical(planeRoot, realpathSync);
+    const dbBasePaths       = new Set([
+        path.join(resolvedPlaneRoot, 'sqlite', 'memory-core-graph.sqlite')
+    ]);
+
+    for (const target of targetPaths) {
+        if (typeof target !== 'string') {
+            continue;
+        }
+        const resolved = resolveRealOrLexical(target, realpathSync);
+        if (/\.sqlite(?:-wal|-shm)?$/.test(resolved)) {
+            dbBasePaths.add(resolved.replace(/-(?:wal|shm)$/, ''));
+        }
+    }
+
+    const existsSync = file => fsImpl.existsSync(file);
+
+    for (const dbPath of dbBasePaths) {
+        const existingFiles = getSqliteHolderFiles(dbPath).filter(existsSync);
+        if (existingFiles.length === 0) {
+            continue;
+        }
+
+        const diagnostics = sqliteHolderProbe({dbPath, existsSync});
+
+        if (!diagnostics || diagnostics.status !== 'ok') {
+            throw new Error(
+                `[host-edge] Refusing --apply on "${resolvedPlaneRoot}": SQLite holder probe for "${dbPath}" ` +
+                `returned status="${diagnostics?.status ?? 'unknown'}"` +
+                `${diagnostics?.error ? ` (${diagnostics.error})` : ''}. ` +
+                'Refusing fail-closed because open database holders cannot be ruled out.'
+            );
+        }
+
+        const holderCount = diagnostics.totalProcesses ?? diagnostics.processes?.length ?? 0;
+
+        if (holderCount > 0 || (Array.isArray(diagnostics.processes) && diagnostics.processes.length > 0)) {
+            const holders = (diagnostics.processes || [])
+                .map(proc => `${proc.pid}${proc.command ? ` (${proc.command})` : ''}`)
+                .join(', ');
+
+            throw new Error(
+                `[host-edge] Refusing --apply on "${resolvedPlaneRoot}": SQLite database "${dbPath}" ` +
+                `is currently held open by ${holderCount} process(es)` +
+                `${holders ? ` [${holders}]` : ''}. Stop all holders before applying disposition.`
+            );
+        }
+    }
+}
+
+/**
+ * @summary Inspects (dry-run by default) or dispositions orphaned pre-Docker host-checkout runtime
+ * artifacts under `.neo-ai-data` while fail-closed protecting `concepts/` and `backups/` and
+ * preserving `fleet/`.
  *
  * Always validates every candidate with {@link assertHostCheckoutDispositionPathsAllowed} before
  * performing any filesystem mutation — even in dry-run mode — so disallowed paths fail loud.
+ * On `apply: true`, also refuses fail-closed before any move or delete if the target overlaps the
+ * served plane ({@link assertHostCheckoutNotServedPlane}) or if another process holds the SQLite
+ * database open / holder detection degrades ({@link assertHostCheckoutSqliteUnheld}). Graph SQLite
+ * files (`memory-core-graph.sqlite*`) are moved into a dated folder under `<planeRoot>/backups/`
+ * rather than deleted; retired logs, provider-activity artifacts, and `wake-daemon/` state are removed.
  *
  * @param {Object} [options]
  * @param {String} [options.repoRoot=REPO_ROOT] Checkout root anchoring `.neo-ai-data` when `planeRoot` is omitted.
  * @param {String} [options.planeRoot] Explicit `.neo-ai-data` root override.
  * @param {String[]} [options.targetPaths] Optional explicit target list instead of auto-enumerated candidates.
- * @param {Boolean} [options.apply=false] When `true`, deletes validated candidates; defaults to read-only dry-run.
+ * @param {Boolean} [options.apply=false] When `true`, moves graph SQLite files to `backups/` and deletes other validated orphans.
+ * @param {String} [options.servedPlaneRoot] Plane root this process would serve (injected by CLI from AiConfig; defaults to checkout anchor).
+ * @param {Iterable<String>} [options.servedGraphDbPaths] Graph SQLite paths this process would serve.
  * @param {Object} [options.fsImpl=fs] Filesystem seam for tests.
  * @param {Function} [options.realpathSync=rawRealpathSync] Symlink resolver seam for tests.
- * @returns {{apply: Boolean, candidates: String[], planeRoot: String, preservedConceptsDir: String, removed: String[]}}
+ * @param {Function} [options.sqliteHolderProbe=buildSqliteHolderDiagnostics] Holder probe seam for tests.
+ * @param {Date|Number} [options.now] Clock override for deterministic backup folder timestamps.
+ * @returns {{apply: Boolean, backupDir: String|null, candidates: String[], moved: Array<{from: String, to: String}>, planeRoot: String, preservedConceptsDir: String, removed: String[]}}
  */
 export function dispositionHostCheckoutOrphans({
-    repoRoot     = REPO_ROOT,
+    repoRoot           = REPO_ROOT,
     planeRoot,
     targetPaths,
-    apply        = false,
-    fsImpl       = fs,
-    realpathSync = rawRealpathSync
+    apply              = false,
+    servedPlaneRoot    = resolvePlaneDataRoot({rootDir: REPO_ROOT}),
+    servedGraphDbPaths = [],
+    fsImpl             = fs,
+    realpathSync       = rawRealpathSync,
+    sqliteHolderProbe  = buildSqliteHolderDiagnostics,
+    now
 } = {}) {
     const resolvedPlaneRoot = resolveRealOrLexical(
         planeRoot ?? resolvePlaneDataRoot({rootDir: repoRoot}),
@@ -809,7 +1000,7 @@ export function dispositionHostCheckoutOrphans({
             : targetPaths)
         : collectHostCheckoutOrphanCandidates({planeRoot: resolvedPlaneRoot, fsImpl, realpathSync});
 
-    assertHostCheckoutDispositionPathsAllowed({
+    const validated = assertHostCheckoutDispositionPathsAllowed({
         planeRoot  : resolvedPlaneRoot,
         targetPaths: candidates,
         realpathSync,
@@ -820,36 +1011,83 @@ export function dispositionHostCheckoutOrphans({
 
     if (!apply) {
         return {
-            apply: false,
-            candidates,
-            planeRoot: resolvedPlaneRoot,
+            apply               : false,
+            backupDir           : null,
+            candidates          : validated,
+            moved               : [],
+            planeRoot           : resolvedPlaneRoot,
             preservedConceptsDir,
-            removed: []
+            removed             : []
         };
     }
 
+    assertHostCheckoutNotServedPlane({
+        planeRoot         : resolvedPlaneRoot,
+        targetPaths       : validated,
+        servedPlaneRoot,
+        servedGraphDbPaths,
+        realpathSync
+    });
+
+    assertHostCheckoutSqliteUnheld({
+        planeRoot        : resolvedPlaneRoot,
+        targetPaths      : validated,
+        fsImpl,
+        realpathSync,
+        sqliteHolderProbe
+    });
+
+    const sqliteMoveTargets = [];
+    const removeTargets     = [];
+
+    for (const target of validated) {
+        if (isOrphanSqliteGraphFile(target, resolvedPlaneRoot)) {
+            if (fsImpl.existsSync(target)) {
+                sqliteMoveTargets.push(target);
+            }
+        } else {
+            removeTargets.push(target);
+        }
+    }
+
+    const moved     = [];
+    let   backupDir = null;
+
+    if (sqliteMoveTargets.length > 0) {
+        backupDir = resolveUniqueSqliteBackupDir(resolvedPlaneRoot, now ?? new Date(), fsImpl);
+        fsImpl.mkdirSync(backupDir, {recursive: true});
+
+        for (const source of sqliteMoveTargets) {
+            const destination = path.join(backupDir, path.basename(source));
+            fsImpl.renameSync(source, destination);
+            moved.push({from: source, to: destination});
+        }
+    }
+
     const removed = [];
-    for (const target of candidates) {
+    for (const target of removeTargets) {
         fsImpl.rmSync(target, {force: true, recursive: true});
         removed.push(target);
     }
 
     return {
-        apply: true,
-        candidates,
-        planeRoot: resolvedPlaneRoot,
+        apply               : true,
+        backupDir,
+        candidates          : validated,
+        moved,
+        planeRoot           : resolvedPlaneRoot,
         preservedConceptsDir,
         removed
     };
 }
 
 /**
- * @summary Parses CLI arguments and executes the host-checkout orphan disposition command.
+ * @summary Parses CLI arguments for the host-checkout orphan disposition command.
  * @param {String[]} [argv=process.argv.slice(2)]
- * @returns {Number} Exit code (`0` on success, `1` on runtime/guard refusal, `2` on usage error).
+ * @returns {{ok: Boolean, exitCode?: Number, apply?: Boolean, repoRoot?: String}}
  * @private
  */
-function runHostEdgeGuardCli(argv = process.argv.slice(2)) {
+function parseHostEdgeGuardCliArgs(argv = process.argv.slice(2)) {
     let dispositionOrphans = false;
     let apply              = false;
     let repoRoot           = REPO_ROOT;
@@ -865,37 +1103,59 @@ function runHostEdgeGuardCli(argv = process.argv.slice(2)) {
             const next = argv[++i];
             if (!next || next.startsWith('--')) {
                 console.error('Missing value for --repo-root');
-                return 2;
+                return {ok: false, exitCode: 2};
             }
             repoRoot = path.resolve(next);
         } else if (arg.startsWith('--repo-root=')) {
             const value = arg.slice('--repo-root='.length);
             if (!value) {
                 console.error('Missing value for --repo-root=');
-                return 2;
+                return {ok: false, exitCode: 2};
             }
             repoRoot = path.resolve(value);
         } else {
             console.error(`Unknown argument: ${arg}`);
             console.error('Usage: node ai/daemons/orchestrator/hostEdgeGuard.mjs --disposition-orphans [--apply] [--repo-root <dir>]');
-            return 2;
+            return {ok: false, exitCode: 2};
         }
     }
 
     if (!dispositionOrphans) {
         console.error('Usage: node ai/daemons/orchestrator/hostEdgeGuard.mjs --disposition-orphans [--apply] [--repo-root <dir>]');
-        return 2;
+        return {ok: false, exitCode: 2};
     }
 
+    return {ok: true, apply, repoRoot};
+}
+
+/**
+ * @summary Executes the host-checkout orphan disposition CLI using parsed args and entrypoint-resolved plane coordinates.
+ * @param {Object} options
+ * @param {Boolean} options.apply
+ * @param {String} options.repoRoot
+ * @param {String} [options.servedPlaneRoot]
+ * @param {String[]} [options.servedGraphDbPaths]
+ * @returns {Number} Exit code (`0` on success, `1` on runtime/guard refusal).
+ * @private
+ */
+function runHostEdgeGuardCli({apply, repoRoot, servedPlaneRoot, servedGraphDbPaths}) {
     try {
-        const result  = dispositionHostCheckoutOrphans({repoRoot, apply});
+        const result  = dispositionHostCheckoutOrphans({
+            repoRoot,
+            apply,
+            servedPlaneRoot,
+            servedGraphDbPaths
+        });
         const summary = {
             apply               : result.apply,
             planeRoot           : result.planeRoot,
             preservedConceptsDir: result.preservedConceptsDir,
+            backupDir           : result.backupDir,
             candidateCount      : result.candidates.length,
+            movedCount          : result.moved.length,
             removedCount        : result.removed.length,
             candidates          : result.candidates,
+            moved               : result.moved,
             removed             : result.removed
         };
         process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
@@ -907,5 +1167,39 @@ function runHostEdgeGuardCli(argv = process.argv.slice(2)) {
 }
 
 if (isEntryModule(import.meta.url)) {
-    process.exitCode = runHostEdgeGuardCli();
+    (async () => {
+        const parsed = parseHostEdgeGuardCliArgs(process.argv.slice(2));
+        if (!parsed.ok) {
+            process.exitCode = parsed.exitCode;
+            return;
+        }
+
+        let servedPlaneRoot;
+        let servedGraphDbPaths;
+
+        if (parsed.apply) {
+            // Keep module exports Neo-free; bootstrap AiConfig only on the direct CLI `--apply` path
+            // so the served plane check reads the resolved SSOT leaves without re-deriving env vars.
+            await import('dotenv/config');
+            await import('neo.mjs/src/Neo.mjs');
+            await import('neo.mjs/src/core/_export.mjs');
+            const {default: memoryCoreConfig} = await import('../../mcp/server/memory-core/config.mjs');
+
+            servedPlaneRoot    = memoryCoreConfig.plane.dataRoot;
+            servedGraphDbPaths = [
+                memoryCoreConfig.storagePaths.graphProd,
+                memoryCoreConfig.orchestrator.dbPath
+            ];
+        }
+
+        process.exitCode = runHostEdgeGuardCli({
+            apply             : parsed.apply,
+            repoRoot          : parsed.repoRoot,
+            servedPlaneRoot,
+            servedGraphDbPaths
+        });
+    })().catch(error => {
+        console.error(error?.message || String(error));
+        process.exitCode = 1;
+    });
 }

@@ -1166,13 +1166,16 @@ test.describe('Neo.ai.daemons.services.ConceptIngestor', () => {
         fs.copyFileSync(path.join(fixtureDir, 'nodes.jsonl'), path.join(conceptsDir, 'nodes.jsonl'));
         fs.copyFileSync(path.join(fixtureDir, 'edges.jsonl'), path.join(conceptsDir, 'edges.jsonl'));
 
-        const orphanPaths = [
+        const orphanSqlitePaths = [
             path.join(sqliteDir, 'memory-core-graph.sqlite'),
             path.join(sqliteDir, 'memory-core-graph.sqlite-wal'),
-            path.join(sqliteDir, 'memory-core-graph.sqlite-shm'),
+            path.join(sqliteDir, 'memory-core-graph.sqlite-shm')
+        ];
+        const orphanRemovePaths = [
             path.join(logsDir, 'mc-server-2026-12-24.log'),
             path.join(wakeDaemonDir, 'lastSyncId')
         ];
+        const orphanPaths = [...orphanSqlitePaths, ...orphanRemovePaths];
 
         for (const orphanPath of orphanPaths) {
             fs.writeFileSync(orphanPath, 'orphan-runtime-artifact', 'utf8');
@@ -1181,10 +1184,16 @@ test.describe('Neo.ai.daemons.services.ConceptIngestor', () => {
         try {
             const report = dispositionHostCheckoutOrphans({repoRoot: tmpRepo, apply: true});
             expect(report.apply).toBe(true);
-            expect(report.removed).toHaveLength(orphanPaths.length);
+            expect(report.backupDir).toBeTruthy();
+            expect(report.moved).toHaveLength(orphanSqlitePaths.length);
+            expect(report.removed).toHaveLength(orphanRemovePaths.length);
 
             for (const orphanPath of orphanPaths) {
-                expect(fs.existsSync(orphanPath), `orphan ${orphanPath} must be removed`).toBe(false);
+                expect(fs.existsSync(orphanPath), `orphan ${orphanPath} must be cleared from active path`).toBe(false);
+            }
+
+            for (const movedEntry of report.moved) {
+                expect(fs.existsSync(movedEntry.to), `moved sqlite artifact ${movedEntry.to} must exist in backups`).toBe(true);
             }
 
             expect(fs.existsSync(path.join(conceptsDir, 'nodes.jsonl'))).toBe(true);

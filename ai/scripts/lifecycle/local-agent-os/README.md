@@ -10,20 +10,34 @@ live target. Never bind, copy, move, or rsync it over the Docker plane.
 
 To inspect or disposition orphaned pre-Docker host-checkout runtime files under
 `.neo-ai-data` (`sqlite/memory-core-graph.sqlite*`,
-`logs/{mc,kb,nl}-server-*.log`, and retired `wake-daemon/` state), use the
-fail-closed host-edge guard CLI (dry-run by default):
+`logs/{mc,kb,nl}-server-*.log`, and retired `wake-daemon/` state), run the
+fail-closed host-edge guard CLI on the host (dry-run by default; never run
+`--apply` inside a serving container such as `docker compose exec mc-server`):
 
 ```sh
 # Dry-run: list orphaned host-checkout candidates without mutating disk
-node ai/daemons/orchestrator/hostEdgeGuard.mjs --disposition-orphans
+node ai/daemons/orchestrator/hostEdgeGuard.mjs --disposition-orphans --repo-root /path/to/orphaned-checkout
 
-# Apply removal after reviewing dry-run output
-node ai/daemons/orchestrator/hostEdgeGuard.mjs --disposition-orphans --apply
+# Apply disposition after reviewing dry-run output
+node ai/daemons/orchestrator/hostEdgeGuard.mjs --disposition-orphans --apply --repo-root /path/to/orphaned-checkout
 ```
 
-`concepts/` and `fleet/` are preserved untouched, and any target resolving into
-`concepts/` (lexically or through a symlink) is refused fail-closed before any
-file is deleted.
+On `--apply`:
+
+- `sqlite/memory-core-graph.sqlite*` (`sqlite`, `-wal`, `-shm`) are **moved**
+  into a dated folder under `.neo-ai-data/backups/` (reversible) rather than
+  deleted.
+- Retired server logs (`logs/{mc,kb,nl}-server-*.log`), provider-activity files
+  (`sqlite/memory-core-graph.sqlite.provider-activity-*`), and retired
+  `wake-daemon/` files are removed.
+- `concepts/`, `backups/`, and `fleet/` are preserved untouched, and any target
+  resolving into `concepts/` or `backups/` (lexically or through a symlink) is
+  refused fail-closed before any file is moved or deleted.
+- `--apply` refuses fail-closed before mutating any file if the target
+  `.neo-ai-data` matches the plane this process would serve (for example
+  `/app/.neo-ai-data` inside `mc-server` or a bare checkout invocation whose own
+  `AiConfig.plane.dataRoot` equals the target), or if another process holds the
+  SQLite database open or the SQLite holder probe (`lsof`) returns `degraded`.
 
 ## Topology
 

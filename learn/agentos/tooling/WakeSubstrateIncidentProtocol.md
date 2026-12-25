@@ -63,7 +63,7 @@ Record every PID found, its start time, and the working directory. Multiple `orc
 
 ### Wake safety gate state
 
-Inspect the served gate state through the Memory Core MCP `healthcheck` tool (`features.wake.gateState`, `features.wake.gateTrippedAt`, `features.wake.gateTrippedBy`, `features.wake.gateReason`), and inspect or toggle the gate file inside the serving `mc-server` container:
+Inspect the served gate state through the Memory Core MCP `healthcheck` tool (`features.wake.gateState`, `features.wake.gateTrippedAt`, `features.wake.gateTrippedBy`), and inspect the full JSON (including `reason`) or toggle the gate file inside the serving `mc-server` container:
 
 ```bash
 # Inspect served gate state via Memory Core MCP `healthcheck` (`features.wake.gateState`)
@@ -73,10 +73,24 @@ npm run ai:mcp-client -- --server memory-core --call-tool healthcheck --args '{}
 docker compose -f deploy/cloud/docker-compose.yml \
   -f deploy/cloud/docker-compose.local-agent-os.yml \
   exec mc-server node ai/scripts/lifecycle/wakeSafetyGate.mjs show
-# Supported subcommands: show | check | trip --reason=... | disable --reason=... | enable
+# Supported subcommands: show | reason | check | trip --reason=... | disable --reason=... | enable
 ```
 
-Record the state, reason, `trippedAt`, and `trippedBy`. The gate state is the canonical authority on whether the substrate is considered safe; anything other than `enabled` means scheduler/recovery paths fail-closed.
+Record the state, reason (from `wakeSafetyGate.mjs show` / `reason`), `trippedAt`, and `trippedBy`.
+
+**Healthy, never-tripped plane (no `wake-safety-gate.json` present) and surface precedence:**
+
+A healthy plane that nobody has ever tripped or explicitly enabled has no `wake-safety-gate.json` file yet, so the two surfaces intentionally report different values:
+
+- **`wakeSafetyGate.mjs`** (`show` / `check` / `readGateState` / `isGateOpen`) reports `{state: "tripped", trippedBy: "default-on-missing-file", trippedAt: null}` and `check` exits `1` (deny-by-default).
+- **Memory Core MCP `healthcheck`** maps that `default-on-missing-file` sentinel to `features.wake.gateState: "unknown"` (`gateTrippedAt: null`, `gateTrippedBy: null`) so observability separates "never initialized" from an explicit operator `trip` or `disable`.
+- **Event-driven Shape-B wakes** (`WebhookDeliveryService` → `com.neomjs.agent-os-wake`, observed via `features.wake.delivery` and `manage_wake_subscription`) do **not** consult `wake-safety-gate.json` and continue delivering normally while the file is absent.
+
+When the two surfaces differ, which surface counts depends on the lane:
+
+- **Orchestrator swarm-heartbeat / idle-nudge enforcement** (`SwarmHeartbeatService`, `idleOutNudge.mjs`): **`wakeSafetyGate.mjs`** is the enforcement authority — it fails closed (`tripped` / exit `1`) on a missing file until an operator runs `wakeSafetyGate.mjs enable` (creating `wake-safety-gate.json` with `state: "enabled"`, after which both `wakeSafetyGate.mjs` and `healthcheck` converge to `enabled` / exit `0`) or sets `WAKE_GATE_OVERRIDE=1`.
+- **Distinguishing an explicit operator trip from an uninitialized gate**: **`healthcheck`** (`features.wake.gateState`) separates `"unknown"` (never created) from `"tripped"` / `"disabled"` (explicitly written).
+- **Shape-B event-driven wake delivery**: governed by `manage_wake_subscription`, `features.wake.delivery`, and `com.neomjs.agent-os-wake`, not `wake-safety-gate.json`.
 
 ### Subscription inventory
 
@@ -136,7 +150,9 @@ If unread wake-eligible messages or non-terminal receiver spool records exist, t
 
 The freeze rule lifts only when ALL of the following hold:
 
-- **Wake safety gate is `enabled`** ([#10648](https://github.com/neomjs/neo/issues/10648)). Served `healthcheck` reports `features.wake.gateState === "enabled"`, and `docker compose -f deploy/cloud/docker-compose.yml -f deploy/cloud/docker-compose.local-agent-os.yml exec mc-server node ai/scripts/lifecycle/wakeSafetyGate.mjs check` exits 0 without `WAKE_GATE_OVERRIDE`.
+- **Wake safety gate matches the lane being reactivated** ([#10648](https://github.com/neomjs/neo/issues/10648)).
+  - **Orchestrator swarm-heartbeat lane (or clearing any explicit `trip` / `disable`):** run `wakeSafetyGate.mjs enable` inside `mc-server` so **both** surfaces converge — served `healthcheck` reports `features.wake.gateState === "enabled"` AND `docker compose -f deploy/cloud/docker-compose.yml -f deploy/cloud/docker-compose.local-agent-os.yml exec mc-server node ai/scripts/lifecycle/wakeSafetyGate.mjs check` exits `0` without `WAKE_GATE_OVERRIDE`.
+  - **Shape-B event-driven wake delivery on a plane where the gate was never initialized:** `healthcheck` reporting `features.wake.gateState === "unknown"` (with `wakeSafetyGate.mjs show` reporting `trippedBy: "default-on-missing-file"`) is normal and does not block Shape-B delivery; verify readiness on `features.wake.delivery`, `manage_wake_subscription`, and `com.neomjs.agent-os-wake` instead.
 - **Cross-harness prompt-landing matrix is green** ([#10649](https://github.com/neomjs/neo/issues/10649)). Each row (Claude Desktop, Antigravity, Codex Desktop) has documented evidence at every column from A2A storage through prompt landing through no-editor-mutation.
 - **Active local-regression tickets are merged** — at minimum the regressions known to break the loop. Tickets per incident vary; the principle is that no known broken-loop regression remains open at reactivation time.
 - **Wake backlog fence has been chosen and documented** per the preflight checklist above.
