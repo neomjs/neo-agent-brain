@@ -2,7 +2,6 @@ import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import os                                       from 'node:os';
 import path                                     from 'node:path';
 import {
-    extractWakeSubmitNonce,
     readHookPayload,
     recordTurnPresenceFromHook
 } from '../../../../mcp/server/memory-core/helpers/TurnPresenceHookWriter.mjs';
@@ -21,13 +20,7 @@ const LOG_DIR_NAME              = 'codex-lane-state-hook',
       PROMPT_CONTEXT_TEXT_LIMIT = 4000,
       PROMPT_CONTEXT_SOURCE     = 'codex-user-prompt-submit';
 
-/**
- * @summary Extracts a wake-submit nonce from a Codex hook payload or raw prompt text.
- * @param {*} value Hook payload value.
- * @param {Number} [depth=0] Recursion guard for nested payloads.
- * @returns {String|null}
- */
-export {extractWakeSubmitNonce, readHookPayload};
+export {readHookPayload};
 
 /**
  * @summary Resolves the Codex prompt-context file shared by UserPromptSubmit and Stop hooks.
@@ -167,14 +160,10 @@ export function writePromptContextFromHookPayload({
  * into a writer that resolves nothing — replacing a path the writer derived from its own module
  * location, which sent every beacon to a private checkout that no reader queries.
  *
- * The wake-submit nonce matters more on this seat than on the others: the wake daemon's Codex
- * delivery proof correlates a submit to the interval it produced by matching that exact value, so it
- * travels with the event rather than being recomputed anywhere downstream.
- *
  * @param {Object} options
  * @param {Number} [options.deadlineMs] Injected deadline; read from the `turnPresence` leaf when absent.
  * @param {Object} [options.env=process.env] Environment source.
- * @param {*} [options.hookPayload] Codex hook payload used to extract a wake-submit nonce.
+ * @param {*} [options.hookPayload] Codex hook payload used for prompt-context capture.
  * @param {Object} [options.plane] Injected `{baseUrl, credential}`; read from the seat leaves when absent.
  * @param {Function} [options.record] Transport seam.
  * @returns {Promise<Object>} `{status}` — `recorded`, or `skipped` with a reason.
@@ -195,7 +184,6 @@ export async function recordTurnStarted({
     return recordTurnPresenceFromHook({
         deadlineMs: deadlineMs ?? await readTurnPresenceDeadlineMs({registrationMs: PROMPT_REGISTRATION_MS}),
         env,
-        hookPayload,
         note      : 'codex UserPromptSubmit',
         plane     : plane ?? await readPlaneConfig(),
         source    : 'codex-user-prompt-submit',
@@ -276,7 +264,7 @@ async function main({sessionStart = false} = {}) {
             }
         }
     } catch {
-        // Fail-soft hook: absence of parseable stdin only drops nonce correlation, not context loading.
+        // Fail-soft hook: absence of parseable stdin must not block context loading.
     }
 
     // Never blocks the prompt's context: it loads below whatever presence does. But a skip or a throw
