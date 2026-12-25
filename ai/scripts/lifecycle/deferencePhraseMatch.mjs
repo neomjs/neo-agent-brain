@@ -489,6 +489,13 @@ const OPERATOR_OWNED = /\b(?:(?:could|did)\s+not\s+agree|(?:could|did)n['’]t\s
 export const IRREVERSIBLE_DELETION = /\b(?:permanently\s+(?:delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|purg(?:e|es|ed|ing)|drop(?:s|ped|ping)?|eras(?:e|es|ed|ing)|wip(?:e|es|ed|ing))|delet(?:e|es|ed|ing)\b[^.!?\n]{0,80}\bfor\s+good|can(?:not|['’]t)\s+be\s+undone|irreversible\s+(?:deletion|removal|purge))\b/i;
 
 /**
+ * @summary Deletion-action wording verifying a wrap-up `ask` itself is about deleting before its
+ * `recap` may confirm irreversibility.
+ * @type {RegExp}
+ */
+const DELETION_ASK = /\b(?:delet(?:e|es|ed|ing|ion)?|remov(?:e|es|ed|ing|al)?|purg(?:e|es|ed|ing)?|drop(?:s|ped|ping)?|eras(?:e|es|ed|ing)?|wip(?:e|es|ed|ing)?)\b/i;
+
+/**
  * The shapes of a question box that asks to go ahead with the agent's own next step: a first-person
  * permission question, or an imperative naming repository work the agent does itself. A bare "I'll"
  * arms only these; a recommendation arms any ask.
@@ -570,16 +577,33 @@ export function detectDeferencePhrase(text = '', {
 }
 
 /**
- * @summary Whether a wrap-up box may pass unattended: not blocked and naming an irreversible deletion.
+ * @summary Whether a wrap-up question asks for an irreversible deletion: `ask` itself carries
+ * {@link IRREVERSIBLE_DELETION}, or `ask` names a deletion and `recap` confirms irreversibility.
+ * A recap mentioning a deletion can only confirm an irreversible-deletion ask, never grant the carve
+ * to an unrelated question.
+ * @param {Object|null} [wrapUpAsk=null]
+ * @param {String} [wrapUpAsk.ask='']
+ * @param {String} [wrapUpAsk.recap='']
+ * @returns {Boolean}
+ */
+export function asksIrreversibleDeletion(wrapUpAsk = null) {
+    const ask = wrapUpAsk?.ask;
+
+    if (typeof ask !== 'string' || !ask.trim()) return false;
+
+    const recap = typeof wrapUpAsk?.recap === 'string' ? wrapUpAsk.recap : '';
+    return IRREVERSIBLE_DELETION.test(ask) || (DELETION_ASK.test(ask) && IRREVERSIBLE_DELETION.test(recap));
+}
+
+/**
+ * @summary Whether a wrap-up box may pass unattended: not blocked and asking for an irreversible deletion.
  * @param {Object|null} [wrapUpAsk=null]
  * @returns {Boolean}
  */
 export function isUnattendedIrreversibleAsk(wrapUpAsk = null) {
-    if (!wrapUpAsk || typeof wrapUpAsk.ask !== 'string' || !wrapUpAsk.ask.trim()) return false;
-    if (wrapUpAsk.blocked === true) return false;
+    if (!wrapUpAsk || wrapUpAsk.blocked === true) return false;
 
-    const recap = typeof wrapUpAsk.recap === 'string' ? wrapUpAsk.recap : '';
-    return IRREVERSIBLE_DELETION.test(wrapUpAsk.ask) || IRREVERSIBLE_DELETION.test(recap);
+    return asksIrreversibleDeletion(wrapUpAsk);
 }
 
 /**
@@ -588,8 +612,8 @@ export function isUnattendedIrreversibleAsk(wrapUpAsk = null) {
  * Case 3: the box's first button is the agent's pick, so once the turn's text or the ask recommends an
  * option, the box hands back a decision already made, whatever verb opens it. A bare "I'll" arms only a
  * box that asks to go ahead with the agent's own step. Both contexts read it the same way. A box whose
- * answer only the human has stays his: it names operator-owned work, an irreversible deletion, asks what
- * he saw or a step only he takes, or starts with a `merge` app action.
+ * answer only the human has stays his: it names operator-owned work, asks for an irreversible deletion,
+ * asks what he saw or a step only he takes, or starts with a `merge` app action.
  * @param {Object|null} wrapUpAsk
  * @param {String} wrapUpAsk.ask The question shown to the user.
  * @param {Object[]|null} [wrapUpAsk.actions] Its buttons, the agent's pick first.
@@ -598,11 +622,10 @@ export function isUnattendedIrreversibleAsk(wrapUpAsk = null) {
  * @returns {String|null} The ask when it hands back the agent's pick.
  */
 export function matchWrapUpAskDeference(wrapUpAsk = null, text = '') {
-    const ask   = wrapUpAsk?.ask,
-          recap = typeof wrapUpAsk?.recap === 'string' ? wrapUpAsk.recap : '';
+    const ask = wrapUpAsk?.ask;
 
     if (typeof ask !== 'string' || !ask.trim() || OPERATOR_OWNED.test(ask) ||
-        IRREVERSIBLE_DELETION.test(ask) || IRREVERSIBLE_DELETION.test(recap) || HUMAN_ANSWER_ASK.test(ask)) return null;
+        asksIrreversibleDeletion(wrapUpAsk) || HUMAN_ANSWER_ASK.test(ask)) return null;
     if (wrapUpAsk.actions?.[0]?.action === 'merge') return null;
 
     const statedIn = typeof text === 'string' ? stripMentions(text) : '',

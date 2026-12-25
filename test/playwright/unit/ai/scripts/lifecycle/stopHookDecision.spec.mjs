@@ -306,10 +306,10 @@ test.describe('ai/scripts/lifecycle/stopHookDecision — shared no-hold decision
             operatorAway  : true,
             awaySince     : '2026-11-12T22:00:00.000Z',
             enforcing     : true,
-            wrapUpAsk     : {ask: 'Delete the production folder?', recap: 'Last remaining copy — cannot be undone.'}
+            wrapUpAsk     : {ask: 'May I delete the old production folder?', recap: 'Deleting it cannot be undone.'}
         })).toBeNull();
 
-        // Negative controls: blocked:true, reversible delete, and autonomous deference phrase stay blocked
+        // Negative controls: blocked:true, reversible delete, recap-only mention on unrelated asks, and autonomous deference stay blocked
         expect(decideDeferenceStopHookAction('Waiting for yes.', {
             operatorInLoop: false,
             enforcing     : true,
@@ -320,6 +320,25 @@ test.describe('ai/scripts/lifecycle/stopHookDecision — shared no-hold decision
             enforcing     : true,
             wrapUpAsk     : {ask: 'Delete the unused helper file?'}
         })).toMatchObject({action: 'block', ask: 'Delete the unused helper file?'});
+        expect(decideDeferenceStopHookAction('The PR text is ready.', {
+            operatorInLoop: true,
+            operatorAway  : true,
+            awaySince     : '2026-11-12T22:00:00.000Z',
+            enforcing     : true,
+            wrapUpAsk     : {ask: 'Open the PR now?', recap: 'The scratch files were permanently deleted.'}
+        })).toMatchObject({action: 'block', ask: 'Open the PR now?'});
+        expect(decideDeferenceStopHookAction('I recommend the first one.', {
+            operatorInLoop: true,
+            enforcing     : true,
+            wrapUpAsk     : {ask: 'Open the PR now?', recap: 'The scratch files were permanently deleted.'}
+        })).toMatchObject({action: 'block', ask: 'Open the PR now?'});
+        expect(decideDeferenceStopHookAction('Three findings are confirmed.', {
+            operatorInLoop: true,
+            operatorAway  : true,
+            awaySince     : '2026-11-12T22:00:00.000Z',
+            enforcing     : true,
+            wrapUpAsk     : {ask: 'Which fix first?', recap: 'Three findings are confirmed. Nothing was permanently deleted.'}
+        })).toMatchObject({action: 'block', ask: 'Which fix first?'});
         expect(decideDeferenceStopHookAction('Your call on deleting it permanently.', {
             operatorInLoop: false,
             enforcing     : true,

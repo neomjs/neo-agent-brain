@@ -772,24 +772,34 @@ test.describe('deferencePhraseMatch irreversible-deletion asks (#2573)', () => {
         expect(IRREVERSIBLE_DELETION.test(vegaAsk)).toBe(true);
         expect(matchWrapUpAskDeference({ask: graceAsk}, text)).toBeNull();
         expect(matchWrapUpAskDeference({ask: vegaAsk}, text)).toBeNull();
-        expect(matchWrapUpAskDeference({ask: 'Delete the production folder?', recap: "This can't be undone."}, text)).toBeNull();
+        expect(matchWrapUpAskDeference({ask: 'May I delete the old production folder?', recap: 'Deleting it cannot be undone.'}, text)).toBeNull();
     });
 
-    test('reversible repo deletion stays blocked when paired with a stated pick', () => {
+    test('reversible repo deletion and unrelated asks whose recap mentions deletion stay blocked', () => {
         const ask = 'Delete the unused helper file?';
 
         expect(IRREVERSIBLE_DELETION.test(ask)).toBe(false);
         expect(matchWrapUpAskDeference({ask}, "I'd clean it up now.")).toBe(ask);
         expect(matchWrapUpAskDeference({ask: 'Fix #20599 now?'}, "Nothing was permanently deleted; I'd fix #20599 now.")).toBe('Fix #20599 now?');
+        expect(matchWrapUpAskDeference(
+            {ask: 'Open the PR now?', recap: 'The scratch files were permanently deleted.'},
+            'I recommend the first one.'
+        )).toBe('Open the PR now?');
+        expect(matchWrapUpAskDeference(
+            {ask: 'Should I open the PR now?', recap: 'The scratch files were permanently deleted.'},
+            'I recommend the first one.'
+        )).toBe('Should I open the PR now?');
     });
 
-    test('isUnattendedIrreversibleAsk requires non-blocked state and irreversible wording', () => {
+    test('isUnattendedIrreversibleAsk requires non-blocked state and a deletion ask confirmed irreversible', () => {
         expect(isUnattendedIrreversibleAsk({ask: vegaAsk})).toBe(true);
         expect(isUnattendedIrreversibleAsk({ask: vegaAsk, blocked: false})).toBe(true);
-        expect(isUnattendedIrreversibleAsk({ask: 'Delete the folder?', recap: 'Cannot be undone.'})).toBe(true);
+        expect(isUnattendedIrreversibleAsk({ask: 'May I delete the old production folder?', recap: 'Deleting it cannot be undone.'})).toBe(true);
         expect(isUnattendedIrreversibleAsk({ask: vegaAsk, blocked: true})).toBe(false);
         expect(isUnattendedIrreversibleAsk({ask: 'Delete the unused helper file?', blocked: false})).toBe(false);
         expect(isUnattendedIrreversibleAsk({ask: 'Merge #20603 now?', blocked: false})).toBe(false);
+        expect(isUnattendedIrreversibleAsk({ask: 'Open the PR now?', recap: 'The scratch files were permanently deleted.'})).toBe(false);
+        expect(isUnattendedIrreversibleAsk({ask: 'Which fix first?', recap: 'Three findings are confirmed. Nothing was permanently deleted.'})).toBe(false);
         expect(isUnattendedIrreversibleAsk(null)).toBe(false);
     });
 });
