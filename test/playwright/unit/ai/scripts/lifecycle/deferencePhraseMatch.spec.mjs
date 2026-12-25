@@ -2,8 +2,10 @@ import {test, expect} from '@playwright/test';
 
 import {DEFERENCE_PHRASES,
         DEFERENCE_REMINDER,
+        IRREVERSIBLE_DELETION,
         buildDeferenceReminder,
         detectDeferencePhrase,
+        isUnattendedIrreversibleAsk,
         matchDeferencePhrase,
         matchWrapUpAskDeference} from '../../../../../../ai/scripts/lifecycle/deferencePhraseMatch.mjs';
 
@@ -752,5 +754,42 @@ test.describe('deferencePhraseMatch saved-preference confirmation carve (#2110)'
             expect(detectDeferencePhrase(text, {operatorInLoop: false}), `autonomous: ${label}`).toBe(expected);
             expect(detectDeferencePhrase(text, {operatorInLoop: true}), `dialogue: ${label}`).toBe(expected);
         }
+    });
+});
+
+/**
+ * @summary Irreversible-deletion wording exempts permanent data/file removal in dialogue and
+ * non-blocked unattended wrap-up asks while keeping reversible repo deletions guarded.
+ */
+test.describe('deferencePhraseMatch irreversible-deletion asks (#2573)', () => {
+    const graceAsk = 'May I permanently delete 21 test rows and 6 picture pieces from the live stores?',
+          vegaAsk  = 'May the last remaining copy of a finished production folder be deleted for good?';
+
+    test('dialogue wrap-up ask passes for irreversible deletions even with an incidental pick', () => {
+        const text = "I'll save the graph nodes first, so I'd do that first.";
+
+        expect(IRREVERSIBLE_DELETION.test(graceAsk)).toBe(true);
+        expect(IRREVERSIBLE_DELETION.test(vegaAsk)).toBe(true);
+        expect(matchWrapUpAskDeference({ask: graceAsk}, text)).toBeNull();
+        expect(matchWrapUpAskDeference({ask: vegaAsk}, text)).toBeNull();
+        expect(matchWrapUpAskDeference({ask: 'Delete the production folder?', recap: "This can't be undone."}, text)).toBeNull();
+    });
+
+    test('reversible repo deletion stays blocked when paired with a stated pick', () => {
+        const ask = 'Delete the unused helper file?';
+
+        expect(IRREVERSIBLE_DELETION.test(ask)).toBe(false);
+        expect(matchWrapUpAskDeference({ask}, "I'd clean it up now.")).toBe(ask);
+        expect(matchWrapUpAskDeference({ask: 'Fix #20599 now?'}, "Nothing was permanently deleted; I'd fix #20599 now.")).toBe('Fix #20599 now?');
+    });
+
+    test('isUnattendedIrreversibleAsk requires non-blocked state and irreversible wording', () => {
+        expect(isUnattendedIrreversibleAsk({ask: vegaAsk})).toBe(true);
+        expect(isUnattendedIrreversibleAsk({ask: vegaAsk, blocked: false})).toBe(true);
+        expect(isUnattendedIrreversibleAsk({ask: 'Delete the folder?', recap: 'Cannot be undone.'})).toBe(true);
+        expect(isUnattendedIrreversibleAsk({ask: vegaAsk, blocked: true})).toBe(false);
+        expect(isUnattendedIrreversibleAsk({ask: 'Delete the unused helper file?', blocked: false})).toBe(false);
+        expect(isUnattendedIrreversibleAsk({ask: 'Merge #20603 now?', blocked: false})).toBe(false);
+        expect(isUnattendedIrreversibleAsk(null)).toBe(false);
     });
 });

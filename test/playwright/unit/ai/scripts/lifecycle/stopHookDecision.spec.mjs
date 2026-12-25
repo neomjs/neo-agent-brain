@@ -284,6 +284,49 @@ test.describe('ai/scripts/lifecycle/stopHookDecision — shared no-hold decision
         expect(decision.reason).not.toContain('helpful assistant');
     });
 
+    test('decideDeferenceStopHookAction: irreversible-deletion asks pass in dialogue and non-blocked unattended turns (#2573)', () => {
+        const graceAsk = 'May I permanently delete 21 test rows and 6 picture pieces from the live stores?',
+              vegaAsk  = 'May the last remaining copy of a finished production folder be deleted for good?';
+
+        // Dialogue arm (Grace, 2026-12-25): incidental "I'd" does not block an irreversible deletion
+        expect(decideDeferenceStopHookAction("Saving graph nodes first, so I'd do that first.", {
+            operatorInLoop: true,
+            enforcing     : true,
+            wrapUpAsk     : {ask: graceAsk}
+        })).toBeNull();
+
+        // Unattended arm (Vega, 2026-12-24): non-blocked irreversible deletion passes both unprompted and Nightshift-away
+        expect(decideDeferenceStopHookAction('Continuing with the next lane.', {
+            operatorInLoop: false,
+            enforcing     : true,
+            wrapUpAsk     : {ask: vegaAsk, blocked: false, recap: "Last copy — can't be undone."}
+        })).toBeNull();
+        expect(decideDeferenceStopHookAction('Continuing with the next lane.', {
+            operatorInLoop: true,
+            operatorAway  : true,
+            awaySince     : '2026-11-12T22:00:00.000Z',
+            enforcing     : true,
+            wrapUpAsk     : {ask: 'Delete the production folder?', recap: 'Last remaining copy — cannot be undone.'}
+        })).toBeNull();
+
+        // Negative controls: blocked:true, reversible delete, and autonomous deference phrase stay blocked
+        expect(decideDeferenceStopHookAction('Waiting for yes.', {
+            operatorInLoop: false,
+            enforcing     : true,
+            wrapUpAsk     : {ask: vegaAsk, blocked: true}
+        })).toMatchObject({action: 'block', ask: vegaAsk});
+        expect(decideDeferenceStopHookAction("I'd remove it now.", {
+            operatorInLoop: true,
+            enforcing     : true,
+            wrapUpAsk     : {ask: 'Delete the unused helper file?'}
+        })).toMatchObject({action: 'block', ask: 'Delete the unused helper file?'});
+        expect(decideDeferenceStopHookAction('Your call on deleting it permanently.', {
+            operatorInLoop: false,
+            enforcing     : true,
+            wrapUpAsk     : {ask: vegaAsk, blocked: false}
+        })).toMatchObject({action: 'block', phrase: 'your call'});
+    });
+
     test('decideOperatorAway: no record, the never-set reading and an unknown mode read null (#1640)', () => {
         const now = Date.parse('2026-11-12T23:00:00Z');
 

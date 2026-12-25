@@ -68,6 +68,7 @@ import {buildDeferenceStopHookDirective,
         decideStopHookAction,
         evaluateCleanTerminalAcceptance,
         isOperatorInLoop,
+        isUnattendedIrreversibleAsk,
         LANE_STATE_SCHEMA_HINT,
         parseOutcomeToVerdict,
         scanHoldLexicon,
@@ -612,14 +613,15 @@ export const WRAP_UP_TOOL_NAME = 'mcp__ccd_turn__wrap_up';
 
 /**
  * @summary Extracts the current turn's newest wrap-up call from a Claude Code JSONL transcript as
- * `{ask, actions}`, or `null` when the turn has none or the newest one asks nothing.
+ * `{ask, actions}` (with optional `blocked` and `recap` when present), or `null` when the turn has
+ * none or the newest one asks nothing.
  *
  * Walks records backward and stops at the first user record that carries text: the prompt that opened
  * the turn, or a harness injection after it such as this hook's own feedback, so an ask the mirror has
  * already answered is never read twice. Tool-result records carry no text and do not stop the walk;
  * malformed lines are skipped.
  * @param {String} jsonl
- * @returns {{ask: String, actions: (Object[]|null)}|null}
+ * @returns {{ask: String, actions: (Object[]|null), blocked?: Boolean, recap?: String}|null}
  * @protected
  */
 export function extractTurnWrapUpAskFromJsonl(jsonl = '') {
@@ -644,9 +646,14 @@ export function extractTurnWrapUpAskFromJsonl(jsonl = '') {
         const call = message.content.findLast(block => block?.type === 'tool_use' && block.name === WRAP_UP_TOOL_NAME);
 
         if (call) {
-            const {ask, actions} = call.input || {};
+            const {ask, actions, blocked, recap} = call.input || {};
 
-            return typeof ask === 'string' && ask.trim() ? {ask, actions: Array.isArray(actions) ? actions : null} : null;
+            if (typeof ask !== 'string' || !ask.trim()) return null;
+
+            const out = {ask, actions: Array.isArray(actions) ? actions : null};
+            if (typeof blocked === 'boolean') out.blocked = blocked;
+            if (typeof recap === 'string' && recap.trim()) out.recap = recap;
+            return out;
         }
     }
     return null;
@@ -888,7 +895,7 @@ async function main() {
     }
     const promptingMessage = extractLatestHumanUserMessageFromJsonl(transcriptJsonl),
           promptingText    = promptingMessage.text;
-    let   evidenceText     = '';
+    let evidenceText = '';
     // Terminal-evidence collection is a full transcript scan whose ONLY consumer is the lane-state
     // validator. With the continuation apparatus off there is no terminal to validate, so the scan is
     // pure waste — skip it rather than compute an unread result.
@@ -912,16 +919,20 @@ async function main() {
     const presenceRecord = readOperatorPresenceRecord(OPERATOR_PRESENCE_PATH),
           operatorAway   = decideTurnOperatorAway(presenceRecord, promptingMessage, promptContext, {graceMs: OPERATOR_PRESENCE_GRACE_MS});
 
-    const deferenceDecision = decideDeferenceStopHookAction(finalText, {
-        operatorInLoop,
-        operatorAway,
-        awaySince             : presenceRecord?.since ?? null,
-        enforcing             : ENFORCING,
-        deferenceMirrorEnabled: DEFERENCE_MIRROR,
-        wrapUpAsk             : extractTurnWrapUpAskFromJsonl(transcriptJsonl)
-    });
+    const wrapUpAsk         = extractTurnWrapUpAskFromJsonl(transcriptJsonl),
+          deferenceDecision = decideDeferenceStopHookAction(finalText, {
+              operatorInLoop,
+              operatorAway,
+              awaySince             : presenceRecord?.since ?? null,
+              enforcing             : ENFORCING,
+              deferenceMirrorEnabled: DEFERENCE_MIRROR,
+              wrapUpAsk
+          });
+    if (!deferenceDecision && DEFERENCE_MIRROR && (operatorAway ?? !operatorInLoop) && isUnattendedIrreversibleAsk(wrapUpAsk)) {
+        auditLog(`ALLOW-UNATTENDED-IRREVERSIBLE-ASK (session=${input.session_id || '?'}, identity=${process.env.NEO_AGENT_IDENTITY || '?'}, operatorInLoop=${operatorInLoop}, operatorAway=${operatorAway ?? 'no-record'}): the wrap-up ask "${wrapUpAsk.ask}" passed as non-blocked irreversible deletion`);
+    }
     if (deferenceDecision) {
-        const reason   = deferenceDecision.ask
+        const reason = deferenceDecision.ask
                   ? `the wrap-up ask "${deferenceDecision.ask}" at turn-terminal`
                   : `deference phrase "${deferenceDecision.phrase}" at turn-terminal`,
               session  = input.session_id || '?',

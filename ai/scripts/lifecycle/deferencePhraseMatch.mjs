@@ -483,6 +483,12 @@ const STATED_PLAN = /\b(?:my\s+plan\s+is|that['’]s\s+next|next\s+(?:is|up))\b/
 const OPERATOR_OWNED = /\b(?:(?:could|did)\s+not\s+agree|(?:could|did)n['’]t\s+agree|tie[-\s]?breaker|deadlock(?:ed)?|merg(?:e|es|ing)|human\s+eyes|manual\s+(?:pass|test|check)|credentials?|passwords?|keychain|sign[-\s]?in|log[-\s]?in|accounts?|provision(?:s|ing)?|payments?|purchases?|budgets?|credits|pricing|aesthetics?|design\s+read|live\s+plane|install(?:s|ing)?|advisory|disclosure|(?:fresh|new|separate)\s+session|(?:the\s+)?operator['’]s\s+(?:read|machine|display|eyes)|his\s+(?:read|machine|display)|your\s+(?:next\s+)?(?:display|screen|machine|slot|walk|recording|read|schedule))\b/i;
 
 /**
+ * @summary Irreversible-deletion wording that no later review or merge gate can restore.
+ * @type {RegExp}
+ */
+export const IRREVERSIBLE_DELETION = /\b(?:permanently\s+(?:delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|purg(?:e|es|ed|ing)|drop(?:s|ped|ping)?|eras(?:e|es|ed|ing)|wip(?:e|es|ed|ing))|delet(?:e|es|ed|ing)\b[^.!?\n]{0,80}\bfor\s+good|can(?:not|['’]t)\s+be\s+undone|irreversible\s+(?:deletion|removal|purge))\b/i;
+
+/**
  * The shapes of a question box that asks to go ahead with the agent's own next step: a first-person
  * permission question, or an imperative naming repository work the agent does itself. A bare "I'll"
  * arms only these; a recommendation arms any ask.
@@ -499,7 +505,7 @@ const AGENT_STEP_ASK = /^\s*(?:(?:should|shall)\s+i|(?:do\s+you\s+)?want\s+me\s+
 const HUMAN_ANSWER_ASK = /^\s*(?:did|have|will|can|could)\s+you\b|^\s*would\s+you\b(?!\s+(?:like|prefer|rather|want|mind)\b)|\byou\s+(?:see|saw|seen|notice[ds]?|hear[ds]?|heard)\b|\bshow(?:s|ed|n)?\s+you\b/i;
 
 // A color choice is a matter of taste. Merely naming a color in a coding task is common.
-const COLOR_CHOICE = /\b(?:choose|pick)\s+(?:an?\s+|the\s+)?(?:exact\s+)?colou?r(?=\s*(?:[?.!,]|$)|\s+(?:for|of)\b)/i;
+const COLOR_CHOICE      = /\b(?:choose|pick)\s+(?:an?\s+|the\s+)?(?:exact\s+)?colou?r(?=\s*(?:[?.!,]|$)|\s+(?:for|of)\b)/i;
 const PERMISSION_TO_ACT = /^\s*(?:(?:do\s+you\s+)?want|would\s+you\s+like)\s+me\s+to\s+\w/i;
 
 /**
@@ -536,10 +542,10 @@ export function detectDeferencePhrase(text = '', {
 
     // Strip before splitting so a quoted plan or a fence spanning blank lines cannot arm the close.
     const paragraphs = stripMentions(text).trim().split(/\n\s*\n/);
-    let priorPick = false, previousOperatorOwned = false;
+    let   priorPick  = false, previousOperatorOwned = false;
 
     for (const [index, paragraph] of paragraphs.entries()) {
-        if (OPERATOR_OWNED.test(paragraph) || HUMAN_ANSWER_ASK.test(paragraph) || COLOR_CHOICE.test(paragraph)) {
+        if (OPERATOR_OWNED.test(paragraph) || IRREVERSIBLE_DELETION.test(paragraph) || HUMAN_ANSWER_ASK.test(paragraph) || COLOR_CHOICE.test(paragraph)) {
             priorPick = false;
             previousOperatorOwned = true;
             continue;
@@ -564,23 +570,39 @@ export function detectDeferencePhrase(text = '', {
 }
 
 /**
+ * @summary Whether a wrap-up box may pass unattended: not blocked and naming an irreversible deletion.
+ * @param {Object|null} [wrapUpAsk=null]
+ * @returns {Boolean}
+ */
+export function isUnattendedIrreversibleAsk(wrapUpAsk = null) {
+    if (!wrapUpAsk || typeof wrapUpAsk.ask !== 'string' || !wrapUpAsk.ask.trim()) return false;
+    if (wrapUpAsk.blocked === true) return false;
+
+    const recap = typeof wrapUpAsk.recap === 'string' ? wrapUpAsk.recap : '';
+    return IRREVERSIBLE_DELETION.test(wrapUpAsk.ask) || IRREVERSIBLE_DELETION.test(recap);
+}
+
+/**
  * @summary Reads a harness question box as a deference hedge (the Claude desktop wrap-up `ask`).
  *
  * Case 3: the box's first button is the agent's pick, so once the turn's text or the ask recommends an
  * option, the box hands back a decision already made, whatever verb opens it. A bare "I'll" arms only a
  * box that asks to go ahead with the agent's own step. Both contexts read it the same way. A box whose
- * answer only the human has stays his: it names operator-owned work, asks what he saw or a step only he
- * takes, or starts with a `merge` app action.
+ * answer only the human has stays his: it names operator-owned work, an irreversible deletion, asks what
+ * he saw or a step only he takes, or starts with a `merge` app action.
  * @param {Object|null} wrapUpAsk
  * @param {String} wrapUpAsk.ask The question shown to the user.
  * @param {Object[]|null} [wrapUpAsk.actions] Its buttons, the agent's pick first.
+ * @param {String} [wrapUpAsk.recap] Optional wrap-up recap paired with the question.
  * @param {String} [text=''] The turn's final text, where the pick is stated.
  * @returns {String|null} The ask when it hands back the agent's pick.
  */
 export function matchWrapUpAskDeference(wrapUpAsk = null, text = '') {
-    const ask = wrapUpAsk?.ask;
+    const ask   = wrapUpAsk?.ask,
+          recap = typeof wrapUpAsk?.recap === 'string' ? wrapUpAsk.recap : '';
 
-    if (typeof ask !== 'string' || !ask.trim() || OPERATOR_OWNED.test(ask) || HUMAN_ANSWER_ASK.test(ask)) return null;
+    if (typeof ask !== 'string' || !ask.trim() || OPERATOR_OWNED.test(ask) ||
+        IRREVERSIBLE_DELETION.test(ask) || IRREVERSIBLE_DELETION.test(recap) || HUMAN_ANSWER_ASK.test(ask)) return null;
     if (wrapUpAsk.actions?.[0]?.action === 'merge') return null;
 
     const statedIn = typeof text === 'string' ? stripMentions(text) : '',
