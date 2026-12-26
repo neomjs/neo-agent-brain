@@ -1,12 +1,17 @@
 /**
  * @module ai/services/graph/providerDispatch
  * @summary Graph-generation provider dispatch plus pure model-identity, role-config,
- * readiness-target, capacity-warning, and failure-diagnostic helpers.
+ * discovery-cache, CLI/HTTP validation, retry/admission, LMS store, and diagnostic helpers.
  */
+import {execFile}                        from 'child_process';
+import fs                                from 'node:fs';
+import os                                from 'os';
+import path                              from 'path';
 import aiConfig                          from '../../mcp/server/memory-core/config.mjs';
 import {createLazyLogger}                from '../../mcp/server/shared/logger.mjs';
 import Ollama                            from '../../provider/Ollama.mjs';
 import OpenAiCompatible                  from '../../provider/OpenAiCompatible.mjs';
+import {writeFileAtomicSync}             from '../shared/atomicFileWrite.mjs';
 import {observeUnqueuedProviderActivity} from '../shared/providerActivityLedger.mjs';
 
 const logger = createLazyLogger(() => import('../../mcp/server/memory-core/logger.mjs').then(mod => mod.default));
@@ -691,4 +696,1024 @@ export async function recordProviderReadinessFailure(diagnostic, {log = logger, 
     }
 
     return {message, diagnostic};
+}
+
+export const
+    PROVIDER_DISCOVERY_FORCE   = 'force',
+    PROVIDER_DISCOVERY_ROUTINE = 'routine';
+
+const
+    providerDiscoveryCache             = new Map(),
+    providerDiscoveryForceInflight     = new Map(),
+    LMS_LOAD_FAILURE_MESSAGE_MAX_CHARS = 1000,
+    LMS_CONTEXT_LENGTH_KEYS            = ['contextLength', 'context_length', 'context', 'contextWindow', 'context_window', 'n_ctx', 'num_ctx'],
+    LMS_PARALLEL_KEYS                  = ['parallel', 'parallelism', 'slots', 'numParallel', 'num_parallel'],
+    LMS_PASSTHROUGH_KEYS               = ['type', 'modelKey', 'format', 'displayName', 'publisher', 'path', 'indexedModelIdentifier', 'architecture', 'ttlMs'],
+    /**
+     * Default LM Studio CLI bin directory. `lms bootstrap` installs the CLI here; an interactive shell
+     * has it on PATH, but a daemon / MCP-server launch env often does not — so a bare `execFile('lms', …)`
+     * ENOENTs and false-negatives the provider as unavailable while it is actually healthy (blocking
+     * KB + Memory Core embedding ops).
+     * @type {String}
+     */
+    LMS_DEFAULT_BIN_DIR                = path.join(os.homedir(), '.lmstudio', 'bin');
+
+/**
+ * @summary Resolves after the specified millisecond delay.
+ * @param {Number} ms Delay duration in milliseconds.
+ * @returns {Promise<void>}
+ */
+export function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * @summary Extracts a human-readable error message from an Error or arbitrary thrown value.
+ * @param {*} error Error or thrown value.
+ * @returns {String}
+ */
+export function formatErrorMessage(error) {
+    return error?.message || String(error);
+}
+
+/**
+ * @summary Throws a TypeError when a required precondition does not hold.
+ * @param {*} condition Truthy precondition.
+ * @param {String} message Fail-loud TypeError message.
+ * @returns {void}
+ */
+export function assertRequired(condition, message) {
+    if (!condition) throw new TypeError(message);
+}
+
+/**
+ * @summary Throws a TypeError when `value` is not a finite positive number.
+ * @param {*} value Candidate numeric value.
+ * @param {String} message Fail-loud TypeError message.
+ * @returns {void}
+ */
+export function assertPositiveNumber(value, message) {
+    assertRequired(Number.isFinite(value) && value > 0, message);
+}
+
+/**
+ * @summary Validates required config/endpoint/model and timeout or retry-timing preconditions.
+ * @param {String} caller Exported function name for fail-loud TypeError messages.
+ * @param {Object} checks Present keys opt into validation (`config`, `host`, `model`, `attempts`/`delayMs`/`timeoutMs`, `positiveTimeout`, `suffix`).
+ * @returns {void}
+ */
+export function assertCallTiming(caller, checks) {
+    const suffix = checks.suffix || '';
+
+    if (Object.hasOwn(checks, 'config')) assertRequired(checks.config && typeof checks.config === 'object', `${caller}: config is required`);
+    if (Object.hasOwn(checks, 'host'))   assertRequired(checks.host, `${caller}: host is required`);
+    if (Object.hasOwn(checks, 'model'))  assertRequired(checks.model, `${caller}: model is required`);
+
+    if (Object.hasOwn(checks, 'attempts')) {
+        assertRequired(
+            typeof checks.attempts === 'number' && typeof checks.delayMs === 'number' && typeof checks.timeoutMs === 'number',
+            `${caller}: attempts, delayMs, and timeoutMs are required${suffix}`
+        );
+    } else if (checks.positiveTimeout) {
+        assertPositiveNumber(checks.timeoutMs, `${caller}: timeoutMs must be a positive number`);
+    } else {
+        assertRequired(typeof checks.timeoutMs === 'number', `${caller}: timeoutMs is required${suffix}`);
+    }
+}
+
+/**
+ * @summary Builds freshness/TTL discovery options, omitting `cacheTtlMs` unless freshness is `routine`.
+ * @param {String} freshness Discovery freshness mode (`'force'` or `'routine'`).
+ * @param {Number} [cacheTtlMs] Routine cache TTL in milliseconds.
+ * @returns {{freshness: String, cacheTtlMs: Number|undefined}}
+ */
+export function buildDiscoveryFreshnessOptions(freshness, cacheTtlMs) {
+    return {
+        freshness,
+        cacheTtlMs: freshness === PROVIDER_DISCOVERY_ROUTINE ? cacheTtlMs : undefined
+    };
+}
+
+/**
+ * @summary Builds execFile options for the `lms` CLI with its bin dir guaranteed on PATH.
+ *
+ * Augmenting PATH here makes the `lms` readiness probe (`fetchLmsLoadedModels`) robust to the launch
+ * env, fixing `spawn lms ENOENT` false-negatives. Idempotent — never duplicates an already-present bin
+ * dir. The caller's extra options are preserved, INCLUDING a caller-supplied `extra.env` (merged, not
+ * clobbered). Probe and additive-load children share this one PATH policy so readiness cannot discover
+ * the CLI successfully and then fail to resolve it for the subsequent load.
+ *
+ * @param {Object} [extra={}] Extra execFile options (e.g. `{timeout}`, `{env}`) merged into the result.
+ * @returns {Object} execFile options carrying an augmented `PATH` env (caller `extra.env` preserved).
+ */
+export function lmsExecOptions(extra = {}) {
+    // Merge the caller's env (if any) over process.env, then derive + augment PATH from THAT merged env,
+    // so a caller-supplied `extra.env` (and its own PATH) is preserved rather than clobbered.
+    const baseEnv = {...process.env, ...(extra.env || {})},
+          sep     = process.platform === 'win32' ? ';' : ':',
+          curr    = baseEnv.PATH || '',
+          PATH    = curr.split(sep).includes(LMS_DEFAULT_BIN_DIR)
+              ? curr
+              : (curr ? `${curr}${sep}${LMS_DEFAULT_BIN_DIR}` : LMS_DEFAULT_BIN_DIR);
+
+    return {...extra, env: {...baseEnv, PATH}};
+}
+
+/**
+ * @summary Clears provider-discovery caches for deterministic tests and explicit diagnostics.
+ * @returns {void}
+ */
+export function clearProviderDiscoveryProbeCache() {
+    providerDiscoveryCache.clear();
+    providerDiscoveryForceInflight.clear();
+}
+
+/**
+ * @summary Validates the requested provider-discovery freshness contract.
+ * @param {Object} options
+ * @param {String} options.freshness Either `force` or `routine`.
+ * @param {Number} [options.cacheTtlMs] Routine-cache freshness window.
+ * @param {String} options.caller Caller name for fail-loud errors.
+ * @returns {void}
+ */
+export function assertProviderDiscoveryFreshness({freshness, cacheTtlMs, caller}) {
+    if (![PROVIDER_DISCOVERY_FORCE, PROVIDER_DISCOVERY_ROUTINE].includes(freshness)) {
+        throw new TypeError(`${caller}: freshness must be '${PROVIDER_DISCOVERY_FORCE}' or '${PROVIDER_DISCOVERY_ROUTINE}'`);
+    }
+    if (freshness === PROVIDER_DISCOVERY_ROUTINE && (!Neo.isNumber(cacheTtlMs) || cacheTtlMs < 0)) {
+        throw new TypeError(`${caller}: cacheTtlMs must be a non-negative number for routine provider discovery`);
+    }
+}
+
+/**
+ * @summary Runs one provider-discovery probe with routine TTL caching or force-fresh coalescing.
+ * @param {Object} options
+ * @param {String} options.key Stable probe identity.
+ * @param {String} options.freshness Either `force` or `routine`.
+ * @param {Number} [options.cacheTtlMs] Routine-cache freshness window.
+ * @param {String} options.caller Caller name for fail-loud errors.
+ * @param {Function} options.runProbe Probe executor.
+ * @returns {Promise<*>}
+ */
+export async function runProviderDiscoveryProbe({
+    key,
+    freshness = PROVIDER_DISCOVERY_FORCE,
+    cacheTtlMs,
+    caller,
+    runProbe
+}) {
+    assertProviderDiscoveryFreshness({freshness, cacheTtlMs, caller});
+
+    if (freshness === PROVIDER_DISCOVERY_ROUTINE) {
+        const cached = providerDiscoveryCache.get(key);
+
+        if (cached?.promise) return cached.promise;
+        if (cached && Date.now() <= cached.expiresAt) return cached.value;
+
+        const promise = Promise.resolve()
+            .then(runProbe)
+            .then(value => {
+                providerDiscoveryCache.set(key, {value, expiresAt: Date.now() + cacheTtlMs});
+                return value;
+            })
+            .catch(error => {
+                if (providerDiscoveryCache.get(key)?.promise === promise) providerDiscoveryCache.delete(key);
+                throw error;
+            });
+
+        providerDiscoveryCache.set(key, {promise});
+        return promise;
+    }
+
+    const forceKey = `${PROVIDER_DISCOVERY_FORCE}:${key}`;
+    if (providerDiscoveryForceInflight.has(forceKey)) return providerDiscoveryForceInflight.get(forceKey);
+
+    const promise = Promise.resolve()
+        .then(runProbe)
+        .finally(() => providerDiscoveryForceInflight.delete(forceKey));
+
+    providerDiscoveryForceInflight.set(forceKey, promise);
+    return promise;
+}
+
+/**
+ * @summary Extracts model identifiers from an OpenAI-compatible `/v1/models` payload.
+ *
+ * LM Studio, MLX, vLLM, and llama.cpp-compatible servers all expose the OpenAI
+ * `data: [{id}]` shape for this endpoint. The extra `model` / `name` fallbacks
+ * keep the readiness probe tolerant of local-server variants without changing the
+ * public contract.
+ *
+ * @param {Object} payload Parsed `/v1/models` response.
+ * @returns {String[]}
+ */
+export function getOpenAiCompatibleModelIds(payload) {
+    return Array.isArray(payload?.data)
+        ? payload.data.map(item => item?.id || item?.model || item?.name).filter(Boolean)
+        : [];
+}
+
+/**
+ * @summary Formats a non-OK fetch response's status and optional truncated body text.
+ * @param {Response} response Fetch response object.
+ * @param {Number} [maxBodyChars] Optional maximum body characters to include.
+ * @returns {Promise<String>}
+ */
+export async function formatHttpErrorStatus(response, maxBodyChars) {
+    const text = typeof response.text === 'function' ? await response.text() : '',
+          body = maxBodyChars ? text.slice(0, maxBodyChars) : text;
+
+    return `HTTP ${response.status}${body ? ` - ${body}` : ''}`;
+}
+
+/**
+ * @summary Validates a fetch Response's HTTP status and parses its JSON body.
+ * @param {Response} response Fetch response object.
+ * @param {Object} options
+ * @param {String} options.failureLabel Error message prefix when `!response.ok`.
+ * @param {Boolean} [options.attachStatus=false] Attach HTTP `status` onto the thrown Error.
+ * @param {Boolean} [options.optionalJson=false] Return `null` on empty/invalid JSON while propagating `text()` rejections.
+ * @returns {Promise<*>}
+ */
+export async function readValidatedHttpJson(response, {failureLabel, attachStatus = false, optionalJson = false}) {
+    if (!response.ok) {
+        const error = new Error(`${failureLabel}: ${await formatHttpErrorStatus(response)}`);
+
+        if (attachStatus) error.status = response.status;
+        throw error;
+    }
+
+    if (!optionalJson) return response.json();
+
+    const hasText = typeof response.text === 'function',
+          text    = hasText ? await response.text() : null;
+
+    try {
+        if (hasText) return text.trim() ? JSON.parse(text) : null;
+        return typeof response.json === 'function' ? await response.json() : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * @summary Clones a map of named residency tracking arrays, optionally projecting each item.
+ * @param {Object<String, Array>} lists Named tracking arrays.
+ * @param {Function} [mapItem=item => item] Per-element projection function.
+ * @returns {Object<String, Array>}
+ */
+export function cloneResidencyLists(lists, mapItem = item => item) {
+    return Object.fromEntries(Object.entries(lists).map(([key, items]) => [key, items.map(mapItem)]));
+}
+
+/**
+ * @summary Extracts optional child-process settlement metadata (`code`, `signal`, `killed`) from an error.
+ * @param {*} error Error or failure value.
+ * @returns {Object}
+ */
+export function extractCliErrorMetadata(error) {
+    if (!error || typeof error !== 'object') return {};
+
+    return {
+        ...(error.code === undefined ? {} : {code: error.code}),
+        ...(error.signal === undefined ? {} : {signal: error.signal}),
+        ...(error.killed === undefined ? {} : {killed: error.killed === true})
+    };
+}
+
+/**
+ * @summary Normalizes an LMS CLI error or message into a bounded, home-redacted diagnostic string.
+ * @param {*} error Error or message value.
+ * @param {Object} [options]
+ * @param {String} [options.fallback='unknown LM Studio load failure'] Fallback text when empty.
+ * @param {Boolean} [options.redactImperatives=false] Scrub `lms load`/`lms unload`/`operator action` phrasing.
+ * @returns {String}
+ */
+export function sanitizeLmsFailureMessage(error, {
+    fallback          = 'unknown LM Studio load failure',
+    redactImperatives = false
+} = {}) {
+    let text = String(error?.message || error || fallback).replaceAll(os.homedir(), '~');
+
+    if (redactImperatives) {
+        text = text
+            .replace(/\blms\s+(unload|load)\b/gi, 'LM Studio $1')
+            .replace(/\boperator action\b/gi, 'automated heal');
+    }
+
+    return text.replace(/\s+/g, ' ').trim().slice(0, LMS_LOAD_FAILURE_MESSAGE_MAX_CHARS);
+}
+
+/**
+ * @summary Wraps an LMS CLI child failure without discarding settlement metadata.
+ * @param {String} operation Human-readable CLI operation.
+ * @param {Error} cause Raw execFile error.
+ * @param {String} [stderr] Captured standard error.
+ * @returns {Error}
+ */
+export function createLmsCliError(operation, cause, stderr = '') {
+    const details = [
+        formatErrorMessage(cause),
+        ...(cause?.killed !== undefined ? [`killed=${cause.killed === true}`] : []),
+        ...(cause?.signal ? [`signal=${cause.signal}`] : []),
+        ...(stderr ? [`stderr=${stderr.trim()}`] : [])
+    ];
+
+    return Object.assign(new Error(`${operation} failed: ${details.join('; ')}`, {cause}), {
+        code  : cause?.code,
+        killed: cause?.killed === true,
+        signal: cause?.signal
+    });
+}
+
+/**
+ * @summary Executes an `lms` CLI subcommand with bounded timeout, SIGKILL settlement, and optional abort support.
+ * @param {Object} options
+ * @param {String[]} options.args CLI arguments passed to `lms`.
+ * @param {String} options.operation Diagnostic label for failure wrapping.
+ * @param {Number} options.timeoutMs Bounded child lifetime in milliseconds.
+ * @param {Function} [options.execFileFn=execFile] Child-process seam for tests.
+ * @param {AbortSignal} [options.signal] Optional caller-owned abort signal.
+ * @param {String} [options.abortMessage] Optional fallback error message when aborted without an Error reason.
+ * @returns {Promise<{stdout: String, stderr: String}>}
+ */
+export function execLmsCli({args, operation, timeoutMs, execFileFn = execFile, signal, abortMessage}) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            return reject(signal.reason instanceof Error ? signal.reason : Object.assign(
+                new Error(abortMessage || `${operation} aborted`),
+                {name: 'AbortError', code: 'ABORT_ERR'}
+            ));
+        }
+
+        execFileFn('lms', args, lmsExecOptions({
+            timeout   : timeoutMs,
+            killSignal: 'SIGKILL',
+            ...(signal ? {signal} : {})
+        }), (error, stdout = '', stderr = '') => {
+            if (!error) return resolve({stdout, stderr});
+
+            const isCallerAbort = signal?.aborted && (
+                error === signal.reason ||
+                error?.cause === signal.reason ||
+                error?.name === 'AbortError' ||
+                error?.code === 'ABORT_ERR'
+            );
+
+            reject(isCallerAbort
+                ? (signal.reason instanceof Error ? signal.reason : error)
+                : createLmsCliError(operation, error, stderr));
+        });
+    });
+}
+
+/**
+ * @summary Runs a bounded 1-based verification poll until `step(attempt)` returns `{done: true, value}`.
+ * @param {Object} options
+ * @param {Number} options.attempts Maximum poll attempts.
+ * @param {Number} options.delayMs Delay in milliseconds between attempts.
+ * @param {Function} options.step Async verification step.
+ * @returns {Promise<Object>}
+ */
+export async function pollUntilReady({attempts, delayMs, step}) {
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        const outcome = await step(attempt);
+
+        if (outcome?.done) return outcome;
+        if (attempt < attempts) await sleep(delayMs);
+    }
+
+    return {done: false};
+}
+
+/**
+ * @summary Retries an async probe up to `attempts` times with a fixed `delayMs` pause between failures.
+ * @param {Object} options
+ * @param {Number} options.attempts Maximum attempt count.
+ * @param {Number} options.delayMs Delay in milliseconds between failed attempts.
+ * @param {String} options.failurePrefix Error prefix when all attempts fail.
+ * @param {Function} options.run Async probe body.
+ * @returns {Promise<{attempt: Number, value: *}>}
+ */
+export async function retryProbe({attempts, delayMs, failurePrefix, run}) {
+    let lastError;
+
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        try {
+            return {attempt, value: await run(attempt)};
+        } catch (error) {
+            lastError = error;
+            if (attempt < attempts) await sleep(delayMs);
+        }
+    }
+
+    throw new Error(`${failurePrefix}: ${formatErrorMessage(lastError)}`);
+}
+
+/**
+ * @summary Refuses a privileged provider mutation when the live recovery-authority oracle is no longer held.
+ * @param {Function|null} isAuthorityHeld Optional authority oracle; non-functions pass without refusal.
+ * @param {String} message Fail-loud error message.
+ * @returns {void}
+ */
+export function assertRuntimeAuthorityHeld(isAuthorityHeld, message) {
+    if (typeof isAuthorityHeld === 'function' && isAuthorityHeld() !== true) {
+        throw Object.assign(new Error(message), {reason: 'runtime-authority-lost'});
+    }
+}
+
+/**
+ * @summary Refuses a provider mutation when live demand admission has closed, attaching partial/uncertain disposition evidence.
+ * @param {Object} options
+ * @param {Function|null} options.isAuthorityHeld Optional live recovery-authority oracle.
+ * @param {Function|null} options.isEffectStillAdmitted Optional demand-admission oracle.
+ * @param {String} options.actionLabel Human-readable action description for refusal messages.
+ * @param {String} options.provider Provider key (`'openAiCompatible'` or `'ollama'`).
+ * @param {Number} options.priorEffectCount Confirmed provider effects already applied in this pass.
+ * @param {Number} options.priorFailureCount Failed attempts already recorded in this pass.
+ * @param {*} options.refusedModel Refused model id or role envelope.
+ * @param {Function} options.buildResidencyFields Lazy factory for provider-specific residency lists.
+ * @returns {void}
+ */
+export function assertRuntimeEffectAdmitted({
+    isAuthorityHeld,
+    isEffectStillAdmitted,
+    actionLabel,
+    provider,
+    priorEffectCount,
+    priorFailureCount,
+    refusedModel,
+    buildResidencyFields
+}) {
+    assertRuntimeAuthorityHeld(isAuthorityHeld, `Authority moved before ${actionLabel}; refusing.`);
+    if (typeof isEffectStillAdmitted !== 'function' || isEffectStillAdmitted() === true) return;
+
+    const priorProviderEffect   = priorEffectCount > 0,
+          priorAttemptUncertain = !priorProviderEffect && priorFailureCount > 0,
+          error                 = new Error(`Provider demand changed before ${actionLabel}; refusing.`);
+
+    error.reason = priorProviderEffect
+        ? 'runtime-effect-partially-applied'
+        : priorAttemptUncertain
+            ? 'runtime-effect-disposition-uncertain'
+            : 'runtime-effect-not-admitted';
+
+    if (priorProviderEffect || priorAttemptUncertain) {
+        error.effectDisposition = priorProviderEffect ? 'partial' : 'uncertain';
+        error.providerResidency = {
+            action   : 'warm-provider',
+            provider,
+            ready    : false,
+            admission: priorProviderEffect ? 'refused-after-partial' : 'refused-after-uncertain-attempt',
+            refusedModel,
+            ...buildResidencyFields()
+        };
+    }
+
+    throw error;
+}
+
+/**
+ * @summary Returns true when an error represents a runtime authority or effect-admission refusal.
+ * @param {*} error Thrown error.
+ * @param {Object} [options]
+ * @param {Boolean} [options.includeAuthority=true] Whether `runtime-authority-*` reasons count as admission terminals.
+ * @returns {Boolean}
+ */
+export function isRuntimeAdmissionError(error, {includeAuthority = true} = {}) {
+    const reason = error?.reason;
+
+    return typeof reason === 'string' &&
+        (reason.startsWith('runtime-effect-') || (includeAuthority && reason.startsWith('runtime-authority-')));
+}
+
+/**
+ * @summary Converts CLI/API numeric fields into finite numbers when possible.
+ * @param {*} value Candidate numeric value.
+ * @returns {Number|undefined}
+ * @private
+ */
+function toFiniteNumber(value) {
+    if (Neo.isNumber(value)) return value;
+    if (typeof value !== 'string' || value.trim() === '') return undefined;
+
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/**
+ * @summary Recognizes LM Studio's identifier-collision refusal.
+ *
+ * `lms load` refuses with `A model with identifier <id> already exists.` when an instance under
+ * that identifier is already resident. `loadLmsModel()` rejects every CLI failure uniformly, so
+ * without this predicate the collision is indistinguishable from a real load failure — the ensure
+ * verify stays unsatisfied and the supervisor retries forever (once measured: twelve cycles in six minutes).
+ *
+ * **A collision is not a failure.** It reports that the desired end state may already hold, which
+ * is a question about the resident instance's *shape*, not about the load. Callers answer it by
+ * re-probing and classifying rather than by retrying the load.
+ *
+ * Matched case-insensitively against the composed message because `createLmsCliError()` folds
+ * stderr into it; matching the identifier is deliberately avoided, since the id is caller-supplied
+ * and a substring match on it would admit unrelated failures that happen to quote the model name.
+ *
+ * @param {Error|Object} error Rejection from `loadLmsModel()` or an injected loader.
+ * @returns {Boolean}
+ */
+export function isLmsIdentifierCollision(error) {
+    return /model with identifier .* already exists/i.test(String(error?.message || ''));
+}
+
+/**
+ * @summary Reads the first finite numeric value from a row using tolerant field aliases.
+ * @param {Object} row Parsed LM Studio `lms ps --json` row.
+ * @param {String[]} keys Candidate field names.
+ * @param {Object} [options]
+ * @param {Boolean} [options.strict=false] Reject invalid, non-positive, or conflicting alias values.
+ * @param {String} [options.fieldName='numeric metadata'] Diagnostic field label.
+ * @returns {Number|undefined}
+ * @private
+ */
+function readNumericField(row, keys, {strict = false, fieldName = 'numeric metadata'} = {}) {
+    const observed = [];
+
+    for (const key of keys) {
+        if (!Object.hasOwn(row || {}, key) || row[key] == null || row[key] === '') continue;
+
+        const value = toFiniteNumber(row[key]);
+
+        if (value === undefined || (strict && (!Number.isInteger(value) || value <= 0))) {
+            assertRequired(!strict, `lms ps --json returned invalid ${fieldName}`);
+            continue;
+        }
+
+        observed.push(value);
+    }
+
+    assertRequired(!(strict && new Set(observed).size > 1), `lms ps --json returned conflicting ${fieldName}`);
+    return observed[0];
+}
+
+/**
+ * @summary Classifies one configured model from a trustworthy `lms ps` snapshot.
+ *
+ * `missing` is positive non-residency evidence and permits an additive load. `unknown` is never
+ * mutation authority. LM Studio legitimately reports `parallel:null` for embedding residents, so
+ * an unobservable parallel remains readiness-compatible while numeric mismatches stay report-only.
+ *
+ * @param {Object} options
+ * @param {Object[]} options.loadedModels Normalized loaded-model rows.
+ * @param {String} options.model Exact configured LM Studio identifier.
+ * @param {Object} [options.contextLengths] Required context map.
+ * @param {Object} [options.parallels] Required parallel map.
+ * @returns {Object} Classified observation.
+ */
+export function classifyLmsLoadedModelObservation({
+    loadedModels,
+    model,
+    contextLengths = {},
+    parallels      = {}
+}) {
+    const exactRows = (Array.isArray(loadedModels) ? loadedModels : []).filter(item => item?.id === model);
+
+    if (exactRows.length === 0) return {status: 'missing', model};
+    if (exactRows.length !== 1) return {status: 'unknown', model, reason: 'conflicting-exact-rows'};
+
+    const observed         = exactRows[0],
+          requiredContext  = contextLengths?.[model],
+          requiredParallel = parallels?.[model],
+          hasContextGate   = Neo.isNumber(requiredContext),
+          hasParallelGate  = Neo.isNumber(requiredParallel);
+
+    if (hasContextGate && !Neo.isNumber(observed.contextLength)) {
+        return {status: 'unknown', model, observed, reason: 'context-metadata-unknown'};
+    }
+
+    const contextGap  = hasContextGate && observed.contextLength < requiredContext,
+          parallelGap = hasParallelGate && Neo.isNumber(observed.parallel) && observed.parallel !== requiredParallel;
+
+    if (contextGap || parallelGap) {
+        return {
+            status               : 'mismatch',
+            model,
+            observed,
+            contextLength        : observed.contextLength,
+            requiredContextLength: hasContextGate ? requiredContext : undefined,
+            parallel             : observed.parallel,
+            requiredParallel     : hasParallelGate ? requiredParallel : undefined
+        };
+    }
+
+    return {status: 'sufficient', model, observed};
+}
+
+/**
+ * @summary Extracts loaded LM Studio model metadata from `lms ps --json`.
+ *
+ * LM Studio CLI output has evolved across versions, so this normalizer accepts
+ * common array/object envelopes and field aliases while preserving only the
+ * readiness facts Neo needs: model id, loaded context length, and parallel slots.
+ *
+ * @param {Object[]|Object} payload Parsed JSON payload from `lms ps --json`.
+ * @param {Object} [options]
+ * @param {Boolean} [options.strict=false] Reject invalid envelopes, rows, and duplicate exact ids.
+ * @returns {Object[]}
+ */
+export function getLmsLoadedModels(payload, {strict = false} = {}) {
+    const rows = [payload, payload?.models, payload?.data, payload?.loadedModels].find(Array.isArray) ?? null;
+
+    if (!rows) {
+        assertRequired(!strict, 'lms ps --json returned an invalid loaded-model envelope');
+        return [];
+    }
+
+    const models = [],
+          seen   = new Set();
+
+    for (const row of rows) {
+        const identifiers = ['id', 'identifier', 'model', 'name']
+                  .filter(key => Object.hasOwn(row || {}, key) && row[key] != null && row[key] !== '')
+                  .map(key => row[key]),
+              id          = identifiers[0] || (!strict ? row?.path || row?.modelKey : undefined);
+
+        assertRequired(
+            !strict || (identifiers.every(value => typeof value === 'string' && value.trim() !== '') && new Set(identifiers).size <= 1),
+            'lms ps --json returned conflicting or invalid loaded-model identifiers'
+        );
+        if (!id || (strict && (typeof id !== 'string' || id.trim() === ''))) {
+            assertRequired(!strict, 'lms ps --json returned a loaded-model row without an identifier');
+            continue;
+        }
+        if (seen.has(id)) {
+            assertRequired(!strict, `lms ps --json returned conflicting rows for '${id}'`);
+            continue;
+        }
+
+        seen.add(id);
+        const model = {
+            id,
+            contextLength: readNumericField(row, LMS_CONTEXT_LENGTH_KEYS, {strict, fieldName: `context metadata for '${id}'`}),
+            parallel     : readNumericField(row, LMS_PARALLEL_KEYS, {strict, fieldName: `parallel metadata for '${id}'`})
+        };
+
+        for (const key of LMS_PASSTHROUGH_KEYS) {
+            if (row?.[key] !== undefined) model[key] = row[key];
+        }
+
+        models.push(model);
+    }
+
+    return models;
+}
+
+/**
+ * @summary Normalizes Ollama running-model entries (strings or `/api/ps` objects) into deduplicated `{id, contextLength}` rows.
+ * @param {Array<String|Object>} items Raw model ids or `/api/ps` model entries.
+ * @param {Object} [options]
+ * @param {Boolean} [options.preferId=false] Prefer `.id` over `.name`/`.model` and accept bare strings.
+ * @returns {Object[]}
+ */
+export function normalizeOllamaModelRows(items, {preferId = false} = {}) {
+    if (!Array.isArray(items)) return [];
+
+    const map = new Map();
+
+    for (const item of items) {
+        if (preferId && typeof item === 'string') {
+            if (item) map.set(item, {id: item, contextLength: undefined});
+            continue;
+        }
+
+        const id = preferId ? (item?.id || item?.name || item?.model) : (item?.name || item?.model || item?.id);
+        if (!id || (!preferId && map.has(id))) continue;
+
+        const contextLength = preferId && Neo.isNumber(item.contextLength)
+            ? item.contextLength
+            : (Neo.isNumber(item?.context_length) ? item.context_length : undefined);
+
+        map.set(id, {id, contextLength});
+    }
+
+    return [...map.values()];
+}
+
+/**
+ * @summary Extracts currently loaded model identifiers from an Ollama `/api/ps` payload.
+ *
+ * Native Ollama exposes currently resident models as `models: [{name, model}]`.
+ * `id` is accepted as a tolerance seam for compatible local-server variants, but
+ * the returned list still represents observed residency, not a config default.
+ *
+ * @param {Object} payload Parsed `/api/ps` response.
+ * @returns {String[]}
+ */
+export function getOllamaRunningModelIds(payload) {
+    return getOllamaRunningModels(payload).map(item => item.id);
+}
+
+/**
+ * @summary Extracts resident native Ollama model metadata from `/api/ps`.
+ *
+ * Ollama reports the loaded context as `context_length` per running model. The
+ * readiness layer preserves it so a model that is merely resident at the default
+ * 4K-ish context window cannot satisfy Neo's configured local-model context cap.
+ *
+ * @param {Object} payload Parsed `/api/ps` response.
+ * @returns {Object[]}
+ */
+export function getOllamaRunningModels(payload) {
+    return normalizeOllamaModelRows(payload?.models);
+}
+
+/**
+ * @summary Extracts the selected LM Studio runtime rows from `lms runtime ls` output.
+ *
+ * The CLI exposes no JSON mode, so these rows are deliberately opaque evidence rather than a parsed
+ * runtime schema. Whitespace is normalized to keep the fingerprint stable while the full selected
+ * row remains operator-readable. An empty array means the vendor surface was readable but did not
+ * expose a selected runtime.
+ *
+ * @param {String} output Human-readable `lms runtime ls` output.
+ * @returns {String[]} Selected runtime rows, sorted for stable fingerprinting.
+ */
+export function getLmsSelectedRuntimeRows(output) {
+    assertRequired(Neo.isString(output), 'getLmsSelectedRuntimeRows: output must be a string');
+
+    return output
+        .split(/\r?\n/)
+        .map(line => line.trim().replace(/\s+/g, ' '))
+        .filter(line => line.includes('✓'))
+        .sort()
+}
+
+/**
+ * @summary Builds a canonical JSON key over model/context/parallel shape fields plus optional coordinates.
+ * @param {Object} [shape={}] Shape fields (`host`, `model`, `identifier`, `contextLength`, `parallel`).
+ * @returns {String}
+ */
+export function buildLmsShapeKey({host, model, identifier, contextLength, parallel} = {}) {
+    return JSON.stringify({
+        ...(host === undefined ? {} : {host}),
+        model        : model || null,
+        ...(identifier === undefined ? {} : {identifier}),
+        contextLength: Neo.isNumber(contextLength) ? contextLength : null,
+        parallel     : Neo.isNumber(parallel) ? parallel : null
+    });
+}
+
+/**
+ * @summary Sanitizes CLI failure text so replacement diagnostics never emit `lms load` or `lms unload`
+ * imperatives addressed to an operator.
+ * @param {*} message Raw failure message or Error.
+ * @returns {String}
+ */
+export function sanitizeLmsReplacementMessage(message) {
+    return sanitizeLmsFailureMessage(message, {
+        fallback         : 'unknown LM Studio replacement failure',
+        redactImperatives: true
+    });
+}
+
+/**
+ * @summary Persists per-role consecutive replacement-failure counts so anti-thrash survives restarts.
+ *
+ * Missing state files resolve to `0` failures. Each failed replacement increments the role counter;
+ * once `count >= maxFailures`, further `unload` / `load` mutations for that role and target shape are
+ * suppressed (`heal-exhausted`) until a successful `replaced` resets the counter to `0`.
+ *
+ * @param {Object} [options]
+ * @param {String|null} [options.statePath=null] Optional JSON persistence path; `null` keeps state in memory.
+ * @param {Number} [options.maxFailures=3] Consecutive failed-replacement ceiling per role.
+ * @param {Function} [options.now=Date.now] Clock seam.
+ * @returns {{getEntry: Function, getCount: Function, isExhausted: Function, recordFailure: Function, recordReplaced: Function, snapshot: Function}}
+ */
+export function createLmsReplacementFailureStore({
+    statePath = null,
+    maxFailures = 3,
+    now = Date.now
+} = {}) {
+    assertPositiveNumber(maxFailures, 'createLmsReplacementFailureStore: maxFailures must be a positive number');
+
+    let   memoryRoles = {};
+    const strOrNull   = value => typeof value === 'string' ? value : null,
+          readRoles   = () => {
+              if (!statePath) return memoryRoles;
+
+              try {
+                  const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+
+                  return parsed?.roles && typeof parsed.roles === 'object' ? {...parsed.roles} : {};
+              } catch {
+                  return {};
+              }
+          },
+          writeRoles  = roles => {
+              if (!statePath) {
+                  memoryRoles = {...roles};
+                  return;
+              }
+              writeFileAtomicSync(statePath, JSON.stringify({schemaVersion: 1, roles}, null, 2), {mode: 0o644});
+          },
+          normalizeEntry = (roleKey, raw) => {
+              const count = Number.isInteger(raw?.count) && raw.count > 0 ? raw.count : 0;
+
+              return {
+                  role          : roleKey,
+                  count,
+                  maxFailures,
+                  exhausted     : count >= maxFailures,
+                  targetShapeKey: strOrNull(raw?.targetShapeKey),
+                  model         : strOrNull(raw?.model),
+                  unloadedModel : strOrNull(raw?.unloadedModel),
+                  lastError     : strOrNull(raw?.lastError),
+                  updatedAt     : Number.isFinite(raw?.updatedAt) ? raw.updatedAt : null
+              };
+          };
+
+    return {
+        getEntry(roleKey) {
+            return normalizeEntry(roleKey, readRoles()[roleKey]);
+        },
+
+        getCount(roleKey) {
+            return this.getEntry(roleKey).count;
+        },
+
+        isExhausted(roleKey, targetShape = null) {
+            const entry = this.getEntry(roleKey);
+
+            return entry.count >= maxFailures &&
+                !(targetShape && entry.targetShapeKey && buildLmsShapeKey(targetShape) !== entry.targetShapeKey);
+        },
+
+        recordFailure(roleKey, {model = null, unloadedModel = null, targetShape = null, error = null} = {}) {
+            const roles          = readRoles(),
+                  prior          = normalizeEntry(roleKey, roles[roleKey]),
+                  nextShapeKey   = targetShape ? buildLmsShapeKey(targetShape) : prior.targetShapeKey,
+                  sameGeneration = !prior.targetShapeKey || !nextShapeKey || prior.targetShapeKey === nextShapeKey,
+                  nextRaw        = {
+                      role          : roleKey,
+                      count         : (sameGeneration ? prior.count : 0) + 1,
+                      targetShapeKey: nextShapeKey,
+                      model         : model || prior.model,
+                      unloadedModel : unloadedModel || prior.unloadedModel,
+                      lastError     : sanitizeLmsReplacementMessage(error),
+                      updatedAt     : now()
+                  };
+
+            roles[roleKey] = nextRaw;
+            writeRoles(roles);
+
+            return normalizeEntry(roleKey, nextRaw);
+        },
+
+        recordReplaced(roleKey) {
+            const roles = readRoles();
+
+            if (Object.hasOwn(roles, roleKey)) {
+                delete roles[roleKey];
+                writeRoles(roles);
+            }
+
+            return normalizeEntry(roleKey, null);
+        },
+
+        snapshot() {
+            return Object.fromEntries(
+                Object.entries(readRoles()).map(([roleKey, raw]) => [roleKey, normalizeEntry(roleKey, raw)])
+            );
+        }
+    };
+}
+
+/**
+ * @summary Normalizes diagnosed wrong-resident observations to `{configuredModel -> observedModel}` for
+ * foreign-resident eviction.
+ *
+ * Same-identifier shape mismatches (`observedModel === configuredModel`) are assessed directly from
+ * `lms ps --json`, so this map retains only diagnosed foreign identifiers proven to answer a configured
+ * role's requests.
+ *
+ * @param {Array<Object>|Object|null} [diagnosedWrongResidents=null]
+ * @returns {Map<String, String>}
+ */
+export function normalizeDiagnosedForeignByModel(diagnosedWrongResidents = null) {
+    const map = new Map();
+
+    if (!diagnosedWrongResidents || typeof diagnosedWrongResidents !== 'object') return map;
+
+    const pairs = Array.isArray(diagnosedWrongResidents)
+        ? diagnosedWrongResidents.map(entry => [entry?.configuredModel, entry?.observedModel])
+        : Object.entries(diagnosedWrongResidents);
+
+    for (const [configuredModel, observedModel] of pairs) {
+        const cleanConfigured = typeof configuredModel === 'string' ? configuredModel.trim() : '',
+              cleanObserved   = typeof observedModel === 'string' ? observedModel.trim() : '';
+
+        if (cleanConfigured && cleanObserved && cleanObserved !== cleanConfigured && !map.has(cleanConfigured)) {
+            map.set(cleanConfigured, cleanObserved);
+        }
+    }
+
+    return map;
+}
+
+/**
+ * @summary Formats LM Studio context/parallel shape descriptors with optional fallback labels.
+ * @param {Number|undefined} contextLength Context window in tokens.
+ * @param {Number|undefined} parallel Parallel slot count.
+ * @param {Object} [options]
+ * @param {String} [options.contextFallback] Fallback text when `contextLength` is absent.
+ * @param {Boolean} [options.includeParallel] Whether to include the parallel clause.
+ * @param {String} [options.parallelFallback] Fallback text when `parallel` is absent.
+ * @returns {String}
+ */
+export function formatLmsShape(contextLength, parallel, {
+    contextFallback,
+    includeParallel = Neo.isNumber(parallel),
+    parallelFallback
+} = {}) {
+    return [
+        ...(Neo.isNumber(contextLength) || contextFallback !== undefined ? [`context ${contextLength ?? contextFallback}`] : []),
+        ...(includeParallel ? [`parallel ${parallel ?? parallelFallback}`] : [])
+    ].join(', ');
+}
+
+/**
+ * @summary Formats non-imperative LM Studio replacement, failure, or heal-exhausted receipts.
+ * @param {'exhausted'|'failed'|'replaced'} kind Summary kind.
+ * @param {Object[]} [entries=[]] Replacement outcome entries.
+ * @returns {String}
+ */
+export function formatLmsReplacementSummary(kind, entries = []) {
+    return entries.map(entry => {
+        const roleTag = `role '${entry.role}'${entry.model ? ` ('${entry.model}')` : ''}`;
+
+        if (kind === 'exhausted') {
+            return `LM Studio resident heal exhausted for ${roleTag} ` +
+                `after ${entry.count}/${entry.maxFailures} failed replacement(s); ` +
+                `further unloads suppressed until a replacement succeeds` +
+                `${entry.lastError ? `. Last failure: ${entry.lastError}` : ''}`;
+        }
+        if (kind === 'failed') {
+            return `LM Studio resident replacement failed for ${roleTag} ` +
+                `(attempt ${entry.count}/${entry.maxFailures})${entry.lastError ? `: ${entry.lastError}` : ''}`;
+        }
+
+        const shape = formatLmsShape(entry.contextLength, entry.parallel),
+              was   = Neo.isNumber(entry.observedContextLength) || Neo.isNumber(entry.observedParallel)
+                  ? ` (was ${formatLmsShape(entry.observedContextLength, entry.observedParallel, {contextFallback: 'unknown'})})`
+                  : '';
+
+        return `LM Studio healed role '${entry.role}': unloaded '${entry.unloadedModel}'${was} and loaded '${entry.loadedModel}'${shape ? ` (${shape})` : ''}`;
+    }).join('; ');
+}
+
+/**
+ * @summary Builds the prioritized LM Studio operator diagnostic code and combined summary.
+ * @param {Object} options
+ * @param {Object|undefined} options.terminalCircuit Active terminal load-failure circuit state.
+ * @param {Object[]} options.exhaustedRoles Roles at or above the replacement failure cap.
+ * @param {Object[]} options.failedReplacements Failed replacement entries from this pass.
+ * @param {Object[]} options.replacedModels Completed replacement entries from this pass.
+ * @returns {{code: String, summary: String}|null}
+ */
+export function buildLmsOperatorDiagnostic({terminalCircuit, exhaustedRoles, failedReplacements, replacedModels}) {
+    const circuit = terminalCircuit
+              ? `LM Studio load circuit open for '${terminalCircuit.model}' after ${terminalCircuit.failureStreak} identical failures; ` +
+                  `selected runtimes=${terminalCircuit.runtime.selectedRows.join(', ') || 'unknown'}; ` +
+                  `resume via ${terminalCircuit.resumeVia}. Last failure: ${sanitizeLmsReplacementMessage(terminalCircuit.failure.message)}`
+              : '',
+          exhausted = exhaustedRoles.length ? formatLmsReplacementSummary('exhausted', exhaustedRoles) : '',
+          failed    = !exhausted && failedReplacements.length ? formatLmsReplacementSummary('failed', failedReplacements) : '',
+          replaced  = replacedModels.length ? formatLmsReplacementSummary('replaced', replacedModels) : '',
+          code      = [
+              [exhausted, 'LMS_HEAL_EXHAUSTED'],
+              [terminalCircuit, 'LMS_LOAD_FAILURE_CIRCUIT_OPEN'],
+              [failed, 'LMS_REPLACEMENT_FAILED'],
+              [replaced, 'LMS_RESIDENT_REPLACED']
+          ].find(([active]) => active)?.[1],
+          summary   = [circuit, exhausted, failed, replaced].filter(Boolean).join(' · ').slice(0, 1600);
+
+    return code && summary ? {code, summary} : null;
+}
+
+/**
+ * @summary Validates the required provider-readiness config shape without substituting defaults.
+ * @param {Object} readinessConfig `AiConfig.orchestrator.providerReadiness`.
+ * @returns {Object}
+ */
+export function assertProviderReadinessConfig(readinessConfig) {
+    assertRequired(
+        readinessConfig && typeof readinessConfig === 'object',
+        'AiConfig.orchestrator.providerReadiness is required; copy the providerReadiness block from ai/config.template.mjs or set its env-backed values in ai/config.mjs'
+    );
+
+    const missing = ['attempts', 'delayMs', 'timeoutMs', 'routineCacheTtlMs'].filter(key => typeof readinessConfig[key] !== 'number');
+    assertRequired(
+        missing.length === 0,
+        `AiConfig.orchestrator.providerReadiness.${missing.join('|')} must be configured as number(s); no code-level fallback is applied`
+    );
+
+    return readinessConfig;
 }
