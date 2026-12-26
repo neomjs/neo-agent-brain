@@ -1,8 +1,7 @@
 import fs                                      from 'fs/promises';
 import path                                    from 'path';
-import {UNKNOWN_PLANE_ID, isOpaquePlaneId}     from '../../../planeConfig.mjs';
 import {normalizeMailboxIdentityForComparison} from './mailboxReadStateClassifier.mjs';
-import {withAppendLock}                        from './walAppendLock.mjs';
+import * as walSegmentStore                    from './walSegmentStore.mjs';
 
 /**
  * @summary Durable JSONL write-ahead store for accepted A2A mailbox messages.
@@ -19,9 +18,36 @@ import {withAppendLock}                        from './walAppendLock.mjs';
  * @module ai/services/memory-core/helpers/messageWalStore
  */
 
-const MESSAGE_WAL_SEGMENT_RE    = /^message-wal-(\d{4}-\d{2}-\d{2})\.jsonl$/,
-    MESSAGE_WAL_GRAPH_MARKER_RE = /^message-wal-(\d{4}-\d{2}-\d{2})\.graph\.jsonl$/;
-const projectionStatsCache = new Map();
+const MESSAGE_WAL_SEGMENT_RE      = /^message-wal-(\d{4}-\d{2}-\d{2})\.jsonl$/,
+      MESSAGE_WAL_GRAPH_MARKER_RE = /^message-wal-(\d{4}-\d{2}-\d{2})\.graph\.jsonl$/,
+      // Graph markers remain the durable projected-id index even when a payload segment is
+      // temporarily missing or unreadable. Deriving the segment population from payload names alone
+      // made those ids vanish as false-healthy before the unreadable-candidate boundary could
+      // observe them.
+      MESSAGE_WAL_SEGMENT_PATTERNS  = [MESSAGE_WAL_SEGMENT_RE, MESSAGE_WAL_GRAPH_MARKER_RE],
+      projectionStatsCache          = new Map(),
+      reconciledMessageSegmentCache = new Map(),
+      isMessageId                   = id => typeof id === 'string' && id.startsWith('MESSAGE:'),
+      isVersion1MessageRecord       = record => record.graphProjectionVersion === 1,
+      MESSAGE_WAL_STORE             = {
+          cache             : reconciledMessageSegmentCache,
+          cacheScopes       : ['graph', 'embed'],
+          getRecordsFileName: getMessageWalRecordsFileName,
+          invalidIdMessage  : 'record.id must be a MESSAGE:* id',
+          isValidId         : isMessageId,
+          segmentPatterns   : MESSAGE_WAL_SEGMENT_PATTERNS
+      };
+
+/**
+ * @summary Names the `messageWal` config leaves missing from a config slice, and derives UTC-day
+ * segment keys (`getMessageWalSegmentKey`).
+ *
+ * Mirrors `memoryWal` stale-overlay diagnostics: local `config.mjs` files are materialized
+ * template copies, so a deployment whose overlay predates the message WAL drain leaves would
+ * otherwise fail later with a generic TypeError. Consumers call this before touching the leaves
+ * and fail loud with the exact missing keys plus the config-migration remediation.
+ */
+export {getMissingWalLeaves as getMissingMessageWalLeaves, getWalSegmentKey as getMessageWalSegmentKey} from './walSegmentStore.mjs';
 
 /**
  * @summary Normalizes the immutable sender/destination fact stored beside a graph marker.
@@ -107,33 +133,6 @@ function mergeProjectionMarkerFact(factsById, conflictIds, id, incoming, equalKn
 }
 
 /**
- * @summary Names the `messageWal` config leaves missing from a config slice.
- *
- * Mirrors `memoryWal` stale-overlay diagnostics: local `config.mjs` files are materialized
- * template copies, so a deployment whose overlay predates the message WAL drain leaves would
- * otherwise fail later with a generic TypeError. Consumers call this before touching the leaves
- * and fail loud with the exact missing keys plus the config-migration remediation.
- *
- * @param {Object|undefined} messageWal The resolved `messageWal` config slice.
- * @param {String[]} requiredLeaves Leaf names the caller is about to read.
- * @returns {String[]} Missing leaf names; empty when the slice satisfies the caller.
- */
-export function getMissingMessageWalLeaves(messageWal, requiredLeaves) {
-    if (!messageWal) return [...requiredLeaves];
-
-    return requiredLeaves.filter(leaf => messageWal[leaf] === undefined || messageWal[leaf] === null);
-}
-
-/**
- * @summary Derives the UTC-day segment key for a write timestamp.
- * @param {Date|Number} [now=new Date()] Clock source (epoch ms or Date).
- * @returns {String} `YYYY-MM-DD` UTC day key.
- */
-export function getMessageWalSegmentKey(now = new Date()) {
-    return new Date(now).toISOString().slice(0, 10);
-}
-
-/**
  * @summary Builds the message WAL records file name for a segment key.
  * @param {String} segmentKey `YYYY-MM-DD` day key.
  * @returns {String} JSONL records file name.
@@ -176,36 +175,18 @@ export function getMessageWalEmbedMarkersFileName(segmentKey) {
  *   `.catch(() => {})` off the awaited append return path when positive.
  * @returns {Promise<{filePath: String, segmentKey: String}>}
  */
-export async function appendWalMessage(record, {dir, planeId, now, lockOptions, retentionLimit} = {}) {
-    if (!dir) {
-        throw new TypeError('appendWalMessage: dir is required');
-    }
-    if (typeof record?.id !== 'string' || !record.id.startsWith('MESSAGE:')) {
-        throw new TypeError('appendWalMessage: record.id must be a MESSAGE:* id');
-    }
-    if (!isOpaquePlaneId(planeId)) {
-        throw new TypeError('appendWalMessage: planeId must be an opaque resolved plane identity');
-    }
+export async function appendWalMessage(record, options = {}) {
+    const result = await walSegmentStore.appendWalSegmentRecord('appendWalMessage', record, options, MESSAGE_WAL_STORE);
 
-    await fs.mkdir(dir, {recursive: true});
-
-    const segmentKey = getMessageWalSegmentKey(now ?? record.timestamp ?? new Date());
-    const filePath   = path.join(dir, getMessageWalRecordsFileName(segmentKey));
-    // Server provenance is LAST so a caller-owned record.planeId can never spoof the accepting plane.
-    const line = `${JSON.stringify({...record, segmentKey, planeId})}\n`;
-
-    await withAppendLock(filePath, () => fs.appendFile(filePath, line, 'utf8'), lockOptions);
-    deleteReconciledMessageSegmentCacheEntry(dir, segmentKey);
-
-    if (Number.isFinite(retentionLimit) && retentionLimit > 0) {
+    if (Number.isFinite(options.retentionLimit) && options.retentionLimit > 0) {
         pruneReconciledMessageWalSegments({
-            dir,
-            retentionLimit,
-            activeSegmentKey: segmentKey
+            dir             : options.dir,
+            retentionLimit  : options.retentionLimit,
+            activeSegmentKey: result.segmentKey
         }).catch(() => {});
     }
 
-    return {filePath, segmentKey};
+    return result;
 }
 
 /**
@@ -225,49 +206,30 @@ export async function appendWalMessage(record, {dir, planeId, now, lockOptions, 
  * @param {String} options.dir Message WAL directory.
  * @returns {Promise<String>} Written markers file path.
  */
-export async function appendMessageWalGraphProjectionMarker({
-    id,
-    segmentKey,
-    projectedAt,
-    mailboxRouting,
-    broadcastCohort
-}, {dir} = {}) {
-    if (!dir) {
-        throw new TypeError('appendMessageWalGraphProjectionMarker: dir is required');
-    }
-    if (typeof id !== 'string' || !id.startsWith('MESSAGE:') || typeof segmentKey !== 'string' || segmentKey.length === 0) {
-        throw new TypeError('appendMessageWalGraphProjectionMarker: id and segmentKey are required');
-    }
+export function appendMessageWalGraphProjectionMarker({id, segmentKey, projectedAt, mailboxRouting, broadcastCohort}, {dir} = {}) {
+    return walSegmentStore.appendWalMarkerEntry('appendMessageWalGraphProjectionMarker', {dir, id, segmentKey}, {
+        ...MESSAGE_WAL_STORE,
+        cacheScopes: 'graph',
+        getFileName: getMessageWalGraphMarkersFileName,
+        buildMarker: () => {
+            const normalizedMailboxRouting  = mailboxRouting === undefined ? undefined : normalizeMailboxRoutingMarker(mailboxRouting),
+                  normalizedBroadcastCohort = broadcastCohort === undefined ? undefined : normalizeBroadcastCohortMarker(broadcastCohort);
 
-    const normalizedMailboxRouting = mailboxRouting === undefined
-        ? undefined
-        : normalizeMailboxRoutingMarker(mailboxRouting);
-    const normalizedBroadcastCohort = broadcastCohort === undefined
-        ? undefined
-        : normalizeBroadcastCohortMarker(broadcastCohort);
+            if (mailboxRouting !== undefined && !normalizedMailboxRouting) {
+                throw new TypeError('appendMessageWalGraphProjectionMarker: mailboxRouting must be known with sentBy/to or legacy-unknown');
+            }
+            if (broadcastCohort !== undefined && !normalizedBroadcastCohort) {
+                throw new TypeError('appendMessageWalGraphProjectionMarker: broadcastCohort must be known with a non-negative integer count or legacy-unknown');
+            }
 
-    if (mailboxRouting !== undefined && !normalizedMailboxRouting) {
-        throw new TypeError('appendMessageWalGraphProjectionMarker: mailboxRouting must be known with sentBy/to or legacy-unknown');
-    }
-    if (broadcastCohort !== undefined && !normalizedBroadcastCohort) {
-        throw new TypeError('appendMessageWalGraphProjectionMarker: broadcastCohort must be known with a non-negative integer count or legacy-unknown');
-    }
-
-    await fs.mkdir(dir, {recursive: true});
-
-    const filePath = path.join(dir, getMessageWalGraphMarkersFileName(segmentKey));
-
-    const marker = {
-        id,
-        projectedAt: projectedAt ?? Date.now(),
-        ...(normalizedMailboxRouting ? {mailboxRouting: normalizedMailboxRouting} : {}),
-        ...(normalizedBroadcastCohort ? {broadcastCohort: normalizedBroadcastCohort} : {})
-    };
-
-    await fs.appendFile(filePath, `${JSON.stringify(marker)}\n`, 'utf8');
-    deleteReconciledMessageSegmentCacheEntry(dir, segmentKey);
-
-    return filePath;
+            return {
+                id,
+                projectedAt: projectedAt ?? Date.now(),
+                ...(normalizedMailboxRouting ? {mailboxRouting: normalizedMailboxRouting} : {}),
+                ...(normalizedBroadcastCohort ? {broadcastCohort: normalizedBroadcastCohort} : {})
+            };
+        }
+    });
 }
 
 /**
@@ -289,23 +251,13 @@ export async function appendMessageWalGraphProjectionMarker({
  * @param {String} options.dir Message WAL directory.
  * @returns {Promise<String>} Written markers file path.
  */
-export async function appendMessageWalEmbedMarker({id, segmentKey, embeddedAt, retracted}, {dir} = {}) {
-    if (!dir) {
-        throw new TypeError('appendMessageWalEmbedMarker: dir is required');
-    }
-    if (typeof id !== 'string' || !id.startsWith('MESSAGE:') || typeof segmentKey !== 'string' || segmentKey.length === 0) {
-        throw new TypeError('appendMessageWalEmbedMarker: id and segmentKey are required');
-    }
-
-    await fs.mkdir(dir, {recursive: true});
-
-    const filePath = path.join(dir, getMessageWalEmbedMarkersFileName(segmentKey)),
-          marker   = {id, embeddedAt: embeddedAt ?? Date.now(), ...(retracted ? {retracted: true} : {})};
-
-    await fs.appendFile(filePath, `${JSON.stringify(marker)}\n`, 'utf8');
-    embedReconciledMessageSegmentCache.delete(getReconciledMessageSegmentCacheKey(dir, segmentKey));
-
-    return filePath;
+export function appendMessageWalEmbedMarker({id, segmentKey, embeddedAt, retracted}, {dir} = {}) {
+    return walSegmentStore.appendWalMarkerEntry('appendMessageWalEmbedMarker', {dir, id, segmentKey}, {
+        ...MESSAGE_WAL_STORE,
+        cacheScopes: 'embed',
+        getFileName: getMessageWalEmbedMarkersFileName,
+        buildMarker: () => ({id, embeddedAt: embeddedAt ?? Date.now(), ...(retracted ? {retracted: true} : {})})
+    });
 }
 
 /**
@@ -393,49 +345,6 @@ export function toMessageEmbedRecord(record, segmentKey) {
 }
 
 /**
- * @summary Parses one JSONL file into entries, skipping corrupt/torn lines.
- * @param {String} filePath JSONL file path.
- * @returns {Promise<Object[]>}
- * @private
- */
-async function readJsonlEntries(filePath) {
-    let text;
-
-    try {
-        text = await fs.readFile(filePath, 'utf8');
-    } catch (e) {
-        if (e?.code === 'ENOENT') return [];
-        throw e;
-    }
-
-    const entries = [];
-
-    for (const line of text.split('\n')) {
-        if (!line.trim()) continue;
-        try {
-            entries.push(JSON.parse(line));
-        } catch (e) {
-            // Torn/corrupt line: skip. A partial append must not make other accepted
-            // message records unreadable.
-        }
-    }
-
-    return entries;
-}
-
-/**
- * @summary Surfaces absent or invalid historical provenance as the explicit read-side `unknown` sentinel.
- *
- * This is a read projection only; legacy files stay untouched. A valid stamped identity is returned
- * unchanged so drains and repair paths preserve the accepted-write evidence.
- * @param {Object} record Parsed message WAL record.
- * @returns {Object} Record with a usable `planeId` or `unknown`.
- */
-function surfaceWalPlaneProvenance(record) {
-    return isOpaquePlaneId(record?.planeId) ? record : {...record, planeId: UNKNOWN_PLANE_ID}
-}
-
-/**
  * @summary Builds a cacheable signature for graph-projection marker files.
  * @param {String} dir Message WAL directory.
  * @param {String[]} segmentKeys Segment keys newest first.
@@ -500,34 +409,6 @@ async function getPayloadSignaturesBySegment(dir, segmentKeys) {
 }
 
 /**
- * @summary Lists the union of accepted-payload and graph-marker segment keys newest first.
- *
- * Graph markers remain the durable projected-id index even when a payload segment is temporarily
- * missing or unreadable. Deriving this population from payload names alone made those ids vanish
- * as false-healthy before the unreadable-candidate boundary could observe them.
- *
- * @param {String} dir Message WAL directory.
- * @returns {Promise<String[]>}
- * @private
- */
-async function listMessageWalSegmentKeys(dir) {
-    let names;
-
-    try {
-        names = await fs.readdir(dir);
-    } catch (e) {
-        if (e?.code === 'ENOENT') return [];
-        throw e;
-    }
-
-    return names
-        .map(name => name.match(MESSAGE_WAL_SEGMENT_RE)?.[1] || name.match(MESSAGE_WAL_GRAPH_MARKER_RE)?.[1])
-        .filter(Boolean)
-        .filter((segmentKey, index, keys) => keys.indexOf(segmentKey) === index)
-        .sort((a, b) => b.localeCompare(a));
-}
-
-/**
  * @summary Reads message WAL records from newest segment to oldest, skipping corrupt lines.
  * @param {Object} options
  * @param {String} options.dir Message WAL directory.
@@ -540,9 +421,9 @@ export async function readWalMessages({dir} = {}) {
 
     const records = [];
 
-    for (const segmentKey of await listMessageWalSegmentKeys(dir)) {
-        records.push(...(await readJsonlEntries(path.join(dir, getMessageWalRecordsFileName(segmentKey))))
-            .map(surfaceWalPlaneProvenance));
+    for (const segmentKey of await walSegmentStore.listSegmentKeysByPatterns(dir, MESSAGE_WAL_SEGMENT_PATTERNS)) {
+        records.push(...(await walSegmentStore.readJsonlEntries(path.join(dir, getMessageWalRecordsFileName(segmentKey))))
+            .map(walSegmentStore.surfaceWalPlaneProvenance));
     }
 
     return records;
@@ -564,52 +445,51 @@ export async function getMessageWalGraphProjectionStats({dir} = {}) {
         throw new TypeError('getMessageWalGraphProjectionStats: dir is required');
     }
 
-    const segmentKeys               = await listMessageWalSegmentKeys(dir);
-    const markerStats               = await getGraphMarkerFileStats(dir, segmentKeys);
-    const payloadSignatureBySegment = await getPayloadSignaturesBySegment(dir, segmentKeys);
-    const signature                 = [
-        ...markerStats.map(item => item.signature),
-        ...[...payloadSignatureBySegment].map(([segmentKey, value]) => `payload:${segmentKey}:${value}`)
-    ].join('|');
-    const cached = projectionStatsCache.get(dir);
+    const segmentKeys               = await walSegmentStore.listSegmentKeysByPatterns(dir, MESSAGE_WAL_SEGMENT_PATTERNS),
+          markerStats               = await getGraphMarkerFileStats(dir, segmentKeys),
+          payloadSignatureBySegment = await getPayloadSignaturesBySegment(dir, segmentKeys),
+          signature                 = [
+              ...markerStats.map(item => item.signature),
+              ...[...payloadSignatureBySegment].map(([segmentKey, value]) => `payload:${segmentKey}:${value}`)
+          ].join('|'),
+          cached                    = projectionStatsCache.get(dir);
 
     if (cached?.signature === signature) {
         return cached.stats;
     }
 
-    const segmentById       = new Map(),
-        mailboxRoutingById  = new Map(),
-        broadcastCohortById = new Map(),
-        markerConflicts     = {
-            mailboxRoutingIds : new Set(),
-            broadcastCohortIds: new Set()
-        };
+    const segmentById         = new Map(),
+          mailboxRoutingById  = new Map(),
+          broadcastCohortById = new Map(),
+          markerConflicts     = {
+              mailboxRoutingIds : new Set(),
+              broadcastCohortIds: new Set()
+          };
 
     for (const {filePath, segmentKey} of markerStats) {
-        for (const entry of await readJsonlEntries(filePath)) {
-            const id            = entry?.id,
-                mailboxRouting  = normalizeMailboxRoutingMarker(entry?.mailboxRouting),
-                broadcastCohort = normalizeBroadcastCohortMarker(entry?.broadcastCohort);
+        for (const entry of await walSegmentStore.readJsonlEntries(filePath)) {
+            const id = entry?.id;
 
-            if (typeof id === 'string' && id.startsWith('MESSAGE:') && !segmentById.has(id)) {
+            if (!isMessageId(id)) continue;
+
+            if (!segmentById.has(id)) {
                 segmentById.set(id, segmentKey);
             }
-            if (typeof id === 'string' && id.startsWith('MESSAGE:')) {
-                mergeProjectionMarkerFact(
-                    mailboxRoutingById,
-                    markerConflicts.mailboxRoutingIds,
-                    id,
-                    mailboxRouting,
-                    (current, incoming) => current.sentBy === incoming.sentBy && current.to === incoming.to
-                );
-                mergeProjectionMarkerFact(
-                    broadcastCohortById,
-                    markerConflicts.broadcastCohortIds,
-                    id,
-                    broadcastCohort,
-                    (current, incoming) => current.intendedRecipientCount === incoming.intendedRecipientCount
-                );
-            }
+
+            mergeProjectionMarkerFact(
+                mailboxRoutingById,
+                markerConflicts.mailboxRoutingIds,
+                id,
+                normalizeMailboxRoutingMarker(entry?.mailboxRouting),
+                (current, incoming) => current.sentBy === incoming.sentBy && current.to === incoming.to
+            );
+            mergeProjectionMarkerFact(
+                broadcastCohortById,
+                markerConflicts.broadcastCohortIds,
+                id,
+                normalizeBroadcastCohortMarker(entry?.broadcastCohort),
+                (current, incoming) => current.intendedRecipientCount === incoming.intendedRecipientCount
+            );
         }
     }
 
@@ -648,11 +528,11 @@ export async function readWalMessagesByIds({dir, ids, limit} = {}) {
 
     if (!Array.isArray(ids) || ids.length === 0) return [];
 
-    const idFilter      = new Set(ids.filter(id => typeof id === 'string' && id.startsWith('MESSAGE:')));
-    const bounded       = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : Infinity;
-    const records       = [];
-    const {segmentById} = await getMessageWalGraphProjectionStats({dir});
-    const idsBySegment  = new Map();
+    const idFilter      = new Set(ids.filter(isMessageId)),
+          bounded       = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : Infinity,
+          records       = [],
+          {segmentById} = await getMessageWalGraphProjectionStats({dir}),
+          idsBySegment  = new Map();
 
     for (const id of idFilter) {
         const segmentKey = segmentById.get(id);
@@ -667,8 +547,8 @@ export async function readWalMessagesByIds({dir, ids, limit} = {}) {
     for (const [segmentKey, segmentIds] of idsBySegment) {
         if (records.length >= bounded) break;
 
-        const segmentRecords = (await readJsonlEntries(path.join(dir, getMessageWalRecordsFileName(segmentKey))))
-            .map(surfaceWalPlaneProvenance);
+        const segmentRecords = (await walSegmentStore.readJsonlEntries(path.join(dir, getMessageWalRecordsFileName(segmentKey))))
+            .map(walSegmentStore.surfaceWalPlaneProvenance);
 
         for (const record of segmentRecords) {
             if (records.length >= bounded) break;
@@ -682,71 +562,19 @@ export async function readWalMessagesByIds({dir, ids, limit} = {}) {
     return records;
 }
 
-const reconciledMessageSegmentCache      = new Map();
-const embedReconciledMessageSegmentCache = new Map();
+const MESSAGE_GRAPH_PENDING_SPEC = {
+    ...MESSAGE_WAL_STORE,
+    cacheScope        : 'graph',
+    getMarkersFileName: getMessageWalGraphMarkersFileName,
+    isPendingRecord   : isVersion1MessageRecord
+};
 
-/**
- * @summary Builds a cache key for a reconciled message WAL segment's stat signature.
- * @param {String} dir Message WAL directory.
- * @param {String} segmentKey UTC-day segment key.
- * @returns {String}
- * @private
- */
-function getReconciledMessageSegmentCacheKey(dir, segmentKey) {
-    return `${path.resolve(dir)}\u0000${segmentKey}`;
-}
-
-/**
- * @summary Invalidates the cached reconciled-segment signature for one segment key.
- * @param {String} dir Message WAL directory.
- * @param {String} segmentKey UTC-day segment key.
- * @returns {void}
- * @private
- */
-function deleteReconciledMessageSegmentCacheEntry(dir, segmentKey) {
-    if (!dir || !segmentKey) return;
-    reconciledMessageSegmentCache.delete(getReconciledMessageSegmentCacheKey(dir, segmentKey));
-}
-
-/**
- * @summary Reads a change-sensitive metadata signature for a single message WAL file.
- * @param {String} filePath File path to stat.
- * @returns {Promise<String|null>} Signature string, `'missing'` on `ENOENT`, or `null` when non-regular/unstatable.
- * @private
- */
-async function getMessageWalFileStatSignature(filePath) {
-    try {
-        const stat = await fs.stat(filePath);
-        if (!stat.isFile()) return null;
-        return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-    } catch (error) {
-        if (error?.code === 'ENOENT') {
-            return 'missing';
-        }
-        return null;
-    }
-}
-
-/**
- * @summary Computes the composite stat signature of a message segment's payload file and one of its
- * marker files: the graph markers by default, or the embed markers for the embed drain's reader.
- * @param {String} dir Message WAL directory.
- * @param {String} segmentKey UTC-day segment key.
- * @param {String} [markersFileName] Marker file name inside `dir`.
- * @returns {Promise<String|null>}
- * @private
- */
-async function getMessageWalSegmentStatSignature(dir, segmentKey, markersFileName = getMessageWalGraphMarkersFileName(segmentKey)) {
-    const recordsPath              = path.join(dir, getMessageWalRecordsFileName(segmentKey));
-    const markersPath              = path.join(dir, markersFileName);
-    const [recordsSig, markersSig] = await Promise.all([
-        getMessageWalFileStatSignature(recordsPath),
-        getMessageWalFileStatSignature(markersPath)
-    ]);
-
-    if (!recordsSig || !markersSig) return null;
-    return `${recordsSig}|${markersSig}`;
-}
+const MESSAGE_EMBED_PENDING_SPEC = {
+    ...MESSAGE_GRAPH_PENDING_SPEC,
+    cacheScope        : 'embed',
+    getMarkersFileName: getMessageWalEmbedMarkersFileName,
+    mapRecord         : toMessageEmbedRecord
+};
 
 /**
  * @summary Reads accepted message WAL records whose graph-projection marker is still absent.
@@ -761,62 +589,8 @@ async function getMessageWalSegmentStatSignature(dir, segmentKey, markersFileNam
  * @param {Number} [options.limit] Maximum pending records to return.
  * @returns {Promise<Object[]>} Pending records newest segment first.
  */
-export async function readPendingMessageWalRecords({dir, ids, limit} = {}) {
-    if (!dir) return [];
-
-    const idFilter = Array.isArray(ids) ? new Set(ids) : null;
-    const bounded  = Number.isFinite(limit) && limit > 0 ? limit : Infinity;
-    const pending  = [];
-
-    for (const segmentKey of await listMessageWalSegmentKeys(dir)) {
-        if (pending.length >= bounded) break;
-
-        const cacheKey      = !idFilter ? getReconciledMessageSegmentCacheKey(dir, segmentKey) : null;
-        const statSignature = cacheKey ? await getMessageWalSegmentStatSignature(dir, segmentKey) : null;
-
-        if (cacheKey && statSignature && reconciledMessageSegmentCache.get(cacheKey) === statSignature) {
-            continue;
-        }
-
-        const records = (await readJsonlEntries(path.join(dir, getMessageWalRecordsFileName(segmentKey))))
-            .map(surfaceWalPlaneProvenance);
-        if (records.length === 0) {
-            if (cacheKey && statSignature) {
-                reconciledMessageSegmentCache.set(cacheKey, statSignature);
-            }
-            continue;
-        }
-
-        const markedIds = new Set(
-            (await readJsonlEntries(path.join(dir, getMessageWalGraphMarkersFileName(segmentKey)))).map(entry => entry.id)
-        );
-        let segmentPendingCount = 0;
-        let truncatedByLimit    = false;
-
-        for (const record of records) {
-            if (!record?.id || markedIds.has(record.id)) continue;
-            if (record.graphProjectionVersion !== 1) continue;
-
-            segmentPendingCount++;
-
-            if (idFilter && !idFilter.has(record.id)) continue;
-            if (pending.length >= bounded) {
-                truncatedByLimit = true;
-                break;
-            }
-            pending.push(record);
-        }
-
-        if (cacheKey && statSignature && !truncatedByLimit) {
-            if (segmentPendingCount === 0) {
-                reconciledMessageSegmentCache.set(cacheKey, statSignature);
-            } else {
-                reconciledMessageSegmentCache.delete(cacheKey);
-            }
-        }
-    }
-
-    return pending;
+export function readPendingMessageWalRecords(options) {
+    return walSegmentStore.readPendingWalSegmentRecords(options, MESSAGE_GRAPH_PENDING_SPEC);
 }
 
 /**
@@ -836,55 +610,8 @@ export async function readPendingMessageWalRecords({dir, ids, limit} = {}) {
  * @param {Number} [options.limit] Maximum pending records to return.
  * @returns {Promise<Object[]>} Pending drain records, newest segment first.
  */
-export async function readPendingMessageWalEmbedRecords({dir, ids, limit} = {}) {
-    if (!dir) return [];
-
-    const idFilter = Array.isArray(ids) ? new Set(ids) : null,
-          bounded  = Number.isFinite(limit) && limit > 0 ? limit : Infinity,
-          pending  = [];
-
-    for (const segmentKey of await listMessageWalSegmentKeys(dir)) {
-        if (pending.length >= bounded) break;
-
-        const cacheKey      = !idFilter ? getReconciledMessageSegmentCacheKey(dir, segmentKey) : null,
-              statSignature = cacheKey ? await getMessageWalSegmentStatSignature(dir, segmentKey, getMessageWalEmbedMarkersFileName(segmentKey)) : null;
-
-        if (cacheKey && statSignature && embedReconciledMessageSegmentCache.get(cacheKey) === statSignature) {
-            continue;
-        }
-
-        const records   = await readJsonlEntries(path.join(dir, getMessageWalRecordsFileName(segmentKey))),
-              markedIds = new Set(
-                  (await readJsonlEntries(path.join(dir, getMessageWalEmbedMarkersFileName(segmentKey)))).map(entry => entry.id)
-              );
-
-        let segmentPendingCount = 0,
-            truncatedByLimit    = false;
-
-        for (const record of records) {
-            if (!record?.id || markedIds.has(record.id)) continue;
-            if (record.graphProjectionVersion !== 1) continue;
-
-            segmentPendingCount++;
-
-            if (idFilter && !idFilter.has(record.id)) continue;
-            if (pending.length >= bounded) {
-                truncatedByLimit = true;
-                break;
-            }
-            pending.push(toMessageEmbedRecord(record, segmentKey));
-        }
-
-        if (cacheKey && statSignature && !truncatedByLimit) {
-            if (segmentPendingCount === 0) {
-                embedReconciledMessageSegmentCache.set(cacheKey, statSignature);
-            } else {
-                embedReconciledMessageSegmentCache.delete(cacheKey);
-            }
-        }
-    }
-
-    return pending;
+export function readPendingMessageWalEmbedRecords(options) {
+    return walSegmentStore.readPendingWalSegmentRecords(options, MESSAGE_EMBED_PENDING_SPEC);
 }
 
 /**
@@ -905,59 +632,14 @@ export async function readPendingMessageWalEmbedRecords({dir, ids, limit} = {}) 
  * @param {String} [options.activeSegmentKey] Segment key currently being written; always retained.
  * @returns {Promise<Number>} Count of removed segments.
  */
-export async function pruneReconciledMessageWalSegments({dir, retentionLimit, activeSegmentKey} = {}) {
-    if (!dir || !Number.isFinite(retentionLimit) || retentionLimit <= 0) {
-        return 0;
-    }
-
-    const segmentKeys = (await listMessageWalSegmentKeys(dir))
-        .filter(segmentKey => segmentKey !== activeSegmentKey);
-
-    if (segmentKeys.length <= retentionLimit) {
-        return 0;
-    }
-
-    const reconciled = [];
-
-    for (const segmentKey of segmentKeys) {
-        let records, projected, embedded;
-
-        try {
-            records   = await readJsonlEntries(path.join(dir, getMessageWalRecordsFileName(segmentKey)));
-            projected = new Set(
-                (await readJsonlEntries(path.join(dir, getMessageWalGraphMarkersFileName(segmentKey)))).map(entry => entry.id)
-            );
-            embedded  = new Set(
-                (await readJsonlEntries(path.join(dir, getMessageWalEmbedMarkersFileName(segmentKey)))).map(entry => entry.id)
-            );
-        } catch {
-            continue;
-        }
-
-        if (records.every(record =>
-            record?.id &&
-            (record.graphProjectionVersion !== 1 || (projected.has(record.id) && embedded.has(record.id)))
-        )) {
-            reconciled.push(segmentKey);
-        }
-    }
-
-    // listMessageWalSegmentKeys returns newest-first; everything beyond the bound is oldest.
-    const toRemove = reconciled.slice(retentionLimit);
-
-    await Promise.all(toRemove.flatMap(segmentKey => [
-        fs.rm(path.join(dir, getMessageWalRecordsFileName(segmentKey)),      {force: true}),
-        fs.rm(path.join(dir, getMessageWalGraphMarkersFileName(segmentKey)), {force: true}),
-        fs.rm(path.join(dir, getMessageWalEmbedMarkersFileName(segmentKey)), {force: true})
-    ]));
-
-    if (toRemove.length > 0) {
-        projectionStatsCache.delete(dir);
-        for (const segmentKey of toRemove) {
-            deleteReconciledMessageSegmentCacheEntry(dir, segmentKey);
-            embedReconciledMessageSegmentCache.delete(getReconciledMessageSegmentCacheKey(dir, segmentKey));
-        }
-    }
-
-    return toRemove.length;
+export function pruneReconciledMessageWalSegments(options = {}) {
+    return walSegmentStore.pruneReconciledWalSegmentsBase(options, {
+        ...MESSAGE_WAL_STORE,
+        getMarkerFileNames: segmentKey => [getMessageWalGraphMarkersFileName(segmentKey), getMessageWalEmbedMarkersFileName(segmentKey)],
+        isRecordReconciled: (record, [projected, embedded]) =>
+            Boolean(record?.id) &&
+            (record.graphProjectionVersion !== 1 || (projected.has(record.id) && embedded.has(record.id))),
+        onSegmentsRemoved: () => projectionStatsCache.delete(options.dir),
+        skipUnreadable   : true
+    });
 }
