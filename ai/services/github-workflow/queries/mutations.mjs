@@ -8,21 +8,111 @@
  */
 
 /**
- * Mutation to add a "blocked by" relationship to an issue.
- *
- * Variables required:
- * - $issueId: ID! - The global GraphQL ID of the issue being blocked
- * - $blockingIssueId: ID! - The global GraphQL ID of the issue that blocks it
+ * @summary Shared return fields for body/comment/discussion update mutations.
+ * @type {String}
  */
-export const ADD_BLOCKED_BY = `
-    mutation AddBlockedBy(
-        $issueId: ID!
-        $blockingIssueId: ID!
-    ) {
-        addBlockedBy(input: {
-            issueId: $issueId
-            blockingIssueId: $blockingIssueId
-        }) {
+const UPDATED_NODE_FIELDS = `
+  id
+  url
+  updatedAt
+`;
+
+/**
+ * @summary Shared return fields for comment creation mutations.
+ * @type {String}
+ */
+const CREATED_NODE_FIELDS = `
+  id
+  url
+  createdAt
+`;
+
+/**
+ * @summary Shared return fields for pull-request review create and update mutations.
+ * @type {String}
+ */
+const REVIEW_MUTATION_FIELDS = `
+  id
+  url
+  state
+  submittedAt
+`;
+
+/**
+ * @summary Shared ownership fields read before body-replace or issue-close authorization checks.
+ * @type {String}
+ */
+const TARGET_OWNERSHIP_FIELDS = `
+  author {
+    login
+  }
+  assignees(first: 20) {
+    nodes {
+      login
+    }
+  }
+`;
+
+/**
+ * @summary Shared target fields read before replacing an issue or pull-request Markdown body.
+ * @type {String}
+ */
+const BODY_TARGET_FIELDS = `
+  id
+  number
+  body
+  url
+`;
+
+/**
+ * @summary Shared issue close-state fields reused by {@link GET_ISSUE_CLOSE_TARGET} and {@link CLOSE_ISSUE}.
+ * @type {String}
+ */
+const CLOSE_ISSUE_STATE_FIELDS = `
+  id
+  url
+  closed
+  stateReason(enableDuplicate: true)
+`;
+
+/**
+ * @summary Shared parent-item identity fields resolved from global comment or review node IDs.
+ * @type {String}
+ */
+const PARENT_REPO_FIELDS = `
+  number
+  repository { nameWithOwner }
+`;
+
+/**
+ * @summary Shared payload selection returned by add/remove sub-issue mutations.
+ * @type {String}
+ */
+const SUB_ISSUE_RESULT_FIELDS = `
+  issue {
+    number
+    title
+  }
+  subIssue {
+    number
+    title
+    parent {
+      number
+      title
+    }
+  }
+`;
+
+/**
+ * @summary Builds an `addBlockedBy` or `removeBlockedBy` relationship mutation document.
+ * @param {String} operationName GraphQL operation name.
+ * @param {String} mutationName GraphQL mutation field name.
+ * @returns {String}
+ */
+function buildBlockedByMutation(operationName, mutationName) {
+    return `
+    mutation ${operationName}($issueId: ID!, $blockingIssueId: ID!) {
+        ${mutationName}(input: {issueId: $issueId, blockingIssueId: $blockingIssueId}) {
             issue {
                 number
                 title
@@ -34,6 +124,128 @@ export const ADD_BLOCKED_BY = `
         }
     }
 `;
+}
+
+/**
+ * @summary Builds an `addLabelsToLabelable` or `removeLabelsFromLabelable` mutation document.
+ * @param {String} operationName GraphQL operation name.
+ * @param {String} mutationName GraphQL mutation field name.
+ * @returns {String}
+ */
+function buildLabelMutation(operationName, mutationName) {
+    return `
+    mutation ${operationName}($labelableId: ID!, $labelIds: [ID!]!) {
+        ${mutationName}(input: {labelableId: $labelableId, labelIds: $labelIds}) {
+            clientMutationId
+        }
+    }
+`;
+}
+
+/**
+ * @summary Builds an `addSubIssue` or `removeSubIssue` relationship mutation document.
+ * @param {String} operationName GraphQL operation name.
+ * @param {String} mutationName GraphQL mutation field name.
+ * @param {Boolean} [includeOptionalInputs=false] Include nullable `$subIssueId`, `$subIssueUrl`, and `$replaceParent`.
+ * @returns {String}
+ */
+function buildSubIssueMutation(operationName, mutationName, includeOptionalInputs = false) {
+    const vars = includeOptionalInputs
+        ? '$issueId: ID!, $subIssueId: ID, $subIssueUrl: String, $replaceParent: Boolean'
+        : '$issueId: ID!, $subIssueId: ID!';
+    const input = includeOptionalInputs
+        ? 'issueId: $issueId, subIssueId: $subIssueId, subIssueUrl: $subIssueUrl, replaceParent: $replaceParent'
+        : 'issueId: $issueId, subIssueId: $subIssueId';
+
+    return `
+    mutation ${operationName}(${vars}) {
+        ${mutationName}(input: {${input}}) {
+            ${SUB_ISSUE_RESULT_FIELDS}
+        }
+    }
+`;
+}
+
+/**
+ * @summary Builds a viewer + repository target-read query used before authorized issue/PR mutations.
+ * @param {String} operationName GraphQL operation name.
+ * @param {String} targetField Repository field name (`issue` or `pullRequest`).
+ * @param {String} fields Leading target fields selected before {@link TARGET_OWNERSHIP_FIELDS}.
+ * @returns {String}
+ */
+function buildTargetReadQuery(operationName, targetField, fields) {
+    return `
+  query ${operationName}($owner: String!, $repo: String!, $number: Int!) {
+    viewer {
+      login
+    }
+    repository(owner: $owner, name: $repo) {
+      ${targetField}(number: $number) {
+        ${fields}
+        ${TARGET_OWNERSHIP_FIELDS}
+      }
+    }
+  }
+`;
+}
+
+/**
+ * @summary Builds a global `node(id: ...)` inline-fragment lookup query.
+ * @param {String} operationName GraphQL operation name.
+ * @param {String} idVar Variable name holding the global node ID without `$`.
+ * @param {String} typeName Concrete GraphQL type name for `... on <typeName>`.
+ * @param {String} selection Fields selected inside the inline fragment.
+ * @param {String} [extraVars=''] Additional variable declarations appended after `$<idVar>: ID!`.
+ * @returns {String}
+ */
+function buildNodeQuery(operationName, idVar, typeName, selection, extraVars = '') {
+    const vars = extraVars ? `$${idVar}: ID!, ${extraVars}` : `$${idVar}: ID!`;
+
+    return `
+  query ${operationName}(${vars}) {
+    node(id: $${idVar}) {
+      ... on ${typeName} {
+        ${selection}
+      }
+    }
+  }
+`;
+}
+
+/**
+ * @summary Builds a single-target `(id, body)` GraphQL mutation document.
+ * @param {String} operationName GraphQL operation name.
+ * @param {String} idVar Target node ID variable name without `$`.
+ * @param {String} mutationName GraphQL mutation field name.
+ * @param {String} returnField Returned payload object field name.
+ * @param {Object} [options]
+ * @param {String} [options.inputIdKey=idVar] Input object key receiving `$<idVar>`.
+ * @param {String} [options.returnFields=UPDATED_NODE_FIELDS] Selection returned inside `returnField`.
+ * @returns {String}
+ */
+function buildBodyMutation(operationName, idVar, mutationName, returnField, {
+    inputIdKey   = idVar,
+    returnFields = UPDATED_NODE_FIELDS
+} = {}) {
+    return `
+  mutation ${operationName}($${idVar}: ID!, $body: String!) {
+    ${mutationName}(input: {${inputIdKey}: $${idVar}, body: $body}) {
+      ${returnField} {
+        ${returnFields}
+      }
+    }
+  }
+`;
+}
+
+/**
+ * Mutation to add a "blocked by" relationship to an issue.
+ *
+ * Variables required:
+ * - $issueId: ID! - The global GraphQL ID of the issue being blocked
+ * - $blockingIssueId: ID! - The global GraphQL ID of the issue that blocks it
+ */
+export const ADD_BLOCKED_BY = buildBlockedByMutation('AddBlockedBy', 'addBlockedBy');
 
 /**
  * Mutation to add a comment to a subject (issue or PR).
@@ -52,9 +264,7 @@ export const ADD_COMMENT = `
     addComment(input: {subjectId: $subjectId, body: $body}) {
       commentEdge {
         node {
-          id
-          url
-          createdAt
+          ${CREATED_NODE_FIELDS}
         }
       }
     }
@@ -68,13 +278,7 @@ export const ADD_COMMENT = `
  * - $labelableId: ID! - The global GraphQL ID of the issue or PR
  * - $labelIds: [ID!]! - An array of global GraphQL IDs for the labels to add
  */
-export const ADD_LABELS = `
-    mutation AddLabels($labelableId: ID!, $labelIds: [ID!]!) {
-        addLabelsToLabelable(input: {labelableId: $labelableId, labelIds: $labelIds}) {
-            clientMutationId
-        }
-    }
-`;
+export const ADD_LABELS = buildLabelMutation('AddLabels', 'addLabelsToLabelable');
 
 /**
  * Mutation to create a new discussion.
@@ -106,34 +310,7 @@ export const CREATE_DISCUSSION = `
  * - $subIssueUrl: String - The URL of the sub-issue (use this OR subIssueId)
  * - $replaceParent: Boolean - If true, replaces the sub-issue's existing parent (default: false)
  */
-export const ADD_SUB_ISSUE = `
-    mutation AddSubIssue(
-        $issueId: ID!
-        $subIssueId: ID
-        $subIssueUrl: String
-        $replaceParent: Boolean
-    ) {
-        addSubIssue(input: {
-            issueId: $issueId
-            subIssueId: $subIssueId
-            subIssueUrl: $subIssueUrl
-            replaceParent: $replaceParent
-        }) {
-            issue {
-                number
-                title
-            }
-            subIssue {
-                number
-                title
-                parent {
-                    number
-                    title
-                }
-            }
-        }
-    }
-`;
+export const ADD_SUB_ISSUE = buildSubIssueMutation('AddSubIssue', 'addSubIssue', true);
 
 /**
  * Two-step mutation pattern for updating an issue.
@@ -154,11 +331,7 @@ export const ADD_SUB_ISSUE = `
  * - $number: Int!
  */
 export const GET_ISSUE_ID = `
-  query GetIssueId(
-    $owner: String!
-    $repo: String!
-    $number: Int!
-  ) {
+  query GetIssueId($owner: String!, $repo: String!, $number: Int!) {
     repository(owner: $owner, name: $repo) {
       issue(number: $number) {
         id
@@ -179,33 +352,7 @@ export const GET_ISSUE_ID = `
  * - $repo: String!
  * - $number: Int!
  */
-export const GET_ISSUE_BODY_TARGET = `
-  query GetIssueBodyTarget(
-    $owner: String!
-    $repo: String!
-    $number: Int!
-  ) {
-    viewer {
-      login
-    }
-    repository(owner: $owner, name: $repo) {
-      issue(number: $number) {
-        id
-        number
-        body
-        url
-        author {
-          login
-        }
-        assignees(first: 20) {
-          nodes {
-            login
-          }
-        }
-      }
-    }
-  }
-`;
+export const GET_ISSUE_BODY_TARGET = buildTargetReadQuery('GetIssueBodyTarget', 'issue', BODY_TARGET_FIELDS);
 
 /**
  * Query to fetch a pull request's body, author, assignees, and authenticated viewer login
@@ -216,33 +363,7 @@ export const GET_ISSUE_BODY_TARGET = `
  * - $repo: String!
  * - $number: Int!
  */
-export const GET_PULL_REQUEST_BODY_TARGET = `
-  query GetPullRequestBodyTarget(
-    $owner: String!
-    $repo: String!
-    $number: Int!
-  ) {
-    viewer {
-      login
-    }
-    repository(owner: $owner, name: $repo) {
-      pullRequest(number: $number) {
-        id
-        number
-        body
-        url
-        author {
-          login
-        }
-        assignees(first: 20) {
-          nodes {
-            login
-          }
-        }
-      }
-    }
-  }
-`;
+export const GET_PULL_REQUEST_BODY_TARGET = buildTargetReadQuery('GetPullRequestBodyTarget', 'pullRequest', BODY_TARGET_FIELDS);
 
 /**
  * Mutation to replace an existing issue's Markdown body.
@@ -251,17 +372,7 @@ export const GET_PULL_REQUEST_BODY_TARGET = `
  * - $id: ID! - The global node ID of the issue to update
  * - $body: String! - The replacement Markdown body
  */
-export const UPDATE_ISSUE_BODY = `
-  mutation UpdateIssueBody($id: ID!, $body: String!) {
-    updateIssue(input: {id: $id, body: $body}) {
-      issue {
-        id
-        url
-        updatedAt
-      }
-    }
-  }
-`;
+export const UPDATE_ISSUE_BODY = buildBodyMutation('UpdateIssueBody', 'id', 'updateIssue', 'issue');
 
 /**
  * Mutation to replace an existing pull request's Markdown body.
@@ -270,17 +381,7 @@ export const UPDATE_ISSUE_BODY = `
  * - $id: ID! - The global node ID of the pull request to update
  * - $body: String! - The replacement Markdown body
  */
-export const UPDATE_PULL_REQUEST_BODY = `
-  mutation UpdatePullRequestBody($id: ID!, $body: String!) {
-    updatePullRequest(input: {pullRequestId: $id, body: $body}) {
-      pullRequest {
-        id
-        url
-        updatedAt
-      }
-    }
-  }
-`;
+export const UPDATE_PULL_REQUEST_BODY = buildBodyMutation('UpdatePullRequestBody', 'id', 'updatePullRequest', 'pullRequest', {inputIdKey: 'pullRequestId'});
 
 /**
  * Query to fetch an issue's closed state, author, assignees, and the authenticated viewer login
@@ -295,29 +396,7 @@ export const UPDATE_PULL_REQUEST_BODY = `
  * - $repo: String!
  * - $number: Int!
  */
-export const GET_ISSUE_CLOSE_TARGET = `
-  query GetIssueCloseTarget($owner: String!, $repo: String!, $number: Int!) {
-    viewer {
-      login
-    }
-    repository(owner: $owner, name: $repo) {
-      issue(number: $number) {
-        id
-        url
-        closed
-        stateReason(enableDuplicate: true)
-        author {
-          login
-        }
-        assignees(first: 20) {
-          nodes {
-            login
-          }
-        }
-      }
-    }
-  }
-`;
+export const GET_ISSUE_CLOSE_TARGET = buildTargetReadQuery('GetIssueCloseTarget', 'issue', CLOSE_ISSUE_STATE_FIELDS);
 
 /**
  * Mutation to close an issue with a reason.
@@ -331,10 +410,7 @@ export const CLOSE_ISSUE = `
   mutation CloseIssue($issueId: ID!, $stateReason: IssueClosedStateReason!, $duplicateIssueId: ID) {
     closeIssue(input: {issueId: $issueId, stateReason: $stateReason, duplicateIssueId: $duplicateIssueId}) {
       issue {
-        id
-        url
-        closed
-        stateReason(enableDuplicate: true)
+        ${CLOSE_ISSUE_STATE_FIELDS}
       }
     }
   }
@@ -400,26 +476,7 @@ ${numbers.map(number => `      t${number}: issueOrPullRequest(number: ${number})
  * - $issueId: ID! - The global GraphQL ID of the blocked issue
  * - $blockingIssueId: ID! - The global GraphQL ID of the blocking issue to remove
  */
-export const REMOVE_BLOCKED_BY = `
-    mutation RemoveBlockedBy(
-        $issueId: ID!
-        $blockingIssueId: ID!
-    ) {
-        removeBlockedBy(input: {
-            issueId: $issueId
-            blockingIssueId: $blockingIssueId
-        }) {
-            issue {
-                number
-                title
-            }
-            blockingIssue {
-                number
-                title
-            }
-        }
-    }
-`;
+export const REMOVE_BLOCKED_BY = buildBlockedByMutation('RemoveBlockedBy', 'removeBlockedBy');
 
 /**
  * Mutation to remove labels from a "labelable" item (issue or PR).
@@ -428,13 +485,7 @@ export const REMOVE_BLOCKED_BY = `
  * - $labelableId: ID! - The global GraphQL ID of the issue or PR
  * - $labelIds: [ID!]! - An array of global GraphQL IDs for the labels to remove
  */
-export const REMOVE_LABELS = `
-    mutation RemoveLabels($labelableId: ID!, $labelIds: [ID!]!) {
-        removeLabelsFromLabelable(input: {labelableId: $labelableId, labelIds: $labelIds}) {
-            clientMutationId
-        }
-    }
-`;
+export const REMOVE_LABELS = buildLabelMutation('RemoveLabels', 'removeLabelsFromLabelable');
 
 /**
  * Mutation to remove a sub-issue from a parent issue.
@@ -443,30 +494,7 @@ export const REMOVE_LABELS = `
  * - $issueId: ID! - The global GraphQL ID of the parent issue
  * - $subIssueId: ID! - The global GraphQL ID of the sub-issue to remove
  */
-export const REMOVE_SUB_ISSUE = `
-    mutation RemoveSubIssue(
-        $issueId: ID!
-        $subIssueId: ID!
-    ) {
-        removeSubIssue(input: {
-            issueId: $issueId
-            subIssueId: $subIssueId
-        }) {
-            issue {
-                number
-                title
-            }
-            subIssue {
-                number
-                title
-                parent {
-                    number
-                    title
-                }
-            }
-        }
-    }
-`;
+export const REMOVE_SUB_ISSUE = buildSubIssueMutation('RemoveSubIssue', 'removeSubIssue');
 
 /**
  * Mutation to update an existing comment.
@@ -475,17 +503,7 @@ export const REMOVE_SUB_ISSUE = `
  * - $commentId: ID! - The global ID of the comment to update
  * - $body: String! - The new comment body
  */
-export const UPDATE_COMMENT = `
-  mutation UpdateComment($commentId: ID!, $body: String!) {
-    updateIssueComment(input: {id: $commentId, body: $body}) {
-      issueComment {
-        id
-        url
-        updatedAt
-      }
-    }
-  }
-`;
+export const UPDATE_COMMENT = buildBodyMutation('UpdateComment', 'commentId', 'updateIssueComment', 'issueComment', {inputIdKey: 'id'});
 
 /**
  * Resolves the repository + parent number behind one global IssueComment node before update.
@@ -495,23 +513,15 @@ export const UPDATE_COMMENT = `
  * Variables required:
  * - $commentId: ID! - The global ID of the comment to inspect
  */
-export const GET_ISSUE_COMMENT_TARGET = `
-  query GetIssueCommentTarget($commentId: ID!) {
-    node(id: $commentId) {
-      ... on IssueComment {
-        id
-        issue {
-          number
-          repository { nameWithOwner }
-        }
-        pullRequest {
-          number
-          repository { nameWithOwner }
-        }
-      }
-    }
+export const GET_ISSUE_COMMENT_TARGET = buildNodeQuery('GetIssueCommentTarget', 'commentId', 'IssueComment', `
+  id
+  issue {
+    ${PARENT_REPO_FIELDS}
   }
-`;
+  pullRequest {
+    ${PARENT_REPO_FIELDS}
+  }
+`);
 
 /**
  * Mutation to add a new comment to a discussion.
@@ -520,17 +530,7 @@ export const GET_ISSUE_COMMENT_TARGET = `
  * - $discussionId: ID! - The global ID of the discussion
  * - $body: String! - The comment body
  */
-export const ADD_DISCUSSION_COMMENT = `
-  mutation AddDiscussionComment($discussionId: ID!, $body: String!) {
-    addDiscussionComment(input: {discussionId: $discussionId, body: $body}) {
-      comment {
-        id
-        url
-        createdAt
-      }
-    }
-  }
-`;
+export const ADD_DISCUSSION_COMMENT = buildBodyMutation('AddDiscussionComment', 'discussionId', 'addDiscussionComment', 'comment', {returnFields: CREATED_NODE_FIELDS});
 
 /**
  * Mutation to update an existing comment on a discussion.
@@ -539,17 +539,7 @@ export const ADD_DISCUSSION_COMMENT = `
  * - $commentId: ID! - The global ID of the discussion comment to update
  * - $body: String! - The new comment body
  */
-export const UPDATE_DISCUSSION_COMMENT = `
-  mutation UpdateDiscussionComment($commentId: ID!, $body: String!) {
-    updateDiscussionComment(input: {commentId: $commentId, body: $body}) {
-      comment {
-        id
-        url
-        updatedAt
-      }
-    }
-  }
-`;
+export const UPDATE_DISCUSSION_COMMENT = buildBodyMutation('UpdateDiscussionComment', 'commentId', 'updateDiscussionComment', 'comment');
 
 /**
  * Resolves the repository + Discussion number behind one global DiscussionComment node.
@@ -558,19 +548,12 @@ export const UPDATE_DISCUSSION_COMMENT = `
  * Variables required:
  * - $commentId: ID! - The global ID of the Discussion comment to inspect
  */
-export const GET_DISCUSSION_COMMENT_TARGET = `
-  query GetDiscussionCommentTarget($commentId: ID!) {
-    node(id: $commentId) {
-      ... on DiscussionComment {
-        id
-        discussion {
-          number
-          repository { nameWithOwner }
-        }
-      }
-    }
+export const GET_DISCUSSION_COMMENT_TARGET = buildNodeQuery('GetDiscussionCommentTarget', 'commentId', 'DiscussionComment', `
+  id
+  discussion {
+    ${PARENT_REPO_FIELDS}
   }
-`;
+`);
 
 /**
  * Mutation to update an existing discussion's body.
@@ -579,17 +562,7 @@ export const GET_DISCUSSION_COMMENT_TARGET = `
  * - $discussionId: ID! - The global node ID of the discussion to update
  * - $body: String! - The new discussion body
  */
-export const UPDATE_DISCUSSION = `
-  mutation UpdateDiscussion($discussionId: ID!, $body: String!) {
-    updateDiscussion(input: {discussionId: $discussionId, body: $body}) {
-      discussion {
-        id
-        url
-        updatedAt
-      }
-    }
-  }
-`;
+export const UPDATE_DISCUSSION = buildBodyMutation('UpdateDiscussion', 'discussionId', 'updateDiscussion', 'discussion');
 
 /**
  * Mutation to close a discussion with a reason.
@@ -699,27 +672,21 @@ export const DELETE_PROJECT_V2_ITEM = `
  * - $contentId: ID! - The issue/PR node ID
  * - $after: String  - Pagination cursor (optional)
  */
-export const FIND_PROJECT_V2_ITEM_BY_CONTENT = `
-    query FindProjectV2ItemByContent($projectId: ID!, $after: String) {
-        node(id: $projectId) {
-            ... on ProjectV2 {
-                items(first: 100, after: $after) {
-                    pageInfo {
-                        endCursor
-                        hasNextPage
-                    }
-                    nodes {
-                        id
-                        content {
-                            ... on Issue { id number }
-                            ... on PullRequest { id number }
-                        }
-                    }
-                }
-            }
-        }
+export const FIND_PROJECT_V2_ITEM_BY_CONTENT = buildNodeQuery('FindProjectV2ItemByContent', 'projectId', 'ProjectV2', `
+  items(first: 100, after: $after) {
+    pageInfo {
+      endCursor
+      hasNextPage
     }
-`;
+    nodes {
+      id
+      content {
+        ... on Issue { id number }
+        ... on PullRequest { id number }
+      }
+    }
+  }
+`, '$after: String');
 
 /**
  * Mutation to update a single-select field value on a ProjectV2 item.
@@ -843,30 +810,23 @@ export const GET_PULL_REQUEST_ID = `
  * Variables required:
  * - $reviewId: ID! - GraphQL node ID of the submitted pull-request review.
  */
-export const GET_PULL_REQUEST_REVIEW = `
-  query GetPullRequestReview($reviewId: ID!) {
-    node(id: $reviewId) {
-      ... on PullRequestReview {
+export const GET_PULL_REQUEST_REVIEW = buildNodeQuery('GetPullRequestReview', 'reviewId', 'PullRequestReview', `
+  body
+  id
+  state
+  pullRequest {
+    ${PARENT_REPO_FIELDS}
+    reviews(last: 100) {
+      nodes {
         body
         id
         state
-        pullRequest {
-          number
-          repository { nameWithOwner }
-          reviews(last: 100) {
-            nodes {
-              body
-              id
-              state
-              url
-              databaseId
-            }
-          }
-        }
+        url
+        databaseId
       }
     }
   }
-`;
+`);
 
 /**
  * Mutation to create a formal pull request review with a GitHub review-state transition.
@@ -901,10 +861,7 @@ export const ADD_PULL_REQUEST_REVIEW = `
       commitOID: $commitOID
     }) {
       pullRequestReview {
-        id
-        url
-        state
-        submittedAt
+        ${REVIEW_MUTATION_FIELDS}
         databaseId
       }
     }
@@ -924,21 +881,4 @@ export const ADD_PULL_REQUEST_REVIEW = `
  * - $pullRequestReviewId: ID!     — The GraphQL node ID of the existing review (PRR_*)
  * - $body:                String! — The updated review body
  */
-export const UPDATE_PULL_REQUEST_REVIEW = `
-  mutation UpdatePullRequestReview(
-    $pullRequestReviewId: ID!
-    $body: String!
-  ) {
-    updatePullRequestReview(input: {
-      pullRequestReviewId: $pullRequestReviewId
-      body: $body
-    }) {
-      pullRequestReview {
-        id
-        url
-        state
-        submittedAt
-      }
-    }
-  }
-`;
+export const UPDATE_PULL_REQUEST_REVIEW = buildBodyMutation('UpdatePullRequestReview', 'pullRequestReviewId', 'updatePullRequestReview', 'pullRequestReview', {returnFields: REVIEW_MUTATION_FIELDS});
