@@ -8,7 +8,6 @@
     "ai/daemons/wake/receiver.mjs": 1122,
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1839,
     "ai/scripts/maintenance/defragChromaDB.mjs": 1195,
-    "ai/scripts/maintenance/restore.mjs": 1024,
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
     "ai/services/fleet/FleetControlBridge.mjs": 1127,
     "ai/services/fleet/FleetLifecycleService.mjs": 2384,
