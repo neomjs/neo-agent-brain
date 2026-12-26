@@ -34,7 +34,7 @@ import {LAUNCH_ADMISSION_REASONS}                                               
 import {isOnInstance}                                                                     from './provisionAgentRepo.mjs';
 import {CODEX_HELPER_PROOF_MISSING_REASON, resolveCodexDesktopCapability, runCodexDesktopCleanup} from './manageCodexDesktopRuntime.mjs';
 import {HARNESS_GENERATION_FAMILIES, HARNESS_GENERATION_STORE, appBundleOf, assertWaitingTrialGeneration,
-        harnessGenerationLaunch, isHarnessGenerationId, readHarnessHostGate, selectStartHarnessGeneration} from './harnessGeneration.mjs';
+        harnessGenerationBinaryPath, isHarnessGenerationId, readHarnessHostGate, selectStartHarnessGeneration} from './harnessGeneration.mjs';
 import {AntigravityProjectBindingRefusal, classifyBindingRefusal}                 from './antigravityProjectBinding.mjs';
 import {GIT_IDENTITY_ENV, gitIdentityEnv}                                         from './seatGitIdentity.mjs';
 import {runtimeGenerationPin}                                                     from './runtimeGeneration.mjs';
@@ -3352,10 +3352,23 @@ class FleetLifecycleService extends Base {
      * @returns {{harnessType: String, binaryPath: String, launchBinaryPath: String, harnessGeneration: Object}}
      */
     harnessGenerationLaunch(harnessType, generation) {
-        return harnessGenerationLaunch({
-            harnessType, generation,
-            configuredCodexBinary: harnessType === 'codex-desktop' ? this.getHarnessBinaryPath('codex') : null
-        })
+        return {
+            harnessType,
+            binaryPath       : harnessType === 'codex-desktop' ? this.harnessGenerationBinaryPath(generation, 'codex') : generation.binaryPath,
+            launchBinaryPath : generation.binaryPath,
+            harnessGeneration: {family: harnessType, generationId: generation.id, shortVersion: generation.shortVersion, buildVersion: generation.buildVersion}
+        }
+    }
+
+    /**
+     * @summary Re-roots a configured family binary inside an admitted generation's `.app` copy.
+     * @param {Object} generation One of {@link harnessGenerationsOf}.
+     * @param {String} binaryFamily Family whose `harnessBinaries` path is re-rooted (`codex` for the CLI).
+     * @returns {String}
+     * @throws {Error} When that configured binary lies outside the installed bundle.
+     */
+    harnessGenerationBinaryPath(generation, binaryFamily) {
+        return harnessGenerationBinaryPath({generation, binaryFamily, configuredBinaryPath: this.getHarnessBinaryPath(binaryFamily)})
     }
 
     /**

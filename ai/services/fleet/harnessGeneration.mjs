@@ -17,8 +17,8 @@ import {probeClaudeDesktopRuntime}     from './probeClaudeDesktopRuntime.mjs';
  * Admission cannot prove a seat's project binding, so a generation's first bound Start proves it,
  * and a build whose binding is refused while a proven one binds is rejected.
  * The Fleet service is the store's only writer; runs for one family are serialized in-process.
- * Also provides pure `.app` bundle/launch path helpers (`appBundleOf`, `harnessGenerationBinaryPath`,
- * `harnessGenerationLaunch`) and the default store facade (`HARNESS_GENERATION_STORE`).
+ * Also provides pure `.app` bundle path helpers (`appBundleOf`, `harnessGenerationBinaryPath`)
+ * and the default store facade (`HARNESS_GENERATION_STORE`).
  */
 
 // Bundle bytes are data: Electron's ASAR view must not turn a copied app.asar into a directory.
@@ -687,22 +687,6 @@ export function harnessGenerationBinaryPath({generation, binaryFamily, configure
             `${path.basename(generation.appBundle)}, so it cannot come from the ${generation.family} generation.`)
     }
     return path.join(generation.appBundle, path.relative(installed, configuredBinaryPath))
-}
-
-/**
- * @summary Builds the capability-proof launch descriptor for a seat launched from an admitted generation.
- * @param {Object} options `{harnessType, generation, configuredCodexBinary, caller}`
- * @returns {{harnessType: String, binaryPath: String, launchBinaryPath: String, harnessGeneration: Object}}
- */
-export function harnessGenerationLaunch({harnessType, generation, configuredCodexBinary = null, caller = 'FleetLifecycleService'} = {}) {
-    return {
-        harnessType,
-        binaryPath       : harnessType === 'codex-desktop'
-            ? harnessGenerationBinaryPath({generation, binaryFamily: 'codex', configuredBinaryPath: configuredCodexBinary, caller})
-            : generation.binaryPath,
-        launchBinaryPath : generation.binaryPath,
-        harnessGeneration: {family: harnessType, generationId: generation.id, shortVersion: generation.shortVersion, buildVersion: generation.buildVersion}
-    }
 }
 
 /** @summary Default harness-generation store facade consumed by the Fleet lifecycle. */
