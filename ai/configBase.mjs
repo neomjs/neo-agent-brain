@@ -2796,10 +2796,12 @@ class ConfigBase extends ConfigProvider {
                  *   It is a SAFE-POINT budget, never a wall-clock cap, and the distinction is
                  *   contract rather than implementation detail: the reused yield primitive checks
                  *   its predicate only between batches and never before the first one (an explicit
-                 *   forward-progress guarantee against livelock). So effective occupancy is
-                 *   `sliceBudgetMs` PLUS one batch envelope, and a repo admitted with an already
-                 *   exhausted budget still lands one batch. The budget bounds occupancy from
-                 *   above; it can never starve a repo to zero progress.
+                 *   forward-progress guarantee against livelock), and the clock starts with that
+                 *   first check. So the budget measures EMBEDDING: effective occupancy is the
+                 *   preparation of the corpus, one batch, `sliceBudgetMs`, and one batch envelope.
+                 *   The preparation costs the same for one batch as for a hundred, and on a corpus
+                 *   that takes longer to prepare than this budget, charging it left every slice with
+                 *   the one guaranteed batch. The budget can never starve a repo to zero progress.
                  *
                  *   The default is chosen against that envelope, not for roundness: the provider
                  *   call ceiling is 300s (`openAiCompatible.batchEmbeddingTimeoutMs`,

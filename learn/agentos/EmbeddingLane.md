@@ -127,26 +127,30 @@ a deployment's responsibility, not a guarantee.
 
 ```mermaid
 flowchart TD
-    Admit["repo admitted to a slot<br/>startedMs anchored here"] --> Envelope["envelope materialised<br/>one manifest read"]
+    Admit["repo admitted to a slot"] --> Envelope["envelope materialised<br/>one manifest read"]
     Envelope --> Plan["inputs divided by WIDTH<br/>into provider spans"]
     Plan --> Dispatch["spans dispatched<br/>bounded by CONCURRENCY"]
     Dispatch --> Provider["provider expands one POST<br/>into one task per input"]
     Provider --> Batch["span completes"]
-    Batch --> Check{"slice budget<br/>elapsed?"}
+    Batch --> Check{"slice budget elapsed<br/>since the first check?"}
     Check -->|no| Dispatch
     Check -->|yes| Yield["yield: carry the completed prefix,<br/>rotate to the next repo"]
     Yield --> Admit
 ```
 
-**Contract.** The slice budget is anchored per repository at *admission*, not
-per sweep (`ai/daemons/orchestrator/scheduling/tenantRepoSync.mjs`,
+**Contract.** The slice budget belongs to one repository, not to the sweep
+(`ai/daemons/orchestrator/scheduling/tenantRepoSync.mjs`,
 `createSliceBudgetPredicate`). A sweep-wide budget would be spent by the first
-admitted repository and starve the tail — the per-repo anchoring is the fix, and
+admitted repository and starve the tail — a budget per repository is the fix, and
 it is also why honouring every budget still occupies the exclusive heavy slot for
-roughly `N × sliceBudgetMs`.
+roughly `N × sliceBudgetMs`, and for what it takes to prepare each corpus.
 
-The predicate is consulted *between* spans and never before the first, so actual
-occupancy is the budget plus one span envelope. That is the forward-progress
+Its clock starts with the first check, so it measures embedding only. A corpus of
+78,728 files takes more than five minutes to prepare, as long for one span as for
+a hundred.
+
+The predicate is consulted *between* spans and never before the first, so a slice
+embeds for one span, the budget, and at most one span more. That is the forward-progress
 guarantee: at least one span always lands per acquisition, so the lane cannot
 livelock against its own fairness bound.
 

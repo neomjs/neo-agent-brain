@@ -2727,15 +2727,14 @@ class TenantRepoSyncService extends Base {
                         && isMatchingMaterializationReceipt(existingManifest?.materializationReceipt, envelopeDigest, tenantConfigVersion)
                         && existingManifest.materializationReceipt.attemptId !== priorState?.lastCommittedMaterializationAttemptId
                         ? existingManifest.materializationReceipt : null,
-                    // Two bounds, neither subsuming the other. The SLICE budget is per-repo, anchored
-                    // at THIS repo's admission: the envelope is built once and shared by the whole
-                    // sweep, so a budget shared that way would be spent by the first admitted repo and
-                    // every later one born already expired — a fairness fix that starves the tail it
-                    // serves. The LEASE bound is the outer one, measured from the acquisition that
-                    // dispatched the sweep, and it is fairness between TASKS rather than between repos:
-                    // honouring every per-repo budget still occupies the exclusive heavy slot for
-                    // roughly N × sliceBudgetMs, which is how waiters starve while every bound the
-                    // holder can see reads satisfied.
+                    // Two bounds, neither subsuming the other. The SLICE budget is per-repo and counts from
+                    // its first vote: the envelope is built once and shared by the whole sweep, so a budget
+                    // shared that way would be spent by the first admitted repo and every later one born
+                    // already expired — a fairness fix that starves the tail it serves. The LEASE bound is
+                    // the outer one, measured from the acquisition that dispatched the sweep, and it is
+                    // fairness between TASKS rather than between repos: honouring every per-repo budget still
+                    // occupies the exclusive heavy slot for roughly N × sliceBudgetMs, which is how waiters
+                    // starve while every bound the holder can see reads satisfied.
                     //
                     // Resolved to a CAUSE rather than a boolean because the two exits differ. The
                     // resolver's boolean projection still drives the vector loop, while the retained
@@ -2744,7 +2743,7 @@ class TenantRepoSyncService extends Base {
                     // predicate's answer and callers holding no outer lease stay unchanged.
                     yieldCause = createYieldCauseResolver([
                         leaseYieldVoter,
-                        {cause: YIELD_CAUSE_SLICE, vote: createSliceBudgetPredicate({startedMs, sliceBudgetMs})}
+                        {cause: YIELD_CAUSE_SLICE, vote: createSliceBudgetPredicate({sliceBudgetMs})}
                     ]);
 
                 // Preserve the strongest cause seen anywhere below this boundary. A downstream
