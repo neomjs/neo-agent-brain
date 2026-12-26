@@ -2322,17 +2322,25 @@ class IngestionService extends Base {
         return await this.projectTenantConfig({
             tenantId: resolvedTenant,
             source  : bootstrap ? 'yaml' : 'default',
-            config  : bootstrap || this.readDefaultTenantConfig()
+            config  : bootstrap || this.readDefaultTenantConfig(resolvedTenant)
         });
     }
 
     /**
      * @summary Builds the Tier-3 default tenant configuration snapshot from inline `aiConfig` leaves.
-     * @param {Array} [tenantRepos=aiConfig.tenantRepos] Effective tenant repository list.
+     *
+     * Filters `aiConfig.tenantRepos` to entries owned by `tenantId` so default-tier normalization
+     * stays scoped to one tenant — a malformed entry for another tenant cannot break callers
+     * resolving or pushing for an unrelated tenant.
+     *
+     * @param {String} [tenantId] Tenant id whose default-tier `tenantRepos` entries apply.
      * @returns {Object}
      * @protected
      */
-    readDefaultTenantConfig(tenantRepos = aiConfig.tenantRepos) {
+    readDefaultTenantConfig(tenantId) {
+        const resolvedTenant = tenantId ? canonicalTenantId(tenantId) : null,
+              defaultRepos   = resolvedTenant && Array.isArray(aiConfig.tenantRepos) ? aiConfig.tenantRepos : [];
+
         return {
             useDefaultSources: aiConfig.useDefaultSources,
             rawRepoSource    : aiConfig.rawRepoSource,
@@ -2341,7 +2349,7 @@ class IngestionService extends Base {
             customParsers    : aiConfig.customParsers,
             customExtractors : aiConfig.customExtractors,
             sourcePaths      : aiConfig.sourcePaths,
-            tenantRepos
+            tenantRepos      : defaultRepos.filter(entry => entry?.tenantId && canonicalTenantId(entry.tenantId) === resolvedTenant)
         };
     }
 
@@ -2438,9 +2446,8 @@ class IngestionService extends Base {
 
         const bootstrapResult = this.readKbConfigBootstrapResult(),
               yamlTenants     = bootstrapResult.document?.tenants || {},
-              defaultRepos    = Array.isArray(aiConfig.tenantRepos) ? aiConfig.tenantRepos : [],
               graphByTenantId = new Map(),
-              tenantIds       = new Set(Object.keys(yamlTenants));
+              tenantIds       = new Set();
 
         for (const record of this.listTenantConfigRecords()) {
             const rawTenantId = record?.properties?.tenantId || record?.id?.slice('kb-config:'.length);
@@ -2452,7 +2459,9 @@ class IngestionService extends Base {
             }
         }
 
-        for (const entry of defaultRepos) {
+        Object.keys(yamlTenants).forEach(key => tenantIds.add(key));
+
+        for (const entry of Array.isArray(aiConfig.tenantRepos) ? aiConfig.tenantRepos : []) {
             if (entry?.tenantId) tenantIds.add(canonicalTenantId(entry.tenantId));
         }
 
@@ -2469,7 +2478,7 @@ class IngestionService extends Base {
                       ? ['graph', graphRecord.properties]
                       : yamlEntry
                           ? ['yaml', yamlEntry]
-                          : ['aiConfig', this.readDefaultTenantConfig(defaultRepos.filter(entry => canonicalTenantId(entry.tenantId) === tenantId))];
+                          : ['aiConfig', this.readDefaultTenantConfig(tenantId)];
 
             const projected = await this.projectTenantConfig({
                 tenantId,
