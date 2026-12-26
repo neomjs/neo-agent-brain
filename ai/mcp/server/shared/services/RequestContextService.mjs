@@ -281,6 +281,11 @@ class RequestContextService extends Base {
      *                                                chain in stdio mode). Undefined when no
      *                                                identity is resolvable — services treat
      *                                                that as single-tenant fallthrough.
+     * @param {String}   [context.tenantId]           Active tenant identifier when a principal
+     *                                                queries inside an explicit tenant scope
+     *                                                (distinct from `userId` for dual-membership
+     *                                                principals). When omitted, tenant-aware reads
+     *                                                fall back to `userId`.
      * @param {String}   [context.username]           Human-readable display name for logging.
      * @param {String}   [context.agentIdentityNodeId] ID of the bound AgentIdentity graph node
      *                                                (`@`-prefixed GitHub login). Populated when
@@ -319,6 +324,28 @@ class RequestContextService extends Base {
      */
     getUserId() {
         return this.storage.getStore()?.userId
+    }
+
+    /**
+     * Convenience accessor for the active tenant identifier bound to this request. Distinct from
+     * {@link RequestContextService#getUserId} for principals holding memberships in multiple tenants.
+     * Returns `undefined` when no explicit tenant scope is bound.
+     * @returns {String|undefined}
+     */
+    getTenantId() {
+        return this.storage.getStore()?.tenantId
+    }
+
+    /**
+     * @summary Resolves the canonical effective tenant identifier for the active request.
+     * Prefers explicit `tenantId` (dual-membership tenant gate) over `userId` (single-tenant
+     * legacy requests), normalized without a leading `@`. Returns `undefined` when no context
+     * identity is active.
+     * @returns {String|undefined}
+     */
+    getEffectiveTenantId() {
+        const raw = this.getTenantId() ?? this.getUserId();
+        return raw == null ? undefined : normalizeUserId(raw)
     }
 
     /**

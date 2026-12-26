@@ -214,10 +214,11 @@ class Server extends BaseServer {
      * @returns {Promise<Object>}
      */
     async buildRequestContext(reqAuth) {
-        if (!reqAuth?.userId) return {};
+        if (!reqAuth?.userId && !reqAuth?.tenantId) return {};
 
         return {
             userId  : reqAuth.userId,
+            ...(reqAuth.tenantId ? {tenantId: reqAuth.tenantId} : {}),
             username: reqAuth.username,
             source  : reqAuth.source || 'oidc'
         };

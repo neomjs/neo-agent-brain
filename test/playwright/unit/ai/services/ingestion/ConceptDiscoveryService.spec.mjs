@@ -352,18 +352,20 @@ test.describe('Neo.ai.daemons.services.ConceptDiscoveryService', () => {
 
         expect(result.candidatesAdded).toBe(2);
         const ids = result.candidates.map(c => c.id);
-        expect(ids).toContain('shared-concept');
-        expect(ids).toContain('pr-only-concept');
+        expect(ids).toContain('concept:neo-shared::shared-concept');
+        expect(ids).toContain('concept:neo-shared::pr-only-concept');
 
-        // Verify the append actually hit the JSONL
+        // Verify the append actually hit the JSONL with tenant-qualified IDs and discovery provenance
         const nodesContent = fs.readFileSync(path.join(tmpConceptsDir, 'nodes.jsonl'), 'utf8');
-        expect(nodesContent).toContain('"shared-concept"');
-        expect(nodesContent).toContain('"pr-only-concept"');
+        expect(nodesContent).toContain('"concept:neo-shared::shared-concept"');
+        expect(nodesContent).toContain('"concept:neo-shared::pr-only-concept"');
+        expect(nodesContent).toContain('"tenant":"neo-shared"');
+        expect(nodesContent).toContain('"origin":"discovery"');
         expect(nodesContent).toContain('"validated":false');
         expect(nodesContent).toContain('"verifiedAt":null');
 
         // Epic-source wins on id collision (first-seen): description should be 'from-epic', not 'from-pr'
-        const sharedLine = nodesContent.split('\n').find(l => l.includes('"shared-concept"'));
+        const sharedLine = nodesContent.split('\n').find(l => l.includes('"concept:neo-shared::shared-concept"'));
         expect(sharedLine).toContain('from-epic');
         expect(sharedLine).not.toContain('from-pr');
     });
@@ -428,9 +430,13 @@ test.describe('Neo.ai.daemons.services.ConceptDiscoveryService', () => {
         expect(result.candidates[0].tags).toEqual(expect.arrayContaining(['process-mx', 'message-concept-harvest']));
 
         const nodesContent = fs.readFileSync(path.join(tmpConceptsDir, 'nodes.jsonl'), 'utf8');
-        const row          = JSON.parse(nodesContent.split('\n').find(l => l.includes('"coordination-saturation-cycle"')));
+        const row          = JSON.parse(nodesContent.split('\n').find(l => l.includes('"concept:neo-shared::coordination-saturation-cycle"')));
         expect(row.ontologyLayer).toBe('process-mx');
         expect(row.codeGapEligible).toBe(false);
+        expect(row.tenant).toBe('neo-shared');
+        expect(row.origin).toBe('discovery');
+        expect(row.discoveredFrom).toBe('message-concept-harvest');
+        expect(typeof row.discoveredAt).toBe('string');
     });
 
     test('markMessagesConceptHarvested stamps MESSAGE nodes through a narrow upsert seam (#13840)', () => {
@@ -577,7 +583,7 @@ test.describe('Neo.ai.daemons.services.ConceptDiscoveryService', () => {
 
         // ...and persisted to nodes.jsonl as the additive optional field
         const nodesContent = fs.readFileSync(path.join(tmpConceptsDir, 'nodes.jsonl'), 'utf8');
-        const row          = JSON.parse(nodesContent.split('\n').find(l => l.includes('"persisted-a"')));
+        const row          = JSON.parse(nodesContent.split('\n').find(l => l.includes('"concept:neo-shared::persisted-a"')));
         expect(row.extraction_metadata.confidence_score).toBe(0.7);
         expect(row.extraction_metadata.missing_fields).toEqual(['reasoning']);
     });

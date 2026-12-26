@@ -1,3 +1,5 @@
+import {isTenantQualifiedConceptId, normalizeConceptSlug, parseConceptId} from '../shared/conceptIdentity.mjs';
+
 const SEMANTIC_ID_PREFIXES = /^(CONCEPT|CLASS|PROCESS):/i;
 
 export const SEMANTIC_SPINE_NODE_TYPES = Object.freeze(['CONCEPT', 'CLASS', 'PROCESS']);
@@ -16,17 +18,12 @@ export const SEMANTIC_SPINE_NODE_TYPE_SET = new Set(SEMANTIC_SPINE_NODE_TYPES);
 export function normalizeConceptKey(value) {
     if (typeof value !== 'string') return '';
 
-    return value
-        .trim()
-        .replace(SEMANTIC_ID_PREFIXES, '')
-        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-        .normalize('NFKD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/&/g, ' and ')
-        .replace(/[^A-Za-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .toLowerCase();
+    const parsed = parseConceptId(value);
+    if (parsed.qualified) {
+        return parsed.slug;
+    }
+
+    return normalizeConceptSlug(value);
 }
 
 /**
@@ -65,6 +62,10 @@ export function canonicalizeConceptId(value) {
  * @returns {String}
  */
 export function canonicalizeSemanticGraphNodeId({id, type, name} = {}) {
+    if (isTenantQualifiedConceptId(id)) {
+        return id;
+    }
+
     if (!isSemanticSpineNodeType(type) && !hasSemanticSpinePrefix(id)) {
         return id;
     }

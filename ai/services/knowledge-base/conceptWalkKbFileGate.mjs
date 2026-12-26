@@ -15,19 +15,37 @@
  * and fails closed on any lookup error. A non-`FILE` neighbor is rejected before any lookup.
  */
 
+import {parseTenantFileNodeId} from '../shared/conceptIdentity.mjs';
+
 const FILE_LABEL = 'FILE';
 
 /**
- * @summary Normalizes a graph FILE node id to its bare source path — the explicit `file:` vs `file-`
- * id-dialect boundary. Both prefixes map to the same `metadata.source` value; an id with neither is
- * returned unchanged (the caller's FILE-label gate already vouched it is a file node).
- * @param {String} nodeId A FILE node id, e.g. `file:src/vdom/Helper.mjs` or `file-src/vdom/Helper.mjs`.
+ * @summary Normalizes a graph FILE node id to its bare source path — covering tenant-qualified
+ * (`file:<tenant>[::<path>|:<repoSlug>::<path>]`) and legacy (`file:<path>` / `file-<path>`)
+ * dialects. An id with none of those prefixes is returned unchanged (the caller's FILE-label gate
+ * already vouched it is a file node).
+ * @param {String} nodeId A FILE node id, e.g. `file:tenant-a::src/vdom/Helper.mjs` or `file-src/vdom/Helper.mjs`.
  * @returns {String|null} The bare source path, or null when the id is empty.
  */
 export function normalizeFileNodeIdToSource(nodeId) {
-    const path = String(nodeId ?? '').replace(/^file[:-]/, '');
+    const parsed = parseTenantFileNodeId(nodeId);
 
-    return path.length ? path : null
+    return parsed.relativePath && parsed.relativePath.length ? parsed.relativePath : null
+}
+
+/**
+ * @summary Parses a graph FILE node id into its normalized source path plus optional tenant/repo scope.
+ * @param {String} nodeId A FILE node id.
+ * @returns {{source: String|null, tenant: String|null, repoSlug: String|null}}
+ */
+export function parseKbFileNodeTarget(nodeId) {
+    const parsed = parseTenantFileNodeId(nodeId);
+
+    return {
+        source  : parsed.relativePath && parsed.relativePath.length ? parsed.relativePath : null,
+        tenant  : parsed.tenant,
+        repoSlug: parsed.repoSlug
+    }
 }
 
 /**
@@ -36,7 +54,7 @@ export function normalizeFileNodeIdToSource(nodeId) {
  * `filteredOut`).
  *
  * @param {Object} options
- * @param {Function} options.findKbDocBySource `async (sourcePath) => authorizedKbDoc | null` — the
+ * @param {Function} options.findKbDocBySource `async (sourcePath, scope?) => authorizedKbDoc | null` — the
  *     caller's KB lookup that returns the doc for a source path ONLY when it passes the KB's existing
  *     tenant filtering (authorization stays caller-owned, exactly as the memory gate delegates to its
  *     collection). Absent → every FILE node resolves to null (fail-closed).
@@ -49,7 +67,7 @@ export function buildKbFileResolveCandidate({findKbDocBySource}) {
             return null
         }
 
-        const source = normalizeFileNodeIdToSource(nodeId);
+        const {source, repoSlug} = parseKbFileNodeTarget(nodeId);
 
         if (!source) {
             return null
@@ -58,7 +76,9 @@ export function buildKbFileResolveCandidate({findKbDocBySource}) {
         let doc = null;
 
         try {
-            doc = await findKbDocBySource?.(source)
+            doc = repoSlug
+                ? await findKbDocBySource?.(source, {repoSlug})
+                : await findKbDocBySource?.(source)
         } catch {
             return null // fail-closed: a lookup error never surfaces an unverified doc
         }

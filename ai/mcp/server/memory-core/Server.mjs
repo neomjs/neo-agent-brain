@@ -566,6 +566,7 @@ class Server extends BaseServer {
 
         return {
             userId  : reqAuth.userId,
+            ...(reqAuth.tenantId ? {tenantId: reqAuth.tenantId} : {}),
             username: reqAuth.username,
             agentIdentityNodeId,
             source  : reqAuth.source || reqAuth.authSource || 'oidc'

@@ -1,20 +1,35 @@
 import fs                                                                             from 'fs';
 import path                                                                           from 'path';
 import Base                                                                           from 'neo.mjs/src/core/Base.mjs';
+import AiConfig                                                                       from '../config.mjs';
 import kbConfig                                                                       from '../mcp/server/knowledge-base/config.mjs';
 import {writeFileAtomicSync}                                                          from './shared/atomicFileWrite.mjs';
 import {isValidDecisionReference, resolveBrainRootVersion, validateConceptEdgeTarget} from './shared/conceptEdgeValidation.mjs';
+import {
+    CONCEPT_ORIGINS,
+    buildConceptId,
+    isTenantQualifiedConceptId,
+    normalizeConceptSlug,
+    normalizeRepoSlug,
+    normalizeTenantId,
+    parseConceptId,
+    resolveConceptProvenance,
+    resolveConceptTenant,
+    validateTenantFileReference
+} from './shared/conceptIdentity.mjs';
 import {assertTestWriteIsolated}                                                      from './shared/storeWriteGuard.mjs';
 
 /**
- * @summary Builds the NUL-delimited identity key for a concept edge `(source, target, type)` tuple.
+ * @summary Builds the NUL-delimited identity key for a concept edge `(source, target, type, repoSlug?)` tuple.
  * @param {String} source
  * @param {String} target
  * @param {String} type
+ * @param {String|null} [repoSlug=null]
  * @returns {String}
  */
-function buildEdgeTupleKey(source, target, type) {
-    return `${source}\u0000${target}\u0000${type}`;
+function buildEdgeTupleKey(source, target, type, repoSlug = null) {
+    const normalizedRepo = normalizeRepoSlug(repoSlug) || '';
+    return `${source}\u0000${target}\u0000${type}\u0000${normalizedRepo}`;
 }
 
 /**
@@ -88,7 +103,7 @@ function readStoreEdgeLines(edgesPath) {
             && parsed.type.trim().length > 0
         ) {
             const
-                tupleKey = buildEdgeTupleKey(parsed.source.trim(), parsed.target.trim(), parsed.type.trim()),
+                tupleKey = buildEdgeTupleKey(parsed.source.trim(), parsed.target.trim(), parsed.type.trim(), parsed.repoSlug),
                 entry    = {rawLine: trimmed, edge: parsed, tupleKey, removed: false},
                 bucket   = linesByTuple.get(tupleKey);
 
@@ -113,20 +128,43 @@ function readStoreEdgeLines(edgesPath) {
  * @singleton
  *
  * @summary
- * The ConceptService is the runtime interface for the Concept Ontology — a version-controlled
- * JSONL graph that provides the semantic stratum between source code and learning content.
+ * Runtime interface for the plane-owned, tenant-scoped Concept Ontology JSONL store
+ * (`AiConfig.conceptsDir`, containing `nodes.jsonl` and `edges.jsonl`).
  *
- * It loads concept nodes and typed edges from `.neo-ai-data/concepts/`, builds an in-memory
- * graph, and exposes deterministic query APIs for gap detection, coverage analysis, and
- * LLM context priming.
+ * ## Tenant-Qualified Concept ID Scheme
  *
- * The service replaces the fragile regex-based token matching previously used by the
- * GapInferenceEngine with graph-traversal-based gap detection:
- * - A concept with zero `EXPLAINED_BY` edges → `GUIDE_GAP`
- * - A concept with zero `IMPLEMENTED_BY` edges → `DEAD_CONCEPT` (prune candidate)
+ * Concept row IDs derive deterministically from `(tenantId, repoSlug?, name)` via
+ * `ai/services/shared/conceptIdentity.mjs`:
+ * - **Tenant-wide / cross-repository concept** (`repoSlug` omitted):
+ *   `concept:<encodedTenant>::<slug>` (e.g. `concept:neo-shared::off-main-thread`,
+ *   `concept:tenant-a::order-pipeline`). A concept spanning repositories carries edges
+ *   to several `repoSlug`s rather than one repository owner on its node ID.
+ * - **Repository-scoped concept** (`repoSlug` explicitly provided):
+ *   `concept:<encodedTenant>:<encodedRepoSlug>::<slug>`
+ *   (e.g. `concept:tenant-a:acme/orders::order-pipeline`).
  *
- * **Integration point:** Registered in `ai/services.mjs` and consumed by the DreamService
- * pipeline (GapInferenceEngine Phase 4).
+ * `<encodedTenant>` and `<encodedRepoSlug>` escape `%` (`%25`) and `:` (`%3A`) so delimiters
+ * remain unambiguous and bijective; `<slug>` is lower-kebab normalized from `name`.
+ *
+ * ## Provenance Contract
+ *
+ * Concept node rows carry explicit provenance metadata:
+ * - `tenant`: owning tenant identifier (must agree with the tenant encoded in `id`).
+ * - `repoSlug` (optional): present only when the concept node itself is single-repository scoped.
+ * - `origin`: `'seed'` (seeded / curated ontology row) or `'discovery'` (mined candidate).
+ * - `discoveredFrom` (and legacy `source`) + `discoveredAt` (ISO-8601 UTC timestamp): present on
+ *   `'discovery'` rows to record the discovery source and extraction time.
+ *
+ * Edge rows (`edges.jsonl`) connect tenant-qualified concept IDs to same-tenant concepts,
+ * repository-relative `file:<path>` references (optionally carrying `repoSlug` when a concept
+ * spans repositories), or `ext:<slug>` external analogues, and carry `tenant` ownership.
+ *
+ * Legacy untagged fixtures load under `kbConfig.defaultTenantId` (`'neo-shared'`) for backward
+ * compatibility; use `ai/scripts/migrations/rekeyConceptStore.mjs` to re-key legacy stores
+ * atomically with zero dangling references.
+ *
+ * **Integration point:** Registered in `ai/services.mjs` and consumed by `ConceptIngestor`,
+ * `ConceptDiscoveryService`, `KBRecorderService`, and `importConceptEdges`.
  *
  * @see {@link learn/agentos/ConceptOntology.md} for schema documentation and the Teaching Test.
  */
@@ -145,10 +183,11 @@ class ConceptService extends Base {
         singleton: true,
 
         /**
-         * @member {String} defaultConceptsDir_=null
+         * @member {String|null} defaultConceptsDir_=null
          * @summary
-         * Absolute path to the concepts directory, injected by the composing entrypoint from its
-         * resolved plane root. Tests inject an isolated directory through the same seam.
+         * Optional test-only concepts directory override. Production code never assigns this;
+         * {@link #getConceptsDir} reads the declared `AiConfig.conceptsDir` plane-member leaf
+         * at the use site.
          */
         defaultConceptsDir_: null
     }
@@ -175,8 +214,8 @@ class ConceptService extends Base {
     edgesByTarget = new Map()
 
     /**
-     * Reverse lookup index mapping lowercase aliases to their canonical concept IDs.
-     * Built during `loadGraph()` from the optional `aliases` array on each node.
+     * Reverse lookup index mapping `${tenant}\u0000${lowercaseAlias}` to canonical concept IDs.
+     * Keyed per tenant so two tenants declaring the same alias never collide or leak across boundaries.
      * @member {Map<String, String>} aliasIndex
      * @private
      */
@@ -203,20 +242,61 @@ class ConceptService extends Base {
     }
 
     /**
-     * @summary Returns the composing entrypoint's resolved concepts directory.
+     * @summary Returns the resolved plane-member concepts store directory.
      *
-     * There is deliberately no checkout-relative fallback. A singleton imported from two seat clones
-     * must not silently select two different ontology roots, and a configured plane must not fall back
-     * to its canonical default. The entrypoint owns resolution; this service only consumes the result.
+     * Reads the declared `AiConfig.conceptsDir` plane-member leaf at the use site.
+     * Tests may isolate a fixture directory through `overrideDir` or `defaultConceptsDir` without
+     * mutating shared `AiConfig`.
+     * @param {String|null} [overrideDir=null] Optional explicit directory override for isolated callers.
      * @returns {String} Absolute path to concepts directory.
-     * @private
      */
-    getConceptsDir() {
-        if (!this.defaultConceptsDir) {
-            throw new Error('[ConceptService] concepts directory must be injected by the composing entrypoint')
+    getConceptsDir(overrideDir = null) {
+        const conceptsDir = overrideDir || this.defaultConceptsDir || AiConfig.conceptsDir;
+
+        if (!conceptsDir || typeof conceptsDir !== 'string' || !path.isAbsolute(conceptsDir)) {
+            throw new Error(`[ConceptService] concepts directory must resolve to an absolute path; got ${JSON.stringify(conceptsDir)}.`);
         }
 
-        return this.defaultConceptsDir
+        return conceptsDir
+    }
+
+    /**
+     * @summary Derives a canonical tenant-qualified concept ID from `(tenantId, repoSlug?, name)`.
+     * @param {Object} options
+     * @param {String} [options.tenantId]
+     * @param {String} [options.tenant]
+     * @param {String|null} [options.repoSlug=null]
+     * @param {String} [options.name]
+     * @param {String} [options.id]
+     * @returns {String}
+     */
+    deriveConceptId(options = {}) {
+        return buildConceptId(options);
+    }
+
+    /**
+     * @summary Returns the owning tenant identifier for a loaded concept node.
+     * @param {Object} node
+     * @returns {String}
+     */
+    getNodeTenant(node) {
+        return resolveConceptTenant(node, kbConfig.defaultTenantId);
+    }
+
+    /**
+     * @summary Returns loaded concept nodes, optionally filtered strictly to one tenant.
+     * @param {String|null} [tenant=null] Optional tenant identifier.
+     * @returns {Array<Object>}
+     * @private
+     */
+    getScopedNodes(tenant = null) {
+        const normalizedTenant = normalizeTenantId(tenant);
+
+        if (!normalizedTenant) {
+            return [...this.nodes.values()];
+        }
+
+        return [...this.nodes.values()].filter(node => this.getNodeTenant(node) === normalizedTenant);
     }
 
     /**
@@ -289,19 +369,32 @@ class ConceptService extends Base {
                 continue;
             }
 
+            const
+                parsedId       = parseConceptId(node.id),
+                explicitTenant = normalizeTenantId(node.tenant ?? node.tenantId);
+
+            if (parsedId.qualified && explicitTenant && parsedId.tenant !== explicitTenant) {
+                errors.push(`Tenant mismatch on node '${node.id}': id encodes '${parsedId.tenant}' but row declares '${explicitTenant}'`);
+                continue;
+            }
+
+            const nodeTenant = resolveConceptTenant(node, kbConfig.defaultTenantId);
+
             this.nodes.set(node.id, node);
 
-            // Index aliases for O(1) reverse lookup
+            // Index aliases per tenant for O(1) tenant-isolated reverse lookup
             if (Array.isArray(node.aliases)) {
                 for (const alias of node.aliases) {
-                    const key = alias.toLowerCase().trim();
+                    const
+                        key       = alias.toLowerCase().trim(),
+                        scopedKey = `${nodeTenant}\u0000${key}`;
 
-                    if (this.aliasIndex.has(key)) {
-                        errors.push(`Duplicate alias '${alias}' on node '${node.id}' — already mapped to '${this.aliasIndex.get(key)}'`);
+                    if (this.aliasIndex.has(scopedKey)) {
+                        errors.push(`Duplicate alias '${alias}' on node '${node.id}' — already mapped to '${this.aliasIndex.get(scopedKey)}'`);
                         continue;
                     }
 
-                    this.aliasIndex.set(key, node.id);
+                    this.aliasIndex.set(scopedKey, node.id);
                 }
             }
         }
@@ -382,16 +475,20 @@ class ConceptService extends Base {
      *
      * Documents the boundary for internal orchestration and visualization apps. LLM query surfaces should use bounded variants.
      * @param {Number} [maxTier=3] Maximum tier to include.
+     * @param {Object} [options]
+     * @param {String|null} [options.tenant=null] Optional tenant filter.
      * @returns {Object} Tree root with nested children.
      * @protected
      */
-    getConceptTree(maxTier = 3) {
+    getConceptTree(maxTier = 3, {tenant = null} = {}) {
         this.ensureLoaded();
+
+        const normalizedTenant = normalizeTenantId(tenant);
 
         const buildSubtree = (conceptId) => {
             const node     = this.nodes.get(conceptId),
                   children = this.getChildren(conceptId)
-                      .filter(c => c.tier <= maxTier)
+                      .filter(c => c.tier <= maxTier && (!normalizedTenant || this.getNodeTenant(c) === normalizedTenant))
                       .map(c => buildSubtree(c.id));
 
             return {
@@ -401,7 +498,7 @@ class ConceptService extends Base {
         };
 
         // Find the system anchor (tier 0)
-        const anchor = [...this.nodes.values()].find(n => n.tier === 0);
+        const anchor = this.getScopedNodes(normalizedTenant).find(n => n.tier === 0);
 
         return anchor
             ? buildSubtree(anchor.id)
@@ -455,16 +552,18 @@ class ConceptService extends Base {
      *
      * Documents the boundary for internal orchestration. LLM query surfaces should use findGapsRelevantTo.
      * @param {Number} [minWeight=0] Minimum weight threshold for inclusion.
+     * @param {Object} [options]
+     * @param {String|null} [options.tenant=null] Optional tenant filter.
      * @returns {Array<Object>} Gap entries sorted by weight descending:
      *   `{concept, weight, tier, severity, missingEdgeTypes}`.
      * @protected
      */
-    findGuideGaps(minWeight = 0) {
+    findGuideGaps(minWeight = 0, {tenant = null} = {}) {
         this.ensureLoaded();
 
         const gaps = [];
 
-        for (const concept of this.nodes.values()) {
+        for (const concept of this.getScopedNodes(tenant)) {
             // Skip system anchor
             if (concept.tier === 0) {
                 continue;
@@ -502,22 +601,28 @@ class ConceptService extends Base {
 
     /**
      * @summary Given a source file path, returns the concepts it implements.
-     * Performs reverse lookup on `IMPLEMENTED_BY` edges.
+     * Performs reverse lookup on `IMPLEMENTED_BY` edges, optionally scoped by `tenant` and `repoSlug`.
      *
      * @param {String} classPath Repository-relative path (e.g., `'src/data/Store.mjs'`).
      * @param {Object} [options]
      * @param {Number} [options.limit=5] Max concepts to return. Default 5 prevents context bloat. Pass 0 for unbounded.
+     * @param {String|null} [options.tenant=null] Optional tenant filter.
+     * @param {String|null} [options.repoSlug=null] Optional repository slug filter.
      * @returns {Array<Object>} Concept nodes that reference this file.
      */
-    classifyConcept(classPath, {limit = 5} = {}) {
+    classifyConcept(classPath, {limit = 5, tenant = null, repoSlug = null} = {}) {
         this.ensureLoaded();
 
-        const fileRef = classPath.startsWith('file:') ? classPath : `file:${classPath}`,
-              edges   = this.getInboundEdges(fileRef, 'IMPLEMENTED_BY');
+        const
+            normalizedTenant = normalizeTenantId(tenant),
+            normalizedRepo   = normalizeRepoSlug(repoSlug),
+            fileRef          = classPath.startsWith('file:') ? classPath : `file:${classPath}`,
+            edges            = this.getInboundEdges(fileRef, 'IMPLEMENTED_BY');
 
         let concepts = edges
-            .map(e => this.nodes.get(e.source))
-            .filter(Boolean);
+            .filter(edge => !normalizedRepo || normalizeRepoSlug(edge.repoSlug) === normalizedRepo)
+            .map(edge => this.nodes.get(edge.source))
+            .filter(node => node && (!normalizedTenant || this.getNodeTenant(node) === normalizedTenant));
 
         if (limit > 0) {
             concepts = concepts.slice(0, limit);
@@ -535,9 +640,10 @@ class ConceptService extends Base {
      * @param {String} taskDescription Natural language task description.
      * @param {Object} [options]
      * @param {Number} [options.limit=5] Max concepts to return. Default 5 prevents context bloat.
+     * @param {String|null} [options.tenant=null] Optional tenant filter.
      * @returns {Array<Object>} Most relevant concepts.
      */
-    findConceptsRelevantTo(taskDescription, {limit = 5} = {}) {
+    findConceptsRelevantTo(taskDescription, {limit = 5, tenant = null} = {}) {
         this.ensureLoaded();
 
         if (!taskDescription) {
@@ -547,15 +653,17 @@ class ConceptService extends Base {
         const keywords = taskDescription.toLowerCase().split(/\s+/).filter(w => w.length > 2);
 
         // Phase 1: simple heuristic score
-        const scored = [...this.nodes.values()]
+        const scored = this.getScopedNodes(tenant)
             .filter(n => n.tier > 0) // Skip anchor
             .map(concept => {
-                let   score = 0;
-                const terms = [
-                    concept.id.toLowerCase(),
-                    concept.name.toLowerCase(),
-                    ...(concept.aliases || []).map(a => a.toLowerCase())
-                ];
+                let   score  = 0;
+                const parsed = parseConceptId(concept.id),
+                      terms  = [
+                          parsed.slug,
+                          concept.id.toLowerCase(),
+                          concept.name.toLowerCase(),
+                          ...(concept.aliases || []).map(a => a.toLowerCase())
+                      ].filter(Boolean);
 
                 for (const kw of keywords) {
                     if (terms.some(t => t.includes(kw))) {
@@ -585,12 +693,13 @@ class ConceptService extends Base {
      * @param {Object} [options]
      * @param {Number} [options.limit=5] Max gaps to return. Default 5 prevents context bloat.
      * @param {Number} [options.minWeight=0] Minimum gap weight threshold.
+     * @param {String|null} [options.tenant=null] Optional tenant filter.
      * @returns {Array<Object>} Relevant guide gaps.
      */
-    findGapsRelevantTo(taskDescription, {limit = 5, minWeight = 0} = {}) {
+    findGapsRelevantTo(taskDescription, {limit = 5, minWeight = 0, tenant = null} = {}) {
         this.ensureLoaded();
 
-        const allGaps = this.findGuideGaps(minWeight);
+        const allGaps = this.findGuideGaps(minWeight, {tenant});
 
         if (!taskDescription) {
             return allGaps.slice(0, limit);
@@ -602,11 +711,13 @@ class ConceptService extends Base {
             .map(gap => {
                 let   score   = gap.weight; // start with existing weight
                 const concept = gap.concept;
+                const parsed  = parseConceptId(concept.id);
                 const terms   = [
+                    parsed.slug,
                     concept.id.toLowerCase(),
                     concept.name.toLowerCase(),
                     ...(concept.aliases || []).map(a => a.toLowerCase())
-                ];
+                ].filter(Boolean);
 
                 let matched = false;
                 for (const kw of keywords) {
@@ -626,27 +737,51 @@ class ConceptService extends Base {
     }
 
     /**
-     * @summary Resolves an alias or alternative term to its canonical concept ID.
-     * Performs case-insensitive O(1) lookup against the alias index built during `loadGraph()`.
+     * @summary Resolves an alias or alternative term to its canonical concept node within one tenant.
+     * Performs case-insensitive O(1) lookup against the tenant-scoped alias index built during `loadGraph()`.
      *
      * A term qualifies as an alias only if it refers to the exact same architectural concept
-     * within Neo.mjs. Cross-framework terms (ViewModel, JSX) belong in `ANALOGOUS_TO` edges.
+     * within the owning tenant. Cross-framework terms (ViewModel, JSX) belong in `ANALOGOUS_TO` edges.
      *
      * @param {String} term The alias or alternative name to resolve.
-     * @returns {Object|null} The concept node, or `null` if no alias match.
+     * @param {Object} [options]
+     * @param {String|null} [options.tenant=null] Tenant boundary; defaults to `kbConfig.defaultTenantId`.
+     * @returns {Object|null} The concept node, or `null` if no match exists within that tenant.
      */
-    resolveAlias(term) {
+    resolveAlias(term, {tenant = null} = {}) {
         this.ensureLoaded();
 
-        const key       = term.toLowerCase().trim(),
-              conceptId = this.aliasIndex.get(key);
-
-        // Also check direct ID match
-        if (!conceptId) {
-            return this.nodes.get(key) || null;
+        if (typeof term !== 'string' || !term.trim()) {
+            return null;
         }
 
-        return this.nodes.get(conceptId) || null;
+        const
+            trimmed      = term.trim(),
+            key          = trimmed.toLowerCase(),
+            lookupTenant = normalizeTenantId(tenant) || kbConfig.defaultTenantId,
+            conceptId    = this.aliasIndex.get(`${lookupTenant}\u0000${key}`);
+
+        if (conceptId) {
+            return this.nodes.get(conceptId) || null;
+        }
+
+        const direct = this.nodes.get(trimmed) || this.nodes.get(key);
+        if (direct && this.getNodeTenant(direct) === lookupTenant) {
+            return direct;
+        }
+
+        const slug = normalizeConceptSlug(trimmed);
+        if (slug) {
+            const
+                qualifiedId   = buildConceptId({tenantId: lookupTenant, name: slug}),
+                qualifiedNode = this.nodes.get(qualifiedId);
+
+            if (qualifiedNode && this.getNodeTenant(qualifiedNode) === lookupTenant) {
+                return qualifiedNode;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -685,41 +820,43 @@ class ConceptService extends Base {
      *   to stay under the 100-line target.
      * @returns {String} Compact tree string.
      */
-    serializeForLLM(maxTier = 2) {
+    serializeForLLM(maxTier = 2, {tenant = null} = {}) {
         this.ensureLoaded();
 
-        const lines = [],
+        const
+            normalizedTenant = normalizeTenantId(tenant),
+            lines            = [],
 
-              renderNode = (conceptId, prefix = '', isLast = true, isRoot = false) => {
-                  const node     = this.nodes.get(conceptId),
-                        coverage = this.getConceptCoverage(conceptId),
-                        hasGuide = coverage.explainedBy.length > 0,
-                        marker   = hasGuide ? '✅' : '❌';
+            renderNode = (conceptId, prefix = '', isLast = true, isRoot = false) => {
+                const node     = this.nodes.get(conceptId),
+                      coverage = this.getConceptCoverage(conceptId),
+                      hasGuide = coverage.explainedBy.length > 0,
+                      marker   = hasGuide ? '✅' : '❌';
 
-                  let line;
+                let line;
 
-                  if (isRoot) {
-                      line = node.name;
-                  } else {
-                      const connector = isLast ? '└─' : '├─';
-                      line = `${prefix}${connector} ${node.name} [T${node.tier}] ${marker}`;
-                  }
+                if (isRoot) {
+                    line = node.name;
+                } else {
+                    const connector = isLast ? '└─' : '├─';
+                    line = `${prefix}${connector} ${node.name} [T${node.tier}] ${marker}`;
+                }
 
-                  lines.push(line);
+                lines.push(line);
 
-                  const children = this.getChildren(conceptId)
-                            .filter(c => c.tier <= maxTier),
-                        childPrefix = isRoot
-                            ? ''
-                            : `${prefix}${isLast ? '   ' : '│  '}`;
+                const children = this.getChildren(conceptId)
+                          .filter(c => c.tier <= maxTier && (!normalizedTenant || this.getNodeTenant(c) === normalizedTenant)),
+                      childPrefix = isRoot
+                          ? ''
+                          : `${prefix}${isLast ? '   ' : '│  '}`;
 
-                  children.forEach((child, i) => {
-                      renderNode(child.id, childPrefix, i === children.length - 1);
-                  });
-              };
+                children.forEach((child, i) => {
+                    renderNode(child.id, childPrefix, i === children.length - 1);
+                });
+            };
 
         // Find anchor
-        const anchor = [...this.nodes.values()].find(n => n.tier === 0);
+        const anchor = this.getScopedNodes(normalizedTenant).find(n => n.tier === 0);
 
         if (anchor) {
             renderNode(anchor.id, '', true, true);
@@ -731,20 +868,27 @@ class ConceptService extends Base {
     /**
      * @summary Returns a summary report of the ontology state.
      * Useful for diagnostics and agent context priming.
+     * @param {Object} [options]
+     * @param {String|null} [options.tenant=null] Optional tenant filter.
      * @returns {Object} Summary with counts, gap statistics, and coverage percentages.
      */
-    getSummary() {
+    getSummary({tenant = null} = {}) {
         this.ensureLoaded();
 
-        const allConcepts  = [...this.nodes.values()].filter(n => n.tier > 0),
-              gaps         = this.findGuideGaps(),
-              guideGaps    = gaps.filter(g => g.missingEdgeTypes.includes('EXPLAINED_BY')),
-              deadConcepts = gaps.filter(g => g.missingEdgeTypes.includes('IMPLEMENTED_BY')
-                  && !g.missingEdgeTypes.includes('EXPLAINED_BY'));
+        const normalizedTenant = normalizeTenantId(tenant),
+              scopedNodes      = this.getScopedNodes(normalizedTenant),
+              allConcepts      = scopedNodes.filter(n => n.tier > 0),
+              gaps             = this.findGuideGaps(0, {tenant: normalizedTenant}),
+              guideGaps        = gaps.filter(g => g.missingEdgeTypes.includes('EXPLAINED_BY')),
+              deadConcepts     = gaps.filter(g => g.missingEdgeTypes.includes('IMPLEMENTED_BY')
+                  && !g.missingEdgeTypes.includes('EXPLAINED_BY')),
+              totalEdges       = normalizedTenant
+                  ? scopedNodes.reduce((sum, node) => sum + (this.edgesBySource.get(node.id)?.length || 0), 0)
+                  : [...this.edgesBySource.values()].reduce((sum, edges) => sum + edges.length, 0);
 
         return {
             totalConcepts   : allConcepts.length,
-            totalEdges      : [...this.edgesBySource.values()].reduce((sum, edges) => sum + edges.length, 0),
+            totalEdges,
             guideGapCount   : guideGaps.length,
             deadConceptCount: deadConcepts.length,
             coveragePercent : allConcepts.length > 0
@@ -786,7 +930,7 @@ class ConceptService extends Base {
     importEdges({rows, tenant, dryRun = false, resolveSplitTree} = {}) {
         const
             totalRows        = Array.isArray(rows) ? rows.length : 0,
-            normalizedTenant = typeof tenant === 'string' ? tenant.trim() : '';
+            normalizedTenant = normalizeTenantId(tenant) || '';
 
         if (!normalizedTenant) {
             return buildEmptyEdgeImportReport({
@@ -799,16 +943,6 @@ class ConceptService extends Base {
         }
 
         const sharedCoreTenant = kbConfig.defaultTenantId;
-
-        if (normalizedTenant !== sharedCoreTenant) {
-            return buildEmptyEdgeImportReport({
-                dryRun,
-                tenant: normalizedTenant,
-                code  : 'UNSUPPORTED_TENANT',
-                reason: `Tenant '${normalizedTenant}' is not supported yet; only the shared core corpus tenant ('${sharedCoreTenant}') is admitted until #473 adds tenant-keyed concept rows and per-tenant file roots.`,
-                total : totalRows
-            });
-        }
 
         if (!Array.isArray(rows)) {
             return buildEmptyEdgeImportReport({
@@ -881,7 +1015,7 @@ class ConceptService extends Base {
             }
         }
 
-        const validationOptions = resolveSplitTree ? {resolveSplitTree} : undefined;
+        const isCoreTenant = normalizedTenant === sharedCoreTenant;
 
         for (let index = 0; index < rows.length; index++) {
             const row = rows[index];
@@ -901,6 +1035,8 @@ class ConceptService extends Base {
                 continue;
             }
 
+            const rowRepoSlug = normalizeRepoSlug(row.repoSlug);
+
             if (row.op === 'remove') {
                 const
                     source = typeof row.source === 'string' ? row.source.trim() : '',
@@ -913,6 +1049,22 @@ class ConceptService extends Base {
                         row,
                         code  : 'INVALID_REMOVE_TUPLE',
                         reason: 'Removal rows require non-empty string source, target, and type fields.'
+                    });
+                    continue;
+                }
+
+                const
+                    sourceNode      = nodesById.get(source),
+                    sourceRowTenant = sourceNode
+                        ? resolveConceptTenant(sourceNode, sharedCoreTenant)
+                        : parseConceptId(source).tenant;
+
+                if (sourceRowTenant && sourceRowTenant !== normalizedTenant) {
+                    refused.push({
+                        index,
+                        row,
+                        code  : 'CROSS_TENANT_SOURCE_CONCEPT',
+                        reason: `Source concept '${source}' belongs to tenant '${sourceRowTenant}', not '${normalizedTenant}'.`
                     });
                     continue;
                 }
@@ -939,11 +1091,11 @@ class ConceptService extends Base {
 
                 const
                     decision      = row.decision.trim(),
-                    key           = buildEdgeTupleKey(source, target, type),
+                    key           = buildEdgeTupleKey(source, target, type, rowRepoSlug),
                     activeEntries = (linesByTuple.get(key) || []).filter(entry => !entry.removed);
 
                 if (activeEntries.length === 0) {
-                    absent.push({index, source, target, type, decision});
+                    absent.push({index, source, target, type, decision, ...(rowRepoSlug ? {repoSlug: rowRepoSlug} : {})});
                 } else if (activeEntries.length > 1) {
                     refused.push({
                         index,
@@ -961,6 +1113,7 @@ class ConceptService extends Base {
                         target,
                         type,
                         decision,
+                        ...(rowRepoSlug ? {repoSlug: rowRepoSlug} : {}),
                         ...(typeof targetEntry.edge.note === 'string' && targetEntry.edge.note.length > 0 ? {note: targetEntry.edge.note} : {})
                     });
                 }
@@ -982,12 +1135,29 @@ class ConceptService extends Base {
                 continue;
             }
 
+            const sourceTenant = resolveConceptTenant(sourceNode, sharedCoreTenant);
+
+            if (sourceTenant !== normalizedTenant) {
+                refused.push({
+                    index,
+                    row,
+                    code  : 'CROSS_TENANT_SOURCE_CONCEPT',
+                    reason: `Source concept '${source}' belongs to tenant '${sourceTenant}', not '${normalizedTenant}'.`
+                });
+                continue;
+            }
+
             if (sourceNode.validated === false) {
                 refused.push({index, row, code: 'UNVALIDATED_SOURCE_CONCEPT', reason: `Source concept '${source}' is an unvalidated candidate (validated: false).`});
                 continue;
             }
 
-            const targetCheck = validateConceptEdgeTarget({type: row.type, target: row.target}, validationOptions);
+            const
+                fileResolver      = resolveSplitTree || (!isCoreTenant
+                    ? relPath => validateTenantFileReference(relPath, {tenantId: normalizedTenant, repoSlug: rowRepoSlug, defaultTenantId: sharedCoreTenant})
+                    : undefined),
+                validationOptions = fileResolver ? {resolveSplitTree: fileResolver} : undefined,
+                targetCheck       = validateConceptEdgeTarget({type: row.type, target: row.target}, validationOptions);
 
             if (!targetCheck.valid) {
                 refused.push({index, row, code: targetCheck.code, reason: targetCheck.reason});
@@ -1002,6 +1172,18 @@ class ConceptService extends Base {
                     continue;
                 }
 
+                const targetTenant = resolveConceptTenant(targetNode, sharedCoreTenant);
+
+                if (targetTenant !== normalizedTenant) {
+                    refused.push({
+                        index,
+                        row,
+                        code  : 'CROSS_TENANT_TARGET_CONCEPT',
+                        reason: `Target concept '${targetCheck.storedTarget}' belongs to tenant '${targetTenant}', not '${normalizedTenant}'.`
+                    });
+                    continue;
+                }
+
                 if (targetNode.validated === false) {
                     refused.push({index, row, code: 'UNVALIDATED_TARGET_CONCEPT', reason: `Target concept '${targetCheck.storedTarget}' is an unvalidated candidate (validated: false).`});
                     continue;
@@ -1009,12 +1191,13 @@ class ConceptService extends Base {
             }
 
             const
-                storedTarget  = targetCheck.storedTarget,
-                edgeType      = targetCheck.type,
-                key           = buildEdgeTupleKey(source, storedTarget, edgeType),
-                activeEntries = (linesByTuple.get(key) || []).filter(entry => !entry.removed),
-                incomingNote  = typeof row.note === 'string' && row.note.length > 0 ? row.note : undefined,
-                fileMeta      = targetCheck.kind === 'file' ? {
+                storedTarget    = targetCheck.storedTarget,
+                edgeType        = targetCheck.type,
+                key             = buildEdgeTupleKey(source, storedTarget, edgeType, rowRepoSlug),
+                activeEntries   = (linesByTuple.get(key) || []).filter(entry => !entry.removed),
+                incomingNote    = typeof row.note === 'string' && row.note.length > 0 ? row.note : undefined,
+                stampTenantMeta = !isCoreTenant || isTenantQualifiedConceptId(source) || Boolean(sourceNode.tenant),
+                fileMeta        = targetCheck.kind === 'file' ? {
                     root       : targetCheck.root,
                     rootVersion: targetCheck.rootVersion ?? (targetCheck.root === 'neo-agent-brain' ? resolveBrainRootVersion() : null)
                 } : {};
@@ -1025,6 +1208,8 @@ class ConceptService extends Base {
                         source,
                         target: storedTarget,
                         type  : edgeType,
+                        ...(stampTenantMeta ? {tenant: normalizedTenant} : {}),
+                        ...(rowRepoSlug ? {repoSlug: rowRepoSlug} : {}),
                         ...(incomingNote !== undefined ? {note: incomingNote} : {})
                     },
                     newEntry = {rawLine: JSON.stringify(record), edge: record, tupleKey: key, removed: false},
@@ -1051,6 +1236,7 @@ class ConceptService extends Base {
                         source,
                         target: storedTarget,
                         type  : edgeType,
+                        ...(rowRepoSlug ? {repoSlug: rowRepoSlug} : {}),
                         ...(incomingNote !== undefined ? {note: incomingNote} : {}),
                         ...fileMeta
                     });
@@ -1064,6 +1250,7 @@ class ConceptService extends Base {
                         source,
                         target: storedTarget,
                         type  : edgeType,
+                        ...(rowRepoSlug ? {repoSlug: rowRepoSlug} : {}),
                         existingNote,
                         note  : incomingNote ?? null,
                         reason: 'Edge tuple already exists with a different note; remove with a decision reference before replacing.',
@@ -1112,6 +1299,160 @@ class ConceptService extends Base {
             removed,
             absent,
             refused
+        };
+    }
+
+    /**
+     * @summary Atomically removes all concept nodes and edges owned by one tenant from the plane
+     * JSONL store (and optionally from `graphService`) while leaving every other tenant intact.
+     *
+     * Deletes strictly by tenant ownership (`node.tenant` / `parseConceptId(node.id).tenant` and
+     * matching edge tenant / endpoints), never by `userId`, so deleting tenant A leaves tenant B
+     * completely intact even when one principal holds memberships in both tenants.
+     *
+     * @param {Object} [options={}]
+     * @param {String} options.tenant Required tenant identifier to delete.
+     * @param {Boolean} [options.dryRun=false] When `true`, reports counts without writing disk or graph.
+     * @param {Object|null} [options.graphService=null] Optional `GraphService` to purge projected graph rows in lockstep.
+     * @returns {Object} Deletion summary `{ok, written, dryRun, tenant, deletedNodes, deletedEdges, deletedNodeIds, remainingNodes, remainingEdges, graph}`.
+     */
+    deleteTenantConcepts({tenant, dryRun = false, graphService = null} = {}) {
+        const normalizedTenant = normalizeTenantId(tenant);
+
+        if (!normalizedTenant) {
+            return {
+                ok            : false,
+                written       : false,
+                dryRun        : Boolean(dryRun),
+                tenant        : null,
+                code          : 'MISSING_TENANT',
+                reason        : 'A non-empty tenant identifier is required.',
+                deletedNodes  : 0,
+                deletedEdges  : 0,
+                deletedNodeIds: [],
+                remainingNodes: 0,
+                remainingEdges: 0,
+                graph         : null
+            };
+        }
+
+        const
+            conceptsDir      = this.getConceptsDir(),
+            nodesPath        = path.join(conceptsDir, 'nodes.jsonl'),
+            edgesPath        = path.join(conceptsDir, 'edges.jsonl'),
+            sharedCoreTenant = kbConfig.defaultTenantId;
+
+        if (!dryRun) {
+            assertTestWriteIsolated({storePath: conceptsDir, subsystem: 'concept-ontology'});
+        }
+
+        const
+            deletedNodeIds = [],
+            deletedSet     = new Set(),
+            keptNodeLines  = [],
+            keptEdgeLines  = [];
+
+        let deletedEdges = 0;
+
+        if (fs.existsSync(nodesPath)) {
+            for (const rawLine of fs.readFileSync(nodesPath, 'utf8').split(/\r?\n/)) {
+                const trimmed = rawLine.trim();
+                if (!trimmed) continue;
+
+                let parsed = null;
+                try {
+                    parsed = JSON.parse(trimmed);
+                } catch {
+                    parsed = null;
+                }
+
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.id === 'string') {
+                    const rowTenant = resolveConceptTenant(parsed, sharedCoreTenant);
+
+                    if (rowTenant === normalizedTenant) {
+                        deletedNodeIds.push(parsed.id);
+                        deletedSet.add(parsed.id);
+                        continue;
+                    }
+                }
+
+                keptNodeLines.push(trimmed);
+            }
+        }
+
+        if (fs.existsSync(edgesPath)) {
+            for (const rawLine of fs.readFileSync(edgesPath, 'utf8').split(/\r?\n/)) {
+                const trimmed = rawLine.trim();
+                if (!trimmed) continue;
+
+                let parsed = null;
+                try {
+                    parsed = JSON.parse(trimmed);
+                } catch {
+                    parsed = null;
+                }
+
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    const
+                        edgeTenant   = normalizeTenantId(parsed.tenant ?? parsed.tenantId),
+                        sourceTenant = parseConceptId(parsed.source).tenant,
+                        targetTenant = parseConceptId(parsed.target).tenant;
+
+                    if (
+                        deletedSet.has(parsed.source)
+                        || deletedSet.has(parsed.target)
+                        || edgeTenant === normalizedTenant
+                        || sourceTenant === normalizedTenant
+                        || targetTenant === normalizedTenant
+                    ) {
+                        deletedEdges++;
+                        continue;
+                    }
+                }
+
+                keptEdgeLines.push(trimmed);
+            }
+        }
+
+        let written = false;
+
+        if (!dryRun && (deletedNodeIds.length > 0 || deletedEdges > 0)) {
+            if (fs.existsSync(nodesPath)) {
+                writeFileAtomicSync(nodesPath, keptNodeLines.length > 0 ? `${keptNodeLines.join('\n')}\n` : '', {
+                    fsync       : true,
+                    mode        : 0o644,
+                    preserveMode: true
+                });
+            }
+            if (fs.existsSync(edgesPath)) {
+                writeFileAtomicSync(edgesPath, keptEdgeLines.length > 0 ? `${keptEdgeLines.join('\n')}\n` : '', {
+                    fsync       : true,
+                    mode        : 0o644,
+                    preserveMode: true
+                });
+            }
+            written = true;
+
+            if (this.loaded && fs.existsSync(nodesPath) && fs.existsSync(edgesPath)) {
+                this.loadGraph();
+            }
+        }
+
+        const graph = graphService?.deleteTenantConcepts
+            ? graphService.deleteTenantConcepts({tenantId: normalizedTenant, dryRun})
+            : null;
+
+        return {
+            ok            : true,
+            written,
+            dryRun        : Boolean(dryRun),
+            tenant        : normalizedTenant,
+            deletedNodes  : deletedNodeIds.length,
+            deletedEdges,
+            deletedNodeIds: deletedNodeIds.sort(),
+            remainingNodes: keptNodeLines.length,
+            remainingEdges: keptEdgeLines.length,
+            graph
         };
     }
 

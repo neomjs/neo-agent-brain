@@ -1,15 +1,15 @@
-import fs                                       from 'fs-extra';
-import TextEmbeddingService                     from '../memory-core/TextEmbeddingService.mjs';
-import mcConfig                                 from '../../mcp/server/memory-core/config.mjs';
-import aiConfig                                 from '../../mcp/server/knowledge-base/config.mjs';
-import Base                                     from 'neo.mjs/src/core/Base.mjs';
-import ChromaManager                            from './ChromaManager.mjs';
-import {describeRetrievalProvenance}            from './retrievalProvenance.mjs';
-import RequestContextService, {normalizeUserId} from '../../mcp/server/shared/services/RequestContextService.mjs';
-import {withQueryInstruction}                   from '../shared/vector/embeddingQueryInstruction.mjs';
-import dotenv                                   from 'dotenv';
-import path                                     from 'path';
-import KBRecorderService                        from './KBRecorderService.mjs';
+import fs                            from 'fs-extra';
+import TextEmbeddingService          from '../memory-core/TextEmbeddingService.mjs';
+import mcConfig                      from '../../mcp/server/memory-core/config.mjs';
+import aiConfig                      from '../../mcp/server/knowledge-base/config.mjs';
+import Base                          from 'neo.mjs/src/core/Base.mjs';
+import ChromaManager                 from './ChromaManager.mjs';
+import {describeRetrievalProvenance} from './retrievalProvenance.mjs';
+import RequestContextService         from '../../mcp/server/shared/services/RequestContextService.mjs';
+import {withQueryInstruction}        from '../shared/vector/embeddingQueryInstruction.mjs';
+import dotenv                        from 'dotenv';
+import path                          from 'path';
+import KBRecorderService             from './KBRecorderService.mjs';
 
 const {queryScoreWeights} = aiConfig;
 
@@ -167,10 +167,11 @@ class QueryService extends Base {
 
         // Read-side tenant filter: a requester retrieves its own tenant's chunks plus
         // Neo's curated `neo-shared` corpus. The requester is derived server-side from the
-        // authenticated request context — never from a client-supplied parameter (a forged
+        // authenticated request context (`tenantId` when explicitly bound for dual-membership
+        // principals, else `userId`) — never from a client-supplied parameter (a forged
         // `tenantId` query arg is therefore ignored). No request context (stdio single-tenant
         // / offline daemon) → no tenant filter, byte-equivalent with the legacy behavior.
-        const requesterTenantId           = normalizeUserId(RequestContextService.getUserId());
+        const requesterTenantId           = RequestContextService.getEffectiveTenantId();
         const queryOptions                = this.createQueryOptions({queryEmbeddingValues, requesterTenantId, type});
         const queryResults                = await Promise.all(queryOptions.map(options => collection.query(options)));
         const sourceScores                = {};
@@ -575,26 +576,33 @@ class QueryService extends Base {
     /**
      * @summary Resolves a single authorized KB document by its `metadata.source` path — the
      * concept-anchored walk's KB analog of a direct memory `get`. Reuses {@link createWhereClause}'s
-     * read-side tenant filter (own tenant + `neo-shared`) AND-combined with `{source}`, so a
-     * walk-reached FILE node can only resolve to a document the requester is already authorized to
-     * retrieve — zero new authorization surface. Reapplies the caller's `type` predicate too (a walk
-     * for `ask({type:'guide'})` must not admit a `src` doc), via the same {@link resolveTypeFilter}
+     * read-side tenant filter (own tenant + `neo-shared`) AND-combined with `{source}` (and optional
+     * `{repoSlug}` when the walked `FILE` node carries a repository scope), so a walk-reached FILE
+     * node can only resolve to a document the requester is already authorized to retrieve — zero new
+     * authorization surface. Reapplies the caller's `type` predicate too (a walk for
+     * `ask({type:'guide'})` must not admit a `src` doc), via the same {@link resolveTypeFilter}
      * queryDocuments uses. No request context (stdio single-tenant / offline daemon) → tenant-
      * unfiltered, exactly as {@link queryDocuments}. Returns null when nothing matches (not found, or
      * filtered out by the tenant/type clause); a Chroma lookup error propagates to the caller's fail-
      * closed gate ({@link buildKbFileResolveCandidate}), which counts it filteredOut.
      * @param {String} source The `metadata.source` path (e.g. `src/vdom/Helper.mjs`).
      * @param {String} [type='all'] The caller's content-type filter — reapplied at walk hydration so the opt-in never widens the type scope.
+     * @param {Object} [options] Optional repository scope `{repoSlug}`.
      * @returns {Promise<{name: String, source: String, score: null, metadata: Object}|null>}
      */
-    async findDocBySource(source, type = 'all') {
+    async findDocBySource(source, type = 'all', {repoSlug = null} = {}) {
         if (!source) {
             return null
         }
 
-        const requesterTenantId = normalizeUserId(RequestContextService.getUserId()),
+        const requesterTenantId = RequestContextService.getEffectiveTenantId(),
               tenantWhere       = this.createWhereClause({requesterTenantId, typeFilter: this.resolveTypeFilter(type)}),
-              where             = tenantWhere ? {$and: [tenantWhere, {source}]} : {source},
+              clauses           = [
+                  ...(tenantWhere ? [tenantWhere] : []),
+                  {source},
+                  ...(repoSlug ? [{repoSlug}] : [])
+              ],
+              where             = clauses.length === 1 ? clauses[0] : {$and: clauses},
               collection        = await ChromaManager.getKnowledgeBaseCollection(),
               result            = await collection.get({where, limit: 1, include: ['metadatas']}),
               metadata          = result?.metadatas?.[0];

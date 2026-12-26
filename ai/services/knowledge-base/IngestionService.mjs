@@ -2377,7 +2377,7 @@ class IngestionService extends Base {
      * @protected
      */
     resolveTenantContext(payload = {}) {
-        const activeTenant    = normalizeUserId(this.requestContextService.getUserId?.());
+        const activeTenant    = this.requestContextService.getEffectiveTenantId?.() ?? normalizeUserId(this.requestContextService.getUserId?.());
         const requestedTenant = normalizeUserId(payload.tenantId);
 
         if (activeTenant && requestedTenant && activeTenant !== requestedTenant) {

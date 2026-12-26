@@ -410,6 +410,7 @@ class TransportService extends Base {
             } else {
                 requestContext = {
                     userId  : baseAuth?.userId,
+                    ...(baseAuth?.tenantId ? {tenantId: baseAuth.tenantId} : {}),
                     username: baseAuth?.username,
                     source  : baseAuth?.source
                 };

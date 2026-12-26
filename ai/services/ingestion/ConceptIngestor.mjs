@@ -1,5 +1,6 @@
 import crypto                                from 'crypto';
 import Base                                  from 'neo.mjs/src/core/Base.mjs';
+import kbConfig                              from '../../mcp/server/knowledge-base/config.mjs';
 import ConceptService                        from '../../services/ConceptService.mjs';
 import {Memory_GraphService as GraphService} from '../../services.mjs';
 import FileSystemIngestor                    from '../memory-core/FileSystemIngestor.mjs';
@@ -9,6 +10,13 @@ import {
     CONCEPT_EDGE_TYPE_SET,
     validateConceptEdgeTarget
 } from '../shared/conceptEdgeValidation.mjs';
+import {
+    normalizeRepoSlug,
+    parseConceptId,
+    resolveConceptProvenance,
+    resolveConceptTenant,
+    validateTenantFileReference
+} from '../shared/conceptIdentity.mjs';
 
 const
     CONCEPT_PROJECTION_SOURCE  = 'concept-ontology-jsonl',
@@ -103,13 +111,19 @@ class ConceptIngestor extends Base {
      * @protected
      */
     computePayloadHash(conceptNode) {
-        const payload = {
+        const provenance = resolveConceptProvenance(conceptNode, {defaultTenantId: kbConfig.defaultTenantId});
+        const payload    = {
             aliases        : conceptNode.aliases     ?? [],
             codeGapEligible: conceptNode.codeGapEligible !== false,
             description    : conceptNode.description ?? '',
+            discoveredAt   : provenance.discoveredAt,
+            discoveredFrom : provenance.discoveredFrom,
             name           : conceptNode.name        ?? '',
             ontologyLayer  : conceptNode.ontologyLayer ?? 'code',
+            origin         : provenance.origin,
+            repoSlug       : provenance.repoSlug,
             tags           : conceptNode.tags        ?? [],
+            tenant         : provenance.tenant,
             tier           : conceptNode.tier        ?? 0,
             uniqueToNeo    : !!conceptNode.uniqueToNeo,
             // Unvalidated concepts are candidates from ConceptDiscoveryService awaiting human
@@ -162,20 +176,48 @@ class ConceptIngestor extends Base {
      * @returns {{edges: Object[], findings: Object[]}}
      * @protected
      */
-    normalizeOutboundEdges(conceptId, outboundEdges) {
+    normalizeOutboundEdges(conceptId, outboundEdges, {tenant = kbConfig.defaultTenantId} = {}) {
         const
-            edges    = [],
-            findings = [],
-            seen     = new Set();
+            defaultTenant = kbConfig.defaultTenantId,
+            isCoreTenant  = tenant === defaultTenant,
+            edges         = [],
+            findings      = [],
+            seen          = new Set();
 
         for (const edge of outboundEdges) {
-            const checked = validateConceptEdgeTarget(edge, {
-                resolveSplitTree: relPath => FileSystemIngestor.resolveSplitTreeReference(relPath)
-            });
+            const
+                edgeRepoSlug = normalizeRepoSlug(edge?.repoSlug),
+                checked      = validateConceptEdgeTarget(edge, {
+                    resolveSplitTree: isCoreTenant
+                        ? relPath => FileSystemIngestor.resolveSplitTreeReference(relPath)
+                        : relPath => validateTenantFileReference(relPath, {
+                            tenantId       : tenant,
+                            repoSlug       : edgeRepoSlug,
+                            defaultTenantId: defaultTenant
+                        })
+                });
 
             if (!checked.valid) {
                 findings.push(this.createIntegrityFinding(conceptId, edge, checked.code, checked.reason));
                 continue;
+            }
+
+            if (checked.kind === 'concept') {
+                const
+                    targetNode   = ConceptService.nodes.get(checked.runtimeTarget),
+                    targetTenant = targetNode
+                        ? resolveConceptTenant(targetNode, defaultTenant)
+                        : parseConceptId(checked.runtimeTarget).tenant;
+
+                if (targetTenant && targetTenant !== tenant) {
+                    findings.push(this.createIntegrityFinding(
+                        conceptId,
+                        edge,
+                        'CROSS_TENANT_TARGET_CONCEPT',
+                        `Cross-tenant concept edge refused: '${conceptId}' (${tenant}) -> '${checked.runtimeTarget}' (${targetTenant})`
+                    ));
+                    continue;
+                }
             }
 
             const
@@ -188,7 +230,8 @@ class ConceptIngestor extends Base {
                 // The root the file resolved in (and its pinned version) is data on the edge and the stub.
                 rootFields = {
                     targetRoot: checked.root,
-                    ...(checked.rootVersion ? {targetRootVersion: checked.rootVersion} : {})
+                    ...(checked.rootVersion ? {targetRootVersion: checked.rootVersion} : {}),
+                    ...(edgeRepoSlug ? {repoSlug: edgeRepoSlug} : {})
                 };
                 targetSpec = {
                     id        : target,
@@ -198,6 +241,8 @@ class ConceptIngestor extends Base {
                         isConceptEdgeStub: true,
                         path             : checked.resolution.relativePath,
                         root             : checked.root,
+                        ...(!isCoreTenant ? {tenantId: tenant} : {}),
+                        ...(edgeRepoSlug ? {repoSlug: edgeRepoSlug} : {}),
                         ...(checked.rootVersion ? {rootVersion: checked.rootVersion} : {})
                     }
                 };
@@ -213,7 +258,10 @@ class ConceptIngestor extends Base {
                     id        : target,
                     name      : target,
                     type      : 'CONCEPT',
-                    properties: {isConceptEdgeStub: true}
+                    properties: {
+                        isConceptEdgeStub: true,
+                        tenantId         : tenant
+                    }
                 };
             }
 
@@ -231,11 +279,13 @@ class ConceptIngestor extends Base {
 
             seen.add(tupleKey);
             edges.push({
-                note  : edge.note,
-                source: conceptId,
+                note    : edge.note,
+                repoSlug: edgeRepoSlug,
                 rootFields,
+                source  : conceptId,
                 target,
                 targetSpec,
+                tenant,
                 tupleKey,
                 type
             })
@@ -279,10 +329,12 @@ class ConceptIngestor extends Base {
             ...existingProperties,
             axes            : createProjectionAxes(),
             projectionSource: CONCEPT_PROJECTION_SOURCE,
+            tenantId        : edge.tenant ?? kbConfig.defaultTenantId,
             weight          : existingProperties.weight ?? 1.0
         };
 
         delete properties.note;
+        delete properties.repoSlug;
         delete properties.targetRoot;
         delete properties.targetRootVersion;
 
@@ -625,6 +677,7 @@ class ConceptIngestor extends Base {
                     db.getAdjacentNodes(conceptId, 'outbound');
 
                     const
+                        provenance       = resolveConceptProvenance(conceptNode, {defaultTenantId: kbConfig.defaultTenantId}),
                         payloadHash      = this.computePayloadHash(conceptNode),
                         existingNode     = db.nodes.get(conceptId),
                         existingLabel    = existingNode ? (existingNode.isRecord ? existingNode.get('label') : existingNode.label) : null,
@@ -635,7 +688,7 @@ class ConceptIngestor extends Base {
                             && existingProps.conceptProjectionVersion == null,
                         weight           = ConceptService.calculateWeight(conceptNode),
                         outboundEdges    = ConceptService.edgesBySource.get(conceptId) || [],
-                        normalized       = this.normalizeOutboundEdges(conceptId, outboundEdges),
+                        normalized       = this.normalizeOutboundEdges(conceptId, outboundEdges, {tenant: provenance.tenant}),
                         nodePayloadMatch = existingLabel === 'CONCEPT'
                             && existingProps.name === conceptNode.name
                             && (existingProps.description ?? '') === (conceptNode.description ?? '')
@@ -654,10 +707,16 @@ class ConceptIngestor extends Base {
                                 aliases          : conceptNode.aliases     ?? [],
                                 codeGapEligible  : conceptNode.codeGapEligible !== false,
                                 description      : conceptNode.description ?? '',
+                                discoveredAt     : provenance.discoveredAt,
+                                discoveredFrom   : provenance.discoveredFrom,
                                 isConceptEdgeStub: false,
                                 ontologyLayer    : conceptNode.ontologyLayer ?? 'code',
+                                origin           : provenance.origin,
                                 payloadHash,
+                                repoSlug         : provenance.repoSlug,
                                 tags             : conceptNode.tags        ?? [],
+                                tenant           : provenance.tenant,
+                                tenantId         : provenance.tenant,
                                 tier             : conceptNode.tier        ?? 0,
                                 uniqueToNeo      : !!conceptNode.uniqueToNeo,
                                 validated        : conceptNode.validated !== false,

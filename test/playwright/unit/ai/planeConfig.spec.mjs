@@ -230,6 +230,10 @@ test.describe('plane-member derivation witnesses — #15791 seat-variance ground
             fleetDataDir = data.fleet.dataDir;
 
         expect(data.wakeDaemonHeartbeatAlivePath.default).toBe(path.resolve(anchor, 'wake-daemon/heartbeat.alive'));
+        expect(data.conceptsDir.default).toBe(path.resolve(anchor, 'concepts'));
+        expect(data.conceptsDir.env).toBe('NEO_CONCEPTS_DIR');
+        expect(data.conceptsDir.type).toBe('string');
+        expect(data.conceptsDir.planeMember).toBe(true);
         expect(fleetDataDir.default).toBe(path.resolve(anchor, 'fleet'));
         expect(fleetDataDir.env).toBe('NEO_FLEET_DATA_DIR');
         expect(fleetDataDir.type).toBe('string');

@@ -658,7 +658,7 @@ class SearchService extends Base {
                 traversableEdgeTypes : CONCEPT_EXPANSION_EDGE_TYPES, // (i) expansion: walk THROUGH concept↔concept relations only
                 terminalEdgeTypes    : KB_TERMINAL_EDGE_TYPES,       // (i) terminal admission: only IMPLEMENTED_BY→FILE hydrates a candidate (an arbitrary SENT_TO→FILE is rejected)
                 resolveCandidate     : buildKbFileResolveCandidate({
-                    findKbDocBySource: source => QueryService.findDocBySource(source, type)
+                    findKbDocBySource: (source, scope) => QueryService.findDocBySource(source, type, scope)
                 }),
                 emit: retrievalEvent => logger.info?.('[SearchService] concept-walk retrieval', retrievalEvent)
             });

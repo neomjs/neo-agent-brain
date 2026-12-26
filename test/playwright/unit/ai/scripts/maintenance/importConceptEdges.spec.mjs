@@ -262,7 +262,7 @@ test.describe('ai/scripts/maintenance/importConceptEdges.mjs', () => {
         }
     });
 
-    test('runs end-to-end as a standalone CLI subprocess resolving the plane store from NEO_PLANE_DATA_ROOT', () => {
+    test('runs end-to-end as a standalone CLI subprocess resolving the declared AiConfig.conceptsDir leaf from NEO_CONCEPTS_DIR', () => {
         const {planeDir, conceptsDir} = createPlaneFixture();
 
         try {
@@ -275,7 +275,8 @@ test.describe('ai/scripts/maintenance/importConceptEdges.mjs', () => {
                     input   : `${JSON.stringify({source: 'alpha-concept', target: 'file:ai/services/ConceptService.mjs', type: 'IMPLEMENTED_BY'})}\n`,
                     env     : {
                         ...process.env,
-                        NEO_PLANE_DATA_ROOT: planeDir
+                        NEO_PLANE_DATA_ROOT: planeDir,
+                        NEO_CONCEPTS_DIR   : conceptsDir
                     }
                 }
             );

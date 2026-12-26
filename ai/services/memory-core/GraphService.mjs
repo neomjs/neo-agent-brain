@@ -14,6 +14,15 @@ import {isDeepStrictEqual}                     from 'node:util';
 import {normalizeNodeDescription, projectNode} from './nodeProjection.mjs';
 import {LEGACY_RAW_MEMORY_NODE_LABEL}          from './helpers/rawMemoryGraphIdentity.mjs';
 import {toSceneColumns}                        from './helpers/sceneColumns.mjs';
+import {syncCachedEdgeProperties}              from './helpers/syncCachedEdgeProperties.mjs';
+import {
+    buildTenantSqlFilter,
+    deleteTenantConceptGraphRows,
+    isRlsVisible,
+    resolveRlsContext,
+    resolveRlsUserId,
+    stampRequestContextIdentity
+} from './helpers/graphRlsVisibility.mjs';
 import {
     ANCHORED_ISSUE_EDGE_TYPES,
     MESSAGE_ID_PREFIX,
@@ -21,7 +30,7 @@ import {
     isMessageRecordEdge
 } from '../../graph/issueEdgeWeightSchema.mjs';
 
-export {ANCHORED_ISSUE_EDGE_TYPES, PROTECTED_EDGE_TYPES, isMessageRecordEdge};
+export {ANCHORED_ISSUE_EDGE_TYPES, PROTECTED_EDGE_TYPES, isMessageRecordEdge, syncCachedEdgeProperties};
 
 const WORK_ITEM_LABELS = new Set(['ISSUE', 'PULL_REQUEST', 'DISCUSSION']);
 
@@ -85,60 +94,6 @@ function reconcileStoredAnchorLifetime(p, label, previousAssertedAt, incomingAss
 }
 
 /**
- * @summary Applies canonical row visibility to a node or edge snapshot.
- * Row-level-security visibility predicate for an in-memory graph **node or edge**, mirroring
- * the SQL RLS clause that `SQLite.loadNodeVicinitySync` / `searchNodes` apply to BOTH the
- * `Nodes` and `Edges` tables. Applied at the public read return boundary because the
- * node/edge Stores are a process-wide cache, so an entity warmed by one requester's
- * RLS-filtered lazy-load is otherwise readable by any other requester straight from the cache.
- * Edges carry their own `properties.userId` (server-stamped), so a private edge between two
- * otherwise-visible nodes is a distinct leak surface from the nodes themselves.
- * @param {Object|null} entity A graph node or edge (Record or plain object) from an in-memory Store.
- * @param {String|null} requesterUserId The acting agent-identity node id, or null.
- * @returns {Boolean} true when the entity is visible to the requester.
- */
-function isRlsVisible(entity, requesterUserId) {
-    if (!entity) {
-        return false;
-    }
-
-    const properties  = (entity.isRecord ? entity.get('properties') : entity.properties) || {},
-          ownerUserId = properties.userId;
-
-    // Compare canonical-to-canonical: the stored owner key (`properties.userId`) exists in BOTH the
-    // `@`-prefixed (getAgentIdentityNodeId) and normalized (normalizeUserId(getUserId)) forms across
-    // node types, while `requesterUserId` is resolved canonically (resolveRlsUserId). Normalizing the
-    // owner key here matches an agent's OWN nodes regardless of which form they were stored in, and
-    // never widens across tenants (distinct tenants normalize to distinct ids).
-    return ownerUserId == null                              ||
-           normalizeUserId(ownerUserId) === requesterUserId ||
-           properties.sharedEntity === 1                    ||
-           properties.sharedEntity === true                 ||
-           properties.visibility === 'team';
-}
-
-/**
- * @summary Resolves the acting request's normalized isolation key.
- * Resolves the canonical (normalized, no-`@`) RLS tenant key for the acting request. The isolation
- * key is the userId (`RequestContextService.getUserId`); `getAgentIdentityNodeId` is an `@`-prefixed
- * node id explicitly NOT for isolation, used only as a fallback when no userId is bound. Returning the
- * normalized form lets the RLS predicate match an owner's own nodes regardless of the (historically
- * inconsistent) stored `user_id` form.
- *
- * Namespace-disjointness invariant (per Grace's identity-boundary review): the only id this collapses
- * is `@X`↔`X` (one agent's two stamping forms). It therefore assumes tenant userIds and agent
- * identities occupy DISJOINT namespaces — a tenant userId equal to an agent identity sans-`@` (e.g.
- * tenant `neo-opus-grace` vs agent `@neo-opus-grace`) would normalize-collide and cross the boundary.
- * This holds today (tenant ids are gitlab / SHARED_USER_ID-shaped, never `@neo-*`).
- * @param {Object|null|undefined} rcs The request-bound RequestContextService.
- * @returns {String|null} Normalized userId, or null when no identity is bound.
- */
-function resolveRlsUserId(rcs) {
-    const raw = rcs?.getUserId?.() ?? rcs?.getAgentIdentityNodeId?.() ?? null;
-    return raw == null ? null : normalizeUserId(raw);
-}
-
-/**
  * Validates the Native Edge Graph node-id contract before writes/deletes reach
  * the lower Store layer, where `null` otherwise looks object-like.
  * @param {*} id Candidate graph node id.
@@ -150,50 +105,6 @@ function isValidGraphNodeId(id) {
 
 const PROTECTED_EDGE_TYPE_SET      = new Set(PROTECTED_EDGE_TYPES);
 const ANCHORED_ISSUE_EDGE_TYPE_SET = new Set(ANCHORED_ISSUE_EDGE_TYPES);
-
-/**
- * @summary Synchronizes edge property updates across `GraphService.db.edges` without splitting
- * `autoInitRecords: false` secondary-index raw objects from hydrated `Record` instances.
- * @param {Object|null|undefined} db Graph database instance.
- * @param {{id: String, source?: String, target?: String}} edgeRef Edge identity and endpoints.
- * @param {Object} propertyPatch Properties to merge onto cached edge instances.
- */
-export function syncCachedEdgeProperties(db, {id, source, target}, propertyPatch) {
-    const edgeStore = db?.edges;
-    if (!edgeStore || !id) return;
-
-    const refs    = new Set();
-    const mapEdge = edgeStore.map instanceof Map
-        ? edgeStore.map.get(id)
-        : edgeStore.get?.(id);
-
-    if (mapEdge) refs.add(mapEdge);
-
-    if (typeof edgeStore.getByIndex === 'function') {
-        for (const [property, value] of [['source', source], ['target', target]]) {
-            if (!value) continue;
-            for (const indexed of edgeStore.getByIndex(property, value)) {
-                if (indexed?.id === id) refs.add(indexed);
-            }
-        }
-    }
-
-    for (const ref of refs) {
-        if (ref.isRecord) {
-            ref.set({
-                properties: {
-                    ...(ref.get('properties') || {}),
-                    ...propertyPatch
-                }
-            });
-        } else {
-            ref.properties = {
-                ...(ref.properties || {}),
-                ...propertyPatch
-            };
-        }
-    }
-}
 
 /**
  * The labels whose nodes exist only through their edges, so an edgeless one has faded and
@@ -255,12 +166,18 @@ export const CONCEPT_PROTECTED_PROPERTY_KEYS = Object.freeze([
     'conceptProjectionIntegrityFindings',
     'conceptProjectionVersion',
     'description',
+    'discoveredAt',
+    'discoveredFrom',
     'isConceptEdgeStub',
     'name',
     'ontologyLayer',
+    'origin',
     'payloadHash',
+    'repoSlug',
     'semanticVectorId',
     'tags',
+    'tenant',
+    'tenantId',
     'tier',
     'uniqueToNeo',
     'validated',
@@ -535,7 +452,7 @@ class GraphService extends Base {
         let node = this.db.nodes.get(id);
 
         // Stamp the canonical normalized isolation key (mirrors the RLS read boundary) — never the @-form node id.
-        let currentUserId = resolveRlsUserId(this.db.storage?.RequestContextService) ?? undefined;
+        const rcs = this.db.storage?.RequestContextService;
 
         if (node) {
             const
@@ -620,9 +537,7 @@ class GraphService extends Base {
                 properties?.gravity_well_asserted_at
             );
 
-            if (currentUserId !== undefined && p.userId === undefined) {
-                p.userId = currentUserId;
-            }
+            stampRequestContextIdentity(p, rcs);
 
             if (node.isRecord) {
                 node.set({ properties: p });
@@ -647,9 +562,7 @@ class GraphService extends Base {
 
             reconcileStoredAnchorLifetime(p, initialLabel, undefined, properties?.gravity_well_asserted_at);
 
-            if (currentUserId !== undefined && p.userId === undefined) {
-                p.userId = currentUserId;
-            }
+            stampRequestContextIdentity(p, rcs);
 
             this.db.addNode({
                 id,
@@ -1041,11 +954,7 @@ class GraphService extends Base {
             const existing = stmt.get(source, target, relationship);
 
             // Stamp the canonical normalized isolation key (mirrors the RLS read boundary) — never the @-form node id.
-            let currentUserId  = resolveRlsUserId(this.db.storage?.RequestContextService) ?? undefined;
-            let edgeProperties = {weight, ...properties};
-            if (currentUserId !== undefined && edgeProperties.userId === undefined) {
-                edgeProperties.userId = currentUserId;
-            }
+            const edgeProperties = stampRequestContextIdentity({weight, ...properties}, this.db.storage?.RequestContextService);
 
             if (!existing) {
                 this.db.addEdge({
@@ -1333,8 +1242,8 @@ class GraphService extends Base {
 
         // RLS: the node Store is a process-wide cache — re-check visibility at the
         // return boundary so a cross-requester cache-warmed node is not leaked.
-        let rlsUserId = resolveRlsUserId(this.db.storage?.RequestContextService);
-        if (!isRlsVisible(node, rlsUserId)) {
+        const rls = resolveRlsContext(this.db.storage?.RequestContextService);
+        if (!isRlsVisible(node, rls.userId, rls.tenantId)) {
             return null;
         }
 
@@ -1365,8 +1274,8 @@ class GraphService extends Base {
 
         // RLS: the node Store is a process-wide cache — re-check visibility at the
         // return boundary so a cross-requester cache-warmed node is not leaked.
-        const rlsUserId = resolveRlsUserId(this.db.storage?.RequestContextService);
-        if (!isRlsVisible(node, rlsUserId)) {
+        const rls = resolveRlsContext(this.db.storage?.RequestContextService);
+        if (!isRlsVisible(node, rls.userId, rls.tenantId)) {
             return null;
         }
 
@@ -1438,17 +1347,17 @@ class GraphService extends Base {
      * @param {Number} [data.limit=500] Maximum records to return.
      * @returns {{records: Object[]}} Full `{id, type, properties}` records.
      */
-    listNodeRecordsByType({type, idPrefix = null, limit = 500} = {}) {
+    listNodeRecordsByType({type, idPrefix = null, limit = 500, tenantId = null} = {}) {
         if (!Neo.isString(type) || type.length === 0) {
             throw new TypeError('GraphService.listNodeRecordsByType: type must be a non-empty string');
         }
 
         const
-            max       = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 500,
-            prefix    = Neo.isString(idPrefix) && idPrefix.length > 0 ? idPrefix : null,
-            rlsUserId = resolveRlsUserId(this.db?.storage?.RequestContextService),
-            toRecord  = node => {
-                if (!node || !isRlsVisible(node, rlsUserId)) {
+            max      = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 500,
+            prefix   = Neo.isString(idPrefix) && idPrefix.length > 0 ? idPrefix : null,
+            rls      = resolveRlsContext(this.db?.storage?.RequestContextService, tenantId),
+            toRecord = node => {
+                if (!node || !isRlsVisible(node, rls.userId, rls.tenantId)) {
                     return null;
                 }
 
@@ -1465,7 +1374,8 @@ class GraphService extends Base {
             };
 
         if (this.db?.storage?.db) {
-            // Match searchNodes' SQL-level RLS filter, then re-check in-memory visibility below.
+            const tenantSql = buildTenantSqlFilter(rls.tenantId);
+            // Match searchNodes' SQL-level RLS + tenant filter, then re-check in-memory visibility below.
             const stmt = this.db.storage.db.prepare(`
                 SELECT data FROM Nodes
                 WHERE json_extract(data, '$.label') = ?
@@ -1475,11 +1385,12 @@ class GraphService extends Base {
                        OR user_id IS NULL
                        OR json_extract(data, '$.properties.sharedEntity') = 1
                        OR json_extract(data, '$.properties.visibility') = 'team')
+                  ${tenantSql.clause}
                 ORDER BY id
                 LIMIT ?
             `);
 
-            const rows = stmt.all(type, prefix, prefix?.length || 0, prefix, rlsUserId, rlsUserId == null ? null : `@${rlsUserId}`, max);
+            const rows = stmt.all(type, prefix, prefix?.length || 0, prefix, rls.userId, rls.userId == null ? null : `@${rls.userId}`, ...tenantSql.params, max);
 
             return {
                 records: rows.map(row => toRecord(JSON.parse(row.data))).filter(Boolean)
@@ -1516,17 +1427,17 @@ class GraphService extends Base {
      * @returns {{records: Object[], truncated: Boolean}} `{source, target, type}` records, plus whether
      *   more matching edges existed than the bound allowed.
      */
-    listEdgeRecordsByType({types, limit = 5000} = {}) {
+    listEdgeRecordsByType({types, limit = 5000, tenantId = null} = {}) {
         if (!Array.isArray(types) || types.some(type => !Neo.isString(type) || type.length === 0)) {
             throw new TypeError('GraphService.listEdgeRecordsByType: types must be an array of non-empty strings');
         }
 
         const
-            max       = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 5000,
-            typeSet   = new Set(types),
-            rlsUserId = resolveRlsUserId(this.db?.storage?.RequestContextService),
-            toRecord  = edge => {
-                if (!edge || !isRlsVisible(edge, rlsUserId)) {
+            max      = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 5000,
+            typeSet  = new Set(types),
+            rls      = resolveRlsContext(this.db?.storage?.RequestContextService, tenantId),
+            toRecord = edge => {
+                if (!edge || !isRlsVisible(edge, rls.userId, rls.tenantId)) {
                     return null;
                 }
 
@@ -1547,9 +1458,11 @@ class GraphService extends Base {
         const probe = max + 1;
 
         if (this.db?.storage?.db) {
-            const placeholders = types.map(() => '?').join(', ');
+            const
+                placeholders = types.map(() => '?').join(', '),
+                tenantSql    = buildTenantSqlFilter(rls.tenantId);
 
-            // Match listNodeRecordsByType's SQL-level RLS filter, then re-check visibility below.
+            // Match listNodeRecordsByType's SQL-level RLS + tenant filter, then re-check visibility below.
             const stmt = this.db.storage.db.prepare(`
                 SELECT data FROM Edges
                 WHERE type IN (${placeholders})
@@ -1558,11 +1471,12 @@ class GraphService extends Base {
                        OR user_id IS NULL
                        OR json_extract(data, '$.properties.sharedEntity') = 1
                        OR json_extract(data, '$.properties.visibility') = 'team')
+                  ${tenantSql.clause}
                 ORDER BY id
                 LIMIT ?
             `);
 
-            const rows    = stmt.all(...types, rlsUserId, rlsUserId == null ? null : `@${rlsUserId}`, probe),
+            const rows    = stmt.all(...types, rls.userId, rls.userId == null ? null : `@${rls.userId}`, ...tenantSql.params, probe),
                   records = rows.map(row => toRecord(JSON.parse(row.data))).filter(Boolean);
 
             return {records: records.slice(0, max), truncated: rows.length > max};
@@ -1633,13 +1547,13 @@ class GraphService extends Base {
                 maxNodes: Number.isFinite(maxNodes) && maxNodes > 0 ? Math.floor(maxNodes) : 250000,
                 maxEdges: Number.isFinite(maxEdges) && maxEdges > 0 ? Math.floor(maxEdges) : 500000
             },
-            rlsUserId    = resolveRlsUserId(this.db?.storage?.RequestContextService),
-            key          = JSON.stringify([rlsUserId, budget]);
+            rls          = resolveRlsContext(this.db?.storage?.RequestContextService),
+            key          = JSON.stringify([rls.userId, rls.tenantId, budget]);
 
         let read = sceneReads.get(key);
 
         if (!read) {
-            read = this.sceneQueue.then(() => this.buildSceneGraph(budget, rlsUserId)).finally(() => sceneReads.delete(key));
+            read = this.sceneQueue.then(() => this.buildSceneGraph(budget, rls.userId, rls.tenantId)).finally(() => sceneReads.delete(key));
 
             // the end of the read without its answer: a waiting read must not keep an earlier scene in memory
             this.sceneQueue = read.then(() => {}, () => {});
@@ -1653,10 +1567,11 @@ class GraphService extends Base {
      * @summary One pass over the tables for one viewer, the read behind {@link GraphService#readSceneGraph}.
      * @param {Object} budget `{maxNodes, maxEdges}`.
      * @param {String|null} rlsUserId The viewer, resolved while its request was bound.
+     * @param {String|null} [rlsTenantId=null] The active tenant, resolved while its request was bound.
      * @returns {Promise<Object>} The columnar answer.
      * @private
      */
-    async buildSceneGraph(budget, rlsUserId) {
+    async buildSceneGraph(budget, rlsUserId, rlsTenantId = null) {
         const sqlite = this.db?.storage?.db;
 
         if (!sqlite) {
@@ -1664,10 +1579,11 @@ class GraphService extends Base {
         }
 
         const
-            rlsArgs   = [rlsUserId, rlsUserId == null ? null : `@${rlsUserId}`],
+            tenantSql = buildTenantSqlFilter(rlsTenantId),
+            rlsArgs   = [rlsUserId, rlsUserId == null ? null : `@${rlsUserId}`, ...tenantSql.params],
             rlsClause = `(user_id = ? OR user_id = ? OR user_id IS NULL
                           OR json_extract(data, '$.properties.sharedEntity') = 1
-                          OR json_extract(data, '$.properties.visibility') = 'team')`,
+                          OR json_extract(data, '$.properties.visibility') = 'team') ${tenantSql.clause}`,
             sources        = this.sceneActivitySources,
             anchorWindowMs = aiConfig.strategicAnchorWindowMs,
             nowMs          = Date.now(),
@@ -1697,7 +1613,7 @@ class GraphService extends Base {
             };
 
         await pages('Nodes', node => {
-            if (isRlsVisible(node, rlsUserId)) {
+            if (isRlsVisible(node, rlsUserId, rlsTenantId)) {
                 const properties   = node.properties || {},
                       kind         = text(node.label),
                       work         = kind === 'ISSUE' || kind === 'PULL_REQUEST',
@@ -1729,7 +1645,7 @@ class GraphService extends Base {
                 {source, target, type = null} = edge,
                 key                           = `${source}\u0000${target}\u0000${type ?? ''}`;
 
-            if (!links.has(key) && visible.has(source) && visible.has(target) && isRlsVisible(edge, rlsUserId)) {
+            if (!links.has(key) && visible.has(source) && visible.has(target) && isRlsVisible(edge, rlsUserId, rlsTenantId)) {
                 links.set(key, {source, target, type});
                 degree.set(source, (degree.get(source) ?? 0) + 1);
                 degree.set(target, (degree.get(target) ?? 0) + 1)
@@ -1748,7 +1664,7 @@ class GraphService extends Base {
      * @param {String} nodeId
      * @returns {Boolean} true when the node is visible to the acting requester.
      */
-    isNodeVisibleToRequester(nodeId) {
+    isNodeVisibleToRequester(nodeId, {tenantId = null} = {}) {
         const storage = this.db?.storage;
 
         if (!storage?.db || !isValidGraphNodeId(nodeId)) {
@@ -1763,7 +1679,8 @@ class GraphService extends Base {
             return false
         }
 
-        return isRlsVisible(node, resolveRlsUserId(storage.RequestContextService))
+        const rls = resolveRlsContext(storage.RequestContextService, tenantId);
+        return isRlsVisible(node, rls.userId, rls.tenantId)
     }
 
     /**
@@ -1772,14 +1689,27 @@ class GraphService extends Base {
      * DISTINCT leak surface (relation + provenance), so it must never become a hop / parent / path, nor be
      * allowed to expand or hydrate a candidate: getNeighbors exposes a neighbor only when BOTH the node AND
      * the connecting edge pass isRlsVisible, but readRawNodeEdges reads raw rows and otherwise bypasses that
-     * contract. Applies the canonical `isRlsVisible` policy to the already-read edge's properties (the same
-     * source-of-truth predicate the node seam uses — no duplicated tenant logic). A null/absent edge fails
-     * CLOSED.
+     * contract. Applies the canonical `isRlsVisible` policy (both tenant boundary and userId RLS) to the
+     * already-read edge's properties. A null/absent edge fails CLOSED.
      * @param {Object} edge A raw edge object carrying `.properties` (the shape readRawNodeEdges yields).
+     * @param {Object} [options] Optional `{tenantId}` scope.
      * @returns {Boolean} true when the edge is visible to the acting requester.
      */
-    isEdgeVisibleToRequester(edge) {
-        return isRlsVisible(edge, resolveRlsUserId(this.db?.storage?.RequestContextService))
+    isEdgeVisibleToRequester(edge, {tenantId = null} = {}) {
+        const rls = resolveRlsContext(this.db?.storage?.RequestContextService, tenantId);
+        return isRlsVisible(edge, rls.userId, rls.tenantId)
+    }
+
+    /**
+     * @summary Deletes all projected concept nodes, tenant-scoped file stubs, and tenant-owned edges
+     * for one tenant without disturbing any other tenant (including same-principal dual-membership rows).
+     * @param {Object} options
+     * @param {String} options.tenantId Tenant identifier to delete.
+     * @param {Boolean} [options.dryRun=false] Compute counts without mutating storage.
+     * @returns {{ok: Boolean, tenantId: String, dryRun: Boolean, deletedNodes: Number, deletedEdges: Number, deletedNodeIds: String[]}}
+     */
+    deleteTenantConcepts({tenantId, dryRun = false} = {}) {
+        return deleteTenantConceptGraphRows(this.db, {tenantId, dryRun})
     }
 
     /**
@@ -1828,10 +1758,10 @@ class GraphService extends Base {
             this.db.getAdjacentNodes(id, 'both');
 
             const
-                rlsUserId = resolveRlsUserId(this.db.storage?.RequestContextService),
-                rootNode  = this.db.nodes.get(id);
+                rls      = resolveRlsContext(this.db.storage?.RequestContextService),
+                rootNode = this.db.nodes.get(id);
 
-            if (!rootNode || !isRlsVisible(rootNode, rlsUserId)) return null;
+            if (!rootNode || !isRlsVisible(rootNode, rls.userId, rls.tenantId)) return null;
 
             const support = {
                 totalWeight      : 0,
@@ -1845,7 +1775,7 @@ class GraphService extends Base {
             for (const edge of this.db.edges.getByIndex('target', id)) {
                 const sourceNode = this.db.nodes.get(edge.source);
 
-                if (!isRlsVisible(sourceNode, rlsUserId) || !isRlsVisible(edge, rlsUserId)) continue;
+                if (!isRlsVisible(sourceNode, rls.userId, rls.tenantId) || !isRlsVisible(edge, rls.userId, rls.tenantId)) continue;
 
                 if (edge.type === 'BLOCKS') {
                     const sourceState = sourceNode.properties?.state ?? sourceNode.state;
@@ -1898,10 +1828,10 @@ class GraphService extends Base {
 
         this.db.getAdjacentNodes(id, normalizedDirection);
 
-        let rlsUserId = resolveRlsUserId(this.db.storage?.RequestContextService),
-            rootNode  = this.db.nodes.get(id);
+        let rls      = resolveRlsContext(this.db.storage?.RequestContextService),
+            rootNode = this.db.nodes.get(id);
 
-        if (!rootNode || !isRlsVisible(rootNode, rlsUserId)) {
+        if (!rootNode || !isRlsVisible(rootNode, rls.userId, rls.tenantId)) {
             return {
                 neighbors : [],
                 totalCount: 0,
@@ -1945,7 +1875,7 @@ class GraphService extends Base {
             let adjacentId = e.source === id ? e.target : e.source,
                 node       = this.db.nodes.get(adjacentId);
 
-            if (node && (!typeSet || typeSet.has(node.label)) && isRlsVisible(node, rlsUserId) && isRlsVisible(e, rlsUserId)) {
+            if (node && (!typeSet || typeSet.has(node.label)) && isRlsVisible(node, rls.userId, rls.tenantId) && isRlsVisible(e, rls.userId, rls.tenantId)) {
                 results.push({
                     id              : node.id,
                     type            : node.label,
@@ -1996,12 +1926,13 @@ class GraphService extends Base {
 
         let q = `%${query.toLowerCase()}%`;
 
-        const userId = resolveRlsUserId(this.db.storage?.RequestContextService);
+        const rls       = resolveRlsContext(this.db.storage?.RequestContextService),
+              tenantSql = buildTenantSqlFilter(rls.tenantId);
 
         // Match the canonical (no-`@`) key AND its `@`-prefixed legacy form — the user_id column was
         // written in both (see isRlsVisible) — so own-private rows stay visible to their owner
         // regardless of stored form, without widening to other tenants.
-        let rlsClause = `AND (user_id = ? OR user_id = ? OR user_id IS NULL OR json_extract(data, '$.properties.sharedEntity') = 1 OR json_extract(data, '$.properties.visibility') = 'team')`;
+        let rlsClause = `AND (user_id = ? OR user_id = ? OR user_id IS NULL OR json_extract(data, '$.properties.sharedEntity') = 1 OR json_extract(data, '$.properties.visibility') = 'team') ${tenantSql.clause}`;
 
         const stmt = this.db.storage.db.prepare(`
             SELECT data FROM Nodes
@@ -2013,9 +1944,10 @@ class GraphService extends Base {
         `);
 
         let   matches = [];
-        const rows    = stmt.all(q, q, q, userId, userId == null ? null : '@' + userId);
+        const rows    = stmt.all(q, q, q, rls.userId, rls.userId == null ? null : '@' + rls.userId, ...tenantSql.params);
         for (const row of rows) {
             let node = JSON.parse(row.data);
+            if (!isRlsVisible(node, rls.userId, rls.tenantId)) continue;
             matches.push({
                 id         : node.id,
                 type       : node.label,
@@ -2057,8 +1989,8 @@ class GraphService extends Base {
 
         // RLS: the frontier anchor is shared, but its strategic neighbors may be
         // tenant-private — filter them at the return boundary.
-        let rlsUserId = resolveRlsUserId(this.db.storage?.RequestContextService);
-        let typeSet   = Array.isArray(types) && types.length > 0 ? new Set(types) : null;
+        let rls     = resolveRlsContext(this.db.storage?.RequestContextService);
+        let typeSet = Array.isArray(types) && types.length > 0 ? new Set(types) : null;
 
         const topology = {
             frontier          : {
@@ -2082,7 +2014,7 @@ class GraphService extends Base {
                 let node       = this.db.nodes.get(adjacentId);
 
                 // Actively filter out CLOSED structural paths plus RLS-invisible nodes/edges.
-                if (node && (!typeSet || typeSet.has(node.label)) && isRlsVisible(node, rlsUserId) && isRlsVisible(e, rlsUserId) && node.properties?.state !== 'CLOSED' && !node.properties?.archivedAt) {
+                if (node && (!typeSet || typeSet.has(node.label)) && isRlsVisible(node, rls.userId, rls.tenantId) && isRlsVisible(e, rls.userId, rls.tenantId) && node.properties?.state !== 'CLOSED' && !node.properties?.archivedAt) {
                     topology.strategicNeighbors.push({
                         id              : node.id,
                         type            : node.label,
@@ -2123,8 +2055,8 @@ class GraphService extends Base {
 
         // RLS: the node Store is a process-wide cache — re-check the cache-resident
         // root and every traversed node at the return boundary.
-        let rlsUserId = resolveRlsUserId(this.db.storage?.RequestContextService);
-        if (!isRlsVisible(rootNode, rlsUserId)) {
+        const rls = resolveRlsContext(this.db.storage?.RequestContextService);
+        if (!isRlsVisible(rootNode, rls.userId, rls.tenantId)) {
             logger.info(`[GraphService] Node ${nodeId} not visible to the active requester.`);
             return null;
         }
@@ -2162,7 +2094,7 @@ class GraphService extends Base {
 
                     // RLS: skip an edge that is itself not visible, or whose far node
                     // is absent or not visible — do not leak the node, edge, or traverse it.
-                    if (!n || !isRlsVisible(n, rlsUserId) || !isRlsVisible(e, rlsUserId)) {
+                    if (!n || !isRlsVisible(n, rls.userId, rls.tenantId) || !isRlsVisible(e, rls.userId, rls.tenantId)) {
                         return;
                     }
 

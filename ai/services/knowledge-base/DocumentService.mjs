@@ -1,7 +1,7 @@
-import aiConfig                                 from '../../mcp/server/knowledge-base/config.mjs';
-import Base                                     from 'neo.mjs/src/core/Base.mjs';
-import ChromaManager                            from './ChromaManager.mjs';
-import RequestContextService, {normalizeUserId} from '../../mcp/server/shared/services/RequestContextService.mjs';
+import aiConfig              from '../../mcp/server/knowledge-base/config.mjs';
+import Base                  from 'neo.mjs/src/core/Base.mjs';
+import ChromaManager         from './ChromaManager.mjs';
+import RequestContextService from '../../mcp/server/shared/services/RequestContextService.mjs';
 
 /**
  * @summary Retrieves documents from the knowledge base.
@@ -52,7 +52,7 @@ class DocumentService extends Base {
         // request context — never a client parameter. No context (stdio single-tenant /
         // offline daemon) → no filter, preserving the unscoped behavior. Mirrors the
         // QueryService.queryDocuments clause (inline per the memory-core MemoryService pattern).
-        const requesterTenantId = normalizeUserId(RequestContextService.getUserId());
+        const requesterTenantId = RequestContextService.getEffectiveTenantId();
         if (requesterTenantId) {
             getOptions.where = {tenantId: {$in: [requesterTenantId, aiConfig.defaultTenantId]}};
         }
@@ -92,7 +92,7 @@ class DocumentService extends Base {
         // A document owned by another tenant resolves to
         // "not found" — fail-closed, indistinguishable from a genuinely absent id, so the
         // error leaks no cross-tenant existence signal. Mirrors QueryService.queryDocuments.
-        const requesterTenantId = normalizeUserId(RequestContextService.getUserId());
+        const requesterTenantId = RequestContextService.getEffectiveTenantId();
         if (requesterTenantId) {
             getOptions.where = {tenantId: {$in: [requesterTenantId, aiConfig.defaultTenantId]}};
         }
