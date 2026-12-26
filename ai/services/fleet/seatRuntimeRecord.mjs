@@ -8,6 +8,7 @@ import {isLaunchProfileBinding}                                                 
 import {resolveCodexDesktopCapability}                                                    from './manageCodexDesktopRuntime.mjs';
 import {canonicalJson, isAdmissibleEnvName, isLaunchIdentity}                             from './mcpLaunchAdmission.mjs';
 import {isRuntimeGenerationPin, runtimeGenerationPin}                                     from './runtimeGeneration.mjs';
+import {isOnInstance}                                                                     from './provisionAgentRepo.mjs';
 import {launchRowEnvNames, MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS}                      from './managedAgentWorkspacePlan.mjs';
 import {SEAT_LIFECYCLE_READ_ONLY_STATES, SEAT_LIFECYCLE_STATES}                           from '../../../src/fleet/contract/seatLifecycle.mjs';
 
@@ -425,4 +426,18 @@ export function adoptLeasedSeatRecord(lifecycle, agent) {
     }));
 
     if (seat === 'unknown') lifecycle.holdUnidentifiedSeat(record)
+}
+
+/**
+ * @summary The GitLab project a seat works in: its working repository's slug, when that repository lives
+ * on the instance the seat's PAT is bound to.
+ * @param {Object} agent The registry definition.
+ * @returns {String|null}
+ */
+export function gitlabProjectOf(agent) {
+    const repo = agent.metadata?.repo;
+
+    if (repo?.forge !== 'gitlab') return null;
+
+    return isOnInstance(repo.cloneUrl, new URL(agent.forgeHost)) ? repo.repoSlug : null
 }

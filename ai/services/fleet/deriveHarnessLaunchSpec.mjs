@@ -4,7 +4,6 @@ import {HARNESS_TYPES}                               from '../../../src/fleet/co
 import {deriveAgentInstanceHome}                     from './deriveAgentInstanceHome.mjs';
 import {LAUNCHER_ENTRYPOINT, launchRowEnvNames}      from './managedAgentWorkspacePlan.mjs';
 import {LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR} from './mcpLaunchAdmission.mjs';
-import {isOnInstance}                                from './provisionAgentRepo.mjs';
 
 // Per-family launch contracts — ONE entry per LAUNCHABLE family, keyed by the durable harness-type
 // from the canonical Fleet harness-type authority. Every entry carries the three
@@ -584,20 +583,6 @@ export function pickAmbientEnv(source = process.env, extra = null) {
     const env = extra ? {...extra} : {};
     for (const key of AMBIENT_ENV_ALLOWLIST) if (typeof source[key] === 'string') env[key] = source[key];
     return env
-}
-
-/**
- * @summary The GitLab project a seat works in: its working repository's slug, when that repository lives
- * on the instance the seat's PAT is bound to.
- * @param {Object} agent The registry definition.
- * @returns {String|null}
- */
-export function gitlabProjectOf(agent) {
-    const repo = agent.metadata?.repo;
-
-    if (repo?.forge !== 'gitlab') return null;
-
-    return isOnInstance(repo.cloneUrl, new URL(agent.forgeHost)) ? repo.repoSlug : null
 }
 
 /**

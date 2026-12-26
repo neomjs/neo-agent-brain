@@ -16,8 +16,8 @@ import {toBareIdentity}                                             from '../../
 import {AUTH_FAILURES, LISTENER_STATE_RELATIVE}                     from '../../scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
 import {AGENT_IDENTITY_ENV_VAR, AGENT_IDENTITY_PATTERN, AMBIENT_ENV_KEYS, ENV_KEY_PATTERN, HARNESS_AUTH_MARKERS,
         HARNESS_BINARY_LEAF_KEYS, SURVIVING_HARNESS_TYPES, authHomeOf, deriveCodexHome, deriveHarnessLaunchSpec,
-        gitlabProjectOf, guiProfileDir, isCuratedAntigravity, isLaunchedRow, isPlainObject, mergeValidatedEnv,
-        normalizeAgentIdentity, parseCodexMcpList, pickAmbientEnv, profileArgOf, resolveAgentLaunchSpec,
+        guiProfileDir, isCuratedAntigravity, isLaunchedRow, isPlainObject, mergeValidatedEnv, normalizeAgentIdentity,
+        parseCodexMcpList, pickAmbientEnv, profileArgOf, resolveAgentLaunchSpec,
         resolveRemoteMcpCapabilityProbe} from './deriveHarnessLaunchSpec.mjs';
 import {readSeatSettings}                                                                         from './readSeatSettings.mjs';
 import {NODE_RUNTIME_ENV}                                                                         from './deriveNodeRuntimeEnv.mjs';
@@ -44,8 +44,8 @@ import {abortPendingStarts, admissionOwnsBridgeToken, clearBootstrapTimer, finis
         hasGenerationFamily, projectRoute, runWithRuntimePrefetch, shortGenerationId, stopOutcome,
         teardownOpenCodeWakeRoute, verifyHandoffSurvivors, verifyRecoveredRuntimeSeats} from './runtimeGenerationRecovery.mjs';
 import {BASE_PROCESS_RECORD, SEAT_LEASE_FILE, UNSUPERVISED_EXIT, adoptLeasedSeatRecord, createSeatRuntimeRecord,
-        execBounded, failureMessage, hasSeatProfile, inspectProcess, isBridgeSigningAuthority, isUnresolvedCleanup,
-        listProcessCommands, readSeatLeaseFile, readShebangLine, runsSeatLaunch, seatLeasePath,
+        execBounded, failureMessage, gitlabProjectOf, hasSeatProfile, inspectProcess, isBridgeSigningAuthority,
+        isUnresolvedCleanup, listProcessCommands, readSeatLeaseFile, readShebangLine, runsSeatLaunch, seatLeasePath,
         seatRuntimeSnapshot, sha256Hex} from './seatRuntimeRecord.mjs';
 import {writeFileAtomicSync}                                          from '../shared/atomicFileWrite.mjs';
 import {createResidentMcpInputOwner, createBridgeTokenOwner}          from './launchCredentialOwners.mjs';
