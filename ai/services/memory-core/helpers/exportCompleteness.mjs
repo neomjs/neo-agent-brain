@@ -15,12 +15,10 @@
  *   aborting destroys a usable bundle. Complete-or-better, but NOT provably exact (see below).
  * - `exported === expected` — clean.
  *
- * A grown export must not be recorded as a clean capture. Neither export path holds a single-instant
- * read across the whole pass: the vector path walks by offset, where an insert landing in an
- * already-walked page shifts later rows, so a concurrent write can skip one row while duplicating
- * another and still finish high; the graph path reads Nodes and Edges as two separate statements, so
- * the two tables can come from different instants. Both are complete-or-better with a caveat, and the
- * caveat belongs in the receipt.
+ * A grown export must not be recorded as a clean capture. Only the graph can grow: it reads Nodes and
+ * Edges as two separate statements, so the two tables can come from different instants, and that
+ * caveat belongs in the receipt. The vector exports read by the ids of their start
+ * (`chromaReadRows`), so a row that comes later is never among theirs.
  *
  * `indeterminate` exists so an unreadable count can never certify a bundle. A missing or non-finite
  * count is not evidence of completeness, and defaulting it to `complete` would let an absent

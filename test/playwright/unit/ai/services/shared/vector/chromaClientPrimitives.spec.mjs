@@ -14,7 +14,10 @@ setup({
 import {test, expect}                       from '@playwright/test';
 import Neo                                  from 'neo.mjs/src/Neo.mjs';
 import * as core                            from 'neo.mjs/src/core/_export.mjs';
-import {createDynamicTextEmbeddingFunction} from '../../../../../../../ai/services/shared/vector/chromaClientPrimitives.mjs';
+import {
+    chromaReadRows,
+    createDynamicTextEmbeddingFunction
+} from '../../../../../../../ai/services/shared/vector/chromaClientPrimitives.mjs';
 import TextEmbeddingService                 from '../../../../../../../ai/services/memory-core/TextEmbeddingService.mjs';
 import {runWithProviderActivityContext}     from '../../../../../../../ai/services/shared/providerActivityLedger.mjs';
 import {snapshotAiConfig}                   from '../../memory-core/util.mjs';
@@ -115,5 +118,91 @@ test.describe('Neo.ai.services.shared.vector.chromaClientPrimitives — dynamic 
             TextEmbeddingService.embedTexts = origTexts;
             restoreConfig();
         }
+    });
+});
+
+test.describe('Neo.ai.services.shared.vector.chromaClientPrimitives — chromaReadRows (#2666)', () => {
+    const rowsOf = (...ids) => ids.map(id => ({id, embedding: [0.1], metadata: {name: id}, document: `text of ${id}`}));
+
+    /**
+     * @summary A collection over an array that a test may change between two reads.
+     * @param {Object[]}  rows
+     * @param {Object}   [options]
+     * @param {String}   [options.broken] The id of a row whose content no read can return.
+     * @param {Function} [options.onRead] Runs before contents are returned.
+     * @returns {Object}
+     */
+    function liveCollection(rows, {broken, onRead} = {}) {
+        return {
+            async get({ids, include}) {
+                const contents = include.length > 0;
+
+                contents && onRead?.(ids);
+
+                const found = rows.filter(row => ids.includes(row.id));
+
+                if (contents && found.some(row => row.id === broken)) {
+                    throw new Error('Error finding id')
+                }
+
+                return {
+                    ids: found.map(row => row.id),
+                    ...(contents ? {
+                        documents : found.map(row => row.document),
+                        embeddings: found.map(row => row.embedding),
+                        metadatas : found.map(row => row.metadata)
+                    } : {})
+                }
+            }
+        }
+    }
+
+    async function readAll(collection, ids) {
+        const all = {gone: 0, rows: [], unreadable: []};
+
+        for await (const {rows, gone, unreadable} of chromaReadRows({collection, ids, pageSize: 2})) {
+            all.gone += gone;
+            all.rows.push(...rows);
+            all.unreadable.push(...unreadable);
+        }
+
+        return all
+    }
+
+    test('rows written between two pages stay out, and all others come once', async () => {
+        const rows       = rowsOf('a', 'b', 'c', 'd'),
+              ids        = rows.map(row => row.id),
+              collection = liveCollection(rows, {onRead: () => {
+                  rows.unshift(...rowsOf(`before-${rows.length}`));
+                  rows.push(...rowsOf(`behind-${rows.length}`))
+              }});
+
+        expect(await readAll(collection, ids)).toEqual({gone: 0, rows: rowsOf('a', 'b', 'c', 'd'), unreadable: []});
+        expect(rows.length).toBe(8);
+    });
+
+    test('a row deleted from a page already read hides no other, and one deleted before its turn is gone', async () => {
+        const rows       = rowsOf('a', 'b', 'c', 'd'),
+              ids        = rows.map(row => row.id),
+              collection = liveCollection(rows, {onRead: wanted => {
+                  wanted.includes('c') && rows.splice(0, rows.length, ...rowsOf('b', 'd'))
+              }});
+
+        expect(await readAll(collection, ids)).toEqual({gone: 1, rows: rowsOf('a', 'b', 'd'), unreadable: []});
+    });
+
+    test('a broken row costs its page nothing but itself', async () => {
+        const rows = rowsOf('a', 'b', 'c', 'd');
+
+        expect(await readAll(liveCollection(rows, {broken: 'b'}), rows.map(row => row.id)))
+            .toEqual({gone: 0, rows: rowsOf('a', 'c', 'd'), unreadable: ['b']});
+    });
+
+    test('without a connection it throws before it would ask for each row', async () => {
+        let   calls      = 0;
+        const collection = {async get() { calls++; throw new Error('ECONNREFUSED') }};
+
+        await expect(readAll(collection, ['a', 'b'])).rejects.toThrow('ECONNREFUSED');
+        expect(calls).toBe(2);
     });
 });
