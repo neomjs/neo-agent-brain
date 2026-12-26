@@ -68,6 +68,14 @@ export const PROBE_INTERVENTION_EFFECTS = Object.freeze([
     'advance-state'
 ]);
 
+const PROBE_METADATA_VALUE_KEYS = Object.freeze([
+    'acknowledgeIntervention',
+    'interventionAcknowledged',
+    'interventionEffect',
+    'probeEffects',
+    'effects'
+]);
+
 /**
  * @summary Evaluates whether a probe envelope may back or corroborate an authoritative diagnosis fact.
  *
@@ -82,93 +90,60 @@ export const PROBE_INTERVENTION_EFFECTS = Object.freeze([
  * @returns {{authoritative: Boolean, corroborationAdmitted: Boolean, details: Object}}
  */
 export function resolveConsumedProbeAuthority({probe, defaultAuthoritative = true} = {}) {
-    const rawDisposition = typeof probe?.probeDisposition === 'string'
-        ? probe.probeDisposition.trim()
-        : typeof probe?.disposition === 'string'
-            ? probe.disposition.trim()
-            : null;
-
-    const rawEffect  = probe?.interventionEffect ?? probe?.probeEffects ?? probe?.effects ?? null,
-          effectList = Array.isArray(rawEffect)
+    const rawDisposition = (toSafeString(probe?.probeDisposition) ?? toSafeString(probe?.disposition))?.trim() ?? null,
+          rawEffect      = probe?.interventionEffect ?? probe?.probeEffects ?? probe?.effects ?? null,
+          effectList     = Array.isArray(rawEffect)
               ? toSafeArray(rawEffect).map(item => String(item).trim()).filter(Boolean)
               : typeof rawEffect === 'string'
                   ? rawEffect.split(',').map(item => item.trim()).filter(Boolean)
                   : [],
-          normalizedEffect = effectList.length > 0 ? effectList.join(', ') : null;
+          normalizedEffect = effectList.length > 0 ? effectList.join(', ') : null,
+          withdraw         = (probeDisposition, authorityWithdrawnReason) => ({
+              authoritative        : false,
+              corroborationAdmitted: false,
+              details              : {
+                  probeDisposition,
+                  interventionEffect      : normalizedEffect,
+                  interventionAcknowledged: false,
+                  authorityWithdrawnReason
+              }
+          });
 
     if (!rawDisposition) {
         const metadataDropped = Boolean(
-            probe && typeof probe === 'object' && (
+            isObjectRecord(probe) && (
                 Object.hasOwn(probe, 'probeDisposition') ||
                 Object.hasOwn(probe, 'disposition') ||
                 probe.declaredProbeDisposition === PROBE_DISPOSITIONS.intervention ||
                 probe.name === 'direct-endpoint-probe' ||
-                probe.acknowledgeIntervention !== undefined ||
-                probe.interventionAcknowledged !== undefined ||
-                probe.interventionEffect !== undefined ||
-                probe.probeEffects !== undefined ||
-                probe.effects !== undefined
+                PROBE_METADATA_VALUE_KEYS.some(key => probe[key] !== undefined)
             )
         );
 
-        if (metadataDropped) {
-            return {
-                authoritative        : false,
-                corroborationAdmitted: false,
-                details              : {
-                    probeDisposition        : null,
-                    interventionEffect      : normalizedEffect,
-                    interventionAcknowledged: false,
-                    authorityWithdrawnReason: 'missing-probe-disposition'
-                }
-            };
-        }
-
-        return {
-            authoritative        : Boolean(defaultAuthoritative),
-            corroborationAdmitted: true,
-            details              : {}
-        };
+        return metadataDropped
+            ? withdraw(null, 'missing-probe-disposition')
+            : {authoritative: Boolean(defaultAuthoritative), corroborationAdmitted: true, details: {}};
     }
 
     if (rawDisposition === PROBE_DISPOSITIONS.observation) {
-        if (effectList.length > 0) {
-            return {
-                authoritative        : false,
-                corroborationAdmitted: false,
-                details              : {
-                    probeDisposition        : PROBE_DISPOSITIONS.observation,
-                    interventionEffect      : normalizedEffect,
-                    interventionAcknowledged: false,
-                    authorityWithdrawnReason: 'observation-declares-effects'
-                }
+        return effectList.length > 0
+            ? withdraw(PROBE_DISPOSITIONS.observation, 'observation-declares-effects')
+            : {
+                authoritative        : Boolean(defaultAuthoritative),
+                corroborationAdmitted: true,
+                details              : {probeDisposition: PROBE_DISPOSITIONS.observation}
             };
-        }
-
-        return {
-            authoritative        : Boolean(defaultAuthoritative),
-            corroborationAdmitted: true,
-            details              : {
-                probeDisposition: PROBE_DISPOSITIONS.observation
-            }
-        };
     }
 
     if (rawDisposition === PROBE_DISPOSITIONS.intervention) {
-        const acknowledged = probe?.acknowledgeIntervention === true ||
-                  probe?.interventionAcknowledged === true,
-              invalidEffect = effectList.find(effect => !PROBE_INTERVENTION_EFFECTS.includes(effect)),
-              effectValid   = effectList.length > 0 && !invalidEffect,
-              admitted      = acknowledged && effectValid;
-
-        let authorityWithdrawnReason = null;
-        if (!effectList.length) {
-            authorityWithdrawnReason = 'missing-intervention-effect';
-        } else if (invalidEffect) {
-            authorityWithdrawnReason = `invalid-intervention-effect:${invalidEffect}`;
-        } else if (!acknowledged) {
-            authorityWithdrawnReason = 'unacknowledged-intervention-probe';
-        }
+        const acknowledged             = probe?.acknowledgeIntervention === true || probe?.interventionAcknowledged === true,
+              invalidEffect            = effectList.find(effect => !PROBE_INTERVENTION_EFFECTS.includes(effect)),
+              admitted                 = acknowledged && effectList.length > 0 && !invalidEffect,
+              authorityWithdrawnReason = !effectList.length
+                  ? 'missing-intervention-effect'
+                  : invalidEffect
+                      ? `invalid-intervention-effect:${invalidEffect}`
+                      : !acknowledged ? 'unacknowledged-intervention-probe' : null;
 
         return {
             authoritative        : Boolean(defaultAuthoritative) && admitted,
@@ -182,16 +157,7 @@ export function resolveConsumedProbeAuthority({probe, defaultAuthoritative = tru
         };
     }
 
-    return {
-        authoritative        : false,
-        corroborationAdmitted: false,
-        details              : {
-            probeDisposition        : toSafeScalar(rawDisposition),
-            interventionEffect      : normalizedEffect,
-            interventionAcknowledged: false,
-            authorityWithdrawnReason: 'invalid-probe-disposition'
-        }
-    };
+    return withdraw(toSafeScalar(rawDisposition), 'invalid-probe-disposition');
 }
 
 /**
@@ -317,6 +283,24 @@ export const DEFAULT_CONTAINER_HEALTH_DIAGNOSIS_CONFIG = Object.freeze({
 
 const RUNNING_STATES = new Set(['created', 'restarting', 'running', 'paused']);
 
+const PROVIDER_RESIDENCY_REASON_RULES = Object.freeze([
+    ['resident-not-serving',   r => r.residentButNotServing === true],
+    ['heal-exhausted',         r => [r.reasonCode, r.status, r.observationStatus].includes('heal-exhausted')],
+    ['wrong-resident',         r => r.reasonCode === 'wrong-resident' || [r.status, r.observationStatus].includes('replacement-required') || toSafeArray(r.insufficientLoadedModels).length > 0],
+    ['missing-required-model', r => toSafeArray(r.missingModels).length > 0],
+    ['insufficient-context',   r => toSafeArray(r.insufficientContextModels).length > 0],
+    ['provider-warmup-failed', r => toSafeArray(r.failedModels).length > 0],
+    ['unsupported-provider',   r => r.supported === false],
+    ['provider-probe-failed',  r => r.probeFailed === true],
+    ['provider-not-ready',     r => r.ready === false],
+    ['extra-residents',        r => toSafeArray(r.extraModels).length > 0]
+]);
+
+const PROVIDER_CONFIG_DRIFT_REASONS       = Object.freeze(['insufficient-context', 'provider-not-ready', 'provider-warmup-failed', 'unsupported-provider']),
+      PROVIDER_ROLE_RECOVERABLE_REASONS   = Object.freeze(['missing-required-model', 'wrong-resident']),
+      NON_AUTHORITATIVE_RESIDENCY_REASONS = Object.freeze(['extra-residents', 'provider-probe-failed', 'heal-exhausted']),
+      WARNING_RESIDENCY_REASONS           = Object.freeze(['extra-residents', 'provider-probe-failed']);
+
 /**
  * @summary Produces container-health diagnoses consumable by the recovery controller.
  *
@@ -404,28 +388,23 @@ export class ContainerHealthDiagnosisService extends Base {
             config                   = this.configValues,
             samples                  = Array.isArray(statsSamples) ? statsSamples : [],
             timestamps               = samples.map(sample => sample?.observedAtMs).filter(Number.isFinite),
-            observedWindowMs         = timestamps.length > 1
-                ? Math.max(...timestamps) - Math.min(...timestamps)
-                : 0,
             // Memory is evaluated on the SUBJECT's clock, not the observer's: for a heap-scoped
             // service the sustained window is measured from the reporter's own stamps, which advance
             // only when the reporter is alive, while the Docker poll advances on every collection.
             // Reporting only `observedWindowMs` here would let a consumer certify a memory verdict
             // with a span memory was never measured against — the exact conflation the fact path
             // documents beside `memoryTimestamps`, one method over.
-            heapScope        = resolveMemorySaturationScope({samples, nodeCommand}),
-            isHeapScope      = heapScope.scope === MEMORY_SATURATION_SCOPES.heap,
-            memoryTimestamps = isHeapScope ? heapScope.timestamps.filter(Number.isFinite) : timestamps,
+            heapScope         = resolveMemorySaturationScope({samples, nodeCommand}),
+            isHeapScope       = heapScope.scope === MEMORY_SATURATION_SCOPES.heap,
+            memoryTimestamps  = isHeapScope ? heapScope.timestamps.filter(Number.isFinite) : timestamps,
             memorySampleCount = isHeapScope ? heapScope.percents.length : samples.length;
 
         return {
             serviceKey,
             serviceClass,
             serviceClassDeclared  : declared,
-            appliedMemoryThreshold: serviceClass === SERVICE_CLASSES.store
-                ? config.storeMemorySaturationPercent
-                : config.memorySaturationPercent,
-            observedWindowMs,
+            appliedMemoryThreshold: resolveMemorySaturationThreshold(serviceClass, config),
+            observedWindowMs      : measureTimestampSpan(timestamps),
             // The MEMORY window, matching `appliedMemoryThreshold` above: this projection describes
             // the memory classification, so reporting the shared diagnosis clock would pair a memory
             // threshold with a floor memory is not evaluated against.
@@ -433,9 +412,7 @@ export class ContainerHealthDiagnosisService extends Base {
             sampleCount     : samples.length,
             // Distinguishes an under-length span from an under-stamped one: the two read identically
             // in `observedWindowMs`, and collapsing them is how a dead window hides behind a short one.
-            stampCoverage   : samples.length > 0
-                ? Math.round((timestamps.length / samples.length) * 100) / 100
-                : null,
+            stampCoverage: calculateStampCoverage(timestamps.length, samples.length),
             // WHICH memory this projection describes, published for the same reason the saturation
             // fact publishes it: `heap` and `container` are different denominators that both read as
             // a memory percent, and `unavailable` is neither — it is the state in which no memory
@@ -444,12 +421,8 @@ export class ContainerHealthDiagnosisService extends Base {
             // The span on memory's own clock, and the coverage backing it. A consumer proving that a
             // service is BELOW its ceiling needs both: an unspanned or partially stamped memory
             // window means the question was not answered, which is not the same as answering "fine".
-            memoryObservedWindowMs: memoryTimestamps.length > 1
-                ? Math.max(...memoryTimestamps) - Math.min(...memoryTimestamps)
-                : 0,
-            memoryStampCoverage   : memorySampleCount > 0
-                ? Math.round((memoryTimestamps.length / memorySampleCount) * 100) / 100
-                : null
+            memoryObservedWindowMs: measureTimestampSpan(memoryTimestamps),
+            memoryStampCoverage   : calculateStampCoverage(memoryTimestamps.length, memorySampleCount)
         };
     }
 
@@ -512,13 +485,11 @@ export class ContainerHealthDiagnosisService extends Base {
             // A caller that could not READ the runtime says so explicitly. Without this, an absent
             // inspect produces no facts and the decision reads `healthy` — the failure reported as
             // health.
-            ...(inspectReadFailed ? [this.createFact({
-                type         : CONTAINER_HEALTH_FACT_TYPES.runtimeReadFailed,
+            ...(inspectReadFailed ? [this.createAdvisoryFact({
+                type   : CONTAINER_HEALTH_FACT_TYPES.runtimeReadFailed,
                 serviceKey,
                 observedAt,
-                severity     : 'warning',
-                authoritative: false,
-                details      : {operation: 'inspect'}
+                details: {operation: 'inspect'}
             })] : []),
             ...this.collectRestartChurnFacts({serviceKey, churn, observedAt}),
             ...this.collectLifecycleFacts({serviceKey, inspect, observedAt, logs, nodeCommand, declaredHeapCeilingMb}),
@@ -547,48 +518,25 @@ export class ContainerHealthDiagnosisService extends Base {
         // — so the one observation that directly contradicts a restart would otherwise never reach the
         // classifier. Passed alongside the facts rather than as a fact, because emitting one would make
         // every healthy probed service report `advisory` instead of `healthy`.
-        const classification = this.classifyFacts({facts, serviceAnswering: endpointProbe?.ok === true});
-        if (!classification) {
-            return {
-                ...this.createDecision({
-                    serviceKey,
-                    observedAt,
-                    facts,
-                    status: facts.length > 0 ? 'advisory' : 'healthy'
-                }),
-                churnBaseline: churn.nextBaseline
-            };
-        }
+        const classification = this.classifyFacts({facts, serviceAnswering: endpointProbe?.ok === true}),
+              config         = this.configValues,
+              decision       = classification
+                  ? this.createDiagnosedDecision({
+                      serviceKey,
+                      targetIdentity      : this.resolveDiagnosisTargetIdentity({serviceKey, classification}),
+                      observedAt,
+                      facts,
+                      recoveryClass       : classification.recoveryClass,
+                      confidence          : classification.confidence,
+                      evidenceFacts       : classification.evidenceFacts,
+                      actionClass         : classification.actionClass,
+                      classificationReason: classification.reason,
+                      sampleWindowMs      : config.sampleWindowMs,
+                      details             : {minAuthoritativeFacts: config.minAuthoritativeFacts}
+                  })
+                  : this.createUndiagnosedDecision({serviceKey, observedAt, facts});
 
-        const diagnosis = createRecoveryDiagnosisEvent({
-            diagnosisId   : this.createDiagnosisId({serviceKey, observedAt, recoveryClass: classification.recoveryClass}),
-            recoveryClass : classification.recoveryClass,
-            confidence    : classification.confidence,
-            targetIdentity: this.resolveDiagnosisTargetIdentity({serviceKey, classification}),
-            evidenceFacts : classification.evidenceFacts,
-            observedAt,
-            source        : 'container-health-diagnostics',
-            details       : {
-                actionClass           : classification.actionClass,
-                classificationReason  : classification.reason,
-                sampleWindowMs        : this.configValues.sampleWindowMs,
-                minAuthoritativeFacts : this.configValues.minAuthoritativeFacts,
-                factCount             : facts.length,
-                authoritativeFactCount: this.countAuthoritativeFacts(facts)
-            }
-        });
-
-        return {
-            ...this.createDecision({
-                serviceKey,
-                observedAt,
-                facts,
-                status     : 'diagnosed',
-                diagnosis,
-                actionClass: classification.actionClass
-            }),
-            churnBaseline: churn.nextBaseline
-        };
+        return {...decision, churnBaseline: churn.nextBaseline};
     }
 
     /**
@@ -625,24 +573,16 @@ export class ContainerHealthDiagnosisService extends Base {
             targetIdentity = createRecoveryTargetIdentity({kind: 'engine', id: targetId}),
             config         = this.configValues,
             samples        = normalizeStatsSamples({stats: diskSample, statsSamples: diskSamples}),
-            latestSample   = samples.at(-1) || (diskSample && typeof diskSample === 'object' ? diskSample : null),
-            facts          = [];
-
-        if (readFailed) {
-            facts.push(this.createFact({
-                type         : CONTAINER_HEALTH_FACT_TYPES.runtimeReadFailed,
-                serviceKey   : targetId,
+            latestSample   = samples.at(-1) || (isObjectRecord(diskSample) ? diskSample : null),
+            facts          = readFailed ? [this.createAdvisoryFact({
+                type      : CONTAINER_HEALTH_FACT_TYPES.runtimeReadFailed,
+                serviceKey: targetId,
                 observedAt,
-                severity     : 'warning',
-                authoritative: false,
-                details      : {operation: 'system-df'}
-            }));
-        }
+                details   : {operation: 'system-df'}
+            })] : [];
 
         const
-            usedPercents = samples
-                .map(sample => Number(sample?.statfs?.usedPercent))
-                .filter(Number.isFinite),
+            usedPercents = samples.map(sample => Number(sample?.statfs?.usedPercent)).filter(Number.isFinite),
             timestamps   = samples
                 .map(sample => Number.isFinite(sample?.observedAtMs) ? sample.observedAtMs : sample?.observedAt)
                 .filter(Number.isFinite),
@@ -655,13 +595,7 @@ export class ContainerHealthDiagnosisService extends Base {
             });
 
         if (!diskWindow.sustained) {
-            return this.createDecision({
-                serviceKey: targetId,
-                targetIdentity,
-                observedAt,
-                facts,
-                status    : facts.length > 0 ? 'advisory' : 'healthy'
-            });
+            return this.createUndiagnosedDecision({serviceKey: targetId, targetIdentity, observedAt, facts});
         }
 
         const buildCacheWarmFloorBytes = AiConfig.orchestrator.diskPressure.buildCacheWarmFloorBytes;
@@ -672,92 +606,63 @@ export class ContainerHealthDiagnosisService extends Base {
         }
 
         const
-            statfs = latestSample?.statfs && typeof latestSample.statfs === 'object' ? latestSample.statfs : null,
-            df     = latestSample?.df && typeof latestSample.df === 'object' ? latestSample.df : null,
-            images = df?.images && typeof df.images === 'object'
-                ? df.images
-                : {activeCount: 0, totalCount: 0, totalSizeBytes: 0, reclaimableBytes: 0},
-            volumes    = df?.volumes && typeof df.volumes === 'object'
-                ? df.volumes
-                : {activeCount: 0, totalCount: 0, totalSizeBytes: 0, reclaimableBytes: 0},
-            buildCache = df?.buildCache && typeof df.buildCache === 'object'
-                ? df.buildCache
-                : {activeCount: 0, totalCount: 0, inUseCount: 0, totalSizeBytes: 0, reclaimableBytes: 0},
-            reclaimableBuildCacheBytes = Number.isFinite(Number(buildCache.reclaimableBytes))
-                ? Math.max(0, Math.trunc(Number(buildCache.reclaimableBytes)))
+            df            = isObjectRecord(latestSample?.df) ? latestSample.df : null,
+            diskInventory = {
+                statfs    : isObjectRecord(latestSample?.statfs) ? latestSample.statfs : null,
+                images    : normalizeDiskBucket(df?.images),
+                volumes   : normalizeDiskBucket(df?.volumes),
+                buildCache: normalizeDiskBucket(df?.buildCache, true)
+            },
+            reclaimableBuildCacheBytes      = Number.isFinite(Number(diskInventory.buildCache.reclaimableBytes))
+                ? Math.max(0, Math.trunc(Number(diskInventory.buildCache.reclaimableBytes)))
                 : 0,
             reclaimableAboveWarmFloorBytes  = Math.max(0, reclaimableBuildCacheBytes - buildCacheWarmFloorBytes),
             reclaimableBuildCacheAboveFloor = reclaimableAboveWarmFloorBytes >= config.minReclaimableBuildCacheBytes,
             actionClass                     = reclaimableBuildCacheAboveFloor
                 ? CONTAINER_HEALTH_ACTION_CLASSES.pruneBuildCache
                 : CONTAINER_HEALTH_ACTION_CLASSES.record,
-            classificationReason = reclaimableBuildCacheAboveFloor
+            classificationReason            = reclaimableBuildCacheAboveFloor
                 ? 'engine-disk-pressure-build-cache-reclaimable'
                 : 'engine-disk-pressure-no-reclaimable-build-cache',
-            diskFact = this.createFact({
-                type         : CONTAINER_HEALTH_FACT_TYPES.diskPressure,
-                serviceKey   : targetId,
+            diskBudget                      = {
+                reclaimableBuildCacheBytes,
+                buildCacheWarmFloorBytes,
+                reclaimableAboveWarmFloorBytes,
+                minReclaimableBuildCacheBytes: config.minReclaimableBuildCacheBytes
+            },
+            diskFact                        = this.createCriticalFact({
+                type      : CONTAINER_HEALTH_FACT_TYPES.diskPressure,
+                serviceKey: targetId,
                 observedAt,
-                severity     : 'critical',
-                authoritative: true,
-                details      : {
-                    metric                       : 'disk',
+                details   : {
+                    ...buildSustainedWindowDetails({
+                        metric          : 'disk',
+                        threshold       : config.diskPressurePercent,
+                        sampleCount     : samples.length,
+                        window          : diskWindow,
+                        requiredWindowMs: config.diskPressureWindowMs
+                    }),
                     targetIdentity,
-                    threshold                    : config.diskPressurePercent,
-                    sampleCount                  : samples.length,
-                    observedWindowMs             : diskWindow.observedWindowMs,
-                    requiredWindowMs             : config.diskPressureWindowMs,
-                    minPercent                   : diskWindow.min,
-                    maxPercent                   : diskWindow.max,
-                    meanPercent                  : diskWindow.mean,
-                    reclaimableBuildCacheBytes,
-                    buildCacheWarmFloorBytes,
-                    reclaimableAboveWarmFloorBytes,
-                    minReclaimableBuildCacheBytes: config.minReclaimableBuildCacheBytes,
+                    ...diskBudget,
                     reclaimableBuildCacheAboveFloor,
-                    statfs,
-                    images,
-                    volumes,
-                    buildCache
+                    ...diskInventory
                 }
             });
 
         facts.push(diskFact);
 
-        const diagnosis = createRecoveryDiagnosisEvent({
-            diagnosisId  : this.createDiagnosisId({serviceKey: targetId, observedAt, recoveryClass: 'exhaustion'}),
-            recoveryClass: 'exhaustion',
-            confidence   : 0.9,
-            targetIdentity,
-            evidenceFacts: [diskFact],
-            observedAt,
-            source       : 'container-health-diagnostics',
-            details      : {
-                actionClass,
-                classificationReason,
-                sampleWindowMs               : config.diskPressureWindowMs,
-                minResourceSamples           : config.minResourceSamples,
-                factCount                    : facts.length,
-                authoritativeFactCount       : 1,
-                buildCacheWarmFloorBytes,
-                minReclaimableBuildCacheBytes: config.minReclaimableBuildCacheBytes,
-                reclaimableBuildCacheBytes,
-                reclaimableAboveWarmFloorBytes,
-                statfs,
-                images,
-                volumes,
-                buildCache
-            }
-        });
-
-        return this.createDecision({
-            serviceKey: targetId,
+        return this.createDiagnosedDecision({
+            serviceKey    : targetId,
             targetIdentity,
             observedAt,
             facts,
-            status    : 'diagnosed',
-            diagnosis,
-            actionClass
+            recoveryClass : 'exhaustion',
+            confidence    : 0.9,
+            evidenceFacts : [diskFact],
+            actionClass,
+            classificationReason,
+            sampleWindowMs: config.diskPressureWindowMs,
+            details       : {minResourceSamples: config.minResourceSamples, ...diskBudget, ...diskInventory}
         });
     }
 
@@ -835,22 +740,16 @@ export class ContainerHealthDiagnosisService extends Base {
             inspect = (await runtimeAccessService.readObserve({serviceKey, operation: 'inspect'})).data;
             stats   = (await runtimeAccessService.readObserve({serviceKey, operation: 'stats'})).data;
         } catch (error) {
-            runtimeFacts.push(this.createFact({
-                type         : CONTAINER_HEALTH_FACT_TYPES.runtimeReadFailed,
+            runtimeFacts.push(this.createAdvisoryFact({
+                type   : CONTAINER_HEALTH_FACT_TYPES.runtimeReadFailed,
                 serviceKey,
                 observedAt,
-                severity     : 'warning',
-                authoritative: false,
-                details      : {message: error.message}
+                details: {message: error.message}
             }));
         }
 
-        const endpointProbe = typeof endpointProbeFn === 'function'
-                ? await endpointProbeFn({serviceKey, observedAt})
-                : null,
-              configCheck   = typeof configCheckFn === 'function'
-                ? await configCheckFn({serviceKey, observedAt})
-                : null,
+        const endpointProbe = typeof endpointProbeFn === 'function' ? await endpointProbeFn({serviceKey, observedAt}) : null,
+              configCheck   = typeof configCheckFn === 'function' ? await configCheckFn({serviceKey, observedAt}) : null,
               decision      = this.diagnose({
                   serviceKey,
                   inspect,
@@ -882,36 +781,30 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {Object[]}
      */
     collectLifecycleFacts({serviceKey, inspect, observedAt, logs = null, nodeCommand = null, declaredHeapCeilingMb = null}) {
-        if (!inspect || typeof inspect !== 'object') return [];
+        if (!isObjectRecord(inspect)) return [];
 
         const
             state       = inspect.State || {},
-            status      = typeof state.Status === 'string' ? state.Status : null,
-            healthState = typeof state.Health?.Status === 'string' ? state.Health.Status : null,
+            status      = toSafeString(state.Status),
+            healthState = toSafeString(state.Health?.Status),
             facts       = [];
 
         if (status && !RUNNING_STATES.has(status)) {
-            const heap = classifyHeapExhaustion({
-                logs,
-                nodeCommand,
-                declaredHeapCeilingMb,
-                oomKilled: typeof state.OOMKilled === 'boolean' ? state.OOMKilled : null
-            });
+            const oomKilled = toSafeBoolean(state.OOMKilled),
+                  heap      = classifyHeapExhaustion({logs, nodeCommand, declaredHeapCeilingMb, oomKilled});
 
-            facts.push(this.createFact({
-                type         : CONTAINER_HEALTH_FACT_TYPES.containerDown,
+            facts.push(this.createCriticalFact({
+                type   : CONTAINER_HEALTH_FACT_TYPES.containerDown,
                 serviceKey,
                 observedAt,
-                severity     : 'critical',
-                authoritative: true,
-                details      : {
+                details: {
                     status,
-                    exitCode: Number.isFinite(state.ExitCode) ? state.ExitCode : null,
-                    error   : typeof state.Error === 'string' ? state.Error : null,
+                    exitCode: toSafeNumber(state.ExitCode),
+                    error   : toSafeString(state.Error),
                     // RAW EVIDENCE, not attribution inputs. Both are worth recording — a cgroup kill
                     // and a self-abort are different failures — but neither says *heap*, and the
                     // exit code's value is not even stable across base images.
-                    oomKilled: typeof state.OOMKilled === 'boolean' ? state.OOMKilled : null,
+                    oomKilled,
                     // The attribution, with its own limits attached. `unavailableReason` is what
                     // keeps a disabled log channel distinguishable from a non-heap death.
                     ...heap
@@ -947,20 +840,19 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {Object[]}
      */
     collectStatsFacts({serviceKey, stats, statsSamples, observedAt, nodeCommand = null, inspect = null, runtimeContainerId = null}) {
-        const samples = normalizeStatsSamples({stats, statsSamples});
-        if (samples.length < this.configValues.minResourceSamples) return [];
+        const config  = this.configValues,
+              samples = normalizeStatsSamples({stats, statsSamples});
 
-        const proved = typeof runtimeContainerId === 'string' && samples.every(sample => sample.containerId === runtimeContainerId);
+        if (samples.length < config.minResourceSamples) return [];
 
         const
-            facts           = [],
+            proved = hasProvedContainerIncarnation(samples, runtimeContainerId),
+            facts  = [],
             // A store crosses its ceiling by growing, so it needs the earlier threshold: see
             // `storeMemorySaturationPercent`. CPU keeps the single threshold — compute pressure is
             // not monotonic in stored data, so a store has no special claim on it.
             serviceClassification = classifyServiceKey(serviceKey),
-            memoryThreshold = serviceClassification.serviceClass === SERVICE_CLASSES.store
-                ? this.configValues.storeMemorySaturationPercent
-                : this.configValues.memorySaturationPercent,
+            memoryThreshold       = resolveMemorySaturationThreshold(serviceClassification.serviceClass, config),
             // Against the quota where one is set: a percent counts cores, so without it one busy core of
             // a four-CPU container reads as saturated and a one-CPU container at its cap reads as 100.
             cpuQuota        = proved ? resolveCpuQuota(inspect) : null,
@@ -987,9 +879,9 @@ export class ContainerHealthDiagnosisService extends Base {
             // They were briefly one value, which meant configuring a longer memory window also
             // retimed CPU saturation, the cold-start gate and three provider-activity freshness
             // bounds — a metric-named leaf mutating clocks belonging to other metrics.
-            minWindowMs      = this.configValues.sampleWindowMs,
-            memWindowMs      = this.configValues.memorySaturationWindowMs,
-            cpuWindow        = summarizeSustainedWindow({values: cpuPercents, threshold: this.configValues.cpuSaturationPercent, expectedCount: samples.length, timestamps, minWindowMs}),
+            minWindowMs      = config.sampleWindowMs,
+            memWindowMs      = config.memorySaturationWindowMs,
+            cpuWindow        = summarizeSustainedWindow({values: cpuPercents, threshold: config.cpuSaturationPercent, expectedCount: samples.length, timestamps, minWindowMs}),
             memoryWindow     = summarizeSustainedWindow({values: memoryPercents, threshold: memoryThreshold, expectedCount: samples.length, timestamps: memoryTimestamps, minWindowMs: memWindowMs});
 
         if (cpuWindow.sustained) {
@@ -1007,23 +899,19 @@ export class ContainerHealthDiagnosisService extends Base {
                 severity     : 'critical',
                 authoritative: cpuScope.authoritative,
                 details      : {
-                    metric     : 'cpu',
+                    ...buildSustainedWindowDetails({
+                        metric          : 'cpu',
+                        threshold       : config.cpuSaturationPercent,
+                        sampleCount     : samples.length,
+                        window          : cpuWindow,
+                        requiredWindowMs: minWindowMs
+                    }),
                     // The subject the percent describes, published for the same reason the memory
                     // fact publishes its scope: two different quantities both read as "cpu 98%", and
                     // a consumer cannot re-derive which one it was handed.
                     scope                   : cpuScope.scope,
                     subjectUnavailableReason: cpuScope.reason,
-                    threshold               : this.configValues.cpuSaturationPercent,
-                    quotaCpus               : cpuQuota,
-                    sampleCount             : samples.length,
-                    // The window as MEASURED, beside the minimum enforced. Reporting only the
-                    // configured value put an unobserved claim inside the evidence a heal decision
-                    // reads -- the same defect as reporting the wrong threshold, one field over.
-                    observedWindowMs: cpuWindow.observedWindowMs,
-                    requiredWindowMs: this.configValues.sampleWindowMs,
-                    minPercent      : cpuWindow.min,
-                    maxPercent      : cpuWindow.max,
-                    meanPercent     : cpuWindow.mean
+                    quotaCpus               : cpuQuota
                 }
             }));
         }
@@ -1035,21 +923,19 @@ export class ContainerHealthDiagnosisService extends Base {
         // proved quota makes it "starved at its quota".
         const throttling = summarizeCpuThrottling(samples);
 
-        if (cpuQuota && throttling.measured && throttling.observedWindowMs >= minWindowMs && throttling.ratio >= this.configValues.cpuThrottledRatio) {
-            facts.push(this.createFact({
-                type         : CONTAINER_HEALTH_FACT_TYPES.cpuThrottling,
+        if (cpuQuota && throttling.measured && throttling.observedWindowMs >= minWindowMs && throttling.ratio >= config.cpuThrottledRatio) {
+            facts.push(this.createAdvisoryFact({
+                type   : CONTAINER_HEALTH_FACT_TYPES.cpuThrottling,
                 serviceKey,
                 observedAt,
-                severity     : 'warning',
-                authoritative: false,
-                details      : {
+                details: {
                     metric          : 'cpu',
                     quotaCpus       : cpuQuota,
                     throttledRatio  : throttling.ratio,
                     throttledPeriods: throttling.throttledPeriods,
                     periods         : throttling.periods,
                     throttledTimeMs : throttling.throttledTimeMs,
-                    threshold       : this.configValues.cpuThrottledRatio,
+                    threshold       : config.cpuThrottledRatio,
                     observedWindowMs: throttling.observedWindowMs,
                     requiredWindowMs: minWindowMs
                 }
@@ -1077,13 +963,11 @@ export class ContainerHealthDiagnosisService extends Base {
         // enough to flip the envelope from `healthy` to `advisory`. It reports an absent measurement,
         // never a state of the heap.
         if (heapScope.scope === MEMORY_SATURATION_SCOPES.unavailable) {
-            facts.push(this.createFact({
-                type         : CONTAINER_HEALTH_FACT_TYPES.heapObservationUnavailable,
+            facts.push(this.createAdvisoryFact({
+                type   : CONTAINER_HEALTH_FACT_TYPES.heapObservationUnavailable,
                 serviceKey,
                 observedAt,
-                severity     : 'warning',
-                authoritative: false,
-                details      : {
+                details: {
                     metric           : 'memory',
                     // WHY the axis is unmeasured. `not-deployed` is the live case today and reads very
                     // differently from `stale` or `identity-mismatch`, so collapsing them would hide
@@ -1097,40 +981,33 @@ export class ContainerHealthDiagnosisService extends Base {
         }
 
         if (memoryWindow.sustained) {
-            const containerMemoryLimitBytes = isHeapScope
-                      ? null
-                      : resolveContainerMemoryLimitBytes({inspect, proved}),
-                  ceilingMaxBytes           = isHeapScope
-                      ? null
-                      : resolveStoreMemoryCeilingMaxBytes(serviceKey);
+            const containerMemoryLimitBytes = isHeapScope ? null : resolveContainerMemoryLimitBytes({inspect, proved}),
+                  ceilingMaxBytes           = isHeapScope ? null : resolveStoreMemoryCeilingMaxBytes(serviceKey);
 
-            facts.push(this.createFact({
-                type         : CONTAINER_HEALTH_FACT_TYPES.memorySaturation,
+            facts.push(this.createCriticalFact({
+                type   : CONTAINER_HEALTH_FACT_TYPES.memorySaturation,
                 serviceKey,
                 observedAt,
-                severity     : 'critical',
-                authoritative: true,
-                details      : {
-                    metric        : 'memory',
-                    // The threshold ACTUALLY applied, not the transient default — a store trips at
-                    // `storeMemorySaturationPercent`, and reporting the other number would put a
-                    // falsehood inside the evidence a heal decision is made from.
-                    threshold       : memoryThreshold,
-                    sampleCount     : samples.length,
-                    observedWindowMs: memoryWindow.observedWindowMs,
-                    // Memory's own window — the one actually enforced above. Stamping the shared
-                    // clock here would report a floor this fact was never tested against, which is
-                    // the defect the neighbouring `observedWindowMs` comment exists to prevent, one
-                    // field over.
-                    requiredWindowMs: memWindowMs,
+                details: {
+                    ...buildSustainedWindowDetails({
+                        metric          : 'memory',
+                        // The threshold ACTUALLY applied, not the transient default — a store trips at
+                        // `storeMemorySaturationPercent`, and reporting the other number would put a
+                        // falsehood inside the evidence a heal decision is made from.
+                        threshold  : memoryThreshold,
+                        sampleCount: samples.length,
+                        window     : memoryWindow,
+                        // Memory's own window — the one actually enforced above. Stamping the shared
+                        // clock here would report a floor this fact was never tested against, which is
+                        // the defect the neighbouring `observedWindowMs` comment exists to prevent, one
+                        // field over.
+                        requiredWindowMs: memWindowMs
+                    }),
                     // The class the threshold came from, and whether it was DECLARED. An unrostered
                     // key still defaults to transient, but recording the guess keeps it out of the
                     // silent path: "unlisted" used to be indistinguishable from "classified".
                     serviceClass        : serviceClassification.serviceClass,
                     serviceClassDeclared: serviceClassification.declared,
-                    minPercent          : memoryWindow.min,
-                    maxPercent          : memoryWindow.max,
-                    meanPercent         : memoryWindow.mean,
                     // WHICH memory this percent describes. Without it the fact is ambiguous between
                     // two different denominators, and a consumer comparing facts across services —
                     // or across this change — would be comparing unlike quantities while both read
@@ -1155,22 +1032,20 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {Object[]}
      */
     collectEndpointProbeFacts({serviceKey, endpointProbe, observedAt}) {
-        if (!endpointProbe || typeof endpointProbe !== 'object' || endpointProbe.ok !== false) return [];
+        if (!isObjectRecord(endpointProbe) || endpointProbe.ok !== false) return [];
 
         const probeAuthority = resolveConsumedProbeAuthority({
             probe               : endpointProbe,
             defaultAuthoritative: false
         });
 
-        return [this.createFact({
-            type         : CONTAINER_HEALTH_FACT_TYPES.endpointProbeFailed,
+        return [this.createAdvisoryFact({
+            type   : CONTAINER_HEALTH_FACT_TYPES.endpointProbeFailed,
             serviceKey,
             observedAt,
-            severity     : 'warning',
-            authoritative: false,
-            details      : {
-                name   : typeof endpointProbe.name === 'string' ? endpointProbe.name : 'endpoint-probe',
-                message: typeof endpointProbe.message === 'string' ? endpointProbe.message : null,
+            details: {
+                name   : toSafeString(endpointProbe.name, 'endpoint-probe'),
+                message: toSafeString(endpointProbe.message),
                 ...probeAuthority.details
             }
         })];
@@ -1182,19 +1057,17 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {Object[]}
      */
     collectConfigFacts({serviceKey, configCheck, observedAt}) {
-        if (!configCheck || typeof configCheck !== 'object' || configCheck.ok !== false) return [];
+        if (!isObjectRecord(configCheck) || configCheck.ok !== false) return [];
 
-        return [this.createFact({
-            type         : CONTAINER_HEALTH_FACT_TYPES.configDrift,
+        return [this.createCriticalFact({
+            type   : CONTAINER_HEALTH_FACT_TYPES.configDrift,
             serviceKey,
             observedAt,
-            severity     : 'critical',
-            authoritative: true,
-            details      : {
-                key     : typeof configCheck.key === 'string' ? configCheck.key : null,
+            details: {
+                key     : toSafeString(configCheck.key),
                 expected: toSafeScalar(configCheck.expected),
                 actual  : toSafeScalar(configCheck.actual),
-                message : typeof configCheck.message === 'string' ? configCheck.message : null
+                message : toSafeString(configCheck.message)
             }
         })];
     }
@@ -1205,40 +1078,29 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {Object[]}
      */
     collectEvalAttributionFacts({serviceKey, ollamaEvalAttribution, observedAt}) {
-        if (!ollamaEvalAttribution || typeof ollamaEvalAttribution !== 'object') return [];
+        if (!isObjectRecord(ollamaEvalAttribution)) return [];
 
         const stuckModels = Array.isArray(ollamaEvalAttribution.stuckModels)
             ? ollamaEvalAttribution.stuckModels
             : [];
         if (stuckModels.length === 0) return [];
 
-        return [this.createFact({
-            type         : CONTAINER_HEALTH_FACT_TYPES.evalContention,
+        return [this.createAdvisoryFact({
+            type   : CONTAINER_HEALTH_FACT_TYPES.evalContention,
             serviceKey,
             observedAt,
-            severity     : 'warning',
-            authoritative: false,
-            details      : {
+            details: {
                 primaryRole : ollamaEvalAttribution.primaryRole?.role || null,
                 primaryModel: ollamaEvalAttribution.primaryLoad?.model || null,
                 stuckModels : stuckModels.map(model => ({
                     model          : model.model || null,
                     role           : model.role || null,
-                    tokensPerSecond: Number.isFinite(model.tokensPerSecond) ? model.tokensPerSecond : null
+                    tokensPerSecond: toSafeNumber(model.tokensPerSecond)
                 }))
             }
         })];
     }
 
-    /**
-     * Collects active-provider residency facts from provider-specific probes.
-     *
-     * Diagnostics own normalization only: callers supply LMS, Ollama, or future-provider facts;
-     * recovery later routes by the typed target identity.
-     *
-     * @param {Object} options
-     * @returns {Object[]}
-     */
     /**
      * @summary Turns the one-shot provider-lane shape receipt into a health fact.
      *
@@ -1265,16 +1127,14 @@ export class ContainerHealthDiagnosisService extends Base {
     collectProviderLaneShapeFacts({serviceKey, providerLaneShape, observedAt}) {
         if (!providerLaneShape || providerLaneShape.degraded !== true) return [];
 
-        return [this.createFact({
-            type         : CONTAINER_HEALTH_FACT_TYPES.providerLaneShape,
+        return [this.createAdvisoryFact({
+            type   : CONTAINER_HEALTH_FACT_TYPES.providerLaneShape,
             serviceKey,
             observedAt,
-            severity     : 'warning',
-            authoritative: false,
             // Both numbers on every reason, because the actionable surface is whichever one is wrong:
             // an undersized engine and a stale declaration produce the same verdict and need opposite
             // fixes.
-            details      : {
+            details: {
                 reasons                     : toSafeArray(providerLaneShape.reasons),
                 declaration                 : providerLaneShape.declaration ?? null,
                 observedParallelism         : toSafeNumber(providerLaneShape.observed?.parallelism),
@@ -1282,13 +1142,16 @@ export class ContainerHealthDiagnosisService extends Base {
                 declaredParallelSlots       : toSafeNumber(providerLaneShape.declared?.parallelSlots),
                 declaredContextTokensPerSlot: toSafeNumber(providerLaneShape.declared?.contextTokensPerSlot),
                 safeProcessingLimitTokens   : toSafeNumber(providerLaneShape.safeProcessingLimitTokens),
-                host                        : typeof providerLaneShape.host === 'string' ? providerLaneShape.host : null
+                host                        : toSafeString(providerLaneShape.host)
             }
         })];
     }
 
     /**
      * @summary Collects active-provider residency facts and enforces probe-disposition authority gating.
+     *
+     * Diagnostics own normalization only: callers supply LMS, Ollama, or future-provider facts;
+     * recovery later routes by the typed target identity.
      *
      * A `providerResidency` input declared `probeDisposition: 'intervention'` cannot silently back
      * an `authoritative: true` fact (or license `warm-provider` / `restart`) unless
@@ -1299,45 +1162,39 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {Object[]}
      */
     collectProviderResidencyFacts({serviceKey, providerResidency, observedAt}) {
-        if (!providerResidency || typeof providerResidency !== 'object') return [];
+        if (!isObjectRecord(providerResidency)) return [];
 
         const reasonCode = this.getProviderResidencyReasonCode(providerResidency);
         if (!reasonCode) return [];
 
-        const baseAuthoritative = !['extra-residents', 'provider-probe-failed', 'heal-exhausted'].includes(reasonCode),
-              probeAuthority    = resolveConsumedProbeAuthority({
+        const probeAuthority = resolveConsumedProbeAuthority({
                   probe               : providerResidency,
-                  defaultAuthoritative: baseAuthoritative
+                  defaultAuthoritative: !NON_AUTHORITATIVE_RESIDENCY_REASONS.includes(reasonCode)
               }),
               rawInsufficient          = Array.isArray(providerResidency.insufficientLoadedModels)
-                  ? providerResidency.insufficientLoadedModels.filter(item => item && typeof item === 'object')
+                  ? providerResidency.insufficientLoadedModels.filter(isObjectRecord)
                   : [],
               firstInsufficient        = rawInsufficient[0] || null,
               insufficientLoadedModels = rawInsufficient.map(item => ({
-                  model                : typeof item.model === 'string' ? item.model : null,
+                  model                : toSafeString(item.model),
                   contextLength        : toSafeNumber(item.contextLength),
                   requiredContextLength: toSafeNumber(item.requiredContextLength),
                   parallel             : toSafeNumber(item.parallel),
                   requiredParallel     : toSafeNumber(item.requiredParallel)
               })),
               wrongResidentDetails     = reasonCode === 'wrong-resident' ? {
-                  configuredModel: typeof providerResidency.configuredModel === 'string'
-                      ? providerResidency.configuredModel
-                      : typeof firstInsufficient?.model === 'string'
-                          ? firstInsufficient.model
-                          : typeof providerResidency.embeddingModel === 'string'
-                              ? providerResidency.embeddingModel
-                              : typeof providerResidency.model === 'string' ? providerResidency.model : null,
-                  observedModel  : typeof providerResidency.observedModel === 'string'
-                      ? providerResidency.observedModel
-                      : typeof firstInsufficient?.observed?.id === 'string'
-                          ? firstInsufficient.observed.id
-                          : typeof firstInsufficient?.model === 'string'
-                              ? firstInsufficient.model
-                              : (toSafeArray(providerResidency.availableModels)[0] ?? null),
-                  source         : typeof providerResidency.source === 'string'
-                      ? providerResidency.source
-                      : 'readiness-shape',
+                  configuredModel: firstSafeString(
+                      providerResidency.configuredModel,
+                      firstInsufficient?.model,
+                      providerResidency.embeddingModel,
+                      providerResidency.model
+                  ),
+                  observedModel: firstSafeString(
+                      providerResidency.observedModel,
+                      firstInsufficient?.observed?.id,
+                      firstInsufficient?.model
+                  ) ?? (toSafeArray(providerResidency.availableModels)[0] ?? null),
+                  source: toSafeString(providerResidency.source, 'readiness-shape'),
                   insufficientLoadedModels
               } : {};
 
@@ -1345,21 +1202,17 @@ export class ContainerHealthDiagnosisService extends Base {
             type         : CONTAINER_HEALTH_FACT_TYPES.providerResidency,
             serviceKey,
             observedAt,
-            severity     : ['extra-residents', 'provider-probe-failed'].includes(reasonCode) ? 'warning' : 'critical',
+            severity     : WARNING_RESIDENCY_REASONS.includes(reasonCode) ? 'warning' : 'critical',
             authoritative: probeAuthority.authoritative,
             details      : {
-                provider      : typeof providerResidency.provider === 'string' ? providerResidency.provider : null,
-                host          : typeof providerResidency.host === 'string' ? providerResidency.host : null,
-                model         : typeof providerResidency.model === 'string' ? providerResidency.model : null,
-                embeddingModel: typeof providerResidency.embeddingModel === 'string' ? providerResidency.embeddingModel : null,
-                message       : typeof providerResidency.message === 'string'
-                    ? providerResidency.message
-                    : typeof providerResidency.operatorDiagnostic?.summary === 'string'
-                        ? providerResidency.operatorDiagnostic.summary
-                        : null,
+                provider                 : toSafeString(providerResidency.provider),
+                host                     : toSafeString(providerResidency.host),
+                model                    : toSafeString(providerResidency.model),
+                embeddingModel           : toSafeString(providerResidency.embeddingModel),
+                message                  : firstSafeString(providerResidency.message, providerResidency.operatorDiagnostic?.summary),
                 reasonCode,
-                ready                    : typeof providerResidency.ready === 'boolean' ? providerResidency.ready : null,
-                degraded                 : typeof providerResidency.degraded === 'boolean' ? providerResidency.degraded : null,
+                ready                    : toSafeBoolean(providerResidency.ready),
+                degraded                 : toSafeBoolean(providerResidency.degraded),
                 targetIdentity           : this.readProviderTargetIdentity(providerResidency.targetIdentity),
                 requiredModels           : toSafeArray(providerResidency.requiredModels),
                 availableModels          : toSafeArray(providerResidency.availableModels),
@@ -1389,31 +1242,25 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {Object[]}
      */
     collectProviderModelIdentityFacts({serviceKey, providerModelIdentity, providerResidency = null, observedAt}) {
-        if (!providerModelIdentity || typeof providerModelIdentity !== 'object' || providerModelIdentity.state !== 'mismatch') {
+        if (!isObjectRecord(providerModelIdentity) || providerModelIdentity.state !== 'mismatch') {
             return [];
         }
 
         const servedModelIds  = toSafeArray(providerModelIdentity.servedModelIds),
-              configuredModel = typeof providerModelIdentity.configuredModel === 'string'
-                  ? providerModelIdentity.configuredModel
-                  : null,
-              observedModel   = typeof providerModelIdentity.observedModel === 'string'
-                  ? providerModelIdentity.observedModel
-                  : (servedModelIds[0] ?? null),
+              configuredModel = toSafeString(providerModelIdentity.configuredModel),
+              observedModel   = toSafeString(providerModelIdentity.observedModel) ?? (servedModelIds[0] ?? null),
               targetIdentity  = this.readProviderTargetIdentity(
                   providerModelIdentity.targetIdentity || providerResidency?.targetIdentity
               );
 
-        return [this.createFact({
-            type         : CONTAINER_HEALTH_FACT_TYPES.providerResidency,
-            idSuffix     : 'identity-probe',
+        return [this.createCriticalFact({
+            type    : CONTAINER_HEALTH_FACT_TYPES.providerResidency,
+            idSuffix: 'identity-probe',
             serviceKey,
             observedAt,
-            severity     : 'critical',
-            authoritative: true,
-            details      : {
-                provider       : typeof providerModelIdentity.provider === 'string' ? providerModelIdentity.provider : 'openAiCompatible',
-                host           : typeof providerModelIdentity.host === 'string' ? providerModelIdentity.host : null,
+            details : {
+                provider       : toSafeString(providerModelIdentity.provider, 'openAiCompatible'),
+                host           : toSafeString(providerModelIdentity.host),
                 configuredModel,
                 observedModel,
                 servedModelIds,
@@ -1422,7 +1269,7 @@ export class ContainerHealthDiagnosisService extends Base {
                 reasonCode     : 'wrong-resident',
                 ready          : false,
                 degraded       : true,
-                message        : typeof providerModelIdentity.reason === 'string' ? providerModelIdentity.reason : null,
+                message        : toSafeString(providerModelIdentity.reason),
                 targetIdentity
             }
         })];
@@ -1469,58 +1316,50 @@ export class ContainerHealthDiagnosisService extends Base {
         if (!cpuFact) return [];
 
         const
-            configuredHost  = this.ollamaHostReader?.(),
-            targetIdentity  = this.readProviderTargetIdentity(providerResidency?.targetIdentity),
-            availableModels = toSafeArray(providerResidency?.availableModels),
-            roles           = [
-                {role: 'chat', model: typeof providerResidency?.model === 'string' ? providerResidency.model : null},
-                {role: 'embedding', model: typeof providerResidency?.embeddingModel === 'string' ? providerResidency.embeddingModel : null}
-            ].filter(role => role.model),
-            residentRoles = roles.map(role => ({
-                ...role,
-                resident: availableModels.includes(role.model)
-            })),
-            startedAt = Date.parse(inspect?.State?.StartedAt ?? ''),
-            containerAgeMs = Number.isFinite(startedAt) ? observedAt - startedAt : null,
-            baseDetails = {
+            {sampleWindowMs} = this.configValues,
+            configuredHost   = this.ollamaHostReader?.(),
+            targetIdentity   = this.readProviderTargetIdentity(providerResidency?.targetIdentity),
+            availableModels  = toSafeArray(providerResidency?.availableModels),
+            residentRoles    = [
+                {role: 'chat',      model: toSafeString(providerResidency?.model)},
+                {role: 'embedding', model: toSafeString(providerResidency?.embeddingModel)}
+            ]
+                .filter(role => role.model)
+                .map(role => ({...role, resident: availableModels.includes(role.model)})),
+            startedAt        = Date.parse(inspect?.State?.StartedAt ?? ''),
+            containerAgeMs   = Number.isFinite(startedAt) ? observedAt - startedAt : null,
+            baseDetails      = {
                 observationSource         : 'deployment-runtime+provider-activity-ledger+ollama-api-ps',
                 subjectIdentity           : {kind: 'compose-service', id: serviceKey},
                 targetIdentity,
-                runtimeContainerId        : typeof runtimeContainerId === 'string' ? runtimeContainerId : null,
-                provider                  : typeof providerResidency?.provider === 'string' ? providerResidency.provider : null,
+                runtimeContainerId        : toSafeString(runtimeContainerId),
+                provider                  : toSafeString(providerResidency?.provider),
                 roles                     : residentRoles,
                 availableModels,
-                providerActivityObservedAt: Number.isFinite(providerActivity?.observedAt)
-                    ? providerActivity.observedAt
-                    : null,
-                providerActivitySinceMs: Number.isFinite(providerActivity?.sinceMs)
-                    ? providerActivity.sinceMs
-                    : null,
+                providerActivityObservedAt: toSafeNumber(providerActivity?.observedAt),
+                providerActivitySinceMs   : toSafeNumber(providerActivity?.sinceMs),
                 containerAgeMs,
-                cpuFactId: cpuFact.id
+                cpuFactId                 : cpuFact.id
             },
-            advisory = (reasonCode, details = {}) => [this.createFact({
-                type         : CONTAINER_HEALTH_FACT_TYPES.ollamaResidualLoad,
+            emitResidualFact = (severity, authoritative, details) => [this.createFact({
+                type   : CONTAINER_HEALTH_FACT_TYPES.ollamaResidualLoad,
                 serviceKey,
                 observedAt,
-                severity     : 'warning',
-                authoritative: false,
-                details      : {...baseDetails, ...details, reasonCode}
-            })];
+                severity,
+                authoritative,
+                details: {...baseDetails, ...details}
+            })],
+            advisory         = (reasonCode, details = {}) => emitResidualFact('warning', false, {...details, reasonCode});
 
         if (providerResidencyEligible !== true) {
             // Generic CPU saturation must not manufacture an Ollama advisory. A declined residual
             // path becomes visible when upstream actually supplied provider evidence for a service
             // the configured roster excludes.
-            if (!providerResidency && !providerActivity) return [];
-
-            return advisory('provider-residency-service-not-configured');
+            return (!providerResidency && !providerActivity) ? [] : advisory('provider-residency-service-not-configured');
         }
         if (!providerResidency) return advisory('provider-residency-unavailable');
-        const residencyAuthority = resolveConsumedProbeAuthority({
-            probe               : providerResidency,
-            defaultAuthoritative: true
-        });
+
+        const residencyAuthority = resolveConsumedProbeAuthority({probe: providerResidency, defaultAuthoritative: true});
         if (!residencyAuthority.corroborationAdmitted) {
             return advisory(
                 residencyAuthority.details.authorityWithdrawnReason || 'unacknowledged-intervention-probe',
@@ -1534,13 +1373,10 @@ export class ContainerHealthDiagnosisService extends Base {
         if (targetIdentity?.kind !== 'compose-service' || targetIdentity.id !== serviceKey) {
             return advisory('subject-identity-mismatch');
         }
-        const samples = normalizeStatsSamples({stats: null, statsSamples});
-        if (typeof runtimeContainerId !== 'string' || samples.length === 0 ||
-            samples.some(sample => sample.containerId !== runtimeContainerId)
-        ) {
+        if (!hasProvedContainerIncarnation(normalizeStatsSamples({stats: null, statsSamples}), runtimeContainerId)) {
             return advisory('stats-incarnation-unbounded');
         }
-        if (containerAgeMs === null || containerAgeMs < this.configValues.sampleWindowMs) {
+        if (containerAgeMs === null || containerAgeMs < sampleWindowMs) {
             return advisory(containerAgeMs === null ? 'container-age-unknown' : 'container-cold-start');
         }
         if (providerResidency?.ready !== true || residentRoles.length === 0 || !residentRoles.some(role => role.resident)) {
@@ -1552,13 +1388,13 @@ export class ContainerHealthDiagnosisService extends Base {
             ? observedAt - providerActivity.observedAt
             : null;
 
-        if (projectionAgeMs === null || projectionAgeMs < 0 || projectionAgeMs > this.configValues.sampleWindowMs) {
+        if (projectionAgeMs === null || projectionAgeMs < 0 || projectionAgeMs > sampleWindowMs) {
             return advisory('provider-activity-stale', {projectionAgeMs});
         }
-        if (!Number.isFinite(providerActivity.sinceMs) || providerActivity.sinceMs < this.configValues.sampleWindowMs) {
+        if (!Number.isFinite(providerActivity.sinceMs) || providerActivity.sinceMs < sampleWindowMs) {
             return advisory('provider-activity-lookback-too-short');
         }
-        if (!Number.isInteger(providerActivity.totalInFlight) || providerActivity.totalInFlight < 0 ||
+        if (!isNonNegativeInteger(providerActivity.totalInFlight) ||
             !Array.isArray(providerActivity.inFlight) ||
             typeof providerActivity.inFlightTruncated !== 'boolean' ||
             providerActivity.inFlightTruncated ||
@@ -1571,12 +1407,12 @@ export class ContainerHealthDiagnosisService extends Base {
         if (liveOllama.length > 0) {
             return advisory('provider-demand-in-flight', {
                 inFlight: liveOllama.map(activity => ({
-                    activityId    : typeof activity.activityId === 'string' ? activity.activityId : null,
-                    service       : typeof activity.service === 'string' ? activity.service : null,
-                    operationStage: typeof activity.operationStage === 'string' ? activity.operationStage : null,
-                    role          : typeof activity.role === 'string' ? activity.role : null,
-                    model         : typeof activity.model === 'string' ? activity.model : null,
-                    elapsedMs     : Number.isFinite(activity.elapsedMs) ? activity.elapsedMs : null
+                    activityId    : toSafeString(activity.activityId),
+                    service       : toSafeString(activity.service),
+                    operationStage: toSafeString(activity.operationStage),
+                    role          : toSafeString(activity.role),
+                    model         : toSafeString(activity.model),
+                    elapsedMs     : toSafeNumber(activity.elapsedMs)
                 }))
             });
         }
@@ -1591,12 +1427,12 @@ export class ContainerHealthDiagnosisService extends Base {
             hiddenRowsPredateCpuWindow = recentTruncated === true &&
                 Number.isInteger(recentCount) && recentCount > recentCompletions?.length &&
                 Number.isFinite(oldestReturnedAt) &&
-                observedAt - oldestReturnedAt > this.configValues.sampleWindowMs,
+                observedAt - oldestReturnedAt > sampleWindowMs,
             recentProjectionBounded = recentTruncated === false
                 ? recentCount === recentCompletions?.length
                 : hiddenRowsPredateCpuWindow;
 
-        if (!Number.isInteger(recentCount) || recentCount < 0 ||
+        if (!isNonNegativeInteger(recentCount) ||
             !Array.isArray(recentCompletions) ||
             typeof recentTruncated !== 'boolean' ||
             !recentProjectionBounded
@@ -1609,34 +1445,26 @@ export class ContainerHealthDiagnosisService extends Base {
             const completedAt = Date.parse(activity.completedAt ?? '');
 
             return Number.isFinite(completedAt) && observedAt - completedAt >= 0 &&
-                observedAt - completedAt <= this.configValues.sampleWindowMs;
+                observedAt - completedAt <= sampleWindowMs;
         });
 
         if (recentOllama.length > 0) {
             return advisory('provider-demand-recently-settled', {
                 recentCompletions: recentOllama.map(activity => ({
-                    activityId : typeof activity.activityId === 'string' ? activity.activityId : null,
-                    role       : typeof activity.role === 'string' ? activity.role : null,
-                    model      : typeof activity.model === 'string' ? activity.model : null,
+                    activityId : toSafeString(activity.activityId),
+                    role       : toSafeString(activity.role),
+                    model      : toSafeString(activity.model),
                     completedAt: activity.completedAt
                 }))
             });
         }
 
-        return [this.createFact({
-            type         : CONTAINER_HEALTH_FACT_TYPES.ollamaResidualLoad,
-            serviceKey,
-            observedAt,
-            severity     : 'critical',
-            authoritative: residencyAuthority.authoritative,
-            details      : {
-                ...baseDetails,
-                reasonCode   : 'sustained-unexplained-ollama-load',
-                projectionAgeMs,
-                totalInFlight: providerActivity.totalInFlight,
-                ...residencyAuthority.details
-            }
-        })];
+        return emitResidualFact('critical', residencyAuthority.authoritative, {
+            reasonCode   : 'sustained-unexplained-ollama-load',
+            projectionAgeMs,
+            totalInFlight: providerActivity.totalInFlight,
+            ...residencyAuthority.details
+        });
     }
 
     /**
@@ -1648,73 +1476,49 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {Object|null}
      */
     classifyFacts({facts, serviceAnswering = false}) {
-        const ollamaResidualFacts = facts.filter(fact =>
-            fact.type === CONTAINER_HEALTH_FACT_TYPES.ollamaResidualLoad &&
-            fact.authoritative === true &&
-            fact.details?.reasonCode === 'sustained-unexplained-ollama-load'
-        );
+        const
+            FACT                = CONTAINER_HEALTH_FACT_TYPES,
+            ACTION              = CONTAINER_HEALTH_ACTION_CLASSES,
+            ollamaResidualFacts = facts.filter(fact =>
+                fact.type === FACT.ollamaResidualLoad &&
+                fact.authoritative === true &&
+                fact.details?.reasonCode === 'sustained-unexplained-ollama-load'
+            );
 
         if (ollamaResidualFacts.length > 0) {
-            return {
-                recoveryClass : 'exhaustion',
-                actionClass   : CONTAINER_HEALTH_ACTION_CLASSES.restart,
-                confidence    : 0.95,
-                evidenceFacts : this.selectEvidenceFacts(facts, ollamaResidualFacts),
-                reason        : 'ollama-residual-load-restart',
+            return this.buildClassification(facts, ollamaResidualFacts, 'exhaustion', ACTION.restart, 0.95, 'ollama-residual-load-restart', {
                 targetIdentity: ollamaResidualFacts[0].details.targetIdentity
-            };
+            });
         }
 
         const providerRoleResidencyFacts = facts.filter(fact => this.isProviderRoleResidencyRecoverable(fact));
         if (providerRoleResidencyFacts.length > 0) {
-            return {
-                recoveryClass : 'provider-role-residency',
-                actionClass   : CONTAINER_HEALTH_ACTION_CLASSES.warmProvider,
-                confidence    : 0.85,
-                evidenceFacts : providerRoleResidencyFacts,
-                reason        : 'provider-role-residency-warm',
+            return this.buildClassification(facts, providerRoleResidencyFacts, 'provider-role-residency', ACTION.warmProvider, 0.85, 'provider-role-residency-warm', {
+                includeContext: false,
                 targetIdentity: this.resolveProviderFactTargetIdentity(providerRoleResidencyFacts[0])
-            };
+            });
         }
 
         const configDriftFacts = facts.filter(fact =>
-            fact.type === CONTAINER_HEALTH_FACT_TYPES.configDrift ||
-            this.isProviderResidencyConfigDrift(fact)
+            fact.type === FACT.configDrift || this.isProviderResidencyConfigDrift(fact)
         );
-
         if (configDriftFacts.length > 0) {
-            const providerTargetIdentity = this.resolveProviderFactTargetIdentity(configDriftFacts.find(fact =>
-                fact.type === CONTAINER_HEALTH_FACT_TYPES.providerResidency
-            ));
-
-            return {
-                recoveryClass : 'config-drift',
-                actionClass   : CONTAINER_HEALTH_ACTION_CLASSES.warmProvider,
-                confidence    : 0.95,
-                evidenceFacts : configDriftFacts,
-                reason        : 'config-drift-reconfigure',
-                targetIdentity: providerTargetIdentity
-            };
+            return this.buildClassification(facts, configDriftFacts, 'config-drift', ACTION.warmProvider, 0.95, 'config-drift-reconfigure', {
+                includeContext: false,
+                targetIdentity: this.resolveProviderFactTargetIdentity(configDriftFacts.find(fact => fact.type === FACT.providerResidency))
+            });
         }
 
         const providerCrashFacts = facts.filter(fact => this.isProviderResidentButNotServing(fact));
         if (providerCrashFacts.length > 0) {
-            return {
-                recoveryClass : 'crash',
-                actionClass   : CONTAINER_HEALTH_ACTION_CLASSES.restart,
-                confidence    : 0.85,
-                evidenceFacts : this.selectEvidenceFacts(facts, providerCrashFacts),
-                reason        : 'provider-resident-not-serving',
+            return this.buildClassification(facts, providerCrashFacts, 'crash', ACTION.restart, 0.85, 'provider-resident-not-serving', {
                 targetIdentity: this.resolveProviderFactTargetIdentity(providerCrashFacts[0])
-            };
+            });
         }
 
-        const lifecycleFacts = facts.filter(fact =>
-            fact.type === CONTAINER_HEALTH_FACT_TYPES.containerDown ||
-            fact.type === CONTAINER_HEALTH_FACT_TYPES.containerUnhealthy
-        );
-        const downFacts = lifecycleFacts.filter(fact =>
-            fact.type === CONTAINER_HEALTH_FACT_TYPES.containerDown);
+        const
+            lifecycleFacts = facts.filter(fact => fact.type === FACT.containerDown || fact.type === FACT.containerUnhealthy),
+            downFacts      = lifecycleFacts.filter(fact => fact.type === FACT.containerDown);
 
         // DELIBERATELY unchanged, and the reason is worth stating because an earlier revision of this
         // change got it wrong. A container the runtime marks `unhealthy` looks like a debounced verdict
@@ -1751,28 +1555,20 @@ export class ContainerHealthDiagnosisService extends Base {
             // Node command. It is an attribution, not a candidate: when the log channel is open the
             // evidence is conclusive, and when it is not the reason simply stays generic rather
             // than asserting a weaker version of a claim nothing supports.
-            const heapFact = downFacts.find(fact => fact.details?.heapExhaustion === true);
+            // Only a numeric declared ceiling licenses the wording that implicates one. An
+            // undeclared Node service still attributes the heap death — that population is
+            // precisely where this class was first observed.
+            const heapFact = downFacts.find(fact => fact.details?.heapExhaustion === true),
+                  reason   = heapFact
+                      ? (Number.isFinite(heapFact.details.declaredHeapCeilingMb)
+                          ? 'lifecycle-crash-heap-exhaustion-declared-ceiling'
+                          : 'lifecycle-crash-heap-exhaustion')
+                      : 'lifecycle-crash';
 
-            return {
-                recoveryClass: 'crash',
-                actionClass  : CONTAINER_HEALTH_ACTION_CLASSES.restart,
-                confidence   : downFacts.length ? 0.9 : 0.8,
-                evidenceFacts: this.selectEvidenceFacts(facts, lifecycleFacts),
-                // Only a numeric declared ceiling licenses the wording that implicates one. An
-                // undeclared Node service still attributes the heap death — that population is
-                // precisely where this class was first observed.
-                reason       : heapFact
-                    ? (Number.isFinite(heapFact.details.declaredHeapCeilingMb)
-                        ? 'lifecycle-crash-heap-exhaustion-declared-ceiling'
-                        : 'lifecycle-crash-heap-exhaustion')
-                    : 'lifecycle-crash'
-            };
+            return this.buildClassification(facts, lifecycleFacts, 'crash', ACTION.restart, downFacts.length ? 0.9 : 0.8, reason);
         }
 
-        const resourceFacts = facts.filter(fact =>
-            fact.type === CONTAINER_HEALTH_FACT_TYPES.resourceSaturation ||
-            fact.type === CONTAINER_HEALTH_FACT_TYPES.memorySaturation
-        );
+        const resourceFacts = facts.filter(fact => fact.type === FACT.resourceSaturation || fact.type === FACT.memorySaturation);
         // A store at its MEMORY ceiling is the one exhaustion case `throttle-shed` cannot serve: its
         // footprint tracks rows already persisted, so there is no arrival rate to reduce and a restart
         // frees nothing durable. Raising the ceiling is the only coherent heal, and the condition is
@@ -1794,9 +1590,7 @@ export class ContainerHealthDiagnosisService extends Base {
         // Scoped to memory on purpose. CPU saturation on a store still routes through the normal
         // exhaustion path — more room for resident data does not relieve compute pressure.
         const storeMemoryFacts = resourceFacts.filter(fact =>
-            fact.type === CONTAINER_HEALTH_FACT_TYPES.memorySaturation &&
-            fact.authoritative &&
-            isStoreBackedService(fact.serviceKey)
+            fact.type === FACT.memorySaturation && fact.authoritative && isStoreBackedService(fact.serviceKey)
         );
 
         if (storeMemoryFacts.length > 0) {
@@ -1806,44 +1600,18 @@ export class ContainerHealthDiagnosisService extends Base {
                 fact.details.memoryLimitBytes >= fact.details.ceilingMaxBytes
             );
 
-            if (atCapFact) {
-                return {
-                    recoveryClass: 'exhaustion',
-                    actionClass  : CONTAINER_HEALTH_ACTION_CLASSES.record,
-                    confidence   : 0.8,
-                    evidenceFacts: this.selectEvidenceFacts(facts, [atCapFact]),
-                    reason       : 'store-ceiling-at-cap'
-                };
-            }
-
-            return {
-                recoveryClass: 'exhaustion',
-                actionClass  : CONTAINER_HEALTH_ACTION_CLASSES.raiseCeiling,
-                confidence   : 0.8,
-                evidenceFacts: this.selectEvidenceFacts(facts, storeMemoryFacts),
-                reason       : 'store-ceiling-exhaustion'
-            };
+            return atCapFact
+                ? this.buildClassification(facts, [atCapFact], 'exhaustion', ACTION.record, 0.8, 'store-ceiling-at-cap')
+                : this.buildClassification(facts, storeMemoryFacts, 'exhaustion', ACTION.raiseCeiling, 0.8, 'store-ceiling-exhaustion');
         }
 
         if (this.hasAuthoritativeEvidence(resourceFacts, facts)) {
-            return {
-                recoveryClass: 'exhaustion',
-                actionClass  : CONTAINER_HEALTH_ACTION_CLASSES.throttleShed,
-                confidence   : 0.8,
-                evidenceFacts: this.selectEvidenceFacts(facts, resourceFacts),
-                reason       : 'resource-exhaustion'
-            };
+            return this.buildClassification(facts, resourceFacts, 'exhaustion', ACTION.throttleShed, 0.8, 'resource-exhaustion');
         }
 
-        const contentionFacts = facts.filter(fact => fact.type === CONTAINER_HEALTH_FACT_TYPES.evalContention);
+        const contentionFacts = facts.filter(fact => fact.type === FACT.evalContention);
         if (contentionFacts.length > 0 && this.countAuthoritativeFacts(facts) >= 1) {
-            return {
-                recoveryClass: 'contention',
-                actionClass  : CONTAINER_HEALTH_ACTION_CLASSES.throttleShed,
-                confidence   : 0.75,
-                evidenceFacts: this.selectEvidenceFacts(facts, contentionFacts),
-                reason       : 'contention-with-runtime-evidence'
-            };
+            return this.buildClassification(facts, contentionFacts, 'contention', ACTION.throttleShed, 0.75, 'contention-with-runtime-evidence');
         }
 
         // LAST on purpose. The gap this closes is that a churning container produced NO diagnosis at
@@ -1857,56 +1625,70 @@ export class ContainerHealthDiagnosisService extends Base {
         // envelope, driven by the runtime's own restart policy. Restarting a container that has
         // already restarted past the threshold is the one action its own history proves ineffective,
         // and AC-6's record-with-diagnosis is the correct terminal for a class we cannot heal.
-        const churnFacts = facts.filter(fact => fact.type === CONTAINER_HEALTH_FACT_TYPES.restartChurn);
+        const churnFacts = facts.filter(fact => fact.type === FACT.restartChurn);
         if (churnFacts.length > 0) {
-            return {
-                // `ambiguous`, not a new class. `RECOVERY_CLASSES` is a frozen shared enum read by
-                // seven consumers and persisted into heal-event records, and `taskOutcomeDiagnosis`
-                // already established `ambiguous` as the record-never-auto-restart class for exactly
-                // this reasoning: "blindly restarting a failed backup neither knows nor fixes the
-                // cause." Restarting a container that has already restarted past the threshold is the
-                // same move against the same logic. `crash` would be actively wrong:
-                // ADR-0026 [not-ticket-ref: decision-record authority] §2.4's reactive controller maps
-                // transient-crash to restart.
-                recoveryClass: 'ambiguous',
-                actionClass  : CONTAINER_HEALTH_ACTION_CLASSES.record,
-                confidence   : 0.9,
-                evidenceFacts: this.selectEvidenceFacts(facts, churnFacts),
-                reason       : 'restart-churn-recorded'
-            };
+            // `ambiguous`, not a new class. `RECOVERY_CLASSES` is a frozen shared enum read by
+            // seven consumers and persisted into heal-event records, and `taskOutcomeDiagnosis`
+            // already established `ambiguous` as the record-never-auto-restart class for exactly
+            // this reasoning: "blindly restarting a failed backup neither knows nor fixes the
+            // cause." Restarting a container that has already restarted past the threshold is the
+            // same move against the same logic. `crash` would be actively wrong:
+            // ADR-0026 [not-ticket-ref: decision-record authority] §2.4's reactive controller maps
+            // transient-crash to restart.
+            return this.buildClassification(facts, churnFacts, 'ambiguous', ACTION.record, 0.9, 'restart-churn-recorded');
         }
 
         // After churn, for the same reason: a service starved at its CPU quota produced no diagnosis
         // at all. `ambiguous` + `record` for churn's reasoning too — a restart adds no CPU, and the
         // lifecycle actuator admits no shed or ceiling raise for CPU, so recording is the only honest
         // terminal until one exists.
-        const throttlingFacts = facts.filter(fact => fact.type === CONTAINER_HEALTH_FACT_TYPES.cpuThrottling);
+        const throttlingFacts = facts.filter(fact => fact.type === FACT.cpuThrottling);
         if (throttlingFacts.length > 0) {
-            return {
-                recoveryClass: 'ambiguous',
-                actionClass  : CONTAINER_HEALTH_ACTION_CLASSES.record,
-                confidence   : 0.8,
-                evidenceFacts: this.selectEvidenceFacts(facts, throttlingFacts),
-                reason       : 'cpu-throttling-recorded'
-            };
+            return this.buildClassification(facts, throttlingFacts, 'ambiguous', ACTION.record, 0.8, 'cpu-throttling-recorded');
         }
 
         const healExhaustedFacts = facts.filter(fact =>
-            fact.type === CONTAINER_HEALTH_FACT_TYPES.providerResidency &&
-            fact.details?.reasonCode === 'heal-exhausted'
+            fact.type === FACT.providerResidency && fact.details?.reasonCode === 'heal-exhausted'
         );
         if (healExhaustedFacts.length > 0) {
-            return {
-                recoveryClass : 'ambiguous',
-                actionClass   : CONTAINER_HEALTH_ACTION_CLASSES.record,
-                confidence    : 0.9,
-                evidenceFacts : this.selectEvidenceFacts(facts, healExhaustedFacts),
-                reason        : 'provider-heal-exhausted-recorded',
+            return this.buildClassification(facts, healExhaustedFacts, 'ambiguous', ACTION.record, 0.9, 'provider-heal-exhausted-recorded', {
                 targetIdentity: this.resolveProviderFactTargetIdentity(healExhaustedFacts[0])
-            };
+            });
         }
 
         return null;
+    }
+
+    /**
+     * @summary Assembles a classification verdict with bounded evidence selection and optional target identity.
+     * @param {Object[]} allFacts All collected facts.
+     * @param {Object[]} primaryFacts Primary matching facts.
+     * @param {String} recoveryClass Recovery classification class.
+     * @param {String} actionClass Recommended action class.
+     * @param {Number} confidence Confidence score.
+     * @param {String} reason Machine-readable classification reason.
+     * @param {Object} [options={}]
+     * @param {Boolean} [options.includeContext=true] Whether to expand evidence via `selectEvidenceFacts`.
+     * @param {Object|null} [options.targetIdentity] Optional typed target identity.
+     * @returns {Object}
+     * @protected
+     */
+    buildClassification(allFacts, primaryFacts, recoveryClass, actionClass, confidence, reason, options = {}) {
+        const verdict = {
+            recoveryClass,
+            actionClass,
+            confidence,
+            evidenceFacts: options.includeContext === false
+                ? primaryFacts
+                : this.selectEvidenceFacts(allFacts, primaryFacts),
+            reason
+        };
+
+        if (Object.hasOwn(options, 'targetIdentity')) {
+            verdict.targetIdentity = options.targetIdentity;
+        }
+
+        return verdict;
     }
 
     /**
@@ -1951,6 +1733,26 @@ export class ContainerHealthDiagnosisService extends Base {
     }
 
     /**
+     * @summary Creates a non-authoritative warning fact envelope.
+     * @param {Object} options
+     * @returns {Object}
+     * @protected
+     */
+    createAdvisoryFact({type, serviceKey, observedAt, details = {}}) {
+        return this.createFact({type, serviceKey, observedAt, severity: 'warning', authoritative: false, details});
+    }
+
+    /**
+     * @summary Creates an authoritative critical fact envelope.
+     * @param {Object} options
+     * @returns {Object}
+     * @protected
+     */
+    createCriticalFact({type, idSuffix = null, serviceKey, observedAt, details = {}}) {
+        return this.createFact({type, idSuffix, serviceKey, observedAt, severity: 'critical', authoritative: true, details});
+    }
+
+    /**
      * Creates a bounded fact envelope.
      * @param {Object} options
      * @returns {Object}
@@ -1966,6 +1768,70 @@ export class ContainerHealthDiagnosisService extends Base {
             authoritative,
             details
         };
+    }
+
+    /**
+     * @summary Creates an undiagnosed decision envelope (`advisory` when facts exist, else `healthy`).
+     * @param {Object} options
+     * @returns {Object}
+     * @protected
+     */
+    createUndiagnosedDecision({serviceKey, targetIdentity = null, observedAt, facts}) {
+        return this.createDecision({
+            serviceKey,
+            targetIdentity,
+            observedAt,
+            facts,
+            status: facts.length > 0 ? 'advisory' : 'healthy'
+        });
+    }
+
+    /**
+     * @summary Creates a diagnosed recovery event and wraps it in a decision envelope.
+     * @param {Object} options
+     * @returns {Object}
+     * @protected
+     */
+    createDiagnosedDecision({
+        serviceKey,
+        targetIdentity = null,
+        observedAt,
+        facts,
+        recoveryClass,
+        confidence,
+        evidenceFacts,
+        actionClass,
+        classificationReason,
+        sampleWindowMs,
+        details = {}
+    }) {
+        const diagnosis = createRecoveryDiagnosisEvent({
+            diagnosisId: this.createDiagnosisId({serviceKey, observedAt, recoveryClass}),
+            recoveryClass,
+            confidence,
+            targetIdentity,
+            evidenceFacts,
+            observedAt,
+            source     : 'container-health-diagnostics',
+            details    : {
+                actionClass,
+                classificationReason,
+                sampleWindowMs,
+                factCount             : facts.length,
+                authoritativeFactCount: this.countAuthoritativeFacts(facts),
+                ...details
+            }
+        });
+
+        return this.createDecision({
+            serviceKey,
+            targetIdentity,
+            observedAt,
+            facts,
+            status: 'diagnosed',
+            diagnosis,
+            actionClass
+        });
     }
 
     /**
@@ -2036,47 +1902,20 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {String|null}
      */
     getProviderResidencyReasonCode(providerResidency) {
-        if (providerResidency.residentButNotServing === true) {
-            return 'resident-not-serving';
-        }
-        if (
-            providerResidency.reasonCode === 'heal-exhausted' ||
-            providerResidency.status === 'heal-exhausted' ||
-            providerResidency.observationStatus === 'heal-exhausted'
-        ) {
-            return 'heal-exhausted';
-        }
-        if (
-            providerResidency.reasonCode === 'wrong-resident' ||
-            providerResidency.status === 'replacement-required' ||
-            providerResidency.observationStatus === 'replacement-required' ||
-            toSafeArray(providerResidency.insufficientLoadedModels).length > 0
-        ) {
-            return 'wrong-resident';
-        }
-        if (toSafeArray(providerResidency.missingModels).length > 0) {
-            return 'missing-required-model';
-        }
-        if (toSafeArray(providerResidency.insufficientContextModels).length > 0) {
-            return 'insufficient-context';
-        }
-        if (toSafeArray(providerResidency.failedModels).length > 0) {
-            return 'provider-warmup-failed';
-        }
-        if (providerResidency.supported === false) {
-            return 'unsupported-provider';
-        }
-        if (providerResidency.probeFailed === true) {
-            return 'provider-probe-failed';
-        }
-        if (providerResidency.ready === false) {
-            return 'provider-not-ready';
-        }
-        if (toSafeArray(providerResidency.extraModels).length > 0) {
-            return 'extra-residents';
-        }
+        return PROVIDER_RESIDENCY_REASON_RULES.find(([, match]) => match(providerResidency))?.[0] ?? null;
+    }
 
-        return null;
+    /**
+     * @summary Checks whether a fact is an authoritative provider-residency fact with a matching reason code.
+     * @param {Object} fact Diagnosis fact.
+     * @param {String[]} reasons Allowed reason codes.
+     * @returns {Boolean}
+     * @protected
+     */
+    hasAuthoritativeProviderResidencyReason(fact, reasons) {
+        return fact.type === CONTAINER_HEALTH_FACT_TYPES.providerResidency &&
+            fact.authoritative === true &&
+            reasons.includes(fact.details?.reasonCode);
     }
 
     /**
@@ -2085,13 +1924,7 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {Boolean}
      */
     isProviderResidencyConfigDrift(fact) {
-        return fact.type === CONTAINER_HEALTH_FACT_TYPES.providerResidency &&
-            fact.authoritative === true && [
-            'insufficient-context',
-            'provider-not-ready',
-            'provider-warmup-failed',
-            'unsupported-provider'
-        ].includes(fact.details?.reasonCode);
+        return this.hasAuthoritativeProviderResidencyReason(fact, PROVIDER_CONFIG_DRIFT_REASONS);
     }
 
     /**
@@ -2100,9 +1933,7 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {Boolean}
      */
     isProviderRoleResidencyRecoverable(fact) {
-        return fact.type === CONTAINER_HEALTH_FACT_TYPES.providerResidency &&
-            fact.authoritative === true &&
-            ['missing-required-model', 'wrong-resident'].includes(fact.details?.reasonCode);
+        return this.hasAuthoritativeProviderResidencyReason(fact, PROVIDER_ROLE_RECOVERABLE_REASONS);
     }
 
     /**
@@ -2111,9 +1942,7 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {Boolean}
      */
     isProviderResidentButNotServing(fact) {
-        return fact.type === CONTAINER_HEALTH_FACT_TYPES.providerResidency &&
-            fact.authoritative === true &&
-            fact.details?.reasonCode === 'resident-not-serving';
+        return this.hasAuthoritativeProviderResidencyReason(fact, ['resident-not-serving']);
     }
 
     /**
@@ -2122,7 +1951,7 @@ export class ContainerHealthDiagnosisService extends Base {
      * @returns {Object|null}
      */
     readProviderTargetIdentity(targetIdentity) {
-        if (!targetIdentity || typeof targetIdentity !== 'object') return null;
+        if (!isObjectRecord(targetIdentity)) return null;
 
         try {
             return createRecoveryTargetIdentity(targetIdentity);
@@ -2181,44 +2010,37 @@ export function evaluateRestartChurn({
     windowMs = DEFAULT_CONTAINER_HEALTH_DIAGNOSIS_CONFIG.restartChurnWindowMs,
     observedAt = Date.now()
 } = {}) {
-    const containerId  = typeof inspect?.Id === 'string' ? inspect.Id : null,
-          restartCount = Number.isFinite(inspect?.RestartCount) ? inspect.RestartCount : null,
-          unreadable   = {churning: false, elapsedMs: 0, generationReset: false, nextBaseline: baseline, readable: false, unplannedRestarts: 0};
+    const containerId  = toSafeString(inspect?.Id),
+          restartCount = toSafeNumber(inspect?.RestartCount),
+          churnVerdict = ({churning = false, elapsedMs = 0, generationReset = false, nextBaseline = baseline, readable = true, unplannedRestarts = 0} = {}) => ({
+              churning, elapsedMs, generationReset, nextBaseline, readable, unplannedRestarts
+          });
 
     // An unreadable inspect is unknown, never "no churn" — the caller routes it to the existing
     // runtime-read-failed path rather than letting absence read as health.
-    if (!containerId || restartCount === null) return unreadable;
+    if (!containerId || restartCount === null) return churnVerdict({readable: false});
 
     const nextBaseline = {containerId, observedAt, restartCount};
 
     // A new generation: adopt it as the baseline and report nothing. There is no history to compare
     // against yet, and the recreate that produced it is the most common reason to be here.
     if (!baseline || baseline.containerId !== containerId) {
-        return {churning: false, elapsedMs: 0, generationReset: true, nextBaseline, readable: true, unplannedRestarts: 0};
+        return churnVerdict({generationReset: true, nextBaseline});
     }
 
     const elapsedMs = observedAt - baseline.observedAt;
 
     // Past the window, re-anchor. Churn is a rate, so an old baseline would let long-ago restarts
     // accumulate into a verdict about today.
-    if (elapsedMs > windowMs) {
-        return {churning: false, elapsedMs, generationReset: false, nextBaseline, readable: true, unplannedRestarts: 0};
-    }
+    if (elapsedMs > windowMs) return churnVerdict({elapsedMs, nextBaseline});
 
     const observed          = Math.max(0, restartCount - baseline.restartCount),
           unplannedRestarts = Math.max(0, observed - Math.max(0, plannedRestarts));
 
-    return {
-        churning       : unplannedRestarts >= threshold,
-        elapsedMs,
-        generationReset: false,
-        // Hold the baseline inside the window so restarts accumulate against a fixed anchor.
-        // Re-anchoring on every observation would reset the count faster than it could ever reach
-        // the threshold, and the check would be green forever.
-        nextBaseline: baseline,
-        readable    : true,
-        unplannedRestarts
-    }
+    // Hold the baseline inside the window so restarts accumulate against a fixed anchor.
+    // Re-anchoring on every observation would reset the count faster than it could ever reach
+    // the threshold, and the check would be green forever.
+    return churnVerdict({churning: unplannedRestarts >= threshold, elapsedMs, unplannedRestarts});
 }
 
 export function calculateDockerCpuPercent(stats) {
@@ -2667,7 +2489,10 @@ export function resolveCpuSaturationScope({nodeCommand} = {}) {
  */
 function resolveMemorySaturationScope({samples, nodeCommand}) {
     const
-        envelopes = samples.map(sample => sample?.heapObservation).filter(Boolean),
+        scopeResult = (scope, {percents = [], timestamps = [], unavailableReason = null} = {}) => ({
+            scope, percents, timestamps, unavailableReason
+        }),
+        envelopes   = samples.map(sample => sample?.heapObservation).filter(Boolean),
         // **`nodeCommand === false` is the ONLY thing that licenses the container ratio**, and the
         // envelope deliberately does not count — even when every envelope in the window says
         // `not-node`.
@@ -2689,9 +2514,7 @@ function resolveMemorySaturationScope({samples, nodeCommand}) {
         // a service has no heap. Only the direct `Config.Cmd` reading can.
         explicitlyNotNode = nodeCommand === false;
 
-    if (explicitlyNotNode) {
-        return {scope: MEMORY_SATURATION_SCOPES.container, percents: [], timestamps: [], unavailableReason: null};
-    }
+    if (explicitlyNotNode) return scopeResult(MEMORY_SATURATION_SCOPES.container);
 
     // Node, or unclassifiable. Both require a heap window; an unclassifiable service must not get a
     // cross-scope ratio, because that would be a guess with a number attached.
@@ -2727,26 +2550,21 @@ function resolveMemorySaturationScope({samples, nodeCommand}) {
     // measurement of the same thing — it is an unmeasured span, and it previously selected `heap`
     // scope, failed the count floor, and emitted no fact at all, which published `healthy`.
     if (usable.length === 0 || usable.length !== samples.length) {
-        return {
-            scope     : MEMORY_SATURATION_SCOPES.unavailable,
-            percents  : [],
-            timestamps: [],
-            // Names which repair is owed. A partially covered window is its own case: the channel is
-            // working and something interrupted it, which reads very differently from never having
-            // heard from the service at all.
+        // Names which repair is owed. A partially covered window is its own case: the channel is
+        // working and something interrupted it, which reads very differently from never having
+        // heard from the service at all.
+        return scopeResult(MEMORY_SATURATION_SCOPES.unavailable, {
             unavailableReason: usable.length > 0
                 ? 'partial-window'
                 : envelopes.map(envelope => envelope.unavailableReason).filter(Boolean).pop() ||
                   (envelopes.length > 0 ? 'unpairable' : 'not-deployed')
-        };
+        });
     }
 
-    return {
-        scope            : MEMORY_SATURATION_SCOPES.heap,
-        percents         : usable.map(reading => reading.percent),
-        timestamps       : usable.map(reading => reading.stamp),
-        unavailableReason: null
-    };
+    return scopeResult(MEMORY_SATURATION_SCOPES.heap, {
+        percents  : usable.map(reading => reading.percent),
+        timestamps: usable.map(reading => reading.stamp)
+    });
 }
 
 /**
@@ -2801,10 +2619,90 @@ export function calculateHeapSaturationPercent(observation) {
 
 function normalizeStatsSamples({stats, statsSamples}) {
     if (Array.isArray(statsSamples)) {
-        return statsSamples.filter(sample => sample && typeof sample === 'object');
+        return statsSamples.filter(isObjectRecord);
     }
 
-    return stats && typeof stats === 'object' ? [stats] : [];
+    return isObjectRecord(stats) ? [stats] : [];
+}
+
+/**
+ * @summary Resolves the active memory-saturation threshold for a service class.
+ * @param {String} serviceClass Service classification (`store` or `transient`).
+ * @param {Object} config Resolved diagnosis configuration values.
+ * @returns {Number}
+ */
+function resolveMemorySaturationThreshold(serviceClass, config) {
+    return serviceClass === SERVICE_CLASSES.store
+        ? config.storeMemorySaturationPercent
+        : config.memorySaturationPercent;
+}
+
+/**
+ * @summary Measures elapsed span in milliseconds across finite timestamps (0 when fewer than two exist).
+ * @param {Number[]} finiteStamps Finite epoch millisecond stamps.
+ * @returns {Number}
+ */
+function measureTimestampSpan(finiteStamps) {
+    return finiteStamps.length > 1 ? Math.max(...finiteStamps) - Math.min(...finiteStamps) : 0;
+}
+
+/**
+ * @summary Computes rounded timestamp coverage ratio, or `null` when no samples exist.
+ * @param {Number} stampedCount Count of finite timestamps.
+ * @param {Number} totalCount Total sample count.
+ * @returns {Number|null}
+ */
+function calculateStampCoverage(stampedCount, totalCount) {
+    return totalCount > 0 ? roundMetric(stampedCount / totalCount) : null;
+}
+
+/**
+ * @summary Checks whether every sample carries the proved runtime container id.
+ * @param {Object[]} samples Normalized Docker stats samples.
+ * @param {String|null} runtimeContainerId Proved container id.
+ * @returns {Boolean}
+ */
+function hasProvedContainerIncarnation(samples, runtimeContainerId) {
+    return typeof runtimeContainerId === 'string' &&
+        samples.length > 0 &&
+        samples.every(sample => sample.containerId === runtimeContainerId);
+}
+
+/**
+ * @summary Builds the shared sustained-window metric fields for CPU, memory, and disk facts.
+ * @param {Object} options
+ * @param {String} options.metric Metric identifier (`cpu`, `memory`, or `disk`).
+ * @param {Number} options.threshold Applied percentage threshold.
+ * @param {Number} options.sampleCount Sample count in the window.
+ * @param {Object} options.window Result from `summarizeSustainedWindow`.
+ * @param {Number} options.requiredWindowMs Enforced window floor in milliseconds.
+ * @returns {Object}
+ */
+function buildSustainedWindowDetails({metric, threshold, sampleCount, window, requiredWindowMs}) {
+    return {
+        metric,
+        threshold,
+        sampleCount,
+        observedWindowMs: window.observedWindowMs,
+        requiredWindowMs,
+        minPercent      : window.min,
+        maxPercent      : window.max,
+        meanPercent     : window.mean
+    };
+}
+
+/**
+ * @summary Normalizes an optional Docker `system df` inventory bucket to a zeroed default record.
+ * @param {Object|null} bucket Raw `df` category bucket.
+ * @param {Boolean} [withInUseCount=false] Whether to include `inUseCount` on the fallback record.
+ * @returns {Object}
+ */
+function normalizeDiskBucket(bucket, withInUseCount = false) {
+    if (isObjectRecord(bucket)) return bucket;
+
+    return withInUseCount
+        ? {activeCount: 0, totalCount: 0, inUseCount: 0, totalSizeBytes: 0, reclaimableBytes: 0}
+        : {activeCount: 0, totalCount: 0, totalSizeBytes: 0, reclaimableBytes: 0};
 }
 
 /**
@@ -2837,31 +2735,23 @@ function summarizeSustainedWindow({values, threshold, expectedCount, timestamps 
         return {sustained: false, min: null, max: null, mean: null, observedWindowMs: null};
     }
 
-    const finiteStamps = timestamps.filter(Number.isFinite);
-
-    // A span needs two distinct observations. One stamp (or none) is zero elapsed time, not an
-    // unknown one, so it must not pass a positive floor.
-    const observedWindowMs = finiteStamps.length > 1
-        ? Math.max(...finiteStamps) - Math.min(...finiteStamps)
-        : 0;
-
-    // FULL coverage, not merely two stamps. Filtering non-finite entries out silently narrowed the
-    // claim: three values carrying two stamps 30s apart produced `observedWindowMs = 30000` and
-    // passed a 30s floor, while the third sample was never timed at all. The span was then asserted
-    // over samples no clock had witnessed — the same defect this window was added to close, one
-    // level in. A partial-coverage span is UNKNOWN, and an unknown span cannot satisfy a floor.
-    const stampCoverage = finiteStamps.length / values.length;
-
-    // `minWindowMs <= 0` keeps the count-only semantics unstamped callers rely on, so the coverage
-    // requirement binds exactly where a temporal claim is actually being made.
-    const windowSatisfied = minWindowMs <= 0
-        ? true
-        : stampCoverage === 1 && observedWindowMs >= minWindowMs;
-
     const
-        min  = Math.min(...values),
-        max  = Math.max(...values),
-        mean = values.reduce((sum, value) => sum + value, 0) / values.length;
+        finiteStamps     = timestamps.filter(Number.isFinite),
+        // A span needs two distinct observations. One stamp (or none) is zero elapsed time, not an
+        // unknown one, so it must not pass a positive floor.
+        observedWindowMs = measureTimestampSpan(finiteStamps),
+        // FULL coverage, not merely two stamps. Filtering non-finite entries out silently narrowed the
+        // claim: three values carrying two stamps 30s apart produced `observedWindowMs = 30000` and
+        // passed a 30s floor, while the third sample was never timed at all. The span was then asserted
+        // over samples no clock had witnessed — the same defect this window was added to close, one
+        // level in. A partial-coverage span is UNKNOWN, and an unknown span cannot satisfy a floor.
+        stampCoverage    = finiteStamps.length / values.length,
+        // `minWindowMs <= 0` keeps the count-only semantics unstamped callers rely on, so the coverage
+        // requirement binds exactly where a temporal claim is actually being made.
+        windowSatisfied  = minWindowMs <= 0 ? true : stampCoverage === 1 && observedWindowMs >= minWindowMs,
+        min              = Math.min(...values),
+        max              = Math.max(...values),
+        mean             = values.reduce((sum, value) => sum + value, 0) / values.length;
 
     return {
         sustained: values.every(value => value >= threshold) && windowSatisfied,
@@ -2882,6 +2772,52 @@ function roundMetric(value) {
 
 function sanitizeId(value) {
     return String(value).replace(/[^a-zA-Z0-9_.-]/g, '_');
+}
+
+/**
+ * @summary Checks whether a value is a non-null object.
+ * @param {*} value
+ * @returns {Boolean}
+ */
+function isObjectRecord(value) {
+    return Boolean(value && typeof value === 'object');
+}
+
+/**
+ * @summary Returns a string value or a fallback when not a string.
+ * @param {*} value
+ * @param {String|null} [fallback=null]
+ * @returns {String|null}
+ */
+function toSafeString(value, fallback = null) {
+    return typeof value === 'string' ? value : fallback;
+}
+
+/**
+ * @summary Returns the first string argument, or `null` when none is a string.
+ * @param {...*} values
+ * @returns {String|null}
+ */
+function firstSafeString(...values) {
+    return values.find(value => typeof value === 'string') ?? null;
+}
+
+/**
+ * @summary Returns a boolean value or `null` when not a boolean.
+ * @param {*} value
+ * @returns {Boolean|null}
+ */
+function toSafeBoolean(value) {
+    return typeof value === 'boolean' ? value : null;
+}
+
+/**
+ * @summary Checks whether a value is a non-negative integer.
+ * @param {*} value
+ * @returns {Boolean}
+ */
+function isNonNegativeInteger(value) {
+    return Number.isInteger(value) && value >= 0;
 }
 
 function toSafeScalar(value) {
