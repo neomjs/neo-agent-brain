@@ -106,26 +106,28 @@ export async function runSandman({
     // scripts. If another owner holds the lease, defer without running the cycle.
     let outcome;
     try {
-        outcome = await withLease(() => runAsDaemon(async () => {
-            output.log('   Waiting for Lifecycle Service to auto-boot orchestrators...');
-            await lifecycleService.ready();
-            output.log('   Lifecycle Service Ready. Database should be running.');
+        outcome = await withLease(async () => {
+            return runAsDaemon(async () => {
+                output.log('   Waiting for Lifecycle Service to auto-boot orchestrators...');
+                await lifecycleService.ready();
+                output.log('   Lifecycle Service Ready. Database should be running.');
 
-            output.log('   Waiting for RemDigestion Initialization...');
-            await remDigestion.ready();
-            output.log('   RemDigestion Ready.');
+                output.log('   Waiting for RemDigestion Initialization...');
+                await remDigestion.ready();
+                output.log('   RemDigestion Ready.');
 
-            output.log('✅ Services Ready. Entering REM Sleep...');
+                output.log('✅ Services Ready. Entering REM Sleep...');
 
-            return remDigestion.executeRemCycle({
-                reason             : 'manual-cli',
-                mode               : 'cli',
-                includeDecay       : true,
-                cycleBudgetMs      : AiConfig.orchestrator.intervals.dreamCycleBudgetMs,
-                configuredCadenceMs: AiConfig.orchestrator.intervals.dreamMs,
-                overflowThreshold  : AiConfig.orchestrator.intervals.dreamOverflowThreshold
+                return remDigestion.executeRemCycle({
+                    reason             : 'manual-cli',
+                    mode               : 'cli',
+                    includeDecay       : true,
+                    cycleBudgetMs      : AiConfig.orchestrator.intervals.dreamCycleBudgetMs,
+                    configuredCadenceMs: AiConfig.orchestrator.intervals.dreamMs,
+                    overflowThreshold  : AiConfig.orchestrator.intervals.dreamOverflowThreshold
+                });
             });
-        }), {
+        }, {
             leasePath   : resolveHeavyMaintenanceLeasePath({dataDir: AiConfig.orchestrator.dataDir}),
             owner       : 'sandman',
             reason      : 'manual-cli',
