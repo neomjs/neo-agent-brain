@@ -27,7 +27,6 @@ import {createGitLabOpenWorkProducer, gitlabSeatIdentities, gitlabSeatReaders} f
 import {createOpenWorkProducer}                                     from './openWorkProducer.mjs';
 import {participationOf, PRESENCE_STATES, presenceIdentityForAgent} from './fleetPresenceStateAdapter.mjs';
 import {attachCredentialRefusal, classifyHttpCredentialRefusal}     from './seatGitIdentity.mjs';
-import {resolveAgentIdentityAlias}                                  from '../graph/agentFamilyResolution.mjs';
 import {isKnownModelFamily}                                         from '../graph/outsideCommitRepair.mjs';
 import {writeFileAtomicSync}                                        from '../shared/atomicFileWrite.mjs';
 
@@ -71,13 +70,23 @@ export function seatIdentities(listDefinitions, identityRows = () => []) {
                 {githubDefs, foreignOnly} = scope(),
                 def                      = githubDefs.find(definition => bare(definition.githubUsername).toLowerCase() === lower);
             if (def) return `@${bare(def.githubUsername)}`;
-            const row = rows()?.find(item =>
-                !foreignOnly.has(bare(item.identity).toLowerCase()) && (
-                    bare(item.identity).toLowerCase() === lower ||
-                    (Array.isArray(item.formerLogins) && item.formerLogins.some(former => bare(former).toLowerCase() === lower))
-                )
+            const currentRows = rows()?.filter(item => !foreignOnly.has(bare(item.identity).toLowerCase()));
+            if (!currentRows) return null;
+            const directRow = currentRows.find(item =>
+                bare(item.identity).toLowerCase() === lower ||
+                (typeof item.githubLogin === 'string' && bare(item.githubLogin).toLowerCase() === lower)
             );
-            return row?.identity ?? null
+            if (directRow?.identity) return directRow.identity;
+            const formerIdentities = [...new Set(
+                currentRows
+                    .filter(item =>
+                        Array.isArray(item.formerLogins) &&
+                        item.formerLogins.some(former => bare(former).toLowerCase() === lower)
+                    )
+                    .map(item => item.identity)
+                    .filter(Boolean)
+            )];
+            return formerIdentities.length === 1 ? formerIdentities[0] : null
         };
 
     return {
@@ -95,12 +104,7 @@ export function seatIdentities(listDefinitions, identityRows = () => []) {
 
             return seats.length === 1 ? seats[0] : seats.find(seat => bare(seat) === login) ?? null
         },
-        byLogin : login => {
-            const direct = lookup(login);
-            if (direct) return direct;
-            const canonical = resolveAgentIdentityAlias(bare(login).toLowerCase())?.githubLogin;
-            return canonical ? lookup(canonical) : null
-        }
+        byLogin : login => lookup(login)
     }
 }
 

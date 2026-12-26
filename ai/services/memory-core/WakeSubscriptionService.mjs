@@ -15,7 +15,7 @@ import {SESSION_ROTATE_TRIGGER}                                                 
 import {hasDeliverableWakeRoute}                                                                from '../../daemons/wake/seatSleep.mjs';
 import {describeSeatWakeHold, readSleepingSeatsProjection}                                      from '../../daemons/wake/sunsetReceipt.mjs';
 import {HEARTBEAT_PULSE_ENTITY_PREFIX, HEARTBEAT_PULSE_ENTITY_TYPE, match, matchHeartbeatPulse} from './heartbeatPulseEvaluator.mjs';
-import {isMemberIdentityNode}                                                                   from '../../graph/agentIdentityParticipation.mjs';
+import {identityLoginFieldsOf, isMemberIdentityNode}                                            from '../../graph/agentIdentityParticipation.mjs';
 import {trustTierOf}                                                                            from '../../graph/agentIdentityTrust.mjs';
 import {createTenantFamilyResolver, readTenantFamilyRosterSource}                               from '../graph/tenantFamilyRoster.mjs';
 import {projectCapacityRoster}                                                                  from './helpers/capacityProjection.mjs';
@@ -893,7 +893,7 @@ class WakeSubscriptionService extends Base {
                 // nothing for the seat — a counted zero, never an unknown.
                 agents: projected.map((row, index) => ({
                     ...row,
-                    githubLogin: nodes[index]?.properties?.githubLogin ?? null,
+                    ...identityLoginFieldsOf(nodes[index]),
                     trustTier  : trustTierOf(nodes[index]),
                     axes       : unobservedComposedAxes(),
                     seats      : hostSeatsForIdentity(seatsAxes, row.identity),

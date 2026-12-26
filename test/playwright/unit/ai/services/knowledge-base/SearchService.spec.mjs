@@ -14,6 +14,7 @@ setup({
 });
 
 import {test, expect}          from '@playwright/test';
+import Database                from 'better-sqlite3';
 import Neo                     from 'neo.mjs/src/Neo.mjs';
 import * as core               from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager         from 'neo.mjs/src/manager/Instance.mjs';
@@ -705,7 +706,21 @@ test.describe('Neo.ai.services.knowledge-base.SearchService', () => {
             .toThrow(/capacity must be an integer >= 1/)
     });
 
-    test('#1190 ask expands formerLogins handles across retrieval and prepends the canonical identity notice', async () => {
+    test('#1190 ask expands graph-backed formerLogins handles (including custom tenant identities) and degrades cleanly when unseeded', async () => {
+        const GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default;
+        const originalDb   = GraphService.db;
+        const sqlite       = new Database(':memory:');
+        sqlite.exec(`
+            CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);
+            CREATE INDEX idx_nodes_label ON Nodes(json_extract(data, '$.label'));
+        `);
+        const seedIdentity = (id, properties) => {
+            sqlite.prepare('INSERT OR REPLACE INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)').run(
+                id,
+                JSON.stringify({id, label: 'AgentIdentity', properties})
+            );
+        };
+
         let capturedQuery  = null,
             capturedPrompt = null;
 
@@ -724,23 +739,59 @@ test.describe('Neo.ai.services.knowledge-base.SearchService', () => {
             }
         };
 
-        const result = await SearchService.ask({
-            query: 'What did @neo-fable build before the rename?',
-            type : 'src'
-        });
+        try {
+            // 1. Seed a custom non-Neo tenant identity NOT present in identityRoots.mjs
+            seedIdentity('@acme-orion', {
+                accountType : 'agent',
+                displayName : 'Orion',
+                githubLogin : '@acme-orion',
+                formerLogins: ['@acme-legacy']
+            });
+            GraphService.db = {storage: {db: sqlite}, nodes: new Map()};
 
-        expect(capturedQuery).toContain('@neo-fable');
-        expect(capturedQuery).toContain('@neo-fable-mnemosyne Mnemosyne');
-        expect(capturedPrompt).toContain('Identity alias resolution: @neo-fable resolves to @neo-fable-mnemosyne (Mnemosyne).');
-        expect(result.answer).toBe('Identity alias resolution: @neo-fable resolves to @neo-fable-mnemosyne (Mnemosyne).\n\nSynthesized history across both handles.');
-        expect(result.resolvedIdentityAliases).toEqual([{
-            id          : '@neo-fable-mnemosyne',
-            githubLogin : 'neo-fable-mnemosyne',
-            displayName : 'Mnemosyne',
-            formerLogin : '@neo-fable',
-            formerLogins: ['@neo-fable'],
-            notice      : '@neo-fable resolved to @neo-fable-mnemosyne (Mnemosyne)'
-        }]);
+            const customResult = await SearchService.ask({
+                query: 'What did @acme-legacy build before the rename?',
+                type : 'src'
+            });
+
+            expect(capturedQuery).toContain('@acme-legacy');
+            expect(capturedQuery).toContain('@acme-orion Orion');
+            expect(capturedPrompt).toContain('Identity alias resolution: @acme-legacy resolves to @acme-orion (Orion).');
+            expect(customResult.answer).toBe('Identity alias resolution: @acme-legacy resolves to @acme-orion (Orion).\n\nSynthesized history across both handles.');
+            expect(customResult.resolvedIdentityAliases).toEqual([{
+                id          : '@acme-orion',
+                githubLogin : 'acme-orion',
+                displayName : 'Orion',
+                formerLogin : '@acme-legacy',
+                formerLogins: ['@acme-legacy'],
+                notice      : '@acme-legacy resolved to @acme-orion (Orion)'
+            }]);
+
+            // 2. Static identityRoots former login absent from this plane's graph does NOT resolve
+            capturedQuery  = null;
+            capturedPrompt = null;
+            const unseededNeo = await SearchService.ask({
+                query: 'What did @neo-fable build before the rename?',
+                type : 'src'
+            });
+
+            expect(capturedQuery).toBe('What did @neo-fable build before the rename?');
+            expect(capturedPrompt).not.toContain('Identity alias resolution:');
+            expect(unseededNeo.answer).toBe('Synthesized history across both handles.');
+            expect(unseededNeo.resolvedIdentityAliases).toBeUndefined();
+
+            // 3. Unmounted graph degrades cleanly without throwing or inventing aliases
+            GraphService.db = null;
+            const degraded = await SearchService.ask({
+                query: 'What did @acme-legacy build before the rename?',
+                type : 'src'
+            });
+            expect(degraded.answer).toBe('Synthesized history across both handles.');
+            expect(degraded.resolvedIdentityAliases).toBeUndefined();
+        } finally {
+            GraphService.db = originalDb;
+            sqlite.close();
+        }
     });
 
     test('#1515 hydrates unprefixed default-tenant Engine references from node_modules/neo.mjs when absent at neoRootDir', async () => {

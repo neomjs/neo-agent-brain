@@ -172,7 +172,7 @@ I verified this guide against the current Dream and MX substrate before writing:
   `learn/agentos/FlatPeerInstitution.md` connect loop-engineering limits to the
   flat peer-team model.
 - `ai/services/graph/activePrCycleSection.mjs` and
-  `ai/services/graph/agentFamilyResolution.mjs` show how PR-cycle and
+  `ai/services/graph/tenantFamilyRoster.mjs` show how PR-cycle and
   cross-family review state become graph-visible evidence.
 - `MailboxService`, `WakeSubscriptionService`, and `SwarmHeartbeatService` show
   that A2A/wake/heartbeat claims are implemented mechanics, not guide-only

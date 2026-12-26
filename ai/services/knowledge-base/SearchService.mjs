@@ -15,7 +15,7 @@ import {isRemoteKnowledgeBaseDeployment}                                        
 import {getMissingAskSynthesisLeaves}                                                from './helpers/askSynthesisGuard.mjs';
 import GraphService                                                                  from '../memory-core/GraphService.mjs';
 import {CONCEPT_EXPANSION_EDGE_TYPES, KB_TERMINAL_EDGE_TYPES, enrichWithConceptWalk} from '../graph/conceptAnchoredRetrieval.mjs';
-import {resolveFormerLoginMentions}                                                  from '../graph/agentFamilyResolution.mjs';
+import {hasFormerLoginMentionCandidate, resolveGraphFormerLoginMentions}         from '../graph/graphIdentityAliases.mjs';
 import {buildKbFileResolveCandidate}                                                 from './conceptWalkKbFileGate.mjs';
 import KBRecorderService                                                             from './KBRecorderService.mjs';
 
@@ -590,8 +590,12 @@ class SearchService extends Base {
     async ask({query, type = 'all', limit = 5, conceptWalk = false}) {
         logger.info(`[SearchService] Processing RAG query: "${query}" (Type: ${type})`);
 
+        if (hasFormerLoginMentionCandidate(query) && !GraphService.db && !GraphService.isReady && typeof GraphService.ready === 'function') {
+            await GraphService.ready().catch(() => {});
+        }
+
         const
-            formerMentions = resolveFormerLoginMentions(query),
+            formerMentions = resolveGraphFormerLoginMentions(GraphService, query),
             retrievalQuery = formerMentions.expandedQuery,
             withAliases    = result => {
                 if (formerMentions.aliases.length === 0) return result;

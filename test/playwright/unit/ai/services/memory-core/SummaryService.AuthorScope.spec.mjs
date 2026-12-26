@@ -14,8 +14,10 @@ setup({
 });
 
 import {test, expect}        from '@playwright/test';
+import Database              from 'better-sqlite3';
 import Neo                   from 'neo.mjs/src/Neo.mjs';
 import * as core             from 'neo.mjs/src/core/_export.mjs';
+import GraphService          from '../../../../../../ai/services/memory-core/GraphService.mjs';
 import SummaryService        from '../../../../../../ai/services/memory-core/SummaryService.mjs';
 import StorageRouter         from '../../../../../../ai/services/memory-core/managers/StorageRouter.mjs';
 import RequestContextService from '../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
@@ -169,34 +171,93 @@ test.describe('SummaryService — author-identity scope (#12437)', () => {
         expect(() => resolveAuthorScope('@me')).toThrow(/^SummaryService\.resolveAuthorScope: agentIdentity "@me" requires a bound caller identity/);
     });
 
-    test('querySummaries scopes by agentIdentity across canonical and formerLogins aliases', async () => {
-        seedSummary(spy, 's-julia', '@neo-gemini-pro', 500, 'Julia Former Handle Summary');
+    test('listSummaries and querySummaries scope by agentIdentity across graph-backed canonical and formerLogins aliases (including custom tenant identities) and degrade cleanly when unseeded', async () => {
+        const originalDb = GraphService.db;
+        const sqlite     = new Database(':memory:');
+        sqlite.exec(`
+            CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);
+            CREATE INDEX idx_nodes_label ON Nodes(json_extract(data, '$.label'));
+        `);
+        const seedIdentity = (id, properties) => {
+            sqlite.prepare('INSERT OR REPLACE INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)').run(
+                id,
+                JSON.stringify({id, label: 'AgentIdentity', properties})
+            );
+        };
 
-        const gptView = await SummaryService.querySummaries({
-            query        : 'anything',
-            nResults     : 10,
-            agentIdentity: '@neo-gpt-euclid'
-        });
-        expect(gptView.count).toBe(2);
-        expect(gptView.results.map(r => r.title).sort()).toEqual(['Gpt 1', 'Mixed 1']);
+        try {
+            // Seed a non-Neo custom tenant identity NOT in identityRoots.mjs, plus a seeded resident
+            seedIdentity('@acme-lyra', {
+                accountType : 'agent',
+                displayName : 'Lyra',
+                githubLogin : '@acme-lyra',
+                formerLogins: ['@acme-lyra-old']
+            });
+            seedIdentity('@neo-opus-ada', {
+                accountType : 'agent',
+                displayName : 'Ada',
+                githubLogin : '@neo-opus-ada',
+                formerLogins: ['@neo-opus-4-7']
+            });
+            GraphService.db = {storage: {db: sqlite}, nodes: new Map()};
 
-        const juliaView = await SummaryService.querySummaries({
-            query        : 'anything',
-            nResults     : 10,
-            agentIdentity: '@neo-gemini-julia'
-        });
-        expect(juliaView.count).toBe(1);
-        expect(juliaView.results[0].title).toBe('Julia Former Handle Summary');
+            seedSummary(spy, 's-lyra-old', '@acme-lyra-old', 500, 'Lyra Former Handle Summary');
+            seedSummary(spy, 's-lyra-cur', '@acme-lyra',     600, 'Lyra Current Handle Summary');
 
-        const adaView = await RequestContextService.run({agentIdentityNodeId: '@neo-opus-ada'}, () =>
-            SummaryService.querySummaries({
+            // Custom tenant canonical -> finds both current and former summaries in listSummaries and querySummaries
+            const lyraList = await SummaryService.listSummaries({
+                limit        : 10,
+                agentIdentity: '@acme-lyra'
+            });
+            expect(lyraList.count).toBe(2);
+            expect(lyraList.summaries.map(s => s.title).sort()).toEqual([
+                'Lyra Current Handle Summary',
+                'Lyra Former Handle Summary'
+            ]);
+
+            const lyraQueryByFormer = await SummaryService.querySummaries({
                 query        : 'anything',
                 nResults     : 10,
-                agentIdentity: '@me'
-            })
-        );
-        expect(adaView.count).toBe(3);
-        expect(adaView.results.map(r => r.title).sort()).toEqual(['Mixed 1', 'Opus 1', 'Opus 2']);
+                agentIdentity: '@acme-lyra-old'
+            });
+            expect(lyraQueryByFormer.count).toBe(2);
+            expect(lyraQueryByFormer.results.map(r => r.title).sort()).toEqual([
+                'Lyra Current Handle Summary',
+                'Lyra Former Handle Summary'
+            ]);
+
+            // Graph-seeded @neo-opus-ada expands to its graph-recorded former login @neo-opus-4-7
+            const adaView = await RequestContextService.run({agentIdentityNodeId: '@neo-opus-ada'}, () =>
+                SummaryService.querySummaries({
+                    query        : 'anything',
+                    nResults     : 10,
+                    agentIdentity: '@me'
+                })
+            );
+            expect(adaView.count).toBe(3);
+            expect(adaView.results.map(r => r.title).sort()).toEqual(['Mixed 1', 'Opus 1', 'Opus 2']);
+
+            // Unseeded Neo static identity (@neo-gpt-euclid) does NOT implicitly expand to @neo-gpt
+            const unseededGpt = await SummaryService.querySummaries({
+                query        : 'anything',
+                nResults     : 10,
+                agentIdentity: '@neo-gpt-euclid'
+            });
+            expect(unseededGpt.count).toBe(0);
+
+            // Absent graph degrades cleanly to exact self-match without throwing
+            GraphService.db = null;
+            const degradedFormer = await SummaryService.querySummaries({
+                query        : 'anything',
+                nResults     : 10,
+                agentIdentity: '@acme-lyra-old'
+            });
+            expect(degradedFormer.count).toBe(1);
+            expect(degradedFormer.results[0].title).toBe('Lyra Former Handle Summary');
+        } finally {
+            GraphService.db = originalDb;
+            sqlite.close();
+        }
     });
 
     test('querySummaries widens the candidate window when prolific peers rank ahead of the requested author', async () => {

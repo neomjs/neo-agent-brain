@@ -24,7 +24,6 @@ import child_process                           from 'child_process';
 import Database                                from 'better-sqlite3';
 import {IDENTITIES}                            from '../../../../../../ai/graph/identityRoots.mjs';
 import {findSharedConfigMutations}             from '../../../../../../ai/scripts/lint/check-aiconfig-test-mutation.mjs';
-import {resolveCrossFamilyVerdict}             from '../../../../../../ai/services/graph/agentFamilyResolution.mjs';
 import {snapshotAiConfig, TestLifecycleHelper} from '../../services/memory-core/util.mjs';
 
 test.describe('Neo.ai.daemons.services.GoldenPathSynthesizer', () => {
@@ -137,31 +136,73 @@ test.describe('Neo.ai.daemons.services.GoldenPathSynthesizer', () => {
         await TestLifecycleHelper.cleanupGraphService(GraphService, SystemLifecycleService, null, fs, 'clear');
     });
 
-    test('derives repo-enrichment identity projections from identityRoots', () => {
+    test('resolves plane AgentIdentity nodes and custom tenant formerLogins without static identityRoots or agentFamilyResolution shims', async () => {
+        const {
+            getComputedIssueEmphasisMultiplier,
+            readInternalAuthorLogins
+        } = await import('../../../../../../ai/graph/issueEdgeWeightSchema.mjs');
 
-        expect(Synthesizer.getCoreSwarmAgentFamilies()).toMatchObject({
-            'neo-opus-grace'  : 'claude',
-            'neo-gemini-julia': 'gemini',
-            'neo-gpt-euclid'  : 'gpt',
-            'neo-opus-ada'    : 'claude',
-            'neo-opus-vega'   : 'claude'
-        });
+        // Retired static shims that depended on agentFamilyResolution / identityRoots are gone
+        for (const retiredMethod of [
+            'getIdentityGithubLogin',
+            'getCoreSwarmAgentFamilies',
+            'getAgentLogins',
+            'parseSelfIdLogin',
+            'resolveAuthorFamily',
+            'hasCrossFamilyReview'
+        ]) {
+            expect(Synthesizer[retiredMethod], `${retiredMethod} must be retired`).toBeUndefined();
+        }
 
-        expect(Synthesizer.getAgentLogins()).toEqual(expect.arrayContaining([
-            'neo-opus-grace',
-            'neo-gemini-julia',
-            'neo-gpt-euclid',
-            'neo-opus-ada',
-            'neo-opus-vega'
-        ]));
-        expect(Synthesizer.getAgentLogins()).not.toContain('tobiu');
-
-        // another operator's plane: its members come from its nodes, and no roster entry is one of them
+        // Another operator's plane: members come strictly from its AgentIdentity nodes
         expect(Synthesizer.getStaleAssignmentMaintainers([
             {id: '@their-agent',      properties: {accountType: 'agent'}},
             {id: '@their-owner',      properties: {accountType: 'human', githubLogin: '@owner-login'}},
             {id: '@fixture-leftover', properties: {}}
         ])).toEqual(['their-agent', 'owner-login']);
+
+        // Graph-backed internal author resolution includes custom non-Neo tenant formerLogins
+        const db = new Database(':memory:');
+        try {
+            db.exec(`
+                CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);
+                CREATE INDEX idx_nodes_label ON Nodes(json_extract(data, '$.label'));
+            `);
+            db.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)').run(
+                '@acme-orion',
+                JSON.stringify({
+                    id        : '@acme-orion',
+                    label     : 'AgentIdentity',
+                    properties: {
+                        accountType : 'agent',
+                        githubLogin : '@acme-orion',
+                        formerLogins: ['@acme-orion-legacy']
+                    }
+                })
+            );
+
+            const internalLogins = readInternalAuthorLogins(db);
+            expect([...internalLogins].sort()).toEqual(['acme-orion', 'acme-orion-legacy']);
+
+            // Historical issue authored under the custom tenant's former login stays internal (no +0.5 community boost)
+            expect(getComputedIssueEmphasisMultiplier({
+                id        : 'issue-1',
+                type      : 'ISSUE',
+                properties: {author: 'acme-orion-legacy', labels: ['enhancement']}
+            }, internalLogins)).toBe(1.0);
+
+            // Unseeded Neo login is NOT treated as internal on this foreign plane (gets +0.5 community boost)
+            expect(getComputedIssueEmphasisMultiplier({
+                id        : 'issue-2',
+                type      : 'ISSUE',
+                properties: {author: 'neo-opus-ada', labels: ['enhancement']}
+            }, internalLogins)).toBe(1.5);
+
+            // Unavailable graph degrades cleanly (community emphasis disabled)
+            expect(readInternalAuthorLogins(null).size).toBe(0);
+        } finally {
+            db.close();
+        }
     });
 
     test('scoreCurrentFocusIssue surfaces focused epic umbrellas without routing them (#14337)', () => {
@@ -229,94 +270,6 @@ test.describe('Neo.ai.daemons.services.GoldenPathSynthesizer', () => {
             openSubIssueCount: 22
         });
         expect(staleSyncCandidate.reasons).toContain(release);
-    });
-
-    test('hasCrossFamilyReview accepts injected identity-family maps', () => {
-        const pr = {
-            author : {login: 'author-agent'},
-            // `state` is explicit because coverage now means an APPROVED review, not any review.
-            // The fixture predates that distinction; the arm's subject is the injected map.
-            reviews: [{author: {login: 'reviewer-agent'}, state: 'APPROVED'}]
-        };
-
-        expect(Synthesizer.hasCrossFamilyReview(pr, {
-            'author-agent'  : 'gpt',
-            'reviewer-agent': 'gpt'
-        })).toBe(false);
-
-        expect(Synthesizer.hasCrossFamilyReview(pr, {
-            'author-agent'  : 'gpt',
-            'reviewer-agent': 'claude'
-        })).toBe(true);
-    });
-
-    test('cross-family coverage requires an APPROVED review — attention is not coverage', () => {
-        const families = {'author-agent': 'gpt', 'reviewer-agent': 'claude'};
-
-        // Same cross-family reviewer, three states. Only one of them is coverage under the mandate,
-        // and CHANGES_REQUESTED is the case where counting any state would be actively backwards.
-        for (const state of ['COMMENTED', 'CHANGES_REQUESTED']) {
-            const pr = {author: {login: 'author-agent'}, reviews: [{author: {login: 'reviewer-agent'}, state}]};
-
-            expect(Synthesizer.hasCrossFamilyReview(pr, families), state).toBe(false);
-        }
-
-        const approved = {author: {login: 'author-agent'}, reviews: [{author: {login: 'reviewer-agent'}, state: 'APPROVED'}]};
-
-        expect(Synthesizer.hasCrossFamilyReview(approved, families)).toBe(true);
-    });
-
-    test("a family recorded as 'unknown' COUNTS as differing — operator ruling, not a string accident", () => {
-        // The roster records `unknown` for a seat whose engine nobody can state. Operator ruling
-        // 2026-08-24: it counts as differing, so a guest seat's approvals can unblock a merge.
-        // Asserted as a DECISION rather than left to fall out of `'unknown' !== 'claude'`, because
-        // an arm that merely observes the string comparison would pass under either policy and
-        // could not tell a future reader which one was chosen.
-        const approverUnknown = {
-            author : {login: 'author-agent'},
-            reviews: [{author: {login: 'preview-agent'}, state: 'APPROVED'}]
-        };
-
-        expect(resolveCrossFamilyVerdict(approverUnknown, {
-            'author-agent' : 'claude',
-            'preview-agent': 'unknown'
-        }).crossFamily).toBe(true);
-
-        // Symmetric: an `unknown` AUTHOR is differed from by a known family.
-        const authorUnknown = {
-            author : {login: 'preview-agent'},
-            reviews: [{author: {login: 'author-agent'}, state: 'APPROVED'}]
-        };
-
-        expect(resolveCrossFamilyVerdict(authorUnknown, {
-            'preview-agent': 'unknown',
-            'author-agent' : 'claude'
-        }).crossFamily).toBe(true);
-
-        // …but SAME-family is still same-family, so the permissive reading has not swallowed the
-        // rule: two seats both carrying `unknown` do not differ from each other.
-        expect(resolveCrossFamilyVerdict(approverUnknown, {
-            'author-agent' : 'unknown',
-            'preview-agent': 'unknown'
-        }).crossFamily).toBe(false);
-    });
-
-    test('an unrostered author reports null, and the report keeps its external-contributor charity', () => {
-        const pr = {
-            author : {login: 'external-dev'},
-            reviews: [{author: {login: 'reviewer-agent'}, state: 'APPROVED'}]
-        };
-
-        // Three states, not two. The mandate exists to stop one model family self-approving, which
-        // an external human's PR does not risk — so the REPORT stays permissive here, unchanged.
-        // The verdict keeps `null` distinct so a merge gate can apply its own policy instead of
-        // inheriting that charity by accident.
-        expect(resolveCrossFamilyVerdict(pr, {'reviewer-agent': 'claude'}).crossFamily).toBe(null);
-        expect(Synthesizer.hasCrossFamilyReview(pr, {'reviewer-agent': 'claude'})).toBe(true);
-
-        // …but charity is not blanket: with no classified approver at all there is nothing to be
-        // charitable about, so it stays false rather than passing on the author's absence alone.
-        expect(Synthesizer.hasCrossFamilyReview(pr, {})).toBe(false);
     });
 
     test('getRecentSummaryDocuments returns the N most-recent summaries by timestamp, newest-first (#13800)', async () => {
@@ -3841,83 +3794,12 @@ test.describe('Neo.ai.daemons.services.GoldenPathSynthesizer', () => {
     });
 });
 
-test.describe('GoldenPathSynthesizer.hasCrossFamilyReview — author family from canonical @identity', () => {
+test.describe('GoldenPathSynthesizer — route attribution ledger records (#15057)', () => {
     let Synthesizer;
-
-    // `@`-stripped login → modelFamily, matching getCoreSwarmAgentFamilies().
-    const agentFamilies = {
-        'neo-gpt-euclid': 'gpt',
-        'neo-opus-grace': 'claude',
-        'neo-opus-ada'  : 'claude',
-        'neo-opus-vega' : 'claude'
-    };
 
     test.beforeAll(async () => {
         const mod = await import('../../../../../../ai/services/graph/GoldenPathSynthesizer.mjs');
         Synthesizer = mod.default.constructor;
-    });
-
-    test('parseSelfIdLogin resolves the Social-Name-led form and the legacy @identity form', () => {
-        // Legacy @identity form (transitional / pre-trim bodies).
-        expect(Synthesizer.parseSelfIdLogin('Authored by GPT-5 (Codex Desktop), @neo-gpt-euclid (Euclid). Session x.')).toBe('neo-gpt-euclid');
-        expect(Synthesizer.parseSelfIdLogin('Authored by Claude Opus 4.8 (Claude Code), @neo-opus-grace (Grace).')).toBe('neo-opus-grace');
-        // Real PR bodies open with `Resolves #N`, so the self-id is mid-body — the /m anchor must still match it.
-        expect(Synthesizer.parseSelfIdLogin('Resolves #1\n\nAuthored by GPT-5 (Codex Desktop), @neo-gpt-euclid (Euclid).')).toBe('neo-gpt-euclid');
-        // Current Social-Name-led form (post-trim): resolve the Social Name to a login via the roster.
-        expect(Synthesizer.parseSelfIdLogin('Authored by Euclid (GPT-5, Codex Desktop). Session x.')).toBe('neo-gpt-euclid');
-        expect(Synthesizer.parseSelfIdLogin('Authored by Ada (Claude Opus 4.8, Claude Code).')).toBe('neo-opus-ada');
-        expect(Synthesizer.parseSelfIdLogin('Resolves #1\n\nAuthored by Grace (Claude Opus 4.8, Claude Code).')).toBe('neo-opus-grace');
-        expect(Synthesizer.parseSelfIdLogin('Authored by Unregistered Name (Some Model). Session x.')).toBe(null); // social name not in roster
-        expect(Synthesizer.parseSelfIdLogin('Authored by GPT-5 (Codex Desktop). Session x.')).toBe(null); // model-led, no @identity; "GPT-5" not a social name
-        // Overmatch guards: a `Co-Authored by` trailer or prose merely containing `Authored by` mid-line must NOT match.
-        expect(Synthesizer.parseSelfIdLogin('Co-Authored by Claude Opus, @neo-opus-grace.')).toBe(null);
-        expect(Synthesizer.parseSelfIdLogin('Note: Authored by old session @neo-gpt-euclid in context.')).toBe(null);
-        expect(Synthesizer.parseSelfIdLogin('Body text\nCo-Authored by X, @neo-gpt-euclid\nmore')).toBe(null);
-        expect(Synthesizer.parseSelfIdLogin(null)).toBe(null)
-    });
-
-    test('resolves author family from the body @identity, overriding a drifted GitHub login', () => {
-        // The drift shape: the GitHub opener mis-resolved to a Claude login, but the body self-id is GPT.
-        const pr = {
-            number : 13233,
-            author : {login: 'neo-opus-ada'}, // drifted (mis-resolved opener)
-            body   : 'Authored by GPT-5 (Codex Desktop), @neo-gpt-euclid (Euclid). Session x.',
-            reviews: [{author: {login: 'neo-opus-grace'}, state: 'APPROVED'}]
-        };
-        // Login-only reads author=claude, reviewer=claude -> false (the bug). The self-id reads author=gpt -> cross-family true.
-        expect(Synthesizer.hasCrossFamilyReview(pr, agentFamilies)).toBe(true)
-    });
-
-    test('resolves author family from the Social-Name self-id, overriding a drifted GitHub login', () => {
-        // Drift shape with the current trimmed format: opener mis-resolves to a Claude login; the body self-id is Euclid (GPT).
-        const pr = {
-            number : 13367,
-            author : {login: 'neo-opus-ada'}, // drifted (mis-resolved opener)
-            body   : 'Authored by Euclid (GPT-5, Codex Desktop). Session x.',
-            reviews: [{author: {login: 'neo-opus-grace'}, state: 'APPROVED'}]
-        };
-        // The Social-Name self-id resolves author=gpt via the roster, so the claude reviewer makes it cross-family.
-        expect(Synthesizer.hasCrossFamilyReview(pr, agentFamilies)).toBe(true)
-    });
-
-    test('falls back to the GitHub login when the body carries no @identity self-id (legacy)', () => {
-        const pr = {
-            number : 1,
-            author : {login: 'neo-gpt-euclid'},
-            body   : 'Authored by GPT-5 (Codex Desktop). Session x.', // no @identity → advisory login path
-            reviews: [{author: {login: 'neo-opus-grace'}, state: 'APPROVED'}]
-        };
-        expect(Synthesizer.hasCrossFamilyReview(pr, agentFamilies)).toBe(true)
-    });
-
-    test('same-family author + reviewer (both Claude) is correctly NOT cross-family', () => {
-        const pr = {
-            number : 2,
-            author : {login: 'someone-unmapped'},
-            body   : 'Authored by Claude Opus 4.8 (Claude Code), @neo-opus-grace (Grace).',
-            reviews: [{author: {login: 'neo-opus-ada'}, state: 'APPROVED'}] // both claude
-        };
-        expect(Synthesizer.hasCrossFamilyReview(pr, agentFamilies)).toBe(false)
     });
 
     test('buildRouteAttributionRecords records armingReasons (guard causes only) vs candidateReasons (full set), per-node labels, stamped at (#15057 / RA-2 #15060)', () => {

@@ -7,7 +7,8 @@ import StorageRouter                                            from './managers
 import logger                                                   from '../../mcp/server/memory-core/logger.mjs';
 import RequestContextService, {SHARED_USER_ID, normalizeUserId} from '../../mcp/server/shared/services/RequestContextService.mjs';
 import {TRUST_TIERS, TRUST_TIER_ORDER}                          from '../../graph/trustTiers.mjs';
-import {expandAgentIdentityVariants}                            from '../graph/agentFamilyResolution.mjs';
+import GraphService                                             from './GraphService.mjs';
+import {expandGraphAgentIdentityVariants}                       from '../graph/graphIdentityAliases.mjs';
 
 /**
  * @summary Service for handling deleting, listing, and querying session summaries.
@@ -104,12 +105,14 @@ class SummaryService extends Base {
     }
 
     /**
-     * @summary Expands an `@`-stripped author scope into all canonical and formerLogins handle variants.
+     * @summary Expands an `@`-stripped author scope into all canonical and formerLogins handle variants
+     * strictly from the active plane's `AgentIdentity` graph nodes.
      * @param {String|null} authorScope Canonical or alias handle without leading `@`, or `null`.
+     * @param {Object} [options] Optional graph lookup overrides (`{nodes}`).
      * @returns {Set<String>|null} Set of `@`-stripped handles, or `null` when unscoped.
      */
-    static expandAuthorScopeVariants(authorScope) {
-        return expandAgentIdentityVariants(authorScope);
+    static expandAuthorScopeVariants(authorScope, options) {
+        return expandGraphAgentIdentityVariants(GraphService, authorScope, options);
     }
 
     /**

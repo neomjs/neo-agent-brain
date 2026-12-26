@@ -83,3 +83,18 @@ export function memberLoginsOf(nodes, {formerLogins = false} = {}) {
         .filter(login => typeof login === 'string' && login)
         .map(login => login.replace(/^@/, '')))]
 }
+
+/**
+ * @summary Projects an AgentIdentity node's `githubLogin` and string `formerLogins` list for verbose presence transport.
+ * @param {Object|null|undefined} node An AgentIdentity `{id, properties}` record.
+ * @returns {{githubLogin: (String|null), formerLogins: String[]}}
+ */
+export function identityLoginFieldsOf(node) {
+    const props = node?.properties || {};
+    return {
+        githubLogin : props.githubLogin ?? null,
+        formerLogins: Array.isArray(props.formerLogins)
+            ? props.formerLogins.filter(login => typeof login === 'string' && login.trim())
+            : []
+    }
+}

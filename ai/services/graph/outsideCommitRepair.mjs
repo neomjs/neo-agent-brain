@@ -1,7 +1,7 @@
 /**
  * @module ai/services/graph/outsideCommitRepair
  * @summary Pure outside-PR commit-repair classification and approval-eligibility contract shared by
- * `tenantFamilyRoster`, `agentFamilyResolution`, `PullRequestService`, and Fleet `openWork*`.
+ * `tenantFamilyRoster`, `PullRequestService`, and Fleet `openWork*`.
  *
  * Enforces outside-PR repair eligibility: a seat that pushes a content repair cannot approve that PR and its family joins
  * the PR's author-family union; base-only merges without semantic choices and verified mechanical
