@@ -273,15 +273,20 @@ function unavailableCensus(measuredAt, error) {
 }
 
 /**
- * @summary Collects RLS-visible incident hops (`{edge, node, adjacentId}`) around `id`,
- * deduplicating self-loops and shared edge IDs when traversing `'both'` directions.
+ * @summary Collects RLS-visible incident hops (`{edge, node, adjacentId}`) around `id`.
+ * When `direction === 'both'`, preserves raw `[...inbound, ...outbound]` order/multiplicity
+ * by default (`order: 'inbound-first'`, `dedupeSelfLoop: false`), or deduplicated outbound-first
+ * order (`order: 'outbound-first'`, `dedupeSelfLoop: true`) for `getNeighbors`.
  * @param {Object} db Mounted graph database instance.
  * @param {String} id Focal node id.
  * @param {{userId: String|null, tenantId: String|Symbol|null}} rls Resolved RLS context.
- * @param {'both'|'inbound'|'outbound'} [direction='both']
+ * @param {Object} [options]
+ * @param {'both'|'inbound'|'outbound'} [options.direction='both']
+ * @param {'inbound-first'|'outbound-first'} [options.order='inbound-first']
+ * @param {Boolean} [options.dedupeSelfLoop=false] Skip self-loops and duplicate edge IDs on the second pass when `direction === 'both'`.
  * @returns {Array<{edge: Object, node: Object, adjacentId: String}>}
  */
-function collectVisibleHops(db, id, rls, direction = 'both') {
+function collectVisibleHops(db, id, rls, {direction = 'both', order = 'inbound-first', dedupeSelfLoop = false} = {}) {
     let edges;
 
     if (direction === 'inbound') {
@@ -289,17 +294,25 @@ function collectVisibleHops(db, id, rls, direction = 'both') {
     } else if (direction === 'outbound') {
         edges = db.edges.getByIndex('source', id);
     } else {
-        const seenIds = new Set();
+        const
+            inbound         = db.edges.getByIndex('target', id),
+            outbound        = db.edges.getByIndex('source', id),
+            [first, second] = order === 'outbound-first' ? [outbound, inbound] : [inbound, outbound];
 
-        edges = [];
-        for (const e of db.edges.getByIndex('source', id)) {
-            if (e?.id !== undefined) seenIds.add(e.id);
-            edges.push(e);
-        }
-        for (const e of db.edges.getByIndex('target', id)) {
-            if (e.source === id && e.target === id) continue;
-            if (e?.id !== undefined && seenIds.has(e.id)) continue;
-            edges.push(e);
+        if (!dedupeSelfLoop) {
+            edges = [...first, ...second];
+        } else {
+            const seenIds = new Set();
+
+            edges = [];
+            for (const e of first) {
+                if (e?.id !== undefined) seenIds.add(e.id);
+                edges.push(e);
+            }
+            for (const e of second) {
+                if ((e.source === id && e.target === id) || (e?.id !== undefined && seenIds.has(e.id))) continue;
+                edges.push(e);
+            }
         }
     }
 
@@ -1830,7 +1843,7 @@ class GraphService extends Base {
                 parentId         : null
             };
 
-            for (const {edge, node: sourceNode} of collectVisibleHops(this.db, id, rls, 'inbound')) {
+            for (const {edge, node: sourceNode} of collectVisibleHops(this.db, id, rls, {direction: 'inbound'})) {
 
                 if (edge.type === 'BLOCKS') {
                     const sourceState = sourceNode.properties?.state ?? sourceNode.state;
@@ -1892,7 +1905,7 @@ class GraphService extends Base {
                 typeSet         = toFilterSet(types),
                 relationshipSet = toFilterSet(relationships);
 
-            for (const {edge, node} of collectVisibleHops(this.db, id, rls, normalizedDirection)) {
+            for (const {edge, node} of collectVisibleHops(this.db, id, rls, {direction: normalizedDirection, order: 'outbound-first', dedupeSelfLoop: true})) {
                 if ((relationshipSet && !relationshipSet.has(edge.type)) || (typeSet && !typeSet.has(node.label))) {
                     continue;
                 }
@@ -2346,12 +2359,11 @@ class GraphService extends Base {
     getSessionEntityCount(sessionId) {
         if (!sessionId || typeof sessionId !== 'string') return 0;
 
-        // Normalize bare `<id>` and prefixed `session:`/`SESSION:` inputs via the canonical primitive.
-        const normalizedId = this.normalizeGraphNodeId(/^(session|memory):/i.test(sessionId) ? sessionId : `session:${sessionId}`);
-
-        return readSqliteCountSafe(this.db, 'getSessionEntityCount', sqliteDb =>
-            sqliteDb.prepare('SELECT count(*) as count FROM Edges WHERE target = ?').get(normalizedId).count
-        );
+        return readSqliteCountSafe(this.db, 'getSessionEntityCount', sqliteDb => {
+            // Normalize bare `<id>` and prefixed `session:`/`SESSION:` inputs via the canonical primitive.
+            const normalizedId = this.normalizeGraphNodeId(/^(session|memory):/i.test(sessionId) ? sessionId : `session:${sessionId}`);
+            return sqliteDb.prepare('SELECT count(*) as count FROM Edges WHERE target = ?').get(normalizedId).count;
+        });
     }
 }
 
