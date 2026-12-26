@@ -59,6 +59,22 @@ test.describe('Neo.ai.services.fleet.wireFleetActivityReadSource', () => {
         expect(captured.laneClaimSource).toBe('plane:https://plane-a.example');
         // without a wake-routes reader there is no rotation slot to compose
         expect(captured.readRotationSnapshot).toBeNull();
+        expect(captured.readGitLabLanes).toBeNull();
+    });
+
+    test('forwards an injected readGitLabLanes reader into the composed activity source', () => {
+        let   captured        = null;
+        const readGitLabLanes = async () => null;
+
+        wireFleetActivityReadSource({
+            listMessages: () => [],
+            readPrLane  : async () => ({capability: {state: 'wired'}, events: []}),
+            readGitLabLanes,
+            bridge      : stubBridge(),
+            createSource: opts => { captured = opts; return {readActivitySnapshot() {}} }
+        });
+
+        expect(captured.readGitLabLanes).toBe(readGitLabLanes)
     });
 
     test('a wake-routes reader becomes the rotation slot: its seats\' rotation records reach the composer as events', async () => {

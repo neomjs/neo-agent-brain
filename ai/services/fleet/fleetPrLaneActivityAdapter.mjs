@@ -21,7 +21,11 @@ import {redactCredentials} from './redactCredentials.mjs'
 
 export const DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT = 50
 
-const LANE_CLAIM_PATTERN = /\[(?:lane-claim|claiming)\]|\blane-state:\s*next-lane\b|\b(?:taking|claiming)\s+#\d+\b/i
+/**
+ * @summary Shared comment/note lane-claim pattern reused across GitHub and GitLab lane readers.
+ * @type {RegExp}
+ */
+export const LANE_CLAIM_PATTERN = /\[(?:lane-claim|claiming)\]|\blane-state:\s*next-lane\b|\b(?:taking|claiming)\s+#\d+\b/i
 
 /**
  * @summary Build one cockpit activity snapshot from already-read GitHub / graph facts.

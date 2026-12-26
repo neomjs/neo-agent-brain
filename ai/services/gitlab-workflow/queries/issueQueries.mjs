@@ -70,3 +70,50 @@ export const GET_PROJECT_LABEL_IDS = `
         }
     }
 `;
+
+const LANE_ISSUE_FIELDS = `
+    iid
+    title
+    state
+    webUrl
+    reference(full: true)
+    createdAt
+    updatedAt
+    assignees { nodes { username } }
+    notes(filter: ONLY_COMMENTS, last: 50) {
+        nodes {
+            id
+            body
+            createdAt
+            system
+            author { username }
+        }
+    }
+`;
+
+/**
+ * Lists a project's open issues with assignees and recent non-system comments for Fleet lane reads.
+ * @type {String}
+ */
+export const LIST_PROJECT_LANE_ISSUES = `
+    query ListProjectLaneIssues($fullPath: ID!, $first: Int) {
+        project(fullPath: $fullPath) {
+            fullPath
+            issues(state: opened, first: $first, sort: UPDATED_DESC) {
+                nodes {${LANE_ISSUE_FIELDS}}
+            }
+        }
+    }
+`;
+
+/**
+ * Lists open issues assigned to the given usernames across the GitLab instance when no project is bound.
+ * @type {String}
+ */
+export const LIST_ASSIGNED_LANE_ISSUES = `
+    query ListAssignedLaneIssues($assigneeUsernames: [String!], $first: Int) {
+        issues(state: opened, assigneeUsernames: $assigneeUsernames, first: $first, sort: UPDATED_DESC) {
+            nodes {${LANE_ISSUE_FIELDS}}
+        }
+    }
+`;

@@ -87,6 +87,7 @@ import {createHostWhoIsOnlineReader}      from './hostWhoIsOnlineReader.mjs';
 import {createPlaneWhoIsOnlineReader}     from './planeWhoIsOnlineReader.mjs';
 import {createPlaneDeploymentStateReader} from './planeDeploymentStateReader.mjs';
 import {createPlanePrLaneActivityReader}  from './planePrLaneActivityReader.mjs';
+import {createGitLabLaneReader}           from './gitlabLaneReader.mjs';
 import {readActiveWakeSubscriptionIdentities,
         readActiveWakeSubscriptionObservations}                          from '../memory-core/readActiveWakeSubscriptionIdentities.mjs';
 import {wireBootIdentityReadSource}                                      from './wireBootIdentityReadSource.mjs';
@@ -741,7 +742,11 @@ async function boot() {
           laneClaimSource = planeClient ? `plane:${planeBase.replace(/\/+$/, '')}` : 'host',
           // the rotation slot reads only the subscription-backed rotation rows from wake-routes,
           // keeping one projection without pulling `who_is_online` into every `fleetActivity` read
-          readWakeRoutes  = wakeRoutes ? () => (wakeRoutes.readRotationRoutes ?? wakeRoutes.readWakeRoutes)() : null;
+          readWakeRoutes  = wakeRoutes ? () => (wakeRoutes.readRotationRoutes ?? wakeRoutes.readWakeRoutes)() : null,
+          readGitLabLanes = createGitLabLaneReader({
+              listDefinitions  : () => FleetRegistryService.listAgents(),
+              resolveCredential: id => FleetRegistryService.resolveCredential(id)
+          });
 
     if (planeClient) {
         // Plane mode: every seam rides the verified client — no in-process memory-core spin-up at
@@ -754,6 +759,7 @@ async function boot() {
         wireFleetActivityReadSource({
             listMessages         : args => planeClient.listMessages(args),
             readPrLane           : createPlanePrLaneActivityReader(planeClient),
+            readGitLabLanes,
             openWorkProducer     : () => openWork?.producer ?? null,
             readWakeRoutes,
             resolveViewerIdentity: () => RequestContextService.getAgentIdentityNodeId(),
@@ -799,6 +805,7 @@ async function boot() {
                 contentRoot          : AiConfig.fleet.contentRoot,
                 listMessages         : MailboxService.listMessages.bind(MailboxService),
                 graphService         : GraphService,
+                readGitLabLanes,
                 openWorkProducer     : () => openWork?.producer ?? null,
                 readWakeRoutes,
                 resolveViewerIdentity: () => RequestContextService.getAgentIdentityNodeId(),

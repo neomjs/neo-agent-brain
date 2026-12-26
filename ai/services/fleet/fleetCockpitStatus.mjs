@@ -35,10 +35,11 @@ function githubAvatarUrl(githubUsername) {
  * @param {Object[]} options.runtimeStatus Optional per-agent process entries from
  *     `registryBridge.fleetRuntimeStatus()` — rows carry an observed `lifecycle` when present.
  * @param {Object}   [options.laneStatus] The activity source's held lanes for this viewer,
- *     `{a2a: {capability, entries}, forge: {assignments, capability, claims}|null}`. A seat's lane is its newest
- *     explicit claim across the A2A record and its forge's open issues, unless a newer A2A release ended it; with
- *     no standing claim, the open issue assigned to it fills the line as `inferred`, without a claim time. Logins
- *     join only to `githubUsername`, never the registry key, and a GitLab seat reads no GitHub forge facts.
+ *     `{a2a: {capability, entries}, forge: {assignments, capability, claims}|null, gitlab?: {assignments, capability, claims, seats?}|null}`.
+ *     A seat's lane is its newest explicit claim across the A2A record and its own forge's open issues, unless a newer
+ *     A2A release ended it; with no standing claim, the open issue assigned to it fills the line as `inferred`, without
+ *     a claim time. Logins join only to `githubUsername`, never the registry key; GitHub seats read only GitHub forge
+ *     facts, and GitLab seats read only GitLab forge facts matching their `forgeHost`.
  * @param {Object[]} options.events        Optional already-normalized cockpit events.
  * @param {Object}   options.capabilities  Optional source-capability overrides from wired adapters.
  * @param {Object|null} [options.startGate=null] The lifecycle's `{state, reason}` while the Fleet refuses every
@@ -80,7 +81,10 @@ export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtime
           forgeCapability = laneStatus?.forge == null
               ? {...createNotWiredCapability(FLEET_COCKPIT_SOURCES.commentLane, 'no PR/lane read held in this process yet'), capturedAt: null}
               : heldLaneCapability(laneStatus.forge.capability, FLEET_COCKPIT_SOURCES.commentLane),
-          laneByLogin     = foldLanes(laneStatus);
+          gitlabCapability = laneStatus?.gitlab == null
+              ? {...createNotWiredCapability(FLEET_COCKPIT_SOURCES.gitlabCommentLane, 'no GitLab lane read held in this process yet'), capturedAt: null}
+              : heldLaneCapability(laneStatus.gitlab.capability, FLEET_COCKPIT_SOURCES.gitlabCommentLane),
+          foldedLanes     = foldLanes(laneStatus);
 
     // The newest ATTRIBUTABLE activity instant per agent, folded from the supplied normalized
     // events (their `occurredAt`) — one pass, so the per-row stamp below is a lookup. Only events
@@ -145,8 +149,21 @@ export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtime
                   throttle    = throttleByAgentId.get(agentId) || null,
                   presence    = presenceByAgentId.get(agentId) || null,
                   gitlab      = publicAgent.forge === 'gitlab',
+                  hasSeatGitlab = gitlab && Boolean(laneStatus?.gitlab?.seats && Object.hasOwn(laneStatus.gitlab.seats, agentId)),
+                  rawSeatForgeCap = hasSeatGitlab
+                      ? laneStatus.gitlab.seats[agentId]
+                      : (gitlab ? laneStatus?.gitlab?.capability : laneStatus?.forge?.capability),
+                  rowForgeCapability = hasSeatGitlab
+                      ? heldLaneCapability(laneStatus.gitlab.seats[agentId], FLEET_COCKPIT_SOURCES.gitlabCommentLane)
+                      : (gitlab ? gitlabCapability : forgeCapability),
+                  seatForgeAnswered = rawSeatForgeCap?.state === 'wired' || rawSeatForgeCap?.state === 'degraded',
                   lane        = typeof publicAgent.githubUsername === 'string' && publicAgent.githubUsername
-                      ? laneOf(laneByLogin.get(publicAgent.githubUsername), {githubForge: !gitlab})
+                      ? laneOf(foldedLanes, {
+                          login        : publicAgent.githubUsername,
+                          forge        : gitlab ? 'gitlab' : 'github',
+                          forgeHost    : publicAgent.forgeHost ?? null,
+                          forgeAnswered: seatForgeAnswered
+                      })
                       : null,
                   harnessGeneration         = runtime?.running && runtime?.harnessGeneration ? runtime.harnessGeneration : null,
                   selectedHarnessGeneration = runtime?.selectedHarnessGeneration ?? null,
@@ -361,14 +378,12 @@ export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtime
                         confidence: laneCapability.confidence,
                         reason    : laneCapability.reason
                     },
-                    forgeLane: gitlab
-                        ? createNotWiredCapability(FLEET_COCKPIT_SOURCES.commentLane, 'no GitLab lane reader yet')
-                        : {
-                            source    : forgeCapability.source,
-                            state     : forgeCapability.state,
-                            confidence: forgeCapability.confidence,
-                            reason    : forgeCapability.reason
-                        },
+                    forgeLane: {
+                        source    : rowForgeCapability.source,
+                        state     : rowForgeCapability.state,
+                        confidence: rowForgeCapability.confidence,
+                        reason    : rowForgeCapability.reason
+                    },
                     presence: {
                         source    : FLEET_COCKPIT_SOURCES.presence,
                         state     : presence ? 'wired' : 'not-wired',
@@ -498,77 +513,154 @@ function heldLaneCapability(capability, source) {
 }
 
 /**
+ * @summary Normalizes a bare `https` GitLab forge host origin, or `null` when absent or invalid.
+ * @param {*} value
+ * @returns {String|null}
+ * @private
+ */
+function normalizeForgeHost(value) {
+    if (typeof value !== 'string' || !value.trim()) return null
+
+    try {
+        const url = new URL(value.trim())
+
+        return url.protocol === 'https:' && !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash
+            ? url.origin
+            : null
+    } catch {
+        return null
+    }
+}
+
+/**
  * @summary Each login's lane candidates across the held lane sources, folded once before the rows join: its newest
- * A2A entry (a claim or a release), its newest forge claim and its newest open assignment. A source lends its facts
- * only while its held capability answered, and a malformed fact never displaces a valid one.
+ * A2A entry (a claim or a release), and per forge its newest explicit claim and newest open assignment. A source lends
+ * its facts only while its held capability answered, and a malformed fact never displaces a valid one.
  * @param {Object|null} laneStatus
- * @returns {Map<String, Object>} login → `{a2a, claim, assignment}`, each `{claimedAt, laneClaimedAt, laneLine, laneSource}`.
+ * @returns {{a2a: Map, github: Map, gitlab: Map}}
  * @private
  */
 function foldLanes(laneStatus) {
     const
-        byLogin  = new Map(),
-        answered = capability => capability?.state === 'wired' || capability?.state === 'degraded',
-        facts    = value => (Array.isArray(value) ? value : []).filter(Boolean),
-        isLine   = value => typeof value === 'string' && Boolean(value.trim()),
-        keep     = (kind, agentId, occurredAt, fact) => {
+        a2a        = new Map(),
+        github     = new Map(),
+        gitlab     = new Map(),
+        answered   = capability => capability?.state === 'wired' || capability?.state === 'degraded',
+        facts      = value => (Array.isArray(value) ? value : []).filter(Boolean),
+        isLine     = value => typeof value === 'string' && Boolean(value.trim()),
+        validLogin = value => typeof value === 'string' && Boolean(value.trim()) && !value.startsWith('@'),
+        keep       = (store, key, kind, occurredAt, fact) => {
             const claimedAt = typeof occurredAt === 'string' ? Date.parse(occurredAt) : NaN
 
-            if (typeof agentId !== 'string' || !agentId.trim() || agentId.startsWith('@') || !Number.isFinite(claimedAt)) {
+            if (!Number.isFinite(claimedAt)) {
                 return
             }
 
-            const candidates = byLogin.get(agentId) ?? {}
+            const candidates = store.get(key) ?? {}
 
             if (!candidates[kind] || claimedAt > candidates[kind].claimedAt) {
-                byLogin.set(agentId, {...candidates, [kind]: {...fact, claimedAt}})
+                store.set(key, {...candidates, [kind]: {...fact, claimedAt}})
             }
         }
 
     if (answered(laneStatus?.a2a?.capability)) {
         for (const {agentId, collisionTag, occurredAt, subject} of facts(laneStatus.a2a.entries)) {
+            if (!validLogin(agentId)) continue
+
             if (collisionTag === 'claim-corrected') {
-                keep('a2a', agentId, occurredAt, {laneClaimedAt: occurredAt, laneLine: null, laneSource: null})
+                keep(a2a, agentId, 'a2a', occurredAt, {laneClaimedAt: occurredAt, laneLine: null, laneSource: null})
             } else if (collisionTag === 'lane-claim' && isLine(subject)) {
-                keep('a2a', agentId, occurredAt, {laneClaimedAt: occurredAt, laneLine: subject, laneSource: {source: FLEET_COCKPIT_SOURCES.a2a, confidence: 'observed'}})
+                keep(a2a, agentId, 'a2a', occurredAt, {laneClaimedAt: occurredAt, laneLine: subject, laneSource: {source: FLEET_COCKPIT_SOURCES.a2a, confidence: 'observed'}})
             }
         }
     }
 
     if (answered(laneStatus?.forge?.capability)) {
-        for (const {agentId, line, occurredAt} of facts(laneStatus.forge.claims)) {
-            isLine(line) && keep('claim', agentId, occurredAt, {laneClaimedAt: occurredAt, laneLine: line, laneSource: {source: FLEET_COCKPIT_SOURCES.commentLane, confidence: 'observed'}})
+        for (const {agentId, forge, line, occurredAt} of facts(laneStatus.forge.claims)) {
+            if ((forge ?? 'github') !== 'github' || !validLogin(agentId) || !isLine(line)) continue
+            keep(github, agentId, 'claim', occurredAt, {laneClaimedAt: occurredAt, laneLine: line, laneSource: {source: FLEET_COCKPIT_SOURCES.commentLane, confidence: 'observed'}})
         }
 
         // an assignment carries the issue's last change, never a claim time
-        for (const {agentId, line, occurredAt} of facts(laneStatus.forge.assignments)) {
-            isLine(line) && keep('assignment', agentId, occurredAt, {laneClaimedAt: null, laneLine: line, laneSource: {source: FLEET_COCKPIT_SOURCES.githubIssue, confidence: 'inferred'}})
+        for (const {agentId, forge, line, occurredAt} of facts(laneStatus.forge.assignments)) {
+            if ((forge ?? 'github') !== 'github' || !validLogin(agentId) || !isLine(line)) continue
+            keep(github, agentId, 'assignment', occurredAt, {laneClaimedAt: null, laneLine: line, laneSource: {source: FLEET_COCKPIT_SOURCES.githubIssue, confidence: 'inferred'}})
         }
     }
 
-    return byLogin
+    if (answered(laneStatus?.gitlab?.capability)) {
+        const gitlabKey = (forgeHost, agentId) => {
+            const host = forgeHost == null ? '' : normalizeForgeHost(forgeHost)
+
+            return host === null ? null : `${host}\0${agentId}`
+        }
+
+        for (const {agentId, forge, forgeHost, line, occurredAt} of facts(laneStatus.gitlab.claims)) {
+            const key = (forge ?? 'gitlab') === 'gitlab' && validLogin(agentId) && isLine(line) ? gitlabKey(forgeHost, agentId) : null
+
+            if (key) {
+                keep(gitlab, key, 'claim', occurredAt, {laneClaimedAt: occurredAt, laneLine: line, laneSource: {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, confidence: 'observed'}})
+            }
+        }
+
+        for (const {agentId, forge, forgeHost, line, occurredAt} of facts(laneStatus.gitlab.assignments)) {
+            const key = (forge ?? 'gitlab') === 'gitlab' && validLogin(agentId) && isLine(line) ? gitlabKey(forgeHost, agentId) : null
+
+            if (key) {
+                keep(gitlab, key, 'assignment', occurredAt, {laneClaimedAt: null, laneLine: line, laneSource: {source: FLEET_COCKPIT_SOURCES.gitlabIssue, confidence: 'inferred'}})
+            }
+        }
+    }
+
+    return {a2a, github, gitlab}
+}
+
+function newestCandidate(left, right) {
+    if (left && right) return right.claimedAt > left.claimedAt ? right : left
+    return left ?? right ?? null
 }
 
 /**
  * @summary One seat's lane from its {@link foldLanes} candidates: the newer explicit entry of its A2A record and its
- * forge claims, unless that entry is a release; with no standing claim, its open assignment.
- * @param {Object|undefined} candidates
+ * own forge's claims, unless that entry is a release; with no standing claim, its open assignment.
+ * @param {{a2a: Map, github: Map, gitlab: Map}} folded
  * @param {Object} options
- * @param {Boolean} options.githubForge Whether the seat's forge is the GitHub one its forge facts were read from.
+ * @param {String}      options.login
+ * @param {String}      options.forge `'github'` or `'gitlab'`.
+ * @param {String|null} options.forgeHost Seat's GitLab origin when `forge === 'gitlab'`.
+ * @param {Boolean}     options.forgeAnswered Whether the seat's forge lane source answered.
  * @returns {Object|null} `{laneClaimedAt, laneLine, laneSource}`
  * @private
  */
-function laneOf(candidates, {githubForge}) {
+function laneOf(folded, {login, forge, forgeHost, forgeAnswered}) {
+    const a2aEntry = folded.a2a.get(login)?.a2a ?? null
+
+    let forgeCandidates = null
+
+    if (forgeAnswered) {
+        if (forge === 'gitlab') {
+            const host     = normalizeForgeHost(forgeHost),
+                  byHost   = host ? folded.gitlab.get(`${host}\0${login}`) : null,
+                  hostless = folded.gitlab.get(`\0${login}`) ?? null
+
+            forgeCandidates = {
+                claim     : newestCandidate(byHost?.claim, hostless?.claim),
+                assignment: newestCandidate(byHost?.assignment, hostless?.assignment)
+            }
+        } else {
+            forgeCandidates = folded.github.get(login) ?? null
+        }
+    }
+
     const
-        {a2a, assignment, claim} = candidates ?? {},
-        forgeClaim               = githubForge ? claim : null,
-        explicit                 = a2a && forgeClaim ? (forgeClaim.claimedAt > a2a.claimedAt ? forgeClaim : a2a) : a2a ?? forgeClaim
+        forgeClaim = forgeCandidates?.claim ?? null,
+        explicit   = a2aEntry && forgeClaim ? (forgeClaim.claimedAt > a2aEntry.claimedAt ? forgeClaim : a2aEntry) : a2aEntry ?? forgeClaim
 
     if (explicit?.laneLine) {
         return explicit
     }
 
-    return githubForge ? assignment ?? null : null
+    return forgeCandidates?.assignment ?? null
 }
 
 function sanitizePayload(value) {
