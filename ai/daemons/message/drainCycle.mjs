@@ -264,7 +264,9 @@ export function startMessageDrainLoop({getConfig, getProcessor = () => null, log
 
     // Same receipt as the memory loop: `inactive` is carried as its own state rather than folded
     // into clean-or-dirty — a loop that is deliberately not draining has not drained cleanly.
-    return startScheduledDrainLoop({
+    // Expose only `{stop, getDisposition}`: this loop does not call `recordCycleStart()`, so
+    // forwarding `getInProgress` / `getWindowSince` would publish a false-zero handle.
+    const {stop, getDisposition} = startScheduledDrainLoop({
         errorPrefix      : 'Message WAL drain cycle',
         getPollIntervalMs: () => getConfig().pollIntervalMs,
         log,
@@ -290,5 +292,7 @@ export function startMessageDrainLoop({getConfig, getProcessor = () => null, log
                 await trackJob('message-graph-integrity-repair', () => afterCycle(summary))
             }
         }
-    })
+    });
+
+    return {stop, getDisposition}
 }

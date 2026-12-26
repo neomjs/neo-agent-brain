@@ -122,6 +122,7 @@ test.describe('Neo.ai.daemons.message.drainCycle', () => {
         await expect.poll(() => summaries.length).toBeGreaterThanOrEqual(2);
         loop.stop();
 
+        expect(Object.keys(loop).sort()).toEqual(['getDisposition', 'stop']);
         expect(summaries[0]).toMatchObject({observed: 0, drained: 0, outstanding: 0, inactive: false});
     });
 

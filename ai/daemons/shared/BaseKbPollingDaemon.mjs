@@ -16,13 +16,13 @@ import KBRecorderService   from '../../services/knowledge-base/KBRecorderService
 const ROWS_PAGE_SIZE = 2000;
 
 /**
- * @summary Default memory-core config directory checked by {@link runKbDaemonEntry}.
+ * @summary Memory-core config directory checked by {@link runKbDaemonEntry}.
  *
  * `kb-*` daemons read config via the memory-core overlay (`aiConfig.knowledgeBase`) and own
  * no overlay of their own.
  * @type {String}
  */
-const DEFAULT_KB_SERVER_PATH = fileURLToPath(new URL('../../mcp/server/memory-core/', import.meta.url));
+const KB_SERVER_PATH = fileURLToPath(new URL('../../mcp/server/memory-core/', import.meta.url));
 
 /**
  * @summary Shared base class for Knowledge Base poll-loop daemons.
@@ -46,6 +46,24 @@ class BaseKbPollingDaemon extends Base {
          */
         className: 'Neo.ai.daemons.BaseKbPollingDaemon',
         /**
+         * Short label used in the disabled-on-start log line (and fallback for `stop()` when `stopLabel` is `null`).
+         * @member {String|null} disabledLabel=null
+         * @protected
+         */
+        disabledLabel: null,
+        /**
+         * Leaf name on `aiConfig.knowledgeBase` gating whether `start()` activates polling.
+         * @member {String|null} enabledConfigKey=null
+         * @protected
+         */
+        enabledConfigKey: null,
+        /**
+         * Leaf name on `aiConfig.knowledgeBase` supplying the default poll interval in milliseconds.
+         * @member {String|null} intervalConfigKey=null
+         * @protected
+         */
+        intervalConfigKey: null,
+        /**
          * Whether the poll loop is running.
          * Plain singleton state; no reactive hooks are attached.
          * @member {Boolean} isPolling=false
@@ -66,7 +84,19 @@ class BaseKbPollingDaemon extends Base {
          * @member {Number|null} pollIntervalMs=null
          * @protected
          */
-        pollIntervalMs: null
+        pollIntervalMs: null,
+        /**
+         * Human-readable daemon activity label used in the start log line.
+         * @member {String|null} startLabel=null
+         * @protected
+         */
+        startLabel: null,
+        /**
+         * Optional label used in the stop log line; falls back to `disabledLabel` when `null`.
+         * @member {String|null} stopLabel=null
+         * @protected
+         */
+        stopLabel: null
     }
 
     /**
@@ -102,6 +132,10 @@ class BaseKbPollingDaemon extends Base {
         if (this.isPolling) {
             logger.debug(`[${tag}] Already polling; start() is a no-op.`);
             return
+        }
+
+        if (!this.enabledConfigKey || !this.intervalConfigKey) {
+            throw new Error(`[${tag}] Subclass must declare enabledConfigKey and intervalConfigKey`)
         }
 
         const kbConfig = this.getKbConfig();
@@ -289,36 +323,31 @@ class BaseKbPollingDaemon extends Base {
  * @summary Shared entry-point lifecycle harness for `kb-*` polling daemon wrappers.
  *
  * Registers `SIGTERM` / `SIGINT` clean-shutdown handlers, runs the stale-overlay boot guard
- * against `serverPath` using the entrypoint's `AiConfig.validateRequiredEnv` findings, and starts
- * `service`. Called only behind `isEntryModule(import.meta.url)` so importing a daemon wrapper
- * stays side-effect-free.
+ * against the memory-core overlay using the entrypoint's `AiConfig.validateRequiredEnv` findings,
+ * and starts `service`. Called only behind `isEntryModule(import.meta.url)` so importing a daemon
+ * wrapper stays side-effect-free.
  *
  * @param {Object}   options
- * @param {Object}   options.service               Singleton daemon exposing `start()` and `stop()`.
- * @param {String}   options.serviceName           Diagnostic log prefix name.
- * @param {Object[]} options.findings              Required-env findings from `AiConfig.validateRequiredEnv`.
- * @param {String}   [options.serverPath]          Overlay directory passed to `assertConfigFresh`.
- * @param {Object}   [options.logger]              Logger exposing `info` and `error`.
- * @param {Function} [options.assertConfigFreshFn] Override for `assertConfigFresh` (test seam).
- * @param {Object}   [options.processRef=process]  Process EventEmitter target (test seam).
- * @param {Function} [options.exit]                Process exit callback (test seam).
+ * @param {Object}   options.service     Singleton daemon exposing `start()` and `stop()`.
+ * @param {String}   options.serviceName Diagnostic log prefix name.
+ * @param {Object[]} options.findings    Required-env findings from `AiConfig.validateRequiredEnv`.
  * @returns {Promise<void>}
  */
-export function runKbDaemonEntry({service, serviceName, findings, serverPath = DEFAULT_KB_SERVER_PATH, logger: entryLogger = logger, assertConfigFreshFn = assertConfigFresh, processRef = process, exit = code => processRef.exit(code)}) {
+export function runKbDaemonEntry({service, serviceName, findings}) {
     const cleanShutdown = signal => {
-        entryLogger.info(`[${serviceName}] Received ${signal}; stopping.`);
+        logger.info(`[${serviceName}] Received ${signal}; stopping.`);
         service.stop();
-        exit(0)
+        process.exit(0)
     };
 
-    processRef.on('SIGTERM', () => cleanShutdown('SIGTERM'));
-    processRef.on('SIGINT',  () => cleanShutdown('SIGINT'));
+    process.on('SIGTERM', () => cleanShutdown('SIGTERM'));
+    process.on('SIGINT',  () => cleanShutdown('SIGINT'));
 
-    return assertConfigFreshFn({requiredFindings: findings, serverPath})
+    return assertConfigFresh({requiredFindings: findings, serverPath: KB_SERVER_PATH})
         .then(() => service.start())
         .catch(err => {
-            entryLogger.error(`[${serviceName}] Daemon start failed:`, err);
-            exit(1)
+            logger.error(`[${serviceName}] Daemon start failed:`, err);
+            process.exit(1)
         })
 }
 

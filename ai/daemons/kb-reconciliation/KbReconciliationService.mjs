@@ -64,27 +64,11 @@ class KbReconciliationService extends BaseKbPollingDaemon {
          * @member {Boolean} singleton=true
          * @protected
          */
-        singleton: true,
-        /**
-         * @member {String} disabledLabel='Reconciliation'
-         * @protected
-         */
-        disabledLabel: 'Reconciliation',
-        /**
-         * @member {String} enabledConfigKey='reconciliationEnabled'
-         * @protected
-         */
-        enabledConfigKey: 'reconciliationEnabled',
-        /**
-         * @member {String} intervalConfigKey='reconciliationIntervalMs'
-         * @protected
-         */
+        singleton        : true,
+        disabledLabel    : 'Reconciliation',
+        enabledConfigKey : 'reconciliationEnabled',
         intervalConfigKey: 'reconciliationIntervalMs',
-        /**
-         * @member {String} startLabel='KB reconciliation'
-         * @protected
-         */
-        startLabel: 'KB reconciliation'
+        startLabel       : 'KB reconciliation'
     }
 
     /**

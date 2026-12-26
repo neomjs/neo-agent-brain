@@ -247,6 +247,8 @@ export function installDaemonExitHandlers({
     return {cleanup};
 }
 
+const LOG_RETENTION_DAYS = 30;
+
 /**
  * @summary Creates a lazy-dir daily-rotating dual-sink (file + console) daemon logger and path helper.
  *
@@ -255,18 +257,12 @@ export function installDaemonExitHandlers({
  * All filesystem log operations are best-effort so log integrity never gates daemon liveness.
  *
  * @param {Object}   options
- * @param {Function} options.getDataDir                 Lazy resolver returning the daemon data directory.
- * @param {String}   options.filePrefix                 Stem for `<filePrefix>.log` and `<filePrefix>.pid`.
- * @param {String}   options.logPrefix                  Prefix for rotation-failure stderr diagnostics.
- * @param {Number}   [options.retentionDays=30]         Days to retain rotated `<filePrefix>.log.*` archives.
- * @param {Object}   [options.fsImpl=fs]                Filesystem seam for deterministic tests.
- * @param {Function} [options.now=Date.now]             Clock seam (epoch ms) for deterministic tests.
- * @param {Number}   [options.pid=process.pid]          Process PID seam for deterministic tests.
- * @param {Object}   [options.consoleRef=console]       Console sink seam exposing `log` and `error`.
- * @param {Object}   [options.stderrRef=process.stderr] Stderr sink seam exposing `write`.
- * @returns {{ensureDataDir: Function, getLogFile: Function, getPidFile: Function, pruneOldLogs: Function, rotateLogIfNewDay: Function, writeLog: Function}}
+ * @param {Function} options.getDataDir Lazy resolver returning the daemon data directory.
+ * @param {String}   options.filePrefix Stem for `<filePrefix>.log` and `<filePrefix>.pid`.
+ * @param {String}   options.logPrefix  Prefix for rotation-failure stderr diagnostics.
+ * @returns {{ensureDataDir: Function, getPidFile: Function, pruneOldLogs: Function, writeLog: Function}}
  */
-export function createDaemonDailyLogger({getDataDir, filePrefix, logPrefix, retentionDays = 30, fsImpl = fs, now = Date.now, pid = process.pid, consoleRef = console, stderrRef = process.stderr}) {
+export function createDaemonDailyLogger({getDataDir, filePrefix, logPrefix}) {
     const logFileName   = `${filePrefix}.log`,
           archivePrefix = `${logFileName}.`,
           pidFileName   = `${filePrefix}.pid`;
@@ -274,7 +270,7 @@ export function createDaemonDailyLogger({getDataDir, filePrefix, logPrefix, rete
     const ensureDataDir = () => {
         const dir = getDataDir();
 
-        fsImpl.ensureDirSync(dir);
+        fs.ensureDirSync(dir);
         return dir
     };
 
@@ -284,31 +280,31 @@ export function createDaemonDailyLogger({getDataDir, filePrefix, logPrefix, rete
     const rotateLogIfNewDay = () => {
         const logFile = getLogFile();
 
-        if (!fsImpl.existsSync(logFile)) return;
+        if (!fs.existsSync(logFile)) return;
         try {
-            const fileDay  = fsImpl.statSync(logFile).mtime.toISOString().split('T')[0],
-                  todayDay = new Date(now()).toISOString().split('T')[0];
+            const fileDay  = fs.statSync(logFile).mtime.toISOString().split('T')[0],
+                  todayDay = new Date().toISOString().split('T')[0];
 
             if (fileDay !== todayDay) {
-                fsImpl.renameSync(logFile, `${logFile}.${fileDay}`)
+                fs.renameSync(logFile, `${logFile}.${fileDay}`)
             }
         } catch (e) {
-            stderrRef.write(`${logPrefix} Log rotation failed: ${e.message}\n`)
+            process.stderr.write(`${logPrefix} Log rotation failed: ${e.message}\n`)
         }
     };
 
     const pruneOldLogs = () => {
-        const cutoff        = now() - retentionDays * 24 * 60 * 60 * 1000,
+        const cutoff        = Date.now() - LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000,
               daemonDataDir = getDataDir();
 
         try {
-            for (const entry of fsImpl.readdirSync(daemonDataDir)) {
+            for (const entry of fs.readdirSync(daemonDataDir)) {
                 if (!entry.startsWith(archivePrefix) || entry === logFileName) continue;
                 const fullPath = path.join(daemonDataDir, entry);
 
                 try {
-                    if (fsImpl.statSync(fullPath).mtime.getTime() < cutoff) {
-                        fsImpl.unlinkSync(fullPath)
+                    if (fs.statSync(fullPath).mtime.getTime() < cutoff) {
+                        fs.unlinkSync(fullPath)
                     }
                 } catch {
                     // Per-entry failure is non-fatal
@@ -321,21 +317,21 @@ export function createDaemonDailyLogger({getDataDir, filePrefix, logPrefix, rete
 
     const writeLog = (level, message) => {
         rotateLogIfNewDay();
-        const line    = `[${new Date(now()).toISOString()}] [PID:${pid}] [${level}] ${message}`,
+        const line    = `[${new Date().toISOString()}] [PID:${process.pid}] [${level}] ${message}`,
               logFile = getLogFile();
 
         try {
-            fsImpl.appendFileSync(logFile, line + '\n', 'utf8')
+            fs.appendFileSync(logFile, line + '\n', 'utf8')
         } catch {
             // Best-effort; daemon must stay alive even if file-write fails
         }
 
         if (level === 'ERROR') {
-            consoleRef.error(line)
+            console.error(line)
         } else {
-            consoleRef.log(line)
+            console.log(line)
         }
     };
 
-    return {ensureDataDir, getLogFile, getPidFile, pruneOldLogs, rotateLogIfNewDay, writeLog}
+    return {ensureDataDir, getPidFile, pruneOldLogs, writeLog}
 }

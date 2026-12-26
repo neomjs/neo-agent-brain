@@ -61,27 +61,11 @@ class KbAlertingService extends BaseKbPollingDaemon {
          * @member {Boolean} singleton=true
          * @protected
          */
-        singleton: true,
-        /**
-         * @member {String} disabledLabel='Alerting'
-         * @protected
-         */
-        disabledLabel: 'Alerting',
-        /**
-         * @member {String} enabledConfigKey='alertingEnabled'
-         * @protected
-         */
-        enabledConfigKey: 'alertingEnabled',
-        /**
-         * @member {String} intervalConfigKey='alertingIntervalMs'
-         * @protected
-         */
+        singleton        : true,
+        disabledLabel    : 'Alerting',
+        enabledConfigKey : 'alertingEnabled',
         intervalConfigKey: 'alertingIntervalMs',
-        /**
-         * @member {String} startLabel='KB operator-alerting'
-         * @protected
-         */
-        startLabel: 'KB operator-alerting'
+        startLabel       : 'KB operator-alerting'
     }
 
     /**

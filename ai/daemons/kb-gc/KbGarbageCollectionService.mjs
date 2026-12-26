@@ -58,32 +58,12 @@ class KbGarbageCollectionService extends BaseKbPollingDaemon {
          * @member {Boolean} singleton=true
          * @protected
          */
-        singleton: true,
-        /**
-         * @member {String} disabledLabel='GC'
-         * @protected
-         */
-        disabledLabel: 'GC',
-        /**
-         * @member {String} enabledConfigKey='gcEnabled'
-         * @protected
-         */
-        enabledConfigKey: 'gcEnabled',
-        /**
-         * @member {String} intervalConfigKey='gcIntervalMs'
-         * @protected
-         */
+        singleton        : true,
+        disabledLabel    : 'GC',
+        enabledConfigKey : 'gcEnabled',
         intervalConfigKey: 'gcIntervalMs',
-        /**
-         * @member {String} startLabel='KB garbage collection'
-         * @protected
-         */
-        startLabel: 'KB garbage collection',
-        /**
-         * @member {String} stopLabel='Garbage collection'
-         * @protected
-         */
-        stopLabel: 'Garbage collection'
+        startLabel       : 'KB garbage collection',
+        stopLabel        : 'Garbage collection'
     }
 
     /**
