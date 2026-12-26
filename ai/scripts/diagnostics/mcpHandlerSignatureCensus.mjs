@@ -434,12 +434,16 @@ export function resolveHandlerNode(valueNode, ctx) {
         }
 
         // One superclass hop: inherited handlers (e.g. a shared HealthService base)
-        const superName = findSuperclassName(loadModule(servicePath, ctx.fileCache), serviceName);
-        const superInfo = superName && ctx.imports.get(superName);
+        const serviceAst     = loadModule(servicePath, ctx.fileCache),
+              superName      = findSuperclassName(serviceAst, serviceName),
+              serviceImports = superName ? collectImports(serviceAst) : null,
+              fromService    = Boolean(superName && serviceImports?.has(superName)),
+              superInfo      = superName && (fromService ? serviceImports.get(superName) : ctx.imports.get(superName));
 
-        if (superInfo) {
-            const superPath = path.resolve(path.dirname(ctx.filePath), superInfo.source);
-            const superNode = findCallableNode(loadModule(superPath, ctx.fileCache), methodName);
+        if (superInfo?.source?.startsWith('.')) {
+            const baseDir   = fromService ? path.dirname(servicePath) : path.dirname(ctx.filePath),
+                  superPath = path.resolve(baseDir, superInfo.source),
+                  superNode = findCallableNode(loadModule(superPath, ctx.fileCache), methodName);
 
             if (superNode) {
                 return {node: superNode, via: `${superName}.${methodName} (inherited by ${serviceName})`};

@@ -216,6 +216,27 @@ test.describe('mcp-handler-signature census', () => {
             expect(resolved.params.map(p => p.name)).toEqual(['options', 'extra']);
         });
 
+        test('Service.method.bind(Service) resolves inherited methods via the service module superclass import', () => {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'census-super-'));
+            fs.mkdirSync(path.join(dir, 'shared'), {recursive: true});
+            fs.mkdirSync(path.join(dir, 'svc'), {recursive: true});
+
+            const toolFile = path.join(dir, 'toolService.mjs');
+            const source   = `import ChildSvc from './svc/ChildSvc.mjs';\nconst serviceMapping = {op: ChildSvc.healthcheck.bind(ChildSvc)};`;
+
+            fs.writeFileSync(toolFile, source);
+            fs.writeFileSync(path.join(dir, 'shared/BaseSvc.mjs'), `class BaseSvc { async healthcheck(options) { return options; } }\nexport default BaseSvc;`);
+            fs.writeFileSync(path.join(dir, 'svc/ChildSvc.mjs'), `import BaseSvc from '../shared/BaseSvc.mjs';\nclass ChildSvc extends BaseSvc {}\nexport default ChildSvc;`);
+
+            const ast       = parseModule(source);
+            const {imports} = extractServiceMapping(ast);
+            const node      = extractServiceMapping(ast).entries.get('op');
+            const resolved  = resolveHandlerParams(node, {imports, filePath: toolFile, root: dir, fileCache: new Map(), ast});
+
+            expect(resolved.via).toBe('BaseSvc.healthcheck (inherited by ChildSvc)');
+            expect(resolved.params.map(p => p.name)).toEqual(['options']);
+        });
+
         test('unresolvable shapes are named, never dropped', () => {
             const ctx  = ctxFor(`const serviceMapping = {op: build()};`);
             const node = extractServiceMapping(ctx.ast).entries.get('op');
