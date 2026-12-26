@@ -13,6 +13,7 @@ setup({
 });
 
 import {expect, test} from '@playwright/test';
+import Database       from 'better-sqlite3';
 import fs             from 'fs';
 import os             from 'os';
 import path           from 'path';
@@ -134,20 +135,158 @@ test.describe('wireFleetOpenWorkSource — the producer wired into a Fleet serve
         expect(identities.byName('Eve', 'eve')).toBeNull()
     });
 
-    test('seatIdentities.byLogin resolves known former aliases bounded to registry/plane seats (#1765 AC-4)', () => {
+    test('seatIdentities.byLogin resolves formerLogins strictly from plane identity rows, fails closed on ambiguity, and never falls back to identityRoots (#1765 AC-4)', () => {
         const aliasDefs = [
             ...definitions,
-            {id: 'julia', githubUsername: 'neo-gemini-julia', metadata: {repo: {repoSlug: 'acme/app', cloneUrl: 'https://github.com/acme/app.git'}}}
+            {id: 'orion', githubUsername: 'acme-orion', metadata: {repo: {repoSlug: 'acme/app', cloneUrl: 'https://github.com/acme/app.git'}}}
         ];
         const identities = seatIdentities(() => aliasDefs, () => [
+            {identity: '@acme-orion',  name: 'Orion',  githubLogin: '@acme-orion', formerLogins: ['@acme-orion-v1', 'acme-orion-legacy']},
+            {identity: '@acme-shared-a', name: 'A',    formerLogins: ['@acme-shared-old']},
+            {identity: '@acme-shared-b', name: 'B',    formerLogins: ['@acme-shared-old']},
             {identity: '@neo-fable-mnemosyne', name: 'Mnemosyne', formerLogins: ['neo-fable']}
         ]);
 
-        expect(identities.byLogin('neo-gemini-pro')).toBe('@neo-gemini-julia');
-        expect(identities.byLogin('NEO-GEMINI-3-1-PRO')).toBe('@neo-gemini-julia');
+        // Custom non-Neo tenant former logins resolve case-insensitively from plane rows
+        expect(identities.byLogin('acme-orion-v1')).toBe('@acme-orion');
+        expect(identities.byLogin('ACME-ORION-LEGACY')).toBe('@acme-orion');
         expect(identities.byLogin('neo-fable')).toBe('@neo-fable-mnemosyne');
-        // Unregistered former alias stays null (never invents an unrostered seat)
+
+        // Ambiguous former login claimed by two plane rows fails closed
+        expect(identities.byLogin('acme-shared-old')).toBeNull();
+
+        // Static identityRoots former logins absent from plane rows stay null
+        expect(identities.byLogin('neo-gemini-pro')).toBeNull();
         expect(identities.byLogin('neo-gpt')).toBeNull();
+    });
+
+    test('WakeSubscriptionService.whoIsOnline({verbose: true}) projects graph AgentIdentity formerLogins into seatIdentities end-to-end', async () => {
+        const GraphService            = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default;
+        const WakeSubscriptionService = (await import('../../../../../../ai/services/memory-core/WakeSubscriptionService.mjs')).default;
+        await GraphService.ready();
+        const originalDb              = GraphService.db;
+        const sqlite                  = new Database(':memory:');
+        sqlite.exec(`
+            CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);
+            CREATE INDEX idx_nodes_label ON Nodes(json_extract(data, '$.label'));
+            CREATE TABLE Edges (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                source TEXT NOT NULL,
+                target TEXT NOT NULL,
+                type TEXT NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE INDEX idx_edges_type ON Edges(type);
+            CREATE INDEX idx_edges_target ON Edges(target);
+        `);
+
+        try {
+            sqlite.prepare('INSERT OR REPLACE INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)').run(
+                '@acme-orion',
+                JSON.stringify({
+                    id        : '@acme-orion',
+                    label     : 'AgentIdentity',
+                    properties: {
+                        accountType : 'agent',
+                        displayName : 'Orion',
+                        githubLogin : '@acme-orion',
+                        formerLogins: ['@acme-orion-old']
+                    }
+                })
+            );
+            GraphService.db = {storage: {db: sqlite}, nodes: new Map()};
+
+            const presence   = await WakeSubscriptionService.whoIsOnline({verbose: true});
+            const orionRow   = presence.agents.find(row => row.identity === '@acme-orion');
+            expect(orionRow).toMatchObject({
+                identity    : '@acme-orion',
+                githubLogin : '@acme-orion',
+                formerLogins: ['@acme-orion-old']
+            });
+
+            const identities = seatIdentities(() => [], () => presence.agents);
+            expect(identities.byLogin('acme-orion-old')).toBe('@acme-orion');
+            expect(identities.byLogin('@ACME-ORION-OLD')).toBe('@acme-orion');
+            expect(identities.byLogin('neo-fable')).toBeNull();
+        } finally {
+            GraphService.db = originalDb;
+            sqlite.close();
+        }
+    });
+
+    test('seatIdentities distinguishes current GitHub login from canonical identity across both row orders and declines ambiguous login collisions', () => {
+        const
+            rowA = {identity: '@river',     name: 'River',     githubLogin: 'river-new',      formerLogins: ['river-old']},
+            rowB = {identity: '@river-new', name: 'River New', githubLogin: 'second-current', formerLogins: []};
+
+        for (const order of [[rowA, rowB], [rowB, rowA]]) {
+            const identities = seatIdentities(() => [], () => order);
+
+            // GitHub login lookups match current githubLogin deterministically in either row order
+            expect(identities.byLogin('river-new')).toBe('@river');
+            expect(identities.byLogin('@river-new')).toBe('@river');
+            expect(identities.byLogin('second-current')).toBe('@river-new');
+            expect(identities.byLogin('river-old')).toBe('@river');
+            expect(identities.byLogin('river')).toBeNull();
+            expect(identities.byLogin('lake')).toBeNull();
+
+            // Canonical identity lookups match canonical identity deterministically in either row order
+            expect(identities.byIdentity('@river')).toBe('@river');
+            expect(identities.byIdentity('@river-new')).toBe('@river-new');
+            expect(identities.byIdentity('@river-old')).toBe('@river');
+            expect(identities.byIdentity('@second-current')).toBeNull();
+            expect(identities.byIdentity('@lake')).toBeNull();
+
+            // End-to-end PR attribution keeps GitHub account logins and @handle self-IDs separated
+            const pr = (body, login) => ({
+                number    : 42,
+                headRefOid: 'a1',
+                body,
+                author    : {login},
+                repository: {nameWithOwner: 'acme/app'},
+                commits   : {nodes: []}
+            });
+            expect(normalizePullRequest(pr('Authored by @river (River, Model).', 'river-new'), identities).owner).toEqual({
+                kind : 'seat',
+                seat : '@river',
+                login: 'river-new'
+            });
+            expect(normalizePullRequest(pr('Authored by @river-new (River New, Model).', 'second-current'), identities).owner).toEqual({
+                kind : 'seat',
+                seat : '@river-new',
+                login: 'second-current'
+            });
+            expect(normalizePullRequest(pr('Authored by @river (External).', 'river'), identities).owner).toEqual({
+                kind : 'outside',
+                seat : null,
+                login: 'river'
+            });
+        }
+
+        // Shared social names disambiguate through the row's current GitHub login in either row order
+        const sharedRows = [
+            {identity: '@river',     name: 'River', githubLogin: 'river-new'},
+            {identity: '@river-new', name: 'River', githubLogin: 'second-current'}
+        ];
+        for (const order of [sharedRows, [...sharedRows].reverse()]) {
+            const identities = seatIdentities(() => [], () => order);
+            expect(identities.byName('River', 'river-new')).toBe('@river');
+            expect(identities.byName('River', 'second-current')).toBe('@river-new');
+            expect(identities.byName('River', 'lake')).toBeNull();
+        }
+
+        // When a row omits githubLogin and its fallback login collides with another row's githubLogin, decline deterministically
+        const collidingRows = [
+            {identity: '@river',     name: 'River',     githubLogin: 'river-new'},
+            {identity: '@river-new', name: 'River New'}
+        ];
+        for (const order of [collidingRows, [...collidingRows].reverse()]) {
+            const identities = seatIdentities(() => [], () => order);
+            expect(identities.byLogin('river-new')).toBeNull();
+            expect(identities.byIdentity('@river')).toBe('@river');
+            expect(identities.byIdentity('@river-new')).toBe('@river-new');
+        }
     });
 
     test('a name two identities carry resolves only to the one the author is, in either row order (#1772)', () => {

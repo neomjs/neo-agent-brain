@@ -986,67 +986,138 @@ test.describe('MemoryService.queryMemories — agentIdentity, detail, and projec
         StorageRouter.getMemoryCollection = originalGetMemoryCollection;
     });
 
-    test('filters by agentIdentity in Chroma where across canonical/formerLogins aliases, never short-pages behind prolific peers, and fails closed on unbound @me', async () => {
-        for (let i = 1; i <= 5; i++) {
-            spyCollection.rows.set(`m-grace-rank-${i}`, {
-                id      : `m-grace-rank-${i}`,
-                metadata: {
-                    sessionId    : 's-grace',
-                    userId       : 'neo-opus-grace',
-                    agentIdentity: '@neo-opus-grace',
-                    timestamp    : 100 + i,
-                    type         : 'agent-turn',
-                    prompt       : `Grace turn ${i}`,
-                    thought      : 'Grace thought',
-                    response     : 'Grace response'
-                },
-                document: `Grace turn ${i}`
-            });
-        }
-        for (let i = 1; i <= 2; i++) {
-            spyCollection.rows.set(`m-maryam-${i}`, {
-                id      : `m-maryam-${i}`,
-                metadata: {
-                    sessionId    : 's-maryam',
-                    userId       : 'neo-gemini-maryam',
-                    agentIdentity: '@neo-gemini-maryam',
-                    timestamp    : 300 + i,
-                    type         : 'agent-turn',
-                    prompt       : `Maryam turn ${i}`,
-                    thought      : 'Maryam thought',
-                    response     : 'Maryam response'
-                },
-                document: `Maryam turn ${i}`
-            });
-        }
+    test('filters by agentIdentity in Chroma where across graph-backed canonical/formerLogins aliases, never short-pages behind prolific peers, and fails closed on unbound @me', async () => {
+        const GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default;
+        const originalDb   = GraphService.db;
+        const sqlite       = new Database(':memory:');
+        sqlite.exec(`
+            CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);
+            CREATE INDEX idx_nodes_label ON Nodes(json_extract(data, '$.label'));
+        `);
+        const seedIdentity = (id, properties) => {
+            sqlite.prepare('INSERT OR REPLACE INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)').run(
+                id,
+                JSON.stringify({id, label: 'AgentIdentity', properties})
+            );
+        };
 
-        const maryamTopOne = await RequestContextService.run({userId: 'neo-gemini-maryam'}, () =>
-            MemoryService.queryMemories({
-                query        : 'turn',
-                nResults     : 1,
-                memorySharing: 'team',
-                agentIdentity: '@neo-gemini-maryam'
-            })
-        );
-        expect(maryamTopOne.count).toBe(1);
-        expect(maryamTopOne.results[0].id).toBe('m-maryam-1');
+        try {
+            seedIdentity('@acme-vega', {
+                accountType : 'agent',
+                displayName : 'Vega Custom',
+                githubLogin : '@acme-vega',
+                formerLogins: ['@acme-vega-old']
+            });
+            seedIdentity('@neo-opus-ada', {
+                accountType : 'agent',
+                displayName : 'Ada',
+                githubLogin : '@neo-opus-ada',
+                formerLogins: ['@neo-opus-4-7']
+            });
+            GraphService.db = {storage: {db: sqlite}, nodes: new Map()};
 
-        const adaByCanonical = await RequestContextService.run({userId: 'neo-gemini-maryam'}, () =>
-            MemoryService.queryMemories({
+            spyCollection.rows.set('m-acme-old', {
+                id      : 'm-acme-old',
+                metadata: {
+                    sessionId    : 's-acme',
+                    userId       : 'acme-vega-old',
+                    agentIdentity: '@acme-vega-old',
+                    timestamp    : 1500,
+                    type         : 'agent-turn',
+                    prompt       : 'Acme custom prompt text',
+                    thought      : 'Acme private thought',
+                    response     : 'Acme response text'
+                },
+                document: 'Acme custom prompt text'
+            });
+
+            for (let i = 1; i <= 5; i++) {
+                spyCollection.rows.set(`m-grace-rank-${i}`, {
+                    id      : `m-grace-rank-${i}`,
+                    metadata: {
+                        sessionId    : 's-grace',
+                        userId       : 'neo-opus-grace',
+                        agentIdentity: '@neo-opus-grace',
+                        timestamp    : 100 + i,
+                        type         : 'agent-turn',
+                        prompt       : `Grace turn ${i}`,
+                        thought      : 'Grace thought',
+                        response     : 'Grace response'
+                    },
+                    document: `Grace turn ${i}`
+                });
+            }
+            for (let i = 1; i <= 2; i++) {
+                spyCollection.rows.set(`m-maryam-${i}`, {
+                    id      : `m-maryam-${i}`,
+                    metadata: {
+                        sessionId    : 's-maryam',
+                        userId       : 'neo-gemini-maryam',
+                        agentIdentity: '@neo-gemini-maryam',
+                        timestamp    : 300 + i,
+                        type         : 'agent-turn',
+                        prompt       : `Maryam turn ${i}`,
+                        thought      : 'Maryam thought',
+                        response     : 'Maryam response'
+                    },
+                    document: `Maryam turn ${i}`
+                });
+            }
+
+            const maryamTopOne = await RequestContextService.run({userId: 'neo-gemini-maryam'}, () =>
+                MemoryService.queryMemories({
+                    query        : 'turn',
+                    nResults     : 1,
+                    memorySharing: 'team',
+                    agentIdentity: '@neo-gemini-maryam'
+                })
+            );
+            expect(maryamTopOne.count).toBe(1);
+            expect(maryamTopOne.results[0].id).toBe('m-maryam-1');
+
+            const acmeByCanonical = await RequestContextService.run({userId: 'acme-vega'}, () =>
+                MemoryService.queryMemories({
+                    query        : 'prompt',
+                    nResults     : 10,
+                    memorySharing: 'team',
+                    agentIdentity: '@acme-vega'
+                })
+            );
+            expect(acmeByCanonical.count).toBe(1);
+            expect(acmeByCanonical.results[0].id).toBe('m-acme-old');
+
+            const adaByCanonical = await RequestContextService.run({userId: 'neo-gemini-maryam'}, () =>
+                MemoryService.queryMemories({
+                    query        : 'prompt',
+                    nResults     : 10,
+                    memorySharing: 'team',
+                    agentIdentity: '@neo-opus-ada'
+                })
+            );
+            expect(adaByCanonical.count).toBe(1);
+            expect(adaByCanonical.results[0].id).toBe('m-ada');
+
+            // Without graph nodes, @neo-opus-ada does NOT fall back to identityRoots.mjs
+            GraphService.db = null;
+            const unseededAda = await RequestContextService.run({userId: 'neo-gemini-maryam'}, () =>
+                MemoryService.queryMemories({
+                    query        : 'prompt',
+                    nResults     : 10,
+                    memorySharing: 'team',
+                    agentIdentity: '@neo-opus-ada'
+                })
+            );
+            expect(unseededAda.count).toBe(0);
+
+            await expect(MemoryService.queryMemories({
                 query        : 'prompt',
                 nResults     : 10,
-                memorySharing: 'team',
-                agentIdentity: '@neo-opus-ada'
-            })
-        );
-        expect(adaByCanonical.count).toBe(1);
-        expect(adaByCanonical.results[0].id).toBe('m-ada');
-
-        await expect(MemoryService.queryMemories({
-            query        : 'prompt',
-            nResults     : 10,
-            agentIdentity: '@me'
-        })).rejects.toThrow(/requires a bound caller identity/);
+                agentIdentity: '@me'
+            })).rejects.toThrow(/requires a bound caller identity/);
+        } finally {
+            GraphService.db = originalDb;
+            sqlite.close();
+        }
     });
 
     test('supports detail=summary (miniSummary string + boolean summaryFallback, omitting prompt/decisionContext/response) and detail=full with public/private decisionContext projection', async () => {

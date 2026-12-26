@@ -18,14 +18,6 @@ import {
     getEmbeddingVectorLength
 } from './embeddingDimension.mjs';
 import {
-    getAgentLogins            as resolveAgentLogins,
-    getCoreSwarmAgentFamilies as resolveCoreSwarmAgentFamilies,
-    getIdentityGithubLogin    as resolveIdentityGithubLogin,
-    hasCrossFamilyReview      as resolvePrCrossFamilyReview,
-    parseSelfIdLogin          as parsePrSelfIdLogin,
-    resolveAuthorFamily       as resolvePrAuthorFamily
-} from './agentFamilyResolution.mjs';
-import {
     buildComputedRouteFromPass,
     buildFailureOutcome                          as buildRouteFailureOutcome,
     evaluateDiscussionLiveness                   as evaluateRouteDiscussionLiveness,
@@ -182,31 +174,6 @@ class GoldenPathSynthesizer extends Base {
             }),
             fingerprint: createCorpusProjectionAdmissionFingerprint(receipt)
         }
-    }
-
-    /**
-     * @summary Delegates AgentIdentity GitHub-login normalization to `agentFamilyResolution.mjs`.
-     * @param {Object} identity AgentIdentity root entry.
-     * @returns {String|null}
-     */
-    static getIdentityGithubLogin(identity) {
-        return resolveIdentityGithubLogin(identity)
-    }
-
-    /**
-     * @summary Delegates the core-swarm login→family map to `agentFamilyResolution.mjs`.
-     * @returns {Object<String,String>} GitHub login to model-family map.
-     */
-    static getCoreSwarmAgentFamilies() {
-        return resolveCoreSwarmAgentFamilies()
-    }
-
-    /**
-     * @summary Delegates canonical agent-login enumeration to `agentFamilyResolution.mjs`.
-     * @returns {String[]} Agent logins without leading `@`.
-     */
-    static getAgentLogins() {
-        return resolveAgentLogins()
     }
 
     /**
@@ -853,35 +820,6 @@ class GoldenPathSynthesizer extends Base {
      */
     static renderCurrentFocusCandidatesSection(candidates, options = {}) {
         return renderIssueFocusCurrentFocusCandidatesSection(candidates, options)
-    }
-
-    /**
-     * @summary Delegates PR-body `Authored by …` self-id login parsing to `agentFamilyResolution.mjs`.
-     * @param {String} body
-     * @returns {(String|null)}
-     */
-    static parseSelfIdLogin(body) {
-        return parsePrSelfIdLogin(body)
-    }
-
-    /**
-     * @summary Delegates PR author model-family resolution to `agentFamilyResolution.mjs`.
-     * @param {Object} pr GitHub PR payload (`author`, `body`, `number`).
-     * @param {Object} agentFamilies Login-to-family map (`@`-stripped logins).
-     * @returns {(String|undefined)}
-     */
-    static resolveAuthorFamily(pr, agentFamilies) {
-        return resolvePrAuthorFamily(pr, agentFamilies, {warn: logger.warn})
-    }
-
-    /**
-     * @summary Delegates PR cross-family review-coverage detection to `agentFamilyResolution.mjs`.
-     * @param {Object} pr GitHub PR payload from `gh pr list`.
-     * @param {Object} [agentFamilies] Login-to-family map.
-     * @returns {Boolean}
-     */
-    static hasCrossFamilyReview(pr, agentFamilies) {
-        return resolvePrCrossFamilyReview(pr, agentFamilies, {warn: logger.warn})
     }
 
     /**

@@ -27,7 +27,6 @@ import {createGitLabOpenWorkProducer, gitlabSeatIdentities, gitlabSeatReaders} f
 import {createOpenWorkProducer}                                     from './openWorkProducer.mjs';
 import {participationOf, PRESENCE_STATES, presenceIdentityForAgent} from './fleetPresenceStateAdapter.mjs';
 import {attachCredentialRefusal, classifyHttpCredentialRefusal}     from './seatGitIdentity.mjs';
-import {resolveAgentIdentityAlias}                                  from '../graph/agentFamilyResolution.mjs';
 import {isKnownModelFamily}                                         from '../graph/outsideCommitRepair.mjs';
 import {writeFileAtomicSync}                                        from '../shared/atomicFileWrite.mjs';
 
@@ -35,17 +34,19 @@ import {writeFileAtomicSync}                                        from '../sha
 const PULSE_MS = 60 * 1000;
 
 /**
- * @summary Resolve a GitHub social name (through the plane's identity rows) or a GitHub login (the registry's
- * GitHub seats, then plane rows not exclusively registered on a non-GitHub forge) to a seat. Distinct identities
- * may carry one name, so a shared name resolves only to the one whose handle is the author's login; row order is
- * no evidence of authorship.
+ * @summary Resolve a GitHub social name (through the plane's identity rows), a canonical identity, or a
+ * GitHub login (the registry's GitHub seats, then plane rows not exclusively registered on a non-GitHub
+ * forge) to a seat. Current GitHub logins and canonical identities are matched in separate namespaces
+ * across all rows so resolution is row-order independent and never confuses one seat's GitHub login with
+ * another seat's canonical identity. Distinct identities may carry one name, so a shared name resolves
+ * only to the one whose login is the author's login; row order is no evidence of authorship.
  * @param {Function} listDefinitions `() → Object[]`, read at each lookup.
- * @param {Function} [identityRows] `() → Object[]|null`: the plane's `who_is_online` rows (`{identity, name}`), or `null` when unanswered.
- * @returns {{complete: Function, byName: Function, byLogin: Function}} `complete()`, `byName(name, login)` and `byLogin(login)`
+ * @param {Function} [identityRows] `() → Object[]|null`: the plane's `who_is_online` rows (`{identity, name, githubLogin, formerLogins}`), or `null` when unanswered.
+ * @returns {{complete: Function, byName: Function, byLogin: Function, byIdentity: Function}} `complete()`, `byName(name, login)`, `byLogin(login)` and `byIdentity(identity)`
  */
 export function seatIdentities(listDefinitions, identityRows = () => []) {
     const
-        bare = login => String(login ?? '').replace(/^@/, ''),
+        bare = value => String(value ?? '').trim().replace(/^@+/, ''),
         rows = () => {
             const current = identityRows();
 
@@ -63,44 +64,114 @@ export function seatIdentities(listDefinitions, identityRows = () => []) {
 
             return {githubDefs, foreignOnly}
         },
-        lookup = login => {
-            const clean = bare(login);
-            if (!clean) return null;
-            const
-                lower                    = clean.toLowerCase(),
-                {githubDefs, foreignOnly} = scope(),
-                def                      = githubDefs.find(definition => bare(definition.githubUsername).toLowerCase() === lower);
-            if (def) return `@${bare(def.githubUsername)}`;
-            const row = rows()?.find(item =>
-                !foreignOnly.has(bare(item.identity).toLowerCase()) && (
-                    bare(item.identity).toLowerCase() === lower ||
-                    (Array.isArray(item.formerLogins) && item.formerLogins.some(former => bare(former).toLowerCase() === lower))
-                )
-            );
-            return row?.identity ?? null
-        };
-
-    return {
-        complete: () => rows() !== null,
-        byName  : (name, login) => {
+        scopedRows = () => {
             const current = rows();
 
             if (!current) return null;
 
-            const
-                {foreignOnly} = scope(),
-                seats         = [...new Set(current
-                    .filter(row => row.name === name && row.identity && !foreignOnly.has(bare(row.identity).toLowerCase()))
-                    .map(row => row.identity))];
+            const {foreignOnly} = scope();
 
-            return seats.length === 1 ? seats[0] : seats.find(seat => bare(seat) === login) ?? null
+            return current.filter(item => !foreignOnly.has(bare(item?.identity).toLowerCase()))
         },
-        byLogin : login => {
-            const direct = lookup(login);
-            if (direct) return direct;
-            const canonical = resolveAgentIdentityAlias(bare(login).toLowerCase())?.githubLogin;
-            return canonical ? lookup(canonical) : null
-        }
+        rowCurrentLogin = item => {
+            const explicit = typeof item?.githubLogin === 'string' ? bare(item.githubLogin) : '';
+
+            return explicit || bare(item?.identity)
+        },
+        lookupRegistryByLogin = lower => {
+            const
+                {githubDefs} = scope(),
+                matches      = [...new Set(
+                    githubDefs
+                        .filter(definition => bare(definition.githubUsername).toLowerCase() === lower)
+                        .map(definition => `@${bare(definition.githubUsername)}`)
+                )];
+
+            return matches.length === 1 ? matches[0] : matches.length > 1 ? null : undefined
+        },
+        lookupUniqueFormer = (currentRows, lower) => {
+            const formerIdentities = [...new Set(
+                currentRows
+                    .filter(item =>
+                        item?.identity &&
+                        Array.isArray(item.formerLogins) &&
+                        item.formerLogins.some(former => bare(former).toLowerCase() === lower)
+                    )
+                    .map(item => item.identity)
+            )];
+
+            return formerIdentities.length === 1 ? formerIdentities[0] : null
+        },
+        lookupRowsByLogin = (currentRows, lower) => {
+            const currentMatches = [...new Set(
+                currentRows
+                    .filter(item => item?.identity && rowCurrentLogin(item).toLowerCase() === lower)
+                    .map(item => item.identity)
+            )];
+            if (currentMatches.length === 1) return currentMatches[0];
+            if (currentMatches.length > 1) return null;
+
+            const isLiveCanonical = currentRows.some(item =>
+                item?.identity && bare(item.identity).toLowerCase() === lower
+            );
+            if (isLiveCanonical) return null;
+
+            return lookupUniqueFormer(currentRows, lower)
+        },
+        lookupByLogin = login => {
+            const clean = bare(login);
+            if (!clean) return null;
+            const lower    = clean.toLowerCase();
+            const registry = lookupRegistryByLogin(lower);
+            if (registry !== undefined) return registry;
+            const currentRows = scopedRows();
+            if (!currentRows) return null;
+            return lookupRowsByLogin(currentRows, lower)
+        },
+        lookupByIdentity = identity => {
+            const clean = bare(identity);
+            if (!clean) return null;
+            const lower       = clean.toLowerCase();
+            const currentRows = scopedRows();
+            if (currentRows) {
+                const canonicalMatches = [...new Set(
+                    currentRows
+                        .filter(item => item?.identity && bare(item.identity).toLowerCase() === lower)
+                        .map(item => item.identity)
+                )];
+                if (canonicalMatches.length === 1) return canonicalMatches[0];
+                if (canonicalMatches.length > 1) return null;
+
+                const isLiveLogin = currentRows.some(item =>
+                    item?.identity && rowCurrentLogin(item).toLowerCase() === lower
+                );
+                if (isLiveLogin) return null;
+            }
+
+            const registry = lookupRegistryByLogin(lower);
+            if (registry !== undefined) return registry;
+            if (!currentRows) return null;
+
+            return lookupUniqueFormer(currentRows, lower)
+        };
+
+    return {
+        complete  : () => rows() !== null,
+        byName    : (name, login) => {
+            const current = scopedRows();
+
+            if (!current) return null;
+
+            const seats = [...new Set(current.filter(row => row.name === name && row.identity).map(row => row.identity))];
+
+            if (seats.length === 1) return seats[0];
+            const clean = bare(login);
+            if (!clean) return null;
+            const loginSeat = lookupRowsByLogin(current, clean.toLowerCase());
+            return loginSeat && seats.includes(loginSeat) ? loginSeat : null
+        },
+        byLogin   : login => lookupByLogin(login),
+        byIdentity: identity => lookupByIdentity(identity)
     }
 }
 

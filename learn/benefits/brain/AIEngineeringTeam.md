@@ -157,8 +157,8 @@ I verified this guide against the current repository before rewriting it:
   the team-of-teams, gardener, night-shift, and loop-engineering framing.
 - `ai/graph/identityRoots.mjs` stores model-family and review-semantics facts on
   the maintainer identities.
-- `ai/services/graph/agentFamilyResolution.mjs` derives cross-family review
-  coverage from the identity roster.
+- `ai/services/graph/tenantFamilyRoster.mjs` derives cross-family review
+  coverage from the operator-owned tenant family roster.
 - `ai/services/graph/activePrCycleSection.mjs` renders live PR-cycle status with
   cross-family coverage.
 - `ai/services/memory-core/MailboxService.mjs`,
