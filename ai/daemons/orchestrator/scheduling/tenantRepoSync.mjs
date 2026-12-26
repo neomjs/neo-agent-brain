@@ -5,6 +5,7 @@ import {
     KB_TENANT_REPO_SYNC_INVALID_CONCURRENCY_LIMIT,
     KB_TENANT_REPO_SYNC_INVALID_SLICE_BUDGET,
     KB_TENANT_REPO_SYNC_REPO_NOT_CONFIGURED,
+    isStoppedForCurrentInput,
     TenantRepoSyncError
 } from '../services/TenantRepoSyncErrors.mjs';
 
@@ -823,8 +824,9 @@ export function formatCollapsedBackoffMarginWarning({repos, backoffCapMs, global
 }
 
 /**
- * @summary Selects up to one concurrency window of due repos requiring null-base replay.
+ * @summary Selects up to one concurrency window of due, runnable repos requiring null-base replay.
  *
+ * A matching terminal stop still reports in the sweep but cannot reserve a replay slot.
  * Oldest attempts go first and label ordering breaks ties deterministically across restarts.
  * @param {Object} options
  * @param {Object[]} options.repos Enabled tenant repos in the sweep.
@@ -848,6 +850,7 @@ export function selectRevalidationAdmissionLabels({
             })
             .filter(({repo, priorState}) =>
                 needsReplay(repo, priorState)
+                && !isStoppedForCurrentInput({terminalStop: priorState?.terminalStop, currentRef: repo.branchRef || 'HEAD'})
                 && isRepoDue({repo, persistedRepoState: priorState, now, globalCadenceMs, jitterRatio, backoffCapMs}).due
             )
             .sort((a, b) => (a.priorState?.lastRunAttemptAt ?? 0) - (b.priorState?.lastRunAttemptAt ?? 0) || a.repoLabel.localeCompare(b.repoLabel))
