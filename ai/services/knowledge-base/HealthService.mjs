@@ -4,8 +4,11 @@ import aiConfig                            from '../../mcp/server/knowledge-base
 import Base                                from 'neo.mjs/src/core/Base.mjs';
 import ChromaManager                       from './ChromaManager.mjs';
 import DatabaseLifecycleService            from './DatabaseLifecycleService.mjs';
-import {createBoundedRetryGate}            from '../shared/boundedRetryGate.mjs';
-import {buildEmbeddingProbeBlock}          from '../shared/embeddingProbe.mjs';
+import {
+    createEmbeddingProbeProducer,
+    formatEmbeddingProbeFailureDetail,
+    runAttributedEmbeddingProbe
+}                                            from '../shared/embeddingProbe.mjs';
 import {readDeployedRevision}              from '../shared/deployedRevision.mjs';
 import {createCachedRuntimeRevisionReader} from '../shared/runtimeRevisionSkew.mjs';
 import logger                              from '../../mcp/server/knowledge-base/logger.mjs';
@@ -64,25 +67,15 @@ export async function buildKnowledgeBaseEmbeddingProbeBlock({
     now       = Date.now,
     timeoutMs = aiConfig.healthcheck.embeddingProbeTimeoutMs
 } = {}) {
-    const probe = embedText || (async (text, explicitProvider, options) => {
-        const {default: TextEmbeddingService} = await import('../memory-core/TextEmbeddingService.mjs');
-        return TextEmbeddingService.embedText(text, explicitProvider, options);
-    });
-
-    const attributedProbe = (text, explicitProvider, options) => probe(text, explicitProvider, {
-        ...options,
-        operationStage          : 'embedding-canary',
+    return runAttributedEmbeddingProbe({
+        cfg, input, now, timeoutMs,
+        embedText: embedText || (async (text, explicitProvider, options) => {
+            const {default: TextEmbeddingService} = await import('../memory-core/TextEmbeddingService.mjs');
+            return TextEmbeddingService.embedText(text, explicitProvider, options);
+        }),
+        operationLabel          : 'Knowledge Base embedding probe',
         providerActivityRecorder: KBRecorderService,
         service                 : 'knowledge-base'
-    });
-
-    return buildEmbeddingProbeBlock({
-        cfg,
-        embedText     : attributedProbe,
-        input,
-        now,
-        operationLabel: 'Knowledge Base embedding probe',
-        timeoutMs
     });
 }
 
@@ -152,12 +145,25 @@ class HealthService extends Base {
     #healthCheckPromise = null;
 
     /**
-     * Lifecycle-owned embedding probe producer. Health reads only inspect its gate snapshot;
-     * they never schedule or execute provider work.
-     * @member {Object|null} #embeddingProbeProducer
+     * Lifecycle-owned embedding probe producer (`createEmbeddingProbeProducer`).
+     * Health reads only inspect its state; they never schedule or execute provider work.
+     * @member {Object} #embeddingProbeProducer
      * @private
      */
-    #embeddingProbeProducer = null;
+    #embeddingProbeProducer = createEmbeddingProbeProducer({
+        wrapRun: async (fn, ctx) => {
+            try {
+                return await fn(ctx);
+            } catch {
+                return {
+                    status             : 'failed',
+                    error              : 'probe-could-not-run:EMBEDDING_PROBE_EXECUTION_ERROR',
+                    errorClassification: 'probe-could-not-run',
+                    errorCode          : 'EMBEDDING_PROBE_EXECUTION_ERROR'
+                };
+            }
+        }
+    });
 
     /**
      * Duration (in milliseconds) for which cached HEALTHY results remain valid.
@@ -368,25 +374,18 @@ class HealthService extends Base {
      * @private
      */
     #applyEmbeddingProbe(payload) {
-        const probe = this.#getEmbeddingProbe();
+        const probe    = this.#embeddingProbeProducer.readState(),
+              prefix   = 'Knowledge Base embedding probe',
+              features = {...payload.features};
 
-        let details = (payload.details || [])
-            .filter(detail => !detail.startsWith('Knowledge Base embedding probe'));
-        let status = payload.status;
-
-        const features = {...payload.features};
+        let details = (payload.details || []).filter(detail => !detail.startsWith(prefix)),
+            status  = payload.status;
 
         if (probe.status === 'healthy') {
             features.embedding = true;
 
-            // A slow-but-running loop is REPORTED without degrading. Returning `healthy` and dropping
-            // the signal here would trade a false `stale` for silence, which is the other half of the
-            // same defect: the reason this was mistaken for a dead loop is that nothing said "slow".
             if (probe.slow) {
-                details = [
-                    ...details.filter(detail => !detail.startsWith('Knowledge Base embedding probe')),
-                    `Knowledge Base embedding probe slow: ${probe.slow}`
-                ];
+                details.push(`${prefix} slow: an attempt has been in flight ${Math.round(probe.inFlightMs / 1000)}s (issued budget ${probe.issuedTimeoutMs}ms, last healthy vector ${Math.round(probe.ageMs / 1000)}s old) — the loop is running SLOWLY, not stopped`);
             }
 
             return {...payload, features, details};
@@ -397,119 +396,34 @@ class HealthService extends Base {
         details            = details.filter(detail => detail !== 'All features are operational');
 
         if (probe.status === 'failed' || probe.status === 'terminal') {
-            if (probe.stopReason) {
-                details.push(`Knowledge Base embedding probe failed: ${probe.error} (${probe.stopReason}; deadline ${probe.timeoutMs}ms)`);
-            } else if (probe.nextAttemptAt) {
-                details.push(`Knowledge Base embedding probe failed: ${probe.error} — backing off ${probe.backoffMs}ms (streak ${probe.failureStreak}, deadline ${probe.timeoutMs}ms)`);
-            } else {
-                details.push(`Knowledge Base embedding probe failed: ${probe.error} (deadline ${probe.timeoutMs}ms)`);
-            }
+            details.push(formatEmbeddingProbeFailureDetail(
+                prefix,
+                {...probe, error: probe.error || 'unknown embedding-provider error'},
+                {includeDeadline: true}
+            ));
         } else if (probe.status === 'stale') {
-            details.push(`Knowledge Base embedding probe ${probe.reason}`);
+            details.push(`${prefix} ${probe.stuck === 'budget-exceeded'
+                ? `has an attempt STUCK in flight ${Math.round(probe.inFlightMs / 1000)}s, past the ${probe.issuedTimeoutMs}ms budget it was ISSUED under — the deadline did not fire`
+                : probe.stuck === 'unobservable'
+                    ? 'has an active flight whose issued basis is unobservable — treating as stuck'
+                    : `is stale: last healthy vector is ${Math.round(probe.ageMs / 1000)}s old (cadence ${probe.cadenceMs}ms, deadline ${probe.timeoutMs}ms, no attempt in flight)`}`);
         } else {
-            details.push(`Knowledge Base embedding probe ${probe.status}: ${probe.reason}`);
+            const reason = probe.status === 'unavailable'
+                ? `producer not started — no embedding observation exists (configured deadline ${aiConfig.healthcheck.embeddingProbeTimeoutMs}ms)`
+                : probe.status === 'disabled'
+                    ? `producer intentionally disabled — no embedding observation exists (deadline ${probe.timeoutMs}ms)`
+                    : `${probe.inFlight ? 'first run in flight' : 'no result yet'} (deadline ${probe.timeoutMs}ms)`;
+            details.push(`${prefix} ${probe.status}: ${reason}`);
         }
 
         return {...payload, status, features, details};
     }
 
     /**
-     * @summary Reads the embedding producer's current gate snapshot without causing provider work.
-     *
-     * A healthy observation becomes stale after three times the larger of cadence and healthy TTL;
-     * intentional failure backoff is not staleness. Every settled non-healthy result follows the
-     * bounded gate's single failure predicate and carries its retry receipt outward.
-     *
-     * @returns {Object} Current probe truth.
-     * @private
-     */
-    #getEmbeddingProbe() {
-        const producer = this.#embeddingProbeProducer;
-
-        if (!producer) {
-            return {
-                status: 'unavailable',
-                reason: `producer not started — no embedding observation exists (configured deadline ${aiConfig.healthcheck.embeddingProbeTimeoutMs}ms)`
-            };
-        }
-
-        if (producer.disabled) {
-            return {
-                status: 'disabled',
-                reason: `producer intentionally disabled — no embedding observation exists (deadline ${producer.timeoutMs}ms)`
-            };
-        }
-
-        const snapshot = producer.gate.snapshot();
-
-        if (snapshot.status === 'healthy') {
-            const staleAfter = 3 * Math.max(producer.cadenceMs, producer.healthyTtlMs),
-                  age        = producer.clock() - snapshot.cached.checkedAt;
-
-            if (age > staleAfter) {
-                // An ACTIVE flight is the loop running, so it cannot also be evidence the loop is
-                // gone — and this guard aged the cache without ever asking. Slowness is reported as
-                // slowness; a loop with NOTHING in flight still reports stale, because a dead loop is
-                // a real condition and this must not become the way to hide it.
-                // Bounded by the flight's own age: a flight that never settles would otherwise
-                // suppress this guard forever, trading a false `stale` for a permanent false
-                // `healthy`. Past its issued budget the attempt's own deadline failed to fire.
-                const attempt    = producer.activeAttempt,
-                      inFlightMs = attempt ? Math.max(0, producer.clock() - attempt.startedAt) : null;
-
-                if (snapshot.inFlight && attempt && inFlightMs <= attempt.timeoutMs) {
-                    return {
-                        status: 'healthy',
-                        slow  : `an attempt has been in flight ${Math.round(inFlightMs / 1000)}s (issued budget ${attempt.timeoutMs}ms, last healthy vector ${Math.round(age / 1000)}s old) — the loop is running SLOWLY, not stopped`
-                    };
-                }
-
-                if (snapshot.inFlight) {
-                    return {
-                        status: 'stale',
-                        reason: attempt
-                            ? `has an attempt STUCK in flight ${Math.round(inFlightMs / 1000)}s, past the ${attempt.timeoutMs}ms budget it was ISSUED under — the deadline did not fire`
-                            : 'has an active flight whose issued basis is unobservable — treating as stuck'
-                    };
-                }
-
-                return {
-                    status: 'stale',
-                    reason: `is stale: last healthy vector is ${Math.round(age / 1000)}s old (cadence ${producer.cadenceMs}ms, deadline ${producer.timeoutMs}ms, no attempt in flight)`
-                };
-            }
-
-            return {status: 'healthy'};
-        }
-
-        if (snapshot.cached) {
-            return {
-                status       : snapshot.terminal ? 'terminal' : 'failed',
-                error        : snapshot.cached.result?.error || 'unknown embedding-provider error',
-                failureStreak: snapshot.failureStreak,
-                backoffMs    : snapshot.backoffMs,
-                nextAttemptAt: snapshot.nextAttemptAt,
-                stopReason   : snapshot.stopReason,
-                timeoutMs    : producer.timeoutMs
-            };
-        }
-
-        return {
-            status: 'pending',
-            reason: `${snapshot.inFlight ? 'first run in flight' : 'no result yet'} (deadline ${producer.timeoutMs}ms)`
-        };
-    }
-
-    /**
      * @summary Starts or re-arms the lifecycle-owned Knowledge Base embedding probe producer.
      *
-     * Scheduling belongs here, never in `healthcheck()`. The first attempt runs immediately and is
-     * returned so server boot can await observed truth before its first public health verdict.
-     * Re-arms preserve the same bounded gate, so an in-flight attempt is joined and failure backoff
-     * survives a scheduler restart. Epoch fencing keeps queued callbacks from an older arm inert.
-     * An attempt-body throw becomes a fixed `probe-could-not-run` receipt at this consumer boundary;
-     * provider deadlines already return `consumer-probe-timeout`. The gate therefore owns cadence
-     * and backoff while the probe owns the public failure meaning.
+     * Delegates scheduling, epoch fencing, handle pairing, and preserve-vs-refresh re-arming to
+     * {@link createEmbeddingProbeProducer} while keeping config resolution inline at the use site.
      *
      * @param {Object}   [options]
      * @param {Number}   [options.cadenceMs=60000] Producer attempt cadence.
@@ -524,114 +438,24 @@ class HealthService extends Base {
      * @param {Function} [options.clock] Injectable time source.
      * @returns {Promise<Object>|null} First gate-annotated observation, or `null` when disabled.
      */
-    startEmbeddingProbe(options = {}) {
-        const {
-            cadenceMs       = aiConfig.healthcheck.embeddingProbeCadenceMs,
-            timeoutMs       = aiConfig.healthcheck.embeddingProbeTimeoutMs,
-            healthyTtlMs    = aiConfig.healthcheck.embeddingProbeHealthyTtlMs,
-            failureTtlMs    = aiConfig.healthcheck.embeddingProbeFailureTtlMs,
-            failureTtlMaxMs = aiConfig.healthcheck.embeddingProbeFailureTtlMaxMs,
-            runProbe,
-            keyFor,
-            scheduler,
-            clearSchedule,
-            clock
-        } = options;
+    startEmbeddingProbe({
+        cadenceMs       = aiConfig.healthcheck.embeddingProbeCadenceMs,
+        timeoutMs       = aiConfig.healthcheck.embeddingProbeTimeoutMs,
+        healthyTtlMs    = aiConfig.healthcheck.embeddingProbeHealthyTtlMs,
+        failureTtlMs    = aiConfig.healthcheck.embeddingProbeFailureTtlMs,
+        failureTtlMaxMs = aiConfig.healthcheck.embeddingProbeFailureTtlMaxMs,
+        runProbe,
+        ...rest
+    } = {}) {
+        const started = this.#embeddingProbeProducer.start({
+            cadenceMs, timeoutMs, healthyTtlMs, failureTtlMs, failureTtlMaxMs,
+            ...rest,
+            runAttempt       : runProbe,
+            defaultRunAttempt: ({timeoutMs: attemptTimeoutMs}) => buildKnowledgeBaseEmbeddingProbeBlock({timeoutMs: attemptTimeoutMs}),
+            defaultKeyFor    : () => `${aiConfig.embeddingProvider}:${aiConfig.vectorDimension}`
+        });
 
-        let producer = this.#embeddingProbeProducer;
-
-        if (!(cadenceMs > 0)) {
-            if (producer) {
-                producer.disabled = true;
-                this.stopEmbeddingProbe();
-            }
-
-            return null;
-        }
-
-        const schedule   = scheduler     ?? producer?.schedule      ?? ((fn, ms) => setInterval(fn, ms)),
-              unschedule = clearSchedule ?? producer?.clearSchedule ?? (handle => clearInterval(handle));
-
-        if (producer?.timer !== null && producer?.timer !== undefined) {
-            producer.clearSchedule(producer.timer);
-            producer.timer = null;
-        }
-
-        if (!producer) {
-            producer = this.#embeddingProbeProducer = {
-                epoch: 0,
-                gate : createBoundedRetryGate({
-                    // Captures the attempt's ISSUED basis. `producer.timeoutMs` is mutable and every
-                    // re-arm overwrites it while this gate and any in-flight attempt are preserved, so
-                    // judging a live flight against the CURRENT config compares it to a deadline it
-                    // was never issued under.
-                    run: async context => {
-                        producer.activeAttempt = {startedAt: producer.clock(), timeoutMs: producer.timeoutMs};
-
-                        try {
-                            return await producer.runProbe(context);
-                        } catch {
-                            return {
-                                status             : 'failed',
-                                error              : 'probe-could-not-run:EMBEDDING_PROBE_EXECUTION_ERROR',
-                                errorClassification: 'probe-could-not-run',
-                                errorCode          : 'EMBEDDING_PROBE_EXECUTION_ERROR'
-                            };
-                        } finally {
-                            producer.activeAttempt = null;
-                        }
-                    },
-                    failureTtlMs,
-                    failureTtlMaxMs,
-                    now: () => producer.clock()
-                }),
-                schedule,
-                clearSchedule: unschedule,
-                clock        : clock ?? Date.now,
-                keyFor       : keyFor ?? (() => `${aiConfig.embeddingProvider}:${aiConfig.vectorDimension}`),
-                runProbe     : runProbe ?? (() => buildKnowledgeBaseEmbeddingProbeBlock({timeoutMs: producer.timeoutMs})),
-                // The in-flight attempt's own basis: `{startedAt, timeoutMs}` as issued. Null between
-                // attempts. Never read from the mutable arm fields — see the `run` wrapper above.
-                activeAttempt: null,
-                disabled     : false,
-                stopped      : false,
-                timer        : null
-            };
-        } else {
-            if (clock) {
-                // Carry the in-flight attempt's ELAPSED time across the swap; `startedAt` is only
-                // meaningful in the clock that produced it.
-                if (producer.activeAttempt) {
-                    const elapsedMs = Math.max(0, producer.clock() - producer.activeAttempt.startedAt);
-
-                    producer.activeAttempt.startedAt = clock() - elapsedMs;
-                }
-
-                producer.clock = clock;
-            }
-
-            if (keyFor)   producer.keyFor   = keyFor;
-            if (runProbe) producer.runProbe = runProbe;
-
-            producer.schedule      = schedule;
-            producer.clearSchedule = unschedule;
-        }
-
-        producer.cadenceMs    = cadenceMs;
-        producer.disabled     = false;
-        producer.healthyTtlMs = healthyTtlMs;
-        producer.stopped      = false;
-        producer.timeoutMs    = timeoutMs;
-
-        const epoch = ++producer.epoch;
-
-        producer.timer = producer.schedule(() => {
-            if (producer.epoch === epoch && !producer.stopped) {
-                return producer.gate.tick({key: producer.keyFor()});
-            }
-        }, cadenceMs);
-
-        return producer.gate.tick({key: producer.keyFor()});
+        return started ? started.firstTick : null;
     }
 
     /**
@@ -639,17 +463,7 @@ class HealthService extends Base {
      * @returns {void}
      */
     stopEmbeddingProbe() {
-        const producer = this.#embeddingProbeProducer;
-
-        if (producer) {
-            producer.epoch++;
-            producer.stopped = true;
-
-            if (producer.timer !== null && producer.timer !== undefined) {
-                producer.clearSchedule(producer.timer);
-                producer.timer = null;
-            }
-        }
+        this.#embeddingProbeProducer.stop();
     }
 
     /**
@@ -657,8 +471,7 @@ class HealthService extends Base {
      * @returns {void}
      */
     clearEmbeddingProbeProducer() {
-        this.stopEmbeddingProbe();
-        this.#embeddingProbeProducer = null;
+        this.#embeddingProbeProducer.clear();
     }
 
     /**

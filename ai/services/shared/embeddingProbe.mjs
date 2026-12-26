@@ -1,8 +1,11 @@
 /**
  * @module ai/services/shared/embeddingProbe
- * @summary Consumer-agnostic embedding probe with a caller-owned deadline and bounded public
- * failure receipts. Service-specific health producers own scheduling, retry policy, and config.
+ * @summary Consumer-agnostic embedding probe with a caller-owned deadline, bounded public
+ * failure receipts, and a lifecycle-owned retry-gated producer. Service-specific health
+ * surfaces own config resolution and outward payload formatting.
  */
+
+import {createBoundedRetryGate} from './boundedRetryGate.mjs';
 
 const EMBEDDING_PROBE_PUBLIC_REASON_MAX_LENGTH = 96;
 
@@ -298,4 +301,245 @@ export async function buildEmbeddingProbeBlock({
     } finally {
         clearTimeout(timeoutId);
     }
+}
+
+/**
+ * @summary Runs an embedding probe with standard `embedding-canary` provider-activity attribution.
+ * @param {Object} options
+ * @param {Object} options.cfg Provider config carrying `embeddingProvider` and `vectorDimension`.
+ * @param {Function} options.embedText Explicit embedding call seam.
+ * @param {String} options.input Probe text.
+ * @param {Function} [options.now=Date.now] Time source for deterministic tests.
+ * @param {Number} options.timeoutMs Max time to wait for the provider.
+ * @param {String} options.operationLabel Bounded diagnostic label.
+ * @param {Object} options.providerActivityRecorder Service-specific activity recorder.
+ * @param {String} options.service Owning service identifier.
+ * @returns {Promise<Object>} Health-safe embedding observation.
+ */
+export function runAttributedEmbeddingProbe({
+    cfg, embedText, input, now = Date.now, timeoutMs, operationLabel, providerActivityRecorder, service
+} = {}) {
+    return buildEmbeddingProbeBlock({
+        cfg, input, now, operationLabel, timeoutMs,
+        embedText: typeof embedText === 'function'
+            ? (text, explicitProvider, options) => embedText(text, explicitProvider, {
+                ...options,
+                operationStage: 'embedding-canary',
+                providerActivityRecorder,
+                service
+            })
+            : embedText
+    });
+}
+
+/**
+ * @summary Formats a failed or terminal embedding-probe detail line with optional deadline context.
+ * @param {String} prefix Service-specific detail prefix.
+ * @param {Object} probe Failed or terminal probe state.
+ * @param {Object} [options]
+ * @param {Boolean} [options.includeDeadline=false] Include the configured `timeoutMs` deadline suffix.
+ * @returns {String}
+ */
+export function formatEmbeddingProbeFailureDetail(prefix, probe, {includeDeadline = false} = {}) {
+    if (probe.stopReason) {
+        return `${prefix} failed: ${probe.error} (${probe.stopReason}${includeDeadline ? `; deadline ${probe.timeoutMs}ms` : ''})`;
+    }
+
+    if (probe.nextAttemptAt) {
+        return `${prefix} failed: ${probe.error} — backing off ${probe.backoffMs}ms (streak ${probe.failureStreak}${includeDeadline ? `, deadline ${probe.timeoutMs}ms` : ''})`;
+    }
+
+    return `${prefix} failed: ${probe.error}${includeDeadline ? ` (deadline ${probe.timeoutMs}ms)` : ''}`;
+}
+
+/**
+ * @summary Clears a scheduled producer timer handle using its paired `clearSchedule` callback.
+ * @param {Object|null} producer
+ */
+function clearProducerTimer(producer) {
+    if (producer?.timer !== null && producer?.timer !== undefined) {
+        producer.clearSchedule(producer.timer);
+        producer.timer = null;
+    }
+}
+
+/**
+ * @summary Creates a lifecycle-owned, epoch-fenced embedding-probe producer backed by a bounded retry gate.
+ * @param {Object} [options]
+ * @param {Function} [options.wrapRun] Optional wrapper `(fn, ctx) => Promise<Object>` around each attempt.
+ * @returns {{start: Function, stop: Function, clear: Function, runNow: Function, readState: Function}}
+ */
+export function createEmbeddingProbeProducer({wrapRun = (fn, ctx) => fn(ctx)} = {}) {
+    let producer = null;
+
+    function stop() {
+        if (producer) {
+            producer.epoch++;
+            producer.stopped = true;
+            clearProducerTimer(producer);
+        }
+    }
+
+    function clear() {
+        stop();
+        producer = null;
+    }
+
+    function start({
+        cadenceMs, timeoutMs, healthyTtlMs, failureTtlMs, failureTtlMaxMs,
+        runAttempt, defaultRunAttempt, keyFor, defaultKeyFor, scheduler, clearSchedule, clock
+    } = {}) {
+        if (!(cadenceMs > 0)) {
+            if (producer) {
+                producer.disabled = true;
+                stop();
+            }
+
+            return null;
+        }
+
+        const schedule   = scheduler     ?? producer?.schedule      ?? ((fn, ms) => setInterval(fn, ms)),
+              unschedule = clearSchedule ?? producer?.clearSchedule ?? (handle => clearInterval(handle));
+
+        clearProducerTimer(producer);
+
+        let current = producer;
+
+        if (!current) {
+            const created = {
+                epoch: 0,
+                gate : createBoundedRetryGate({
+                    run: async ctx => {
+                        created.activeAttempt = {startedAt: created.clock(), timeoutMs: created.timeoutMs};
+
+                        try {
+                            return await wrapRun(created.runAttempt, ctx);
+                        } finally {
+                            created.activeAttempt = null;
+                        }
+                    },
+                    failureTtlMs,
+                    failureTtlMaxMs,
+                    now: () => created.clock()
+                }),
+                schedule,
+                clearSchedule: unschedule,
+                clock        : clock ?? Date.now,
+                keyFor       : keyFor ?? defaultKeyFor,
+                runAttempt   : runAttempt ?? (ctx => defaultRunAttempt({timeoutMs: created.timeoutMs, ...ctx})),
+                activeAttempt: null,
+                disabled     : false,
+                stopped      : false,
+                timer        : null
+            };
+
+            current = producer = created;
+        } else {
+            if (clock) {
+                if (current.activeAttempt) {
+                    const elapsedMs = Math.max(0, current.clock() - current.activeAttempt.startedAt);
+                    current.activeAttempt.startedAt = clock() - elapsedMs;
+                }
+
+                current.clock = clock;
+            }
+
+            if (keyFor)     current.keyFor     = keyFor;
+            if (runAttempt) current.runAttempt = runAttempt;
+
+            current.schedule      = schedule;
+            current.clearSchedule = unschedule;
+        }
+
+        Object.assign(current, {cadenceMs, disabled: false, healthyTtlMs, stopped: false, timeoutMs});
+
+        const epoch = ++current.epoch;
+
+        current.timer = current.schedule(() => {
+            if (current.epoch === epoch && !current.stopped) {
+                return current.gate.tick({key: current.keyFor()});
+            }
+        }, cadenceMs);
+
+        const firstTick = current.gate.tick({key: current.keyFor()});
+
+        return {producer: current, firstTick};
+    }
+
+    function runNow(fallbackRun) {
+        if (producer) {
+            return producer.gate.runNow({key: producer.keyFor()});
+        }
+
+        return fallbackRun();
+    }
+
+    function readState() {
+        if (!producer) {
+            return {status: 'unavailable'};
+        }
+
+        if (producer.disabled) {
+            return {status: 'disabled', timeoutMs: producer.timeoutMs};
+        }
+
+        const snapshot = producer.gate.snapshot();
+
+        if (snapshot.status === 'healthy') {
+            const staleAfter = 3 * Math.max(producer.cadenceMs, producer.healthyTtlMs),
+                  now        = producer.clock(),
+                  ageMs      = now - snapshot.cached.checkedAt;
+
+            if (ageMs > staleAfter) {
+                const attempt    = producer.activeAttempt,
+                      inFlightMs = attempt ? Math.max(0, now - attempt.startedAt) : null;
+
+                if (snapshot.inFlight && attempt && inFlightMs <= attempt.timeoutMs) {
+                    return {
+                        status         : 'healthy',
+                        slow           : true,
+                        ageMs,
+                        inFlightMs,
+                        issuedTimeoutMs: attempt.timeoutMs
+                    };
+                }
+
+                if (snapshot.inFlight) {
+                    return attempt
+                        ? {status: 'stale', stuck: 'budget-exceeded', ageMs, inFlightMs, issuedTimeoutMs: attempt.timeoutMs}
+                        : {status: 'stale', stuck: 'unobservable', ageMs};
+                }
+
+                return {
+                    status   : 'stale',
+                    stuck    : null,
+                    ageMs,
+                    cadenceMs: producer.cadenceMs,
+                    timeoutMs: producer.timeoutMs
+                };
+            }
+
+            return {status: 'healthy', slow: false};
+        }
+
+        if (snapshot.cached) {
+            return {
+                status       : snapshot.terminal ? 'terminal' : 'failed',
+                error        : snapshot.cached.result?.error || null,
+                failureStreak: snapshot.failureStreak,
+                backoffMs    : snapshot.backoffMs,
+                nextAttemptAt: snapshot.nextAttemptAt,
+                stopReason   : snapshot.stopReason,
+                timeoutMs    : producer.timeoutMs
+            };
+        }
+
+        return {
+            status   : 'pending',
+            inFlight : snapshot.inFlight,
+            timeoutMs: producer.timeoutMs
+        };
+    }
+
+    return {start, stop, clear, runNow, readState};
 }

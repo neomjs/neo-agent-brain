@@ -14,10 +14,11 @@ import StorageRouter                       from './managers/StorageRouter.mjs';
 import ChromaLifecycleService              from './lifecycle/ChromaLifecycleService.mjs';
 import logger                              from '../../mcp/server/memory-core/logger.mjs';
 import {readGateState}                     from '../../scripts/lifecycle/wakeSafetyGate.mjs';
-import {createBoundedRetryGate}            from '../shared/boundedRetryGate.mjs';
 import {
-    buildEmbeddingProbeBlock,
-    createEmbeddingProbeTimeoutError
+    createEmbeddingProbeProducer,
+    createEmbeddingProbeTimeoutError,
+    formatEmbeddingProbeFailureDetail,
+    runAttributedEmbeddingProbe
 }                               from '../shared/embeddingProbe.mjs';
 import RequestContextService, {
     SHARED_USER_ID,
@@ -237,25 +238,15 @@ export async function buildEmbeddingWriteCanaryBlock({
     now       = Date.now,
     timeoutMs = aiConfig.healthcheck.embeddingWriteCanaryTimeoutMs
 } = {}) {
-    const probe = embedText || (async (text, explicitProvider, options) => {
-        const {default: TextEmbeddingService} = await import('./TextEmbeddingService.mjs');
-        return TextEmbeddingService.embedText(text, explicitProvider, options);
-    });
-
-    const attributedProbe = (text, explicitProvider, options) => probe(text, explicitProvider, {
-        ...options,
-        operationStage          : 'embedding-canary',
+    return runAttributedEmbeddingProbe({
+        cfg, input, now, timeoutMs,
+        embedText: embedText || (async (text, explicitProvider, options) => {
+            const {default: TextEmbeddingService} = await import('./TextEmbeddingService.mjs');
+            return TextEmbeddingService.embedText(text, explicitProvider, options);
+        }),
+        operationLabel          : 'Embedding write canary',
         providerActivityRecorder: MemoryCoreRecorderService,
         service                 : 'memory-core'
-    });
-
-    return buildEmbeddingProbeBlock({
-        cfg,
-        embedText     : attributedProbe,
-        input,
-        now,
-        operationLabel: 'Embedding write canary',
-        timeoutMs
     });
 }
 
@@ -1174,24 +1165,15 @@ class HealthService extends Base {
     #cacheDuration = 5 * 60 * 1000;
 
     /**
-     * The lifecycle-owned embedding write-canary producer: `{gate, timer, stopped, cadenceMs,
-     * healthyTtlMs, runCanary, keyFor, clock, clearSchedule}`. Created and armed ONLY by
-     * `startEmbeddingWriteCanary()` (the MC server boot); disarmed by `stopEmbeddingWriteCanary()`
-     * (wired to process exit). Liveness reads never create, start, or run it — they project the
-     * gate's current truth, so a liveness probe issues no embedding request.
-     *
-     * This supersedes the retired "cache only healthy canaries so degraded probes still retry
-     * immediately" asymmetry: under provider saturation that policy retried the canary at probe
-     * frequency and made the liveness probe itself the load it was meant to spare. Retry now
-     * lives in the gate's failure backoff; probes are pure readers.
-     *
-     * The gate survives stop/start: a restart re-arms the scheduler on the SAME gate, so a
-     * stop-while-active restart joins (never overlaps) the unresolved flight — `maxActive=1`
-     * across restarts by construction.
-     * @member {Object|null} #embeddingWriteCanaryProducer
+     * Lifecycle-owned embedding write-canary producer (`createEmbeddingProbeProducer`).
+     * Armed ONLY by `startEmbeddingWriteCanary()` and disarmed by `stopEmbeddingWriteCanary()`;
+     * liveness reads project pure state without issuing embedding requests.
+     * @member {Object} #embeddingWriteCanaryProducer
      * @private
      */
-    #embeddingWriteCanaryProducer = null;
+    #embeddingWriteCanaryProducer = createEmbeddingProbeProducer({
+        wrapRun: (fn, ctx) => MemoryCoreRecorderService.trackJob('embedding-write-canary', () => fn(ctx))
+    });
 
     /**
      * The status from the previous health check, used to detect state transitions
@@ -1684,15 +1666,18 @@ class HealthService extends Base {
      * @private
      */
     #applyEmbeddingWriteCanary(payload) {
-        const canary      = this.#getEmbeddingWriteCanary(),
-              hadCanary   = payload.details?.some(detail => detail.startsWith('Embedding write canary')),
-              baseDetails = () => (payload.details || []).filter(detail => !detail.startsWith('Embedding write canary'));
+        const canary      = this.#embeddingWriteCanaryProducer.readState(),
+              prefix      = 'Embedding write canary',
+              hadCanary   = payload.details?.some(detail => detail.startsWith(prefix)),
+              baseDetails = () => (payload.details || []).filter(detail => !detail.startsWith(prefix));
 
         if (canary.status === 'healthy') {
             if (!canary.slow && !hadCanary) return payload;
             const details = baseDetails();
             // Report slowness without degrading status so healthy planes do not trigger container restarts.
-            if (canary.slow) details.push(`Embedding write canary slow: ${canary.slow}`);
+            if (canary.slow) {
+                details.push(`${prefix} slow: an attempt has been in flight ${Math.round(canary.inFlightMs / 1000)}s (issued budget ${canary.issuedTimeoutMs}ms, last healthy result ${Math.round(canary.ageMs / 1000)}s old) — the loop is running SLOWLY, not stopped`);
+            }
             return {...payload, details};
         }
 
@@ -1704,143 +1689,37 @@ class HealthService extends Base {
             details = details.filter(detail => detail !== 'All features are operational');
             details.push(
                 canary.status === 'stale'
-                    ? `Embedding write canary ${canary.reason}`
-                    : canary.stopReason
-                        ? `Embedding write canary failed: ${canary.error} (${canary.stopReason})`
-                        : canary.nextAttemptAt
-                            ? `Embedding write canary failed: ${canary.error} — backing off ${canary.backoffMs}ms (streak ${canary.failureStreak})`
-                            : `Embedding write canary failed: ${canary.error}`
+                    ? `${prefix} ${canary.stuck === 'budget-exceeded'
+                        ? `attempt STUCK in flight ${Math.round(canary.inFlightMs / 1000)}s, past the ${canary.issuedTimeoutMs}ms budget it was ISSUED under — the deadline did not fire`
+                        : canary.stuck === 'unobservable'
+                            ? 'a flight is active but its issued basis is unobservable — treating as stuck'
+                            : `loop not running (last healthy result ${Math.round(canary.ageMs / 1000)}s old, cadence ${canary.cadenceMs}ms, no attempt in flight)`}`
+                    : formatEmbeddingProbeFailureDetail(prefix, {...canary, error: canary.error || 'unknown error'})
             );
         } else {
-            details.push(`Embedding write canary ${canary.status}: ${canary.reason}`);
+            const reason = canary.status === 'unavailable'
+                ? `producer not started (configured cadence ${aiConfig.healthcheck.embeddingWriteCanaryCadenceMs}ms) — scheduling is owned by the server boot`
+                : canary.status === 'disabled'
+                    ? 'producer intentionally disabled (cadence <= 0) — scheduling is off until a positive cadence re-arms it'
+                    : (canary.inFlight ? 'run in flight' : 'no result yet');
+            details.push(`${prefix} ${canary.status}: ${reason}`);
         }
 
         return {...payload, status, details};
     }
 
     /**
-     * @summary Pure read of the canary producer's current truth — never creates, starts, or runs it.
-     *
-     * Reader-purity is the liveness contract: a liveness probe issues NO embedding request.
-     * A never-started producer with a positive configured cadence reads as a named wiring gap
-     * (non-degrading), not as a failure — the server boot owns `startEmbeddingWriteCanary()`.
-     *
-     * The staleness guard covers the dead-loop class: a healthy result older than
-     * `3 · max(cadence, healthyTtl)` means the producer that should be refreshing it is gone.
-     * Failure backoff is intentional waiting, not staleness — it is never flagged by this guard.
-     *
-     * @returns {Object} `{status: 'healthy'|'failed'|'terminal'|'stale'|'pending'|'unavailable', …}`
-     * @private
-     */
-    #getEmbeddingWriteCanary() {
-        const producer = this.#embeddingWriteCanaryProducer;
-        if (!producer) {
-            return {
-                status: 'unavailable',
-                reason: `producer not started (configured cadence ${aiConfig.healthcheck.embeddingWriteCanaryCadenceMs}ms) — scheduling is owned by the server boot`
-            };
-        }
-
-        const snapshot = producer.gate.snapshot();
-        if (producer.disabled) {
-            return {
-                status: 'disabled',
-                reason: 'producer intentionally disabled (cadence <= 0) — scheduling is off until a positive cadence re-arms it'
-            };
-        }
-
-        if (snapshot.status === 'healthy') {
-            const staleAfter = 3 * Math.max(producer.cadenceMs, producer.healthyTtlMs),
-                  age        = producer.clock() - snapshot.cached.checkedAt;
-
-            if (age > staleAfter) {
-                const attempt    = producer.activeAttempt,
-                      inFlightMs = attempt ? Math.max(0, producer.clock() - attempt.startedAt) : null;
-
-                if (snapshot.inFlight && attempt && inFlightMs <= attempt.timeoutMs) {
-                    return {
-                        status: 'healthy',
-                        slow  : `an attempt has been in flight ${Math.round(inFlightMs / 1000)}s (issued budget ${attempt.timeoutMs}ms, last healthy result ${Math.round(age / 1000)}s old) — the loop is running SLOWLY, not stopped`
-                    };
-                }
-
-                if (snapshot.inFlight) {
-                    return {
-                        status: 'stale',
-                        reason: attempt
-                            ? `attempt STUCK in flight ${Math.round(inFlightMs / 1000)}s, past the ${attempt.timeoutMs}ms budget it was ISSUED under — the deadline did not fire`
-                            : 'a flight is active but its issued basis is unobservable — treating as stuck'
-                    };
-                }
-
-                return {
-                    status: 'stale',
-                    reason: `loop not running (last healthy result ${Math.round(age / 1000)}s old, cadence ${producer.cadenceMs}ms, no attempt in flight)`
-                };
-            }
-
-            return {status: 'healthy'};
-        }
-
-        if (snapshot.cached) {
-            return {
-                status       : snapshot.terminal ? 'terminal' : 'failed',
-                error        : snapshot.cached.result?.error || 'unknown error',
-                failureStreak: snapshot.failureStreak,
-                backoffMs    : snapshot.backoffMs,
-                nextAttemptAt: snapshot.nextAttemptAt,
-                stopReason   : snapshot.stopReason
-            };
-        }
-
-        return {status: 'pending', reason: snapshot.inFlight ? 'run in flight' : 'no result yet'};
-    }
-
-    /**
-     * @summary Clears a scheduled canary timer handle using its paired `clearSchedule` callback.
-     * @param {Object|null} producer
-     * @private
-     */
-    #clearCanaryTimer(producer) {
-        if (producer?.timer !== null && producer?.timer !== undefined) {
-            producer.clearSchedule(producer.timer);
-            producer.timer = null;
-        }
-    }
-
-    /**
      * @summary Starts (or re-arms) the lifecycle-owned embedding write-canary producer.
      *
-     * The ONLY place canary scheduling exists. The MC server boot calls this before its first
-     * healthcheck; liveness probes can never create, start, or run the producer. Start-after-stop
-     * re-arms the scheduler on the SAME gate (single-flight continuity): a stop-while-active
-     * restart joins the unresolved flight rather than launching beside it — `maxActive=1` across
-     * restarts by construction. One immediate demand fires on start so the first healthcheck has
-     * truth fast; single-flight makes that safe.
-     *
-     * The re-arm contract, explicitly:
-     * - **Epoch fencing:** every arm and every stop bumps the producer epoch; a scheduled callback
-     *   closes over its own epoch, so a callback queued before a stop/re-arm is inert forever —
-     *   it can never be revived by a later arm resetting `stopped`.
-     * - **Handle pairing:** a scheduled handle is always cleared by the `clearSchedule` that was
-     *   armed alongside it, never by a different arm's clearer.
-     * - **Preserve-vs-refresh:** collaborators (`runCanary`, `keyFor`, `scheduler`,
-     *   `clearSchedule`, `clock`) are PRESERVED from the previous arm when omitted and REPLACED
-     *   when provided. Config-resolved numerics (`cadenceMs`, `timeoutMs`, `healthyTtlMs`,
-     *   `failureTtlMs`, `failureTtlMaxMs`) always re-resolve from config at arm time; the gate's
-     *   backoff windows bind at first gate creation.
-     * - **Disable:** a non-positive `cadenceMs` synchronously disarms AND epoch-fences an
-     *   existing schedule before returning `null`.
-     *
-     * All collaborators are injectable seams (defaults read aiConfig at the use site) so specs
-     * inject scheduler/clock/runCanary instead of mutating shared config.
+     * Delegates scheduling, epoch fencing, handle pairing, and preserve-vs-refresh re-arming to
+     * {@link createEmbeddingProbeProducer} while keeping config resolution inline at the use site.
      *
      * @param {Object}   [options]
-     * @param {Number}   [options.cadenceMs=aiConfig.healthcheck.embeddingWriteCanaryCadenceMs] Producer attempt period; `<= 0` disables (disarms an existing schedule, returns null).
-     * @param {Number}   [options.timeoutMs=aiConfig.healthcheck.embeddingWriteCanaryTimeoutMs] Per-attempt provider deadline for the DEFAULT attempt body — re-resolved on every arm and read at call time; a provided `runCanary` is opaque and keeps its own bounds.
+     * @param {Number}   [options.cadenceMs=aiConfig.healthcheck.embeddingWriteCanaryCadenceMs] Producer attempt period; `<= 0` disables.
+     * @param {Number}   [options.timeoutMs=aiConfig.healthcheck.embeddingWriteCanaryTimeoutMs] Per-attempt provider deadline for the default body.
      * @param {Number}   [options.healthyTtlMs=aiConfig.healthcheck.embeddingWriteCanaryHealthyTtlMs] Staleness floor for the last healthy result.
-     * @param {Number}   [options.failureTtlMs=aiConfig.healthcheck.embeddingWriteCanaryFailureTtlMs] Base failure-backoff window (binds at first gate creation).
-     * @param {Number}   [options.failureTtlMaxMs=aiConfig.healthcheck.embeddingWriteCanaryFailureTtlMaxMs] Backoff ceiling (binds at first gate creation).
+     * @param {Number}   [options.failureTtlMs=aiConfig.healthcheck.embeddingWriteCanaryFailureTtlMs] Base failure-backoff window.
+     * @param {Number}   [options.failureTtlMaxMs=aiConfig.healthcheck.embeddingWriteCanaryFailureTtlMaxMs] Backoff ceiling.
      * @param {Function} [options.runCanary] Attempt body; preserved when omitted on re-arm.
      * @param {Function} [options.keyFor] Generation-key resolver; preserved when omitted on re-arm.
      * @param {Function} [options.scheduler] `(fn, ms) => handle`; preserved when omitted on re-arm.
@@ -1849,153 +1728,50 @@ class HealthService extends Base {
      * @returns {Object|null} The producer record, or `null` when disabled by cadence.
      * @protected
      */
-    startEmbeddingWriteCanary(options = {}) {
-        const {
-            cadenceMs       = aiConfig.healthcheck.embeddingWriteCanaryCadenceMs,
-            timeoutMs       = aiConfig.healthcheck.embeddingWriteCanaryTimeoutMs,
-            healthyTtlMs    = aiConfig.healthcheck.embeddingWriteCanaryHealthyTtlMs,
-            failureTtlMs    = aiConfig.healthcheck.embeddingWriteCanaryFailureTtlMs,
-            failureTtlMaxMs = aiConfig.healthcheck.embeddingWriteCanaryFailureTtlMaxMs,
-            runCanary,
-            keyFor,
-            scheduler,
-            clearSchedule,
-            clock
-        } = options;
+    startEmbeddingWriteCanary({
+        cadenceMs       = aiConfig.healthcheck.embeddingWriteCanaryCadenceMs,
+        timeoutMs       = aiConfig.healthcheck.embeddingWriteCanaryTimeoutMs,
+        healthyTtlMs    = aiConfig.healthcheck.embeddingWriteCanaryHealthyTtlMs,
+        failureTtlMs    = aiConfig.healthcheck.embeddingWriteCanaryFailureTtlMs,
+        failureTtlMaxMs = aiConfig.healthcheck.embeddingWriteCanaryFailureTtlMaxMs,
+        runCanary,
+        ...rest
+    } = {}) {
+        const started = this.#embeddingWriteCanaryProducer.start({
+            cadenceMs, timeoutMs, healthyTtlMs, failureTtlMs, failureTtlMaxMs,
+            ...rest,
+            runAttempt       : runCanary,
+            defaultRunAttempt: ({timeoutMs: attemptTimeoutMs}) => buildEmbeddingWriteCanaryBlock({timeoutMs: attemptTimeoutMs}),
+            defaultKeyFor    : () => `${aiConfig.embeddingProvider}:${aiConfig.vectorDimension}`
+        });
 
-        let producer = this.#embeddingWriteCanaryProducer;
-
-        if (!(cadenceMs > 0)) {
-            if (producer) {
-                producer.disabled = true;
-                this.stopEmbeddingWriteCanary();
-            }
-
-            return null;
-        }
-
-        // Collaborators are PRESERVED from the previous arm when omitted and REPLACED when
-        // provided — the explicit preserve-vs-refresh re-arm contract.
-        const schedule   = scheduler     ?? producer?.schedule      ?? ((fn, ms) => setInterval(fn, ms)),
-              unschedule = clearSchedule ?? producer?.clearSchedule ?? (handle => clearInterval(handle));
-
-        this.#clearCanaryTimer(producer);
-
-        if (!producer) {
-            producer = this.#embeddingWriteCanaryProducer = {
-                epoch: 0,
-                gate : createBoundedRetryGate({
-                    // Capture each attempt's issued start instant and timeout budget so re-arms never re-judge a live flight.
-                    run: async ctx => {
-                        producer.activeAttempt = {startedAt: producer.clock(), timeoutMs: producer.timeoutMs};
-
-                        try {
-                            return await MemoryCoreRecorderService.trackJob('embedding-write-canary', () => producer.runCanary(ctx));
-                        } finally {
-                            producer.activeAttempt = null;
-                        }
-                    },
-                    failureTtlMs,
-                    failureTtlMaxMs,
-                    now: () => producer.clock()
-                }),
-                clearSchedule: unschedule,
-                disabled     : false,
-                schedule,
-                clock        : clock ?? Date.now,
-                keyFor       : keyFor ?? (() => `${aiConfig.embeddingProvider}:${aiConfig.vectorDimension}`),
-                runCanary    : runCanary ?? (() => buildEmbeddingWriteCanaryBlock({timeoutMs: producer.timeoutMs})),
-                stopped      : false,
-                timer        : null,
-                activeAttempt: null
-            };
-        } else {
-            if (clock) {
-                // Rebase any in-flight attempt onto the replacement clock so elapsed age stays continuous.
-                if (producer.activeAttempt) {
-                    const elapsedMs = Math.max(0, producer.clock() - producer.activeAttempt.startedAt);
-                    producer.activeAttempt.startedAt = clock() - elapsedMs;
-                }
-
-                producer.clock = clock;
-            }
-
-            if (keyFor)    producer.keyFor    = keyFor;
-            if (runCanary) producer.runCanary = runCanary;
-
-            producer.schedule      = schedule;
-            producer.clearSchedule = unschedule;
-        }
-
-        Object.assign(producer, {cadenceMs, disabled: false, healthyTtlMs, stopped: false, timeoutMs});
-
-        const epoch = ++producer.epoch;
-
-        producer.timer = producer.schedule(() => {
-            if (producer.epoch === epoch && !producer.stopped) {
-                producer.gate.tick({key: producer.keyFor()});
-            }
-        }, cadenceMs);
-
-        producer.gate.tick({key: producer.keyFor()});
-
-        return producer;
+        return started ? started.producer : null;
     }
 
     /**
-     * @summary Disarms the canary scheduler and fences any queued callbacks; never touches the
-     * gate, its cache, or an in-flight run.
-     *
-     * Wired to `process exit` in the MC server boot: the epoch bump makes queued/captured tick
-     * callbacks inert (a later re-arm cannot revive them), while an in-flight attempt drains
-     * naturally — a later `startEmbeddingWriteCanary()` joins it through the same gate and never
-     * overlaps.
+     * @summary Disarms the canary scheduler and fences any queued callbacks without touching the gate.
      * @protected
      */
     stopEmbeddingWriteCanary() {
-        const producer = this.#embeddingWriteCanaryProducer;
-
-        if (producer) {
-            producer.epoch++;
-            producer.stopped = true;
-            this.#clearCanaryTimer(producer);
-        }
+        this.#embeddingWriteCanaryProducer.stop();
     }
 
     /**
-     * @summary Disarms AND drops the canary producer — the test/restart-boundary seam.
-     *
-     * `stopEmbeddingWriteCanary()` deliberately preserves the gate so a restart joins an
-     * in-flight attempt; this seam goes one step further for spec isolation and simulated
-     * boot gaps (the `clearStartupDependencyState()` precedent): the next
-     * `startEmbeddingWriteCanary()` builds a fresh gate, and reads report `unavailable`
-     * (the named wiring gap) until then.
+     * @summary Disarms and drops the canary producer for test and restart-boundary isolation.
      * @returns {void}
      */
     clearEmbeddingWriteCanaryProducer() {
-        this.stopEmbeddingWriteCanary();
-        this.#embeddingWriteCanaryProducer = null;
+        this.#embeddingWriteCanaryProducer.clear();
     }
 
     /**
      * @summary Operator-diagnostics seam: demand one canary attempt now, through the gate.
-     *
-     * Joins an in-flight attempt and bypasses failure backoff (operator demand), but NEVER
-     * overlaps. Recovery never depends on this — the scheduled tick drives it and the specs
-     * prove that. Without a producer (server not booted / cadence disabled) it runs a detached
-     * one-shot probe and caches nothing.
      * @returns {Promise<Object>} The attempt result (gate-annotated when a producer exists).
      */
     runEmbeddingWriteCanaryNow() {
-        const producer = this.#embeddingWriteCanaryProducer;
-
-        if (producer) {
-            return producer.gate.runNow({key: producer.keyFor()});
-        }
-
-        return buildEmbeddingWriteCanaryBlock({
+        return this.#embeddingWriteCanaryProducer.runNow(() => buildEmbeddingWriteCanaryBlock({
             timeoutMs: aiConfig.healthcheck.embeddingWriteCanaryTimeoutMs
-        });
+        }));
     }
 
     /**
