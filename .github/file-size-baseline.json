@@ -6,7 +6,6 @@
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
     "ai/services/fleet/FleetLifecycleService.mjs": 1995,
     "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 2200,
-    "ai/services/github-workflow/PullRequestHistoryService.mjs": 1157,
     "ai/services/github-workflow/PullRequestService.mjs": 2301,
     "ai/services/graph/providerReadinessHelper.mjs": 2253,
     "ai/services/knowledge-base/IngestionService.mjs": 1975,
