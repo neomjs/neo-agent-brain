@@ -2,7 +2,7 @@
     "ai/daemons/orchestrator/Orchestrator.mjs": 1190,
     "ai/daemons/orchestrator/services/ContainerHealthDiagnosisService.mjs": 1595,
     "ai/daemons/orchestrator/services/DeploymentStateBridgeService.mjs": 2149,
-    "ai/daemons/orchestrator/services/RecoveryActuatorService.mjs": 1407,
+    "ai/daemons/orchestrator/services/RecoveryActuatorService.mjs": 1282,
     "ai/daemons/orchestrator/services/TenantRepoSyncService.mjs": 2216,
     "ai/daemons/wake/receiver.mjs": 1122,
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1839,
