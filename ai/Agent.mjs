@@ -1,10 +1,10 @@
-import Base                   from 'neo.mjs/src/core/Base.mjs';
-import Client                 from './mcp/client/Client.mjs';
-import ContextAssembler       from './context/Assembler.mjs';
-import GeminiProvider         from './provider/Gemini.mjs';
-import Loop                   from './agent/Loop.mjs';
-import Scheduler              from './agent/Scheduler.mjs';
-import {resolveProviderClass} from './provider/resolveProviderClass.mjs';
+import Base                                          from 'neo.mjs/src/core/Base.mjs';
+import Client                                        from './mcp/client/Client.mjs';
+import ContextAssembler                              from './context/Assembler.mjs';
+import GeminiProvider                                from './provider/Gemini.mjs';
+import Loop                                          from './agent/Loop.mjs';
+import Scheduler                                     from './agent/Scheduler.mjs';
+import {resolveProviderClass, resolveProviderConfig} from './provider/resolveProviderClass.mjs';
 
 /**
  * A base class for AI Agents that manages multiple MCP Client connections
@@ -134,8 +134,7 @@ ALWAYS use your file system or knowledge base tools to read the relevant source 
     }
 
     /**
-     * Async initialization sequence.
-     * Creates and connects all configured clients, then initializes the Cognitive Runtime.
+     * @summary Connects configured MCP clients and initializes the Cognitive Runtime with its paired provider config.
      * Failures are captured into {@link #initError}, which {@link #ready} re-throws.
      * @returns {Promise<void>}
      */
@@ -163,10 +162,9 @@ ALWAYS use your file system or knowledge base tools to read the relevant source 
             // 2. Initialize Cognitive Runtime
             console.log('[Agent] Initializing Cognitive Runtime...');
 
-            // One alias vocabulary, shared with `buildChatModel`. The inline resolution this replaces was a
-            // two-way test over a three-value set, so `openAiCompatible` selected Gemini.
-            const providerClass = resolveProviderClass(this.modelProvider),
-                  provider      = Neo.create(providerClass, this.providerConfig || {});
+            const providerClass  = resolveProviderClass(this.modelProvider),
+                  providerConfig = this.providerConfig ?? resolveProviderConfig(this.modelProvider),
+                  provider       = Neo.create(providerClass, {...providerConfig});
 
             const assembler = Neo.create(ContextAssembler);
             await assembler.ready(); // Connects to Memory Core via Services SDK
@@ -234,7 +232,7 @@ ALWAYS use your file system or knowledge base tools to read the relevant source 
     }
 
     /**
-     * Spawns a sub-agent ephemerally to execute a task and return the synthesis.
+     * @summary Spawns a sub-agent ephemerally with its resolved provider config and returns the synthesis.
      * @param {String} profileName The alias inside subAgents config.
      * @param {String} request The query/task to delegate.
      * @param {Boolean} [forceFresh=false] Whether to force a topic switch / new instance.
@@ -260,10 +258,14 @@ ALWAYS use your file system or knowledge base tools to read the relevant source 
         let subAgent = this.activeSubAgents[profileName];
 
         if (!subAgent) {
-            const ProfileClass = await getProfileClass();
+            const ProfileClass  = await getProfileClass(),
+                  profileConfig = ProfileClass.config.providerConfig == null
+                      ? {providerConfig: resolveProviderConfig(ProfileClass.config.modelProvider)}
+                      : {};
+
             console.log(`[Agent] Booting fresh Sub-Agent: ${profileName} (${ProfileClass.config.className})`);
 
-            subAgent = Neo.create(ProfileClass);
+            subAgent = Neo.create(ProfileClass, profileConfig);
             await subAgent.ready();
 
             this.activeSubAgents[profileName] = subAgent;

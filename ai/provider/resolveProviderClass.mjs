@@ -1,12 +1,15 @@
+import AiConfig                 from '../config.mjs';
 import Base                     from './Base.mjs';
 import GeminiProvider           from './Gemini.mjs';
 import OllamaProvider           from './Ollama.mjs';
 import OpenAiCompatibleProvider from './OpenAiCompatible.mjs';
 import {assertProviderAlias, formatSupportedAliases, PROVIDER_ALIASES}
     from './providerAliases.mjs';
+import {readSecretCarrier}      from '../services/shared/secretCarrier.mjs';
 
 /**
- * @summary Alias → provider CLASS, for callers that need an instance rather than a built chat model.
+ * @summary Alias → provider CLASS and matching `AiConfig` constructor configuration, for callers
+ * that instantiate providers directly rather than building a chat-model shim.
  *
  * {@link module:ai/provider/buildChatModel} owns alias → *built chat model* for consumers that want a
  * `{generateContent}` surface. `Neo.ai.Agent` cannot use it: it hands a provider INSTANCE to
@@ -14,17 +17,14 @@ import {assertProviderAlias, formatSupportedAliases, PROVIDER_ALIASES}
  *
  * The alias *vocabulary* deliberately does not live here — {@link module:ai/provider/providerAliases}
  * owns it, import-free, so `buildChatModel` can share it without losing its lazy provider imports.
- * This module owns only the mapping, and it is derived from that shared set rather than restating it,
- * so a new alias cannot be added to one surface and forgotten on the other.
+ * This module owns both the alias → class map and the alias → config builder map, derived from that
+ * shared set so class selection and constructor configuration cannot drift apart.
  *
  * @module ai/provider/resolveProviderClass
  */
 
 /**
  * @summary Alias → provider class, keyed by the shared canonical set.
- *
- * Built from {@link PROVIDER_ALIASES} rather than written as a literal, and asserted complete at load:
- * an alias advertised by the vocabulary with no class here is a startup failure, not a runtime one.
  * @type {Object}
  */
 const PROVIDER_CLASSES = Object.freeze({
@@ -33,13 +33,49 @@ const PROVIDER_CLASSES = Object.freeze({
     openAiCompatible: OpenAiCompatibleProvider
 });
 
-// Load-time completeness: the vocabulary and the map cannot drift apart silently. A missing entry
-// throws on import rather than surfacing as an "unsupported alias" for a name the set advertises.
-const unmapped = PROVIDER_ALIASES.filter(alias => !PROVIDER_CLASSES[alias]);
+/**
+ * @summary Alias → provider constructor config builder, keyed by the shared canonical set.
+ * Reads live leaves from the provided `AiConfig` at call time without mutating or caching them.
+ * @type {Object<String, Function>}
+ */
+const PROVIDER_CONFIG_BUILDERS = Object.freeze({
+    gemini: config => ({
+        modelName: config.modelName
+    }),
+    ollama: config => {
+        const {embeddingModel, host, keep_alive, model} = config.ollama;
 
-if (unmapped.length > 0) {
+        return {
+            embeddingModel,
+            host,
+            modelName: model,
+            ...(keep_alive !== undefined ? {keepAlive: keep_alive} : {})
+        }
+    },
+    openAiCompatible: config => {
+        const {apiKey, apiKeyFile, host, keep_alive, model} = config.openAiCompatible;
+
+        return {
+            apiKey: readSecretCarrier({
+                file     : apiKeyFile,
+                fileName : 'openAiCompatible.apiKeyFile',
+                value    : apiKey,
+                valueName: 'openAiCompatible.apiKey'
+            }),
+            host,
+            modelName: model,
+            ...(keep_alive !== undefined ? {keepAlive: keep_alive} : {})
+        }
+    }
+});
+
+const unmappedClasses  = PROVIDER_ALIASES.filter(alias => !PROVIDER_CLASSES[alias]),
+      unmappedBuilders = PROVIDER_ALIASES.filter(alias => !PROVIDER_CONFIG_BUILDERS[alias]);
+
+if (unmappedClasses.length > 0 || unmappedBuilders.length > 0) {
     throw new Error(
-        `resolveProviderClass: aliases advertised by providerAliases have no class: ${unmapped.join(', ')}.`
+        `resolveProviderClass: aliases advertised by providerAliases lack mappings ` +
+        `(classes: ${unmappedClasses.join(', ') || 'none'}; configs: ${unmappedBuilders.join(', ') || 'none'}).`
     )
 }
 
@@ -94,6 +130,48 @@ export function resolveProviderClass(provider) {
     }
 
     return PROVIDER_CLASSES[assertProviderAlias(provider, 'resolveProviderClass')]
+}
+
+/**
+ * @summary Resolves the canonical alias for a validated provider selector, or `null` for custom
+ * `Neo.ai.provider.Base` subclasses outside the canonical set.
+ * @param {String|Function} provider Canonical alias or provider class.
+ * @param {Function} providerClass Validated class returned by {@link resolveProviderClass}.
+ * @returns {String|null}
+ */
+function resolveCanonicalAlias(provider, providerClass) {
+    if (typeof provider === 'string') {
+        return provider
+    }
+
+    return PROVIDER_ALIASES.find(alias => {
+        const cls = PROVIDER_CLASSES[alias];
+        return cls === providerClass || cls.isPrototypeOf(providerClass)
+    }) || null
+}
+
+/**
+ * @summary Resolves the constructor configuration matching `provider` from `AiConfig`.
+ *
+ * Pairs every canonical alias or built-in `Neo.ai.provider.Base` subclass with its exact
+ * constructor options sourced from the live `AiConfig` leaves, so callers never pair a chosen
+ * provider class with `{}` or a mismatched config block. Custom `Base` subclasses outside the
+ * canonical set resolve to `{}`.
+ *
+ * @param {String|Function} provider Canonical alias or a `Neo.ai.provider.Base` subclass.
+ * @param {Object} [config=AiConfig] Resolved Tier-1 `AiConfig` (injectable for pure unit tests).
+ * @returns {Object} Provider constructor configuration.
+ * @throws {Error} When `provider` is neither a canonical alias nor a `Neo.ai.provider.Base` subclass.
+ */
+export function resolveProviderConfig(provider, config = AiConfig) {
+    const providerClass = resolveProviderClass(provider),
+          alias         = resolveCanonicalAlias(provider, providerClass);
+
+    if (!alias) {
+        return {}
+    }
+
+    return PROVIDER_CONFIG_BUILDERS[alias](config)
 }
 
 /**

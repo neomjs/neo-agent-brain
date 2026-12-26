@@ -1,10 +1,13 @@
-import {test, expect}    from '@playwright/test';
-import fs                from 'fs';
-import os                from 'os';
-import path              from 'path';
-import Neo               from 'neo.mjs/src/Neo.mjs';
-import * as core         from 'neo.mjs/src/core/_export.mjs';
-import AgentOrchestrator from '../../../../ai/agent/AgentOrchestrator.mjs';
+import {test, expect}          from '@playwright/test';
+import fs                      from 'fs';
+import os                      from 'os';
+import path                    from 'path';
+import Neo                     from 'neo.mjs/src/Neo.mjs';
+import * as core               from 'neo.mjs/src/core/_export.mjs';
+import Agent                   from '../../../../ai/Agent.mjs';
+import AgentOrchestrator       from '../../../../ai/agent/AgentOrchestrator.mjs';
+import AiConfig                from '../../../../ai/config.template.mjs';
+import {resolveProviderConfig} from '../../../../ai/provider/resolveProviderClass.mjs';
 import {
     resolveAgentOrchestratorPaths,
     startOrchestrator
@@ -571,5 +574,109 @@ test.describe('Neo.ai.agent.AgentOrchestrator', () => {
             reasonCode : 'queue-exhausted',
             retryPolicy: 'no-retry'
         })).toThrow('unsupported outcome status');
+    });
+
+    test('createAgent invokes agentFactory with zero arguments before built-in provider resolution', () => {
+        const calls = [],
+              fake  = createFakeAgent();
+
+        const orchestrator = Neo.create(AgentOrchestrator, {
+            agentFactory(name = 'host-agent') {
+                calls.push({argCount: arguments.length, name});
+                return fake;
+            },
+            modelProvider: 'unsupported-host-provider'
+        });
+
+        const agent = orchestrator.createAgent();
+
+        expect(agent).toBe(fake);
+        expect(calls).toEqual([{argCount: 0, name: 'host-agent'}]);
+
+        orchestrator.destroy();
+    });
+
+    test('createAgent constructs a real Agent with AiConfig.modelProvider and matching providerConfig by default', () => {
+        const originalInitAsync = Agent.prototype.initAsync;
+
+        Agent.prototype.initAsync = async function() {
+            await Neo.core.Base.prototype.initAsync.call(this);
+        };
+
+        try {
+            const orchestrator = Neo.create(AgentOrchestrator, {}),
+                  agent        = orchestrator.createAgent();
+
+            expect(agent instanceof Agent).toBe(true);
+            expect(agent.maxSubAgentLifespan).toBe(20);
+            expect(agent.servers).toEqual(['knowledge-base', 'file-system', 'github-workflow']);
+            expect(agent.modelProvider).toBe(AiConfig.modelProvider);
+            expect(agent.providerConfig).toEqual(resolveProviderConfig(AiConfig.modelProvider));
+
+            agent.destroy();
+            orchestrator.destroy();
+        } finally {
+            Agent.prototype.initAsync = originalInitAsync;
+        }
+    });
+
+    test('createAgent pairs modelProvider and providerConfig across gemini, ollama, and openAiCompatible on the non-factory path', () => {
+        const originalInitAsync = Agent.prototype.initAsync;
+
+        Agent.prototype.initAsync = async function() {
+            await Neo.core.Base.prototype.initAsync.call(this);
+        };
+
+        try {
+            for (const provider of ['gemini', 'ollama', 'openAiCompatible']) {
+                const orchestrator = Neo.create(AgentOrchestrator, {modelProvider: provider}),
+                      agent        = orchestrator.createAgent();
+
+                expect(agent instanceof Agent).toBe(true);
+                expect(agent.modelProvider).toBe(provider);
+                expect(agent.providerConfig).toEqual(resolveProviderConfig(provider));
+
+                if (provider === 'gemini') {
+                    expect(agent.providerConfig.modelName).toBe(AiConfig.modelName);
+                } else if (provider === 'ollama') {
+                    expect(agent.providerConfig.host).toBe(AiConfig.ollama.host);
+                    expect(agent.providerConfig.modelName).toBe(AiConfig.ollama.model);
+                } else {
+                    expect(agent.providerConfig.host).toBe(AiConfig.openAiCompatible.host);
+                    expect(agent.providerConfig.modelName).toBe(AiConfig.openAiCompatible.model);
+                }
+
+                agent.destroy();
+                orchestrator.destroy();
+            }
+        } finally {
+            Agent.prototype.initAsync = originalInitAsync;
+        }
+    });
+
+    test('createAgent preserves an explicit caller-supplied providerConfig override on the non-factory path', () => {
+        const originalInitAsync = Agent.prototype.initAsync,
+              override          = {host: 'http://127.0.0.1:29999', modelName: 'custom-model:latest'};
+
+        Agent.prototype.initAsync = async function() {
+            await Neo.core.Base.prototype.initAsync.call(this);
+        };
+
+        try {
+            const orchestrator = Neo.create(AgentOrchestrator, {
+                      modelProvider : 'ollama',
+                      providerConfig: override
+                  }),
+                  agent        = orchestrator.createAgent();
+
+            expect(agent instanceof Agent).toBe(true);
+            expect(agent.modelProvider).toBe('ollama');
+            expect(agent.providerConfig).toEqual(override);
+
+            agent.destroy();
+            orchestrator.destroy();
+        } finally {
+            Agent.prototype.initAsync = originalInitAsync;
+        }
     });
 });
