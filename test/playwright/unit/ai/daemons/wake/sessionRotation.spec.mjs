@@ -9,6 +9,8 @@ import {
     HUMAN_INPUT_QUIET_MS,
     HUMAN_INPUT_UNKNOWN,
     ROTATION_ACTIVATION_LOST,
+    ROTATION_APP_CLOSED,
+    ROTATION_APP_SETTLE_MS,
     ROTATION_EXPIRED,
     ROTATION_FRONT_LOST,
     ROTATION_MAX_ACTIVATION_LOSSES,
@@ -24,6 +26,7 @@ import {
     isPreSessionFailure,
     isRotationExpired,
     isSessionRotation,
+    readReceiverAnswer,
     rotationDeadline,
     rotationEventId,
     rotationPrompt,
@@ -32,9 +35,11 @@ import {
 import {
     buildOsascriptArgs,
     dispatchLocalWake,
+    findRotationApp,
     readHumanIdleMs,
     readScreenLocked
 } from '../../../../../../ai/daemons/wake/localWakeAdapters.mjs';
+import {resolveGuiInstancePid}                        from '../../../../../../ai/daemons/wake/instanceResolver.mjs';
 import {createWakeReceiver, loadWakeReceiverManifest} from '../../../../../../ai/daemons/wake/receiver.mjs';
 import {WakeReceiverState, getWakeRecordKey}          from '../../../../../../ai/daemons/wake/receiverState.mjs';
 
@@ -43,7 +48,7 @@ import {WakeReceiverState, getWakeRecordKey}          from '../../../../../../ai
  * `session/rotate` event, and the host wake receiver opens the session in that seat's own window and
  * submits the first prompt. These arms pin the receiver half:
  * - a rotation route admits only rotations, and a wake route only wakes;
- * - the step needs the seat's own instance and the app's fresh-session shortcut;
+ * - the step needs the seat's own instance and the app's fresh-session shortcut, and waits for a closed app;
  * - it never types while a person is using the computer;
  * - a wake's keystrokes are unchanged.
  */
@@ -88,9 +93,20 @@ const quietEffects = overrides => ({
     getDefaultTarget     : async () => ({status: 'ok', pid: 4242}),
     resolveGuiInstancePid: async () => 4242,
     readHumanIdleMs      : () => HUMAN_INPUT_QUIET_MS,
+    readProcessStartTime : () => null,
     readScreenLocked     : () => false,
     spawnAsync           : async () => '',
     ...overrides
+});
+
+// The seat's app as the host shows it, through the real resolver: `pid` is null while it is closed.
+const seatApp = app => ({
+    resolveGuiInstancePid: options => resolveGuiInstancePid({...options, getInstancePidFn: async () => app.pid}),
+    readProcessStartTime : () => {
+        const [day, date, month, year, time] = new Date(app.startedAt).toUTCString().replace(',', '').split(' ');
+
+        return `${day} ${month} ${date} ${time} ${year}`
+    }
 });
 
 const typedPaste = calls => calls.filter(call => call.args.some(arg => String(arg).includes('keystroke "v"')));
@@ -282,6 +298,21 @@ test.describe('ai/daemons/wake/sessionRotation — the osascript step', () => {
 
         expect(result).toEqual({outcome: 'deferred', outcomeReason: HUMAN_INPUT_ACTIVE});
         expect(typedPaste(calls)).toHaveLength(0)
+    });
+
+    test('#2409: a closed app, or one that started a moment ago, defers the rotation without a keystroke', async () => {
+        const calls = [],
+              run   = app => dispatchLocalWake(rotationRecord(), quietEffects({
+                  ...seatApp(app),
+                  spawnAsync: async (command, args) => { calls.push({command, args}); return '' }
+              }));
+
+        expect(await run({pid: null})).toEqual({outcome: 'deferred', outcomeReason: ROTATION_APP_CLOSED});
+        expect(await run({pid: 4242, startedAt: Date.now() - 2_000})).toEqual({outcome: 'deferred', outcomeReason: ROTATION_APP_CLOSED});
+        expect(calls).toEqual([]);
+
+        expect(await run({pid: 4242, startedAt: Date.now() - ROTATION_APP_SETTLE_MS})).toBe('delivered');
+        expect(typedPaste(calls)).toHaveLength(1)
     });
 
     test('a window that loses the front before the prompt\'s Return defers the rotation, as a lock when one took it; a refusal fails it', async () => {
@@ -1014,6 +1045,100 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
 
         expect(dispatched).toHaveLength(1);
         expect(await state.read(rotationKey)).toMatchObject({state: 'pending', deferReason: ROTATION_SCREEN_LOCKED, deferCount: 1, frontLostCount: 0})
+    });
+
+    test('#2409 AC-1: a rotation asked for while its app is closed opens the session once the app runs, from one request', async () => {
+        const app     = {pid: null},
+              calls   = [],
+              effects = quietEffects({...seatApp(app), spawnAsync: async (command, args) => { calls.push({command, args}); return '' }}),
+              quick   = rotationReceiver([], {
+                  appRetryMs : 20,
+                  dispatch   : record => dispatchLocalWake(record, effects),
+                  findSeatApp: record => findRotationApp(record, {...effects, now: Date.now})
+              }),
+              looks   = () => new Promise(resolve => setTimeout(resolve, 150)),
+              holdUntil = new Date(Date.now() + 3 * 60 * ROTATION_MAX_AGE_MS).toISOString();
+
+        await state.accept({
+            subscriptionId: 'WAKE_SUB:rotate',
+            eventId       : 'session-rotate:MESSAGE:r1',
+            envelope      : rotationEnvelope({payload: {...rotationEnvelope().payload, holdUntil}}),
+            route         : rotationRecord().route
+        });
+        await quick.drain();
+
+        const waiting = await state.read(rotationKey);
+
+        expect(waiting).toMatchObject({state: 'pending', deferReason: ROTATION_APP_CLOSED, deferCount: 1});
+
+        // Its looks come about every 20 ms, on a closed app and on one that takes no input yet: none touches the record.
+        await looks();
+        Object.assign(app, {pid: 4242, startedAt: Date.now()});
+        await looks();
+
+        expect(await state.read(rotationKey)).toEqual(waiting);
+        expect(calls).toEqual([]);
+
+        app.startedAt -= ROTATION_APP_SETTLE_MS;
+
+        await expect.poll(async () => (await state.read(rotationKey)).state, {timeout: 2_000}).toBe('delivered');
+        expect(typedPaste(calls)).toHaveLength(1)
+    });
+
+    test('#2409 AC-2: a prompt in the seat after the start supersedes the rotation that waited for its app, with no second dispatch', async () => {
+        const listenerStateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-rotation-listeners-')),
+              holder           = pid => fs.writeFile(path.join(listenerStateDir, 'neo-opus-ada.json'), JSON.stringify({owner: {sessionId: 'old-session', session: {pid}}}));
+        let   app = null;
+
+        try {
+            await holder(7);
+            await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:r1', envelope: rotationEnvelope()});
+            await rotationReceiver([{outcome: 'deferred', outcomeReason: ROTATION_APP_CLOSED}], {appRetryMs: 200, listenerStateDir, findSeatApp: async () => app}).drain();
+
+            // The app restored the old session, and a person prompted it there: same session, new process.
+            await holder(8);
+            app = 4242;
+
+            await expect.poll(async () => (await state.read(rotationKey)).state, {timeout: 2_000}).toBe('failed');
+            expect((await state.read(rotationKey)).outcomeReason).toBe(ROTATION_SUPERSEDED);
+            expect(dispatched).toHaveLength(1)
+        } finally {
+            await fs.rm(listenerStateDir, {recursive: true, force: true})
+        }
+    });
+
+    test('#2409 AC-2: an app that stays closed fails the rotation at the hold\'s end, and the plane reads what it waited for', async () => {
+        let   offset    = 0;
+        const holdUntil = new Date(Date.now() + 2 * ROTATION_MAX_AGE_MS).toISOString(),
+              quick     = rotationReceiver([{outcome: 'deferred', outcomeReason: ROTATION_APP_CLOSED}], {appRetryMs: 20, clock: () => Date.now() + offset, findSeatApp: async () => null});
+
+        await state.accept({
+            subscriptionId: 'WAKE_SUB:rotate',
+            eventId       : 'session-rotate:MESSAGE:r1',
+            envelope      : rotationEnvelope({payload: {...rotationEnvelope().payload, holdUntil}})
+        });
+        await quick.drain();
+
+        offset = 3 * ROTATION_MAX_AGE_MS;
+
+        await expect.poll(async () => (await state.read(rotationKey)).state, {timeout: 2_000}).toBe('failed');
+        expect(readReceiverAnswer(await state.read(rotationKey)).reason).toBe(`${ROTATION_EXPIRED}, it waited for: ${ROTATION_APP_CLOSED}`);
+        expect(dispatched).toHaveLength(1)
+    });
+
+    test('#2409: a rotation that waits for its app does not slow down one that waits for a pause', async () => {
+        const eventId = 'session-rotate:MESSAGE:r2',
+              quick   = rotationReceiver(
+                  [{outcome: 'deferred', outcomeReason: ROTATION_APP_CLOSED}, {outcome: 'deferred', outcomeReason: HUMAN_INPUT_ACTIVE}],
+                  {appRetryMs: 60_000, rotationRetryMs: 20, findSeatApp: async () => null}
+              );
+
+        await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:r1', envelope: rotationEnvelope()});
+        await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId, envelope: rotationEnvelope({eventId, payload: {...rotationEnvelope().payload, receiptMessageId: 'MESSAGE:r2'}})});
+        await quick.drain();
+
+        await expect.poll(async () => (await state.read(getWakeRecordKey({subscriptionId: 'WAKE_SUB:rotate', eventId}))).state, {timeout: 2_000}).toBe('delivered');
+        expect((await state.read(rotationKey)).state).toBe('pending')
     });
 
     test('#1770: an unreadable lock state keeps today\'s path', async () => {

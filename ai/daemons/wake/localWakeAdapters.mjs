@@ -15,6 +15,7 @@ import {spawn, spawnSync} from 'node:child_process';
 import {applyHarnessMetadataDefaults}          from './hostHarnessMetadata.mjs';
 import {COURIER_ADAPTER, deliverClaudeCourier} from './claudeCourierTransport.mjs';
 import {
+    INSTANCE_NOT_RUNNING,
     getDefaultInstanceTarget,
     resolveGuiInstancePid
 } from './instanceResolver.mjs';
@@ -24,6 +25,8 @@ import {readSeatLastRunModel} from '../../scripts/lifecycle/hooks/claude/seatMod
 import {
     ROTATION_ABORTED,
     ROTATION_ACTIVATION_LOST,
+    ROTATION_APP_CLOSED,
+    ROTATION_APP_SETTLE_MS,
     ROTATION_EXPIRED,
     ROTATION_SCREEN_LOCKED,
     SYSTEM_EVENTS_UNAVAILABLE,
@@ -281,6 +284,7 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
         now             : Date.now,
         platform        : process.platform,
         readHumanIdleMs,
+        readProcessStartTime,
         readScreenLocked,
         readSeatLastRunModel,
         resolveGuiInstancePid,
@@ -723,6 +727,57 @@ function buildDialogGateArgs({appName, instancePid}) {
 }
 
 /**
+ * @summary The instance a GUI route addresses, from its metadata with the harness defaults applied.
+ * @param {Object} meta
+ * @returns {{addressType: String|null, instanceAddress: String|null}}
+ * @private
+ */
+function guiAddressOf({addressType, instanceAddress, userDataDir}) {
+    const type = addressType || (userDataDir ? 'userDataDir' : null);
+
+    return {addressType: type, instanceAddress: instanceAddress || (type === 'userDataDir' ? userDataDir : null)}
+}
+
+/**
+ * @summary Resolves the pid of the one instance a GUI route addresses; an instance it cannot name throws.
+ * @param {Object} meta The route's metadata with the harness defaults applied.
+ * @param {Object} effects
+ * @returns {Promise<Number>}
+ * @private
+ */
+const resolveAddressedPid = (meta, effects) => effects.resolveGuiInstancePid({
+    ...guiAddressOf(meta),
+    deploymentMode: 'local',
+    target        : 'wake receiver',
+    appName       : meta.appName
+});
+
+/**
+ * @summary Finds the app a rotation types into, or `null` while there is none: the seat's app is closed, or it
+ * started less than {@link ROTATION_APP_SETTLE_MS} ago and takes no input yet.
+ *
+ * The adapter asks it for each attempt, and the receiver before one, so a rotation that waits for its app is
+ * neither claimed nor rewritten meanwhile.
+ *
+ * @param {Object} record The rotation's receiver record.
+ * @param {Object} [effects] Injectable `{now, readProcessStartTime, resolveGuiInstancePid}`.
+ * @returns {Promise<Number|null>} The app's pid. Any other reason not to find it throws.
+ */
+export async function findRotationApp(record, effects = {now: Date.now, readProcessStartTime, resolveGuiInstancePid}) {
+    let pid;
+
+    try {
+        pid = await resolveAddressedPid(applyHarnessMetadataDefaults(record.route.harnessTargetMetadata), effects)
+    } catch (error) {
+        if (error?.code === INSTANCE_NOT_RUNNING) return null;
+        throw error
+    }
+
+    // an unreadable start is NaN, which is never too young
+    return effects.now() - Date.parse(`${effects.readProcessStartTime(pid)} UTC`) < ROTATION_APP_SETTLE_MS ? null : pid
+}
+
+/**
  * @summary Delivers through the existing draft-preserving, frontmost-verified macOS path.
  *
  * The dialog gate is armed by default; `adapterConfig.dialogProbe === false` is the documented
@@ -757,10 +812,8 @@ async function deliverOsascript({adapterConfig, digest, effects, meta, record, s
         return skipped(`osascript-unsupported-app:${appName}`);
     }
 
-    let   instancePid     = null;
-    const addressType     = resolvedMeta.addressType || (resolvedMeta.userDataDir ? 'userDataDir' : null);
-    const instanceAddress = resolvedMeta.instanceAddress
-        || (addressType === 'userDataDir' ? resolvedMeta.userDataDir : null);
+    let   instancePid                    = null;
+    const {addressType, instanceAddress} = guiAddressOf(resolvedMeta);
 
     if (rotation && addressType !== 'pid' && addressType !== 'userDataDir') {
         return {outcome: 'failed', outcomeReason: 'session-rotate-requires-addressed-instance'}
@@ -768,17 +821,13 @@ async function deliverOsascript({adapterConfig, digest, effects, meta, record, s
 
     if (addressType === 'pid' || addressType === 'userDataDir') {
         try {
-            instancePid = await effects.resolveGuiInstancePid({
-                instanceAddress,
-                addressType,
-                deploymentMode: 'local',
-                target        : 'wake receiver',
-                appName
-            });
+            instancePid = await (rotation ? findRotationApp(record, effects) : resolveAddressedPid(resolvedMeta, effects));
         } catch (error) {
             // the resolver names why it found no instance; that sentence is the whole diagnosis
             return skipped(`instance-unresolved: ${error?.message || error}`);
         }
+
+        if (rotation && instancePid === null) return {outcome: 'deferred', outcomeReason: ROTATION_APP_CLOSED};
     } else {
         const target = await effects.getDefaultTarget({appName});
         if (['ambiguous', 'probe-failed'].includes(target.status)) return skipped(`default-target-${target.status}:${appName}`);

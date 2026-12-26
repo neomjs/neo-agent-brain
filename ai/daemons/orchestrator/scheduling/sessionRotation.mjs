@@ -48,8 +48,8 @@ import {
  *   from there. An unread high-priority direct message wakes the seat earlier (`wokenBy` on the record), unless
  *   the handover says `wakeEarly: false`.
  * - **The hold reaches the receiver:** the envelope carries `holdUntil`, the receipt's due time plus the
- *   window, so a receiver waiting for its opening (a locked screen, a person at the keyboard) never types
- *   after the plane stopped holding the seat's wakes.
+ *   window, so a receiver waiting for its opening (a closed app, a locked screen, a person at the keyboard)
+ *   never types after the plane stopped holding the seat's wakes.
  * - **A failed rotation closes early:** the orchestrator reads the receiver's record of a delivered request
  *   through the read-only bind of the receiver's records (`readRotationRecord`). A record that ended on the
  *   host (`failed`, `skipped`, `unknown`) closes the receipt as `incomplete` (`receiver-<state>`) on this
@@ -62,7 +62,8 @@ import {
  *   live and no such save {@link WRITER_CLOSE_WAIT_MS} after it was due, the receipt closes as `incomplete`
  *   (`writer-close-missing`), which ends the hold.
  * - **`incomplete` is told:** an ERROR line alone reaches nobody, so one `defect-note:` per receipt reports
- *   what the plane knows (the receiver's end state and reason, or that no save or successor marker arrived) and
+ *   what the plane knows (the receiver's end state and reason, or that no save or successor marker arrived, and
+ *   what a record that was still open waited for last) and
  *   asks for the seat's window to be checked before anyone starts a session by hand: a session may have
  *   started without sending its marker, or the released wakes may have resumed the old one. Its hand-start
  *   prompt says the session was started by hand, never that the plane opened it.
@@ -75,10 +76,11 @@ import {
  * @param {Object} options.receipt The handover: `{id, sentAt, wakeAt}`.
  * @param {Object} [options.rotation] Its `sessionRotation` record, absent when nothing was requested.
  * @param {String} options.reason The verdict's reason.
+ * @param {String|null} [options.waitedFor] What the receiver's record last waited for, when it was still open as the window closed.
  * @param {Number} options.windowMs
  * @returns {{subject: String, body: String, taggedConcepts: String[]}}
  */
-export function composeIncompleteRotationNote({identity, receipt, rotation, reason, windowMs}) {
+export function composeIncompleteRotationNote({identity, receipt, rotation, reason, waitedFor = null, windowMs}) {
     const due                       = receipt.wakeAt ? `the wake time ${receipt.wakeAt} of its` : 'its',
           [missing, boundMs, cause] = reason === 'writer-close-missing'
               ? ['save of its writer', WRITER_CLOSE_WAIT_MS, 'no save closed the turn that wrote the handover and no turn of the seat is live, so it never asked for a fresh session.']
@@ -89,6 +91,7 @@ export function composeIncompleteRotationNote({identity, receipt, rotation, reas
         body   : [
             `The plane recorded the rotation incomplete (${reason}): ${cause}`,
             'The plane cannot see whether a session opened without sending a successor marker.',
+            ...(waitedFor ? [`The receiver had not closed its record yet. When the plane read it, it was waiting for: ${waitedFor}.`] : []),
             `- handover: ${receipt.id}, sent ${receipt.sentAt}`,
             `- rotation: requested ${rotation?.requestedAt ?? 'never'}, delivered ${rotation?.deliveredAt ?? 'never'}`,
             '',
@@ -471,7 +474,9 @@ export async function runSessionRotation({db, deliver, emitWakePulse, operatorPr
 
         if (verdict.action === 'incomplete') {
             const ended      = receiverAnswer?.answer === 'ended',
-                  unanswered = verdict.reason === 'no-successor-after-delivery';
+                  unanswered = verdict.reason === 'no-successor-after-delivery',
+                  // plane and host close at the same deadline: whoever looks first finds the host's record open, with its last wait
+                  waitedFor  = receiverAnswer?.answer === 'waiting' ? receiverAnswer.reason : null;
 
             writeSessionRotation(db, receipt.id, {
                 ...rotation,
@@ -479,7 +484,8 @@ export async function runSessionRotation({db, deliver, emitWakePulse, operatorPr
                 reason      : verdict.reason,
                 incompleteAt: nowIso,
                 ...(ended      ? {receiverState: receiverAnswer.state, receiverReason: receiverAnswer.reason, receiverEndedAt: receiverAnswer.at} : {}),
-                ...(unanswered ? {receiverDeliveredAt: receiverAnswer.at} : {})
+                ...(unanswered ? {receiverDeliveredAt: receiverAnswer.at} : {}),
+                ...(waitedFor  ? {receiverWaitedFor: waitedFor} : {})
             });
             writeLog('ERROR', `[Orchestrator] session-rotation: incomplete for ${identity} (${verdict.reason}), receipt ${receipt.id}`);
             outcome.incomplete++;
@@ -490,7 +496,7 @@ export async function runSessionRotation({db, deliver, emitWakePulse, operatorPr
                     ? composeReceiverEndedRotationNote({identity, receipt, rotation, answer: receiverAnswer})
                     : unanswered
                         ? composeUnansweredRotationNote({identity, receipt, rotation, answer: receiverAnswer, deliveredWithoutSuccessorMs})
-                        : composeIncompleteRotationNote({identity, receipt, rotation, windowMs, reason: verdict.reason}));
+                        : composeIncompleteRotationNote({identity, receipt, rotation, windowMs, waitedFor, reason: verdict.reason}));
             } catch (error) {
                 writeLog('WARN', `[Orchestrator] session-rotation: the incomplete note for ${identity} failed (${error.message}), receipt ${receipt.id}`);
             }

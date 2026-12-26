@@ -266,7 +266,7 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
 
         expect(verbose.outcomeReason.length, 'a resolver message is bounded on the record').toBeLessThanOrEqual(240);
 
-        // the rotation itself, as Grace's was: its own window addressed by data dir, and no instance found
+        // the rotation itself: its own window addressed by data dir, and a reason other than a closed app
         const rotation = record('osascript', {
             envelope: {
                 schemaVersion: '1.0',
@@ -285,9 +285,9 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
         expect(await dispatchLocalWake(rotation, {
             platform             : 'darwin',
             resolveGuiInstancePid: async () => {
-                throw new Error("No running Claude instance found for userDataDir='/seats/grace'.");
+                throw new Error('wake receiver instance targeting requires local deployment');
             }
-        })).toEqual({outcome: 'skipped', outcomeReason: "instance-unresolved: No running Claude instance found for userDataDir='/seats/grace'."});
+        })).toEqual({outcome: 'skipped', outcomeReason: 'instance-unresolved: wake receiver instance targeting requires local deployment'});
     });
 
     // `delivered` here is a claim about the DISPATCH, never about a turn starting: the arm below proves the
@@ -381,6 +381,7 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
             platform             : 'darwin',
             resolveGuiInstancePid: async () => targetPid,
             readHumanIdleMs      : () => 20_000,
+            readProcessStartTime : () => null,
             readScreenLocked     : () => false,
             spawnAsync           : async (command, args) => {
                 expect(command).toBe('osascript');

@@ -11,6 +11,12 @@ const GUI_APP_PROCESS_IDENTITIES = Object.freeze({
 });
 
 /**
+ * The `code` of the error {@link resolveGuiInstancePid} throws for an instance that does not run.
+ * @type {String}
+ */
+export const INSTANCE_NOT_RUNNING = 'instance-not-running';
+
+/**
  * @summary Resolves the OS process id of a specific GUI harness *instance* from its
  * `--user-data-dir`, so the wake daemon can wake the intended instance when two
  * same-bundle harnesses (e.g. two `Claude.app` profiles) run in parallel.
@@ -237,6 +243,7 @@ export function resolveGuiInstanceAddress({metadata = {}, env = {}, target = 'ha
  * Deployment mode is intentionally caller-supplied instead of re-read from env: the Orchestrator
  * and wake daemon read `AiConfig.orchestrator.deploymentMode` at their use site, preserving the
  * reactive Provider SSOT. Missing/unknown/non-local modes fail closed before any GUI targeting.
+ * An instance that does not run throws with the code {@link INSTANCE_NOT_RUNNING}.
  *
  * @param {Object} options
  * @param {String} options.instanceAddress
@@ -277,10 +284,10 @@ export async function resolveGuiInstancePid({
     if (addressType === 'userDataDir') {
         const pid = await getInstancePidFn({userDataDir: instanceAddress});
         if (!pid) {
-            throw new Error(
+            throw Object.assign(new Error(
                 `No running ${appName} instance found for userDataDir='${instanceAddress}'. ` +
                 `Failing closed to avoid routing into another ${appName} instance.`
-            );
+            ), {code: INSTANCE_NOT_RUNNING});
         }
         return pid;
     }

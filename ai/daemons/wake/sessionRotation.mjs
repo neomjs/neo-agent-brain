@@ -12,8 +12,11 @@
  * **Why typing waits for an opening, and for how long.** A typed delivery races a person using the same
  * computer: the frontmost assertion catches focus lost before a keystroke batch, while focus lost between
  * a check and a keystroke sends the text to another window. So a rotation types only on an unlocked screen,
- * at a pause in keyboard and pointer, and an unreadable idle clock defers rather than guessing. Under the
- * plane's signed hold it waits for that opening until the hold ends ({@link rotationDeadline}), because
+ * at a pause in keyboard and pointer, and an unreadable idle clock defers rather than guessing. A closed app
+ * ({@link ROTATION_APP_CLOSED}) is waited for as well: whoever closes a seat and starts it again gets the session
+ * its handover asked for, not the one the app restores.
+ *
+ * Under the plane's signed hold a rotation waits for its opening until the hold ends ({@link rotationDeadline}), because
  * nothing a shorter bound guards is left: the plane holds the seat's wakes, so none reach the session that
  * ended, and a session someone starts by hand claims the seat on its first prompt, which the holder fence
  * reads right before Cmd+N. A shorter bound only loses the rotation to a host that stays busy past it. A lost
@@ -127,6 +130,27 @@ export const ROTATION_FRONT_LOST = 'session-rotate-front-lost';
  * @type {String}
  */
 export const ROTATION_SCREEN_LOCKED = 'screen-locked';
+
+/**
+ * Defer reason: the seat's app is closed, or started less than {@link ROTATION_APP_SETTLE_MS} ago, so no window
+ * takes input yet. The rotation waits for the app, never past its deadline ({@link rotationDeadline}).
+ * @type {String}
+ */
+export const ROTATION_APP_CLOSED = 'app-closed';
+
+/**
+ * How long a seat's app must have run before a rotation types into it. Claude Desktop takes input 1 to 3 seconds
+ * after its start.
+ * @type {Number}
+ */
+export const ROTATION_APP_SETTLE_MS = 10 * 1000;
+
+/**
+ * How soon the receiver looks again for the app a rotation waits for. Each look lists the host's processes, so it
+ * comes less often than {@link ROTATION_RETRY_MS}.
+ * @type {Number}
+ */
+export const ROTATION_APP_RETRY_MS = 5 * 1000;
 
 /**
  * Failure reason: the rotation was still untyped at its deadline ({@link rotationDeadline}), so it opens
@@ -321,7 +345,7 @@ export const TERMINAL_ROTATION_STATES = Object.freeze(['completed', 'incomplete'
 
 /**
  * The receiver record states that end a rotation without typing its prompt: `failed` (a refusal, a script
- * error, or a front lost too often), `skipped` (the seat's window was not resolvable) and `unknown` (the
+ * error, or a front lost too often), `skipped` (the seat's address was not resolvable) and `unknown` (the
  * receiver stopped mid-dispatch, or an attempt outlived its timeout and may still have finished).
  * @type {String[]}
  */
@@ -332,11 +356,12 @@ export const RECEIVER_ENDED_STATES = Object.freeze(['failed', 'skipped', 'unknow
  *
  * - `none`: the plane read no record. Never accepted, or the records are not readable here; the window
  *   stays the bound.
- * - `waiting`: `pending`, which includes a deferral (`deferReason`, a locked screen among them), or
- *   `dispatching`.
+ * - `waiting`: `pending`, which includes a deferral (`deferReason`, a locked screen or a closed app among
+ *   them), or `dispatching`.
  * - `delivered`: the prompt was typed at `at`. That proves the keystrokes ran, not that a session started:
  *   the fresh session's marker completes the receipt.
- * - `ended`: one of {@link RECEIVER_ENDED_STATES}; nothing more happens on the host.
+ * - `ended`: one of {@link RECEIVER_ENDED_STATES}; nothing more happens on the host. An expired rotation's
+ *   reason names what it waited for.
  *
  * @param {Object|null} record A receiver record, `{state, outcomeReason?, deferReason?, dispatchFinishedAt?}`.
  * @returns {{answer: String, state?: String, reason?: String, at?: String|null}}
@@ -345,7 +370,10 @@ export function readReceiverAnswer(record) {
     const state = record?.state;
 
     if (RECEIVER_ENDED_STATES.includes(state)) {
-        return {answer: 'ended', state, reason: record.outcomeReason ?? null, at: record.dispatchFinishedAt ?? record.updatedAt ?? null}
+        const {outcomeReason: reason = null, deferReason} = record,
+              waitedFor                                   = reason === ROTATION_EXPIRED && deferReason ? `, it waited for: ${deferReason}` : '';
+
+        return {answer: 'ended', state, reason: reason && reason + waitedFor, at: record.dispatchFinishedAt ?? record.updatedAt ?? null}
     }
     if (state === 'delivered')                          return {answer: 'delivered', state, at: record.dispatchFinishedAt ?? null};
     if (state === 'pending' || state === 'dispatching') return {answer: 'waiting', state, reason: record.deferReason ?? null};
