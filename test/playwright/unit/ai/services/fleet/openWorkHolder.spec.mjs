@@ -1,6 +1,6 @@
-import {expect, test}                       from '@playwright/test';
-import {holderOf, mergeLineOf, responderOf} from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
-import {completeOutsideRepair}              from '../../helpers/outsideRepairFixtures.mjs';
+import {expect, test}                                                                                                                       from '@playwright/test';
+import {DEFAULT_RESERVED_ROUTINE_SEATS, holderOf, isReservedRoutineSeat, isSelfRequestedRoutineFable, mergeLineOf, operatorMergeVisibility, responderOf} from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
+import {completeOutsideRepair}                                                                                                              from '../../helpers/outsideRepairFixtures.mjs';
 
 const CI_HEAD          = 'a'.repeat(40), CI_KEY = '1'.repeat(64);
 const ciEvidence       = (extra = {}) => ({head: CI_HEAD, key: CI_KEY, failedChecks: ['unit'], ...extra});
@@ -783,4 +783,125 @@ test.describe('openWorkHolder — an already-requested review on an unapproved h
         expect(responderOf(row({requested, mergeable: 'CONFLICTING', turns: [{at: '2026-11-22T10:00:00Z', by: 'login:contributor', member: false}]})))
             .toEqual({role: 'author', kind: 'respond-comment', ids: ['@neo-opus-ada'], episode: '2026-11-22T10:00:00Z'})
     });
+});
+
+test.describe('openWorkHolder — Fable reservation, single owner, and early formal RC during pending CI (#2576)', () => {
+    const
+        CLIO    = '@neo-fable-clio',
+        MNEMO   = '@neo-fable-mnemosyne',
+        DOROTHY = '@neo-dot-dorothy',
+        ADA     = '@neo-opus-ada',
+        reqEvent = (reviewerLogin, actorLogin, at = '2026-12-26T10:00:00Z', id = `REQ_${reviewerLogin}_${actorLogin}`) => ({
+            kind    : 'requested',
+            id,
+            at,
+            actor   : {id: `U_${actorLogin}`, kind: 'User', login: actorLogin},
+            reviewer: {id: `U_${reviewerLogin}`, kind: 'User', login: reviewerLogin},
+            head    : null
+        }),
+        records = (events, historyCoverage = 'complete') => ({
+            source          : {apiBase: 'https://api.github.com', repo: 'neomjs/neo', prId: 'PR_24948', number: 24948},
+            historyCoverage,
+            opinionsComplete: true,
+            events,
+            approvals       : []
+        });
+
+    test('isReservedRoutineSeat matches default @neo-fable* seats and honors explicit reservedSeats overrides', () => {
+        expect(DEFAULT_RESERVED_ROUTINE_SEATS).toEqual([CLIO, MNEMO]);
+        expect(isReservedRoutineSeat(CLIO)).toBe(true);
+        expect(isReservedRoutineSeat(MNEMO)).toBe(true);
+        expect(isReservedRoutineSeat('@NEO-FABLE')).toBe(true);
+        expect(isReservedRoutineSeat(DOROTHY)).toBe(false);
+        expect(isReservedRoutineSeat(ADA)).toBe(false);
+        expect(isReservedRoutineSeat(CLIO, [])).toBe(false);
+        expect(isReservedRoutineSeat(DOROTHY, new Set([DOROTHY]))).toBe(true)
+    });
+
+    test('suppresses unstarted Fable self-requests while retaining explicit named Fable second reads, begun reviews, and unavailable records', () => {
+        const selfReq = records([reqEvent('neo-fable-mnemosyne', 'neo-fable-mnemosyne')]);
+
+        expect(isSelfRequestedRoutineFable(MNEMO, {reviews: [], opinions: [], reviewRecords: selfReq})).toBe(true);
+
+        // Untouched outside PR with ONLY unstarted Fable self-request routes to routine triage-outside without mutating row.requested
+        const input = row({owner: outside, requested: [MNEMO], reviewRecords: selfReq});
+        expect(holderOf(input)).toEqual({role: 'rotation', kind: 'triage-outside', ids: []});
+        expect(input.requested).toEqual([MNEMO]);
+
+        // Unstarted Fable self-request beside Dorothy leaves Dorothy as the single visible review owner
+        expect(holderOf(row({owner: outside, requested: [MNEMO, DOROTHY], reviewRecords: selfReq})))
+            .toEqual({role: 'reviewer', kind: 'review', ids: [DOROTHY]});
+
+        // Approved green PR with a live dangling GitHub review request stays honest on the merge gate (never wakes Fable, never falsely claims mergeable until GitHub clears reviewRequests)
+        const approvedWithSelfReq = row({
+            owner        : outside,
+            requested    : [MNEMO],
+            reviews      : [{reviewer: DOROTHY, state: 'APPROVED', onHead: true}],
+            opinions     : [{reviewer: DOROTHY, state: 'APPROVED', onHead: true}],
+            reviewRecords: selfReq
+        });
+        expect(holderOf(approvedWithSelfReq)).toEqual({role: 'none', kind: null, ids: []});
+        expect(operatorMergeVisibility(approvedWithSelfReq)).toEqual({visible: false, familyVerification: null});
+
+        // Explicit named Fable second read (actor !== reviewer) is retained
+        const namedSecondRead = records([reqEvent('neo-fable-clio', 'neo-opus-ada')]);
+        expect(isSelfRequestedRoutineFable(CLIO, {reviews: [], opinions: [], reviewRecords: namedSecondRead})).toBe(false);
+        expect(holderOf(row({owner: outside, requested: [CLIO], reviewRecords: namedSecondRead})))
+            .toEqual({role: 'reviewer', kind: 'review', ids: [CLIO]});
+
+        // Latest request wins: self-request later overridden by maintainer named request is retained
+        const overridden = records([
+            reqEvent('neo-fable-mnemosyne', 'neo-fable-mnemosyne', '2026-12-26T10:00:00Z', 'E1'),
+            reqEvent('neo-fable-mnemosyne', 'neo-opus-ada', '2026-12-26T10:05:00Z', 'E2')
+        ]);
+        expect(holderOf(row({owner: outside, requested: [MNEMO], reviewRecords: overridden})))
+            .toEqual({role: 'reviewer', kind: 'review', ids: [MNEMO]});
+
+        // Begun Fable review on any head is retained even if initially self-requested
+        const begunFable = row({
+            owner        : outside,
+            requested    : [MNEMO],
+            reviews      : [{reviewer: MNEMO, state: 'COMMENTED', onHead: false}],
+            reviewRecords: selfReq
+        });
+        expect(isSelfRequestedRoutineFable(MNEMO, begunFable)).toBe(false);
+        expect(holderOf(begunFable)).toEqual({role: 'reviewer', kind: 'review', ids: [MNEMO]});
+
+        // Missing or unavailable reviewRecords fail safe and retain the request
+        expect(holderOf(row({owner: outside, requested: [MNEMO], reviewRecords: null})))
+            .toEqual({role: 'reviewer', kind: 'review', ids: [MNEMO]});
+        expect(holderOf(row({owner: outside, requested: [MNEMO], reviewRecords: records([reqEvent('neo-fable-mnemosyne', 'neo-fable-mnemosyne')], 'unavailable')})))
+            .toEqual({role: 'reviewer', kind: 'review', ids: [MNEMO]})
+    });
+
+    test('early formal on-head CHANGES_REQUESTED during pending CI returns custody to author, ignores bot CRs, and premature APPROVED never unlocks merge (#24944)', () => {
+        const
+            dorothyCr       = {reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: true, bot: false},
+            botCr           = {reviewer: 'login:copilot', state: 'CHANGES_REQUESTED', onHead: true, bot: true},
+            dorothyApproved = {reviewer: DOROTHY, state: 'APPROVED', onHead: true, bot: false};
+
+        // Outside PR during pending CI: formal native CR returns custody to author
+        expect(holderOf(row({owner: outside, ci: 'pending', reviews: [dorothyCr], opinions: [dorothyCr]})))
+            .toEqual({role: 'author', kind: 'address-changes', ids: []});
+
+        // Seat-owned PR during pending CI: formal non-bot CR returns custody to author
+        expect(holderOf(row({ci: 'pending', reviews: [dorothyCr], opinions: [dorothyCr]})))
+            .toEqual({role: 'author', kind: 'address-changes', ids: [ADA]});
+
+        // Bot CHANGES_REQUESTED during pending CI is ignored on BOTH outside and seat-owned PRs
+        expect(holderOf(row({owner: outside, ci: 'pending', reviews: [botCr], opinions: [botCr]})))
+            .toEqual({role: 'none', kind: null, ids: []});
+        expect(holderOf(row({ci: 'pending', reviews: [botCr], opinions: [botCr]})))
+            .toEqual({role: 'none', kind: null, ids: []});
+
+        // Premature APPROVED during pending CI NEVER unlocks merge (even if mergeState reports CLEAN)
+        expect(holderOf(row({owner: outside, ci: 'pending', mergeState: 'CLEAN', reviews: [dorothyApproved], opinions: [dorothyApproved]})))
+            .toEqual({role: 'none', kind: null, ids: []});
+        expect(holderOf(row({ci: 'pending', mergeState: 'CLEAN', reviews: [dorothyApproved], opinions: [dorothyApproved]})))
+            .toEqual({role: 'none', kind: null, ids: []});
+
+        // Exact-head green APPROVED unlocks operator merge
+        expect(holderOf(row({owner: outside, ci: 'green', reviews: [dorothyApproved], opinions: [dorothyApproved]})))
+            .toEqual({role: 'operator', kind: 'merge', ids: []})
+    })
 });

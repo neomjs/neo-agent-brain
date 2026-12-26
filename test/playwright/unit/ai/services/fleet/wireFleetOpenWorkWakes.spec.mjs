@@ -9,7 +9,7 @@ import path                                                                     
 import Neo                                                                                from 'neo.mjs/src/Neo.mjs';
 import * as core                                                                          from 'neo.mjs/src/core/_export.mjs';
 import {createHash}                                                                       from 'node:crypto';
-import {createOpenWorkWakeRound, failedChecksOf, undeliverableOf, wireFleetOpenWorkWakes} from '../../../../../../ai/services/fleet/wireFleetOpenWorkWakes.mjs';
+import {createOpenWorkWakeRound, failedChecksOf, reviewLoadOf, undeliverableOf, wireFleetOpenWorkWakes} from '../../../../../../ai/services/fleet/wireFleetOpenWorkWakes.mjs';
 import {familiesOf, rotationPresenceOf, unclassifiedFamiliesOf}                           from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
 import {ROTATION_SILENT_MS}                                                               from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
 import {completeOutsideRepair}                                                            from '../../helpers/outsideRepairFixtures.mjs';
@@ -351,8 +351,11 @@ test.describe('wireFleetOpenWorkWakes — reserved attempts on the producer cade
     test('a seat whose intake answer was lost counts as woken, so its cached receipt never certifies a new handoff (#1849)', async () => {
         let   minute = 0, absent = [], loseAnswerOf = null;
         const roster = [SEAT, '@neo-gpt', '@neo-gemini'],
-            offset  = createHash('sha256').update(JSON.stringify(['acme/app', 7, HEAD, 'triage-outside'])).digest().readUInt32BE(0) % roster.length,
-            [first, second, third] = [0, 1, 2].map(step => roster[(offset + step) % roster.length]),
+            hash      = createHash('sha256').update(JSON.stringify(['acme/app', 7, HEAD, 'triage-outside'])).digest().readUInt32BE(0),
+            first     = roster[hash % roster.length],
+            remaining = roster.filter(seat => seat !== first),
+            second    = remaining[hash % remaining.length],
+            third     = remaining.find(seat => seat !== second),
             store   = memoryStore(), attempts = [], intakes = new Map(),
             // The plane answers a repeat of one wake with its first receipt, and an answer can be lost after its intake committed
             round   = createOpenWorkWakeRound({store, gateOf: openGate, now: () => at(minute), routesTtlMs: 0, log: {error: () => {}},
@@ -1706,5 +1709,73 @@ test.describe('wireFleetOpenWorkWakes — persisted rotation respond-comment slo
         const crossLab = await runWith(() => ({[SEAT]: 'claude', [GPT]: 'gpt'}));
         expect(crossLab.familyReads).toBe(1);
         expect(crossLab.sends).toEqual([]);
+    });
+
+    test('reviewLoadOf reads verbose who_is_online reviewLoad honestly and wireFleetOpenWorkWakes shares one presence RPC for WIP-first routing and no-eligible-seat persistence (#2576)', async () => {
+        const
+            DOROTHY   = '@neo-dot-dorothy',
+            CLIO      = '@neo-fable-clio',
+            directory = fs.mkdtempSync(path.join(os.tmpdir(), 'open-work-wake-review-load-'));
+
+        expect(reviewLoadOf(null)).toBeNull();
+        expect(reviewLoadOf({})).toBeNull();
+        expect(reviewLoadOf({agents: [{identity: SEAT, reviewLoad: null}]})).toBeNull();
+        expect(reviewLoadOf({agents: [{identity: SEAT, reviewLoad: {open: -1}}]})).toBeNull();
+        expect(reviewLoadOf({agents: [
+            {identity: SEAT,    reviewLoad: {open: 0, returned: 0, loops: []}},
+            {identity: DOROTHY, reviewLoad: {open: 1, returned: 1, loops: [{pr: 901, returned: true}]}},
+            {identity: CLIO,    reviewLoad: null}
+        ]})).toEqual({
+            [SEAT]   : {open: 0, returned: 0, loops: []},
+            [DOROTHY]: {open: 1, returned: 1, loops: [{pr: 901, returned: true}]}
+        });
+
+        let minute = 0, presenceReads = 0, agents = [
+            {identity: CLIO,    state: 'online',   family: 'claude', wake: {state: 'reachable'}, reviewLoad: {open: 0, returned: 0, loops: []}},
+            {identity: DOROTHY, state: 'online',   family: 'gpt',    wake: {state: 'reachable'}, reviewLoad: {open: 1, returned: 0, loops: [{pr: 901}]}},
+            {identity: SEAT,    state: 'dark',     family: 'claude', wake: {state: 'unknown'},   reviewLoad: {open: 0, returned: 0, loops: []}}
+        ];
+        const sends = [], outsidePr = (m, ci, disclosedFamilies = ['gpt']) => {
+            const value = state(m, ci);
+            Object.assign(value.snapshot.rows['acme/app#7'], {
+                owner: {kind: 'outside', seat: null, login: 'contributor'},
+                disclosedFamilies,
+                outsideRepair: outsideRepair()
+            });
+            return value
+        };
+
+        try {
+            const wire = () => wireFleetOpenWorkWakes({
+                registry     : {getDataDir: () => directory},
+                readPresence : async () => { presenceReads++; return {agents: structuredClone(agents)} },
+                rotationSeats: [CLIO, DOROTHY, SEAT],
+                gateOf       : openGate,
+                now          : () => at(minute),
+                admitWake    : async message => ({messageId: `MESSAGE:${sends.push(message)}`}),
+                log          : {}
+            });
+
+            let round = wire();
+            await round(outsidePr(0, 'pending'));
+
+            // Pulse 1: Clio is Fable (reserved), Dorothy is same-lab GPT, Ada is inactive -> 0 wakes, pending slot persists
+            minute = 1;
+            await round(outsidePr(1, 'green', ['gpt']));
+            expect(sends).toEqual([]);
+            expect(presenceReads).toBe(1);
+
+            // Restart from persisted ledger with pending '@rotation' slot: validateLedger accepts it cleanly
+            await round.stop();
+            round = wire();
+
+            // Pulse 2 (after routes TTL): Ada becomes online & Dorothy has WIP 1 vs Ada WIP 0 on undisclosed PR -> picks Ada in 1 presence read
+            agents[2].state = 'online';
+            minute = 7;
+            await round(outsidePr(7, 'green', []));
+            expect(sends.map(({to, kind}) => ({to, kind}))).toEqual([{to: SEAT, kind: 'triage-outside'}]);
+            expect(presenceReads).toBe(2);
+            await round.stop()
+        } finally { fs.rmSync(directory, {recursive: true, force: true}) }
     });
 });

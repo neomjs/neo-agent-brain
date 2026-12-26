@@ -1,6 +1,8 @@
-import {expect, test}                                                        from '@playwright/test';
-import {createHash}                                                          from 'node:crypto';
-import {pickRotationSeat, planOpenWorkWakes, ROTATION_SILENT_MS, wakeGateOf} from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
+import {expect, test}                                                                                                                                      from '@playwright/test';
+import {createHash}                                                                                                                                        from 'node:crypto';
+import {DEFAULT_ROUTINE_REVIEW_WEIGHTS, pickRotationSeat, planOpenWorkWakes, ROTATION_SILENT_MS, ROUTINE_COMMUNITY_REVIEW_KINDS, selectRoutineReviewSeat, wakeGateOf} from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
+import {holderOf}                                                                                                                                          from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
+import {projectActiveReviewLoad}                                                                                                                           from '../../../../../../ai/services/memory-core/helpers/reviewLoadProjection.mjs';
 import {
     OPEN_WORK_QUERY_COSTS,
     OPEN_WORK_OUTSIDE_SNAPSHOT,
@@ -492,11 +494,14 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
 
     test('the rotation picks an absent seat last and hands an admitted slot on from one (#1849)', () => {
         const
-            roster                 = [ADA, GPT, '@neo-gemini'],
-            outside                = {kind: 'outside', seat: null, login: 'contributor'},
-            offset                 = createHash('sha256').update(JSON.stringify(['acme/app', 7, HEAD, 'triage-outside'])).digest().readUInt32BE(0) % roster.length,
-            [first, second, third] = [0, 1, 2].map(step => roster[(offset + step) % roster.length]),
-            fresh                  = () => {
+            roster    = [ADA, GPT, '@neo-gemini'],
+            outside   = {kind: 'outside', seat: null, login: 'contributor'},
+            hash      = createHash('sha256').update(JSON.stringify(['acme/app', 7, HEAD, 'triage-outside'])).digest().readUInt32BE(0),
+            first     = roster[hash % roster.length],
+            remaining = roster.filter(seat => seat !== first),
+            second    = remaining[hash % remaining.length],
+            third     = remaining.find(seat => seat !== second),
+            fresh     = () => {
                 const run = journey();
                 run.step(0, [{owner: outside, ci: 'pending'}], {}, {rotationSeats: roster});
                 return run
@@ -506,9 +511,11 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
             // The round records the plane's receipt on an admitted slot; a spent slot never gets one
             receipt = (run, fields = {}) => Object.assign(slot(run), {messageId: 'MESSAGE:taken', ...fields});
 
-        // An absent hashed seat yields its pick; with every seat absent, the hashed seat is picked as before
+        // An absent hashed seat yields its pick; with every seat absent, routine review holds pending instead of falling back
         expect(triage(fresh(), 1, [first]).wakes.map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: second, role: 'rotation', kind: 'triage-outside'}]);
-        expect(triage(fresh(), 1, roster).wakes.map(wake => wake.to)).toEqual([first]);
+        const allAbsent = fresh();
+        expect(triage(allAbsent, 1, roster).wakes, 'routine review waits when every seat is absent (#2576 / ADR 0043 §2.4.2)').toEqual([]);
+        expect(slot(allAbsent)).toMatchObject({status: 'pending'});
 
         // A taken wake whose seat goes absent hands on under the same episode, as a new wake whose submissions count afresh
         const run = fresh(), [admitted] = triage(run, 1, []).wakes;
@@ -574,8 +581,8 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
         // The pick passes both Claude seats for the one of another lab, and a seat of unknown family stays eligible
         expect(triage({seatFamilies: families})).toEqual([GPT]);
         expect(triage({seatFamilies: {[ADA]: 'claude', [VEGA]: 'claude'}})).toEqual([GPT]);
-        // That seat unreachable: the whole roster picks, so the PR is never left unrouted
-        expect(triage({seatFamilies: families, routeOf: seat => seat === GPT ? 'unreachable' : 'reachable'})).toEqual([ADA]);
+        // That seat unreachable: routine review waits with 0 wakes instead of waiving family independence
+        expect(triage({seatFamilies: families, routeOf: seat => seat === GPT ? 'unreachable' : 'reachable'}), 'never waive family independence (#2576 / ADR 0043 §2.4.2)').toEqual([]);
         // A PR that names nothing keeps the hashed pick
         expect(triage({seatFamilies: families}, {owner: outside})).toEqual([ADA])
     });
@@ -586,16 +593,19 @@ test.describe('openWorkWakes — pure holder-action episodes (#761)', () => {
             approval  = {reviewer: GPT, state: 'APPROVED', onHead: true},
             earlierCr = {reviewer: ADA, state: 'CHANGES_REQUESTED', onHead: false},
             baseRow   = {owner: outside, disclosedFamilies: ['claude'], ci: 'green', mergeable: 'MERGEABLE', reviews: [approval], opinions: [approval]},
-            plan      = (seatFamilies, extra = {}) => {
+            plan      = (seatFamilies, extra = {}, roster = [ADA, GPT]) => {
                 const run = journey(), row = {...baseRow, ...extra};
-                run.step(0, [{...row, ci: 'pending'}], {}, {rotationSeats: [ADA, GPT]});
-                return run.step(1, [row], {}, {rotationSeats: [ADA, GPT], seatFamilies}).wakes
+                run.step(0, [{...row, ci: 'pending'}], {}, {rotationSeats: roster});
+                return run.step(1, [row], {}, {rotationSeats: roster, seatFamilies}).wakes
             };
 
         expect(plan(null)).toEqual([]);
         expect(plan({})).toEqual([]);
         expect(plan({[ADA]: 'claude', [GPT]: 'gpt'})).toEqual([]);
-        expect(plan({[ADA]: 'claude', [GPT]: 'claude'}).map(({role, kind}) => ({role, kind}))).toEqual([{role: 'rotation', kind: 'review'}]);
+        // When every rostered seat is same-lab, routine review holds pending instead of waiving family independence
+        expect(plan({[ADA]: 'claude', [GPT]: 'claude'}), 'same-lab roster waits (#2576 / ADR 0043 §2.4.2)').toEqual([]);
+        expect(plan({[ADA]: 'claude', [GPT]: 'claude', '@neo-gemini': 'gemini'}, {}, [ADA, GPT, '@neo-gemini'])
+            .map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: '@neo-gemini', role: 'rotation', kind: 'review'}]);
 
         // Same green outside row with empty seatFamilies: explicit GitHub request and standing Round-2 CR still wake the named reviewer directly
         expect(plan({}, {requested: [ADA]}).map(({to, role, kind}) => ({to, role, kind})))
@@ -2131,12 +2141,12 @@ test.describe('openWorkWakes — known-presence rotation tiers and ownerless sil
             absentSeats  : [ADA]
         }).wakes.map(wake => wake.to)).toEqual([GPT]);
 
-        // When neither active nor dark-reachable qualifies, fallback picks from the reachable roster
+        // When neither active nor dark-reachable qualifies, routine review waits instead of picking inactive seats
         expect(fresh(ordered).step(1, [{owner: outside, ci: 'green'}], {}, {
             rotationSeats: ordered,
             seatPresence : {[NEVER]: 'inactive', [ADA]: 'inactive', [GPT]: 'inactive'},
             absentSeats  : [ADA, GPT]
-        }).wakes.map(wake => wake.to)).toEqual([NEVER]);
+        }).wakes, 'all-inactive waits (#2576 / ADR 0043 §2.4.2)').toEqual([]);
 
         // When presence is unavailable (null), existing plain hash fallback stands
         expect(fresh(ordered).step(1, [{owner: outside, ci: 'green'}], {}, {
@@ -2154,20 +2164,20 @@ test.describe('openWorkWakes — known-presence rotation tiers and ownerless sil
             });
         expect([ADA, GEMINI]).toContain(coldNonLab.wakes[0]?.to);
 
-        // When every non-same-lab seat is absent/inactive, an online same-lab seat serves as the fallback
+        // When every non-same-lab seat is absent/inactive, routine review waits rather than waiving family independence
         const absentNonLab = fresh().step(1, [namedGpt], {}, {
             rotationSeats: roster, seatFamilies: families,
             seatPresence : {[ADA]: 'inactive', [GEMINI]: 'inactive', [GPT]: 'active'},
             absentSeats  : [ADA, GEMINI]
         });
-        expect(absentNonLab.wakes.map(wake => wake.to)).toEqual([GPT]);
+        expect(absentNonLab.wakes, 'no same-lab fallback (#2576 / ADR 0043 §2.4.2)').toEqual([]);
 
-        // When every seat is absent, the hashed seat is still picked as before
+        // When every seat is inactive/absent, routine review waits with 0 wakes
         expect(fresh().step(1, [{owner: outside, ci: 'green'}], {}, {
             rotationSeats: roster,
             seatPresence : {[first]: 'inactive', [second]: 'inactive', [third]: 'inactive'},
             absentSeats  : roster
-        }).wakes.map(wake => wake.to)).toEqual([first])
+        }).wakes, 'all-absent waits (#2576 / ADR 0043 §2.4.2)').toEqual([])
     });
 
     test('admitted ownerless rotation slots hand off once on delivery-certified silence without looping or changing named-holder escalations', () => {
@@ -2311,4 +2321,367 @@ test.describe('openWorkWakes — known-presence rotation tiers and ownerless sil
         const woken = run.step(1, [repaired], {}, {rotationSeats: roster, seatFamilies: families}).wakes;
         expect(woken.map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: GPT, role: 'rotation', kind: 'review'}]);
     });
+});
+
+test.describe('openWorkWakes — capacity-aware eligible routine reviewer routing, Fable reservation, and replays (#2576)', () => {
+    const
+        DOROTHY  = '@neo-dot-dorothy',
+        CLIO     = '@neo-fable-clio',
+        MNEMO    = '@neo-fable-mnemosyne',
+        JULIA    = '@neo-gemini-julia',
+        outside  = {kind: 'outside', seat: null, login: 'contributor'},
+        families = {[ADA]: 'claude', [DOROTHY]: 'gpt', [GPT]: 'gpt', [JULIA]: 'gemini', [CLIO]: 'claude', [MNEMO]: 'claude'},
+        reqEvent = (reviewerLogin, actorLogin, atTime = iso(0)) => ({
+            kind    : 'requested',
+            id      : `REQ_${reviewerLogin}_${actorLogin}`,
+            at      : atTime,
+            actor   : {id: `U_${actorLogin}`, kind: 'User', login: actorLogin},
+            reviewer: {id: `U_${reviewerLogin}`, kind: 'User', login: reviewerLogin},
+            head    : null
+        }),
+        records  = events => ({
+            source          : {apiBase: 'https://api.github.com', repo: 'neomjs/neo', prId: 'PR_24948', number: 24948},
+            historyCoverage : 'complete',
+            opinionsComplete: true,
+            events,
+            approvals       : []
+        });
+
+    test('exports default weights and routine kinds, enforces same-family exclusion, unknown availability, and Fable reservation before weight', () => {
+        expect(DEFAULT_ROUTINE_REVIEW_WEIGHTS).toEqual({[DOROTHY]: 2});
+        expect(ROUTINE_COMMUNITY_REVIEW_KINDS).toEqual(['triage-outside', 'review']);
+
+        const baseRow = {repo: 'neomjs/neo', number: 500, head: HEAD};
+
+        // OpenAI/GPT disclosed author excludes Dorothy even with 2x weight; only non-GPT Ada qualifies
+        expect(selectRoutineReviewSeat({
+            row         : baseRow,
+            kind        : 'triage-outside',
+            roster      : [DOROTHY, ADA],
+            sameLab     : [DOROTHY],
+            seatPresence: {[DOROTHY]: 'active', [ADA]: 'active'}
+        })).toEqual({seat: ADA, reason: null, candidates: [ADA]});
+
+        // When only same-lab seats remain -> explicit no-eligible-seat (NEVER waive family independence)
+        expect(selectRoutineReviewSeat({
+            row         : baseRow,
+            kind        : 'triage-outside',
+            roster      : [DOROTHY, GPT],
+            sameLab     : [DOROTHY, GPT],
+            seatPresence: {[DOROTHY]: 'active', [GPT]: 'active'}
+        })).toEqual({seat: null, reason: 'no-eligible-seat', candidates: []});
+
+        // Explicit seatPresence treats 'unknown', 'inactive', or missing seats (including {}) as strictly ineligible
+        expect(selectRoutineReviewSeat({
+            row         : baseRow,
+            kind        : 'triage-outside',
+            roster      : [DOROTHY, ADA],
+            seatPresence: {[DOROTHY]: 'unknown', [ADA]: 'inactive'}
+        })).toEqual({seat: null, reason: 'no-eligible-seat', candidates: []});
+        expect(selectRoutineReviewSeat({
+            row         : baseRow,
+            kind        : 'triage-outside',
+            roster      : [DOROTHY, ADA],
+            seatPresence: {}
+        })).toEqual({seat: null, reason: 'no-eligible-seat', candidates: []});
+
+        // Reserved Fable seats are excluded even when they are the ONLY active seats
+        expect(selectRoutineReviewSeat({
+            row         : baseRow,
+            kind        : 'triage-outside',
+            roster      : [CLIO, MNEMO],
+            seatPresence: {[CLIO]: 'active', [MNEMO]: 'active'}
+        })).toEqual({seat: null, reason: 'no-eligible-seat', candidates: []});
+
+        // Exhausted, absent, unreachable, or non-positive weight seats are ineligible
+        expect(selectRoutineReviewSeat({
+            row           : baseRow,
+            kind          : 'triage-outside',
+            roster        : [DOROTHY, ADA, JULIA],
+            exhaustedUntil: {[DOROTHY]: at(60)},
+            absentSeats   : [ADA],
+            routeOf       : seat => seat === JULIA ? 'unreachable' : 'reachable',
+            now           : at(10)
+        })).toEqual({seat: null, reason: 'no-eligible-seat', candidates: []});
+        expect(selectRoutineReviewSeat({
+            row           : baseRow,
+            kind          : 'triage-outside',
+            roster        : [DOROTHY, ADA],
+            routineWeights: {[DOROTHY]: 0}
+        })).toEqual({seat: ADA, reason: null, candidates: [ADA]})
+    });
+
+    test('gives Dorothy ~2x deterministic routine exposure under equal eligibility, prioritizes WIP load first, balances simultaneous PRs in-round, and supports reducible weights', () => {
+        const
+            roster       = [ADA, DOROTHY],
+            seatPresence = {[ADA]: 'active', [DOROTHY]: 'active'};
+        let dorothyPicks = 0, adaPicks = 0;
+
+        for (let number = 1; number <= 300; number++) {
+            const pick = selectRoutineReviewSeat({
+                row: {repo: 'neomjs/neo', number, head: HEAD},
+                kind: 'triage-outside',
+                roster,
+                seatPresence
+            });
+            if (pick.seat === DOROTHY) dorothyPicks++;
+            else if (pick.seat === ADA) adaPicks++
+        }
+
+        const ratio = dorothyPicks / adaPicks;
+        expect(dorothyPicks + adaPicks).toBe(300);
+        expect(dorothyPicks).toBeLessThan(300);
+        expect(ratio).toBeGreaterThan(1.7);
+        expect(ratio).toBeLessThan(2.3);
+
+        // WIP load-first beats 2x weight: Dorothy at WIP 1 yields to Ada at WIP 0 across all PR numbers
+        for (let number = 1; number <= 20; number++) {
+            expect(selectRoutineReviewSeat({
+                row       : {repo: 'neomjs/neo', number, head: HEAD},
+                kind      : 'triage-outside',
+                roster,
+                seatPresence,
+                reviewLoad: {[DOROTHY]: 1}
+            }).seat).toBe(ADA)
+        }
+
+        // Reducible weight: setting Dorothy to weight 1 restores ~1:1 split
+        let reducedDorothy = 0, reducedAda = 0;
+        for (let number = 1; number <= 300; number++) {
+            const pick = selectRoutineReviewSeat({
+                row           : {repo: 'neomjs/neo', number, head: HEAD},
+                kind          : 'triage-outside',
+                roster,
+                seatPresence,
+                routineWeights: {[DOROTHY]: 1}
+            });
+            if (pick.seat === DOROTHY) reducedDorothy++;
+            else if (pick.seat === ADA) reducedAda++
+        }
+        const reducedRatio = reducedDorothy / reducedAda;
+        expect(reducedRatio).toBeGreaterThan(0.8);
+        expect(reducedRatio).toBeLessThan(1.25);
+
+        // In-round WIP balancing: two untouched outside PRs arriving in one pulse split 1 to Dorothy and 1 to Ada
+        const run = journey();
+        run.step(0, [
+            {repo: 'neomjs/neo', number: 601, owner: outside, ci: 'pending'},
+            {repo: 'neomjs/neo', number: 602, owner: outside, ci: 'pending'}
+        ], {}, {rotationSeats: roster, seatPresence});
+
+        const balanced = run.step(1, [
+            {repo: 'neomjs/neo', number: 601, owner: outside, ci: 'green'},
+            {repo: 'neomjs/neo', number: 602, owner: outside, ci: 'green'}
+        ], {}, {rotationSeats: roster, seatPresence});
+
+        expect(balanced.wakes.map(wake => wake.to).sort()).toEqual([DOROTHY, ADA])
+    });
+
+    test('excludes stale rows from active WIP load and counts changed-head begun reviews before weight', () => {
+        const
+            HEAD_2       = 'b'.repeat(40),
+            roster       = [ADA, DOROTHY],
+            seatPresence = {[ADA]: 'active', [DOROTHY]: 'active'},
+            run          = journey();
+
+        // Dorothy has a begun changed-head review on the first open row (not approved on HEAD_2) -> WIP 1, so the second row picks Ada
+        run.step(0, [
+            {repo: 'neomjs/neo', number: 701, head: HEAD_2, owner: outside, ci: 'pending',
+                reviews : [{reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false}],
+                opinions: [{reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false}]},
+            {repo: 'neomjs/neo', number: 702, head: HEAD, owner: outside, ci: 'pending'}
+        ], {}, {rotationSeats: roster, seatPresence});
+
+        const picked = run.step(1, [
+            {repo: 'neomjs/neo', number: 701, head: HEAD_2, owner: outside, ci: 'pending',
+                reviews : [{reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false}],
+                opinions: [{reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false}]},
+            {repo: 'neomjs/neo', number: 702, head: HEAD, owner: outside, ci: 'green'}
+        ], {}, {rotationSeats: roster, seatPresence});
+
+        expect(picked.wakes.map(({number, to}) => ({number, to}))).toEqual([{number: 702, to: ADA}]);
+
+        // When the earlier row is stale (observed 10 minutes ago > 5m STALE_AFTER_MS), it does not count toward Dorothy's WIP
+        const staleRun = journey();
+        staleRun.step(0, [{repo: 'neomjs/neo', number: 702, head: HEAD, owner: outside, ci: 'pending'}], {}, {rotationSeats: roster, seatPresence});
+        const staleResult = staleRun.step(10, [
+            {repo: 'neomjs/neo', number: 701, head: HEAD_2, owner: outside, ci: 'pending', observedAt: iso(0), requested: [DOROTHY]},
+            {repo: 'neomjs/neo', number: 702, head: HEAD, owner: outside, ci: 'green', observedAt: iso(10)}
+        ], {}, {rotationSeats: roster, seatPresence, routineWeights: {[DOROTHY]: 100, [ADA]: 1}});
+
+        expect(staleResult.wakes.map(({number, to}) => ({number, to}))).toEqual([{number: 702, to: DOROTHY}])
+    });
+
+    test('reserves Fable from automatic routing, waits cleanly when no eligible seat exists, and wakes once an eligible seat arrives', () => {
+        const
+            run = journey(),
+            pr  = {repo: 'neomjs/neo', number: 801, owner: outside, disclosedFamilies: ['gpt'], ci: 'green'};
+
+        run.step(0, [{...pr, ci: 'pending'}], {}, {rotationSeats: [CLIO, MNEMO, DOROTHY], seatFamilies: families});
+
+        // Only Fable (reserved) and Dorothy (same-lab GPT) are active -> 0 wakes, slot held pending with '@rotation'
+        const waiting = run.step(1, [pr], {}, {
+            rotationSeats: [CLIO, MNEMO, DOROTHY],
+            seatFamilies : families,
+            seatPresence : {[CLIO]: 'active', [MNEMO]: 'active', [DOROTHY]: 'active'}
+        });
+        expect(waiting.wakes).toEqual([]);
+        expect(Object.values(waiting.ledger.holding)[0]).toMatchObject({status: 'pending', wake: {to: '@rotation', kind: 'triage-outside'}});
+
+        // Once eligible non-Fable cross-family Julia becomes active, the pending slot wakes cleanly once
+        const woken = run.step(2, [pr], {}, {
+            rotationSeats: [CLIO, MNEMO, DOROTHY, JULIA],
+            seatFamilies : families,
+            seatPresence : {[CLIO]: 'active', [MNEMO]: 'active', [DOROTHY]: 'active', [JULIA]: 'active'}
+        });
+        expect(woken.wakes.map(({to, kind}) => ({to, kind}))).toEqual([{to: JULIA, kind: 'triage-outside'}]);
+
+        // Explicit named Fable second read (actor !== reviewer) still wakes the named Fable seat
+        const namedFable = journey();
+        namedFable.step(0, [{repo: 'neomjs/neo', number: 802, owner: outside, ci: 'pending'}], {}, {rotationSeats: [ADA, CLIO]});
+        const fableWake = namedFable.step(1, [{
+            repo         : 'neomjs/neo',
+            number       : 802,
+            owner        : outside,
+            ci           : 'green',
+            requested    : [CLIO],
+            reviewRecords: records([reqEvent('neo-fable-clio', 'neo-opus-ada')])
+        }], {}, {rotationSeats: [ADA, CLIO]});
+        expect(fableWake.wakes.map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: CLIO, role: 'reviewer', kind: 'review'}])
+    });
+
+    test('deterministic replay: neomjs/neo#24948 (unstarted Fable self-request suppressed -> handoff to Dorothy -> single owner -> CR -> Round 2 -> green approval)', () => {
+        const
+            HEAD_2       = 'b'.repeat(40),
+            roster       = [MNEMO, CLIO, DOROTHY, ADA],
+            seatPresence = {[MNEMO]: 'active', [CLIO]: 'active', [DOROTHY]: 'active', [ADA]: 'active'},
+            opts         = {rotationSeats: roster, seatFamilies: families, seatPresence},
+            selfReqMnemo = records([reqEvent('neo-fable-mnemosyne', 'neo-fable-mnemosyne')]),
+            run          = journey();
+
+        // Step 0: PR opens with pending CI
+        run.step(0, [{repo: 'neomjs/neo', number: 24948, head: HEAD, owner: outside, ci: 'pending'}], {}, opts);
+
+        // Step 1: Green PR carries an unstarted Fable self-request -> suppressed, never wakes Mnemosyne/Clio; routes to eligible routine seat
+        const step1 = run.step(1, [{
+            repo: 'neomjs/neo', number: 24948, head: HEAD, owner: outside, ci: 'green',
+            requested: [MNEMO], reviewRecords: selfReqMnemo
+        }], {}, opts);
+        expect(step1.wakes).toHaveLength(1);
+        expect([DOROTHY, ADA]).toContain(step1.wakes[0].to);
+        expect([MNEMO, CLIO]).not.toContain(step1.wakes[0].to);
+
+        // Step 2: Explicit handoff removes Mnemosyne and requests Dorothy -> single visible review owner Dorothy, zero load on Mnemosyne
+        const handoffRow = {
+            repo: 'neomjs/neo', number: 24948, head: HEAD, owner: outside, ci: 'green',
+            requested: [DOROTHY], reviews: [], opinions: [], observedAt: iso(2)
+        };
+        const step2 = run.step(2, [handoffRow], {}, opts);
+        expect(step2.wakes.map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: DOROTHY, role: 'reviewer', kind: 'review'}]);
+        const loadAtHandoff = projectActiveReviewLoad([handoffRow], {seatFamilies: families});
+        expect(loadAtHandoff.has(MNEMO)).toBe(false);
+        expect(loadAtHandoff.get(DOROTHY).open).toBe(1);
+
+        // Step 3: Dorothy posts CHANGES_REQUESTED on H1 -> custody returns cleanly to author (0 wakes)
+        const crOnH1 = {reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: true, bot: false};
+        expect(run.step(3, [{
+            repo: 'neomjs/neo', number: 24948, head: HEAD, owner: outside, ci: 'green',
+            requested: [], reviews: [crOnH1], opinions: [crOnH1]
+        }], {}, opts).wakes).toEqual([]);
+
+        // Step 4: Author pushes H2 (CI pending) -> 0 wakes while checks run; Dorothy preserves changed-head load
+        const crPast = {reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false};
+        const h2Pending = {
+            repo: 'neomjs/neo', number: 24948, head: HEAD_2, owner: outside, ci: 'pending',
+            requested: [], reviews: [crPast], opinions: [crPast], observedAt: iso(4)
+        };
+        expect(run.step(4, [h2Pending], {}, opts).wakes).toEqual([]);
+        expect(projectActiveReviewLoad([h2Pending], {seatFamilies: families}).get(DOROTHY))
+            .toMatchObject({open: 1, begun: 1, changedHead: 1});
+
+        // Step 5: H2 turns green -> Round 2 returns ONLY to Dorothy
+        const step5 = run.step(5, [{
+            repo: 'neomjs/neo', number: 24948, head: HEAD_2, owner: outside, ci: 'green',
+            requested: [], reviews: [crPast], opinions: [crPast]
+        }], {}, opts);
+        expect(step5.wakes.map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: DOROTHY, role: 'reviewer', kind: 'review'}]);
+
+        // Step 6: Dorothy approves exact H2 green -> operator merge unlocked, 0 further wakes
+        const approvedH2 = {reviewer: DOROTHY, state: 'APPROVED', onHead: true, bot: false};
+        const finalRow   = {
+            repo: 'neomjs/neo', number: 24948, head: HEAD_2, owner: outside, ci: 'green', mergeable: 'MERGEABLE',
+            draft: false, requested: [], reviews: [crPast, approvedH2], opinions: [approvedH2],
+            outsideRepair: completeOutsideRepair(HEAD_2), blockedTargets: [], targetsComplete: true
+        };
+        expect(holderOf(finalRow, {seatFamilies: families})).toEqual({role: 'operator', kind: 'merge', ids: []});
+        expect(run.step(6, [finalRow], {}, opts).wakes).toEqual([])
+    });
+
+    test('deterministic replay: neomjs/neo#24903 (pending CI single owner Ada, no duplicate automatic request, formal CR -> author -> Round 2 returns solely to Ada)', () => {
+        const
+            HEAD_2       = 'b'.repeat(40),
+            roster       = [ADA, DOROTHY, JULIA],
+            seatPresence = {[ADA]: 'active', [DOROTHY]: 'active', [JULIA]: 'active'},
+            opts         = {rotationSeats: roster, seatFamilies: families, seatPresence},
+            run          = journey();
+
+        // Step 0: PR opens with Ada explicitly requested while CI is pending -> 0 wakes during pending CI, no rotation takeover
+        expect(run.step(0, [{repo: 'neomjs/neo', number: 24903, head: HEAD, owner: outside, ci: 'pending', requested: [ADA]}], {}, opts).wakes).toEqual([]);
+
+        // Step 1: Ada posts early formal CHANGES_REQUESTED during pending CI -> custody returns cleanly to author, zero second reviewer wake
+        const adaCr = {reviewer: ADA, state: 'CHANGES_REQUESTED', onHead: true, bot: false};
+        expect(run.step(1, [{repo: 'neomjs/neo', number: 24903, head: HEAD, owner: outside, ci: 'pending', requested: [], reviews: [adaCr], opinions: [adaCr]}], {}, opts).wakes)
+            .toEqual([]);
+
+        // Step 2: Author pushes H2 and CI turns green -> returns cleanly ONLY to Ada (never wakes Dorothy or Julia)
+        const adaCrPast = {reviewer: ADA, state: 'CHANGES_REQUESTED', onHead: false, bot: false};
+        const round2    = run.step(2, [{
+            repo: 'neomjs/neo', number: 24903, head: HEAD_2, owner: outside, ci: 'green',
+            requested: [ADA], reviews: [adaCrPast], opinions: [adaCrPast]
+        }], {}, opts);
+        expect(round2.wakes.map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: ADA, role: 'reviewer', kind: 'review'}])
+    });
+
+    test('deterministic replay: neomjs/neo#24944 (early evidence-backed formal CR during pending CI -> author single-push fix; premature APPROVED blocked; exact-head green approval unlocks merge)', () => {
+        const
+            HEAD_2       = 'b'.repeat(40),
+            roster       = [DOROTHY, ADA],
+            seatPresence = {[DOROTHY]: 'active', [ADA]: 'active'},
+            opts         = {rotationSeats: roster, seatFamilies: families, seatPresence},
+            run          = journey();
+
+        // Step 0: Outside PR with pending CI
+        run.step(0, [{repo: 'neomjs/neo', number: 24944, head: HEAD, owner: outside, ci: 'pending'}], {}, opts);
+
+        // Step 1: Dorothy holds concrete evidence and posts formal CHANGES_REQUESTED during pending CI -> custody to author, 0 wakes
+        const earlyCr   = {reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: true, bot: false};
+        const earlyRow  = {
+            repo: 'neomjs/neo', number: 24944, head: HEAD, owner: outside, ci: 'pending', mergeable: 'MERGEABLE',
+            draft: false, requested: [], reviews: [earlyCr], opinions: [earlyCr],
+            outsideRepair: completeOutsideRepair(HEAD), blockedTargets: [], targetsComplete: true
+        };
+        expect(holderOf(earlyRow, {seatFamilies: families})).toEqual({role: 'author', kind: 'address-changes', ids: []});
+        expect(run.step(1, [earlyRow], {}, opts).wakes).toEqual([]);
+
+        // Step 2: Author pushes single fix H2; premature APPROVED during pending CI NEVER unlocks merge
+        const crPast     = {reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false};
+        const premature  = {reviewer: DOROTHY, state: 'APPROVED', onHead: true, bot: false};
+        const pendingApp = {
+            repo: 'neomjs/neo', number: 24944, head: HEAD_2, owner: outside, ci: 'pending', mergeable: 'MERGEABLE',
+            draft: false, requested: [], reviews: [crPast, premature], opinions: [premature],
+            outsideRepair: completeOutsideRepair(HEAD_2), blockedTargets: [], targetsComplete: true
+        };
+        expect(holderOf(pendingApp, {seatFamilies: families})).toEqual({role: 'none', kind: null, ids: []});
+        expect(run.step(2, [{repo: 'neomjs/neo', number: 24944, head: HEAD_2, owner: outside, ci: 'pending', reviews: [crPast], opinions: [crPast]}], {}, opts).wakes)
+            .toEqual([]);
+
+        // Step 3: H2 turns green -> Round 2 wakes ONLY Dorothy
+        const round2 = run.step(3, [{repo: 'neomjs/neo', number: 24944, head: HEAD_2, owner: outside, ci: 'green', reviews: [crPast], opinions: [crPast]}], {}, opts);
+        expect(round2.wakes.map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: DOROTHY, role: 'reviewer', kind: 'review'}]);
+
+        // Step 4: Exact-head green APPROVED unlocks operator merge
+        const greenApp = {...pendingApp, ci: 'green'};
+        expect(holderOf(greenApp, {seatFamilies: families})).toEqual({role: 'operator', kind: 'merge', ids: []});
+        expect(run.step(4, [greenApp], {}, opts).wakes).toEqual([])
+    })
 });
