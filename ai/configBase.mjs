@@ -2803,11 +2803,12 @@ class ConfigBase extends ConfigProvider {
                  *   that takes longer to prepare than this budget, charging it left every slice with
                  *   the one guaranteed batch. The budget can never starve a repo to zero progress.
                  *
-                 *   The default is chosen against that envelope, not for roundness: the provider
-                 *   call ceiling is 300s (`openAiCompatible.batchEmbeddingTimeoutMs`,
-                 *   `ollama.embeddingTimeoutMs`), so a budget at one ceiling gives a worst-case
-                 *   hold of roughly two while a healthy slice — where a batch takes seconds, not
-                 *   its ceiling — lands many batches before yielding. It is deliberately NOT
+                 *   The default is one provider call ceiling, not a round number: 300s
+                 *   (`openAiCompatible.batchEmbeddingTimeoutMs`, `ollama.embeddingTimeoutMs`). When
+                 *   every call takes that long, one runs before the clock starts and one starts just
+                 *   before the budget ends, so a slice embeds for about three ceilings, on top of the
+                 *   preparation, and until the requests still in flight have landed. In a healthy slice
+                 *   a batch takes seconds, and many land before it yields. It is deliberately NOT
                  *   derived from the provider leaf: a formula would couple two independently
                  *   tunable knobs and move the fairness guarantee silently when a provider
                  *   timeout is retuned. REVALIDATION TRIGGER: raising the provider call ceiling,

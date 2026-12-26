@@ -150,7 +150,9 @@ Its clock starts with the first check, so it measures embedding only. A corpus o
 a hundred.
 
 The predicate is consulted *between* spans and never before the first, so a slice
-embeds for one span, the budget, and at most one span more. That is the forward-progress
+embeds for one span, the budget, and at most one span more, until everything in
+flight has landed. With the default budget, which is one call ceiling, that's about
+three ceilings when every call takes that long. It is the forward-progress
 guarantee: at least one span always lands per acquisition, so the lane cannot
 livelock against its own fairness bound.
 

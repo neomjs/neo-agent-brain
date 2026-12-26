@@ -69,6 +69,16 @@ test.describe('TenantRepoSyncService — sliceBudgetMs value contract (#17132 AC
         expect(shouldYield(), 'exactly at budget yields — the bound is reached, not exceeded').toBe(true);
     });
 
+    test('at worst three calls as long as the budget land, which is the bound that the leaf states', () => {
+        let   calls       = 0,
+              clock       = 0;
+        const shouldYield = createSliceBudgetPredicate({sliceBudgetMs: 300_000, now: () => clock});
+
+        do { calls++; clock += 299_999 } while (!shouldYield());
+
+        expect(calls).toBe(3);
+    });
+
     test('every repo has a budget of its own, so a later one gets a full slice', () => {
         // The defect this shape exists to avoid: one budget shared across the sweep is spent by the
         // first admitted repo, and every later one is born already expired — a fairness fix that
