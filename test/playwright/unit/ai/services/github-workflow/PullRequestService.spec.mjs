@@ -2298,6 +2298,7 @@ function judgeAgentReview({
  */
 test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrReview (#11273)', () => {
     let PullRequestService;
+    let getRound2DispositionRelationFailure;
     let GraphqlService;
     let originalQuery;
     let submittingLogin;
@@ -2633,8 +2634,9 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         GraphqlService     = (await import('../../../../../../ai/services/github-workflow/GraphqlService.mjs')).default;
         const prServiceModule = await import('../../../../../../ai/services/github-workflow/PullRequestService.mjs');
 
-        PullRequestService = prServiceModule.default;
-        originalQuery      = GraphqlService.query.bind(GraphqlService);
+        PullRequestService                  = prServiceModule.default;
+        getRound2DispositionRelationFailure = prServiceModule.getRound2DispositionRelationFailure;
+        originalQuery                       = GraphqlService.query.bind(GraphqlService);
     });
 
     test.afterAll(() => {
@@ -2957,6 +2959,76 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         ));
 
         expect(genuine.code, 'a prose first cell is still compared').toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+    });
+
+    test('#2718: an unrelated escaped-pipe evidence table does not break a complete Round 2 while decorated verdicts and exact STILL_OPEN cells still fail', async () => {
+        const withEvidenceTable = row => [
+            VALID_ROUND_2_REVIEW_BODY,
+            '',
+            '| key | description |',
+            '|---|---|',
+            row
+        ].join('\n');
+
+        // Unrelated evidence tables carrying escaped-pipe tokens ending in a disposition verb, plus escaped-action control.
+        for (const [label, row] of [
+            ['escaped ADDRESSED token', '| plan\\|ADDRESSED | example |'],
+            ['escaped DEFENDED token',  '| issue\\|DEFENDED | example |'],
+            ['escaped non-verb control', '| plan\\|draft | example |']
+        ]) {
+            const body = withEvidenceTable(row);
+
+            expect(PullRequestService.validatePrReviewBody({body}).valid, `${label}: dry-run`).toBe(true);
+            expect(getRound2DispositionRelationFailure({
+                body,
+                reviews: [priorRequestChanges()],
+                state  : 'APPROVED'
+            }), `${label}: relation`).toBeNull();
+
+            withPriorAction('prior template miss');
+            const submit = await submitRoundTwo(body);
+
+            expect(submit.code, `${label}: submit`).not.toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+        }
+
+        // Genuine decorated disposition cell on a real row must still be refused as unreadable.
+        const decoratedBody = VALID_ROUND_2_REVIEW_BODY.replace(
+            '| RA-1 | prior template miss | ADDRESSED | current body keeps canonical headings |',
+            '| RA-1 | prior template miss | **ADDRESSED** | current body keeps canonical headings |'
+        );
+        const decoratedRelation = getRound2DispositionRelationFailure({
+            body   : decoratedBody,
+            reviews: [priorRequestChanges()],
+            state  : 'APPROVED'
+        });
+
+        expect(decoratedRelation?.code, 'decorated disposition is refused by relation').toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+        expect(decoratedRelation?.message).toContain('could not be read');
+        expect(decoratedRelation?.message).toContain('`**ADDRESSED**`');
+
+        withPriorAction('prior template miss');
+        const decoratedSubmit = await submitRoundTwo(decoratedBody);
+
+        expect(decoratedSubmit.code, 'decorated disposition is refused on submit').toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+        expect(decoratedSubmit.message).toContain('could not be read');
+
+        // A separate exact STILL_OPEN cell in an additional table still conflicts with APPROVED.
+        const stillOpenTableBody     = withEvidenceTable('| key | STILL_OPEN |'),
+              stillOpenTableRelation = getRound2DispositionRelationFailure({
+                  body   : stillOpenTableBody,
+                  reviews: [priorRequestChanges()],
+                  state  : 'APPROVED'
+              });
+
+        expect(stillOpenTableRelation?.code, 'separate exact STILL_OPEN cell conflicts in relation').toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+        expect(stillOpenTableRelation?.message).toContain('STILL_OPEN');
+        expect(stillOpenTableRelation?.message).toContain('must be COMMENT');
+        expect(PullRequestService.validatePrReviewBody({body: stillOpenTableBody}).valid, 'separate exact STILL_OPEN cell fails dry-run coherence').toBe(false);
+
+        withPriorAction('prior template miss');
+        const stillOpenSubmit = await submitRoundTwo(stillOpenTableBody);
+
+        expect(stillOpenSubmit.code, 'separate exact STILL_OPEN cell is refused on submit').toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
     });
 
     test('#17354: a STILL_OPEN row under a non-COMMENT Status is refused by the dry-run', () => {

@@ -1615,8 +1615,8 @@ const ROUND_2_ROW_LABEL_PATTERN = /^(?:§|#)?[ \t]*(?:RA[ _-]?)?\d+[a-z]?\.?$/i;
  * @summary Parses a Round-2 disposition table in one pass into readable `{action, disposition}` rows and unreadable verdict cells.
  *
  * Splits each row honoring escaped pipes (`\|` restored to `|`), matches the disposition verb cell,
- * strips a bare ordinal label column (`#`, `RA-1a`, `§0`), and captures cells that mention a verb
- * without matching one exactly so the caller reports cell-parse errors instead of false row counts.
+ * strips a bare ordinal label column (`#`, `RA-1a`, `§0`), and on non-matching lines falls back to
+ * raw `|` cells to report decorated verdict cells without falsely flagging escaped-pipe evidence cells.
  *
  * @param {String} body Review body markdown.
  * @returns {{rows: Array<{action: String, disposition: String}>, unreadable: String[]}}
@@ -1632,7 +1632,11 @@ function parseRound2DispositionTable(body) {
               index = cells.findIndex(cell => ROUND_2_VERBS.includes(cell));
 
         if (index === -1) {
-            const badCell = cells.find(cell => ROUND_2_VERBS.some(verb => cell.includes(verb)));
+            const rawCells = line.split('|').slice(1, -1).map(cell => cell.trim());
+
+            if (rawCells.some(cell => ROUND_2_VERBS.includes(cell))) continue;
+
+            const badCell = rawCells.find(cell => ROUND_2_VERBS.some(verb => cell.includes(verb)));
 
             if (badCell) unreadable.push(badCell);
             continue;
