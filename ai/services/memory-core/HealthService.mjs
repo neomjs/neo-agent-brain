@@ -1691,6 +1691,7 @@ class HealthService extends Base {
         if (canary.status === 'healthy') {
             if (!canary.slow && !hadCanary) return payload;
             const details = baseDetails();
+            // Report slowness without degrading status so healthy planes do not trigger container restarts.
             if (canary.slow) details.push(`Embedding write canary slow: ${canary.slow}`);
             return {...payload, details};
         }
@@ -2151,7 +2152,7 @@ class HealthService extends Base {
         try {
             const now = Date.now();
 
-            // Only healthy results are cached; unhealthy/degraded checks stay fresh for immediate recovery.
+            // Every result is stored below, but only cached healthy results are served; unhealthy/degraded checks re-probe for immediate recovery.
             if (this.#cachedHealth?.status === 'healthy' && this.#lastCheckTime) {
                 const age = now - this.#lastCheckTime;
 

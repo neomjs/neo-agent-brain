@@ -1247,6 +1247,7 @@ test.describe('HealthService #12382 — cached healthcheck freshness', () => {
 
         const result = await HealthService.healthcheck();
 
+        expect(result.status, 'a slow canary reports slowness without degrading status, preventing harmful container restarts on healthy planes').toBe('healthy');
         expect(result.details.some(d => d.includes('loop not running')), 'a running loop is not a stopped one').toBe(false);
         expect(result.details.some(d => d.startsWith('Embedding write canary slow')), 'and the slowness IS still reported').toBe(true);
 
