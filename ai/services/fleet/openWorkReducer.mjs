@@ -291,7 +291,7 @@ function headCiOf(commit, suites) {
  * without a resolvable line is `unowned`, never silently its login; any other account is `outside`. The login only
  * chooses among seats that share the named name.
  * @param {Object} node A search node.
- * @param {{byName: Function, byLogin: Function}} identities
+ * @param {{byName: Function, byLogin: Function, byIdentity?: Function}} identities
  * @returns {{kind: 'seat'|'unowned'|'outside', seat: String|null, login: String|null}}
  * @private
  */
@@ -307,7 +307,9 @@ function ownerOf(node, identities) {
     const
         line = AUTHOR_LINE.exec(node.body ?? '')?.[1]?.trim(),
         name = line && unwrapName(line),
-        seat = !name ? null : name.startsWith('@') ? identities.byLogin(name.slice(1)) : identities.byName(name, login);
+        seat = !name ? null : name.startsWith('@')
+            ? (typeof identities.byIdentity === 'function' ? identities.byIdentity(name) : identities.byLogin(name.slice(1)))
+            : identities.byName(name, login);
 
     return seat ? {kind: 'seat', seat, login} : {kind: 'unowned', seat: null, login}
 }

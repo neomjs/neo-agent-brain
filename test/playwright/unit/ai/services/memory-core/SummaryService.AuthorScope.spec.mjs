@@ -285,4 +285,118 @@ test.describe('SummaryService — author-identity scope (#12437)', () => {
         expect(pageTwo.count).toBe(2);
         expect(pageTwo.results.map(r => r.title)).toEqual(['Maryam Summary 1', 'Maryam Summary 2']);
     });
+
+    test('matchesAuthorScope, listSummaries, and querySummaries never leak another seat canonical ID into author variants across both row orders', async () => {
+        const originalDb = GraphService.db;
+        const rowA = {
+            id        : '@river',
+            label     : 'AgentIdentity',
+            properties: {
+                accountType : 'agent',
+                displayName : 'River',
+                githubLogin : 'river-new',
+                formerLogins: ['river-old']
+            }
+        };
+        const rowB = {
+            id        : '@river-new',
+            label     : 'AgentIdentity',
+            properties: {
+                accountType : 'agent',
+                displayName : 'River New',
+                githubLogin : 'second-current',
+                formerLogins: []
+            }
+        };
+
+        spy.rows.clear();
+        seedSummary(spy, 's-river-cur',    '@river',          100, 'River Current');
+        seedSummary(spy, 's-river-old',    '@river-old',      200, 'River Former');
+        seedSummary(spy, 's-river-new',    '@river-new',      300, 'River New Canonical');
+        seedSummary(spy, 's-second',       '@second-current', 400, 'River New Login');
+        seedSummary(spy, 's-lake',         '@lake',           500, 'Lake Negative Control');
+
+        for (const order of [[rowA, rowB], [rowB, rowA]]) {
+            const sqlite = new Database(':memory:');
+            sqlite.exec(`
+                CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);
+                CREATE INDEX idx_nodes_label ON Nodes(json_extract(data, '$.label'));
+            `);
+
+            try {
+                for (const node of order) {
+                    sqlite.prepare('INSERT OR REPLACE INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)').run(
+                        node.id,
+                        JSON.stringify(node)
+                    );
+                }
+                GraphService.db = {storage: {db: sqlite}, nodes: new Map()};
+
+                // Direct matchesAuthorScope verification through current, former, ambiguous, and identity-scoped inputs
+                const variantsForRiver          = SummaryService.constructor.expandAuthorScopeVariants('@river');
+                const variantsForRiverOld       = SummaryService.constructor.expandAuthorScopeVariants('@river-old');
+                const variantsForRiverNewAuto   = SummaryService.constructor.expandAuthorScopeVariants('@river-new');
+                const variantsForRiverNewId     = SummaryService.constructor.expandAuthorScopeVariants('@river-new', {matchBy: 'identity'});
+                const variantsForSecondCurrent  = SummaryService.constructor.expandAuthorScopeVariants('@second-current');
+
+                expect(SummaryService.constructor.matchesAuthorScope(['@river'], variantsForRiver)).toBe(true);
+                expect(SummaryService.constructor.matchesAuthorScope(['@river-old'], variantsForRiver)).toBe(true);
+                expect(SummaryService.constructor.matchesAuthorScope(['@river-new'], variantsForRiver)).toBe(false);
+                expect(SummaryService.constructor.matchesAuthorScope(['@second-current'], variantsForRiver)).toBe(false);
+                expect(SummaryService.constructor.matchesAuthorScope(['@lake'], variantsForRiver)).toBe(false);
+
+                expect(SummaryService.constructor.matchesAuthorScope(['@river'], variantsForRiverOld)).toBe(true);
+                expect(SummaryService.constructor.matchesAuthorScope(['@river-old'], variantsForRiverOld)).toBe(true);
+                expect(SummaryService.constructor.matchesAuthorScope(['@river-new'], variantsForRiverOld)).toBe(false);
+                expect(SummaryService.constructor.matchesAuthorScope(['@second-current'], variantsForRiverOld)).toBe(false);
+                expect(SummaryService.constructor.matchesAuthorScope(['@lake'], variantsForRiverOld)).toBe(false);
+
+                expect(SummaryService.constructor.matchesAuthorScope(['@river-new'], variantsForRiverNewAuto)).toBe(true);
+                expect(SummaryService.constructor.matchesAuthorScope(['@river'], variantsForRiverNewAuto)).toBe(false);
+                expect(SummaryService.constructor.matchesAuthorScope(['@river-old'], variantsForRiverNewAuto)).toBe(false);
+                expect(SummaryService.constructor.matchesAuthorScope(['@second-current'], variantsForRiverNewAuto)).toBe(false);
+
+                expect(SummaryService.constructor.matchesAuthorScope(['@river-new'], variantsForRiverNewId)).toBe(true);
+                expect(SummaryService.constructor.matchesAuthorScope(['@second-current'], variantsForRiverNewId)).toBe(true);
+                expect(SummaryService.constructor.matchesAuthorScope(['@river'], variantsForRiverNewId)).toBe(false);
+                expect(SummaryService.constructor.matchesAuthorScope(['@river-old'], variantsForRiverNewId)).toBe(false);
+
+                expect(SummaryService.constructor.matchesAuthorScope(['@river-new'], variantsForSecondCurrent)).toBe(true);
+                expect(SummaryService.constructor.matchesAuthorScope(['@second-current'], variantsForSecondCurrent)).toBe(true);
+                expect(SummaryService.constructor.matchesAuthorScope(['@river'], variantsForSecondCurrent)).toBe(false);
+
+                // listSummaries and querySummaries end-to-end checks
+                for (const handle of ['@river', '@river-old']) {
+                    const listed  = await SummaryService.listSummaries({limit: 10, agentIdentity: handle});
+                    const queried = await SummaryService.querySummaries({query: 'anything', nResults: 10, agentIdentity: handle});
+                    expect(listed.summaries.map(s => s.title).sort(), handle).toEqual(['River Current', 'River Former']);
+                    expect(queried.results.map(r => r.title).sort(), handle).toEqual(['River Current', 'River Former']);
+                }
+
+                // Ambiguous explicit '@river-new' declines cross-seat expansion and matches only exact '@river-new'
+                const explicitRiverNew = await SummaryService.listSummaries({limit: 10, agentIdentity: '@river-new'});
+                expect(explicitRiverNew.summaries.map(s => s.title)).toEqual(['River New Canonical']);
+
+                // Bound '@me' knows it holds a canonical identity and resolves each seat cleanly
+                const meRiver = await RequestContextService.run({agentIdentityNodeId: '@river'}, () =>
+                    SummaryService.listSummaries({limit: 10, agentIdentity: '@me'})
+                );
+                expect(meRiver.summaries.map(s => s.title).sort()).toEqual(['River Current', 'River Former']);
+
+                const meRiverNew = await RequestContextService.run({agentIdentityNodeId: '@river-new'}, () =>
+                    SummaryService.querySummaries({query: 'anything', nResults: 10, agentIdentity: '@me'})
+                );
+                expect(meRiverNew.results.map(r => r.title).sort()).toEqual(['River New Canonical', 'River New Login']);
+
+                const secondCurrentList = await SummaryService.listSummaries({limit: 10, agentIdentity: '@second-current'});
+                expect(secondCurrentList.summaries.map(s => s.title).sort()).toEqual(['River New Canonical', 'River New Login']);
+
+                const lakeList = await SummaryService.listSummaries({limit: 10, agentIdentity: '@lake'});
+                expect(lakeList.summaries.map(s => s.title)).toEqual(['Lake Negative Control']);
+            } finally {
+                GraphService.db = originalDb;
+                sqlite.close();
+            }
+        }
+    });
 });

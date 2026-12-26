@@ -238,4 +238,119 @@ test.describe('ai/services/graph/graphIdentityAliases — graph-backed former-lo
             notice       : null
         });
     });
+
+    test('is row-order independent when one seat githubLogin spells another seat canonical ID, excludes foreign canonical IDs through current and former input, and preserves unique login expansion', () => {
+        const
+            rowA = {
+                id        : '@river',
+                label     : 'AgentIdentity',
+                properties: {
+                    accountType : 'agent',
+                    displayName : 'River',
+                    githubLogin : 'river-new',
+                    formerLogins: ['river-old']
+                }
+            },
+            rowB = {
+                id        : '@river-new',
+                label     : 'AgentIdentity',
+                properties: {
+                    accountType : 'agent',
+                    displayName : 'River New',
+                    githubLogin : 'second-current',
+                    formerLogins: []
+                }
+            },
+            rowUnique = {
+                id        : '@cedar',
+                label     : 'AgentIdentity',
+                properties: {
+                    accountType : 'agent',
+                    displayName : 'Cedar',
+                    githubLogin : 'cedar-gh',
+                    formerLogins: ['cedar-old']
+                }
+            };
+
+        for (const order of [
+            [rowA, rowB, rowUnique],
+            [rowB, rowA, rowUnique]
+        ]) {
+            const db = createGraphDb();
+
+            try {
+                for (const node of order) {
+                    seedIdentity(db, node.id, node.properties);
+                }
+
+                for (const source of [order, db]) {
+                    // Row A current and former inputs never emit Row B's canonical ID ('river-new')
+                    expect([...expandGraphAgentIdentityVariants(source, '@river')].sort()).toEqual(['river', 'river-old']);
+                    expect([...expandGraphAgentIdentityVariants(source, 'river')].sort()).toEqual(['river', 'river-old']);
+                    expect([...expandGraphAgentIdentityVariants(source, '@river-old')].sort()).toEqual(['river', 'river-old']);
+                    expect([...expandGraphAgentIdentityVariants(source, 'river-old')].sort()).toEqual(['river', 'river-old']);
+
+                    // Generic lookup on colliding spelling declines ambiguous cross-seat expansion
+                    expect([...expandGraphAgentIdentityVariants(source, '@river-new')]).toEqual(['river-new']);
+                    expect([...expandGraphAgentIdentityVariants(source, 'river-new')]).toEqual(['river-new']);
+
+                    // Caller-known namespace lookup resolves deterministically without emitting foreign canonical IDs
+                    expect([...expandGraphAgentIdentityVariants(source, '@river-new', {matchBy: 'identity'})].sort()).toEqual([
+                        'river-new',
+                        'second-current'
+                    ]);
+                    expect([...expandGraphAgentIdentityVariants(source, '@river', {matchBy: 'identity'})].sort()).toEqual([
+                        'river',
+                        'river-old'
+                    ]);
+                    expect([...expandGraphAgentIdentityVariants(source, 'river-new', {matchBy: 'login'})].sort()).toEqual([
+                        'river',
+                        'river-old'
+                    ]);
+                    expect([...expandGraphAgentIdentityVariants(source, 'second-current', {matchBy: 'login'})].sort()).toEqual([
+                        'river-new',
+                        'second-current'
+                    ]);
+
+                    // Row B unique current login resolves Row B without bleeding into Row A
+                    expect([...expandGraphAgentIdentityVariants(source, '@second-current')].sort()).toEqual([
+                        'river-new',
+                        'second-current'
+                    ]);
+
+                    // Existing unique non-colliding login expansion stays intact
+                    expect([...expandGraphAgentIdentityVariants(source, '@cedar')].sort()).toEqual([
+                        'cedar',
+                        'cedar-gh',
+                        'cedar-old'
+                    ]);
+                    expect([...expandGraphAgentIdentityVariants(source, '@cedar-old')].sort()).toEqual([
+                        'cedar',
+                        'cedar-gh',
+                        'cedar-old'
+                    ]);
+
+                    // Negative control stays self-only
+                    expect([...expandGraphAgentIdentityVariants(source, '@lake')]).toEqual(['lake']);
+
+                    // Former-login alias and mention helpers stay deterministic and ignore live colliding handles
+                    expect(resolveGraphAgentIdentityAlias(source, '@river-old')).toMatchObject({
+                        id         : '@river',
+                        githubLogin: 'river-new',
+                        formerLogin: '@river-old'
+                    });
+                    expect(resolveGraphAgentIdentityAlias(source, '@river-new')).toBeNull();
+                    expect(resolveGraphAgentIdentityAlias(source, '@lake')).toBeNull();
+
+                    const mentions = resolveGraphFormerLoginMentions(source, 'Ask @river-old, @river-new, and @lake');
+                    expect(mentions.aliases.map(alias => ({formerLogin: alias.formerLogin, id: alias.id}))).toEqual([
+                        {formerLogin: '@river-old', id: '@river'}
+                    ]);
+                    expect(mentions.expandedQuery).toBe('Ask @river-old, @river-new, and @lake (@river River)');
+                }
+            } finally {
+                db.close();
+            }
+        }
+    });
 });

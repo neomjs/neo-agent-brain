@@ -150,30 +150,42 @@ export function readGraphAgentIdentityNodes(graphOrDb) {
  * @summary Compiles an unambiguous, reclaimed-login-safe former-login index from `AgentIdentity` nodes.
  *
  * Guarantees:
+ * - Canonical IDs (`canonicalNodesByLower`) and current GitHub logins (`currentLoginNodesByLower`)
+ *   are indexed separately so callers that know which namespace they hold can resolve deterministically,
+ *   while generic lookups across both (`liveNodesByLogin`) fail closed when two distinct seats collide.
  * - Any login currently owned as a live `id` or `properties.githubLogin` is never resolved as a
  *   former-login alias to another node.
  * - Any `formerLogin` claimed by two or more distinct `AgentIdentity` nodes is excluded (fail-closed).
  * - Lookup keys are case-insensitive while preserving canonical stored spellings on returned descriptors.
  *
  * @param {Object[]} [nodes=[]] Parsed `AgentIdentity` node records.
- * @returns {{liveLogins: Set<String>, liveNodesByLogin: Map<String, Object[]>, uniqueFormerByLower: Map<String, Readonly<Object>>, uniqueFormerLoginsByOwnerId: Map<String, ReadonlyArray<String>>}}
+ * @returns {{liveLogins: Set<String>, canonicalNodesByLower: Map<String, Object[]>, currentLoginNodesByLower: Map<String, Object[]>, liveNodesByLogin: Map<String, Object[]>, uniqueFormerByLower: Map<String, Readonly<Object>>, uniqueFormerLoginsByOwnerId: Map<String, ReadonlyArray<String>>}}
  */
 export function buildGraphFormerLoginIndex(nodes = []) {
     const
-        entries          = [],
-        liveLogins       = new Set(),
-        liveNodesByLogin = new Map(),
-        formerOwners     = new Map();
+        entries                  = [],
+        liveLogins               = new Set(),
+        canonicalNodesByLower    = new Map(),
+        currentLoginNodesByLower = new Map(),
+        liveNodesByLogin         = new Map(),
+        formerOwners             = new Map();
+
+    const addEntryToMap = (map, keyLower, entry) => {
+        if (!keyLower) return;
+        let list = map.get(keyLower);
+        if (!list) {
+            list = [];
+            map.set(keyLower, list);
+        }
+        if (!list.some(item => item.canonicalId === entry.canonicalId)) {
+            list.push(entry);
+        }
+    };
 
     const addLiveLogin = (loginLower, entry) => {
         if (!loginLower) return;
         liveLogins.add(loginLower);
-        let list = liveNodesByLogin.get(loginLower);
-        if (!list) {
-            list = [];
-            liveNodesByLogin.set(loginLower, list);
-        }
-        if (!list.includes(entry)) list.push(entry);
+        addEntryToMap(liveNodesByLogin, loginLower, entry);
     };
 
     for (const node of Array.isArray(nodes) ? nodes : []) {
@@ -213,6 +225,8 @@ export function buildGraphFormerLoginIndex(nodes = []) {
         };
 
         entries.push(entry);
+        addEntryToMap(canonicalNodesByLower, bareId.toLowerCase(), entry);
+        addEntryToMap(currentLoginNodesByLower, bareLogin.toLowerCase(), entry);
         addLiveLogin(bareId.toLowerCase(), entry);
         addLiveLogin(bareLogin.toLowerCase(), entry);
     }
@@ -259,10 +273,38 @@ export function buildGraphFormerLoginIndex(nodes = []) {
 
     return {
         liveLogins,
+        canonicalNodesByLower,
+        currentLoginNodesByLower,
         liveNodesByLogin,
         uniqueFormerByLower,
         uniqueFormerLoginsByOwnerId
     };
+}
+
+/**
+ * @summary Adds a selected seat's safe `@`-stripped author-scope variants without emitting another
+ * seat's canonical ID or a live handle shared across distinct seats.
+ * @param {Set<String>} variants Target set receiving safe variants.
+ * @param {Object} entry Compiled seat entry from {@link buildGraphFormerLoginIndex}.
+ * @param {Object} index Compiled index from {@link buildGraphFormerLoginIndex}.
+ * @private
+ */
+function addSafeEntryVariants(variants, entry, index) {
+    const canonicalOwners = index.canonicalNodesByLower.get(entry.bareId.toLowerCase()) ?? [];
+    if (canonicalOwners.length === 1 && canonicalOwners[0].canonicalId === entry.canonicalId) {
+        variants.add(entry.bareId);
+    }
+
+    if (entry.githubLogin) {
+        const liveOwners = index.liveNodesByLogin.get(entry.githubLogin.toLowerCase()) ?? [];
+        if (liveOwners.length === 1 && liveOwners[0].canonicalId === entry.canonicalId) {
+            variants.add(entry.githubLogin);
+        }
+    }
+
+    for (const former of index.uniqueFormerLoginsByOwnerId.get(entry.canonicalId) ?? []) {
+        variants.add(former.replace(/^@+/, ''));
+    }
 }
 
 /**
@@ -288,15 +330,22 @@ export function resolveGraphAgentIdentityAlias(graphOrDb, handle, {nodes} = {}) 
  * @summary Expands an `@`-stripped or `@`-prefixed handle into canonical and uniquely-owned
  * `formerLogins` bare-handle variants strictly from plane `AgentIdentity` graph nodes.
  *
+ * Guarantees row-order independence across all lookup modes and never emits another seat's
+ * canonical ID or a colliding live login into the selected seat's variants (through either
+ * current or former input). Callers that know whether they hold a canonical identity or a
+ * current GitHub login may pass `matchBy: 'identity'` or `matchBy: 'login'`; generic `'auto'`
+ * lookups decline ambiguous cross-seat collisions and return only the input handle.
+ *
  * Degrades cleanly to `new Set([bare])` when no graph nodes match or the graph is unavailable.
  *
  * @param {Object|Object[]|null|undefined} graphOrDb `GraphService`, SQLite handle, or pre-read nodes.
  * @param {String|null|undefined} handle Candidate handle (`@acme-orion`, `acme-legacy`, etc.).
  * @param {Object} [options]
  * @param {Object[]} [options.nodes] Optional pre-read `AgentIdentity` nodes.
+ * @param {'auto'|'identity'|'login'} [options.matchBy='auto'] Lookup namespace when caller knows whether `handle` is a canonical identity or current GitHub login.
  * @returns {Set<String>|null} Set of `@`-stripped handle variants, or `null` when empty/unscoped.
  */
-export function expandGraphAgentIdentityVariants(graphOrDb, handle, {nodes} = {}) {
+export function expandGraphAgentIdentityVariants(graphOrDb, handle, {nodes, matchBy = 'auto'} = {}) {
     if (!handle) return null;
 
     const bare = normalizeBareHandle(String(handle));
@@ -307,17 +356,45 @@ export function expandGraphAgentIdentityVariants(graphOrDb, handle, {nodes} = {}
     if (identityNodes.length === 0) return variants;
 
     const
-        index       = buildGraphFormerLoginIndex(identityNodes),
-        lower       = bare.toLowerCase(),
-        liveEntries = index.liveNodesByLogin.get(lower) ?? [];
+        index = buildGraphFormerLoginIndex(identityNodes),
+        lower = bare.toLowerCase();
 
-    if (liveEntries.length === 1) {
-        const entry = liveEntries[0];
-        variants.add(entry.bareId);
-        if (entry.githubLogin) variants.add(entry.githubLogin);
-        for (const former of index.uniqueFormerLoginsByOwnerId.get(entry.canonicalId) ?? []) {
-            variants.add(former.replace(/^@+/, ''));
+    const expandFormerAlias = targetSet => {
+        const alias = index.uniqueFormerByLower.get(lower);
+        if (!alias) return targetSet;
+        const ownerEntry = index.canonicalNodesByLower.get(alias.id.slice(1).toLowerCase())?.[0];
+        if (ownerEntry) addSafeEntryVariants(targetSet, ownerEntry, index);
+        return targetSet;
+    };
+
+    if (matchBy === 'identity') {
+        const canonicalEntries = index.canonicalNodesByLower.get(lower) ?? [];
+        if (canonicalEntries.length === 1) {
+            addSafeEntryVariants(variants, canonicalEntries[0], index);
+            return variants;
         }
+        if (canonicalEntries.length > 1 || index.liveLogins.has(lower)) {
+            return variants;
+        }
+        return expandFormerAlias(variants);
+    }
+
+    if (matchBy === 'login') {
+        const loginEntries = index.currentLoginNodesByLower.get(lower) ?? [];
+        if (loginEntries.length === 1) {
+            const loginVariants = new Set();
+            addSafeEntryVariants(loginVariants, loginEntries[0], index);
+            return loginVariants;
+        }
+        if (loginEntries.length > 1 || index.liveLogins.has(lower)) {
+            return variants;
+        }
+        return expandFormerAlias(variants);
+    }
+
+    const liveEntries = index.liveNodesByLogin.get(lower) ?? [];
+    if (liveEntries.length === 1) {
+        addSafeEntryVariants(variants, liveEntries[0], index);
         return variants;
     }
 
@@ -325,16 +402,7 @@ export function expandGraphAgentIdentityVariants(graphOrDb, handle, {nodes} = {}
         return variants;
     }
 
-    const alias = index.uniqueFormerByLower.get(lower);
-    if (alias) {
-        variants.add(alias.id.replace(/^@+/, ''));
-        if (alias.githubLogin) variants.add(alias.githubLogin);
-        for (const former of alias.formerLogins) {
-            variants.add(former.replace(/^@+/, ''));
-        }
-    }
-
-    return variants;
+    return expandFormerAlias(variants);
 }
 
 /**
@@ -369,7 +437,7 @@ export function resolveGraphFormerLoginMentions(graphOrDb, text, {nodes} = {}) {
     const
         bareHandles = [...uniqueFormerByLower.values()]
             .map(entry => entry.formerLogin.slice(1))
-            .sort((a, b) => b.length - a.length),
+            .sort((a, b) => (b.length - a.length) || a.localeCompare(b)),
         pattern     = new RegExp(`(?<![A-Za-z0-9])@(${bareHandles.map(escapeRegExp).join('|')})(?![A-Za-z0-9@-])`, 'gi'),
         seen        = new Set(),
         aliases     = [];

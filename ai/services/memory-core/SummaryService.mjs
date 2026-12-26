@@ -108,7 +108,7 @@ class SummaryService extends Base {
      * @summary Expands an `@`-stripped author scope into all canonical and formerLogins handle variants
      * strictly from the active plane's `AgentIdentity` graph nodes.
      * @param {String|null} authorScope Canonical or alias handle without leading `@`, or `null`.
-     * @param {Object} [options] Optional graph lookup overrides (`{nodes}`).
+     * @param {Object} [options] Optional graph lookup overrides (`{nodes, matchBy}`).
      * @returns {Set<String>|null} Set of `@`-stripped handles, or `null` when unscoped.
      */
     static expandAuthorScopeVariants(authorScope, options) {
@@ -119,16 +119,17 @@ class SummaryService extends Base {
      * @summary Returns true when a summary row's `sourceAgentIdentities` matches the expanded author scope.
      * @param {String|String[]|undefined} sourceAgentIdentities Comma-delimited or array provenance list.
      * @param {Set<String>|String|null} authorScope Expanded variant set, `@`-stripped handle, or `null`.
+     * @param {Object} [options] Optional graph lookup overrides (`{nodes, matchBy}`) forwarded when `authorScope` is a string.
      * @returns {Boolean}
      */
-    static matchesAuthorScope(sourceAgentIdentities, authorScope) {
+    static matchesAuthorScope(sourceAgentIdentities, authorScope, options) {
         if (!authorScope) {
             return true;
         }
 
         const variants = authorScope instanceof Set
             ? authorScope
-            : this.expandAuthorScopeVariants(authorScope);
+            : this.expandAuthorScopeVariants(authorScope, options);
 
         if (!variants) {
             return true;
@@ -245,7 +246,10 @@ class SummaryService extends Base {
         // Resolve the optional author-identity scope BEFORE the storage try/catch: a fail-closed
         // `@me` (no bound identity) must throw, not be swallowed into the SUMMARY_LIST_ERROR envelope.
         const authorScope    = this.constructor.resolveAuthorScope(agentIdentity);
-        const authorVariants = this.constructor.expandAuthorScopeVariants(authorScope);
+        const authorVariants = this.constructor.expandAuthorScopeVariants(
+            authorScope,
+            agentIdentity === '@me' ? {matchBy: 'identity'} : undefined
+        );
 
         try {
             const collection = await StorageRouter.getSummaryCollection();
@@ -430,7 +434,10 @@ class SummaryService extends Base {
      */
     async querySummaries({query, nResults, category, memorySharing, minTrustTier, agentIdentity}) {
         const authorScope    = this.constructor.resolveAuthorScope(agentIdentity);
-        const authorVariants = this.constructor.expandAuthorScopeVariants(authorScope);
+        const authorVariants = this.constructor.expandAuthorScopeVariants(
+            authorScope,
+            agentIdentity === '@me' ? {matchBy: 'identity'} : undefined
+        );
 
         try {
             if (minTrustTier && !this.constructor.trustTierRanks.has(minTrustTier)) {

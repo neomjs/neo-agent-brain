@@ -163,6 +163,7 @@ test.describe('wireFleetOpenWorkSource — the producer wired into a Fleet serve
     test('WakeSubscriptionService.whoIsOnline({verbose: true}) projects graph AgentIdentity formerLogins into seatIdentities end-to-end', async () => {
         const GraphService            = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default;
         const WakeSubscriptionService = (await import('../../../../../../ai/services/memory-core/WakeSubscriptionService.mjs')).default;
+        await GraphService.ready();
         const originalDb              = GraphService.db;
         const sqlite                  = new Database(':memory:');
         sqlite.exec(`
@@ -211,6 +212,80 @@ test.describe('wireFleetOpenWorkSource — the producer wired into a Fleet serve
         } finally {
             GraphService.db = originalDb;
             sqlite.close();
+        }
+    });
+
+    test('seatIdentities distinguishes current GitHub login from canonical identity across both row orders and declines ambiguous login collisions', () => {
+        const
+            rowA = {identity: '@river',     name: 'River',     githubLogin: 'river-new',      formerLogins: ['river-old']},
+            rowB = {identity: '@river-new', name: 'River New', githubLogin: 'second-current', formerLogins: []};
+
+        for (const order of [[rowA, rowB], [rowB, rowA]]) {
+            const identities = seatIdentities(() => [], () => order);
+
+            // GitHub login lookups match current githubLogin deterministically in either row order
+            expect(identities.byLogin('river-new')).toBe('@river');
+            expect(identities.byLogin('@river-new')).toBe('@river');
+            expect(identities.byLogin('second-current')).toBe('@river-new');
+            expect(identities.byLogin('river-old')).toBe('@river');
+            expect(identities.byLogin('river')).toBeNull();
+            expect(identities.byLogin('lake')).toBeNull();
+
+            // Canonical identity lookups match canonical identity deterministically in either row order
+            expect(identities.byIdentity('@river')).toBe('@river');
+            expect(identities.byIdentity('@river-new')).toBe('@river-new');
+            expect(identities.byIdentity('@river-old')).toBe('@river');
+            expect(identities.byIdentity('@second-current')).toBeNull();
+            expect(identities.byIdentity('@lake')).toBeNull();
+
+            // End-to-end PR attribution keeps GitHub account logins and @handle self-IDs separated
+            const pr = (body, login) => ({
+                number    : 42,
+                headRefOid: 'a1',
+                body,
+                author    : {login},
+                repository: {nameWithOwner: 'acme/app'},
+                commits   : {nodes: []}
+            });
+            expect(normalizePullRequest(pr('Authored by @river (River, Model).', 'river-new'), identities).owner).toEqual({
+                kind : 'seat',
+                seat : '@river',
+                login: 'river-new'
+            });
+            expect(normalizePullRequest(pr('Authored by @river-new (River New, Model).', 'second-current'), identities).owner).toEqual({
+                kind : 'seat',
+                seat : '@river-new',
+                login: 'second-current'
+            });
+            expect(normalizePullRequest(pr('Authored by @river (External).', 'river'), identities).owner).toEqual({
+                kind : 'outside',
+                seat : null,
+                login: 'river'
+            });
+        }
+
+        // Shared social names disambiguate through the row's current GitHub login in either row order
+        const sharedRows = [
+            {identity: '@river',     name: 'River', githubLogin: 'river-new'},
+            {identity: '@river-new', name: 'River', githubLogin: 'second-current'}
+        ];
+        for (const order of [sharedRows, [...sharedRows].reverse()]) {
+            const identities = seatIdentities(() => [], () => order);
+            expect(identities.byName('River', 'river-new')).toBe('@river');
+            expect(identities.byName('River', 'second-current')).toBe('@river-new');
+            expect(identities.byName('River', 'lake')).toBeNull();
+        }
+
+        // When a row omits githubLogin and its fallback login collides with another row's githubLogin, decline deterministically
+        const collidingRows = [
+            {identity: '@river',     name: 'River',     githubLogin: 'river-new'},
+            {identity: '@river-new', name: 'River New'}
+        ];
+        for (const order of [collidingRows, [...collidingRows].reverse()]) {
+            const identities = seatIdentities(() => [], () => order);
+            expect(identities.byLogin('river-new')).toBeNull();
+            expect(identities.byIdentity('@river')).toBe('@river');
+            expect(identities.byIdentity('@river-new')).toBe('@river-new');
         }
     });
 
