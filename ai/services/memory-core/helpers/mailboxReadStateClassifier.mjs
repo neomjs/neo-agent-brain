@@ -1,4 +1,5 @@
 import {normalizeAgentIdentityNodeId} from '../../../graph/normalizeAgentIdentityNodeId.mjs';
+import {normalizeConceptKey}          from '../../graph/conceptSpineCanonicalization.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/mailboxReadStateClassifier
@@ -13,6 +14,403 @@ import {normalizeAgentIdentityNodeId} from '../../../graph/normalizeAgentIdentit
  * visibility, retraction, and Task-transition comparisons. It is therefore not a diagnostic-only
  * primitive: changing its equivalence rules changes both the observation path and mailbox authority.
  */
+
+/**
+ * @summary The principal classes an AgentIdentity node may carry in `properties.accountType`. Anything
+ * outside this set — including an absent field — resolves to `'unclassified'`, never inferred.
+ * `'human'` is the operator-steering class: its messages default to durable-quiet delivery.
+ * @type {Set<String>}
+ */
+export const KNOWN_PRINCIPAL_CLASSES = new Set(['agent', 'human', 'system']);
+
+/**
+ * @summary Outcomes of a narrow receipt write. Three distinct states hid behind one boolean, and the caller
+ * described all of them with the no-storage warning — which asserts an in-memory application that
+ * only the first of them performs.
+ * @type {Readonly<{noStorage: String, written: String, alreadySet: String, missingRow: String}>}
+ */
+export const RECEIPT_WRITE = Object.freeze({
+    /** No storage backing. Cache WAS mutated; the state is real until restart. */
+    noStorage : 'no-storage',
+    /** The row was updated durably. */
+    written   : 'written',
+    /** Write-once field already carried a value. Cache untouched, and that is correct. */
+    alreadySet: 'already-set',
+    /** The statement matched no row: authorized cached record, gone from storage. Cache untouched. */
+    missingRow: 'missing-row'
+});
+
+/**
+ * @summary Tag allow-list for mailbox-only wake suppression outside peer-addressed messages.
+ * @type {Set<String>}
+ */
+export const WAKE_SUPPRESSION_ALLOWED_TAGS = new Set(['sunset-protocol-handover', 'requestPublish', 'request-publish']);
+
+/**
+ * @summary Actionable lifecycle subject patterns that disallow wake suppression on non-allowlisted messages.
+ * @type {RegExp[]}
+ */
+export const WAKE_SUPPRESSION_ACTIONABLE_SUBJECTS = [
+    /^\[re-review/i, /^\[review/i, /^\[review-response/i,
+    /\bre-?review\b/i, /\breview-?request\b/i,
+    /\bREQUEST_CHANGES\b/i, /\bCHANGES_REQUESTED\b/i, /\blane-override\b/i
+];
+
+/**
+ * @summary Returns true when `value` is a non-null, non-array object.
+ * @param {*} value Candidate value.
+ * @returns {Boolean}
+ */
+export function isPlainObject(value) {
+    return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+/**
+ * @summary Returns true when `value` is a non-empty, non-whitespace string.
+ * @param {*} value Candidate value.
+ * @returns {Boolean}
+ */
+export function isNonEmptyString(value) {
+    return typeof value === 'string' && value.trim().length > 0;
+}
+
+/**
+ * @summary Builds a comma-separated SQLite `?` placeholder list of length `count`.
+ * @param {Number} count Number of bound positional parameters.
+ * @returns {String}
+ */
+export function sqlPlaceholders(count) {
+    return Array(count).fill('?').join(', ');
+}
+
+/**
+ * @summary Reads a top-level field from either a Neo record or a plain graph object.
+ * @param {Object|null|undefined} record Graph node or edge record.
+ * @param {String} field Field name.
+ * @returns {*}
+ */
+export function getRecordField(record, field) {
+    return record?.isRecord ? record.get(field) : record?.[field];
+}
+
+/**
+ * @summary Reads the `properties` bag from a Neo record or plain graph object, defaulting to `{}`.
+ * @param {Object|null|undefined} record Graph node or edge record.
+ * @returns {Object}
+ */
+export function getRecordProperties(record) {
+    return getRecordField(record, 'properties') || {};
+}
+
+/**
+ * @summary Writes the `properties` bag onto a Neo record or plain graph object.
+ * @param {Object|null|undefined} record Graph node or edge record.
+ * @param {Object} properties Replacement or mutated properties bag.
+ * @returns {void}
+ */
+export function setRecordProperties(record, properties) {
+    if (record?.isRecord) {
+        record.set({properties});
+    } else if (record) {
+        record.properties = properties;
+    }
+}
+
+/**
+ * @summary Resolves an identity's server-stamped principal class from its graph node — the
+ * write-time authority for the `senderPrincipalClass` stamp, the operator-steering delivery-class
+ * derivation and the recipient arm of the wake guard. Reads `properties.accountType` off the
+ * AgentIdentity node, from storage if need be, so a fresh process sees peer-seeded identities;
+ * an unknown or absent class resolves to `'unclassified'` — the class is never caller-supplied and
+ * never inferred from message content, so it cannot be forged through the compose path.
+ * @param {Object} db The graph database (GraphService.requireDb result).
+ * @param {String} identityId Canonical `@`-form identity node id.
+ * @returns {String} One of `'agent' | 'human' | 'system' | 'unclassified'`.
+ */
+export function resolvePrincipalClass(db, identityId) {
+    const accountType = db.getNode(identityId)?.properties?.accountType;
+
+    return KNOWN_PRINCIPAL_CLASSES.has(accountType) ? accountType : 'unclassified';
+}
+
+/**
+ * @summary Whether an identity is the Fleet's registered human operator: an AgentIdentity node of a human account
+ * that is not external and not marked `operator: false`. Read from the graph, never from caller input.
+ * @param {Object} db The graph database (GraphService.requireDb result).
+ * @param {String} identityId Canonical `@`-form identity node id.
+ * @returns {Boolean}
+ */
+export function isHumanOperatorIdentity(db, identityId) {
+    const
+        node       = db.getNode(identityId),
+        properties = getRecordProperties(node);
+
+    return !!node && getRecordField(node, 'label') === 'AgentIdentity' && properties.accountType === 'human' &&
+        properties.trustTier !== 'external' && properties.operator !== false;
+}
+
+/**
+ * @summary Enforces that an optional or required flag argument is strictly a boolean.
+ * @param {*} value Argument value.
+ * @param {String} tool Tool name used in the error message.
+ * @param {String} name Flag name used in the error message.
+ * @throws {TypeError}
+ */
+export function assertBooleanArg(value, tool, name) {
+    if (typeof value !== 'boolean') {
+        throw new TypeError(`${tool} ${name} must be a boolean.`);
+    }
+}
+
+/**
+ * @summary Enforces mutual exclusivity of `includeUnseen` and `includeUnseenBroadcasts` on `mark_read`.
+ * @param {Boolean} includeUnseen
+ * @param {Boolean} includeUnseenBroadcasts
+ * @throws {TypeError}
+ */
+export function assertExclusiveUnseenFlags(includeUnseen, includeUnseenBroadcasts) {
+    if (includeUnseen === true && includeUnseenBroadcasts === true) {
+        throw new TypeError('mark_read accepts includeUnseen or includeUnseenBroadcasts, not both: includeUnseen sweeps unseen direct messages while includeUnseenBroadcasts withholds them.');
+    }
+}
+
+/**
+ * @summary Reads a receipt timestamp (`readAt` or `archivedAt`) from a per-recipient `DELIVERED_TO`
+ * edge for broadcasts or from the `MESSAGE` node itself for direct DMs.
+ * @param {Object} messageNode MESSAGE node record.
+ * @param {Object|null} deliveryEdge Per-recipient DELIVERED_TO edge, or null for direct DMs.
+ * @param {String} field Receipt property name (`'readAt'` or `'archivedAt'`).
+ * @returns {String|null}
+ */
+export function getReceiptProperty(messageNode, deliveryEdge, field) {
+    return (deliveryEdge ? getRecordProperties(deliveryEdge) : messageNode?.properties)?.[field] || null;
+}
+
+/**
+ * @summary Storage-truth read of the graph-owned mutable state on one per-recipient broadcast
+ * `DELIVERED_TO` edge: `readAt` (written by `markRead`) and `archivedAt` (receiver-side archive).
+ * The WAL replay's edge payload carries `readAt: null` forever — send-time truth — so a FULL
+ * projection re-linking an EXISTING delivery edge must let the committed per-recipient state win.
+ * Returns `{}` for a missing edge, so a genuinely-recreated delivery honestly starts unread.
+ * @param {Object|null|undefined} sqlite Graph SQLite handle (`db.storage.db`).
+ * @param {String} messageId Message graph node id.
+ * @param {Array<*>} variants Equivalent recipient identity storage spellings.
+ * @param {Object} [options]
+ * @param {Boolean} [options.includeNull=false] Include explicit nulls when a stored row exists.
+ * @returns {Object} `{readAt?, archivedAt?}` — committed non-null fields by default; explicit
+ *   nulls when `includeNull` is enabled and a stored row exists.
+ */
+export function readStorageDeliveryMutableState(sqlite, messageId, variants, {includeNull = false} = {}) {
+    if (!sqlite || !Array.isArray(variants) || variants.length === 0) return {};
+
+    const rows = sqlite
+        .prepare(`SELECT json_extract(data, '$.properties.readAt') AS readAt, json_extract(data, '$.properties.archivedAt') AS archivedAt FROM Edges WHERE source = ? AND target IN (${sqlPlaceholders(variants.length)}) AND type = 'DELIVERED_TO' ORDER BY id`)
+        .all(messageId, ...variants);
+    if (!rows.length) return {};
+
+    const state = {};
+    for (const row of rows) {
+        if (state.readAt == null && row.readAt != null)         state.readAt     = row.readAt;
+        if (state.archivedAt == null && row.archivedAt != null) state.archivedAt = row.archivedAt;
+    }
+
+    if (includeNull) {
+        state.readAt     ??= null;
+        state.archivedAt ??= null;
+    }
+
+    return state;
+}
+
+/**
+ * @summary Resolves a message's receipt state (`readAt`/`archivedAt`) with storage as the final
+ * authority.
+ *
+ * The cached delivery edge is a PROJECTION of the SQLite row, and on a long-lived plane the two
+ * can diverge durably: the source index can shadow or lose the fresh edge object, and the cached
+ * copy then reads `readAt: null` forever — while every write path (`mark_read`'s durable persist,
+ * the repair pass's re-link merge) treats the storage row as the truth. Both permissioned readers
+ * (`listMessages`, `get_message`) resolve through this one helper so they cannot disagree: when
+ * the cache claims "unread" for a receipt-shaped message, the committed storage row is consulted
+ * before it is believed. Gated on a cache-null `readAt`, so fresh rows never pay the query;
+ * direct DMs short-circuit (their receipt rides the shared MESSAGE node — one map object per id,
+ * no index resolution in play).
+ *
+ * READ-ONLY by contract: a read path must not write the cache (the load-echo pollution `autoSave`
+ * exists to suppress); a diverged cache converges through invalidation + this merge, never
+ * through a mutation here.
+ *
+ * @param {Object}      messageNode   MESSAGE node record (cache-resolved).
+ * @param {Object|null} deliveryEdge  Per-recipient DELIVERED_TO edge (cache-resolved), when found.
+ * @param {String}      target        Normalized recipient identity.
+ * @param {Boolean}     receiptShaped Whether the message can carry per-recipient receipts
+ *     (broadcast or visible delivery edges); other shapes skip the storage probe.
+ * @param {Function|null} [readStorageReceipt=null] Storage fallback `(messageId, target) => {readAt?, archivedAt?}`.
+ * @returns {{readAt: String|null, archivedAt: String|null}}
+ */
+export function resolveReceiptState(messageNode, deliveryEdge, target, receiptShaped, readStorageReceipt = null) {
+    let readAt     = getReceiptProperty(messageNode, deliveryEdge, 'readAt'),
+        archivedAt = getReceiptProperty(messageNode, deliveryEdge, 'archivedAt');
+
+    if (!readAt && receiptShaped && typeof readStorageReceipt === 'function') {
+        const storageReceipt = readStorageReceipt(getRecordField(messageNode, 'id'), target) || {};
+
+        if (storageReceipt.readAt)     readAt     = storageReceipt.readAt;
+        if (storageReceipt.archivedAt) archivedAt = storageReceipt.archivedAt;
+    }
+
+    return {readAt, archivedAt};
+}
+
+/**
+ * @summary Shapes a lifecycle receipt from a narrow-write outcome, without overstating any of them.
+ *
+ * `written` and `already-set` are both successful ends for the caller — the field holds the intended
+ * value durably. The other two are not, and they fail differently: `no-storage` applied the mutation
+ * in memory and loses it on restart, while `missing-row` applied it **nowhere** and the caller's
+ * cached record no longer corresponds to a stored one. Reporting the second with the first's wording
+ * tells an operator their change is in memory when it is not.
+ *
+ * The happy-path shape stays byte-identical to what callers consume; for `no-storage` the stricter
+ * alternative (refusing the ack outright) is deliberately not taken because surfacing beats breaking.
+ *
+ * @param {Object} receipt Happy-path receipt; returned unchanged on success so the wire shape holds.
+ * @param {String|Boolean} outcome A {@link RECEIPT_WRITE} member or legacy durability boolean.
+ * @param {String} operation Operation name for the message.
+ * @param {Object} [options]
+ * @param {Function|null} [options.onWarn=null] Optional warning sink receiving the formatted warning string.
+ * @returns {Object}
+ */
+export function receiptWithDurability(receipt, outcome, operation, {onWarn = null} = {}) {
+    // Boolean call sites predate the outcome vocabulary; `true` meant "durable".
+    if (outcome === true || outcome === RECEIPT_WRITE.written || outcome === RECEIPT_WRITE.alreadySet) {
+        return receipt;
+    }
+
+    if (outcome === RECEIPT_WRITE.missingRow) {
+        const warning = `${operation} did NOT apply: the record is no longer present in storage, and the in-memory copy was left unchanged rather than reporting a state that exists nowhere. Retry after refreshing the record.`;
+
+        onWarn?.(`[MailboxService] ${warning}`);
+
+        return {...receipt, status: 'not_applied', durable: false, retryable: true, warning};
+    }
+
+    const warning = `${operation} was applied in memory but NOT persisted: the graph database has no storage backing, so this state is lost on restart.`;
+
+    onWarn?.(`[MailboxService] ${warning}`);
+
+    return {...receipt, durable: false, warning};
+}
+
+/**
+ * @summary Recovers the exact JSON-stringified `string[]` compatibility artifact emitted by
+ * known failing MCP seats without widening the canonical `mark_read` contract.
+ *
+ * A real mailbox id always uses the `MESSAGE:` namespace. That makes a JSON array containing only
+ * canonical message ids unambiguous with an ordinary scalar id. Invalid JSON, objects, primitive
+ * arrays, and string arrays outside that namespace stay scalar so the existing not-found behavior
+ * remains the loud failure mode. Empty arrays are accepted because the native array contract
+ * already defines them as a clean no-op.
+ *
+ * Retire this compatibility normalizer once every registered MCP seat preserves a one-element
+ * native array at the tool boundary.
+ *
+ * @param {String|String[]} messageId Canonical scalar/array input or a compatibility representation.
+ * @returns {String|String[]} Native input shape consumed by `markRead`.
+ */
+export function normalizeMarkReadMessageIdInput(messageId) {
+    if (typeof messageId !== 'string' || !messageId.trimStart().startsWith('[')) {
+        return messageId;
+    }
+
+    try {
+        const parsed = JSON.parse(messageId);
+
+        if (
+            Array.isArray(parsed) &&
+            parsed.every(id => typeof id === 'string' && id.startsWith('MESSAGE:'))
+        ) {
+            return parsed;
+        }
+    } catch {
+        // Preserve the scalar path and its existing error when this is not valid JSON.
+    }
+
+    return messageId;
+}
+
+/**
+ * @summary True for the mailbox-only suppression cases a message NOT addressed to a peer may still
+ * use: the tag allow-list (the session-sunset continuity self-DM, publication custody) and `[alert]`
+ * audit subjects. A peer-addressed message never reaches this check — see {@link getWakeSuppressionRisk}.
+ * @param {Object} args
+ * @param {String} [args.subject='']
+ * @param {String[]} [args.taggedConcepts=[]]
+ * @returns {Boolean}
+ */
+export function isAllowedWakeSuppression({subject = '', taggedConcepts = []} = {}) {
+    if (taggedConcepts.some(tag => WAKE_SUPPRESSION_ALLOWED_TAGS.has(tag) || WAKE_SUPPRESSION_ALLOWED_TAGS.has(normalizeConceptKey(tag)))) {
+        return true;
+    }
+
+    return /^\[alert\]/i.test(subject);
+}
+
+/**
+ * @summary Returns the wake-suppression-risk reason for an A2A message, or `null` when `wakeSuppressed`
+ * is safe. The guard sits at message acceptance, so a message that must wake is refused with the
+ * rule rather than silently flipped.
+ *
+ * A direct message to a peer always wakes (the operator, 2026-10-24: an idled-out seat runs no
+ * mailbox poll, so a quiet 1:1 waits until its next boot). The address decides — never the sender's
+ * judgement of the recipient's attention — which retires the awareness carve-out (quiet acks,
+ * lane-progress, PR-opened FYIs to one peer) and the lead-role baton's tag exemption: the new lead
+ * is exactly a seat that may have idled out. Fleet awareness goes to `AGENT:*`, quiet by default at
+ * the resolution seam in `addMessage` (operator-directed 2026-07-26) and woken only by election.
+ *
+ * Outside that rule — a `human` sender (durable-quiet is steering's default mode), a `system`
+ * sender (audit records), a `human` or `system` recipient (no wake route an idled seat depends on;
+ * `requestPublish` custody rides this arm) and a seat's message to itself (the session-sunset
+ * self-DM) — the pre-rule arms apply: the tag allow-list and `[alert]` subjects are safe; high
+ * priority, a task or an actionable lifecycle subject are not.
+ * @param {Object} args
+ * @param {Boolean} args.wakeSuppressed
+ * @param {String} args.to Canonical recipient: `@login` or `AGENT:*`.
+ * @param {String|null} [args.sentBy=null] Canonical sender identity; equal to `to` on a self-DM.
+ * @param {String} [args.subject='']
+ * @param {String} [args.priority='normal']
+ * @param {String[]} [args.taggedConcepts=[]]
+ * @param {Object} [args.task]
+ * @param {String} [args.senderPrincipalClass='unclassified'] Server-stamped sender class.
+ * @param {String} [args.recipientPrincipalClass='unclassified'] The recipient identity's class,
+ *   resolved the same way; an unknown recipient counts as a peer seat — the guard fails toward waking.
+ * @returns {String|null}
+ */
+export function getWakeSuppressionRisk({wakeSuppressed, to, sentBy = null, subject = '', priority = 'normal', taggedConcepts = [], task, senderPrincipalClass = 'unclassified', recipientPrincipalClass = 'unclassified'} = {}) {
+    if (!wakeSuppressed || senderPrincipalClass === 'human' || senderPrincipalClass === 'system' || !to?.startsWith('@')) {
+        return null;
+    }
+
+    if (to !== sentBy && recipientPrincipalClass !== 'human' && recipientPrincipalClass !== 'system') {
+        return 'a direct message to a peer (a peer address always wakes — operator rule, 2026-10-24)';
+    }
+
+    if (isAllowedWakeSuppression({subject, taggedConcepts})) {
+        return null;
+    }
+
+    if (priority === 'high') {
+        return 'high-priority direct message';
+    }
+
+    if (task) {
+        return 'direct task message';
+    }
+
+    const pattern = WAKE_SUPPRESSION_ACTIONABLE_SUBJECTS.find(item => item.test(subject));
+
+    return pattern ? 'actionable direct lifecycle subject' : null;
+}
 
 /**
  * @summary Creates a stable failed-execution result for invalid inputs or an unavailable adapter.
@@ -67,7 +465,7 @@ export function validateMailboxReadStateRequest({messageId, recipient}={}) {
     if (typeof messageId !== 'string' || !/^MESSAGE:[^\s]+$/.test(messageId)) {
         throw new Error('messageId must use the MESSAGE:<id> graph-node form.');
     }
-    if (typeof recipient !== 'string' || !recipient.trim()) {
+    if (!isNonEmptyString(recipient)) {
         throw new Error('recipient must be a non-empty direct agent identity.');
     }
 
@@ -94,9 +492,11 @@ export function validateMailboxReadStateRequest({messageId, recipient}={}) {
  */
 function observation(context, state, details={}) {
     return {
-        ok: true,
+        ok     : true,
         state,
         ...context,
+        route  : null,
+        carrier: null,
         ...details
     }
 }
@@ -120,7 +520,7 @@ function parseGraphRecord(row, kind) {
         }
     }
 
-    if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    if (!isPlainObject(record)) {
         return {
             errorState: 'malformed-storage',
             error     : `${kind} row ${row.id} data must be a JSON object.`
@@ -158,7 +558,7 @@ function parseGraphRecord(row, kind) {
  * @private
  */
 function classifyCarrierReadAt(context, route, carrier, properties) {
-    if (!properties || typeof properties !== 'object' || Array.isArray(properties)) {
+    if (!isPlainObject(properties)) {
         return observation(context, 'malformed-storage', {
             route,
             carrier,
@@ -237,34 +637,23 @@ export function classifyMailboxReadState({
         observationContext = {...context, ...validated};
 
     if (messageRows.length === 0) {
-        return observation(observationContext, 'message-missing', {
-            route  : null,
-            carrier: null
-        })
+        return observation(observationContext, 'message-missing')
     }
     if (messageRows.length !== 1) {
         return observation(observationContext, 'conflicting-storage', {
-            route  : null,
-            carrier: null,
-            error  : `Expected one MESSAGE row for ${validated.messageId}; found ${messageRows.length}.`
+            error: `Expected one MESSAGE row for ${validated.messageId}; found ${messageRows.length}.`
         })
     }
 
     const messageParsed = parseGraphRecord(messageRows[0], 'node');
     if (messageParsed.errorState) {
-        return observation(observationContext, messageParsed.errorState, {
-            route  : null,
-            carrier: null,
-            error  : messageParsed.error
-        })
+        return observation(observationContext, messageParsed.errorState, {error: messageParsed.error})
     }
 
     const message = messageParsed.record;
     if (message.label !== 'MESSAGE') {
         return observation(observationContext, 'conflicting-storage', {
-            route  : null,
-            carrier: null,
-            error  : `Node ${validated.messageId} is stored with label ${String(message.label)}, not MESSAGE.`
+            error: `Node ${validated.messageId} is stored with label ${String(message.label)}, not MESSAGE.`
         })
     }
 
@@ -272,11 +661,7 @@ export function classifyMailboxReadState({
     for (const row of edgeRows) {
         const parsed = parseGraphRecord(row, 'edge');
         if (parsed.errorState) {
-            return observation(observationContext, parsed.errorState, {
-                route  : null,
-                carrier: null,
-                error  : parsed.error
-            })
+            return observation(observationContext, parsed.errorState, {error: parsed.error})
         }
 
         edges.push(parsed.record);
@@ -298,18 +683,15 @@ export function classifyMailboxReadState({
         sentTo.length > 1
     ) {
         return observation(observationContext, 'conflicting-storage', {
-            route  : null,
-            carrier: null,
-            error  : `Message ${validated.messageId} has an ambiguous SENT_TO topology: ${sentTo.map(edge => edge.target).join(', ')}.`
+            error: `Message ${validated.messageId} has an ambiguous SENT_TO topology: ${sentTo.map(edge => edge.target).join(', ')}.`
         })
     }
 
     if (directRoutes.length === 1) {
         if (deliveries.length > 0) {
             return observation(observationContext, 'conflicting-storage', {
-                route  : 'direct',
-                carrier: null,
-                error  : `Direct message ${validated.messageId} also has ${deliveries.length} DELIVERED_TO carrier(s).`
+                route: 'direct',
+                error: `Direct message ${validated.messageId} also has ${deliveries.length} DELIVERED_TO carrier(s).`
             })
         }
 
@@ -334,9 +716,8 @@ export function classifyMailboxReadState({
         }
         if (recipientDeliveries.length > 1) {
             return observation(observationContext, 'conflicting-storage', {
-                route  : 'broadcast',
-                carrier: null,
-                error  : `Broadcast ${validated.messageId} has ${recipientDeliveries.length} DELIVERED_TO carriers for ${validated.recipient}.`
+                route: 'broadcast',
+                error: `Broadcast ${validated.messageId} has ${recipientDeliveries.length} DELIVERED_TO carriers for ${validated.recipient}.`
             })
         }
 
@@ -355,16 +736,11 @@ export function classifyMailboxReadState({
 
     if (deliveries.length > 0) {
         return observation(observationContext, 'conflicting-storage', {
-            route  : null,
-            carrier: null,
-            error  : `Message ${validated.messageId} has DELIVERED_TO carrier(s) but no SENT_TO broadcast route.`
+            error: `Message ${validated.messageId} has DELIVERED_TO carrier(s) but no SENT_TO broadcast route.`
         })
     }
 
-    return observation(observationContext, 'recipient-carrier-missing', {
-        route  : null,
-        carrier: null
-    })
+    return observation(observationContext, 'recipient-carrier-missing')
 }
 
 /**
@@ -382,7 +758,7 @@ export function classifyMailboxReadState({
  */
 export function buildUnreadMailboxSnapshotQueries(variantCount, {includeUnseen = false, includeUnseenBroadcasts = false} = {}) {
     const
-        placeholders = Array.from({length: variantCount}, () => '?').join(', '),
+        placeholders = sqlPlaceholders(variantCount),
         directBranch = seenFilter => `
             SELECT n.id AS messageId, 'Nodes' AS carrier, n.id AS recordId, 1 AS priority
             FROM Edges e INDEXED BY idx_edges_direct_message

@@ -10,7 +10,7 @@
     "ai/services/knowledge-base/IngestionService.mjs": 1267,
     "ai/services/knowledge-base/VectorService.mjs": 1341,
     "ai/services/memory-core/GraphService.mjs": 1232,
-    "ai/services/memory-core/MailboxService.mjs": 3698,
+    "ai/services/memory-core/MailboxService.mjs": 2817,
     "ai/services/memory-core/MemoryService.mjs": 1469,
     "ai/services/memory-core/WakeSubscriptionService.mjs": 1294
 }
