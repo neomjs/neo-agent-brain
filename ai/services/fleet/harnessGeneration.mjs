@@ -17,6 +17,8 @@ import {probeClaudeDesktopRuntime}     from './probeClaudeDesktopRuntime.mjs';
  * Admission cannot prove a seat's project binding, so a generation's first bound Start proves it,
  * and a build whose binding is refused while a proven one binds is rejected.
  * The Fleet service is the store's only writer; runs for one family are serialized in-process.
+ * Also provides pure `.app` bundle/launch path helpers (`appBundleOf`, `harnessGenerationBinaryPath`,
+ * `harnessGenerationLaunch`) and the default store facade (`HARNESS_GENERATION_STORE`).
  */
 
 // Bundle bytes are data: Electron's ASAR view must not turn a copied app.asar into a directory.
@@ -661,3 +663,55 @@ export function recordHarnessGenerationBindingRefusal({root, family, id, code, w
 export function isBindingRejection(entry) {
     return typeof entry?.reason === 'string' && entry.reason.startsWith(BINDING_REASON)
 }
+
+/**
+ * @summary The outermost `.app` bundle a harness binary path lies in, or `null` for a path outside one.
+ * @param {String|null} binaryPath
+ * @returns {String|null}
+ */
+export function appBundleOf(binaryPath) {
+    const at = typeof binaryPath === 'string' ? binaryPath.indexOf('.app/') : -1;
+    return at > 0 ? binaryPath.slice(0, at + 4) : null
+}
+
+/**
+ * @summary Re-roots a configured family binary path inside its installed `.app` onto an admitted generation's copy.
+ * @param {Object} options `{generation, binaryFamily, configuredBinaryPath, caller}`
+ * @returns {String}
+ * @throws {Error} When `configuredBinaryPath` lies outside the installed bundle matching `generation.appBundle`.
+ */
+export function harnessGenerationBinaryPath({generation, binaryFamily, configuredBinaryPath, caller = 'FleetLifecycleService'} = {}) {
+    const installed = appBundleOf(configuredBinaryPath);
+    if (!installed || path.basename(installed) !== path.basename(generation.appBundle)) {
+        throw new Error(`${caller}: the '${binaryFamily}' binary '${configuredBinaryPath}' is not inside the installed ` +
+            `${path.basename(generation.appBundle)}, so it cannot come from the ${generation.family} generation.`)
+    }
+    return path.join(generation.appBundle, path.relative(installed, configuredBinaryPath))
+}
+
+/**
+ * @summary Builds the capability-proof launch descriptor for a seat launched from an admitted generation.
+ * @param {Object} options `{harnessType, generation, configuredCodexBinary, caller}`
+ * @returns {{harnessType: String, binaryPath: String, launchBinaryPath: String, harnessGeneration: Object}}
+ */
+export function harnessGenerationLaunch({harnessType, generation, configuredCodexBinary = null, caller = 'FleetLifecycleService'} = {}) {
+    return {
+        harnessType,
+        binaryPath       : harnessType === 'codex-desktop'
+            ? harnessGenerationBinaryPath({generation, binaryFamily: 'codex', configuredBinaryPath: configuredCodexBinary, caller})
+            : generation.binaryPath,
+        launchBinaryPath : generation.binaryPath,
+        harnessGeneration: {family: harnessType, generationId: generation.id, shortVersion: generation.shortVersion, buildVersion: generation.buildVersion}
+    }
+}
+
+/** @summary Default harness-generation store facade consumed by the Fleet lifecycle. */
+export const HARNESS_GENERATION_STORE = Object.freeze({
+    list                : listHarnessGenerations,
+    markProven          : markHarnessGenerationProven,
+    materialize         : materializeHarnessGeneration,
+    readBundleInfo      : readHarnessBundleInfo,
+    readLedger          : readHarnessGenerationLedger,
+    recordBindingRefusal: recordHarnessGenerationBindingRefusal,
+    retire              : retireHarnessGenerations
+});

@@ -21,7 +21,9 @@ import {verifyAntigravityProfileListener} from './probeAntigravityRuntime.mjs';
  * browser session, and no vendor state file is written. Non-Antigravity harnesses and failed CDP placements
  * fall back to `System Events`; when macOS TCC or System Events denies fallback access (`-25211`, `-1743`,
  * `-10004`), `readSeatWindowRect`, `placeSeatWindow`, and `waitForSeatWindowRect` return `{refused: true, reason}`
- * immediately without polling. Every host effect is injectable for hermetic unit specs.
+ * immediately without polling. This module also coordinates seat-level capture (`captureSeatWindow`),
+ * restore (`restoreSeatWindow`), `windowPlacement` projection (`projectWindowPlacement`), and bounded
+ * refusal warnings (`warnWindowRefusal`). Every host effect is injectable for hermetic unit specs.
  */
 
 /** @summary The Fleet-owned record beside the seat lease in the harness home. */
@@ -419,6 +421,118 @@ export function writeSeatWindowRecord({instanceHome, agentId, harnessType, rect,
         return null
     } catch (error) {
         return error?.message ?? String(error)
+    }
+}
+
+/**
+ * @summary Logs one bounded warning when macOS refuses a seat window capture or restore, attaching
+ * a System Settings remedy only when the refusal class names its grant (`-25211`, `-1743`).
+ * @param {Object} options `{seatId, action, refusal, source}`
+ * @returns {void}
+ */
+export function warnWindowRefusal({seatId, action, refusal, source = 'FleetLifecycleService'}) {
+    const remedy = windowRefusalRemedy(refusal?.reason);
+
+    console.warn(`[${source}] seat '${seatId}' window ${action} refused: ${refusal?.reason}${remedy ? ` (${remedy})` : ''}.`)
+}
+
+/**
+ * @summary Returns a deep-cloned `windowPlacement` projection for a seat record, or `null`.
+ * @param {Object|null} record
+ * @returns {Object|null}
+ */
+export function projectWindowPlacement(record) {
+    return record?.windowPlacement ? structuredClone(record.windowPlacement) : null
+}
+
+/** @summary Resolves an injectable window adapter override or its darwin default. */
+const resolveWindowAdapter = (override, platform, fallback) => override || (platform === 'darwin' ? fallback : null);
+
+/**
+ * @summary Records a GUI seat's window rectangle before stop, preserving any prior `.neo-fleet-window.json`
+ * record on empty reads, missing adapters, or macOS Accessibility / AppleEvents refusals (`-25211`, `-1743`, `-10004`).
+ * @param {Object} options `{record, keepsWindow, readFn, platform}`
+ * @returns {Promise<Object|null>} Recorded rectangle, or `null` when nothing was recorded.
+ */
+export async function captureSeatWindow({record, keepsWindow = true, readFn = null, platform = process.platform}) {
+    if (!keepsWindow || record?.pid == null) return null;
+
+    const read = resolveWindowAdapter(readFn, platform, readSeatWindowRect);
+    if (!read) return null;
+
+    let rect = null;
+    try { rect = await read(record.pid) } catch (error) { rect = assistiveAccessRefusal(error) }
+
+    if (isWindowRefusal(rect)) {
+        record.windowCapture = {state: 'refused', reason: rect.reason};
+        warnWindowRefusal({seatId: record.id, action: 'capture', refusal: rect});
+        return null
+    }
+    if (!isWindowRect(rect)) return null;
+
+    const failure = writeSeatWindowRecord({instanceHome: record.instanceHome, agentId: record.id, harnessType: record.harnessType, rect});
+    record.windowCapture = failure ? {state: 'failed', reason: failure} : {state: 'recorded', rect: {...rect}};
+    return failure ? null : rect
+}
+
+/**
+ * @summary Restores a started GUI seat's window from its recorded frame once its first window appears,
+ * updating `record.windowPlacement` (`none | pending | kept | restored | refused | unsupported`) and
+ * warning once on macOS TCC refusals.
+ * @param {Object} options `{record, keepsWindow, readFn, placeFn, platform, timeoutMs, pollMs, isRunning}`
+ * @returns {Promise<Object>} `{state, requested, observed, reason, at}`.
+ */
+export async function restoreSeatWindow({
+    record, keepsWindow = true, readFn = null, placeFn = null,
+    platform = process.platform, timeoutMs = 20000, pollMs = 500, isRunning = () => true
+}) {
+    const
+        placement = record.windowPlacement = {state: 'none', requested: null, observed: null, reason: null, at: null},
+        settle    = (state, reason = null) => Object.assign(placement, {state, ...(reason !== null && {reason}), at: new Date().toISOString()}),
+        refuse    = value => {
+            if (!isWindowRefusal(value)) return null;
+            warnWindowRefusal({seatId: record.id, action: 'restore', refusal: value});
+            return settle('refused', value.reason)
+        };
+
+    if (!keepsWindow || record.pid == null) return placement;
+
+    const
+        read  = resolveWindowAdapter(readFn, platform, readSeatWindowRect),
+        place = resolveWindowAdapter(placeFn, platform, placeSeatWindow);
+    if (!read || !place) return Object.assign(placement, {state: 'unsupported', reason: `no window adapter on ${platform}`});
+
+    const saved = readSeatWindowRecord(record.instanceHome);
+    if (!saved) return placement;
+
+    Object.assign(placement, {state: 'pending', requested: {...saved.rect}});
+
+    try {
+        const observed = await waitForSeatWindowRect(record.pid, {readFn: read, timeoutMs, pollMs});
+
+        if (!isRunning()) return settle('refused', 'the seat stopped before its window appeared');
+        if (refuse(observed)) return placement;
+        if (!observed) return settle('refused', `no window appeared within ${timeoutMs} ms`);
+
+        placement.observed = {...observed};
+        if (sameWindowRect(observed, saved.rect)) return settle('kept');
+
+        const after = await place(record.pid, saved.rect, {
+            instanceHome   : record.instanceHome,
+            harnessType    : record.harnessType,
+            expectedProcess: {pid: record.pid, startedAt: record.pidStartedAt}
+        });
+
+        if (refuse(after)) return placement;
+        if (isWindowRect(after)) placement.observed = {...after};
+
+        return isWindowRect(after) && sameWindowRect(after, saved.rect)
+            ? settle('restored')
+            : settle('refused', isWindowRect(after)
+                ? 'the window did not take the recorded frame (a display missing, or the frame clamped)'
+                : 'the window could not be placed or read back')
+    } catch (error) {
+        return refuse(assistiveAccessRefusal(error)) ?? settle('refused', error?.message ?? String(error))
     }
 }
 

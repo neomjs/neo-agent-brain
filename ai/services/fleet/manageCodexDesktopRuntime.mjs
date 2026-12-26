@@ -9,20 +9,32 @@ import {
 } from './inspectAppBundle.mjs';
 import {utcPsEnv} from '../shared/processStartTime.mjs';
 
+/**
+ * @module ai/services/fleet/manageCodexDesktopRuntime
+ * @summary Packaged Codex Desktop capability probing, exact-profile Crashpad process classification,
+ * and lifecycle-safe Crashpad capability/cleanup orchestration wrappers.
+ */
+
+/** @summary Operator-facing reason when an adopted Codex Desktop bundle no longer names its Crashpad helper. */
+export const CODEX_HELPER_PROOF_MISSING_REASON =
+    'Codex Desktop helper cleanup cannot be proven: the installed bundle no longer names its Crashpad helper';
+
 const
-    SPARKLE_ENV_MARKER = 'CODEX_SPARKLE_ENABLED',
-    SPARKLE_WINDOW_RADIUS = 64,
-    ASAR_MARKERS = Object.freeze([
+    SPARKLE_ENV_MARKER          = 'CODEX_SPARKLE_ENABLED',
+    SPARKLE_WINDOW_RADIUS       = 64,
+    ASAR_MARKERS                = Object.freeze([
         'CODEX_ELECTRON_USER_DATA_PATH',
         '--open-project',
         SPARKLE_ENV_MARKER,
         'shouldIncludeSparkle',
         'enableUpdater'
     ]),
-    FRAMEWORK_MARKERS = Object.freeze(['user-data-dir']),
+    FRAMEWORK_MARKERS           = Object.freeze(['user-data-dir']),
     UPDATER_DISABLE_LHS_PATTERN = /(?<![\w$])(?:[A-Za-z_$][\w$]*\.)*CODEX_SPARKLE_ENABLED(?![\w$])\s*[!=]==?\s*(['"`])false\1(?![\w$])/,
     UPDATER_DISABLE_RHS_PATTERN = /(?<![\w$])(['"`])false\1\s*[!=]==?\s*(?:[A-Za-z_$][\w$]*\.)*CODEX_SPARKLE_ENABLED(?![\w$])/,
-    CRASHPAD_BASENAME = 'browser_crashpad_handler';
+    CRASHPAD_BASENAME           = 'browser_crashpad_handler',
+    CODEX_CLEANUP_CALLERS       = ['cleanupCodexDesktopCrashpad', 'inspectCodexDesktopCrashpadProcesses'],
+    SYSTEM_ERROR_CODE           = /^E[A-Z0-9_]+$/;
 
 /**
  * @summary Probe the INSTALLED Codex Desktop app bundle for the exact launch capabilities Fleet
@@ -321,6 +333,47 @@ export async function cleanupCodexDesktopCrashpad({
         terminated,
         escalated
     };
+}
+
+/**
+ * @summary Runs the Codex Desktop capability probe fail-closed and validates its absolute Crashpad
+ * helper path, returning `{available: false, reason, crashpadExecutable: null}` on refusal or throw.
+ * @param {Object} [options] `{binaryPath, probeFn}`
+ * @returns {{available: Boolean, reason: String|null, crashpadExecutable: String|null}}
+ */
+export function resolveCodexDesktopCapability({binaryPath, probeFn = null} = {}) {
+    if (!binaryPath) return unavailable('exact packaged Crashpad helper proof is missing');
+    let capability;
+    try { capability = (probeFn || probeCodexDesktopCapabilities)({binaryPath}) } catch {
+        return unavailable('installed-bundle capability probe failed')
+    }
+    return capability?.available && path.isAbsolute(capability.crashpadExecutable || '')
+        ? capability : unavailable(capability?.reason || 'exact packaged Crashpad helper proof is missing')
+}
+
+/**
+ * @summary Runs exact-profile Codex Desktop Crashpad cleanup on a microtask boundary and maps any
+ * rejection into a bounded operator-facing failure reason while logging underlying causes.
+ * @param {Object} [options] `{agentId, electronProfile, crashpadExecutable, cleanupFn}`
+ * @returns {Promise<{ok: Boolean, failureReason: String|null}>}
+ */
+export function runCodexDesktopCleanup({agentId, electronProfile, crashpadExecutable, cleanupFn = null} = {}) {
+    return Promise.resolve()
+        .then(() => (cleanupFn || cleanupCodexDesktopCrashpad)({electronProfile, crashpadExecutable}))
+        .then(() => ({ok: true, failureReason: null}))
+        .catch(error => {
+            const
+                message = String(error?.message ?? ''),
+                caller  = CODEX_CLEANUP_CALLERS.find(name => message.startsWith(`${name}: `)),
+                words   = caller ? message.slice(caller.length + 2) : SYSTEM_ERROR_CODE.test(error?.code ?? '') ? error.code : null;
+            if (!words || error?.cause) console.error(`[fleet] the Codex Desktop helper cleanup of agent '${agentId}' failed:`, error);
+            return {
+                ok           : false,
+                failureReason: words
+                    ? `Codex Desktop helper cleanup failed: ${words}`
+                    : 'Codex Desktop helper cleanup failed; the Fleet log names the cause'
+            }
+        })
 }
 
 /**
