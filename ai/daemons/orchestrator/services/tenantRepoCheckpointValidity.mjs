@@ -11,10 +11,19 @@
  * @see https://github.com/neomjs/neo/issues/16045
  */
 
+import {randomBytes}                                                      from 'node:crypto';
 // The state vocabulary is imported from the PRODUCER rather than re-declared. A reader holding its own
 // copy of a closed set is one rename away from silently accepting a state the writer no longer emits,
 // or rejecting one it does — the drift this normalizer exists to catch.
-import {OUTSTANDING_STATE} from '../../../services/knowledge-base/helpers/corpusOutstanding.mjs';
+import {describeCorpusOutstanding, normalizeSettlementCounts, OUTSTANDING_STATE}         from '../../../services/knowledge-base/helpers/corpusOutstanding.mjs';
+import {BOUNDED_KB_ERROR_CODE_PATTERN, TENANT_AWARE_CHUNK_ID_PATTERN, isDurableFenceRow} from '../../../services/knowledge-base/helpers/embedFailureClassification.mjs';
+import {
+    KB_TENANT_REPO_SYNC_CONTENT_NOT_EMBEDDABLE,
+    KB_TENANT_REPO_SYNC_EMPTY_MATERIALIZATION,
+    KB_TENANT_REPO_SYNC_MATERIALIZATION_UNPROVEN,
+    KB_TENANT_REPO_SYNC_SYNC_FAILED,
+    TenantRepoSyncError
+} from './TenantRepoSyncErrors.mjs';
 
 /**
  * @summary Current success contract for tenant-repo ingestion checkpoints.
@@ -56,13 +65,33 @@ export const EMBEDDING_RECOVERY_SOURCE_CODE_PATTERN = /^KB_VECTOR_EMBED_[A-Z0-9_
 const BOUNDED_ERROR_CODE_PATTERN = /^KB_[A-Z0-9_]{1,120}$/u;
 
 /**
+ * @summary Reports whether `value` is a non-null, non-array object.
+ * @param {*} value Candidate value.
+ * @returns {Boolean}
+ */
+export function isPlainObject(value) {
+    return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+/**
+ * @summary Returns `value` when it is a string matching `pattern`, or `null`.
+ * @param {*} value Candidate string.
+ * @param {RegExp} pattern Allowed pattern.
+ * @returns {String|null}
+ * @private
+ */
+function matchStringPattern(value, pattern) {
+    return typeof value === 'string' && pattern.test(value) ? value : null;
+}
+
+/**
  * @summary Admits a bounded `KB_*` diagnostic code, or nothing.
  * @param {*} value Candidate code from persisted state.
  * @returns {String|null}
  * @private
  */
 function normalizeBoundedErrorCode(value) {
-    return typeof value === 'string' && BOUNDED_ERROR_CODE_PATTERN.test(value) ? value : null;
+    return matchStringPattern(value, BOUNDED_ERROR_CODE_PATTERN);
 }
 
 /**
@@ -95,106 +124,43 @@ export const TenantRepoCheckpointStatus = Object.freeze({
  * @returns {Object|null} Normalized checkpoint state, or `null` for an invalid entry.
  */
 export function normalizeTenantRepoCheckpointState(value) {
-    if (typeof value === 'string') {
-        return {
-            lastIngestedRev                      : value || null,
-            lastRunAttemptAt                     : 0,
-            consecutiveFailures                  : 0,
-            ingestContractVersion                : null,
-            lastAttemptedIngestContractVersion   : null,
-            lastCommittedMaterializationAttemptId: null,
-            extractionIdentity                   : null,
-            // A bare SHA predates the retained-cause contract, so there is no cause to recover.
-            lastErrorCode      : null,
-            lastSourceErrorCode: null,
-            lastAccessCode     : null,
-            lastErrorAt        : null,
-            embeddingRecovery  : null,
-            // A bare SHA also predates the outstanding-work observable. Null means "never measured",
-            // which is the honest reading — not a corpus with nothing left to do.
-            corpusOutstanding  : null,
-            // And the fence censuses: null is "never observed", never "zero fenced".
-            undeliverableChunks: null,
-            contentPoisonChunks: null,
-            // A bare SHA predates the operator-clear marker too, so no intervention was recorded.
-            backoffClearedAt          : null,
-            backoffClearedFromFailures: null,
-            terminalStop              : null,
-            partialProgressAt         : null
-        };
-    }
+    // A bare SHA predates the retained-cause, outstanding-work, fence-census, and operator-clear
+    // contracts, so routing it through the object path leaves every non-core field null ("never observed").
+    const record = typeof value === 'string' ? {lastIngestedRev: value || null} : value;
 
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    if (!isPlainObject(record) || hasMalformedCheckpointFields(record)) {
         return null;
     }
 
-    if (
-        hasMalformedContractVersion(value)
-        || hasMalformedMaterializationAttemptId(value)
-        || hasMalformedExtractionIdentity(value)
-    ) {
-        return null;
-    }
-
-    return {
-        lastIngestedRev                    : typeof value.lastIngestedRev === 'string' && value.lastIngestedRev
-            ? value.lastIngestedRev
-            : null,
-        lastRunAttemptAt                     : normalizeNonNegativeNumber(value.lastRunAttemptAt),
-        consecutiveFailures                  : normalizeFailureCount(value.consecutiveFailures),
-        ingestContractVersion                : normalizeContractVersion(value.ingestContractVersion),
-        lastAttemptedIngestContractVersion   : normalizeContractVersion(value.lastAttemptedIngestContractVersion),
-        lastCommittedMaterializationAttemptId: normalizeMaterializationAttemptId(
-            value.lastCommittedMaterializationAttemptId
-        ),
+    return buildCheckpointState(null, normalizeNonNegativeNumber(record.lastRunAttemptAt), {
+        lastIngestedRev                      : typeof record.lastIngestedRev === 'string' && record.lastIngestedRev ? record.lastIngestedRev : null,
+        consecutiveFailures                  : normalizeFailureCount(record.consecutiveFailures),
+        ingestContractVersion                : normalizeContractVersion(record.ingestContractVersion),
+        lastAttemptedIngestContractVersion   : normalizeContractVersion(record.lastAttemptedIngestContractVersion),
+        lastCommittedMaterializationAttemptId: normalizeMaterializationAttemptId(record.lastCommittedMaterializationAttemptId),
         // Server-derived profile currency. Missing on pre-profile checkpoints by construction;
         // the caller compares that null against the current executable identity before selecting
         // an incremental base.
-        extractionIdentity: normalizeExtractionIdentity(value.extractionIdentity),
-        ...(Number.isSafeInteger(value.tenantConfigVersion) && value.tenantConfigVersion > 0
-            ? {tenantConfigVersion: value.tenantConfigVersion} : {}),
-        // The retained failure cause. Absent on records written before it existed, which normalizes to
-        // null rather than dropping the record — a missing reason is not a malformed checkpoint.
-        // `lastAccessCode` carries the DISCRIMINATING cause (under-scoped credential vs rejected
-        // credential vs absent-or-denied repository vs unreachable host); the other two name the outer
-        // code and the failed operation. All three pass the same bounded-code gate, so the additional
+        extractionIdentity: normalizeExtractionIdentity(record.extractionIdentity),
+        ...(Number.isSafeInteger(record.tenantConfigVersion) && record.tenantConfigVersion > 0
+            ? {tenantConfigVersion: record.tenantConfigVersion} : {}),
+        // Retained failure cause: all three pass the same bounded-code gate, so the additional
         // discrimination costs no widening of what may reach a remote client.
-        lastErrorCode      : normalizeBoundedErrorCode(value.lastErrorCode),
-        lastSourceErrorCode: normalizeBoundedErrorCode(value.lastSourceErrorCode),
-        lastAccessCode     : normalizeBoundedErrorCode(value.lastAccessCode),
-        lastErrorAt        : normalizeNonNegativeNumber(value.lastErrorAt) || null,
-        embeddingRecovery  : normalizeEmbeddingRecovery(value.embeddingRecovery),
-        corpusOutstanding  : normalizeCorpusOutstanding(value.corpusOutstanding),
-        // Two fence families, two censuses, one reader. A record written before the content-poison
-        // census existed normalizes to null — "never observed", which is exactly what it is.
-        undeliverableChunks: normalizeFenceCensus(value.undeliverableChunks),
-        contentPoisonChunks: normalizeFenceCensus(value.contentPoisonChunks),
-        // Operator-consumed backoff clear. This normalizer is an ALLOWLIST — a field absent from it
-        // is silently dropped on read, so a marker written by the clear path would vanish before any
-        // reader saw it. Kept as a plain ISO string / count rather than parsed: the snapshot renders
-        // it, nothing branches on it, and a stricter shape would turn an old record into a malformed
-        // checkpoint over a field that is purely informational.
-        backoffClearedAt          : typeof value.backoffClearedAt === 'string' && value.backoffClearedAt
-            ? value.backoffClearedAt
-            : null,
-        backoffClearedFromFailures: normalizeFailureCount(value.backoffClearedFromFailures) || null,
-        // The terminal-stop fingerprint, and it is here because the allowlist above is exactly the
-        // trap it would otherwise fall into: written to disk by the failure path, silently dropped on
-        // read, so a stop would survive one process and never cross a reload. The lane would then
-        // re-attempt every cadence and rediscover the same terminal cause forever — the defect this
-        // field exists to end, reintroduced by the persistence boundary rather than by the logic.
-        // Keep it listed: this allowlist's omissions are invisible by construction, so "tidying" the
-        // field out would bring that endless re-attempt back without a single failing read.
-        //
-        // Validated WHOLE or dropped: a fingerprint missing either half cannot answer "is this the
-        // same input?", and a half-answer must not suppress a repo. Fails toward running.
-        terminalStop              : normalizeTerminalStop(value.terminalStop),
-        // The clean-partial resume marker. Same allowlist rule as the operator clear above: a
-        // field absent here is dropped on read, and a dropped marker means a mid-corpus repo silently
-        // falls back to waiting out the global cadence after every reload. Malformed → null, which
-        // fails toward the cadence, never toward an extra sweep.
-        partialProgressAt         : normalizeNonNegativeNumber(value.partialProgressAt) || null
-    };
+        lastErrorCode             : normalizeBoundedErrorCode(record.lastErrorCode),
+        lastSourceErrorCode       : normalizeBoundedErrorCode(record.lastSourceErrorCode),
+        lastAccessCode            : normalizeBoundedErrorCode(record.lastAccessCode),
+        lastErrorAt               : normalizeNonNegativeNumber(record.lastErrorAt) || null,
+        embeddingRecovery         : normalizeEmbeddingRecovery(record.embeddingRecovery),
+        corpusOutstanding         : normalizeCorpusOutstanding(record.corpusOutstanding),
+        undeliverableChunks       : normalizeFenceCensus(record.undeliverableChunks),
+        contentPoisonChunks       : normalizeFenceCensus(record.contentPoisonChunks),
+        backoffClearedAt          : typeof record.backoffClearedAt === 'string' && record.backoffClearedAt ? record.backoffClearedAt : null,
+        backoffClearedFromFailures: normalizeFailureCount(record.backoffClearedFromFailures) || null,
+        // Keep terminalStop and partialProgressAt allowlisted so stops and mid-corpus resumes
+        // survive reloads; malformed entries fail open toward running/cadence.
+        terminalStop     : normalizeTerminalStop(record.terminalStop),
+        partialProgressAt: normalizeNonNegativeNumber(record.partialProgressAt) || null
+    });
 }
 
 /**
@@ -212,7 +178,7 @@ export function normalizeTenantRepoCheckpointState(value) {
  * @returns {{at: Number|null, ref: String, sourceErrorCode: String}|null}
  */
 function normalizeTerminalStop(value) {
-    if (!value || typeof value !== 'object') {
+    if (!isPlainObject(value)) {
         return null;
     }
 
@@ -247,19 +213,19 @@ function normalizeTerminalStop(value) {
  * @returns {{count: Number, ids: String[]}|null}
  */
 function normalizeFenceCensus(value) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    if (!isPlainObject(value)) {
         return null;
     }
 
     const {count, ids} = value;
 
-    if (!Number.isInteger(count) || count <= 0)  return null;
+    if (!Number.isInteger(count) || count <= 0)    return null;
     if (!Array.isArray(ids) || ids.length > count) return null;
 
     const seen = new Set();
 
     for (const id of ids) {
-        if (typeof id !== 'string' || !/^[a-f0-9]{64}$/u.test(id) || seen.has(id)) {
+        if (!matchStringPattern(id, EXTRACTION_IDENTITY_PATTERN) || seen.has(id)) {
             return null;
         }
         seen.add(id);
@@ -284,7 +250,7 @@ function normalizeFenceCensus(value) {
  * @returns {Object|null}
  */
 function normalizeCorpusOutstanding(value) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    if (!isPlainObject(value)) {
         return null;
     }
 
@@ -355,7 +321,7 @@ function normalizeCorpusOutstanding(value) {
  * @returns {Boolean}
  */
 export function isEmbeddingRecoverySourceCode(value) {
-    return typeof value === 'string' && EMBEDDING_RECOVERY_SOURCE_CODE_PATTERN.test(value);
+    return Boolean(matchStringPattern(value, EMBEDDING_RECOVERY_SOURCE_CODE_PATTERN));
 }
 
 /**
@@ -371,7 +337,7 @@ export function isEmbeddingRecoverySourceCode(value) {
  * @private
  */
 function normalizeEmbeddingRecovery(value) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    if (!isPlainObject(value)) {
         return null;
     }
 
@@ -438,14 +404,6 @@ function normalizeEmbeddingRecovery(value) {
  * @returns {String} One `TenantRepoCheckpointStatus` value.
  */
 export function classifyTenantRepoCheckpoint(state) {
-    if (
-        hasMalformedContractVersion(state)
-        || hasMalformedMaterializationAttemptId(state)
-        || hasMalformedExtractionIdentity(state)
-    ) {
-        return TenantRepoCheckpointStatus.INVALID;
-    }
-
     const normalizedState = normalizeTenantRepoCheckpointState(state);
 
     if (state !== null && state !== undefined && !normalizedState) {
@@ -518,61 +476,38 @@ export function requiresTenantRepoCheckpointRevalidation(state, currentExtractio
 }
 
 /**
- * @summary Detects present-but-invalid checkpoint contract markers.
- *
- * An absent field or explicit `null` means the checkpoint predates that proof
- * field. Any other non-positive-integer representation is corrupt persisted
- * state and must never be downgraded into the legacy replay path.
- *
+ * @summary Detects present-but-invalid optional checkpoint fields without rejecting legacy absence.
  * @param {*} state Candidate persisted checkpoint state.
+ * @param {String[]} keys Property names to validate when own-present and non-null.
+ * @param {Function} normalizer Field normalizer returning `null` for malformed values.
+ * @param {Object} [options]
+ * @param {Boolean} [options.allowUndefined=false] Whether explicit `undefined` is treated as absent.
  * @returns {Boolean}
+ * @private
  */
-function hasMalformedContractVersion(state) {
-    if (!state || typeof state !== 'object' || Array.isArray(state)) {
+function hasMalformedOptionalField(state, keys, normalizer, {allowUndefined = false} = {}) {
+    if (!isPlainObject(state)) {
         return false;
     }
 
-    return [
-        'ingestContractVersion',
-        'lastAttemptedIngestContractVersion'
-    ].some(key =>
+    return keys.some(key =>
         Object.hasOwn(state, key)
         && state[key] !== null
-        && normalizeContractVersion(state[key]) === null
+        && (!allowUndefined || state[key] !== undefined)
+        && normalizer(state[key]) === null
     );
 }
 
 /**
- * @summary Detects a present-but-invalid full-materialization receipt acknowledgement.
+ * @summary Checks all version, receipt-attempt, and extraction-identity fields for malformed values.
  * @param {*} state Candidate persisted checkpoint state.
  * @returns {Boolean}
+ * @private
  */
-function hasMalformedMaterializationAttemptId(state) {
-    return Boolean(
-        state
-        && typeof state === 'object'
-        && !Array.isArray(state)
-        && Object.hasOwn(state, 'lastCommittedMaterializationAttemptId')
-        && state.lastCommittedMaterializationAttemptId !== null
-        && normalizeMaterializationAttemptId(state.lastCommittedMaterializationAttemptId) === null
-    );
-}
-
-/**
- * @summary Detects a present-but-invalid extraction identity without rejecting legacy absence.
- * @param {*} state Candidate persisted checkpoint state.
- * @returns {Boolean}
- */
-function hasMalformedExtractionIdentity(state) {
-    return Boolean(
-        state
-        && typeof state === 'object'
-        && !Array.isArray(state)
-        && Object.hasOwn(state, 'extractionIdentity')
-        && state.extractionIdentity !== null
-        && state.extractionIdentity !== undefined
-        && normalizeExtractionIdentity(state.extractionIdentity) === null
-    );
+function hasMalformedCheckpointFields(state) {
+    return hasMalformedOptionalField(state, ['ingestContractVersion', 'lastAttemptedIngestContractVersion'], normalizeContractVersion)
+        || hasMalformedOptionalField(state, ['lastCommittedMaterializationAttemptId'], normalizeMaterializationAttemptId)
+        || hasMalformedOptionalField(state, ['extractionIdentity'], normalizeExtractionIdentity, {allowUndefined: true});
 }
 
 /**
@@ -590,9 +525,7 @@ function normalizeContractVersion(value) {
  * @returns {String|null}
  */
 function normalizeMaterializationAttemptId(value) {
-    return typeof value === 'string' && MATERIALIZATION_ATTEMPT_ID_PATTERN.test(value)
-        ? value
-        : null;
+    return matchStringPattern(value, MATERIALIZATION_ATTEMPT_ID_PATTERN);
 }
 
 /**
@@ -601,9 +534,7 @@ function normalizeMaterializationAttemptId(value) {
  * @returns {String|null}
  */
 function normalizeExtractionIdentity(value) {
-    return typeof value === 'string' && EXTRACTION_IDENTITY_PATTERN.test(value)
-        ? value
-        : null;
+    return matchStringPattern(value, EXTRACTION_IDENTITY_PATTERN);
 }
 
 /**
@@ -612,9 +543,7 @@ function normalizeExtractionIdentity(value) {
  * @returns {String|null}
  */
 function normalizeEmbeddingRecoveryId(value) {
-    return typeof value === 'string' && EMBEDDING_RECOVERY_ID_PATTERN.test(value)
-        ? value
-        : null;
+    return matchStringPattern(value, EMBEDDING_RECOVERY_ID_PATTERN);
 }
 
 /**
@@ -633,4 +562,324 @@ function normalizeFailureCount(value) {
  */
 function normalizeNonNegativeNumber(value) {
     return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * @summary Builds a non-spread persisted checkpoint from the 6 explicit core identity/contract
+ * fields plus `lastRunAttemptAt` and transition `overrides`.
+ *
+ * Deliberately never spreads `priorState` so transient or terminal fields (`terminalStop`,
+ * `embeddingRecovery`, `backoffClearedAt`) cannot leak across bootstrap, `completed`, or
+ * `failed` transitions.
+ *
+ * @param {Object|null} priorState Existing checkpoint state (`null` for bootstrap seeds).
+ * @param {Number} lastRunAttemptAt Attempt start epoch ms.
+ * @param {Object} [overrides] Transition-specific field overrides.
+ * @returns {Object}
+ */
+export function buildCheckpointState(priorState, lastRunAttemptAt, overrides = {}) {
+    return {
+        lastIngestedRev                      : priorState?.lastIngestedRev || null,
+        lastRunAttemptAt,
+        consecutiveFailures                  : 0,
+        ingestContractVersion                : priorState?.ingestContractVersion ?? null,
+        lastAttemptedIngestContractVersion   : null,
+        lastCommittedMaterializationAttemptId: priorState?.lastCommittedMaterializationAttemptId || null,
+        extractionIdentity                   : priorState?.extractionIdentity || null,
+        ...overrides
+    };
+}
+
+/**
+ * @summary Builds a persisted checkpoint that retains prior fields while advancing attempt state.
+ *
+ * Used by retained transitions (`deferred`, `partial-progress`, `stopped`, and crashed in-flight
+ * folding). Full `completed` and `failed` commits stay explicit objects via `buildCheckpointState`.
+ *
+ * @param {Object|null} priorState Existing checkpoint state.
+ * @param {Number} lastRunAttemptAt Attempt start epoch ms.
+ * @param {Object} [updates] Transition-specific field overrides.
+ * @param {Object} [options]
+ * @param {Boolean} [options.recordContractVersion=true] Whether to stamp `lastAttemptedIngestContractVersion`.
+ * @returns {Object}
+ */
+export function buildRetainedCheckpointState(priorState, lastRunAttemptAt, updates = {}, {recordContractVersion = true} = {}) {
+    return {
+        ...priorState,
+        lastIngestedRev    : priorState?.lastIngestedRev ?? null,
+        lastRunAttemptAt,
+        consecutiveFailures: priorState?.consecutiveFailures ?? 0,
+        ...(recordContractVersion ? {lastAttemptedIngestContractVersion: TENANT_REPO_INGEST_CONTRACT_VERSION} : {}),
+        partialProgressAt  : null,
+        ...updates
+    };
+}
+
+/**
+ * @summary Creates or advances one durable embedding recovery episode after a sync attempt that
+ * made no checkpoint progress for an embedding-class reason (failure or deferral).
+ *
+ * Repeated outcomes remain inside the same episode and fold any consumed generation into history so
+ * a still-broken provider cannot mint a fresh immediate retry per sweep.
+ *
+ * @param {Object} options
+ * @param {Object|null} options.priorRecovery Existing normalized episode.
+ * @param {String} options.causeCode Bounded embedding cause.
+ * @param {Number} options.failedAt Attempt timestamp (failure or deferral).
+ * @returns {Object}
+ */
+export function buildEmbeddingRecoveryEpisode({priorRecovery, causeCode, failedAt}) {
+    const consumedGenerationId = priorRecovery?.generationId && priorRecovery?.bypassConsumedAt
+        ? priorRecovery.generationId
+        : null;
+
+    return {
+        episodeId               : priorRecovery ? priorRecovery.episodeId : randomBytes(16).toString('hex'),
+        causeCode,
+        detectedAt              : priorRecovery ? priorRecovery.detectedAt : failedAt,
+        generationId            : null,
+        observedAt              : null,
+        bypassConsumedAt        : null,
+        lastConsumedGenerationId: consumedGenerationId || priorRecovery?.lastConsumedGenerationId || null,
+        lastConsumedAt          : consumedGenerationId ? priorRecovery.bypassConsumedAt : (priorRecovery?.lastConsumedAt || null)
+    };
+}
+
+/**
+ * @summary Builds one repo's corpus-outstanding observation from its ingestion summary.
+ * @param {Object} options
+ * @param {Object} options.summary Ingestion summary returned by the run.
+ * @param {Object|null} options.priorState Previously persisted per-repo state, for the movement stamp.
+ * @param {Number} options.observedAt Epoch ms for this observation.
+ * @returns {Object} The `describeCorpusOutstanding` observation.
+ */
+export function buildCorpusOutstandingObservation({summary, priorState, observedAt}) {
+    const counts = normalizeSettlementCounts({
+        accepted : summary?.ingested,
+        settled  : summary?.settled,
+        remaining: summary?.remaining
+    });
+
+    return describeCorpusOutstanding({
+        settled  : counts?.settled ?? null,
+        remaining: counts?.remaining ?? null,
+        observedAt,
+        previous : priorState?.corpusOutstanding ?? null
+    });
+}
+
+/**
+ * @summary Retention cap for the census id list persisted per repository checkpoint.
+ * @type {Number}
+ */
+export const UNDELIVERABLE_CENSUS_MAX_IDS = 32;
+
+/**
+ * @summary Builds one durable fence census (`{count, ids}`) from a run's ingestion summary.
+ * @param {Object} summary Ingestion summary returned by the run.
+ * @param {String} dispositionValue One closed durable-fence disposition selecting a family.
+ * @returns {{count: Number, ids: String[]}|null}
+ */
+export function buildFenceCensus(summary, dispositionValue) {
+    const rows = (Array.isArray(summary?.errors) ? summary.errors : [])
+        .filter(item => isDurableFenceRow(item) && item.details.disposition === dispositionValue);
+
+    if (rows.length === 0) {
+        return null;
+    }
+
+    const ids = [...new Set(
+        rows.map(item => item.details.chunkId)
+            .filter(id => Boolean(matchStringPattern(id, TENANT_AWARE_CHUNK_ID_PATTERN)))
+    )].sort();
+
+    return {
+        count: rows.length,
+        ids  : ids.slice(0, UNDELIVERABLE_CENSUS_MAX_IDS)
+    };
+}
+
+/**
+ * @summary Builds both durable fence censuses (`undeliverableChunks`, `contentPoisonChunks`)
+ * from one ingestion summary, optionally preserving prior censuses on deferred aborts.
+ * @param {Object} summary Ingestion summary returned by the run.
+ * @param {Object|null} [fallbackState=null] Optional prior checkpoint state to carry forward on deferral.
+ * @returns {{undeliverableChunks: Object|null, contentPoisonChunks: Object|null}}
+ */
+export function buildFenceCensuses(summary, fallbackState = null) {
+    return {
+        undeliverableChunks: buildFenceCensus(summary, 'undeliverable-at-geometry') ?? fallbackState?.undeliverableChunks ?? null,
+        contentPoisonChunks: buildFenceCensus(summary, 'proven-content-poison') ?? fallbackState?.contentPoisonChunks ?? null
+    };
+}
+
+/**
+ * @summary Reports whether a full materialization manifest explicitly declares zero content.
+ * @param {Object} [manifest] Full materialization manifest.
+ * @returns {Boolean}
+ */
+export function declaresEmptyManifest(manifest) {
+    const paths = Array.isArray(manifest?.yieldedSourcePaths) ? manifest.yieldedSourcePaths : manifest?.pathsAfterPush;
+
+    return Array.isArray(paths) && paths.length === 0;
+}
+
+/**
+ * @summary Verifies a graph receipt against the current full-materialization identity.
+ * @param {*} receipt Candidate graph receipt.
+ * @param {String} expectedDigest Digest of the current manifest-bearing envelope.
+ * @param {Number} [configVersion] Optional tenant config version that the receipt must prove.
+ * @returns {Boolean}
+ */
+export function isMatchingMaterializationReceipt(receipt, expectedDigest, configVersion) {
+    return Boolean(
+        receipt
+        && receipt.ingestContractVersion === TENANT_REPO_INGEST_CONTRACT_VERSION
+        && receipt.envelopeDigest === expectedDigest
+        && (!configVersion || receipt.tenantConfigVersion === configVersion)
+        && matchStringPattern(receipt.attemptId, MATERIALIZATION_ATTEMPT_ID_PATTERN)
+        && Number.isSafeInteger(receipt.recordedAt)
+        && receipt.recordedAt > 0
+    );
+}
+
+/**
+ * @summary Verifies that the graph manifest published the same proof-bound extraction authority.
+ * @param {*} snapshot Candidate graph extraction snapshot.
+ * @param {Object} envelope Current full-materialization envelope.
+ * @param {Object} receipt Receipt accepted by the materialization guard.
+ * @returns {Boolean}
+ */
+export function isMatchingExtractionSnapshot(snapshot, envelope, receipt) {
+    if (!isPlainObject(snapshot) || !receipt
+        || snapshot.extractionIdentity !== envelope?.extractionIdentity
+        || !Array.isArray(snapshot.yieldedSourcePaths)
+        || !Array.isArray(envelope?.manifestSnapshot?.yieldedSourcePaths)
+        || !Number.isSafeInteger(snapshot.updatedAt) || snapshot.updatedAt <= 0) {
+        return false;
+    }
+
+    const
+        storedYields  = [...new Set(snapshot.yieldedSourcePaths)].sort(),
+        currentYields = [...new Set(envelope.manifestSnapshot.yieldedSourcePaths)].sort();
+
+    return JSON.stringify(storedYields) === JSON.stringify(currentYields)
+        && isMatchingMaterializationReceipt(snapshot.proof, receipt.envelopeDigest, receipt.tenantConfigVersion)
+        && snapshot.proof.attemptId === receipt.attemptId;
+}
+
+/**
+ * @summary Requires a durable positive-effect proof before a full materialization can commit.
+ *
+ * Accepts a caller-computed `expectedDigest` so this checkpoint-contract module stays free of
+ * `fs` and GitMirror envelope dependencies. Incremental envelopes have no manifest and return `null`.
+ *
+ * @param {Object} envelope Tenant-repo ingestion envelope.
+ * @param {Object} summary Validated completion-compatible ingestion summary.
+ * @param {Object|null} priorState Previous durable checkpoint.
+ * @param {Object|null} materializationAttempt Current opaque full-attempt identity.
+ * @param {String|null} expectedDigest Precomputed digest for the manifest-bearing envelope.
+ * @returns {Object|null} Receipt to acknowledge in the final checkpoint.
+ * @throws {TenantRepoSyncError} When a full materialization has no proved effect.
+ */
+export function assertFullMaterializationEffect(envelope, summary, priorState, materializationAttempt, expectedDigest) {
+    if (envelope?.manifestSnapshot == null) {
+        return null;
+    }
+
+    const
+        receipt                = summary.materializationReceipt,
+        validReceipt           = isMatchingMaterializationReceipt(receipt, expectedDigest, materializationAttempt?.tenantConfigVersion),
+        hasEffect              = [summary.ingested, summary.deleted].some(value => Number.isSafeInteger(value) && value > 0),
+        declaredPaths          = envelope.manifestSnapshot.pathsAfterPush,
+        declaresNoContent      = declaresEmptyManifest(envelope.manifestSnapshot),
+        skippedOversized       = Number.isSafeInteger(summary.skippedOversized) ? summary.skippedOversized : 0,
+        provesCurrentAttempt   = validReceipt && receipt.attemptId === materializationAttempt?.attemptId,
+        provesUncommittedRetry = validReceipt && receipt.attemptId !== materializationAttempt?.attemptId
+            && receipt.attemptId !== priorState?.lastCommittedMaterializationAttemptId,
+        provesCommittedSuccess = validReceipt && Boolean(priorState?.lastCommittedMaterializationAttemptId)
+            && receipt.attemptId === priorState.lastCommittedMaterializationAttemptId;
+
+    const failMaterialization = (code, message, extra) => {
+        throw new TenantRepoSyncError(code, message, {
+            phase               : 'full-materialization',
+            ingested            : summary.ingested,
+            deleted             : summary.deleted,
+            receiptPresent      : Boolean(receipt),
+            receiptMatchesDigest: validReceipt,
+            ...extra
+        });
+    };
+
+    if (hasEffect && !provesCurrentAttempt) {
+        failMaterialization(KB_TENANT_REPO_SYNC_MATERIALIZATION_UNPROVEN, 'Tenant-repo full materialization took effect but no receipt proves this attempt.');
+    }
+
+    if (!hasEffect && declaresNoContent && (provesCurrentAttempt || provesCommittedSuccess)) {
+        return receipt;
+    }
+
+    if (!hasEffect && skippedOversized > 0) {
+        failMaterialization(
+            KB_TENANT_REPO_SYNC_CONTENT_NOT_EMBEDDABLE,
+            'Tenant-repo materialization produced no ingestible chunk: every candidate was refused before the provider.',
+            {skippedOversized, declaredPathCount: Array.isArray(declaredPaths) ? declaredPaths.length : null}
+        );
+    }
+
+    if (!hasEffect && !provesUncommittedRetry) {
+        failMaterialization(KB_TENANT_REPO_SYNC_EMPTY_MATERIALIZATION, 'Tenant-repo full materialization produced no durable positive-effect proof.');
+    }
+
+    return receipt;
+}
+
+/**
+ * @summary Folds residual in-flight attempts left by a crashed sweep into `persistedRevisions`.
+ *
+ * Mutates `persistedRevisions` in place so callers commit the updated manifest atomically before
+ * clearing the sidecar.
+ *
+ * @param {Object} options
+ * @param {Object} options.attempts Sidecar map keyed by `<tenantId>/<repoSlug>`.
+ * @param {Object} options.persistedRevisions Persisted revision map, mutated in place.
+ * @param {Function} [options.writeLog] Optional structured log sink.
+ * @returns {Number} Count of folded attempts.
+ */
+export function foldInFlightAttemptsIntoRevisions({attempts, persistedRevisions, writeLog}) {
+    let folded = 0;
+
+    for (const [repoLabel, attempt] of Object.entries(attempts)) {
+        const startedMs = Number(attempt?.startedMs);
+
+        if (!Number.isFinite(startedMs)) continue;
+
+        const
+            priorState    = persistedRevisions[repoLabel] || null,
+            priorFailures = Number.isFinite(Number(attempt?.priorFailures))
+                ? Number(attempt.priorFailures)
+                : (priorState?.consecutiveFailures ?? 0),
+            priorRecovery           = priorState?.embeddingRecovery || null,
+            recoveryGrantMatches    = Boolean(priorRecovery && attempt?.recoveryEpisodeId === priorRecovery.episodeId && attempt?.recoveryGenerationId === priorRecovery.generationId),
+            retainedSourceErrorCode = matchStringPattern(attempt?.priorSourceErrorCode, BOUNDED_KB_ERROR_CODE_PATTERN)
+                ?? (priorState?.lastSourceErrorCode ?? null),
+            foldedRecovery          = recoveryGrantMatches
+                ? buildEmbeddingRecoveryEpisode({priorRecovery: {...priorRecovery, bypassConsumedAt: startedMs}, causeCode: priorRecovery.causeCode, failedAt: startedMs})
+                : priorRecovery;
+
+        persistedRevisions[repoLabel] = buildRetainedCheckpointState(priorState, startedMs, {
+            lastIngestedRev    : priorState?.lastIngestedRev || null,
+            consecutiveFailures: priorFailures + 1,
+            lastErrorCode      : KB_TENANT_REPO_SYNC_SYNC_FAILED,
+            lastSourceErrorCode: retainedSourceErrorCode,
+            lastAccessCode     : priorState?.lastAccessCode ?? null,
+            lastErrorAt        : startedMs,
+            embeddingRecovery  : foldedRecovery
+        }, {recordContractVersion: false});
+
+        folded++;
+        writeLog?.('WARN', `[TenantRepoSync] ${repoLabel} did not return from its previous attempt (started ${new Date(startedMs).toISOString()}); recording it as a failure so backoff can engage.`);
+    }
+
+    return folded;
 }
