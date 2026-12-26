@@ -1,21 +1,54 @@
-import aiConfig                                                                   from '../../../mcp/server/github-workflow/config.mjs';
-import Base                                                                       from 'neo.mjs/src/core/Base.mjs';
-import crypto                                                                     from 'crypto';
-import {writeFileAtomic}                                                          from '../../shared/atomicFileWrite.mjs';
-import {existsSync}                                                               from 'fs';
-import fs                                                                         from 'fs/promises';
-import logger                                                                     from '../../../mcp/server/github-workflow/logger.mjs';
-import matter                                                                     from 'gray-matter';
-import path                                                                       from 'path';
-import semver                                                                     from 'semver';
-import GraphqlService                                                             from '../GraphqlService.mjs';
-import ReleaseNotesSyncer                                                         from './ReleaseNotesSyncer.mjs';
-import {FETCH_PULL_REQUESTS_FOR_SYNC, FETCH_SINGLE_PULL_FOR_SYNC}                 from '../queries/pullRequestQueries.mjs';
-import contentPath, {parseContentPath, pathSegmentOptionsFor}                     from '../shared/contentPath.mjs';
-import {buildContentInventory, resolveArchivedLocation, validateContentIntegrity} from '../shared/contentInventory.mjs';
-import {createContentIndexEntryFromPath, readContentIndex, updateContentIndex}    from '../shared/contentIndex.mjs';
-import {createContentTrustSummary, projectAuthoredNodeTrust}                      from '../shared/conversationTrust.mjs';
-import pruneEmptyDirs                                                             from '../shared/pruneEmptyDirs.mjs';
+import aiConfig                                                   from '../../../mcp/server/github-workflow/config.mjs';
+import Base                                                       from 'neo.mjs/src/core/Base.mjs';
+import {writeFileAtomic}                                          from '../../shared/atomicFileWrite.mjs';
+import {existsSync}                                               from 'fs';
+import fs                                                         from 'fs/promises';
+import logger                                                     from '../../../mcp/server/github-workflow/logger.mjs';
+import matter                                                     from 'gray-matter';
+import path                                                       from 'path';
+import GraphqlService                                             from '../GraphqlService.mjs';
+import ReleaseNotesSyncer                                         from './ReleaseNotesSyncer.mjs';
+import {FETCH_PULL_REQUESTS_FOR_SYNC, FETCH_SINGLE_PULL_FOR_SYNC} from '../queries/pullRequestQueries.mjs';
+import {parseContentPath, pathSegmentOptionsFor}                  from '../shared/contentPath.mjs';
+import {resolveArchivedLocation, validateContentIntegrity}        from '../shared/contentInventory.mjs';
+import {updateContentIndex}                                       from '../shared/contentIndex.mjs';
+import {createContentTrustSummary}                                from '../shared/conversationTrust.mjs';
+import pruneEmptyDirs                                             from '../shared/pruneEmptyDirs.mjs';
+import {
+    buildSyncContentPath,
+    buildSyncInventory,
+    calculateContentHash,
+    computeDeltaSinceCutoff,
+    createSyncIndexEntry,
+    deriveClosedAtVersion,
+    deriveMilestoneVersion,
+    finalizeBucketPlans,
+    getPullFilenamePrefix,
+    projectSyncAuthoredNode,
+    reconcileCorpusIndex,
+    relativeSyncPath,
+    resolveSyncPath
+} from './syncCorpusHelpers.mjs';
+
+/**
+ * @summary Builds a persisted metadata row for one synced pull request.
+ * @param {Object} pr GitHub pull request node.
+ * @param {String} contentHash Rendered Markdown SHA-256 digest.
+ * @param {String} relativePath Metadata-relative output path.
+ * @returns {Object}
+ */
+function buildPullMetadata(pr, contentHash, relativePath) {
+    return {
+        number   : pr.number,
+        contentHash,
+        state    : pr.state,
+        updatedAt: pr.updatedAt,
+        closedAt : pr.closedAt || null,
+        mergedAt : pr.mergedAt || null,
+        milestone: pr.milestone?.title || null,
+        path     : relativePath
+    };
+}
 
 /**
  * @summary Handles the fetching and local synchronization of GitHub Pull Requests.
@@ -41,100 +74,6 @@ class PullRequestSyncer extends Base {
          * @protected
          */
         singleton: true
-    }
-
-    /**
-     * Calculates a SHA-256 hash of the given content for change detection.
-     * @param {string} content The content to hash.
-     * @returns {string} The hex-encoded hash.
-     * @private
-     */
-    #calculateContentHash(content) {
-        return crypto.createHash('sha256').update(content).digest('hex');
-    }
-
-    /**
-     * @summary Resolves a closed or merged pull request's release-date bucket.
-     * @param {Object} pr GitHub pull request node or cached pull entry.
-     * @returns {String|null} Version bucket, or null when no cut release follows the close/merge date.
-     * @private
-     */
-    #deriveClosedAtVersion(pr) {
-        if (!pr.mergedAt && !pr.closedAt) return null;
-
-        const issueSyncConfig = aiConfig.issueSync;
-        const closed          = new Date(pr.mergedAt || pr.closedAt);
-        const release         = (ReleaseNotesSyncer.sortedReleases || []).find(r => new Date(r.publishedAt) > closed);
-
-        if (!release) return null;
-
-        return release.tagName.startsWith(issueSyncConfig.versionDirectoryPrefix)
-            ? release.tagName
-            : issueSyncConfig.versionDirectoryPrefix + release.tagName;
-    }
-
-    /**
-     * @summary Resolves an opt-in milestone archive bucket without pre-staging future releases.
-     * @param {Object} pr GitHub pull request node or cached pull entry.
-     * @returns {String|null} Existing milestone bucket, or null when disabled, invalid, or uncut.
-     * @private
-     */
-    #deriveMilestoneVersion(pr) {
-        const issueSyncConfig = aiConfig.issueSync;
-        const title           = pr.milestone?.title;
-
-        if (!issueSyncConfig.routeByMilestone || !title || !semver.valid(semver.clean(title))) {
-            return null;
-        }
-
-        const candidate = title.startsWith(issueSyncConfig.versionDirectoryPrefix)
-            ? title
-            : issueSyncConfig.versionDirectoryPrefix + title;
-        const archiveDir = path.join(issueSyncConfig.archiveRoot, 'pulls', candidate);
-
-        return existsSync(archiveDir) ? candidate : null;
-    }
-
-    /**
-     * Resolves a path to an absolute path against the project root.
-     * @param {string} p The path to resolve.
-     * @returns {string|null} The absolute path.
-     * @private
-     */
-    #resolvePath(p) {
-        if (!p) return null;
-        if (path.isAbsolute(p)) return p;
-        return path.resolve(aiConfig.issueSync.metadataBaseRoot, p);
-    }
-
-    /**
-     * Converts an absolute path to a path relative to the project root.
-     * @param {string} p The absolute path.
-     * @returns {string|null} The relative path.
-     * @private
-     */
-    #relativePath(p) {
-        if (!p) return null;
-        return path.relative(aiConfig.issueSync.metadataBaseRoot, p);
-    }
-
-    /**
-     * @summary Projects one GitHub-authored pull-request sync node through content trust policy.
-     * @param {Object} node GitHub authored node carrying optional `author.login` and `body`.
-     * @param {Object} summary Machine-readable content-trust summary accumulator.
-     * @param {String} signalPath Stable path label for sanitizer signal metadata.
-     * @returns {Object} Projected node with sanitized body for untrusted authors.
-     * @private
-     */
-    #projectAuthoredNode(node, summary, signalPath, trustByLogin = null) {
-        const issueSyncConfig = aiConfig.issueSync;
-
-        return projectAuthoredNodeTrust(node, {
-            trustByLogin,
-            summary,
-            path               : signalPath,
-            productNameDenylist: issueSyncConfig.productNameDenylist || []
-        }).node;
     }
 
     /**
@@ -177,92 +116,26 @@ class PullRequestSyncer extends Base {
             });
         }
 
-        // Keyed by number so a bucket cannot hold an id twice — a duplicate would consume an ordinal
-        // slot and shift every later member's chunk by one.
         const buckets     = new Map();
         const activeItems = [];
 
-        const addToBucket = (version, number, pr = null) => {
-            if (!buckets.has(version)) buckets.set(version, new Map());
-
-            const bucket = buckets.get(version);
-
-            // A seeded id carries only its number; a classified PR carries its node. Never let the
-            // seed overwrite the richer entry.
-            if (pr || !bucket.has(number)) bucket.set(number, pr || {number});
-        };
-
         for (const pr of combined.values()) {
-            let version = null;
-            if (pr.mergedAt || pr.closedAt) {
-                version = this.#deriveClosedAtVersion(pr);
-            }
+            let version = deriveClosedAtVersion(pr.mergedAt || pr.closedAt, ReleaseNotesSyncer.sortedReleases);
 
             if (!version) {
-                version = this.#deriveMilestoneVersion(pr);
+                version = deriveMilestoneVersion(pr, 'pulls');
             }
 
             if (pr.state !== 'CLOSED' && pr.state !== 'MERGED' || !version) {
-                activeItems.push(pr);
+                activeItems.push(pr.number);
                 continue;
             }
 
-            addToBucket(version, pr.number, pr);
+            if (!buckets.has(version)) buckets.set(version, []);
+            buckets.get(version).push(pr.number);
         }
 
-        // Seed from disk AFTER classification, and never for an id this run already classified. An
-        // open PR with a stray archived artifact is corruption; seeding it would hand that PR an
-        // archive plan and the sync would seal a live PR away. Membership is inherited from the
-        // corpus only for ids this run has no live opinion about — which is the whole marooned
-        // backlog.
-        //
-        // BOTH tiers. Seeding only the versioned buckets left the active collection ranking a PR
-        // against the delta alone — the same partial-ordinal defect this exists to remove, one tier
-        // over, and invisible because the archive half looked fixed. An active file is a member of
-        // the active collection exactly as an archived file is a member of its bucket; both ordinals
-        // are defined over complete membership.
-        if (inventory) {
-            const classified = new Set(activeItems.map(pr => pr.number));
-
-            for (const bucket of buckets.values()) {
-                for (const id of bucket.keys()) classified.add(id);
-            }
-
-            for (const [id, copies] of inventory) {
-                if (classified.has(id)) continue;
-
-                const archived = copies.find(copy => copy.version);
-
-                archived ? addToBucket(archived.version, id) : activeItems.push({number: id});
-            }
-        }
-
-        const plans = new Map();
-
-        activeItems.sort((a, b) => a.number - b.number);
-        const activeItemCount = activeItems.length;
-        activeItems.forEach((pr, index) => {
-            plans.set(pr.number, {
-                version  : null,
-                itemCount: activeItemCount,
-                itemIndex: index
-            });
-        });
-
-        for (const [version, bucket] of buckets.entries()) {
-            const prs       = [...bucket.values()].sort((a, b) => a.number - b.number),
-                  itemCount = prs.length;
-
-            prs.forEach((pr, index) => {
-                plans.set(pr.number, {
-                    version,
-                    itemCount,
-                    itemIndex: index
-                });
-            });
-        }
-
-        return plans;
+        return finalizeBucketPlans(activeItems, buckets, inventory);
     }
 
     /**
@@ -285,11 +158,6 @@ class PullRequestSyncer extends Base {
      * @private
      */
     #getPullRequestPath(pr, planBuckets = new Map(), inventory = null) {
-        const issueSyncConfig = aiConfig.issueSync;
-        const filename        = `${aiConfig.issueSync.pullFilenamePrefix || 'pr-'}${pr.number}.md`;
-
-        const plan = planBuckets.get(pr.number);
-
         // Terminal only. An OPEN pull request belongs in active regardless of what sits in the
         // archive — an open PR with an archived artifact is itself corruption, and preserving that
         // location would keep a live PR sealed away where the next refresh can never surface it.
@@ -316,22 +184,7 @@ class PullRequestSyncer extends Base {
             }
         }
 
-        const pathConfig = {
-            contentRoot  : issueSyncConfig.contentRoot,
-            repoSlug     : aiConfig.repo,
-            originRoot   : issueSyncConfig.originRoot,
-            type         : 'pulls',
-            filename,
-            itemIndex    : plan?.itemIndex || 0,
-            itemsPerChunk: issueSyncConfig.archiveChunkThreshold,
-            chunkPrefix  : issueSyncConfig.archiveChunkPrefix
-        };
-
-        if (plan?.version) {
-            pathConfig.version = plan.version;
-        }
-
-        return contentPath(pathConfig);
+        return buildSyncContentPath('pulls', pr.number, planBuckets.get(pr.number));
     }
 
     /**
@@ -411,12 +264,8 @@ class PullRequestSyncer extends Base {
         // Bucket the scanned corpus (+ any cached metadata) by release date, exactly as the live sync
         // does — and against the same complete membership, so a file moved here lands on the ordinal
         // the full bucket ordering chooses rather than one derived from this pass's view of it.
-        const inventory = await buildContentInventory(issueSyncConfig, {
-            repoSlug  : aiConfig.repo,
-            type      : 'pulls',
-            filePrefix: aiConfig.issueSync.pullFilenamePrefix || 'pr-'
-        });
-        const planBuckets  = this.#planBuckets(metadata, scanned, inventory),
+        const inventory   = await buildSyncInventory('pulls');
+        const planBuckets = this.#planBuckets(metadata, scanned, inventory),
               indexUpserts = [];
 
         for (const pr of scanned) {
@@ -453,18 +302,12 @@ class PullRequestSyncer extends Base {
                 await fs.rename(pr.absPath, correctPath);
 
                 // Derived from the destination, not the plan: the entry describes where the file is.
-                indexUpserts.push(createContentIndexEntryFromPath({
-                    issueSyncConfig,
-                    repoSlug: aiConfig.repo,
-                    type    : 'pulls',
-                    id      : pr.number,
-                    filePath: correctPath
-                }));
+                indexUpserts.push(createSyncIndexEntry('pulls', pr.number, correctPath));
 
                 // Update the metadata path when this PR is tracked; marooned files outside the delta-only
                 // cache simply move (the next sync rebuilds metadata against the new location).
                 if (metadata.pulls?.[pr.number]) {
-                    metadata.pulls[pr.number].path = this.#relativePath(correctPath);
+                    metadata.pulls[pr.number].path = relativeSyncPath(correctPath);
                 }
 
                 stats.count++;
@@ -507,7 +350,7 @@ class PullRequestSyncer extends Base {
      */
     #renderPullRequestMarkdown(pr, {trustByLogin = null} = {}) {
         const contentTrust = createContentTrustSummary();
-        const projectedPr  = this.#projectAuthoredNode(pr, contentTrust, 'body', trustByLogin);
+        const projectedPr  = projectSyncAuthoredNode(pr, contentTrust, 'body', trustByLogin);
 
         const frontmatter = {
             number   : pr.number,
@@ -530,7 +373,7 @@ class PullRequestSyncer extends Base {
         if (pr.comments && pr.comments.nodes && pr.comments.nodes.length > 0) {
             body += '\n\n## Comments\n\n';
             for (const comment of pr.comments.nodes) {
-                const projectedComment = this.#projectAuthoredNode(
+                const projectedComment = projectSyncAuthoredNode(
                     comment,
                     contentTrust,
                     `comment:${comment.id || comment.createdAt || 'unknown'}`,
@@ -548,7 +391,7 @@ class PullRequestSyncer extends Base {
                 const reviewState = review.state ? ` (${review.state})` : '';
                 body += `### \`@${review.author?.login || 'unknown'}\`${reviewState} reviewed on ${review.createdAt}\n\n`;
                 if (review.body && review.body.trim().length > 0) {
-                    const projectedReview = this.#projectAuthoredNode(
+                    const projectedReview = projectSyncAuthoredNode(
                         review,
                         contentTrust,
                         `review:${review.id || review.createdAt || 'unknown'}`,
@@ -589,11 +432,7 @@ class PullRequestSyncer extends Base {
         // filter, so the query orders UPDATED_AT DESC and we stop paginating once a batch's oldest PR
         // predates the cached high-water mark. A clean-slate run (lastSync === null) or an empty cache
         // traverses the full history. Mirrors the issue delta semantics — the dominant rate-limit win.
-        const cachedPrDates = Object.values(metadata.pulls || {})
-            .map(p => Date.parse(p.updatedAt)).filter(t => !isNaN(t));
-        const sinceCutoff = (metadata.lastSync == null || cachedPrDates.length === 0)
-            ? 0
-            : cachedPrDates.reduce((max, t) => t > max ? t : max, 0);
+        const sinceCutoff = computeDeltaSinceCutoff(metadata, metadata.pulls);
 
         // Ensure directory exists
         await fs.mkdir(issueSyncConfig.pullsDir, { recursive: true });
@@ -602,7 +441,7 @@ class PullRequestSyncer extends Base {
             const data = await GraphqlService.query(FETCH_PULL_REQUESTS_FOR_SYNC, {
                 owner      : aiConfig.owner,
                 repo       : aiConfig.repo,
-                limit      : pullRequestConfig.defaults.limit || 30,
+                limit      : pullRequestConfig.defaults.limit,
                 cursor,
                 states     : ['OPEN', 'CLOSED', 'MERGED'],
                 maxComments: pullRequestConfig.syncMaxComments,
@@ -635,11 +474,7 @@ class PullRequestSyncer extends Base {
         // The corpus, not the cache. `metadata.pulls` is rebuilt from this run's delta, so it cannot
         // answer "where does PR N already live" for anything the delta did not fetch — and that set
         // is precisely where the rival copies were written.
-        const inventory = await buildContentInventory(issueSyncConfig, {
-            repoSlug  : aiConfig.repo,
-            type      : 'pulls',
-            filePrefix: aiConfig.issueSync.pullFilenamePrefix || 'pr-'
-        });
+        const inventory            = await buildSyncInventory('pulls');
         const planBuckets          = this.#planBuckets(metadata, allPullRequests, inventory);
         let   shouldPruneEmptyDirs = false;
 
@@ -647,11 +482,11 @@ class PullRequestSyncer extends Base {
             try {
                 const targetPath  = this.#getPullRequestPath(pr, planBuckets, inventory);
                 const content     = this.#renderPullRequestMarkdown(pr, {trustByLogin});
-                const currentHash = this.#calculateContentHash(content);
+                const currentHash = calculateContentHash(content);
 
                 const cachedPull      = cachedPulls[pr.number];
                 const oldPathRelative = cachedPull?.path;
-                const oldAbsolutePath = oldPathRelative ? this.#resolvePath(oldPathRelative) : null;
+                const oldAbsolutePath = oldPathRelative ? resolveSyncPath(oldPathRelative) : null;
 
                 const needsUpdate = !cachedPull ||
                     cachedPull.updatedAt !== pr.updatedAt ||
@@ -683,7 +518,7 @@ class PullRequestSyncer extends Base {
                 logger.debug(`✅ Synced pull request #${pr.number}`);
 
                 pr.contentHash = currentHash;
-                pr.relativeOutputPath = this.#relativePath(targetPath);
+                pr.relativeOutputPath = relativeSyncPath(targetPath);
 
                 stats.count++;
                 stats.synced.push(pr.number);
@@ -713,28 +548,15 @@ class PullRequestSyncer extends Base {
                 return;
             }
 
-            metadata.pulls[p.number] = {
-                number     : p.number,
-                contentHash: p.contentHash,
-                state      : p.state,
-                updatedAt  : p.updatedAt,
-                closedAt   : p.closedAt || null,
-                mergedAt   : p.mergedAt || null,
-                milestone  : p.milestone?.title || null,
-                path       : p.relativeOutputPath
-            };
+            metadata.pulls[p.number] = buildPullMetadata(p, p.contentHash, p.relativeOutputPath);
 
             // From the written path, NOT from the plan. These can now legitimately disagree: an
             // already-archived PR keeps its occupied location while the plan proposes a freshly
             // ranked one, so an entry built from `plan.itemIndex` would carry a chunkNumber that
             // contradicts its own path — an index internally inconsistent with the file it names.
-            indexEntries.push(createContentIndexEntryFromPath({
-                issueSyncConfig,
-                repoSlug: aiConfig.repo,
-                type    : 'pulls',
-                id      : p.number,
-                filePath: path.resolve(issueSyncConfig.metadataBaseRoot, p.relativeOutputPath)
-            }));
+            indexEntries.push(
+                createSyncIndexEntry('pulls', p.number, resolveSyncPath(p.relativeOutputPath))
+            );
         });
 
         const indexMutations = {upsert: indexEntries, remove: []};
@@ -790,11 +612,7 @@ class PullRequestSyncer extends Base {
     async repairDuplicateArtifacts(metadata, indexMutations = null, {trustByLogin = null} = {}) {
         const issueSyncConfig   = aiConfig.issueSync;
         const pullRequestConfig = aiConfig.pullRequest;
-        const inventory         = await buildContentInventory(issueSyncConfig, {
-            repoSlug  : aiConfig.repo,
-            type      : 'pulls',
-            filePrefix: aiConfig.issueSync.pullFilenamePrefix || 'pr-'
-        });
+        const inventory         = await buildSyncInventory('pulls');
 
         const ambiguous = [...inventory.entries()].filter(([, copies]) => copies.length > 1),
               stats     = {repaired: [], removed: 0, failed: []};
@@ -875,21 +693,10 @@ class PullRequestSyncer extends Base {
                 }]);
 
                 metadata.pulls ??= {};
-                metadata.pulls[id] = {
-                    number     : pr.number,
-                    contentHash: this.#calculateContentHash(content),
-                    state      : pr.state,
-                    updatedAt  : pr.updatedAt,
-                    closedAt   : pr.closedAt || null,
-                    mergedAt   : pr.mergedAt || null,
-                    milestone  : pr.milestone?.title || null,
-                    path       : this.#relativePath(targetPath)
-                };
+                metadata.pulls[id] = buildPullMetadata(pr, calculateContentHash(content), relativeSyncPath(targetPath));
 
                 if (indexMutations) {
-                    indexMutations.upsert.push(createContentIndexEntryFromPath({
-                        issueSyncConfig, repoSlug: aiConfig.repo, type: 'pulls', id, filePath: targetPath
-                    }));
+                    indexMutations.upsert.push(createSyncIndexEntry('pulls', id, targetPath));
                 }
 
                 stats.repaired.push(id);
@@ -927,7 +734,7 @@ class PullRequestSyncer extends Base {
         return validateContentIntegrity(issueSyncConfig, {
             repoSlug  : aiConfig.repo,
             type      : 'pulls',
-            filePrefix: aiConfig.issueSync.pullFilenamePrefix || 'pr-'
+            filePrefix: getPullFilenamePrefix()
         });
     }
 
@@ -958,78 +765,16 @@ class PullRequestSyncer extends Base {
      * @returns {Promise<{reindexed: Number, unchanged: Number, removed: Number, skippedAmbiguous: Number[]}>}
      */
     async reconcilePullRequestIndex(inventory = null) {
-        const issueSyncConfig = aiConfig.issueSync;
-        const corpus          = inventory || await buildContentInventory(issueSyncConfig, {
-            repoSlug  : aiConfig.repo,
-            type      : 'pulls',
-            filePrefix: aiConfig.issueSync.pullFilenamePrefix || 'pr-'
+        return reconcileCorpusIndex({
+            type           : 'pulls',
+            inventory,
+            ambiguousPolicy: 'remove-all',
+            compareBucket  : false,
+            indexLabel     : 'pull',
+            warnAmbiguous  : skippedAmbiguous => {
+                logger.warn(`⚠️ ${skippedAmbiguous.length} pull request(s) own more than one artifact and are unindexed pending repair: ${skippedAmbiguous.join(', ')}`);
+            }
         });
-
-        const existing = new Map(
-            (await readContentIndex(issueSyncConfig))
-                .filter(entry => entry.repoSlug === aiConfig.repo && entry.type === 'pulls')
-                .map(entry => [Number(entry.id), entry])
-        );
-
-        const upsert           = [],
-              remove           = [],
-              skippedAmbiguous = [];
-
-        let unchanged = 0;
-
-        for (const [id, copies] of corpus) {
-            if (copies.length > 1) {
-                skippedAmbiguous.push(id);
-
-                // Not merely un-indexed: any EXISTING row for this id must go. It names one of two
-                // divergent artifacts, and a row is an assertion that the id resolves there — which
-                // is the canonical-by-implication choice this lane refuses to make on the corpus's
-                // behalf. Silently, too: the path is real, so every existence check passes.
-                if (existing.has(id)) remove.push({repoSlug: aiConfig.repo, type: 'pulls', id});
-
-                continue;
-            }
-
-            const entry = createContentIndexEntryFromPath({
-                issueSyncConfig,
-                repoSlug: aiConfig.repo,
-                type    : 'pulls',
-                id,
-                filePath: copies[0].absPath
-            });
-
-            const previous = existing.get(id);
-
-            // Compare every coordinate, not just the path: an entry can name the right file and still
-            // carry a chunkNumber that contradicts it.
-            if (previous &&
-                previous.path        === entry.path &&
-                previous.chunkNumber === entry.chunkNumber &&
-                (previous.version ?? null) === (entry.version ?? null)
-            ) {
-                unchanged++;
-                continue;
-            }
-
-            upsert.push(entry);
-        }
-
-        // A row whose id owns NO artifact at all is a lookup into nothing. The projection drops it
-        // rather than leaving a resolvable-looking entry behind.
-        for (const id of existing.keys()) {
-            if (!corpus.has(id)) remove.push({repoSlug: aiConfig.repo, type: 'pulls', id});
-        }
-
-        if (upsert.length > 0 || remove.length > 0) {
-            await updateContentIndex(issueSyncConfig, {upsert, remove});
-            logger.info(`🧭 Realigned the pull index with the corpus: ${upsert.length} written, ${remove.length} removed, ${unchanged} already correct.`);
-        }
-
-        if (skippedAmbiguous.length > 0) {
-            logger.warn(`⚠️ ${skippedAmbiguous.length} pull request(s) own more than one artifact and are unindexed pending repair: ${skippedAmbiguous.join(', ')}`);
-        }
-
-        return {reindexed: upsert.length, unchanged, removed: remove.length, skippedAmbiguous};
     }
 
     /**
@@ -1061,11 +806,7 @@ class PullRequestSyncer extends Base {
         const stats             = {refetched: {count: 0, pulls: []}, errors: []};
         const list              = [...numbers];
 
-        const inventory = await buildContentInventory(issueSyncConfig, {
-            repoSlug  : aiConfig.repo,
-            type      : 'pulls',
-            filePrefix: aiConfig.issueSync.pullFilenamePrefix || 'pr-'
-        });
+        const inventory = await buildSyncInventory('pulls');
 
         for (const prNumber of list) {
             try {
@@ -1097,7 +838,7 @@ class PullRequestSyncer extends Base {
                 }
 
                 const content     = this.#renderPullRequestMarkdown(pr, {trustByLogin});
-                const contentHash = this.#calculateContentHash(content);
+                const contentHash = calculateContentHash(content);
 
                 await fs.mkdir(path.dirname(targetPath), {recursive: true});
                 await fs.writeFile(targetPath, content, 'utf-8');
@@ -1106,28 +847,15 @@ class PullRequestSyncer extends Base {
                 stats.refetched.pulls.push(prNumber);
                 logger.debug(`✅ Refetched pull request #${prNumber}`);
 
-                metadata.pulls[prNumber] = {
-                    number   : pr.number,
-                    contentHash,
-                    state    : pr.state,
-                    updatedAt: pr.updatedAt,
-                    closedAt : pr.closedAt || null,
-                    mergedAt : pr.mergedAt || null,
-                    milestone: pr.milestone?.title || null,
-                    path     : this.#relativePath(targetPath)
-                };
+                metadata.pulls[prNumber] = buildPullMetadata(pr, contentHash, relativeSyncPath(targetPath));
 
                 if (indexMutations) {
                     // Derived from the written path: with placement now preserving an occupied
                     // archive location, a plan-derived chunkNumber can contradict the very path it
                     // ships beside.
-                    indexMutations.upsert.push(createContentIndexEntryFromPath({
-                        issueSyncConfig,
-                        repoSlug: aiConfig.repo,
-                        type    : 'pulls',
-                        id      : prNumber,
-                        filePath: this.#resolvePath(this.#relativePath(targetPath))
-                    }));
+                    indexMutations.upsert.push(
+                        createSyncIndexEntry('pulls', prNumber, resolveSyncPath(relativeSyncPath(targetPath)))
+                    );
                 }
             } catch (e) {
                 logger.error(`Failed to refetch pull request #${prNumber}: ${e.message}`);
