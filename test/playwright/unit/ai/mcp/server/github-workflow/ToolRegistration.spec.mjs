@@ -311,4 +311,40 @@ test.describe('GitHub Workflow MCP Server Tool Registration', () => {
         expect(handbook.handbook).toContain('EMPTY_BODY');
         expect(handbook.handbook).toContain('byteDelta');
     });
+
+    test('#2784 registers merge_approved_pull_request and documents manage_pr_review autoMerge within budgets', async () => {
+        const filePath   = path.resolve(__dirname, '../../../../../../../ai/mcp/server/github-workflow/openapi.yaml');
+        const doc        = yaml.load(fs.readFileSync(filePath, 'utf8'));
+        const operations = Object.values(doc.paths).flatMap(pathItem =>
+            Object.values(pathItem).filter(value => value?.operationId)
+        );
+        const mergeOp  = operations.find(value => value.operationId === 'merge_approved_pull_request');
+        const reviewOp = operations.find(value => value.operationId === 'manage_pr_review');
+
+        expect(mergeOp).toBeTruthy();
+        expect(mergeOp.summary.length).toBeLessThanOrEqual(120);
+        expect(mergeOp.description.length).toBeLessThanOrEqual(1024);
+        expect(reviewOp.summary.length).toBeLessThanOrEqual(120);
+        expect(reviewOp.description.length).toBeLessThanOrEqual(1024);
+        expect(reviewOp.requestBody.content['application/json'].schema.properties.merge).toBeUndefined();
+        expect(reviewOp.responses['200'].content['application/json'].schema.properties.autoMerge.$ref)
+            .toBe('#/components/schemas/ApproverMergeReceipt');
+
+        const {listTools, callTool} = await import('../../../../../../../ai/mcp/server/github-workflow/toolService.mjs');
+        const listedTool            = listTools().tools.find(tool => tool.name === 'merge_approved_pull_request');
+        const handbook              = await callTool('get_mcp_tool_handbook', {toolId: 'merge_approved_pull_request'});
+
+        expect(listedTool).toBeTruthy();
+        expect(listedTool.annotations.readOnlyHint).toBe(false);
+        expect(listedTool.description.length).toBeLessThanOrEqual(120);
+        expect(listedTool.inputSchema.required).toEqual(expect.arrayContaining(['pr_number', 'head_sha']));
+        expect(listedTool.inputSchema.properties).toMatchObject({
+            pr_number: {type: 'integer'},
+            head_sha : {type: 'string'},
+            repo     : {type: 'string'}
+        });
+        expect(handbook.found).toBe(true);
+        expect(handbook.handbook).toContain('NEO_APPROVER_MERGE_ENABLED');
+        expect(handbook.handbook).toContain('APPROVER_MERGE_SWITCH_OFF');
+    });
 });

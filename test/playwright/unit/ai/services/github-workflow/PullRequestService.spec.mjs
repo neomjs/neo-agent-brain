@@ -1271,12 +1271,12 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
     test('#2772: says who may merge this commit, on facts that the same read fetched', async () => {
         const ask = async (options = {}, facts = {}, meanwhile = {}) => {
             // GitHub's shown form of a text without any markup but bold and paragraphs
-            const html = (text = '') => `<p>${text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replaceAll('\n\n', '</p>\n<p>')}</p>`,
-                show = ({body, ...item}) => ({...item, body, bodyHTML: html(body)}),
-                raw  = pullRequest(options),
-                node = {...show(raw), comments: {...raw.comments, nodes: raw.comments.nodes.map(show)}, reviews: {...raw.reviews, nodes: raw.reviews.nodes.map(show)}, baseRefOid: NEXT_HEAD, changedFiles: 1, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []}, ...facts},
-                deps   = dependencies({snapshots: [node, node, {...node, ...meanwhile}], rules: [RULES, RULES, [{filename: 'src/a.mjs', status: 'modified'}]]}),
-                result = await project(deps);
+            const html   = (text = '') => `<p>${text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replaceAll('\n\n', '</p>\n<p>')}</p>`,
+                  show   = ({body, ...item}) => ({...item, body, bodyHTML: html(body)}),
+                  raw    = pullRequest(options),
+                  node   = {...show(raw), comments: {...raw.comments, nodes: raw.comments.nodes.map(show)}, reviews: {...raw.reviews, nodes: raw.reviews.nodes.map(show)}, baseRefOid: NEXT_HEAD, changedFiles: 1, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []}, ...facts},
+                  deps   = dependencies({snapshots: [node, node, {...node, ...meanwhile}], rules: [RULES, RULES, [{filename: 'src/a.mjs', status: 'modified'}]]}),
+                  result = await project(deps);
 
             return {...result.approverMerge, codes: result.approverMerge.reasons.map(({code}) => code), ...deps.calls(), strict: result.verdict}
         };
@@ -2431,6 +2431,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         source          : FIXTURE_GITHUB_SOURCE,
         now             : () => new Date('2026-07-29T12:00:00.000Z'),
         readFamilySource: async () => fixtureFamilySource(),
+        isEnabled       : () => false,
         rest            : async () => ({
             mergeable      : true,
             mergeable_state: 'clean',
@@ -6923,6 +6924,465 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
                 expect(res.code, 'edit of APPROVED review with RA-1 fails').toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
                 expect(updateMutations).toBe(0);
             }
+        }
+    });
+
+    test('#2784: managePrReview APPROVE executes commit-pinned auto-merge, stays non-fatal on merge errors, and leaves COMMENT/RC/update untouched', async () => {
+        const HEAD        = 'a'.repeat(40),
+              MERGE_SHA   = 'f'.repeat(40),
+              PR_NUM      = 2784,
+              SWITCH_PATH = '/repos/neomjs/neo-agent-brain/actions/variables/NEO_APPROVER_MERGE_ENABLED';
+
+        const makeFixture = ({
+            switchValue         = 'on',
+            switchError         = null,
+            mergeError          = null,
+            deleteBranchOnMerge = false,
+            files               = [{filename: 'src/a.mjs'}],
+            baseRefName         = 'dev',
+            mergeStateStatus    = 'CLEAN',
+            comments            = [],
+            initialReviews      = []
+        } = {}) => {
+            const reviews      = [...initialReviews],
+                  restCalls    = [],
+                  graphqlCalls = [];
+            let   reviewWrites  = 0,
+                  commentWrites = 0;
+
+            const assertViewer = async viewer => ({
+                ok        : true,
+                code      : 'OK',
+                reason    : null,
+                principals: {
+                    agentIdentity     : `@${viewer.login}`,
+                    githubLogin       : viewer.login,
+                    memoryCoreIdentity: `@${viewer.login}`
+                }
+            });
+
+            const query = async (document, variables) => {
+                graphqlCalls.push({document, variables});
+
+                if (document.includes('GetAuthenticatedViewer')) {
+                    return {viewer: fixtureActor(submittingLogin)};
+                }
+
+                if (document.includes('GetPullRequestId')) {
+                    return {
+                        viewer          : fixtureActor(submittingLogin),
+                        homeRepository  : {activationIssue: activationIssueNode()},
+                        targetRepository: {
+                            pullRequest: fixturePullRequestActors({
+                                authorAssociation: 'MEMBER',
+                                author           : {login: 'neo-opus-ada'},
+                                body             : 'Resolves #2784',
+                                createdAt        : '2026-07-16T13:57:02Z',
+                                id               : PR_NODE_ID,
+                                headRefOid       : HEAD,
+                                reviewDecision   : reviews.some(r => r.state === 'APPROVED') ? 'APPROVED' : 'REVIEW_REQUIRED',
+                                reviews          : {nodes: reviews, pageInfo: {hasPreviousPage: false}}
+                            })
+                        }
+                    };
+                }
+
+                if (document.includes('AddPullRequestReview')) {
+                    reviewWrites++;
+                    const created = {
+                        id         : `PRR_${reviewWrites}`,
+                        url        : `https://github.com/neomjs/neo/pull/${PR_NUM}#pullrequestreview-${reviewWrites}`,
+                        state      : variables.event === 'APPROVE' ? 'APPROVED' : variables.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED',
+                        submittedAt: `2026-07-29T10:0${reviewWrites}:00Z`,
+                        databaseId : 1000 + reviewWrites,
+                        body       : variables.body,
+                        author     : fixtureActor(submittingLogin),
+                        commit     : {oid: variables.commitOID ?? HEAD}
+                    };
+                    reviews.push(created);
+                    return {addPullRequestReview: {pullRequestReview: created}};
+                }
+
+                if (document.includes('GetMergeReadiness')) {
+                    const toHtml = (text = '') => `<p>${text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replaceAll('\n\n', '</p>\n<p>')}</p>`;
+
+                    return {
+                        viewer    : fixtureActor(submittingLogin),
+                        repository: {
+                            pullRequest: fixturePullRequestActors({
+                                number           : PR_NUM,
+                                createdAt        : '2026-07-29T09:00:00Z',
+                                state            : 'OPEN',
+                                mergedAt         : null,
+                                baseRefName,
+                                baseRefOid       : 'd'.repeat(40),
+                                headRefOid       : HEAD,
+                                mergeStateStatus,
+                                reviewDecision   : reviews.some(r => r.state === 'APPROVED') ? 'APPROVED' : 'REVIEW_REQUIRED',
+                                body             : 'Resolves #2784',
+                                bodyHTML         : '<p>Resolves #2784</p>',
+                                authorAssociation: 'MEMBER',
+                                changedFiles     : files.length,
+                                baseRepository   : {defaultBranchRef: {name: 'dev'}},
+                                timelineItems    : {nodes: []},
+                                author           : {login: 'neo-opus-ada'},
+                                commitMessages   : {nodes: [], pageInfo: {hasNextPage: false}},
+                                reviewRequests   : {nodes: [], pageInfo: {hasNextPage: false}},
+                                reviews          : {nodes: reviews.map(r => ({...r, bodyHTML: r.bodyHTML ?? toHtml(r.body)})), pageInfo: {hasPreviousPage: false}},
+                                comments         : {nodes: comments.map(c => ({...c, bodyHTML: c.bodyHTML ?? toHtml(c.body)})), pageInfo: {hasPreviousPage: false}},
+                                commits          : {nodes: [{commit: {oid: HEAD, checkSuites: {totalCount: 0}, statusCheckRollup: null}}]}
+                            })
+                        }
+                    };
+                }
+
+                if (document.includes('GetIssueCompetingPullRequests')) {
+                    return {repository: {issue: {closedByPullRequestsReferences: {nodes: [], pageInfo: {hasNextPage: false}}}}};
+                }
+
+                if (document.includes('AddComment') || document.includes('UpdateIssueComment')) {
+                    commentWrites++;
+                }
+
+                throw new Error(`Unexpected GraphQL query: ${document.slice(0, 80)}`);
+            };
+
+            const rest = async (method, requestPath, body = null) => {
+                restCalls.push({method, path: requestPath, body});
+
+                if (method === 'GET' && requestPath === SWITCH_PATH) {
+                    if (switchError) throw switchError;
+                    return {name: 'NEO_APPROVER_MERGE_ENABLED', value: switchValue};
+                }
+
+                if (method === 'GET' && requestPath === `/repos/neomjs/neo/pulls/${PR_NUM}`) {
+                    return {
+                        mergeable      : true,
+                        mergeable_state: 'clean',
+                        head           : {sha: HEAD, ref: 'agent/2784-live', repo: {full_name: 'neomjs/neo'}},
+                        base           : {sha: 'd'.repeat(40), repo: {full_name: 'neomjs/neo', delete_branch_on_merge: deleteBranchOnMerge}}
+                    };
+                }
+
+                if (method === 'GET' && requestPath.includes('/rules/branches/')) {
+                    return [];
+                }
+
+                if (method === 'GET' && requestPath.includes(`/pulls/${PR_NUM}/files`)) {
+                    return files;
+                }
+
+                if (method === 'PUT' && requestPath === `/repos/neomjs/neo/pulls/${PR_NUM}/merge`) {
+                    if (mergeError) throw mergeError;
+                    return {merged: true, sha: MERGE_SHA};
+                }
+
+                if (method === 'DELETE' && requestPath.startsWith('/repos/neomjs/neo/git/refs/heads/')) {
+                    return null;
+                }
+
+                throw new Error(`Unexpected REST call: ${method} ${requestPath}`);
+            };
+
+            return {
+                deps: {
+                    source          : FIXTURE_GITHUB_SOURCE,
+                    now             : () => new Date('2026-07-29T12:00:00.000Z'),
+                    readFamilySource: async () => fixtureFamilySource(),
+                    isEnabled       : () => true,
+                    waitFn          : async () => {},
+                    assertViewer,
+                    query,
+                    rest
+                },
+                getCounts: () => ({
+                    reviewWrites,
+                    commentWrites,
+                    switchReads   : restCalls.filter(c => c.path === SWITCH_PATH).length,
+                    readinessReads: graphqlCalls.filter(c => c.document.includes('GetMergeReadiness')).length,
+                    mergePuts     : restCalls.filter(c => c.method === 'PUT' && c.path.endsWith('/merge')),
+                    branchDeletes : restCalls.filter(c => c.method === 'DELETE')
+                }),
+                comments,
+                reviews
+            };
+        };
+
+        // 1. Happy path APPROVE -> merges pinned to HEAD and deletes branch.
+        {
+            const fx     = makeFixture();
+            const result = await PullRequestService.managePrReview({
+                action   : 'create',
+                pr_number: PR_NUM,
+                state    : 'APPROVED',
+                body     : VALID_REVIEW_BODY
+            }, fx.deps);
+
+            expect(result.error).toBeUndefined();
+            expect(result.state).toBe('APPROVED');
+            expect(result.autoMerge).toMatchObject({
+                attempted    : true,
+                merged       : true,
+                sha          : MERGE_SHA,
+                head         : HEAD,
+                branchDeleted: true,
+                stopObserved : false,
+                checksVerdict: 'none',
+                attempts     : 1,
+                reasons      : []
+            });
+            expect(fx.getCounts().switchReads).toBe(2);
+            expect(fx.getCounts().mergePuts).toEqual([{
+                method: 'PUT',
+                path  : `/repos/neomjs/neo/pulls/${PR_NUM}/merge`,
+                body  : {sha: HEAD, merge_method: 'squash'}
+            }]);
+            expect(fx.getCounts().branchDeletes).toHaveLength(1);
+        }
+
+        // 2. Non-fatal isolation on 409 conflict: review STILL commits 200 with autoMerge receipt.
+        {
+            const fx     = makeFixture({mergeError: new Error(`GitHub REST request failed: PUT /repos/neomjs/neo/pulls/${PR_NUM}/merge -> 409 Conflict`)});
+            const result = await PullRequestService.managePrReview({
+                action   : 'create',
+                pr_number: PR_NUM,
+                state    : 'APPROVED',
+                body     : VALID_REVIEW_BODY
+            }, fx.deps);
+
+            expect(result.error).toBeUndefined();
+            expect(result.reviewId).toBe('PRR_1');
+            expect(result.autoMerge).toMatchObject({
+                attempted: true,
+                merged   : false,
+                sha      : null,
+                reasons  : [{code: 'MERGE_HEAD_CONFLICT', message: expect.stringContaining('409')}]
+            });
+        }
+
+        // 3. Remote switch missing (404) -> review commits 200, autoMerge fails closed with 0 readiness reads & 0 PUTs.
+        {
+            const fx     = makeFixture({switchError: new Error(`GitHub REST request failed: GET ${SWITCH_PATH} -> 404 Not Found`)});
+            const result = await PullRequestService.managePrReview({
+                action   : 'create',
+                pr_number: PR_NUM,
+                state    : 'APPROVED',
+                body     : VALID_REVIEW_BODY
+            }, fx.deps);
+
+            expect(result.error).toBeUndefined();
+            expect(result.autoMerge.merged).toBe(false);
+            expect(result.autoMerge.attempts).toBe(0);
+            expect(result.autoMerge.reasons.map(r => r.code)).toEqual(['APPROVER_MERGE_SWITCH_OFF']);
+            expect(fx.getCounts().readinessReads).toBe(0);
+            expect(fx.getCounts().mergePuts).toHaveLength(0);
+        }
+
+        // 4. COMMENT, REQUEST_CHANGES, and update omit autoMerge with 0 switch/readiness/merge calls.
+        {
+            const fxComment = makeFixture();
+            const comment   = await PullRequestService.managePrReview({
+                action   : 'create',
+                pr_number: PR_NUM,
+                state    : 'COMMENT',
+                body     : VALID_REVIEW_BODY
+            }, fxComment.deps);
+
+            expect(comment.error).toBeUndefined();
+            expect(comment.autoMerge).toBeUndefined();
+            expect(fxComment.getCounts().switchReads).toBe(0);
+            expect(fxComment.getCounts().readinessReads).toBe(0);
+
+            const fxRc = makeFixture();
+            const rc   = await PullRequestService.managePrReview({
+                action   : 'create',
+                pr_number: PR_NUM,
+                state    : 'REQUEST_CHANGES',
+                body     : VALID_ORDINARY_REQUEST_CHANGES_BODY
+            }, fxRc.deps);
+
+            expect(rc.error).toBeUndefined();
+            expect(rc.autoMerge).toBeUndefined();
+            expect(fxRc.getCounts().switchReads).toBe(0);
+            expect(fxRc.getCounts().readinessReads).toBe(0);
+
+            GraphqlService.query = async q => {
+                if (q.includes('GetPullRequestReview')) {
+                    return {node: {id: REVIEW_NODE.id, body: VALID_REVIEW_BODY, state: 'APPROVED', pullRequest: {number: PR_NUM, repository: {nameWithOwner: 'neomjs/neo'}, reviews: {nodes: []}}}};
+                }
+                if (q.includes('UpdatePullRequestReview')) {
+                    return {updatePullRequestReview: {pullRequestReview: REVIEW_NODE}};
+                }
+                throw new Error(`Unexpected update query: ${q}`);
+            };
+            const updated = await PullRequestService.managePrReview({
+                action   : 'update',
+                review_id: REVIEW_NODE.id,
+                body     : VALID_REVIEW_BODY
+            });
+
+            expect(updated.error).toBeUndefined();
+            expect(updated.autoMerge).toBeUndefined();
+        }
+
+        // 5. mergeApprovedPullRequest: input validation, happy path, moved base, BASE_NOT_DEFAULT, GOVERNED_PATH, viewer mismatch.
+        {
+            const badSha = await PullRequestService.mergeApprovedPullRequest({pr_number: PR_NUM, head_sha: 'abc123'});
+            expect(badSha.code).toBe('INVALID_HEAD_SHA');
+
+            const badPr = await PullRequestService.mergeApprovedPullRequest({pr_number: 0, head_sha: HEAD});
+            expect(badPr.code).toBe('INVALID_ARGUMENTS');
+
+            const standingApproval = {
+                id         : 'PRR_standing',
+                state      : 'APPROVED',
+                submittedAt: '2026-07-29T10:00:00Z',
+                body       : 'Approved cleanly.',
+                author     : fixtureActor(submittingLogin),
+                commit     : {oid: HEAD}
+            };
+
+            // Happy-path re-check (repo-managed branch delete, 0 review mutations, 0 stop releases).
+            const fxHappy = makeFixture({initialReviews: [standingApproval], deleteBranchOnMerge: true});
+            const happy   = await PullRequestService.mergeApprovedPullRequest({pr_number: PR_NUM, head_sha: HEAD}, fxHappy.deps);
+
+            expect(happy).toMatchObject({
+                prNumber     : PR_NUM,
+                head         : HEAD,
+                attempted    : true,
+                merged       : true,
+                sha          : MERGE_SHA,
+                branchDeleted: 'repo-managed',
+                stopObserved : false,
+                attempts     : 1,
+                reasons      : []
+            });
+            expect(happy.message).toBe(happy.summary);
+            expect(fxHappy.getCounts().reviewWrites).toBe(0);
+            expect(fxHappy.getCounts().commentWrites).toBe(0);
+            expect(fxHappy.getCounts().branchDeletes).toHaveLength(0);
+
+            // Base moved (DIRTY) under unchanged head -> refuses with 0 review writes and 0 PUTs.
+            const fxDirty = makeFixture({initialReviews: [standingApproval], mergeStateStatus: 'DIRTY'});
+            const dirty   = await PullRequestService.mergeApprovedPullRequest({pr_number: PR_NUM, head_sha: HEAD}, fxDirty.deps);
+
+            expect(dirty.merged).toBe(false);
+            expect(dirty.reasons.map(r => r.code)).toContain('NOT_READY');
+            expect(dirty.reasons.some(r => r.message.includes('DIRTY'))).toBe(true);
+            expect(fxDirty.getCounts().reviewWrites).toBe(0);
+            expect(fxDirty.getCounts().mergePuts).toHaveLength(0);
+
+            // Base retargeted to non-default ('main') under unchanged head -> BASE_NOT_DEFAULT.
+            const fxBase = makeFixture({initialReviews: [standingApproval], baseRefName: 'main'});
+            const nonDef = await PullRequestService.mergeApprovedPullRequest({pr_number: PR_NUM, head_sha: HEAD}, fxBase.deps);
+
+            expect(nonDef.merged).toBe(false);
+            expect(nonDef.reasons.map(r => r.code)).toEqual(['BASE_NOT_DEFAULT']);
+            expect(fxBase.getCounts().mergePuts).toHaveLength(0);
+
+            // Governed path (approverMergeExecution.mjs itself) under unchanged head -> GOVERNED_PATH.
+            const fxGov = makeFixture({
+                initialReviews: [standingApproval],
+                files         : [{filename: 'ai/services/github-workflow/shared/approverMergeExecution.mjs'}]
+            });
+            const gov = await PullRequestService.mergeApprovedPullRequest({pr_number: PR_NUM, head_sha: HEAD}, fxGov.deps);
+
+            expect(gov.merged).toBe(false);
+            expect(gov.reasons.map(r => r.code)).toEqual(['GOVERNED_PATH']);
+            expect(fxGov.getCounts().mergePuts).toHaveLength(0);
+
+            // Viewer mismatch (assertViewer throws GITHUB_IDENTITY_MISMATCH) -> VIEWER_MISMATCH, 0 PUTs.
+            const fxMismatch = makeFixture({initialReviews: [standingApproval]});
+            const mismatch   = await PullRequestService.mergeApprovedPullRequest(
+                {pr_number: PR_NUM, head_sha: HEAD},
+                {
+                    ...fxMismatch.deps,
+                    assertViewer: async () => {
+                        throw Object.assign(new Error('Expected @neo-gpt-euclid but token is neo-gpt-emmy'), {code: 'GITHUB_IDENTITY_MISMATCH'});
+                    }
+                }
+            );
+
+            expect(mismatch.merged).toBe(false);
+            expect(mismatch.reasons.map(r => r.code)).toEqual(['VIEWER_MISMATCH']);
+            expect(fxMismatch.getCounts().mergePuts).toHaveLength(0);
+
+            // Viewer is not the qualifying approver -> VIEWER_NOT_QUALIFYING_APPROVER, 0 PUTs.
+            const fxOtherApprover = makeFixture({
+                initialReviews: [{...standingApproval, author: fixtureActor('neo-gpt-euclid')}]
+            });
+            const otherApprover = await PullRequestService.mergeApprovedPullRequest({pr_number: PR_NUM, head_sha: HEAD}, fxOtherApprover.deps);
+
+            expect(otherApprover.merged).toBe(false);
+            expect(otherApprover.reasons.map(r => r.code)).toEqual(['VIEWER_NOT_QUALIFYING_APPROVER']);
+            expect(fxOtherApprover.getCounts().mergePuts).toHaveLength(0);
+        }
+
+        // 6. End-to-end Sophie two-holder stop sequence through real managePrReview + mergeApprovedPullRequest.
+        {
+            const fx = makeFixture({
+                comments: [{
+                    databaseId       : 501,
+                    createdAt        : '2026-07-29T09:30:00Z',
+                    authorAssociation: 'MEMBER',
+                    author           : fixtureActor('neo-gpt-emmy'),
+                    body             : '[MERGE_HOLD] hold before merge'
+                }]
+            });
+
+            // Reviewer with pre-first-approval stop approves -> stays open (no review lifts a stop).
+            const firstApprove = await PullRequestService.managePrReview({
+                action   : 'create',
+                pr_number: PR_NUM,
+                state    : 'APPROVED',
+                body     : VALID_REVIEW_BODY
+            }, fx.deps);
+
+            expect(firstApprove.autoMerge.merged).toBe(false);
+            expect(firstApprove.autoMerge.stopObserved).toBe(true);
+            expect(firstApprove.autoMerge.reasons.map(r => r.code)).toEqual(['STOP']);
+
+            // Second holder adds a stop; second reviewer approves -> still open.
+            fx.comments.push({
+                databaseId       : 502,
+                createdAt        : '2026-07-29T09:40:00Z',
+                authorAssociation: 'MEMBER',
+                author           : fixtureActor('neo-opus-grace'),
+                body             : '[MERGE_HOLD] second holder stop'
+            });
+            submittingLogin = 'neo-gpt-euclid';
+
+            const secondApprove = await PullRequestService.managePrReview({
+                action   : 'create',
+                pr_number: PR_NUM,
+                state    : 'APPROVED',
+                body     : VALID_REVIEW_BODY
+            }, fx.deps);
+
+            expect(secondApprove.autoMerge.merged).toBe(false);
+            expect(secondApprove.autoMerge.stopObserved).toBe(true);
+            expect(secondApprove.autoMerge.reasons.filter(r => r.code === 'STOP')).toHaveLength(2);
+
+            // First issuer removes token; second holder's stop survives -> re-check still leaves open.
+            fx.comments[0].body = 'first concern cleared';
+
+            const recheckOneCleared = await PullRequestService.mergeApprovedPullRequest({pr_number: PR_NUM, head_sha: HEAD}, fx.deps);
+
+            expect(recheckOneCleared.merged).toBe(false);
+            expect(recheckOneCleared.stopObserved).toBe(true);
+            expect(recheckOneCleared.reasons.map(r => r.code)).toEqual(['STOP']);
+            expect(recheckOneCleared.reasons[0].message).toContain('neo-opus-grace');
+
+            // Second holder removes token -> re-check merges cleanly!
+            fx.comments[1].body = 'second concern cleared';
+
+            const recheckMerged = await PullRequestService.mergeApprovedPullRequest({pr_number: PR_NUM, head_sha: HEAD}, fx.deps);
+
+            expect(recheckMerged.merged).toBe(true);
+            expect(recheckMerged.stopObserved).toBe(false);
+            expect(recheckMerged.sha).toBe(MERGE_SHA);
+            expect(fx.getCounts().mergePuts).toHaveLength(1);
+            submittingLogin = SUBMITTING_LOGIN;
         }
     });
 });

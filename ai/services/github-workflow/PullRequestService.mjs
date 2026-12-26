@@ -59,13 +59,22 @@ import {
     buildPullRequestsWithBeliefQuery,
     FETCH_FAMILY_REVIEW_SUMMARIES,
     FETCH_PULL_REQUESTS,
+    GET_AUTHENTICATED_VIEWER,
     GET_CONVERSATION,
     GET_ISSUE_COMPETING_PULL_REQUESTS,
     GET_MERGE_READINESS
 } from './queries/pullRequestQueries.mjs';
-import {readApproverFacts, resolveApproverMerge}  from './shared/approverMerge.mjs';
-import {applyCommentSelector, hasCommentSelector} from './shared/commentSelector.mjs';
-import {projectConversationTrust}                 from './shared/conversationTrust.mjs';
+import {readApproverFacts, resolveApproverMerge}             from './shared/approverMerge.mjs';
+import {executeApproverMerge, parsePullRequestBranchContext} from './shared/approverMergeExecution.mjs';
+import {applyCommentSelector, hasCommentSelector}            from './shared/commentSelector.mjs';
+import {projectConversationTrust}                            from './shared/conversationTrust.mjs';
+import {
+    classifyEmittedContext,
+    compareRequiredAndEmittedContexts,
+    parseRequiredContexts,
+    selectLatestWorkflowContexts,
+    summarizeMergeReadinessChecks
+} from './shared/mergeReadinessChecks.mjs';
 import {
     preflightManagePrReviewDebt,
     scanArchitectureDebtRoutes,
@@ -95,18 +104,6 @@ const MANAGED_AUDIT_FIELDS = [
 const REVIEW_BUDGET_AUDIT_FIELDS = [
     ...new Set([...MANAGED_AUDIT_FIELDS, ...OVERRIDE_AUDIT_FIELDS].map(([label]) => label))
 ];
-const CHECK_RUN_CONCLUSIONS = Object.freeze(Object.assign(Object.create(null), {
-    SUCCESS: 'success',
-    SKIPPED: 'skipped',
-    NEUTRAL: 'not-applicable'
-}));
-const STATUS_CONTEXT_STATES = Object.freeze(Object.assign(Object.create(null), {
-    SUCCESS : 'success',
-    EXPECTED: 'pending',
-    PENDING : 'pending',
-    ERROR   : 'failing',
-    FAILURE : 'failing'
-}));
 
 const MERGE_READINESS_PROJECTION             = 'merge-readiness';
 const MERGE_READINESS_SCHEMA_VERSION         = 'neo.merge-readiness/v1';
@@ -117,7 +114,6 @@ const REVIEW_ADMISSION_MERGEABILITY_ATTEMPTS = 4;
 const REVIEW_ADMISSION_MERGEABILITY_DELAY_MS = 250;
 const PR_REVIEW_SKILL_PATH                   = '.agents/skills/pr-review/SKILL.md';
 const KNOWN_REVIEW_STATES                    = ['PENDING', 'COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
-const REQUIRED_STATE_PRIORITY                = ['failing', 'pending', 'skipped', 'not-applicable', 'success'];
 
 /**
  * @summary Stable canonical ordering comparator based on deterministic serialization.
@@ -365,7 +361,8 @@ function parseReviewAdmissionMergeability(response) {
         mergeable,
         mergeableState: typeof parsed.mergeable_state === 'string' ? parsed.mergeable_state : null,
         headSha,
-        baseSha
+        baseSha,
+        branchContext : parsePullRequestBranchContext(parsed)
     };
 }
 
@@ -525,7 +522,7 @@ async function admitMergeablePullRequest({
         );
     }
 
-    return {failure: null, headSha: coordinate.headSha};
+    return {failure: null, headSha: coordinate.headSha, branchContext: coordinate.branchContext ?? null};
 }
 
 /**
@@ -652,118 +649,6 @@ function projectBelievedOpen(repository, lookups, errors = []) {
     return {stillOpen, falsified, unverifiable};
 }
 
-function classifyEmittedContext(node) {
-    const base = {
-        kind         : 'unknown',
-        name         : null,
-        integrationId: null,
-        integration  : null,
-        status       : null,
-        conclusion   : null,
-        state        : 'not-applicable',
-        url          : null,
-        workflow     : null
-    };
-
-    if (node?.__typename === 'CheckRun' && node.name) {
-        const workflowRun = node.checkSuite?.workflowRun,
-              state       = node.status !== 'COMPLETED'
-                  ? 'pending'
-                  : node.conclusion == null
-                      ? 'not-applicable'
-                      : CHECK_RUN_CONCLUSIONS[node.conclusion] ?? 'failing';
-
-        return {
-            ...base,
-            kind         : 'check-run',
-            name         : node.name,
-            integrationId: node.checkSuite?.app?.databaseId ?? null,
-            integration  : node.checkSuite?.app?.slug ?? null,
-            status       : node.status,
-            conclusion   : node.conclusion,
-            state,
-            url          : node.detailsUrl ?? null,
-            workflow     : workflowRun ? {
-                id          : workflowRun.workflow?.databaseId ?? null,
-                name        : workflowRun.workflow?.name ?? null,
-                resourcePath: workflowRun.workflow?.resourcePath ?? null,
-                runId       : workflowRun.databaseId ?? null,
-                runNumber   : workflowRun.runNumber ?? null,
-                runAttempt  : workflowRun.runAttempt ?? null
-            } : null
-        };
-    }
-
-    if (node?.__typename === 'StatusContext' && node.context) {
-        return {
-            ...base,
-            kind  : 'status-context',
-            name  : node.context,
-            status: node.state,
-            state : STATUS_CONTEXT_STATES[node.state] ?? 'not-applicable',
-            url   : node.targetUrl ?? null
-        };
-    }
-
-    return base;
-}
-
-/**
- * @summary Keeps every job from the latest exact-head run of each GitHub Actions workflow.
- *
- * A commit rollup can retain check runs from multiple invocations of the same workflow. Comparing
- * those rows by check name is unsafe: unrelated workflows commonly expose the same generic job name
- * (for example `lint`). The workflow definition id is therefore the grouping authority; run number
- * and attempt form the newest-run coordinate, while run id distinguishes contradictory equal tuples.
- * Check runs without a workflow owner (external integrations and legacy status contexts) stay intact
- * and continue through the conservative required-context comparison. A GitHub Actions check without
- * complete workflow coordinates makes the whole selection unreadable: silently retaining or dropping
- * it could either manufacture a green result or erase a live failure.
- *
- * @param {Object[]} contexts Normalized exact-head rollup contexts.
- * @returns {{contexts: Object[], readable: Boolean}} Selected contexts and selection readability.
- */
-function selectLatestWorkflowContexts(contexts) {
-    const latestByWorkflow     = new Map(),
-          isGithubActionsCheck = ctx => ctx.kind === 'check-run' && ctx.integration === 'github-actions',
-          compareCoordinates   = (left, right) => (left.runNumber - right.runNumber) || (left.runAttempt - right.runAttempt);
-    let readable = true;
-
-    for (const context of contexts) {
-        if (!isGithubActionsCheck(context)) continue;
-
-        const workflow = context.workflow;
-
-        if (![workflow?.id, workflow?.runId, workflow?.runNumber, workflow?.runAttempt].every(Number.isInteger)) {
-            readable = false;
-            continue;
-        }
-
-        const current  = latestByWorkflow.get(workflow.id);
-        const ordering = current ? compareCoordinates(current, workflow) : 1;
-
-        if (current && ordering === 0 && current.runId !== workflow.runId) {
-            readable = false;
-        } else if (!current || ordering < 0) {
-            latestByWorkflow.set(workflow.id, workflow);
-        }
-    }
-
-    const selected = contexts.filter(context => {
-        const workflow = context.workflow;
-
-        if (!isGithubActionsCheck(context) || !Number.isInteger(workflow?.id)) return true;
-
-        const latest = latestByWorkflow.get(workflow.id);
-
-        return workflow.runId === latest.runId &&
-            workflow.runNumber === latest.runNumber &&
-            workflow.runAttempt === latest.runAttempt;
-    });
-
-    return {contexts: selected, readable};
-}
-
 function normalizeMergeReadinessSnapshot(pullRequest, viewer) {
     if (!pullRequest) {
         throw createCodedError('PR_NOT_FOUND', 'The pull request does not exist or is not visible.');
@@ -861,44 +746,6 @@ function normalizeMergeReadinessSnapshot(pullRequest, viewer) {
     };
 }
 
-function parseRequiredContexts(rules) {
-    if (!Array.isArray(rules)) {
-        throw createCodedError('REQUIRED_SET_UNREADABLE', 'Branch-rules response is not an array.');
-    }
-
-    const contexts = [];
-
-    for (const rule of rules.filter(item => item?.type === 'required_status_checks')) {
-        const required = rule?.parameters?.required_status_checks;
-
-        if (!Array.isArray(required)) {
-            throw createCodedError(
-                'REQUIRED_SET_UNREADABLE',
-                'A required_status_checks rule omitted its required_status_checks array.'
-            );
-        }
-
-        for (const item of required) {
-            const context       = typeof item?.context === 'string' ? item.context.trim() : '';
-            const integrationId = item?.integration_id ?? null;
-
-            if (!context || (integrationId !== null && !Number.isInteger(integrationId))) {
-                throw createCodedError(
-                    'REQUIRED_SET_UNREADABLE',
-                    'A required status-check entry has a malformed context or integration_id.'
-                );
-            }
-
-            contexts.push({context, integrationId});
-        }
-    }
-
-    return [...new Map(contexts.map(item => [
-        `${item.context}\u0000${item.integrationId ?? ''}`,
-        item
-    ])).values()].sort(compareStable);
-}
-
 /**
  * @summary Reads the complete effective branch-rule population before reducing required contexts.
  *
@@ -934,26 +781,6 @@ async function readCompleteBranchRules(rest, rulesPath) {
         'REQUIRED_SET_UNREADABLE',
         `Branch-rules response exceeded the bounded ${MERGE_READINESS_RULES_MAX_PAGES}-page read.`
     );
-}
-
-function compareRequiredAndEmittedContexts(requiredContexts, emittedContexts) {
-    const matchesRequired = (emitted, required) =>
-        emitted.name === required.context &&
-        (required.integrationId === null || emitted.integrationId === required.integrationId);
-
-    const requiredStates = requiredContexts.map(required => {
-        const matches = emittedContexts.filter(emitted => matchesRequired(emitted, required));
-        const state   = matches.length
-            ? REQUIRED_STATE_PRIORITY.find(candidate => matches.some(item => item.state === candidate))
-            : 'absent-required';
-
-        return {...required, state, emissions: matches};
-    });
-    const emittedOnly = emittedContexts.filter(emitted =>
-        !requiredContexts.some(required => matchesRequired(emitted, required))
-    );
-
-    return {requiredStates, emittedOnly};
 }
 
 /**
@@ -1020,40 +847,6 @@ async function readCompetingPullRequests({owner, repo, prNumber, closeTargets, q
     return {
         value: [...byNumber.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.number - b.number),
         audit
-    };
-}
-
-/**
- * @summary Folds the merge-readiness reply's per-check lists into one entry per emitted check.
- *
- * `emittedContexts`, `contextStates[].emissions` and `emittedOnly` carry the same check nodes, a
- * required check three times. The default reply names each check once, by name and state, in
- * `checks`; `detail: 'full'` skips this fold. `observationId` is digested before it runs, so it is
- * equal for both. A reply without `emittedContexts` (an unavailable verdict) passes through.
- * @param {Object} readiness The `buildMergeReadinessProjection` reply.
- * @returns {Object} The reply with `checks: {total, byState, failing, pending}` in place of the lists.
- */
-function summarizeMergeReadinessChecks(readiness) {
-    if (!Array.isArray(readiness.emittedContexts)) return readiness;
-
-    const
-        {emittedContexts, emittedOnly, contextStates, ...rest} = readiness,
-        byState                                                = {},
-        namesIn                                                = state => emittedContexts.filter(context => context.state === state).map(context => context.name);
-
-    for (const context of emittedContexts) {
-        byState[context.state] = (byState[context.state] || 0) + 1;
-    }
-
-    return {
-        ...rest,
-        contextStates: contextStates.map(({emissions, ...requiredState}) => requiredState),
-        checks       : {
-            total  : emittedContexts.length,
-            byState,
-            failing: namesIn('failing'),
-            pending: namesIn('pending')
-        }
     };
 }
 
@@ -1180,7 +973,7 @@ async function buildMergeReadinessProjection({
         const rulesRead = await readStep(
             `github-rest:${rulesPath}`,
             call,
-            async () => parseRequiredContexts(await readCompleteBranchRules(rest, rulesPath)),
+            async () => parseRequiredContexts(await readCompleteBranchRules(rest, rulesPath), compareStable),
             {code: 'REQUIRED_SET_UNREADABLE', fallbackSource: snapshotSource(snapRead.value)}
         );
 
@@ -3214,7 +3007,10 @@ class PullRequestService extends Base {
                 if (!isBoundUserViewer(viewer)) {
                     throw createCodedError('GITHUB_VIEWER_UNBOUND', 'The captured acquisition did not return an immutable User viewer.');
                 }
-                if (typeof dependencies.assertViewer === 'function') await dependencies.assertViewer(viewer);
+                const requireIdentity   = typeof dependencies.assertViewer === 'function' || dependencies.identityAssertion !== undefined;
+                const identityAssertion = typeof dependencies.assertViewer === 'function'
+                    ? await dependencies.assertViewer(viewer)
+                    : dependencies.identityAssertion ?? null;
 
                 let reviewBudgetAudit;
                 let submissionBody = body;
@@ -3318,7 +3114,7 @@ class PullRequestService extends Base {
                     if (debtFailure) return debtFailure;
                 }
 
-                let verifiedCommitOid;
+                let verifiedCommitOid, branchContext;
 
                 if (event === 'APPROVE') {
                     const admission = await admitMergeablePullRequest({
@@ -3333,6 +3129,7 @@ class PullRequestService extends Base {
                     if (admission.failure) return admission.failure;
 
                     verifiedCommitOid = admission.headSha;
+                    branchContext     = admission.branchContext;
                 }
 
                 const reviewData = await operation.query(ADD_PULL_REQUEST_REVIEW, {
@@ -3341,10 +3138,42 @@ class PullRequestService extends Base {
                 const review = reviewData?.addPullRequestReview?.pullRequestReview;
                 if (!review) return graphqlError('addPullRequestReview returned no pullRequestReview node.');
 
+                const autoMerge = event === 'APPROVE'
+                    ? await executeApproverMerge({
+                        mode           : 'approval',
+                        owner          : target.owner,
+                        repo           : target.repo,
+                        prNumber       : pr_number,
+                        verifiedCommitOid,
+                        viewer,
+                        submittedReview: review,
+                        branchContext,
+                        readReadiness  : () => buildMergeReadinessProjection({
+                            prNumber        : pr_number,
+                            identityAssertion,
+                            owner           : target.owner,
+                            repo            : target.repo,
+                            query           : operation.query,
+                            rest            : operation.rest,
+                            source          : operation.source,
+                            readFamilySource: dependencies.readFamilySource,
+                            requireIdentity,
+                            ...(dependencies.now ? {now: dependencies.now} : {})
+                        }),
+                        rest           : operation.rest,
+                        ...(dependencies.isEnabled ? {isEnabled: dependencies.isEnabled} : {}),
+                        ...(dependencies.readRemoteSwitch ? {readRemoteSwitch: dependencies.readRemoteSwitch} : {}),
+                        ...(dependencies.approverMergeWaitFn || dependencies.waitFn
+                            ? {waitFn: dependencies.approverMergeWaitFn ?? dependencies.waitFn}
+                            : {})
+                    })
+                    : null;
+
                 const machineOwnedTail = getReviewBudgetAuditSnapshot(submissionBody).tail;
 
                 return buildReviewMutationResult(`Successfully created ${review.state} review on PR #${pr_number}`, review, {
                     databaseId: review.databaseId,
+                    ...(autoMerge ? {autoMerge} : {}),
                     ...(reviewBudgetAudit ? {reviewBudget: reviewBudgetAudit} : {}),
                     ...(machineOwnedTail ? {
                         machineOwnedTail,
@@ -3445,6 +3274,94 @@ class PullRequestService extends Base {
             logger.error(`Error updating PR review ${review_id} for selected repository ${target.fullName}:`, error);
             return graphqlError(error.message);
         }
+    }
+
+    /**
+     * @summary Re-checks live strict readiness and approver-merge eligibility for a standing
+     * approval on an exact unchanged head commit, and executes a commit-pinned squash merge.
+     *
+     * Performs zero review writes and releases zero `[MERGE_HOLD]` stops: it runs a single fresh
+     * live readiness observation (`mode: 'recheck'`) against the current base, governed paths,
+     * checks, stops, and mergeability under the unchanged `head_sha`.
+     *
+     * @param {Object} options
+     * @param {Number} options.pr_number Pull request number.
+     * @param {String} options.head_sha  Exact 40-character hex commit SHA previously approved by the authenticated seat.
+     * @param {String} [options.repo]    Optional bare name or `owner/name` repository target.
+     * @param {Object} [dependencies]    Internal bound forge, family-source, and test seams.
+     * @returns {Promise<Object>} Structured receipt `{message, prNumber, head, ...receipt}` or bad-request envelope.
+     */
+    async mergeApprovedPullRequest({pr_number, head_sha, repo} = {}, dependencies = {}) {
+        const target = resolveTarget(repo);
+        if (target.error) return target;
+
+        if (!Number.isInteger(pr_number) || pr_number < 1) {
+            return badRequest("Missing or invalid required argument: 'pr_number' must be a positive integer.");
+        }
+
+        if (typeof head_sha !== 'string' || !/^[0-9a-f]{40}$/i.test(head_sha)) {
+            return badRequest("Missing or invalid required argument: 'head_sha' must be a 40-character hexadecimal commit SHA.", 'INVALID_HEAD_SHA');
+        }
+
+        const verifiedCommitOid = head_sha.toLowerCase(),
+              requireIdentity   = typeof dependencies.assertViewer === 'function' || dependencies.identityAssertion !== undefined;
+
+        const receipt = await executeApproverMerge({
+            mode       : 'recheck',
+            owner      : target.owner,
+            repo       : target.repo,
+            prNumber   : pr_number,
+            verifiedCommitOid,
+            acquireRest: () => acquireReviewOperation(dependencies),
+            prepare    : async operation => {
+                const viewerData = await operation.query(GET_AUTHENTICATED_VIEWER, {}),
+                      viewer     = normalizeFamilyActor(viewerData?.viewer);
+
+                if (!isBoundUserViewer(viewer)) {
+                    throw createCodedError('GITHUB_VIEWER_UNBOUND', 'The captured acquisition did not return an immutable User viewer.');
+                }
+
+                const identityAssertion = typeof dependencies.assertViewer === 'function'
+                    ? await dependencies.assertViewer(viewer)
+                    : dependencies.identityAssertion ?? null;
+
+                let branchContext = null;
+
+                try {
+                    branchContext = parsePullRequestBranchContext(
+                        await operation.rest('GET', `/repos/${target.fullName}/pulls/${pr_number}`)
+                    );
+                } catch (error) {
+                    logger.warn(`Branch metadata read failed during re-check on ${target.fullName} PR #${pr_number}: ${error.message}`);
+                }
+
+                return {
+                    viewer,
+                    branchContext,
+                    rest         : operation.rest,
+                    readReadiness: () => buildMergeReadinessProjection({
+                        prNumber        : pr_number,
+                        identityAssertion,
+                        owner           : target.owner,
+                        repo            : target.repo,
+                        query           : operation.query,
+                        rest            : operation.rest,
+                        source          : operation.source,
+                        readFamilySource: dependencies.readFamilySource,
+                        requireIdentity,
+                        ...(dependencies.now ? {now: dependencies.now} : {})
+                    })
+                };
+            },
+            ...(dependencies.isEnabled ? {isEnabled: dependencies.isEnabled} : {}),
+            ...(dependencies.readRemoteSwitch ? {readRemoteSwitch: dependencies.readRemoteSwitch} : {})
+        });
+
+        return {
+            message : receipt.summary,
+            prNumber: pr_number,
+            ...receipt
+        };
     }
 
     /**

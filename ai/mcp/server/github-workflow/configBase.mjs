@@ -289,6 +289,13 @@ class ConfigBase extends ConfigProvider {
              */
             pullRequest: {
                 /**
+                 * Enables commit-pinned approver auto-merge on managed PR approvals and same-head re-checks.
+                 * Evaluated live at execution entry and pre-merge via `refreshEnv()`, giving operators an
+                 * immediate process-level kill switch (`NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED=false`).
+                 * @type {boolean}
+                 */
+                approverMergeEnabled: leaf(true, 'NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED', 'boolean'),
+                /**
                  * Default values for pull request queries.
                  */
                 defaults: {

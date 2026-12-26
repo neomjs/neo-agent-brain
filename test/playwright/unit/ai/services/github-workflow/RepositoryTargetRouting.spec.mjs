@@ -63,6 +63,7 @@ test.describe('github-workflow 18-operation repository-target boundary (#17420)'
             ['manage_issue_assignees',      () => IssueService.manageIssueAssignees({...invalid, issue_number: 1, assignees: ['neo-gpt'], action: 'add'})],
             ['manage_pr_review',            () => PullRequestService.managePrReview({...invalid, action: 'create', pr_number: 1, state: 'COMMENT', body: 'x'})],
             ['manage_pr_reviewers',          () => PullRequestService.managePrReviewers({...invalid, pr_number: 1, reviewers: ['neo-gpt'], action: 'add'}, {execFn: async () => { execCalls++ }})],
+            ['merge_approved_pull_request',  () => PullRequestService.mergeApprovedPullRequest({...invalid, pr_number: 1, head_sha: 'a'.repeat(40)})],
             ['list_issues',                 () => IssueService.listIssues(invalid)],
             ['create_issue',                () => IssueService.createIssue({...invalid, title: 'x'})],
             ['manage_issue_projects',       () => IssueService.manageIssueProjects({...invalid, issue_number: 1, action: 'add', projectNumbers: [1]})],
@@ -85,7 +86,7 @@ test.describe('github-workflow 18-operation repository-target boundary (#17420)'
             });
         }
 
-        expect(operations).toHaveLength(21);
+        expect(operations).toHaveLength(22);
         expect(githubCalls).toBe(0);
         expect(execCalls).toBe(0);
     });

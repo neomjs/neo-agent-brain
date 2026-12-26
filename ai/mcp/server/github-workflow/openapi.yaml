@@ -1142,9 +1142,9 @@ paths:
       description: |
         Create or update a formal PR review using `.agents/skills/pr-review/SKILL.md` templates (`create`: `pr_number`, `state`, `body`; `update`: `review_id`, `body`).
 
-        Enforces host-file disposition against submitted/existing state and verifies `escalated: #N @maintainer` architecture-debt routes in one bounded read before mutation (`ARCHITECTURE_DEBT_UNROUTED` for invalid/PR/closed/closing targets; `ARCHITECTURE_DEBT_UNVERIFIED` on unreadable/partial reads; zero extra lookups on ordinary reviews).
+        Enforces host-file disposition and verifies `escalated: #N @maintainer` architecture-debt routes in one bounded read (`ARCHITECTURE_DEBT_UNROUTED` / `ARCHITECTURE_DEBT_UNVERIFIED`).
 
-        APPROVED requires `acknowledgedRequestChanges` for live current-head RCs, polls live REST mergeability (`PR_MERGE_CONFLICT` / `PR_MERGEABILITY_UNAVAILABLE`), and binds `commitOID`. REQUEST_CHANGES is budgeted (two submitted RCs max on post-cutover PRs unless `reviewBudgetOverrideReason` is set); CREATE must not supply `[review-budget-managed]` / `[review-budget-override]` markers or reserved audit fields (the service rejects them before GitHub access).
+        APPROVED requires `acknowledgedRequestChanges` for live current-head RCs, polls live REST mergeability (`PR_MERGE_CONFLICT` / `PR_MERGEABILITY_UNAVAILABLE`), binds `commitOID`, and non-fatally runs commit-pinned approver auto-merge (`autoMerge`, gated by `NEO_APPROVER_MERGE_ENABLED=on` and `NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED`). REQUEST_CHANGES is budgeted (two submitted RCs max on post-cutover PRs unless `reviewBudgetOverrideReason` is set); CREATE must not supply `[review-budget-managed]` / `[review-budget-override]` markers or reserved audit fields (rejects them before GitHub access).
       tags: [Pull Requests]
       parameters:
         - name: pr_number
@@ -1220,6 +1220,8 @@ paths:
                     type: string
                   databaseId:
                     type: integer
+                  autoMerge:
+                    $ref: '#/components/schemas/ApproverMergeReceipt'
                   reviewBudget:
                     type: object
                     description: Present on created REQUEST_CHANGES reviews.
@@ -1347,6 +1349,63 @@ paths:
                 $ref: '#/components/schemas/ManagePrReviewersErrorResponse'
         '500':
           description: REST mergeability preflight or `requested_reviewers` call failed (`GH_API_ERROR` — typically a repo-scope/permission or network error).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /pulls/{pr_number}/merge/approved:
+    post:
+      summary: Re-check a standing PR approval and squash-merge by head SHA; use when merging after a hold or CI clears.
+      operationId: merge_approved_pull_request
+      x-neo-tool-tier: write
+      x-pass-as-object: true
+      x-annotations:
+        readOnlyHint: false
+      description: |
+        Re-checks live strict merge-readiness and approver-merge eligibility for a standing cross-family approval on an exact unchanged head commit (`head_sha`), then executes a commit-pinned REST squash merge (`PUT /merge` with `sha: head_sha`).
+
+        Performs one fresh live readiness read with zero retries, writes no review, and releases no `[MERGE_HOLD]` stop. Gated at entry and pre-merge by both the per-seat leaf (`NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED`) and the live uncached org-wide repo variable `NEO_APPROVER_MERGE_ENABLED=on` on `neomjs/neo-agent-brain` (fails closed: `APPROVER_MERGE_SWITCH_OFF` / `APPROVER_MERGE_SWITCH_UNREADABLE`). Re-evaluates `BASE_NOT_DEFAULT`, `GOVERNED_PATH`, `STOP`, `TALK_INCOMPLETE`, checks, and mergeability under the unchanged head.
+      tags: [Pull Requests]
+      parameters:
+        - name: pr_number
+          in: path
+          required: true
+          description: The number of the pull request.
+          schema:
+            type: integer
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - head_sha
+              properties:
+                repo:
+                  $ref: '#/components/schemas/RepositoryTarget'
+                head_sha:
+                  type: string
+                  pattern: '^[0-9a-fA-F]{40}$'
+                  description: Exact 40-character hexadecimal head commit SHA previously approved by the authenticated seat.
+                  example: "0123456789abcdef0123456789abcdef01234567"
+      responses:
+        '200':
+          description: Structured same-head re-check and commit-pinned merge receipt (merged or cleanly refused with concrete reasons).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MergeApprovedPullRequestResponse'
+        '400':
+          description: Bad Request (invalid repository target, `pr_number`, or non-40-hex `head_sha`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Unexpected server error.
           content:
             application/json:
               schema:
@@ -2611,6 +2670,112 @@ components:
           type: string
           description: "`git rev-parse HEAD` read back from `repoPath` after checkout."
           example: "0123456789abcdef0123456789abcdef01234567"
+
+    ApproverMergeReason:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+
+    ApproverMergeReview:
+      type: object
+      nullable: true
+      required: [login, family, submittedAt, commit]
+      properties:
+        login:
+          type: string
+        family:
+          type: string
+          nullable: true
+        submittedAt:
+          type: string
+        commit:
+          type: string
+
+    ApproverMergeReceipt:
+      type: object
+      description: Non-fatal structured receipt returned for commit-pinned approver auto-merge on `manage_pr_review` (`APPROVED`) and `merge_approved_pull_request`.
+      required: [attempted, merged, sha, head, branchDeleted, review, stopObserved, checksVerdict, attempts, reasons, summary]
+      properties:
+        attempted:
+          type: boolean
+        merged:
+          type: boolean
+        sha:
+          type: string
+          nullable: true
+        head:
+          type: string
+          nullable: true
+        branchDeleted:
+          nullable: true
+          oneOf:
+            - type: boolean
+            - type: string
+              enum: [repo-managed]
+        review:
+          $ref: '#/components/schemas/ApproverMergeReview'
+        stopObserved:
+          type: boolean
+          nullable: true
+        checksVerdict:
+          type: string
+          nullable: true
+        attempts:
+          type: integer
+          minimum: 0
+        reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApproverMergeReason'
+        summary:
+          type: string
+
+    MergeApprovedPullRequestResponse:
+      type: object
+      description: Response envelope for `merge_approved_pull_request` combining the summary message, pull request number, and canonical approver-merge receipt fields.
+      required: [message, prNumber, attempted, merged, sha, head, branchDeleted, review, stopObserved, checksVerdict, attempts, reasons, summary]
+      properties:
+        message:
+          type: string
+        prNumber:
+          type: integer
+        attempted:
+          type: boolean
+        merged:
+          type: boolean
+        sha:
+          type: string
+          nullable: true
+        head:
+          type: string
+          nullable: true
+        branchDeleted:
+          nullable: true
+          oneOf:
+            - type: boolean
+            - type: string
+              enum: [repo-managed]
+        review:
+          $ref: '#/components/schemas/ApproverMergeReview'
+        stopObserved:
+          type: boolean
+          nullable: true
+        checksVerdict:
+          type: string
+          nullable: true
+        attempts:
+          type: integer
+          minimum: 0
+        reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApproverMergeReason'
+        summary:
+          type: string
 
     ManagePrReviewApprovalErrorResponse:
       type: object
