@@ -34,11 +34,6 @@ const
      *   daemon lifecycle shutdown signals, or outbound delivery clients that are not probes.
      */
     ABORT_DEADLINE_MODULE_CENSUS = Object.freeze({
-        'daemons/orchestrator/Orchestrator.mjs': {
-            probeSurface     : true,
-            deadlineSpellings: ['new AbortController()'],
-            role             : 'Orchestrator freeze re-probe embedding canary (`probeFrozenCollectionHealth`).'
-        },
         'daemons/orchestrator/services/ProcessSupervisorService.mjs': {
             probeSurface     : true,
             deadlineSpellings: ['new AbortController()'],
@@ -201,6 +196,7 @@ const
      * and `postSpawn` residency hooks without directly constructing `AbortController`.
      */
     NON_ABORT_RESIDENCY_AND_PROBE_HOOK_MODULES = Object.freeze([
+        'daemons/orchestrator/Orchestrator.mjs',
         'daemons/orchestrator/services/ConfiguredTaskDefinitionsService.mjs'
     ]),
 
@@ -362,8 +358,8 @@ const
             symbol           : 'probeFrozenCollectionHealth',
             disposition      : 'intervention',
             effects          : ['abort-in-flight', 'occupy-slot', 'advance-state'],
-            armsDeadlineAbort: true,
-            note             : 'Dispatches `embedTexts([\'__freeze-reprobe-health-canary__\'])` and aborts `controller` on `timeoutMs`.'
+            armsDeadlineAbort: false,
+            note             : 'Delegates `embedTexts([\'__freeze-reprobe-health-canary__\'])` to `buildEmbeddingProbeBlock`, inheriting its deadline abort.'
         },
         {
             module           : 'daemons/orchestrator/taskDefinitions.mjs',
@@ -1217,7 +1213,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(32);
+        expect(liveModules.length).toBe(31);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];
