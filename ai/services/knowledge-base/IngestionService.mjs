@@ -8,28 +8,24 @@ import {bytesToTokens, emitConsumerFriction}                         from '../me
 import RequestContextService, {normalizeUserId}                      from '../../mcp/server/shared/services/RequestContextService.mjs';
 import SourceRegistry                                                from './source/_export.mjs';
 import {assertDispatchableParser, loadTenantParser}                  from './source/tenantParserLoader.mjs';
-import {loadTenantExtractor}                                         from './source/tenantExtractorLoader.mjs';
-import ExtractorCatalogue, {createExtractorCatalogue}                from './source/ExtractorCatalogue.mjs';
-import {createExtractionProfileIdentity, normalizeExtractionProfile} from './helpers/extractionProfileContract.mjs';
-import {normalizeTenantRepoConfig}                                   from './helpers/tenantRepoAccessContract.mjs';
-import {normalizeSettlementCounts}                                   from './helpers/corpusOutstanding.mjs';
-import {createTenantRepoMaterializationDigest}                       from './helpers/tenantRepoIngestEnvelopeBuilder.mjs';
-import RepositoryClassHierarchyResolver                              from './helpers/repositoryClassHierarchyResolver.mjs';
-import {isChromaConnectionError}                                     from '../shared/vector/chromaClientPrimitives.mjs';
-import {createBundlePayloadWriteStream, endBundlePayload}            from '../shared/bundlePayload.mjs';
-import {resolveEmbeddingAdmissionBand}                               from '../../embeddingSafeBand.mjs';
+import {loadTenantExtractor, normalizeCustomExtractorDeclarations} from './source/tenantExtractorLoader.mjs';
+import ExtractorCatalogue, {createExtractorCatalogue}              from './source/ExtractorCatalogue.mjs';
+import {createExtractionProfileIdentity, normalizeExtractionProfile, synthesizeCompatibilityExtractionProfile} from './helpers/extractionProfileContract.mjs';
+import {normalizeTenantRepoConfig}                                                                           from './helpers/tenantRepoAccessContract.mjs';
+import {normalizeSettlementCounts}                                                                           from './helpers/corpusOutstanding.mjs';
 import {
-    EMBED_FAILURE_STAGE,
-    KB_VECTOR_EMBED_UNCLASSIFIED,
-    KB_VECTOR_EMBED_UNDELIVERABLE_AT_GEOMETRY,
-    TENANT_AWARE_CHUNK_ID_PATTERN,
-    classifyEmbedFailureCode,
-    classifyEmbedFailureError,
-    classifyEmbedResidencyDisposition,
-    isDurableFenceRow,
-    isEmbedFailureCode,
-    traceEmbedFailure
-} from './helpers/embedFailureClassification.mjs';
+    classifyManifestProofCompatibility, createTenantRepoMaterializationDigest,
+    normalizeExtractionSnapshot, normalizeExtractionSnapshotCandidate, normalizeManifestPaths,
+    normalizeManifestSnapshot, normalizeMaterializationAttempt, normalizeMaterializationReceipt
+} from './helpers/tenantRepoIngestEnvelopeBuilder.mjs';
+import RepositoryClassHierarchyResolver                   from './helpers/repositoryClassHierarchyResolver.mjs';
+import {isChromaConnectionError}                          from '../shared/vector/chromaClientPrimitives.mjs';
+import {createBundlePayloadWriteStream, endBundlePayload} from '../shared/bundlePayload.mjs';
+import {resolveEmbeddingAdmissionBand}                    from '../../embeddingSafeBand.mjs';
+import {buildPoisonedChunkError, buildReturnedEmbedFailureError, buildThrownEmbedFailureError}
+                                                          from './helpers/embedFailureClassification.mjs';
+import {FILE_PROFILE_FORBIDDEN_FIELDS, PROFILE_PROVENANCE_KEYS, createChunkHash, legacyChunkToParsedRecord, rawFileToParsedRecord}
+                                                          from './helpers/chunkRowMetadata.mjs';
 import VectorService                                                    from './VectorService.mjs';
 import {buildEmbeddingInputText}                                        from './helpers/embeddingInputFormat.mjs';
 import aiConfig                                                         from '../../mcp/server/knowledge-base/config.mjs';
@@ -80,11 +76,10 @@ export function resolveIdleProgressStatus(lastRunSummary) {
     return 'idle';
 }
 
-const MATERIALIZATION_ATTEMPT_ID_PATTERN = /^[a-f0-9]{32}$/u;
-const MATERIALIZATION_DIGEST_PATTERN     = /^[a-f0-9]{64}$/u;
-const EXTRACTION_IDENTITY_PATTERN        = /^[a-f0-9]{64}$/u;
-const PARSED_CHUNK_SCHEMA_PATH           = path.join(__dirname, 'parser/parsed-chunk-v1.schema.json');
-const INGESTION_PROGRESS_SCOPE_FIELDS    = Object.freeze({
+export {classifyManifestProofCompatibility};
+
+const PARSED_CHUNK_SCHEMA_PATH        = path.join(__dirname, 'parser/parsed-chunk-v1.schema.json');
+const INGESTION_PROGRESS_SCOPE_FIELDS = Object.freeze({
     observedScope   : INGESTION_PROGRESS_OBSERVED_SCOPE,
     crossProcessHint: INGESTION_PROGRESS_CROSS_PROCESS_HINT
 });
@@ -97,17 +92,8 @@ const ZERO_PROGRESS_COUNTERS = Object.freeze({
     deletedRows   : 0,
     errorCount    : 0
 });
-const MANIFEST_PUBLIC_FIELDS           = Object.freeze(['repoSlug', 'pathsAfterPush']);
-const MANIFEST_AUTHORITY_FIELDS        = Object.freeze(['yieldedSourcePaths', 'extractionIdentity']);
-const PROFILE_PROVENANCE_KEYS          = Object.freeze(['extractorId', 'extractorVersion', 'extractionIdentity']);
-const FILE_PROFILE_FORBIDDEN_FIELDS    = Object.freeze(['profileChunk', ...PROFILE_PROVENANCE_KEYS]);
-const PARSED_CHUNK_DEFAULT_HASH_INPUTS = Object.freeze(['kind', 'name', 'content', 'sourcePath', 'parserId', 'parserVersion']);
-const PARSED_CHUNK_OPTIONAL_FIELDS     = Object.freeze(['line_start', 'line_end', 'className', 'extends']);
-const LEGACY_CHUNK_STANDARD_KEYS       = new Set([
-    'schemaVersion', 'tenantId', 'repoSlug', 'rootKind', 'sourcePath', 'source',
-    'content', 'description', 'hash', 'hashInputs', 'parserId', 'parserVersion',
-    ...PROFILE_PROVENANCE_KEYS, 'kind', 'name', ...PARSED_CHUNK_OPTIONAL_FIELDS, 'customMeta'
-]);
+const MANIFEST_PUBLIC_FIELDS              = Object.freeze(['repoSlug', 'pathsAfterPush']);
+const MANIFEST_AUTHORITY_FIELDS           = Object.freeze(['yieldedSourcePaths', 'extractionIdentity']);
 const KB_CONFIG_BOOTSTRAP_FAILURE_DETAILS = Object.freeze({
     'read-failed'  : {errorCode: 'KB_CONFIG_BOOTSTRAP_READ_FAILED',   messageClass: 'filesystem-read'},
     'parse-failed' : {errorCode: 'KB_CONFIG_BOOTSTRAP_PARSE_FAILED',  messageClass: 'yaml-parse'},
@@ -117,8 +103,6 @@ const KB_CONFIG_BOOTSTRAP_FAILURE_DETAILS = Object.freeze({
 const isPlainObject      = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const isPositiveSafeInt  = value => Number.isSafeInteger(value) && value > 0;
 const nonNegativeSafeInt = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
-const isNonEmptyString   = value => typeof value === 'string' && value.length > 0;
-const trimString         = value => typeof value === 'string' ? value.trim() : '';
 const canonicalTenantId  = value => normalizeUserId(value) || value;
 const hasAnyOwnKey       = (obj, keys) => Boolean(obj) && typeof obj === 'object' && keys.some(key => Object.hasOwn(obj, key));
 
@@ -130,114 +114,6 @@ const hasAnyOwnKey       = (obj, keys) => Boolean(obj) && typeof obj === 'object
  */
 function createCodedError(code, message) {
     return Object.assign(new Error(message), {code});
-}
-
-/**
- * @summary Copies only truthy named properties from `source` into a fresh plain object.
- * @param {Object} source Source record.
- * @param {ReadonlyArray<String>} keys Property names to preserve when truthy.
- * @returns {Object}
- */
-function pickTruthyFields(source, keys) {
-    const picked = {};
-
-    for (const key of keys) {
-        if (source[key]) picked[key] = source[key];
-    }
-
-    return picked;
-}
-
-/**
- * @summary Validates a strict `yieldedSourcePaths` array + 64-hex `extractionIdentity` pair.
- * @param {Object} source Candidate authority carrier.
- * @param {Function} normalizePaths Path-set normalizer bound to the service.
- * @returns {{yieldedSourcePaths: Array<String>, extractionIdentity: String}|null}
- */
-function normalizeExtractionIdentityAndYield(source, normalizePaths) {
-    const
-        rawPaths           = source?.yieldedSourcePaths,
-        yieldedSourcePaths = Array.isArray(rawPaths) && rawPaths.every(isNonEmptyString)
-            ? normalizePaths(rawPaths)
-            : null,
-        extractionIdentity = trimString(source?.extractionIdentity);
-
-    return yieldedSourcePaths && EXTRACTION_IDENTITY_PATTERN.test(extractionIdentity)
-        ? {yieldedSourcePaths, extractionIdentity}
-        : null;
-}
-
-/**
- * @summary Assembles the shared `parsed-chunk-v1` envelope for legacy and raw-file records.
- * @param {Object} options
- * @returns {Object}
- */
-function buildParsedChunkRecord({
-    file, tenantContext, sourcePath, content, hashInputs,
-    parserId, parserVersion, kind, name, optionalSource, extra
-}) {
-    return {
-        schemaVersion: '1.0.0',
-        tenantId     : tenantContext.tenantId,
-        repoSlug     : file.repoSlug || tenantContext.repoSlug,
-        rootKind     : file.rootKind || 'external-source',
-        sourcePath,
-        content,
-        hashInputs   : hashInputs || [...PARSED_CHUNK_DEFAULT_HASH_INPUTS],
-        parserId,
-        parserVersion: parserVersion || '1.0.0',
-        ...extra,
-        kind,
-        name         : name || sourcePath,
-        ...pickTruthyFields(optionalSource, PARSED_CHUNK_OPTIONAL_FIELDS)
-    };
-}
-
-/**
- * @summary Classifies receipt reuse separately from extraction-snapshot advancement.
- *
- * A clean yielded retry may borrow matching prior proof so crash/checkpoint recovery remains
- * idempotent. It may NOT publish a new extraction snapshot because yielded work is incomplete.
- * Durable-fence-only work is complete only when it did not yield. Keeping both predicates in one
- * classifier makes that single intentional truth-table difference visible and prevents either
- * consumer from redefining the other's contract.
- *
- * @param {Object} summary Ingestion result with `errors` and optional `yielded`.
- * @returns {Object}
- */
-export function classifyManifestProofCompatibility(summary = {}) {
-    const
-        errors                    = Array.isArray(summary.errors) ? summary.errors : [],
-        durableFenceOnly          = errors.length > 0 && errors.every(isDurableFenceRow),
-        receiptErrorsComplete     = errors.length === 0 || durableFenceOnly,
-        receiptReuseCompatible    = errors.length === 0 || (durableFenceOnly && summary.yielded !== true),
-        snapshotAdvanceCompatible = receiptErrorsComplete && summary.yielded !== true;
-
-    return Object.freeze({durableFenceOnly, receiptErrorsComplete, receiptReuseCompatible, snapshotAdvanceCompatible});
-}
-
-/**
- * @summary Re-validates a graduation receipt carried on an embed failure into exactly four bounded fields.
- *
- * The receipt is minted by `VectorService` at the graduation site, but it arrives here on a
- * provider-adjacent error object, so it is FIELD-PICKED and type-gated rather than trusted: a hash
- * and three finite non-negative numbers, or nothing. Any malformed branch degrades the whole receipt
- * by omission — a partial receipt would read as a measured one.
- *
- * @param {*} candidate Candidate `error.undeliverableGraduation` value.
- * @returns {{chunkId: String, tokenEstimate: Number, attempts: Number, effectiveCeilingMs: Number}|null}
- */
-function normalizeUndeliverableGraduation(candidate) {
-    if (!isPlainObject(candidate)) return null;
-
-    const {chunkId, tokenEstimate, attempts, effectiveCeilingMs} = candidate;
-
-    if (typeof chunkId !== 'string' || !TENANT_AWARE_CHUNK_ID_PATTERN.test(chunkId)) return null;
-    if (!Number.isFinite(tokenEstimate)      || tokenEstimate < 0)                   return null;
-    if (!Number.isInteger(attempts)          || attempts <= 0)                       return null;
-    if (!Number.isFinite(effectiveCeilingMs) || effectiveCeilingMs <= 0)             return null;
-
-    return {chunkId, tokenEstimate, attempts, effectiveCeilingMs};
 }
 
 /**
@@ -420,7 +296,7 @@ class IngestionService extends Base {
             const files = Array.isArray(payload.files) ? payload.files : [];
 
             if (!Array.isArray(payload.files)) {
-                summary.errors.push(this.createError({code: 'KB_INGEST_FILES_INVALID', message: '`files` must be an array.'}));
+                this.pushSummaryError(summary, {code: 'KB_INGEST_FILES_INVALID', message: '`files` must be an array.'});
             }
 
             this.startIngestionProgress({startedAt, tenantContext, totalSources: files.length});
@@ -518,7 +394,7 @@ class IngestionService extends Base {
                 this.finishIngestionProgress({summary, status: 'failed'});
                 throw error;
             }
-            summary.errors.push(this.createError({code: this.classifyIngestionFailureCode(error), message: error.message}));
+            this.pushSummaryError(summary, {code: this.classifyIngestionFailureCode(error), message: error.message});
             this.recordMetric(summary, {
                 tenantId: summary.tenantId || aiConfig.defaultTenantId,
                 repoSlug: aiConfig.defaultRepoSlug
@@ -562,10 +438,10 @@ class IngestionService extends Base {
         const manifest = payload.manifestSnapshot;
 
         if (hasAnyOwnKey(manifest, MANIFEST_AUTHORITY_FIELDS) || payload.materializationAttempt != null || payload.extractionIdentity != null) {
-            summary.errors.push(this.createError({
+            this.pushSummaryError(summary, {
                 code   : 'KB_PROFILE_ENVELOPE_FORBIDDEN',
                 message: 'Extraction profile identity, yielded paths, and materialization attempts are internal tenant-sync fields.'
-            }));
+            });
         }
 
         return {
@@ -589,7 +465,7 @@ class IngestionService extends Base {
         if (Array.isArray(deleted)) {
             tombstones.push(...deleted);
         } else if (deleted != null) {
-            summary.errors.push(this.createError({code: 'KB_DELETE_SIGNAL_INVALID', message: '`deleted` must be an array when provided.'}));
+            this.pushSummaryError(summary, {code: 'KB_DELETE_SIGNAL_INVALID', message: '`deleted` must be an array when provided.'});
         }
 
         if (baseRevision || headRevision) {
@@ -611,11 +487,11 @@ class IngestionService extends Base {
 
             for (const tombstone of tombstones) {
                 if (!tombstone?.sourcePath) {
-                    summary.errors.push(this.createError({
+                    this.pushSummaryError(summary, {
                         code   : 'KB_TOMBSTONE_INVALID',
                         message: 'Tombstone entries require `sourcePath`.',
                         details: {tombstone}
-                    }));
+                    });
                     continue;
                 }
 
@@ -661,13 +537,12 @@ class IngestionService extends Base {
     }) {
         const groups               = new Map();
         let   settlementObservable = true;
-        const clearSettlement      = () => {
+        const clearSettlement = () => {
             settlementObservable            = false;
             summary.settled                 = null;
             summary.remaining               = null;
             summary.acceptedEmbeddingChunks = null;
         };
-        const pushError    = error => summary.errors.push(this.createError(error));
         const syncProgress = (extra = {}) => this.updateIngestionProgress({
             embeddedChunks : summary.embeddingsGenerated,
             errorCount     : summary.errors.length,
@@ -733,7 +608,7 @@ class IngestionService extends Base {
 
                     if (!counts) {
                         clearSettlement();
-                        pushError({
+                        this.pushSummaryError(summary, {
                             code   : 'KB_VECTOR_EMBED_SETTLEMENT_INVALID',
                             message: 'VectorService returned a malformed or inconsistent settlement tuple.',
                             details: {
@@ -751,20 +626,7 @@ class IngestionService extends Base {
                 }
 
                 if (result?.error) {
-                    const code = classifyEmbedFailureCode(result.code);
-
-                    pushError({
-                        // Classified rather than defaulted. A provider code is truthy, so the old
-                        // `|| 'KB_VECTOR_EMBED_FAILED'` never fired for one — it recorded the
-                        // provider's own vocabulary, which the durable `^KB_` filter then dropped to
-                        // null. See `embedFailureClassification` for why the fix is a translation.
-                        code,
-                        message: result.message || result.error,
-                        details: result,
-                        trace  : code === KB_VECTOR_EMBED_UNCLASSIFIED
-                            ? traceEmbedFailure({stage: EMBED_FAILURE_STAGE.returned, error: result.error, codeCarrier: result})
-                            : undefined
-                    });
+                    this.pushSummaryError(summary, buildReturnedEmbedFailureError(result));
                     syncProgress();
                     continue;
                 }
@@ -775,7 +637,7 @@ class IngestionService extends Base {
                 // chunks did not land, so the run must say so: without this, a sync over a corpus with a hole in
                 // it reports as complete and nothing ever revisits the gap.
                 for (const failure of result?.failedBatches || []) {
-                    pushError({
+                    this.pushSummaryError(summary, {
                         code   : 'KB_EMBED_BATCH_SKIPPED',
                         message: `Embedding batch ${failure.batchIndex} was skipped after exhausting its retries: ${failure.reason}`,
                         details: {repoSlug, batchIndex: failure.batchIndex, chunkIds: failure.chunkIds}
@@ -783,27 +645,7 @@ class IngestionService extends Base {
                 }
 
                 for (const poison of result?.poisonedChunks || []) {
-                    const reasonCode = isEmbedFailureCode(poison.reasonCode)
-                        ? poison.reasonCode
-                        : KB_VECTOR_EMBED_UNCLASSIFIED;
-                    // Two fence families share the store but assert DIFFERENT things: a content
-                    // poison is proven bad content, an undeliverable-at-geometry chunk is healthy
-                    // content the current geometry cannot deliver. Labeling the second as the first
-                    // tells an operator to fix a file whose only fault is the plane's ceiling.
-                    const undeliverable = reasonCode === KB_VECTOR_EMBED_UNDELIVERABLE_AT_GEOMETRY;
-
-                    pushError({
-                        code   : reasonCode,
-                        message: undeliverable
-                            ? 'A chunk remains fenced as undeliverable at the current embedding geometry, pending a ceiling/geometry change, changed content, or explicit replay.'
-                            : 'A proven embedding poison remains fenced pending changed content, generation, or explicit replay.',
-                        details: {
-                            chunkId    : poison.chunkId,
-                            reasonCode,
-                            observedAt : poison.observedAt,
-                            disposition: undeliverable ? 'undeliverable-at-geometry' : 'proven-content-poison'
-                        }
-                    });
+                    this.pushSummaryError(summary, buildPoisonedChunkError(poison));
                 }
 
                 // `result.embedded` or nothing — never `group.length`. The old fallback credited the
@@ -824,36 +666,7 @@ class IngestionService extends Base {
             } catch (error) {
                 if (isKbMaintenanceInProgressError(error) || ancestry) throw error;
                 clearSettlement();
-                const residencyDisposition = classifyEmbedResidencyDisposition(error);
-                // The graduation receipt travels ON the original timeout rather than replacing it:
-                // the code below still names the timeout, and this bounded evidence — a hash and
-                // three numbers, re-validated here rather than trusted — says what that timeout just
-                // proved. Field-picked, never spread: the error is provider-adjacent, and copying an
-                // object it carries wholesale would let provider-shaped text ride into the summary.
-                const graduation = normalizeUndeliverableGraduation(error?.undeliverableGraduation);
-                const code       = classifyEmbedFailureError(error);
-
-                pushError({
-                    // The throw path carries the provider's code most often — a consumer-deadline
-                    // timeout or an upstream abort — so this is the site where the inversion bit
-                    // hardest: the better-classified the failure, the emptier the receipt.
-                    code,
-                    message: error.message,
-                    // `residencyDisposition` is the difference between "re-check the model identifier"
-                    // and "something took the model's slot" — opposite remediations behind one code.
-                    // This receipt is where an operator actually reads the failure, so a discriminator
-                    // that stops short of it is not an instrument, only an intention. Spread
-                    // conditionally: unobserved must stay absent rather than arrive as a null field
-                    // that reads like a measured one.
-                    details: {
-                        repoSlug,
-                        ...(residencyDisposition && {residencyDisposition}),
-                        ...(graduation && {undeliverableGraduation: graduation})
-                    },
-                    trace: code === KB_VECTOR_EMBED_UNCLASSIFIED
-                        ? traceEmbedFailure({stage: EMBED_FAILURE_STAGE.thrown, error})
-                        : undefined
-                });
+                this.pushSummaryError(summary, buildThrownEmbedFailureError({error, repoSlug}));
                 syncProgress();
             } finally {
                 await fs.remove(tempFile);
@@ -888,11 +701,11 @@ class IngestionService extends Base {
                     }
                 }
             } catch (error) {
-                summary.errors.push(this.createError({
+                this.pushSummaryError(summary, {
                     code   : error.code || 'KB_FILE_PARSE_FAILED',
                     message: error.message,
                     details: {fileIndex, sourcePath: file?.sourcePath}
-                }));
+                });
             }
 
             this.updateIngestionProgress({errorCount: summary.errors.length, seenSources: fileIndex + 1, totalChunks: chunks.length});
@@ -915,6 +728,19 @@ class IngestionService extends Base {
             ...(details === undefined ? {} : {details}),
             ...(trace === undefined ? {} : {trace})
         };
+    }
+
+    /**
+     * @summary Appends a structured error entry onto a mutable ingestion summary and returns `result`.
+     * @param {Object|undefined} summary Mutable ingestion summary.
+     * @param {Object} error Structured error descriptor forwarded to {@link createError}.
+     * @param {*} [result] Optional sentinel value returned to the caller.
+     * @returns {*}
+     * @protected
+     */
+    pushSummaryError(summary, error, result) {
+        summary?.errors.push(this.createError(error));
+        return result;
     }
 
     /**
@@ -1215,23 +1041,11 @@ class IngestionService extends Base {
     }
 
     /**
-     * @summary Creates the deterministic pre-vector content hash for a parsed chunk.
-     * @param {Object} record Parsed chunk.
-     * @param {Object} tenantContext Authoritative tenant context.
-     * @returns {String}
+     * @summary Delegates to {@link createChunkHash}.
      * @protected
      */
     createChunkHash(record, tenantContext) {
-        const values = {
-            tenantId: tenantContext.tenantId,
-            repoSlug: record.repoSlug || tenantContext.repoSlug
-        };
-
-        for (const field of record.hashInputs) {
-            values[field] = record[field];
-        }
-
-        return crypto.createHash('sha256').update(JSON.stringify(values)).digest('hex');
+        return createChunkHash(record, tenantContext);
     }
 
     /**
@@ -1412,10 +1226,10 @@ class IngestionService extends Base {
         let attempt = this.normalizeMaterializationAttempt(materializationAttempt);
 
         if (materializationAttempt != null && !attempt) {
-            summary.errors.push(this.createError({
+            this.pushSummaryError(summary, {
                 code   : 'KB_TENANT_MATERIALIZATION_ATTEMPT_INVALID',
                 message: '`materializationAttempt` has an invalid shape.'
-            }));
+            });
             // Physical truth is independent of materialization proof. A malformed attempt vetoes
             // proof, but cannot veto advancing the observed Git-side manifest.
             attempt = null;
@@ -1523,7 +1337,7 @@ class IngestionService extends Base {
         });
 
         if (result?.error) {
-            summary.errors.push(this.createError({code: result.code, message: result.message}));
+            this.pushSummaryError(summary, {code: result.code, message: result.message});
         } else if (result.materializationReceipt || (receipt && receiptReuseCompatible)) {
             // `setTenantManifest` intentionally does not return retained snapshot proof to an
             // incomplete caller. Clean yielded retries are the one narrower exception: the digest
@@ -1534,118 +1348,54 @@ class IngestionService extends Base {
     }
 
     /**
-     * @summary Normalizes the opaque identity assigned by the pull orchestrator to one full attempt.
-     * @param {*} attempt Candidate attempt.
-     * @returns {{attemptId: String, ingestContractVersion: Number, tenantConfigVersion?: Number}|null}
+     * @summary Delegates to {@link normalizeMaterializationAttempt}.
      * @protected
      */
     normalizeMaterializationAttempt(attempt) {
-        if (!isPlainObject(attempt) || !MATERIALIZATION_ATTEMPT_ID_PATTERN.test(attempt.attemptId) || !isPositiveSafeInt(attempt.ingestContractVersion)) {
-            return null;
-        }
-
-        return {
-            attemptId            : attempt.attemptId,
-            ingestContractVersion: attempt.ingestContractVersion,
-            ...(isPositiveSafeInt(attempt.tenantConfigVersion) ? {tenantConfigVersion: attempt.tenantConfigVersion} : {})
-        };
+        return normalizeMaterializationAttempt(attempt);
     }
 
     /**
-     * @summary Normalizes one durable positive-effect receipt from the tenant manifest graph.
-     * @param {*} receipt Candidate receipt.
-     * @returns {{attemptId: String, ingestContractVersion: Number, tenantConfigVersion?: Number, envelopeDigest: String, recordedAt: Number}|null}
+     * @summary Delegates to {@link normalizeMaterializationReceipt}.
      * @protected
      */
     normalizeMaterializationReceipt(receipt) {
-        const attempt = this.normalizeMaterializationAttempt(receipt);
-
-        return attempt && MATERIALIZATION_DIGEST_PATTERN.test(receipt.envelopeDigest) && isPositiveSafeInt(receipt.recordedAt)
-            ? {...attempt, envelopeDigest: receipt.envelopeDigest, recordedAt: receipt.recordedAt}
-            : null;
+        return normalizeMaterializationReceipt(receipt);
     }
 
     /**
-     * @summary Normalizes one complete extraction-snapshot replacement candidate.
-     * @param {*} candidate Candidate `{yieldedSourcePaths, extractionIdentity, proof}` value.
-     * @returns {{yieldedSourcePaths: Array<String>, extractionIdentity: String, proof: Object}|null}
+     * @summary Delegates to {@link normalizeExtractionSnapshotCandidate}.
      * @protected
      */
     normalizeExtractionSnapshotCandidate(candidate) {
-        if (!isPlainObject(candidate)) return null;
-
-        const authority = normalizeExtractionIdentityAndYield(candidate, paths => this.normalizeManifestPaths(paths)),
-              proof     = this.normalizeMaterializationReceipt(candidate.proof);
-
-        return authority && proof ? {...authority, proof} : null;
+        return normalizeExtractionSnapshotCandidate(candidate);
     }
 
     /**
-     * @summary Normalizes one durable proof-bound extraction snapshot.
-     * @param {*} snapshot Candidate persisted snapshot.
-     * @returns {{yieldedSourcePaths: Array<String>, extractionIdentity: String, proof: Object, updatedAt: Number}|null}
+     * @summary Delegates to {@link normalizeExtractionSnapshot}.
      * @protected
      */
     normalizeExtractionSnapshot(snapshot) {
-        const candidate = this.normalizeExtractionSnapshotCandidate(snapshot);
-
-        return candidate && isPositiveSafeInt(snapshot.updatedAt) ? {...candidate, updatedAt: snapshot.updatedAt} : null;
+        return normalizeExtractionSnapshot(snapshot);
     }
 
     /**
-     * @summary Normalizes a caller-provided manifest snapshot into deterministic repo/path-set form.
-     * @param {Object} options
-     * @returns {{repoSlug: String, pathsAfterPush: Array<String>, extractionCandidate?: Object}|null}
+     * @summary Delegates to {@link normalizeManifestSnapshot}.
      * @protected
      */
-    normalizeManifestSnapshot({manifestSnapshot, tenantContext, summary}) {
-        if (!manifestSnapshot) return null;
-
-        const pathsAfterPush = this.normalizeManifestPaths(manifestSnapshot.pathsAfterPush);
-
-        if (!pathsAfterPush) {
-            summary?.errors.push(this.createError({
-                code   : 'KB_MANIFEST_INVALID',
-                message: '`manifestSnapshot.pathsAfterPush` must be an array.'
-            }));
-            return null;
-        }
-
-        const declaresYieldSet = Object.hasOwn(manifestSnapshot, 'yieldedSourcePaths'),
-              declaresIdentity = Object.hasOwn(manifestSnapshot, 'extractionIdentity');
-        let   extractionCandidate;
-
-        if (declaresYieldSet || declaresIdentity) {
-            const physicalPaths = new Set(pathsAfterPush),
-                  authority     = declaresYieldSet && declaresIdentity
-                      ? normalizeExtractionIdentityAndYield(manifestSnapshot, paths => this.normalizeManifestPaths(paths))
-                      : null;
-
-            if (!authority || !authority.yieldedSourcePaths.every(sourcePath => physicalPaths.has(sourcePath))) {
-                summary?.errors.push(this.createError({
-                    code   : 'KB_MANIFEST_EXTRACTION_SNAPSHOT_INVALID',
-                    message: 'Manifest extraction authority requires a valid identity and yielded paths within the physical manifest.'
-                }));
-            } else {
-                extractionCandidate = authority;
-            }
-        }
-
-        return {
-            repoSlug: manifestSnapshot.repoSlug || tenantContext.repoSlug,
-            pathsAfterPush,
-            ...(extractionCandidate ? {extractionCandidate} : {})
-        };
+    normalizeManifestSnapshot(options = {}) {
+        return normalizeManifestSnapshot({
+            ...options,
+            onError: error => this.pushSummaryError(options.summary, error)
+        });
     }
 
     /**
-     * @summary Converts a manifest path array into a stable unique string set.
-     * @param {*} pathsAfterPush Raw manifest path list.
-     * @returns {Array<String>|null}
+     * @summary Delegates to {@link normalizeManifestPaths}.
      * @protected
      */
     normalizeManifestPaths(pathsAfterPush) {
-        return Array.isArray(pathsAfterPush) ? [...new Set(pathsAfterPush.filter(isNonEmptyString))].sort() : null;
+        return normalizeManifestPaths(pathsAfterPush);
     }
 
     /**
@@ -1839,11 +1589,11 @@ class IngestionService extends Base {
             };
 
         summary.skippedOversized++;
-        summary.errors.push(this.createError({
+        this.pushSummaryError(summary, {
             code   : 'KB_INGEST_INPUT_SIZE_EXCEEDED',
             message: `KB ingestion chunk '${details.sourcePath}' exceeds the local embedding safe-processing band and was skipped before provider invocation.`,
             details
-        }));
+        });
 
         emitConsumerFriction({
             assetRef      : `${details.tenantId}:${details.repoSlug}:${details.sourcePath}`,
@@ -2062,20 +1812,18 @@ class IngestionService extends Base {
     async resolveRevisionTombstones({baseRevision, headRevision, tenantContext, summary}) {
         if (!baseRevision) return [];
 
-        const fail = (code, message, details) => {
-            summary.errors.push(this.createError({code, message, details}));
-            return [];
-        };
-
         if (!headRevision) {
-            return fail('KB_REVISION_BOUNDARY_INVALID', '`headRevision` is required when `baseRevision` is provided.');
+            return this.pushSummaryError(summary, {
+                code   : 'KB_REVISION_BOUNDARY_INVALID',
+                message: '`headRevision` is required when `baseRevision` is provided.'
+            }, []);
         }
 
         if (!this.revisionResolver?.resolveDeletedPaths) {
-            return fail(
-                'KB_REVISION_BOUNDARY_UNAVAILABLE',
-                'Revision-boundary deletion detection is not wired on this deployment, so a caller-requested deletion set cannot be derived. Supply explicit tombstones instead.'
-            );
+            return this.pushSummaryError(summary, {
+                code   : 'KB_REVISION_BOUNDARY_UNAVAILABLE',
+                message: 'Revision-boundary deletion detection is not wired on this deployment, so a caller-requested deletion set cannot be derived. Supply explicit tombstones instead.'
+            }, []);
         }
 
         try {
@@ -2084,11 +1832,11 @@ class IngestionService extends Base {
         } catch (error) {
             // Neither the message nor the raw code is copied: both are upstream-controlled and this
             // record travels verbatim into consumer-visible summaries. See boundResolverFailureReason.
-            return fail(
-                'KB_REVISION_BOUNDARY_RESOLVER_FAILED',
-                'The revision-boundary resolver failed to resolve deleted paths.',
-                {reason: this.boundResolverFailureReason(error)}
-            );
+            return this.pushSummaryError(summary, {
+                code   : 'KB_REVISION_BOUNDARY_RESOLVER_FAILED',
+                message: 'The revision-boundary resolver failed to resolve deleted paths.',
+                details: {reason: this.boundResolverFailureReason(error)}
+            }, []);
         }
     }
 
@@ -2136,36 +1884,11 @@ class IngestionService extends Base {
     }
 
     /**
-     * @summary Canonicalizes tenant extractor module declarations without accepting executable data.
-     * @param {*} value Raw `customExtractors` value from graph, YAML, or AiConfig.
-     * @returns {Array<{extractorModule: String, exportName?: String}>}
+     * @summary Delegates to {@link normalizeCustomExtractorDeclarations}.
      * @protected
      */
     normalizeCustomExtractorDeclarations(value) {
-        if (value == null) return [];
-
-        if (!Array.isArray(value)) {
-            throw createCodedError('KB_TENANT_EXTRACTORS_INVALID', 'customExtractors must be an array of module declarations.');
-        }
-
-        return value.map((entry, index) => {
-            if (!isPlainObject(entry)) {
-                throw createCodedError('KB_TENANT_EXTRACTORS_INVALID', `customExtractors[${index}] must be an object declaration.`);
-            }
-
-            const extras          = Object.keys(entry).filter(key => key !== 'extractorModule' && key !== 'exportName'),
-                  extractorModule = trimString(entry.extractorModule),
-                  exportName      = trimString(entry.exportName);
-
-            if (extras.length || !extractorModule || (Object.hasOwn(entry, 'exportName') && !exportName)) {
-                throw createCodedError(
-                    'KB_TENANT_EXTRACTORS_INVALID',
-                    `customExtractors[${index}] requires extractorModule, optional exportName, and no other fields.`
-                );
-            }
-
-            return {extractorModule, ...(exportName ? {exportName} : {})};
-        }).sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+        return normalizeCustomExtractorDeclarations(value);
     }
 
     /**
@@ -2203,41 +1926,11 @@ class IngestionService extends Base {
     }
 
     /**
-     * @summary Synthesizes the identity-visible RawRepoSource profile for an absent repo profile.
-     *
-     * `sourcePaths.RawRepoSource.root` becomes profile territory; the remaining source options stay
-     * descriptor options. This translates the live compatibility surface at its consumer without
-     * teaching the profile runner about AiConfig or retaining the raw-file envelope path beside it.
-     *
-     * @param {Object} [sourcePaths]
-     * @returns {Object}
+     * @summary Delegates to {@link synthesizeCompatibilityExtractionProfile}.
      * @protected
      */
-    synthesizeLegacyExtractionProfile({sourcePaths = {}, parserId, parserVersion} = {}) {
-        const trimmedParserId = trimString(parserId);
-        let   root            = '.',
-              extractorId     = 'RawRepoSource',
-              options         = {};
-
-        if (trimmedParserId) {
-            extractorId = 'ParserSource';
-            options     = {parserId: trimmedParserId, parserVersion: trimString(parserVersion) || '1.0.0'};
-        } else {
-            const raw = sourcePaths?.RawRepoSource;
-
-            if (typeof raw === 'string') {
-                root = trimString(raw) || '.';
-            } else if (isPlainObject(raw)) {
-                ({root = '.', ...options} = raw);
-                root = trimString(root) || '.';
-            }
-        }
-
-        return {
-            profileSchemaVersion: 1,
-            routes              : [{territory: {roots: [root], include: ['**/*']}, extractorId, options}],
-            fallback            : {action: 'exclude'}
-        };
+    synthesizeLegacyExtractionProfile(options = {}) {
+        return synthesizeCompatibilityExtractionProfile(options);
     }
 
     /**
@@ -2291,6 +1984,35 @@ class IngestionService extends Base {
     }
 
     /**
+     * @summary Resolves the winning tenant-config tier (`graph > yaml > default/aiConfig`) and projects it.
+     * @param {Object} options
+     * @returns {Promise<Object>}
+     * @protected
+     */
+    async resolveTenantConfigTier({tenantId, graphRecord, yamlTenants, defaultSource = 'default'}) {
+        const record = graphRecord || this.graphService.getNodeRecord({id: `kb-config:${tenantId}`});
+
+        if (record?.properties) {
+            return await this.projectTenantConfig({
+                tenantId,
+                source : 'graph',
+                version: record.properties.version || 0,
+                config : record.properties
+            });
+        }
+
+        // Tier winner is chosen by tier presence so an explicit empty `tenantRepos: []` suppresses
+        // lower tiers wholesale rather than leaking lower-tier entries through.
+        const yamlEntry = yamlTenants ? yamlTenants[tenantId] : this.readKbConfigBootstrap()?.tenants?.[tenantId];
+
+        return await this.projectTenantConfig({
+            tenantId,
+            source: yamlEntry ? 'yaml' : defaultSource,
+            config: yamlEntry || this.readDefaultTenantConfig(tenantId)
+        });
+    }
+
+    /**
      * @summary Resolves a tenant's Knowledge Base ingestion config.
      *
      * Three-tier resolution: the `KnowledgeBaseTenantConfig` graph node (`kb-config:<tenantId>`) →
@@ -2303,27 +2025,7 @@ class IngestionService extends Base {
         const resolvedTenant = normalizeUserId(tenantId) || aiConfig.defaultTenantId;
 
         await this.graphService.ready();
-
-        const record = this.graphService.getNodeRecord({id: `kb-config:${resolvedTenant}`});
-
-        if (record?.properties) {
-            return await this.projectTenantConfig({
-                tenantId: resolvedTenant,
-                source  : 'graph',
-                version : record.properties.version || 0,
-                config  : record.properties
-            });
-        }
-
-        // Tier 2 — kb-config.yaml deployment bootstrap (first-deploy convenience; the graph node is canonical).
-        const bootstrap = this.readKbConfigBootstrap()?.tenants?.[resolvedTenant];
-
-        // Tier 3 — default source/parser registry when absent from both graph and YAML.
-        return await this.projectTenantConfig({
-            tenantId: resolvedTenant,
-            source  : bootstrap ? 'yaml' : 'default',
-            config  : bootstrap || this.readDefaultTenantConfig(resolvedTenant)
-        });
+        return await this.resolveTenantConfigTier({tenantId: resolvedTenant});
     }
 
     /**
@@ -2468,29 +2170,17 @@ class IngestionService extends Base {
         const effective = [];
 
         for (const tenantId of tenantIds) {
-            const graphRecord = graphByTenantId.get(tenantId) || this.graphService.getNodeRecord({id: `kb-config:${tenantId}`}),
-                  yamlEntry   = yamlTenants[tenantId],
-                  // Tier winner is chosen by tier PRESENCE (matching getTenantConfig), NOT by a
-                  // non-empty array: a graph record / yaml entry that declares `tenantRepos: []`
-                  // intentionally means "no repos for this tenant" and MUST suppress lower tiers
-                  // wholesale — selecting on `length > 0` would leak lower-tier repos through.
-                  [configTier, rawConfig] = graphRecord?.properties
-                      ? ['graph', graphRecord.properties]
-                      : yamlEntry
-                          ? ['yaml', yamlEntry]
-                          : ['aiConfig', this.readDefaultTenantConfig(tenantId)];
-
-            const projected = await this.projectTenantConfig({
+            const projected = await this.resolveTenantConfigTier({
                 tenantId,
-                source : configTier,
-                version: graphRecord?.properties?.version,
-                config : rawConfig
+                graphRecord  : graphByTenantId.get(tenantId),
+                yamlTenants,
+                defaultSource: 'aiConfig'
             });
 
             projected.tenantRepos.forEach(repo => effective.push({
                 ...repo,
-                tenantId: repo.tenantId || tenantId,
-                configTier
+                tenantId  : repo.tenantId || tenantId,
+                configTier: projected.source
             }));
         }
 
@@ -2588,63 +2278,19 @@ class IngestionService extends Base {
     }
 
     /**
-     * @summary Converts legacy parser output into a parsed-chunk-v1 record.
-     * @param {Object} options
-     * @returns {Object}
+     * @summary Delegates to {@link legacyChunkToParsedRecord}.
      * @protected
      */
-    legacyChunkToParsedRecord({chunk, file, parserId, tenantContext}) {
-        const sourcePath = chunk.sourcePath || chunk.source || file.sourcePath,
-              customMeta = {...(isPlainObject(chunk.customMeta) ? chunk.customMeta : {})};
-
-        for (const [key, value] of Object.entries(chunk)) {
-            if (!LEGACY_CHUNK_STANDARD_KEYS.has(key)) customMeta[key] = value;
-        }
-
-        const hashInputs = [...new Set([
-            ...(Array.isArray(chunk.hashInputs) && chunk.hashInputs.length ? chunk.hashInputs : PARSED_CHUNK_DEFAULT_HASH_INPUTS),
-            ...(file.extractionIdentity ? ['extractionIdentity'] : [])
-        ])];
-
-        return {
-            ...buildParsedChunkRecord({
-                file,
-                tenantContext,
-                sourcePath,
-                content       : chunk.content || chunk.description || '',
-                hashInputs,
-                parserId      : file.parserId || parserId,
-                parserVersion : file.parserVersion || chunk.parserVersion,
-                kind          : chunk.kind || chunk.type || 'doc-section',
-                name          : chunk.name,
-                optionalSource: chunk,
-                extra         : pickTruthyFields(file, PROFILE_PROVENANCE_KEYS)
-            }),
-            ...(Object.keys(customMeta).length ? {customMeta} : {})
-        };
+    legacyChunkToParsedRecord(options) {
+        return legacyChunkToParsedRecord(options);
     }
 
     /**
-     * @summary Creates a minimal parsed-chunk-v1 record for raw text payloads.
-     * @param {Object} options
-     * @returns {Object}
+     * @summary Delegates to {@link rawFileToParsedRecord}.
      * @protected
      */
-    rawFileToParsedRecord({file, fileIndex, parserId, tenantContext}) {
-        return {
-            ...buildParsedChunkRecord({
-                file,
-                tenantContext,
-                sourcePath    : file.sourcePath || `inline-${fileIndex}.txt`,
-                content       : file.content,
-                parserId,
-                parserVersion : file.parserVersion,
-                kind          : file.kind || 'doc-section',
-                name          : file.name,
-                optionalSource: file
-            }),
-            ...(file.customMeta ? {customMeta: file.customMeta} : {})
-        };
+    rawFileToParsedRecord(options) {
+        return rawFileToParsedRecord(options);
     }
 
     /**
@@ -2654,30 +2300,32 @@ class IngestionService extends Base {
      * @protected
      */
     async validateAndNormalizeParsedChunk({record, fileIndex, chunkIndex, tenantContext, summary, trustedProfileEnvelope = false}) {
-        const pushInvalid = (code, message, extra) => {
-            summary.errors.push(this.createError({code, message, details: {fileIndex, chunkIndex, ...extra}}));
-            return null;
-        };
+        const details = {fileIndex, chunkIndex};
 
         if (!trustedProfileEnvelope && hasAnyOwnKey(record, PROFILE_PROVENANCE_KEYS)) {
-            return pushInvalid(
-                'KB_PROFILE_ENVELOPE_FORBIDDEN',
-                'Extractor provenance and extraction identity are server-derived tenant-sync fields.'
-            );
+            return this.pushSummaryError(summary, {
+                code   : 'KB_PROFILE_ENVELOPE_FORBIDDEN',
+                message: 'Extractor provenance and extraction identity are server-derived tenant-sync fields.',
+                details
+            }, null);
         }
 
         if (hasAnyOwnKey(record, ['embedding'])) {
-            return pushInvalid(
-                'KB_PARSED_CHUNK_EMBEDDING_REJECTED',
-                'parsed-chunk-v1 records must not carry `embedding`; use manageDatabaseBackup({action: \'import\'}) for restore payloads.',
-                {restorePath: 'manageDatabaseBackup({action: \'import\'})'}
-            );
+            return this.pushSummaryError(summary, {
+                code   : 'KB_PARSED_CHUNK_EMBEDDING_REJECTED',
+                message: 'parsed-chunk-v1 records must not carry `embedding`; use manageDatabaseBackup({action: \'import\'}) for restore payloads.',
+                details: {...details, restorePath: 'manageDatabaseBackup({action: \'import\'})'}
+            }, null);
         }
 
         const validate = await this.getParsedChunkValidator();
 
         if (!validate(record)) {
-            return pushInvalid('KB_PARSED_CHUNK_INVALID', 'Record does not conform to parsed-chunk-v1.', {errors: validate.errors});
+            return this.pushSummaryError(summary, {
+                code   : 'KB_PARSED_CHUNK_INVALID',
+                message: 'Record does not conform to parsed-chunk-v1.',
+                details: {...details, errors: validate.errors}
+            }, null);
         }
 
         const hash = this.createChunkHash(record, tenantContext);

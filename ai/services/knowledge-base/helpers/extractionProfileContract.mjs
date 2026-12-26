@@ -485,11 +485,70 @@ function normalizeHierarchyIdentity(value) {
 }
 
 /**
+ * @summary Synthesizes the canonical RawRepoSource or ParserSource compatibility profile.
+ *
+ * `sourcePaths.RawRepoSource.root` becomes profile territory while the remaining source options stay
+ * descriptor options, translating the live compatibility surface at its consumer without teaching
+ * the profile runner about AiConfig or retaining the raw-file envelope path beside it.
+ *
+ * @param {Object} [options={}]
+ * @returns {Object}
+ */
+export function synthesizeCompatibilityExtractionProfile({sourcePaths = {}, rootKind, parserId, parserVersion} = {}) {
+    const trimmedParserId = typeof parserId === 'string' ? parserId.trim() : '';
+    let   root            = '.',
+          extractorId     = 'RawRepoSource',
+          options         = {};
+
+    if (trimmedParserId) {
+        extractorId = 'ParserSource';
+        options     = {
+            parserId     : trimmedParserId,
+            parserVersion: typeof parserVersion === 'string' && parserVersion.trim() ? parserVersion.trim() : '1.0.0'
+        };
+    } else {
+        const raw = sourcePaths?.RawRepoSource;
+
+        if (typeof raw === 'string') {
+            root = raw.trim() || '.';
+        } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            ({root = '.', ...options} = raw);
+            root = typeof root === 'string' && root.trim() ? root.trim() : '.';
+        }
+
+        if (rootKind !== undefined && !Object.hasOwn(options, 'rootKind')) {
+            options = {rootKind, ...options};
+        }
+    }
+
+    return {
+        profileSchemaVersion: EXTRACTION_PROFILE_SCHEMA_VERSION,
+        routes              : [{territory: {roots: [root], include: ['**/*']}, extractorId, options}],
+        fallback            : {action: 'exclude'}
+    };
+}
+
+/**
+ * @summary Returns the sorted unique extractor ids referenced by a profile's routes and fallback.
+ * @param {Object} profile Normalized extraction profile.
+ * @returns {String[]}
+ */
+export function collectProfileExtractorIds(profile) {
+    const extractorIds = new Set((profile?.routes || []).map(route => route.extractorId));
+
+    if (profile?.fallback?.action === 'extract') {
+        extractorIds.add(profile.fallback.extractorId);
+    }
+
+    return [...extractorIds].sort();
+}
+
+/**
  * @summary Creates the canonical extraction input consumed by the existing materialization digest.
  *
- * This function deliberately does not hash. #262 extends
- * `createTenantRepoMaterializationDigest()`; minting a second digest here would recreate the
- * parallel-authority defect that the epic rejected.
+ * This function deliberately does not hash. Extends `createTenantRepoMaterializationDigest()`;
+ * minting a second digest here would recreate the parallel-authority defect rejected by the
+ * extraction-profile contract.
  *
  * @param {Object} options
  * @param {Object} options.profile
@@ -503,14 +562,7 @@ export function createExtractionProfileMaterializationInput({
     hierarchyIdentity = null
 } = {}) {
     const normalizedProfile = normalizeExtractionProfile(profile, {catalogue});
-    const extractorIds      = new Set(normalizedProfile.routes.map(route => route.extractorId));
-
-    if (normalizedProfile.fallback?.action === 'extract') {
-        extractorIds.add(normalizedProfile.fallback.extractorId);
-    }
-
-    const descriptors = [...extractorIds]
-        .sort()
+    const descriptors       = collectProfileExtractorIds(normalizedProfile)
         .map(extractorId => {
             const descriptor = catalogue.get(extractorId);
 
@@ -564,8 +616,10 @@ export function createExtractionProfileIdentity(options = {}) {
 }
 
 export default {
+    collectProfileExtractorIds,
     createExtractionProfileIdentity,
     createExtractionProfileMaterializationInput,
     normalizeExtractionProfile,
-    serializeExtractionProfileMaterializationInput
+    serializeExtractionProfileMaterializationInput,
+    synthesizeCompatibilityExtractionProfile
 };
