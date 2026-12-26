@@ -18,6 +18,7 @@ import {
     withHeavyMaintenanceLease
 } from '../../daemons/orchestrator/services/HeavyMaintenanceLeaseService.mjs';
 import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
+import {runAsDaemon}   from '../../mcp/server/shared/services/requestContextStorage.mjs';
 
 /**
  * @module ai/scripts/runners/runSandman
@@ -105,7 +106,7 @@ export async function runSandman({
     // scripts. If another owner holds the lease, defer without running the cycle.
     let outcome;
     try {
-        outcome = await withLease(async () => {
+        outcome = await withLease(() => runAsDaemon(async () => {
             output.log('   Waiting for Lifecycle Service to auto-boot orchestrators...');
             await lifecycleService.ready();
             output.log('   Lifecycle Service Ready. Database should be running.');
@@ -124,7 +125,7 @@ export async function runSandman({
                 configuredCadenceMs: AiConfig.orchestrator.intervals.dreamMs,
                 overflowThreshold  : AiConfig.orchestrator.intervals.dreamOverflowThreshold
             });
-        }, {
+        }), {
             leasePath   : resolveHeavyMaintenanceLeasePath({dataDir: AiConfig.orchestrator.dataDir}),
             owner       : 'sandman',
             reason      : 'manual-cli',

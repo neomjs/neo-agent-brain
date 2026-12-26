@@ -891,4 +891,154 @@ test.describe('Tenant-keyed concepts and tenant-gated concept walk (#473)', () =
         expect(daemonSource).not.toMatch(/ConceptService\.defaultConceptsDir\s*=/);
         expect(importSource).not.toMatch(/ConceptService\.defaultConceptsDir\s*=/);
     });
+
+    // ── What a re-key and a second tenant leave behind ──
+
+    /** @summary Runs `run` as one tenant's user, with the concept store of `dir`. */
+    const asTenant = (tenantId, run) => RequestContextService.run({userId: `user-${tenantId}`, tenantId}, run),
+        useStore   = dir => { ConceptService.defaultConceptsDir = dir; const load = ConceptService.loadGraph; ConceptService.loadGraph = () => load.call(ConceptService, path.join(dir, 'nodes.jsonl'), path.join(dir, 'edges.jsonl')); return () => { ConceptService.loadGraph = load } },
+        count      = (table, where = '1 = 1') => GraphService.db.storage.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`).get().n;
+
+    test('after the re-key the graph holds every concept once, with the links it had', async () => {
+        const dir = trackTmp('rekey-graph-'), done = useStore(dir);
+        for (const name of ['nodes.jsonl', 'edges.jsonl']) fs.copyFileSync(path.join(FIXTURE_DIR, name), path.join(dir, name));
+
+        try {
+            await ConceptIngestor.syncConceptsToGraph();
+            const before = count('Nodes', "json_extract(data, '$.label') = 'CONCEPT'");
+            GraphService.upsertGlobalNode({id: 'MESSAGE:one', type: 'MESSAGE', name: 'one'});
+            GraphService.linkNodes('MESSAGE:one', 'multi-threading', 'TAGGED_CONCEPT');
+
+            expect(rekeyConceptStore({conceptsDir: dir, defaultTenant: DEFAULT_CONCEPT_TENANT_ID}).ok).toBe(true);
+            await ConceptIngestor.syncConceptsToGraph();
+
+            expect(count('Nodes', "json_extract(data, '$.label') = 'CONCEPT'")).toBe(before);
+            expect(JSON.stringify(GraphService.getNeighbors({id: buildConceptId({tenantId: DEFAULT_CONCEPT_TENANT_ID, name: 'multi-threading'})}))).toContain('MESSAGE:one')
+        } finally { done() }
+    });
+
+    test('a tag and an id made up in a session land at the core or at the session\'s own tenant', async () => {
+        const {canonicalizeSemanticGraphNodeId, canonicalizeTaggedConceptIds} = await import('../../../../../ai/services/graph/conceptSpineCanonicalization.mjs');
+
+        expect(parseConceptId(canonicalizeTaggedConceptIds(['Golden Path'])[0]).qualified).toBe(true);
+        expect(await asTenant('tenant-a', () => canonicalizeSemanticGraphNodeId({id: 'concept:tenant-b::planted', type: 'CONCEPT', name: 'planted'}))).not.toContain('tenant-b::')
+    });
+
+    test('a tenant that strengthens a link of the core does not take it away from the others', async () => {
+        const [one, two] = ['Core One', 'Core Two'].map(name => { const id = buildConceptId({tenantId: DEFAULT_CONCEPT_TENANT_ID, name}); GraphService.upsertGlobalNode({id, type: 'CONCEPT', name}); return id }),
+            sees         = () => asTenant('tenant-b', () => JSON.stringify(GraphService.getNeighbors({id: one})).includes(two));
+
+        GraphService.linkNodes(one, two, 'RELATES_TO');
+        expect(await sees()).toBe(true);
+        await asTenant('tenant-a', () => GraphService.linkNodes(one, two, 'RELATES_TO'));
+        expect(await sees()).toBe(true);
+        ConceptService.deleteTenantConcepts({tenant: 'tenant-a', graphService: GraphService});
+        expect(await sees()).toBe(true)
+    });
+
+    test('neither another tenant nor a request without a login learns what a tenant keeps private', async () => {
+        const dir = trackTmp('private-'), done = useStore(dir), vault = buildConceptId({tenantId: 'tenant-b', name: 'Beta Vault'});
+        writeConceptStore(dir, [{id: vault, name: 'Beta Vault', tier: 2, description: 'private', tenant: 'tenant-b', origin: 'seed'}], [{source: vault, target: 'ext:acme-takeover-target', type: 'ANALOGOUS_TO', tenant: 'tenant-b'}]);
+
+        try {
+            await ConceptIngestor.syncConceptsToGraph();
+            expect((await asTenant('tenant-a', () => GraphService.searchNodes({query: 'takeover'}))).nodes).toEqual([]);
+            expect((await RequestContextService.run({}, () => GraphService.searchNodes({query: 'Beta Vault'}))).nodes).toEqual([])
+        } finally { done() }
+    });
+
+    test('daemon context reads across tenants while unauthenticated requests see core only, and tenant deletion cleans ext stubs', async () => {
+        const
+            dir   = trackTmp('daemon-scope-'),
+            done  = useStore(dir),
+            core  = buildConceptId({tenantId: DEFAULT_CONCEPT_TENANT_ID, name: 'Core Signal'}),
+            vault = buildConceptId({tenantId: 'tenant-b', name: 'Beta Vault'});
+
+        writeConceptStore(dir, [
+            {id: core,  name: 'Core Signal', tier: 1, description: 'shared core', tenant: DEFAULT_CONCEPT_TENANT_ID, origin: 'seed'},
+            {id: vault, name: 'Beta Vault',  tier: 2, description: 'private b',   tenant: 'tenant-b',                origin: 'seed'}
+        ], [
+            {source: vault, target: 'ext:acme-takeover-target', type: 'ANALOGOUS_TO', tenant: 'tenant-b'}
+        ]);
+
+        try {
+            await ConceptIngestor.syncConceptsToGraph();
+
+            // Unauthenticated request without login sees core only, never tenant-b.
+            expect(RequestContextService.run({}, () => GraphService.searchNodes({query: 'Core Signal'})).nodes.map(n => n.id)).toEqual([core]);
+            expect(RequestContextService.run({}, () => GraphService.searchNodes({query: 'Beta Vault'})).nodes).toEqual([]);
+            expect(RequestContextService.run({}, () => GraphService.searchNodes({query: 'takeover'})).nodes).toEqual([]);
+
+            // Explicit daemon context declares itself a daemon and can inspect across tenants.
+            expect(RequestContextService.runAsDaemon(() => GraphService.searchNodes({query: 'Beta Vault'})).nodes.map(n => n.id)).toEqual([vault]);
+            expect(RequestContextService.runAsDaemon(() => GraphService.searchNodes({query: 'takeover'})).nodes.map(n => n.id)).toEqual(['ext:tenant-b::acme-takeover-target']);
+
+            // Deleting tenant-b also removes its tenant-scoped EXT stub while preserving core.
+            ConceptService.deleteTenantConcepts({tenant: 'tenant-b', graphService: GraphService});
+            expect(RequestContextService.runAsDaemon(() => GraphService.searchNodes({query: 'takeover'})).nodes).toEqual([]);
+            expect(RequestContextService.run({}, () => GraphService.searchNodes({query: 'Core Signal'})).nodes.map(n => n.id)).toEqual([core]);
+        } finally { done() }
+    });
+
+    test('Depth Floor guards: gap handoff, KB FAQ concept lookup, and KB walk file gate never mix core and tenant scopes', async () => {
+        const
+            KBRecorderService = (await import('../../../../../ai/services/knowledge-base/KBRecorderService.mjs')).default,
+            dir               = trackTmp('depth-floor-'),
+            done              = useStore(dir),
+            coreConcept       = buildConceptId({tenantId: DEFAULT_CONCEPT_TENANT_ID, name: 'Shared Core Concept'}),
+            tenantAConcept    = buildConceptId({tenantId: 'tenant-a', name: 'Alpha Custom Base'}),
+            tenantBConcept    = buildConceptId({tenantId: 'tenant-b', name: 'Beta Secret Vault'});
+
+        writeConceptStore(dir, [
+            {id: coreConcept,    name: 'Shared Core Concept', tier: 1, description: 'shared core',    tenant: DEFAULT_CONCEPT_TENANT_ID, origin: 'seed', validated: true},
+            {id: tenantAConcept, name: 'Alpha Custom Base',   tier: 1, description: 'tenant a base',  tenant: 'tenant-a',                origin: 'seed', validated: true},
+            {id: tenantBConcept, name: 'Beta Secret Vault',   tier: 1, description: 'tenant b vault', tenant: 'tenant-b',                origin: 'seed', validated: true}
+        ], [
+            // Tenant A references src/core/Base.mjs without repoSlug; only core (neo-shared) has a KB doc at that path.
+            {source: tenantAConcept, target: 'file:src/core/Base.mjs', type: 'IMPLEMENTED_BY', tenant: 'tenant-a'}
+        ]);
+
+        try {
+            await ConceptIngestor.syncConceptsToGraph();
+
+            // 1. GapInferenceEngine defaults to core-only so private tenant concept names never land in sandman_handoff.md.
+            await GapInferenceEngine.inferConceptGraphGaps();
+            expect(GraphService.db.nodes.get(coreConcept)?.properties?.capabilityGap).toBeTruthy();
+            expect(GraphService.db.nodes.get(tenantBConcept)?.properties?.capabilityGap).toBeUndefined();
+
+            // 2. KBRecorderService FAQ concept lookup defaults to core tenant, excluding private tenant concept IDs.
+            expect(KBRecorderService.resolveRelatedConceptIds('Beta Secret Vault')).toEqual([]);
+            expect(KBRecorderService.resolveRelatedConceptIds('Shared Core Concept')).toEqual([coreConcept]);
+
+            // 3. KB concept walk preserves tenant on `file:tenant-a::src/core/Base.mjs` so core's doc cannot stand in for A's missing file.
+            spy.seed('core-base-doc', {
+                tenantId: DEFAULT_CONCEPT_TENANT_ID,
+                repoSlug: 'neo',
+                source  : 'src/core/Base.mjs',
+                name    : 'Base',
+                type    : 'src',
+                content : 'CORE_NEO_SHARED_BASE_DOC'
+            }, 'CORE_NEO_SHARED_BASE_DOC');
+            spy.setEmptyQuery(true);
+            capturedPrompts = [];
+
+            const askA = await asTenant('tenant-a', () => SearchService.ask({query: 'alpha custom base', conceptWalk: true}));
+            expect(askA.references).toEqual([]);
+            expect(capturedPrompts).toEqual([]);
+
+            // Once tenant-a actually indexes its own copy of src/core/Base.mjs, the walk resolves ONLY tenant-a's doc.
+            spy.seed('tenant-a-base-doc', {
+                tenantId: 'tenant-a',
+                source  : 'src/core/Base.mjs',
+                name    : 'Base',
+                type    : 'src',
+                content : 'TENANT_A_OWN_BASE_DOC'
+            }, 'TENANT_A_OWN_BASE_DOC');
+
+            const askAWithOwn = await asTenant('tenant-a', () => SearchService.ask({query: 'alpha custom base', conceptWalk: true}));
+            expect(askAWithOwn.references.map(r => r.source)).toEqual(['src/core/Base.mjs']);
+            expect(capturedPrompts[0]).toContain('TENANT_A_OWN_BASE_DOC');
+            expect(capturedPrompts[0]).not.toContain('CORE_NEO_SHARED_BASE_DOC');
+        } finally { done() }
+    });
 });

@@ -32,6 +32,12 @@ import {
  */
 export const SUNSET_HANDOVER_TAG = 'sunset-protocol-handover';
 
+/** @summary Matches a tag against a canonical bare slug or its tenant-qualified `concept:<scope>::<slug>` form. */
+const hasConceptTag = (tags, slug) => Boolean(tags?.some(tag => tag === slug || (typeof tag === 'string' && tag.endsWith(`::${slug}`))));
+
+/** @summary Matches a serialized JSON `taggedConcepts` column against a bare or tenant-qualified tag slug. */
+const serializedTagsInclude = (tags, slug) => typeof tags === 'string' && (tags.includes(`"${slug}"`) || tags.includes(`::${slug}"`));
+
 /** @summary A message id without its `MESSAGE:` prefix, so a marker's `inReplyTo` matches in either form. */
 const bareMessageId = id => String(id ?? '').replace(/^MESSAGE:/, '');
 
@@ -114,8 +120,8 @@ export function writerStamp({writerKey, writerTurn} = {}) {
  */
 export function sunsetProperties(db, {from, to, taggedConcepts, serverSessionId, wakeAt: requested, wakeEarly, now}) {
     const own        = from === to,
-          isHandover = own && taggedConcepts.includes(SUNSET_HANDOVER_TAG),
-          session    = serverSessionId && (isHandover || own && taggedConcepts.includes(SUNSET_SUCCESSOR_TAG)) ? {originSessionId: serverSessionId} : {};
+          isHandover = own && hasConceptTag(taggedConcepts, SUNSET_HANDOVER_TAG),
+          session    = serverSessionId && (isHandover || own && hasConceptTag(taggedConcepts, SUNSET_SUCCESSOR_TAG)) ? {originSessionId: serverSessionId} : {};
 
     if (requested === undefined && wakeEarly === undefined) return session;
 
@@ -177,7 +183,7 @@ function receiptReadStart(db, identity, {sinceIso, nowIso}) {
     let start = null;
 
     for (const {recipient, sentAt, wakeAt, tags, state, requestedAt} of own) {
-        if (recipient !== identity || tags?.includes(`"${SUNSET_SUCCESSOR_TAG}"`)) continue;
+        if (recipient !== identity || serializedTagsInclude(tags, SUNSET_SUCCESSOR_TAG)) continue;
 
         start ??= wakeAt && !TERMINAL_ROTATION_STATES.includes(state) ? reachFor(sentAt) : sinceIso;
 
@@ -264,8 +270,8 @@ export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso =
                 AND json_extract(data, '$.properties.to') IN (?, ?)
               ORDER BY json_extract(data, '$.properties.sentAt') DESC, id DESC
           `).all(sinceIso, identity, bare, identity, bare).map(row => ({id: row.id, properties: JSON.parse(row.data).properties || {}})),
-          isMarker   = message => !!message.properties.taggedConcepts?.includes(SUNSET_SUCCESSOR_TAG),
-          isHandover = message => !!message.properties.taggedConcepts?.includes(SUNSET_HANDOVER_TAG),
+          isMarker   = message => hasConceptTag(message.properties.taggedConcepts, SUNSET_SUCCESSOR_TAG),
+          isHandover = message => hasConceptTag(message.properties.taggedConcepts, SUNSET_HANDOVER_TAG),
           notes      = messages.filter(message => !isMarker(message)),
           newest     = notes[0];
 

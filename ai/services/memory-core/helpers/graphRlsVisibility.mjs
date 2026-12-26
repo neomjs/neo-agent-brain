@@ -4,6 +4,7 @@ import {
     extractTenantFromGraphId,
     normalizeTenantId,
     parseConceptId,
+    parseTenantExtNodeId,
     parseTenantFileNodeId
 } from '../../shared/conceptIdentity.mjs';
 
@@ -25,6 +26,23 @@ import {
 const CROSS_TENANT_EDGE_SENTINEL = Symbol('cross-tenant-edge');
 
 /**
+ * @summary Sentinel tenant scope returned by {@link resolveRlsTenantId} ONLY when the active
+ * async stack explicitly declared itself a plane daemon (`RequestContextService.runAsDaemon`).
+ * Requests without a login carry `null` instead and fail closed to core-only visibility.
+ * @type {Symbol}
+ */
+export const DAEMON_TENANT_SCOPE = Symbol('daemon-tenant-scope');
+
+/**
+ * @summary Returns `true` when `rcs` represents an explicitly declared plane daemon context.
+ * @param {Object|null|undefined} rcs The request-bound RequestContextService.
+ * @returns {Boolean}
+ */
+export function isDaemonContext(rcs) {
+    return Boolean(rcs?.isDaemon?.() || rcs?.get?.()?.daemon === true);
+}
+
+/**
  * @summary Resolves the canonical (normalized, no-`@`) RLS userId for the acting request.
  * @param {Object|null|undefined} rcs The request-bound RequestContextService.
  * @returns {String|null} Normalized userId, or null when no identity is bound.
@@ -38,25 +56,40 @@ export function resolveRlsUserId(rcs) {
  * @summary Resolves the active tenant gate for the acting request.
  *
  * Precedence:
- * 1. Explicit server-bound `RequestContextService.getTenantId()` — separates dual-membership
- *    principals who share one `userId` across multiple tenants (AC-3).
- * 2. Active `RequestContextService.getUserId()` — preserves single-tenant-per-user requests that
- *    bind only `{userId}`.
- * 3. Optional caller-supplied `explicitTenantId` ONLY when no request context is bound (an explicit
- *    argument can never widen past a server-bound request context).
+ * 1. Explicit plane daemon context (`RequestContextService.runAsDaemon`): returns an optional
+ *    narrowing `explicitTenantId`, or {@link DAEMON_TENANT_SCOPE} to read across all tenants.
+ * 2. Explicit server-bound `RequestContextService.getTenantId()`: separates dual-membership
+ *    principals who share one `userId` across multiple tenants.
+ * 3. Active `RequestContextService.getUserId()` / `getAgentIdentityNodeId()`: preserves
+ *    single-tenant-per-user requests binding only one principal identity.
+ * 4. Optional caller-supplied `explicitTenantId` ONLY when no request context object is bound.
+ * 5. Absent/unauthenticated request context (`RequestContextService.run({})` or non-daemon caller
+ *    without a login): returns `null`, which {@link isEntityTenantVisible} and
+ *    {@link buildTenantSqlFilter} gate fail-closed to core-only visibility.
  *
  * @param {Object|null|undefined} rcs The request-bound RequestContextService.
  * @param {String|null} [explicitTenantId=null] Optional narrowing or daemon-mode tenant filter.
- * @returns {String|null} Normalized active tenant identifier, or null in unscoped daemon mode.
+ * @returns {String|Symbol|null} Normalized tenant identifier, {@link DAEMON_TENANT_SCOPE}, or `null` (core-only).
  */
 export function resolveRlsTenantId(rcs, explicitTenantId = null) {
+    const explicit = normalizeTenantId(explicitTenantId);
+
+    if (isDaemonContext(rcs)) {
+        return explicit || DAEMON_TENANT_SCOPE;
+    }
+
     const
         contextTenant = normalizeTenantId(rcs?.getTenantId?.()),
-        contextUser   = normalizeTenantId(rcs?.getUserId?.()),
-        explicit      = normalizeTenantId(explicitTenantId);
+        contextUser   = normalizeTenantId(rcs?.getUserId?.() ?? rcs?.getAgentIdentityNodeId?.());
 
     if (contextTenant) return contextTenant;
     if (contextUser)   return contextUser;
+
+    // An active request context with no login (e.g. RequestContextService.run({})) must never
+    // accept a caller-supplied tenantId to widen past core-only visibility.
+    if (rcs?.get?.() !== undefined) {
+        return null;
+    }
 
     return explicit;
 }
@@ -90,7 +123,8 @@ export function stampRequestContextIdentity(properties, rcs) {
         properties.userId = currentUserId;
     }
 
-    if (rawCtxTenantId && properties.tenantId === undefined) {
+    // Never stamp request-scoped tenantId onto global (`userId: null`) nodes or edges.
+    if (rawCtxTenantId && properties.tenantId === undefined && properties.userId !== null) {
         properties.tenantId = normalizeUserId(rawCtxTenantId);
     }
 
@@ -143,16 +177,23 @@ export function extractEntityTenantId(entity) {
 
 /**
  * @summary Evaluates the hard outer tenant boundary for one graph node or edge.
+ *
+ * Only an explicitly declared daemon ({@link DAEMON_TENANT_SCOPE} or `daemon: true`) can read
+ * across non-core tenants. A request without a login (`requesterTenantId == null`) fails closed
+ * to core-only visibility (`sharedTenantId` + untagged rows) and never sees private tenant rows.
+ *
  * @param {Object|null} entity Graph node or edge.
- * @param {String|null} requesterTenantId Active requester tenant, or null in unscoped daemon mode.
+ * @param {String|Symbol|null} requesterTenantId Active requester tenant, {@link DAEMON_TENANT_SCOPE}, or `null` (core-only).
  * @param {Object} [options]
  * @param {String} [options.sharedTenantId=DEFAULT_CONCEPT_TENANT_ID] Shared core corpus tenant.
  * @param {Boolean} [options.includeShared=true] Whether the shared core tenant is visible alongside own tenant.
+ * @param {Boolean} [options.daemon=false] Explicit daemon override permitting cross-tenant reads.
  * @returns {Boolean}
  */
 export function isEntityTenantVisible(entity, requesterTenantId, {
     sharedTenantId = DEFAULT_CONCEPT_TENANT_ID,
-    includeShared  = true
+    includeShared  = true,
+    daemon         = false
 } = {}) {
     if (!entity) return false;
 
@@ -162,9 +203,7 @@ export function isEntityTenantVisible(entity, requesterTenantId, {
         return false;
     }
 
-    const activeTenant = normalizeTenantId(requesterTenantId);
-
-    if (!activeTenant) {
+    if (daemon === true || requesterTenantId === DAEMON_TENANT_SCOPE) {
         return true;
     }
 
@@ -172,7 +211,9 @@ export function isEntityTenantVisible(entity, requesterTenantId, {
         return true;
     }
 
-    if (entityTenant === activeTenant) {
+    const activeTenant = typeof requesterTenantId === 'symbol' ? null : normalizeTenantId(requesterTenantId);
+
+    if (activeTenant && entityTenant === activeTenant) {
         return true;
     }
 
@@ -208,25 +249,37 @@ export function isRlsVisible(entity, requesterUserId, requesterTenantId = null, 
 
 /**
  * @summary Builds the SQL tenant-gate clause and bound parameters for `Nodes` / `Edges` queries.
- * @param {String|null} requesterTenantId Active requester tenant, or null.
+ *
+ * Only an explicitly declared daemon ({@link DAEMON_TENANT_SCOPE} or `daemon: true`) omits the
+ * SQL tenant clause. An unauthenticated request (`requesterTenantId == null`) is restricted at the
+ * SQL layer to untagged rows plus `sharedTenantId` (core-only).
+ *
+ * @param {String|Symbol|null} requesterTenantId Active requester tenant, {@link DAEMON_TENANT_SCOPE}, or `null`.
  * @param {Object} [options]
  * @param {String} [options.sharedTenantId=DEFAULT_CONCEPT_TENANT_ID]
  * @param {Boolean} [options.includeShared=true]
+ * @param {Boolean} [options.daemon=false]
  * @returns {{clause: String, params: Array}}
  */
 export function buildTenantSqlFilter(requesterTenantId, {
     sharedTenantId = DEFAULT_CONCEPT_TENANT_ID,
-    includeShared  = true
+    includeShared  = true,
+    daemon         = false
 } = {}) {
-    const activeTenant = normalizeTenantId(requesterTenantId);
-
-    if (!activeTenant) {
+    if (daemon === true || requesterTenantId === DAEMON_TENANT_SCOPE) {
         return {clause: '', params: []};
     }
 
     const
-        tenantExpr = "COALESCE(json_extract(data, '$.properties.tenantId'), json_extract(data, '$.properties.tenant'))",
-        shared     = includeShared ? normalizeTenantId(sharedTenantId) : null;
+        tenantExpr   = "COALESCE(json_extract(data, '$.properties.tenantId'), json_extract(data, '$.properties.tenant'))",
+        activeTenant = typeof requesterTenantId === 'symbol' ? null : normalizeTenantId(requesterTenantId),
+        shared       = includeShared ? normalizeTenantId(sharedTenantId) : null;
+
+    if (!activeTenant) {
+        return shared
+            ? {clause: `AND (${tenantExpr} IS NULL OR ${tenantExpr} = ?)`, params: [shared]}
+            : {clause: `AND ${tenantExpr} IS NULL`, params: []};
+    }
 
     if (shared && shared !== activeTenant) {
         return {
@@ -277,7 +330,8 @@ export function deleteTenantConceptGraphRows(db, {tenantId, dryRun = false} = {}
                 properties = (node.isRecord ? node.get('properties') : node.properties) || {},
                 propTenant = normalizeTenantId(properties.tenantId ?? properties.tenant),
                 conceptId  = parseConceptId(id),
-                fileId     = parseTenantFileNodeId(id);
+                fileId     = parseTenantFileNodeId(id),
+                extId      = parseTenantExtNodeId(id);
 
             if (label === 'CONCEPT' || conceptId.qualified) {
                 return (propTenant || conceptId.tenant) === normalizedTenant;
@@ -285,6 +339,10 @@ export function deleteTenantConceptGraphRows(db, {tenantId, dryRun = false} = {}
 
             if (label === 'FILE' && (fileId.qualified || properties.isConceptEdgeStub === true)) {
                 return (propTenant || fileId.tenant) === normalizedTenant;
+            }
+
+            if (label === 'EXT' && (extId.qualified || properties.isConceptEdgeStub === true)) {
+                return (propTenant || extId.tenant) === normalizedTenant;
             }
 
             return false;
@@ -296,9 +354,10 @@ export function deleteTenantConceptGraphRows(db, {tenantId, dryRun = false} = {}
         const nodeRows = sqlite.prepare(`
             SELECT id, data
               FROM Nodes
-             WHERE json_extract(data, '$.label') IN ('CONCEPT', 'FILE')
+             WHERE json_extract(data, '$.label') IN ('CONCEPT', 'FILE', 'EXT')
                 OR id LIKE 'concept:%'
                 OR id LIKE 'file:%'
+                OR id LIKE 'ext:%'
         `).all();
 
         for (const row of nodeRows) {

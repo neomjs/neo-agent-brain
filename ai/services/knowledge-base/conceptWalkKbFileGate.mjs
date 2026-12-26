@@ -67,17 +67,24 @@ export function buildKbFileResolveCandidate({findKbDocBySource}) {
             return null
         }
 
-        const {source, repoSlug} = parseKbFileNodeTarget(nodeId);
+        const {source, tenant, repoSlug} = parseKbFileNodeTarget(nodeId);
 
         if (!source) {
             return null
         }
 
+        const scope = (tenant || repoSlug)
+            ? {
+                ...(tenant   ? {tenantId: tenant} : {}),
+                ...(repoSlug ? {repoSlug}         : {})
+            }
+            : null;
+
         let doc = null;
 
         try {
-            doc = repoSlug
-                ? await findKbDocBySource?.(source, {repoSlug})
+            doc = scope
+                ? await findKbDocBySource?.(source, scope)
                 : await findKbDocBySource?.(source)
         } catch {
             return null // fail-closed: a lookup error never surfaces an unverified doc

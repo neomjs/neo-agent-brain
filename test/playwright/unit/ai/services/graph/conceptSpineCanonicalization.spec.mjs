@@ -11,31 +11,53 @@ import {
 } from '../../../../../../ai/services/graph/conceptSpineCanonicalization.mjs';
 
 test.describe('conceptSpineCanonicalization', () => {
-    test('normalizes legacy semantic prefixes to bare lower-kebab ids', () => {
+    test('normalizes legacy semantic prefixes to canonical concept ids and bare keys', () => {
         expect(normalizeConceptKey('CONCEPT:GoldenPath')).toBe('golden-path');
         expect(normalizeConceptKey('CLASS:Neo.ai.services.memory-core.MailboxService')).toBe('neo-ai-services-memory-core-mailbox-service');
         expect(normalizeConceptKey('PROCESS:Dream Pipeline')).toBe('dream-pipeline');
         expect(canonicalizeSemanticGraphNodeId({
             id  : 'CONCEPT:Golden Path Synthesis',
             type: 'CONCEPT'
-        })).toBe('golden-path-synthesis');
+        })).toBe('concept:neo-shared::golden-path-synthesis');
+        expect(canonicalizeSemanticGraphNodeId({
+            id  : 'CLASS:Neo.component.Base',
+            type: 'CLASS'
+        })).toBe('neo-component-base');
         expect(canonicalizeSemanticGraphNodeId({
             id  : 'file:learn/agentos/DreamPipeline.md',
             type: 'FILE'
         })).toBe('file:learn/agentos/DreamPipeline.md');
     });
 
-    test('canonicalizes tagged concept filters while preserving first-seen order', () => {
+    test('canonicalizes tagged concept filters to tenant-qualified ids while preserving first-seen order', () => {
         expect(canonicalizeTaggedConceptIds([
             'CONCEPT:GoldenPath',
             'golden-path',
             'v13.1',
             'ADR-0019'
         ])).toEqual([
-            'golden-path',
-            'v13-1',
-            'adr-0019'
+            'concept:neo-shared::golden-path',
+            'concept:neo-shared::v13-1',
+            'concept:neo-shared::adr-0019'
         ]);
+
+        // Foreign tenant spoofing is re-scoped to the active tenant; core and own-tenant IDs stay intact.
+        expect(canonicalizeSemanticGraphNodeId(
+            {id: 'concept:tenant-b::planted', type: 'CONCEPT', name: 'planted'},
+            {tenantId: 'tenant-a'}
+        )).toBe('concept:tenant-a::planted');
+        expect(canonicalizeSemanticGraphNodeId(
+            {id: 'concept:tenant-b::planted'},
+            {tenantId: 'tenant-a'}
+        )).toBe('concept:tenant-a::planted');
+        expect(canonicalizeSemanticGraphNodeId(
+            {id: 'concept:neo-shared::golden-path', type: 'CONCEPT'},
+            {tenantId: 'tenant-a'}
+        )).toBe('concept:neo-shared::golden-path');
+        expect(canonicalizeSemanticGraphNodeId(
+            {id: 'concept:tenant-a::own-concept', type: 'CONCEPT'},
+            {tenantId: 'tenant-a'}
+        )).toBe('concept:tenant-a::own-concept');
     });
 
     test('falls back to raw semantic ids when canonicalization would empty the key', () => {

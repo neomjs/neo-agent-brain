@@ -691,6 +691,8 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
     });
 
     test('listNodeRecordsByType enumerates visible typed records with optional id prefix (#14404)', async () => {
+        const RequestContextService = (await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
+
         await GraphService.upsertNode({
             id        : 'kb-config:tenant-alpha',
             type      : 'KnowledgeBaseTenantConfig',
@@ -707,10 +709,17 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
             properties: {tenantId: 'tenant-alpha', visibility: 'team'}
         });
 
-        const {records} = GraphService.listNodeRecordsByType({
+        // Unauthenticated requests without login see core-only (neither private tenant config leaks).
+        expect(RequestContextService.run({}, () => GraphService.listNodeRecordsByType({
             type    : 'KnowledgeBaseTenantConfig',
             idPrefix: 'kb-config:'
-        });
+        })).records).toEqual([]);
+
+        // Explicit daemon context enumerates across tenants.
+        const {records} = RequestContextService.runAsDaemon(() => GraphService.listNodeRecordsByType({
+            type    : 'KnowledgeBaseTenantConfig',
+            idPrefix: 'kb-config:'
+        }));
 
         expect(records.map(record => record.id)).toEqual([
             'kb-config:tenant-alpha',
@@ -734,7 +743,7 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
             await GraphService.upsertNode({
                 id        : 'kb-config:tenant-alpha-private',
                 type      : 'KnowledgeBaseTenantConfig',
-                properties: {tenantId: 'tenant-alpha-private', tenantRepos: []}
+                properties: {tenantId: 'tenant-alpha', tenantRepos: []}
             });
 
             GraphService.db.nodes.clearSilent();

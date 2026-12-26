@@ -8,6 +8,7 @@ import { Memory_TextEmbeddingService as TextEmbeddingService } from '../../servi
 import { Memory_GraphService as GraphService }                 from '../../services.mjs';
 import Json                                                    from 'neo.mjs/src/util/Json.mjs';
 import logger                                                  from '../../mcp/server/memory-core/logger.mjs';
+import {isEntityTenantVisible}                                 from '../memory-core/helpers/graphRlsVisibility.mjs';
 import {buildGraphProvider, resolveGraphModelProvider}         from './providerDispatch.mjs';
 import {
     formatGoldenPathCapturedAt as formatGoldenPathTimestamp
@@ -1639,15 +1640,11 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
         let   gapElementsCount = 0;
         let   prunedGaps       = 0;
 
-        let testGaps       = [];
-        let guideGaps      = [];
-        let exampleGaps    = [];
-        let orphanConcepts = [];
-        let reverifyDue    = [];
-        let kbDemandGaps   = [];
+        let testGaps = [], guideGaps = [], exampleGaps = [], orphanConcepts = [], reverifyDue = [], kbDemandGaps = [];
 
         GraphService.db.nodes.items.forEach(node => {
-            if (node.properties?.capabilityGap) {
+            // Plane-wide sandman_handoff.md must never disclose non-core tenant concept names.
+            if (node.properties?.capabilityGap && isEntityTenantVisible(node, null)) {
                 const age = gapNow - (node.properties.lastGapCheck || gapNow);
                 if (age > TTL_MS) {
                     // Stale, prune it!

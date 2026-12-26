@@ -43,6 +43,7 @@ import {
     KB_TENANT_REPO_SYNC_REPO_NOT_CONFIGURED
 } from '../../daemons/orchestrator/services/TenantRepoSyncErrors.mjs';
 import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
+import {runAsDaemon}   from '../../mcp/server/shared/services/requestContextStorage.mjs';
 
 /**
  * @summary Parses manual tenant-repo-sync selectors and scoped replay intent.
@@ -203,16 +204,16 @@ function runTenantRepoSyncWithGlobalLease({
     // seconds past the bound. `withLease` hands the acquisition descriptor to its task, which is the
     // only place this process can learn when its own hold began.
     const invoke = parsed.clearBackoff
-        ? () => clearBackoffImpl({
+        ? () => runAsDaemon(() => clearBackoffImpl({
             onlyRepoSlugs: parsed.repoSlugs.length > 0 ? parsed.repoSlugs : null,
             writeLog
-        })
-        : acquisition => runTaskImpl(buildRunTaskOptions({
+        }))
+        : acquisition => runAsDaemon(() => runTaskImpl(buildRunTaskOptions({
             parsed,
             taskStateService,
             writeLog,
             leaseYieldVoter: createLeaseYieldVoter(acquisition)
-        }));
+        })));
 
     return withLease(
         invoke,

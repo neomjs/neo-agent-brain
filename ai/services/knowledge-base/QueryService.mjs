@@ -6,6 +6,7 @@ import Base                          from 'neo.mjs/src/core/Base.mjs';
 import ChromaManager                 from './ChromaManager.mjs';
 import {describeRetrievalProvenance} from './retrievalProvenance.mjs';
 import RequestContextService         from '../../mcp/server/shared/services/RequestContextService.mjs';
+import {normalizeTenantId}           from '../shared/conceptIdentity.mjs';
 import {withQueryInstruction}        from '../shared/vector/embeddingQueryInstruction.mjs';
 import dotenv                        from 'dotenv';
 import path                          from 'path';
@@ -171,7 +172,7 @@ class QueryService extends Base {
         // principals, else `userId`) — never from a client-supplied parameter (a forged
         // `tenantId` query arg is therefore ignored). No request context (stdio single-tenant
         // / offline daemon) → no tenant filter, byte-equivalent with the legacy behavior.
-        const requesterTenantId           = RequestContextService.getEffectiveTenantId();
+        const requesterTenantId           = this.resolveRequesterTenantScope();
         const queryOptions                = this.createQueryOptions({queryEmbeddingValues, requesterTenantId, type});
         const queryResults                = await Promise.all(queryOptions.map(options => collection.query(options)));
         const sourceScores                = {};
@@ -551,6 +552,31 @@ class QueryService extends Base {
     }
 
     /**
+     * @summary Resolves the server-side read tenant scope for KB queries.
+     *
+     * Authenticated requests return their effective tenant ID (`tenantId` else `userId`). An
+     * active request context without a login (e.g. `RequestContextService.run({})`) fails closed
+     * to core-only (`aiConfig.defaultTenantId`). Explicit daemon contexts or unbound legacy
+     * single-tenant stdio calls return `undefined` (no tenant filter).
+     * @returns {String|undefined}
+     * @protected
+     */
+    resolveRequesterTenantScope() {
+        if (RequestContextService.isDaemon?.()) {
+            return undefined;
+        }
+
+        const effective = RequestContextService.getEffectiveTenantId();
+        if (effective) {
+            return effective;
+        }
+
+        return RequestContextService.get() !== undefined
+            ? aiConfig.defaultTenantId
+            : undefined;
+    }
+
+    /**
      * @summary Creates a Chroma metadata filter without emitting invalid empty objects.
      * @param {Object} options
      * @returns {Object|undefined} Chroma where clause.
@@ -563,7 +589,10 @@ class QueryService extends Base {
         }
 
         if (requesterTenantId) {
-            clauses.push({tenantId: {$in: [requesterTenantId, aiConfig.defaultTenantId]}});
+            const allowedTenants = requesterTenantId === aiConfig.defaultTenantId
+                ? [aiConfig.defaultTenantId]
+                : [requesterTenantId, aiConfig.defaultTenantId];
+            clauses.push({tenantId: {$in: allowedTenants}});
         }
 
         if (clauses.length === 0) {
@@ -577,35 +606,71 @@ class QueryService extends Base {
      * @summary Resolves a single authorized KB document by its `metadata.source` path — the
      * concept-anchored walk's KB analog of a direct memory `get`. Reuses {@link createWhereClause}'s
      * read-side tenant filter (own tenant + `neo-shared`) AND-combined with `{source}` (and optional
-     * `{repoSlug}` when the walked `FILE` node carries a repository scope), so a walk-reached FILE
-     * node can only resolve to a document the requester is already authorized to retrieve — zero new
-     * authorization surface. Reapplies the caller's `type` predicate too (a walk for
-     * `ask({type:'guide'})` must not admit a `src` doc), via the same {@link resolveTypeFilter}
-     * queryDocuments uses. No request context (stdio single-tenant / offline daemon) → tenant-
-     * unfiltered, exactly as {@link queryDocuments}. Returns null when nothing matches (not found, or
-     * filtered out by the tenant/type clause); a Chroma lookup error propagates to the caller's fail-
-     * closed gate ({@link buildKbFileResolveCandidate}), which counts it filteredOut.
+     * `{repoSlug}` / exact `{tenantId}` when the walked `FILE` node carries a tenant/repository
+     * scope), so a walk-reached tenant `FILE` node never falls back to a core document of the same
+     * relative path and can only resolve to a document the requester is already authorized to
+     * retrieve. Reapplies the caller's `type` predicate via {@link resolveTypeFilter}. Returns null
+     * when nothing matches or authorization fails; a Chroma lookup error propagates to
+     * {@link buildKbFileResolveCandidate}, which fails closed.
      * @param {String} source The `metadata.source` path (e.g. `src/vdom/Helper.mjs`).
-     * @param {String} [type='all'] The caller's content-type filter — reapplied at walk hydration so the opt-in never widens the type scope.
-     * @param {Object} [options] Optional repository scope `{repoSlug}`.
+     * @param {String} [type='all'] The caller's content-type filter.
+     * @param {Object} [options] Optional target scope `{tenantId, repoSlug}`.
      * @returns {Promise<{name: String, source: String, score: null, metadata: Object}|null>}
      */
-    async findDocBySource(source, type = 'all', {repoSlug = null} = {}) {
+    async findDocBySource(source, type = 'all', {repoSlug = null, tenantId = null} = {}) {
         if (!source) {
             return null
         }
 
-        const requesterTenantId = RequestContextService.getEffectiveTenantId(),
-              tenantWhere       = this.createWhereClause({requesterTenantId, typeFilter: this.resolveTypeFilter(type)}),
-              clauses           = [
+        const
+            requesterTenantId = this.resolveRequesterTenantScope(),
+            targetTenantId    = normalizeTenantId(tenantId),
+            defaultTenantId   = aiConfig.defaultTenantId,
+            typeFilter        = this.resolveTypeFilter(type);
+
+        // When the walked FILE node names a specific tenant, verify the requester is authorized
+        // for that exact tenant and pin the Chroma lookup strictly to it so a core `neo-shared`
+        // document of the same relative path can never stand in for a tenant's missing file.
+        if (targetTenantId) {
+            if (requesterTenantId && targetTenantId !== requesterTenantId && targetTenantId !== defaultTenantId) {
+                return null
+            }
+
+            const clauses = [
+                ...(typeFilter ? [Array.isArray(typeFilter) ? {type: {$in: typeFilter}} : {type: typeFilter}] : []),
+                {tenantId: targetTenantId},
+                {source},
+                ...(repoSlug ? [{repoSlug}] : [])
+            ];
+
+            const
+                where      = clauses.length === 1 ? clauses[0] : {$and: clauses},
+                collection = await ChromaManager.getKnowledgeBaseCollection(),
+                result     = await collection.get({where, limit: 1, include: ['metadatas']}),
+                metadata   = result?.metadatas?.[0];
+
+            if (!metadata) {
+                return null
+            }
+
+            return {
+                name : source.split('/').pop(),
+                source,
+                score: null,
+                metadata
+            }
+        }
+
+        const tenantWhere = this.createWhereClause({requesterTenantId, typeFilter}),
+              clauses     = [
                   ...(tenantWhere ? [tenantWhere] : []),
                   {source},
                   ...(repoSlug ? [{repoSlug}] : [])
               ],
-              where             = clauses.length === 1 ? clauses[0] : {$and: clauses},
-              collection        = await ChromaManager.getKnowledgeBaseCollection(),
-              result            = await collection.get({where, limit: 1, include: ['metadatas']}),
-              metadata          = result?.metadatas?.[0];
+              where       = clauses.length === 1 ? clauses[0] : {$and: clauses},
+              collection  = await ChromaManager.getKnowledgeBaseCollection(),
+              result      = await collection.get({where, limit: 1, include: ['metadatas']}),
+              metadata    = result?.metadatas?.[0];
 
         if (!metadata) {
             return null // not found, or filtered out by the read-side tenant where-clause

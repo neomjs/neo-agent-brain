@@ -29,6 +29,7 @@ import {isIgnoredRepositoryPath} from './conceptEdgeValidation.mjs';
 
 export const CONCEPT_ID_PREFIX         = 'concept:';
 export const FILE_ID_PREFIX            = 'file:';
+export const EXT_ID_PREFIX             = 'ext:';
 export const DEFAULT_CONCEPT_TENANT_ID = 'neo-shared';
 
 export const CONCEPT_ORIGINS = Object.freeze({
@@ -303,7 +304,75 @@ export function parseTenantFileNodeId(nodeId) {
 }
 
 /**
- * @summary Extracts the owning tenant identifier encoded directly in a tenant-qualified `concept:` or `file:` graph ID.
+ * @summary Builds the runtime SQLite `EXT` stub ID for an external concept analogue (`ext:<slug>`).
+ *
+ * Core-corpus (`neo-shared`) external analogues retain `ext:<slug>` so cross-framework references
+ * remain unified. Non-core tenants receive tenant-qualified `ext:<encodedTenant>::<slug>` IDs so
+ * private external references never collide with core or leak into another tenant's search results.
+ *
+ * @param {Object} options
+ * @param {String|null} [options.tenantId] Owning tenant identifier.
+ * @param {String} options.externalSlug External analogue identifier (with or without leading `ext:`).
+ * @param {String} [options.defaultTenantId=DEFAULT_CONCEPT_TENANT_ID] Shared core tenant identifier.
+ * @returns {String}
+ */
+export function buildTenantExtNodeId({
+    tenantId,
+    externalSlug,
+    defaultTenantId = DEFAULT_CONCEPT_TENANT_ID
+} = {}) {
+    const
+        rawSlug        = typeof externalSlug === 'string' ? externalSlug.trim() : '',
+        strippedSlug   = rawSlug.startsWith(EXT_ID_PREFIX) ? rawSlug.slice(EXT_ID_PREFIX.length).trim() : rawSlug,
+        resolvedTenant = normalizeTenantId(tenantId);
+
+    if (!strippedSlug) {
+        throw new TypeError('conceptIdentity.buildTenantExtNodeId: externalSlug must be a non-empty string.');
+    }
+
+    if (!resolvedTenant || resolvedTenant === defaultTenantId) {
+        return `${EXT_ID_PREFIX}${strippedSlug}`;
+    }
+
+    return `${EXT_ID_PREFIX}${encodeConceptIdSegment(resolvedTenant)}::${strippedSlug}`;
+}
+
+/**
+ * @summary Parses a graph `EXT` node ID into `{qualified, tenant, slug}`.
+ * @param {String} nodeId Graph `EXT` node ID.
+ * @returns {{qualified: Boolean, tenant: String|null, slug: String|null}}
+ */
+export function parseTenantExtNodeId(nodeId) {
+    if (typeof nodeId !== 'string') {
+        return {qualified: false, tenant: null, slug: null};
+    }
+
+    const trimmed = nodeId.trim();
+
+    if (trimmed.startsWith(EXT_ID_PREFIX)) {
+        const body     = trimmed.slice(EXT_ID_PREFIX.length);
+        const sepIndex = body.indexOf('::');
+
+        if (sepIndex > 0) {
+            const
+                encodedTenant = body.slice(0, sepIndex),
+                slug          = body.slice(sepIndex + 2).trim(),
+                tenant        = normalizeTenantId(decodeConceptIdSegment(encodedTenant));
+
+            if (tenant && slug && !encodedTenant.includes(':')) {
+                return {qualified: true, tenant, slug};
+            }
+        }
+
+        const bareSlug = body.trim();
+        return {qualified: false, tenant: null, slug: bareSlug || null};
+    }
+
+    return {qualified: false, tenant: null, slug: trimmed || null};
+}
+
+/**
+ * @summary Extracts the owning tenant identifier encoded directly in a tenant-qualified `concept:`, `file:`, or `ext:` graph ID.
  * @param {*} id Graph node ID.
  * @returns {String|null}
  */
@@ -315,6 +384,9 @@ export function extractTenantFromGraphId(id) {
 
     const file = parseTenantFileNodeId(id);
     if (file.qualified) return file.tenant;
+
+    const ext = parseTenantExtNodeId(id);
+    if (ext.qualified) return ext.tenant;
 
     return null;
 }

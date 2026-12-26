@@ -28,6 +28,28 @@ class DocumentService extends Base {
     }
 
     /**
+     * @summary Resolves the server-side tenant scope for document reads.
+     * Authenticated requests return their tenant ID; an active request context without login
+     * fails closed to core-only (`aiConfig.defaultTenantId`); daemon/unbound calls stay unfiltered.
+     * @returns {String|undefined}
+     * @protected
+     */
+    resolveRequesterTenantScope() {
+        if (RequestContextService.isDaemon?.()) {
+            return undefined;
+        }
+
+        const effective = RequestContextService.getEffectiveTenantId();
+        if (effective) {
+            return effective;
+        }
+
+        return RequestContextService.get() !== undefined
+            ? aiConfig.defaultTenantId
+            : undefined;
+    }
+
+    /**
      * Retrieves a paginated, tenant-scoped list of documents from the knowledge base collection.
      *
      * When a request context is active, results are filtered to the requester's own tenant plus
@@ -52,9 +74,12 @@ class DocumentService extends Base {
         // request context — never a client parameter. No context (stdio single-tenant /
         // offline daemon) → no filter, preserving the unscoped behavior. Mirrors the
         // QueryService.queryDocuments clause (inline per the memory-core MemoryService pattern).
-        const requesterTenantId = RequestContextService.getEffectiveTenantId();
+        const requesterTenantId = this.resolveRequesterTenantScope();
         if (requesterTenantId) {
-            getOptions.where = {tenantId: {$in: [requesterTenantId, aiConfig.defaultTenantId]}};
+            const allowedTenants = requesterTenantId === aiConfig.defaultTenantId
+                ? [aiConfig.defaultTenantId]
+                : [requesterTenantId, aiConfig.defaultTenantId];
+            getOptions.where = {tenantId: {$in: allowedTenants}};
         }
 
         const results = await collection.get(getOptions);
@@ -92,9 +117,12 @@ class DocumentService extends Base {
         // A document owned by another tenant resolves to
         // "not found" — fail-closed, indistinguishable from a genuinely absent id, so the
         // error leaks no cross-tenant existence signal. Mirrors QueryService.queryDocuments.
-        const requesterTenantId = RequestContextService.getEffectiveTenantId();
+        const requesterTenantId = this.resolveRequesterTenantScope();
         if (requesterTenantId) {
-            getOptions.where = {tenantId: {$in: [requesterTenantId, aiConfig.defaultTenantId]}};
+            const allowedTenants = requesterTenantId === aiConfig.defaultTenantId
+                ? [aiConfig.defaultTenantId]
+                : [requesterTenantId, aiConfig.defaultTenantId];
+            getOptions.where = {tenantId: {$in: allowedTenants}};
         }
 
         const result = await collection.get(getOptions);

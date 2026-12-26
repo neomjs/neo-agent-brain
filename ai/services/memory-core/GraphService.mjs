@@ -16,6 +16,7 @@ import {LEGACY_RAW_MEMORY_NODE_LABEL}          from './helpers/rawMemoryGraphIde
 import {toSceneColumns}                        from './helpers/sceneColumns.mjs';
 import {syncCachedEdgeProperties}              from './helpers/syncCachedEdgeProperties.mjs';
 import {
+    DAEMON_TENANT_SCOPE,
     buildTenantSqlFilter,
     deleteTenantConceptGraphRows,
     isRlsVisible,
@@ -953,33 +954,29 @@ class GraphService extends Base {
                                                            AND type = ?`);
             const existing = stmt.get(source, target, relationship);
 
-            // Stamp the canonical normalized isolation key (mirrors the RLS read boundary) — never the @-form node id.
-            const edgeProperties = stampRequestContextIdentity({weight, ...properties}, this.db.storage?.RequestContextService);
-
             if (!existing) {
+                // Stamp the canonical normalized isolation key only on new edge creation; strengthening
+                // an existing edge preserves its existing owner and tenant scope.
                 this.db.addEdge({
                     id        : globalThis.crypto.randomUUID(),
                     source,
                     target,
                     type      : relationship,
-                    properties: edgeProperties
+                    properties: stampRequestContextIdentity({weight, ...properties}, this.db.storage?.RequestContextService)
                 });
             } else {
-                const currentWeight = parseFloat(existing.weight) || 1.0;
-                const newWeight     = Math.min(currentWeight + (weight * 0.1), 5.0);
+                const currentWeight = parseFloat(existing.weight) || 1.0,
+                      newWeight     = Math.min(currentWeight + (weight * 0.1), 5.0),
+                      mergedPatch   = {...properties, weight: newWeight},
+                      row           = this.db.storage.db.prepare(`SELECT data FROM Edges WHERE id = ?`).get(existing.id);
 
-                // Fetch the entire current JSON to merge new properties natively
-                const dataStmt = this.db.storage.db.prepare(`SELECT data FROM Edges WHERE id = ?`);
-                const row      = dataStmt.get(existing.id);
-                if (row && row.data) {
-                    let parsed = JSON.parse(row.data);
-                    parsed.properties = { ...(parsed.properties || {}), ...edgeProperties, weight: newWeight };
-
-                    const updateStmt = this.db.storage.db.prepare(`UPDATE Edges SET data = ? WHERE id = ?`);
-                    updateStmt.run(JSON.stringify(parsed), existing.id);
+                if (row?.data) {
+                    const parsed = JSON.parse(row.data);
+                    parsed.properties = { ...(parsed.properties || {}), ...mergedPatch };
+                    this.db.storage.db.prepare(`UPDATE Edges SET data = ? WHERE id = ?`).run(JSON.stringify(parsed), existing.id);
                 }
 
-                return {id: existing.id, properties: {...edgeProperties, weight: newWeight}};
+                return {id: existing.id, properties: mergedPatch};
             }
         });
         const executeLink = () => {
@@ -1548,7 +1545,7 @@ class GraphService extends Base {
                 maxEdges: Number.isFinite(maxEdges) && maxEdges > 0 ? Math.floor(maxEdges) : 500000
             },
             rls          = resolveRlsContext(this.db?.storage?.RequestContextService),
-            key          = JSON.stringify([rls.userId, rls.tenantId, budget]);
+            key          = JSON.stringify([rls.userId, rls.tenantId === DAEMON_TENANT_SCOPE ? '__daemon__' : rls.tenantId, budget]);
 
         let read = sceneReads.get(key);
 

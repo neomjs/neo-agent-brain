@@ -207,7 +207,15 @@ function matchesFilters(payload, filters = {}) {
         && !filters.inReplyToFilter.includes(payload.isReplyTo)) return false;
 
     if (Array.isArray(filters.taggedConcepts) && filters.taggedConcepts.length > 0) {
-        if (!(payload.taggedConcepts || []).some(c => filters.taggedConcepts.includes(c))) return false;
+        const
+            toSlug = tag => {
+                const raw = String(tag ?? '').trim().toLowerCase(),
+                      sep = raw.lastIndexOf('::');
+                return sep >= 0 ? raw.slice(sep + 2) : raw;
+            },
+            filterSlugs = new Set(filters.taggedConcepts.map(toSlug));
+
+        if (!(payload.taggedConcepts || []).some(c => filters.taggedConcepts.includes(c) || filterSlugs.has(toSlug(c)))) return false;
     }
 
     return true;

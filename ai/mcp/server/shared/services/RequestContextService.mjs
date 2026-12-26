@@ -1,8 +1,8 @@
-import { AsyncLocalStorage }          from 'async_hooks';
-import Base                           from 'neo.mjs/src/core/Base.mjs';
-import {lookupIdentityTrustTier}      from '../../../../graph/agentIdentityTrust.mjs';
-import {normalizeAgentIdentityNodeId} from '../../../../graph/normalizeAgentIdentityNodeId.mjs';
-import {TRUST_TIERS}                  from '../../../../graph/trustTiers.mjs';
+import Base                                                       from 'neo.mjs/src/core/Base.mjs';
+import {isDaemonContextStore, requestContextStorage, runAsDaemon} from './requestContextStorage.mjs';
+import {lookupIdentityTrustTier}                                  from '../../../../graph/agentIdentityTrust.mjs';
+import {normalizeAgentIdentityNodeId}                             from '../../../../graph/normalizeAgentIdentityNodeId.mjs';
+import {TRUST_TIERS}                                              from '../../../../graph/trustTiers.mjs';
 
 /**
  * @summary Sentinel `userId` value tagging records that belong to the shared baseline —
@@ -268,7 +268,7 @@ class RequestContextService extends Base {
      * @member {AsyncLocalStorage}
      * @protected
      */
-    storage = new AsyncLocalStorage()
+    storage = requestContextStorage
 
     /**
      * Runs `callback` with the supplied context scoped to the active async call stack.
@@ -305,6 +305,27 @@ class RequestContextService extends Base {
      */
     run(context, callback) {
         return this.storage.run(context, callback)
+    }
+
+    /**
+     * @summary Runs `callback` inside an explicit plane-daemon context (`{daemon: true, source: 'daemon'}`).
+     *
+     * Background daemons and maintenance pipelines declare themselves explicitly through this seam
+     * so tenant-gated reads distinguish a trusted plane daemon from an unauthenticated request
+     * carrying an empty context (which fails closed to core-only visibility).
+     * @param {Function} callback Synchronous or async daemon work.
+     * @returns {*} Whatever `callback` returns.
+     */
+    runAsDaemon(callback) {
+        return runAsDaemon(callback)
+    }
+
+    /**
+     * @summary Returns `true` only when the active async call stack explicitly declared itself a plane daemon.
+     * @returns {Boolean}
+     */
+    isDaemon() {
+        return isDaemonContextStore()
     }
 
     /**

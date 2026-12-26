@@ -5,6 +5,7 @@ import Base                                                                     
 import {Memory_GraphService as GraphService, Memory_StorageRouter as StorageRouter} from '../../services.mjs';
 import logger                                                                       from '../../mcp/server/memory-core/logger.mjs';
 import {canonicalizeConceptId}                                                      from '../graph/conceptSpineCanonicalization.mjs';
+import {isTenantQualifiedConceptId}                                                 from '../shared/conceptIdentity.mjs';
 import {CORPUS_GRAPH_ORIGIN, qualifyOriginId}                                       from '../graph/corpusProjectionContract.mjs';
 import {isAdrRedirect}                                                              from '../shared/adrRedirect.mjs';
 import {
@@ -588,6 +589,7 @@ class AdrIngestor extends Base {
         if (QUALIFIED_PR_NODE_REX.test(id))    return 'PULL_REQUEST';
         if (QUALIFIED_DISC_NODE_REX.test(id))  return 'DISCUSSION';
         if (SESSION_NODE_REGEX.test(id))       return 'SESSION';
+        if (isTenantQualifiedConceptId(id))    return 'CONCEPT';
         if (/[#/:]/.test(id))                  return null;
 
         return 'CONCEPT';

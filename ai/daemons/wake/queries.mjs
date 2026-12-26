@@ -22,7 +22,8 @@ export function getUnreadSunsetHandovers(db, {sinceIso}) {
           AND (json_extract(data, '$.properties.readAt') IS NULL
                OR json_extract(data, '$.properties.focusItemsReceipt') IS NOT NULL)
           AND json_extract(data, '$.properties.handoverSummaryProcessedAt') IS NULL
-          AND json_extract(data, '$.properties.taggedConcepts') LIKE '%"sunset-protocol-handover"%'
+          AND (json_extract(data, '$.properties.taggedConcepts') LIKE '%"sunset-protocol-handover"%'
+               OR json_extract(data, '$.properties.taggedConcepts') LIKE '%::sunset-protocol-handover"%')
     `);
     const rows           = stmt.all(sinceIso);
     const unreadMessages = [];
@@ -35,8 +36,10 @@ export function getUnreadSunsetHandovers(db, {sinceIso}) {
             continue;
         }
 
-        // Double check to avoid false positives from LIKE
-        if (messageNode.properties && messageNode.properties.taggedConcepts && messageNode.properties.taggedConcepts.includes('sunset-protocol-handover')) {
+        // Double check to avoid false positives from LIKE (accepts both bare and tenant-qualified tag forms)
+        if (Array.isArray(messageNode.properties?.taggedConcepts) && messageNode.properties.taggedConcepts.some(
+            tag => tag === 'sunset-protocol-handover' || (typeof tag === 'string' && tag.endsWith('::sunset-protocol-handover'))
+        )) {
             unreadMessages.push(messageNode);
         }
     }

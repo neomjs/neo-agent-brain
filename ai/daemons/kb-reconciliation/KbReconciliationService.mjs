@@ -2,12 +2,13 @@
 // InstanceManager) lives in `ai/daemons/kb-reconciliation/daemon.mjs`, following the
 // canonical Orchestrator class+wrapper pattern. `Neo.setupClass(KbReconciliationService)`
 // at file bottom uses `globalThis.Neo`, populated by the entry-point bootstrap chain.
-import Base              from 'neo.mjs/src/core/Base.mjs';
-import aiConfig          from '../../mcp/server/memory-core/config.mjs';
-import ChromaManager     from '../../services/knowledge-base/ChromaManager.mjs';
-import KBRecorderService from '../../services/knowledge-base/KBRecorderService.mjs';
-import IngestionService  from '../../services/knowledge-base/IngestionService.mjs';
-import logger            from '../../mcp/server/knowledge-base/logger.mjs';
+import Base                  from 'neo.mjs/src/core/Base.mjs';
+import aiConfig              from '../../mcp/server/memory-core/config.mjs';
+import RequestContextService from '../../mcp/server/shared/services/RequestContextService.mjs';
+import ChromaManager         from '../../services/knowledge-base/ChromaManager.mjs';
+import KBRecorderService     from '../../services/knowledge-base/KBRecorderService.mjs';
+import IngestionService      from '../../services/knowledge-base/IngestionService.mjs';
+import logger                from '../../mcp/server/knowledge-base/logger.mjs';
 import {
     diffTenantChunks,
     diffTenantExtractionIdentity,
@@ -214,44 +215,46 @@ class KbReconciliationService extends Base {
      * @protected
      */
     async reconcileTenant({tenantId, repoSlug, collection, orphanVersionGap, autoTombstone}) {
-        try {
-            const currentVersion  = await this.fetchTenantConfigVersion(tenantId),
-                  rows            = await this.fetchTenantRows(collection, tenantId),
-                  manifestsByRepo = await this.fetchTenantManifests(tenantId),
-                  declaredByRepo  = await this.fetchTenantExtractionIdentities(tenantId),
-                  // Only the nested proof-bound snapshot answers what the completed current profile
-                  // yielded. `pathsAfterPush` remains physical deletion authority in manifestDiff.
-                  extractionSnapshotsByRepo = Object.fromEntries(
-                      Object.entries(manifestsByRepo || {})
-                          .filter(([, manifest]) => manifest?.extractionSnapshot)
-                          .map(([repo, manifest]) => [repo, manifest.extractionSnapshot])
-                  ),
-                  configDiff     = diffTenantChunks({rows, currentVersion, orphanVersionGap}),
-                  manifestDiff   = diffTenantManifest({rows, manifestsByRepo}),
-                  extractionDiff = diffTenantExtractionIdentity({
-                      rows,
-                      tenantId,
-                      declaredByRepo,
-                      extractionSnapshotsByRepo
-                  }),
-                  diff = this.combineDiffs({configDiff, manifestDiff, extractionDiff});
+        return RequestContextService.runAsDaemon(async () => {
+            try {
+                const currentVersion  = await this.fetchTenantConfigVersion(tenantId),
+                      rows            = await this.fetchTenantRows(collection, tenantId),
+                      manifestsByRepo = await this.fetchTenantManifests(tenantId),
+                      declaredByRepo  = await this.fetchTenantExtractionIdentities(tenantId),
+                      // Only the nested proof-bound snapshot answers what the completed current profile
+                      // yielded. `pathsAfterPush` remains physical deletion authority in manifestDiff.
+                      extractionSnapshotsByRepo = Object.fromEntries(
+                          Object.entries(manifestsByRepo || {})
+                              .filter(([, manifest]) => manifest?.extractionSnapshot)
+                              .map(([repo, manifest]) => [repo, manifest.extractionSnapshot])
+                      ),
+                      configDiff     = diffTenantChunks({rows, currentVersion, orphanVersionGap}),
+                      manifestDiff   = diffTenantManifest({rows, manifestsByRepo}),
+                      extractionDiff = diffTenantExtractionIdentity({
+                          rows,
+                          tenantId,
+                          declaredByRepo,
+                          extractionSnapshotsByRepo
+                      }),
+                      diff = this.combineDiffs({configDiff, manifestDiff, extractionDiff});
 
-            if (diff.totalOrphanCount === 0) {
-                return // clean tenant — emit nothing
+                if (diff.totalOrphanCount === 0) {
+                    return // clean tenant — emit nothing
+                }
+
+                let tombstonedCount = 0;
+
+                if (autoTombstone && diff.actionableCount > 0) {
+                    tombstonedCount = await this.tombstoneOrphans(collection, diff.actionableIds)
+                }
+
+                this.recordReconcileMetric({tenantId, repoSlug, diff, currentVersion, autoTombstone, tombstonedCount});
+
+                logger.info(`[KbReconciliationService] tenant ${tenantId}: ${diff.staleCount} config-stale chunk(s), ${diff.manifestOrphanCount} manifest-orphan chunk(s), ${diff.extractionOrphanCount} extraction-currency orphan chunk(s), ${diff.actionableCount} actionable, ${tombstonedCount} tombstoned (autoTombstone=${autoTombstone})`)
+            } catch (err) {
+                logger.error(`[KbReconciliationService] Reconciliation failed for tenant ${tenantId}: ${err.message}`)
             }
-
-            let tombstonedCount = 0;
-
-            if (autoTombstone && diff.actionableCount > 0) {
-                tombstonedCount = await this.tombstoneOrphans(collection, diff.actionableIds)
-            }
-
-            this.recordReconcileMetric({tenantId, repoSlug, diff, currentVersion, autoTombstone, tombstonedCount});
-
-            logger.info(`[KbReconciliationService] tenant ${tenantId}: ${diff.staleCount} config-stale chunk(s), ${diff.manifestOrphanCount} manifest-orphan chunk(s), ${diff.extractionOrphanCount} extraction-currency orphan chunk(s), ${diff.actionableCount} actionable, ${tombstonedCount} tombstoned (autoTombstone=${autoTombstone})`)
-        } catch (err) {
-            logger.error(`[KbReconciliationService] Reconciliation failed for tenant ${tenantId}: ${err.message}`)
-        }
+        })
     }
 
     /**
