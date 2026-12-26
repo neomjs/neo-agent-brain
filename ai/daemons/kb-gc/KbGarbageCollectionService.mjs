@@ -2,21 +2,13 @@
 // InstanceManager) lives in `ai/daemons/kb-gc/daemon.mjs`, following the canonical
 // Orchestrator class+wrapper pattern. `Neo.setupClass(KbGarbageCollectionService)`
 // at file bottom uses `globalThis.Neo`, populated by the entry-point bootstrap chain.
-import Base              from 'neo.mjs/src/core/Base.mjs';
-import aiConfig          from '../../mcp/server/memory-core/config.mjs';
-import ChromaManager     from '../../services/knowledge-base/ChromaManager.mjs';
-import KBRecorderService from '../../services/knowledge-base/KBRecorderService.mjs';
-import logger            from '../../mcp/server/knowledge-base/logger.mjs';
+import BaseKbPollingDaemon, {ROWS_PAGE_SIZE} from '../shared/BaseKbPollingDaemon.mjs';
+import KBRecorderService                     from '../../services/knowledge-base/KBRecorderService.mjs';
+import logger                                from '../../mcp/server/knowledge-base/logger.mjs';
 import {
     formatGcDetail,
     selectExpiredChunks
 } from '../../services/knowledge-base/helpers/kbGarbageCollectionEngine.mjs';
-
-/**
- * @summary Chroma `collection.get` page size for the batched per-tenant rows fetch.
- * @type {Number}
- */
-const ROWS_PAGE_SIZE = 2000;
 
 /**
  * @summary KB garbage-collection daemon — retention-policy chunk expiry.
@@ -49,13 +41,13 @@ const ROWS_PAGE_SIZE = 2000;
  * additive and reuses the documented `where: {tenantId}` Chroma read idiom.
  *
  * @class Neo.ai.daemons.KbGarbageCollectionService
- * @extends Neo.core.Base
+ * @extends Neo.ai.daemons.BaseKbPollingDaemon
  * @singleton
  * @see ai/daemons/kb-gc/daemon.mjs — the entry-point wrapper.
  * @see ai/services/knowledge-base/helpers/kbGarbageCollectionEngine.mjs — the pure retention engine.
  * @see ai/daemons/kb-reconciliation/KbReconciliationService.mjs — the sibling poll-loop daemon precedent.
  */
-class KbGarbageCollectionService extends Base {
+class KbGarbageCollectionService extends BaseKbPollingDaemon {
     static config = {
         /**
          * @member {String} className='Neo.ai.daemons.KbGarbageCollectionService'
@@ -66,91 +58,12 @@ class KbGarbageCollectionService extends Base {
          * @member {Boolean} singleton=true
          * @protected
          */
-        singleton: true,
-        /**
-         * Whether the poll loop is running.
-         * Plain singleton state; no reactive hooks are attached.
-         * @member {Boolean} isPolling=false
-         * @protected
-         */
-        isPolling: false,
-        /**
-         * Active `setTimeout` handle for the next pulse; `null` when not scheduled.
-         * Plain singleton state; no reactive hooks are attached.
-         * @member {Object|null} pollHandle=null
-         * @protected
-         */
-        pollHandle: null,
-        /**
-         * Interval between GC pulses in milliseconds.
-         * Populated from `aiConfig.knowledgeBase.gcIntervalMs` when the daemon starts.
-         * Plain singleton state; no reactive hooks are attached.
-         * @member {Number|null} pollIntervalMs=null
-         * @protected
-         */
-        pollIntervalMs: null
-    }
-
-    /**
-     * @summary Starts the GC poll loop. Idempotent; a no-op while already polling.
-     *
-     * Exits early (without scheduling) when `aiConfig.knowledgeBase.gcEnabled` is false —
-     * the daemon process then has nothing keeping the event loop alive and exits.
-     *
-     * @param {Object}  [options]
-     * @param {Number} [options.pollIntervalMs] Override the configured poll interval.
-     * @returns {Promise<void>}
-     */
-    async start({pollIntervalMs} = {}) {
-        if (this.isPolling) {
-            logger.debug('[KbGarbageCollectionService] Already polling; start() is a no-op.');
-            return;
-        }
-
-        const kbConfig = this.getKbConfig();
-
-        if (!kbConfig.gcEnabled) {
-            logger.info('[KbGarbageCollectionService] GC disabled (aiConfig.knowledgeBase.gcEnabled=false); not starting.');
-            return;
-        }
-
-        this.pollIntervalMs = pollIntervalMs ?? kbConfig.gcIntervalMs;
-
-        await KBRecorderService.ready();
-
-        this.isPolling = true;
-        logger.info(`[KbGarbageCollectionService] Starting KB garbage collection (interval: ${this.pollIntervalMs}ms)`);
-
-        this.scheduleNext()
-    }
-
-    /**
-     * @summary Stops the poll loop. Idempotent. Cancels any pending pulse so a clean
-     * SIGTERM under launchd/systemd does not leave a timer wedging the event loop.
-     * @returns {void}
-     */
-    stop() {
-        if (this.pollHandle) {
-            clearTimeout(this.pollHandle);
-            this.pollHandle = null
-        }
-        this.isPolling = false;
-        logger.info('[KbGarbageCollectionService] Garbage collection stopped.')
-    }
-
-    /**
-     * @summary Schedules the next pulse. Called after each pulse settles so a single
-     * thrown error never breaks the loop.
-     * @returns {void}
-     * @protected
-     */
-    scheduleNext() {
-        if (!this.isPolling) return;
-
-        this.pollHandle = setTimeout(() => this.pulse().catch(err => {
-            logger.error('[KbGarbageCollectionService] Pulse threw uncaught error:', err);
-            this.scheduleNext()
-        }), this.pollIntervalMs)
+        singleton        : true,
+        disabledLabel    : 'GC',
+        enabledConfigKey : 'gcEnabled',
+        intervalConfigKey: 'gcIntervalMs',
+        startLabel       : 'KB garbage collection',
+        stopLabel        : 'Garbage collection'
     }
 
     /**
@@ -159,60 +72,50 @@ class KbGarbageCollectionService extends Base {
      *
      * Two-pass: the per-tenant pass collects each tenant's diff + delete count; the
      * `defrag-recommended` decision (a whole-collection fraction) is then computable, so the
-     * telemetry pass can stamp it onto every tenant's `reconcile`-class detail. Wrapped in
-     * try/catch/finally so a failed cycle is logged and `scheduleNext()` still fires.
+     * telemetry pass can stamp it onto every tenant's `reconcile`-class detail.
      *
      * @returns {Promise<void>}
      * @protected
      */
-    async pulse() {
-        try {
-            const kbConfig   = this.getKbConfig(),
-                  retention  = kbConfig.gcRetention,
-                  autoDelete = kbConfig.gcAutoDelete === true,
-                  defragGate = Number.isFinite(kbConfig.gcDefragThreshold) ? kbConfig.gcDefragThreshold : 0,
-                  tenants    = await this.fetchTenants();
+    async runPulse() {
+        const kbConfig   = this.getKbConfig(),
+              retention  = kbConfig.gcRetention,
+              autoDelete = kbConfig.gcAutoDelete === true,
+              defragGate = Number.isFinite(kbConfig.gcDefragThreshold) ? kbConfig.gcDefragThreshold : 0,
+              tenants    = await this.fetchTenants();
 
-            if (tenants.length === 0) {
-                return // no tenants have ingestion telemetry yet → nothing to collect
-            }
-
-            const collection      = await this.getCollection(),
-                  collectionCount = await this.getCollectionCount(collection),
-                  now             = Date.now(),
-                  results         = [];
-
-            for (const tenant of tenants) {
-                const result = await this.collectTenant({...tenant, collection, retention, autoDelete, now});
-
-                if (result) {
-                    results.push(result)
-                }
-            }
-
-            const totalDeleted      = results.reduce((sum, r) => sum + r.deletedCount, 0),
-                  defragRecommended = defragGate > 0 && collectionCount > 0 &&
-                                      totalDeleted / collectionCount > defragGate;
-
-            for (const result of results) {
-                if (result.diff.expiredCount > 0) {
-                    this.recordGcMetric({...result, retention, autoDelete, defragRecommended})
-                }
-            }
-
-            if (defragRecommended) {
-                logger.warn(`[KbGarbageCollectionService] defrag-recommended — cumulative deletion ${totalDeleted}/${collectionCount} exceeded gcDefragThreshold ${defragGate}; an operator should run \`npm run ai:defrag-kb\``)
-            }
-
-            logger.debug(`[KbGarbageCollectionService] Pulse complete — ${tenants.length} tenant(s), ${totalDeleted} chunk(s) deleted (autoDelete=${autoDelete})`)
-        } catch (err) {
-            // A single-cycle failure must not stop the daemon — log and let `finally`
-            // reschedule. Catching here also keeps `pulse()` from rejecting, so the loop
-            // never double-schedules (the `finally` + `scheduleNext`'s own `.catch`).
-            logger.error('[KbGarbageCollectionService] Pulse failed:', err)
-        } finally {
-            this.scheduleNext()
+        if (tenants.length === 0) {
+            return // no tenants have ingestion telemetry yet → nothing to collect
         }
+
+        const collection      = await this.getCollection(),
+              collectionCount = await this.getCollectionCount(collection),
+              now             = Date.now(),
+              results         = [];
+
+        for (const tenant of tenants) {
+            const result = await this.collectTenant({...tenant, collection, retention, autoDelete, now});
+
+            if (result) {
+                results.push(result)
+            }
+        }
+
+        const totalDeleted      = results.reduce((sum, r) => sum + r.deletedCount, 0),
+              defragRecommended = defragGate > 0 && collectionCount > 0 &&
+                                  totalDeleted / collectionCount > defragGate;
+
+        for (const result of results) {
+            if (result.diff.expiredCount > 0) {
+                this.recordGcMetric({...result, retention, autoDelete, defragRecommended})
+            }
+        }
+
+        if (defragRecommended) {
+            logger.warn(`[KbGarbageCollectionService] defrag-recommended — cumulative deletion ${totalDeleted}/${collectionCount} exceeded gcDefragThreshold ${defragGate}; an operator should run \`npm run ai:defrag-kb\``)
+        }
+
+        logger.debug(`[KbGarbageCollectionService] Pulse complete — ${tenants.length} tenant(s), ${totalDeleted} chunk(s) deleted (autoDelete=${autoDelete})`)
     }
 
     /**
@@ -256,52 +159,6 @@ class KbGarbageCollectionService extends Base {
     }
 
     /**
-     * @summary Test-stubbable seam over `aiConfig.knowledgeBase`.
-     *
-     * Reads the resolved AiConfig Provider subtree directly; missing subtree shape must fail
-     * loud instead of being converted into a disabled garbage-collection daemon.
-     *
-     * @returns {Object}
-     * @protected
-     */
-    getKbConfig() {
-        return aiConfig.knowledgeBase
-    }
-
-    /**
-     * @summary Test-stubbable seam — enumerates the tenants to garbage-collect.
-     *
-     * The substrate-real tenant list is the distinct `tenantId` set of
-     * `KBRecorderService.getTenantIngestionRollup()` (all-time) — every tenant that has ever
-     * ingested. Deduped to one entry per tenant; the first-seen `repoSlug` is the
-     * representative slug for that tenant's telemetry row.
-     *
-     * @returns {Promise<Array<{tenantId: String, repoSlug: String}>>}
-     * @protected
-     */
-    async fetchTenants() {
-        const rollup = KBRecorderService.getTenantIngestionRollup() || [],
-              seen   = new Map();
-
-        for (const row of rollup) {
-            if (row?.tenantId && !seen.has(row.tenantId)) {
-                seen.set(row.tenantId, row.repoSlug || 'neo')
-            }
-        }
-
-        return [...seen].map(([tenantId, repoSlug]) => ({tenantId, repoSlug}))
-    }
-
-    /**
-     * @summary Test-stubbable seam over `ChromaManager.getKnowledgeBaseCollection`.
-     * @returns {Promise<Object>} The Chroma `knowledge-base` collection.
-     * @protected
-     */
-    async getCollection() {
-        return ChromaManager.getKnowledgeBaseCollection()
-    }
-
-    /**
      * @summary Test-stubbable seam — the collection's total chunk count (the
      * `defrag-recommended` fraction denominator).
      * @param {Object} collection The Chroma `knowledge-base` collection.
@@ -313,55 +170,14 @@ class KbGarbageCollectionService extends Base {
     }
 
     /**
-     * @summary Test-stubbable seam — fetches all of a tenant's Chroma rows, batched.
-     *
-     * Mirrors the batched `collection.get({where: {tenantId}})` idiom of
-     * `KnowledgeBaseIngestionService.getTenantRows`; kept local rather than calling that
-     * `@protected` method so garbage collection remains additive to ingestion internals.
-     *
-     * @param {Object} collection The Chroma `knowledge-base` collection.
-     * @param {String} tenantId
-     * @returns {Promise<Array<{id: String, metadata: Object}>>}
-     * @protected
-     */
-    async fetchTenantRows(collection, tenantId) {
-        const rows   = [];
-        let   offset = 0,
-              batch;
-
-        do {
-            batch = await collection.get({
-                include: ['metadatas'],
-                limit  : ROWS_PAGE_SIZE,
-                offset,
-                where  : {tenantId}
-            });
-
-            for (let i = 0; i < (batch.ids?.length || 0); i++) {
-                rows.push({id: batch.ids[i], metadata: batch.metadatas?.[i] || {}})
-            }
-
-            offset += ROWS_PAGE_SIZE
-        } while ((batch.ids?.length || 0) === ROWS_PAGE_SIZE);
-
-        return rows
-    }
-
-    /**
      * @summary Test-stubbable seam — deletes the retention-expired chunk ids from Chroma.
      * @param {Object}        collection The Chroma `knowledge-base` collection.
      * @param {Array<String>} ids        Tenant-scoped retention-expired chunk ids.
      * @returns {Promise<Number>} Count of ids deleted.
      * @protected
      */
-    async deleteChunks(collection, ids) {
-        if (!Array.isArray(ids) || ids.length === 0) {
-            return 0
-        }
-
-        await collection.delete({ids});
-
-        return ids.length
+    deleteChunks(collection, ids) {
+        return this.deleteCollectionIds(collection, ids)
     }
 
     /**

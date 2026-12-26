@@ -10,7 +10,7 @@ import {
 } from '../../services/memory-core/helpers/messageWalStore.mjs';
 import {toChromaRecordSets}                          from '../../services/memory-core/helpers/turnDocumentText.mjs';
 import {classifyRowVector, VECTOR_REJECTION_REASONS} from '../../services/memory-core/helpers/vectorWriteInvariant.mjs';
-import {createDrainDispositionTracker}               from '../shared/drainDisposition.mjs';
+import {startScheduledDrainLoop}                     from '../shared/drainDisposition.mjs';
 import {isProviderTimeoutCode}                       from '../../provider/createTimeoutError.mjs';
 import {runWithProviderActivityContext}              from '../../services/shared/providerActivityLedger.mjs';
 
@@ -331,7 +331,7 @@ export async function embedBatch({
  *   a transient read failure must never destroy possibly-valid rows; the row stays pending for a clean re-verify.
  *
  * A *batch* read-back throw cannot name which id failed, so it routes to a bounded per-record re-read
- * ({@link verifyRecordsPerId}) that isolates the metadata-only signature from a transient error before deciding
+ * that isolates the metadata-only signature from a transient error before deciding
  * delete-vs-retry. Verify is opt-in on a known `expectedDimension`: without one it cannot classify, so it falls
  * back (logged) to the prior add-success⟹embed-success behavior rather than rejecting every row.
  *
@@ -356,81 +356,51 @@ export async function verifyEmbeddedVectors({collection, records, expectedDimens
         return {embedded: [...records], metadataOnly: [], unverifiable: []};
     }
 
-    const ids = records.map(record => record.id);
-    let readBack;
+    const embedded     = [],
+          metadataOnly = [],
+          unverifiable = [];
+
+    const recordOutcome = (record, reason) => {
+        if (reason === null) {
+            embedded.push(record)
+        } else {
+            metadataOnly.push({record, error: new Error(`metadata-only row (${reason}) — auto-embed persisted no valid vector`)})
+        }
+    };
 
     try {
-        readBack = await collection.get({ids, include: ['embeddings']});
+        const readBack      = await collection.get({ids: records.map(record => record.id), include: ['embeddings']}),
+              embeddingById = new Map((readBack?.ids ?? []).map((id, index) => [id, readBack.embeddings?.[index]]));
+
+        for (const record of records) {
+            recordOutcome(record, classifyRowVector({id: record.id, embedding: embeddingById.get(record.id)}, expectedDimension))
+        }
     } catch (batchError) {
         // The batch read-back threw. The content store throws the vector-absent signature (`Error finding id`)
         // precisely for a metadata-only row — but a batch throw cannot name WHICH id, and may also be transient.
         // Fall back to per-id verification so the known metadata-only signature is caught (delete + retry)
         // rather than collapsed into "unverifiable, do not delete".
         log('WARN', `Post-add batch vector verify threw (${batchError.message}) — isolating per record`);
-        return verifyRecordsPerId({collection, records, expectedDimension, log});
-    }
 
-    const embeddingById = new Map();
-    (readBack?.ids ?? []).forEach((id, index) => embeddingById.set(id, readBack.embeddings?.[index]));
+        for (const record of records) {
+            try {
+                const back  = await collection.get({ids: [record.id], include: ['embeddings']}),
+                      index = (back?.ids ?? []).indexOf(record.id);
 
-    const embedded     = [];
-    const metadataOnly = [];
-
-    for (const record of records) {
-        const reason = classifyRowVector({id: record.id, embedding: embeddingById.get(record.id)}, expectedDimension);
-
-        if (reason === null) {
-            embedded.push(record);
-        } else {
-            metadataOnly.push({record, error: new Error(`metadata-only row (${reason}) — auto-embed persisted no valid vector`)});
-        }
-    }
-
-    await deleteMetadataOnlyRows({collection, metadataOnly, log});
-
-    return {embedded, metadataOnly, unverifiable: []};
-}
-
-/**
- * @summary Per-record verify fallback for when the batch read-back throws. Isolates each record with a single-id
- * read: a returned vector is classified by {@link classifyRowVector}; a thrown vector-absent signature
- * ({@link isVectorAbsentError}) is the confirmed metadata-only shape (delete + retry); any other thrown error is
- * genuinely unverifiable (retry, never deleted). Bounded to the exceptional path — the happy path is one batched read.
- * @param {Object} options See {@link verifyEmbeddedVectors}.
- * @returns {Promise<{embedded: Object[], metadataOnly: Array<{record, error}>, unverifiable: Array<{record, error}>}>}
- */
-async function verifyRecordsPerId({collection, records, expectedDimension, log}) {
-    const embedded     = [];
-    const metadataOnly = [];
-    const unverifiable = [];
-
-    for (const record of records) {
-        let reason;
-
-        try {
-            const back  = await collection.get({ids: [record.id], include: ['embeddings']});
-            const index = (back?.ids ?? []).indexOf(record.id);
-
-            reason = classifyRowVector({id: record.id, embedding: index >= 0 ? back.embeddings?.[index] : undefined}, expectedDimension);
-        } catch (perIdError) {
-            if (isVectorAbsentError(perIdError)) {
-                reason = VECTOR_REJECTION_REASONS.missingEmbedding; // the documented metadata-only thrown shape
-            } else {
-                unverifiable.push({record, error: perIdError}); // transient — retry next cycle, never delete
-                continue;
+                recordOutcome(record, classifyRowVector({id: record.id, embedding: index >= 0 ? back.embeddings?.[index] : undefined}, expectedDimension))
+            } catch (perIdError) {
+                if (isVectorAbsentError(perIdError)) {
+                    recordOutcome(record, VECTOR_REJECTION_REASONS.missingEmbedding) // the documented metadata-only thrown shape
+                } else {
+                    unverifiable.push({record, error: perIdError}) // transient — retry next cycle, never delete
+                }
             }
         }
-
-        if (reason === null) {
-            embedded.push(record);
-        } else {
-            metadataOnly.push({record, error: new Error(`metadata-only row (${reason}) — auto-embed persisted no valid vector`)});
-        }
     }
 
     await deleteMetadataOnlyRows({collection, metadataOnly, log});
 
-    return {embedded, metadataOnly, unverifiable};
+    return {embedded, metadataOnly, unverifiable}
 }
 
 /**
@@ -667,73 +637,32 @@ export async function drainWalOnce({
  *     the field the parity pilot consumes to decide a seat's WAL write disposition.
  */
 export function startDrainLoop({getCollection, getConfig, expectedDimension, store = MEMORY_WAL_STORE, log = () => {}, retryState = new Map(), now = Date.now, jobName = 'memory-wal-drain', trackJob = (name, fn) => fn(), pruneCadenceMs = IDLE_PRUNE_CADENCE_MS}) {
-    let stopped     = false;
-    let timer       = null;
     let lastPruneAt = null;
 
-    // The per-cycle summary was computed, logged conditionally, and discarded. Retained now as a
-    // receipt: the parity pilot consumes a plane's drain disposition, and "no cycle has run yet"
-    // must never read as "drained clean".
-    const disposition = createDrainDispositionTracker({now});
-
-    const tick = async () => {
-        const {dir, batchSize, maxRetries, backoffBaseMs, retentionLimit, pollIntervalMs} = getConfig();
-        const pruneDue = lastPruneAt === null || now() - lastPruneAt >= pruneCadenceMs;
-
-        try {
-            const summary = await trackJob(jobName, () =>
-                drainWalOnce({dir, getCollection, shouldPrune: pruneDue, batchSize, maxRetries, backoffBaseMs, retentionLimit, expectedDimension, store, retryState, log, now, onCycleStart: disposition.recordCycleStart})
-            );
+    return startScheduledDrainLoop({
+        errorPrefix      : 'WAL drain cycle',
+        getPollIntervalMs: () => getConfig().pollIntervalMs,
+        log,
+        now,
+        async runTick({disposition}) {
+            const {dir, batchSize, maxRetries, backoffBaseMs, retentionLimit} = getConfig(),
+                  pruneDue = lastPruneAt === null || now() - lastPruneAt >= pruneCadenceMs,
+                  summary  = await trackJob(jobName, () => drainWalOnce({dir, getCollection, shouldPrune: pruneDue, batchSize, maxRetries, backoffBaseMs, retentionLimit, expectedDimension, store, retryState, log, now, onCycleStart: disposition.recordCycleStart}));
 
             if (pruneDue || summary.embedded > 0 || summary.compensated > 0) {
-                lastPruneAt = now();
+                lastPruneAt = now()
             }
 
+            return summary
+        },
+        onSuccess(summary) {
             // Idle cycles stay silent — at a multi-second poll interval, per-cycle no-op lines
             // would dominate the log without adding signal.
-            disposition.recordCycle(summary);
-
             if (summary.pending > 0 || summary.prunedSegments > 0) {
-                log('INFO', `WAL drain cycle: ${JSON.stringify(summary)}`);
+                log('INFO', `WAL drain cycle: ${JSON.stringify(summary)}`)
             }
-        } catch (error) {
-            disposition.recordFailure(error);
-            log('ERROR', `WAL drain cycle failed: ${error.message || error}`);
         }
-
-        if (!stopped) {
-            timer = setTimeout(tick, pollIntervalMs);
-        }
-    };
-
-    // First cycle on the next macrotask: starting the loop must never block the host's boot.
-    timer = setTimeout(tick, 0);
-
-    return {
-        stop() {
-            stopped = true;
-            clearTimeout(timer);
-        },
-
-        /**
-         * @summary The drain receipt for this plane — see `createDrainDispositionTracker`.
-         * @returns {Object}
-         */
-        getDisposition: disposition.getDisposition,
-
-        /**
-         * @summary The work the currently-running cycle selected, before it completes.
-         * @returns {Object|null}
-         */
-        getInProgress: disposition.getInProgress,
-
-        /**
-         * @summary Completed cycles aggregated over a caller-supplied lookback.
-         * @param {Number} sinceTs Lower bound, epoch ms.
-         * @returns {Object}
-         */
-        getWindowSince: disposition.getWindowSince
-    };
+    })
 }
 
 /**

@@ -1,5 +1,5 @@
-import {createDrainDispositionTracker} from '../shared/drainDisposition.mjs';
-import {readPendingMessageWalRecords}  from '../../services/memory-core/helpers/messageWalStore.mjs';
+import {startScheduledDrainLoop}      from '../shared/drainDisposition.mjs';
+import {readPendingMessageWalRecords} from '../../services/memory-core/helpers/messageWalStore.mjs';
 
 /**
  * @module ai/daemons/message/drainCycle
@@ -260,70 +260,39 @@ export async function drainMessageWalOnce({
  *     (`{state, drainedClean, reason, counts, at}` — see {@link createDrainDispositionTracker}).
  */
 export function startMessageDrainLoop({getConfig, getProcessor = () => null, log = () => {}, now = Date.now, afterCycle = null, trackJob = (name, fn) => fn()}) {
-    let stopped        = false,
-        timer          = null,
-        inactiveLogged = false;
+    let inactiveLogged = false;
 
-    // Same receipt as the memory loop: the summary was computed and dropped. `inactive` is carried
-    // as its own state rather than folded into clean-or-dirty — a loop that is deliberately not
-    // draining has not drained cleanly, it simply has not drained.
-    const disposition = createDrainDispositionTracker({now});
+    // Same receipt as the memory loop: `inactive` is carried as its own state rather than folded
+    // into clean-or-dirty — a loop that is deliberately not draining has not drained cleanly.
+    // Expose only `{stop, getDisposition}`: this loop does not call `recordCycleStart()`, so
+    // forwarding `getInProgress` / `getWindowSince` would publish a false-zero handle.
+    const {stop, getDisposition} = startScheduledDrainLoop({
+        errorPrefix      : 'Message WAL drain cycle',
+        getPollIntervalMs: () => getConfig().pollIntervalMs,
+        log,
+        now,
+        runTick: () => {
+            const {dir, batchSize, maxRetries, backoffBaseMs} = getConfig();
 
-    const tick = async () => {
-        const {dir, batchSize, maxRetries, backoffBaseMs, pollIntervalMs} = getConfig();
-
-        const processRecords = getProcessor();
-
-        try {
-            const summary = await trackJob('message-wal-drain', () => drainMessageWalOnce({
-                dir,
-                batchSize,
-                maxRetries,
-                backoffBaseMs,
-                processRecords,
-                log
-            }));
-
-            if (summary.inactive) {
-                if (!inactiveLogged) {
-                    inactiveLogged = true;
-                    log('INFO', 'Message WAL drain inactive: replay processor is not wired; skipping WAL reads until the projection leaf supplies one.');
-                }
-            } else {
-                inactiveLogged = false;
+            return trackJob('message-wal-drain', () => drainMessageWalOnce({
+                dir, batchSize, maxRetries, backoffBaseMs, processRecords: getProcessor(), log
+            }))
+        },
+        async onSuccess(summary) {
+            if (summary.inactive && !inactiveLogged) {
+                log('INFO', 'Message WAL drain inactive: replay processor is not wired; skipping WAL reads until the projection leaf supplies one.');
             }
-
-            disposition.recordCycle(summary);
+            inactiveLogged = Boolean(summary.inactive);
 
             if (summary.drained > 0 || summary.failed > 0) {
-                log('INFO', `Message WAL drain cycle: ${JSON.stringify(summary)}`);
+                log('INFO', `Message WAL drain cycle: ${JSON.stringify(summary)}`)
             }
 
             if (afterCycle && (typeof afterCycle.isDue !== 'function' || afterCycle.isDue())) {
-                await trackJob('message-graph-integrity-repair', () => afterCycle(summary));
+                await trackJob('message-graph-integrity-repair', () => afterCycle(summary))
             }
-        } catch (error) {
-            disposition.recordFailure(error);
-            log('ERROR', `Message WAL drain cycle failed: ${error.message || error}`);
         }
+    });
 
-        if (!stopped) {
-            timer = setTimeout(tick, pollIntervalMs);
-        }
-    };
-
-    timer = setTimeout(tick, 0);
-
-    return {
-        stop() {
-            stopped = true;
-            clearTimeout(timer);
-        },
-
-        /**
-         * @summary The drain receipt for this plane — see `createDrainDispositionTracker`.
-         * @returns {Object}
-         */
-        getDisposition: disposition.getDisposition
-    };
+    return {stop, getDisposition}
 }
