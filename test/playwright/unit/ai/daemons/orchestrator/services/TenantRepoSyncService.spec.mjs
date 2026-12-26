@@ -819,6 +819,7 @@ test.describe('TenantRepoSyncService (#11790)', () => {
                 normalizeMaterializationAttempt: IngestionService.normalizeMaterializationAttempt.bind(IngestionService),
                 normalizeExtractionSnapshotCandidate:
                     IngestionService.normalizeExtractionSnapshotCandidate.bind(IngestionService),
+                pushSummaryError               : IngestionService.pushSummaryError.bind(IngestionService),
                 async getTenantManifest({tenantId, repoSlug}) {
                     return manifests.get(`${tenantId}/${repoSlug}`) || {
                         tenantId, repoSlug, extractionSnapshot: null, materializationReceipt: null
@@ -5443,7 +5444,7 @@ test.describe('TenantRepoSyncService (#11790)', () => {
             const summary = {errors: [], embeddingsGenerated: 0};
 
             await IngestionService.embedChunkGroups.call({
-                createError            : IngestionService.createError.bind(IngestionService),
+                pushSummaryError       : IngestionService.pushSummaryError.bind(IngestionService),
                 updateIngestionProgress: () => {},
                 vectorService          : {
                     async embed() {
@@ -5606,7 +5607,7 @@ test.describe('TenantRepoSyncService (#11790)', () => {
                   logs    = [];
 
             await IngestionService.embedChunkGroups.call({
-                createError            : IngestionService.createError.bind(IngestionService),
+                pushSummaryError       : IngestionService.pushSummaryError.bind(IngestionService),
                 updateIngestionProgress: () => {},
                 vectorService          : {embed},
                 writeTempJsonl         : async () => path.join(

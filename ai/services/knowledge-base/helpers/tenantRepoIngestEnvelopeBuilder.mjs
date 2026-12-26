@@ -102,6 +102,13 @@ export function normalizeExtractionIdentityAndYield(source, normalizePaths = nor
 
 /**
  * @summary Classifies receipt reuse separately from extraction-snapshot advancement.
+ *
+ * A clean yielded retry may borrow matching prior proof so crash/checkpoint recovery remains
+ * idempotent, but may NOT publish a new extraction snapshot because yielded work is incomplete.
+ * Durable-fence-only work is complete only when it did not yield. Keeping both predicates in one
+ * classifier makes that single intentional truth-table difference visible and prevents either
+ * consumer from redefining the other's contract.
+ *
  * @param {Object} summary Ingestion result with `errors` and optional `yielded`.
  * @returns {Object}
  */

@@ -538,6 +538,11 @@ export function isEmbedFailureCode(boundedCode) {
 
 /**
  * @summary Re-validates a graduation receipt carried on an embed failure into four bounded fields.
+ *
+ * Minted by `VectorService`, but carried on a provider-adjacent error object, so it is field-picked
+ * and type-gated rather than trusted or spread; any malformed branch degrades the whole receipt by
+ * omission so a partial receipt never reads as a measured one.
+ *
  * @param {*} candidate Candidate `error.undeliverableGraduation` value.
  * @returns {{chunkId: String, tokenEstimate: Number, attempts: Number, effectiveCeilingMs: Number}|null}
  */
@@ -556,6 +561,11 @@ export function normalizeUndeliverableGraduation(candidate) {
 
 /**
  * @summary Builds the bounded summary error descriptor for a returned `VectorService.embed` failure.
+ *
+ * Classified rather than defaulted (`result.code || 'KB_VECTOR_EMBED_FAILED'`): a provider's own
+ * code is truthy, so a fallback never fires and the durable `^KB_` filter later drops the provider's
+ * vocabulary to `null`.
+ *
  * @param {Object} result Error-bearing result object returned by `VectorService.embed()`.
  * @returns {{code: String, message: *, details: Object, trace?: Object}}
  */
@@ -574,6 +584,12 @@ export function buildReturnedEmbedFailureError(result) {
 
 /**
  * @summary Builds the bounded summary error descriptor for a fenced content-poison or geometry chunk.
+ *
+ * Two fence families share the store but assert DIFFERENT things: a content poison is proven bad
+ * content, while an undeliverable-at-geometry chunk is healthy content the current geometry cannot
+ * deliver. Labeling the second as the first sends an operator to repair a file whose only fault is
+ * the plane's ceiling.
+ *
  * @param {Object} poison Fenced chunk descriptor emitted by `VectorService.embed()`.
  * @returns {{code: String, message: String, details: Object}}
  */
@@ -597,6 +613,17 @@ export function buildPoisonedChunkError(poison) {
 
 /**
  * @summary Builds the bounded summary error descriptor for a thrown `VectorService.embed` failure.
+ *
+ * - `code` is classified rather than defaulted because thrown failures carry a truthy provider code
+ *   (deadline timeout, upstream abort) most often — where `|| 'KB_VECTOR_EMBED_FAILED'` never fires
+ *   and the durable `^KB_` filter drops better-classified failures to an empty receipt.
+ * - `residencyDisposition` separates "re-check the model identifier" from "something took the
+ *   model's slot" (opposite remediations behind one code) and is spread conditionally so an
+ *   unobserved disposition stays absent rather than arriving as a measured `null`.
+ * - `undeliverableGraduation` travels on the original timeout rather than replacing it, and is
+ *   field-picked via {@link normalizeUndeliverableGraduation} — never spread — because the error
+ *   stands next to provider text and copying it wholesale would carry provider text into the summary.
+ *
  * @param {Object} options
  * @returns {{code: String, message: *, details: Object, trace?: Object}}
  */

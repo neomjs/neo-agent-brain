@@ -486,6 +486,11 @@ function normalizeHierarchyIdentity(value) {
 
 /**
  * @summary Synthesizes the canonical RawRepoSource or ParserSource compatibility profile.
+ *
+ * `sourcePaths.RawRepoSource.root` becomes profile territory while the remaining source options stay
+ * descriptor options, translating the live compatibility surface at its consumer without teaching
+ * the profile runner about AiConfig or retaining the raw-file envelope path beside it.
+ *
  * @param {Object} [options={}]
  * @returns {Object}
  */

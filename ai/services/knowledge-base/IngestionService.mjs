@@ -105,9 +105,6 @@ const isPositiveSafeInt  = value => Number.isSafeInteger(value) && value > 0;
 const nonNegativeSafeInt = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const canonicalTenantId  = value => normalizeUserId(value) || value;
 const hasAnyOwnKey       = (obj, keys) => Boolean(obj) && typeof obj === 'object' && keys.some(key => Object.hasOwn(obj, key));
-const recordSummaryError = (service, summary, error) => service?.pushSummaryError
-    ? service.pushSummaryError(summary, error)
-    : summary?.errors.push(service?.createError ? service.createError(error) : IngestionService.prototype.createError(error));
 
 /**
  * @summary Creates an `Error` tagged with a stable `KB_*` error code.
@@ -611,7 +608,7 @@ class IngestionService extends Base {
 
                     if (!counts) {
                         clearSettlement();
-                        recordSummaryError(this, summary, {
+                        this.pushSummaryError(summary, {
                             code   : 'KB_VECTOR_EMBED_SETTLEMENT_INVALID',
                             message: 'VectorService returned a malformed or inconsistent settlement tuple.',
                             details: {
@@ -629,15 +626,18 @@ class IngestionService extends Base {
                 }
 
                 if (result?.error) {
-                    recordSummaryError(this, summary, buildReturnedEmbedFailureError(result));
+                    this.pushSummaryError(summary, buildReturnedEmbedFailureError(result));
                     syncProgress();
                     continue;
                 }
 
-                // A partially-successful embed is NOT a clean run: skipped batches did not land, so
-                // surface them explicitly rather than letting the sweep report complete.
+                // A partially-successful embed is NOT a clean run. `VectorService.embedChunks` now skips a batch
+                // that exhausts its retries while other batches succeed — the alternative, aborting, stranded
+                // every later batch on every future sweep. Skipping keeps the corpus advancing, but the skipped
+                // chunks did not land, so the run must say so: without this, a sync over a corpus with a hole in
+                // it reports as complete and nothing ever revisits the gap.
                 for (const failure of result?.failedBatches || []) {
-                    recordSummaryError(this, summary, {
+                    this.pushSummaryError(summary, {
                         code   : 'KB_EMBED_BATCH_SKIPPED',
                         message: `Embedding batch ${failure.batchIndex} was skipped after exhausting its retries: ${failure.reason}`,
                         details: {repoSlug, batchIndex: failure.batchIndex, chunkIds: failure.chunkIds}
@@ -645,22 +645,28 @@ class IngestionService extends Base {
                 }
 
                 for (const poison of result?.poisonedChunks || []) {
-                    recordSummaryError(this, summary, buildPoisonedChunkError(poison));
+                    this.pushSummaryError(summary, buildPoisonedChunkError(poison));
                 }
 
-                // `result.embedded` or nothing — never `group.length`. Cumulative completion comes
-                // from the validated settlement tuple above, so under-counting is recoverable while
-                // over-counting is never introduced.
+                // `result.embedded` or nothing — never `group.length`. The old fallback credited the
+                // ENTIRE group as landed whenever the field was absent, which is the one direction
+                // this per-call counter must never round: over-crediting makes telemetry claim work
+                // landed when it did not. Cumulative completion now comes from the independently
+                // validated settlement tuple above, so `embeddingsGenerated` remains exactly what
+                // its name promises. Under-counting is recoverable; over-counting is not.
                 summary.embeddingsGenerated += nonNegativeSafeInt(result?.embedded);
                 summary.deleted             += nonNegativeSafeInt(result?.deleted);
 
+                // A slice that stopped early is not a corpus that finished. Sticky across groups:
+                // one yielded group means the run as a whole did not exhaust its work, and a later
+                // complete group must not clear that.
                 if (result?.yielded === true) summary.yielded = true;
 
                 syncProgress({deletedRows: summary.deleted});
             } catch (error) {
                 if (isKbMaintenanceInProgressError(error) || ancestry) throw error;
                 clearSettlement();
-                recordSummaryError(this, summary, buildThrownEmbedFailureError({error, repoSlug}));
+                this.pushSummaryError(summary, buildThrownEmbedFailureError({error, repoSlug}));
                 syncProgress();
             } finally {
                 await fs.remove(tempFile);
@@ -1220,7 +1226,7 @@ class IngestionService extends Base {
         let attempt = this.normalizeMaterializationAttempt(materializationAttempt);
 
         if (materializationAttempt != null && !attempt) {
-            recordSummaryError(this, summary, {
+            this.pushSummaryError(summary, {
                 code   : 'KB_TENANT_MATERIALIZATION_ATTEMPT_INVALID',
                 message: '`materializationAttempt` has an invalid shape.'
             });
@@ -1331,7 +1337,7 @@ class IngestionService extends Base {
         });
 
         if (result?.error) {
-            recordSummaryError(this, summary, {code: result.code, message: result.message});
+            this.pushSummaryError(summary, {code: result.code, message: result.message});
         } else if (result.materializationReceipt || (receipt && receiptReuseCompatible)) {
             // `setTenantManifest` intentionally does not return retained snapshot proof to an
             // incomplete caller. Clean yielded retries are the one narrower exception: the digest
@@ -1380,7 +1386,7 @@ class IngestionService extends Base {
     normalizeManifestSnapshot(options = {}) {
         return normalizeManifestSnapshot({
             ...options,
-            onError: error => recordSummaryError(this, options.summary, error)
+            onError: error => this.pushSummaryError(options.summary, error)
         });
     }
 
