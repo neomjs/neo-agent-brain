@@ -1,4 +1,5 @@
 import path                            from 'node:path';
+import {isDeepStrictEqual}             from 'node:util';
 import {MCP_SERVERS}                   from '../../../src/fleet/contract/mcpServers.mjs';
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR} from './mcpServers.mjs';
 import {supportsTenantMcpTarget}       from '../../../src/fleet/contract/harnessTypes.mjs';
@@ -142,8 +143,22 @@ const HARNESSES_WITHOUT_GITLAB_WORKFLOW = Object.freeze(['kimi-code', 'opencode'
  */
 
 const
-    LOGICAL_INPUT_KEYS       = Object.freeze(['agent', 'mcpMatrix', 'mcpTarget']),
-    LOGICAL_AGENT_KEYS       = Object.freeze(['id', 'harnessType', 'forge', 'model', 'reasoningEffort']),
+    LOGICAL_INPUT_KEYS  = Object.freeze(['agent', 'mcpMatrix', 'mcpTarget']),
+    LOGICAL_AGENT_KEYS  = Object.freeze(['id', 'harnessType', 'forge', 'model', 'reasoningEffort']),
+    LOGICAL_PLAN_KEYS   = Object.freeze(['agent', 'artifactProfile', 'mcpMatrix', 'mcpServers']),
+    LOGICAL_SERVER_KEYS = Object.freeze([
+        'key',
+        'name',
+        'enabled',
+        'target',
+        'transport',
+        'entrypoint',
+        'url',
+        'credentialEnvVar',
+        'runtimeEnv',
+        'requiredRuntimeEnv',
+        'secretEnv'
+    ]),
     MCP_TARGET_KEYS          = Object.freeze(['kind', 'credentialEnvVar', 'resources']),
     MCP_TARGET_RESOURCE_KEYS = Object.freeze(['memory-core', 'knowledge-base']),
     MCP_RESOURCE_KEYS        = Object.freeze(['url']),
@@ -168,6 +183,30 @@ const
         'secret',
         'token'
     ].map(key => key.toLowerCase()));
+
+/**
+ * @summary Throw a `TypeError` with `message` when `condition` is falsy.
+ * @param {*}      condition Guard condition.
+ * @param {String} message   Exact `TypeError` message.
+ * @private
+ */
+function assertType(condition, message) {
+    if (!condition) throw new TypeError(message)
+}
+
+const
+    assertPlan  = (condition, message) => assertType(condition, `createManagedAgentWorkspacePlan: ${message}`),
+    assertApply = (condition, message) => assertType(condition, `applyManagedAgentWorkspacePlan: ${message}`);
+
+/**
+ * @summary Report whether `value` is an array with sequential own index keys.
+ * @param {*} value Candidate value.
+ * @returns {Boolean}
+ * @private
+ */
+function isDenseArray(value) {
+    return Array.isArray(value) && !Object.keys(value).some((key, index) => key !== String(index))
+}
 
 /**
  * @summary Create the deterministic, host-path-free workspace intent consumed by the Fleet host
@@ -237,9 +276,7 @@ function normalizeLogicalAgent(agent) {
     assertLogicalString(agent.id, 'agent.id');
     assertLogicalString(agent.harnessType, 'agent.harnessType');
 
-    if (Object.hasOwn(agent, 'forge') && !REPO_FORGES.includes(agent.forge)) {
-        throw new TypeError(`createManagedAgentWorkspacePlan: 'agent.forge' must be one of ${REPO_FORGES.join(', ')}.`)
-    }
+    assertPlan(!Object.hasOwn(agent, 'forge') || REPO_FORGES.includes(agent.forge), `'agent.forge' must be one of ${REPO_FORGES.join(', ')}.`);
 
     for (const field of ['model', 'reasoningEffort']) {
         Object.hasOwn(agent, field) && assertLogicalString(agent[field], `agent.${field}`)
@@ -264,9 +301,7 @@ function normalizeLogicalMcpMatrix(matrix) {
 
     const result = {};
     for (const key of keys) {
-        if (typeof matrix[key] !== 'boolean') {
-            throw new TypeError(`createManagedAgentWorkspacePlan: 'mcpMatrix.${key}' must be boolean.`)
-        }
+        assertPlan(typeof matrix[key] === 'boolean', `'mcpMatrix.${key}' must be boolean.`);
         result[key] = matrix[key]
     }
 
@@ -278,12 +313,8 @@ function normalizeLogicalMcpTarget(target) {
     if (target === null) return null;
 
     assertExactRecord(target, 'mcpTarget', MCP_TARGET_KEYS);
-    if (target.kind !== 'tenant') {
-        throw new TypeError("createManagedAgentWorkspacePlan: 'mcpTarget.kind' must be 'tenant'.")
-    }
-    if (target.credentialEnvVar !== REMOTE_MCP_CREDENTIAL_ENV_VAR) {
-        throw new TypeError(`createManagedAgentWorkspacePlan: 'mcpTarget.credentialEnvVar' must name '${REMOTE_MCP_CREDENTIAL_ENV_VAR}'.`)
-    }
+    assertPlan(target.kind === 'tenant', "'mcpTarget.kind' must be 'tenant'.");
+    assertPlan(target.credentialEnvVar === REMOTE_MCP_CREDENTIAL_ENV_VAR, `'mcpTarget.credentialEnvVar' must name '${REMOTE_MCP_CREDENTIAL_ENV_VAR}'.`);
     assertExactRecord(target.resources, 'mcpTarget.resources', MCP_TARGET_RESOURCE_KEYS);
 
     const
@@ -304,23 +335,22 @@ function normalizeLogicalMcpTarget(target) {
         try {
             url = new URL(resource.url)
         } catch {
-            throw new TypeError(`createManagedAgentWorkspacePlan: remote MCP resource '${key}' has a malformed URL.`)
+            assertPlan(false, `remote MCP resource '${key}' has a malformed URL.`)
         }
 
         const suffix = suffixes[key];
-        if (!['http:', 'https:'].includes(url.protocol) ||
-            url.username ||
-            url.password ||
-            url.search ||
-            url.hash ||
-            !url.pathname.endsWith(suffix)) {
-            throw new TypeError(`createManagedAgentWorkspacePlan: remote MCP resource '${key}' has a malformed URL.`)
-        }
+        assertPlan(
+            ['http:', 'https:'].includes(url.protocol) &&
+            !url.username &&
+            !url.password &&
+            !url.search &&
+            !url.hash &&
+            url.pathname.endsWith(suffix),
+            `remote MCP resource '${key}' has a malformed URL.`
+        );
 
         const candidateBase = `${url.origin}${url.pathname.slice(0, -suffix.length)}`;
-        if (deploymentBase !== null && deploymentBase !== candidateBase) {
-            throw new TypeError('createManagedAgentWorkspacePlan: remote MCP resources must share one canonical deployment base.')
-        }
+        assertPlan(deploymentBase === null || deploymentBase === candidateBase, 'remote MCP resources must share one canonical deployment base.');
 
         deploymentBase = candidateBase;
         resources[key] = {url: resource.url}
@@ -425,24 +455,16 @@ function assertLogicalHarnessSupported({agent, mcpMatrix, tenant}) {
 /** @private */
 function assertSafeLogicalTree(value, label, ancestors=new WeakSet()) {
     if (typeof value === 'string') {
-        if (isPortableAbsolutePath(value)) {
-            throw new TypeError(`createManagedAgentWorkspacePlan: '${label}' must not contain an absolute host path.`)
-        }
+        assertPlan(!isPortableAbsolutePath(value), `'${label}' must not contain an absolute host path.`);
         return
     }
 
     if (value === null || value === undefined || typeof value !== 'object') return;
 
     const prototype = Object.getPrototypeOf(value);
-    if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null) {
-        throw new TypeError(`createManagedAgentWorkspacePlan: '${label}' must contain plain data only.`)
-    }
-    if (Object.getOwnPropertySymbols(value).length) {
-        throw new TypeError(`createManagedAgentWorkspacePlan: '${label}' must not contain symbol fields.`)
-    }
-    if (ancestors.has(value)) {
-        throw new TypeError(`createManagedAgentWorkspacePlan: '${label}' must not contain a reference cycle.`)
-    }
+    assertPlan(Array.isArray(value) || prototype === Object.prototype || prototype === null, `'${label}' must contain plain data only.`);
+    assertPlan(!Object.getOwnPropertySymbols(value).length, `'${label}' must not contain symbol fields.`);
+    assertPlan(!ancestors.has(value), `'${label}' must not contain a reference cycle.`);
 
     ancestors.add(value);
 
@@ -450,13 +472,8 @@ function assertSafeLogicalTree(value, label, ancestors=new WeakSet()) {
         for (const key of Object.keys(value)) {
             const descriptor = Object.getOwnPropertyDescriptor(value, key);
 
-            if (!descriptor || descriptor.get || descriptor.set) {
-                throw new TypeError(`createManagedAgentWorkspacePlan: '${label}.${key}' must be a data field, not an accessor.`)
-            }
-            if (FORBIDDEN_LOGICAL_FIELDS.has(key.toLowerCase())) {
-                throw new TypeError(`createManagedAgentWorkspacePlan: forbidden logical field '${key}'.`)
-            }
-
+            assertPlan(descriptor && !descriptor.get && !descriptor.set, `'${label}.${key}' must be a data field, not an accessor.`);
+            assertPlan(!FORBIDDEN_LOGICAL_FIELDS.has(key.toLowerCase()), `forbidden logical field '${key}'.`);
             assertSafeLogicalTree(descriptor.value, `${label}.${key}`, ancestors)
         }
     } finally {
@@ -466,27 +483,19 @@ function assertSafeLogicalTree(value, label, ancestors=new WeakSet()) {
 
 /** @private */
 function assertExactRecord(value, label, allowedKeys, requiredKeys=allowedKeys) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new TypeError(`createManagedAgentWorkspacePlan: '${label}' must be an object.`)
-    }
+    assertPlan(Boolean(value) && typeof value === 'object' && !Array.isArray(value), `'${label}' must be an object.`);
 
     const
         unknown = Object.keys(value).find(key => !allowedKeys.includes(key)),
         missing = requiredKeys.find(key => !Object.hasOwn(value, key));
 
-    if (unknown) {
-        throw new TypeError(`createManagedAgentWorkspacePlan: unknown field '${label}.${unknown}'.`)
-    }
-    if (missing) {
-        throw new TypeError(`createManagedAgentWorkspacePlan: missing field '${label}.${missing}'.`)
-    }
+    assertPlan(!unknown, `unknown field '${label}.${unknown}'.`);
+    assertPlan(!missing, `missing field '${label}.${missing}'.`)
 }
 
 /** @private */
 function assertLogicalString(value, label) {
-    if (typeof value !== 'string' || value.length === 0) {
-        throw new TypeError(`createManagedAgentWorkspacePlan: '${label}' must be a non-empty string.`)
-    }
+    assertPlan(typeof value === 'string' && value.length > 0, `'${label}' must be a non-empty string.`)
 }
 
 /** @private */
@@ -500,6 +509,138 @@ function freezeRecursively(value) {
 
     Object.values(value).forEach(freezeRecursively);
     return Object.freeze(value)
+}
+
+/**
+ * @summary Prove that one closed logical plan is internally coherent by re-deriving its canonical
+ * projection from the plan's own agent, MCP-matrix, and tenant-resource inputs. This is a coherence
+ * gate, not a provenance gate: it does not prove that a registry authorized those logical inputs.
+ * A future cross-process plan/apply seam must authenticate that origin independently.
+ * @param {ManagedAgentWorkspacePlan} plan Candidate logical plan.
+ * @returns {ManagedAgentWorkspacePlan} The recursively frozen canonical projection.
+ */
+export function validateManagedAgentWorkspacePlan(plan) {
+    assertSafeLogicalTree(plan, 'plan');
+    assertExactRecord(plan, 'plan', LOGICAL_PLAN_KEYS);
+    assertLogicalString(plan.artifactProfile, 'plan.artifactProfile');
+    assertApply(isDenseArray(plan.mcpServers) && plan.mcpServers.length === MCP_SERVERS.length, 'plan.mcpServers must be a dense canonical array.');
+
+    for (const [index, server] of plan.mcpServers.entries()) {
+        const label = `plan.mcpServers[${index}]`;
+
+        assertExactRecord(server, label, LOGICAL_SERVER_KEYS);
+        for (const field of ['key', 'name']) assertLogicalString(server[field], `${label}.${field}`);
+        assertApply(typeof server.enabled === 'boolean', `'${label}.enabled' must be boolean.`);
+        assertApply(['resident', 'tenant'].includes(server.target), `'${label}.target' is malformed.`);
+        assertApply(['stdio', 'streamable-http'].includes(server.transport), `'${label}.transport' is malformed.`);
+        for (const field of ['entrypoint', 'url', 'credentialEnvVar']) {
+            if (server[field] !== null) assertLogicalString(server[field], `${label}.${field}`)
+        }
+        for (const field of ['runtimeEnv', 'requiredRuntimeEnv', 'secretEnv']) {
+            assertApply(
+                isDenseArray(server[field]) && server[field].every(item => typeof item === 'string' && item.length > 0),
+                `'${label}.${field}' must be a dense string array.`
+            )
+        }
+    }
+
+    const tenantRows = plan.mcpServers.filter(server => server.target === 'tenant');
+    let   mcpTarget  = null;
+
+    if (tenantRows.length) {
+        const
+            memoryCore    = tenantRows.find(server => server.key === 'memory-core'),
+            knowledgeBase = tenantRows.find(server => server.key === 'knowledge-base');
+
+        assertApply(
+            memoryCore && knowledgeBase && memoryCore.credentialEnvVar === knowledgeBase.credentialEnvVar,
+            'tenant plan must bind both canonical resources through one credential slot.'
+        );
+
+        mcpTarget = {
+            kind            : 'tenant',
+            credentialEnvVar: memoryCore.credentialEnvVar,
+            resources       : {
+                'memory-core'   : {url: memoryCore.url},
+                'knowledge-base': {url: knowledgeBase.url}
+            }
+        }
+    }
+
+    const expected = createManagedAgentWorkspacePlan({
+        agent    : plan.agent,
+        mcpMatrix: plan.mcpMatrix,
+        mcpTarget
+    });
+
+    assertApply(isDeepStrictEqual(plan, expected), 'plan does not match the canonical logical projection.');
+
+    return expected
+}
+
+/**
+ * @summary Recognize the former exact invocation without widening any other managed setting.
+ * Retirement trigger: delete once every active seat has recorded `PROJECT_MCP_RECEIPT_FILE` past the pre-receipt rollback horizon.
+ * @param {Object[]} plan Bound current plan.
+ * @returns {Object[]|null}
+ */
+export function previousNodeRuntimePlan(plan) {
+    return plan.some(server => server.environment)
+        ? plan.map(({environment, ...server}) => server)
+        : null
+}
+
+/**
+ * @summary Exact pre-placement slot vocabulary for upgrading only an untouched Fleet projection.
+ * Descriptor history is bounded here; unrelated operator edits remain a divergence.
+ * Retirement trigger: delete once every active seat has recorded `PROJECT_MCP_RECEIPT_FILE` past the pre-receipt rollback horizon.
+ * @param {Object[]} plan Bound current plan.
+ * @returns {Object[]} Prior generated plan.
+ */
+export function previousPlacementPlan(plan) {
+    return plan.map(server => ({
+        ...server,
+        runtimeEnv        : [...(MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS[server.key].legacyRuntimeEnv || MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS[server.key].runtimeEnv)],
+        requiredRuntimeEnv: [...MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS[server.key].requiredRuntimeEnv]
+    }))
+}
+
+/**
+ * @summary Enumerate independent prior vocabularies declared by the fixed server catalog. Each server
+ * keeps its current row or drops only its latest added names, preserving resident placement and all
+ * other bytes. This recognizes mixed generations without accepting an arbitrary edited row.
+ * Retirement trigger: delete once every active seat has recorded `PROJECT_MCP_RECEIPT_FILE` past the pre-receipt rollback horizon.
+ * @param {Object[]} plan Bound current plan.
+ * @returns {Object[][]} Prior generated plans; empty when no server declares an applicable addition.
+ */
+export function previousVocabularyPlans(plan) {
+    const variants = [plan];
+
+    for (const server of plan) {
+        const {previousRuntimeEnv, runtimeEnv} = MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS[server.key];
+        const dropped                          = previousRuntimeEnv ? runtimeEnv.filter(name => !previousRuntimeEnv.includes(name)) : [];
+
+        if (!dropped.some(name => server.runtimeEnv.includes(name))) continue;
+
+        variants.push(...variants.map(candidate => candidate.map(row => row.key === server.key ? {
+            ...row,
+            runtimeEnv        : row.runtimeEnv.filter(name => !dropped.includes(name)),
+            requiredRuntimeEnv: row.requiredRuntimeEnv.filter(name => !dropped.includes(name))
+        } : row)))
+    }
+
+    return variants.slice(1)
+}
+
+/**
+ * @summary Project a bound plan back to its markerless legacy resident `stdio` transport shape.
+ * @param {Object[]} plan Bound current plan.
+ * @returns {Object[]}
+ */
+export function localizePlan(plan) {
+    return plan.map(server => server.target === 'tenant' || server.transport === 'streamable-http'
+        ? {...server, target: 'resident', transport: 'stdio', url: null, credentialEnvVar: null}
+        : {...server})
 }
 
 /**

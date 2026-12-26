@@ -17,7 +17,31 @@ import {parse as parseToml} from 'smol-toml';
  * The seat settings at a Codex config's top level, each with the record field that declares it.
  * @type {Object[]}
  */
-const SEAT_KEYS = [{key: 'model', field: 'model'}, {key: 'model_reasoning_effort', field: 'reasoningEffort'}];
+const
+    SEAT_KEYS                      = [{key: 'model', field: 'model'}, {key: 'model_reasoning_effort', field: 'reasoningEffort'}],
+    NEO_MCP_NAME_PREFIX            = 'neo-mjs-',
+    DEFAULT_TRANSPORT_SERVER_NAMES = Object.freeze([`${NEO_MCP_NAME_PREFIX}memory-core`, `${NEO_MCP_NAME_PREFIX}knowledge-base`]),
+    isNeoMcpName                   = name => name.startsWith(NEO_MCP_NAME_PREFIX),
+    sortRecord                     = record => Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
+
+/** @summary Begin marker for a Fleet-managed remote MCP project trust block in Codex home `config.toml`. */
+export const CODEX_REMOTE_TRUST_BEGIN = '# Fleet-managed remote MCP project trust begin';
+/** @summary End marker for a Fleet-managed remote MCP project trust block in Codex home `config.toml`. */
+export const CODEX_REMOTE_TRUST_END   = '# Fleet-managed remote MCP project trust end';
+/** @summary Current header written above Fleet-managed Neo MCP tables in a Codex project `config.toml`. */
+export const CODEX_PROJECT_HEADER     = '# Fleet-managed Neo MCP tables: executable paths come from the installed canonical checkout; cwd/project paths stay bound to this prepared resident checkout; `enabled = false` marks a server the Fleet switches off, the others follow the seat\'s own switch.';
+/** @summary Former v1 header written while Fleet-managed Codex project tables still carried `enabled = true`. */
+export const CODEX_PROJECT_HEADER_V1  = '# Fleet-managed Neo MCP tables: executable paths come from the installed canonical checkout; cwd/project paths stay bound to this prepared resident checkout; enabled values are the current Brain projection.';
+/** @summary Default Fleet-owned policy seed for a Codex seat's isolated home `config.toml`. */
+export const CODEX_HOME_CONFIG        = [
+    '# Fleet-owned Codex home policy. Authentication material itself is created by Codex login, never by Fleet.',
+    'cli_auth_credentials_store = "file"',
+    'mcp_oauth_credentials_store = "file"',
+    '',
+    '[features]',
+    'memories = true',
+    ''
+].join('\n');
 
 /**
  * @summary Parse a TOML table header without mistaking brackets or `#` inside quoted keys for the
@@ -310,4 +334,261 @@ export function applyCodexSeatSettings(source, seat) {
     }
 
     return next
+}
+
+/**
+ * @summary Render only structurally valid Fleet-owned MCP tables from the resolved plan. Disabled
+ * `streamable-http` rows with no plane target (`url: null`) are omitted rather than written without
+ * a transport (`codex mcp list` rejects tables lacking both `url` and `command`). Project policy
+ * belongs to the resident; convergence preserves existing settings without a runtime-root setup template.
+ * @param {Object[]} plan Bound MCP server plan rows.
+ * @returns {String}
+ */
+export function renderCodexProjectConfig(plan) {
+    return [
+        CODEX_PROJECT_HEADER,
+        plan.filter(server => server.transport !== 'streamable-http' || Boolean(server.url)).map(renderCodexMcpTable).join('\n\n'),
+        ''
+    ].join('\n')
+}
+
+/**
+ * @summary Render one Codex project MCP server table. Only a server the Fleet switches off carries `enabled`.
+ * @param {Object} server Bound MCP server row.
+ * @returns {String}
+ */
+export function renderCodexMcpTable(server) {
+    const transportLines = server.transport === 'streamable-http'
+        ? [
+            `url = ${JSON.stringify(server.url)}`,
+            `bearer_token_env_var = ${JSON.stringify(server.credentialEnvVar)}`
+        ]
+        : [
+            `command = ${JSON.stringify(server.command)}`,
+            `args = ${JSON.stringify(server.args)}`,
+            ...(server.environment ? [`env = { ${Object.entries(server.environment)
+                .map(([key, value]) => `${key} = ${JSON.stringify(value)}`).join(', ')} }`] : []),
+            `env_vars = ${JSON.stringify(server.runtimeEnv)}`
+        ];
+
+    return [
+        `[mcp_servers."${server.name}"]`,
+        ...transportLines,
+        'startup_timeout_sec = 30',
+        'tool_timeout_sec = 120',
+        ...(server.enabled ? [] : ['enabled = false'])
+    ].join('\n')
+}
+
+/**
+ * @summary Extract a Codex MCP server name from one parsed TOML table header.
+ * @param {{array: Boolean, body: String}|null} header
+ * @returns {String|null}
+ */
+export function codexMcpServerName(header) {
+    if (!header || header.array) return null;
+
+    return header.body.match(/^mcp_servers\."([^"]+)"$/)?.[1] ?? null
+}
+
+/**
+ * @summary Project Fleet-owned `mcp_servers."neo-mjs-*"` tables from a Codex project `config.toml`.
+ * @param {String} source Codex project `config.toml` text.
+ * @returns {Object<String, String>}
+ */
+export function projectCodexOwnedProjection(source) {
+    const lines   = source.split(/\r?\n/), result = {};
+    let   current = null, buffer = [];
+
+    const flush = () => {
+        if (current && isNeoMcpName(current)) {
+            result[current] = trimTomlTableSuffix(buffer.map(line => line.trimEnd()).join('\n')).trim()
+        }
+    };
+
+    for (const line of lines) {
+        const header = parseTomlTableHeader(line);
+
+        if (header) {
+            flush();
+            current = codexMcpServerName(header);
+            buffer  = current ? [line] : [];
+            continue
+        }
+        if (current) buffer.push(line)
+    }
+    flush();
+
+    return sortRecord(result)
+}
+
+/**
+ * @summary Project Fleet-owned policy keys (`cli_auth_credentials_store`, `mcp_oauth_credentials_store`,
+ * `features.memories`) from a Codex home `config.toml`.
+ * @param {String} source Codex home `config.toml` text.
+ * @returns {Object<String, String>}
+ */
+export function codexHomeOwnedProjection(source) {
+    const wanted = new Set([
+        'cli_auth_credentials_store',
+        'mcp_oauth_credentials_store',
+        'features.memories'
+    ]), result = {};
+    let table = '';
+
+    for (const rawLine of source.split(/\r?\n/)) {
+        const header = parseTomlTableHeader(rawLine);
+
+        if (header) {
+            table = header.array ? '' : header.body;
+            continue
+        }
+
+        const line = rawLine.replace(/\s+#.*$/, '').trim();
+        if (!line) continue;
+        const entry = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
+        if (!entry) continue;
+        const key = table ? `${table}.${entry[1]}` : entry[1];
+        if (wanted.has(key)) result[key] = entry[2].trim()
+    }
+
+    return sortRecord(result)
+}
+
+/**
+ * @summary Render the marked remote MCP project-trust TOML block for `repoPath`.
+ * @param {String} repoPath Canonical repository path.
+ * @returns {String}
+ */
+export function renderCodexRemoteTrustBlock(repoPath) {
+    return [
+        CODEX_REMOTE_TRUST_BEGIN,
+        `[projects.${JSON.stringify(repoPath)}]`,
+        'trust_level = "trusted"',
+        CODEX_REMOTE_TRUST_END
+    ].join('\n')
+}
+
+/**
+ * @summary Rewrite `enabled` lines inside Fleet-owned `neo-mjs-*` tables in a Codex project `config.toml`
+ * to match `plan`: disabled tables receive `enabled = false`, enabled tables omit `enabled` so the seat's
+ * home switch decides, and the v1 header updates to the current project header.
+ * @param {String}   source Existing Codex project `config.toml` text.
+ * @param {Object[]} plan   Bound MCP plan rows (`name`, `enabled`).
+ * @returns {String}
+ */
+export function rewriteCodexProjectSwitches(source, plan) {
+    const
+        off    = new Set(plan.filter(server => !server.enabled).map(server => server.name)),
+        output = [];
+    let table = null, lastContent = -1;
+
+    const close = () => {
+        if (table && off.has(table)) output.splice(lastContent + 1, 0, 'enabled = false')
+    };
+
+    for (const line of source.replace(CODEX_PROJECT_HEADER_V1, CODEX_PROJECT_HEADER).split('\n')) {
+        const header = parseTomlTableHeader(line);
+
+        if (header) {
+            const name = codexMcpServerName(header);
+
+            close();
+            table       = name && isNeoMcpName(name) ? name : null;
+            output.push(line);
+            lastContent = output.length - 1;
+            continue
+        }
+
+        if (table && /^\s*enabled\s*=\s*(?:true|false)\s*(?:#.*)?\r?$/.test(line)) continue;
+
+        output.push(line);
+
+        if (table && line.trim() && !line.trim().startsWith('#')) lastContent = output.length - 1
+    }
+
+    close();
+
+    return output.join('\n')
+}
+
+/**
+ * @summary Replace each named managed table with its desired one. A table only one side has moves with the
+ * server's carrier or retires when a disabled `streamable-http` server has no plane target (omitted so
+ * `codex mcp list` stays valid). The caller's recognised projection vouched for the transition.
+ * @param {String}   existing Existing Codex project `config.toml` text.
+ * @param {String}   desired  Desired Codex project `config.toml` text.
+ * @param {String[]} [names]  Managed server names to reconcile.
+ * @returns {String}
+ */
+export function mergeCodexTransport(existing, desired, names = DEFAULT_TRANSPORT_SERVER_NAMES) {
+    let   output       = existing;
+    const added        = [];
+    const replacements = names.flatMap(name => {
+        const
+            current = findTomlMcpTable(existing, name),
+            target  = findTomlMcpTable(desired, name);
+
+        if (!current && !target) return [];
+        if (!current) {
+            added.push(target.value);
+            return []
+        }
+
+        if (target) return [{start: current.start, end: current.end, value: target.value}];
+
+        const after = existing.slice(current.end).startsWith('\n\n') ? 2 : existing.slice(current.end).startsWith('\n') ? 1 : 0;
+        const start = !after && existing.slice(Math.max(0, current.start - 2), current.start) === '\n\n' ? current.start - 1 : current.start;
+
+        return [{start, end: current.end + after, value: ''}]
+    }).sort((a, b) => b.start - a.start);
+
+    for (const replacement of replacements) {
+        output = output.slice(0, replacement.start) + replacement.value + output.slice(replacement.end)
+    }
+
+    return added.length ? output.replace(/\s*$/, '\n\n') + added.join('\n\n') + '\n' : output
+}
+
+/**
+ * @summary Exclude resident separator whitespace and comment lines from an owned TOML table.
+ * @param {String} source Raw TOML table slice.
+ * @returns {String}
+ */
+export function trimTomlTableSuffix(source) {
+    return source.replace(/(?:\r?\n[ \t]*(?:#[^\r\n]*)?)*[ \t]*$/, '')
+}
+
+/**
+ * @summary Locate one `[mcp_servers."<name>"]` table span in a TOML document, trimming resident trailing comments.
+ * @param {String} source TOML document text.
+ * @param {String} name   MCP server name inside quotes.
+ * @returns {{start: Number, end: Number, value: String}|null}
+ */
+export function findTomlMcpTable(source, name) {
+    let start = null, boundary = source.length, lineStart = 0;
+
+    while (lineStart < source.length) {
+        const
+            lineEnd = source.indexOf('\n', lineStart),
+            line    = source.slice(lineStart, lineEnd === -1 ? source.length : lineEnd),
+            header  = parseTomlTableHeader(line);
+
+        if (start === null) {
+            if (codexMcpServerName(header) === name) start = lineStart
+        } else if (header) {
+            boundary = lineStart;
+            break
+        }
+
+        if (lineEnd === -1) break;
+
+        lineStart = lineEnd + 1
+    }
+
+    if (start === null) return null;
+
+    const value = trimTomlTableSuffix(source.slice(start, boundary));
+
+    return {start, end: start + value.length, value}
 }
