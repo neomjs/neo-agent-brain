@@ -134,6 +134,11 @@ const
             deadlineSpellings: ['new AbortController()'],
             role             : 'Long-lived SSE stream consumer connection lifecycle.'
         },
+        'services/fleet/gitlabLaneReader.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['AbortSignal.timeout()'],
+            role             : 'GitLab GraphQL and REST issue-lane query reader for Fleet Manager.'
+        },
         'services/fleet/opencodeWakeEnvelopePlugin.mjs': {
             probeSurface     : true,
             deadlineSpellings: ['new AbortController()'],
@@ -1212,7 +1217,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(31);
+        expect(liveModules.length).toBe(32);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];

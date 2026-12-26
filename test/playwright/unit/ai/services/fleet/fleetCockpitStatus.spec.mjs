@@ -793,7 +793,7 @@ test.describe('fleetCockpitStatus - Body-side cockpit DTO contract', () => {
             ]);
         });
 
-        test('a GitLab seat reads its forge lane source not-wired and no GitHub forge fact; an A2A claim still fills its line (AC-1c)', () => {
+        test('without a GitLab lane read held, a GitLab seat reads its forge lane source not-wired and no GitHub forge fact; an A2A claim still fills its line', () => {
             const gitlab   = {forge: 'gitlab', forgeHost: 'https://gitlab.example.com'},
                   snapshot = createFleetCockpitStatus({
                       agents    : [{id: 'lab', githubUsername: 'neo-lab', ...gitlab}, {id: 'lab-a2a', githubUsername: 'neo-lab-two', ...gitlab}],
@@ -806,9 +806,70 @@ test.describe('fleetCockpitStatus - Body-side cockpit DTO contract', () => {
 
             expect(snapshot.rows.map(row => row.laneLine)).toEqual([null, '[lane-claim] over A2A']);
             expect(snapshot.rows[0].sources.forgeLane).toEqual({
-                source: FLEET_COCKPIT_SOURCES.commentLane, state: 'not-wired', confidence: 'none', reason: 'no GitLab lane reader yet'
+                source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, state: 'not-wired', confidence: 'none', reason: 'no GitLab lane read held in this process yet'
             });
             expect(snapshot.rows[1].sources.lane.state).toBe('wired');
+        });
+
+        test('a GitLab seat reads its wired GitLab lane facts scoped to its forgeHost and folds newest-wins with A2A (#1047 AC-1, AC-2)', () => {
+            const at         = minutes => new Date(Date.parse('2026-10-15T09:00:00.000Z') + minutes * 60000).toISOString(),
+                  hostA      = 'https://gitlab.internal.example',
+                  hostB      = 'https://gitlab.other.example',
+                  gitlabCap  = {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, state: 'wired', confidence: 'observed', reason: null, capturedAt},
+                  gitlabFact = (agentId, occurredAt, issue, title, forgeHost = hostA) => ({
+                      agentId, forge: 'gitlab', forgeHost, issue, line: `${issue} ${title}`, occurredAt
+                  }),
+                  snapshot   = createFleetCockpitStatus({
+                      agents: [
+                          {id: 'lab-note',     githubUsername: 'lab-note',     forge: 'gitlab', forgeHost: hostA},
+                          {id: 'lab-a2a',      githubUsername: 'lab-a2a',      forge: 'gitlab', forgeHost: hostA},
+                          {id: 'lab-assigned', githubUsername: 'lab-assigned', forge: 'gitlab', forgeHost: hostA},
+                          {id: 'lab-other',    githubUsername: 'lab-assigned', forge: 'gitlab', forgeHost: hostB},
+                          {id: 'lab-degraded', githubUsername: 'lab-degraded', forge: 'gitlab', forgeHost: hostA},
+                          {id: 'gh-peer',      githubUsername: 'lab-note'}
+                      ],
+                      laneStatus: {
+                          ...lanes({
+                              entries: [
+                                  entry('lab-note', at(1), '[lane-claim] older A2A'),
+                                  entry('lab-a2a',  at(3), '[lane-claim] newer A2A')
+                              ]
+                          }),
+                          gitlab: {
+                              capability : gitlabCap,
+                              claims     : [
+                                  gitlabFact('lab-note', at(2), 'acme/app#11', 'GitLab note wins'),
+                                  gitlabFact('lab-a2a',  at(1), 'acme/app#12', 'Older GitLab note')
+                              ],
+                              assignments: [
+                                  gitlabFact('lab-assigned', at(4), 'acme/app#13', 'Assigned GitLab lane')
+                              ],
+                              seats: {
+                                  'lab-note'    : gitlabCap,
+                                  'lab-a2a'     : gitlabCap,
+                                  'lab-assigned': gitlabCap,
+                                  'lab-other'   : gitlabCap,
+                                  'lab-degraded': {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, state: 'degraded', confidence: 'none', reason: 'no GitLab PAT stored for this seat', capturedAt}
+                              }
+                          }
+                      }
+                  });
+
+            expect(snapshot.rows.map(row => [row.id, row.laneLine, row.laneClaimedAt, row.laneSource, row.sources.forgeLane.state])).toEqual([
+                ['lab-note',     'acme/app#11 GitLab note wins',     at(2), {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, confidence: 'observed'}, 'wired'],
+                ['lab-a2a',      '[lane-claim] newer A2A',           at(3), {source: FLEET_COCKPIT_SOURCES.a2a,               confidence: 'observed'}, 'wired'],
+                ['lab-assigned', 'acme/app#13 Assigned GitLab lane', null,  {source: FLEET_COCKPIT_SOURCES.gitlabIssue,       confidence: 'inferred'}, 'wired'],
+                ['lab-other',    null,                               null,  null,                                                                      'wired'],
+                ['lab-degraded', null,                               null,  null,                                                                      'degraded'],
+                ['gh-peer',      '[lane-claim] older A2A',           at(1), {source: FLEET_COCKPIT_SOURCES.a2a,               confidence: 'observed'}, 'wired']
+            ]);
+            expect(snapshot.rows[0].sources.forgeLane).toEqual({
+                source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, state: 'wired', confidence: 'observed', reason: null
+            });
+            expect(snapshot.rows[4].sources.forgeLane).toEqual({
+                source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, state: 'degraded', confidence: 'none', reason: 'no GitLab PAT stored for this seat'
+            });
+            expect(snapshot.rows[5].sources.forgeLane.source).toBe(FLEET_COCKPIT_SOURCES.commentLane);
         });
 
         test('broadcasts and forge facts reach the card through the real adapters and wiring: kept past the page, ended by a release (AC-1, AC-3)', async () => {

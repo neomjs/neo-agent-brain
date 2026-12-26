@@ -80,6 +80,7 @@ function makeReadA2ASnapshot(listMessages) {
  *     caller's use site. Absent → the PR/lane slot emits no pr-activity events (honest-empty).
  * @param {Function} [options.readPrLane] A PR/lane slot reader in place of a local tree (plane mode:
  *     `planePrLaneActivityReader`); with one, no content root is read.
+ * @param {Function} [options.readGitLabLanes] Optional GitLab forge lane reader (`createGitLabLaneReader`).
  * @param {Object|Function} [options.openWorkProducer] The open-work producer (`{getState}`), or a function
  *     answering it at read time. With one, the slot's pull-request events are the producer's transitions
  *     for every repository (`withProducerPrLane`); the tree or plane reader keeps the issue, lane-claim
@@ -101,6 +102,7 @@ export function wireFleetActivityReadSource({
     graphService,
     pullsDir,
     readPrLane,
+    readGitLabLanes = null,
     openWorkProducer = null,
     readWakeRoutes,
     resolveViewerIdentity,
@@ -141,7 +143,16 @@ export function wireFleetActivityReadSource({
         ? params => readFleetRotationActivitySnapshot({readWakeRoutes, limit: params.limit})
         : null;
 
-    bridge.activitySource = createSource({readA2ASnapshot, readPrLaneSnapshot, readRotationSnapshot, resolveViewerIdentity, limit, laneClaimStore, laneClaimSource});
+    bridge.activitySource = createSource({
+        readA2ASnapshot,
+        readPrLaneSnapshot,
+        readRotationSnapshot,
+        readGitLabLanes: typeof readGitLabLanes === 'function' ? readGitLabLanes : null,
+        resolveViewerIdentity,
+        limit,
+        laneClaimStore,
+        laneClaimSource
+    });
 
     return bridge.activitySource
 }

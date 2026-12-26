@@ -944,4 +944,54 @@ test.describe('fleetActivityComposer — the lanes', () => {
         await source.readActivitySnapshot();
         expect(forgeOf()).toMatchObject({claims: [], capability: {state: 'degraded', reason: expect.stringContaining('plane unreachable')}});
     });
+
+    test('GitLab lanes poll once a minute on live reads, keep late answers from overwriting newer ones, and contain failures without degrading fleetActivity', async () => {
+        const now      = clock(),
+              releases = [],
+              gitlabOk = line => ({
+                  capability : {source: 'gitlab-workflow:issue-comments', state: 'wired', confidence: 'observed', reason: null, capturedAt: stamp},
+                  claims     : [{agentId: 'neo-lab', forge: 'gitlab', forgeHost: 'https://gitlab.internal.example', issue: 'acme/app#1', line, occurredAt: stamp}],
+                  assignments: []
+              });
+        let   calls = 0;
+
+        const source = createSource({
+            resolveViewerIdentity: () => '@viewer',
+            readA2ASnapshot      : mailbox(),
+            readPrLaneSnapshot   : prLane,
+            now,
+            readGitLabLanes      : () => {
+                calls++;
+                return new Promise((resolve, reject) => releases.push({resolve, reject}))
+            }
+        });
+
+        const first = source.readActivitySnapshot();
+        // concurrent and within-interval reads do not re-poll GitLab
+        const second = source.readActivitySnapshot();
+        await source.readActivitySnapshot({offset: 10, slots: ['a2a']});
+        expect(calls).toBe(1);
+
+        now.advance(INTERVAL);
+        const third = source.readActivitySnapshot();
+        expect(calls).toBe(2);
+
+        releases[1].resolve(gitlabOk('acme/app#1 newer'));
+        await third;
+        releases[0].resolve(gitlabOk('acme/app#1 older'));
+        await Promise.all([first, second]);
+
+        expect(source.readHeldLaneSnapshot().gitlab.claims.map(item => item.line)).toEqual(['acme/app#1 newer']);
+
+        now.advance(INTERVAL);
+        const failing = source.readActivitySnapshot();
+        releases[2].reject(new Error('502 glpat-secret-xyz'));
+        const activity = await failing;
+
+        expect(activity.capability.state).toBe('wired');
+        expect(source.readHeldLaneSnapshot().gitlab.capability).toMatchObject({
+            source: 'gitlab-workflow:issue-comments', state: 'degraded', confidence: 'none'
+        });
+        expect(source.readHeldLaneSnapshot().gitlab.capability.reason).not.toContain('glpat-secret-xyz')
+    });
 });

@@ -70,3 +70,87 @@ export const GET_PROJECT_LABEL_IDS = `
         }
     }
 `;
+
+const LANE_NOTE_FIELDS = `
+    id
+    body
+    createdAt
+    system
+    author { username }
+`;
+
+const LANE_ISSUE_FIELDS = `
+    iid
+    title
+    state
+    webUrl
+    reference(full: true)
+    createdAt
+    updatedAt
+    assignees { nodes { username } }
+    notes(filter: ONLY_COMMENTS, last: $notesLimit) {
+        pageInfo {
+            hasPreviousPage
+            startCursor
+        }
+        nodes {${LANE_NOTE_FIELDS}}
+    }
+`;
+
+/**
+ * Lists a project's open issues with assignees, recent non-system comments, and page coverage
+ * cursors for Fleet lane reads.
+ * @type {String}
+ */
+export const LIST_PROJECT_LANE_ISSUES = `
+    query ListProjectLaneIssues($fullPath: ID!, $first: Int = 50, $after: String, $notesLimit: Int = 50) {
+        project(fullPath: $fullPath) {
+            fullPath
+            issues(state: opened, first: $first, after: $after, sort: UPDATED_DESC) {
+                pageInfo {
+                    hasNextPage
+                    endCursor
+                }
+                nodes {${LANE_ISSUE_FIELDS}}
+            }
+        }
+    }
+`;
+
+/**
+ * Lists open issues assigned to the given usernames across the GitLab instance when no project is
+ * bound, carrying issue and note page coverage cursors.
+ * @type {String}
+ */
+export const LIST_ASSIGNED_LANE_ISSUES = `
+    query ListAssignedLaneIssues($assigneeUsernames: [String!], $first: Int = 50, $after: String, $notesLimit: Int = 50) {
+        issues(state: opened, assigneeUsernames: $assigneeUsernames, first: $first, after: $after, sort: UPDATED_DESC) {
+            pageInfo {
+                hasNextPage
+                endCursor
+            }
+            nodes {${LANE_ISSUE_FIELDS}}
+        }
+    }
+`;
+
+/**
+ * Lists an earlier page of non-system comments on a single GitLab issue via backward cursor
+ * pagination when the inline `notes(last: ...)` connection advertises `hasPreviousPage: true`.
+ * @type {String}
+ */
+export const LIST_PROJECT_ISSUE_NOTES = `
+    query ListProjectIssueNotes($fullPath: ID!, $iid: String!, $last: Int = 50, $before: String) {
+        project(fullPath: $fullPath) {
+            issue(iid: $iid) {
+                notes(filter: ONLY_COMMENTS, last: $last, before: $before) {
+                    pageInfo {
+                        hasPreviousPage
+                        startCursor
+                    }
+                    nodes {${LANE_NOTE_FIELDS}}
+                }
+            }
+        }
+    }
+`;

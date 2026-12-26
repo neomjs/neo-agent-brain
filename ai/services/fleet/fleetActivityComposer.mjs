@@ -406,6 +406,80 @@ function forgeLaneState({capability, lanes}, capturedAt) {
 }
 
 /**
+ * @summary Normalizes one GitLab lane read into the held lane snapshot shape, redacting and bounding
+ * capability reasons and containing sync/async throws so a GitLab outage never degrades `fleetActivity`.
+ * @param {Function} readGitLabLanes
+ * @param {String}   capturedAt ISO capture stamp.
+ * @returns {Promise<Object|null>}
+ * @private
+ */
+async function readGitLabSlot(readGitLabLanes, capturedAt) {
+    let result;
+
+    try {
+        result = await readGitLabLanes()
+    } catch (error) {
+        return {
+            assignments: [],
+            capability : {
+                source    : FLEET_COCKPIT_SOURCES.gitlabCommentLane,
+                state     : 'degraded',
+                confidence: 'none',
+                capturedAt,
+                reason    : capText(`the GitLab lane read failed: ${redactReason(error)}`, FLEET_ACTIVITY_REASON_MAX)
+            },
+            claims: []
+        }
+    }
+
+    if (result === null || result === undefined) {
+        return null
+    }
+
+    const
+        valid = (result?.capability?.state === 'wired' || result?.capability?.state === 'degraded') &&
+            Array.isArray(result.claims) && Array.isArray(result.assignments),
+        base  = {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, capturedAt: result?.capability?.capturedAt ?? capturedAt};
+
+    if (!valid) {
+        return {
+            assignments: [],
+            capability : {...base, state: 'degraded', confidence: 'none', reason: 'the GitLab lane read answered no lane facts'},
+            claims     : []
+        }
+    }
+
+    const
+        state     = result.capability.state,
+        boundSeat = capability => {
+            const seatValid = capability?.state === 'wired' || capability?.state === 'degraded';
+
+            return {
+                source    : FLEET_COCKPIT_SOURCES.gitlabCommentLane,
+                state     : seatValid ? capability.state : 'degraded',
+                confidence: capability?.state === 'wired' ? 'observed' : 'none',
+                capturedAt: capability?.capturedAt ?? base.capturedAt,
+                reason    : capability?.state === 'wired' ? null : redactReason(capability?.reason ?? 'partial read')
+            }
+        },
+        seats = result.seats && typeof result.seats === 'object' && !Array.isArray(result.seats)
+            ? Object.fromEntries(Object.entries(result.seats).map(([id, cap]) => [id, boundSeat(cap)]))
+            : null;
+
+    return {
+        assignments: result.assignments,
+        capability : {
+            ...base,
+            state,
+            confidence: state === 'wired' ? 'observed' : 'none',
+            reason    : state === 'wired' ? null : redactReason(result.capability.reason ?? 'partial read')
+        },
+        claims: result.claims,
+        ...(seats ? {seats} : {})
+    }
+}
+
+/**
  * @summary A seat's lane outlives the page it was read from: each seat's newest claim or release
  * (`claim-corrected`), folded forward from every lane observation under one admission. A claim leaves
  * only when its seat sends a newer claim or a release, never because newer mail pushed it off the
@@ -511,6 +585,9 @@ function createLaneRecord(store, source) {
  * @param {Function} [options.readRotationSnapshot] `params => Promise<{capability, events}>` — the session
  *   rotation slot ({@link module:ai/services/fleet/fleetRotationActivityAdapter}). A Fleet that reads no wake
  *   routes has no rotations to see, so without this reader the slot is not composed rather than composed blind.
+ * @param {Function} [options.readGitLabLanes] `() => Promise<{capability, claims, assignments, seats?}|null>` —
+ *   the GitLab forge lane reader ({@link module:ai/services/fleet/gitlabLaneReader}), polled at most once per
+ *   {@link FLEET_LANE_OBSERVATION_INTERVAL} on live reads.
  * @param {Number}   [options.limit=DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT] Default event bound, and the lane observation's page.
  * @param {Function} [options.resolveViewerIdentity] Server-bound mailbox viewer at each call; absent disables the lanes.
  * @param {Object}   [options.laneClaimStore] `{load, save}` for the per-seat lane record; absent keeps it in memory.
@@ -522,7 +599,7 @@ function createLaneRecord(store, source) {
  *   capability from a real adapter, never a composer quietly composing one contributor and calling
  *   the result the fleet's activity — or when a lane store arrives without its source.
  */
-export function createFleetActivityReadSource({readA2ASnapshot, readPrLaneSnapshot, readRotationSnapshot = null, resolveViewerIdentity = () => null, limit = DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT, laneClaimStore = null, laneClaimSource = null, now = () => Date.now()} = {}) {
+export function createFleetActivityReadSource({readA2ASnapshot, readPrLaneSnapshot, readRotationSnapshot = null, readGitLabLanes = null, resolveViewerIdentity = () => null, limit = DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT, laneClaimStore = null, laneClaimSource = null, now = () => Date.now()} = {}) {
     if (typeof readA2ASnapshot !== 'function' || typeof readPrLaneSnapshot !== 'function') {
         throw new TypeError('[fleetActivityComposer] readA2ASnapshot and readPrLaneSnapshot must be injected')
     }
@@ -553,15 +630,18 @@ export function createFleetActivityReadSource({readA2ASnapshot, readPrLaneSnapsh
         observationViewer = null,
         newestObservation = 0,
         forge             = null,
-        newestForgeRead   = 0;
+        newestForgeRead   = 0,
+        gitlab            = null,
+        gitlabAsked       = -Infinity,
+        newestGitlabRead  = 0;
 
     return {
         /**
          * @summary The lanes the newest reads left, without I/O, only for the viewer they were observed for. Retained
          * claims are lent only under the newest observation's admission, so a failed observation lends none.
-         * @returns {Object|null} `{a2a: {capability, entries}, forge: {assignments, capability, claims}|null}`: the
-         * A2A lane source with each seat's newest claim or release, and the forge's lane facts. Null before a lane
-         * observation for this viewer.
+         * @returns {Object|null} `{a2a: {capability, entries}, forge: {assignments, capability, claims}|null, gitlab?: Object}`:
+         * the A2A lane source with each seat's newest claim or release, the GitHub forge's lane facts, and the GitLab
+         * forge's lane facts when read. Null before a lane observation for this viewer.
          */
         readHeldLaneSnapshot() {
             const viewerIdentity = resolveViewerIdentity();
@@ -572,7 +652,8 @@ export function createFleetActivityReadSource({readA2ASnapshot, readPrLaneSnapsh
 
             return structuredClone({
                 a2a: {capability: observation.capability, entries: lanes.entriesFor(viewerIdentity, observation.admissionKey)},
-                forge
+                forge,
+                ...(gitlab ? {gitlab} : {})
             })
         },
 
@@ -596,20 +677,28 @@ export function createFleetActivityReadSource({readA2ASnapshot, readPrLaneSnapsh
                 observes       = Boolean(viewerIdentity) &&
                     (observationViewer !== viewerIdentity || now() - observationAsked >= FLEET_LANE_OBSERVATION_INTERVAL),
                 laneRead       = observes ? ++newestObservation : null,
-                forgeRead      = asks(FLEET_ACTIVITY_SLOTS.prLane) ? ++newestForgeRead : null;
+                forgeRead      = asks(FLEET_ACTIVITY_SLOTS.prLane) ? ++newestForgeRead : null,
+                readsGitLab    = asks(FLEET_ACTIVITY_SLOTS.prLane) && typeof readGitLabLanes === 'function' &&
+                    now() - gitlabAsked >= FLEET_LANE_OBSERVATION_INTERVAL,
+                gitlabRead     = readsGitLab ? ++newestGitlabRead : null;
 
             if (observes) {
                 observationAsked  = now();
                 observationViewer = viewerIdentity
             }
 
+            if (readsGitLab) {
+                gitlabAsked = now()
+            }
+
             // Every asked slot is read even when one is expected to fail: a contributor that cannot
             // read must return its OWN degraded capability, and short-circuiting would replace
             // that adapter's stated reason with the composer's guess about it. A caller's
             // `slots` is a question about lanes, not a skip of a failing one.
-            const [contributions, observed] = await Promise.all([
+            const [contributions, observed, gitlabObserved] = await Promise.all([
                 Promise.all(selected.map(({read, slot}) => readSlot(read, slot, {...params, limit: bound, offset}, capturedAt))),
-                observes ? readSlot(readA2ASnapshot, FLEET_ACTIVITY_SLOTS.a2a, {observer: {...FLEET_LANE_OBSERVER}, limit}, capturedAt) : null
+                observes ? readSlot(readA2ASnapshot, FLEET_ACTIVITY_SLOTS.a2a, {observer: {...FLEET_LANE_OBSERVER}, limit}, capturedAt) : null,
+                readsGitLab ? readGitLabSlot(readGitLabLanes, capturedAt) : null
             ]);
 
             // a late answer never replaces a newer one
@@ -622,6 +711,10 @@ export function createFleetActivityReadSource({readA2ASnapshot, readPrLaneSnapsh
 
             if (forgeRead !== null && forgeRead === newestForgeRead) {
                 forge = forgeLaneState(contributions.find(({capability}) => capability.slot === FLEET_ACTIVITY_SLOTS.prLane), capturedAt)
+            }
+
+            if (gitlabRead !== null && gitlabRead === newestGitlabRead) {
+                gitlab = gitlabObserved
             }
 
             const events             = boundEvents(contributions.flatMap(contribution => contribution.events), bound),
