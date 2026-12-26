@@ -45,7 +45,6 @@ const run = promisify(execFile);
  *
  * Run: node ai/scripts/benchmark/serving-cost-meter.mjs --hardware <slug> --window 8h
  * @see ai/scripts/benchmark/helpers/servingCostCore.mjs — the pure, unit-pinned transforms
- * @see ai/scripts/benchmark/keep-alive-probe.mjs — the sibling probe pattern
  * @see learn/agentos/measurements/serving-cost.md — the results doc (numbers only with provenance)
  */
 

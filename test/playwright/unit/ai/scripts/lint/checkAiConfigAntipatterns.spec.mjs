@@ -522,14 +522,13 @@ test.describe('PLANE-LITERAL — cwd-relative plane literals', () => {
         expect(both).not.toContain('PLANE-LITERAL')
     });
 
-    test('ACQUITTAL: the two checkout-owned sites are silenced, and the ledger is what silences them', () => {
+    test('ACQUITTAL: the remaining acquitted site is silenced, and the ledger is what silences it', () => {
         // Two directions, because either alone is satisfiable by a rule that does nothing. Without
-        // the ledger every one of them must go RED — that is what proves the entries are load-
-        // bearing rather than decoration for sites the predicate never reached.
+        // the ledger it must go RED — that is what proves the entry is load-bearing rather than
+        // decoration for a site the predicate never reached.
         const noLedger = {...ALLOWLIST, 'PLANE-LITERAL': new Set()},
               sites    = [
-                  ['ai/scripts/diagnostics/bootstrapCodexSandbox.mjs', "export const DEFAULT_SQLITE_DIR = '.neo-ai-data/sqlite';"],
-                  ['ai/daemons/orchestrator/taskDefinitions.mjs',      "    chromaDataDir = '.neo-ai-data/chroma/unified',"]
+                  ['ai/daemons/orchestrator/taskDefinitions.mjs', "    chromaDataDir = '.neo-ai-data/chroma/unified',"]
               ];
 
         for (const [file, source] of sites) {
@@ -556,8 +555,8 @@ test.describe('PLANE-LITERAL — cwd-relative plane literals', () => {
 
     test('RATCHET: a second site inside a ledgered file stays RED — exact-site entries prove growth', () => {
         const
-            file      = 'ai/scripts/diagnostics/bootstrapCodexSandbox.mjs',
-            knownSite = "export const DEFAULT_SQLITE_DIR = '.neo-ai-data/sqlite';",
+            file      = 'ai/daemons/orchestrator/taskDefinitions.mjs',
+            knownSite = "    chromaDataDir = '.neo-ai-data/chroma/unified',",
             newSite   = "const sneak = '.neo-ai-data/sneaky/state.json';",
             hits      = planeLiteralHits(`${knownSite}\n${newSite}\n`),
             kept      = filterAllowlistedHits(hits, file);
@@ -568,7 +567,7 @@ test.describe('PLANE-LITERAL — cwd-relative plane literals', () => {
     });
 
     test('an unlisted file with an acquitted file\'s exact shape is NOT silenced', () => {
-        const hits = planeLiteralHits("export const DEFAULT_SQLITE_DIR = '.neo-ai-data/sqlite';");
+        const hits = planeLiteralHits("    chromaDataDir = '.neo-ai-data/chroma/unified',");
 
         expect(filterAllowlistedHits(hits, 'ai/services/SomeNewService.mjs')).toHaveLength(1)
     })

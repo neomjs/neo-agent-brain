@@ -178,15 +178,11 @@ export const ALLOWLIST = Object.freeze({
     // through an intermediate variable. A future migration may add only temporary, exact-site
     // entries (`path::<source text>`), never a whole-file mute.
     'PLANE-ROOT': new Set(),
-    // NOT a migration ledger — these two are PERMANENT acquittals, and the distinction matters
-    // because a shrinking ledger is a progress signal while these must never shrink to zero. Each
-    // addresses checkout-owned or explicitly-injected state, where a cwd-relative default is the
-    // correct shape; the entries are exact-site so the surrounding file keeps full coverage.
+    // NOT a migration ledger — this entry is a PERMANENT acquittal, and the distinction matters
+    // because a shrinking ledger is a progress signal while this must never shrink to zero. It
+    // addresses explicitly-injected state where a cwd-relative default is the correct shape;
+    // the entry is exact-site so the surrounding file keeps full coverage.
     'PLANE-LITERAL': new Set([
-        // A relative FRAGMENT under an explicit root, not an ambient path: `buildProbePaths` throws
-        // `Missing projectRoot.` when the root is absent and resolves via `path.resolve(projectRoot,
-        // sqliteDir)`; the CLI passes `resolveCliProjectRoot()`.
-        "ai/scripts/diagnostics/bootstrapCodexSandbox.mjs::export const DEFAULT_SQLITE_DIR = '.neo-ai-data/sqlite';",
         // Documented-deliberate: the configured builder injects the resolved `engines.chroma.dataDir`
         // leaf (JSDoc at the parameter), and the literal default keeps direct callers launch-resilient.
         "ai/daemons/orchestrator/taskDefinitions.mjs::chromaDataDir = '.neo-ai-data/chroma/unified',"
