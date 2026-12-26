@@ -1,21 +1,16 @@
 import {createHash} from 'node:crypto';
 import fs           from 'fs-extra';
 
-import GitMirror          from './gitMirror.mjs';
-import ExtractorCatalogue from '../source/ExtractorCatalogue.mjs';
-import {
-    createExtractionProfileIdentity,
-    normalizeExtractionProfile
-} from './extractionProfileContract.mjs';
-import {runExtractionProfile}
-    from './extractionProfileRunner.mjs';
+import GitMirror                    from './gitMirror.mjs';
+import ExtractorCatalogue           from '../source/ExtractorCatalogue.mjs';
+import {isDurableFenceRow}          from './embedFailureClassification.mjs';
+import {collectProfileExtractorIds, createExtractionProfileIdentity, normalizeExtractionProfile, synthesizeCompatibilityExtractionProfile}
+                                    from './extractionProfileContract.mjs';
+import {runExtractionProfile}       from './extractionProfileRunner.mjs';
 import {createRepositoryRevisionReader}
-    from './repositoryRevisionReader.mjs';
-import {
-    deriveTenantRepoMirrorPath,
-    normalizeRepoSlug,
-    redactTenantRepoSecrets
-} from './tenantRepoAccessContract.mjs';
+                                    from './repositoryRevisionReader.mjs';
+import {deriveTenantRepoMirrorPath, normalizeRepoSlug, redactTenantRepoSecrets}
+                                    from './tenantRepoAccessContract.mjs';
 
 /**
  * @summary Builds `KnowledgeBaseIngestionService.ingestSourceFiles()` envelopes from tenant Git mirrors.
@@ -64,6 +59,160 @@ function createIngestEnvelopeError(code, message, details = {}) {
     return error;
 }
 
+export const MATERIALIZATION_ATTEMPT_ID_PATTERN = /^[a-f0-9]{32}$/u;
+export const MATERIALIZATION_DIGEST_PATTERN     = /^[a-f0-9]{64}$/u;
+export const EXTRACTION_IDENTITY_PATTERN        = /^[a-f0-9]{64}$/u;
+
+const isPlainObject     = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isPositiveSafeInt = value => Number.isSafeInteger(value) && value > 0;
+const isNonEmptyString  = value => typeof value === 'string' && value.length > 0;
+const trimString        = value => typeof value === 'string' ? value.trim() : '';
+const arePathsSubsetOf  = (paths, physicalPaths) => {
+    const allowed = new Set(physicalPaths);
+    return paths.every(sourcePath => allowed.has(sourcePath));
+};
+
+/**
+ * @summary Converts a manifest path array into a stable unique string set.
+ * @param {*} pathsAfterPush Raw manifest path list.
+ * @returns {Array<String>|null}
+ */
+export function normalizeManifestPaths(pathsAfterPush) {
+    return Array.isArray(pathsAfterPush) ? [...new Set(pathsAfterPush.filter(isNonEmptyString))].sort() : null;
+}
+
+/**
+ * @summary Validates a strict `yieldedSourcePaths` array + 64-hex `extractionIdentity` pair.
+ * @param {Object} source Candidate authority carrier.
+ * @param {Function} [normalizePaths=normalizeManifestPaths] Path-set normalizer.
+ * @returns {{yieldedSourcePaths: Array<String>, extractionIdentity: String}|null}
+ */
+export function normalizeExtractionIdentityAndYield(source, normalizePaths = normalizeManifestPaths) {
+    const
+        rawPaths           = source?.yieldedSourcePaths,
+        yieldedSourcePaths = Array.isArray(rawPaths) && rawPaths.every(isNonEmptyString)
+            ? normalizePaths(rawPaths)
+            : null,
+        extractionIdentity = trimString(source?.extractionIdentity);
+
+    return yieldedSourcePaths && EXTRACTION_IDENTITY_PATTERN.test(extractionIdentity)
+        ? {yieldedSourcePaths, extractionIdentity}
+        : null;
+}
+
+/**
+ * @summary Classifies receipt reuse separately from extraction-snapshot advancement.
+ * @param {Object} summary Ingestion result with `errors` and optional `yielded`.
+ * @returns {Object}
+ */
+export function classifyManifestProofCompatibility(summary = {}) {
+    const
+        errors                    = Array.isArray(summary.errors) ? summary.errors : [],
+        durableFenceOnly          = errors.length > 0 && errors.every(isDurableFenceRow),
+        receiptErrorsComplete     = errors.length === 0 || durableFenceOnly,
+        receiptReuseCompatible    = errors.length === 0 || (durableFenceOnly && summary.yielded !== true),
+        snapshotAdvanceCompatible = receiptErrorsComplete && summary.yielded !== true;
+
+    return Object.freeze({durableFenceOnly, receiptErrorsComplete, receiptReuseCompatible, snapshotAdvanceCompatible});
+}
+
+/**
+ * @summary Normalizes the opaque identity assigned by the pull orchestrator to one full attempt.
+ * @param {*} attempt Candidate attempt.
+ * @returns {{attemptId: String, ingestContractVersion: Number, tenantConfigVersion?: Number}|null}
+ */
+export function normalizeMaterializationAttempt(attempt) {
+    if (!isPlainObject(attempt) || !MATERIALIZATION_ATTEMPT_ID_PATTERN.test(attempt.attemptId) || !isPositiveSafeInt(attempt.ingestContractVersion)) {
+        return null;
+    }
+
+    return {
+        attemptId            : attempt.attemptId,
+        ingestContractVersion: attempt.ingestContractVersion,
+        ...(isPositiveSafeInt(attempt.tenantConfigVersion) ? {tenantConfigVersion: attempt.tenantConfigVersion} : {})
+    };
+}
+
+/**
+ * @summary Normalizes one durable positive-effect receipt from the tenant manifest graph.
+ * @param {*} receipt Candidate receipt.
+ * @returns {{attemptId: String, ingestContractVersion: Number, tenantConfigVersion?: Number, envelopeDigest: String, recordedAt: Number}|null}
+ */
+export function normalizeMaterializationReceipt(receipt) {
+    const attempt = normalizeMaterializationAttempt(receipt);
+
+    return attempt && MATERIALIZATION_DIGEST_PATTERN.test(receipt.envelopeDigest) && isPositiveSafeInt(receipt.recordedAt)
+        ? {...attempt, envelopeDigest: receipt.envelopeDigest, recordedAt: receipt.recordedAt}
+        : null;
+}
+
+/**
+ * @summary Normalizes one complete extraction-snapshot replacement candidate.
+ * @param {*} candidate Candidate `{yieldedSourcePaths, extractionIdentity, proof}` value.
+ * @returns {{yieldedSourcePaths: Array<String>, extractionIdentity: String, proof: Object}|null}
+ */
+export function normalizeExtractionSnapshotCandidate(candidate) {
+    if (!isPlainObject(candidate)) return null;
+
+    const authority = normalizeExtractionIdentityAndYield(candidate),
+          proof     = normalizeMaterializationReceipt(candidate.proof);
+
+    return authority && proof ? {...authority, proof} : null;
+}
+
+/**
+ * @summary Normalizes one durable proof-bound extraction snapshot.
+ * @param {*} snapshot Candidate persisted snapshot.
+ * @returns {{yieldedSourcePaths: Array<String>, extractionIdentity: String, proof: Object, updatedAt: Number}|null}
+ */
+export function normalizeExtractionSnapshot(snapshot) {
+    const candidate = normalizeExtractionSnapshotCandidate(snapshot);
+
+    return candidate && isPositiveSafeInt(snapshot.updatedAt) ? {...candidate, updatedAt: snapshot.updatedAt} : null;
+}
+
+/**
+ * @summary Normalizes a caller-provided manifest snapshot into deterministic repo/path-set form.
+ * @param {Object} [options={}]
+ * @returns {{repoSlug: String, pathsAfterPush: Array<String>, extractionCandidate?: Object}|null}
+ */
+export function normalizeManifestSnapshot({manifestSnapshot, tenantContext, summary, onError} = {}) {
+    if (!manifestSnapshot) return null;
+
+    const reportError    = onError || (error => summary?.errors.push(error)),
+          pathsAfterPush = normalizeManifestPaths(manifestSnapshot.pathsAfterPush);
+
+    if (!pathsAfterPush) {
+        reportError({code: 'KB_MANIFEST_INVALID', message: '`manifestSnapshot.pathsAfterPush` must be an array.'});
+        return null;
+    }
+
+    const declaresYieldSet = Object.hasOwn(manifestSnapshot, 'yieldedSourcePaths'),
+          declaresIdentity = Object.hasOwn(manifestSnapshot, 'extractionIdentity');
+    let   extractionCandidate;
+
+    if (declaresYieldSet || declaresIdentity) {
+        const authority = declaresYieldSet && declaresIdentity
+            ? normalizeExtractionIdentityAndYield(manifestSnapshot)
+            : null;
+
+        if (!authority || !arePathsSubsetOf(authority.yieldedSourcePaths, pathsAfterPush)) {
+            reportError({
+                code   : 'KB_MANIFEST_EXTRACTION_SNAPSHOT_INVALID',
+                message: 'Manifest extraction authority requires a valid identity and yielded paths within the physical manifest.'
+            });
+        } else {
+            extractionCandidate = authority;
+        }
+    }
+
+    return {
+        repoSlug: manifestSnapshot.repoSlug || tenantContext.repoSlug,
+        pathsAfterPush,
+        ...(extractionCandidate ? {extractionCandidate} : {})
+    };
+}
+
 /**
  * @summary Creates the bounded identity digest for one manifest-bearing pull materialization.
  *
@@ -83,65 +232,43 @@ export function createTenantRepoMaterializationDigest({
 } = {}) {
     const
         normalizedRepoSlug         = normalizeRepoSlug(manifestSnapshot?.repoSlug || repoSlug),
-        normalizedHead             = typeof headRevision === 'string' ? headRevision.trim() : '',
-        envelopeExtractionIdentity = typeof extractionIdentity === 'string'
-            ? extractionIdentity.trim()
-            : '',
-        manifestExtractionIdentity = typeof manifestSnapshot?.extractionIdentity === 'string'
-            ? manifestSnapshot.extractionIdentity.trim()
-            : '';
+        normalizedHead             = trimString(headRevision),
+        envelopeExtractionIdentity = trimString(extractionIdentity),
+        manifestExtractionIdentity = trimString(manifestSnapshot?.extractionIdentity),
+        pathsAfterPush             = normalizeManifestPaths(manifestSnapshot?.pathsAfterPush);
 
     if (!normalizedHead) {
-        throw createIngestEnvelopeError(
-            'KB_INGEST_ENVELOPE_REF_NOT_FOUND',
-            'Tenant repo materialization identity requires a head revision'
-        );
+        throw createIngestEnvelopeError('KB_INGEST_ENVELOPE_REF_NOT_FOUND', 'Tenant repo materialization identity requires a head revision');
     }
 
-    if (!Array.isArray(manifestSnapshot?.pathsAfterPush)) {
-        throw createIngestEnvelopeError(
-            'KB_INGEST_ENVELOPE_MANIFEST_INVALID',
-            'Tenant repo materialization identity requires manifestSnapshot.pathsAfterPush'
-        );
+    if (!pathsAfterPush) {
+        throw createIngestEnvelopeError('KB_INGEST_ENVELOPE_MANIFEST_INVALID', 'Tenant repo materialization identity requires manifestSnapshot.pathsAfterPush');
     }
 
-    if (
-        envelopeExtractionIdentity
-        && manifestExtractionIdentity
-        && envelopeExtractionIdentity !== manifestExtractionIdentity
-    ) {
-        throw createIngestEnvelopeError(
-            'KB_INGEST_ENVELOPE_EXTRACTION_IDENTITY_MISMATCH',
-            'Tenant repo manifest extraction identity does not match the envelope identity'
-        );
+    if (envelopeExtractionIdentity && manifestExtractionIdentity && envelopeExtractionIdentity !== manifestExtractionIdentity) {
+        throw createIngestEnvelopeError('KB_INGEST_ENVELOPE_EXTRACTION_IDENTITY_MISMATCH', 'Tenant repo manifest extraction identity does not match the envelope identity');
     }
 
     const normalizedExtractionIdentity = envelopeExtractionIdentity || manifestExtractionIdentity;
 
-    if (!/^[a-f0-9]{64}$/u.test(normalizedExtractionIdentity)) {
-        throw createIngestEnvelopeError(
-            'KB_INGEST_ENVELOPE_EXTRACTION_IDENTITY_INVALID',
-            'Tenant repo materialization identity requires a server-owned extraction identity'
-        );
+    if (!EXTRACTION_IDENTITY_PATTERN.test(normalizedExtractionIdentity)) {
+        throw createIngestEnvelopeError('KB_INGEST_ENVELOPE_EXTRACTION_IDENTITY_INVALID', 'Tenant repo materialization identity requires a server-owned extraction identity');
     }
 
     const
-        pathsAfterPush = [...new Set(manifestSnapshot.pathsAfterPush
-            .filter(sourcePath => typeof sourcePath === 'string' && sourcePath.length > 0))]
-            .sort(),
         explicitYieldSet = Object.hasOwn(manifestSnapshot, 'yieldedSourcePaths'),
+        fileList         = Array.isArray(files) ? files : [];
+
+    if (explicitYieldSet && (!Array.isArray(manifestSnapshot.yieldedSourcePaths) || !manifestSnapshot.yieldedSourcePaths.every(isNonEmptyString))) {
+        throw createIngestEnvelopeError('KB_INGEST_ENVELOPE_MANIFEST_INVALID', 'Tenant repo yielded source paths must be non-empty strings');
+    }
+
+    const
         yieldedSourcePaths = explicitYieldSet
-            ? Array.isArray(manifestSnapshot.yieldedSourcePaths)
-                ? [...new Set(manifestSnapshot.yieldedSourcePaths
-                    .filter(sourcePath => typeof sourcePath === 'string' && sourcePath.length > 0))]
-                    .sort()
-                : null
-            : [...new Set((Array.isArray(files) ? files : [])
-                .map(file => file?.sourcePath)
-                .filter(sourcePath => typeof sourcePath === 'string' && sourcePath.length > 0))]
-                .sort(),
-        parserBindings = (Array.isArray(files) ? files : [])
-            .filter(file => typeof file?.sourcePath === 'string' && file.sourcePath.length > 0)
+            ? normalizeManifestPaths(manifestSnapshot.yieldedSourcePaths)
+            : normalizeManifestPaths(fileList.map(file => file?.sourcePath)),
+        parserBindings     = fileList
+            .filter(file => isNonEmptyString(file?.sourcePath))
             .map(file => ({
                 sourcePath   : file.sourcePath,
                 rootKind     : typeof file.rootKind === 'string' ? file.rootKind : null,
@@ -149,45 +276,12 @@ export function createTenantRepoMaterializationDigest({
                 parserVersion: typeof file.parserVersion === 'string' ? file.parserVersion : null
             }))
             .sort((left, right) => {
-                const
-                    leftKey  = JSON.stringify(left),
-                    rightKey = JSON.stringify(right);
-
-                if (leftKey === rightKey) {
-                    return 0;
-                }
-
-                return leftKey < rightKey ? -1 : 1;
+                const leftKey = JSON.stringify(left), rightKey = JSON.stringify(right);
+                return leftKey === rightKey ? 0 : leftKey < rightKey ? -1 : 1;
             });
 
-    if (
-        explicitYieldSet
-        && (
-            !Array.isArray(manifestSnapshot.yieldedSourcePaths)
-            || manifestSnapshot.yieldedSourcePaths
-                .some(sourcePath => typeof sourcePath !== 'string' || sourcePath.length === 0)
-        )
-    ) {
-        throw createIngestEnvelopeError(
-            'KB_INGEST_ENVELOPE_MANIFEST_INVALID',
-            'Tenant repo yielded source paths must be non-empty strings'
-        );
-    }
-
-    if (!yieldedSourcePaths) {
-        throw createIngestEnvelopeError(
-            'KB_INGEST_ENVELOPE_MANIFEST_INVALID',
-            'Tenant repo materialization identity requires manifestSnapshot.yieldedSourcePaths to be an array'
-        );
-    }
-
-    const physicalPaths = new Set(pathsAfterPush);
-
-    if (yieldedSourcePaths.some(sourcePath => !physicalPaths.has(sourcePath))) {
-        throw createIngestEnvelopeError(
-            'KB_INGEST_ENVELOPE_MANIFEST_INVALID',
-            'Tenant repo yielded source path is outside the physical manifest'
-        );
+    if (!arePathsSubsetOf(yieldedSourcePaths, pathsAfterPush)) {
+        throw createIngestEnvelopeError('KB_INGEST_ENVELOPE_MANIFEST_INVALID', 'Tenant repo yielded source path is outside the physical manifest');
     }
 
     return createHash('sha256')
@@ -250,36 +344,6 @@ async function resolveRevision({gitMirror, identity, ref, fallbackToFull = false
             error.message,
             {cause: error}
         );
-    }
-}
-
-/**
- * @summary Synthesizes the one compatibility profile used by direct builder callers.
- * @param {Object} options
- * @returns {Object}
- * @private
- */
-function createCompatibilityProfile({rootKind, parserId, parserVersion} = {}) {
-    const declaredParserId = typeof parserId === 'string' ? parserId.trim() : '';
-
-    return {
-        profileSchemaVersion: 1,
-        routes              : [{
-            territory: {
-                roots  : ['.'],
-                include: ['**/*']
-            },
-            extractorId: declaredParserId ? 'ParserSource' : 'RawRepoSource',
-            options    : declaredParserId
-                ? {
-                    parserId     : declaredParserId,
-                    parserVersion: typeof parserVersion === 'string' && parserVersion.trim()
-                        ? parserVersion.trim()
-                        : '1.0.0'
-                }
-                : {rootKind}
-        }],
-        fallback: {action: 'exclude'}
     }
 }
 
@@ -410,19 +474,13 @@ export async function buildIngestEnvelope({
     }
 
     const profile = normalizeExtractionProfile(
-        extractionProfile || createCompatibilityProfile({rootKind, parserId, parserVersion}),
+        extractionProfile || synthesizeCompatibilityExtractionProfile({rootKind, parserId, parserVersion}),
         {catalogue: extractorCatalogue}
     );
     const hierarchyIdentity = hierarchyResolver?.id && hierarchyResolver?.version
         ? {id: hierarchyResolver.id, version: hierarchyResolver.version}
         : null;
-    const extractorIds = new Set(profile.routes.map(route => route.extractorId));
-
-    if (profile.fallback?.action === 'extract') {
-        extractorIds.add(profile.fallback.extractorId)
-    }
-
-    const profileDeltaSafe = [...extractorIds]
+    const profileDeltaSafe = collectProfileExtractorIds(profile)
         .every(extractorId => extractorCatalogue.get(extractorId).deltaSafe === true);
     const derivedExtractionIdentity = createExtractionProfileIdentity({
         profile,
@@ -485,7 +543,8 @@ export async function buildIngestEnvelope({
         repoSlug          : identity.repoSlug,
         rootKind
     });
-    let entries, execution;
+    const changedPaths = [...new Set(diff?.addedOrChanged || [])].sort();
+    let   entries, execution;
 
     try {
         entries   = await repositoryReader.listEntries();
@@ -495,7 +554,7 @@ export async function buildIngestEnvelope({
             repositoryReader,
             hierarchyResolver,
             parserResolver,
-            changedPaths: fullMaterialization ? undefined : [...new Set(diff?.addedOrChanged || [])].sort(),
+            changedPaths: fullMaterialization ? undefined : changedPaths,
             writeStream : collector.writeStream,
             createHashFn: createLegacyChunkHash
         })
@@ -531,13 +590,10 @@ export async function buildIngestEnvelope({
         const
             yielded              = new Set(execution.yieldedSourcePaths),
             unavailableAdmission = new Set(execution.admissionUnavailablePaths || []),
-            stoppedYielding      = [...new Set(diff?.addedOrChanged || [])]
+            stoppedYielding      = changedPaths
                 .filter(sourcePath => !yielded.has(sourcePath) && !unavailableAdmission.has(sourcePath));
 
-        envelope.deleted = [...new Set([
-            ...(diff?.deleted || []),
-            ...stoppedYielding
-        ])]
+        envelope.deleted = [...new Set([...(diff?.deleted || []), ...stoppedYielding])]
             .sort()
             .map(sourcePath => ({sourcePath, repoSlug: identity.repoSlug}));
     }

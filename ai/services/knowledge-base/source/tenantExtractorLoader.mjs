@@ -126,8 +126,41 @@ export async function loadTenantExtractor({
     )
 }
 
+/**
+ * @summary Canonicalizes tenant extractor module declarations without accepting executable data.
+ * @param {*} value Raw `customExtractors` value from graph, YAML, or AiConfig.
+ * @returns {Array<{extractorModule: String, exportName?: String}>}
+ */
+export function normalizeCustomExtractorDeclarations(value) {
+    if (value == null) return [];
+
+    if (!Array.isArray(value)) {
+        throw refuse('KB_TENANT_EXTRACTORS_INVALID', 'customExtractors must be an array of module declarations.');
+    }
+
+    return value.map((entry, index) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            throw refuse('KB_TENANT_EXTRACTORS_INVALID', `customExtractors[${index}] must be an object declaration.`);
+        }
+
+        const extras          = Object.keys(entry).filter(key => key !== 'extractorModule' && key !== 'exportName'),
+              extractorModule = typeof entry.extractorModule === 'string' ? entry.extractorModule.trim() : '',
+              exportName      = typeof entry.exportName      === 'string' ? entry.exportName.trim()      : '';
+
+        if (extras.length || !extractorModule || (Object.hasOwn(entry, 'exportName') && !exportName)) {
+            throw refuse(
+                'KB_TENANT_EXTRACTORS_INVALID',
+                `customExtractors[${index}] requires extractorModule, optional exportName, and no other fields.`
+            );
+        }
+
+        return {extractorModule, ...(exportName ? {exportName} : {})};
+    }).sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+}
+
 export default {
     assertDispatchableExtractor,
     loadTenantExtractor,
+    normalizeCustomExtractorDeclarations,
     resolveTenantExtractorPath
 };
