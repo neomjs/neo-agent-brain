@@ -360,7 +360,7 @@ export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso =
               WHERE id >= ? AND id < ?
                 AND COALESCE(json_extract(data, '$.properties.lastProgressAt'), json_extract(data, '$.properties.startedAt')) >= ?
           `).all(...turnRange, sinceIso),
-          closes       = intervals.filter(row => writerSaves.has(row.closedBy)),
+          closes       = intervals.filter(row => row.status === 'terminal' && writerSaves.has(row.closedBy)),
           closedAt     = closes.map(row => row.lastProgressAt).sort()[0] || null,
           liveUntil    = closedAt ? null : intervals.filter(row => row.status === 'active' && row.expiresAt > nowIso)
                                                     .map(row => row.expiresAt).sort().at(-1) || null,

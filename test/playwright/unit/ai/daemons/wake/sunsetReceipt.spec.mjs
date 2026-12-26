@@ -204,7 +204,16 @@ const histories = [
         chain(db, {stamped: false}); handover(db, 'rX', 20, {origin: 'mcB1'}); save(db, 'bX', 19, 'mcB1'); save(db, 'cX', 19, 'mcC');
         interval(db, 'tC1', {started: 25, progress: 19, closed: true, closedBy: 'cX'})
     }],
-    ['no close came for half an hour, and no turn is live (#2592)', 'incomplete: writer-close-missing', db => {
+    // Emmy's replay: a turn may start again under its own id, and then it is live, whatever closed it before
+    ['the closed turn starts again after the save (#2592)', 'wait: live-turn', db => {
+        chain(db, {stamped: false}); handover(db, 'rX', 20, {origin: 'mcB1'}); save(db, 'bX', 19, 'mcB1');
+        interval(db, 'tB3', {started: 22, progress: 18, closedBy: 'bX'})
+    }],
+    ['the same, then that turn is aborted (#2592)', 'wait: writer-close-pending', db => {
+        chain(db, {stamped: false}); handover(db, 'rX', 20, {origin: 'mcB1'}); save(db, 'bX', 19, 'mcB1');
+        interval(db, 'tB3', {started: 22, progress: 17, closed: true})
+    }],
+    ['no close came for half an hour, and no turn is live (#2592)','incomplete: writer-close-missing', db => {
         chain(db); handover(db, 'rX', 31, {key: 'kB', turn: 'tB3', origin: 'mcB2'})
     }],
     ['the same beside a live turn (#2592)', 'wait: live-turn', db => {
