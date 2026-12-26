@@ -11,53 +11,14 @@
  */
 
 /**
- * Comprehensive query to fetch issues with all nested data needed for sync.
+ * @summary Shared GraphQL issue field selection used by `FETCH_ISSUES_FOR_SYNC` and `FETCH_SINGLE_ISSUE`.
  *
- * This query fetches:
- * - Basic issue metadata (number, title, state, dates, author)
- * - Labels, assignees, milestone
- * - All comments (with pagination support)
- * - Issue relationships (parent, sub-issues)
+ * Excludes `timelineItems` (composed via `buildIssueTimelineConnection`) and is intentionally not
+ * shared with `buildIssuesListQuery`, which omits `closedAt` and `authorAssociation`.
  *
- * The query uses pagination cursors to handle large result sets efficiently.
- *
- * Variables required:
- * - $owner: String! - Repository owner
- * - $repo: String! - Repository name
- * - $limit: Int! - Number of issues per page
- * - $cursor: String - Pagination cursor (null for first page)
- * - $states: [IssueState!] - Filter by state (e.g., [OPEN, CLOSED])
- * - $since: DateTime - Only fetch issues updated since this date
- * - $maxLabels: Int! - Max labels per issue
- * - $maxAssignees: Int! - Max assignees per issue
- * - $maxSubIssues: Int! - Max sub-issues to fetch
+ * @type {String}
  */
-export const FETCH_ISSUES_FOR_SYNC = `
-  query FetchIssuesForSync(
-    $owner: String!
-    $repo: String!
-    $limit: Int!
-    $cursor: String
-    $states: [IssueState!]
-    $since: DateTime
-    $maxLabels: Int!
-    $maxAssignees: Int!
-    $maxSubIssues: Int!
-    $maxTimelineItems: Int!
-  ) {
-    repository(owner: $owner, name: $repo) {
-      issues(
-        first: $limit
-        after: $cursor
-        states: $states
-        orderBy: {field: UPDATED_AT, direction: DESC}
-        filterBy: {since: $since}
-      ) {
-        pageInfo {
-          hasNextPage
-          endCursor
-        }
-        nodes {
+const ISSUE_SYNC_FIELDS = `
           number
           title
           body
@@ -88,7 +49,6 @@ export const FETCH_ISSUES_FOR_SYNC = `
             title
           }
 
-          # Parent/child relationships
           parent {
             number
             title
@@ -108,7 +68,6 @@ export const FETCH_ISSUES_FOR_SYNC = `
             percentCompleted
           }
 
-          # Blocked-by relationships
           blockedBy(first: $maxSubIssues) {
             nodes {
               number
@@ -123,30 +82,28 @@ export const FETCH_ISSUES_FOR_SYNC = `
               title
               state
             }
-          }
+          }`;
 
-          timelineItems(
-            first: $maxTimelineItems,
-            # We explicitly list event types to:
-            # 1. Filter out noise (like automated bot comments or minor edits).
-            # 2. Capture relationship changes (Sub-issues, Blocking) which do NOT reliably update
-            #    the issue's top-level \`updatedAt\` timestamp on GitHub.
-            itemTypes: [
-              REFERENCED_EVENT,       # Commits mentioning the ticket
-              CROSS_REFERENCED_EVENT, # Other issues/PRs mentioning the ticket
-              LABELED_EVENT,          # Label changes
-              UNLABELED_EVENT,        # Label removals
-              ASSIGNED_EVENT,         # Assignee changes
-              UNASSIGNED_EVENT,       # Assignee removals
-              CLOSED_EVENT,           # Issue closed
-              ISSUE_COMMENT,          # Comments
-              REOPENED_EVENT,         # Issue reopened
-              RENAMED_TITLE_EVENT,    # Title updates
-              MILESTONED_EVENT,       # Added to milestone
-              DEMILESTONED_EVENT,     # Removed from milestone
-
-              # Relationship Events
-              # Critical for sync: Adding/removing sub-issues does not always bump the parent's updatedAt.
+/**
+ * @summary Shared GraphQL `IssueTimelineItemsItemType` enum list for issue timeline queries.
+ *
+ * Explicitly enumerates all 20 synced event types to filter out noise while capturing relationship
+ * mutations (sub-issues, blocking) that do not reliably bump the issue's top-level `updatedAt`.
+ *
+ * @type {String}
+ */
+const ISSUE_TIMELINE_ITEM_TYPES = `              REFERENCED_EVENT,
+              CROSS_REFERENCED_EVENT,
+              LABELED_EVENT,
+              UNLABELED_EVENT,
+              ASSIGNED_EVENT,
+              UNASSIGNED_EVENT,
+              CLOSED_EVENT,
+              ISSUE_COMMENT,
+              REOPENED_EVENT,
+              RENAMED_TITLE_EVENT,
+              MILESTONED_EVENT,
+              DEMILESTONED_EVENT,
               SUB_ISSUE_ADDED_EVENT,
               SUB_ISSUE_REMOVED_EVENT,
               PARENT_ISSUE_ADDED_EVENT,
@@ -154,14 +111,17 @@ export const FETCH_ISSUES_FOR_SYNC = `
               BLOCKED_BY_ADDED_EVENT,
               BLOCKING_ADDED_EVENT,
               BLOCKED_BY_REMOVED_EVENT,
-              BLOCKING_REMOVED_EVENT
-            ]) {
-            # pageInfo enables continuation-fetching when an issue's timeline has outgrown
-            # a single page of \`maxTimelineItems\`. Without this, tail events (including
-            # newly-authored comments) are silently dropped once totalCount > first.
-            pageInfo { hasNextPage endCursor }
-            nodes {
-              __typename
+              BLOCKING_REMOVED_EVENT`;
+
+/**
+ * @summary Shared GraphQL `timelineItems.nodes` selection set across issue sync and timeline pagination queries.
+ *
+ * Selects `authorAssociation` on `IssueComment` for conversation trust classification alongside
+ * all 20 synced timeline event types.
+ *
+ * @type {String}
+ */
+const ISSUE_TIMELINE_NODES = `              __typename
               ... on IssueComment {
                 createdAt
                 author { login }
@@ -180,49 +140,27 @@ export const FETCH_ISSUES_FOR_SYNC = `
               }
               ... on LabeledEvent {
                 createdAt
-                actor {
-                  login
-                }
-                label {
-                  name
-                }
+                actor { login }
+                label { name }
               }
               ... on UnlabeledEvent {
                 createdAt
-                actor {
-                  login
-                }
-                label {
-                  name
-                }
+                actor { login }
+                label { name }
               }
               ... on AssignedEvent {
                 createdAt
-                actor {
-                  login
-                }
-                assignee {
-                  ... on User {
-                    login
-                  }
-                }
+                actor { login }
+                assignee { ... on User { login } }
               }
               ... on UnassignedEvent {
                 createdAt
-                actor {
-                  login
-                }
-                assignee {
-                  ... on User {
-                    login
-                  }
-                }
+                actor { login }
+                assignee { ... on User { login } }
               }
               ... on ClosedEvent {
                 createdAt
-                actor {
-                  login
-                }
+                actor { login }
               }
               ... on ReopenedEvent {
                 createdAt
@@ -283,9 +221,106 @@ export const FETCH_ISSUES_FOR_SYNC = `
                 createdAt
                 actor { login }
                 blockedIssue { number }
-              }
+              }`;
+
+/**
+ * @summary Builds the shared `timelineItems` GraphQL connection selection for issue sync and pagination queries.
+ *
+ * Includes `pageInfo` so `IssueSyncer` can continue fetching tail events when an issue's timeline
+ * exceeds one page of `$maxTimelineItems`.
+ *
+ * @param {Object}  [options]
+ * @param {Boolean} [options.withAfter=false] Include `after: $cursor,` for continuation pagination.
+ * @returns {String} GraphQL `timelineItems` connection block.
+ */
+function buildIssueTimelineConnection({withAfter = false} = {}) {
+    return `          timelineItems(
+            first: $maxTimelineItems,${withAfter ? '\n            after: $cursor,' : ''}
+            itemTypes: [
+${ISSUE_TIMELINE_ITEM_TYPES}
+            ]
+          ) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+${ISSUE_TIMELINE_NODES}
             }
-          }
+          }`;
+}
+
+/**
+ * @summary Builds a GraphQL query fetching a Labelable node ID and repository labels.
+ * @param {String} operationName GraphQL operation name (`GetIssueLabelIds` or `GetPullRequestLabelIds`).
+ * @param {String} fieldName Repository field name (`issue` or `pullRequest`).
+ * @returns {String} GraphQL query string.
+ */
+function buildLabelIdsQuery(operationName, fieldName) {
+    return `
+    query ${operationName}($owner: String!, $repo: String!, $issueNumber: Int!, $maxLabels: Int!) {
+        repository(owner: $owner, name: $repo) {
+            ${fieldName}(number: $issueNumber) {
+                id
+            }
+            labels(first: $maxLabels) {
+                nodes {
+                    id
+                    name
+                }
+            }
+        }
+    }
+`;
+}
+
+/**
+ * Comprehensive query to fetch issues with all nested data needed for sync.
+ *
+ * This query fetches:
+ * - Basic issue metadata (number, title, state, dates, author)
+ * - Labels, assignees, milestone
+ * - All comments (with pagination support)
+ * - Issue relationships (parent, sub-issues)
+ *
+ * The query uses pagination cursors to handle large result sets efficiently.
+ *
+ * Variables required:
+ * - $owner: String! - Repository owner
+ * - $repo: String! - Repository name
+ * - $limit: Int! - Number of issues per page
+ * - $cursor: String - Pagination cursor (null for first page)
+ * - $states: [IssueState!] - Filter by state (e.g., [OPEN, CLOSED])
+ * - $since: DateTime - Only fetch issues updated since this date
+ * - $maxLabels: Int! - Max labels per issue
+ * - $maxAssignees: Int! - Max assignees per issue
+ * - $maxSubIssues: Int! - Max sub-issues to fetch
+ */
+export const FETCH_ISSUES_FOR_SYNC = `
+  query FetchIssuesForSync(
+    $owner: String!
+    $repo: String!
+    $limit: Int!
+    $cursor: String
+    $states: [IssueState!]
+    $since: DateTime
+    $maxLabels: Int!
+    $maxAssignees: Int!
+    $maxSubIssues: Int!
+    $maxTimelineItems: Int!
+  ) {
+    repository(owner: $owner, name: $repo) {
+      issues(
+        first: $limit
+        after: $cursor
+        states: $states
+        orderBy: {field: UPDATED_AT, direction: DESC}
+        filterBy: {since: $since}
+      ) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {${ISSUE_SYNC_FIELDS}
+
+${buildIssueTimelineConnection()}
         }
       }
     }
@@ -422,222 +457,9 @@ export const FETCH_SINGLE_ISSUE = `
     $maxTimelineItems: Int!
   ) {
     repository(owner: $owner, name: $repo) {
-      issue(number: $number) {
-        number
-        title
-        body
-        state
-        createdAt
-        updatedAt
-        closedAt
-        url
-        author {
-          login
-        }
-        authorAssociation
-        labels(first: $maxLabels) {
-          nodes {
-            name
-          }
-        }
-        assignees(first: $maxAssignees) {
-          nodes {
-            login
-          }
-        }
-        milestone {
-          title
-        }
-        parent {
-          number
-          title
-        }
-        subIssues(first: $maxSubIssues) {
-          nodes {
-            number
-            title
-            state
-          }
-        }
-        subIssuesSummary {
-          total
-          completed
-          percentCompleted
-        }
-        blockedBy(first: $maxSubIssues) {
-          nodes {
-            number
-            title
-            state
-          }
-        }
-        blocking(first: $maxSubIssues) {
-          nodes {
-            number
-            title
-            state
-          }
-        }
-        timelineItems(
-            first: $maxTimelineItems,
-            # We explicitly list event types to:
-            # 1. Filter out noise (like automated bot comments or minor edits).
-            # 2. Capture relationship changes (Sub-issues, Blocking) which do NOT reliably update
-            #    the issue's top-level \`updatedAt\` timestamp on GitHub.
-            itemTypes: [
-              REFERENCED_EVENT,       # Commits mentioning the ticket
-              CROSS_REFERENCED_EVENT, # Other issues/PRs mentioning the ticket
-              LABELED_EVENT,          # Label changes
-              UNLABELED_EVENT,        # Label removals
-              ASSIGNED_EVENT,         # Assignee changes
-              UNASSIGNED_EVENT,       # Assignee removals
-              CLOSED_EVENT,           # Issue closed
-              ISSUE_COMMENT,          # Comments
-              REOPENED_EVENT,         # Issue reopened
-              RENAMED_TITLE_EVENT,    # Title updates
-              MILESTONED_EVENT,       # Added to milestone
-              DEMILESTONED_EVENT,     # Removed from milestone
+      issue(number: $number) {${ISSUE_SYNC_FIELDS}
 
-              # Relationship Events
-              # Critical for sync: Adding/removing sub-issues does not always bump the parent's updatedAt.
-              SUB_ISSUE_ADDED_EVENT,
-              SUB_ISSUE_REMOVED_EVENT,
-              PARENT_ISSUE_ADDED_EVENT,
-              PARENT_ISSUE_REMOVED_EVENT,
-              BLOCKED_BY_ADDED_EVENT,
-              BLOCKING_ADDED_EVENT,
-              BLOCKED_BY_REMOVED_EVENT,
-              BLOCKING_REMOVED_EVENT
-            ]) {
-            # pageInfo enables continuation-fetching for issues whose timeline has outgrown
-            # a single page of \`maxTimelineItems\`. See FETCH_ISSUES_FOR_SYNC above for detail.
-            pageInfo { hasNextPage endCursor }
-            nodes {
-              __typename
-              ... on IssueComment {
-                createdAt
-                author { login }
-                authorAssociation
-                body
-              }
-              ... on ReferencedEvent {
-                createdAt
-                actor { login }
-                commit { oid message }
-              }
-              ... on CrossReferencedEvent {
-                createdAt
-                actor { login }
-                source { __typename ... on Issue { number } ... on PullRequest { number } }
-              }
-              ... on LabeledEvent {
-                createdAt
-                actor {
-                  login
-                }
-                label {
-                  name
-                }
-              }
-              ... on UnlabeledEvent {
-                createdAt
-                actor {
-                  login
-                }
-                label {
-                  name
-                }
-              }
-              ... on AssignedEvent {
-                createdAt
-                actor {
-                  login
-                }
-                assignee {
-                  ... on User {
-                    login
-                  }
-                }
-              }
-              ... on UnassignedEvent {
-                createdAt
-                actor {
-                  login
-                }
-                assignee {
-                  ... on User {
-                    login
-                  }
-                }
-              }
-              ... on ClosedEvent {
-                createdAt
-                actor {
-                  login
-                }
-              }
-              ... on ReopenedEvent {
-                createdAt
-                actor { login }
-              }
-              ... on RenamedTitleEvent {
-                createdAt
-                actor { login }
-                previousTitle
-                currentTitle
-              }
-              ... on MilestonedEvent {
-                createdAt
-                actor { login }
-                milestoneTitle
-              }
-              ... on DemilestonedEvent {
-                createdAt
-                actor { login }
-                milestoneTitle
-              }
-              ... on SubIssueAddedEvent {
-                createdAt
-                actor { login }
-                subIssue { number }
-              }
-              ... on SubIssueRemovedEvent {
-                createdAt
-                actor { login }
-                subIssue { number }
-              }
-              ... on ParentIssueAddedEvent {
-                createdAt
-                actor { login }
-                parent { number }
-              }
-              ... on ParentIssueRemovedEvent {
-                createdAt
-                actor { login }
-                parent { number }
-              }
-              ... on BlockedByAddedEvent {
-                createdAt
-                actor { login }
-                blockingIssue { number }
-              }
-              ... on BlockingAddedEvent {
-                createdAt
-                actor { login }
-                blockedIssue { number }
-              }
-              ... on BlockedByRemovedEvent {
-                createdAt
-                actor { login }
-                blockingIssue { number }
-              }
-              ... on BlockingRemovedEvent {
-                createdAt
-                actor { login }
-                blockedIssue { number }
-              }
-            }
-          }
+${buildIssueTimelineConnection()}
       }
     }
   }
@@ -668,137 +490,7 @@ export const FETCH_ISSUE_TIMELINE_PAGE = `
   ) {
     repository(owner: $owner, name: $repo) {
       issue(number: $number) {
-        timelineItems(
-          first: $maxTimelineItems,
-          after: $cursor,
-          itemTypes: [
-            REFERENCED_EVENT,
-            CROSS_REFERENCED_EVENT,
-            LABELED_EVENT,
-            UNLABELED_EVENT,
-            ASSIGNED_EVENT,
-            UNASSIGNED_EVENT,
-            CLOSED_EVENT,
-            ISSUE_COMMENT,
-            REOPENED_EVENT,
-            RENAMED_TITLE_EVENT,
-            MILESTONED_EVENT,
-            DEMILESTONED_EVENT,
-            SUB_ISSUE_ADDED_EVENT,
-            SUB_ISSUE_REMOVED_EVENT,
-            PARENT_ISSUE_ADDED_EVENT,
-            PARENT_ISSUE_REMOVED_EVENT,
-            BLOCKED_BY_ADDED_EVENT,
-            BLOCKING_ADDED_EVENT,
-            BLOCKED_BY_REMOVED_EVENT,
-            BLOCKING_REMOVED_EVENT
-          ]
-        ) {
-          pageInfo { hasNextPage endCursor }
-          nodes {
-            __typename
-            ... on IssueComment {
-              createdAt
-              author { login }
-              authorAssociation
-              body
-            }
-            ... on ReferencedEvent {
-              createdAt
-              actor { login }
-              commit { oid message }
-            }
-            ... on CrossReferencedEvent {
-              createdAt
-              actor { login }
-              source { __typename ... on Issue { number } ... on PullRequest { number } }
-            }
-            ... on LabeledEvent {
-              createdAt
-              actor { login }
-              label { name }
-            }
-            ... on UnlabeledEvent {
-              createdAt
-              actor { login }
-              label { name }
-            }
-            ... on AssignedEvent {
-              createdAt
-              actor { login }
-              assignee { ... on User { login } }
-            }
-            ... on UnassignedEvent {
-              createdAt
-              actor { login }
-              assignee { ... on User { login } }
-            }
-            ... on ClosedEvent {
-              createdAt
-              actor { login }
-            }
-            ... on ReopenedEvent {
-              createdAt
-              actor { login }
-            }
-            ... on RenamedTitleEvent {
-              createdAt
-              actor { login }
-              previousTitle
-              currentTitle
-            }
-            ... on MilestonedEvent {
-              createdAt
-              actor { login }
-              milestoneTitle
-            }
-            ... on DemilestonedEvent {
-              createdAt
-              actor { login }
-              milestoneTitle
-            }
-            ... on SubIssueAddedEvent {
-              createdAt
-              actor { login }
-              subIssue { number }
-            }
-            ... on SubIssueRemovedEvent {
-              createdAt
-              actor { login }
-              subIssue { number }
-            }
-            ... on ParentIssueAddedEvent {
-              createdAt
-              actor { login }
-              parent { number }
-            }
-            ... on ParentIssueRemovedEvent {
-              createdAt
-              actor { login }
-              parent { number }
-            }
-            ... on BlockedByAddedEvent {
-              createdAt
-              actor { login }
-              blockingIssue { number }
-            }
-            ... on BlockingAddedEvent {
-              createdAt
-              actor { login }
-              blockedIssue { number }
-            }
-            ... on BlockedByRemovedEvent {
-              createdAt
-              actor { login }
-              blockingIssue { number }
-            }
-            ... on BlockingRemovedEvent {
-              createdAt
-              actor { login }
-              blockedIssue { number }
-            }
-          }
-        }
+${buildIssueTimelineConnection({withAfter: true})}
       }
     }
     rateLimit { cost remaining resetAt }
@@ -838,21 +530,7 @@ export const GET_BLOCKED_BY = `
  * - $issueNumber: Int!
  * - $maxLabels: Int!
  */
-export const GET_ISSUE_LABEL_IDS = `
-    query GetIssueLabelIds($owner: String!, $repo: String!, $issueNumber: Int!, $maxLabels: Int!) {
-        repository(owner: $owner, name: $repo) {
-            issue(number: $issueNumber) {
-                id
-            }
-            labels(first: $maxLabels) {
-                nodes {
-                    id
-                    name
-                }
-            }
-        }
-    }
-`;
+export const GET_ISSUE_LABEL_IDS = buildLabelIdsQuery('GetIssueLabelIds', 'issue');
 
 /**
  * Fetches the GraphQL Labelable node ID for a pull request and all labels in the repository.
@@ -864,21 +542,7 @@ export const GET_ISSUE_LABEL_IDS = `
  * - $issueNumber: Int!
  * - $maxLabels: Int!
  */
-export const GET_PULL_REQUEST_LABEL_IDS = `
-    query GetPullRequestLabelIds($owner: String!, $repo: String!, $issueNumber: Int!, $maxLabels: Int!) {
-        repository(owner: $owner, name: $repo) {
-            pullRequest(number: $issueNumber) {
-                id
-            }
-            labels(first: $maxLabels) {
-                nodes {
-                    id
-                    name
-                }
-            }
-        }
-    }
-`;
+export const GET_PULL_REQUEST_LABEL_IDS = buildLabelIdsQuery('GetPullRequestLabelIds', 'pullRequest');
 
 /**
  * Query to get an issue's current parent relationship.
