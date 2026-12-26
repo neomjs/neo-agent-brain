@@ -1943,3 +1943,84 @@ test.describe('#493 — LM Studio wrong-resident self-heal, persisted exhaustion
         }
     });
 });
+
+test.describe('warmOllamaRoleModel body-read failure semantics (#2643)', () => {
+    let ensureOllamaModelsReady, warmOllamaRoleModel;
+
+    test.beforeAll(async () => {
+        ({ensureOllamaModelsReady, warmOllamaRoleModel} =
+            await import('../../../../../../ai/services/graph/providerReadinessHelper.mjs'));
+    });
+
+    test('rejects on mid-body disconnect (response.text rejection) and records failure in ensureOllamaModelsReady', async () => {
+        const disconnectFetch = async () => ({
+            ok    : true,
+            status: 200,
+            text  : async () => {
+                throw new TypeError('terminated');
+            }
+        });
+
+        await expect(warmOllamaRoleModel({
+            host     : 'http://127.0.0.1:11434',
+            model    : 'disconnect-model',
+            role     : 'chat',
+            timeoutMs: 100,
+            fetchFn  : disconnectFetch,
+            log      : {info() {}, warn() {}}
+        })).rejects.toThrow(new TypeError('terminated'));
+
+        const readiness = await ensureOllamaModelsReady({
+            host : 'http://127.0.0.1:11434',
+            roles: [
+                {role: 'chat', providerRole: 'modelProvider', model: 'disconnect-model', contextLength: 65536}
+            ],
+            requireParallelModels: 1,
+            attempts             : 1,
+            delayMs              : 0,
+            timeoutMs            : 100,
+            allowPartial         : true,
+            fetchModelIds        : async () => [],
+            warmModel            : (role, options) => warmOllamaRoleModel({...role, ...options, fetchFn: disconnectFetch}),
+            log                  : {info() {}, warn() {}}
+        });
+
+        expect(readiness).toMatchObject({
+            ready       : false,
+            degraded    : true,
+            warmedModels: [],
+            failedModels: [expect.objectContaining({
+                model: 'disconnect-model',
+                role : 'chat',
+                error: 'terminated'
+            })]
+        });
+    });
+
+    test('still tolerates non-JSON response text on a completed 200 OK warm body', async () => {
+        const result = await warmOllamaRoleModel({
+            host     : 'http://127.0.0.1:11434',
+            model    : 'plain-text-model',
+            role     : 'embedding',
+            timeoutMs: 100,
+            fetchFn  : async () => ({
+                ok    : true,
+                status: 200,
+                text  : async () => 'not-json'
+            }),
+            log: {info() {}, warn() {}}
+        });
+
+        expect(result).toMatchObject({
+            model     : 'plain-text-model',
+            role      : 'embedding',
+            endpoint  : '/api/embed',
+            evalSample: expect.objectContaining({
+                model         : 'plain-text-model',
+                role          : 'embedding',
+                evalCount     : null,
+                totalEvalCount: null
+            })
+        });
+    });
+});
