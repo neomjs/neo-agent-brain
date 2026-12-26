@@ -3,9 +3,11 @@
 name: Claim responder
 
 permissions:
-  contents: read       # sparse checkout of neomjs/neo rule modules in the called workflow
+  checks: read         # pull request check-run rollup state for competing-PR blocked detection
+  contents: read       # the called workflow reads its rule modules from neomjs/neo through the contents API
   issues: write        # auto-assignment and release notices on curated issues
   pull-requests: write # overlap and residual-scope notices on pull requests
+  statuses: read       # commit status rollup state for competing-PR blocked detection
 
 on:
   issue_comment:
@@ -27,4 +29,4 @@ jobs:
         github.event_name == 'pull_request_target' &&
         github.event.pull_request.user.type != 'Bot'
       )
-    uses: neomjs/neo/.github/workflows/claim-responder.yml@049850eda36e203580f8f00bbce6943e86419311
+    uses: neomjs/neo/.github/workflows/claim-responder.yml@3aa53fba50291d5394a6d632b5d27da0e6bd7b10
