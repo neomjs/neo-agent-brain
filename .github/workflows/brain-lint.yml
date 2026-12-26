@@ -15,7 +15,7 @@ name: Brain Lint
 # without making it ineligible to merge.
 #
 # Each lint keeps the environment it always ran in: the install-free lints run on the bare checkout,
-# NPM Script Entrypoints, OpenAPI Service Parity and the Engine guide check after a scripts-free install, and the lints that read
+# NPM Script Entrypoints, Identity Roots Runtime Import, OpenAPI Service Parity and the Engine guide check after a scripts-free install, and the lints that read
 # materialized config after `npm run prepare`. Every lint step runs after an earlier one failed, so a red job
 # names each failing lint.
 
@@ -123,6 +123,10 @@ jobs:
       - name: NPM Script Entrypoints Lint
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node ai/scripts/lint/lint-npm-script-entrypoints.mjs
+
+      - name: Identity Roots Runtime Import Lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run ai:lint-identity-roots-imports
 
       - name: OpenAPI Service Parity Lint
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}

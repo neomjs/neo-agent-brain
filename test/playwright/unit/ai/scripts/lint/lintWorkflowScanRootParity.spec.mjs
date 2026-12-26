@@ -3,13 +3,14 @@ import fs             from 'fs-extra';
 import * as yaml      from 'js-yaml';
 import path           from 'node:path';
 
-import {SCAN_SURFACE as ADR_STATUS_SURFACE}      from '../../../../../../ai/scripts/lint/lint-adr-status.mjs';
-import {SCAN_SURFACE as CONFIG_TEMPLATE_SURFACE} from '../../../../../../ai/scripts/lint/lint-config-template-ssot.mjs';
-import {SCAN_SURFACE as MCP_LOCATION_SURFACE}    from '../../../../../../ai/scripts/lint/lint-mcp-test-locations.mjs';
-import {SCAN_SURFACE as NPM_ENTRYPOINTS_SURFACE} from '../../../../../../ai/scripts/lint/lint-npm-script-entrypoints.mjs';
-import {SCAN_SURFACE as PUBLIC_DOCS_SURFACE}     from '../../../../../../ai/scripts/lint/lint-public-docs.mjs';
-import {SCAN_SURFACE as RETRY_BOUNDS_SURFACE}    from '../../../../../../ai/scripts/lint/lint-retry-bounds.mjs';
-import {SCAN_SURFACE as SCRIPT_PLANE_SURFACE}    from '../../../../../../ai/scripts/lint/lint-script-plane.mjs';
+import {SCAN_SURFACE as ADR_STATUS_SURFACE}             from '../../../../../../ai/scripts/lint/lint-adr-status.mjs';
+import {SCAN_SURFACE as CONFIG_TEMPLATE_SURFACE}        from '../../../../../../ai/scripts/lint/lint-config-template-ssot.mjs';
+import {SCAN_SURFACE as IDENTITY_ROOTS_IMPORTS_SURFACE} from '../../../../../../ai/scripts/lint/lint-identity-roots-imports.mjs';
+import {SCAN_SURFACE as MCP_LOCATION_SURFACE}           from '../../../../../../ai/scripts/lint/lint-mcp-test-locations.mjs';
+import {SCAN_SURFACE as NPM_ENTRYPOINTS_SURFACE}        from '../../../../../../ai/scripts/lint/lint-npm-script-entrypoints.mjs';
+import {SCAN_SURFACE as PUBLIC_DOCS_SURFACE}            from '../../../../../../ai/scripts/lint/lint-public-docs.mjs';
+import {SCAN_SURFACE as RETRY_BOUNDS_SURFACE}           from '../../../../../../ai/scripts/lint/lint-retry-bounds.mjs';
+import {SCAN_SURFACE as SCRIPT_PLANE_SURFACE}           from '../../../../../../ai/scripts/lint/lint-script-plane.mjs';
 
 /**
  * @summary The scanned ⊆ watched invariant for path-filtered lint workflows, as a mechanical fact.
@@ -136,6 +137,12 @@ const REGISTRY = Object.freeze({
             'ai/graph/identityRoots.mjs',
             'learn/agentos/ModelStats.md'
         ]
+    },
+    'Identity Roots Runtime Import Lint': {
+        workflow : 'brain-lint.yml',
+        scriptRel: 'ai/scripts/lint/lint-identity-roots-imports.mjs',
+        source   : 'imported',
+        surface  : IDENTITY_ROOTS_IMPORTS_SURFACE
     },
     'Retry Bounds Lint': {
         workflow : 'brain-lint.yml',
