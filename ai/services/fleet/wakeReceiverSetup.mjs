@@ -20,10 +20,10 @@ import {
     WAKE_RECEIVER_CUSTODY_FILE,
     WAKE_RECEIVER_CUSTODY_SCHEMA_VERSION,
     WAKE_RECEIVER_MANIFEST_SCHEMA_VERSION,
+    inspectOwnedPath,
     inspectWakeSetupState,
     resolveHostUid,
     safeLstat,
-    sameOptionalUid,
     summarizeOwnedCustodySpec,
     supervisorMatchesDeclaration,
     writeCustodyRecord
@@ -73,11 +73,9 @@ const LAUNCHD_READY_ATTEMPTS = 20;
 const LAUNCHD_READY_DELAY_MS = 100;
 
 function resolvePlatform(host) {
-    if (typeof host?.platform === 'function') {
-        return host.platform();
-    }
-
-    return typeof host?.platform === 'string' ? host.platform : null;
+    return typeof host?.platform === 'function'
+        ? host.platform()
+        : (typeof host?.platform === 'string' ? host.platform : null);
 }
 
 /**
@@ -96,18 +94,7 @@ export function resolveWakeSetupPaths(layout = {}, {declined = false, supported 
         wakeStateDir             = layout.wakeStateDir ?? (stateRoot ? path.join(stateRoot, 'wake-receiver') : null),
         receiverlessWakeStateDir = layout.receiverlessWakeStateDir ?? (stateRoot ? path.join(stateRoot, 'wake-receiver-disabled') : null),
         selectedStateDir         = declined || !supported ? receiverlessWakeStateDir : wakeStateDir,
-        recordsDir               = selectedStateDir ? path.join(selectedStateDir, 'records') : null,
-        manifestPath             = layout.wakeManifestPath ?? (wakeStateDir ? path.join(wakeStateDir, 'manifest.json') : null),
-        custodyPath              = layout.wakeCustodyPath ?? (wakeStateDir ? path.join(wakeStateDir, WAKE_RECEIVER_CUSTODY_FILE) : null),
-        envFile                  = layout.envFile ?? (stateRoot ? path.join(stateRoot, 'config', 'local-agent-os.env') : null),
-        plistPath                = layout.wakePlistPath ?? path.join(homeDir, 'Library', 'LaunchAgents', WAKE_RECEIVER_PLIST_NAME),
-        host                     = layout.wakeHost ?? WAKE_RECEIVER_DEFAULT_HOST,
-        port                     = layout.wakePort ?? WAKE_RECEIVER_DEFAULT_PORT,
-        runtimeGeneration        = layout.runtime?.generation ? runtimeGenerationPin(layout.runtime.generation) : null,
-        runtimeRoot              = runtimeGeneration?.runtimeRoot ?? layout.runtime?.runtimeRoot ?? layout.repoRoot ?? null,
-        executable               = runtimeGeneration?.executable ?? layout.runtime?.executable ?? layout.nodeBin ?? null,
-        templatePath             = layout.wakeTemplatePath ?? (layout.repoRoot ? path.join(layout.repoRoot, 'deploy', 'host', WAKE_RECEIVER_PLIST_NAME) : null),
-        extraEnv                 = layout.runtime?.env && typeof layout.runtime.env === 'object' ? {...layout.runtime.env} : {};
+        runtimeGeneration        = layout.runtime?.generation ? runtimeGenerationPin(layout.runtime.generation) : null;
 
     return {
         stateRoot,
@@ -115,18 +102,18 @@ export function resolveWakeSetupPaths(layout = {}, {declined = false, supported 
         wakeStateDir,
         receiverlessWakeStateDir,
         selectedStateDir,
-        recordsDir,
-        manifestPath,
-        custodyPath,
-        envFile,
-        plistPath,
-        host,
-        port,
-        runtimeRoot,
-        executable,
+        recordsDir  : selectedStateDir ? path.join(selectedStateDir, 'records') : null,
+        manifestPath: layout.wakeManifestPath ?? (wakeStateDir ? path.join(wakeStateDir, 'manifest.json') : null),
+        custodyPath : layout.wakeCustodyPath ?? (wakeStateDir ? path.join(wakeStateDir, WAKE_RECEIVER_CUSTODY_FILE) : null),
+        envFile     : layout.envFile ?? (stateRoot ? path.join(stateRoot, 'config', 'local-agent-os.env') : null),
+        plistPath   : layout.wakePlistPath ?? path.join(homeDir, 'Library', 'LaunchAgents', WAKE_RECEIVER_PLIST_NAME),
+        host        : layout.wakeHost ?? WAKE_RECEIVER_DEFAULT_HOST,
+        port        : layout.wakePort ?? WAKE_RECEIVER_DEFAULT_PORT,
+        runtimeRoot : runtimeGeneration?.runtimeRoot ?? layout.runtime?.runtimeRoot ?? layout.repoRoot ?? null,
+        executable  : runtimeGeneration?.executable ?? layout.runtime?.executable ?? layout.nodeBin ?? null,
         runtimeGeneration,
-        templatePath,
-        extraEnv
+        templatePath: layout.wakeTemplatePath ?? (layout.repoRoot ? path.join(layout.repoRoot, 'deploy', 'host', WAKE_RECEIVER_PLIST_NAME) : null),
+        extraEnv    : layout.runtime?.env && typeof layout.runtime.env === 'object' ? {...layout.runtime.env} : {}
     };
 }
 
@@ -139,15 +126,32 @@ export function resolveWakeSetupPaths(layout = {}, {declined = false, supported 
  * @returns {String|null}
  */
 export function selectWakeRecordsStateDir(layout = {}, {consentAnswer = null, supported = true} = {}) {
-    const
-        declined = consentAnswer === DESKTOP_WAKE_CHOICES.declined,
-        paths    = resolveWakeSetupPaths(layout, {declined, supported});
+    const {selectedStateDir} = resolveWakeSetupPaths(layout, {
+        declined: consentAnswer === DESKTOP_WAKE_CHOICES.declined,
+        supported
+    });
 
-    if (!paths.selectedStateDir) {
-        return null;
+    return selectedStateDir ? assertSafeAbsolutePath(selectedStateDir, 'wake records stateDir') : null;
+}
+
+async function assertOwnedExistingPath(targetPath, fsModule, hostUid, {type = null, symlinkLabel, ownerLabel = ''}) {
+    const check = await inspectOwnedPath(targetPath, fsModule, {hostUid, type});
+
+    if (!check.exists || check.ok) {
+        return check;
     }
 
-    return assertSafeAbsolutePath(paths.selectedStateDir, 'wake records stateDir');
+    const
+        ownerPrefix = ownerLabel ? `${ownerLabel} ` : '',
+        errorByCode = {
+            symlink      : () => `wakeReceiverSetup: refusing symbolic link for ${symlinkLabel} at ${targetPath}.`,
+            'not-dir'    : () => `wakeReceiverSetup: '${targetPath}' exists and is not a directory.`,
+            'not-file'   : () => `wakeReceiverSetup: '${targetPath}' exists and is not a regular file.`,
+            'foreign-uid': () => `wakeReceiverSetup: refusing foreign ownership on ${ownerPrefix}'${targetPath}' (uid ${check.stat.uid}, expected ${hostUid}).`
+        },
+        message     = errorByCode[check.code]?.();
+
+    throw message ? new Error(message) : check.error;
 }
 
 /**
@@ -162,54 +166,33 @@ export async function inspectWakeRecordsDir(stateDir, host) {
     const
         fsModule   = host.fsModule,
         hostUid    = resolveHostUid(host),
-        recordsDir = path.join(stateDir, 'records');
+        recordsDir = path.join(stateDir, 'records'),
+        targets    = [
+            {targetPath: stateDir, label: 'wake stateDir', notDirLabel: 'wake stateDir', requirePrivateMode: false},
+            {targetPath: recordsDir, label: 'wake records directory', notDirLabel: 'wake records path', requirePrivateMode: true}
+        ];
 
-    let stateStat;
+    for (const {targetPath, label, notDirLabel, requirePrivateMode} of targets) {
+        const check = await inspectOwnedPath(targetPath, fsModule, {hostUid, type: 'dir', requirePrivateMode});
 
-    try {
-        stateStat = await safeLstat(fsModule, stateDir);
-    } catch (error) {
-        return error?.code === 'ENOENT'
-            ? {ok: false, stateDir, recordsDir, reason: `${recordsDir} does not exist`}
-            : {ok: false, stateDir, recordsDir, reason: `${stateDir} cannot be inspected (${error.message})`};
-    }
+        if (check.ok) {
+            continue;
+        }
 
-    if (typeof stateStat.isSymbolicLink === 'function' && stateStat.isSymbolicLink()) {
-        return {ok: false, stateDir, recordsDir, reason: `refusing symbolic link for wake stateDir at ${stateDir}`};
-    }
+        const reasonByCode = {
+            enoent         : () => `${recordsDir} does not exist`,
+            symlink        : () => `refusing symbolic link for ${label} at ${targetPath}`,
+            'not-dir'      : () => `${notDirLabel} at ${targetPath} is not a directory`,
+            'foreign-uid'  : () => `${label} at ${targetPath} is owned by UID ${check.stat.uid}, expected ${hostUid}`,
+            'insecure-mode': () => `${label} at ${targetPath} is accessible beyond its owner`
+        };
 
-    if (typeof stateStat.isDirectory === 'function' && !stateStat.isDirectory()) {
-        return {ok: false, stateDir, recordsDir, reason: `wake stateDir at ${stateDir} is not a directory`};
-    }
-
-    if (!sameOptionalUid(stateStat, hostUid)) {
-        return {ok: false, stateDir, recordsDir, reason: `wake stateDir at ${stateDir} is owned by UID ${stateStat.uid}, expected ${hostUid}`};
-    }
-
-    let recordsStat;
-
-    try {
-        recordsStat = await safeLstat(fsModule, recordsDir);
-    } catch (error) {
-        return error?.code === 'ENOENT'
-            ? {ok: false, stateDir, recordsDir, reason: `${recordsDir} does not exist`}
-            : {ok: false, stateDir, recordsDir, reason: `${recordsDir} cannot be inspected (${error.message})`};
-    }
-
-    if (typeof recordsStat.isSymbolicLink === 'function' && recordsStat.isSymbolicLink()) {
-        return {ok: false, stateDir, recordsDir, reason: `refusing symbolic link for wake records directory at ${recordsDir}`};
-    }
-
-    if (typeof recordsStat.isDirectory === 'function' && !recordsStat.isDirectory()) {
-        return {ok: false, stateDir, recordsDir, reason: `wake records path at ${recordsDir} is not a directory`};
-    }
-
-    if (!sameOptionalUid(recordsStat, hostUid)) {
-        return {ok: false, stateDir, recordsDir, reason: `wake records directory at ${recordsDir} is owned by UID ${recordsStat.uid}, expected ${hostUid}`};
-    }
-
-    if (typeof recordsStat.mode === 'number' && (recordsStat.mode & 0o077) !== 0) {
-        return {ok: false, stateDir, recordsDir, reason: `wake records directory at ${recordsDir} is accessible beyond its owner`};
+        return {
+            ok    : false,
+            stateDir,
+            recordsDir,
+            reason: reasonByCode[check.code]?.() ?? `${targetPath} cannot be inspected (${check.error.message})`
+        };
     }
 
     return {ok: true, stateDir, recordsDir, reason: null};
@@ -228,57 +211,18 @@ export async function prepareWakeRecordsDir(stateDir, host) {
     const
         fsModule   = host.fsModule,
         hostUid    = resolveHostUid(host),
-        recordsDir = path.join(stateDir, 'records');
+        recordsDir = path.join(stateDir, 'records'),
+        stateCheck = await assertOwnedExistingPath(stateDir, fsModule, hostUid, {type: 'dir', symlinkLabel: 'stateDir'});
 
-    let stateExists = false;
-
-    try {
-        const stateStat = await safeLstat(fsModule, stateDir);
-
-        if (typeof stateStat.isSymbolicLink === 'function' && stateStat.isSymbolicLink()) {
-            throw new Error(`wakeReceiverSetup: refusing symbolic link for stateDir at ${stateDir}.`);
-        }
-
-        if (typeof stateStat.isDirectory === 'function' && !stateStat.isDirectory()) {
-            throw new Error(`wakeReceiverSetup: '${stateDir}' exists and is not a directory.`);
-        }
-
-        if (!sameOptionalUid(stateStat, hostUid)) {
-            throw new Error(`wakeReceiverSetup: refusing foreign ownership on '${stateDir}' (uid ${stateStat.uid}, expected ${hostUid}).`);
-        }
-
-        stateExists = true;
-    } catch (error) {
-        if (error?.code !== 'ENOENT') {
-            throw error;
-        }
-    }
-
-    if (!stateExists) {
+    if (!stateCheck.exists) {
         await fsModule.mkdir(stateDir, {recursive: true, mode: PRIVATE_DIR_MODE});
     }
 
-    let created = false, recordsStat = null;
+    const recordsCheck = await assertOwnedExistingPath(recordsDir, fsModule, hostUid, {type: 'dir', symlinkLabel: 'records directory'});
+    let   created      = false,
+          recordsStat  = recordsCheck.stat;
 
-    try {
-        recordsStat = await safeLstat(fsModule, recordsDir);
-
-        if (typeof recordsStat.isSymbolicLink === 'function' && recordsStat.isSymbolicLink()) {
-            throw new Error(`wakeReceiverSetup: refusing symbolic link for records directory at ${recordsDir}.`);
-        }
-
-        if (typeof recordsStat.isDirectory === 'function' && !recordsStat.isDirectory()) {
-            throw new Error(`wakeReceiverSetup: '${recordsDir}' exists and is not a directory.`);
-        }
-
-        if (!sameOptionalUid(recordsStat, hostUid)) {
-            throw new Error(`wakeReceiverSetup: refusing foreign ownership on '${recordsDir}' (uid ${recordsStat.uid}, expected ${hostUid}).`);
-        }
-    } catch (error) {
-        if (error?.code !== 'ENOENT') {
-            throw error;
-        }
-
+    if (!recordsCheck.exists) {
         await fsModule.mkdir(recordsDir, {mode: PRIVATE_DIR_MODE});
         created     = true;
         recordsStat = await safeLstat(fsModule, recordsDir);
@@ -302,54 +246,31 @@ export async function ensureColdWakeManifest(manifestPath, host) {
     assertSafeAbsolutePath(manifestPath, 'manifestPath');
 
     const
-        fsModule  = host.fsModule,
-        hostUid   = resolveHostUid(host),
-        parentDir = path.dirname(manifestPath);
+        fsModule    = host.fsModule,
+        hostUid     = resolveHostUid(host),
+        parentDir   = path.dirname(manifestPath),
+        parentCheck = await assertOwnedExistingPath(parentDir, fsModule, hostUid, {symlinkLabel: 'manifest parent', ownerLabel: 'manifest parent'});
 
-    try {
-        const parentStat = await safeLstat(fsModule, parentDir);
-
-        if (typeof parentStat.isSymbolicLink === 'function' && parentStat.isSymbolicLink()) {
-            throw new Error(`wakeReceiverSetup: refusing symbolic link for manifest parent at ${parentDir}.`);
-        }
-
-        if (!sameOptionalUid(parentStat, hostUid)) {
-            throw new Error(`wakeReceiverSetup: refusing foreign ownership on manifest parent '${parentDir}' (uid ${parentStat.uid}, expected ${hostUid}).`);
-        }
-    } catch (error) {
-        if (error?.code !== 'ENOENT') {
-            throw error;
-        }
-
+    if (!parentCheck.exists) {
         await fsModule.mkdir(parentDir, {recursive: true, mode: PRIVATE_DIR_MODE});
     }
 
-    try {
-        const stat = await safeLstat(fsModule, manifestPath);
+    const manifestCheck = await assertOwnedExistingPath(manifestPath, fsModule, hostUid, {type: 'file', symlinkLabel: 'manifest', ownerLabel: 'manifest'});
 
-        if (typeof stat.isSymbolicLink === 'function' && stat.isSymbolicLink()) {
-            throw new Error(`wakeReceiverSetup: refusing symbolic link for manifest at ${manifestPath}.`);
-        }
+    if (manifestCheck.exists) {
+        try {
+            const parsed = JSON.parse(await fsModule.readFile(manifestPath, 'utf8'));
 
-        if (typeof stat.isFile === 'function' && !stat.isFile()) {
-            throw new Error(`wakeReceiverSetup: '${manifestPath}' exists and is not a regular file.`);
-        }
-
-        if (!sameOptionalUid(stat, hostUid)) {
-            throw new Error(`wakeReceiverSetup: refusing foreign ownership on manifest '${manifestPath}' (uid ${stat.uid}, expected ${hostUid}).`);
-        }
-
-        const parsed = JSON.parse(await fsModule.readFile(manifestPath, 'utf8'));
-
-        return {
-            created   : false,
-            existing  : true,
-            path      : manifestPath,
-            routeCount: parsed?.routes && typeof parsed.routes === 'object' ? Object.keys(parsed.routes).length : 0
-        };
-    } catch (error) {
-        if (error?.code !== 'ENOENT') {
-            throw error;
+            return {
+                created   : false,
+                existing  : true,
+                path      : manifestPath,
+                routeCount: parsed?.routes && typeof parsed.routes === 'object' ? Object.keys(parsed.routes).length : 0
+            };
+        } catch (error) {
+            if (error?.code !== 'ENOENT') {
+                throw error;
+            }
         }
     }
 
@@ -375,15 +296,6 @@ export async function ensureColdWakeManifest(manifestPath, host) {
  */
 export function probeWakeReceiverHttp({host = WAKE_RECEIVER_DEFAULT_HOST, port, timeoutMs = 1500} = {}) {
     return new Promise(resolve => {
-        let settled = false;
-
-        const finish = result => {
-            if (!settled) {
-                settled = true;
-                resolve(result);
-            }
-        };
-
         const req = http.request({
             host,
             port,
@@ -405,19 +317,16 @@ export function probeWakeReceiverHttp({host = WAKE_RECEIVER_DEFAULT_HOST, port, 
                 try {
                     parsed = JSON.parse(body);
                 } catch {
-                    parsed = null;
+                    // non-JSON responses fall through as foreign HTTP listeners
                 }
 
-                if (res.statusCode === 404 && parsed?.error === 'unknown-subscription') {
-                    finish({listening: true, wakeReceiver: true, statusCode: 404, reason: null});
-                    return;
-                }
+                const wakeReceiver = res.statusCode === 404 && parsed?.error === 'unknown-subscription';
 
-                finish({
-                    listening   : true,
-                    wakeReceiver: false,
-                    statusCode  : res.statusCode ?? null,
-                    reason      : `foreign HTTP listener on ${host}:${port} answered HTTP ${res.statusCode}`
+                resolve({
+                    listening : true,
+                    wakeReceiver,
+                    statusCode: res.statusCode ?? null,
+                    reason    : wakeReceiver ? null : `foreign HTTP listener on ${host}:${port} answered HTTP ${res.statusCode}`
                 });
             });
         });
@@ -426,9 +335,12 @@ export function probeWakeReceiverHttp({host = WAKE_RECEIVER_DEFAULT_HOST, port, 
             req.destroy(new Error(`timed out after ${timeoutMs} ms probing ${host}:${port}`));
         });
         req.on('error', error => {
-            const listening = error?.code === 'ECONNRESET' || error?.code === 'EPIPE';
-
-            finish({listening, wakeReceiver: false, statusCode: null, reason: error.message});
+            resolve({
+                listening   : error?.code === 'ECONNRESET' || error?.code === 'EPIPE',
+                wakeReceiver: false,
+                statusCode  : null,
+                reason      : error.message
+            });
         });
         req.end('{}');
     });
@@ -438,11 +350,11 @@ function launchctlDomain(hostUid) {
     return hostUid !== null && hostUid !== undefined ? `gui/${hostUid}` : 'gui/501';
 }
 
-function parseLaunchctlEnvBlock(blockBody) {
+function parseLaunchctlEnvBlock(lines) {
     const env        = {};
     let   currentKey = null;
 
-    for (const rawLine of blockBody.split(/\r?\n/)) {
+    for (const rawLine of lines) {
         const match = rawLine.match(/^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:=>|=)[ \t]*(.*)$/);
 
         if (match) {
@@ -481,21 +393,24 @@ function parseLaunchctlPrint(stdout) {
             }
         }
 
-        if (stack.length === topDepth) {
-            if (/^[ \t]*\}[ \t]*$/.test(line)) {
-                if (stack.length > 0) {
-                    stack.pop();
-                }
+        if (/^[ \t]*\}[ \t]*$/.test(line)) {
+            const closed = stack.pop();
 
-                continue;
+            if (closed?.lines && stack.length === topDepth) {
+                blocks.set(closed.key, closed.lines);
             }
 
+            continue;
+        }
+
+        if (stack.length === topDepth) {
             const blockMatch = !/=>/.test(line)
                 ? line.match(/^[ \t]*([^\s=][^=]*?)[ \t]*=[ \t]*\{[ \t]*$/)
                 : null;
 
             if (blockMatch) {
                 const key = blockMatch[1].trim().toLowerCase();
+
                 stack.push({key, lines: collectedKeys.has(key) ? [] : null});
                 continue;
             }
@@ -511,16 +426,6 @@ function parseLaunchctlPrint(stdout) {
 
         const current = stack[stack.length - 1] ?? null;
 
-        if (/^[ \t]*\}[ \t]*$/.test(line)) {
-            const closed = stack.pop();
-
-            if (closed?.lines && stack.length === topDepth) {
-                blocks.set(closed.key, closed.lines);
-            }
-
-            continue;
-        }
-
         if (current?.lines) {
             current.lines.push(line);
         } else if (/=[>]?[ \t]*\{[ \t]*$/.test(line)) {
@@ -529,27 +434,37 @@ function parseLaunchctlPrint(stdout) {
     }
 
     const
-        stateRaw   = fields.get('state') ?? '',
-        pidRaw     = fields.get('pid') ?? '',
-        pid        = /^\d+$/.test(pidRaw) ? Number(pidRaw) : null,
-        argLines   = blocks.get('arguments'),
-        inhEnvList = blocks.get('inherited environment'),
-        defEnvList = blocks.get('default environment'),
-        envList    = blocks.get('environment');
+        pidRaw   = fields.get('pid') ?? '',
+        pid      = /^\d+$/.test(pidRaw) ? Number(pidRaw) : null,
+        argLines = blocks.get('arguments'),
+        readEnv  = key => blocks.has(key) ? parseLaunchctlEnvBlock(blocks.get(key)) : null;
 
     return {
         loaded              : true,
-        running             : stateRaw.toLowerCase() === 'running' || (Number.isInteger(pid) && pid > 0),
+        running             : (fields.get('state') ?? '').toLowerCase() === 'running' || (Number.isInteger(pid) && pid > 0),
         pid,
         program             : fields.get('program') || null,
         plist               : fields.get('path') || null,
         workingDirectory    : fields.get('working directory') || null,
         arguments           : argLines ? argLines.map(item => item.trim()).filter(Boolean) : null,
-        inheritedEnvironment: inhEnvList ? parseLaunchctlEnvBlock(inhEnvList.join('\n')) : null,
-        defaultEnvironment  : defEnvList ? parseLaunchctlEnvBlock(defEnvList.join('\n')) : null,
-        environment         : envList ? parseLaunchctlEnvBlock(envList.join('\n')) : null
+        inheritedEnvironment: readEnv('inherited environment'),
+        defaultEnvironment  : readEnv('default environment'),
+        environment         : readEnv('environment')
     };
 }
+
+const EMPTY_SUPERVISOR = Object.freeze({
+    loaded              : false,
+    running             : false,
+    pid                 : null,
+    program             : null,
+    plist               : null,
+    workingDirectory    : null,
+    arguments           : null,
+    inheritedEnvironment: null,
+    defaultEnvironment  : null,
+    environment         : null
+});
 
 async function inspectSupervisor(host, hostUid) {
     const
@@ -561,14 +476,31 @@ async function inspectSupervisor(host, hostUid) {
 
         return {domain, serviceTarget, ...parseLaunchctlPrint(result?.stdout ?? '')};
     } catch (error) {
-        const text = `${error?.stderr ?? ''}\n${error?.stdout ?? ''}\n${error?.message ?? ''}`;
+        const
+            text     = `${error?.stderr ?? ''}\n${error?.stdout ?? ''}\n${error?.message ?? ''}`,
+            notFound = /Could not find service|service cannot be found|No such process|113/i.test(text);
 
-        if (/Could not find service|service cannot be found|No such process|113/i.test(text)) {
-            return {domain, serviceTarget, loaded: false, running: false, pid: null, program: null, plist: null, workingDirectory: null, arguments: null, inheritedEnvironment: null, defaultEnvironment: null, environment: null};
-        }
-
-        return {domain, serviceTarget, loaded: false, running: false, pid: null, program: null, plist: null, workingDirectory: null, arguments: null, inheritedEnvironment: null, defaultEnvironment: null, environment: null, queryError: error.message};
+        return {domain, serviceTarget, ...EMPTY_SUPERVISOR, ...(notFound ? {} : {queryError: error.message})};
     }
+}
+
+const inspectSetup = (paths, target, host) => inspectWakeSetupState({
+    paths,
+    target,
+    host,
+    inspectSupervisor,
+    defaultProbeListener: probeWakeReceiverHttp
+});
+
+function skippedWakeEffect(reason) {
+    return {
+        present              : false,
+        running              : false,
+        skipped              : true,
+        wakeDeliveryAvailable: false,
+        digest               : null,
+        reason
+    };
 }
 
 /**
@@ -583,7 +515,8 @@ async function inspectSupervisor(host, hostUid) {
 export async function observeDesktopWakeQuestion({layout, host, target = {}}) {
     const
         platform = resolvePlatform(host),
-        paths    = resolveWakeSetupPaths(layout);
+        paths    = resolveWakeSetupPaths(layout),
+        endpoint = `http://${paths.host}:${paths.port}`;
 
     if (!SUPPORTED_WAKE_PLATFORMS.includes(platform)) {
         return {
@@ -591,32 +524,23 @@ export async function observeDesktopWakeQuestion({layout, host, target = {}}) {
             platform    : platform ?? 'unknown',
             serviceLabel: WAKE_RECEIVER_LABEL,
             plistPath   : paths.plistPath,
-            endpoint    : `http://${paths.host}:${paths.port}`,
+            endpoint,
             action      : 'unsupported',
             reason      : `host OS '${platform ?? 'unknown'}' has no launchd desktop wake receiver; wake delivery unavailable while ordinary local plane setup remains available`
         };
     }
 
-    const inspection = await inspectWakeSetupState({
-        paths,
-        target,
-        host,
-        inspectSupervisor,
-        defaultProbeListener: probeWakeReceiverHttp
-    });
-
-    const actionByKind = {
-        absent                  : 'install and start',
-        'owned-absent'          : 'install and start',
-        'owned-stopped'         : 'start',
-        'owned-upgrade'         : inspection.endpointMoved ? 'rebind and restart' : 'upgrade and restart',
-        'owned-installing-ready': 'finalize ownership custody',
-        'owned-running'         : 'adopt running service',
-        'corroborated-legacy'   : 'adopt corroborated legacy service',
-        conflict                : 'resolve custody conflict before install'
-    };
-
-    const action = actionByKind[inspection.kind] ?? 'install and start';
+    const
+        inspection   = await inspectSetup(paths, target, host),
+        actionByKind = {
+            'owned-stopped'         : 'start',
+            'owned-upgrade'         : inspection.endpointMoved ? 'rebind and restart' : 'upgrade and restart',
+            'owned-installing-ready': 'finalize ownership custody',
+            'owned-running'         : 'adopt running service',
+            'corroborated-legacy'   : 'adopt corroborated legacy service',
+            conflict                : 'resolve custody conflict before install'
+        },
+        action       = actionByKind[inspection.kind] ?? 'install and start';
 
     return {
         supported    : true,
@@ -625,11 +549,75 @@ export async function observeDesktopWakeQuestion({layout, host, target = {}}) {
         plistPath    : paths.plistPath,
         stateDir     : paths.wakeStateDir,
         manifestPath : paths.manifestPath,
-        endpoint     : `http://${paths.host}:${paths.port}`,
+        endpoint,
         action,
         conflict     : inspection.conflict ?? null,
-        planSummary  : `${WAKE_RECEIVER_LABEL} (${action} at http://${paths.host}:${paths.port})`,
+        planSummary  : `${WAKE_RECEIVER_LABEL} (${action} at ${endpoint})`,
         promptSummary: `choose 'enabled' to ${action} ${WAKE_RECEIVER_LABEL}, or 'declined' for a receiver-less local plane`
+    };
+}
+
+async function observeResolvedWakeEffect(paths, target, host) {
+    const
+        inspection = await inspectSetup(paths, target, host),
+        digest     = inspection.plistRead?.digest ?? null,
+        owned      = Boolean(inspection.owned);
+
+    if (inspection.kind === 'conflict') {
+        return {
+            present: true,
+            running: Boolean(inspection.supervisor?.running),
+            owned,
+            digest : null,
+            problem: inspection.conflict
+        };
+    }
+
+    if (inspection.kind === 'absent' || inspection.kind === 'owned-absent') {
+        return {
+            present    : false,
+            running    : false,
+            owned,
+            cleanAbsent: inspection.kind === 'absent',
+            digest     : null,
+            reason     : `LaunchAgent '${WAKE_RECEIVER_LABEL}' is not installed`
+        };
+    }
+
+    if (inspection.kind === 'owned-stopped') {
+        return {
+            present: false,
+            running: false,
+            owned  : true,
+            digest,
+            reason : `LaunchAgent '${WAKE_RECEIVER_LABEL}' exists on disk but is not loaded or listening on ${paths.host}:${paths.port}`
+        };
+    }
+
+    if (inspection.kind === 'owned-upgrade' || inspection.kind === 'owned-installing-ready') {
+        const installing = inspection.kind === 'owned-installing-ready';
+
+        return {
+            present       : true,
+            running       : installing || Boolean(inspection.supervisor?.running && inspection.activeListener?.wakeReceiver),
+            owned         : true,
+            upgradePending: true,
+            digest,
+            problem       : null,
+            reason        : installing
+                ? `LaunchAgent '${WAKE_RECEIVER_LABEL}' is running and awaiting custody finalization`
+                : `LaunchAgent '${WAKE_RECEIVER_LABEL}' declaration differs from current runtime or endpoint; update required`
+        };
+    }
+
+    return {
+        present              : true,
+        running              : true,
+        owned,
+        wakeDeliveryAvailable: true,
+        adopted              : inspection.kind === 'corroborated-legacy' || inspection.kind === 'owned-running',
+        digest,
+        problem              : null
     };
 }
 
@@ -649,101 +637,14 @@ export async function observeWakeReceiverEffect({layout, target, record = null, 
         consent  = record?.consents?.find(row => row.stepId === 'desktop-wake')?.answer ?? null;
 
     if (!SUPPORTED_WAKE_PLATFORMS.includes(platform)) {
-        return {
-            present              : false,
-            running              : false,
-            skipped              : true,
-            wakeDeliveryAvailable: false,
-            digest               : null,
-            reason               : `host OS '${platform ?? 'unknown'}' does not support LaunchAgent wake receivers`
-        };
+        return skippedWakeEffect(`host OS '${platform ?? 'unknown'}' does not support LaunchAgent wake receivers`);
     }
 
     if (consent === DESKTOP_WAKE_CHOICES.declined) {
-        return {
-            present              : false,
-            running              : false,
-            skipped              : true,
-            wakeDeliveryAvailable: false,
-            digest               : null,
-            reason               : 'desktop wake receiver declined; local plane uses receiver-less records dir'
-        };
+        return skippedWakeEffect('desktop wake receiver declined; local plane uses receiver-less records dir');
     }
 
-    const
-        paths      = resolveWakeSetupPaths(layout),
-        inspection = await inspectWakeSetupState({
-            paths,
-            target,
-            host,
-            inspectSupervisor,
-            defaultProbeListener: probeWakeReceiverHttp
-        });
-
-    if (inspection.kind === 'conflict') {
-        return {
-            present: true,
-            running: Boolean(inspection.supervisor?.running),
-            owned  : Boolean(inspection.owned),
-            digest : null,
-            problem: inspection.conflict
-        };
-    }
-
-    if (inspection.kind === 'absent' || inspection.kind === 'owned-absent') {
-        return {
-            present    : false,
-            running    : false,
-            owned      : Boolean(inspection.owned),
-            cleanAbsent: inspection.kind === 'absent',
-            digest     : null,
-            reason     : `LaunchAgent '${WAKE_RECEIVER_LABEL}' is not installed`
-        };
-    }
-
-    if (inspection.kind === 'owned-stopped') {
-        return {
-            present: false,
-            running: false,
-            owned  : true,
-            digest : inspection.plistRead?.digest ?? null,
-            reason : `LaunchAgent '${WAKE_RECEIVER_LABEL}' exists on disk but is not loaded or listening on ${paths.host}:${paths.port}`
-        };
-    }
-
-    if (inspection.kind === 'owned-upgrade') {
-        return {
-            present       : true,
-            running       : Boolean(inspection.supervisor?.running && inspection.activeListener?.wakeReceiver),
-            owned         : true,
-            upgradePending: true,
-            digest        : inspection.plistRead?.digest ?? null,
-            problem       : null,
-            reason        : `LaunchAgent '${WAKE_RECEIVER_LABEL}' declaration differs from current runtime or endpoint; update required`
-        };
-    }
-
-    if (inspection.kind === 'owned-installing-ready') {
-        return {
-            present       : true,
-            running       : true,
-            owned         : true,
-            upgradePending: true,
-            digest        : inspection.plistRead?.digest ?? null,
-            problem       : null,
-            reason        : `LaunchAgent '${WAKE_RECEIVER_LABEL}' is running and awaiting custody finalization`
-        };
-    }
-
-    return {
-        present              : true,
-        running              : true,
-        owned                : Boolean(inspection.owned),
-        wakeDeliveryAvailable: true,
-        adopted              : inspection.kind === 'corroborated-legacy' || inspection.kind === 'owned-running',
-        digest               : inspection.plistRead?.digest ?? null,
-        problem              : null
-    };
+    return observeResolvedWakeEffect(resolveWakeSetupPaths(layout), target, host);
 }
 
 async function waitForListenerAndSupervisor({paths, expectedDeclaration, host, hostUid}) {
@@ -783,32 +684,8 @@ async function waitForListenerAndSupervisor({paths, expectedDeclaration, host, h
     throw new Error(`wakeReceiverSetup: ${detail} after launchctl bootstrap.`);
 }
 
-function verificationLayoutOf(paths) {
-    return {
-        stateRoot       : paths.stateRoot,
-        homeDir         : paths.homeDir,
-        wakeStateDir    : paths.wakeStateDir,
-        wakeManifestPath: paths.manifestPath,
-        wakeCustodyPath : paths.custodyPath,
-        wakePlistPath   : paths.plistPath,
-        envFile         : paths.envFile,
-        wakeHost        : paths.host,
-        wakePort        : paths.port,
-        runtime         : {
-            runtimeRoot: paths.runtimeRoot,
-            executable : paths.executable,
-            ...(paths.runtimeGeneration ? {generation: paths.runtimeGeneration} : {}),
-            ...(paths.extraEnv && Object.keys(paths.extraEnv).length > 0 ? {env: paths.extraEnv} : {})
-        }
-    };
-}
-
 async function assertObservedReady({paths, target, host}) {
-    const observed = await observeWakeReceiverEffect({
-        layout: verificationLayoutOf(paths),
-        target,
-        host
-    });
+    const observed = await observeResolvedWakeEffect(paths, target, host);
 
     if (!observed.present || !observed.running || observed.problem || observed.upgradePending) {
         throw new Error(`wakeReceiverSetup: post-reconciliation observation failed — ${observed.problem ?? observed.reason ?? 'receiver not ready'}.`);
@@ -863,29 +740,19 @@ export async function reconcileWakeReceiverService(input, host) {
     assertSafeAbsolutePath(paths.runtimeRoot, 'runtimeRoot');
     assertSafeAbsolutePath(paths.executable, 'executable');
 
-    const entrypointPath = path.join(paths.runtimeRoot, WAKE_RECEIVER_ENTRYPOINT);
+    const
+        entrypointPath = path.join(paths.runtimeRoot, WAKE_RECEIVER_ENTRYPOINT),
+        entryCheck     = await inspectOwnedPath(entrypointPath, host.fsModule, {type: 'file', allowSymlink: true});
 
-    try {
-        const entryStat = await safeLstat(host.fsModule, entrypointPath);
-
-        if (typeof entryStat.isFile === 'function' && !entryStat.isFile()) {
-            throw new Error(`wakeReceiverSetup: '${entrypointPath}' is not a regular file.`);
-        }
-    } catch (error) {
-        if (error?.code === 'ENOENT') {
-            throw new Error(`wakeReceiverSetup: runtimeRoot '${paths.runtimeRoot}' carries no ${WAKE_RECEIVER_ENTRYPOINT}.`);
-        }
-
-        throw error;
+    if (!entryCheck.ok) {
+        throw entryCheck.code === 'enoent'
+            ? new Error(`wakeReceiverSetup: runtimeRoot '${paths.runtimeRoot}' carries no ${WAKE_RECEIVER_ENTRYPOINT}.`)
+            : entryCheck.code === 'not-file'
+                ? new Error(`wakeReceiverSetup: '${entrypointPath}' is not a regular file.`)
+                : entryCheck.error;
     }
 
-    const inspection = await inspectWakeSetupState({
-        paths,
-        target              : input.target,
-        host,
-        inspectSupervisor,
-        defaultProbeListener: probeWakeReceiverHttp
-    });
+    const inspection = await inspectSetup(paths, input.target, host);
 
     if (inspection.kind === 'conflict') {
         throw new Error(`wakeReceiverSetup: refusing takeover — ${inspection.conflict}.`);
@@ -894,56 +761,42 @@ export async function reconcileWakeReceiverService(input, host) {
     await prepareWakeRecordsDir(paths.wakeStateDir, host);
     await ensureColdWakeManifest(paths.manifestPath, host);
 
+    const
+        persistCustody = ({plistDigest, environment, adoptedFrom, installState = 'active', previousOwned = null}) => writeCustodyRecord({
+            custodyPath: paths.custodyPath,
+            hostUid,
+            target     : input.target,
+            paths,
+            plistDigest,
+            environment,
+            adoptedFrom,
+            installState,
+            previousOwned,
+            host
+        }),
+        finalizeReconcile = async (plistDigest, action, adoptedFrom = null, environment = {}) => {
+            if (adoptedFrom !== null) {
+                await persistCustody({plistDigest, environment, adoptedFrom});
+            }
+
+            await assertObservedReady({paths, target: input.target, host});
+
+            return {digest: plistDigest, references: [paths.plistPath, paths.manifestPath], action};
+        };
+
     if (inspection.kind === 'owned-running') {
-        await assertObservedReady({paths, target: input.target, host});
-
-        return {
-            digest    : inspection.plistRead.digest,
-            references: [paths.plistPath, paths.manifestPath],
-            action    : 'adopted'
-        };
+        return finalizeReconcile(inspection.plistRead.digest, 'adopted');
     }
 
-    if (inspection.kind === 'owned-installing-ready') {
-        await writeCustodyRecord({
-            custodyPath : paths.custodyPath,
-            hostUid,
-            target      : input.target,
-            paths,
-            plistDigest : inspection.plistRead.digest,
-            environment : inspection.plistRead.declaration?.environment ?? {},
-            adoptedFrom : inspection.custodyRead.value?.adoptedFrom ?? 'fresh-install',
-            installState: 'active',
-            host
-        });
-        await assertObservedReady({paths, target: input.target, host});
+    if (inspection.kind === 'owned-installing-ready' || inspection.kind === 'corroborated-legacy') {
+        const isLegacy = inspection.kind === 'corroborated-legacy';
 
-        return {
-            digest    : inspection.plistRead.digest,
-            references: [paths.plistPath, paths.manifestPath],
-            action    : 'adopted'
-        };
-    }
-
-    if (inspection.kind === 'corroborated-legacy') {
-        await writeCustodyRecord({
-            custodyPath : paths.custodyPath,
-            hostUid,
-            target      : input.target,
-            paths,
-            plistDigest : inspection.plistRead.digest,
-            environment : inspection.plistRead.declaration?.environment ?? {},
-            adoptedFrom : 'corroborated-legacy',
-            installState: 'active',
-            host
-        });
-        await assertObservedReady({paths, target: input.target, host});
-
-        return {
-            digest    : inspection.plistRead.digest,
-            references: [paths.plistPath, paths.manifestPath],
-            action    : 'adopted-legacy'
-        };
+        return finalizeReconcile(
+            inspection.plistRead.digest,
+            isLegacy ? 'adopted-legacy' : 'adopted',
+            isLegacy ? 'corroborated-legacy' : (inspection.custodyRead.value?.adoptedFrom ?? 'fresh-install'),
+            inspection.plistRead.declaration?.environment ?? {}
+        );
     }
 
     if (typeof input.templateXml !== 'string' || input.templateXml.length === 0) {
@@ -962,24 +815,18 @@ export async function reconcileWakeReceiverService(input, host) {
             runtimeGeneration: paths.runtimeGeneration,
             extraEnv         : paths.extraEnv
         }),
-        expectedDeclaration = extractReceiverDeclaration(parseLaunchAgentPlist(xml, {allowComments: false})),
-        digest              = contentDigest(xml),
-        domain              = launchctlDomain(hostUid),
-        service             = `${domain}/${WAKE_RECEIVER_LABEL}`,
-        adoptedFrom         = inspection.kind === 'owned-upgrade'
-            ? (inspection.endpointMoved ? 'endpoint-move' : 'upgrade')
+        expectedDeclaration   = extractReceiverDeclaration(parseLaunchAgentPlist(xml, {allowComments: false})),
+        digest                = contentDigest(xml),
+        domain                = launchctlDomain(hostUid),
+        service               = `${domain}/${WAKE_RECEIVER_LABEL}`,
+        [adoptedFrom, action] = inspection.kind === 'owned-upgrade'
+            ? (inspection.endpointMoved ? ['endpoint-move', 'rebound'] : ['upgrade', 'upgraded'])
             : inspection.kind === 'owned-stopped'
-                ? 'restarted'
-                : 'fresh-install';
+                ? ['restarted', 'started']
+                : ['fresh-install', 'installed'];
 
     if (inspection.kind === 'owned-upgrade') {
-        const recheck = await inspectWakeSetupState({
-            paths,
-            target              : input.target,
-            host,
-            inspectSupervisor,
-            defaultProbeListener: probeWakeReceiverHttp
-        });
+        const recheck = await inspectSetup(paths, input.target, host);
 
         if (recheck.kind === 'conflict') {
             throw new Error(`wakeReceiverSetup: custody recheck before replacement failed — ${recheck.conflict}.`);
@@ -987,17 +834,12 @@ export async function reconcileWakeReceiverService(input, host) {
     }
 
     // Persist intended ownership BEFORE writing the plist or mutating launchd so interrupted installs never look foreign.
-    await writeCustodyRecord({
-        custodyPath  : paths.custodyPath,
-        hostUid,
-        target       : input.target,
-        paths,
+    await persistCustody({
         plistDigest  : digest,
         environment  : expectedDeclaration.environment,
         adoptedFrom,
         installState : 'installing',
-        previousOwned: inspection.custodyRead?.exists ? summarizeOwnedCustodySpec(inspection.custodyRead.value) : null,
-        host
+        previousOwned: inspection.custodyRead?.exists ? summarizeOwnedCustodySpec(inspection.custodyRead.value) : null
     });
 
     if (inspection.supervisor?.loaded || inspection.kind === 'owned-upgrade' || inspection.kind === 'owned-stopped') {
@@ -1010,26 +852,5 @@ export async function reconcileWakeReceiverService(input, host) {
     await host.run('launchctl', ['bootstrap', domain, paths.plistPath], {});
     await waitForListenerAndSupervisor({paths, expectedDeclaration, host, hostUid});
 
-    await writeCustodyRecord({
-        custodyPath : paths.custodyPath,
-        hostUid,
-        target      : input.target,
-        paths,
-        plistDigest : digest,
-        environment : expectedDeclaration.environment,
-        adoptedFrom,
-        installState: 'active',
-        host
-    });
-    await assertObservedReady({paths, target: input.target, host});
-
-    return {
-        digest,
-        references: [paths.plistPath, paths.manifestPath],
-        action    : inspection.kind === 'owned-upgrade'
-            ? (inspection.endpointMoved ? 'rebound' : 'upgraded')
-            : inspection.kind === 'owned-stopped'
-                ? 'started'
-                : 'installed'
-    };
+    return finalizeReconcile(digest, action, adoptedFrom, expectedDeclaration.environment);
 }
