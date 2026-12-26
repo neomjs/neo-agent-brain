@@ -462,6 +462,7 @@ test.describe('Neo.ai.services.memory-core.MemoryService.writeAhead', () => {
 
         expect(afterRow.status).toBe('terminal');
         expect(afterRow.terminalState).toBe('completed');
+        expect(afterRow.closedBy).toBe(result.id); // the sunset reader joins the two by it
     });
 
     test('a stamped save closes its own turn: the newer parallel turn stays open, and its progress lands', async () => {

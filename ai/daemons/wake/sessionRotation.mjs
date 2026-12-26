@@ -375,6 +375,13 @@ export const WAKE_BY_OPERATOR = 'operator';
 export const MAX_SLEEP_MS = 31 * 24 * 60 * 60 * 1000;
 
 /**
+ * How long a due receipt waits for its writer's close while no turn of the seat is live. By then the turn that
+ * wrote it is over and no close is coming, so a longer wait would only keep the seat dark.
+ * @type {Number}
+ */
+export const WRITER_CLOSE_WAIT_MS = 30 * 60 * 1000;
+
+/**
  * @summary The wake time a sunset handover stores, from what its author wrote.
  * @param {String} value An ISO date-time with its zone, epoch milliseconds, or {@link WAKE_BY_OPERATOR}.
  * @param {Number} now The plane's clock.
@@ -551,13 +558,14 @@ export function holdsWakes({read, hasRotationRoute, now, windowMs, seatSleep = n
  *   that changes inside the old transcript is no successor.
  * - `refuse`: the receipt never gets a rotation, with the reason recorded on it.
  * - `incomplete`: the receiver's record ended the rotation (`receiver-<state>`), the receiver typed it and no
- *   successor marker came within `deliveredWithoutSuccessorMs` (`no-successor-after-delivery`), or the window
+ *   successor marker came within `deliveredWithoutSuccessorMs` (`no-successor-after-delivery`), no close came
+ *   within {@link WRITER_CLOSE_WAIT_MS} of the due time and no turn is live (`writer-close-missing`), or the window
  *   passed without a fresh session.
  * - `wait`: nothing to do yet: the seat sleeps until its wake time (`asleep`), the turn that wrote the receipt
  *   is still live, the receiver has the request, or (`writer-close-pending`) a receipt after a predecessor's
  *   successor marker shows no close by the seat's newest saver. Nothing then tells the successor's own sunset
- *   from the predecessor's late writer, so the receipt stays pending until a close attributes it or its window
- *   passes; no marker age decides it. A stamped turn that saved before its handover is closed a few minutes after
+ *   from the predecessor's late writer, so the receipt stays pending until a close attributes it or that wait
+ *   ends; no marker age decides it. A stamped turn that saved before its handover is closed a few minutes after
  *   it (`releaseByWriterStamp`). The minimum interval delays a wake time too: it refuses only a receipt
  *   without one, since a refusal is final and the seat would sleep through its time.
  * - `none`: no receipt, or one already settled.
@@ -613,7 +621,11 @@ export function decideRotation({read, now, windowMs, minIntervalMs, deliveredWit
         return {action: (read.receipt.wakeAt || seatSleep?.asleep) ? 'wait' : 'refuse', reason: 'minimum-interval'}
     }
     if (read.liveTurnUntil) return {action: 'wait', reason: 'live-turn'};
-    if (read.predecessor && !read.writerClosedAt) return {action: 'wait', reason: 'writer-close-pending'};
+    if (read.predecessor && !read.writerClosedAt) {
+        return now - dueAt < WRITER_CLOSE_WAIT_MS
+            ? {action: 'wait', reason: 'writer-close-pending'}
+            : {action: 'incomplete', reason: 'writer-close-missing'}
+    }
 
     return {action: 'request'}
 }

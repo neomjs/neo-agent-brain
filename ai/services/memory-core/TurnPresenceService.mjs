@@ -84,6 +84,8 @@ class TurnPresenceService extends Base {
      * @param {String} [options.source] Harness/source emitting the event.
      * @param {String} [options.note] Optional bounded diagnostic note.
      * @param {String} [options.writerKey] Opaque seat-session writer key stored on the interval, never echoed in tool output.
+     * @param {String} [options.closedBy] The memory whose save closes the interval, set by `add_memory` alone. It joins the two
+     * by identity, however long the store took between them.
      * @param {Object} [options.capacity] The seat's plan-capacity reading, stored apart from the turn
      * interval ({@link TurnPresenceService#getCapacity}): it lands even when the event itself is a
      * no-op, and a malformed reading refuses the whole call before anything is written.
@@ -97,6 +99,7 @@ class TurnPresenceService extends Base {
         source = 'mcp-client',
         note,
         writerKey,
+        closedBy,
         capacity,
         now = new Date()
     } = {}) {
@@ -181,6 +184,7 @@ class TurnPresenceService extends Base {
                   updatedAt     : nowIso,
                   userId        : normalizeUserId(agentIdentity),   // canonical isolation key (no @-form); agentIdentity above stays the @-form label
                   sharedEntity  : false,
+                  ...(closedBy ? {closedBy} : {}),
                   ...writerStamp({writerKey})
               };
 

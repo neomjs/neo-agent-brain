@@ -127,11 +127,11 @@ function insertTurn(db, turnId, minutesAgo, {identity = SEAT} = {}) {
     })
 }
 
-// The stored interval shape: every event rewrites `lastProgressAt`, and only a close sets `terminal`.
-function insertInterval(db, turnId, {startedAgo, progressAgo = startedAgo, closed = false, expiresIn = 60}) {
+// The stored interval shape: every event rewrites `lastProgressAt`, and a close sets `terminal` and names its memory.
+function insertInterval(db, turnId, {startedAgo, progressAgo = startedAgo, closedBy, expiresIn = 60}) {
     insertNode(db, `AGENT_TURN_PRESENCE:${SEAT}:${turnId}`, 'AGENT_TURN_PRESENCE', {
-        agentIdentity: SEAT, turnId, startedAt: at(startedAgo), lastProgressAt: at(progressAgo),
-        status       : closed ? 'terminal' : 'active', terminalState: closed ? 'completed' : null, expiresAt: at(-expiresIn)
+        agentIdentity: SEAT, turnId, startedAt: at(startedAgo), lastProgressAt: at(progressAgo), closedBy,
+        status       : closedBy ? 'terminal' : 'active', terminalState: closedBy ? 'completed' : null, expiresAt: at(-expiresIn)
     })
 }
 
@@ -985,11 +985,11 @@ test.describe('session-rotation lane (#1383)', () => {
 test.describe('session-rotation lane: the receipt turn ends at its writer\'s close (#1722)', () => {
     const SEC = 1 / 60; // `at` counts minutes
 
-    function closeInterval(db, turnId, closedAgo) {
+    function closeInterval(db, turnId, closedAgo, closedBy) {
         const id   = `AGENT_TURN_PRESENCE:${SEAT}:${turnId}`,
               node = JSON.parse(db.prepare('SELECT data FROM Nodes WHERE id = ?').get(id).data);
 
-        Object.assign(node.properties, {status: 'terminal', terminalState: 'completed', lastProgressAt: at(closedAgo)});
+        Object.assign(node.properties, {status: 'terminal', terminalState: 'completed', lastProgressAt: at(closedAgo), closedBy});
         db.prepare('UPDATE Nodes SET data = ? WHERE id = ?').run(JSON.stringify(node), id)
     }
 
@@ -1012,7 +1012,7 @@ test.describe('session-rotation lane: the receipt turn ends at its writer\'s clo
         expect(open.sent).toEqual([]);
         expect(open.outcome).toMatchObject({requested: 0, refused: 0, waiting: 1});
 
-        closeInterval(db, 'receipt-tail', 10 - 82.453 * SEC); // its add_memory, 82 s after the receipt
+        closeInterval(db, 'receipt-tail', 10 - 82.453 * SEC, 'mem-close'); // its add_memory, 82 s after the receipt
         save(db, 'mem-close', 10 - 82.451 * SEC, 'writer');   // that add_memory's own row, 2 ms earlier
 
         const closed = await runLane(db, {now: NOW + MIN});
@@ -1027,7 +1027,7 @@ test.describe('session-rotation lane: the receipt turn ends at its writer\'s clo
         insertRoute(restarted);
         save(restarted, 'mem-before', 14, 'writer');
         insertSelfMessage(restarted, 'MESSAGE:receipt', 10);
-        insertInterval(restarted, 'sunset-turn', {startedAgo: 12, progressAgo: 9.7, closed: true});
+        insertInterval(restarted, 'sunset-turn', {startedAgo: 12, progressAgo: 9.7, closedBy: 'mem-close'});
         save(restarted, 'mem-close', 9.7, 'writer');
         insertInterval(restarted, 'fresh-by-hand', {startedAgo: 5}); // a person restarted the seat after the sunset
 
@@ -1040,7 +1040,7 @@ test.describe('session-rotation lane: the receipt turn ends at its writer\'s clo
         insertRoute(ambiguous);
         save(ambiguous, 'mem-before', 14, 'writer');
         insertSelfMessage(ambiguous, 'MESSAGE:receipt', 10);
-        insertInterval(ambiguous, 'sunset-turn', {startedAgo: 12, progressAgo: 9.7, closed: true});
+        insertInterval(ambiguous, 'sunset-turn', {startedAgo: 12, progressAgo: 9.7, closedBy: 'mem-close'});
         save(ambiguous, 'mem-close', 9.7, 'writer');
         insertInterval(ambiguous, 'opened-after-receipt', {startedAgo: 9.9, expiresIn: 55});
 
@@ -1055,7 +1055,7 @@ test.describe('session-rotation lane: the receipt turn ends at its writer\'s clo
         insertSelfMessage(db, 'MESSAGE:receipt', 10);
         insertInterval(db, 'task-notification-turn', {startedAgo: 17.7, progressAgo: 16.9, expiresIn: 53});
         insertInterval(db, 'stop-hook-turn',         {startedAgo: 14.4, progressAgo: 13.7, expiresIn: 56});
-        insertInterval(db, 'sunset-turn',            {startedAgo: 12.1, progressAgo: 9.8, closed: true});
+        insertInterval(db, 'sunset-turn',            {startedAgo: 12.1, progressAgo: 9.8, closedBy: 'mem-close'});
         save(db, 'mem-close', 9.8, 'writer');
 
         expect(readSunsetReceipt(db, SEAT, {sinceIso: at(WINDOW_MS / MIN), nowIso: at(0)}).liveTurnUntil).toBeNull();
@@ -1072,7 +1072,7 @@ test.describe('session-rotation lane: the receipt turn ends at its writer\'s clo
 
         expect(holds()).toBe(true);
 
-        closeInterval(db, 'receipt-tail', 9);
+        closeInterval(db, 'receipt-tail', 9, 'mem-close');
         save(db, 'mem-close', 9, 'writer');
 
         expect(holds()).toBe(true);
@@ -1089,7 +1089,7 @@ test.describe('session-rotation lane: the receipt turn ends at its writer\'s clo
         save(db, 'mem-a', 20, 'session-a');
         insertSelfMessage(db, 'MESSAGE:receipt', 10);
         insertInterval(db, 'a-turn', {startedAgo: 12, progressAgo: 10, expiresIn: 50}); // A wrote the receipt, still active
-        insertInterval(db, 'b-turn', {startedAgo: 14, progressAgo: 5, closed: true});   // B closes at t=15, no memory of A's
+        insertInterval(db, 'b-turn', {startedAgo: 14, progressAgo: 5, closedBy: 'mem-b-close'}); // B closes at t=15, no memory of A's
 
         expect((await runLane(db)).outcome).toMatchObject({requested: 0, refused: 0, waiting: 1});
 
@@ -1109,11 +1109,11 @@ test.describe('session-rotation lane: the receipt turn ends at its writer\'s clo
         insertSelfMessage(db, 'MESSAGE:receipt', 10);
         insertInterval(db, 'a-turn',  {startedAgo: 12, progressAgo: 10, expiresIn: 50});
         insertInterval(db, 'by-hand', {startedAgo: 7, expiresIn: 53});                  // t=13
-        insertInterval(db, 'b-turn',  {startedAgo: 14, progressAgo: 5, closed: true});  // t=15, unrelated
+        insertInterval(db, 'b-turn',  {startedAgo: 14, progressAgo: 5, closedBy: 'mem-b-close'}); // t=15, unrelated
 
         expect((await runLane(db)).sent).toEqual([]);
 
-        closeInterval(db, 'a-turn', 2); // the writer closes later, with its own memory
+        closeInterval(db, 'a-turn', 2, 'mem-a-close'); // the writer closes later, with its own memory
         save(db, 'mem-a-close', 2, 'session-a');
 
         expect((await runLane(db, {now: NOW + MIN})).sent).toEqual([]);
@@ -1127,7 +1127,7 @@ test.describe('session-rotation lane: the receipt turn ends at its writer\'s clo
         save(db, 'mem-a', 20, 'session-a');
         insertSelfMessage(db, 'MESSAGE:receipt', 10);
         insertInterval(db, 'a-turn',   {startedAgo: 12, progressAgo: 10, expiresIn: 50}); // the writer, still active
-        insertInterval(db, 'new-turn', {startedAgo: 8, progressAgo: 6, closed: true});     // a new session's turn...
+        insertInterval(db, 'new-turn', {startedAgo: 8, progressAgo: 6, closedBy: 'mem-new'}); // a new session's turn...
         save(db, 'mem-new', 6, 'session-new');                                             // ...saving alongside its close
 
         expect((await runLane(db)).sent).toEqual([])
@@ -1158,13 +1158,29 @@ test.describe('session-rotation lane: an amendment is not a new receipt, and the
 
         insertSelfMessage(db, 'MESSAGE:v10-1', 26); // the old session again, after the successor's marker
 
-        // 70 minutes after the request, past the minimum interval: no close attributes the post-successor
-        // handover, so it stays pending, and nothing is sent or recorded
-        const later = await runLane(db, {now: NOW + 40 * MIN});
+        // past the minimum interval: no close attributes the post-successor handover, so it stays pending, and
+        // nothing is sent or recorded
+        const later = await runLane(db, {now: NOW + 2 * MIN});
 
         expect(later.sent).toEqual([]);
         expect(later.outcome.waiting).toBe(1);
         expect(rotationOf(db, 'MESSAGE:v10-1')).toBeUndefined();
+
+        // half an hour after it with nothing live, no close is coming: still nothing is sent, the seat's wakes
+        // flow again, and one note says why
+        const holds = now => holdsWakes({
+            read: readSunsetReceipt(db, SEAT, {sinceIso: at(WINDOW_MS / MIN), nowIso: new Date(now).toISOString()}), hasRotationRoute: true, now, windowMs: WINDOW_MS
+        });
+
+        expect(holds(NOW + 4 * MIN)).toBe(true);
+
+        const ended = await runLane(db, {now: NOW + 4 * MIN});
+
+        expect(ended.sent).toEqual([]);
+        expect(rotationOf(db, 'MESSAGE:v10-1')).toMatchObject({state: 'incomplete', reason: 'writer-close-missing'});
+        expect(holds(NOW + 4 * MIN)).toBe(false);
+        expect(ended.notes).toHaveLength(1);
+        expect(ended.notes[0].subject).toContain('no save of its writer within 30 min of its sunset handover MESSAGE:v10-1');
         expect(rotationOf(db, 'MESSAGE:addendum')).toBeUndefined()
     });
 
@@ -1186,7 +1202,7 @@ test.describe('session-rotation lane: an amendment is not a new receipt, and the
                 from             : SEAT, to: SEAT, subject: '[sunset] focus items: 1, 1 placed', sentAt: at(20 * SEC),
                 focusItemsReceipt: {named: 1, placed: 1}, taggedConcepts: ['sunset-protocol-handover'], originSessionId: writer
             });
-            insertInterval(db, 'old-writer-close', {startedAgo: 1, progressAgo: 10 * SEC, closed: true}); // its close, 10 s later
+            insertInterval(db, 'old-writer-close', {startedAgo: 1, progressAgo: 10 * SEC, closedBy: 'mem-old-close'}); // its close, 10 s later
             insertMemory(db, 'mem-old-close', 10 * SEC, writer);
 
             return db
@@ -1232,7 +1248,7 @@ test.describe('session-rotation lane: an amendment is not a new receipt, and the
             });
 
             if (closed) {
-                insertInterval(db, 'successor-close', {startedAgo: 2, progressAgo: 21 * SEC, closed: true});
+                insertInterval(db, 'successor-close', {startedAgo: 2, progressAgo: 21 * SEC, closedBy: 'mem-successor-close'});
                 insertMemory(db, 'mem-successor-close', 21 * SEC, 'session-new')
             }
 
@@ -1330,8 +1346,8 @@ test.describe('session-rotation lane: an amendment is not a new receipt, and the
                 taggedConcepts: ['sunset-protocol-handover'], ...(originSessionId ? {originSessionId} : {})
             });
             insertInterval(db, 'tool-beacon',  {startedAgo: 10 + 39.36, progressAgo: 10 + 46.9 * SEC, expiresIn: 49.2});     // PostToolUse, never closed
-            insertInterval(db, 'memory-close', {startedAgo: 10 + 40.2 * SEC, progressAgo: 10 - 26.9 * SEC, closed: true}); // the closing add_memory
-            insertMemory(db, 'mem-close', 10 - 26.9 * SEC, 'session-writer');                                             // that add_memory's row
+            insertInterval(db, 'memory-close', {startedAgo: 10 + 40.2 * SEC, progressAgo: 10 - 26.9 * SEC, closedBy: 'mem-close'}); // the closing add_memory
+            insertMemory(db, 'mem-close', 10 - 26.9 * SEC, 'session-writer');                                                      // that add_memory's row
 
             return db
         };

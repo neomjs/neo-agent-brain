@@ -35,8 +35,8 @@ const marker = (db, id, ago, replyTo, key, turn) => put(db, `MESSAGE:${id}`, 'ME
 const save = (db, id, ago, session, key, turn) => put(db, `MEM:${id}`, 'AGENT_MEMORY', {
     agentIdentity: SEAT, userId: SEAT, timestamp: at(ago), sessionId: session, ...stamp(key, turn)
 });
-const interval = (db, turn, {started, progress = started, closed = false, key} = {}) => put(db, `AGENT_TURN_PRESENCE:${SEAT}:${turn}`, 'AGENT_TURN_PRESENCE', {
-    agentIdentity: SEAT, turnId: turn, startedAt: at(started), lastProgressAt: at(progress),
+const interval = (db, turn, {started, progress = started, closed = false, closedBy, key} = {}) => put(db, `AGENT_TURN_PRESENCE:${SEAT}:${turn}`, 'AGENT_TURN_PRESENCE', {
+    agentIdentity: SEAT, turnId: turn, startedAt: at(started), lastProgressAt: at(progress), ...(closedBy ? {closedBy: `MEM:${closedBy}`} : {}),
     status       : closed ? 'terminal' : 'active', terminalState: closed ? 'completed' : null,
     expiresAt    : new Date(Date.parse(at(progress)) + 60 * MIN).toISOString(),
     ...(key ? {writerKey: key.includes(':') ? key : `v1:${key}`} : {})
@@ -193,6 +193,22 @@ const histories = [
         }});
         save(db, 'bX', 19, 'mcB1', 'kB', 'tB3');
         marker(db, 'm2', 18, 'rX1', 'kC', 'tC1')
+    }],
+    // Mnemosyne's night: one earlier save lost its stamp to the hook's time limit, and the store took 20 s for the last one
+    ['the closing save lands 20 s before its interval closes, in a session that lost a stamp (#2592)', 'request', db => {
+        chain(db); save(db, 'lost', 40, 'mcB1'); interval(db, 'orphan', {started: 45, progress: 30, key: 'kB'});
+        handover(db, 'rX', 20, {key: 'kB', turn: 'tB3', origin: 'mcB1'}); save(db, 'bX', 19.6, 'mcB1', 'kB', 'tB3');
+        interval(db, 'tB3', {started: 25, progress: 19.6 - 20 / 60, closed: true, closedBy: 'bX', key: 'kB'})
+    }],
+    ['another chat\'s close in the same second as the writer\'s save is not the writer\'s (#2592)', 'wait: writer-close-pending', db => {
+        chain(db, {stamped: false}); handover(db, 'rX', 20, {origin: 'mcB1'}); save(db, 'bX', 19, 'mcB1'); save(db, 'cX', 19, 'mcC');
+        interval(db, 'tC1', {started: 25, progress: 19, closed: true, closedBy: 'cX'})
+    }],
+    ['no close came for half an hour, and no turn is live (#2592)', 'incomplete: writer-close-missing', db => {
+        chain(db); handover(db, 'rX', 31, {key: 'kB', turn: 'tB3', origin: 'mcB2'})
+    }],
+    ['the same beside a live turn (#2592)', 'wait: live-turn', db => {
+        chain(db); handover(db, 'rX', 31, {key: 'kB', turn: 'tB3', origin: 'mcB2'}); interval(db, 'live', {started: 32, progress: 4})
     }]
 ];
 
