@@ -91,6 +91,10 @@ export class WakeReceiverState {
         this.recordsDir = path.join(stateDir, 'records');
         this.archiveDir = path.join(stateDir, 'archive');
         this.keyLock    = Promise.resolve();
+
+        // File name → acceptance time of each terminal record this process has read. Such a file is final
+        // ({@link TERMINAL_STATES}), so no later pass opens it again.
+        this.finished = new Map()
     }
 
     /**
@@ -178,23 +182,22 @@ export class WakeReceiverState {
      *
      * @param {Object} [options]
      * @param {Number} [options.now=Date.now()] Clock epoch ms.
+     * @param {Function} [options.moved] Called after each file, so a watchdog can tell slow from stuck.
      * @returns {Promise<Number>} Number of records retired.
      */
-    async pruneRecords({now = Date.now()} = {}) {
+    async pruneRecords({now = Date.now(), moved = () => {}} = {}) {
         const cutoff  = now - RECORD_RETENTION_MS,
               expired = [];
 
         for (const entry of await this._listRecordFiles()) {
-            const recordKey = entry.slice(0, -RECORD_FILE_SUFFIX.length);
-            let record;
+            if (this.finished.get(entry) >= cutoff) continue;
 
-            try {
-                record = await this.read(recordKey);
-            } catch {
-                continue
+            const record = await this._readFile(entry);
+
+            moved();
+            if (TERMINAL_STATES.has(record?.state) && Date.parse(record.acceptedAt) < cutoff) {
+                expired.push({recordKey: entry.slice(0, -RECORD_FILE_SUFFIX.length), record})
             }
-
-            if (TERMINAL_STATES.has(record?.state) && Date.parse(record.acceptedAt) < cutoff) expired.push({recordKey, record});
         }
 
         if (expired.length === 0) return 0;
@@ -209,17 +212,21 @@ export class WakeReceiverState {
             await this._withKeyLock(() => fs.link(this.getRecordPath(recordKey), archivePath).catch(error => {
                 if (error.code !== 'EEXIST') throw error;
             }));
+            moved()
         }
 
         // A shard this pass created and the `archive/` that init() created are entries in their parents.
         for (const directory of [...shards, this.archiveDir, this.stateDir]) {
             await this._syncDirectory(directory, {strict: true});
+            moved()
         }
 
         await this._appendRetired(expired.map(({record}) => record));
 
         for (const {recordKey} of expired) {
             await this._withKeyLock(() => fs.unlink(this.getRecordPath(recordKey)));
+            this.finished.delete(`${recordKey}${RECORD_FILE_SUFFIX}`);
+            moved()
         }
 
         await this._syncDirectory();
@@ -252,20 +259,24 @@ export class WakeReceiverState {
     }
 
     /**
-     * @summary Lists records in acceptance order, optionally filtered by state.
+     * @summary Lists records in acceptance order, optionally filtered by state. A list of an open state
+     * reads only what can still change: the terminal records this process knows stay closed.
      * @param {String|null} [state=null]
+     * @param {Object} [options]
+     * @param {Function} [options.moved] Called after each file, so a watchdog can tell slow from stuck.
      * @returns {Promise<Object[]>}
      */
-    async list(state = null) {
-        const records = [];
+    async list(state = null, {moved = () => {}} = {}) {
+        const records = [],
+              open    = state !== null && !TERMINAL_STATES.has(state);
 
         for (const entry of await this._listRecordFiles()) {
-            try {
-                const record = JSON.parse(await fs.readFile(path.join(this.recordsDir, entry), 'utf8'));
-                if (state === null || record.state === state) records.push(record);
-            } catch {
-                // A malformed record is never guessed into a replayable state.
-            }
+            if (open && this.finished.has(entry)) continue;
+
+            const record = await this._readFile(entry);
+
+            moved();
+            if (record && (state === null || record.state === state)) records.push(record)
         }
 
         return records.sort((left, right) => String(left.acceptedAt).localeCompare(String(right.acceptedAt)));
@@ -390,6 +401,20 @@ export class WakeReceiverState {
         });
 
         return entries.filter(entry => RECORD_FILE_NAME.test(entry))
+    }
+
+    /**
+     * @summary Reads one listed record file and remembers a terminal one by name.
+     * @param {String} entry File name in `records/`.
+     * @returns {Promise<Object|null>} `null` for a file that is gone or malformed: it is never guessed into a state.
+     * @private
+     */
+    async _readFile(entry) {
+        const record = await fs.readFile(path.join(this.recordsDir, entry), 'utf8').then(JSON.parse).catch(() => null);
+
+        TERMINAL_STATES.has(record?.state) && this.finished.set(entry, Date.parse(record.acceptedAt));
+
+        return record
     }
 
     /**
