@@ -262,19 +262,31 @@ test.describe('provider-lane composition receipt (#17021)', () => {
         driftedUbatch.services['embedding-model'].environment.LLAMA_ARG_UBATCH = '512';
         expect(errorCodes(analyzeProviderLaneComposition(driftedUbatch))).toContain('service-ubatch-drift');
 
-        const decoupled = clone(good);
-        decoupled.lanes.embedding.batchTokens = 65536;
-        decoupled.deploymentInputs.embeddingBatchTokens.value = 65536;
-        expect(validateProviderLaneCompositionReceipt(decoupled).errors.map(error => error.code))
-            .toContain('embedding-batch-ubatch-coupling');
+        const subWindowSame = analyzeProviderLaneComposition(loadComposition({
+            NEO_PROVIDER_LANE_EMBEDDING_BATCH_TOKENS : '512',
+            NEO_PROVIDER_LANE_EMBEDDING_UBATCH_TOKENS: '512'
+        }));
+        expect(subWindowSame).toMatchObject({ready: true, errors: []});
 
-        const insufficient = clone(good);
-        insufficient.lanes.embedding.batchTokens = 8192;
-        insufficient.lanes.embedding.ubatchTokens = 8192;
-        insufficient.deploymentInputs.embeddingBatchTokens.value = 8192;
-        insufficient.deploymentInputs.embeddingUbatchTokens.value = 8192;
-        expect(validateProviderLaneCompositionReceipt(insufficient).errors.map(error => error.code))
-            .toContain('embedding-batch-context-coupling')
+        const subWindowSplit = analyzeProviderLaneComposition(loadComposition({
+            NEO_PROVIDER_LANE_EMBEDDING_BATCH_TOKENS : '4096',
+            NEO_PROVIDER_LANE_EMBEDDING_UBATCH_TOKENS: '512'
+        }));
+        expect(subWindowSplit).toMatchObject({ready: true, errors: []});
+
+        const ubatchAboveBatch = clone(good);
+        ubatchAboveBatch.lanes.embedding.batchTokens = 512;
+        ubatchAboveBatch.lanes.embedding.ubatchTokens = 1024;
+        ubatchAboveBatch.deploymentInputs.embeddingBatchTokens.value = 512;
+        ubatchAboveBatch.deploymentInputs.embeddingUbatchTokens.value = 1024;
+        expect(validateProviderLaneCompositionReceipt(ubatchAboveBatch).errors.map(error => error.code))
+            .toContain('embedding-batch-ordering');
+
+        const batchAboveWindow = clone(good);
+        batchAboveWindow.lanes.embedding.batchTokens = 65536;
+        batchAboveWindow.deploymentInputs.embeddingBatchTokens.value = 65536;
+        expect(validateProviderLaneCompositionReceipt(batchAboveWindow).errors.map(error => error.code))
+            .toContain('embedding-batch-ordering')
     });
 
     test('the pure receipt cannot exceed or forge either pinned model context ceiling', () => {

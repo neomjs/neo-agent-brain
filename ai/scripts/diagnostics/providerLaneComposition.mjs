@@ -430,12 +430,11 @@ export function validateProviderLaneCompositionReceipt(receipt, {requireReady = 
         'embedding-batch', 'lanes.embedding.batchTokens', 'positive integer', lanes.embedding?.batchTokens);
     fail(integerAboveZero(lanes.embedding?.ubatchTokens) !== null,
         'embedding-ubatch', 'lanes.embedding.ubatchTokens', 'positive integer', lanes.embedding?.ubatchTokens);
-    fail(lanes.embedding?.batchTokens === lanes.embedding?.ubatchTokens,
-        'embedding-batch-ubatch-coupling', 'lanes.embedding.batchTokens',
-        '=== lanes.embedding.ubatchTokens', lanes.embedding?.batchTokens);
-    fail(lanes.embedding?.ubatchTokens === lanes.embedding?.totalContextTokens,
-        'embedding-batch-context-coupling', 'lanes.embedding.ubatchTokens',
-        '=== lanes.embedding.totalContextTokens', lanes.embedding?.ubatchTokens);
+    fail(lanes.embedding?.ubatchTokens <= lanes.embedding?.batchTokens &&
+        lanes.embedding?.batchTokens <= lanes.embedding?.totalContextTokens,
+        'embedding-batch-ordering', 'lanes.embedding.ubatchTokens',
+        `<= batchTokens (${lanes.embedding?.batchTokens}) <= totalContextTokens (${lanes.embedding?.totalContextTokens})`,
+        lanes.embedding?.ubatchTokens);
     fail(lanes.chat?.serviceKey !== lanes.embedding?.serviceKey, 'lane-collapse', 'lanes', 'distinct service keys', lanes.chat?.serviceKey);
     fail(lanes.chat?.provider !== lanes.embedding?.provider, 'provider-collapse', 'lanes', 'distinct provider families', lanes.chat?.provider);
     const total       = receipt?.envelope?.total || {};
