@@ -20,25 +20,33 @@ import {
     LIST_PROJECT_TERMINAL_MRS,
     LIST_USER_OPEN_WORK_MRS,
     LIST_USER_TERMINAL_MRS
-}                                                                 from '../gitlab-workflow/queries/mrQueries.mjs';
+}                                  from '../gitlab-workflow/queries/mrQueries.mjs';
 import {presenceIdentityForAgent} from './fleetPresenceStateAdapter.mjs';
 import {reduceOpenWork}           from './openWorkReducer.mjs';
 import {isOnInstance}             from './provisionAgentRepo.mjs';
+import {redactCredentials}        from './redactCredentials.mjs';
 import {redactReadFailure}        from './redactReadFailure.mjs';
-import {attachCredentialRefusal, classifyHttpCredentialRefusal,
-        credentialRefusalOf}                                      from './seatGitIdentity.mjs';
+import {
+    attachCredentialRefusal,
+    classifyHttpCredentialRefusal,
+    credentialRefusalOf
+}                                  from './seatGitIdentity.mjs';
 
 const
     /** @summary Default HTTP timeout per GitLab GraphQL request. */
-    DEFAULT_TIMEOUT_MS = 15000,
+    DEFAULT_TIMEOUT_MS    = 15000,
     /** @summary Maximum pages fetched per search list per pulse. */
-    PAGE_BUDGET        = 4,
+    PAGE_BUDGET           = 4,
     /** @summary Page size per GraphQL list request. */
-    PAGE_SIZE          = 50,
+    PAGE_SIZE             = 50,
     /** @summary Transitions retained across pulses. */
-    TRANSITION_WINDOW  = 500,
+    TRANSITION_WINDOW     = 500,
     /** @summary Overlap window for terminal merge-request catch-up reads. */
-    OVERLAP_MS         = 10 * 60 * 1000,
+    OVERLAP_MS            = 10 * 60 * 1000,
+    /** @summary Maximum characters retained in a normalized GitLab failure reason. */
+    REASON_MAX            = 200,
+    /** @summary Reference and URL segment descriptor for GitLab merge requests. */
+    MR_PATH_SPEC          = Object.freeze({sigil: '!', segment: 'merge_requests'}),
     /** @summary Fail-closed host identity resolver when forgeHost is missing, invalid, or unqualified. */
     EMPTY_HOST_IDENTITIES = Object.freeze({
         complete: () => true,
@@ -46,7 +54,7 @@ const
         byName  : () => null
     }),
     /** @summary Inactive baseline before any GitLab seat is read. */
-    FRESH              = Object.freeze({
+    FRESH                 = Object.freeze({
         active     : false,
         snapshot   : null,
         observedAt : null,
@@ -120,7 +128,7 @@ export function gitlabProjectsOf(seat) {
         instance = new URL(origin),
         slugs    = new Set();
 
-    for (const repo of [seat?.metadata?.repo, ...(Array.isArray(seat?.metadata?.repos) ? seat.metadata.repos : [])]) {
+    for (const repo of [seat?.metadata?.repo, ...asArray(seat?.metadata?.repos)]) {
         if (!repo?.repoSlug || typeof repo.repoSlug !== 'string') continue;
 
         const slug = repo.repoSlug.trim().replace(/^\/+|\/+$/g, '');
@@ -139,24 +147,20 @@ export function gitlabProjectsOf(seat) {
  * @summary Resolves one authenticated GitLab GraphQL query function bound strictly to a bare
  * `https` `forgeHost` and one seat's PAT. Throws on missing/invalid host, missing token, HTTP
  * errors, or GraphQL errors with wire-classified `credentialRefusal` metadata and no token leak.
- * @param {Object}   options
- * @param {String}   options.forgeHost Bare `https` origin of the seat's GitLab instance.
- * @param {String|null} options.token  The seat's GitLab PAT.
- * @param {Function} [options.fetchImpl=globalThis.fetch]
- * @param {Number}   [options.timeoutMs=15000]
+ * Fails closed against redirects (`redirect: 'error'`) so a PAT can never follow a 3xx cross-host.
+ * @param {Object}      options
+ * @param {String}      options.forgeHost Bare `https` origin of the seat's GitLab instance.
+ * @param {String|null} options.token     The seat's GitLab PAT.
+ * @param {Function}    [options.fetchImpl=globalThis.fetch]
+ * @param {Number}      [options.timeoutMs=15000]
  * @returns {Function} `(query, variables) => Promise<Object>`
  */
 export function createGitLabGraphqlQuery({forgeHost, token, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS}) {
     const origin = normalizeGitLabForgeHost(forgeHost);
 
     return async (query, variables = {}) => {
-        if (!origin) {
-            throw new Error('GitLab seat has no valid https forgeHost')
-        }
-
-        if (typeof token !== 'string' || !token.trim()) {
-            throw new Error('no GitLab token for this read')
-        }
+        if (!origin) throw new Error('GitLab seat has no valid https forgeHost');
+        if (typeof token !== 'string' || !token.trim()) throw new Error('no GitLab token for this read');
 
         const
             response = await fetchImpl(`${origin}/api/graphql`, {
@@ -165,16 +169,16 @@ export function createGitLabGraphqlQuery({forgeHost, token, fetchImpl = globalTh
                     Authorization : `Bearer ${token.trim()}`,
                     'Content-Type': 'application/json'
                 },
-                body  : JSON.stringify({query, variables}),
-                signal: AbortSignal.timeout(timeoutMs)
+                body    : JSON.stringify({query, variables}),
+                redirect: 'error',
+                signal  : AbortSignal.timeout(timeoutMs)
             }),
             payload  = await response.json().catch(() => null);
 
         if (!response.ok || payload?.errors?.length || !payload?.data) {
             const
                 detailText = payload?.errors?.[0]?.message
-                    ?? (typeof payload?.message === 'string' && payload.message.trim() ? payload.message.trim() : null)
-                    ?? (typeof payload?.error_description === 'string' && payload.error_description.trim() ? payload.error_description.trim() : null)
+                    ?? firstNonEmpty(payload?.message, payload?.error_description, response.statusText)
                     ?? 'no data',
                 rawMessage = `GitLab GraphQL answered ${response.status}: ${detailText}`,
                 message    = redactReadFailure(rawMessage) ?? `GitLab GraphQL answered ${response.status}`,
@@ -183,10 +187,7 @@ export function createGitLabGraphqlQuery({forgeHost, token, fetchImpl = globalTh
                     : {cause: 'transport-unavailable', verdict: 'unanswered', status: response.status};
 
             throw attachCredentialRefusal(
-                Object.assign(new Error(message), {
-                    status : response.status,
-                    verdict: classified.verdict
-                }),
+                Object.assign(new Error(message), {status: response.status, verdict: classified.verdict}),
                 {
                     surface: 'forge',
                     cause  : classified.cause,
@@ -205,13 +206,13 @@ export function createGitLabGraphqlQuery({forgeHost, token, fetchImpl = globalTh
  * @summary Builds the GitLab seat readers for each pulse: one reader per registered GitLab seat,
  * bound strictly to that seat's own `forgeHost` and PAT (`resolveCredential(seat.id)`). Returns
  * `[]` with zero I/O when no GitLab seats are registered.
- * @param {Object}   options
- * @param {Function} options.listDefinitions `() => Object[]`
- * @param {Function} options.resolveCredential `(agentId) => String|null`
- * @param {Function} [options.createQuery] `({forgeHost, token, seat}) => query`
- * @param {Function} [options.fetchImpl=globalThis.fetch]
+ * @param {Object}        options
+ * @param {Function}      options.listDefinitions   `() => Object[]`
+ * @param {Function}      options.resolveCredential `(agentId) => String|null`
+ * @param {Function}      [options.createQuery]     `({forgeHost, token, seat}) => query`
+ * @param {Function}      [options.fetchImpl=globalThis.fetch]
  * @param {Function|null} [options.readPresence=null]
- * @param {Number}   [options.timeoutMs=15000]
+ * @param {Number}        [options.timeoutMs=15000]
  * @returns {Function} `() => Promise<Object[]>`
  */
 export function gitlabSeatReaders({
@@ -223,12 +224,10 @@ export function gitlabSeatReaders({
     timeoutMs    = DEFAULT_TIMEOUT_MS
 }) {
     return async () => {
-        const gitlabDefs = (listDefinitions() || [])
+        const gitlabDefs = asArray(listDefinitions())
             .filter(definition => definition?.forge === 'gitlab' && definition.githubUsername);
 
-        if (!gitlabDefs.length) {
-            return []
-        }
+        if (!gitlabDefs.length) return [];
 
         const
             benched = await benchedIdentities(readPresence),
@@ -236,21 +235,19 @@ export function gitlabSeatReaders({
 
         return gitlabDefs.map(definition => {
             const
-                login     = String(definition.githubUsername).replace(/^@/, ''),
-                seat      = `@${login}`,
-                forgeHost = normalizeGitLabForgeHost(definition.forgeHost),
-                projects  = forgeHost ? gitlabProjectsOf(definition) : [],
-                token     = forgeHost ? resolveCredential(definition.id) : null;
+                login        = String(definition.githubUsername).replace(/^@/, ''),
+                seat         = `@${login}`,
+                forgeHost    = normalizeGitLabForgeHost(definition.forgeHost),
+                projects     = forgeHost ? gitlabProjectsOf(definition) : [],
+                token        = forgeHost ? resolveCredential(definition.id) : null,
+                trimmedToken = forgeHost && typeof token === 'string' ? token.trim() : '';
             let query = null;
 
-            if (forgeHost && typeof token === 'string' && token.trim()) {
-                const cacheKey = `${forgeHost}\0${token.trim()}`;
+            if (trimmedToken) {
+                const cacheKey = `${forgeHost}\0${trimmedToken}`;
 
-                query = queries.get(cacheKey);
-                if (!query) {
-                    query = createQuery({forgeHost, token: token.trim(), seat});
-                    queries.set(cacheKey, query)
-                }
+                query = queries.get(cacheKey) ?? createQuery({forgeHost, token: trimmedToken, seat});
+                queries.set(cacheKey, query)
             }
 
             return {
@@ -272,7 +269,7 @@ export function gitlabSeatReaders({
  * back to an unqualified `login -> seat` map, GitHub-only seats, seats on another GitLab host,
  * or plane identity rows without a matching `(gitlab, forgeHost)` seat definition.
  * @param {Function} listDefinitions `() => Object[]`, read at each lookup.
- * @param {Function} [identityRows] `() => Object[]|null`: plane `who_is_online` rows (`{identity, name}`), or `null` when unanswered.
+ * @param {Function} [identityRows]  `() => Object[]|null`: plane `who_is_online` rows (`{identity, name}`), or `null` when unanswered.
  * @returns {{forge: 'gitlab', complete: Function, forHost: Function, byLogin: Function, byName: Function}}
  */
 export function gitlabSeatIdentities(listDefinitions, identityRows = () => []) {
@@ -282,12 +279,13 @@ export function gitlabSeatIdentities(listDefinitions, identityRows = () => []) {
 
             return Array.isArray(current) ? current : null
         },
-        index = () => {
+        scopeHost = scope => typeof scope === 'string' ? scope : scope?.forgeHost ?? null,
+        index     = () => {
             const
                 byHostLogin = new Map(),
                 byHostSeats = new Map();
 
-            for (const definition of listDefinitions?.() || []) {
+            for (const definition of asArray(listDefinitions?.())) {
                 if (definition?.forge !== 'gitlab' || !definition.githubUsername) continue;
 
                 const
@@ -297,19 +295,13 @@ export function gitlabSeatIdentities(listDefinitions, identityRows = () => []) {
                 if (!origin || !login) continue;
 
                 const
-                    seat = `@${login}`,
-                    key  = seatKey(origin, login);
+                    seat  = `@${login}`,
+                    key   = seatKey(origin, login),
+                    seats = byHostSeats.get(origin) ?? new Set();
 
-                if (!byHostLogin.has(key)) {
-                    byHostLogin.set(key, seat)
-                }
-
-                let seats = byHostSeats.get(origin);
-                if (!seats) {
-                    seats = new Set();
-                    byHostSeats.set(origin, seats)
-                }
-                seats.add(seat.toLowerCase())
+                if (!byHostLogin.has(key)) byHostLogin.set(key, seat);
+                seats.add(seat.toLowerCase());
+                byHostSeats.set(origin, seats)
             }
 
             return {byHostLogin, byHostSeats}
@@ -362,8 +354,8 @@ export function gitlabSeatIdentities(listDefinitions, identityRows = () => []) {
         forge   : 'gitlab',
         complete: () => rows() !== null,
         forHost,
-        byLogin : (login, scope = null) => lookupLogin(login, typeof scope === 'string' ? scope : scope?.forgeHost ?? null),
-        byName  : (name, login, scope = null) => lookupName(name, login, typeof scope === 'string' ? scope : scope?.forgeHost ?? null)
+        byLogin : (login, scope = null) => lookupLogin(login, scopeHost(scope)),
+        byName  : (name, login, scope = null) => lookupName(name, login, scopeHost(scope))
     }
 }
 
@@ -383,7 +375,7 @@ export function gitlabSeatIdentities(listDefinitions, identityRows = () => []) {
 export function normalizeGitLabMergeRequest(node, identities, {forgeHost = null, projectPath = null} = {}) {
     const
         number = getPositiveInt(node?.iid ?? node?.number),
-        repo   = resolveMrProjectPath(node, projectPath);
+        repo   = resolveGitLabProjectPath(node, projectPath, MR_PATH_SPEC);
 
     if (number === null || !repo) return null;
 
@@ -396,18 +388,29 @@ export function normalizeGitLabMergeRequest(node, identities, {forgeHost = null,
         title                             = typeof node.title === 'string' ? node.title.replace(/\s+/g, ' ').trim() || null : null,
         url                               = firstNonEmpty(node.webUrl, node.web_url),
         draft                             = Boolean(node.draft ?? node.workInProgress ?? node.work_in_progress),
-        ci                                = pipelineStateOf(node.headPipeline?.status ?? node.pipeline?.status),
-        updatedAt                         = validIso(node.updatedAt ?? node.updated_at ?? node.createdAt ?? node.created_at),
+        pipelineKey                       = normalizeUpper(node.headPipeline?.status ?? node.pipeline?.status),
+        ci                                = pipelineKey ? (PIPELINE_STATES[pipelineKey] ?? null) : null,
+        updatedAt                         = toIsoString(node.updatedAt ?? node.updated_at ?? node.createdAt ?? node.created_at, null),
         {mergeable, mergeState, blocked}  = mergeabilityOf(node),
         {owner, ownerName, ownerComplete} = ownerOfGitLabMr(node, hostIdentities),
         reviewersConn                     = connectionOf(node.reviewers),
         approversConn                     = connectionOf(node.approvedBy ?? node.approved_by),
         approverSet                       = new Set(),
+        approverEntries                   = [],
         requested                         = [],
         reviews                           = [],
         opinions                          = [],
         seenOpinion                       = new Set(),
-        seenReview                        = new Set();
+        seenReview                        = new Set(),
+        pushOpinion                       = (reviewer, state, botField, lower = null) => {
+            opinions.push({reviewer, state, onHead: true, at: updatedAt, ...botField});
+            if (lower) seenOpinion.add(lower);
+
+            if (!lower || !seenReview.has(lower)) {
+                reviews.push({reviewer, state, onHead: true, ...botField});
+                if (lower) seenReview.add(lower)
+            }
+        };
 
     let reviewersResolved = true,
         approversResolved = true;
@@ -420,7 +423,10 @@ export function normalizeGitLabMergeRequest(node, identities, {forgeHost = null,
             continue
         }
 
-        approverSet.add(login.toLowerCase())
+        const lower = login.toLowerCase();
+
+        approverSet.add(lower);
+        approverEntries.push({approver, login, lower})
     }
 
     for (const reviewer of reviewersConn.nodes) {
@@ -433,26 +439,14 @@ export function normalizeGitLabMergeRequest(node, identities, {forgeHost = null,
 
         const
             lower       = login.toLowerCase(),
-            reviewerKey = reviewerKeyOf(login, hostIdentities),
-            isBot       = Boolean(reviewer?.bot === true || reviewer?.__typename === 'Bot'),
-            botField    = isBot ? {bot: true} : {},
+            reviewerKey = hostIdentities.byLogin(login) ?? `login:${login}`,
+            botField    = isBotUser(reviewer) ? {bot: true} : {},
             interaction = reviewer?.mergeRequestInteraction ?? reviewer?.merge_request_interaction ?? null,
-            reviewState = typeof interaction?.reviewState === 'string' ? interaction.reviewState.trim().toUpperCase() : null,
+            reviewState = normalizeUpper(interaction?.reviewState),
             isApproved  = interaction?.approved === true || reviewState === 'APPROVED' || approverSet.has(lower);
 
-        if (reviewState === 'REQUESTED_CHANGES') {
-            opinions.push({reviewer: reviewerKey, state: 'CHANGES_REQUESTED', onHead: true, at: updatedAt, ...botField});
-            reviews.push({reviewer: reviewerKey, state: 'CHANGES_REQUESTED', onHead: true, ...botField});
-            seenOpinion.add(lower);
-            seenReview.add(lower);
-            continue
-        }
-
-        if (isApproved) {
-            opinions.push({reviewer: reviewerKey, state: 'APPROVED', onHead: true, at: updatedAt, ...botField});
-            reviews.push({reviewer: reviewerKey, state: 'APPROVED', onHead: true, ...botField});
-            seenOpinion.add(lower);
-            seenReview.add(lower);
+        if (reviewState === 'REQUESTED_CHANGES' || isApproved) {
+            pushOpinion(reviewerKey, reviewState === 'REQUESTED_CHANGES' ? 'CHANGES_REQUESTED' : 'APPROVED', botField, lower);
             continue
         }
 
@@ -467,35 +461,17 @@ export function normalizeGitLabMergeRequest(node, identities, {forgeHost = null,
     }
 
     // Approvers who approved the MR without being listed as explicit reviewers
-    for (const approver of approversConn.nodes) {
-        const login = getUsername(approver);
-
-        if (!login) continue;
-
-        const lower = login.toLowerCase();
-
+    for (const {approver, login, lower} of approverEntries) {
         if (seenOpinion.has(lower)) continue;
 
-        const
-            reviewerKey = reviewerKeyOf(login, hostIdentities),
-            isBot       = Boolean(approver?.bot === true || approver?.__typename === 'Bot'),
-            botField    = isBot ? {bot: true} : {};
-
-        opinions.push({reviewer: reviewerKey, state: 'APPROVED', onHead: true, at: updatedAt, ...botField});
-        seenOpinion.add(lower);
-
-        if (!seenReview.has(lower)) {
-            reviews.push({reviewer: reviewerKey, state: 'APPROVED', onHead: true, ...botField});
-            seenReview.add(lower)
-        }
+        pushOpinion(hostIdentities.byLogin(login) ?? `login:${login}`, 'APPROVED', isBotUser(approver) ? {bot: true} : {}, lower)
     }
 
     const detailedStatus = normalizeUpper(node.detailedMergeStatus ?? node.detailed_merge_status);
 
     // Fallback when GitLab marks detailedMergeStatus as REQUESTED_CHANGES without per-reviewer interaction
     if (detailedStatus === 'REQUESTED_CHANGES' && !opinions.some(item => item.state === 'CHANGES_REQUESTED')) {
-        opinions.push({reviewer: 'login:reviewer', state: 'CHANGES_REQUESTED', onHead: true, at: updatedAt});
-        reviews.push({reviewer: 'login:reviewer', state: 'CHANGES_REQUESTED', onHead: true})
+        pushOpinion('login:reviewer', 'CHANGES_REQUESTED', {})
     }
 
     const
@@ -528,7 +504,7 @@ export function normalizeGitLabMergeRequest(node, identities, {forgeHost = null,
         // GitLab seats operate inside private/self-hosted project memberships, never GitHub's
         // public-fork outside-commit repair rotation.
         authorAssociation: 'MEMBER',
-        bot              : Boolean(node.author?.bot === true || node.author?.__typename === 'Bot'),
+        bot              : isBotUser(node.author),
         runApproval      : null,
         owner,
         ownerName,
@@ -561,7 +537,7 @@ export function normalizeGitLabTerminal(node, identities, {forgeHost = null, pro
     const
         state  = normalizeUpper(node?.state),
         number = getPositiveInt(node?.iid ?? node?.number),
-        repo   = resolveMrProjectPath(node, projectPath);
+        repo   = resolveGitLabProjectPath(node, projectPath, MR_PATH_SPEC);
 
     if (number === null || !repo || (state !== 'MERGED' && state !== 'CLOSED')) return null;
 
@@ -576,7 +552,7 @@ export function normalizeGitLabTerminal(node, identities, {forgeHost = null, pro
         head: firstNonEmpty(node.diffHeadSha, node.diffRefs?.headSha, node.diff_refs?.head_sha, node.sha),
         owner,
         state,
-        at  : validIso(node.mergedAt ?? node.merged_at ?? node.closedAt ?? node.closed_at)
+        at  : toIsoString(node.mergedAt ?? node.merged_at ?? node.closedAt ?? node.closed_at, null)
     }
 }
 
@@ -628,9 +604,7 @@ export function createGitLabOpenWorkProducer({
         const seats = await readers();
 
         // Zero GitLab seats registered -> zero network I/O and zero store writes (AC-3)
-        if (!seats.length) {
-            return state = FRESH
-        }
+        if (!seats.length) return state = FRESH;
 
         loadFailure && load();
 
@@ -644,32 +618,26 @@ export function createGitLabOpenWorkProducer({
         }
 
         const
-            at        = now().toISOString(),
-            unread    = [],
-            badHost   = [],
-            reads     = [],
-            seatReads = Object.fromEntries(seats
-                .map(({seat}) => [seat, state.seatReads?.[seat] ?? null])
-                .filter(([seat, entry]) => seat && entry));
+            at             = now().toISOString(),
+            unread         = [],
+            badHost        = [],
+            seatReads      = Object.fromEntries(seats.flatMap(({seat}) => seat && state.seatReads?.[seat] ? [[seat, state.seatReads[seat]]] : [])),
+            recordSeatRead = (seat, credentialRefusal = null) => {
+                seatReads[seat] = {observedAt: at, credentialRefusal, tokenExpiresAt: null}
+            };
 
-        const readSeat = async entry => {
-            const {seat, login, forgeHost, projects, query} = entry;
-
+        const readSeat = async ({seat, login, forgeHost, projects, query}) => {
             if (!forgeHost) {
                 const reason = `GitLab seat ${seat} has no valid https forgeHost`;
 
                 badHost.push(seat);
-                seatReads[seat] = {
-                    observedAt       : at,
-                    credentialRefusal: credentialRefusalOf({
-                        surface: 'forge',
-                        cause  : 'indeterminate',
-                        verdict: 'refused',
-                        status : null,
-                        reason
-                    }, 'forge'),
-                    tokenExpiresAt   : null
-                };
+                recordSeatRead(seat, credentialRefusalOf({
+                    surface: 'forge',
+                    cause  : 'indeterminate',
+                    verdict: 'refused',
+                    status : null,
+                    reason
+                }, 'forge'));
                 return {seat, login, failure: reason, refused: true}
             }
 
@@ -679,8 +647,11 @@ export function createGitLabOpenWorkProducer({
             }
 
             const
-                mark  = state.readers?.[seatKey(forgeHost, login)] ?? {watermark: state.watermark ?? null},
-                since = state.snapshot && mark.watermark ? mark.watermark : null;
+                mark      = state.readers?.[seatKey(forgeHost, login)] ?? {watermark: state.watermark ?? null},
+                since     = state.snapshot && mark.watermark ? mark.watermark : null,
+                pushItems = (target, nodes, projectPath) => {
+                    for (const node of nodes) target.push({node, forgeHost, projectPath})
+                };
 
             try {
                 const
@@ -692,38 +663,55 @@ export function createGitLabOpenWorkProducer({
 
                 if (projects.length > 0) {
                     for (const projectPath of projects) {
-                        const authored = await paginateProjectMrs({query, projectPath, filter: {authorUsername: login}, pageBudget});
-                        authoredComplete &&= authored.complete;
-                        openItems.push(...authored.nodes.map(node => ({node, forgeHost, projectPath})));
+                        const
+                            openMissing = `GitLab project '${projectPath}' answered without mergeRequests list`,
+                            readProject = (doc, extra, missingError = openMissing) => paginateGitLabConnection({
+                                query,
+                                doc,
+                                variables: {fullPath: projectPath, ...extra},
+                                select   : data => data?.project?.mergeRequests,
+                                pageBudget,
+                                missingError
+                            }),
+                            authored    = await readProject(LIST_PROJECT_OPEN_WORK_MRS, {authorUsername: login}),
+                            held        = await readProject(LIST_PROJECT_OPEN_WORK_MRS, {reviewerUsername: login});
 
-                        const held = await paginateProjectMrs({query, projectPath, filter: {reviewerUsername: login}, pageBudget});
-                        heldComplete &&= held.complete;
-                        openItems.push(...held.nodes.map(node => ({node, forgeHost, projectPath})));
+                        authoredComplete &&= authored.complete;
+                        heldComplete     &&= held.complete;
+                        pushItems(openItems, [...authored.nodes, ...held.nodes], projectPath);
 
                         if (since) {
-                            const ended = await paginateProjectTerminalMrs({query, projectPath, authorUsername: login, updatedAfter: since, pageBudget});
+                            const ended = await readProject(
+                                LIST_PROJECT_TERMINAL_MRS,
+                                {authorUsername: login, updatedAfter: since},
+                                `GitLab project '${projectPath}' answered without terminal mergeRequests list`
+                            );
                             terminalComplete &&= ended.complete;
-                            terminalItems.push(...ended.nodes.map(node => ({node, forgeHost, projectPath})));
+                            pushItems(terminalItems, ended.nodes, projectPath)
                         }
                     }
                 } else {
                     const userOpen = await paginateUserOpenMrs({query, pageBudget});
+
                     authoredComplete = userOpen.authoredComplete;
                     heldComplete     = userOpen.heldComplete;
-                    openItems.push(...userOpen.nodes.map(node => ({node, forgeHost, projectPath: null})));
+                    pushItems(openItems, userOpen.nodes, null);
 
                     if (since) {
-                        const ended = await paginateUserTerminalMrs({query, updatedAfter: since, pageBudget});
+                        const ended = await paginateGitLabConnection({
+                            query,
+                            doc         : LIST_USER_TERMINAL_MRS,
+                            variables   : {updatedAfter: since},
+                            select      : data => data?.currentUser?.authoredMergeRequests,
+                            pageBudget,
+                            missingError: 'GitLab currentUser answered without terminal mergeRequests list'
+                        });
                         terminalComplete = ended.complete;
-                        terminalItems.push(...ended.nodes.map(node => ({node, forgeHost, projectPath: null})));
+                        pushItems(terminalItems, ended.nodes, null)
                     }
                 }
 
-                seatReads[seat] = {
-                    observedAt       : at,
-                    credentialRefusal: null,
-                    tokenExpiresAt   : null
-                };
+                recordSeatRead(seat);
 
                 return {
                     seat,
@@ -739,15 +727,9 @@ export function createGitLabOpenWorkProducer({
                     terminalComplete
                 }
             } catch (error) {
-                const
-                    failure           = redactReadFailure(error) ?? 'the GitLab read failed without a message',
-                    credentialRefusal = classifySeatReadFailure(error, failure);
+                const failure = redactReadFailure(error) ?? 'the GitLab read failed without a message';
 
-                seatReads[seat] = {
-                    observedAt    : at,
-                    credentialRefusal,
-                    tokenExpiresAt: null
-                };
+                recordSeatRead(seat, classifySeatReadFailure(error, failure));
 
                 return {
                     seat,
@@ -759,13 +741,8 @@ export function createGitLabOpenWorkProducer({
             }
         };
 
-        const settled = await Promise.all(seats.map(readSeat));
-
-        for (const item of settled) {
-            if (item) reads.push(item)
-        }
-
         const
+            reads    = (await Promise.all(seats.map(readSeat))).filter(Boolean),
             answered = reads.filter(read => !read.failure),
             failed   = reads.filter(read => read.failure);
 
@@ -780,60 +757,58 @@ export function createGitLabOpenWorkProducer({
         }
 
         const
-            resolvedIdentities = identities ?? gitlabSeatIdentities(() => seats.map(seat => ({
+            resolvedIdentities       = identities ?? gitlabSeatIdentities(() => seats.map(seat => ({
                 id            : seat.id,
                 githubUsername: seat.login,
                 forge         : 'gitlab',
                 forgeHost     : seat.forgeHost
             }))),
-            benched            = new Set(seats.filter(seat => seat.benched).map(seat => seat.seat)),
-            owes               = seat => !benched.has(seat),
-            seatLogins         = [...new Set(seats.map(seat => seat.login).filter(Boolean))],
-            authoredLogins     = [...new Set(answered.filter(read => read.authoredComplete).map(read => read.login).filter(Boolean))],
-            missedReviewers    = [...new Set(seats
-                .filter(seat => !answered.some(read => read.seat === seat.seat && read.forgeHost === seat.forgeHost && read.heldComplete))
+            benched                  = new Set(seats.filter(seat => seat.benched).map(seat => seat.seat)),
+            owes                     = seat => !benched.has(seat),
+            hasComplete              = (seat, field) => answered.some(read => read.seat === seat.seat && read.forgeHost === seat.forgeHost && read[field]),
+            allOk                    = field => !failed.some(read => owes(read.seat)) && answered.every(read => !owes(read.seat) || read[field]),
+            seatLogins               = [...new Set(seats.map(seat => seat.login).filter(Boolean))],
+            authoredLogins           = [...new Set(answered.filter(read => read.authoredComplete).map(read => read.login).filter(Boolean))],
+            missedReviewers          = [...new Set(seats
+                .filter(seat => !hasComplete(seat, 'heldComplete'))
                 .flatMap(seat => [seat.seat, seat.login && scopedGitLabIdentities(resolvedIdentities, seat.forgeHost).byLogin(seat.login), seat.login && `login:${seat.login}`])
                 .filter(Boolean))],
             terminalIncompleteLogins = [...new Set(seats
-                .filter(seat => !answered.some(read => read.seat === seat.seat && read.forgeHost === seat.forgeHost && read.terminalComplete))
+                .filter(seat => !hasComplete(seat, 'terminalComplete'))
                 .map(seat => seat.login)
                 .filter(Boolean))],
-            missed   = [...unread, ...reads.filter(read => read.failure || !read.complete || !read.terminalComplete).map(read => read.seat)]
+            missed                   = [...unread, ...reads.filter(read => read.failure || !read.complete || !read.terminalComplete).map(read => read.seat)]
                 .filter(seat => !owes(seat)),
-            searches = {
+            searches                 = {
                 seatLogins,
                 authoredLogins,
                 outsideComplete: true,
                 missedReviewers,
                 ...(terminalIncompleteLogins.length ? {terminalIncompleteLogins} : {})
             },
-            byKey    = rows => [...new Map(rows.map(row => [row.key, row])).values()],
-            rows     = byKey(answered.flatMap(read =>
-                read.openItems
-                    .map(({node, forgeHost, projectPath}) => normalizeGitLabMergeRequest(node, resolvedIdentities, {forgeHost, projectPath}))
-                    .filter(Boolean)
+            byKey                    = rows => [...new Map(rows.map(row => [row.key, row])).values()],
+            normalizeAll             = (field, fn) => byKey(answered.flatMap(read =>
+                read[field].map(({node, forgeHost, projectPath}) => fn(node, resolvedIdentities, {forgeHost, projectPath})).filter(Boolean)
             )),
-            terminal = {
-                rows    : byKey(answered.flatMap(read =>
-                    read.terminalItems
-                        .map(({node, forgeHost, projectPath}) => normalizeGitLabTerminal(node, resolvedIdentities, {forgeHost, projectPath}))
-                        .filter(Boolean)
-                )),
-                complete: !failed.some(read => owes(read.seat)) && answered.every(read => !owes(read.seat) || read.terminalComplete)
+            rows                     = normalizeAll('openItems', normalizeGitLabMergeRequest),
+            terminal                 = {
+                rows    : normalizeAll('terminalItems', normalizeGitLabTerminal),
+                complete: allOk('terminalComplete')
             },
-            complete = !unread.some(owes) && !failed.some(read => owes(read.seat)) && answered.every(read => !owes(read.seat) || read.complete),
-            marks    = Object.fromEntries(seats
-                .filter(seat => seat.forgeHost && seat.login)
-                .map(({forgeHost, login}) => {
-                    const key = seatKey(forgeHost, login);
-                    return [key, state.readers?.[key] ?? (state.watermark ? {watermark: state.watermark} : null)]
-                })
-                .filter(([, mark]) => mark));
+            complete                 = !unread.some(owes) && allOk('complete'),
+            marks                    = Object.fromEntries(seats.flatMap(({forgeHost, login}) => {
+                if (!forgeHost || !login) return [];
+                const
+                    key  = seatKey(forgeHost, login),
+                    mark = state.readers?.[key] ?? (state.watermark ? {watermark: state.watermark} : null);
+
+                return mark ? [[key, mark]] : []
+            }));
 
         for (const {forgeHost, login, mark, since, terminalComplete} of answered) {
             const
                 key     = seatKey(forgeHost, login),
-                reached = shift(at, -overlapMs);
+                reached = new Date(Date.parse(at) - overlapMs).toISOString();
 
             marks[key] = {
                 watermark: since
@@ -885,43 +860,27 @@ export function createGitLabOpenWorkProducer({
     }
 }
 
-async function paginateProjectMrs({query, projectPath, filter, pageBudget}) {
+/**
+ * @summary Follows forward GraphQL cursors up to `pageBudget` pages, returning all non-null nodes
+ * and `complete: true` only when GitLab reports `pageInfo.hasNextPage === false`.
+ * @param {Object}   options
+ * @param {Function} options.query        `(doc, variables) => Promise<Object>`
+ * @param {String}   options.doc          GraphQL query document.
+ * @param {Object}   [options.variables={}] Base GraphQL variables (`first` and `after` are merged).
+ * @param {Function} options.select       `(data) => {nodes, pageInfo}|null`
+ * @param {Number}   options.pageBudget   Maximum pages to fetch before truncating with `complete: false`.
+ * @param {String}   options.missingError Error message thrown when the connection is absent or malformed.
+ * @returns {Promise<{nodes: Object[], complete: Boolean}>}
+ */
+export async function paginateGitLabConnection({query, doc, variables = {}, select, pageBudget, missingError}) {
     const nodes  = [];
     let   cursor = null;
 
     for (let page = 0; page < pageBudget; page++) {
-        const
-            data = await query(LIST_PROJECT_OPEN_WORK_MRS, {fullPath: projectPath, ...filter, first: PAGE_SIZE, after: cursor}),
-            conn = data?.project?.mergeRequests;
+        const conn = select(await query(doc, {...variables, first: PAGE_SIZE, after: cursor}));
 
         if (!conn || !Array.isArray(conn.nodes)) {
-            throw new Error(`GitLab project '${projectPath}' answered without mergeRequests list`)
-        }
-
-        nodes.push(...conn.nodes.filter(Boolean));
-
-        if (!conn.pageInfo?.hasNextPage) {
-            return {nodes, complete: true}
-        }
-
-        cursor = conn.pageInfo.endCursor ?? null;
-        if (!cursor) return {nodes, complete: false}
-    }
-
-    return {nodes, complete: false}
-}
-
-async function paginateProjectTerminalMrs({query, projectPath, authorUsername, updatedAfter, pageBudget}) {
-    const nodes  = [];
-    let   cursor = null;
-
-    for (let page = 0; page < pageBudget; page++) {
-        const
-            data = await query(LIST_PROJECT_TERMINAL_MRS, {fullPath: projectPath, authorUsername, updatedAfter, first: PAGE_SIZE, after: cursor}),
-            conn = data?.project?.mergeRequests;
-
-        if (!conn || !Array.isArray(conn.nodes)) {
-            throw new Error(`GitLab project '${projectPath}' answered without terminal mergeRequests list`)
+            throw new Error(missingError)
         }
 
         nodes.push(...conn.nodes.filter(Boolean));
@@ -938,74 +897,41 @@ async function paginateProjectTerminalMrs({query, projectPath, authorUsername, u
 }
 
 async function paginateUserOpenMrs({query, pageBudget}) {
-    const nodes         = [];
-    let   authoredAfter = null,
-        reviewAfter   = null,
-        authoredDone  = false,
-        reviewDone    = false;
+    const
+        nodes    = [],
+        authored = {cursor: null, done: false},
+        review   = {cursor: null, done: false},
+        advance  = (state, conn) => {
+            if (state.done) return true;
+
+            nodes.push(...conn.nodes.filter(Boolean));
+            state.done   = !conn.pageInfo?.hasNextPage;
+            state.cursor = state.done ? null : (conn.pageInfo?.endCursor ?? null);
+
+            return state.done || Boolean(state.cursor)
+        };
 
     for (let page = 0; page < pageBudget; page++) {
         const
-            data = await query(LIST_USER_OPEN_WORK_MRS, {first: PAGE_SIZE, authoredAfter, reviewAfter}),
+            data = await query(LIST_USER_OPEN_WORK_MRS, {first: PAGE_SIZE, authoredAfter: authored.cursor, reviewAfter: review.cursor}),
             user = data?.currentUser;
 
         if (!user || !Array.isArray(user.authoredMergeRequests?.nodes) || !Array.isArray(user.reviewRequestedMergeRequests?.nodes)) {
             throw new Error('GitLab currentUser answered without merge request lists')
         }
 
-        if (!authoredDone) {
-            nodes.push(...user.authoredMergeRequests.nodes.filter(Boolean));
-            authoredDone  = !user.authoredMergeRequests.pageInfo?.hasNextPage;
-            authoredAfter = authoredDone ? null : (user.authoredMergeRequests.pageInfo?.endCursor ?? null);
-            if (!authoredDone && !authoredAfter) break
-        }
-
-        if (!reviewDone) {
-            nodes.push(...user.reviewRequestedMergeRequests.nodes.filter(Boolean));
-            reviewDone  = !user.reviewRequestedMergeRequests.pageInfo?.hasNextPage;
-            reviewAfter = reviewDone ? null : (user.reviewRequestedMergeRequests.pageInfo?.endCursor ?? null);
-            if (!reviewDone && !reviewAfter) break
-        }
-
-        if (authoredDone && reviewDone) {
-            return {nodes, authoredComplete: true, heldComplete: true}
-        }
+        if (!advance(authored, user.authoredMergeRequests) || !advance(review, user.reviewRequestedMergeRequests)) break;
+        if (authored.done && review.done) return {nodes, authoredComplete: true, heldComplete: true}
     }
 
-    return {nodes, authoredComplete: authoredDone, heldComplete: reviewDone}
-}
-
-async function paginateUserTerminalMrs({query, updatedAfter, pageBudget}) {
-    const nodes  = [];
-    let   cursor = null;
-
-    for (let page = 0; page < pageBudget; page++) {
-        const
-            data = await query(LIST_USER_TERMINAL_MRS, {updatedAfter, first: PAGE_SIZE, after: cursor}),
-            conn = data?.currentUser?.authoredMergeRequests;
-
-        if (!conn || !Array.isArray(conn.nodes)) {
-            throw new Error('GitLab currentUser answered without terminal mergeRequests list')
-        }
-
-        nodes.push(...conn.nodes.filter(Boolean));
-
-        if (!conn.pageInfo?.hasNextPage) {
-            return {nodes, complete: true}
-        }
-
-        cursor = conn.pageInfo.endCursor ?? null;
-        if (!cursor) return {nodes, complete: false}
-    }
-
-    return {nodes, complete: false}
+    return {nodes, authoredComplete: authored.done, heldComplete: review.done}
 }
 
 async function benchedIdentities(readPresence) {
     try {
         const {agents} = await readPresence?.() ?? {};
 
-        return new Set((Array.isArray(agents) ? agents : [])
+        return new Set(asArray(agents)
             .filter(row => (row?.signals?.participationStatus ?? row?.participationStatus) === 'operator_benched')
             .map(row => row.identity))
     } catch {
@@ -1020,30 +946,23 @@ function classifySeatReadFailure(error, reason) {
             : Object.freeze({...error.credentialRefusal, reason})
     }
 
-    const status = Number.isInteger(error?.status) ? error.status : null;
-
-    if (status !== null && status >= 400) {
-        const classified = classifyHttpCredentialRefusal({
-            status,
-            headers: error?.headers ?? null,
-            body   : error?.body ?? {message: typeof error?.message === 'string' ? error.message : ''},
-            verdict: error?.verdict ?? null
-        });
-
-        return credentialRefusalOf({
-            surface: 'forge',
-            cause  : error?.cause ?? classified.cause,
-            verdict: classified.verdict,
-            status : classified.status,
-            reason
-        }, 'forge')
-    }
+    const
+        status     = Number.isInteger(error?.status) ? error.status : null,
+        httpError  = status !== null && status >= 400,
+        classified = httpError
+            ? classifyHttpCredentialRefusal({
+                status,
+                headers: error?.headers ?? null,
+                body   : error?.body ?? {message: typeof error?.message === 'string' ? error.message : ''},
+                verdict: error?.verdict ?? null
+            })
+            : {cause: 'transport-unavailable', verdict: 'unanswered', status};
 
     return credentialRefusalOf({
         surface: 'forge',
-        cause  : 'transport-unavailable',
-        verdict: 'unanswered',
-        status,
+        cause  : httpError ? (error?.cause ?? classified.cause) : classified.cause,
+        verdict: classified.verdict,
+        status : classified.status,
         reason
     }, 'forge')
 }
@@ -1067,14 +986,8 @@ function scopedGitLabIdentities(identities, forgeHost) {
     const origin = normalizeGitLabForgeHost(forgeHost);
 
     if (!origin || !identities) return EMPTY_HOST_IDENTITIES;
-
-    if (typeof identities.forHost === 'function') {
-        return identities.forHost(origin) ?? EMPTY_HOST_IDENTITIES
-    }
-
-    if (identities.forge === 'gitlab' && normalizeGitLabForgeHost(identities.forgeHost) === origin) {
-        return identities
-    }
+    if (typeof identities.forHost === 'function') return identities.forHost(origin) ?? EMPTY_HOST_IDENTITIES;
+    if (identities.forge === 'gitlab' && normalizeGitLabForgeHost(identities.forgeHost) === origin) return identities;
 
     return EMPTY_HOST_IDENTITIES
 }
@@ -1082,12 +995,9 @@ function scopedGitLabIdentities(identities, forgeHost) {
 function ownerOfGitLabMr(node, hostIdentities) {
     const
         login = getUsername(node?.author),
-        isBot = Boolean(node?.author?.bot === true || node?.author?.__typename === 'Bot'),
-        seat  = !isBot && login ? hostIdentities.byLogin(login) : null;
+        seat  = !isBotUser(node?.author) && login ? hostIdentities.byLogin(login) : null;
 
-    if (!seat) {
-        return {owner: {kind: 'outside', seat: null, login}, ownerName: null, ownerComplete: true}
-    }
+    if (!seat) return {owner: {kind: 'outside', seat: null, login}, ownerName: null, ownerComplete: true};
 
     const
         rawLine = AUTHOR_LINE.exec(node.description ?? node.body ?? '')?.[1]?.trim() ?? null,
@@ -1096,10 +1006,7 @@ function ownerOfGitLabMr(node, hostIdentities) {
     if (name) {
         const attributed = name.startsWith('@') ? hostIdentities.byLogin(name.slice(1)) : hostIdentities.byName(name, login);
 
-        if (attributed) {
-            return {owner: {kind: 'seat', seat: attributed, login}, ownerName: rawLine, ownerComplete: true}
-        }
-
+        if (attributed) return {owner: {kind: 'seat', seat: attributed, login}, ownerName: rawLine, ownerComplete: true};
         if (!name.startsWith('@') && hostIdentities.complete?.() === false) {
             return {owner: {kind: 'seat', seat, login}, ownerName: rawLine, ownerComplete: false}
         }
@@ -1108,22 +1015,16 @@ function ownerOfGitLabMr(node, hostIdentities) {
     return {owner: {kind: 'seat', seat, login}, ownerName: rawLine, ownerComplete: true}
 }
 
+function isBotUser(user) {
+    return Boolean(user?.bot === true || user?.__typename === 'Bot')
+}
+
 function unwrapName(name) {
     while (name.length > 1 && name[0] === name.at(-1) && NAME_WRAPPERS.includes(name[0])) {
         name = name.slice(1, -1).trim()
     }
 
     return name
-}
-
-function reviewerKeyOf(login, hostIdentities) {
-    return hostIdentities.byLogin(login) ?? `login:${login}`
-}
-
-function pipelineStateOf(raw) {
-    const key = normalizeUpper(raw);
-
-    return key ? (PIPELINE_STATES[key] ?? null) : null
 }
 
 function mergeabilityOf(node) {
@@ -1140,20 +1041,16 @@ function mergeabilityOf(node) {
         return {mergeable: 'UNKNOWN', mergeState: 'UNKNOWN', blocked: false}
     }
 
-    const blocked = detailed === 'BLOCKED_STATUS';
+    const
+        blocked  = detailed === 'BLOCKED_STATUS',
+        canMerge = node?.conflicts === false || node?.has_conflicts === false || node?.mergeable === true
+            || detailed === 'MERGEABLE' || status === 'CAN_BE_MERGED'
+            || NON_CLEAN_STATUSES.has(detailed) || detailed === 'NOT_APPROVED';
 
-    if (
-        node?.conflicts === false ||
-        node?.has_conflicts === false ||
-        node?.mergeable === true ||
-        detailed === 'MERGEABLE' ||
-        status === 'CAN_BE_MERGED' ||
-        NON_CLEAN_STATUSES.has(detailed) ||
-        detailed === 'NOT_APPROVED'
-    ) {
-        const mergeState = blocked || detailed === 'DISCUSSIONS_NOT_RESOLVED'
+    if (canMerge) {
+        const mergeState = blocked || detailed === 'DISCUSSIONS_NOT_RESOLVED' || detailed === 'CI_MUST_PASS' || detailed === 'CI_STILL_RUNNING'
             ? 'BLOCKED'
-            : (detailed === 'CI_MUST_PASS' || detailed === 'CI_STILL_RUNNING' ? 'BLOCKED' : 'CLEAN');
+            : 'CLEAN';
 
         return {mergeable: 'MERGEABLE', mergeState, blocked}
     }
@@ -1162,36 +1059,43 @@ function mergeabilityOf(node) {
 }
 
 function connectionOf(value) {
-    if (Array.isArray(value)) {
-        return {nodes: value, complete: true}
-    }
-
-    if (value && Array.isArray(value.nodes)) {
-        return {nodes: value.nodes, complete: value.pageInfo?.hasNextPage !== true}
-    }
+    if (Array.isArray(value)) return {nodes: value, complete: true};
+    if (value && Array.isArray(value.nodes)) return {nodes: value.nodes, complete: value.pageInfo?.hasNextPage !== true};
 
     return {nodes: [], complete: true}
 }
 
-function resolveMrProjectPath(node, fallback) {
+/**
+ * @summary Resolves a GitLab project full path from explicit node fields, a fallback slug,
+ * a GitLab reference (`<path><sigil><iid>`), or a `webUrl` (`/<path>/-/<segment>/<iid>`).
+ * @param {Object|null} node     GitLab merge-request or issue node.
+ * @param {String|null} fallback Fallback project full path.
+ * @param {Object}      options
+ * @param {'!'|'#'}     options.sigil   Reference separator (`'!'` for MRs, `'#'` for issues).
+ * @param {String}      options.segment URL path segment (`'merge_requests'` or `'issues'`).
+ * @returns {String|null}
+ */
+export function resolveGitLabProjectPath(node, fallback, {sigil, segment}) {
     for (const candidate of [node?.project?.fullPath, node?.projectPath, node?.repoSlug, node?.fullPath, fallback]) {
         if (typeof candidate === 'string' && candidate.trim()) {
             return candidate.trim().replace(/^\/+|\/+$/g, '')
         }
     }
 
+    const refPattern = new RegExp(`^(.+)${escapeRegExp(sigil)}\\d+$`);
+
     for (const ref of [node?.reference, node?.references?.full]) {
-        if (typeof ref === 'string') {
-            const match = /^(.+)!\d+$/.exec(ref.trim());
-            if (match?.[1]) return match[1].trim().replace(/^\/+|\/+$/g, '')
-        }
+        const match = typeof ref === 'string' ? refPattern.exec(ref.trim()) : null;
+
+        if (match?.[1]) return match[1].trim().replace(/^\/+|\/+$/g, '')
     }
 
     const webUrl = node?.webUrl ?? node?.web_url;
 
     if (typeof webUrl === 'string' && webUrl.trim()) {
         try {
-            const match = /^\/(.+?)(?:\/-)?\/merge_requests\/\d+/.exec(new URL(webUrl.trim()).pathname);
+            const match = new RegExp(`^\\/(.+?)(?:\\/-)?\\/${escapeRegExp(segment)}\\/\\d+`).exec(new URL(webUrl.trim()).pathname);
+
             if (match?.[1]) return match[1]
         } catch {}
     }
@@ -1199,19 +1103,25 @@ function resolveMrProjectPath(node, fallback) {
     return null
 }
 
-function getUsername(value) {
+/**
+ * @summary Extracts a trimmed GitLab username without a leading `@` from a string or user object.
+ * @param {*} value Raw username string or GitLab user object (`username`, `login`, or `name`).
+ * @returns {String|null}
+ */
+export function getUsername(value) {
     if (!value) return null;
 
     const raw = typeof value === 'string' ? value : (value.username ?? value.login ?? value.name ?? null);
 
-    if (typeof raw !== 'string') return null;
-
-    const clean = raw.trim().replace(/^@/, '');
-
-    return clean || null
+    return typeof raw === 'string' ? (raw.trim().replace(/^@/, '') || null) : null
 }
 
-function getPositiveInt(value) {
+/**
+ * @summary Parses a positive integer identifier (such as a GitLab `iid`), or returns `null`.
+ * @param {*} value
+ * @returns {Number|null}
+ */
+export function getPositiveInt(value) {
     const number = Number(value);
 
     return Number.isInteger(number) && number > 0 ? number : null
@@ -1225,16 +1135,54 @@ function firstNonEmpty(...values) {
     return null
 }
 
-function normalizeUpper(value) {
+/**
+ * @summary Trims and uppercases a non-empty string enum value, or returns `null`.
+ * @param {*} value
+ * @returns {String|null}
+ */
+export function normalizeUpper(value) {
     return typeof value === 'string' && value.trim() ? value.trim().toUpperCase() : null
 }
 
-function validIso(value) {
-    if (typeof value !== 'string' || !value.trim()) return null;
+/**
+ * @summary Coerces a date, timestamp, or ISO string into an ISO-8601 string, falling back to
+ * `fallback` (or returning `null` when `fallback` is `null`).
+ * @param {*}                       value
+ * @param {Date|String|Number|null} [fallback=new Date()]
+ * @returns {String|null}
+ */
+export function toIsoString(value, fallback = new Date()) {
+    const date = value instanceof Date
+        ? value
+        : (typeof value === 'number' || (typeof value === 'string' && value.trim()) ? new Date(value) : new Date(NaN));
 
-    const ms = Date.parse(value);
+    if (!Number.isNaN(date.getTime())) return date.toISOString();
 
-    return Number.isFinite(ms) ? new Date(ms).toISOString() : null
+    return fallback === null ? null : (fallback instanceof Date ? fallback : new Date(fallback)).toISOString()
+}
+
+/**
+ * @summary Collapses, redacts credentials from, and bounds a GitLab error reason to 200 characters.
+ * @param {*} error Error instance or reason string.
+ * @returns {String}
+ */
+export function normalizeReason(error) {
+    const raw = String(error?.message ?? error ?? 'source unavailable').replace(/\s+/g, ' ').trim();
+
+    return redactCredentials(raw).slice(0, REASON_MAX)
+}
+
+/**
+ * @summary Returns `value` when it is an array, or an empty array otherwise.
+ * @param {*} value
+ * @returns {Array}
+ */
+export function asArray(value) {
+    return Array.isArray(value) ? value : []
+}
+
+function escapeRegExp(text) {
+    return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 function bareLogin(value) {
@@ -1243,10 +1191,6 @@ function bareLogin(value) {
 
 function seatKey(forgeHost, login) {
     return `${forgeHost}\0${login.toLowerCase()}`
-}
-
-function shift(iso, ms) {
-    return new Date(Date.parse(iso) + ms).toISOString()
 }
 
 export default createGitLabOpenWorkProducer;

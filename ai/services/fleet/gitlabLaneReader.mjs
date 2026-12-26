@@ -1,8 +1,18 @@
-import {FLEET_COCKPIT_SOURCES}                                                    from '../../../src/fleet/contract/cockpit.mjs';
+import {FLEET_COCKPIT_SOURCES}                                                         from '../../../src/fleet/contract/cockpit.mjs';
 import {LIST_ASSIGNED_LANE_ISSUES, LIST_PROJECT_ISSUE_NOTES, LIST_PROJECT_LANE_ISSUES} from '../gitlab-workflow/queries/issueQueries.mjs';
-import {LANE_CLAIM_PATTERN}                                                        from './fleetPrLaneActivityAdapter.mjs';
-import {isOnInstance}                                                              from './provisionAgentRepo.mjs';
-import {redactCredentials}                                                         from './redactCredentials.mjs';
+import {LANE_CLAIM_PATTERN}                                                            from './fleetPrLaneActivityAdapter.mjs';
+import {
+    asArray,
+    createGitLabGraphqlQuery,
+    getPositiveInt,
+    getUsername,
+    gitlabProjectsOf,
+    normalizeGitLabForgeHost,
+    normalizeReason,
+    normalizeUpper,
+    resolveGitLabProjectPath,
+    toIsoString
+}                                                                                      from './gitlabOpenWorkProducer.mjs';
 
 /**
  * @module ai/services/fleet/gitlabLaneReader
@@ -17,63 +27,15 @@ export const DEFAULT_GITLAB_LANE_MAX_ISSUE_PAGES   = 5;
 export const DEFAULT_GITLAB_LANE_MAX_NOTE_PAGES    = 5;
 export const DEFAULT_GITLAB_LANE_MAX_NOTE_REQUESTS = 20;
 
-const REASON_MAX = 200;
+export {createGitLabGraphqlQuery, gitlabProjectsOf, normalizeGitLabForgeHost};
 
-/**
- * @summary Normalizes a GitLab seat's `forgeHost` to its bare `https` origin, or `null` if invalid.
- * Never falls back to `gitlab.com`.
- * @param {*} value
- * @returns {String|null}
- */
-export function normalizeGitLabForgeHost(value) {
-    if (typeof value !== 'string' || !value.trim()) return null;
-
-    try {
-        const url = new URL(value.trim());
-
-        return url.protocol === 'https:' && !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash
-            ? url.origin
-            : null
-    } catch {
-        return null
-    }
-}
-
-/**
- * @summary Collects deduplicated GitLab project paths from a seat's working and additional repos
- * that reside on the seat's own `forgeHost`.
- * @param {Object} seat
- * @returns {String[]}
- */
-export function gitlabProjectsOf(seat) {
-    const origin = normalizeGitLabForgeHost(seat?.forgeHost);
-
-    if (!origin) return [];
-
-    const
-        instance = new URL(origin),
-        slugs    = new Set();
-
-    for (const repo of [seat?.metadata?.repo, ...(Array.isArray(seat?.metadata?.repos) ? seat.metadata.repos : [])]) {
-        if (!repo?.repoSlug || typeof repo.repoSlug !== 'string') continue;
-
-        const slug = repo.repoSlug.trim().replace(/^\/+|\/+$/g, '');
-
-        if (!slug) continue;
-        if (repo.forge && repo.forge !== 'gitlab') continue;
-        if (repo.cloneUrl && !isOnInstance(repo.cloneUrl, instance)) continue;
-
-        slugs.add(slug)
-    }
-
-    return [...slugs]
-}
+const ISSUE_PATH_SPEC = Object.freeze({sigil: '#', segment: 'issues'});
 
 /**
  * @summary Maps GitLab issue payloads (GraphQL or REST shaped) into forge-neutral lane facts with
  * `forge: 'gitlab'` and `gitlab-workflow:*` sources. Closed issues and system notes are ignored.
- * @param {Object[]} [issues=[]]
- * @param {Object}   [options={}]
+ * @param {Object[]}    [issues=[]]
+ * @param {Object}      [options={}]
  * @param {Date|String} [options.capturedAt] Fallback timestamp.
  * @param {String|null} [options.forgeHost=null] Seat's normalized `https` GitLab origin.
  * @param {String|null} [options.projectPath=null] Fallback project full path.
@@ -83,15 +45,7 @@ export function createGitLabIssueLaneFacts(issues = [], {capturedAt = new Date()
     const
         origin      = normalizeGitLabForgeHost(forgeHost),
         claims      = new Map(),
-        assignments = new Map(),
-        keepNewest  = (facts, fact) => {
-            const key   = `${fact.forgeHost ?? ''}\0${fact.agentId.toLowerCase()}`,
-                  known = facts.get(key);
-
-            if (!known || Date.parse(fact.occurredAt) > Date.parse(known.occurredAt)) {
-                facts.set(key, fact)
-            }
-        };
+        assignments = new Map();
 
     for (const issue of asArray(issues).filter(Boolean)) {
         const iid = getPositiveInt(issue.iid ?? issue.number);
@@ -99,7 +53,7 @@ export function createGitLabIssueLaneFacts(issues = [], {capturedAt = new Date()
         if (iid === null || !isOpenState(issue.state)) continue;
 
         const
-            slug      = resolveProjectPath(issue, projectPath),
+            slug      = resolveGitLabProjectPath(issue, projectPath, ISSUE_PATH_SPEC),
             title     = typeof issue.title === 'string' && issue.title.trim() ? issue.title.trim() : null,
             ref       = `${slug ?? ''}#${iid}`,
             line      = title ? `${ref} ${title}` : ref,
@@ -109,14 +63,15 @@ export function createGitLabIssueLaneFacts(issues = [], {capturedAt = new Date()
         for (const note of extractNotes(issue)) {
             if (!note || note.system === true) continue;
 
-            const author = getUsername(note.author ?? note.user),
-                  body   = typeof note.body === 'string' ? note.body : '';
+            const
+                author = getUsername(note.author ?? note.user),
+                body   = typeof note.body === 'string' ? note.body : '';
 
             if (!author || !LANE_CLAIM_PATTERN.test(body)) continue;
 
-            keepNewest(claims, {
-                agentId   : author,
-                forge     : 'gitlab',
+            keepNewest(claims, `${origin ?? ''}\0${author.toLowerCase()}`, {
+                agentId: author,
+                forge  : 'gitlab',
                 ...hostField,
                 issue     : ref,
                 line,
@@ -126,9 +81,9 @@ export function createGitLabIssueLaneFacts(issues = [], {capturedAt = new Date()
         }
 
         for (const assignee of extractAssignees(issue)) {
-            keepNewest(assignments, {
-                agentId   : assignee,
-                forge     : 'gitlab',
+            keepNewest(assignments, `${origin ?? ''}\0${assignee.toLowerCase()}`, {
+                agentId: assignee,
+                forge  : 'gitlab',
                 ...hostField,
                 issue     : ref,
                 line,
@@ -139,47 +94,6 @@ export function createGitLabIssueLaneFacts(issues = [], {capturedAt = new Date()
     }
 
     return {assignments: [...assignments.values()], claims: [...claims.values()]}
-}
-
-/**
- * @summary Builds one authenticated GitLab GraphQL query function bound to a seat's `forgeHost` and PAT.
- * @param {Object}   options
- * @param {String}   options.forgeHost Bare `https` origin of the seat's GitLab instance.
- * @param {String}   options.token     Seat's GitLab PAT.
- * @param {Function} [options.fetchImpl=globalThis.fetch]
- * @param {Number}   [options.timeoutMs=DEFAULT_GITLAB_LANE_TIMEOUT_MS]
- * @returns {Function} `(query, variables) => Promise<Object>`
- */
-export function createGitLabGraphqlQuery({forgeHost, token, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_GITLAB_LANE_TIMEOUT_MS}) {
-    const origin = normalizeGitLabForgeHost(forgeHost);
-
-    return async (query, variables = {}) => {
-        if (!origin) throw new Error("missing or invalid GitLab 'forgeHost'");
-        if (typeof token !== 'string' || !token.trim()) throw new Error('no GitLab PAT for this read');
-
-        const
-            response = await fetchImpl(`${origin}/api/graphql`, {
-                method  : 'POST',
-                headers : {Authorization: `Bearer ${token.trim()}`, 'Content-Type': 'application/json'},
-                body    : JSON.stringify({query, variables}),
-                redirect: 'error',
-                signal  : AbortSignal.timeout(timeoutMs)
-            }),
-            payload  = await response.json().catch(() => null);
-
-        if (!response.ok || payload?.errors?.length || !payload?.data) {
-            const detail = payload?.errors?.[0]?.message
-                ?? (typeof payload?.message === 'string' && payload.message.trim() ? payload.message.trim() : null)
-                ?? (response.statusText || 'no data');
-
-            throw Object.assign(
-                new Error(normalizeReason(`GitLab GraphQL answered ${response.status}: ${detail}`)),
-                {status: response.status}
-            )
-        }
-
-        return payload.data
-    }
 }
 
 /**
@@ -219,18 +133,16 @@ export function createGitLabLaneReader({
         throw new TypeError('[gitlabLaneReader] listDefinitions and resolveCredential must be injected')
     }
 
-    assertPositiveInt(issueLimit,    'issueLimit');
-    assertPositiveInt(noteLimit,     'noteLimit');
-    assertPositiveInt(maxIssuePages, 'maxIssuePages');
-    assertPositiveInt(maxNotePages,  'maxNotePages');
-    assertNonNegativeInt(maxNoteRequests, 'maxNoteRequests');
+    assertIntBound(issueLimit,      'issueLimit',      1, 'positive');
+    assertIntBound(noteLimit,       'noteLimit',       1, 'positive');
+    assertIntBound(maxIssuePages,   'maxIssuePages',   1, 'positive');
+    assertIntBound(maxNotePages,    'maxNotePages',    1, 'positive');
+    assertIntBound(maxNoteRequests, 'maxNoteRequests', 0, 'non-negative');
 
     return async () => {
         const gitlabSeats = asArray(listDefinitions()).filter(seat => seat?.forge === 'gitlab');
 
-        if (gitlabSeats.length === 0) {
-            return null
-        }
+        if (gitlabSeats.length === 0) return null;
 
         const
             capturedAt     = new Date(now()).toISOString(),
@@ -240,112 +152,66 @@ export function createGitLabLaneReader({
             allAssignments = new Map(),
             failures       = [],
             runQuery       = (cacheKey, exec) => {
-                if (!inFlight.has(cacheKey)) {
-                    inFlight.set(cacheKey, Promise.resolve().then(exec))
-                }
+                if (!inFlight.has(cacheKey)) inFlight.set(cacheKey, Promise.resolve().then(exec));
                 return inFlight.get(cacheKey)
-            },
-            keepNewest     = (map, fact) => {
-                const key   = `${fact.forgeHost ?? ''}\0${fact.agentId}`,
-                      known = map.get(key);
-
-                if (!known || Date.parse(fact.occurredAt) > Date.parse(known.occurredAt)) {
-                    map.set(key, fact)
-                }
             };
 
         const results = await Promise.all(gitlabSeats.map(async seat => {
             const
-                seatId    = seat.id,
-                login     = getUsername(seat.githubUsername),
-                forgeHost = normalizeGitLabForgeHost(seat.forgeHost),
-                token     = typeof seatId === 'string' && seatId ? resolveCredential(seatId) : null;
+                seatId        = seat.id,
+                login         = getUsername(seat.githubUsername),
+                forgeHost     = normalizeGitLabForgeHost(seat.forgeHost),
+                token         = typeof seatId === 'string' && seatId ? resolveCredential(seatId) : null,
+                missingReason = !login
+                    ? 'no GitLab login configured for this seat'
+                    : (!forgeHost
+                        ? "missing or invalid GitLab 'forgeHost'"
+                        : (typeof token !== 'string' || !token.trim() ? 'no GitLab PAT stored for this seat' : null));
 
-            if (!login) {
-                return {seatId, state: 'degraded', reason: 'no GitLab login configured for this seat', claims: [], assignments: []}
-            }
-            if (!forgeHost) {
-                return {seatId, state: 'degraded', reason: "missing or invalid GitLab 'forgeHost'", claims: [], assignments: []}
-            }
-            if (typeof token !== 'string' || !token.trim()) {
-                return {seatId, state: 'degraded', reason: 'no GitLab PAT stored for this seat', claims: [], assignments: []}
+            if (missingReason) {
+                return {seatId, state: 'degraded', reason: missingReason, claims: [], assignments: []}
             }
 
             const
                 cleanToken   = token.trim(),
                 query        = createQuery({forgeHost, token: cleanToken}),
                 projects     = gitlabProjectsOf({...seat, forgeHost}),
+                readConfig   = {forgeHost, cleanToken, query, runQuery, noteLimit, maxIssuePages, maxNotePages, maxNoteRequests},
+                pageVars     = (extra, after) => ({...extra, first: issueLimit, after, notesLimit: noteLimit}),
                 seatIssues   = [],
                 seatFailures = [];
 
-            if (projects.length > 0) {
-                const projectOutcomes = await Promise.all(projects.map(projectPath =>
+            const outcomes = projects.length > 0
+                ? await Promise.all(projects.map(projectPath =>
                     runQuery(`project\0${forgeHost}\0${cleanToken}\0${projectPath}`, () =>
                         readPaginatedIssues({
+                            readConfig,
                             label            : projectPath,
-                            fetchPage        : after => query(LIST_PROJECT_LANE_ISSUES, {
-                                fullPath  : projectPath,
-                                first     : issueLimit,
-                                after,
-                                notesLimit: noteLimit
-                            }),
+                            fetchPage        : after => query(LIST_PROJECT_LANE_ISSUES, pageVars({fullPath: projectPath}, after)),
                             extractConnection: data => {
-                                if (!isRecord(data)) {
-                                    return {error: `${projectPath}: malformed GraphQL response`}
-                                }
-                                if (!isRecord(data.project)) {
-                                    return {error: `${projectPath}: project not found or unreadable`}
-                                }
+                                if (!isRecord(data)) return {error: `${projectPath}: malformed GraphQL response`};
+                                if (!isRecord(data.project)) return {error: `${projectPath}: project not found or unreadable`};
 
-                                const resolvedPath = typeof data.project.fullPath === 'string' && data.project.fullPath.trim()
-                                    ? data.project.fullPath.trim()
-                                    : projectPath;
-
-                                return {connection: data.project.issues, fallbackProjectPath: resolvedPath}
-                            },
-                            forgeHost,
-                            cleanToken,
-                            query,
-                            runQuery,
-                            noteLimit,
-                            maxIssuePages,
-                            maxNotePages,
-                            maxNoteRequests
+                                return {
+                                    connection         : data.project.issues,
+                                    fallbackProjectPath: nonEmptyString(data.project.fullPath)?.trim() ?? projectPath
+                                }
+                            }
                         })
                     )
-                ));
-
-                for (const outcome of projectOutcomes) {
-                    seatIssues.push(...outcome.issues);
-                    seatFailures.push(...outcome.failures)
-                }
-            } else {
-                const outcome = await runQuery(`assigned\0${forgeHost}\0${cleanToken}\0${login.toLowerCase()}`, () =>
+                ))
+                : [await runQuery(`assigned\0${forgeHost}\0${cleanToken}\0${login.toLowerCase()}`, () =>
                     readPaginatedIssues({
+                        readConfig,
                         label            : null,
-                        fetchPage        : after => query(LIST_ASSIGNED_LANE_ISSUES, {
-                            assigneeUsernames: [login],
-                            first            : issueLimit,
-                            after,
-                            notesLimit       : noteLimit
-                        }),
-                        extractConnection: data => {
-                            if (!isRecord(data)) {
-                                return {error: 'malformed GraphQL response'}
-                            }
-                            return {connection: data.issues, fallbackProjectPath: null}
-                        },
-                        forgeHost,
-                        cleanToken,
-                        query,
-                        runQuery,
-                        noteLimit,
-                        maxIssuePages,
-                        maxNotePages,
-                        maxNoteRequests
+                        fetchPage        : after => query(LIST_ASSIGNED_LANE_ISSUES, pageVars({assigneeUsernames: [login]}, after)),
+                        extractConnection: data => isRecord(data)
+                            ? {connection: data.issues, fallbackProjectPath: null}
+                            : {error: 'malformed GraphQL response'}
                     })
-                );
+                )];
 
+            for (const outcome of outcomes) {
                 seatIssues.push(...outcome.issues);
                 seatFailures.push(...outcome.failures)
             }
@@ -382,8 +248,8 @@ export function createGitLabLaneReader({
                 failures.push(`${result.seatId ?? 'gitlab-seat'}: ${result.reason ?? 'degraded'}`)
             }
 
-            for (const claim of result.claims)           keepNewest(allClaims, claim);
-            for (const assignment of result.assignments) keepNewest(allAssignments, assignment)
+            for (const claim of result.claims)           keepNewest(allClaims,      `${claim.forgeHost ?? ''}\0${claim.agentId}`,           claim);
+            for (const assignment of result.assignments) keepNewest(allAssignments, `${assignment.forgeHost ?? ''}\0${assignment.agentId}`, assignment)
         }
 
         return {
@@ -408,19 +274,7 @@ export function createGitLabLaneReader({
  * @returns {Promise<{issues: Object[], failures: String[]}>}
  * @private
  */
-async function readPaginatedIssues({
-    label,
-    fetchPage,
-    extractConnection,
-    forgeHost,
-    cleanToken,
-    query,
-    runQuery,
-    noteLimit,
-    maxIssuePages,
-    maxNotePages,
-    maxNoteRequests
-}) {
+async function readPaginatedIssues({label, fetchPage, extractConnection, readConfig}) {
     const
         issues      = [],
         failures    = [],
@@ -450,13 +304,8 @@ async function readPaginatedIssues({
 
         const {connection, fallbackProjectPath} = extracted;
 
-        if (!isRecord(connection)) {
-            failures.push(prefix('missing or malformed issues connection'));
-            break
-        }
-
-        if (!Array.isArray(connection.nodes)) {
-            failures.push(prefix('missing or malformed issues list'));
+        if (!isRecord(connection) || !Array.isArray(connection.nodes)) {
+            failures.push(prefix(isRecord(connection) ? 'missing or malformed issues list' : 'missing or malformed issues connection'));
             break
         }
 
@@ -471,56 +320,33 @@ async function readPaginatedIssues({
                 issue    = fallbackProjectPath
                     ? {...rawIssue, projectPath: rawIssue.projectPath ?? fallbackProjectPath}
                     : {...rawIssue},
-                hydrated = await hydrateIssueCollections(issue, {
-                    fallbackProjectPath,
-                    forgeHost,
-                    cleanToken,
-                    query,
-                    runQuery,
-                    noteLimit,
-                    maxNotePages,
-                    maxNoteRequests,
-                    noteBudget
-                });
+                hydrated = await hydrateIssueCollections(issue, {...readConfig, fallbackProjectPath, noteBudget});
 
             issues.push(hydrated.issue);
-            if (hydrated.failures.length > 0) {
-                failures.push(...hydrated.failures)
-            }
+            if (hydrated.failures.length > 0) failures.push(...hydrated.failures)
         }
 
         pages++;
 
-        const pageInfo = connection.pageInfo;
+        const step = advanceCursor({
+            pageInfo  : connection.pageInfo,
+            hasMoreKey: 'hasNextPage',
+            cursorKey : 'endCursor',
+            seenCursors,
+            pagesRead : pages,
+            maxPages  : readConfig.maxIssuePages,
+            entity    : 'issues',
+            moreWord  : 'more',
+            boundLabel: 'open issues'
+        });
 
-        if (!isRecord(pageInfo) || typeof pageInfo.hasNextPage !== 'boolean') {
-            failures.push(prefix('missing or malformed issues pageInfo'));
+        if (step.error) {
+            failures.push(prefix(step.error));
             break
         }
 
-        if (!pageInfo.hasNextPage) {
-            break
-        }
-
-        const nextCursor = nonEmptyString(pageInfo.endCursor);
-
-        if (!nextCursor) {
-            failures.push(prefix('issues pageInfo advertised more pages without endCursor'));
-            break
-        }
-
-        if (seenCursors.has(nextCursor)) {
-            failures.push(prefix('issues pagination repeated endCursor'));
-            break
-        }
-
-        if (pages >= maxIssuePages) {
-            failures.push(prefix(`open issues truncated at ${maxIssuePages}-page bound`));
-            break
-        }
-
-        seenCursors.add(nextCursor);
-        after = nextCursor
+        if (step.done) break;
+        after = step.cursor
     }
 
     return {issues, failures}
@@ -549,40 +375,29 @@ async function hydrateIssueCollections(issue, {
     const
         issueFailures = [],
         iid           = getPositiveInt(issue.iid),
-        resolvedPath  = resolveProjectPath(issue, fallbackProjectPath),
+        resolvedPath  = resolveGitLabProjectPath(issue, fallbackProjectPath, ISSUE_PATH_SPEC),
         issueRef      = `${resolvedPath ?? fallbackProjectPath ?? ''}#${iid ?? '?'}`;
 
-    if (iid === null) {
-        return {issue, failures: [`${issueRef}: malformed issue without valid iid`]}
-    }
-
-    if (typeof issue.state !== 'string' || !issue.state.trim()) {
-        return {issue, failures: [`${issueRef}: malformed issue without state`]}
-    }
-
-    if (!isOpenState(issue.state)) {
-        return {issue, failures: []}
-    }
+    if (iid === null) return {issue, failures: [`${issueRef}: malformed issue without valid iid`]};
+    if (typeof issue.state !== 'string' || !issue.state.trim()) return {issue, failures: [`${issueRef}: malformed issue without state`]};
+    if (!isOpenState(issue.state)) return {issue, failures: []};
 
     if (!isRecord(issue.assignees) || !Array.isArray(issue.assignees.nodes)) {
         issueFailures.push(`${issueRef}: missing or malformed assignees list`)
-    } else if (hasMalformedObjects(issue.assignees.nodes)) {
+    } else if (collectValidObjects(issue.assignees.nodes)) {
         issueFailures.push(`${issueRef}: malformed entry in assignees list`)
     }
 
     const notesConn = issue.notes;
 
-    if (!isRecord(notesConn)) {
-        issueFailures.push(`${issueRef}: missing or malformed notes connection`);
+    if (!isRecord(notesConn) || !Array.isArray(notesConn.nodes)) {
+        issueFailures.push(`${issueRef}: ${isRecord(notesConn) ? 'missing or malformed notes list' : 'missing or malformed notes connection'}`);
         return {issue, failures: issueFailures}
     }
 
-    if (!Array.isArray(notesConn.nodes)) {
-        issueFailures.push(`${issueRef}: missing or malformed notes list`);
-        return {issue, failures: issueFailures}
-    }
-
-    const collectedNotes = [];
+    const
+        collectedNotes = [],
+        finish         = () => ({issue: {...issue, notes: {nodes: collectedNotes}}, failures: issueFailures});
 
     if (collectValidObjects(notesConn.nodes, collectedNotes)) {
         issueFailures.push(`${issueRef}: malformed entry in notes list`)
@@ -592,58 +407,57 @@ async function hydrateIssueCollections(issue, {
 
     if (!isRecord(inlinePageInfo) || typeof inlinePageInfo.hasPreviousPage !== 'boolean') {
         issueFailures.push(`${issueRef}: missing or malformed notes pageInfo`);
-        return {issue: {...issue, notes: {nodes: collectedNotes}}, failures: issueFailures}
+        return finish()
     }
 
-    if (!inlinePageInfo.hasPreviousPage) {
-        return {issue: {...issue, notes: {nodes: collectedNotes}}, failures: issueFailures}
-    }
+    if (!inlinePageInfo.hasPreviousPage) return finish();
 
     if (!resolvedPath) {
         issueFailures.push(`${issueRef}: cannot paginate earlier notes without project path`);
-        return {issue: {...issue, notes: {nodes: collectedNotes}}, failures: issueFailures}
+        return finish()
     }
 
     const seenNoteCursors = new Set();
-    let   pagesRead       = 1,
-          hasPreviousPage = true,
-          beforeCursor    = nonEmptyString(inlinePageInfo.startCursor);
+    let   pageInfo        = inlinePageInfo,
+          pagesRead       = 1;
 
-    while (hasPreviousPage) {
-        if (!beforeCursor) {
-            issueFailures.push(`${issueRef}: notes pageInfo advertised earlier pages without startCursor`);
+    while (true) {
+        const step = advanceCursor({
+            pageInfo,
+            hasMoreKey : 'hasPreviousPage',
+            cursorKey  : 'startCursor',
+            seenCursors: seenNoteCursors,
+            pagesRead,
+            maxPages   : maxNotePages,
+            entity     : 'notes',
+            moreWord   : 'earlier',
+            boundLabel : 'notes'
+        });
+
+        if (step.error) {
+            issueFailures.push(`${issueRef}: ${step.error}`);
             break
         }
 
-        if (seenNoteCursors.has(beforeCursor)) {
-            issueFailures.push(`${issueRef}: notes pagination repeated startCursor`);
-            break
-        }
-
-        if (pagesRead >= maxNotePages) {
-            issueFailures.push(`${issueRef}: notes truncated at ${maxNotePages}-page bound`);
-            break
-        }
+        if (step.done) break;
 
         if (noteBudget.used >= maxNoteRequests) {
             issueFailures.push(`${issueRef}: notes truncated at ${maxNoteRequests}-request bound`);
             break
         }
 
-        seenNoteCursors.add(beforeCursor);
         noteBudget.used++;
 
-        const cursorForPage = beforeCursor;
-        let   noteData;
+        let noteData;
 
         try {
             noteData = await runQuery(
-                `notes\0${forgeHost}\0${cleanToken}\0${resolvedPath}\0${iid}\0${cursorForPage}`,
+                `notes\0${forgeHost}\0${cleanToken}\0${resolvedPath}\0${iid}\0${step.cursor}`,
                 () => query(LIST_PROJECT_ISSUE_NOTES, {
                     fullPath: resolvedPath,
                     iid     : String(iid),
                     last    : noteLimit,
-                    before  : cursorForPage
+                    before  : step.cursor
                 })
             )
         } catch (error) {
@@ -663,26 +477,43 @@ async function hydrateIssueCollections(issue, {
         }
 
         pagesRead++;
-
-        const nextPageInfo = nextNotes.pageInfo;
-
-        if (!isRecord(nextPageInfo) || typeof nextPageInfo.hasPreviousPage !== 'boolean') {
-            issueFailures.push(`${issueRef}: missing or malformed notes pageInfo`);
-            break
-        }
-
-        hasPreviousPage = nextPageInfo.hasPreviousPage;
-        beforeCursor    = nonEmptyString(nextPageInfo.startCursor)
+        pageInfo = nextNotes.pageInfo
     }
 
-    return {issue: {...issue, notes: {nodes: collectedNotes}}, failures: issueFailures}
+    return finish()
+}
+
+function advanceCursor({pageInfo, hasMoreKey, cursorKey, seenCursors, pagesRead, maxPages, entity, moreWord, boundLabel}) {
+    if (!isRecord(pageInfo) || typeof pageInfo[hasMoreKey] !== 'boolean') {
+        return {done: true, error: `missing or malformed ${entity} pageInfo`}
+    }
+
+    if (!pageInfo[hasMoreKey]) return {done: true};
+
+    const cursor = nonEmptyString(pageInfo[cursorKey]);
+
+    if (!cursor) return {done: true, error: `${entity} pageInfo advertised ${moreWord} pages without ${cursorKey}`};
+    if (seenCursors.has(cursor)) return {done: true, error: `${entity} pagination repeated ${cursorKey}`};
+    if (pagesRead >= maxPages) return {done: true, error: `${boundLabel} truncated at ${maxPages}-page bound`};
+
+    seenCursors.add(cursor);
+
+    return {done: false, cursor}
+}
+
+function keepNewest(map, key, fact) {
+    const known = map.get(key);
+
+    if (!known || Date.parse(fact.occurredAt) > Date.parse(known.occurredAt)) {
+        map.set(key, fact)
+    }
 }
 
 function isRecord(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function collectValidObjects(list, target) {
+function collectValidObjects(list, target = null) {
     let malformed = false;
 
     for (let i = 0; i < list.length; i++) {
@@ -693,68 +524,26 @@ function collectValidObjects(list, target) {
             continue
         }
 
-        target.push(item)
+        target?.push(item)
     }
 
     return malformed
-}
-
-function hasMalformedObjects(list) {
-    for (let i = 0; i < list.length; i++) {
-        if (!Object.hasOwn(list, i) || !isRecord(list[i])) {
-            return true
-        }
-    }
-
-    return false
 }
 
 function nonEmptyString(value) {
     return typeof value === 'string' && value.trim() ? value : null
 }
 
-function assertPositiveInt(value, name) {
-    if (!Number.isInteger(value) || value < 1) {
-        throw new TypeError(`[gitlabLaneReader] ${name} must be a positive integer`)
-    }
-}
-
-function assertNonNegativeInt(value, name) {
-    if (!Number.isInteger(value) || value < 0) {
-        throw new TypeError(`[gitlabLaneReader] ${name} must be a non-negative integer`)
+function assertIntBound(value, name, min, label) {
+    if (!Number.isInteger(value) || value < min) {
+        throw new TypeError(`[gitlabLaneReader] ${name} must be a ${label} integer`)
     }
 }
 
 function isOpenState(state) {
-    const normalized = String(state ?? '').trim().toUpperCase();
+    const normalized = normalizeUpper(state);
 
     return normalized === 'OPENED' || normalized === 'OPEN'
-}
-
-function resolveProjectPath(issue, fallback) {
-    for (const candidate of [issue.projectPath, issue.repoSlug, issue.fullPath, issue.project?.fullPath, fallback]) {
-        if (typeof candidate === 'string' && candidate.trim()) {
-            return candidate.trim().replace(/^\/+|\/+$/g, '')
-        }
-    }
-
-    for (const ref of [issue.reference, issue.references?.full]) {
-        if (typeof ref === 'string') {
-            const match = /^(.+)#\d+$/.exec(ref.trim());
-            if (match?.[1]) return match[1].trim().replace(/^\/+|\/+$/g, '')
-        }
-    }
-
-    const webUrl = issue.webUrl ?? issue.web_url;
-
-    if (typeof webUrl === 'string' && webUrl.trim()) {
-        try {
-            const match = /^\/(.+?)(?:\/-)?\/issues\/\d+/.exec(new URL(webUrl.trim()).pathname);
-            if (match?.[1]) return match[1]
-        } catch {}
-    }
-
-    return null
 }
 
 function extractNotes(issue) {
@@ -765,44 +554,6 @@ function extractAssignees(issue) {
     const raw = issue.assignees?.nodes ?? (Array.isArray(issue.assignees) ? issue.assignees : (issue.assignee ? [issue.assignee] : []));
 
     return asArray(raw).map(getUsername).filter(Boolean)
-}
-
-function getUsername(value) {
-    if (!value) return null;
-
-    const raw = typeof value === 'string' ? value : (value.username ?? value.login ?? value.name ?? null);
-
-    if (typeof raw !== 'string') return null;
-
-    const clean = raw.trim().replace(/^@/, '');
-
-    return clean || null
-}
-
-function getPositiveInt(value) {
-    const number = Number(value);
-
-    return Number.isInteger(number) && number > 0 ? number : null
-}
-
-function toIsoString(value, fallback = new Date()) {
-    const date = value == null ? new Date(NaN) : (value instanceof Date ? value : new Date(value));
-
-    if (!Number.isNaN(date.getTime())) return date.toISOString();
-
-    const fallbackDate = fallback instanceof Date ? fallback : new Date(fallback);
-
-    return fallbackDate.toISOString()
-}
-
-function normalizeReason(error) {
-    const raw = String(error?.message ?? error ?? 'source unavailable').replace(/\s+/g, ' ').trim();
-
-    return redactCredentials(raw).slice(0, REASON_MAX)
-}
-
-function asArray(value) {
-    return Array.isArray(value) ? value : []
 }
 
 export default createGitLabLaneReader;

@@ -14,30 +14,41 @@
  *   degrades GitHub (`pr-lane`) or A2A (`a2a`).
  */
 
-import {FLEET_COCKPIT_SOURCES}                                 from '../../../src/fleet/contract/cockpit.mjs';
-import {LIST_ASSIGNED_ACTIVITY_ISSUES,
-        LIST_PROJECT_ACTIVITY_ISSUES}                          from '../gitlab-workflow/queries/issueQueries.mjs';
+import {FLEET_COCKPIT_SOURCES}                              from '../../../src/fleet/contract/cockpit.mjs';
+import {
+    LIST_ASSIGNED_ACTIVITY_ISSUES,
+    LIST_PROJECT_ACTIVITY_ISSUES
+}                                                           from '../gitlab-workflow/queries/issueQueries.mjs';
 import {LIST_PROJECT_ACTIVITY_MRS, LIST_USER_ACTIVITY_MRS}  from '../gitlab-workflow/queries/mrQueries.mjs';
 import {createFleetCockpitEvent, createFleetCockpitEventId} from './fleetCockpitStatus.mjs';
 import {DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT}                 from './fleetPrLaneActivityAdapter.mjs';
-import {createGitLabGraphqlQuery, gitlabProjectsOf,
-        normalizeGitLabForgeHost}                              from './gitlabOpenWorkProducer.mjs';
-import {redactCredentials}                                     from './redactCredentials.mjs';
+import {
+    asArray,
+    createGitLabGraphqlQuery,
+    getPositiveInt,
+    getUsername,
+    gitlabProjectsOf,
+    normalizeGitLabForgeHost,
+    normalizeReason,
+    normalizeUpper,
+    resolveGitLabProjectPath,
+    toIsoString
+}                                                           from './gitlabOpenWorkProducer.mjs';
 
 export const DEFAULT_GITLAB_ACTIVITY_LIMIT      = 50;
 export const DEFAULT_GITLAB_ACTIVITY_TIMEOUT_MS = 15000;
 
-const REASON_MAX = 200;
-
 const
     MR_STATE_MAP    = Object.freeze({OPENED: 'OPEN', OPEN: 'OPEN', MERGED: 'MERGED', CLOSED: 'CLOSED', LOCKED: 'LOCKED'}),
-    ISSUE_STATE_MAP = Object.freeze({OPENED: 'OPEN', OPEN: 'OPEN', CLOSED: 'CLOSED'});
+    ISSUE_STATE_MAP = Object.freeze({OPENED: 'OPEN', OPEN: 'OPEN', CLOSED: 'CLOSED'}),
+    MR_PATH_SPEC    = Object.freeze({sigil: '!', segment: 'merge_requests'}),
+    ISSUE_PATH_SPEC = Object.freeze({sigil: '#', segment: 'issues'});
 
 /**
  * @summary Converts GitLab merge-request nodes into bounded Fleet cockpit activity events under
  * `FLEET_COCKPIT_SOURCES.gitlabMr` (`gitlab-workflow:merge-requests`).
- * @param {Object[]} [mrs=[]]
- * @param {Object}   [options={}]
+ * @param {Object[]}    [mrs=[]]
+ * @param {Object}      [options={}]
  * @param {Date|String} [options.capturedAt] Fallback timestamp.
  * @param {String|null} [options.forgeHost=null] Seat's normalized `https` GitLab origin.
  * @param {String|null} [options.projectPath=null] Fallback project full path.
@@ -51,7 +62,7 @@ export function createGitLabMrActivityEvents(mrs = [], {capturedAt = new Date(),
         .map(mr => {
             const
                 number = getPositiveInt(mr.iid ?? mr.number),
-                slug   = resolveMrProjectPath(mr, projectPath);
+                slug   = resolveGitLabProjectPath(mr, projectPath, MR_PATH_SPEC);
 
             if (number === null) return null;
 
@@ -94,8 +105,8 @@ export function createGitLabMrActivityEvents(mrs = [], {capturedAt = new Date(),
 /**
  * @summary Converts GitLab issue nodes into bounded Fleet cockpit activity events under
  * `FLEET_COCKPIT_SOURCES.gitlabIssue` (`gitlab-workflow:issues`).
- * @param {Object[]} [issues=[]]
- * @param {Object}   [options={}]
+ * @param {Object[]}    [issues=[]]
+ * @param {Object}      [options={}]
  * @param {Date|String} [options.capturedAt] Fallback timestamp.
  * @param {String|null} [options.forgeHost=null] Seat's normalized `https` GitLab origin.
  * @param {String|null} [options.projectPath=null] Fallback project full path.
@@ -109,7 +120,7 @@ export function createGitLabIssueActivityEvents(issues = [], {capturedAt = new D
         .map(issue => {
             const
                 number = getPositiveInt(issue.iid ?? issue.number),
-                slug   = resolveIssueProjectPath(issue, projectPath);
+                slug   = resolveGitLabProjectPath(issue, projectPath, ISSUE_PATH_SPEC);
 
             if (number === null) return null;
 
@@ -151,15 +162,15 @@ export function createGitLabIssueActivityEvents(issues = [], {capturedAt = new D
 /**
  * @summary Builds one bounded GitLab cockpit activity snapshot from already-read GitLab merge
  * requests and issues. Pure — performs no I/O.
- * @param {Object}   [options={}]
- * @param {Object[]} [options.mrs=[]]
- * @param {Object[]} [options.issues=[]]
+ * @param {Object}            [options={}]
+ * @param {Object[]}          [options.mrs=[]]
+ * @param {Object[]}          [options.issues=[]]
  * @param {Error|String|null} [options.error=null]
- * @param {String[]} [options.partialFailures=[]]
- * @param {Date|String} [options.capturedAt]
- * @param {Number}   [options.limit=50]
- * @param {String|null} [options.forgeHost=null]
- * @param {String|null} [options.projectPath=null]
+ * @param {String[]}          [options.partialFailures=[]]
+ * @param {Date|String}       [options.capturedAt]
+ * @param {Number}            [options.limit=50]
+ * @param {String|null}       [options.forgeHost=null]
+ * @param {String|null}       [options.projectPath=null]
  * @returns {{capability: Object, counts: Object[], events: Object[]}}
  */
 export function createGitLabActivitySnapshot({
@@ -175,17 +186,7 @@ export function createGitLabActivitySnapshot({
     const observedAt = toIsoString(capturedAt);
 
     if (error) {
-        return {
-            capability: {
-                source    : FLEET_COCKPIT_SOURCES.gitlabMr,
-                state     : 'degraded',
-                confidence: 'none',
-                capturedAt: observedAt,
-                reason    : normalizeReason(error)
-            },
-            counts: [],
-            events: []
-        }
+        return buildActivityResult({capturedAt: observedAt, reason: normalizeReason(error), degraded: true})
     }
 
     const
@@ -195,31 +196,7 @@ export function createGitLabActivitySnapshot({
             ...createGitLabIssueActivityEvents(issues, {capturedAt: observedAt, forgeHost, projectPath})
         ], limit);
 
-    if (failures.length > 0) {
-        return {
-            capability: {
-                source    : FLEET_COCKPIT_SOURCES.gitlabMr,
-                state     : 'degraded',
-                confidence: events.length > 0 ? 'observed' : 'none',
-                capturedAt: observedAt,
-                reason    : normalizeReason(failures.join(' · '))
-            },
-            counts: [],
-            events
-        }
-    }
-
-    return {
-        capability: {
-            source    : FLEET_COCKPIT_SOURCES.gitlabMr,
-            state     : 'wired',
-            confidence: 'observed',
-            capturedAt: observedAt,
-            reason    : null
-        },
-        counts: [],
-        events
-    }
+    return buildActivityResult({capturedAt: observedAt, events, failures})
 }
 
 /**
@@ -227,12 +204,12 @@ export function createGitLabActivitySnapshot({
  * `createFleetActivityReadSource`. Returns `null` with zero network I/O when no GitLab seats are
  * registered; reads each GitLab seat strictly from its own `forgeHost` using its own PAT.
  * @param {Object}   options
- * @param {Function} options.listDefinitions `() => Object[]`
+ * @param {Function} options.listDefinitions   `() => Object[]`
  * @param {Function} options.resolveCredential `(agentId) => String|null`
- * @param {Function} [options.createQuery] `({forgeHost, token, seat}) => query`
+ * @param {Function} [options.createQuery]     `({forgeHost, token, seat}) => query`
  * @param {Function} [options.fetchImpl=globalThis.fetch]
  * @param {Number}   [options.timeoutMs=15000]
- * @param {Function} [options.now] `() => epoch ms`
+ * @param {Function} [options.now]             `() => epoch ms`
  * @returns {Function} `async (params) => snapshot|null`
  */
 export function createGitLabActivityReader({
@@ -244,7 +221,7 @@ export function createGitLabActivityReader({
     now         = () => Date.now()
 }) {
     return async (params = {}) => {
-        const gitlabDefs = (listDefinitions() || [])
+        const gitlabDefs = asArray(listDefinitions())
             .filter(definition => definition?.forge === 'gitlab' && definition.githubUsername);
 
         // Zero GitLab seats registered -> zero network I/O and inactive slot (AC-3 & AC-4)
@@ -257,9 +234,9 @@ export function createGitLabActivityReader({
             bound      = Number.isInteger(params.limit) && params.limit > 0
                 ? Math.min(params.limit, DEFAULT_GITLAB_ACTIVITY_LIMIT)
                 : DEFAULT_GITLAB_ACTIVITY_LIMIT,
-            collected     = [],
-            failures      = [],
-            queries       = new Map();
+            collected  = [],
+            failures   = [],
+            queries    = new Map();
 
         await Promise.all(gitlabDefs.map(async definition => {
             const
@@ -337,33 +314,28 @@ export function createGitLabActivityReader({
             }
         }));
 
-        const events = dedupeAndBound(collected, Number.isInteger(params.limit) && params.limit > 0 ? params.limit : DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT);
+        const events = dedupeAndBound(
+            collected,
+            Number.isInteger(params.limit) && params.limit > 0 ? params.limit : DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT
+        );
 
-        if (failures.length > 0) {
-            return {
-                capability: {
-                    source    : FLEET_COCKPIT_SOURCES.gitlabMr,
-                    state     : 'degraded',
-                    confidence: events.length > 0 ? 'observed' : 'none',
-                    capturedAt,
-                    reason    : normalizeReason(failures.join(' · '))
-                },
-                counts: [],
-                events
-            }
-        }
+        return buildActivityResult({capturedAt, events, failures})
+    }
+}
 
-        return {
-            capability: {
-                source    : FLEET_COCKPIT_SOURCES.gitlabMr,
-                state     : 'wired',
-                confidence: 'observed',
-                capturedAt,
-                reason    : null
-            },
-            counts: [],
-            events
-        }
+function buildActivityResult({capturedAt, events = [], failures = [], reason = null, degraded = false}) {
+    const isDegraded = degraded || failures.length > 0;
+
+    return {
+        capability: {
+            source    : FLEET_COCKPIT_SOURCES.gitlabMr,
+            state     : isDegraded ? 'degraded' : 'wired',
+            confidence: isDegraded ? (events.length > 0 ? 'observed' : 'none') : 'observed',
+            capturedAt,
+            reason    : isDegraded ? (reason ?? normalizeReason(failures.join(' · '))) : null
+        },
+        counts: [],
+        events
     }
 }
 
@@ -419,58 +391,6 @@ function qualifyGitLabIdentity(origin, slug, sigil, number) {
     return origin ? `${origin}|${ref}` : ref
 }
 
-function resolveMrProjectPath(node, fallback) {
-    for (const candidate of [node?.project?.fullPath, node?.projectPath, node?.repoSlug, node?.fullPath, fallback]) {
-        if (typeof candidate === 'string' && candidate.trim()) {
-            return candidate.trim().replace(/^\/+|\/+$/g, '')
-        }
-    }
-
-    for (const ref of [node?.reference, node?.references?.full]) {
-        if (typeof ref === 'string') {
-            const match = /^(.+)!\d+$/.exec(ref.trim());
-            if (match?.[1]) return match[1].trim().replace(/^\/+|\/+$/g, '')
-        }
-    }
-
-    const webUrl = node?.webUrl ?? node?.web_url;
-
-    if (typeof webUrl === 'string' && webUrl.trim()) {
-        try {
-            const match = /^\/(.+?)(?:\/-)?\/merge_requests\/\d+/.exec(new URL(webUrl.trim()).pathname);
-            if (match?.[1]) return match[1]
-        } catch {}
-    }
-
-    return null
-}
-
-function resolveIssueProjectPath(node, fallback) {
-    for (const candidate of [node?.project?.fullPath, node?.projectPath, node?.repoSlug, node?.fullPath, fallback]) {
-        if (typeof candidate === 'string' && candidate.trim()) {
-            return candidate.trim().replace(/^\/+|\/+$/g, '')
-        }
-    }
-
-    for (const ref of [node?.reference, node?.references?.full]) {
-        if (typeof ref === 'string') {
-            const match = /^(.+)#\d+$/.exec(ref.trim());
-            if (match?.[1]) return match[1].trim().replace(/^\/+|\/+$/g, '')
-        }
-    }
-
-    const webUrl = node?.webUrl ?? node?.web_url;
-
-    if (typeof webUrl === 'string' && webUrl.trim()) {
-        try {
-            const match = /^\/(.+?)(?:\/-)?\/issues\/\d+/.exec(new URL(webUrl.trim()).pathname);
-            if (match?.[1]) return match[1]
-        } catch {}
-    }
-
-    return null
-}
-
 function extractUsernames(values) {
     return asArray(values).map(getUsername).filter(Boolean)
 }
@@ -489,48 +409,6 @@ function extractRefs(text = '') {
     }
 
     return [...refs].sort((a, b) => a - b)
-}
-
-function getUsername(value) {
-    if (!value) return null;
-
-    const raw = typeof value === 'string' ? value : (value.username ?? value.login ?? value.name ?? null);
-
-    if (typeof raw !== 'string') return null;
-
-    const clean = raw.trim().replace(/^@/, '');
-
-    return clean || null
-}
-
-function getPositiveInt(value) {
-    const number = Number(value);
-
-    return Number.isInteger(number) && number > 0 ? number : null
-}
-
-function normalizeUpper(value) {
-    return typeof value === 'string' && value.trim() ? value.trim().toUpperCase() : null
-}
-
-function normalizeReason(error) {
-    const raw = String(error?.message ?? error ?? 'source unavailable').replace(/\s+/g, ' ').trim();
-
-    return redactCredentials(raw).slice(0, REASON_MAX)
-}
-
-function toIsoString(value, fallback = new Date()) {
-    const date = value == null ? new Date(NaN) : (value instanceof Date ? value : new Date(value));
-
-    if (!Number.isNaN(date.getTime())) return date.toISOString();
-
-    const fallbackDate = fallback instanceof Date ? fallback : new Date(fallback);
-
-    return fallbackDate.toISOString()
-}
-
-function asArray(value) {
-    return Array.isArray(value) ? value : []
 }
 
 export default createGitLabActivityReader;
