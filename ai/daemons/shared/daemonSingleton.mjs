@@ -330,7 +330,11 @@ export function createDaemonDailyLogger({getDataDir, filePrefix, logPrefix, rete
             // Best-effort; daemon must stay alive even if file-write fails
         }
 
-        consoleRef[level === 'ERROR' ? 'error' : 'log'](line)
+        if (level === 'ERROR') {
+            consoleRef.error(line)
+        } else {
+            consoleRef.log(line)
+        }
     };
 
     return {ensureDataDir, getLogFile, getPidFile, pruneOldLogs, rotateLogIfNewDay, writeLog}
