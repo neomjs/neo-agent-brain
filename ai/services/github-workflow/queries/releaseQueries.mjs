@@ -23,6 +23,7 @@ export const FETCH_LATEST_RELEASE = `
         tagName
         name
         publishedAt
+        updatedAt
         isPrerelease
         isDraft
       }
@@ -67,6 +68,7 @@ export const FETCH_RELEASES = `
           name
           description
           publishedAt
+          updatedAt
           isPrerelease
           isDraft
         }

@@ -25,6 +25,7 @@ import {snapshotAiConfig}          from '../../services/memory-core/util.mjs';
 
 test.describe('Neo.ai.services.github-workflow.sync.ReleaseNotesSyncer', () => {
     let ReleaseNotesSyncer;
+    let MetadataManager;
     let GraphqlService;
     let issueSyncConfig;
     let aiConfig;
@@ -42,6 +43,7 @@ test.describe('Neo.ai.services.github-workflow.sync.ReleaseNotesSyncer', () => {
 
         aiConfig           = (await import('../../../../../../ai/mcp/server/github-workflow/config.template.mjs')).default;
         ReleaseNotesSyncer = (await import('../../../../../../ai/services/github-workflow/sync/ReleaseNotesSyncer.mjs')).default;
+        MetadataManager    = (await import('../../../../../../ai/services/github-workflow/sync/MetadataManager.mjs')).default;
         GraphqlService     = (await import('../../../../../../ai/services/github-workflow/GraphqlService.mjs')).default;
         issueSyncConfig    = aiConfig.issueSync;
 
@@ -207,6 +209,48 @@ test.describe('Neo.ai.services.github-workflow.sync.ReleaseNotesSyncer', () => {
         queries.length = 0;
         await ReleaseNotesSyncer.fetchAndCacheReleases({releases: {vIn: {publishedAt: inWindow, contentHash: 'h'}}}, {needNotes: true});
         expect(queries).toEqual(['latest']);
+    });
+
+    test('an edit to the latest release rewrites its note once, and the next run takes the fast path again', async () => {
+        const inWindow = new Date(new Date(issueSyncConfig.syncStartDate).getTime() + 86400000).toISOString();
+        const release  = {tagName: 'vEdited', name: 'Edited', description: 'first text', publishedAt: inWindow, updatedAt: inWindow};
+        const queries  = [];
+
+        // As GitHub does, it answers only with the fields that a query names
+        GraphqlService.query = async query => {
+            const isLatest = query.includes('FetchLatestRelease');
+            const asked    = Object.fromEntries(Object.entries(release).filter(([field]) => query.includes(`${field}\n`)));
+
+            queries.push(isLatest ? 'latest' : 'releases');
+
+            return {repository: isLatest ? {latestRelease: asked} : {releases: {nodes: [asked], pageInfo: {hasNextPage: false, endCursor: null}}}}
+        };
+
+        const run = async () => {
+            const metadata = await MetadataManager.load();
+
+            queries.length = 0;
+            await ReleaseNotesSyncer.fetchAndCacheReleases(metadata, {needNotes: true});
+            metadata.releases = ReleaseNotesSyncer.releases;
+
+            const {synced} = await ReleaseNotesSyncer.syncNotes(metadata);
+            await MetadataManager.save(metadata);
+
+            return {queries: [...queries], synced}
+        };
+
+        await fs.emptyDir(issueSyncConfig.releaseNotesDir);
+        await fs.remove(issueSyncConfig.metadataFile);
+
+        expect(await run()).toEqual({queries: ['releases'], synced: ['vEdited']});
+        expect(await run()).toEqual({queries: ['latest'], synced: []});
+
+        release.description = 'second text';
+        release.updatedAt   = new Date(Date.parse(inWindow) + 3600000).toISOString();
+
+        expect(await run()).toEqual({queries: ['latest', 'releases'], synced: ['vEdited']});
+        expect(await fs.readFile(path.join(issueSyncConfig.releaseNotesDir, 'chunk-1', 'vEdited.md'), 'utf-8')).toContain('second text');
+        expect(await run()).toEqual({queries: ['latest'], synced: []});
     });
 
     test('an origin with no in-window release gets no release-notes folder and no index', async () => {
