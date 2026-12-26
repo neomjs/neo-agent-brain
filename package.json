@@ -112,7 +112,7 @@
         "gray-matter": "^4.0.3",
         "js-yaml": "^5.6.1",
         "micromatch": "4.0.8",
-        "neo-agent-skills": "^2.33.2",
+        "neo-agent-skills": "^2.33.4",
         "neo.mjs": "https://github.com/neomjs/neo/archive/19bc018a00ea3b28019d3e4e1106799c8e11056d.tar.gz",
         "playwright": "1.66.1",
         "postcss": "^8.5.35",
