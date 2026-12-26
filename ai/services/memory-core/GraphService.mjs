@@ -377,14 +377,15 @@ const ANCHORED_ISSUE_EDGE_TYPE_SET = new Set(ANCHORED_ISSUE_EDGE_TYPES);
  * `GraphService#getOrphanedNodes` may return it. REM extraction creates a `CONCEPT` with the edge
  * that names it; the Concept Ontology's sync creates its concepts with the ontology's edges, or
  * edgeless when the ontology declares none, which the ownership rule below keeps. A label joins only
- * when its writers create it with edges and no other service owns its lifecycle.
+ * when its writers create it with edges and no other service owns its lifecycle, or when nothing
+ * writes it any more (such as retired `HARNESS_PRESENCE`).
  *
  * A node an ingestor projects carries that ingestor's `payloadHash`, and the ingestor owns it: the
  * Concept Ontology's `ConceptIngestor.syncConceptsToGraph()` re-derives every concept it declares on
  * each run, so collecting one only deletes what the next cycle re-creates. Such a node is never
  * collectable, whatever its label.
  */
-const ORPHAN_COLLECTABLE_LABELS = Object.freeze(['CONCEPT']);
+const ORPHAN_COLLECTABLE_LABELS = Object.freeze(['CONCEPT', 'HARNESS_PRESENCE']);
 
 /**
  * The populations other services read straight from the cache, which its collector must never shrink:

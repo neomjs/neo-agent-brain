@@ -185,6 +185,16 @@ test.describe('Neo.ai.services.graph.GraphMaintenanceService', () => {
         expect(orphaned, 'a faded, unowned concept is still collectable').toContain('CONCEPT:gc-faded')
     });
 
+    test('an edgeless retired HARNESS_PRESENCE node is collectable by the orphan sweep (#2729)', async () => {
+        GraphService.db.addNode({id: 'HARNESS_PRESENCE:@stale-seat:boot-1', label: 'HARNESS_PRESENCE', properties: {}});
+        GraphService.db.addNode({id: 'AGENT_TURN_PRESENCE:live-seat', label: 'AGENT_TURN_PRESENCE', properties: {}});
+
+        const orphaned = GraphService.getOrphanedNodes();
+
+        expect(orphaned, 'retired HARNESS_PRESENCE is returned by the orphan sweep').toContain('HARNESS_PRESENCE:@stale-seat:boot-1');
+        expect(orphaned, 'live AGENT_TURN_PRESENCE stays out of the orphan sweep').not.toContain('AGENT_TURN_PRESENCE:live-seat')
+    });
+
     test('default runGarbageCollection runs dry-run census on orphaned CONCEPTs without deleting rows or vectors (#517)', async () => {
         GraphService.db.addNode({id: 'CONCEPT:gc-cached-census', label: 'CONCEPT', properties: {}});
         GraphService.db.addNode({id: 'CONCEPT:gc-stored-census', label: 'CONCEPT', properties: {}});
