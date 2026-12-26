@@ -3203,16 +3203,15 @@ async function backupAndPublishJson({filePath, instanceHome, backupName, backupL
 
 /**
  * @summary Read and parse one JSON receipt, optionally guarding symlink segments first.
- * @param {Object}   options
- * @param {String}   options.receiptPath         Receipt file path.
- * @param {Object}   options.fileSystem          Promise filesystem seam.
- * @param {String}  [options.trustedRoot=null]   Optional root bounding symlink checks before reading.
- * @param {String}  [options.label='receipt']    Label for symlink divergence errors.
- * @param {Boolean} [options.ignoreInvalid=true] Return `null` on `SyntaxError` instead of throwing.
- * @returns {Promise<*|null>} Parsed JSON value, or `null` when absent (or invalid when `ignoreInvalid` is true).
+ * @param {Object}  options
+ * @param {String}  options.receiptPath       Receipt file path.
+ * @param {Object}  options.fileSystem        Promise filesystem seam.
+ * @param {String} [options.trustedRoot=null] Optional root bounding symlink checks before reading.
+ * @param {String} [options.label='receipt']  Label for symlink divergence errors.
+ * @returns {Promise<*|null>} Parsed JSON value, or `null` when absent or malformed.
  * @private
  */
-async function readJsonReceipt({receiptPath, fileSystem, trustedRoot = null, label = 'receipt', ignoreInvalid = true}) {
+async function readJsonReceipt({receiptPath, fileSystem, trustedRoot = null, label = 'receipt'}) {
     if (trustedRoot) await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: receiptPath, fileSystem, label});
 
     const raw = await readOptionalText(receiptPath, fileSystem);
@@ -3220,7 +3219,7 @@ async function readJsonReceipt({receiptPath, fileSystem, trustedRoot = null, lab
 
     try { return JSON.parse(raw) }
     catch (error) {
-        if (ignoreInvalid && error instanceof SyntaxError) return null;
+        if (error instanceof SyntaxError) return null;
         throw error
     }
 }
@@ -3402,15 +3401,12 @@ async function retireReceiptBoundFile({filePath, receiptPath, trustedRoot, fileS
 
 /** @private */
 async function readTransportReceipt({receiptPath, adapter, filePath, fileSystem}) {
+    const raw = await readOptionalText(receiptPath, fileSystem);
+    if (raw === null) return null;
+
     let receipt;
-
-    try { receipt = await readJsonReceipt({receiptPath, fileSystem, ignoreInvalid: false}) }
-    catch (error) {
-        if (error instanceof SyntaxError) throw transportDivergence(receiptPath, 'transport receipt', 'invalid JSON');
-        throw error
-    }
-
-    if (receipt === null) return null;
+    try { receipt = JSON.parse(raw) }
+    catch { throw transportDivergence(receiptPath, 'transport receipt', 'invalid JSON') }
 
     if (!isJsonObject(receipt) ||
         Object.keys(receipt).sort().join(',') !== 'adapter,artifact,projectionSha256,version' ||

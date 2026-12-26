@@ -3507,6 +3507,30 @@ test.describe('prepareManagedAgentWorkspace', () => {
         expect(await read(projectPath)).toBe(edited)
     });
 
+    test('a transport receipt containing literal null is refused and leaves the MCP and receipt files untouched', async () => {
+        const
+            opts        = {...options(makeAgent('codex'), 'null-transport-receipt'), mcpTarget: tenantTarget()},
+            first       = await prepareManagedAgentWorkspace(opts),
+            projectPath = path.join(opts.targetRepoRoot, '.codex', 'config.toml'),
+            receiptPath = path.join(first.instanceHome, '.neo-fleet-mcp-transport.json'),
+            beforeMcp   = await read(projectPath);
+
+        await fs.writeFile(receiptPath, 'null\n', 'utf8');
+        opts.mcpTarget = tenantTarget('https://other.example.com/agentos');
+
+        await expect(prepareManagedAgentWorkspace(opts)).rejects.toMatchObject({
+            code    : 'FLEET_WORKSPACE_DIVERGENT',
+            message : expect.stringContaining('receipt identity or shape differs'),
+            artifact: expect.objectContaining({
+                path     : receiptPath,
+                ownedKeys: 'transport receipt',
+                reason   : 'receipt identity or shape differs'
+            })
+        });
+        expect(await read(projectPath)).toBe(beforeMcp);
+        expect(await read(receiptPath)).toBe('null\n')
+    });
+
     test('remote plan grammar rejects extra/secret fields, incomplete resources, and split deployment bases before hydration', async () => {
         const malformed = [{
             ...tenantTarget(),
