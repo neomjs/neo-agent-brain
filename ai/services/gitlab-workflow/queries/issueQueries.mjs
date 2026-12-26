@@ -154,3 +154,51 @@ export const LIST_PROJECT_ISSUE_NOTES = `
         }
     }
 `;
+
+/**
+ * Issue fields shared by project-scoped and assignee-scoped Fleet activity reads.
+ * @type {String}
+ */
+const ACTIVITY_ISSUE_FIELDS = `
+    iid
+    title
+    description
+    state
+    webUrl
+    reference(full: true)
+    createdAt
+    updatedAt
+    closedAt
+    author { username }
+    assignees { nodes { username } }
+    labels { nodes { title } }
+`;
+
+/**
+ * Lists recent issues (all states, newest updated first) in a GitLab project for the Fleet
+ * activity stream.
+ * @type {String}
+ */
+export const LIST_PROJECT_ACTIVITY_ISSUES = `
+    query ListProjectActivityIssues($fullPath: ID!, $first: Int) {
+        project(fullPath: $fullPath) {
+            fullPath
+            issues(state: all, sort: UPDATED_DESC, first: $first) {
+                nodes {${ACTIVITY_ISSUE_FIELDS}}
+            }
+        }
+    }
+`;
+
+/**
+ * Lists recent issues assigned to the given GitLab usernames when no project is bound on a seat's
+ * `forgeHost`.
+ * @type {String}
+ */
+export const LIST_ASSIGNED_ACTIVITY_ISSUES = `
+    query ListAssignedActivityIssues($assigneeUsernames: [String!], $first: Int) {
+        issues(state: all, assigneeUsernames: $assigneeUsernames, sort: UPDATED_DESC, first: $first) {
+            nodes {${ACTIVITY_ISSUE_FIELDS}}
+        }
+    }
+`;

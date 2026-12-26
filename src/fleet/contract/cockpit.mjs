@@ -11,6 +11,7 @@ export const FLEET_COCKPIT_SOURCES = Object.freeze({
         githubPr         : 'github-workflow:pull-requests',
         githubIssue      : 'github-workflow:issues',
         commentLane      : 'github-workflow:issue-comments',
+        gitlabMr         : 'gitlab-workflow:merge-requests',
         gitlabIssue      : 'gitlab-workflow:issues',
         gitlabCommentLane: 'gitlab-workflow:issue-comments',
         graphLane        : 'graph:lane-state',

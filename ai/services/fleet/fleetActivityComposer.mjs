@@ -33,7 +33,8 @@ import {FLEET_COCKPIT_SOURCES}              from '../../../src/fleet/contract/co
 export const FLEET_ACTIVITY_SLOTS = Object.freeze({
     a2a     : 'a2a',
     prLane  : 'pr-lane',
-    rotation: 'rotation'
+    rotation: 'rotation',
+    gitlab  : 'gitlab'
 });
 
 /**
@@ -201,6 +202,10 @@ async function readSlot(read, slot, params, capturedAt) {
         snapshot = await read(params)
     } catch (error) {
         return degraded(error)
+    }
+
+    if (snapshot === null && slot === FLEET_ACTIVITY_SLOTS.gitlab) {
+        return null
     }
 
     if (!snapshot?.capability) {
@@ -588,6 +593,9 @@ function createLaneRecord(store, source) {
  * @param {Function} [options.readGitLabLanes] `() => Promise<{capability, claims, assignments, seats?}|null>` —
  *   the GitLab forge lane reader ({@link module:ai/services/fleet/gitlabLaneReader}), polled at most once per
  *   {@link FLEET_LANE_OBSERVATION_INTERVAL} on live reads.
+ * @param {Function} [options.readGitLabActivitySnapshot] `params => Promise<{capability, events}|null>` — the
+ *   GitLab merge-request and issue activity slot ({@link module:ai/services/fleet/gitlabActivityReader}). Returning
+ *   `null` when no GitLab seats are registered omits the slot with zero network I/O.
  * @param {Number}   [options.limit=DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT] Default event bound, and the lane observation's page.
  * @param {Function} [options.resolveViewerIdentity] Server-bound mailbox viewer at each call; absent disables the lanes.
  * @param {Object}   [options.laneClaimStore] `{load, save}` for the per-seat lane record; absent keeps it in memory.
@@ -599,7 +607,7 @@ function createLaneRecord(store, source) {
  *   capability from a real adapter, never a composer quietly composing one contributor and calling
  *   the result the fleet's activity — or when a lane store arrives without its source.
  */
-export function createFleetActivityReadSource({readA2ASnapshot, readPrLaneSnapshot, readRotationSnapshot = null, readGitLabLanes = null, resolveViewerIdentity = () => null, limit = DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT, laneClaimStore = null, laneClaimSource = null, now = () => Date.now()} = {}) {
+export function createFleetActivityReadSource({readA2ASnapshot, readPrLaneSnapshot, readRotationSnapshot = null, readGitLabLanes = null, readGitLabActivitySnapshot = null, resolveViewerIdentity = () => null, limit = DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT, laneClaimStore = null, laneClaimSource = null, now = () => Date.now()} = {}) {
     if (typeof readA2ASnapshot !== 'function' || typeof readPrLaneSnapshot !== 'function') {
         throw new TypeError('[fleetActivityComposer] readA2ASnapshot and readPrLaneSnapshot must be injected')
     }
@@ -620,7 +628,8 @@ export function createFleetActivityReadSource({readA2ASnapshot, readPrLaneSnapsh
     const slots = [
         {read: readA2ASnapshot,    slot: FLEET_ACTIVITY_SLOTS.a2a},
         {read: readPrLaneSnapshot, slot: FLEET_ACTIVITY_SLOTS.prLane},
-        ...(typeof readRotationSnapshot === 'function' ? [{read: readRotationSnapshot, slot: FLEET_ACTIVITY_SLOTS.rotation}] : [])
+        ...(typeof readRotationSnapshot === 'function' ? [{read: readRotationSnapshot, slot: FLEET_ACTIVITY_SLOTS.rotation}] : []),
+        ...(typeof readGitLabActivitySnapshot === 'function' ? [{read: readGitLabActivitySnapshot, slot: FLEET_ACTIVITY_SLOTS.gitlab}] : [])
     ];
 
     const lanes = createLaneRecord(laneClaimStore, laneClaimSource);
@@ -695,11 +704,13 @@ export function createFleetActivityReadSource({readA2ASnapshot, readPrLaneSnapsh
             // read must return its OWN degraded capability, and short-circuiting would replace
             // that adapter's stated reason with the composer's guess about it. A caller's
             // `slots` is a question about lanes, not a skip of a failing one.
-            const [contributions, observed, gitlabObserved] = await Promise.all([
+            const [rawContributions, observed, gitlabObserved] = await Promise.all([
                 Promise.all(selected.map(({read, slot}) => readSlot(read, slot, {...params, limit: bound, offset}, capturedAt))),
                 observes ? readSlot(readA2ASnapshot, FLEET_ACTIVITY_SLOTS.a2a, {observer: {...FLEET_LANE_OBSERVER}, limit}, capturedAt) : null,
                 readsGitLab ? readGitLabSlot(readGitLabLanes, capturedAt) : null
             ]);
+
+            const contributions = rawContributions.filter(Boolean);
 
             // a late answer never replaces a newer one
             if (observed && laneRead === newestObservation) {

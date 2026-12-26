@@ -23,6 +23,7 @@ import AiConfig                                                     from '../../
 import boundRosterRead                                              from './boundRosterRead.mjs';
 import FleetControlBridge                                           from './FleetControlBridge.mjs';
 import {createFleetOpenWorkSource}                                  from './fleetOpenWorkSource.mjs';
+import {createGitLabOpenWorkProducer, gitlabSeatReaders}            from './gitlabOpenWorkProducer.mjs';
 import {createOpenWorkProducer}                                     from './openWorkProducer.mjs';
 import {participationOf, PRESENCE_STATES, presenceIdentityForAgent} from './fleetPresenceStateAdapter.mjs';
 import {attachCredentialRefusal, classifyHttpCredentialRefusal}     from './seatGitIdentity.mjs';
@@ -43,8 +44,8 @@ const PULSE_MS = 60 * 1000;
  */
 export function seatIdentities(listDefinitions, identityRows = () => []) {
     const
-        bare   = login => String(login ?? '').replace(/^@/, ''),
-        rows   = () => {
+        bare = login => String(login ?? '').replace(/^@/, ''),
+        rows = () => {
             const current = identityRows();
 
             return Array.isArray(current) ? current : null
@@ -440,12 +441,15 @@ export function fileStore(filePath, {fsync = false} = {}) {
  * @param {Object}   [options.bridge]
  * @param {Function} [options.query]      Replaces every seat's GitHub call, credential included (tests).
  * @param {Function} [options.createQuery] `(token) → query`; replaces the GitHub call per token (tests).
+ * @param {Function} [options.gitlabQuery] Replaces every GitLab seat's GraphQL call, credential included (tests).
+ * @param {Function} [options.createGitLabQuery] `({forgeHost, token, seat}) → query`; replaces the GitLab call per host/token (tests).
+ * @param {Function} [options.gitlabFetchImpl] Fetch implementation for GitLab GraphQL reads (tests).
  * @param {Function} [options.readPresence] The roster's `who_is_online` read; without it no seat is benched.
  * @param {Number}   [options.presenceTimeoutMs=AiConfig.fleet.rosterAxisTimeoutMs] Axis timeout bounding `readPresence` via {@link module:ai/services/fleet/boundRosterRead} so a slow plane serves retained presence while younger than `AiConfig.fleet.rosterRetainedMaxAgeMs`, and expires past it.
  * @param {Function} [options.now]
  * @param {String} [options.apiBase] Existing query endpoint, recorded with quota evidence.
  * @param {Function|null} [options.onPulse] Awaited after the existing pulse; concurrent rounds share it.
- * @returns {{producer: Object, source: Object, pulse: Function, stop: Function}|null} null without a registry.
+ * @returns {{producer: Object, gitlabProducer: Object, source: Object, pulse: Function, stop: Function}|null} null without a registry.
  */
 export function wireFleetOpenWorkSource({
     registry,
@@ -453,6 +457,9 @@ export function wireFleetOpenWorkSource({
     bridge            = FleetControlBridge,
     query,
     createQuery,
+    gitlabQuery,
+    createGitLabQuery,
+    gitlabFetchImpl,
     readPresence      = null,
     presenceTimeoutMs = AiConfig.fleet.rosterAxisTimeoutMs,
     now,
@@ -496,6 +503,7 @@ export function wireFleetOpenWorkSource({
                 recordPresence(report);
                 return report
             }),
+        identities          = seatIdentities(listDefinitions, currentIdentityRows),
         producer            = createOpenWorkProducer({
             readers   : seatReaders({
                 listDefinitions,
@@ -505,13 +513,26 @@ export function wireFleetOpenWorkSource({
                 ...(query ? {createQuery: () => query} : createQuery ? {createQuery} : {})
             }),
             repos     : async () => githubSlugsOf(listDefinitions()),
-            identities: seatIdentities(listDefinitions, currentIdentityRows),
+            identities,
             store     : fileStore(path.join(registry.getDataDir(), 'open-work.json')),
             intervalMs: pulseMs,
             ...(now ? {now} : {})
         }),
+        gitlabProducer      = createGitLabOpenWorkProducer({
+            readers: gitlabSeatReaders({
+                listDefinitions,
+                resolveCredential: id => gitlabQuery ? 'injected' : registry.resolveCredential?.(id) ?? null,
+                readPresence     : readRows,
+                ...(gitlabFetchImpl ? {fetchImpl: gitlabFetchImpl} : {}),
+                ...(gitlabQuery ? {createQuery: () => gitlabQuery} : createGitLabQuery ? {createQuery: createGitLabQuery} : {})
+            }),
+            identities,
+            store  : fileStore(path.join(registry.getDataDir(), 'gitlab-open-work.json')),
+            ...(now ? {now} : {})
+        }),
         pulse               = () => stopped ? (running ?? Promise.resolve(producer.getState())) :
-            running ??= producer.pulse().then(async state => { await onPulse?.(state); return state })
+            running ??= Promise.all([producer.pulse(), gitlabProducer.pulse()])
+                .then(async ([state, gitlabState]) => { await onPulse?.(state, {gitlabState}); return state })
                 .catch(error => console.error('[fleet] open-work pulse failed:', error)).finally(() => { running = null }),
         timer               = setInterval(pulse, pulseMs);
 
@@ -520,6 +541,7 @@ export function wireFleetOpenWorkSource({
     // decides with
     bridge.openWorkSource = createFleetOpenWorkSource({
         producer,
+        gitlabProducer,
         ...(now ? {now: nowMs} : {}),
         seatFamilies: () => {
             const rows = currentIdentityRows();
@@ -540,7 +562,7 @@ export function wireFleetOpenWorkSource({
     pulse();
 
     return {
-        producer, source: bridge.openWorkSource, pulse,
+        producer, gitlabProducer, source: bridge.openWorkSource, pulse,
         /** @summary Stops admission and awaits the existing pulse and callback before its dependencies close. */
         stop() {
             stopped = true;
