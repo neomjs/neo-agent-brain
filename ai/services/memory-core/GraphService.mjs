@@ -1,14 +1,15 @@
-import path                                    from 'path';
-import aiConfig                                from '../../mcp/server/memory-core/config.mjs';
-import logger                                  from '../../mcp/server/memory-core/logger.mjs';
-import Base                                    from 'neo.mjs/src/core/Base.mjs';
-import CoreDatabase                            from '../../../ai/graph/Database.mjs';
-import SQLite                                  from '../../../ai/graph/storage/SQLite.mjs';
-import {normalizeAgentIdentityNodeId}          from '../../graph/normalizeAgentIdentityNodeId.mjs';
-import {createGraphBootSeedManifest}           from '../../../ai/graph/bootSeedManifest.mjs';
-import {createGraphBootSeedNodeRecord}         from '../../../ai/graph/bootSeedManifest.mjs';
-import {getGraphBootSeedNodeSpec}              from '../../../ai/graph/bootSeedManifest.mjs';
-import { normalizeUserId }                     from '../../mcp/server/shared/services/RequestContextService.mjs';
+import aiConfig                       from '../../mcp/server/memory-core/config.mjs';
+import logger                         from '../../mcp/server/memory-core/logger.mjs';
+import Base                           from 'neo.mjs/src/core/Base.mjs';
+import CoreDatabase                   from '../../../ai/graph/Database.mjs';
+import SQLite                         from '../../../ai/graph/storage/SQLite.mjs';
+import {normalizeAgentIdentityNodeId} from '../../graph/normalizeAgentIdentityNodeId.mjs';
+import {
+    createGraphBootSeedManifest,
+    createGraphBootSeedNodeRecord,
+    getGraphBootSeedNodeSpec
+} from '../../../ai/graph/bootSeedManifest.mjs';
+import {normalizeUserId}                       from '../../mcp/server/shared/services/RequestContextService.mjs';
 import fsExtra                                 from 'fs-extra';
 import {isDeepStrictEqual}                     from 'node:util';
 import {normalizeNodeDescription, projectNode} from './nodeProjection.mjs';
@@ -55,17 +56,15 @@ function isTerminalWorkItemState(state) {
  * @returns {String|null}
  */
 function laterAssertionTimestamp(storedIso, incomingIso) {
-    const storedMs    = typeof storedIso   === 'string' ? Date.parse(storedIso)   : NaN,
-          incomingMs  = typeof incomingIso === 'string' ? Date.parse(incomingIso) : NaN,
-          hasStored   = Number.isFinite(storedMs),
-          hasIncoming = Number.isFinite(incomingMs);
+    const
+        storedMs   = typeof storedIso   === 'string' ? Date.parse(storedIso)   : NaN,
+        incomingMs = typeof incomingIso === 'string' ? Date.parse(incomingIso) : NaN;
 
-    if (hasStored && hasIncoming) {
+    if (Number.isFinite(storedMs) && Number.isFinite(incomingMs)) {
         return incomingMs >= storedMs ? incomingIso : storedIso;
     }
-    if (hasIncoming) return incomingIso;
-    if (hasStored)   return storedIso;
-    return null;
+
+    return Number.isFinite(incomingMs) ? incomingIso : Number.isFinite(storedMs) ? storedIso : null;
 }
 
 /**
@@ -82,13 +81,10 @@ function reconcileStoredAnchorLifetime(p, label, previousAssertedAt, incomingAss
         return;
     }
 
-    if (p.gravity_well === true) {
-        const mergedAt = laterAssertionTimestamp(previousAssertedAt, incomingAssertedAt);
-        if (mergedAt) {
-            p.gravity_well_asserted_at = mergedAt;
-        } else {
-            delete p.gravity_well_asserted_at;
-        }
+    const mergedAt = p.gravity_well === true ? laterAssertionTimestamp(previousAssertedAt, incomingAssertedAt) : null;
+
+    if (mergedAt) {
+        p.gravity_well_asserted_at = mergedAt;
     } else {
         delete p.gravity_well_asserted_at;
     }
@@ -102,6 +98,262 @@ function reconcileStoredAnchorLifetime(p, label, previousAssertedAt, incomingAss
  */
 function isValidGraphNodeId(id) {
     return typeof id === 'string' && id.length > 0;
+}
+
+/**
+ * @summary Reads a field from either a hydrated Neo Record or a plain graph object.
+ * @param {Object|null|undefined} record Graph node or edge.
+ * @param {String} key Field name to read.
+ * @returns {*}
+ */
+function readField(record, key) {
+    return record?.isRecord ? record.get(key) : record?.[key];
+}
+
+/**
+ * @summary Unwraps a Neo Record or plain node object to `{id, label, properties}`.
+ * @param {Object} node Graph node record or object.
+ * @returns {{id: String, label: String, properties: Object|undefined}}
+ */
+function toRawNode(node) {
+    return {
+        id        : readField(node, 'id'),
+        label     : readField(node, 'label'),
+        properties: readField(node, 'properties')
+    };
+}
+
+/**
+ * @summary Unwraps a graph node into its public `{id, type, properties}` record shape.
+ * @param {Object} node Graph node record or object.
+ * @returns {{id: String, type: String, properties: Object}}
+ */
+function toNodeRecord(node) {
+    const {id, label, properties} = toRawNode(node);
+
+    return {id, type: label, properties: properties || {}};
+}
+
+/**
+ * @summary Fetches a single node by id and re-checks RLS visibility at the cache return boundary.
+ * @param {Object} db Mounted graph database instance.
+ * @param {String} id Node id.
+ * @returns {Object|null}
+ */
+function getVisibleNode(db, id) {
+    const node = db.getNode(id);
+
+    if (!node) {
+        return null;
+    }
+
+    // RLS: the node Store is a process-wide cache — re-check visibility at the
+    // return boundary so a cross-requester cache-warmed node is not leaked.
+    const rls = resolveRlsContext(db.storage?.RequestContextService);
+
+    return isRlsVisible(node, rls.userId, rls.tenantId) ? node : null;
+}
+
+/**
+ * @summary Projects a visible graph node into its lean summary shape with optional edge metadata.
+ * @param {Object} node Graph node record or object.
+ * @param {Object} [options]
+ * @param {Boolean} [options.includeVectorId=true] Include `semanticVectorId` (omitted by `searchNodes`).
+ * @returns {Object}
+ */
+function projectSummaryNode(node, {includeVectorId = true, ...extra} = {}) {
+    const {id, label, properties} = toRawNode(node);
+
+    return {
+        id,
+        type       : label,
+        name       : properties?.name,
+        description: normalizeNodeDescription(label, properties?.description),
+        ...(includeVectorId ? {semanticVectorId: properties?.semanticVectorId} : {}),
+        ...extra
+    };
+}
+
+/**
+ * @summary Builds the SQLite row-level-security WHERE predicate and bound parameter tuple
+ * matching both canonical (no-`@`) and legacy (`@`-prefixed) `user_id` values plus the active tenant filter.
+ * @param {{userId: String|null, tenantId: String|Symbol|null}} rls Resolved RLS context.
+ * @returns {{clause: String, params: Array}}
+ */
+function buildRlsSqlClause({userId, tenantId}) {
+    const tenantSql = buildTenantSqlFilter(tenantId);
+
+    return {
+        clause: `(user_id = ? OR user_id = ? OR user_id IS NULL
+            OR json_extract(data, '$.properties.sharedEntity') = 1
+            OR json_extract(data, '$.properties.visibility') = 'team') ${tenantSql.clause}`,
+        params: [userId, userId == null ? null : `@${userId}`, ...tenantSql.params]
+    };
+}
+
+/**
+ * @summary Adds a newly minted edge record with a random UUID to the mounted graph database.
+ * @param {Object} db Mounted graph database instance.
+ * @param {String} source Source node id.
+ * @param {String} target Target node id.
+ * @param {String} type Edge relationship type.
+ * @param {Object} properties Edge properties bag.
+ */
+function addGraphEdge(db, source, target, type, properties) {
+    db.addEdge({id: globalThis.crypto.randomUUID(), source, target, type, properties});
+}
+
+/**
+ * @summary Verifies both endpoints exist in SQLite before writing an edge, performing one
+ * cache-warm retry for cross-process WAL snapshot lag before logging a cull warning.
+ * @param {Object} db Mounted graph database instance.
+ * @param {String} source Source node id.
+ * @param {String} target Target node id.
+ * @param {String} warnLabel Warning phrase describing the culled edge kind.
+ * @returns {Boolean} `true` when both endpoints exist; `false` when the edge should be culled.
+ */
+function verifyEdgeEndpoints(db, source, target, warnLabel) {
+    const
+        verifyStmt    = db.storage.db.prepare('SELECT count(*) AS count FROM Nodes WHERE id IN (?, ?)'),
+        expectedCount = source === target ? 1 : 2;
+
+    let count = verifyStmt.get(source, target).count;
+
+    if (count !== expectedCount && typeof db.getAdjacentNodes === 'function') {
+        db.getAdjacentNodes(source, 'both');
+        db.getAdjacentNodes(target, 'both');
+        count = verifyStmt.get(source, target).count;
+    }
+
+    if (count !== expectedCount) {
+        logger.warn(`[GraphService] ${warnLabel}: ${source} -> ${target} (count was ${count})`);
+        return false;
+    }
+
+    return true;
+}
+
+/**
+ * @summary Normalizes a strictly positive finite integer bound, falling back on invalid or non-positive values.
+ * @param {*} value Candidate bound.
+ * @param {Number} fallback Default value when `value` is not a positive finite number.
+ * @param {Number} [max=Infinity] Optional upper clamp.
+ * @returns {Number}
+ */
+function clampPositiveInt(value, fallback, max = Infinity) {
+    return Number.isFinite(value) && value > 0 ? Math.min(max, Math.floor(value)) : fallback;
+}
+
+/**
+ * @summary Parses and clamps a pagination bound to `[min, max]`, falling back on nullish or non-finite values.
+ * @param {*} value Candidate numeric input.
+ * @param {Number} fallback Default when nullish or non-finite.
+ * @param {Number} min Inclusive lower bound.
+ * @param {Number} [max=Infinity] Inclusive upper bound.
+ * @returns {Number}
+ */
+function clampBoundInt(value, fallback, min, max = Infinity) {
+    const parsed = value == null ? NaN : Number(value);
+
+    return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.trunc(parsed))) : fallback;
+}
+
+/**
+ * @summary Builds the degraded-storage envelope returned by `getLifecycleCensus`.
+ * @param {String} measuredAt ISO timestamp of the census attempt.
+ * @param {String} error Failure reason.
+ * @returns {Object}
+ */
+function unavailableCensus(measuredAt, error) {
+    return {
+        available  : false, memoryNodes: 0, sessionNodes: 0,
+        sqliteBytes: 0, sqliteWalBytes: 0, sqliteShmBytes: 0,
+        measuredAt, error
+    };
+}
+
+/**
+ * @summary Collects RLS-visible incident hops (`{edge, node, adjacentId}`) around `id`,
+ * deduplicating self-loops and shared edge IDs when traversing `'both'` directions.
+ * @param {Object} db Mounted graph database instance.
+ * @param {String} id Focal node id.
+ * @param {{userId: String|null, tenantId: String|Symbol|null}} rls Resolved RLS context.
+ * @param {'both'|'inbound'|'outbound'} [direction='both']
+ * @returns {Array<{edge: Object, node: Object, adjacentId: String}>}
+ */
+function collectVisibleHops(db, id, rls, direction = 'both') {
+    let edges;
+
+    if (direction === 'inbound') {
+        edges = db.edges.getByIndex('target', id);
+    } else if (direction === 'outbound') {
+        edges = db.edges.getByIndex('source', id);
+    } else {
+        const seenIds = new Set();
+
+        edges = [];
+        for (const e of db.edges.getByIndex('source', id)) {
+            if (e?.id !== undefined) seenIds.add(e.id);
+            edges.push(e);
+        }
+        for (const e of db.edges.getByIndex('target', id)) {
+            if (e.source === id && e.target === id) continue;
+            if (e?.id !== undefined && seenIds.has(e.id)) continue;
+            edges.push(e);
+        }
+    }
+
+    const hops = [];
+
+    for (const edge of edges) {
+        const
+            adjacentId = edge.source === id ? edge.target : edge.source,
+            node       = db.nodes.get(adjacentId);
+
+        if (node && isRlsVisible(node, rls.userId, rls.tenantId) && isRlsVisible(edge, rls.userId, rls.tenantId)) {
+            hops.push({edge, node, adjacentId});
+        }
+    }
+
+    return hops;
+}
+
+/**
+ * @summary Runs a fallible SQLite scalar read, logging a warning and returning `0` on storage absence or error.
+ * @param {Object|null|undefined} db Graph database instance.
+ * @param {String} methodName Calling method name for the warning prefix.
+ * @param {Function} readFn `(sqliteDb) => Number` scalar reader.
+ * @returns {Number}
+ */
+function readSqliteCountSafe(db, methodName, readFn) {
+    const sqliteDb = db?.storage?.db;
+
+    if (!sqliteDb) return 0;
+
+    try {
+        return readFn(sqliteDb);
+    } catch (e) {
+        logger.warn(`[GraphService] ${methodName} failed:`, e?.message ?? e);
+        return 0;
+    }
+}
+
+/**
+ * @summary Converts a non-empty filter array into a lookup Set, or null when omitted or empty.
+ * @param {Array|null|undefined} values Candidate filter values.
+ * @returns {Set|null}
+ */
+function toFilterSet(values) {
+    return Array.isArray(values) && values.length > 0 ? new Set(values) : null;
+}
+
+/**
+ * @summary Normalizes an optional user identifier while preserving nullish values as `null`.
+ * @param {String|null|undefined} value Candidate user identifier.
+ * @returns {String|null}
+ */
+function normalizeNullableUserId(value) {
+    return value == null ? null : normalizeUserId(value);
 }
 
 const PROTECTED_EDGE_TYPE_SET      = new Set(PROTECTED_EDGE_TYPES);
@@ -299,8 +551,7 @@ class GraphService extends Base {
 
         this._initPromise = (async () => {
             try {
-                const dbPath  = aiConfig.storagePaths.graph;
-                let   storage = Neo.create(SQLite, {dbPath: dbPath});
+                let storage = Neo.create(SQLite, {dbPath: aiConfig.storagePaths.graph});
                 await storage.ready();
 
                 let memoryCoreGraph = Neo.get ? Neo.get('memory-core-graph') : Neo.idMap?.['memory-core-graph'];
@@ -373,12 +624,9 @@ class GraphService extends Base {
             throw new Error('provisionMissingBootSeeds: graph storage database is required')
         }
 
-        const findEdge = storageDb.prepare(`
-            SELECT id
-            FROM Edges
-            WHERE source = ? AND target = ? AND type = ?
-            LIMIT 1
-        `);
+        const findEdge = storageDb.prepare(
+            'SELECT id FROM Edges WHERE source = ? AND target = ? AND type = ? LIMIT 1'
+        );
 
         for (const edge of manifest.edges) {
             if (!findEdge.get(edge.source, edge.target, edge.type)) {
@@ -450,15 +698,13 @@ class GraphService extends Base {
         // Mirrors the read path's cache-warm discipline before mutating cached records.
         this.db.getAdjacentNodes(id, 'both');
 
-        let node = this.db.nodes.get(id);
-
-        // Stamp the canonical normalized isolation key (mirrors the RLS read boundary) — never the @-form node id.
-        const rcs = this.db.storage?.RequestContextService;
+        const node = this.db.nodes.get(id);
+        let   label, p, previousAssertedAt;
 
         if (node) {
             const
-                currentLabel            = node.isRecord ? node.get('label') : node.label,
-                currentProperties       = (node.isRecord ? node.get('properties') : node.properties) || {},
+                currentLabel            = readField(node, 'label'),
+                currentProperties       = readField(node, 'properties') || {},
                 currentAuth             = currentProperties.adrAuthority,
                 isAdmittedAdr           = currentLabel === 'ADR' && currentAuth?.admitted === true,
                 incomingAuth            = properties?.adrAuthority,
@@ -469,16 +715,14 @@ class GraphService extends Base {
 
             if (isAdmittedAdr && isAuthoritativeAdrWrite) {
                 const
-                    canonicalMismatch  = Boolean(currentAuth.canonicalKey && incomingAuth.canonicalKey && currentAuth.canonicalKey !== incomingAuth.canonicalKey),
-                    repoMismatch       = Boolean(currentAuth.repositoryId && incomingAuth.repositoryId && currentAuth.repositoryId !== incomingAuth.repositoryId),
-                    namespaceMismatch  = Boolean(currentAuth.namespace && incomingAuth.namespace && currentAuth.namespace !== incomingAuth.namespace),
-                    sourceMismatch     = Boolean(currentAuth.source && incomingAuth.source && currentAuth.source !== incomingAuth.source),
+                    differs            = key => Boolean(currentAuth[key] && incomingAuth[key] && currentAuth[key] !== incomingAuth[key]),
                     transitionVerified = incomingAuth.custodyTransitionVerified === true || incomingAuth.renameVerified === true;
 
-                if (canonicalMismatch || ((repoMismatch || namespaceMismatch || sourceMismatch) && !transitionVerified)) {
-                    const err = new Error(`[GraphService] Undeclared competing canonical ADR claim refused for '${id}'; retaining last admitted state.`);
-                    err.code  = 'ADR_UNDECLARED_COMPETING_CLAIM';
-                    throw err;
+                if (differs('canonicalKey') || (['repositoryId', 'namespace', 'source'].some(differs) && !transitionVerified)) {
+                    throw Object.assign(
+                        new Error(`[GraphService] Undeclared competing canonical ADR claim refused for '${id}'; retaining last admitted state.`),
+                        {code: 'ADR_UNDECLARED_COMPETING_CLAIM'}
+                    );
                 }
             }
 
@@ -487,62 +731,50 @@ class GraphService extends Base {
                 preserveConceptAuthority = isProjectedConcept && !isOntologyConceptWrite,
                 protectedKeys            = preserveAdrAuthority     ? ADR_PROTECTED_PROPERTY_KEY_SET
                                          : preserveConceptAuthority ? CONCEPT_PROTECTED_PROPERTY_KEY_SET
-                                         : null,
-                updatedLabel             = preserveAdrAuthority     ? 'ADR'
-                                         : preserveConceptAuthority ? 'CONCEPT'
-                                         : (type || currentLabel || 'NODE');
+                                         : null;
 
-            if (node.isRecord) {
-                node.set({ label: updatedLabel });
-            } else {
-                node.label = updatedLabel;
-            }
+            label              = preserveAdrAuthority     ? 'ADR'
+                               : preserveConceptAuthority ? 'CONCEPT'
+                               : (type || currentLabel || 'NODE');
+            previousAssertedAt = currentProperties.gravity_well_asserted_at;
+            p                  = {...currentProperties};
 
-            let p = Object.assign({}, currentProperties);
-            if (name !== undefined && !protectedKeys?.has('name')) {
-                p.name = name;
-            }
-            if (description !== undefined && !protectedKeys?.has('description')) {
-                p.description = description;
-            }
-            if (semanticVectorId !== undefined && !protectedKeys?.has('semanticVectorId')) {
-                p.semanticVectorId = semanticVectorId;
-            }
-            if (state !== undefined) {
-                p.state = state;
-            }
-            if (updatedAt !== undefined) {
-                p.updatedAt = updatedAt;
-            }
+            const copyEntry = ([key, value]) => {
+                if (!protectedKeys?.has(key)) p[key] = value;
+            };
 
-            if (properties !== undefined && typeof properties === 'object') {
-                if (protectedKeys) {
-                    for (const [k, v] of Object.entries(properties)) {
-                        if (!protectedKeys.has(k)) {
-                            p[k] = v;
-                        }
-                    }
-                } else {
-                    Object.assign(p, properties);
-                }
+            Object.entries({name, description, semanticVectorId, state, updatedAt})
+                .filter(([, value]) => value !== undefined)
+                .forEach(copyEntry);
+
+            if (properties && typeof properties === 'object') {
+                Object.entries(properties).forEach(copyEntry);
             }
 
             if (preserveAdrAuthority && currentAuth.semanticVectorId) {
                 p.semanticVectorId = currentAuth.semanticVectorId;
             }
+        } else {
+            label = type || 'NODE';
+            p     = {
+                name       : name || id,
+                description: description || '',
+                semanticVectorId,
+                state,
+                updatedAt,
+                ...(properties || {})
+            };
+        }
 
-            reconcileStoredAnchorLifetime(
-                p,
-                updatedLabel,
-                currentProperties.gravity_well_asserted_at,
-                properties?.gravity_well_asserted_at
-            );
+        reconcileStoredAnchorLifetime(p, label, previousAssertedAt, properties?.gravity_well_asserted_at);
+        // Stamp the canonical normalized isolation key (mirrors the RLS read boundary) — never the @-form node id.
+        stampRequestContextIdentity(p, this.db.storage?.RequestContextService);
 
-            stampRequestContextIdentity(p, rcs);
-
+        if (node) {
             if (node.isRecord) {
-                node.set({ properties: p });
+                node.set({label, properties: p});
             } else {
+                node.label      = label;
                 node.properties = p;
             }
 
@@ -551,26 +783,7 @@ class GraphService extends Base {
                 this.db.withStorageWriter(() => this.db.storage.addNodes([node]));
             }
         } else {
-            const initialLabel = type || 'NODE';
-            let   p            = {
-                name       : name || id,
-                description: description || '',
-                semanticVectorId,
-                state,
-                updatedAt,
-                ...(properties || {})
-            };
-
-            reconcileStoredAnchorLifetime(p, initialLabel, undefined, properties?.gravity_well_asserted_at);
-
-            stampRequestContextIdentity(p, rcs);
-
-            this.db.addNode({
-                id,
-                label     : initialLabel,
-                properties: p
-            });
-            // logger.debug(`Successfully added node to Database RAM: ${id}`);
+            this.db.addNode({id, label, properties: p});
         }
     }
 
@@ -622,16 +835,17 @@ class GraphService extends Base {
     ensureGlobalBootSeedNode(id) {
         // Resolve the spec BEFORE any early return. An unrelated row already sitting under an
         // unknown id must not let the caller skip the fail-loud unknown-id contract.
-        const record = createGraphBootSeedNodeRecord(getGraphBootSeedNodeSpec(id));
-
-        const existing  = this.db.getNode(id),
-              divergent = existing ? this.#bootSeedDivergence(existing, record) : null;
+        const
+            spec      = getGraphBootSeedNodeSpec(id),
+            record    = createGraphBootSeedNodeRecord(spec),
+            existing  = this.db.getNode(id),
+            divergent = existing ? this.#bootSeedDivergence(existing, record) : null;
 
         if (existing && !divergent) {
             return false
         }
 
-        this.upsertGlobalNode(getGraphBootSeedNodeSpec(id));
+        this.upsertGlobalNode(spec);
 
         logger.warn(
             existing
@@ -753,24 +967,20 @@ class GraphService extends Base {
         }
 
         const
-            findEdges = this.db.storage.db.prepare(`
-                SELECT id, user_id, data
-                FROM Edges
-                WHERE source = ?
-                  AND target = ?
-                  AND type = ?
-            `),
+            findEdges = this.db.storage.db.prepare(
+                'SELECT id, user_id, data FROM Edges WHERE source = ? AND target = ? AND type = ?'
+            ),
             findCachedEdges = () => this.db.edges.getByIndex('source', source)
                 .filter(edge => edge.target === target && edge.type === relationship),
             reconcileCachedTuple = persistedEdges => {
-                const persistedEdgeIds = new Set(persistedEdges.map(edge => edge.id));
-                const staleEdges       = findCachedEdges()
-                    .filter(edge => !persistedEdgeIds.has(edge.id));
+                const
+                    persistedEdgeIds = new Set(persistedEdges.map(edge => edge.id)),
+                    staleEdges       = findCachedEdges().filter(edge => !persistedEdgeIds.has(edge.id));
 
-                if (staleEdges.length === 0) return
+                if (staleEdges.length === 0) return;
 
                 const wasAutoSave = this.db.autoSave;
-                this.db.autoSave = false;
+                this.db.autoSave  = false;
 
                 try {
                     this.db.edges.remove(staleEdges.map(edge => edge.id));
@@ -783,33 +993,25 @@ class GraphService extends Base {
             },
             expectedUserId = properties.userId === undefined
                 ? resolveRlsUserId(this.db.storage?.RequestContextService) ?? null
-                : properties.userId == null ? null : normalizeUserId(properties.userId),
+                : normalizeNullableUserId(properties.userId),
             classifyExisting = existing => {
                 const
                     existingProperties = existing.data
                         ? JSON.parse(existing.data)?.properties || {}
-                        : existing.get?.('properties') || existing.properties || {},
-                    existingUserId = existing.user_id === undefined
-                        ? existingProperties.userId == null ? null : normalizeUserId(existingProperties.userId)
-                        : existing.user_id == null ? null : normalizeUserId(existing.user_id),
-                    existingJsonUserId = existingProperties.userId == null
-                        ? null
-                        : normalizeUserId(existingProperties.userId),
-                    structuralProperties = {...properties};
-
-                // Weight is creation-time topology metadata, not a verification invariant. Preserve
-                // any intentional or historical reinforcement instead of normalizing it back to 1.
-                delete structuralProperties.weight;
-                delete structuralProperties.userId;
-
-                const divergentKeys = Object.entries(structuralProperties)
-                    .filter(([key, value]) => !isDeepStrictEqual(existingProperties[key], value))
-                    .map(([key]) => key);
+                        : readField(existing, 'properties') || {},
+                    existingJsonUserId = normalizeNullableUserId(existingProperties.userId),
+                    existingUserId     = existing.user_id === undefined
+                        ? existingJsonUserId
+                        : normalizeNullableUserId(existing.user_id),
+                    // Weight is creation-time topology metadata, not a verification invariant. Preserve
+                    // any intentional or historical reinforcement instead of normalizing it back to 1.
+                    divergentKeys      = Object.entries(properties)
+                        .filter(([key, value]) => key !== 'weight' && key !== 'userId' && !isDeepStrictEqual(existingProperties[key], value))
+                        .map(([key]) => key);
 
                 // SQL `user_id` is the RLS authority. JSON historically omitted `userId` for a
                 // global edge, so missing and null are equivalent; a present divergent value is not.
-                if ((existingUserId !== expectedUserId || existingJsonUserId !== expectedUserId)
-                    && !divergentKeys.includes('userId')) {
+                if (existingUserId !== expectedUserId || existingJsonUserId !== expectedUserId) {
                     divergentKeys.push('userId')
                 }
 
@@ -817,16 +1019,15 @@ class GraphService extends Base {
                     ? {status: 'drifted', divergentKeys}
                     : {status: 'verified'}
             },
-            findCurrentEdges = () => findEdges.all(source, target, relationship),
-            cachedBeforeSync = findCachedEdges();
+            findCurrentEdges = () => findEdges.all(source, target, relationship);
 
         // An absent persisted tuple makes any same-tuple RAM record stale. Consume pending peer
         // invalidations before the local transaction can acknowledge beyond them, then reconcile
         // any orphaned cache record that predates the retained GraphLog window.
         let persistedEdges = findCurrentEdges();
 
-        if (persistedEdges.length === 0 && cachedBeforeSync.length > 0) {
-            this.db.syncCache()
+        if (persistedEdges.length === 0 && findCachedEdges().length > 0) {
+            this.db.syncCache();
             persistedEdges = findCurrentEdges()
         }
 
@@ -837,49 +1038,22 @@ class GraphService extends Base {
 
         let outcome;
 
-        const createIfStillAbsent = () => {
+        this.db.transaction(() => {
             const concurrent = findCurrentEdges()[0];
+
             if (concurrent) {
                 outcome = classifyExisting(concurrent);
                 return
             }
 
-            const
-                endpointCount = this.db.storage.db.prepare(
-                    'SELECT count(*) AS count FROM Nodes WHERE id IN (?, ?)'
-                ).get(source, target).count,
-                expectedCount = source === target ? 1 : 2;
-
-            if (endpointCount !== expectedCount) {
-                // Preserve linkNodes' cache-warm/cull behavior without ever invoking its
-                // reinforcing existing-edge branch.
-                this.db.getAdjacentNodes?.(source, 'both');
-                this.db.getAdjacentNodes?.(target, 'both');
-
-                const warmedCount = this.db.storage.db.prepare(
-                    'SELECT count(*) AS count FROM Nodes WHERE id IN (?, ?)'
-                ).get(source, target).count;
-
-                if (warmedCount !== expectedCount) {
-                    logger.warn(`[GraphService] Culling hallucinated structural edge mapping: ${source} -> ${target} (count was ${warmedCount})`);
-                    outcome = {status: 'culled'};
-                    return
-                }
+            if (!verifyEdgeEndpoints(this.db, source, target, 'Culling hallucinated structural edge mapping')) {
+                outcome = {status: 'culled'};
+                return
             }
 
-            const edge = {
-                id        : globalThis.crypto.randomUUID(),
-                source,
-                target,
-                type      : relationship,
-                properties: {weight, ...properties, userId: expectedUserId}
-            };
-
-            this.db.addEdge(edge);
+            addGraphEdge(this.db, source, target, relationship, {weight, ...properties, userId: expectedUserId});
             outcome = {status: 'created'}
-        };
-
-        this.db.transaction(createIfStillAbsent);
+        });
         reconcileCachedTuple(findCurrentEdges());
 
         return outcome
@@ -913,67 +1087,42 @@ class GraphService extends Base {
      *     an equivalent existing relation.
      */
     linkNodes(source, target, relationship, weight = 1.0, properties = {}) {
-        if (!this.db?.storage?.db) {
-            return;
-        } // Safe guard for SQLite backend
+        const sqlite = this.db?.storage?.db;
 
-        if (this.db.storage.db.inTransaction) {
+        if (!sqlite) {
+            return;
+        }
+
+        if (sqlite.inTransaction) {
             throw new Error('GraphService.linkNodes requires its own physical transaction.');
         }
 
-        const persistLink = this.db.storage.db.transaction(() => {
-            // Enforce Foreign Key constraints preemptively to prevent SQLite crash from hallucinated paths
-            const verifyStmt = this.db.storage.db.prepare('SELECT count(*) as count FROM Nodes WHERE id IN (?, ?)');
-            let   count      = verifyStmt.get(source, target).count;
-
-            let expectedCount = source === target ? 1 : 2;
-
-            if (count !== expectedCount) {
-                // Cache-warm retry: If the count check fails, the node might exist in the SQLite WAL
-                // from another agent but hasn't been synced to this connection's snapshot yet.
-                // We force a cache warm (which invokes syncCache and WAL read) and re-verify.
-                if (this.db && typeof this.db.getAdjacentNodes === 'function') {
-                    // Ensure we attempt to warm both endpoints in case either is the missing link
-                    this.db.getAdjacentNodes(source, 'both');
-                    this.db.getAdjacentNodes(target, 'both');
-
-                    // Re-evaluate the count after forcing synchronization
-                    count = verifyStmt.get(source, target).count;
-                }
+        const persistLink = sqlite.transaction(() => {
+            if (!verifyEdgeEndpoints(this.db, source, target, 'Culling hallucinated edge mapping')) {
+                return;
             }
 
-            if (count !== expectedCount) {
-                 logger.warn(`[GraphService] Culling hallucinated edge mapping: ${source} -> ${target} (count was ${count})`);
-                 return;
-            }
-
-            const stmt = this.db.storage.db.prepare(`SELECT id, json_extract(data, '$.properties.weight') as weight
-                                                         FROM Edges
-                                                         WHERE source = ?
-                                                           AND target = ?
-                                                           AND type = ?`);
-            const existing = stmt.get(source, target, relationship);
+            const existing = sqlite.prepare(
+                'SELECT id, data FROM Edges WHERE source = ? AND target = ? AND type = ?'
+            ).get(source, target, relationship);
 
             if (!existing) {
                 // Stamp the canonical normalized isolation key only on new edge creation; strengthening
                 // an existing edge preserves its existing owner and tenant scope.
-                this.db.addEdge({
-                    id        : globalThis.crypto.randomUUID(),
-                    source,
-                    target,
-                    type      : relationship,
-                    properties: stampRequestContextIdentity({weight, ...properties}, this.db.storage?.RequestContextService)
-                });
+                addGraphEdge(
+                    this.db, source, target, relationship,
+                    stampRequestContextIdentity({weight, ...properties}, this.db.storage?.RequestContextService)
+                );
             } else {
-                const currentWeight = parseFloat(existing.weight) || 1.0,
-                      newWeight     = Math.min(currentWeight + (weight * 0.1), 5.0),
-                      mergedPatch   = {...properties, weight: newWeight},
-                      row           = this.db.storage.db.prepare(`SELECT data FROM Edges WHERE id = ?`).get(existing.id);
+                const
+                    parsed        = existing.data ? JSON.parse(existing.data) : null,
+                    currentWeight = parseFloat(parsed?.properties?.weight) || 1.0,
+                    newWeight     = Math.min(currentWeight + (weight * 0.1), 5.0),
+                    mergedPatch   = {...properties, weight: newWeight};
 
-                if (row?.data) {
-                    const parsed = JSON.parse(row.data);
-                    parsed.properties = { ...(parsed.properties || {}), ...mergedPatch };
-                    this.db.storage.db.prepare(`UPDATE Edges SET data = ? WHERE id = ?`).run(JSON.stringify(parsed), existing.id);
+                if (parsed) {
+                    parsed.properties = {...(parsed.properties || {}), ...mergedPatch};
+                    sqlite.prepare('UPDATE Edges SET data = ? WHERE id = ?').run(JSON.stringify(parsed), existing.id);
                 }
 
                 return {id: existing.id, properties: mergedPatch};
@@ -1066,8 +1215,8 @@ class GraphService extends Base {
         // may exist only in SQLite after LRU eviction, and Chroma absence is no authority to cull it.
         const
             existing   = this.db.getNode(normalized),
-            label      = existing?.isRecord ? existing.get('label') : existing?.label,
-            properties = existing?.isRecord ? existing.get('properties') : existing?.properties,
+            label      = readField(existing, 'label'),
+            properties = readField(existing, 'properties'),
             legacyRaw  = label === LEGACY_RAW_MEMORY_NODE_LABEL && Boolean(properties?.chromaId);
 
         if (existing && !legacyRaw) {
@@ -1118,21 +1267,9 @@ class GraphService extends Base {
      * @returns {String} Normalized ID (lowercase prefix when recognized, unchanged otherwise)
      */
     normalizeGraphNodeId(id) {
-        if (!id || typeof id !== 'string') {
-            return id;
-        }
-
-        const lower = id.toLowerCase();
-
-        if (lower.startsWith('memory:')) {
-            return 'memory:' + id.slice(7);
-        }
-
-        if (lower.startsWith('session:')) {
-            return 'session:' + id.slice(8);
-        }
-
-        return id;
+        return typeof id === 'string'
+            ? id.replace(/^(memory|session):/i, match => match.toLowerCase())
+            : id;
     }
 
     /**
@@ -1172,27 +1309,20 @@ class GraphService extends Base {
 
         logger.info(`[GraphService] Running ambient topology decay (factor: ${decayFactor})...`);
 
-        const protectedEdgePlaceholders = PROTECTED_EDGE_TYPES.map(() => '?').join(', ');
+        const
+            placeholders  = PROTECTED_EDGE_TYPES.map(() => '?').join(', '),
+            weightExpr    = `COALESCE(CAST(json_extract(data, '$.properties.weight') AS REAL), 1.0)`,
+            eligibleWhere = `type NOT IN (${placeholders}) AND substr(source, 1, ${MESSAGE_ID_PREFIX.length}) <> '${MESSAGE_ID_PREFIX}'`;
 
         // Shield durable structural/provenance edges, and every edge a message sources, from decay and pruning.
-        const decayStmt = sqlite.prepare(`
-            UPDATE Edges
-            SET data = json_set(data, '$.properties.weight',
-                                MAX(COALESCE(CAST(json_extract(data, '$.properties.weight') AS REAL), 1.0) * ?, 0.1))
-            WHERE type NOT IN (${protectedEdgePlaceholders})
-              AND substr(source, 1, ${MESSAGE_ID_PREFIX.length}) <> '${MESSAGE_ID_PREFIX}'
-        `);
-        decayStmt.run(decayFactor, ...PROTECTED_EDGE_TYPES);
+        sqlite.prepare(
+            `UPDATE Edges SET data = json_set(data, '$.properties.weight', MAX(${weightExpr} * ?, 0.1)) WHERE ${eligibleWhere}`
+        ).run(decayFactor, ...PROTECTED_EDGE_TYPES);
 
         // Prune dead pathways permanently mapping via physical SQL
-        const pruneStmt = sqlite.prepare(`
-            DELETE
-            FROM Edges
-            WHERE type NOT IN (${protectedEdgePlaceholders})
-              AND substr(source, 1, ${MESSAGE_ID_PREFIX.length}) <> '${MESSAGE_ID_PREFIX}'
-              AND COALESCE(CAST(json_extract(data, '$.properties.weight') AS REAL), 1.0) < ?
-        `);
-        const info = pruneStmt.run(...PROTECTED_EDGE_TYPES, pruningThreshold);
+        const info = sqlite.prepare(
+            `DELETE FROM Edges WHERE ${eligibleWhere} AND ${weightExpr} < ?`
+        ).run(...PROTECTED_EDGE_TYPES, pruningThreshold);
 
         // The bulk SQL above bypasses Database's Store mutation path. Consume its SQLite-triggered
         // invalidation delta before the clock upsert acknowledges local mutations; otherwise the
@@ -1232,23 +1362,9 @@ class GraphService extends Base {
      * @returns {Object|null}
      */
     getNode({id, projection = 'lean'}) {
-        let node = this.db.getNode(id);
-        if (!node) {
-            return null;
-        }
+        const node = getVisibleNode(this.db, id);
 
-        // RLS: the node Store is a process-wide cache — re-check visibility at the
-        // return boundary so a cross-requester cache-warmed node is not leaked.
-        const rls = resolveRlsContext(this.db.storage?.RequestContextService);
-        if (!isRlsVisible(node, rls.userId, rls.tenantId)) {
-            return null;
-        }
-
-        return projectNode({
-            id        : node.isRecord ? node.get('id') : node.id,
-            label     : node.isRecord ? node.get('label') : node.label,
-            properties: node.isRecord ? node.get('properties') : node.properties
-        }, projection);
+        return node ? projectNode(toRawNode(node), projection) : null;
     }
 
     /**
@@ -1264,23 +1380,9 @@ class GraphService extends Base {
      * @returns {Object|null} `{id, type, properties}`, or `null` when the node is absent or RLS-invisible.
      */
     getNodeRecord({id}) {
-        const node = this.db.getNode(id);
-        if (!node) {
-            return null;
-        }
+        const node = getVisibleNode(this.db, id);
 
-        // RLS: the node Store is a process-wide cache — re-check visibility at the
-        // return boundary so a cross-requester cache-warmed node is not leaked.
-        const rls = resolveRlsContext(this.db.storage?.RequestContextService);
-        if (!isRlsVisible(node, rls.userId, rls.tenantId)) {
-            return null;
-        }
-
-        return {
-            id        : node.isRecord ? node.get('id') : node.id,
-            type      : node.isRecord ? node.get('label') : node.label,
-            properties: (node.isRecord ? node.get('properties') : node.properties) || {}
-        };
+        return node ? toNodeRecord(node) : null;
     }
 
     /**
@@ -1313,6 +1415,7 @@ class GraphService extends Base {
         }
 
         const node = this.db.getNode(id);
+
         if (!node) {
             return null;
         }
@@ -1324,11 +1427,7 @@ class GraphService extends Base {
             logger.warn(`[GraphService] getUnscopedNodeRecord called by '${writer}' inside a bound request context; use getNodeRecord on request paths.`);
         }
 
-        return {
-            id        : node.isRecord ? node.get('id') : node.id,
-            type      : node.isRecord ? node.get('label') : node.label,
-            properties: (node.isRecord ? node.get('properties') : node.properties) || {}
-        };
+        return toNodeRecord(node);
     }
 
     /**
@@ -1350,59 +1449,38 @@ class GraphService extends Base {
         }
 
         const
-            max      = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 500,
+            max      = clampPositiveInt(limit, 500),
             prefix   = Neo.isString(idPrefix) && idPrefix.length > 0 ? idPrefix : null,
             rls      = resolveRlsContext(this.db?.storage?.RequestContextService, tenantId),
+            sqlite   = this.db?.storage?.db,
             toRecord = node => {
-                if (!node || !isRlsVisible(node, rls.userId, rls.tenantId)) {
-                    return null;
-                }
+                if (!node || !isRlsVisible(node, rls.userId, rls.tenantId)) return null;
 
-                const
-                    id         = node.isRecord ? node.get('id')         : node.id,
-                    nodeType   = node.isRecord ? node.get('label')      : node.label,
-                    properties = node.isRecord ? node.get('properties') : node.properties;
+                const record = toNodeRecord(node);
 
-                if (nodeType !== type || (prefix && !id.startsWith(prefix))) {
-                    return null;
-                }
-
-                return {id, type: nodeType, properties: properties || {}};
+                return record.type === type && (!prefix || record.id.startsWith(prefix)) ? record : null;
             };
 
-        if (this.db?.storage?.db) {
-            const tenantSql = buildTenantSqlFilter(rls.tenantId);
-            // Match searchNodes' SQL-level RLS + tenant filter, then re-check in-memory visibility below.
-            const stmt = this.db.storage.db.prepare(`
+        let items;
+
+        if (sqlite) {
+            const rlsSql = buildRlsSqlClause(rls);
+
+            items = sqlite.prepare(`
                 SELECT data FROM Nodes
                 WHERE json_extract(data, '$.label') = ?
                   AND (? IS NULL OR substr(id, 1, ?) = ?)
-                  AND (user_id = ?
-                       OR user_id = ?
-                       OR user_id IS NULL
-                       OR json_extract(data, '$.properties.sharedEntity') = 1
-                       OR json_extract(data, '$.properties.visibility') = 'team')
-                  ${tenantSql.clause}
+                  AND ${rlsSql.clause}
                 ORDER BY id
                 LIMIT ?
-            `);
-
-            const rows = stmt.all(type, prefix, prefix?.length || 0, prefix, rls.userId, rls.userId == null ? null : `@${rls.userId}`, ...tenantSql.params, max);
-
-            return {
-                records: rows.map(row => toRecord(JSON.parse(row.data))).filter(Boolean)
-            };
+            `).all(type, prefix, prefix?.length || 0, prefix, ...rlsSql.params, max).map(row => JSON.parse(row.data));
+        } else {
+            items = Array.isArray(this.db?.nodes?.items) ? this.db.nodes.items : [];
         }
 
-        const nodes = Array.isArray(this.db?.nodes?.items) ? this.db.nodes.items : [];
+        const records = items.map(toRecord).filter(Boolean);
 
-        return {
-            records: nodes
-                .map(toRecord)
-                .filter(Boolean)
-                .sort((a, b) => a.id.localeCompare(b.id))
-                .slice(0, max)
-        };
+        return {records: sqlite ? records : records.sort((a, b) => a.id.localeCompare(b.id)).slice(0, max)};
     }
 
     /**
@@ -1429,60 +1507,48 @@ class GraphService extends Base {
             throw new TypeError('GraphService.listEdgeRecordsByType: types must be an array of non-empty strings');
         }
 
-        const
-            max      = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 5000,
-            typeSet  = new Set(types),
-            rls      = resolveRlsContext(this.db?.storage?.RequestContextService, tenantId),
-            toRecord = edge => {
-                if (!edge || !isRlsVisible(edge, rls.userId, rls.tenantId)) {
-                    return null;
-                }
-
-                const
-                    source   = edge.isRecord ? edge.get('source') : edge.source,
-                    target   = edge.isRecord ? edge.get('target') : edge.target,
-                    edgeType = edge.isRecord ? edge.get('type')   : edge.type;
-
-                return typeSet.has(edgeType) ? {source, target, type: edgeType} : null;
-            };
-
         if (types.length === 0) {
             return {records: [], truncated: false};
         }
 
-        // One row beyond the bound is read purely to detect the cap: the caller must be able to tell a
-        // complete relation set from a clipped one.
-        const probe = max + 1;
+        const
+            max      = clampPositiveInt(limit, 5000),
+            typeSet  = new Set(types),
+            rls      = resolveRlsContext(this.db?.storage?.RequestContextService, tenantId),
+            sqlite   = this.db?.storage?.db,
+            toRecord = edge => {
+                if (!edge || !isRlsVisible(edge, rls.userId, rls.tenantId)) return null;
 
-        if (this.db?.storage?.db) {
+                const edgeType = readField(edge, 'type');
+
+                return typeSet.has(edgeType)
+                    ? {source: readField(edge, 'source'), target: readField(edge, 'target'), type: edgeType}
+                    : null;
+            };
+
+        let items, sqlTruncated = false;
+
+        if (sqlite) {
             const
-                placeholders = types.map(() => '?').join(', '),
-                tenantSql    = buildTenantSqlFilter(rls.tenantId);
+                rlsSql = buildRlsSqlClause(rls),
+                // One row beyond the bound is read purely to detect the cap.
+                rows   = sqlite.prepare(`
+                    SELECT data FROM Edges
+                    WHERE type IN (${types.map(() => '?').join(', ')})
+                      AND ${rlsSql.clause}
+                    ORDER BY id
+                    LIMIT ?
+                `).all(...types, ...rlsSql.params, max + 1);
 
-            // Match listNodeRecordsByType's SQL-level RLS + tenant filter, then re-check visibility below.
-            const stmt = this.db.storage.db.prepare(`
-                SELECT data FROM Edges
-                WHERE type IN (${placeholders})
-                  AND (user_id = ?
-                       OR user_id = ?
-                       OR user_id IS NULL
-                       OR json_extract(data, '$.properties.sharedEntity') = 1
-                       OR json_extract(data, '$.properties.visibility') = 'team')
-                  ${tenantSql.clause}
-                ORDER BY id
-                LIMIT ?
-            `);
-
-            const rows    = stmt.all(...types, rls.userId, rls.userId == null ? null : `@${rls.userId}`, ...tenantSql.params, probe),
-                  records = rows.map(row => toRecord(JSON.parse(row.data))).filter(Boolean);
-
-            return {records: records.slice(0, max), truncated: rows.length > max};
+            sqlTruncated = rows.length > max;
+            items        = rows.map(row => JSON.parse(row.data));
+        } else {
+            items = Array.isArray(this.db?.edges?.items) ? this.db.edges.items : [];
         }
 
-        const edges   = Array.isArray(this.db?.edges?.items) ? this.db.edges.items : [],
-              visible = edges.map(toRecord).filter(Boolean);
+        const records = items.map(toRecord).filter(Boolean);
 
-        return {records: visible.slice(0, max), truncated: visible.length > max};
+        return {records: records.slice(0, max), truncated: sqlite ? sqlTruncated : records.length > max};
     }
 
     /**
@@ -1541,8 +1607,8 @@ class GraphService extends Base {
         const
             {sceneReads} = this,
             budget       = {
-                maxNodes: Number.isFinite(maxNodes) && maxNodes > 0 ? Math.floor(maxNodes) : 250000,
-                maxEdges: Number.isFinite(maxEdges) && maxEdges > 0 ? Math.floor(maxEdges) : 500000
+                maxNodes: clampPositiveInt(maxNodes, 250000),
+                maxEdges: clampPositiveInt(maxEdges, 500000)
             },
             rls          = resolveRlsContext(this.db?.storage?.RequestContextService),
             key          = JSON.stringify([rls.userId, rls.tenantId === DAEMON_TENANT_SCOPE ? '__daemon__' : rls.tenantId, budget]);
@@ -1576,11 +1642,7 @@ class GraphService extends Base {
         }
 
         const
-            tenantSql = buildTenantSqlFilter(rlsTenantId),
-            rlsArgs   = [rlsUserId, rlsUserId == null ? null : `@${rlsUserId}`, ...tenantSql.params],
-            rlsClause = `(user_id = ? OR user_id = ? OR user_id IS NULL
-                          OR json_extract(data, '$.properties.sharedEntity') = 1
-                          OR json_extract(data, '$.properties.visibility') = 'team') ${tenantSql.clause}`,
+            rlsSql         = buildRlsSqlClause({userId: rlsUserId, tenantId: rlsTenantId}),
             sources        = this.sceneActivitySources,
             anchorWindowMs = aiConfig.strategicAnchorWindowMs,
             nowMs          = Date.now(),
@@ -1600,9 +1662,9 @@ class GraphService extends Base {
             // every page is a whole statement: an iterator held open across a yield would leave this shared
             // connection busy for every request that runs in between
             pages     = async (table, visit) => {
-                const statement = sqlite.prepare(`SELECT id, data FROM ${table} WHERE ${rlsClause} AND id > ? ORDER BY id LIMIT 5000`);
+                const statement = sqlite.prepare(`SELECT id, data FROM ${table} WHERE ${rlsSql.clause} AND id > ? ORDER BY id LIMIT 5000`);
 
-                for (let after = '', rows; (rows = statement.all(...rlsArgs, after)).length;) {
+                for (let after = '', rows; (rows = statement.all(...rlsSql.params, after)).length;) {
                     rows.forEach(row => visit(JSON.parse(row.data)));
                     after = rows[rows.length - 1].id;
                     await new Promise(resolve => setImmediate(resolve))
@@ -1715,20 +1777,19 @@ class GraphService extends Base {
      * @returns {Object} { in_degree, out_degree }
      */
     getNodeGravity(id) {
-        if (!this.db?.storage?.db) {
-            return { in_degree: 0, out_degree: 0 };
+        const sqlite = this.db?.storage?.db;
+
+        if (!sqlite) {
+            return {in_degree: 0, out_degree: 0};
         }
 
         try {
-            const inStmt  = this.db.storage.db.prepare('SELECT count(*) as count FROM Edges WHERE target = ?');
-            const inCount = inStmt.get(id).count || 0;
-
-            const outStmt  = this.db.storage.db.prepare('SELECT count(*) as count FROM Edges WHERE source = ?');
-            const outCount = outStmt.get(id).count || 0;
-
-            return { in_degree: inCount, out_degree: outCount };
-        } catch (e) {
-            return { in_degree: 0, out_degree: 0 };
+            return {
+                in_degree : sqlite.prepare('SELECT count(*) as count FROM Edges WHERE target = ?').get(id).count || 0,
+                out_degree: sqlite.prepare('SELECT count(*) as count FROM Edges WHERE source = ?').get(id).count || 0
+            };
+        } catch {
+            return {in_degree: 0, out_degree: 0};
         }
     }
 
@@ -1769,10 +1830,7 @@ class GraphService extends Base {
                 parentId         : null
             };
 
-            for (const edge of this.db.edges.getByIndex('target', id)) {
-                const sourceNode = this.db.nodes.get(edge.source);
-
-                if (!isRlsVisible(sourceNode, rls.userId, rls.tenantId) || !isRlsVisible(edge, rls.userId, rls.tenantId)) continue;
+            for (const {edge, node: sourceNode} of collectVisibleHops(this.db, id, rls, 'inbound')) {
 
                 if (edge.type === 'BLOCKS') {
                     const sourceState = sourceNode.properties?.state ?? sourceNode.state;
@@ -1817,96 +1875,57 @@ class GraphService extends Base {
      * @returns {{neighbors: Object[], totalCount: Number, truncated: Boolean, nextOffset: Number|null, limit: Number, offset: Number}}
      */
     getNeighbors({id, limit = 50, offset = 0, direction = 'both', types, relationships}) {
-        const parsedLimit         = limit == null ? NaN : Number(limit),
-              normalizedLimit     = Number.isFinite(parsedLimit) ? Math.min(200, Math.max(1, Math.trunc(parsedLimit))) : 50,
-              parsedOffset        = offset == null ? NaN : Number(offset),
-              normalizedOffset    = Number.isFinite(parsedOffset) ? Math.max(0, Math.trunc(parsedOffset)) : 0,
-              normalizedDirection = (direction === 'inbound' || direction === 'outbound' || direction === 'both') ? direction : 'both';
+        const
+            normalizedLimit     = clampBoundInt(limit, 50, 1, 200),
+            normalizedOffset    = clampBoundInt(offset, 0, 0),
+            normalizedDirection = (direction === 'inbound' || direction === 'outbound' || direction === 'both') ? direction : 'both',
+            results             = [];
 
         this.db.getAdjacentNodes(id, normalizedDirection);
 
-        let rls      = resolveRlsContext(this.db.storage?.RequestContextService),
+        const
+            rls      = resolveRlsContext(this.db.storage?.RequestContextService),
             rootNode = this.db.nodes.get(id);
 
-        if (!rootNode || !isRlsVisible(rootNode, rls.userId, rls.tenantId)) {
-            return {
-                neighbors : [],
-                totalCount: 0,
-                truncated : false,
-                nextOffset: null,
-                limit     : normalizedLimit,
-                offset    : normalizedOffset
-            };
+        if (rootNode && isRlsVisible(rootNode, rls.userId, rls.tenantId)) {
+            const
+                typeSet         = toFilterSet(types),
+                relationshipSet = toFilterSet(relationships);
+
+            for (const {edge, node} of collectVisibleHops(this.db, id, rls, normalizedDirection)) {
+                if ((relationshipSet && !relationshipSet.has(edge.type)) || (typeSet && !typeSet.has(node.label))) {
+                    continue;
+                }
+
+                results.push(projectSummaryNode(node, {
+                    relationship: edge.type,
+                    weight      : edge.properties?.weight ?? 1.0,
+                    source      : edge.source,
+                    target      : edge.target
+                }));
+            }
+
+            const compareCodeUnits = (left, right) => left < right ? -1 : left > right ? 1 : 0;
+
+            results.sort((a, b) =>
+                (b.weight - a.weight) ||
+                compareCodeUnits(String(a.id), String(b.id)) ||
+                compareCodeUnits(String(a.relationship), String(b.relationship))
+            );
         }
 
-        let edges = [];
-
-        if (normalizedDirection === 'inbound') {
-            edges = this.db.edges.getByIndex('target', id);
-        } else if (normalizedDirection === 'outbound') {
-            edges = this.db.edges.getByIndex('source', id);
-        } else {
-            const inbound  = this.db.edges.getByIndex('target', id),
-                  outbound = this.db.edges.getByIndex('source', id),
-                  seenIds  = new Set();
-
-            for (const e of outbound) {
-                if (e?.id !== undefined) seenIds.add(e.id);
-                edges.push(e);
-            }
-            for (const e of inbound) {
-                if (e.source === id && e.target === id) continue;
-                if (e?.id !== undefined && seenIds.has(e.id)) continue;
-                edges.push(e);
-            }
-        }
-
-        const typeSet         = Array.isArray(types) && types.length > 0 ? new Set(types) : null,
-              relationshipSet = Array.isArray(relationships) && relationships.length > 0 ? new Set(relationships) : null;
-
-        let results = [];
-
-        edges.forEach(e => {
-            if (relationshipSet && !relationshipSet.has(e.type)) return;
-
-            let adjacentId = e.source === id ? e.target : e.source,
-                node       = this.db.nodes.get(adjacentId);
-
-            if (node && (!typeSet || typeSet.has(node.label)) && isRlsVisible(node, rls.userId, rls.tenantId) && isRlsVisible(e, rls.userId, rls.tenantId)) {
-                results.push({
-                    id              : node.id,
-                    type            : node.label,
-                    name            : node.properties?.name,
-                    description     : normalizeNodeDescription(node.label, node.properties?.description),
-                    semanticVectorId: node.properties?.semanticVectorId,
-                    relationship    : e.type,
-                    weight          : e.properties?.weight ?? 1.0,
-                    source          : e.source,
-                    target          : e.target
-                });
-            }
-        });
-
-        const compareCodeUnits = (left, right) => left < right ? -1 : left > right ? 1 : 0;
-
-        results.sort((a, b) =>
-            (b.weight - a.weight) ||
-            compareCodeUnits(String(a.id), String(b.id)) ||
-            compareCodeUnits(String(a.relationship), String(b.relationship))
-        );
-
-        const totalCount = results.length,
-              neighbors  = results.slice(normalizedOffset, normalizedOffset + normalizedLimit),
-              truncated  = normalizedOffset + neighbors.length < totalCount,
-              nextOffset = truncated ? normalizedOffset + neighbors.length : null;
+        const
+            totalCount = results.length,
+            neighbors  = results.slice(normalizedOffset, normalizedOffset + normalizedLimit),
+            truncated  = normalizedOffset + neighbors.length < totalCount;
 
         return {
             neighbors,
             totalCount,
             truncated,
-            nextOffset,
-            limit : normalizedLimit,
-            offset: normalizedOffset
+            nextOffset: truncated ? normalizedOffset + neighbors.length : null,
+            limit     : normalizedLimit,
+            offset    : normalizedOffset
         };
     }
 
@@ -1921,39 +1940,25 @@ class GraphService extends Base {
             return {nodes: []};
         }
 
-        let q = `%${query.toLowerCase()}%`;
+        const
+            q      = `%${query.toLowerCase()}%`,
+            rls    = resolveRlsContext(this.db.storage?.RequestContextService),
+            rlsSql = buildRlsSqlClause(rls),
+            rows   = this.db.storage.db.prepare(`
+                SELECT data FROM Nodes
+                WHERE (lower(json_extract(data, '$.properties.name')) LIKE ?
+                   OR lower(json_extract(data, '$.properties.description')) LIKE ?
+                   OR lower(id) LIKE ?)
+                  AND ${rlsSql.clause}
+                LIMIT 50
+            `).all(q, q, q, ...rlsSql.params);
 
-        const rls       = resolveRlsContext(this.db.storage?.RequestContextService),
-              tenantSql = buildTenantSqlFilter(rls.tenantId);
-
-        // Match the canonical (no-`@`) key AND its `@`-prefixed legacy form — the user_id column was
-        // written in both (see isRlsVisible) — so own-private rows stay visible to their owner
-        // regardless of stored form, without widening to other tenants.
-        let rlsClause = `AND (user_id = ? OR user_id = ? OR user_id IS NULL OR json_extract(data, '$.properties.sharedEntity') = 1 OR json_extract(data, '$.properties.visibility') = 'team') ${tenantSql.clause}`;
-
-        const stmt = this.db.storage.db.prepare(`
-            SELECT data FROM Nodes
-            WHERE (lower(json_extract(data, '$.properties.name')) LIKE ?
-               OR lower(json_extract(data, '$.properties.description')) LIKE ?
-               OR lower(id) LIKE ?)
-              ${rlsClause}
-            LIMIT 50
-        `);
-
-        let   matches = [];
-        const rows    = stmt.all(q, q, q, rls.userId, rls.userId == null ? null : '@' + rls.userId, ...tenantSql.params);
-        for (const row of rows) {
-            let node = JSON.parse(row.data);
-            if (!isRlsVisible(node, rls.userId, rls.tenantId)) continue;
-            matches.push({
-                id         : node.id,
-                type       : node.label,
-                name       : node.properties?.name,
-                description: normalizeNodeDescription(node.label, node.properties?.description)
-            });
-        }
-
-        return {nodes: matches};
+        return {
+            nodes: rows
+                .map(row => JSON.parse(row.data))
+                .filter(node => isRlsVisible(node, rls.userId, rls.tenantId))
+                .map(node => projectSummaryNode(node, {includeVectorId: false}))
+        };
     }
 
     /**
@@ -1986,45 +1991,28 @@ class GraphService extends Base {
 
         // RLS: the frontier anchor is shared, but its strategic neighbors may be
         // tenant-private — filter them at the return boundary.
-        let rls     = resolveRlsContext(this.db.storage?.RequestContextService);
-        let typeSet = Array.isArray(types) && types.length > 0 ? new Set(types) : null;
+        const
+            rls      = resolveRlsContext(this.db.storage?.RequestContextService),
+            typeSet  = toFilterSet(types),
+            topology = {
+                frontier          : projectSummaryNode(frontierNode),
+                strategicNeighbors: []
+            };
 
-        const topology = {
-            frontier          : {
-                id              : frontierNode.id,
-                type            : frontierNode.label,
-                name            : frontierNode.properties?.name,
-                description     : normalizeNodeDescription(frontierNode.label, frontierNode.properties?.description),
-                semanticVectorId: frontierNode.properties?.semanticVectorId
-            },
-            strategicNeighbors: []
-        };
+        for (const {edge, node} of collectVisibleHops(this.db, 'frontier', rls)) {
+            const weight = edge.properties?.weight || 1.0;
 
-        // Get immediate high-weight connections
-        const inbound  = this.db.edges.getByIndex('target', 'frontier');
-        const outbound = this.db.edges.getByIndex('source', 'frontier');
-
-        [...inbound, ...outbound].forEach(e => {
-            const weight = e.properties?.weight || 1.0;
-            if (weight >= 0.8) {
-                let adjacentId = e.source === 'frontier' ? e.target : e.source;
-                let node       = this.db.nodes.get(adjacentId);
-
-                // Actively filter out CLOSED structural paths plus RLS-invisible nodes/edges.
-                if (node && (!typeSet || typeSet.has(node.label)) && isRlsVisible(node, rls.userId, rls.tenantId) && isRlsVisible(e, rls.userId, rls.tenantId) && node.properties?.state !== 'CLOSED' && !node.properties?.archivedAt) {
-                    topology.strategicNeighbors.push({
-                        id              : node.id,
-                        type            : node.label,
-                        name            : node.properties?.name,
-                        description     : normalizeNodeDescription(node.label, node.properties?.description),
-                        semanticVectorId: node.properties?.semanticVectorId,
-                        relationship    : e.type,
-                        weight,
-                        direction       : e.source === 'frontier' ? 'outbound' : 'inbound'
-                    });
-                }
+            // Actively filter out low-weight, CLOSED, archived, or non-matching structural paths.
+            if (weight < 0.8 || (typeSet && !typeSet.has(node.label)) || node.properties?.state === 'CLOSED' || node.properties?.archivedAt) {
+                continue;
             }
-        });
+
+            topology.strategicNeighbors.push(projectSummaryNode(node, {
+                relationship: edge.type,
+                weight,
+                direction   : edge.source === 'frontier' ? 'outbound' : 'inbound'
+            }));
+        }
 
         // Sort by highest weight
         topology.strategicNeighbors.sort((a, b) => b.weight - a.weight);
@@ -2058,69 +2046,41 @@ class GraphService extends Base {
             return null;
         }
 
-        const topology = {
-            root : {
-                id              : rootNode.id,
-                type            : rootNode.label,
-                name            : rootNode.properties?.name,
-                description     : normalizeNodeDescription(rootNode.label, rootNode.properties?.description),
-                semanticVectorId: rootNode.properties?.semanticVectorId
-            },
-            nodes: [],
-            edges: []
-        };
-
-        topology.nodes.push(topology.root);
+        const
+            root         = projectSummaryNode(rootNode),
+            topology     = {root, nodes: [root], edges: []},
+            visitedNodes = new Set([nodeId]),
+            visitedEdges = new Set();
 
         let currentLevel = new Set([nodeId]);
-        let visitedNodes = new Set([nodeId]);
-        let visitedEdges = new Set();
 
         for (let depth = 0; typeof maxDepth === 'number' && depth < maxDepth; depth++) {
-            let nextLevel = new Set();
-            for (let id of currentLevel) {
+            const nextLevel = new Set();
+
+            for (const id of currentLevel) {
                 // Guarantee lazy-loading of the topology explicitly
                 this.db.getAdjacentNodes(id, 'both');
 
-                const inbound  = this.db.edges.getByIndex('target', id);
-                const outbound = this.db.edges.getByIndex('source', id);
-
-                [...inbound, ...outbound].forEach(e => {
-                    let adjacentId = e.source === id ? e.target : e.source;
-                    let n          = this.db.nodes.get(adjacentId);
-
-                    // RLS: skip an edge that is itself not visible, or whose far node
-                    // is absent or not visible — do not leak the node, edge, or traverse it.
-                    if (!n || !isRlsVisible(n, rls.userId, rls.tenantId) || !isRlsVisible(e, rls.userId, rls.tenantId)) {
-                        return;
-                    }
-
-                    if (!visitedEdges.has(e.id)) {
-                        visitedEdges.add(e.id);
+                for (const {edge, node, adjacentId} of collectVisibleHops(this.db, id, rls)) {
+                    if (!visitedEdges.has(edge.id)) {
+                        visitedEdges.add(edge.id);
                         topology.edges.push({
-                            source      : e.source,
-                            target      : e.target,
-                            relationship: e.type,
-                            weight      : e.properties?.weight || 1.0
+                            source      : edge.source,
+                            target      : edge.target,
+                            relationship: edge.type,
+                            weight      : edge.properties?.weight || 1.0
                         });
                     }
 
                     if (!visitedNodes.has(adjacentId)) {
                         visitedNodes.add(adjacentId);
                         nextLevel.add(adjacentId);
-                        topology.nodes.push({
-                            id              : n.id,
-                            type            : n.label,
-                            name            : n.properties?.name,
-                            description     : normalizeNodeDescription(n.label, n.properties?.description),
-                            semanticVectorId: n.properties?.semanticVectorId
-                        });
+                        topology.nodes.push(projectSummaryNode(node));
                     }
-                });
+                }
             }
-            if (nextLevel.size === 0) {
-                break;
-            }
+
+            if (nextLevel.size === 0) break;
             currentLevel = nextLevel;
         }
 
@@ -2143,30 +2103,27 @@ class GraphService extends Base {
         // Every step below reads the edges of `frontier` from the cache, which can hold the anchor without them
         this.db.getAdjacentNodes('frontier', 'outbound');
 
-        let frontierNode = this.db.nodes.get('frontier');
-        if (!frontierNode) {
-            this.upsertGlobalNode({
-                id         : 'frontier',
-                type       : 'SYSTEM_ANCHOR',
-                name       : 'Active Context Frontier',
-                description: 'The shifting focal point of the active Neo OS agent session.'
-            });
+        if (!this.db.nodes.get('frontier')) {
+            this.upsertGlobalNode(getGraphBootSeedNodeSpec('frontier'));
         }
 
+        const persistEdges = edges => {
+            if (edges.length > 0 && this.db.autoSave && this.db.storage) {
+                this.db.withStorageWriter(() => this.db.storage.addEdges(edges));
+            }
+        };
+
         // First, apply decay to existing frontier edges to prevent saturation
-        const outbound      = this.db.edges.getByIndex('source', 'frontier');
         const edgesToUpdate = [];
-        outbound.forEach(e => {
+
+        for (const e of this.db.edges.getByIndex('source', 'frontier')) {
             if (e.target !== targetNodeId) {
                 // Decay by 50%
-                let currentWeight = e.properties?.weight || 1.0;
-                e.properties.weight = currentWeight * 0.5;
+                e.properties.weight = (e.properties?.weight || 1.0) * 0.5;
                 edgesToUpdate.push(e);
             }
-        });
-        if (edgesToUpdate.length > 0 && this.db.autoSave && this.db.storage) {
-            this.#persistFrontierEdges(edgesToUpdate);
         }
+        persistEdges(edgesToUpdate);
 
         // Upsert target node placeholder if it doesn't exist, to prevent getContextFrontier filtering it out
         if (!this.db.getNode(targetNodeId)) {
@@ -2174,39 +2131,23 @@ class GraphService extends Base {
                 id         : targetNodeId,
                 type       : 'CONTEXT_NODE',
                 name       : targetNodeId,
-                description: `Dynamically injected context target during a STRATEGIC_PIVOT.`
+                description: 'Dynamically injected context target during a STRATEGIC_PIVOT.'
             });
         }
 
         // Establish the new high-weight connection
-        let existingEdge = this.db.edges.items.find(e => e.source === 'frontier' && e.target === targetNodeId && e.type === relationship);
+        const existingEdge = this.db.edges.items.find(e => e.source === 'frontier' && e.target === targetNodeId && e.type === relationship);
+
         if (existingEdge) {
             existingEdge.properties.weight = weight;
-            if (this.db.autoSave && this.db.storage) {
-                this.#persistFrontierEdges([existingEdge]);
-            }
+            persistEdges([existingEdge]);
         } else {
-            this.db.addEdge({
-                id        : globalThis.crypto.randomUUID(),
-                source    : 'frontier',
-                target    : targetNodeId,
-                type      : relationship,
-                properties: {weight}
-            });
+            addGraphEdge(this.db, 'frontier', targetNodeId, relationship, {weight});
         }
 
         logger.info(`[GraphService] Mutated [Frontier] -> ${targetNodeId} w/ weight ${weight}`);
 
         return {success: true, targetNodeId, newWeight: weight};
-    }
-
-    /**
-     * @summary Persists updated frontier edge weights to attached storage.
-     * @param {Object[]} edges Updated cached edges.
-     * @private
-     */
-    #persistFrontierEdges(edges) {
-        this.db.withStorageWriter(() => this.db.storage.addEdges(edges));
     }
 
     /**
@@ -2246,52 +2187,39 @@ class GraphService extends Base {
      * @returns {Promise<{available: Boolean, memoryNodes: Number, sessionNodes: Number, sqliteBytes: Number, sqliteWalBytes: Number, sqliteShmBytes: Number, measuredAt: String, memoryIncidentEdges: Number, sessionIncidentEdges: Number, error: String}>} Incident-edge counts only present with `includeIncidentEdges`; `error` only on failure.
      */
     async getLifecycleCensus({includeIncidentEdges = false} = {}) {
-        const measuredAt = new Date().toISOString(),
-              storage    = this.db?.storage,
-              sqliteDb   = storage?.db,
-              dbPath     = storage?.dbPath;
+        const
+            measuredAt = new Date().toISOString(),
+            storage    = this.db?.storage,
+            sqliteDb   = storage?.db,
+            dbPath     = storage?.dbPath;
 
         if (!sqliteDb || !dbPath) {
-            return {
-                available  : false, memoryNodes: 0, sessionNodes: 0,
-                sqliteBytes: 0, sqliteWalBytes: 0, sqliteShmBytes: 0,
-                measuredAt, error: 'Graph SQLite storage is unavailable.'
-            };
+            return unavailableCensus(measuredAt, 'Graph SQLite storage is unavailable.');
         }
 
         try {
-            const countNodes = label => Number(sqliteDb.prepare(`
-                SELECT COUNT(*) AS count FROM Nodes WHERE json_extract(data, '$.label') = ?
-            `).get(label)?.count || 0);
-
-            const fileSize = async filePath => {
-                try {
-                    return Number((await fsExtra.stat(filePath)).size || 0);
-                } catch (e) {
-                    return 0;
-                }
-            };
-
-            const [sqliteBytes, sqliteWalBytes, sqliteShmBytes] = await Promise.all([
-                fileSize(dbPath),
-                fileSize(`${dbPath}-wal`),
-                fileSize(`${dbPath}-shm`)
-            ]);
-
-            const census = {
-                available   : true,
-                memoryNodes : countNodes('MEMORY'),
-                sessionNodes: countNodes('SESSION'),
-                sqliteBytes, sqliteWalBytes, sqliteShmBytes,
-                measuredAt
-            };
+            const
+                nodeCountStmt                                 = sqliteDb.prepare("SELECT COUNT(*) AS count FROM Nodes WHERE json_extract(data, '$.label') = ?"),
+                countNodes                                    = label => Number(nodeCountStmt.get(label)?.count || 0),
+                fileSize                                      = filePath => fsExtra.stat(filePath).then(stat => Number(stat.size || 0), () => 0),
+                [sqliteBytes, sqliteWalBytes, sqliteShmBytes] = await Promise.all(
+                    [dbPath, `${dbPath}-wal`, `${dbPath}-shm`].map(fileSize)
+                ),
+                census = {
+                    available   : true,
+                    memoryNodes : countNodes('MEMORY'),
+                    sessionNodes: countNodes('SESSION'),
+                    sqliteBytes, sqliteWalBytes, sqliteShmBytes,
+                    measuredAt
+                };
 
             if (includeIncidentEdges) {
-                const countIncidentEdges = label => Number(sqliteDb.prepare(`
+                const incidentStmt = sqliteDb.prepare(`
                     SELECT COUNT(*) AS count FROM Edges e
                     WHERE EXISTS (SELECT 1 FROM Nodes n WHERE n.id = e.source AND json_extract(n.data, '$.label') = ?)
                        OR EXISTS (SELECT 1 FROM Nodes n WHERE n.id = e.target AND json_extract(n.data, '$.label') = ?)
-                `).get(label, label)?.count || 0);
+                `);
+                const countIncidentEdges = label => Number(incidentStmt.get(label, label)?.count || 0);
 
                 census.memoryIncidentEdges  = countIncidentEdges('MEMORY');
                 census.sessionIncidentEdges = countIncidentEdges('SESSION');
@@ -2299,11 +2227,7 @@ class GraphService extends Base {
 
             return census;
         } catch (e) {
-            return {
-                available  : false, memoryNodes: 0, sessionNodes: 0,
-                sqliteBytes: 0, sqliteWalBytes: 0, sqliteShmBytes: 0,
-                measuredAt, error: e?.message || String(e)
-            };
+            return unavailableCensus(measuredAt, e?.message || String(e));
         }
     }
 
@@ -2360,7 +2284,7 @@ class GraphService extends Base {
         }
 
         return (db.nodes?.items || [])
-            .map(node => node?.isRecord ? {id: node.get('id'), label: node.get('label'), properties: node.get('properties')} : node)
+            .map(node => node?.isRecord ? toRawNode(node) : node)
             .filter(node => labels.includes(node?.label) && node?.properties?.userId == null &&
                 (!ids || ids.has(node.id) || pulls && node.id.startsWith('GAP:') && ids.has(node.properties?.sourcePr)))
             .sort((a, b) => a.id.localeCompare(b.id))
@@ -2388,20 +2312,9 @@ class GraphService extends Base {
      * @see Neo.ai.services.memory-core.managers.ChromaManager#getGraphDigestedCount
      */
     getSessionNodeCount() {
-        try {
-            const sqliteDb = this.db?.storage?.db;
-            if (!sqliteDb) return 0;
-
-            const stmt = sqliteDb.prepare(`
-                SELECT COUNT(*) AS c FROM Nodes
-                WHERE json_extract(data, '$.label') = 'SESSION'
-                  AND COALESCE(json_extract(data, '$.properties.userId'), '') = ''
-            `);
-            return stmt.get().c;
-        } catch (e) {
-            logger.warn('[GraphService] getSessionNodeCount failed:', e?.message ?? e);
-            return 0;
-        }
+        return readSqliteCountSafe(this.db, 'getSessionNodeCount', sqliteDb => sqliteDb.prepare(
+            "SELECT COUNT(*) AS c FROM Nodes WHERE json_extract(data, '$.label') = 'SESSION' AND COALESCE(json_extract(data, '$.properties.userId'), '') = ''"
+        ).get().c);
     }
 
     /**
@@ -2433,26 +2346,12 @@ class GraphService extends Base {
     getSessionEntityCount(sessionId) {
         if (!sessionId || typeof sessionId !== 'string') return 0;
 
-        try {
-            const sqliteDb = this.db?.storage?.db;
-            if (!sqliteDb) return 0;
+        // Normalize bare `<id>` and prefixed `session:`/`SESSION:` inputs via the canonical primitive.
+        const normalizedId = this.normalizeGraphNodeId(/^(session|memory):/i.test(sessionId) ? sessionId : `session:${sessionId}`);
 
-            // Normalize via the canonical primitive — handles both bare `<id>`
-            // and prefixed `session:<id>` / `SESSION:<id>` inputs, always
-            // returning the lowercase `session:<id>` form that matches SQLite
-            // storage. For a bare-id input, manually prefix first so
-            // normalizeGraphNodeId has a recognizable shape.
-            const prefixed = /^(session|memory):/i.test(sessionId)
-                ? sessionId
-                : `session:${sessionId}`;
-            const normalizedId = this.normalizeGraphNodeId(prefixed);
-
-            const stmt = sqliteDb.prepare('SELECT count(*) as count FROM Edges WHERE target = ?');
-            return stmt.get(normalizedId).count;
-        } catch (e) {
-            logger.warn('[GraphService] getSessionEntityCount failed:', e?.message ?? e);
-            return 0;
-        }
+        return readSqliteCountSafe(this.db, 'getSessionEntityCount', sqliteDb =>
+            sqliteDb.prepare('SELECT count(*) as count FROM Edges WHERE target = ?').get(normalizedId).count
+        );
     }
 }
 
