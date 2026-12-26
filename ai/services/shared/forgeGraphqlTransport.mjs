@@ -117,6 +117,8 @@ export async function fetchWithRetry({
     formatNetworkReason, formatHttpError, createHttpError, bound=false
 }) {
     const requestInit = bound ? {...init, redirect: 'error'} : init;
+    let lastResponse  = null,
+        lastError     = null;
 
     for (let attempt = 0; attempt <= retryConfig.maxRetryAttempts; attempt++) {
         let response;
@@ -124,6 +126,9 @@ export async function fetchWithRetry({
         try {
             response = await fetch(typeof url === 'function' ? url() : url, requestInit);
         } catch (e) {
+            lastError    = e;
+            lastResponse = null;
+
             if (attempt < retryConfig.maxRetryAttempts && isRetryableNetworkError(e)) {
                 await waitForRetry({logger, logPrefix, reason: formatNetworkReason(e), attempt: attempt + 1, retryConfig});
                 continue;
@@ -134,6 +139,9 @@ export async function fetchWithRetry({
 
         if (response.ok) return response;
 
+        lastResponse = response;
+        lastError    = null;
+
         const errorMessage = formatHttpError(response);
 
         if (attempt < retryConfig.maxRetryAttempts && isRetryableHttpStatus(response.status, retryConfig)) {
@@ -143,6 +151,16 @@ export async function fetchWithRetry({
 
         throw createHttpError ? await createHttpError(response, errorMessage) : new Error(errorMessage);
     }
+
+    if (lastResponse) {
+        const errorMessage = formatHttpError(lastResponse);
+
+        throw createHttpError ? await createHttpError(lastResponse, errorMessage) : new Error(errorMessage);
+    }
+
+    if (lastError) throw lastError;
+
+    throw new Error(`${logPrefix} Request aborted: retry budget (${retryConfig.maxRetryAttempts}) prevented any attempt`);
 }
 
 /**

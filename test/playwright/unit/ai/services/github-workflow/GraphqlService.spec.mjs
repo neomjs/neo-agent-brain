@@ -90,6 +90,53 @@ test.describe('Neo.ai.services.github-workflow.GraphqlService — transient retr
         expect(callCount).toBe(2);
     });
 
+    test('preserves provider error when maxRetryAttempts is lowered during backoff alongside stable 1/0 controls (#2779)', async () => {
+        const {default: logger} = await import('../../../../../../ai/mcp/server/github-workflow/logger.mjs');
+        const originalWarn      = logger.warn;
+
+        const makeFetch = () => {
+            let calls = 0;
+            const fn  = async () => {
+                calls++;
+                if (calls === 1) return new Response('', {status: 503, statusText: 'Service Unavailable'});
+                return new Response(JSON.stringify({data: {viewer: {login: 'ok'}}}), {
+                    status : 200,
+                    headers: {'content-type': 'application/json'}
+                });
+            };
+            return {fn, count: () => calls};
+        };
+
+        try {
+            // Control 1: maxRetryAttempts = 1 throughout -> 2 requests -> data
+            GraphqlService.maxRetryAttempts = 1;
+            const c1 = makeFetch();
+            globalThis.fetch = c1.fn;
+            expect(await GraphqlService.query(QUERY)).toEqual({viewer: {login: 'ok'}});
+            expect(c1.count()).toBe(2);
+
+            // Control 2: maxRetryAttempts = 0 throughout -> 1 request -> provider 503 error
+            GraphqlService.maxRetryAttempts = 0;
+            const c2 = makeFetch();
+            globalThis.fetch = c2.fn;
+            await expect(GraphqlService.query(QUERY)).rejects.toThrow(/503/);
+            expect(c2.count()).toBe(1);
+
+            // Transition: maxRetryAttempts = 1 lowered to 0 inside retry warning -> 1 request -> provider 503 error (never undefined)
+            GraphqlService.maxRetryAttempts = 1;
+            const c3 = makeFetch();
+            globalThis.fetch = c3.fn;
+            logger.warn = (...args) => {
+                GraphqlService.maxRetryAttempts = 0;
+                return originalWarn.apply(logger, args);
+            };
+            await expect(GraphqlService.query(QUERY)).rejects.toThrow(/503/);
+            expect(c3.count()).toBe(1);
+        } finally {
+            logger.warn = originalWarn;
+        }
+    });
+
     test('retries a transient fetch failure and returns the eventual data', async () => {
         let callCount = 0;
 
