@@ -1544,12 +1544,15 @@ test.describe('openWorkWakes — a holder silent after a delivered wake escalate
         expect(run.step(1 + 5 * HOURS, [asked(1)], {}, options).wakes, 'once per head').toEqual([]);
         expect(run.step(2 + 5 * HOURS, [{...asked(1), ci: 'pending'}], {}, options).wakes, 'checks run again').toEqual([]);
         expect(run.step(3 + 5 * HOURS, [asked(1)], {}, options).wakes, 'green again').toEqual([]);
+        expect(run.step(4 + 5 * HOURS, [{...asked(1), reviewRecords: null}], {}, options).wakes, 'a round without records').toEqual([]);
+        expect(run.step(5 + 5 * HOURS, [asked(1)], {}, options).wakes, 'read again').toEqual([]);
 
         const given = {...opinion('APPROVED'), reviewer: `login:${login}`};
 
         for (const [name, row] of [
             ['asked again an hour ago, whatever order the records come in', asked(9 * HOURS, 1)],
             ['no record of the request can be read', {...asked(1), reviewRecords: null}],
+            ['the history breaks off, and a newer request may be missing', {...asked(1), reviewRecords: {...asked(1).reviewRecords, historyCoverage: 'unavailable'}}],
             ['she has reviewed this head', {...asked(1), requested: [], reviews: [given], opinions: [given]}]
         ]) {
             expect(start().step(10 * HOURS, [row], {}, options).wakes.map(wake => wake.kind), name).not.toContain('holder-silent')

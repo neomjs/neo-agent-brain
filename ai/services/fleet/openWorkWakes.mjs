@@ -496,11 +496,13 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             const cfg = githubSeats[seat];
             return Boolean(cfg && (lower === `@${cfg.login}` || lower === `login:${cfg.login}`))
         },
-        // When GitHub last recorded a review request to the seat; NaN while no such record is readable
+        // When GitHub last recorded a review request to the seat; NaN while its history cannot be read to the end
         askedAt               = (row, seat) => {
-            const times = (row.reviewRecords?.events ?? [])
-                .filter(event => event?.kind === 'requested' && event.reviewer?.login?.toLowerCase() === githubSeats[seat].login)
-                .map(event => Date.parse(event.at));
+            const
+                {events, historyCoverage} = row.reviewRecords ?? {},
+                times                     = (historyCoverage !== 'unavailable' && Array.isArray(events) ? events : [])
+                    .filter(event => event?.kind === 'requested' && event.reviewer?.login?.toLowerCase() === githubSeats[seat].login)
+                    .map(event => Date.parse(event.at));
 
             return times.length ? Math.max(...times) : NaN
         },
@@ -740,7 +742,8 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
                 [slot, rotationSlot(row, 'holder-silent', wake.to), rotationSlot(row, 'holder-unreachable', wake.to)].forEach(key => current.add(key))
             }
         }
-        githubSeatIds.forEach(seat => current.add(rotationSlot(row, 'holder-silent', seat)))
+        githubSeatIds.filter(seat => !row.reviews.some(review => review.onHead && matchesSeatReviewer(seat, review.reviewer)))
+            .forEach(seat => current.add(rotationSlot(row, 'holder-silent', seat)))
     };
 
     /**
@@ -857,7 +860,9 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             for (const seat of seats) holdSeat(row, seat, holder.role, holder.kind, rowBaseline);
             // A GitHub-routed reviewer gets no wake whose silence could be read: the age of its request stands in for it
             for (const seat of holder.role === 'reviewer' && !rowBaseline ? githubSeatIds : []) {
-                if (holder.ids.some(id => matchesSeatReviewer(seat, id)) && now - askedAt(row, seat) >= HOLDER_SILENT_MS) {
+                // A sent escalation stays held through a round that could not read the request, so it is never sent twice
+                if (holder.ids.some(id => matchesSeatReviewer(seat, id)) && (now - askedAt(row, seat) >= HOLDER_SILENT_MS ||
+                    holding[rotationSlot(row, 'holder-silent', seat)]?.status === 'admitted')) {
                     rotate(row, 'holder-silent', seat)
                 }
             }
