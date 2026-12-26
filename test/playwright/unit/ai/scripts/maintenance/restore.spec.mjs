@@ -449,6 +449,21 @@ test.describe('restore.mjs orchestrator — bundle-aware substrate restore (#108
         expect(() => parseArgs(['/x', '--unknown-flag'])).toThrow(/Unknown flag/);
     });
 
+    test('parseArgs: --mode=<value> is symmetric with --mode <value> and missing values fail closed', () => {
+        expect(parseArgs(['/some/bundle', '--mode=replace', '--force']))
+            .toEqual(parseArgs(['/some/bundle', '--mode', 'replace', '--force']));
+        expect(() => parseArgs(['--operation=reseed', '/tmp/b', '--mode=merge']))
+            .toThrow(/pins mode="replace", but "merge" was requested/);
+        expect(() => parseArgs(['/tmp/b', '--only-substrate=kb', '--target-collection=x', '--mode=replace']))
+            .toThrow(/cannot be combined with --mode replace/);
+        expect(() => parseArgs(['/tmp/b', '--only-substrate=kb', '--target-collection']))
+            .toThrow(/requires a collection name/);
+        for (const flag of ['--mode', '--operation', '--filter-labels', '--filter-edge-types', '--only-substrate', '--post-restore-hook', '--target-collection']) {
+            expect(() => parseArgs(['/tmp/b', flag]), `${flag} trailing`).toThrow();
+            expect(() => parseArgs(['/tmp/b', flag, '--force']), `${flag} before --force`).toThrow();
+        }
+    });
+
     // Reads the Cloud package's real `ai:reseed` alias and feeds it through the real parser, so
     // the alias is itself reachability-tested: break the script entry and this goes red. Asserting a
     // hand-written copy of the alias would only prove the copy.

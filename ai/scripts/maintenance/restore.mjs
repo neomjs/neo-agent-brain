@@ -1,6 +1,7 @@
-import fs              from 'fs-extra';
-import path            from 'path';
-import {fileURLToPath} from 'url';
+import fs                          from 'fs-extra';
+import path                        from 'path';
+import {fileURLToPath}             from 'url';
+import {parseArgs as parseCliArgs} from 'node:util';
 
 // Bootstrap Neo namespace BEFORE importing services that depend on Neo.gatekeep
 // (Compare.mjs:166). Without these two imports, ai/services.mjs → Compare.mjs
@@ -1768,6 +1769,11 @@ const NAMED_OPERATIONS = {
     }
 };
 
+const CLI_OPTIONS = Object.fromEntries([
+    ...['operation', 'mode', 'filter-labels', 'filter-edge-types', 'only-substrate', 'post-restore-hook', 'target-collection'].map(name => [name, {type: 'string'}]),
+    ...['force', 'force-topology-mismatch', 'preserve-read-state'].map(name => [name, {type: 'boolean', default: false}])
+]);
+
 /**
  * Parses CLI arguments for direct-invocation mode.
  *
@@ -1783,72 +1789,39 @@ const NAMED_OPERATIONS = {
  * @returns {Object}
  */
 export function parseArgs(argv) {
-    const positional = [];
-    // Track what the CALLER stated, separately from what an operation pins. Without this the
-    // operation cannot tell "the operator asked for merge" from "nobody said anything", and a
-    // named operation whose defining flags a later argument silently overrides is not an
-    // operation — it is a suggestion. This started life as that suggestion.
-    const stated                = {};
-    let   operation             = null;
-    let   mode                  = 'merge';
-    let   force                 = false;
-    let   forceTopologyMismatch = false;
-    let   filterLabels          = [];
-    let   filterEdgeTypes       = [];
-    let   onlySubstrate         = null;
-    let   postRestoreHook       = null;
-    let   preserveReadState     = false;
-    let   targetCollection      = null;
-
-    const splitCsv = s => String(s).split(',').map(t => t.trim()).filter(Boolean);
-
-    for (let i = 0; i < argv.length; i++) {
-        const arg = argv[i];
-        if (arg === '--operation') {
-            operation = argv[++i];
-        } else if (arg.startsWith('--operation=')) {
-            operation = arg.slice('--operation='.length);
-        } else if (arg === '--mode') {
-            mode = argv[++i]; stated.mode = mode;
-        } else if (arg === '--force') {
-            force = true;
-        } else if (arg === '--force-topology-mismatch') {
-            forceTopologyMismatch = true;
-        } else if (arg === '--filter-labels') {
-            filterLabels = splitCsv(argv[++i]);
-        } else if (arg.startsWith('--filter-labels=')) {
-            filterLabels = splitCsv(arg.slice('--filter-labels='.length));
-        } else if (arg === '--filter-edge-types') {
-            filterEdgeTypes = splitCsv(argv[++i]);
-        } else if (arg.startsWith('--filter-edge-types=')) {
-            filterEdgeTypes = splitCsv(arg.slice('--filter-edge-types='.length));
-        } else if (arg === '--only-substrate') {
-            onlySubstrate = splitCsv(argv[++i]); stated.onlySubstrate = onlySubstrate;
-        } else if (arg.startsWith('--only-substrate=')) {
-            onlySubstrate = splitCsv(arg.slice('--only-substrate='.length)); stated.onlySubstrate = onlySubstrate;
-        } else if (arg === '--post-restore-hook') {
-            postRestoreHook = argv[++i];
-        } else if (arg.startsWith('--post-restore-hook=')) {
-            postRestoreHook = arg.slice('--post-restore-hook='.length);
-        } else if (arg === '--preserve-read-state') {
-            preserveReadState = true;
-        } else if (arg === '--target-collection') {
-            targetCollection = argv[++i];
-        } else if (arg.startsWith('--target-collection=')) {
-            targetCollection = arg.slice('--target-collection='.length);
-        } else if (arg.startsWith('--')) {
-            throw new Error(`Unknown flag: ${arg}`);
-        } else {
-            positional.push(arg);
+    let values, positionals;
+    try {
+        ({values, positionals} = parseCliArgs({args: argv, allowPositionals: true, strict: true, options: CLI_OPTIONS}));
+    } catch (error) {
+        if (error.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') {
+            throw new Error(error.message.replace(/^Unknown option/, 'Unknown flag'));
         }
+        if (error.code === 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE' && error.message.includes('--target-collection')) {
+            throw new Error('--target-collection requires a collection name.');
+        }
+        throw error;
     }
 
-    if (positional.length === 0) {
-        throw new Error('Missing required argument: <bundle-path>');
-    }
-    if (positional.length > 1) {
-        throw new Error(`Unexpected positional arguments: ${positional.slice(1).join(' ')}`);
-    }
+    if (positionals.length === 0) throw new Error('Missing required argument: <bundle-path>');
+    if (positionals.length > 1)   throw new Error(`Unexpected positional arguments: ${positionals.slice(1).join(' ')}`);
+
+    const splitCsv         = s => s.split(',').map(t => t.trim()).filter(Boolean),
+          operation        = values.operation ?? null,
+          targetCollection = values['target-collection'] ?? null,
+          filterLabels     = values['filter-labels']     !== undefined ? splitCsv(values['filter-labels'])     : [],
+          filterEdgeTypes  = values['filter-edge-types'] !== undefined ? splitCsv(values['filter-edge-types']) : [],
+          postRestoreHook  = values['post-restore-hook'] ?? null,
+          // Track what the CALLER stated, separately from what an operation pins. Without this the
+          // operation cannot tell "the operator asked for merge" from "nobody said anything", and a
+          // named operation whose defining flags a later argument silently overrides is not an
+          // operation — it is a suggestion. This started life as that suggestion.
+          stated           = {};
+    let   mode              = values.mode ?? 'merge',
+          onlySubstrate     = values['only-substrate'] !== undefined ? splitCsv(values['only-substrate']) : null,
+          preserveReadState = values['preserve-read-state'];
+
+    if (values.mode !== undefined)              stated.mode          = mode;
+    if (values['only-substrate'] !== undefined) stated.onlySubstrate = onlySubstrate;
 
     // `--target-collection` redirects the KB substrate ONLY — no other substrate has a
     // collection-target override. Left unrestricted, `restore.mjs <bundle> --target-collection=x`
@@ -1918,7 +1891,7 @@ export function parseArgs(argv) {
         ({mode = mode, onlySubstrate = onlySubstrate, preserveReadState = preserveReadState} = {...op.pins});
     }
 
-    return {bundleRoot: positional[0], mode, force, forceTopologyMismatch, filterLabels, filterEdgeTypes, onlySubstrate, postRestoreHook, preserveReadState, operation, targetCollection}
+    return {bundleRoot: positionals[0], mode, force: values.force, forceTopologyMismatch: values['force-topology-mismatch'], filterLabels, filterEdgeTypes, onlySubstrate, postRestoreHook, preserveReadState, operation, targetCollection}
 }
 
 if (isEntryModule(import.meta.url)) {
