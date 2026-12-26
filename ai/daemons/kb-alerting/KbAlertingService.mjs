@@ -2,8 +2,7 @@
 // InstanceManager) lives in `ai/daemons/kb-alerting/daemon.mjs`, following the
 // canonical Orchestrator class+wrapper pattern. `Neo.setupClass(KbAlertingService)`
 // at file bottom uses `globalThis.Neo`, populated by the entry-point bootstrap chain.
-import Base                           from 'neo.mjs/src/core/Base.mjs';
-import aiConfig                       from '../../mcp/server/memory-core/config.mjs';
+import BaseKbPollingDaemon            from '../shared/BaseKbPollingDaemon.mjs';
 import KBRecorderService              from '../../services/knowledge-base/KBRecorderService.mjs';
 import MailboxService                 from '../../services/memory-core/MailboxService.mjs';
 import RequestContextService          from '../../mcp/server/shared/services/RequestContextService.mjs';
@@ -44,14 +43,14 @@ const DEFAULT_SENDER = '@system';
  * webhook delivery is implemented. Cooldown state is held in-memory and reset on `start()`.
  *
  * @class Neo.ai.daemons.KbAlertingService
- * @extends Neo.core.Base
+ * @extends Neo.ai.daemons.BaseKbPollingDaemon
  * @singleton
  * @see ai/daemons/kb-alerting/daemon.mjs — the entry-point wrapper.
  * @see ai/services/knowledge-base/helpers/kbAlertRuleEngine.mjs — the pure rule engine.
  * @see ai/daemons/SwarmHeartbeatService.mjs — the poll-loop daemon precedent.
  * @see ai/scripts/lifecycle/idleOutNudge.mjs — the daemon-side `MailboxService.addMessage` precedent.
  */
-class KbAlertingService extends Base {
+class KbAlertingService extends BaseKbPollingDaemon {
     static config = {
         /**
          * @member {String} className='Neo.ai.daemons.KbAlertingService'
@@ -64,27 +63,25 @@ class KbAlertingService extends Base {
          */
         singleton: true,
         /**
-         * Whether the poll loop is running.
-         * Plain singleton state; no reactive hooks are attached.
-         * @member {Boolean} isPolling=false
+         * @member {String} disabledLabel='Alerting'
          * @protected
          */
-        isPolling: false,
+        disabledLabel: 'Alerting',
         /**
-         * Active `setTimeout` handle for the next pulse; `null` when not scheduled.
-         * Plain singleton state; no reactive hooks are attached.
-         * @member {Object|null} pollHandle=null
+         * @member {String} enabledConfigKey='alertingEnabled'
          * @protected
          */
-        pollHandle: null,
+        enabledConfigKey: 'alertingEnabled',
         /**
-         * Interval between alerting pulses in milliseconds.
-         * Populated from `aiConfig.knowledgeBase.alertingIntervalMs` when the daemon starts.
-         * Plain singleton state; no reactive hooks are attached.
-         * @member {Number|null} pollIntervalMs=null
+         * @member {String} intervalConfigKey='alertingIntervalMs'
          * @protected
          */
-        pollIntervalMs: null
+        intervalConfigKey: 'alertingIntervalMs',
+        /**
+         * @member {String} startLabel='KB operator-alerting'
+         * @protected
+         */
+        startLabel: 'KB operator-alerting'
     }
 
     /**
@@ -96,66 +93,12 @@ class KbAlertingService extends Base {
     cooldownState = {}
 
     /**
-     * @summary Starts the alerting poll loop. Idempotent; a no-op while already polling.
-     *
-     * Exits early (without scheduling) when `aiConfig.knowledgeBase.alertingEnabled` is
-     * false — the daemon process then has nothing keeping the event loop alive and exits.
-     *
-     * @param {Object}  [options]
-     * @param {Number} [options.pollIntervalMs] Override the configured poll interval.
-     * @returns {Promise<void>}
-     */
-    async start({pollIntervalMs} = {}) {
-        if (this.isPolling) {
-            logger.debug('[KbAlertingService] Already polling; start() is a no-op.');
-            return;
-        }
-
-        const kbConfig = this.getKbConfig();
-
-        if (!kbConfig.alertingEnabled) {
-            logger.info('[KbAlertingService] Alerting disabled (aiConfig.knowledgeBase.alertingEnabled=false); not starting.');
-            return;
-        }
-
-        this.pollIntervalMs = pollIntervalMs ?? kbConfig.alertingIntervalMs;
-        this.cooldownState  = {};
-
-        await KBRecorderService.ready();
-
-        this.isPolling = true;
-        logger.info(`[KbAlertingService] Starting KB operator-alerting (interval: ${this.pollIntervalMs}ms)`);
-
-        this.scheduleNext()
-    }
-
-    /**
-     * @summary Stops the poll loop. Idempotent. Cancels any pending pulse so a clean
-     * SIGTERM under launchd/systemd does not leave a timer wedging the event loop.
-     * @returns {void}
-     */
-    stop() {
-        if (this.pollHandle) {
-            clearTimeout(this.pollHandle);
-            this.pollHandle = null
-        }
-        this.isPolling = false;
-        logger.info('[KbAlertingService] Alerting stopped.')
-    }
-
-    /**
-     * @summary Schedules the next pulse. Called after each pulse settles so a single
-     * thrown error never breaks the loop.
+     * @summary Resets in-memory hysteresis state on every `start()`.
      * @returns {void}
      * @protected
      */
-    scheduleNext() {
-        if (!this.isPolling) return;
-
-        this.pollHandle = setTimeout(() => this.pulse().catch(err => {
-            logger.error('[KbAlertingService] Pulse threw uncaught error:', err);
-            this.scheduleNext()
-        }), this.pollIntervalMs)
+    onBeforeStart() {
+        this.cooldownState = {}
     }
 
     /**
@@ -163,63 +106,39 @@ class KbAlertingService extends Base {
      *
      * Reads the per-tenant ingestion rollup over the configured look-back window, runs the
      * pure {@link evaluateAlertRules} engine (threading the in-memory cooldown state), logs
-     * any malformed rules, then dispatches each emitted alert. Wrapped in try/catch/finally
-     * so a failed cycle is logged and `scheduleNext()` still fires — one bad cycle must not
-     * stop the daemon.
+     * any malformed rules, then dispatches each emitted alert.
      *
      * @returns {Promise<void>}
      * @protected
      */
-    async pulse() {
-        try {
-            const kbConfig = this.getKbConfig();
-            const rules    = Array.isArray(kbConfig.alertRules) ? kbConfig.alertRules : [];
+    async runPulse() {
+        const kbConfig = this.getKbConfig(),
+              rules    = Array.isArray(kbConfig.alertRules) ? kbConfig.alertRules : [];
 
-            if (rules.length === 0) {
-                return // no rules configured → nothing to evaluate
-            }
-
-            const windowMs = kbConfig.alertWindowMs;
-            const rollup   = await this.fetchRollup(windowMs);
-
-            const {alerts, cooldownState, skippedRules} = evaluateAlertRules({
-                rules,
-                rollup,
-                cooldownState: this.cooldownState,
-                now          : Date.now(),
-                cooldownMs   : kbConfig.alertingCooldownMs
-            });
-
-            this.cooldownState = cooldownState;
-
-            for (const {reason} of skippedRules) {
-                logger.warn(`[KbAlertingService] Skipped malformed alert rule: ${reason}`)
-            }
-
-            for (const alert of alerts) {
-                await this.dispatchAlert(alert)
-            }
-        } catch (err) {
-            // A single-cycle failure must not stop the daemon — log and let `finally`
-            // reschedule. Catching here also keeps `pulse()` from rejecting, so the loop
-            // never double-schedules (the `finally` + `scheduleNext`'s own `.catch`).
-            logger.error('[KbAlertingService] Pulse failed:', err)
-        } finally {
-            this.scheduleNext()
+        if (rules.length === 0) {
+            return // no rules configured → nothing to evaluate
         }
-    }
 
-    /**
-     * @summary Test-stubbable seam over `aiConfig.knowledgeBase`.
-     *
-     * Reads the resolved AiConfig Provider subtree directly; missing subtree shape must fail
-     * loud instead of being converted into a disabled alerting daemon.
-     *
-     * @returns {Object}
-     * @protected
-     */
-    getKbConfig() {
-        return aiConfig.knowledgeBase
+        const windowMs = kbConfig.alertWindowMs,
+              rollup   = await this.fetchRollup(windowMs);
+
+        const {alerts, cooldownState, skippedRules} = evaluateAlertRules({
+            rules,
+            rollup,
+            cooldownState: this.cooldownState,
+            now          : Date.now(),
+            cooldownMs   : kbConfig.alertingCooldownMs
+        });
+
+        this.cooldownState = cooldownState;
+
+        for (const {reason} of skippedRules) {
+            logger.warn(`[KbAlertingService] Skipped malformed alert rule: ${reason}`)
+        }
+
+        for (const alert of alerts) {
+            await this.dispatchAlert(alert)
+        }
     }
 
     /**

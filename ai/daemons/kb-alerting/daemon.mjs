@@ -25,35 +25,21 @@ import Neo             from 'neo.mjs/src/Neo.mjs';
 import * as core       from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
 
-import logger              from '../../mcp/server/knowledge-base/logger.mjs';
-import KbAlertingService   from './KbAlertingService.mjs';
-import {fileURLToPath}     from 'node:url';
-import {assertConfigFresh} from '../../scripts/setup/initServerConfigs.mjs';
-import AiConfig            from '../../config.mjs';
-import {isEntryModule}     from '../../services/shared/isEntryModule.mjs';
-
-const cleanShutdown = signal => {
-    logger.info(`[KbAlertingService] Received ${signal}; stopping.`);
-    KbAlertingService.stop();
-    process.exit(0);
-};
+import AiConfig           from '../../config.mjs';
+import {isEntryModule}    from '../../services/shared/isEntryModule.mjs';
+import {runKbDaemonEntry} from '../shared/BaseKbPollingDaemon.mjs';
+import KbAlertingService  from './KbAlertingService.mjs';
 
 // Process-entry only: register signal handlers + run the stale-overlay boot guard + start the
 // service ONLY when this daemon is the main module, never on import — preserves the process-entry
 // isolation invariant (mirrors the orchestrator daemon). The guard targets the memory-core overlay:
 // kb-* daemons read config via Memory_Config (that overlay) and own no overlay of their own.
 if (isEntryModule(import.meta.url)) {
-    process.on('SIGTERM', () => cleanShutdown('SIGTERM'));
-    process.on('SIGINT',  () => cleanShutdown('SIGINT'));
-
     const {findings} = AiConfig.validateRequiredEnv({entrypoint: 'kb-alerting-daemon'});
-    assertConfigFresh({
-        requiredFindings: findings,
-        serverPath      : fileURLToPath(new URL('../../mcp/server/memory-core/', import.meta.url))
+
+    runKbDaemonEntry({
+        findings,
+        service    : KbAlertingService,
+        serviceName: 'KbAlertingService'
     })
-        .then(() => KbAlertingService.start())
-        .catch(err => {
-            logger.error('[KbAlertingService] Daemon start failed:', err);
-            process.exit(1);
-        });
 }

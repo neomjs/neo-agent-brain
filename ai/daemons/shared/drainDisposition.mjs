@@ -261,3 +261,61 @@ export function createDrainDispositionTracker({historyLimit = 256, now = Date.no
         }
     }
 }
+
+/**
+ * @summary Hosts a config-free `setTimeout`-chained WAL drain loop wired to a disposition tracker.
+ *
+ * Starts its first cycle on the next macrotask so starting the loop never blocks the host's boot,
+ * records every completed summary or thrown failure on the owned {@link createDrainDispositionTracker},
+ * logs absorbed cycle errors under `errorPrefix`, and stops cleanly without re-arming once `stop()`
+ * is called.
+ *
+ * @param {Object}   options
+ * @param {Function} options.getPollIntervalMs        Per-tick resolver returning the next poll delay in ms.
+ * @param {Function} options.runTick                  Async tick callback `({disposition}) => Promise<Object>` returning the cycle summary.
+ * @param {Function} [options.log]                    `(level, message)` sink. Defaults to a no-op.
+ * @param {String}   [options.errorPrefix='WAL drain cycle'] Prefix for caught-error log lines.
+ * @param {Function} [options.now=Date.now]           Clock source (epoch ms) forwarded to the disposition tracker.
+ * @param {Function} [options.onSuccess]              Optional async hook `(summary, {disposition}) => Promise<void>|void` invoked after `recordCycle`.
+ * @returns {{stop: Function, getDisposition: Function, getInProgress: Function, getWindowSince: Function}}
+ */
+export function startScheduledDrainLoop({getPollIntervalMs, runTick, log = () => {}, errorPrefix = 'WAL drain cycle', now = Date.now, onSuccess}) {
+    let stopped = false,
+        timer   = null;
+
+    // The per-cycle summary was computed, logged conditionally, and discarded. Retained now as a
+    // receipt: the parity pilot consumes a plane's drain disposition, and "no cycle has run yet"
+    // must never read as "drained clean".
+    const disposition = createDrainDispositionTracker({now});
+
+    const tick = async () => {
+        const pollIntervalMs = getPollIntervalMs();
+
+        try {
+            const summary = await runTick({disposition});
+
+            disposition.recordCycle(summary);
+            await onSuccess?.(summary, {disposition})
+        } catch (error) {
+            disposition.recordFailure(error);
+            log('ERROR', `${errorPrefix} failed: ${error.message || error}`)
+        }
+
+        if (!stopped) {
+            timer = setTimeout(tick, pollIntervalMs)
+        }
+    };
+
+    // First cycle on the next macrotask: starting the loop must never block the host's boot.
+    timer = setTimeout(tick, 0);
+
+    return {
+        stop() {
+            stopped = true;
+            clearTimeout(timer)
+        },
+        getDisposition: disposition.getDisposition,
+        getInProgress : disposition.getInProgress,
+        getWindowSince: disposition.getWindowSince
+    }
+}

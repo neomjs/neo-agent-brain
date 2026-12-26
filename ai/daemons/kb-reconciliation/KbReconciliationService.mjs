@@ -2,13 +2,11 @@
 // InstanceManager) lives in `ai/daemons/kb-reconciliation/daemon.mjs`, following the
 // canonical Orchestrator class+wrapper pattern. `Neo.setupClass(KbReconciliationService)`
 // at file bottom uses `globalThis.Neo`, populated by the entry-point bootstrap chain.
-import Base                  from 'neo.mjs/src/core/Base.mjs';
-import aiConfig              from '../../mcp/server/memory-core/config.mjs';
-import RequestContextService from '../../mcp/server/shared/services/RequestContextService.mjs';
-import ChromaManager         from '../../services/knowledge-base/ChromaManager.mjs';
-import KBRecorderService     from '../../services/knowledge-base/KBRecorderService.mjs';
-import IngestionService      from '../../services/knowledge-base/IngestionService.mjs';
-import logger                from '../../mcp/server/knowledge-base/logger.mjs';
+import BaseKbPollingDaemon, {ROWS_PAGE_SIZE} from '../shared/BaseKbPollingDaemon.mjs';
+import RequestContextService                 from '../../mcp/server/shared/services/RequestContextService.mjs';
+import KBRecorderService                     from '../../services/knowledge-base/KBRecorderService.mjs';
+import IngestionService                      from '../../services/knowledge-base/IngestionService.mjs';
+import logger                                from '../../mcp/server/knowledge-base/logger.mjs';
 import {
     diffTenantChunks,
     diffTenantExtractionIdentity,
@@ -16,12 +14,6 @@ import {
     formatReconciliationDetail,
     resolveOrphanVersionGap
 } from '../../services/knowledge-base/helpers/kbReconciliationEngine.mjs';
-
-/**
- * @summary Chroma `collection.get` page size for the batched per-tenant rows fetch.
- * @type {Number}
- */
-const ROWS_PAGE_SIZE = 2000;
 
 /**
  * @summary KB reconciliation daemon — config-invalidation drift detection.
@@ -55,13 +47,13 @@ const ROWS_PAGE_SIZE = 2000;
  * call.
  *
  * @class Neo.ai.daemons.KbReconciliationService
- * @extends Neo.core.Base
+ * @extends Neo.ai.daemons.BaseKbPollingDaemon
  * @singleton
  * @see ai/daemons/kb-reconciliation/daemon.mjs — the entry-point wrapper.
  * @see ai/services/knowledge-base/helpers/kbReconciliationEngine.mjs — the pure diff engine.
  * @see ai/daemons/kb-alerting/KbAlertingService.mjs — the sibling poll-loop daemon precedent.
  */
-class KbReconciliationService extends Base {
+class KbReconciliationService extends BaseKbPollingDaemon {
     static config = {
         /**
          * @member {String} className='Neo.ai.daemons.KbReconciliationService'
@@ -74,128 +66,54 @@ class KbReconciliationService extends Base {
          */
         singleton: true,
         /**
-         * Whether the poll loop is running.
-         * Plain singleton state; no reactive hooks are attached.
-         * @member {Boolean} isPolling=false
+         * @member {String} disabledLabel='Reconciliation'
          * @protected
          */
-        isPolling: false,
+        disabledLabel: 'Reconciliation',
         /**
-         * Active `setTimeout` handle for the next pulse; `null` when not scheduled.
-         * Plain singleton state; no reactive hooks are attached.
-         * @member {Object|null} pollHandle=null
+         * @member {String} enabledConfigKey='reconciliationEnabled'
          * @protected
          */
-        pollHandle: null,
+        enabledConfigKey: 'reconciliationEnabled',
         /**
-         * Interval between reconciliation pulses in milliseconds.
-         * Populated from `aiConfig.knowledgeBase.reconciliationIntervalMs` when the daemon starts.
-         * Plain singleton state; no reactive hooks are attached.
-         * @member {Number|null} pollIntervalMs=null
+         * @member {String} intervalConfigKey='reconciliationIntervalMs'
          * @protected
          */
-        pollIntervalMs: null
-    }
-
-    /**
-     * @summary Starts the reconciliation poll loop. Idempotent; a no-op while already polling.
-     *
-     * Exits early (without scheduling) when `aiConfig.knowledgeBase.reconciliationEnabled` is
-     * false — the daemon process then has nothing keeping the event loop alive and exits.
-     *
-     * @param {Object}  [options]
-     * @param {Number} [options.pollIntervalMs] Override the configured poll interval.
-     * @returns {Promise<void>}
-     */
-    async start({pollIntervalMs} = {}) {
-        if (this.isPolling) {
-            logger.debug('[KbReconciliationService] Already polling; start() is a no-op.');
-            return;
-        }
-
-        const kbConfig = this.getKbConfig();
-
-        if (!kbConfig.reconciliationEnabled) {
-            logger.info('[KbReconciliationService] Reconciliation disabled (aiConfig.knowledgeBase.reconciliationEnabled=false); not starting.');
-            return;
-        }
-
-        this.pollIntervalMs = pollIntervalMs ?? kbConfig.reconciliationIntervalMs;
-
-        await KBRecorderService.ready();
-
-        this.isPolling = true;
-        logger.info(`[KbReconciliationService] Starting KB reconciliation (interval: ${this.pollIntervalMs}ms)`);
-
-        this.scheduleNext()
-    }
-
-    /**
-     * @summary Stops the poll loop. Idempotent. Cancels any pending pulse so a clean
-     * SIGTERM under launchd/systemd does not leave a timer wedging the event loop.
-     * @returns {void}
-     */
-    stop() {
-        if (this.pollHandle) {
-            clearTimeout(this.pollHandle);
-            this.pollHandle = null
-        }
-        this.isPolling = false;
-        logger.info('[KbReconciliationService] Reconciliation stopped.')
-    }
-
-    /**
-     * @summary Schedules the next pulse. Called after each pulse settles so a single
-     * thrown error never breaks the loop.
-     * @returns {void}
-     * @protected
-     */
-    scheduleNext() {
-        if (!this.isPolling) return;
-
-        this.pollHandle = setTimeout(() => this.pulse().catch(err => {
-            logger.error('[KbReconciliationService] Pulse threw uncaught error:', err);
-            this.scheduleNext()
-        }), this.pollIntervalMs)
+        intervalConfigKey: 'reconciliationIntervalMs',
+        /**
+         * @member {String} startLabel='KB reconciliation'
+         * @protected
+         */
+        startLabel: 'KB reconciliation'
     }
 
     /**
      * @summary Executes one reconciliation pulse: enumerate tenants → per-tenant diff →
      * telemetry → opt-in tombstone.
      *
-     * Wrapped in try/catch/finally so a failed cycle is logged and `scheduleNext()` still
-     * fires — one bad cycle must not stop the daemon. Per-tenant work is additionally
-     * guarded inside {@link reconcileTenant} so one tenant's failure never aborts the rest.
+     * Per-tenant work is additionally guarded inside {@link reconcileTenant} so one tenant's
+     * failure never aborts the rest.
      *
      * @returns {Promise<void>}
      * @protected
      */
-    async pulse() {
-        try {
-            const kbConfig         = this.getKbConfig(),
-                  autoTombstone    = kbConfig.reconciliationAutoTombstone === true,
-                  orphanVersionGap = resolveOrphanVersionGap(kbConfig.reconciliationOrphanVersionGap),
-                  tenants          = await this.fetchTenants();
+    async runPulse() {
+        const kbConfig         = this.getKbConfig(),
+              autoTombstone    = kbConfig.reconciliationAutoTombstone === true,
+              orphanVersionGap = resolveOrphanVersionGap(kbConfig.reconciliationOrphanVersionGap),
+              tenants          = await this.fetchTenants();
 
-            if (tenants.length === 0) {
-                return // no tenants have ingestion telemetry yet → nothing to reconcile
-            }
-
-            const collection = await this.getCollection();
-
-            for (const tenant of tenants) {
-                await this.reconcileTenant({...tenant, collection, orphanVersionGap, autoTombstone})
-            }
-
-            logger.debug(`[KbReconciliationService] Pulse complete — ${tenants.length} tenant(s) reconciled (autoTombstone=${autoTombstone})`)
-        } catch (err) {
-            // A single-cycle failure must not stop the daemon — log and let `finally`
-            // reschedule. Catching here also keeps `pulse()` from rejecting, so the loop
-            // never double-schedules (the `finally` + `scheduleNext`'s own `.catch`).
-            logger.error('[KbReconciliationService] Pulse failed:', err)
-        } finally {
-            this.scheduleNext()
+        if (tenants.length === 0) {
+            return // no tenants have ingestion telemetry yet → nothing to reconcile
         }
+
+        const collection = await this.getCollection();
+
+        for (const tenant of tenants) {
+            await this.reconcileTenant({...tenant, collection, orphanVersionGap, autoTombstone})
+        }
+
+        logger.debug(`[KbReconciliationService] Pulse complete — ${tenants.length} tenant(s) reconciled (autoTombstone=${autoTombstone})`)
     }
 
     /**
@@ -255,52 +173,6 @@ class KbReconciliationService extends Base {
                 logger.error(`[KbReconciliationService] Reconciliation failed for tenant ${tenantId}: ${err.message}`)
             }
         })
-    }
-
-    /**
-     * @summary Test-stubbable seam over `aiConfig.knowledgeBase`.
-     *
-     * Reads the resolved AiConfig Provider subtree directly; missing subtree shape must fail
-     * loud instead of being converted into a disabled reconciliation daemon.
-     *
-     * @returns {Object}
-     * @protected
-     */
-    getKbConfig() {
-        return aiConfig.knowledgeBase
-    }
-
-    /**
-     * @summary Test-stubbable seam — enumerates the tenants to reconcile.
-     *
-     * The substrate-real tenant list is the distinct `tenantId` set of
-     * `KBRecorderService.getTenantIngestionRollup()` (all-time) — every tenant that has ever
-     * ingested. Deduped to one entry per tenant; the first-seen `repoSlug` is kept as the
-     * representative slug for that tenant's `reconcile` telemetry row.
-     *
-     * @returns {Promise<Array<{tenantId: String, repoSlug: String}>>}
-     * @protected
-     */
-    async fetchTenants() {
-        const rollup = KBRecorderService.getTenantIngestionRollup() || [],
-              seen   = new Map();
-
-        for (const row of rollup) {
-            if (row?.tenantId && !seen.has(row.tenantId)) {
-                seen.set(row.tenantId, row.repoSlug || 'neo')
-            }
-        }
-
-        return [...seen].map(([tenantId, repoSlug]) => ({tenantId, repoSlug}))
-    }
-
-    /**
-     * @summary Test-stubbable seam over `ChromaManager.getKnowledgeBaseCollection`.
-     * @returns {Promise<Object>} The Chroma `knowledge-base` collection.
-     * @protected
-     */
-    async getCollection() {
-        return ChromaManager.getKnowledgeBaseCollection()
     }
 
     /**
@@ -387,55 +259,14 @@ class KbReconciliationService extends Base {
     }
 
     /**
-     * @summary Test-stubbable seam — fetches all of a tenant's Chroma rows, batched.
-     *
-     * Mirrors the batched `collection.get({where: {tenantId}})` idiom of
-     * `IngestionService.getTenantRows`; kept local rather than calling that
-     * `@protected` method so reconciliation remains additive to ingestion internals.
-     *
-     * @param {Object} collection The Chroma `knowledge-base` collection.
-     * @param {String} tenantId
-     * @returns {Promise<Array<{id: String, metadata: Object}>>}
-     * @protected
-     */
-    async fetchTenantRows(collection, tenantId) {
-        const rows   = [];
-        let   offset = 0,
-              batch;
-
-        do {
-            batch = await collection.get({
-                include: ['metadatas'],
-                limit  : ROWS_PAGE_SIZE,
-                offset,
-                where  : {tenantId}
-            });
-
-            for (let i = 0; i < (batch.ids?.length || 0); i++) {
-                rows.push({id: batch.ids[i], metadata: batch.metadatas?.[i] || {}})
-            }
-
-            offset += ROWS_PAGE_SIZE
-        } while ((batch.ids?.length || 0) === ROWS_PAGE_SIZE);
-
-        return rows
-    }
-
-    /**
      * @summary Test-stubbable seam — tombstones the actionable orphan ids from Chroma.
      * @param {Object}        collection The Chroma `knowledge-base` collection.
      * @param {Array<String>} ids        Tenant-scoped actionable orphan chunk ids.
      * @returns {Promise<Number>} Count of ids deleted.
      * @protected
      */
-    async tombstoneOrphans(collection, ids) {
-        if (!Array.isArray(ids) || ids.length === 0) {
-            return 0
-        }
-
-        await collection.delete({ids});
-
-        return ids.length
+    tombstoneOrphans(collection, ids) {
+        return this.deleteCollectionIds(collection, ids)
     }
 
     /**
