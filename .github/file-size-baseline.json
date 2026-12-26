@@ -10,7 +10,7 @@
     "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 2430,
     "ai/services/github-workflow/PullRequestHistoryService.mjs": 1157,
     "ai/services/github-workflow/PullRequestService.mjs": 2487,
-    "ai/services/graph/providerReadinessHelper.mjs": 2485,
+    "ai/services/graph/providerReadinessHelper.mjs": 2253,
     "ai/services/knowledge-base/IngestionService.mjs": 1975,
     "ai/services/knowledge-base/VectorService.mjs": 1410,
     "ai/services/memory-core/GraphService.mjs": 1232,
