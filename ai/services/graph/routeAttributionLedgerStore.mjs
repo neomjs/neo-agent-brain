@@ -1,5 +1,4 @@
-import {appendFile, mkdir, readFile, stat, writeFile} from 'fs/promises';
-import path                                           from 'path';
+import {createJsonlLedgerStore, incrementLedgerCount, queryJsonlRecords} from '../shared/jsonlLedgerStore.mjs';
 
 /**
  * @module ai/services/graph/routeAttributionLedgerStore
@@ -17,6 +16,19 @@ import path                                           from 'path';
 
 const ROUTE_ATTRIBUTION_FILENAME = 'route-attribution.jsonl';
 
+// Self-bound (mirrors healEventLedgerStore) ONLY when the AiConfig-aware caller supplies retention leaves
+// — no helper-owned default. O(1) stat-gated auto-prune swallows errors (observability, never a gate), and
+// pruning rewrites atomically preserving file permission bits.
+const ledger = createJsonlLedgerStore({
+    allowFilenameOverride: true,
+    appendCaller         : 'appendRouteAttribution',
+    filename             : ROUTE_ATTRIBUTION_FILENAME,
+    getPathCaller        : 'getRouteAttributionLedgerFilePath',
+    pruneCaller          : 'pruneRouteAttributionLedger',
+    retentionLabel       : 'route-attribution retention',
+    stampAt              : true
+});
+
 /**
  * @summary The JSONL ledger path within a state directory. The append/read/prune I/O below is
  * record-shape-agnostic, so the optional `filename` generalizes it to a SIBLING ledger sharing the
@@ -28,12 +40,7 @@ const ROUTE_ATTRIBUTION_FILENAME = 'route-attribution.jsonl';
  * @param {String} [filename=ROUTE_ATTRIBUTION_FILENAME] Ledger leaf within `dir`.
  * @returns {String}
  */
-export function getRouteAttributionLedgerFilePath(dir, filename = ROUTE_ATTRIBUTION_FILENAME) {
-    if (typeof dir !== 'string' || dir.length === 0) {
-        throw new TypeError('getRouteAttributionLedgerFilePath: dir is required');
-    }
-    return path.join(dir, filename);
-}
+export const getRouteAttributionLedgerFilePath = ledger.getFilePath;
 
 /**
  * @summary Validates a route-attribution retention policy (the AiConfig ledger leaves) at the AiConfig-consuming
@@ -47,14 +54,7 @@ export function getRouteAttributionLedgerFilePath(dir, filename = ROUTE_ATTRIBUT
  * @returns {{maxEvents: Number, triggerBytes: Number}} The validated pair (spread straight into `appendRouteAttribution` options).
  * @throws {TypeError} when either value is not a finite, non-negative number.
  */
-export function validateRouteAttributionRetention(maxEvents, triggerBytes) {
-    for (const [name, value] of [['maxEvents', maxEvents], ['pruneTriggerBytes', triggerBytes]]) {
-        if (!Number.isFinite(value) || value < 0) {
-            throw new TypeError(`route-attribution retention: ${name} must be a finite, non-negative number (the AiConfig leaf), got ${value}`);
-        }
-    }
-    return {maxEvents, triggerBytes};
-}
+export const validateRouteAttributionRetention = ledger.validateRetention;
 
 /**
  * @summary Appends one route-attribution entry to the durable JSONL ledger (creating the dir if needed). Stamps
@@ -73,35 +73,7 @@ export function validateRouteAttributionRetention(maxEvents, triggerBytes) {
  * @returns {Promise<String>} The ledger file path written to.
  * @throws {TypeError} when `entry` is not an object or `dir` is missing/empty.
  */
-export async function appendRouteAttribution(entry, {dir, filename, now, triggerBytes, maxEvents} = {}) {
-    if (!entry || typeof entry !== 'object') {
-        throw new TypeError('appendRouteAttribution: entry object is required');
-    }
-    if (typeof dir !== 'string' || dir.length === 0) {
-        throw new TypeError('appendRouteAttribution: dir is required');
-    }
-
-    const stamped = {...entry, at: Number.isFinite(entry.at) ? entry.at : (Number.isFinite(now) ? now : null)};
-
-    await mkdir(dir, {recursive: true});
-    const filePath = getRouteAttributionLedgerFilePath(dir, filename);
-    await appendFile(filePath, `${JSON.stringify(stamped)}\n`, 'utf8');
-
-    // Self-bound (mirrors healEventLedgerStore) ONLY when the AiConfig-aware caller supplied the retention policy
-    // — no helper-owned default. An O(1) size stat-gate triggers an amortized prune only once the ledger crosses
-    // the byte threshold (not a full read every append). A stat/prune failure must never break synthesis (the
-    // ledger is observability, never a gate), so it is swallowed.
-    if (Number.isFinite(triggerBytes) && Number.isFinite(maxEvents)) {
-        try {
-            const {size} = await stat(filePath);
-            if (size > triggerBytes) await pruneRouteAttributionLedger({dir, filename, maxEvents});
-        } catch (error) {
-            // a partial/failed prune leaves the prior ledger intact; the next append re-tries the gate
-        }
-    }
-
-    return filePath;
-}
+export const appendRouteAttribution = ledger.append;
 
 /**
  * @summary Reads all route-attribution records (oldest → newest). A MISSING ledger (`ENOENT`) returns `[]`
@@ -115,35 +87,13 @@ export async function appendRouteAttribution(entry, {dir, filename, now, trigger
  * @returns {Promise<Object[]>} The parsed records in append order.
  * @throws when the ledger file exists but is unreadable at the FILE level (any non-`ENOENT` read error).
  */
-export async function readRouteAttributionLedger({dir, filename} = {}) {
-    let text;
-
-    try {
-        text = await readFile(getRouteAttributionLedgerFilePath(dir, filename), 'utf8');
-    } catch (error) {
-        if (error?.code === 'ENOENT') {
-            return []; // missing ledger → nothing recorded yet (not a degradation)
-        }
-        throw error; // unreadable/corrupt storage → surface so the evidence boundary degrades visibly
-    }
-
-    const records = [];
-    for (const line of text.split('\n')) {
-        if (!line) continue;
-        try {
-            records.push(JSON.parse(line));
-        } catch (error) {
-            // skip a corrupt line — a partial write must not break the whole evidence surface
-        }
-    }
-    return records;
-}
+export const readRouteAttributionLedger = ledger.read;
 
 /**
- * @summary Bounds the durable ledger to the newest `maxEvents` records (keep-most-recent), rewriting the file in
- * place. Pure keep-most-recent is correct because the ledger is append-only telemetry — no record's removal
- * changes a routing decision (the guard reads live graph state, never this ledger). A corrupt line is dropped on
- * rewrite (it was already unreadable). I/O at the edge only.
+ * @summary Bounds the durable ledger to the newest `maxEvents` records (keep-most-recent), rewriting the file
+ * atomically while preserving file permission bits. Pure keep-most-recent is correct because the ledger is
+ * append-only telemetry — no record's removal changes a routing decision (the guard reads live graph state,
+ * never this ledger). A corrupt line is dropped on rewrite (it was already unreadable). I/O at the edge only.
  * @param {Object} options
  * @param {String} options.dir The durable state directory.
  * @param {String} [options.filename] Ledger leaf within `dir` (defaults to the route-attribution ledger).
@@ -151,24 +101,7 @@ export async function readRouteAttributionLedger({dir, filename} = {}) {
  * @returns {Promise<{pruned: Number, retained: Number}>} Counts; `pruned: 0` when no prune was needed.
  * @throws {TypeError} when `dir` is missing/empty or `maxEvents` is not a finite, non-negative number.
  */
-export async function pruneRouteAttributionLedger({dir, filename, maxEvents} = {}) {
-    if (typeof dir !== 'string' || dir.length === 0) {
-        throw new TypeError('pruneRouteAttributionLedger: dir is required');
-    }
-    if (!Number.isFinite(maxEvents) || maxEvents < 0) {
-        throw new TypeError(`pruneRouteAttributionLedger: a finite, non-negative maxEvents is required (the AiConfig retention leaf), got ${maxEvents}`);
-    }
-
-    const records = await readRouteAttributionLedger({dir, filename});
-    if (records.length <= maxEvents) {
-        return {pruned: 0, retained: records.length};
-    }
-
-    const retained = records.slice(records.length - maxEvents); // append order is oldest→newest; keep the tail
-    await writeFile(getRouteAttributionLedgerFilePath(dir, filename), retained.map(record => JSON.stringify(record)).join('\n') + '\n', 'utf8');
-
-    return {pruned: records.length - retained.length, retained: retained.length};
-}
+export const pruneRouteAttributionLedger = ledger.prune;
 
 /**
  * @summary Folds a route-attribution stream into the queryable evidence surface the downstream disposition
@@ -190,14 +123,10 @@ export function summarizeRouteAttributionLedger(records = []) {
         if (!record || typeof record !== 'object') continue;
 
         for (const reason of Array.isArray(record.armingReasons) ? record.armingReasons : []) {
-            if (typeof reason === 'string' && reason.length > 0) {
-                byArmingReason[reason] = (byArmingReason[reason] ?? 0) + 1;
-            }
+            incrementLedgerCount(byArmingReason, reason);
         }
 
-        if (typeof record.blockedNodeId === 'string' && record.blockedNodeId.length > 0) {
-            blockedNodeCounts[record.blockedNodeId] = (blockedNodeCounts[record.blockedNodeId] ?? 0) + 1;
-        }
+        incrementLedgerCount(blockedNodeCounts, record.blockedNodeId);
 
         if (Number.isFinite(record.at) && (lastEventAt === null || record.at > lastEventAt)) {
             lastEventAt = record.at;
@@ -228,21 +157,11 @@ export function summarizeRouteAttributionLedger(records = []) {
  * @returns {Object[]} The matching records, newest-first.
  */
 export function queryRouteAttributionLedger(records = [], {sinceMs, untilMs, armingReasons, blockedNodeIds, limit} = {}) {
-    const rows      = Array.isArray(records) ? records : [],
-          reasonSet = Array.isArray(armingReasons)   && armingReasons.length   ? new Set(armingReasons)   : null,
-          nodeSet   = Array.isArray(blockedNodeIds)  && blockedNodeIds.length  ? new Set(blockedNodeIds)  : null;
-
-    const filtered = rows.filter(record => {
-        if (!record || typeof record !== 'object')                                             return false;
-        if (Number.isFinite(sinceMs) && !(Number.isFinite(record.at) && record.at >= sinceMs)) return false;
-        if (Number.isFinite(untilMs) && !(Number.isFinite(record.at) && record.at <= untilMs)) return false;
-        if (reasonSet && !(Array.isArray(record.armingReasons) && record.armingReasons.some(reason => reasonSet.has(reason)))) return false;
-        if (nodeSet   && !nodeSet.has(record.blockedNodeId)) return false;
-        return true;
+    return queryJsonlRecords(records, {
+        arrayIntersects: {armingReasons},
+        fieldIn        : {blockedNodeId: blockedNodeIds},
+        limit,
+        sinceMs,
+        untilMs
     });
-
-    // Newest-first by `at`; untimed records (-Infinity) sink to the end (Array.sort is stable in V8).
-    filtered.sort((a, b) => (Number.isFinite(b.at) ? b.at : -Infinity) - (Number.isFinite(a.at) ? a.at : -Infinity));
-
-    return Number.isFinite(limit) && limit >= 0 ? filtered.slice(0, limit) : filtered;
 }

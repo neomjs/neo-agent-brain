@@ -1,7 +1,8 @@
 import fs   from 'fs/promises';
 import path from 'path';
 
-import {getWallClockMs} from './remRunStateStore.mjs';
+import {getWallClockMs}                                                                                                        from './remRunStateStore.mjs';
+import {appendJsonlLine, createPerRunJsonlStore, listJsonlDirectoryFiles, listJsonlDirectoryNames, readLatestValidJsonlRecord} from '../../shared/jsonlLedgerStore.mjs';
 
 export const RECOVERY_CLASSES = Object.freeze([
     'ambiguous',
@@ -50,19 +51,24 @@ export const RECOVERY_TARGET_IDENTITY_KINDS = Object.freeze([
     'supervised-task'
 ]);
 
+// An unresolved effect is not audit history yet: it is a live, fail-safe dispatch interlock.
+// Count only ordinary/settled files against the audit retention window. A terminal append to
+// the same JSONL omits the retention class and automatically makes the artifact prunable again.
+const perRunStore = createPerRunJsonlStore({
+    getFileNameCaller: 'getRecoveryRunStateFileName',
+    getSortTime      : getEntrySortTime,
+    idParamName      : 'recoveryRunId',
+    isRetainedExempt : async ({filePath}) =>
+        (await readLatestValidJsonlRecord(filePath))?.details?.retentionClass === ACTIVE_RECOVERY_RUN_RETENTION_CLASS
+});
+
 /**
  * @summary Builds the gitignored file name used for one recovery-run state artifact.
  *
  * @param {String} recoveryRunId Stable recovery run id.
  * @returns {String} JSONL file name.
  */
-export function getRecoveryRunStateFileName(recoveryRunId) {
-    if (typeof recoveryRunId !== 'string' || recoveryRunId.length === 0) {
-        throw new TypeError('getRecoveryRunStateFileName: recoveryRunId is required');
-    }
-
-    return `${recoveryRunId.replace(/[^a-zA-Z0-9_.-]/g, '_')}.jsonl`;
-}
+export const getRecoveryRunStateFileName = perRunStore.getFileName;
 
 /**
  * @summary Builds the stable graph id for the latest recovery-run proof node.
@@ -126,10 +132,7 @@ export function getRecoveryReobserveGraphNodeId(recoveryRunId, requestedAt) {
  */
 export function createRecoveryTargetIdentity({kind, id} = {}) {
     validateEnum(kind, RECOVERY_TARGET_IDENTITY_KINDS, 'kind', 'createRecoveryTargetIdentity');
-
-    if (typeof id !== 'string' || id.length === 0) {
-        throw new TypeError('createRecoveryTargetIdentity: id is required');
-    }
+    validateStringId(id, 'id', 'createRecoveryTargetIdentity');
 
     return {kind, id};
 }
@@ -158,9 +161,7 @@ export function createRecoveryDiagnosisEvent({
     source = 'diagnostics',
     details = {}
 } = {}) {
-    if (typeof diagnosisId !== 'string' || diagnosisId.length === 0) {
-        throw new TypeError('createRecoveryDiagnosisEvent: diagnosisId is required');
-    }
+    validateStringId(diagnosisId, 'diagnosisId', 'createRecoveryDiagnosisEvent');
     validateEnum(recoveryClass, RECOVERY_CLASSES, 'recoveryClass', 'createRecoveryDiagnosisEvent');
     validateConfidence(confidence, 'createRecoveryDiagnosisEvent');
     validateTimestamp(observedAt, 'observedAt', 'createRecoveryDiagnosisEvent');
@@ -201,16 +202,11 @@ export function createRecoveryReobserveRequest({
     healthyObservationThreshold = 1,
     reason = 'cooldown-expired'
 } = {}) {
-    if (typeof recoveryRunId !== 'string' || recoveryRunId.length === 0) {
-        throw new TypeError('createRecoveryReobserveRequest: recoveryRunId is required');
-    }
+    validateStringId(recoveryRunId, 'recoveryRunId', 'createRecoveryReobserveRequest');
     validateDiagnosisEvent(diagnosisEvent, 'createRecoveryReobserveRequest');
     validateTimestamp(requestedAt, 'requestedAt', 'createRecoveryReobserveRequest');
     validateNonNegativeNumber(cooldownMs, 'cooldownMs', 'createRecoveryReobserveRequest');
-
-    if (!Number.isInteger(healthyObservationThreshold) || healthyObservationThreshold < 1) {
-        throw new TypeError('createRecoveryReobserveRequest: healthyObservationThreshold must be a positive integer');
-    }
+    validatePositiveInteger(healthyObservationThreshold, 'healthyObservationThreshold', 'createRecoveryReobserveRequest');
 
     return {
         schemaVersion        : 1,
@@ -257,19 +253,14 @@ export function createRecoveryRunStateEntry({
     reobserveRequest = null,
     details = {}
 } = {}) {
-    if (typeof recoveryRunId !== 'string' || recoveryRunId.length === 0) {
-        throw new TypeError('createRecoveryRunStateEntry: recoveryRunId is required');
-    }
+    validateStringId(recoveryRunId, 'recoveryRunId', 'createRecoveryRunStateEntry');
     validateDiagnosisEvent(diagnosisEvent, 'createRecoveryRunStateEntry');
     validateEnum(rung, RECOVERY_RUN_RUNG_IDS, 'rung', 'createRecoveryRunStateEntry');
     validateEnum(status, RECOVERY_RUN_STATUSES, 'status', 'createRecoveryRunStateEntry');
     validateTimestamp(startedAt, 'startedAt', 'createRecoveryRunStateEntry');
     validateTimestamp(updatedAt, 'updatedAt', 'createRecoveryRunStateEntry');
     validateObject(details, 'details', 'createRecoveryRunStateEntry');
-
-    if (!Number.isInteger(attempt) || attempt < 1) {
-        throw new TypeError('createRecoveryRunStateEntry: attempt must be a positive integer');
-    }
+    validatePositiveInteger(attempt, 'attempt', 'createRecoveryRunStateEntry');
     if (completedAt !== null) {
         validateTimestamp(completedAt, 'completedAt', 'createRecoveryRunStateEntry');
     }
@@ -452,48 +443,7 @@ export function selectRecoveryRunGraphRecords(records, {
  * @param {Number} options.retentionLimit Maximum artifacts to retain.
  * @returns {Promise<Number>} Count of artifacts removed.
  */
-export async function pruneRecoveryRunStates({dir, retentionLimit} = {}) {
-    if (!dir || !Number.isFinite(retentionLimit) || retentionLimit <= 0) {
-        return 0;
-    }
-
-    let names;
-    try {
-        names = await fs.readdir(dir);
-    } catch (e) {
-        if (e?.code === 'ENOENT') return 0;
-        throw e;
-    }
-
-    const jsonlNames = names.filter(name => name.endsWith('.jsonl'));
-    if (jsonlNames.length <= retentionLimit) {
-        return 0;
-    }
-
-    const files = await Promise.all(jsonlNames.map(async name => {
-        const filePath            = path.join(dir, name);
-        const [stat, latestEntry] = await Promise.all([
-            fs.stat(filePath),
-            readLatestValidRecoveryRunState(filePath)
-        ]);
-
-        return {filePath, mtimeMs: stat.mtimeMs, latestEntry};
-    }));
-
-    // An unresolved effect is not audit history yet: it is a live, fail-safe dispatch interlock.
-    // Count only ordinary/settled files against the audit retention window. A terminal append to
-    // the same JSONL omits the retention class and automatically makes the artifact prunable again.
-    const ordinaryFiles = files.filter(file =>
-              file.latestEntry?.details?.retentionClass !== ACTIVE_RECOVERY_RUN_RETENTION_CLASS
-          ),
-          toRemove = ordinaryFiles
-        .sort((a, b) => b.mtimeMs - a.mtimeMs)
-        .slice(retentionLimit);
-
-    await Promise.all(toRemove.map(file => fs.rm(file.filePath, {force: true})));
-
-    return toRemove.length;
-}
+export const pruneRecoveryRunStates = perRunStore.prune;
 
 /**
  * @summary Appends one recovery-run ledger entry and applies optional write-side retention.
@@ -512,52 +462,23 @@ export async function pruneRecoveryRunStates({dir, retentionLimit} = {}) {
  * stamped `heldAtWrite: false`; non-dispatched records refuse instead.
  * @returns {Promise<String>} Written file path.
  */
-export async function appendRecoveryRunState(entry, {
-    dir,
-    graphPublicationSummary = null,
-    graphService            = null,
-    onGraphPublicationError = null,
-    retentionLimit,
-    writeLog                = null,
-    isAuthorityHeld         = null,
-    preserveOnAuthorityLoss = false
-} = {}) {
+export async function appendRecoveryRunState(entry, options = {}) {
+    const {dir, graphPublicationSummary = null, graphService = null, onGraphPublicationError = null} = options,
+          {retentionLimit, writeLog = null, isAuthorityHeld = null, preserveOnAuthorityLoss = false} = options;
     if (!dir) {
         throw new TypeError('appendRecoveryRunState: dir is required');
     }
-    if (!entry || typeof entry.recoveryRunId !== 'string' || entry.recoveryRunId.length === 0) {
-        throw new TypeError('appendRecoveryRunState: entry.recoveryRunId is required');
-    }
+    validateStringId(entry?.recoveryRunId, 'entry.recoveryRunId', 'appendRecoveryRunState');
 
-    await fs.mkdir(dir, {recursive: true});
-
-    const filePath = path.join(dir, getRecoveryRunStateFileName(entry.recoveryRunId));
-
-    // SAMPLED HERE, with no await between the sample and the write. `mkdir` above is awaited, so a
-    // caller that verified authority before calling has already yielded — and the store is the only
-    // place a check can sit adjacent to this append, for the same reason the overlay writer checks
-    // its own commit.
-    //
-    // Sampled and STAMPED rather than only gating, because the record must stay truthful in both
-    // directions. A recovery-run entry is owner-authoritative — it reads as "the current holder did
-    // this" — so one written after a takeover has to say so on its own face, not merely be absent
-    // or present.
-    const heldAtWrite = typeof isAuthorityHeld === 'function' ? isAuthorityHeld() === true : null;
-
-    // A displaced holder must not attribute an action nobody took. `preserveOnAuthorityLoss` is the
-    // caller's assertion that an effect genuinely dispatched, and erasing that is strictly worse
-    // than recording it late: the alternative is a restart that may have landed leaving no trace.
-    if (heldAtWrite === false && !preserveOnAuthorityLoss) {
-        const error = new Error('Authority moved before the recovery-run append; refusing.');
-
-        error.reason = 'runtime-authority-lost';
-
-        throw error;
-    }
-
-    const stamped = heldAtWrite === null ? entry : {...entry, heldAtWrite};
-
-    await fs.appendFile(filePath, `${JSON.stringify(stamped)}\n`, 'utf8');
+    // `appendJsonlLine` samples `isAuthorityHeld` AFTER `mkdir` yields with no await before
+    // `appendFile`, and stamps rather than only gating so the record stays truthful in both
+    // directions. A displaced holder must not attribute an action nobody took, while
+    // `preserveOnAuthorityLoss` preserves a genuinely dispatched effect stamped `heldAtWrite: false`.
+    const {filePath, record: stamped} = await appendJsonlLine(dir, getRecoveryRunStateFileName(entry.recoveryRunId), entry, {
+        isAuthorityHeld,
+        preserveOnAuthorityLoss,
+        refusalMessage: 'Authority moved before the recovery-run append; refusing.'
+    });
 
     if (graphService) {
         // Source and projection are ONE accepted operation. Publish the exact record that reached
@@ -587,41 +508,7 @@ export async function appendRecoveryRunState(entry, {
  * @param {Number} options.limit Maximum entries to return.
  * @returns {Promise<Object[]>} Most recent state entries, newest first.
  */
-export async function readRecentRecoveryRunStates({dir, limit} = {}) {
-    if (!dir || !Number.isFinite(limit) || limit <= 0) {
-        return [];
-    }
-
-    let names;
-    try {
-        names = await fs.readdir(dir);
-    } catch (e) {
-        if (e?.code === 'ENOENT') return [];
-        throw e;
-    }
-
-    const files = await Promise.all(names
-        .filter(name => name.endsWith('.jsonl'))
-        .map(async name => {
-            const filePath = path.join(dir, name);
-            const stat     = await fs.stat(filePath);
-            return {filePath, mtimeMs: stat.mtimeMs};
-        }));
-
-    const entries = [];
-
-    for (const file of files.sort((a, b) => b.mtimeMs - a.mtimeMs)) {
-        if (entries.length >= limit) break;
-
-        const entry = await readLatestValidRecoveryRunState(file.filePath);
-
-        if (entry) entries.push(entry);
-    }
-
-    return entries
-        .sort((a, b) => getEntrySortTime(b) - getEntrySortTime(a))
-        .slice(0, limit);
-}
+export const readRecentRecoveryRunStates = perRunStore.readRecent;
 
 /**
  * @summary Reads recent recovery-run states together with retained-artifact completeness.
@@ -643,68 +530,28 @@ export async function readRecentRecoveryRunStates({dir, limit} = {}) {
  * is retention-exempt and therefore never limited by the ordinary recency cap.
  */
 export async function readRecentRecoveryRunStatesWithCompleteness({dir, limit} = {}) {
-    const result = (entries, {
-        activeEntries           = [],
-        artifactCount           = 0,
-        incompleteArtifactCount = 0,
-        reasonCodes             = []
-    } = {}) => ({
+    const buildResult = (entries, activeEntries, artifactCount, reasonCodes) => ({
         entries,
         activeEntries,
         completeness: {
             artifactCount,
-            incompleteArtifactCount,
-            reasonCodes: [...new Set(reasonCodes)].sort(),
-            status     : incompleteArtifactCount > 0 ? 'incomplete' : 'complete'
+            incompleteArtifactCount: reasonCodes.length,
+            reasonCodes            : [...new Set(reasonCodes)].sort(),
+            status                 : reasonCodes.length > 0 ? 'incomplete' : 'complete'
         }
     });
 
     if (!dir || !Number.isFinite(limit) || limit <= 0) {
-        return result([], {
-            incompleteArtifactCount: 1,
-            reasonCodes            : ['read-request-invalid']
-        });
+        return buildResult([], [], 0, ['read-request-invalid']);
     }
 
-    let names;
-    try {
-        names = await fs.readdir(dir);
-    } catch (error) {
-        if (error?.code === 'ENOENT') return result([]);
-        throw error;
-    }
+    const files         = await listJsonlDirectoryFiles(dir),
+          artifacts     = await Promise.all(files.map(file => readRecoveryRunArtifactWithCompleteness(file.filePath))),
+          allEntries    = artifacts.map(artifact => artifact.entry).filter(Boolean).sort((a, b) => getEntrySortTime(b) - getEntrySortTime(a)),
+          activeEntries = allEntries.filter(entry => entry?.details?.retentionClass === ACTIVE_RECOVERY_RUN_RETENTION_CLASS),
+          reasonCodes   = artifacts.filter(artifact => artifact.reason).map(artifact => artifact.reason);
 
-    const files = await Promise.all(names
-        .filter(name => name.endsWith('.jsonl'))
-        .map(async name => {
-            const filePath = path.join(dir, name),
-                  stat     = await fs.stat(filePath);
-
-            return {filePath, mtimeMs: stat.mtimeMs};
-        }));
-
-    const artifacts = [];
-
-    for (const file of files.sort((a, b) => b.mtimeMs - a.mtimeMs)) {
-        artifacts.push(await readRecoveryRunArtifactWithCompleteness(file.filePath));
-    }
-
-    const allEntries = artifacts
-        .map(artifact => artifact.entry)
-        .filter(Boolean)
-        .sort((a, b) => getEntrySortTime(b) - getEntrySortTime(a)),
-        entries = allEntries.slice(0, limit),
-        activeEntries = allEntries.filter(entry =>
-            entry?.details?.retentionClass === ACTIVE_RECOVERY_RUN_RETENTION_CLASS
-        ),
-        reasonCodes = artifacts.filter(artifact => artifact.reason).map(artifact => artifact.reason);
-
-    return result(entries, {
-        activeEntries,
-        artifactCount          : artifacts.length,
-        incompleteArtifactCount: reasonCodes.length,
-        reasonCodes
-    });
+    return buildResult(allEntries.slice(0, limit), activeEntries, artifacts.length, reasonCodes);
 }
 
 /**
@@ -727,55 +574,12 @@ export async function readActiveRecoveryRunStates({
         return [];
     }
 
-    let names;
-    try {
-        names = await fs.readdir(dir);
-    } catch (error) {
-        if (error?.code === 'ENOENT') return [];
-        throw error;
-    }
-
-    const entries = await Promise.all(names
-        .filter(name => name.endsWith('.jsonl'))
-        .map(name => readLatestValidRecoveryRunState(path.join(dir, name))));
+    const names   = await listJsonlDirectoryNames(dir),
+          entries = await Promise.all(names.map(name => readLatestValidJsonlRecord(path.join(dir, name))));
 
     return entries
         .filter(entry => entry?.details?.retentionClass === retentionClass)
         .sort((left, right) => getEntrySortTime(right) - getEntrySortTime(left));
-}
-
-/**
- * @summary Reads the newest valid JSONL row, falling back across a torn final append.
- * @param {String} filePath Recovery-run JSONL path.
- * @returns {Promise<Object|null>} Latest valid object row, or null.
- * @private
- */
-async function readLatestValidRecoveryRunState(filePath) {
-    let text;
-    try {
-        text = await fs.readFile(filePath, 'utf8');
-    } catch (error) {
-        if (error?.code === 'ENOENT') return null;
-        throw error;
-    }
-
-    const lines = text.split('\n');
-
-    for (let index = lines.length - 1; index >= 0; index--) {
-        const line = lines[index].trim();
-
-        if (!line) continue;
-
-        try {
-            const entry = JSON.parse(line);
-
-            if (entry && typeof entry === 'object' && !Array.isArray(entry)) return entry;
-        } catch (error) {
-            // A torn final append cannot erase the preceding durable interlock.
-        }
-    }
-
-    return null;
 }
 
 /**
@@ -923,38 +727,26 @@ async function publishRecoveryRunStateToGraphWithSurface(entry, {
     onGraphPublicationError,
     writeLog
 }) {
-    incrementGraphPublicationSummary(graphPublicationSummary, 'attempted', 1);
+    if (graphPublicationSummary) {
+        graphPublicationSummary.attempted = (graphPublicationSummary.attempted || 0) + 1;
+    }
 
     try {
         const publication = await publishRecoveryRunStateToGraph(entry, {graphService});
-        incrementGraphPublicationSummary(graphPublicationSummary, 'published', publication.publishedCount);
+
+        if (graphPublicationSummary) {
+            graphPublicationSummary.published = (graphPublicationSummary.published || 0) + publication.publishedCount;
+        }
     } catch (error) {
-        incrementGraphPublicationSummary(graphPublicationSummary, 'failed', 1);
-        recordGraphPublicationError(graphPublicationSummary, entry, error);
+        if (graphPublicationSummary) {
+            graphPublicationSummary.failed = (graphPublicationSummary.failed || 0) + 1;
+            graphPublicationSummary.errors ??= [];
+            graphPublicationSummary.errors.push({recoveryRunId: entry.recoveryRunId, message: error.message});
+        }
 
         onGraphPublicationError?.({entry, error});
         writeLog?.(`[RecoveryRunStateStore] Graph publication failed for ${entry.recoveryRunId}: ${error.message}`);
     }
-}
-
-function incrementGraphPublicationSummary(summary, key, amount) {
-    if (!summary) {
-        return;
-    }
-
-    summary[key] = (summary[key] || 0) + amount;
-}
-
-function recordGraphPublicationError(summary, entry, error) {
-    if (!summary) {
-        return;
-    }
-
-    summary.errors ??= [];
-    summary.errors.push({
-        recoveryRunId: entry.recoveryRunId,
-        message      : error.message
-    });
 }
 
 function validateArray(value, name, callerName) {
@@ -1025,9 +817,7 @@ function validateRecoveryRunStateEntry(value, callerName) {
     validateTimestamp(value.updatedAt, 'updatedAt', callerName);
     validateObject(value.details, 'details', callerName);
 
-    if (!Number.isInteger(value.attempt) || value.attempt < 1) {
-        throw new TypeError(`${callerName}: attempt must be a positive integer`);
-    }
+    validatePositiveInteger(value.attempt, 'attempt', callerName);
     if (value.completedAt !== null) {
         validateTimestamp(value.completedAt, 'completedAt', callerName);
     }
@@ -1039,6 +829,12 @@ function validateRecoveryRunStateEntry(value, callerName) {
     }
     if (value.reobserveRequest !== null) {
         validateReobserveRequest(value.reobserveRequest, value.recoveryRunId, callerName);
+    }
+}
+
+function validatePositiveInteger(value, name, callerName) {
+    if (!Number.isInteger(value) || value < 1) {
+        throw new TypeError(`${callerName}: ${name} must be a positive integer`);
     }
 }
 

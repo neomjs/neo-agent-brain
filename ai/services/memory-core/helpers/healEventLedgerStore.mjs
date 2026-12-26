@@ -1,6 +1,4 @@
-import {appendFile, mkdir, readFile, stat} from 'fs/promises';
-import path                                from 'path';
-import {writeFileAtomic}                   from '../../shared/atomicFileWrite.mjs';
+import {createJsonlLedgerStore, incrementLedgerCount, queryJsonlRecords} from '../../shared/jsonlLedgerStore.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/healEventLedgerStore
@@ -50,17 +48,28 @@ export const HEAL_LEDGER_FROZEN_TRANSITIONS = Object.freeze({FREEZE: 'freeze', U
  * auto-prune is simply inert (a forgotten policy is visibly unbounded growth, never a silent helper magic number).
  */
 
+// The caller's entry check cannot bind an append: directory setup yields. `createJsonlLedgerStore`
+// samples `isAuthorityHeld` at the store boundary with no await before `appendFile`, so a
+// record-only predecessor cannot write an unqualified `status: recorded` row after its successor
+// has taken authority. Self-bounding (mirrors acceptedLossAuditStore) fires ONLY when the
+// AiConfig-aware caller supplies retention leaves — no helper-owned default — and swallows
+// stat/prune errors because the ledger is observability, never a gate.
+const ledger = createJsonlLedgerStore({
+    appendCaller           : 'appendHealEvent',
+    authorityRefusalMessage: 'Authority moved before the heal-event append; refusing.',
+    filename               : HEAL_LEDGER_FILENAME,
+    getPathCaller          : 'getHealLedgerFilePath',
+    pruneCaller            : 'pruneHealLedger',
+    retentionLabel         : 'heal-ledger retention',
+    stampAt                : true
+});
+
 /**
  * @summary The JSONL ledger path within a state directory.
  * @param {String} dir
  * @returns {String}
  */
-export function getHealLedgerFilePath(dir) {
-    if (typeof dir !== 'string' || dir.length === 0) {
-        throw new TypeError('getHealLedgerFilePath: dir is required');
-    }
-    return path.join(dir, HEAL_LEDGER_FILENAME);
-}
+export const getHealLedgerFilePath = ledger.getFilePath;
 
 /**
  * @summary Validates a heal-ledger retention policy (the AiConfig `recoveryActuator.healLedger` leaves) at the
@@ -74,14 +83,7 @@ export function getHealLedgerFilePath(dir) {
  * @returns {{maxEvents: Number, triggerBytes: Number}} The validated pair (spread straight into `appendHealEvent` options).
  * @throws {TypeError} when either value is not a finite, non-negative number.
  */
-export function validateHealLedgerRetention(maxEvents, triggerBytes) {
-    for (const [name, value] of [['maxEvents', maxEvents], ['pruneTriggerBytes', triggerBytes]]) {
-        if (!Number.isFinite(value) || value < 0) {
-            throw new TypeError(`heal-ledger retention: ${name} must be a finite, non-negative number (the AiConfig leaf), got ${value}`);
-        }
-    }
-    return {maxEvents, triggerBytes};
-}
+export const validateHealLedgerRetention = ledger.validateRetention;
 
 /**
  * @summary Appends one heal-event entry to the durable JSONL ledger (creating the dir if needed). Stamps
@@ -103,57 +105,7 @@ export function validateHealLedgerRetention(maxEvents, triggerBytes) {
  * @throws {TypeError} when `entry` is not an object or `dir` is missing/empty.
  * @throws {Error} with `reason: 'runtime-authority-lost'` when a supplied oracle reports takeover.
  */
-export async function appendHealEvent(entry, {
-    dir,
-    now,
-    triggerBytes,
-    maxEvents,
-    isAuthorityHeld = null
-} = {}) {
-    if (!entry || typeof entry !== 'object') {
-        throw new TypeError('appendHealEvent: entry object is required');
-    }
-    if (typeof dir !== 'string' || dir.length === 0) {
-        throw new TypeError('appendHealEvent: dir is required');
-    }
-
-    const timed = {...entry, at: Number.isFinite(entry.at) ? entry.at : (Number.isFinite(now) ? now : null)};
-
-    await mkdir(dir, {recursive: true});
-    const filePath = getHealLedgerFilePath(dir);
-
-    // The caller's entry check cannot bind this write: directory setup above yielded. Sample at the
-    // store boundary, with no await before `appendFile`, so a record-only predecessor cannot write
-    // an unqualified `status: recorded` row after its successor has taken authority.
-    const heldAtWrite = typeof isAuthorityHeld === 'function' ? isAuthorityHeld() === true : null;
-
-    if (heldAtWrite === false) {
-        const error = new Error('Authority moved before the heal-event append; refusing.');
-
-        error.reason = 'runtime-authority-lost';
-
-        throw error;
-    }
-
-    const stamped = heldAtWrite === null ? timed : {...timed, heldAtWrite};
-
-    await appendFile(filePath, `${JSON.stringify(stamped)}\n`, 'utf8');
-
-    // Self-bound (mirrors acceptedLossAuditStore) ONLY when the AiConfig-aware caller supplied the retention
-    // policy — no helper-owned default. An O(1) size stat-gate triggers an amortized prune only once
-    // the ledger crosses the byte threshold (not a full read every append). A stat/prune failure must never break
-    // the heal path (the ledger is observability, never a gate), so it is swallowed.
-    if (Number.isFinite(triggerBytes) && Number.isFinite(maxEvents)) {
-        try {
-            const {size} = await stat(filePath);
-            if (size > triggerBytes) await pruneHealLedger({dir, maxEvents});
-        } catch (error) {
-            // a partial/failed prune leaves the prior ledger intact; the next append re-tries the gate
-        }
-    }
-
-    return filePath;
-}
+export const appendHealEvent = ledger.append;
 
 /**
  * @summary Reads all heal-event entries (oldest → newest). A MISSING ledger (`ENOENT`) returns `[]` (nothing
@@ -166,29 +118,7 @@ export async function appendHealEvent(entry, {
  * @returns {Promise<Object[]>} The parsed events in append order.
  * @throws when the ledger file exists but is unreadable at the FILE level (any non-`ENOENT` read error).
  */
-export async function readHealLedger({dir} = {}) {
-    let text;
-
-    try {
-        text = await readFile(getHealLedgerFilePath(dir), 'utf8');
-    } catch (error) {
-        if (error?.code === 'ENOENT') {
-            return []; // missing ledger → nothing recorded yet (not a degradation)
-        }
-        throw error; // unreadable/corrupt storage → surface so the observability boundary degrades visibly
-    }
-
-    const events = [];
-    for (const line of text.split('\n')) {
-        if (!line) continue;
-        try {
-            events.push(JSON.parse(line));
-        } catch (error) {
-            // skip a corrupt line — a partial write must not break the whole status surface
-        }
-    }
-    return events;
-}
+export const readHealLedger = ledger.read;
 
 /**
  * @summary Bounds the durable ledger to the newest `maxEvents` entries (keep-most-recent), replacing the file
@@ -203,25 +133,7 @@ export async function readHealLedger({dir} = {}) {
  * @returns {Promise<{pruned: Number, retained: Number}>} Counts; `pruned: 0` when no prune was needed.
  * @throws {TypeError} when `dir` is missing/empty or `maxEvents` is not a finite, non-negative number.
  */
-export async function pruneHealLedger({dir, maxEvents} = {}) {
-    if (typeof dir !== 'string' || dir.length === 0) {
-        throw new TypeError('pruneHealLedger: dir is required');
-    }
-    if (!Number.isFinite(maxEvents) || maxEvents < 0) {
-        throw new TypeError(`pruneHealLedger: a finite, non-negative maxEvents is required (the AiConfig retention leaf), got ${maxEvents}`);
-    }
-
-    const events = await readHealLedger({dir});
-    if (events.length <= maxEvents) {
-        return {pruned: 0, retained: events.length};
-    }
-
-    const retained = events.slice(events.length - maxEvents); // append order is oldest→newest; keep the tail
-
-    await writeFileAtomic(getHealLedgerFilePath(dir), retained.map(event => JSON.stringify(event)).join('\n') + '\n', {preserveMode: true});
-
-    return {pruned: events.length - retained.length, retained: retained.length};
-}
+export const pruneHealLedger = ledger.prune;
 
 /**
  * @summary Projects heal-event ledger entries into the anti-thrash `recentRuns` shape `dispatchHeal`'s
@@ -265,8 +177,8 @@ export function summarizeHealLedger(events = []) {
         const status = typeof event.status === 'string' ? event.status : 'unknown',
               type   = typeof event.type   === 'string' ? event.type   : 'unknown';
 
-        byStatus[status] = (byStatus[status] ?? 0) + 1;
-        byType[type]     = (byType[type] ?? 0) + 1;
+        incrementLedgerCount(byStatus, status, true);
+        incrementLedgerCount(byType, type, true);
 
         if (typeof event.collection === 'string' && event.collection.length > 0) {
             if (type === HEAL_LEDGER_FROZEN_TRANSITIONS.FREEZE) {
@@ -306,25 +218,12 @@ export function summarizeHealLedger(events = []) {
  * @returns {Object[]} The matching events, newest-first.
  */
 export function queryHealLedger(events = [], {sinceMs, untilMs, types, collections, statuses, limit} = {}) {
-    const rows      = Array.isArray(events) ? events : [],
-          typeSet   = Array.isArray(types)       && types.length       ? new Set(types)       : null,
-          collSet   = Array.isArray(collections) && collections.length ? new Set(collections) : null,
-          statusSet = Array.isArray(statuses)    && statuses.length    ? new Set(statuses)    : null;
-
-    const filtered = rows.filter(event => {
-        if (!event || typeof event !== 'object')                                            return false;
-        if (Number.isFinite(sinceMs) && !(Number.isFinite(event.at) && event.at >= sinceMs)) return false;
-        if (Number.isFinite(untilMs) && !(Number.isFinite(event.at) && event.at <= untilMs)) return false;
-        if (typeSet   && !typeSet.has(event.type))         return false;
-        if (collSet   && !collSet.has(event.collection))   return false;
-        if (statusSet && !statusSet.has(event.status))     return false;
-        return true;
+    return queryJsonlRecords(events, {
+        fieldIn: {collection: collections, status: statuses, type: types},
+        limit,
+        sinceMs,
+        untilMs
     });
-
-    // Newest-first by `at`; untimed events (-Infinity) sink to the end (Array.sort is stable in V8).
-    filtered.sort((a, b) => (Number.isFinite(b.at) ? b.at : -Infinity) - (Number.isFinite(a.at) ? a.at : -Infinity));
-
-    return Number.isFinite(limit) && limit >= 0 ? filtered.slice(0, limit) : filtered;
 }
 
 /**
@@ -360,9 +259,9 @@ export const DEFAULT_THAW_BOUNDS = Object.freeze({baseThawQuietMs: 1800000, tier
  */
 export function foldFutilityFreezeState(events = [], {now, bounds = DEFAULT_THAW_BOUNDS} = {}) {
     const {baseThawQuietMs, tierMultiplier, maxThawQuietMs} = {...DEFAULT_THAW_BOUNDS, ...(bounds ?? {})},
-          rows                              = Array.isArray(events) ? events : [],
-          active                            = new Map(),
-          tiers                             = {};
+          rows                                              = Array.isArray(events) ? events : [],
+          active                                            = new Map(),
+          tiers                                             = {};
 
     for (const event of rows) {
         if (!event || typeof event !== 'object') continue;

@@ -1,6 +1,5 @@
-import {appendFile, mkdir, readFile, rename, stat, writeFile} from 'fs/promises';
-import {writeFileAtomic}                                      from '../../shared/atomicFileWrite.mjs';
-import path                                                   from 'path';
+import path                                                            from 'path';
+import {createJsonlLedgerStore, readJsonStateFile, writeJsonStateFile} from '../../shared/jsonlLedgerStore.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/acceptedLossAuditStore
@@ -41,14 +40,22 @@ const MAX_AUTO_ACCEPTED_LOSS_EVENTS = 2000;
  */
 const AUTO_ACCEPTED_LOSS_PRUNE_TRIGGER_BYTES = 2 * 1024 * 1024;
 
+// Self-bound: an O(1) size stat-gate triggers an atomic keep-most-recent prune once the log crosses
+// `triggerBytes`. Stat/prune failures are swallowed — telemetry, never a gate. Module-local constants
+// remain owned here and supplied explicitly at each call site.
+const ledger = createJsonlLedgerStore({
+    allowNonPositiveNoOp: true,
+    appendCaller        : 'appendAutoAcceptedLoss',
+    filename            : AUDIT_FILE_NAME,
+    pruneCaller         : 'pruneAutoAcceptedLossAudit'
+});
+
 /**
  * @summary The JSONL audit-log path within a state directory.
  * @param {String} dir
  * @returns {String}
  */
-export function getAcceptedLossAuditFilePath(dir) {
-    return path.join(dir, AUDIT_FILE_NAME);
-}
+export const getAcceptedLossAuditFilePath = ledger.getFilePath;
 
 /**
  * @summary The latest accepted-loss state marker path within a state directory.
@@ -71,32 +78,12 @@ export function getAcceptedLossStateFilePath(dir) {
  * @returns {Promise<String>} The audit-log file path written to.
  * @throws {TypeError} when `entry` is not an object or `dir` is missing/empty.
  */
-export async function appendAutoAcceptedLoss(entry, {dir, triggerBytes = AUTO_ACCEPTED_LOSS_PRUNE_TRIGGER_BYTES, maxEvents = MAX_AUTO_ACCEPTED_LOSS_EVENTS} = {}) {
-    if (!entry || typeof entry !== 'object') {
-        throw new TypeError('appendAutoAcceptedLoss: entry object is required');
-    }
-    if (typeof dir !== 'string' || dir.length === 0) {
-        throw new TypeError('appendAutoAcceptedLoss: dir is required');
-    }
-
-    await mkdir(dir, {recursive: true});
-
-    const filePath = getAcceptedLossAuditFilePath(dir);
-    await appendFile(filePath, `${JSON.stringify(entry)}\n`, 'utf8');
-
-    // Self-bound: an O(1) size stat-gate (not a full read every append) triggers a prune only once the log
-    // crosses the byte threshold. A stat/prune failure must never break the settlement path — telemetry,
-    // not a gate.
-    try {
-        const {size} = await stat(filePath);
-        if (size > triggerBytes) {
-            await pruneAutoAcceptedLossAudit({dir, maxEvents});
-        }
-    } catch (error) {
-        // a partial/failed prune leaves the prior log intact; the next append re-tries the gate
-    }
-
-    return filePath;
+export async function appendAutoAcceptedLoss(entry, {
+    dir,
+    triggerBytes = AUTO_ACCEPTED_LOSS_PRUNE_TRIGGER_BYTES,
+    maxEvents    = MAX_AUTO_ACCEPTED_LOSS_EVENTS
+} = {}) {
+    return ledger.append(entry, {dir, maxEvents, triggerBytes});
 }
 
 /**
@@ -106,29 +93,7 @@ export async function appendAutoAcceptedLoss(entry, {dir, triggerBytes = AUTO_AC
  * @param {String} options.dir The durable state directory.
  * @returns {Promise<Object[]>} The parsed audit entries in append order.
  */
-export async function readAutoAcceptedLossAudit({dir} = {}) {
-    let text;
-
-    try {
-        text = await readFile(getAcceptedLossAuditFilePath(dir), 'utf8');
-    } catch (error) {
-        if (error?.code === 'ENOENT') {
-            return [];
-        }
-        throw error;
-    }
-
-    const entries = [];
-    for (const line of text.split('\n')) {
-        if (!line) continue;
-        try {
-            entries.push(JSON.parse(line));
-        } catch (error) {
-            // skip a corrupt line — a partial append (or a torn write) must not break the whole audit read
-        }
-    }
-    return entries;
-}
+export const readAutoAcceptedLossAudit = ledger.read;
 
 /**
  * @summary Writes the latest non-blocking `auto-accepted-loss` state marker atomically.
@@ -148,14 +113,8 @@ export async function writeAutoAcceptedLossState(state, {dir} = {}) {
         throw new TypeError('writeAutoAcceptedLossState: dir is required');
     }
 
-    await mkdir(dir, {recursive: true});
-
-    const filePath = getAcceptedLossStateFilePath(dir);
-
     // Was a fixed `${filePath}.tmp`: two audit writers in one process raced the same scratch.
-    await writeFileAtomic(filePath, JSON.stringify(state, null, 2) + '\n');
-
-    return filePath;
+    return writeJsonStateFile(getAcceptedLossStateFilePath(dir), state);
 }
 
 /**
@@ -165,18 +124,7 @@ export async function writeAutoAcceptedLossState(state, {dir} = {}) {
  * @returns {Promise<Object|null>}
  */
 export async function readAutoAcceptedLossState({dir} = {}) {
-    let text;
-
-    try {
-        text = await readFile(getAcceptedLossStateFilePath(dir), 'utf8');
-    } catch (error) {
-        if (error?.code === 'ENOENT') {
-            return null;
-        }
-        throw error;
-    }
-
-    return JSON.parse(text);
+    return readJsonStateFile(getAcceptedLossStateFilePath(dir));
 }
 
 /**
@@ -192,20 +140,5 @@ export async function readAutoAcceptedLossState({dir} = {}) {
  * @throws {TypeError} when `dir` is missing/empty.
  */
 export async function pruneAutoAcceptedLossAudit({dir, maxEvents = MAX_AUTO_ACCEPTED_LOSS_EVENTS} = {}) {
-    if (typeof dir !== 'string' || dir.length === 0) {
-        throw new TypeError('pruneAutoAcceptedLossAudit: dir is required');
-    }
-
-    const events = await readAutoAcceptedLossAudit({dir});
-
-    if (!Number.isFinite(maxEvents) || maxEvents <= 0 || events.length <= maxEvents) {
-        return {pruned: 0, retained: events.length};
-    }
-
-    const retained = events.slice(events.length - maxEvents),
-          filePath = getAcceptedLossAuditFilePath(dir);
-
-    await writeFileAtomic(filePath, retained.map(entry => JSON.stringify(entry)).join('\n') + '\n');
-
-    return {pruned: events.length - retained.length, retained: retained.length};
+    return ledger.prune({dir, maxEvents});
 }
