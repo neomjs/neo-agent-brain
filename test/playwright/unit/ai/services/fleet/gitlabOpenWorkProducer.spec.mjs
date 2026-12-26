@@ -501,6 +501,22 @@ test.describe('gitlabOpenWorkProducer — AC-1, AC-3, AC-4 (#1048)', () => {
         expect(fetches).toBe(0)
     });
 
+    test('AC-3: createGitLabGraphqlQuery reports "no data" rather than statusText "OK" on HTTP 200 with empty payload', async () => {
+        const query = createGitLabGraphqlQuery({
+            forgeHost: HOST_A,
+            token    : 'glpat-SECRET',
+            fetchImpl: async () => ({
+                ok        : true,
+                status    : 200,
+                statusText: 'OK',
+                headers   : new Headers(),
+                json      : async () => ({})
+            })
+        });
+
+        await expect(query('{x}')).rejects.toThrow('GitLab GraphQL answered 200: no data')
+    });
+
     test('AC-1 & AC-3: GitLab identity resolution enforces (forge, forgeHost, login) across author, terminal owner, reviewer, approver, and attribution', () => {
         const
             defs = [
