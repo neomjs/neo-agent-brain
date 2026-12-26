@@ -13,5 +13,5 @@
     "ai/services/memory-core/GraphService.mjs": 1232,
     "ai/services/memory-core/MailboxService.mjs": 4020,
     "ai/services/memory-core/MemoryService.mjs": 1580,
-    "ai/services/memory-core/WakeSubscriptionService.mjs": 1482
+    "ai/services/memory-core/WakeSubscriptionService.mjs": 1294
 }
