@@ -6,6 +6,10 @@ import {
     probeSessionContext
 } from '../../../../../../ai/daemons/wake/localWakeAdapters.mjs';
 import {
+    ROTATION_ATTEMPT_TIMED_OUT,
+    ROTATION_TIMEOUT_CONFIRMED_DELIVERED
+} from '../../../../../../ai/daemons/wake/sessionRotation.mjs';
+import {
     WAKE_DEFER_DIRECTIVE,
     WAKE_LANE_DIRECTIVE
 } from '../../../../../../ai/daemons/wake/wakeLaneDirective.mjs';
@@ -197,6 +201,75 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
         });
 
         expect(await dispatchLocalWake(hanging)).toBe('unknown');
+
+        const hangingRotation = record('osascript', {
+            acceptedAt: new Date().toISOString(),
+            envelope  : {
+                schemaVersion: '1.0',
+                eventType    : 'session/rotate',
+                eventId      : 'session-rotate:MESSAGE:r-hang',
+                agentIdentity,
+                payload      : {receiptMessageId: 'MESSAGE:r-hang', oldSessionId: 'session-old', reason: 'sunset_restart', prompt: '/context-recovery'}
+            },
+            route: {
+                agentIdentity,
+                harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude', addressType: 'pid', instanceAddress: '44567'},
+                adapterConfig        : {attemptTimeoutMs: 10, dialogProbe: false}
+            }
+        });
+
+        expect(await dispatchLocalWake(hangingRotation, {
+            platform             : 'darwin',
+            resolveGuiInstancePid: async () => 44567,
+            readHumanIdleMs      : async () => { await new Promise(resolve => setTimeout(resolve, 40)); return 20_000 },
+            readProcessStartTime : () => null,
+            readScreenLocked     : () => false,
+            spawnAsync           : async () => ''
+        })).toEqual({outcome: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT});
+        await new Promise(resolve => setTimeout(resolve, 60));
+    });
+
+    test('rotationGuard returning ROTATION_TIMEOUT_CONFIRMED_DELIVERED confirms delivered without spawning osascript (#2621)', async () => {
+        let   spawns   = 0;
+        const rotation = record('osascript', {
+            acceptedAt: new Date().toISOString(),
+            envelope  : {
+                schemaVersion: '1.0',
+                eventType    : 'session/rotate',
+                eventId      : 'session-rotate:MESSAGE:r-guard',
+                agentIdentity,
+                payload      : {receiptMessageId: 'MESSAGE:r-guard', oldSessionId: 'session-old', reason: 'sunset_restart', prompt: '/context-recovery'}
+            },
+            route: {
+                agentIdentity,
+                harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude', addressType: 'pid', instanceAddress: '44567'},
+                adapterConfig        : {attemptTimeoutMs: 1000, dialogProbe: false}
+            }
+        });
+
+        // Confirmed immediately on entry (e.g., slow first attempt finished behind deliveryPromise).
+        expect(await dispatchLocalWake(rotation, {
+            platform             : 'darwin',
+            resolveGuiInstancePid: async () => 44567,
+            readHumanIdleMs      : () => 20_000,
+            readProcessStartTime : () => null,
+            readScreenLocked     : () => false,
+            rotationGuard        : () => ROTATION_TIMEOUT_CONFIRMED_DELIVERED,
+            spawnAsync           : async () => { spawns++; return '' }
+        })).toEqual({outcome: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED});
+
+        // Confirmed at the final fence after human-idle check.
+        let guardChecks = 0;
+        expect(await dispatchLocalWake(rotation, {
+            platform             : 'darwin',
+            resolveGuiInstancePid: async () => 44567,
+            readHumanIdleMs      : () => 20_000,
+            readProcessStartTime : () => null,
+            readScreenLocked     : () => false,
+            rotationGuard        : () => (++guardChecks === 1 ? null : ROTATION_TIMEOUT_CONFIRMED_DELIVERED),
+            spawnAsync           : async () => { spawns++; return '' }
+        })).toEqual({outcome: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED});
+        expect(spawns).toBe(0);
     });
 
     test('an abortable adapter timeout is failed because the in-flight effect was cancelled', async () => {
