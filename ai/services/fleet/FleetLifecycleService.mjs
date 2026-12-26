@@ -32,26 +32,22 @@ import {LAUNCHER_ENTRYPOINT, MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS, launchRow
 import McpLaunchAdmissionService                                                          from './McpLaunchAdmissionService.mjs';
 import {LAUNCH_ADMISSION_REASONS}                                                         from '../../../src/fleet/contract/launchAdmission.mjs';
 import {isOnInstance}                                                                     from './provisionAgentRepo.mjs';
-import {cleanupCodexDesktopCrashpad, probeCodexDesktopCapabilities}                       from './manageCodexDesktopRuntime.mjs';
-import {HARNESS_GENERATION_FAMILIES, assertWaitingTrialGeneration, isHarnessGenerationId, listHarnessGenerations,
-        markHarnessGenerationProven, materializeHarnessGeneration, readHarnessBundleInfo, readHarnessGenerationLedger,
-        readHarnessHostGate, recordHarnessGenerationBindingRefusal, retireHarnessGenerations,
-        selectStartHarnessGeneration}                                                     from './harnessGeneration.mjs';
+import {CODEX_HELPER_PROOF_MISSING_REASON, resolveCodexDesktopCapability, runCodexDesktopCleanup} from './manageCodexDesktopRuntime.mjs';
+import {HARNESS_GENERATION_FAMILIES, HARNESS_GENERATION_STORE, appBundleOf, assertWaitingTrialGeneration,
+        harnessGenerationBinaryPath, isHarnessGenerationId, readHarnessHostGate, selectStartHarnessGeneration} from './harnessGeneration.mjs';
 import {AntigravityProjectBindingRefusal, classifyBindingRefusal}                 from './antigravityProjectBinding.mjs';
 import {GIT_IDENTITY_ENV, gitIdentityEnv}                                         from './seatGitIdentity.mjs';
-import {readRuntimeGeneration, readRuntimeGenerationRecord, runtimeGenerationPin} from './runtimeGeneration.mjs';
-import {runWithRuntimePrefetch, seedVerifiedRuntimeMap}                           from './runtimeGenerationRecovery.mjs';
+import {runtimeGenerationPin}                                                     from './runtimeGeneration.mjs';
+import {runWithRuntimePrefetch, verifyHandoffSurvivors, verifyRecoveredRuntimeSeats} from './runtimeGenerationRecovery.mjs';
 import {assertRuntimeGenerationReferences}                                        from './runtimeGenerationLease.mjs';
 import {createSeatRuntimeRecord, isBridgeSigningAuthority, seatRuntimeSnapshot}   from './seatRuntimeRecord.mjs';
 import {writeFileAtomicSync}                                                      from '../shared/atomicFileWrite.mjs';
 
-import {createResidentMcpInputOwner, createBridgeTokenOwner, restoreLaunchCredentialOwner} from './launchCredentialOwners.mjs';
-import {recoverLaunchProfileGrants, spawnEnvForLaunchAdmission}                            from './launchProfileCustody.mjs';
-import {LAUNCH_ADMISSION_PROTOCOL, LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR}            from './mcpLaunchAdmission.mjs';
-import {probeAntigravityRuntime}                                                           from './probeAntigravityRuntime.mjs';
-import {assistiveAccessRefusal, isWindowRect, isWindowRefusal, placeSeatWindow, readSeatWindowRecord,
-        readSeatWindowRect, sameWindowRect, waitForSeatWindowRect, windowRefusalRemedy,
-        writeSeatWindowRecord}                                                               from './seatWindowRect.mjs';
+import {createResidentMcpInputOwner, createBridgeTokenOwner}                      from './launchCredentialOwners.mjs';
+import {recoverLaunchProfileGrants, spawnEnvForLaunchAdmission}                   from './launchProfileCustody.mjs';
+import {LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR}                              from './mcpLaunchAdmission.mjs';
+import {probeAntigravityRuntime}                                                  from './probeAntigravityRuntime.mjs';
+import {captureSeatWindow, projectWindowPlacement, restoreSeatWindow}             from './seatWindowRect.mjs';
 
 // Reserve the Neural Link policy slot against credential collisions and launch-metadata overrides.
 // Fleet does not impose a projection; explicitly restricted NL servers own their own ceiling.
@@ -93,12 +89,6 @@ function hasExactKeys(items, byKey, expectedKeys) {
     return items.length === expectedKeys.length && byKey.size === expectedKeys.length && expectedKeys.every(key => byKey.has(key))
 }
 
-/** @summary True when a read runtime still matches the pinned descriptor and supported launch protocol. */
-function matchesRuntimePin(runtime, pin) {
-    return Boolean(runtime) && isDeepStrictEqual(runtimeGenerationPin(runtime), pin) &&
-        runtime.compatibility?.launchProtocol === LAUNCH_ADMISSION_PROTOCOL
-}
-
 /** @summary True when `harnessType` is a family managed by harness generations. */
 const hasGenerationFamily = harnessType => Object.hasOwn(HARNESS_GENERATION_FAMILIES, harnessType);
 
@@ -110,13 +100,6 @@ const isUnresolvedCleanup = record => Boolean(record?.cleanupUnresolved || recor
 
 /** @summary Hex-encoded SHA-256 digest of a string or Buffer. */
 const sha256Hex = data => createHash('sha256').update(data).digest('hex');
-
-/** @summary Reads and caches a runtime generation pin once per distinct descriptor in `verified`. */
-function resolveVerifiedRuntimePin(verified, pin, read) {
-    const key = JSON.stringify(pin);
-    if (!verified.has(key)) verified.set(key, Promise.resolve().then(() => read({directory: pin.directory})));
-    return verified.get(key)
-}
 
 /** @summary Validates and copies a plain string-valued env map into `target`, throwing the first validation error. */
 function mergeValidatedEnv(source, {target = {}, invalidMap, check}) {
@@ -312,28 +295,6 @@ const HARNESS_BINARY_LEAF_KEYS = {
     'opencode-desktop': 'openCodeDesktop'
 };
 
-// The harness-generation store calls the lifecycle makes; `harnessGenerationStore` replaces them in specs.
-const HARNESS_GENERATION_STORE = Object.freeze({
-    list                : listHarnessGenerations,
-    markProven          : markHarnessGenerationProven,
-    materialize         : materializeHarnessGeneration,
-    readBundleInfo      : readHarnessBundleInfo,
-    readLedger          : readHarnessGenerationLedger,
-    recordBindingRefusal: recordHarnessGenerationBindingRefusal,
-    retire              : retireHarnessGenerations
-});
-
-/**
- * @summary The outermost `.app` bundle a harness binary path lies in, or `null` for a path outside one.
- * @param {String|null} binaryPath
- * @returns {String|null}
- */
-function appBundleOf(binaryPath) {
-    const at = typeof binaryPath === 'string' ? binaryPath.indexOf('.app/') : -1;
-
-    return at > 0 ? binaryPath.slice(0, at + 4) : null
-}
-
 // The ONLY ambient parent-env vars that cross into a spawned harness. The FM's own environment
 // carries operator secrets (provider API keys, tokens, session vars) that must never leak into
 // every peer: a tokenless instance silently inheriting the parent's `GH_TOKEN` would collapse the
@@ -407,32 +368,24 @@ function readSeatLeaseFile(instanceHome) {
 // A Node system error code (`EACCES`, `ERR_…`): the only part of a caught failure a refusal may carry.
 const SYSTEM_ERROR_CODE = /^E[A-Z0-9_]+$/;
 
-// The Codex Desktop cleanup's callers: their refusals are written for the operator, pids and counts only.
-const CODEX_CLEANUP_CALLERS = ['cleanupCodexDesktopCrashpad', 'inspectCodexDesktopCrashpadProcesses'];
-
 // Why a seat reads `stopped` when its process died with no Fleet server watching: lease adoption and runtime recovery.
 const UNSUPERVISED_EXIT = 'the seat exited while no Fleet server supervised it';
 
 /**
- * @summary Formats a safe operator-facing failure message from a caught error: a named caller's refusal
- * without its `<caller>: ` prefix, else the system error code, else a log pointer. Details that cannot be
- * surfaced on a roster row stay in the Fleet log.
+ * @summary Formats a safe operator-facing failure message from a caught error: the system error code
+ * when present, else a log pointer. Details that cannot be surfaced on a roster row stay in the Fleet log.
  * @param {String} prefix Operator-facing failure prefix.
  * @param {Error} error
  * @param {String} subject What failed, as the Fleet log line names it.
- * @param {String[]} [callers=[]] Callers whose refusals are worded for the operator.
  * @returns {String}
  */
-function failureMessage(prefix, error, subject, callers = []) {
-    const
-        message = String(error?.message ?? ''),
-        caller  = callers.find(name => message.startsWith(`${name}: `)),
-        words   = caller ? message.slice(caller.length + 2) : SYSTEM_ERROR_CODE.test(error?.code ?? '') ? error.code : null;
+function failureMessage(prefix, error, subject) {
+    const code = SYSTEM_ERROR_CODE.test(error?.code ?? '') ? error.code : null;
 
-    // what the words leave out (the whole message, or a refusal's own cause) stays in the Fleet log
-    if (!words || error.cause) console.error(`[fleet] ${subject}:`, error);
+    // what the code leaves out (the whole message, or a refusal's own cause) stays in the Fleet log
+    if (!code || error?.cause) console.error(`[fleet] ${subject}:`, error);
 
-    return words ? `${prefix}: ${words}` : `${prefix}; the Fleet log names the cause`
+    return code ? `${prefix}: ${code}` : `${prefix}; the Fleet log names the cause`
 }
 
 /** @summary Runs `ps` in a fixed C/UTC locale, returning trimmed stdout or `null` on failure. */
@@ -833,16 +786,16 @@ class FleetLifecycleService extends Base {
 
     /**
      * Reads a GUI seat's window rectangle by pid: `(pid) => Promise<{x, y, width, height}|null>`. Defaults
-     * (via {@link getWindowRectReadFn}) to the System Events read of `seatWindowRect.mjs` on macOS and to
-     * none elsewhere; injectable so unit specs never query a host window.
+     * to the System Events read of `seatWindowRect.mjs` on macOS and to none elsewhere; injectable so unit
+     * specs never query a host window.
      * @member {Function|null} windowRectReadFn=null
      */
     windowRectReadFn = null
 
     /**
      * Places a GUI seat's window by pid and reads it back: `(pid, rect) => Promise<rect|null>`. Defaults
-     * (via {@link getWindowRectPlaceFn}) to the System Events set of `seatWindowRect.mjs` on macOS and to
-     * none elsewhere; injectable for the same reason.
+     * to the System Events set of `seatWindowRect.mjs` on macOS and to none elsewhere; injectable for the
+     * same reason.
      * @member {Function|null} windowRectPlaceFn=null
      */
     windowRectPlaceFn = null
@@ -1225,7 +1178,7 @@ class FleetLifecycleService extends Base {
             authCommand = this.resolvePinnedBinary('codex', opts.remoteMcpCapability, {field: 'binaryPath', pathValue: env.PATH, cwd: opts.cwd}).executable;
             if (!authCommand) refuseUnavailable('bundled Codex CLI auth command is unavailable');
 
-            codexDesktopCapability = this.probeCodexDesktopCapability(resolvedCommand);
+            codexDesktopCapability = resolveCodexDesktopCapability({binaryPath: resolvedCommand, probeFn: this.codexDesktopCapabilityProbeFn});
             if (!codexDesktopCapability.available) refuseUnavailable(codexDesktopCapability.reason, {authCommand});
         }
 
@@ -1455,7 +1408,11 @@ class FleetLifecycleService extends Base {
 
             // The window returns to where the operator left it once the harness has one. The harness's
             // own restoration stays the first word: a window already at the recorded frame is kept.
-            record.windowRestore = this.restoreSeatWindow(record);
+            record.windowRestore = restoreSeatWindow({
+                record, keepsWindow: this.keepsWindowRect(record), readFn: this.windowRectReadFn, placeFn: this.windowRectPlaceFn,
+                platform: this.windowPlatform, timeoutMs: this.windowRestoreTimeoutMs, pollMs: this.windowRestorePollMs,
+                isRunning: () => this.isTrackedRunningRecord(record)
+            });
         }
 
         try {
@@ -1722,91 +1679,55 @@ class FleetLifecycleService extends Base {
     }
 
     /**
-     * Status snapshot for one agent (never carries a secret — `stderrBytes` is a count, not content;
-     * `authRequired` checks a marker file's PRESENCE, never its content).
+     * @summary Non-secret status snapshot for one agent (`stderrBytes` is a byte count; `authRequired`
+     * checks marker presence or listener auth failures only). Includes process state/timing, curated
+     * launch/auth paths, `binaryVersion`, bounded `failureReason`, `cleanupUnresolved`, projected
+     * `wakeRoute` / `rotationRoute`, `repos`, `dependencies`, `sessionFolder`, `exitReason`,
+     * `gitIdentity`, `seatModel`, `launchAdmission`, `harnessGeneration`, `windowPlacement`, and
+     * (when a process record exists) `runtimeGeneration`.
      * @param {String} id
-     * @returns {Object} `{id, state, running, adopted, pid, startedAt, uptimeMs, exitCode, exitedAt,
-     *     stderrBytes, authRequired, instanceHome, authHome, launchCommand, authCommand,
-     *     binaryVersion, failureReason, cleanupUnresolved, wakeRoute, rotationRoute, repos, dependencies, sessionFolder}` — `authRequired`
-     *     is the LIVE per-home
-     *     auth-marker heuristic for curated launches (`true` = the operator-owned per-home login has
-     *     not happened yet; recomputed each read so a completed login flips it without a restart);
-     *     for a family without a marker, `true` while its listener record holds an auth-class turn failure
-     *     ({@link authRequiredFromListener}); `null` otherwise and for raw-launch / untracked agents. `instanceHome` + `launchCommand` name the GUI or
-     *     CLI launch vessel; marker families also expose the distinct `authHome` + `authCommand`
-     *     pair consumed by the operator-owned login handoff. These absolute paths are intentionally
-     *     safe for the dev-only unauthenticated loopback Fleet bridge: they expose no auth contents.
-     *     `binaryVersion` is the best-effort `--version` capture of what actually ran (`null`
-     *     until/unless the probe answered); `failureReason` is a bounded lifecycle-owned reason,
-     *     never raw child output. Fleet-managed OpenCode additionally carries a non-secret
-     *     `wakeRoute` (`starting | ready | degraded`, owner tuple, envelope path); a GUI seat the
-     *     Fleet armed at start carries one too (`ready | unarmed`, the reason, the adapter and the
-     *     window's `userDataDir`). `rotationRoute` is the route the receiver opens the seat's fresh
-     *     session through after its sunset handover ({@link setRotationRoute}), with the same fields;
-     *     `null` for a harness without one. Server and signing credentials never enter the record or
-     *     projection. `adopted` marks a
-     *     seat this server re-adopted from its lease rather than spawned; such a seat holds no pipe,
-     *     so its `stderrBytes` stays `0` and its `exitCode` is unknown (`null`). `repos` is the
-     *     per-repository outcome {@link setRepoOutcomes} recorded for this launch, `null` until one is;
-     *     repository rows carry `via: 'start'|'prepare'` and observation time `at` when supplied by their producer;
-     *     `dependencies` is each checkout's row from the seat's latest Start that reached its install
-     *     ({@link setPendingDependencies}): live while that Start is pending, its final rows once it ended, launched or
-     *     not; `null` before one.
-     *     `sessionFolder` is where a running Claude Desktop seat's session opened ({@link sessionFolderFor}).
-     *     `gitIdentity` is the identity the seat's last provisioned start resolved ({@link setGitIdentity}), also
-     *     after a start it refused; `null` before the first. `seatModel` is what that start found of the seat's
-     *     declared model in its harness's catalog ({@link setSeatModel}); `null` before a start read one.
-     *     `runtimeGeneration` carries the original Start's runtime and retention pin; missing original
-     *     bindings are explicitly unknown, even when this Fleet has a newer installed runtime.
-     *     `harnessGeneration` is the vendor build a running seat launched from (`{family, generationId, shortVersion,
-     *     buildVersion}`), `null` when stopped or for a family that has not opted in; a later admission never changes it.
-     *     `windowPlacement` carries the GUI seat's window restore disposition (`none | pending | kept | restored | refused | unsupported`),
-     *     including macOS Accessibility / AppleEvents refusal reasons (`-25211`, `-1743`, `-10004`).
+     * @returns {Object}
      */
     status(id) {
         this.adoptLeasedSeats();
 
-        const record = this.processes.get(id),
-              shared = {
-                  dependencies: this.attemptDependencies.get(id)?.rows.map(row => ({...row})) ?? null,
-                  gitIdentity : cloneMapEntry(this.gitIdentities, id),
-                  seatModel   : cloneMapEntry(this.seatModels, id)
-              };
+        const record = this.processes.get(id);
+        if (record) this.refreshAdoptedSeat(record);
 
-        if (!record) return {id, state: 'stopped', running: false, adopted: false, pid: null, startedAt: null, uptimeMs: null, exitCode: null, exitedAt: null, stderrBytes: 0, authRequired: null, instanceHome: null, authHome: null, launchCommand: null, authCommand: null, binaryVersion: null, failureReason: null, cleanupUnresolved: false, wakeRoute: null, rotationRoute: null, windowPlacement: null, repos: null, sessionFolder: null, exitReason: null, harnessGeneration: null, ...shared, launchAdmission: this.launchAdmissionOf(id, null)};
-
-        this.refreshAdoptedSeat(record);
+        const running = record?.state === 'running';
 
         return {
             id,
-            state      : record.state,
-            running    : record.state === 'running',
-            adopted    : Boolean(record.adopted),
-            pid        : record.pid,
-            startedAt  : record.startedAt,
-            uptimeMs   : record.state === 'running' && record.startedAt ? Date.now() - Date.parse(record.startedAt) : null,
-            exitCode   : record.exitCode,
-            exitedAt   : record.exitedAt,
-            stderrBytes: record.stderrBytes ?? 0,
+            state            : record ? record.state : 'stopped',
+            running,
+            adopted          : Boolean(record?.adopted),
+            pid              : record ? record.pid : null,
+            startedAt        : record ? record.startedAt : null,
+            uptimeMs         : running && record.startedAt ? Date.now() - Date.parse(record.startedAt) : null,
+            exitCode         : record ? record.exitCode : null,
+            exitedAt         : record ? record.exitedAt : null,
+            stderrBytes      : record?.stderrBytes ?? 0,
             // A recorded auth failure outranks the marker, which proves a credential exists, not that it works.
-            authRequired     : this.authRequiredFromListener(record.runtimeStart?.identity) || this.authRequiredForHome(record.harnessType, record.authHome),
-            instanceHome     : record.instanceHome ?? null,
-            authHome         : record.authHome ?? null,
-            launchCommand    : record.launchCommand ?? null,
-            authCommand      : record.authCommand ?? null,
-            binaryVersion    : record.binaryVersion ?? null,
-            failureReason    : record.failureReason ?? null,
+            authRequired     : record ? this.authRequiredFromListener(record.runtimeStart?.identity) || this.authRequiredForHome(record.harnessType, record.authHome) : null,
+            instanceHome     : record?.instanceHome ?? null,
+            authHome         : record?.authHome ?? null,
+            launchCommand    : record?.launchCommand ?? null,
+            authCommand      : record?.authCommand ?? null,
+            binaryVersion    : record?.binaryVersion ?? null,
+            failureReason    : record?.failureReason ?? null,
             cleanupUnresolved: isUnresolvedCleanup(record),
-            wakeRoute        : projectRoute(record.wakeRoute, true),
-            rotationRoute    : projectRoute(record.rotationRoute),
-            repos            : record.repos ? record.repos.map(repo => ({...repo})) : null,
-            sessionFolder    : this.sessionFolderFor(record),
+            wakeRoute        : projectRoute(record?.wakeRoute, true),
+            rotationRoute    : projectRoute(record?.rotationRoute),
+            repos            : record?.repos ? record.repos.map(repo => ({...repo})) : null,
+            sessionFolder    : record ? this.sessionFolderFor(record) : null,
             exitReason       : this.exitReasonFor(record),
-            ...shared,
-            launchAdmission  : this.launchAdmissionOf(id, record),
-            runtimeGeneration: this.runtimeGenerationOf(record),
-            harnessGeneration: record.state === 'running' && record.harnessGeneration ? {...record.harnessGeneration} : null,
-            windowPlacement  : record.windowPlacement ? structuredClone(record.windowPlacement) : null
+            dependencies     : this.attemptDependencies.get(id)?.rows.map(row => ({...row})) ?? null,
+            gitIdentity      : cloneMapEntry(this.gitIdentities, id),
+            seatModel        : cloneMapEntry(this.seatModels, id),
+            launchAdmission  : this.launchAdmissionOf(id, record ?? null),
+            ...(record ? {runtimeGeneration: this.runtimeGenerationOf(record)} : null),
+            harnessGeneration: running && record.harnessGeneration ? {...record.harnessGeneration} : null,
+            windowPlacement  : projectWindowPlacement(record)
         };
     }
 
@@ -2025,29 +1946,25 @@ class FleetLifecycleService extends Base {
      *     a launch the seat has since replaced.
      */
     setWakeRoute(id, route, launch) {
-        const record = this.launchRecord(id, launch);
-
-        if (!record || record.wakeRoute?.hookPath) return false;
-
-        record.wakeRoute = {...route};
-        return true
+        return this.setLaunchRoute({id, field: 'wakeRoute', route, launch})
     }
 
     /**
-     * @summary Records the rotation route the Fleet armed beside the wake route, so {@link status} says
-     * whether the receiver can open the seat's fresh session after its sunset handover, and why not.
-     * Bound to its launch like {@link setWakeRoute}.
+     * @summary Records the rotation route the Fleet armed beside the wake route, bound to its launch like {@link setWakeRoute}.
      * @param {String} id
      * @param {Object} route `{state, reason, adapter, addressType, instanceAddress, subscriptionId}`.
      * @param {Object} launch `{pid, startedAt}` from the status of the start the route was armed for.
-     * @returns {Boolean} `true` when recorded; `false` for an unknown seat or a launch it has since replaced.
+     * @returns {Boolean} `true` when recorded; `false` for an unknown seat or a replaced launch.
      */
     setRotationRoute(id, route, launch) {
+        return this.setLaunchRoute({id, field: 'rotationRoute', route, launch})
+    }
+
+    /** @summary Records a launch-bound wake or rotation route, preserving OpenCode's hook-owned wake route. @private */
+    setLaunchRoute({id, field, route, launch}) {
         const record = this.launchRecord(id, launch);
-
-        if (!record) return false;
-
-        record.rotationRoute = {...route};
+        if (!record || (field === 'wakeRoute' && record.wakeRoute?.hookPath)) return false;
+        record[field] = {...route};
         return true
     }
 
@@ -2239,42 +2156,12 @@ class FleetLifecycleService extends Base {
             authCommand       : harnessType === 'codex-desktop' ? this.resolvePinnedBinary('codex', pinned, {field: 'binaryPath', cwd: record.cwd}).executable : null,
             harnessGeneration : pinned ? pinned.harnessGeneration : null,
             electronProfile   : launch.electronProfile ?? null,
-            crashpadExecutable: harnessType === 'codex-desktop' ? this.probeCrashpadExecutable(record.launchCommand) : null
+            crashpadExecutable: harnessType === 'codex-desktop'
+                ? resolveCodexDesktopCapability({binaryPath: record.launchCommand, probeFn: this.codexDesktopCapabilityProbeFn}).crashpadExecutable
+                : null
         }));
 
         if (seat === 'unknown') this.holdUnidentifiedSeat(record)
-    }
-
-    /**
-     * @summary Runs the Codex Desktop capability probe and validates its absolute Crashpad helper path.
-     * @param {String|null} binaryPath
-     * @returns {{available: Boolean, crashpadExecutable?: String, reason?: String}}
-     * @private
-     */
-    probeCodexDesktopCapability(binaryPath) {
-        if (!binaryPath) return {available: false, reason: 'exact packaged Crashpad helper proof is missing'};
-        let capability;
-        try {
-            capability = (this.codexDesktopCapabilityProbeFn || probeCodexDesktopCapabilities)({binaryPath})
-        } catch {
-            return {available: false, reason: 'installed-bundle capability probe failed'}
-        }
-        return capability?.available && path.isAbsolute(capability.crashpadExecutable || '')
-            ? capability
-            : {available: false, reason: capability?.reason || 'exact packaged Crashpad helper proof is missing'}
-    }
-
-    /**
-     * @summary The exact Crashpad helper an adopted Codex Desktop seat's finalizer scopes to,
-     * re-proven from the installed bundle as `start` proves it.
-     * @param {String|null} binaryPath
-     * @returns {String|null} `null` when the bundle no longer proves one; the seat's helper cleanup
-     *     then stays unresolved (see {@link finalizeExitedProcess}).
-     * @private
-     */
-    probeCrashpadExecutable(binaryPath) {
-        const capability = this.probeCodexDesktopCapability(binaryPath);
-        return capability.available ? capability.crashpadExecutable : null
     }
 
     /**
@@ -2527,24 +2414,12 @@ class FleetLifecycleService extends Base {
         });
     }
 
-    /**
-     * @summary Reconstructs retained references while publication and retirement share exclusion.
-     * Seeds `verified` from the running generation's verified read (`this.installedRuntime`) and any
-     * matching boot-time prefetch reads, checks full payloads in parallel across `restoreSeat`, and uses
-     * record reads (`readRuntimeGenerationRecord`, with injected `verifyRuntime` fallback for unsealed test
-     * fixtures) on the post-recovery `runtimeUnresolved` pass.
-     * @private
-     */
-    async recoverRuntimeCustodyUnderGuard({tenantService, verifyRuntime = readRuntimeGeneration, readGrants = recoverLaunchProfileGrants}, runtimeReferenceGuard, prefetch = null) {
+    /** @summary Hydrates records from the prior journal, then delegates pin/admission recovery to {@link verifyRecoveredRuntimeSeats}. @private */
+    async recoverRuntimeCustodyUnderGuard({tenantService, verifyRuntime, readGrants} = {}, runtimeReferenceGuard, prefetch = null) {
         const admission = this.getLaunchAdmission();
         if (!admission.journal) throw new Error('Runtime custody must be attached before recovery.');
-        const previous   = admission.journal.previous, registry = this.getRegistry(),
-              verified   = seedVerifiedRuntimeMap({installedRuntime: this.installedRuntime, prefetch, verifyRuntime}),
-              currentPin = this.installedRuntime?.generation ? runtimeGenerationPin(this.installedRuntime.generation) : null,
-              readRecord = async options => (await readRuntimeGenerationRecord(options)) ??
-                  (verifyRuntime !== readRuntimeGeneration ? verifyRuntime(options) : null);
         this.adoptLeasedSeats();
-        for (const saved of previous?.snapshot.seats ?? []) {
+        for (const saved of admission.journal.previous?.snapshot.seats ?? []) {
             const start  = saved.start;
             let   record = this.processes.get(start.agentId);
             if (!record) {
@@ -2571,140 +2446,27 @@ class FleetLifecycleService extends Base {
                 }
             }
         }
-
-        /** @summary Verify a retained pin without importing its code or replacing its lifecycle record. */
-        const verifyPin = async (start, read = verifyRuntime) => {
-            const record = this.processes.get(start.agentId);
-            if (!record || !this.matchesRuntimeStart(record, start)) return false;
-            const useInstalled = read === verifyRuntime && isDeepStrictEqual(start.runtime, currentPin) && typeof this.installedRuntime?.verify === 'function';
-            try {
-                const runtime = await resolveVerifiedRuntimePin(verified, start.runtime,
-                    useInstalled ? () => this.installedRuntime.verify(verifyRuntime) : read);
-                record.runtimeUnresolved = !matchesRuntimePin(runtime, start.runtime) ||
-                    this.processes.get(start.agentId) !== record || !this.matchesRuntimeStart(record, start) || this.probeSeat(record) !== 'live';
-            } catch {}
-            return !record.runtimeUnresolved;
-        };
-        const dispositions = await admission.recover({registry, runtimeReferenceGuard, restoreSeat: async (start, saved) => {
-            if (!await verifyPin(start, verifyRuntime)) throw new Error('runtime pin unverified');
-            return this.readOriginalRuntimeInputs(start, saved, {tenantService, readGrants});
-        }});
-        await Promise.all((previous?.snapshot.seats ?? []).map(({start}) => verifyPin(start, readRecord)));
-        admission.persistAdmission();
-        return dispositions;
-    }
-
-    /**
-     * @summary Read the original profile and reconstruct its input owners for either handoff or recovery.
-     * @param {Object} start Immutable Start record.
-     * @param {Object} saved Admission metadata from the same Start.
-     * @param {Object} options Existing tenant service and optional custody reader; fresh Starts may be checked at handoff.
-     * @returns {Promise<Object>} Transient capabilities and callbacks, never persistable credentials.
-     * @private
-     */
-    async readOriginalRuntimeInputs(start, saved, {tenantService, readGrants = recoverLaunchProfileGrants, adopted = true} = {}) {
-        const record = this.processes.get(start.agentId), registry = this.getRegistry();
-        if (!record || !this.matchesRuntimeStart(record, start, {adopted})) throw new Error('original Start record missing or changed');
-        const capabilities = await readGrants({managedRoot: fs.realpathSync(this.getInstanceRoot()),
-            instanceHome: record.instanceHome, workspaceRoot: record.cwd, binding: start.profile});
-        const owners = Object.fromEntries(Object.entries(saved.credentialBindings).map(([name, binding]) =>
-            [name, restoreLaunchCredentialOwner(binding, {registry, tenantService})]));
-        const residentInputs = Object.fromEntries(Object.entries(saved.residentBindings).map(([key, source]) =>
-            [key, createResidentMcpInputOwner({binding: source.binding, names: source.names, read: () => this.readResidentMcpInput(key)})]));
-        const probe = () => this.processes.get(start.agentId) === record && this.matchesRuntimeStart(record, start, {adopted}) &&
-            !record.runtimeUnresolved ? this.probeSeat(record) : 'unknown';
-        return {capabilities, owners, residentInputs, probe};
+        return verifyRecoveredRuntimeSeats({
+            lifecycle: this, tenantService, runtimeReferenceGuard, prefetch,
+            ...(verifyRuntime !== undefined && {verifyRuntime}),
+            ...(readGrants    !== undefined && {readGrants})
+        })
     }
 
     /**
      * @summary Verify surviving runtime pins and current original-owner inputs before the issuer seals succession.
-     *
-     * A pending Start or a legacy seat refuses the handoff without preventing ordinary Quit, while a record that claims
-     * no process, as a Start refused or failed before spawn leaves, holds nothing and is passed over. Any other
-     * unprovable fact removes only the authority it would have carried, so one seat never blocks the update:
-     * - a server that cannot prove loses its grant;
-     * - a seat that cannot prove its original Start loses its generation and is carried unresolved;
-     * - a stale generation is carried stale.
-     *
-     * An unresolved seat keeps running and keeps its runtime retained; only its launch admission ends.
-     *
-     * Pins are proved by their record, never by re-hashing the payload: the successor's recovery re-verifies the
-     * bytes before any generation is active again, while a re-hash costs seconds per runtime inside the handoff's
-     * one deadline. For the same reason every survivor proves at once: the stage costs its slowest seat, never the
-     * sum. Each outcome reaches the stage witness as it settles, so an overrun names the seats that finished.
-     * @param {Object} options Existing tenant owner, with isolated-test seams for runtime/profile reads.
+     * Delegates parallel survivor verification (`adopted: false`), partial revocations, and stage witnessing
+     * to {@link verifyHandoffSurvivors}.
+     * @param {Object} [options] Existing tenant owner, with isolated-test seams for runtime/profile reads.
      * @param {Number} [options.deadlineMs] Remaining whole-quit budget in milliseconds.
      * @returns {Promise<Object>} The admission owner's terminal handoff disposition.
      */
-    handoffRuntimeCustody({tenantService, verifyRuntime = readRuntimeGenerationRecord, readGrants = recoverLaunchProfileGrants, onStage = null, deadlineMs} = {}) {
-        const admission = this.getLaunchAdmission();
-        return admission.handoff({onStage, deadlineMs, verifySeats: async witness => {
-            if (this.pendingStarts.size) throw new Error('a Start is pending');
-            this.adoptLeasedSeats();
-            const verified = new Map(), survivors = [];
-            for (const record of this.processes.values()) {
-                if (record.state === 'stopped' && !record.ownershipUnresolved && !record.cleanupUnresolved) continue;
-                const start = record.runtimeStart;
-                if (!start && record.pid == null && !record.child && !record.adopted && !record.ownershipUnresolved && !record.cleanupUnresolved) continue;
-                if (!start) throw new Error(`seat ${record.id} is not a live original Start`);
-                survivors.push([record, start])
-            }
-            const outcomes = await Promise.allSettled(survivors.map(async ([record, start]) => {
-                const verdict = await this.verifySurvivor(record, start, {admission, verified, tenantService, verifyRuntime, readGrants})
-                    .catch(error => ({unproved: error?.message || 'unproved'}));
-                // The revocations sit outside the verdict, so a failed durable write still refuses the handoff.
-                if (verdict.unproved) {
-                    record.runtimeUnresolved = true;
-                    if (start.admissionGeneration) admission.revoke(start.agentId, LAUNCH_ADMISSION_REASONS.RECOVERY_UNVERIFIED, {generation: start.admissionGeneration});
-                    witness(`survivor ${start.agentId}: unresolved (${verdict.unproved})`);
-                    return
-                }
-                for (const [key, reason] of verdict.unprovedServers) {
-                    admission.revokeServerGrant(start.agentId, key, reason, {generation: start.admissionGeneration})
-                }
-                witness(`survivor ${start.agentId}: ${verdict.unprovedServers.length ? verdict.unprovedServers.map(([key]) => key).join(', ') + ' revoked' : 'verified'}`)
-            }));
-            const failed = outcomes.find(outcome => outcome.status === 'rejected');
-            if (failed) throw failed.reason
-        }});
-    }
-
-    /**
-     * @summary One surviving seat's handoff verdict: which of its servers cannot prove, or why the seat itself cannot.
-     * Reads and proves only; the caller applies the revocations.
-     * @param {Object} record The seat's lifecycle record.
-     * @param {Object} start Its immutable original Start.
-     * @param {Object} options The admission issuer, the shared runtime reads, and the handoff's read seams.
-     * @returns {Promise<{unprovedServers: Array<[String, String]>}>} `[serverKey, reason]` pairs to revoke.
-     * @throws {Error} When the seat cannot prove its original Start, runtime pin, generation or inputs.
-     * @private
-     */
-    async verifySurvivor(record, start, {admission, verified, tenantService, verifyRuntime, readGrants}) {
-        const unprovedServers = [];
-        if (record.runtimeUnresolved || !this.matchesRuntimeStart(record, start, {adopted: false}) || this.probeSeat(record) !== 'live') throw new Error(`seat ${record.id} is not a live original Start`);
-        const runtime = await resolveVerifiedRuntimePin(verified, start.runtime, verifyRuntime);
-        if (!matchesRuntimePin(runtime, start.runtime)) throw new Error(`runtime pin changed: ${record.id}`);
-        if (!start.admissionGeneration) return {unprovedServers};
-        const saved = admission.admissionSnapshot().generations.find(row => row.id === start.admissionGeneration);
-        if (saved?.state === 'revoked' || saved?.state === 'stale') return {unprovedServers};
-        if (saved?.state !== 'active') throw new Error(`admission generation missing: ${record.id}`);
-        const recovered = await this.readOriginalRuntimeInputs(start, saved, {tenantService, readGrants, adopted: false});
-        const servers   = admission.recoverServers({saved, start, recovered});
-        for (const server of servers.values()) {
-            if (server.state === 'revoked') continue;
-            const resident = recovered.residentInputs[server.key], env = resident ? resident.read() : {},
-                  missing  = env === null || server.resident.some(name => server.required.includes(name) && typeof env[name] !== 'string'),
-                  values   = missing ? null : server.owned.map(name => recovered.owners[name].resolve());
-            if (missing || values.some(value => typeof value !== 'string' || !value.trim())) {
-                unprovedServers.push([server.key, LAUNCH_ADMISSION_REASONS.CREDENTIAL_MISSING]);
-                continue
-            }
-            const port   = typeof env.NEO_NL_PORT === 'string' && /^[1-9][0-9]{0,4}$/.test(env.NEO_NL_PORT) ? Number(env.NEO_NL_PORT) : null,
-                  proofs = await Promise.all(server.owned.map((name, index) => admission.prove(admission.generations.get(start.agentId), name, values[index], port)));
-            if (proofs.some(row => row.verdict !== 'proved') || resident && !resident.matches()) unprovedServers.push([server.key, LAUNCH_ADMISSION_REASONS.RECOVERY_UNVERIFIED]);
-        }
-        if (recovered.probe() !== 'live') throw new Error(`process not live: ${record.id}`);
-        return {unprovedServers}
+    handoffRuntimeCustody({tenantService, verifyRuntime, readGrants, onStage = null, deadlineMs} = {}) {
+        return this.getLaunchAdmission().handoff({onStage, deadlineMs, verifySeats: witness => verifyHandoffSurvivors({
+            lifecycle: this, tenantService, witness,
+            ...(verifyRuntime !== undefined && {verifyRuntime}),
+            ...(readGrants    !== undefined && {readGrants})
+        })});
     }
 
     /**
@@ -2791,16 +2553,6 @@ class FleetLifecycleService extends Base {
         return this.processSignalFn || ((pid, signal) => process.kill(pid, signal));
     }
 
-    /** @returns {Function|null} the window read behind the rectangle capture, or `null` where no adapter exists. @private */
-    getWindowRectReadFn() {
-        return this.windowRectReadFn || (this.windowPlatform === 'darwin' ? pid => readSeatWindowRect(pid) : null);
-    }
-
-    /** @returns {Function|null} the window placement behind the restore, or `null` where no adapter exists. @private */
-    getWindowRectPlaceFn() {
-        return this.windowRectPlaceFn || (this.windowPlatform === 'darwin' ? (pid, rect, options) => placeSeatWindow(pid, rect, options) : null);
-    }
-
     /**
      * @summary Whether the Fleet keeps this seat's window rectangle: a GUI family launched into its own
      * harness home — the lease's seat set, read from the record so an adopted seat qualifies too.
@@ -2812,113 +2564,9 @@ class FleetLifecycleService extends Base {
         return Boolean(record?.instanceHome) && SURVIVING_HARNESS_TYPES.has(record.harnessType)
     }
 
-    /**
-     * @summary Logs a single structured warning when a seat window capture or restore is refused by macOS,
-     * attaching a System Settings remedy only when the refusal class names its grant (`-25211` Accessibility,
-     * `-1743` Automation of System Events).
-     * @param {String} seatId
-     * @param {'capture'|'restore'} action
-     * @param {{reason: String}} refusal
-     * @private
-     */
-    warnWindowRefusal(seatId, action, refusal) {
-        const remedy = windowRefusalRemedy(refusal?.reason);
-
-        console.warn(`[FleetLifecycleService] seat '${seatId}' window ${action} refused: ${refusal?.reason}${remedy ? ` (${remedy})` : ''}.`)
-    }
-
-    /**
-     * @summary Records a GUI seat's window rectangle before the seat is signalled, so the next start can
-     * put the window back. A failed or empty read, a macOS Accessibility / AppleEvents refusal (`-25211`,
-     * `-1743`, `-10004`), or a minimised or missing window keeps the previous `.neo-fleet-window.json`
-     * record intact on disk.
-     * @param {Object} record Lifecycle record about to be stopped.
-     * @returns {Promise<Object|null>} The recorded rectangle, or `null` when nothing was recorded.
-     * @private
-     */
-    async captureSeatWindow(record) {
-        if (!this.keepsWindowRect(record) || record.pid == null) return null;
-
-        const read = this.getWindowRectReadFn();
-
-        if (!read) return null;
-
-        let rect = null;
-
-        try { rect = await read(record.pid) } catch (error) { rect = assistiveAccessRefusal(error) }
-
-        if (isWindowRefusal(rect)) {
-            record.windowCapture = {state: 'refused', reason: rect.reason};
-            this.warnWindowRefusal(record.id, 'capture', rect);
-            return null
-        }
-
-        if (!isWindowRect(rect)) return null;
-
-        const failure = writeSeatWindowRecord({instanceHome: record.instanceHome, agentId: record.id, harnessType: record.harnessType, rect});
-
-        record.windowCapture = failure ? {state: 'failed', reason: failure} : {state: 'recorded', rect: {...rect}};
-
-        return failure ? null : rect
-    }
-
-    /**
-     * @summary Puts a started GUI seat's window back where its record says, once the seat has a window:
-     * nothing when the harness restored it itself (`kept`), one placement with a read-back otherwise
-     * (`restored`), and a named reason when macOS denies Accessibility / AppleEvents (`-25211`, `-1743`,
-     * `-10004`), the frame did not take, or no window appeared (`refused`). The disposition lives on
-     * `windowPlacement` and is projected by {@link status}.
-     * @param {Object} record Lifecycle record of a seat this server just started.
-     * @returns {Promise<Object>} `{state, requested, observed, reason, at}`.
-     * @private
-     */
-    async restoreSeatWindow(record) {
-        const
-            placement = record.windowPlacement = {state: 'none', requested: null, observed: null, reason: null, at: null},
-            settle    = (state, reason = null) => Object.assign(placement, {state, ...(reason !== null && {reason}), at: new Date().toISOString()}),
-            refuse    = value => {
-                if (!isWindowRefusal(value)) return null;
-                this.warnWindowRefusal(record.id, 'restore', value);
-                return settle('refused', value.reason)
-            };
-
-        if (!this.keepsWindowRect(record) || record.pid == null) return placement;
-
-        const read = this.getWindowRectReadFn(), place = this.getWindowRectPlaceFn();
-        if (!read || !place) return Object.assign(placement, {state: 'unsupported', reason: `no window adapter on ${this.windowPlatform}`});
-
-        const saved = readSeatWindowRecord(record.instanceHome);
-        if (!saved) return placement;
-
-        Object.assign(placement, {state: 'pending', requested: {...saved.rect}});
-
-        try {
-            const observed = await waitForSeatWindowRect(record.pid, {readFn: read, timeoutMs: this.windowRestoreTimeoutMs, pollMs: this.windowRestorePollMs});
-
-            if (!this.isTrackedRunningRecord(record)) return settle('refused', 'the seat stopped before its window appeared');
-            if (refuse(observed)) return placement;
-            if (!observed) return settle('refused', `no window appeared within ${this.windowRestoreTimeoutMs} ms`);
-
-            placement.observed = {...observed};
-            if (sameWindowRect(observed, saved.rect)) return settle('kept');
-
-            const after = await place(record.pid, saved.rect, {
-                instanceHome   : record.instanceHome,
-                harnessType    : record.harnessType,
-                expectedProcess: {pid: record.pid, startedAt: record.pidStartedAt}
-            });
-
-            if (refuse(after)) return placement;
-            if (isWindowRect(after)) placement.observed = {...after};
-
-            return isWindowRect(after) && sameWindowRect(after, saved.rect)
-                ? settle('restored')
-                : settle('refused', isWindowRect(after)
-                    ? 'the window did not take the recorded frame (a display missing, or the frame clamped)'
-                    : 'the window could not be placed or read back')
-        } catch (error) {
-            return refuse(assistiveAccessRefusal(error)) ?? settle('refused', error?.message ?? String(error))
-        }
+    /** @summary Delegates pre-stop window rectangle capture to {@link captureSeatWindow}. @private */
+    captureSeatWindow(record) {
+        return captureSeatWindow({record, keepsWindow: this.keepsWindowRect(record), readFn: this.windowRectReadFn, platform: this.windowPlatform})
     }
 
     /**
@@ -2955,6 +2603,13 @@ class FleetLifecycleService extends Base {
         return Boolean(record) && this.processes.get(record.id) === record && record.state === 'running'
     }
 
+    /** @summary Finalizes a process record as cleanly stopped or cleanup-unresolved and persists custody. @private */
+    settleCleanupState(record, {ok, failureReason = null, clearFailure = false}) {
+        if (ok) Object.assign(record, {state: 'stopped', exitReason: this.readExitReasonFor(record), ...(clearFailure && {failureReason: null, cleanupUnresolved: false})});
+        else    Object.assign(record, {state: 'failed', exitReason: null, failureReason, cleanupUnresolved: true});
+        this.persistRuntimeState(record);
+    }
+
     /**
      * @summary Retries Codex Desktop helper cleanup for a detached record whose cleanup failed earlier.
      * @param {Object|undefined} record
@@ -2964,7 +2619,7 @@ class FleetLifecycleService extends Base {
     retryCodexDesktopCleanup(record) {
         if (!record?.cleanupUnresolved || record.child || !record.electronProfile) return null;
         // A helper proof the bundle could not give at adoption is asked for again on each retry.
-        record.crashpadExecutable ??= this.probeCrashpadExecutable(record.launchCommand);
+        record.crashpadExecutable ??= resolveCodexDesktopCapability({binaryPath: record.launchCommand, probeFn: this.codexDesktopCapabilityProbeFn}).crashpadExecutable;
         if (!record.crashpadExecutable) return null;
         record.finalizePromise = null;
         return this.finalizeCodexDesktopHelpers(record)
@@ -2993,19 +2648,7 @@ class FleetLifecycleService extends Base {
         this.removeSeatLease(record);
 
         if (!record.electronProfile || !record.crashpadExecutable) {
-            if (!record.electronProfile) {
-                Object.assign(record, {state: 'stopped', exitReason: this.readExitReasonFor(record)})
-            } else {
-                // Only an adopted Codex Desktop seat can lack its helper proof (Start refuses without one):
-                // its helpers' cleanup cannot be shown, so it is never reported as a clean stop.
-                Object.assign(record, {
-                    state            : 'failed',
-                    exitReason       : null,
-                    cleanupUnresolved: true,
-                    failureReason    : 'Codex Desktop helper cleanup cannot be proven: the installed bundle no longer names its Crashpad helper'
-                })
-            }
-            this.persistRuntimeState(record);
+            this.settleCleanupState(record, {ok: !record.electronProfile, failureReason: CODEX_HELPER_PROOF_MISSING_REASON});
             return record.finalizePromise = Promise.resolve()
         }
 
@@ -3014,30 +2657,18 @@ class FleetLifecycleService extends Base {
 
     /**
      * @summary Run or retry the helper-only finalization for a Desktop record whose main has exited.
-     * A transient ambiguous scan remains a durable failed state, but a later `stop()` or `start()` can
-     * re-run the exact same profile/executable proof and clear `cleanupUnresolved` only after zero residuals.
      * @param {Object} record Tracked Codex Desktop lifecycle record.
      * @returns {Promise<void>}
      * @private
      */
     finalizeCodexDesktopHelpers(record) {
         record.state           = 'stopping';
-        record.finalizePromise = Promise.resolve()
-            .then(() => (this.codexDesktopCleanupFn || cleanupCodexDesktopCrashpad)({
-                electronProfile   : record.electronProfile,
-                crashpadExecutable: record.crashpadExecutable
-            }))
-            .then(() => {
-                Object.assign(record, {state: 'stopped', exitReason: this.readExitReasonFor(record), failureReason: null, cleanupUnresolved: false})
-            })
-            .catch(error => {
-                Object.assign(record, {
-                    state            : 'failed',
-                    exitReason       : null,
-                    failureReason    : failureMessage('Codex Desktop helper cleanup failed', error, `the Codex Desktop helper cleanup of agent '${record.id}' failed`, CODEX_CLEANUP_CALLERS),
-                    cleanupUnresolved: true
-                })
-            }).then(() => { this.persistRuntimeState(record) });
+        record.finalizePromise = runCodexDesktopCleanup({
+            agentId           : record.id,
+            electronProfile   : record.electronProfile,
+            crashpadExecutable: record.crashpadExecutable,
+            cleanupFn         : this.codexDesktopCleanupFn
+        }).then(result => this.settleCleanupState(record, {...result, clearFailure: true}));
 
         return record.finalizePromise;
     }
@@ -3715,13 +3346,10 @@ class FleetLifecycleService extends Base {
     }
 
     /**
-     * @summary The binaries a seat launched from a generation runs, in the shape of a capability proof: the
-     * generation's main binary, the bundled Codex CLI from the same copy for Codex Desktop (the main binary
-     * for every other family), and the pin its lifecycle record carries.
+     * @summary Builds the capability-proof launch descriptor for a seat launched from an admitted generation.
      * @param {String} harnessType
      * @param {Object} generation One of {@link harnessGenerationsOf}.
      * @returns {{harnessType: String, binaryPath: String, launchBinaryPath: String, harnessGeneration: Object}}
-     *     `harnessGeneration` is `{family, generationId, shortVersion, buildVersion}`.
      */
     harnessGenerationLaunch(harnessType, generation) {
         return {
@@ -3733,25 +3361,14 @@ class FleetLifecycleService extends Base {
     }
 
     /**
-     * @summary A family binary inside an admitted generation: the path the configured binary has inside the
-     * installed `.app`, re-rooted at the generation's copy. This is how a Codex Desktop seat's app and its
-     * bundled CLI come from one build.
+     * @summary Re-roots a configured family binary inside an admitted generation's `.app` copy.
      * @param {Object} generation One of {@link harnessGenerationsOf}.
-     * @param {String} binaryFamily The family whose `harnessBinaries` path is re-rooted (`codex` for the CLI).
+     * @param {String} binaryFamily Family whose `harnessBinaries` path is re-rooted (`codex` for the CLI).
      * @returns {String}
      * @throws {Error} When that configured binary lies outside the installed bundle.
      */
     harnessGenerationBinaryPath(generation, binaryFamily) {
-        const
-            configured = this.getHarnessBinaryPath(binaryFamily),
-            installed  = appBundleOf(configured);
-
-        if (!installed || path.basename(installed) !== path.basename(generation.appBundle)) {
-            throw new Error(`FleetLifecycleService: the '${binaryFamily}' binary '${configured}' is not inside the installed ` +
-                `${path.basename(generation.appBundle)}, so it cannot come from the ${generation.family} generation.`)
-        }
-
-        return path.join(generation.appBundle, path.relative(installed, configured))
+        return harnessGenerationBinaryPath({generation, binaryFamily, configuredBinaryPath: this.getHarnessBinaryPath(binaryFamily)})
     }
 
     /**
@@ -3826,9 +3443,7 @@ class FleetLifecycleService extends Base {
             generation = retry
                 ? this.newestProvenHarnessGeneration('antigravity')
                 : trialGenerationId !== null
-                    ? assertWaitingTrialGeneration({agent, optedIn: this.harnessGenerationsOptedIn('antigravity'),
-                        generations: this.harnessGenerationsOf('antigravity'), trialGenerationId,
-                        caller     : 'FleetLifecycleService.resolveAntigravityStartContext'})
+                    ? assertWaitingTrialGeneration({lifecycle: this, agent, trialGenerationId, caller: 'FleetLifecycleService.resolveAntigravityStartContext'})
                     : await this.resolveHarnessGeneration('antigravity'),
             pinned                                                       = generation && this.harnessGenerationLaunch('antigravity', generation),
             {configured: configuredBinary, executable: launchBinaryPath} = this.resolvePinnedBinary('antigravity', pinned, {pathValue: processEnvironment.PATH});
