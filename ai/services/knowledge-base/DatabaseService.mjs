@@ -38,11 +38,10 @@ const PRESERVED_IMPORT_REFUSAL_CODES = new Set([
     KB_MERGE_NATURAL_KEY_DIVERGENCE
 ]);
 
-const cwd       = aiConfig.neoRootDir;
 const insideNeo = process.env.npm_package_name?.includes('neo.mjs') ?? false;
 
 dotenv.config({
-    path : insideNeo ? path.resolve(cwd, '.env') : path.resolve(cwd, '../../.env'),
+    path : insideNeo ? path.resolve(aiConfig.neoRootDir, '.env') : path.resolve(aiConfig.neoRootDir, '../../.env'),
     quiet: true
 });
 

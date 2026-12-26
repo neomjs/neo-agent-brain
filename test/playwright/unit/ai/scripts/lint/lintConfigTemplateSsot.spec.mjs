@@ -1,8 +1,9 @@
-import {test, expect}                          from '@playwright/test';
-import {spawnSync}                             from 'node:child_process';
-import {existsSync, readdirSync, readFileSync} from 'node:fs';
-import path                                    from 'node:path';
-import {pathToFileURL}                         from 'node:url';
+import {test, expect}                                                              from '@playwright/test';
+import {spawnSync}                                                                 from 'node:child_process';
+import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import os                                                                          from 'node:os';
+import path                                                                        from 'node:path';
+import {pathToFileURL}                                                             from 'node:url';
 
 import {
     ADR_0019_RULES,
@@ -12,9 +13,9 @@ import {
     buildConfigLeafParitySnapshot,
     buildConfigPathKindsByIdentifier,
     collectCatalogRuleIdsFromSource,
-    collectConfigPathKindsFromSource,
     collectConfigEnvNamesFromSource,
-    collectDeclaredConfigPaths,
+    collectConfigPathKindsFromTemplate,
+    collectDeclaredConfigPathsFromTemplate,
     createAdr0019GuardRegistry,
     detectAiConfigImplementationViolations,
     detectComposeDefaultRestatements,
@@ -234,27 +235,42 @@ test.describe('ai/scripts/lint-config-template-ssot (#12451 — declarative conf
         )).toHaveLength(0);
     });
 
-    test('classifies config-template paths as frozen leaves versus live proxies', () => {
-        const kinds = collectConfigPathKindsFromSource([
-            `class Config {`,
-            `    static config = {`,
-            `        data: {`,
-            `            neoRootDir: leaf('/repo'),`,
-            `            issueSync: {`,
-            `                maxIssues: leaf(20, 'NEO_MAX_ISSUES', 'number')`,
-            `            },`,
-            `            queryScoreWeights: leaf({`,
-            `                baseIncrement: 1`,
-            `            })`,
-            `        }`,
-            `    }`,
-            `}`
-        ].join('\n'));
+    test('classifies config-template paths as frozen leaves versus live proxies', async () => {
+        const tmpDir  = mkdtempSync(path.join(os.tmpdir(), 'lint-config-kinds-')),
+              fixture = path.join(tmpDir, 'configBase.mjs');
 
-        expect(kinds.primitiveLeafPaths.has('neoRootDir')).toBe(true);
-        expect(kinds.primitiveLeafPaths.has('issueSync.maxIssues')).toBe(true);
-        expect(kinds.liveProxyPaths.has('issueSync')).toBe(true);
-        expect(kinds.liveProxyPaths.has('queryScoreWeights')).toBe(true);
+        try {
+            writeFileSync(fixture, [
+                `const buildFactorySubtree = () => ({`,
+                `    flag: {default: true, env: 'NEO_FACTORY_FLAG', type: 'boolean'}`,
+                `});`,
+                `export default {`,
+                `    config: {`,
+                `        data: {`,
+                `            neoRootDir       : {default: '/repo', env: null, type: 'string'},`,
+                `            issueSync        : {`,
+                `                maxIssues: {default: 20, env: 'NEO_MAX_ISSUES', type: 'number'}`,
+                `            },`,
+                `            queryScoreWeights: {default: {baseIncrement: 1}, env: null, type: 'object'},`,
+                `            tags             : {default: ['a'], env: null, type: 'array'},`,
+                `            factorySubtree   : buildFactorySubtree()`,
+                `        }`,
+                `    }`,
+                `};`
+            ].join('\n'));
+
+            const kinds = await collectConfigPathKindsFromTemplate(fixture);
+
+            expect(kinds.primitiveLeafPaths.has('neoRootDir')).toBe(true);
+            expect(kinds.primitiveLeafPaths.has('issueSync.maxIssues')).toBe(true);
+            expect(kinds.primitiveLeafPaths.has('tags')).toBe(true);
+            expect(kinds.primitiveLeafPaths.has('factorySubtree.flag')).toBe(true);
+            expect(kinds.liveProxyPaths.has('issueSync')).toBe(true);
+            expect(kinds.liveProxyPaths.has('queryScoreWeights')).toBe(true);
+            expect(kinds.liveProxyPaths.has('factorySubtree')).toBe(true);
+        } finally {
+            rmSync(tmpDir, {recursive: true, force: true});
+        }
     });
 
     test('detects module-scope AiConfig primitive leaf captures', () => {
@@ -710,14 +726,9 @@ test.describe('ai/scripts/lint-config-template-ssot (#12451 — declarative conf
         }
     });
 
-    test('every shipped AI_CONFIG_MODULE_SCOPE_BASELINE row carries #14239 burndown context', () => {
-        for (const row of AI_CONFIG_MODULE_SCOPE_BASELINE) {
-            expect(row.file).toMatch(/^ai\/.*\.mjs$/);
-            expect(row.kind).toBe('module-scope-leaf-capture');
-            expect(row.text.length).toBeGreaterThan(0);
-            expect(row.ticket).toBe('#14239');
-            expect(row.reason).toContain('Frozen primitive');
-        }
+    test('AI_CONFIG_MODULE_SCOPE_BASELINE is empty and frozen (zero-baseline #14239 ratchet)', () => {
+        expect(Object.isFrozen(AI_CONFIG_MODULE_SCOPE_BASELINE)).toBe(true);
+        expect(AI_CONFIG_MODULE_SCOPE_BASELINE).toEqual([]);
     });
 
     /**
@@ -1111,12 +1122,12 @@ test.describe('ai/scripts/lint-config-template-ssot (#12451 — declarative conf
         Object.keys(snapshot).forEach(template => expect(template).not.toContain('configBase.mjs'))
     });
 
-    test('parity: the guarded surface is the UNION — an object-default leaf is not a primitive', () => {
+    test('parity: the guarded surface is the UNION — an object-default leaf is not a primitive', async () => {
         // `leaf({...})` classifies as a live proxy rather than a primitive, so guarding only
         // `primitiveLeafPaths` would leave 8 declarations across the servers unwatched — and they are
         // exactly the ones a reader counting `leaf(` calls assumes are covered. github-workflow:
         // 41 `leaf(` calls, 39 primitives, and `logger` + `discussionDenylist` sitting in the proxies.
-        const declared = collectDeclaredConfigPaths(path.resolve(process.cwd(), 'ai/mcp/server/github-workflow/config.template.mjs'));
+        const declared = await collectDeclaredConfigPathsFromTemplate(path.resolve(process.cwd(), 'ai/mcp/server/github-workflow/config.template.mjs'));
 
         expect(declared).toContain('logger');
         expect(declared).toContain('issueSync.discussionDenylist');

@@ -139,41 +139,16 @@ export const AI_CONFIG_IMPLEMENTATION_BASELINE = Object.freeze([
 ]);
 
 /**
- * Existing module-scope AiConfig primitive leaf captures that freeze resolved Provider values at
- * module load. These rows are not permission to add more captures: they document residual P1
- * debt while the lint fails NEW primitive/formula leaf freezes. Namespace and object-valued
- * leaves are deliberately excluded because their nested reads stay live through the Provider proxy.
+ * Pre-existing module-scope AiConfig primitive leaf captures that freeze resolved Provider values at
+ * module load. All legacy burndown debt is retired and this baseline is frozen empty — any NEW
+ * primitive/formula leaf freeze fails the lint. Namespace and object-valued leaves are deliberately
+ * excluded because their nested reads stay live through the Provider proxy.
  * @type {ReadonlyArray<{file: String, kind: String, text: String, ticket: String, reason: String}>}
  */
 export const AI_CONFIG_MODULE_SCOPE_BASELINE = Object.freeze([
-    {
-        file  : 'ai/scripts/diagnostics/analyzeNlTelemetry.mjs',
-        kind  : 'module-scope-leaf-capture',
-        text  : 'const DB_PATH    = aiConfig.storagePaths.graph;',
-        ticket: '#14239',
-        reason: 'Frozen primitive path leaf; existing P1 burndown debt.'
-    },
-    {
-        file  : 'ai/scripts/diagnostics/analyzeNlTelemetry.mjs',
-        kind  : 'module-scope-leaf-capture',
-        text  : 'const RLAIF_PATH = aiConfig.datasets.rlaif.trajectories;',
-        ticket: '#14239',
-        reason: 'Frozen primitive dataset leaf; existing P1 burndown debt.'
-    },
-    {
-        file  : 'ai/services/knowledge-base/DatabaseService.mjs',
-        kind  : 'module-scope-leaf-capture',
-        text  : 'const cwd       = aiConfig.neoRootDir;',
-        ticket: '#14239',
-        reason: 'Frozen primitive root path leaf; existing P1 burndown debt.'
-    },
-    {
-        file  : 'ai/services/knowledge-base/QueryService.mjs',
-        kind  : 'module-scope-leaf-capture',
-        text  : 'const cwd       = aiConfig.neoRootDir;',
-        ticket: '#14239',
-        reason: 'Frozen primitive root path leaf; existing P1 burndown debt.'
-    }
+    // EMPTY — zero grandfathered module-scope AiConfig primitive leaf captures remain.
+    // The lint is now FULLY ENFORCING: any NEW module-scope primitive/formula leaf capture is
+    // a fresh violation.
 ]);
 
 /**
@@ -322,7 +297,6 @@ export function detectInlineEnvLeaves(source) {
 }
 
 const isCommentLine = trimmed => /^(?:\/\/|\/\*|\*)/.test(trimmed);
-const parenDelta    = text => text.split('(').length - text.split(')').length;
 
 /**
  * @summary Detects mechanical AiConfig SSOT implementation violations around `AiConfig`.
@@ -351,69 +325,6 @@ export function detectAiConfigImplementationViolations(source) {
     });
 
     return violations;
-}
-
-/**
- * @summary Collects config paths that resolve to frozen leaves versus live Provider proxies.
- *
- * The scanner follows the `config.template.mjs` meta-leaf style: namespace objects are live proxy
- * paths, object-valued leaves return nested live proxies, and primitive/formula leaves return the
- * value itself. It intentionally reads source text instead of importing config modules so this lint
- * stays a static guard with no Neo bootstrap side effects.
- * @param {String} source Config template source.
- * @returns {{primitiveLeafPaths: Set<String>, liveProxyPaths: Set<String>}}
- */
-export function collectConfigPathKindsFromSource(source) {
-    const primitiveLeafPaths = new Set(),
-          liveProxyPaths     = new Set(),
-          stack              = [];
-    let   insideData    = false,
-          dataIndent    = 0,
-          leafCallDepth = 0;
-
-    for (const text of source.split('\n')) {
-        const code    = stripStringsAndLineComment(text),
-              trimmed = code.trim(),
-              indent  = code.length - code.trimStart().length;
-
-        if (!insideData) {
-            if (/^\s*data\s*:\s*\{/.test(code)) {
-                insideData   = true;
-                dataIndent   = indent;
-                stack.length = 0;
-            }
-            continue;
-        }
-
-        if (leafCallDepth > 0) {
-            leafCallDepth = Math.max(0, leafCallDepth + parenDelta(code));
-            continue;
-        }
-
-        if (trimmed.startsWith('}') && indent <= dataIndent) {
-            insideData   = false;
-            stack.length = 0;
-            continue;
-        }
-
-        while (stack.length > 0 && stack.at(-1).indent >= indent) stack.pop();
-
-        const match = code.match(/^(\s*)([A-Za-z_$][\w$]*)\s*:\s*(leaf\s*\(|\{)/);
-        if (!match) continue;
-
-        const [, , prop, rhs] = match,
-              key             = [...stack.map(entry => entry.prop), prop].join('.');
-
-        if (rhs.startsWith('leaf')) {
-            (/:\s*leaf\s*\(\s*\{/.test(code) ? liveProxyPaths : primitiveLeafPaths).add(key);
-            leafCallDepth = Math.max(0, parenDelta(code.slice(code.indexOf('leaf'))));
-        } else {
-            liveProxyPaths.add(key);
-            stack.push({indent, prop});
-        }
-    }
-
-    return {primitiveLeafPaths, liveProxyPaths};
 }
 
 /**
@@ -529,23 +440,20 @@ async function collectTemplateFamilyKinds(templatePath) {
  * @summary Collects declared config paths from a config class's OWN static `config.data` tree —
  * the declaration-form-transparent collector.
  *
- * The line scanner above recognises exactly two declaration shapes (`name: leaf(` and `name: {`),
- * so a subtree built by ANY other call — a descriptor factory, a shared builder — silently leaves
- * the declared set while the resolved tree stays correct (green specs, blinded gate). This
- * collector never parses text: it imports the module and walks the class's own static `config.data`,
- * so every form that *evaluates* to a valid descriptor tree is collected identically — inline
- * literal, descriptor factory, or anything a future author builds.
+ * Imports the module and walks the class's own static `config.data`, so every form that
+ * evaluates to a valid descriptor tree is collected identically — inline literal, descriptor
+ * factory, or shared builder.
  *
  * Two shape decisions, both load-bearing:
  *
  * - **The class's OWN static config, not the template proxy.** `config.template.mjs` files export
  *   `createConfigProxy(...)` (values, not descriptors) and carry no `data` of their own; the
  *   sibling `configBase.mjs` classes hold the descriptor trees. Walking per-file own statics
- *   reproduces the text union's decomposition exactly — Tier-1 inheritance never leaks in,
- *   because the deep-merge happens at instance creation, not in the static config.
- * - **Kind rule mirrors the text scanner's semantics.** A leaf descriptor (`default`+`env`+`type`
- *   keys) classifies as `liveProxyPaths` only when its default is a PLAIN object (matching the
- *   scanner's `leaf({` test — `leaf([...])` stays primitive, arrays never classify as proxies).
+ *   keeps Tier-1 inheritance from leaking in, because the deep-merge happens at instance
+ *   creation, not in the static config.
+ * - **Kind rule.** A leaf descriptor (`default`+`env`+`type` keys) classifies as `liveProxyPaths`
+ *   only when its default is a PLAIN object (`leaf([...])` stays primitive; arrays and instances
+ *   never classify as proxies).
  *
  * Boot contract: `globalThis.Neo.config` must exist before `src/Neo.mjs` evaluates. A lint script
  * is a thread entrypoint, so the import is C1-legal; the boot is the same 4-line shape the
@@ -585,9 +493,8 @@ export async function collectConfigPathKindsFromTemplate(templatePath) {
 }
 
 /**
- * @summary The DECLARED config-path surface of one template, collector-swap edition: the union of
- * its own and its sibling `configBase.mjs`'s RESOLVED declaration trees. Drop-in equivalent of
- * `collectDeclaredConfigPaths` — see the zero-delta proof spec before any caller migrates.
+ * @summary The DECLARED config-path surface of one template: the union of its own and its sibling
+ * `configBase.mjs`'s resolved declaration trees (both primitive leaves and object-default live proxies).
  * @param {String} templatePath Absolute path to a `config.template.mjs`.
  * @returns {Promise<String[]>} Sorted, de-duplicated declared paths.
  */
@@ -666,35 +573,25 @@ function resolveRepoAiSpecifierPath({rootDir, file, specifier}) {
 }
 
 /**
- * @summary Resolves a `config.mjs` import specifier to its matching `config.template.mjs`.
+ * @summary Resolves a repo-owned `config.mjs` overlay or direct `config.template.mjs` specifier to an existing template path.
  * @param {Object} options
  * @param {String} options.rootDir Repo root.
  * @param {String} options.file Repo-relative importer file.
  * @param {String} options.specifier Import specifier.
+ * @param {String} [options.basename=CONFIG_OVERLAY_BASENAME] Expected basename (`config.mjs` or `config.template.mjs`).
  * @returns {String|null} Absolute template path.
  */
-function resolveConfigTemplatePath({rootDir, file, specifier}) {
+function resolveConfigTemplatePath({rootDir, file, specifier, basename = CONFIG_OVERLAY_BASENAME}) {
     const abs      = resolveRepoAiSpecifierPath({rootDir, file, specifier}),
-          template = abs && path.basename(abs) === CONFIG_OVERLAY_BASENAME
+          template = abs && path.basename(abs) === basename
               ? path.join(path.dirname(abs), CONFIG_TEMPLATE_BASENAME)
               : null;
 
     return template && fs.existsSync(template) ? template : null;
 }
 
-/**
- * @summary Resolves a direct import of a repo-owned canonical config template.
- * @param {Object} options
- * @param {String} options.rootDir Repo root.
- * @param {String} options.file Repo-relative importer file.
- * @param {String} options.specifier Import specifier.
- * @returns {String|null} Absolute template path.
- */
-function resolveDirectConfigTemplatePath({rootDir, file, specifier}) {
-    const abs = resolveRepoAiSpecifierPath({rootDir, file, specifier});
-
-    return abs && path.basename(abs) === CONFIG_TEMPLATE_BASENAME && fs.existsSync(abs) ? abs : null;
-}
+const isSourceReExport = node =>
+    node.type === 'ExportAllDeclaration' || (node.type === 'ExportNamedDeclaration' && Boolean(node.source));
 
 /**
  * @summary Parses one executable ESM source with the shared lint options.
@@ -992,10 +889,8 @@ export function detectTestConfigOverlayImports(source, {file, rootDir = ROOT_DIR
           lines = source.split('\n');
 
     const addNode = (node, kind, explicitSpecifier) => {
-        const specifier = explicitSpecifier ?? readStaticString(node);
-        if (specifier === null) return;
-
-        const templatePath = resolveConfigTemplatePath({rootDir, file, specifier});
+        const specifier    = explicitSpecifier ?? readStaticString(node),
+              templatePath = specifier ? resolveConfigTemplatePath({rootDir, file, specifier}) : null;
         if (!templatePath) return;
 
         const key = `${node.start}:${node.end}:${specifier}`;
@@ -1012,9 +907,7 @@ export function detectTestConfigOverlayImports(source, {file, rootDir = ROOT_DIR
     };
 
     walkAstScoped(ast, (node, scopes) => {
-        if (node.type === 'ImportDeclaration' || node.type === 'ExportAllDeclaration' ||
-            (node.type === 'ExportNamedDeclaration' && node.source)
-        ) {
+        if (node.type === 'ImportDeclaration' || isSourceReExport(node)) {
             addNode(
                 node.source,
                 node.type === 'ImportDeclaration' && node.specifiers.length === 0
@@ -1091,13 +984,15 @@ export function detectTestConfigProviderExports(
           hits             = [],
           lines            = source.split('\n'),
           readsProvider    = expr => expressionReadsConfigProvider(expr, providerBindings, derivedBindings),
-          addNode          = (node, kind) => hits.push(createAstHit(node, lines, {file, kind}));
+          addNode          = (node, kind) => hits.push(createAstHit(node, lines, {file, kind})),
+          isDirectTemplate = sourceNode => {
+              const specifier = readStaticString(sourceNode);
+
+              return Boolean(specifier && resolveConfigTemplatePath({rootDir, file, specifier, basename: CONFIG_TEMPLATE_BASENAME}));
+          };
 
     for (const statement of ast.body) {
-        if (statement.type !== 'ImportDeclaration') continue;
-
-        const specifier = readStaticString(statement.source);
-        if (!specifier || !resolveDirectConfigTemplatePath({rootDir, file, specifier})) continue;
+        if (statement.type !== 'ImportDeclaration' || !isDirectTemplate(statement.source)) continue;
 
         statement.specifiers
             .filter(b => b.type !== 'ImportSpecifier' || b.imported?.name === 'default')
@@ -1120,12 +1015,8 @@ export function detectTestConfigProviderExports(
     }
 
     for (const statement of ast.body) {
-        if (statement.type === 'ExportAllDeclaration' || (statement.type === 'ExportNamedDeclaration' && statement.source)) {
-            const specifier = readStaticString(statement.source);
-
-            if (specifier && resolveDirectConfigTemplatePath({rootDir, file, specifier})) {
-                addNode(statement, 'config-provider-re-export');
-            }
+        if (isSourceReExport(statement)) {
+            if (isDirectTemplate(statement.source)) addNode(statement, 'config-provider-re-export');
             continue;
         }
 
@@ -1177,33 +1068,6 @@ async function getConfigPathKindsForTemplate(templatePath) {
     }
 
     return CONFIG_TEMPLATE_KIND_CACHE.get(key);
-}
-
-/**
- * @summary The DECLARED config-path surface of one template — the union of its own declarations and
- * its sibling `configBase.mjs`, if one exists.
- *
- * The union, not the leaf set. `leaf({...})` — a leaf whose default is an object literal — classifies
- * as a live proxy rather than a primitive, so `logger` and `discussionDenylist` sit in `liveProxyPaths`
- * while being every bit as removable as their primitive siblings. Guarding only `primitiveLeafPaths`
- * would leave 8 declarations across the servers unwatched, and they are exactly the ones a reader
- * counting `leaf(` calls would expect to be covered.
- *
- * Reading the sibling base is what keeps this correct across the template/base split: whichever file a
- * declaration lives in, it is the same runtime surface, and a guard that watched only one file would
- * report a clean set for a leaf that merely moved out of view.
- *
- * @param {String} templatePath Absolute path to a `config.template.mjs`.
- * @returns {String[]} Sorted, de-duplicated declared paths.
- */
-export function collectDeclaredConfigPaths(templatePath) {
-    const kinds = {primitiveLeafPaths: new Set(), liveProxyPaths: new Set()};
-
-    for (const file of templateFamilyFiles(templatePath)) {
-        mergeKindsInto(kinds, collectConfigPathKindsFromSource(fs.readFileSync(file, 'utf8')));
-    }
-
-    return flattenKindPaths(kinds);
 }
 
 /**
@@ -1549,6 +1413,22 @@ export function detectComposeDefaultRestatementsFromDocuments({
 }
 
 /**
+ * @summary Loads effective env/default declaration maps for a deduplicated set of config templates.
+ * @param {String} rootDir Repo root.
+ * @param {Iterable<String>} templates Repo-relative config template paths.
+ * @returns {Promise<Object<String, Object>>}
+ */
+async function loadEnvDefaultsByTemplates(rootDir, templates) {
+    const envDefaultsByTemplate = {};
+
+    for (const template of new Set(templates)) {
+        envDefaultsByTemplate[template] = await buildConfigEnvDefaultsForTemplate({rootDir, template});
+    }
+
+    return envDefaultsByTemplate;
+}
+
+/**
  * @summary Loads the committed Compose/default parity surface and returns violations.
  * @param {Object} [options]
  * @param {String} [options.rootDir] Repo root.
@@ -1566,13 +1446,10 @@ export async function detectComposeDefaultRestatements({rootDir = ROOT_DIR, poli
 
     if (!resolved) return [];
 
-    const envDefaultsByTemplate = {},
-          templates             = new Set(Object.values(resolved.profiles || {})
-              .flatMap(profile => Object.values(profile.services || {})));
-
-    for (const template of templates) {
-        envDefaultsByTemplate[template] = await buildConfigEnvDefaultsForTemplate({rootDir, template});
-    }
+    const envDefaultsByTemplate = await loadEnvDefaultsByTemplates(
+        rootDir,
+        Object.values(resolved.profiles || {}).flatMap(profile => Object.values(profile.services || {}))
+    );
 
     return [...violations, ...detectComposeDefaultRestatementsFromDocuments({
         composeDocuments, envDefaultsByTemplate, policy: resolved
@@ -1746,13 +1623,9 @@ export async function detectUnprojectedBehaviorBindingClocks({rootDir = ROOT_DIR
 
     if (!resolved) return [];
 
-    const envDefaultsByFile = {};
-
-    for (const file of Object.keys(composeSources)) {
-        envDefaultsByFile[file] = await buildConfigEnvDefaultsForTemplate({
-            rootDir, template: resolved.profiles[file].template
-        });
-    }
+    const entries               = Object.keys(composeSources).map(file => [file, resolved.profiles[file].template]),
+          envDefaultsByTemplate = await loadEnvDefaultsByTemplates(rootDir, entries.map(([, template]) => template)),
+          envDefaultsByFile     = Object.fromEntries(entries.map(([file, template]) => [file, envDefaultsByTemplate[template]]));
 
     return [...violations, ...detectUnprojectedBehaviorBindingClocksFromSources({
         composeSources, envDefaultsByFile, policy: resolved
@@ -2461,9 +2334,9 @@ const AI_CONFIG_FIX_HINT = 'Read resolved AiConfig leaves inline at the use site
     'Do not export config values, pass config-shaped objects through consumers, add hidden defaults/type coercions, ' +
     'or add defensive optional chaining unless the code names an ADR-19-sanctioned boundary. Authority: ADR 0019.';
 const AI_CONFIG_MODULE_SCOPE_FIX_HINT = 'Do not freeze primitive/formula Provider leaves at module load. ' +
-    'Read the leaf at the use site, or document an existing frozen primitive leaf in AI_CONFIG_MODULE_SCOPE_BASELINE ' +
-    'as explicit #14239 burndown debt. Namespace and object-valued leaf captures stay live through nested Provider ' +
-    'proxies and must not be baselined as violations. Authority: #14239 + ADR 0019.';
+    'Read the leaf at the use site; AI_CONFIG_MODULE_SCOPE_BASELINE is retired at zero (#14239). ' +
+    'Namespace and object-valued leaf captures stay live through nested Provider proxies and are not violations. ' +
+    'Authority: #14239 + ADR 0019.';
 const TEST_CONFIG_OVERLAY_FIX_HINT = 'Tests resolve committed config templates, never repo-local ignored overlays. ' +
     'Import config.template.mjs directly; the Playwright resolver covers transitive production imports. ' +
     'Config-materialization probes must execute overlays only inside disposable child repositories. ' +

@@ -132,16 +132,17 @@ test.describe('Neo.ai.scripts.analyzeNlTelemetry', () => {
 
     test('uses current storagePaths.graph config instead of retired graph-engine paths (#10126)', () => {
         const diagnosticsSource = fs.readFileSync(scriptPath, 'utf8');
-        const retiredPath = ['aiConfig', 'engines', 'neo'].join('.');
+        const retiredPath       = ['aiConfig', 'engines', 'neo'].join('.');
 
         expect(diagnosticsSource).toContain('aiConfig.storagePaths.graph');
         expect(diagnosticsSource).not.toContain(retiredPath);
     });
 
-    test('reads the resolved Memory Core graph leaf without a duplicate env fallback (#12438)', () => {
+    test('reads the resolved Memory Core graph leaf inline without a duplicate env fallback (#12438, #14239)', () => {
         const diagnosticsSource = fs.readFileSync(scriptPath, 'utf8');
 
-        expect(diagnosticsSource).toMatch(/const DB_PATH\s*=\s*aiConfig\.storagePaths\.graph;/);
+        expect(diagnosticsSource).toContain('new Database(aiConfig.storagePaths.graph');
+        expect(diagnosticsSource).not.toMatch(/\bconst\s+(?:DB_PATH|RLAIF_PATH)\s*=/);
         expect(diagnosticsSource).not.toContain('process.env.NEO_MEMORY_DB_PATH ||');
         expect(diagnosticsSource).not.toContain('process.env.NEO_MEMORY_DB_PATH ??');
     });
