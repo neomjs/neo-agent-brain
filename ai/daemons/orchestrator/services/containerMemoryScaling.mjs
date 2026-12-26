@@ -34,7 +34,7 @@ import {
  *
  * All tunable policy thresholds (`memoryDownscale.lowWatermarkPercent`,
  * `memoryDownscale.hysteresisWindowMs`, `recoveryActuator.ceilingDownscaleCooldownMs`) remain owned
- * exclusively by `AiConfig` (ADR-0019) and are passed explicitly by callers — this module carries
+ * exclusively by `AiConfig` and are passed explicitly by callers — this module carries
  * zero hidden copies of config leaves and fails loudly when required settings are missing.
  */
 
@@ -381,7 +381,7 @@ export function recordWorkingSetObservation({
  * (d) zero active or unreadable heavy-maintenance lease or active ingestion/backfill.
  *
  * Required policy thresholds (`lowWatermarkPercent`, `hysteresisWindowMs`) carry no hidden fallback
- * defaults and throw `TypeError` when missing or out of domain (ADR-0019).
+ * defaults and throw `TypeError` when missing or out of domain.
  *
  * @param {Object} options
  * @param {String} options.serviceKey Allowlisted Compose service key.
@@ -646,7 +646,7 @@ export function classifyMemoryOverprovisioningFacts({facts, selectEvidenceFacts}
  * postponing an emergency headroom restoration risks clean-exit / OOM at saturation.
  *
  * `downscaleCooldownMs` carries no hidden default and throws `TypeError` when missing or negative
- * on a `lower-ceiling` evaluation (ADR-0019).
+ * on a `lower-ceiling` evaluation.
  *
  * @param {Object} options
  * @param {Object} options.attempts Persisted attempt state map.

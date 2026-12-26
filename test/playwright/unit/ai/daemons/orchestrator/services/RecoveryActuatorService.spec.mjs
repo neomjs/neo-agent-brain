@@ -2622,7 +2622,7 @@ test.describe('Neo.ai.daemons.services.RecoveryActuatorService', () => {
                 values                  : {'deploy.chroma.memoryCeilingBytes': 12 * GIB}
             });
 
-            // End-to-end contract proof (RA-6): passing the actuator-written prescriptions.jsonl into
+            // End-to-end contract proof: passing the actuator-written prescriptions.jsonl into
             // materializeDeploymentPrescriptions renders NEO_CHROMA_MEMORY_LIMIT cleanly into active.env.
             const hostRoot       = path.join(tmpDir, 'host-prescriptions'),
                   envPath        = path.join(hostRoot, 'active.env'),
@@ -2733,7 +2733,7 @@ test.describe('Neo.ai.daemons.services.RecoveryActuatorService', () => {
             expect(declined).toMatchObject({status: 'declined', reasonCode: 'effect-no-longer-admitted'});
             expect(runtimeCalls).toEqual([]);
 
-            // 3. Transient services (kb-server, mc-server) admit neither lower-ceiling nor raise-ceiling (RA-5).
+            // 3. Transient services (kb-server, mc-server) admit neither lower-ceiling nor raise-ceiling.
             for (const transientKey of ['kb-server', 'mc-server']) {
                 for (const action of ['lower-ceiling', 'raise-ceiling']) {
                     const rejected = await service.apply(transientKey, action, {

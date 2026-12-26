@@ -2921,7 +2921,7 @@ test.describe('#493 — wrong-resident producer -> transport -> warm-provider ac
         test('sustained low working-set (excluding inactive_file) over contiguous 26h window routes above-floor chroma to lower-ceiling', () => {
             const service = createService();
 
-            // ADR-0019 RA-4: memoryDownscale leaves are read directly from AiConfig, not copied onto configValues.
+            // memoryDownscale leaves are read directly from AiConfig, not copied onto configValues.
             expect(service.configValues).not.toHaveProperty('memoryDownscaleLowWatermarkPercent');
             expect(service.configValues).not.toHaveProperty('memoryDownscaleHysteresisWindowMs');
 
@@ -3090,7 +3090,7 @@ test.describe('#493 — wrong-resident producer -> transport -> warm-provider ac
             expect(unsafeMargin.actionClass).toBe(CONTAINER_HEALTH_ACTION_CLASSES.record);
             expect(unsafeMargin.diagnosis.details.classificationReason).toBe('memory-ceiling-downscale-unsafe-margin');
 
-            // 3. RA-5 negative control: kb-server and mc-server carry no ceiling knob and NEVER emit lower-ceiling.
+            // 3. Negative control: kb-server and mc-server carry no ceiling knob and NEVER emit lower-ceiling.
             for (const transientKey of ['kb-server', 'mc-server']) {
                 const transientDecision = service.diagnose({
                     serviceKey        : transientKey,

@@ -1165,7 +1165,7 @@ export class ContainerHealthDiagnosisService extends Base {
     /**
      * @summary Collects the sustained low-watermark `memory-overprovisioned` fact when a declared
      * ceiling-managed service (`chroma`) sits above its band floor across the configured hysteresis
-     * window. Reads `AiConfig.orchestrator.memoryDownscale` directly at the use site (ADR-0019)
+     * window. Reads `AiConfig.orchestrator.memoryDownscale` directly at the use site
      * with no hidden fallback defaults.
      * @param {Object} options
      * @returns {Object[]}
