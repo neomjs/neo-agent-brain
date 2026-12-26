@@ -1,35 +1,18 @@
-/**
- * @summary GitLab GraphQL query constants for merge-request read + lookup operations.
- *
- * The merge-request twin of `issueQueries.mjs`: merge requests live under `project(fullPath)`,
- * the user-facing id is `iid`, and labels/assignees/reviewers are connection nodes
- * (`labels.nodes`, `assignees.nodes`, `reviewers.nodes`). MRs additionally expose
- * `sourceBranch` / `targetBranch`, which the issue surface has no analog for. These query
- * strings are best-knowledge against GitLab's GraphQL schema and are **not yet
- * integration-validated against a live instance**; the unit tests validate the
- * `MergeRequestService` response-parsing against mocked `GitLabClient` responses (the query
- * strings themselves are not exercised by unit mocks).
- *
- * The merge-request global-id lookup (`GET_MERGE_REQUEST_GID`) resolves the opaque
- * `gid://gitlab/MergeRequest/...` id that the shared `createNote` comment mutation requires as
- * its `noteableId` — the MR analog of `GET_ISSUE_GID`. Project-label resolution is shared with
- * the issue surface via `GET_PROJECT_LABEL_IDS` (project-scoped, re-used from `issueQueries.mjs`).
- */
+import {
+    BASE_ISSUABLE_FIELDS,
+    buildPagedConnection,
+    buildProjectGidQuery,
+    buildProjectListQuery
+} from './issueQueries.mjs';
 
 /**
- * The merge-request fields shared by the list and single-MR reads. Factored out so the two
- * queries cannot drift apart.
- * @type {String}
+ * @summary GitLab GraphQL query constants for merge-request read and lookup operations.
  */
+
 const MERGE_REQUEST_FIELDS = `
-    iid
-    title
-    state
-    webUrl
+    ${BASE_ISSUABLE_FIELDS}
     sourceBranch
     targetBranch
-    createdAt
-    updatedAt
     labels    { nodes { title } }
     assignees { nodes { username } }
     reviewers { nodes { username } }
@@ -39,15 +22,13 @@ const MERGE_REQUEST_FIELDS = `
  * Lists a project's merge requests with optional state / author filters.
  * @type {String}
  */
-export const LIST_MERGE_REQUESTS = `
-    query ListMergeRequests($fullPath: ID!, $state: MergeRequestState, $first: Int, $authorUsername: String) {
-        project(fullPath: $fullPath) {
-            mergeRequests(state: $state, first: $first, authorUsername: $authorUsername) {
-                nodes {${MERGE_REQUEST_FIELDS}}
-            }
-        }
-    }
-`;
+export const LIST_MERGE_REQUESTS = buildProjectListQuery(
+    'ListMergeRequests',
+    '$state: MergeRequestState, $first: Int, $authorUsername: String',
+    'mergeRequests',
+    'state: $state, first: $first, authorUsername: $authorUsername',
+    MERGE_REQUEST_FIELDS
+);
 
 /**
  * Reads a single merge request by `iid`.
@@ -62,153 +43,105 @@ export const GET_MERGE_REQUEST = `
 `;
 
 /**
- * Resolves a merge-request `iid` to its opaque global id (`gid://gitlab/MergeRequest/...`) —
- * required as the `noteableId` for the shared `createNote` comment mutation.
+ * Resolves a merge-request `iid` to its opaque global id (`gid://gitlab/MergeRequest/...`) for `createNote`.
  * @type {String}
  */
-export const GET_MERGE_REQUEST_GID = `
-    query GetMergeRequestGid($fullPath: ID!, $iid: String!) {
-        project(fullPath: $fullPath) {
-            mergeRequest(iid: $iid) {
-                id
-            }
-        }
-    }
+export const GET_MERGE_REQUEST_GID = buildProjectGidQuery('GetMergeRequestGid', 'mergeRequest');
+
+const FLEET_MR_BASE_FIELDS = `
+    ${BASE_ISSUABLE_FIELDS}
+    description
+    draft
+    reference(full: true)
+    mergedAt
+    closedAt
+    approved
+    detailedMergeStatus
+    project { fullPath }
+    author { username bot }
 `;
 
 /**
- * Open-work merge-request fields shared by project-scoped and user-scoped Fleet reads: pipeline
- * status, mergeability/conflicts, draft state, approvals, and per-reviewer interaction state.
- * @type {String}
+ * @summary Builds `approvedBy(first: 20)` and `reviewers(first: 20)` selections for Fleet MR reads.
+ * Open-work reads include `pageInfo { hasNextPage }`; activity reads omit `pageInfo`.
+ * @param {Boolean} includePageInfo Whether to include `pageInfo { hasNextPage }` on both connections.
+ * @returns {String}
  */
+const buildMrReviewConnections = includePageInfo => {
+    const pageInfo = includePageInfo ? '\n        pageInfo { hasNextPage }' : '';
+
+    return `
+        approvedBy(first: 20) {${pageInfo}
+            nodes { username bot }
+        }
+        reviewers(first: 20) {${pageInfo}
+            nodes {
+                username
+                bot
+                mergeRequestInteraction {
+                    reviewState
+                    approved
+                }
+            }
+        }
+    `;
+};
+
 const OPEN_WORK_MR_FIELDS = `
-    iid
-    title
-    description
-    state
-    draft
-    webUrl
-    reference(full: true)
+    ${FLEET_MR_BASE_FIELDS}
     sourceBranch
     targetBranch
     diffHeadSha
     conflicts
     mergeable
     mergeStatusEnum
-    detailedMergeStatus
-    approved
-    createdAt
-    updatedAt
-    mergedAt
-    closedAt
-    project { fullPath }
-    author { username bot }
-    approvedBy(first: 20) {
-        pageInfo { hasNextPage }
-        nodes { username bot }
-    }
-    reviewers(first: 20) {
-        pageInfo { hasNextPage }
-        nodes {
-            username
-            bot
-            mergeRequestInteraction {
-                reviewState
-                approved
-            }
-        }
-    }
-    headPipeline {
-        id
-        status
-        sha
-    }
+    ${buildMrReviewConnections(true)}
+    headPipeline { id status sha }
 `;
 
-/**
- * Activity-stream merge-request fields shared by project-scoped and user-scoped Fleet reads.
- * @type {String}
- */
 const ACTIVITY_MR_FIELDS = `
+    ${FLEET_MR_BASE_FIELDS}
+    ${buildMrReviewConnections(false)}
+`;
+
+const TERMINAL_MR_FIELDS = `
     iid
-    title
-    description
     state
-    draft
-    webUrl
-    reference(full: true)
-    createdAt
-    updatedAt
+    diffHeadSha
     mergedAt
     closedAt
-    approved
-    detailedMergeStatus
+    description
+    reference(full: true)
+    webUrl
     project { fullPath }
     author { username bot }
-    approvedBy(first: 20) {
-        nodes { username bot }
-    }
-    reviewers(first: 20) {
-        nodes {
-            username
-            bot
-            mergeRequestInteraction {
-                reviewState
-                approved
-            }
-        }
-    }
 `;
 
 /**
  * Lists open merge requests of a GitLab project filtered by author or reviewer for Fleet open work.
  * @type {String}
  */
-export const LIST_PROJECT_OPEN_WORK_MRS = `
-    query ListProjectOpenWorkMergeRequests($fullPath: ID!, $authorUsername: String, $reviewerUsername: String, $first: Int, $after: String) {
-        project(fullPath: $fullPath) {
-            fullPath
-            mergeRequests(state: opened, authorUsername: $authorUsername, reviewerUsername: $reviewerUsername, first: $first, after: $after) {
-                pageInfo {
-                    hasNextPage
-                    endCursor
-                }
-                nodes {${OPEN_WORK_MR_FIELDS}}
-            }
-        }
-    }
-`;
+export const LIST_PROJECT_OPEN_WORK_MRS = buildProjectListQuery(
+    'ListProjectOpenWorkMergeRequests',
+    '$authorUsername: String, $reviewerUsername: String, $first: Int, $after: String',
+    'mergeRequests',
+    'state: opened, authorUsername: $authorUsername, reviewerUsername: $reviewerUsername, first: $first, after: $after',
+    OPEN_WORK_MR_FIELDS,
+    {paged: true, includeFullPath: true}
+);
 
 /**
- * Lists recently updated merge requests of a GitLab project authored by a seat so merged/closed
- * merge requests settle cleanly in the open-work reducer catch-up window.
+ * Lists recently updated merge requests of a GitLab project authored by a seat for terminal catch-up.
  * @type {String}
  */
-export const LIST_PROJECT_TERMINAL_MRS = `
-    query ListProjectTerminalMergeRequests($fullPath: ID!, $authorUsername: String, $updatedAfter: Time, $first: Int, $after: String) {
-        project(fullPath: $fullPath) {
-            fullPath
-            mergeRequests(state: all, authorUsername: $authorUsername, updatedAfter: $updatedAfter, sort: UPDATED_DESC, first: $first, after: $after) {
-                pageInfo {
-                    hasNextPage
-                    endCursor
-                }
-                nodes {
-                    iid
-                    state
-                    diffHeadSha
-                    mergedAt
-                    closedAt
-                    description
-                    reference(full: true)
-                    webUrl
-                    project { fullPath }
-                    author { username bot }
-                }
-            }
-        }
-    }
-`;
+export const LIST_PROJECT_TERMINAL_MRS = buildProjectListQuery(
+    'ListProjectTerminalMergeRequests',
+    '$authorUsername: String, $updatedAfter: Time, $first: Int, $after: String',
+    'mergeRequests',
+    'state: all, authorUsername: $authorUsername, updatedAfter: $updatedAfter, sort: UPDATED_DESC, first: $first, after: $after',
+    TERMINAL_MR_FIELDS,
+    {paged: true, includeFullPath: true}
+);
 
 /**
  * Lists the authenticated GitLab seat's open authored and review-requested merge requests when
@@ -219,20 +152,8 @@ export const LIST_USER_OPEN_WORK_MRS = `
     query ListUserOpenWorkMergeRequests($first: Int, $authoredAfter: String, $reviewAfter: String) {
         currentUser {
             username
-            authoredMergeRequests(state: opened, first: $first, after: $authoredAfter) {
-                pageInfo {
-                    hasNextPage
-                    endCursor
-                }
-                nodes {${OPEN_WORK_MR_FIELDS}}
-            }
-            reviewRequestedMergeRequests(state: opened, first: $first, after: $reviewAfter) {
-                pageInfo {
-                    hasNextPage
-                    endCursor
-                }
-                nodes {${OPEN_WORK_MR_FIELDS}}
-            }
+            ${buildPagedConnection('authoredMergeRequests', 'state: opened, first: $first, after: $authoredAfter', OPEN_WORK_MR_FIELDS, true)}
+            ${buildPagedConnection('reviewRequestedMergeRequests', 'state: opened, first: $first, after: $reviewAfter', OPEN_WORK_MR_FIELDS, true)}
         }
     }
 `;
@@ -246,24 +167,7 @@ export const LIST_USER_TERMINAL_MRS = `
     query ListUserTerminalMergeRequests($updatedAfter: Time, $first: Int, $after: String) {
         currentUser {
             username
-            authoredMergeRequests(state: all, updatedAfter: $updatedAfter, sort: UPDATED_DESC, first: $first, after: $after) {
-                pageInfo {
-                    hasNextPage
-                    endCursor
-                }
-                nodes {
-                    iid
-                    state
-                    diffHeadSha
-                    mergedAt
-                    closedAt
-                    description
-                    reference(full: true)
-                    webUrl
-                    project { fullPath }
-                    author { username bot }
-                }
-            }
+            ${buildPagedConnection('authoredMergeRequests', 'state: all, updatedAfter: $updatedAfter, sort: UPDATED_DESC, first: $first, after: $after', TERMINAL_MR_FIELDS, true)}
         }
     }
 `;
@@ -273,16 +177,14 @@ export const LIST_USER_TERMINAL_MRS = `
  * Fleet activity stream.
  * @type {String}
  */
-export const LIST_PROJECT_ACTIVITY_MRS = `
-    query ListProjectActivityMergeRequests($fullPath: ID!, $first: Int) {
-        project(fullPath: $fullPath) {
-            fullPath
-            mergeRequests(state: all, sort: UPDATED_DESC, first: $first) {
-                nodes {${ACTIVITY_MR_FIELDS}}
-            }
-        }
-    }
-`;
+export const LIST_PROJECT_ACTIVITY_MRS = buildProjectListQuery(
+    'ListProjectActivityMergeRequests',
+    '$first: Int',
+    'mergeRequests',
+    'state: all, sort: UPDATED_DESC, first: $first',
+    ACTIVITY_MR_FIELDS,
+    {includeFullPath: true}
+);
 
 /**
  * Lists recent authored and review-requested merge requests for the authenticated GitLab seat
@@ -292,12 +194,8 @@ export const LIST_PROJECT_ACTIVITY_MRS = `
 export const LIST_USER_ACTIVITY_MRS = `
     query ListUserActivityMergeRequests($first: Int) {
         currentUser {
-            authoredMergeRequests(state: all, sort: UPDATED_DESC, first: $first) {
-                nodes {${ACTIVITY_MR_FIELDS}}
-            }
-            reviewRequestedMergeRequests(state: all, sort: UPDATED_DESC, first: $first) {
-                nodes {${ACTIVITY_MR_FIELDS}}
-            }
+            ${buildPagedConnection('authoredMergeRequests', 'state: all, sort: UPDATED_DESC, first: $first', ACTIVITY_MR_FIELDS)}
+            ${buildPagedConnection('reviewRequestedMergeRequests', 'state: all, sort: UPDATED_DESC, first: $first', ACTIVITY_MR_FIELDS)}
         }
     }
 `;

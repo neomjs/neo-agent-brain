@@ -1,100 +1,139 @@
 /**
- * @summary GitLab GraphQL query constants for issue read + lookup operations.
- *
- * GitLab's GraphQL surface differs from GitHub's: issues live under `project(fullPath)`, the
- * user-facing id is `iid`, and labels/assignees are connection nodes (`labels.nodes`,
- * `assignees.nodes`). These query strings are best-knowledge against GitLab's GraphQL schema
- * and are not yet integration-validated against a live instance; the unit tests validate the
- * `IssueService` response-parsing against mocked `GitLabClient` responses (the query strings
- * themselves are not exercised by unit mocks).
- *
- * Lookup queries (`GET_ISSUE_GID`, `GET_PROJECT_LABEL_IDS`) resolve the opaque global ids
- * (`gid://gitlab/Issue/...`, `gid://gitlab/ProjectLabel/...`) that GitLab mutations require but
- * the MCP tool contract only carries as `iid` / label-name — the GitLab twin of the
- * github-workflow `GET_ISSUE_ID` / `GET_ISSUE_LABEL_IDS` two-step pattern.
+ * @summary GitLab GraphQL query constants and shared fragments for issue read and lookup operations.
  */
+
+/**
+ * Core issuable scalar fields shared across issue and merge-request read queries.
+ * @type {String}
+ */
+export const BASE_ISSUABLE_FIELDS = `
+    iid
+    title
+    state
+    webUrl
+    createdAt
+    updatedAt
+`;
+
+/**
+ * Forward cursor pagination block shared across GitLab issue and merge-request connection queries.
+ * @type {String}
+ */
+export const FORWARD_PAGE_INFO = 'pageInfo { hasNextPage endCursor }';
+
+/**
+ * @summary Builds a GitLab connection block with optional forward pagination cursors.
+ * @param {String}  field         GraphQL connection field name.
+ * @param {String}  args          Field argument list.
+ * @param {String}  fields        Selected node fields.
+ * @param {Boolean} [paged=false] Whether to select `FORWARD_PAGE_INFO`.
+ * @returns {String}
+ */
+export const buildPagedConnection = (field, args, fields, paged=false) => `
+    ${field}(${args}) {
+        ${paged ? `${FORWARD_PAGE_INFO}\n        ` : ''}nodes {${fields}}
+    }
+`;
+
+/**
+ * @summary Builds a project-scoped global-id lookup query for an issue or merge request by `iid`.
+ * @param {String} operationName GraphQL operation name.
+ * @param {String} resourceField Project field (`'issue'` | `'mergeRequest'`).
+ * @returns {String}
+ */
+export const buildProjectGidQuery = (operationName, resourceField) => `
+    query ${operationName}($fullPath: ID!, $iid: String!) {
+        project(fullPath: $fullPath) {
+            ${resourceField}(iid: $iid) { id }
+        }
+    }
+`;
+
+/**
+ * @summary Builds a project-scoped list query wrapping a single connection field.
+ * @param {String}  operationName    GraphQL operation name.
+ * @param {String}  varDecls         Query variable declarations after `$fullPath: ID!`.
+ * @param {String}  field            Connection field name (`'issues'` | `'mergeRequests'`).
+ * @param {String}  args             Connection argument list.
+ * @param {String}  fields           Selected node fields.
+ * @param {Object}  [options={}]
+ * @param {Boolean} [options.paged=false]           Whether to select `FORWARD_PAGE_INFO`.
+ * @param {Boolean} [options.includeFullPath=false] Whether to select `project.fullPath`.
+ * @returns {String}
+ */
+export const buildProjectListQuery = (operationName, varDecls, field, args, fields, {paged=false, includeFullPath=false}={}) => `
+    query ${operationName}($fullPath: ID!, ${varDecls}) {
+        project(fullPath: $fullPath) {${includeFullPath ? '\n            fullPath' : ''}
+            ${buildPagedConnection(field, args, fields, paged)}
+        }
+    }
+`;
 
 /**
  * Lists a project's issues with optional state / label / assignee filters.
  * @type {String}
  */
-export const LIST_ISSUES = `
-    query ListIssues($fullPath: ID!, $state: IssuableState, $first: Int, $labelName: [String!], $assigneeUsernames: [String!]) {
-        project(fullPath: $fullPath) {
-            issues(state: $state, first: $first, labelName: $labelName, assigneeUsernames: $assigneeUsernames) {
-                nodes {
-                    iid
-                    title
-                    state
-                    webUrl
-                    createdAt
-                    updatedAt
+export const LIST_ISSUES = buildProjectListQuery(
+    'ListIssues',
+    '$state: IssuableState, $first: Int, $labelName: [String!], $assigneeUsernames: [String!]',
+    'issues',
+    'state: $state, first: $first, labelName: $labelName, assigneeUsernames: $assigneeUsernames',
+    `${BASE_ISSUABLE_FIELDS}
                     labels    { nodes { title } }
-                    assignees { nodes { username } }
-                }
-            }
-        }
-    }
-`;
+                    assignees { nodes { username } }`
+);
 
 /**
- * Resolves an issue `iid` to its opaque global id (`gid://gitlab/Issue/...`) — required as the
- * `noteableId` for the `createNote` comment mutation.
+ * Resolves an issue `iid` to its opaque global id (`gid://gitlab/Issue/...`) for `createNote`.
  * @type {String}
  */
-export const GET_ISSUE_GID = `
-    query GetIssueGid($fullPath: ID!, $iid: String!) {
-        project(fullPath: $fullPath) {
-            issue(iid: $iid) {
-                id
-            }
-        }
-    }
-`;
+export const GET_ISSUE_GID = buildProjectGidQuery('GetIssueGid', 'issue');
 
 /**
- * Resolves a project's label names to their opaque global ids — required for the
- * `addLabelIds` / `removeLabelIds` arguments of the `updateIssue` label mutation (GitLab's
- * `updateIssue` mutates labels by id, not name).
+ * Resolves a project's label names to their opaque global ids for label mutations.
  * @type {String}
  */
 export const GET_PROJECT_LABEL_IDS = `
     query GetProjectLabelIds($fullPath: ID!) {
         project(fullPath: $fullPath) {
-            labels {
-                nodes {
-                    id
-                    title
-                }
-            }
+            labels { nodes { id title } }
         }
     }
 `;
 
-const LANE_NOTE_FIELDS = `
-    id
-    body
-    createdAt
-    system
-    author { username }
+/**
+ * @summary Builds the backward-paginated non-system comments connection used by Fleet lane reads.
+ * @param {String} args Connection arguments (e.g. `'last: $notesLimit'`).
+ * @returns {String}
+ */
+const buildLaneNotes = args => `
+    notes(filter: ONLY_COMMENTS, ${args}) {
+        pageInfo { hasPreviousPage startCursor }
+        nodes {
+            id
+            body
+            createdAt
+            system
+            author { username }
+        }
+    }
 `;
 
 const LANE_ISSUE_FIELDS = `
-    iid
-    title
-    state
-    webUrl
+    ${BASE_ISSUABLE_FIELDS}
     reference(full: true)
-    createdAt
-    updatedAt
     assignees { nodes { username } }
-    notes(filter: ONLY_COMMENTS, last: $notesLimit) {
-        pageInfo {
-            hasPreviousPage
-            startCursor
-        }
-        nodes {${LANE_NOTE_FIELDS}}
-    }
+    ${buildLaneNotes('last: $notesLimit')}
+`;
+
+const ACTIVITY_ISSUE_FIELDS = `
+    ${BASE_ISSUABLE_FIELDS}
+    description
+    reference(full: true)
+    closedAt
+    author { username }
+    assignees { nodes { username } }
+    labels { nodes { title } }
 `;
 
 /**
@@ -102,20 +141,14 @@ const LANE_ISSUE_FIELDS = `
  * cursors for Fleet lane reads.
  * @type {String}
  */
-export const LIST_PROJECT_LANE_ISSUES = `
-    query ListProjectLaneIssues($fullPath: ID!, $first: Int = 50, $after: String, $notesLimit: Int = 50) {
-        project(fullPath: $fullPath) {
-            fullPath
-            issues(state: opened, first: $first, after: $after, sort: UPDATED_DESC) {
-                pageInfo {
-                    hasNextPage
-                    endCursor
-                }
-                nodes {${LANE_ISSUE_FIELDS}}
-            }
-        }
-    }
-`;
+export const LIST_PROJECT_LANE_ISSUES = buildProjectListQuery(
+    'ListProjectLaneIssues',
+    '$first: Int = 50, $after: String, $notesLimit: Int = 50',
+    'issues',
+    'state: opened, first: $first, after: $after, sort: UPDATED_DESC',
+    LANE_ISSUE_FIELDS,
+    {paged: true, includeFullPath: true}
+);
 
 /**
  * Lists open issues assigned to the given usernames across the GitLab instance when no project is
@@ -124,13 +157,7 @@ export const LIST_PROJECT_LANE_ISSUES = `
  */
 export const LIST_ASSIGNED_LANE_ISSUES = `
     query ListAssignedLaneIssues($assigneeUsernames: [String!], $first: Int = 50, $after: String, $notesLimit: Int = 50) {
-        issues(state: opened, assigneeUsernames: $assigneeUsernames, first: $first, after: $after, sort: UPDATED_DESC) {
-            pageInfo {
-                hasNextPage
-                endCursor
-            }
-            nodes {${LANE_ISSUE_FIELDS}}
-        }
+        ${buildPagedConnection('issues', 'state: opened, assigneeUsernames: $assigneeUsernames, first: $first, after: $after, sort: UPDATED_DESC', LANE_ISSUE_FIELDS, true)}
     }
 `;
 
@@ -142,36 +169,9 @@ export const LIST_ASSIGNED_LANE_ISSUES = `
 export const LIST_PROJECT_ISSUE_NOTES = `
     query ListProjectIssueNotes($fullPath: ID!, $iid: String!, $last: Int = 50, $before: String) {
         project(fullPath: $fullPath) {
-            issue(iid: $iid) {
-                notes(filter: ONLY_COMMENTS, last: $last, before: $before) {
-                    pageInfo {
-                        hasPreviousPage
-                        startCursor
-                    }
-                    nodes {${LANE_NOTE_FIELDS}}
-                }
-            }
+            issue(iid: $iid) {${buildLaneNotes('last: $last, before: $before')}}
         }
     }
-`;
-
-/**
- * Issue fields shared by project-scoped and assignee-scoped Fleet activity reads.
- * @type {String}
- */
-const ACTIVITY_ISSUE_FIELDS = `
-    iid
-    title
-    description
-    state
-    webUrl
-    reference(full: true)
-    createdAt
-    updatedAt
-    closedAt
-    author { username }
-    assignees { nodes { username } }
-    labels { nodes { title } }
 `;
 
 /**
@@ -179,16 +179,14 @@ const ACTIVITY_ISSUE_FIELDS = `
  * activity stream.
  * @type {String}
  */
-export const LIST_PROJECT_ACTIVITY_ISSUES = `
-    query ListProjectActivityIssues($fullPath: ID!, $first: Int) {
-        project(fullPath: $fullPath) {
-            fullPath
-            issues(state: all, sort: UPDATED_DESC, first: $first) {
-                nodes {${ACTIVITY_ISSUE_FIELDS}}
-            }
-        }
-    }
-`;
+export const LIST_PROJECT_ACTIVITY_ISSUES = buildProjectListQuery(
+    'ListProjectActivityIssues',
+    '$first: Int',
+    'issues',
+    'state: all, sort: UPDATED_DESC, first: $first',
+    ACTIVITY_ISSUE_FIELDS,
+    {includeFullPath: true}
+);
 
 /**
  * Lists recent issues assigned to the given GitLab usernames when no project is bound on a seat's
@@ -197,8 +195,6 @@ export const LIST_PROJECT_ACTIVITY_ISSUES = `
  */
 export const LIST_ASSIGNED_ACTIVITY_ISSUES = `
     query ListAssignedActivityIssues($assigneeUsernames: [String!], $first: Int) {
-        issues(state: all, assigneeUsernames: $assigneeUsernames, sort: UPDATED_DESC, first: $first) {
-            nodes {${ACTIVITY_ISSUE_FIELDS}}
-        }
+        ${buildPagedConnection('issues', 'state: all, assigneeUsernames: $assigneeUsernames, sort: UPDATED_DESC, first: $first', ACTIVITY_ISSUE_FIELDS)}
     }
 `;
