@@ -72,10 +72,26 @@ test.describe('Neo.ai.services.github-workflow.shared.reconcileActiveChunks', ()
         expect(entry(40).chunkNumber).toBe(2);
         expect(entry(70).chunkNumber).toBe(3);
 
-        // Idempotent: a second run relocates nothing.
+        // Idempotent: a second run relocates nothing, yet still reports every final active placement
+        // so callers can heal previously displaced metadata rows.
         const second = await reconcileActiveChunks(config, {repoSlug, type: 'pulls', filePrefix: 'pr-', itemsPerChunk: 3});
         expect(second.moved).toBe(0);
+        expect(second.placements).toEqual([
+            {id: 10, filePath: path.join(contentRoot, repoSlug, 'pulls', 'chunk-1', 'pr-10.md')},
+            {id: 20, filePath: path.join(contentRoot, repoSlug, 'pulls', 'chunk-1', 'pr-20.md')},
+            {id: 30, filePath: path.join(contentRoot, repoSlug, 'pulls', 'chunk-1', 'pr-30.md')},
+            {id: 40, filePath: path.join(contentRoot, repoSlug, 'pulls', 'chunk-2', 'pr-40.md')},
+            {id: 50, filePath: path.join(contentRoot, repoSlug, 'pulls', 'chunk-2', 'pr-50.md')},
+            {id: 60, filePath: path.join(contentRoot, repoSlug, 'pulls', 'chunk-2', 'pr-60.md')},
+            {id: 70, filePath: path.join(contentRoot, repoSlug, 'pulls', 'chunk-3', 'pr-70.md')}
+        ]);
         expect(await idsInChunk(1)).toEqual([10, 20, 30])
+    });
+
+    test('returns an empty placements array when the active directory does not exist', async () => {
+        const result = await reconcileActiveChunks({contentRoot}, {repoSlug, type: 'discussions', filePrefix: 'discussion-'});
+
+        expect(result).toEqual({type: 'discussions', total: 0, moved: 0, deduped: 0, placements: []});
     });
 
     test('dedups an id present in two chunks, keeping one, so ranking stays exact', async () => {

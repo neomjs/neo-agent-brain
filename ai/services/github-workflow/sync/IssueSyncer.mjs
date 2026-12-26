@@ -641,9 +641,9 @@ class IssueSyncer extends Base {
     /**
      * @summary Removes every copy of an issue except the rendering just written to `targetPath`.
      *
-     * The metadata path alone cannot find them: `reconcileActiveChunks` relocates active files
-     * without touching the sync metadata, and an earlier release bucket can still hold a copy. The
-     * inventory names both. Sealing decides where an issue is written, never that a second file stays:
+     * The metadata path alone cannot find them: historical sync metadata may still point at a
+     * pre-rechunk folder, and an earlier release bucket can still hold a copy. The inventory names
+     * both. Sealing decides where an issue is written, never that a second file stays:
      * `SyncService#emitConversationCorpus` refuses to publish a number that has two in the archive.
      * @param {Number} issueNumber
      * @param {String} targetPath The fresh rendering
