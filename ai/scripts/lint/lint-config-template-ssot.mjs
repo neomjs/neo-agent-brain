@@ -186,11 +186,12 @@ function normalizeFile(file) {
 }
 
 /**
- * @summary Recursively collects `config.template.mjs` files under a directory.
+ * @summary Recursively collects files matching `predicate` under a directory, skipping `node_modules`.
  * @param {String} dir Absolute directory to walk.
+ * @param {Function} predicate Receives an `fs.Dirent`; returns true to collect the file.
  * @returns {String[]} Absolute file paths, sorted.
  */
-function walkConfigTemplates(dir) {
+function walkFiles(dir, predicate) {
     if (!fs.existsSync(dir)) return [];
 
     const out = [];
@@ -200,8 +201,8 @@ function walkConfigTemplates(dir) {
 
         if (entry.isDirectory()) {
             if (entry.name === 'node_modules') continue;
-            out.push(...walkConfigTemplates(full));
-        } else if (entry.name === CONFIG_TEMPLATE_BASENAME || entry.name === CONFIG_BASE_BASENAME) {
+            out.push(...walkFiles(full, predicate));
+        } else if (predicate(entry)) {
             out.push(full);
         }
     }
@@ -210,27 +211,21 @@ function walkConfigTemplates(dir) {
 }
 
 /**
+ * @summary Recursively collects `config.template.mjs` and `configBase.mjs` files under a directory.
+ * @param {String} dir Absolute directory to walk.
+ * @returns {String[]} Absolute file paths, sorted.
+ */
+function walkConfigTemplates(dir) {
+    return walkFiles(dir, entry => entry.name === CONFIG_TEMPLATE_BASENAME || entry.name === CONFIG_BASE_BASENAME);
+}
+
+/**
  * @summary Recursively collects `.mjs` files under a directory.
  * @param {String} dir Absolute directory to walk.
  * @returns {String[]} Absolute file paths, sorted.
  */
 function walkMjsFiles(dir) {
-    if (!fs.existsSync(dir)) return [];
-
-    const out = [];
-
-    for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
-        const full = path.join(dir, entry.name);
-
-        if (entry.isDirectory()) {
-            if (entry.name === 'node_modules') continue;
-            out.push(...walkMjsFiles(full));
-        } else if (entry.name.endsWith('.mjs')) {
-            out.push(full);
-        }
-    }
-
-    return out.sort();
+    return walkFiles(dir, entry => entry.name.endsWith('.mjs'));
 }
 
 /**
@@ -1312,6 +1307,17 @@ export async function buildConfigLeafParitySnapshot({rootDir = ROOT_DIR} = {}) {
 }
 
 /**
+ * @summary Reads the committed `config-leaf-parity.json` document if present.
+ * @param {String} [rootDir=ROOT_DIR] Repo root.
+ * @returns {Object}
+ */
+function readParityDocument(rootDir = ROOT_DIR) {
+    const snapshotPath = path.join(rootDir, CONFIG_LEAF_PARITY_REL);
+
+    return fs.existsSync(snapshotPath) ? JSON.parse(fs.readFileSync(snapshotPath, 'utf8')) : {};
+}
+
+/**
  * @summary Compares the live declared-path surface against the committed expectation.
  *
  * A dropped config leaf is silent at every gate and loud only at runtime, in a peer's process, as
@@ -1327,12 +1333,11 @@ export async function buildConfigLeafParitySnapshot({rootDir = ROOT_DIR} = {}) {
  * @returns {{added: Object, missing: Object, untracked: String[], vanished: String[]}}
  */
 export async function detectConfigLeafParityViolations({rootDir = ROOT_DIR, expectation} = {}) {
-    const snapshotPath = path.join(rootDir, CONFIG_LEAF_PARITY_REL),
-          document     = expectation ?? (fs.existsSync(snapshotPath) ? JSON.parse(fs.readFileSync(snapshotPath, 'utf8')) : {}),
-          expected     = Object.fromEntries(Object.entries(document)
+    const document = expectation ?? readParityDocument(rootDir),
+          expected = Object.fromEntries(Object.entries(document)
               .filter(([key]) => !key.startsWith('$'))),
-          actual       = await buildConfigLeafParitySnapshot({rootDir}),
-          result       = {added: {}, errors: {}, missing: {}, untracked: [], vanished: []};
+          actual   = await buildConfigLeafParitySnapshot({rootDir}),
+          result   = {added: {}, errors: {}, missing: {}, untracked: [], vanished: []};
 
     for (const [template, paths] of Object.entries(actual)) {
         if (paths && typeof paths === 'object' && !Array.isArray(paths) && paths.error) {
@@ -1369,39 +1374,35 @@ export async function detectConfigLeafParityViolations({rootDir = ROOT_DIR, expe
  * @returns {void}
  */
 function reportConfigLeafParity(parity) {
-    console.error('[lint-config-template-ssot] config leaf parity FAILED');
-
     const errorTemplates = Object.keys(parity.errors || {});
 
+    console.error('[lint-config-template-ssot] config leaf parity FAILED');
+
     for (const template of errorTemplates) {
-        console.error(`  ${template}: the collector could not RESOLVE this template's declaration form`);
-        console.error(`    ${parity.errors[template]}`);
-        console.error('    This is not a path deletion: the gate cannot see through the form used, so no');
-        console.error('    diff verdict is possible. Declare the subtree inline (or via leaf()), never widen the');
-        console.error('    snapshot to hide it — --update-parity is deliberately not offered for this case.');
+        console.error(`  ${template}: the collector could not RESOLVE this template's declaration form
+    ${parity.errors[template]}
+    This is not a path deletion: the gate cannot see through the form used, so no
+    diff verdict is possible. Declare the subtree inline (or via leaf()), never widen the
+    snapshot to hide it — --update-parity is deliberately not offered for this case.`);
     }
 
-    for (const [template, paths] of Object.entries(parity.missing)) {
-        console.error(`  ${template}: ${paths.length} declared path(s) GONE`);
-        paths.forEach(configPath => console.error(`    - ${configPath}`))
-    }
-
-    for (const [template, paths] of Object.entries(parity.added)) {
-        console.error(`  ${template}: ${paths.length} declared path(s) ADDED`);
-        paths.forEach(configPath => console.error(`    + ${configPath}`))
+    for (const [entries, verb, sign] of [[parity.missing, 'GONE', '-'], [parity.added, 'ADDED', '+']]) {
+        for (const [template, paths] of Object.entries(entries)) {
+            console.error(`  ${template}: ${paths.length} declared path(s) ${verb}`);
+            paths.forEach(configPath => console.error(`    ${sign} ${configPath}`));
+        }
     }
 
     parity.untracked.forEach(template => console.error(`  ${template}: template is not in the parity snapshot`));
     parity.vanished.forEach(template => console.error(`  ${template}: template in the snapshot no longer exists`));
 
-    console.error('');
-    console.error('A config path reads `undefined` at runtime, in a peer\'s process, when it silently leaves');
-    console.error('this surface — no other gate can see it.');
+    console.error(`\nA config path reads \`undefined\` at runtime, in a peer's process, when it silently leaves
+this surface — no other gate can see it.`);
 
     if (errorTemplates.length === 0) {
-        console.error('If the change is deliberate, record it:');
-        console.error(`    node ${SELF_REL_FILE} --update-parity`);
-        console.error('and commit the snapshot in the SAME commit, so the removal is reviewable.')
+        console.error(`If the change is deliberate, record it:
+    node ${SELF_REL_FILE} --update-parity
+and commit the snapshot in the SAME commit, so the removal is reviewable.`);
     }
 }
 
@@ -1636,13 +1637,7 @@ export function detectComposeDefaultRestatementsFromDocuments({
  * @returns {Promise<Array<Object>>}
  */
 export async function detectComposeDefaultRestatements({rootDir = ROOT_DIR, policy} = {}) {
-    if (!policy) {
-        const snapshotPath = path.join(rootDir, CONFIG_LEAF_PARITY_REL),
-              document     = fs.existsSync(snapshotPath) ?
-                  JSON.parse(fs.readFileSync(snapshotPath, 'utf8')) : {};
-
-        policy = document[COMPOSE_DEFAULT_PARITY_KEY]
-    }
+    policy ||= readParityDocument(rootDir)[COMPOSE_DEFAULT_PARITY_KEY];
 
     if (!policy) return [];
 
@@ -1680,37 +1675,22 @@ export async function detectComposeDefaultRestatements({rootDir = ROOT_DIR, poli
     ]
 }
 
-/**
- * @summary Prints Compose/default parity violations.
- * @param {Array<Object>} violations Violations.
- * @returns {void}
- */
-function reportComposeDefaultRestatements(violations) {
-    console.error('[lint-config-template-ssot] Compose default parity FAILED');
-
-    for (const violation of violations) {
-        if (violation.kind === 'census-drift') {
-            console.error(`  ${violation.file}: census expected ${violation.expectedUniqueKeys}, found ${violation.actualUniqueKeys}`);
-            if (violation.missing.length) console.error(`    missing: ${violation.missing.join(', ')}`);
-            if (violation.unexpected.length) console.error(`    unexpected: ${violation.unexpected.join(', ')}`);
-            if (violation.duplicates.length) console.error(`    duplicate classifications: ${violation.duplicates.join(', ')}`);
-        } else if (violation.kind === 'matches-config-default') {
-            console.error(`  ${violation.file} ${violation.service}: ${violation.env}=${violation.value} matches ${violation.configPath}`);
-        } else if (violation.kind === 'derived-or-retired-env') {
-            console.error(`  ${violation.file} ${violation.service}: ${violation.env} is derived/retired — ${violation.reason}`);
-        } else if (violation.kind === 'unreasoned-compose-default-exemption') {
-            console.error(`  ${violation.file}: exemption for ${violation.env} suppresses ${violation.configPath} without saying why.`);
-            console.error(`    recorded reason: ${JSON.stringify(violation.reason)}`);
-            console.error('    An exemption that cannot say why it exists is indistinguishable from the drift this rule catches. Give it a non-empty rationale, or delete it and let the restatement be reported.');
-        } else if (violation.kind === 'unused-compose-default-exemption') {
-            console.error(`  ${violation.file}: exemption for ${violation.env} never fired — the key is gone, renamed, or no longer equals its config default.`);
-            console.error(`    recorded reason: ${violation.reason}`);
-            console.error('    Drop the exemption, or fix the key it was meant to cover. A dormant exemption licenses a future restatement nobody decided on.');
-        } else {
-            console.error(`  ${violation.file}: ${violation.kind}${violation.error ? ` — ${violation.error}` : ''}`)
-        }
-    }
-}
+const COMPOSE_VIOLATION_FORMATTERS = Object.freeze({
+    'census-drift': v => [
+        `  ${v.file}: census expected ${v.expectedUniqueKeys}, found ${v.actualUniqueKeys}`,
+        v.missing.length && `    missing: ${v.missing.join(', ')}`,
+        v.unexpected.length && `    unexpected: ${v.unexpected.join(', ')}`,
+        v.duplicates.length && `    duplicate classifications: ${v.duplicates.join(', ')}`
+    ],
+    'matches-config-default'              : v => `  ${v.file} ${v.service}: ${v.env}=${v.value} matches ${v.configPath}`,
+    'derived-or-retired-env'              : v => `  ${v.file} ${v.service}: ${v.env} is derived/retired — ${v.reason}`,
+    'unreasoned-compose-default-exemption': v => `  ${v.file}: exemption for ${v.env} suppresses ${v.configPath} without saying why.
+    recorded reason: ${JSON.stringify(v.reason)}
+    An exemption that cannot say why it exists is indistinguishable from the drift this rule catches. Give it a non-empty rationale, or delete it and let the restatement be reported.`,
+    'unused-compose-default-exemption': v => `  ${v.file}: exemption for ${v.env} never fired — the key is gone, renamed, or no longer equals its config default.
+    recorded reason: ${v.reason}
+    Drop the exemption, or fix the key it was meant to cover. A dormant exemption licenses a future restatement nobody decided on.`
+});
 
 /**
  * @summary Classifies a Compose source's projection of one clock leaf against its config default.
@@ -1857,13 +1837,7 @@ export function detectUnprojectedBehaviorBindingClocksFromSources({composeSource
  * @returns {Promise<Array<Object>>}
  */
 export async function detectUnprojectedBehaviorBindingClocks({rootDir = ROOT_DIR, policy} = {}) {
-    if (!policy) {
-        const snapshotPath = path.join(rootDir, CONFIG_LEAF_PARITY_REL),
-              document     = fs.existsSync(snapshotPath) ?
-                  JSON.parse(fs.readFileSync(snapshotPath, 'utf8')) : {};
-
-        policy = document[BEHAVIOR_BINDING_PROJECTION_KEY]
-    }
+    policy ||= readParityDocument(rootDir)[BEHAVIOR_BINDING_PROJECTION_KEY];
 
     if (!policy) return [];
 
@@ -1894,33 +1868,17 @@ export async function detectUnprojectedBehaviorBindingClocks({rootDir = ROOT_DIR
     ]
 }
 
-/**
- * @summary Prints unprojected behavior-binding clock violations.
- * @param {Array<Object>} violations Violations.
- * @returns {void}
- */
-function reportUnprojectedBehaviorBindingClocks(violations) {
-    console.error('[lint-config-template-ssot] Behavior-binding clock projection FAILED');
-
-    for (const violation of violations) {
-        if (violation.kind === 'unprojected-behavior-binding-clock') {
-            console.error(`  ${violation.file}: ${violation.env} binds behavior but is not projected`);
-            console.error(`    fix: add   # ${violation.env}: "${violation.configDefault}"   # <plane-class guidance>`);
-            console.error('    (a COMMENT, never a live key — a live value equal to the default is the sibling rule\'s violation)')
-        } else if (violation.kind === 'projection-default-mismatch') {
-            console.error(`  ${violation.file}: ${violation.env} is projected with a STALE value — config default is now ${violation.configDefault}`);
-            console.error('    an operator reads this number and trusts it; a wrong projection is worse than none')
-        } else if (violation.kind === 'projection-guidance-blocks-missing') {
-            console.error(`  ${violation.file}: only ${violation.configDefault} "${violation.env}" blocks remain`);
-            console.error('    the per-line annotations survive deletion of the prose that explains the knobs; restore the block')
-        } else if (violation.kind === 'projection-missing-guidance') {
-            console.error(`  ${violation.file}: ${violation.env} is projected without plane-class guidance`);
-            console.error('    add a trailing `# …` explaining what the knob does on a CPU-constrained vs GPU plane')
-        } else {
-            console.error(`  ${violation.file}: ${violation.kind}${violation.error ? ` — ${violation.error}` : ''}`)
-        }
-    }
-}
+const PROJECTION_VIOLATION_FORMATTERS = Object.freeze({
+    'unprojected-behavior-binding-clock': v => `  ${v.file}: ${v.env} binds behavior but is not projected
+    fix: add   # ${v.env}: "${v.configDefault}"   # <plane-class guidance>
+    (a COMMENT, never a live key — a live value equal to the default is the sibling rule's violation)`,
+    'projection-default-mismatch': v => `  ${v.file}: ${v.env} is projected with a STALE value — config default is now ${v.configDefault}
+    an operator reads this number and trusts it; a wrong projection is worse than none`,
+    'projection-guidance-blocks-missing': v => `  ${v.file}: only ${v.configDefault} "${v.env}" blocks remain
+    the per-line annotations survive deletion of the prose that explains the knobs; restore the block`,
+    'projection-missing-guidance': v => `  ${v.file}: ${v.env} is projected without plane-class guidance
+    add a trailing \`# …\` explaining what the knob does on a CPU-constrained vs GPU plane`
+});
 
 /**
  * @summary Maps imported config identifiers in one implementation file to config path kinds.
@@ -2177,11 +2135,9 @@ export function collectConfigEnvNamesFromSource(source) {
 export function collectDeclaredAiConfigEnvNames(rootDir = ROOT_DIR) {
     const names = new Set();
 
-    walkImplementationRoots(rootDir)
-        .filter(file => [CONFIG_BASE_BASENAME, CONFIG_TEMPLATE_BASENAME].includes(path.basename(file)))
-        .forEach(file => {
-            collectConfigEnvNamesFromSource(fs.readFileSync(file, 'utf8')).forEach(name => names.add(name))
-        });
+    walkImplementationRoots(rootDir, walkConfigTemplates).forEach(file => {
+        collectConfigEnvNamesFromSource(fs.readFileSync(file, 'utf8')).forEach(name => names.add(name));
+    });
 
     return names;
 }
@@ -2552,6 +2508,50 @@ export function lintAdr0019GuardOwnership({
     return validateAdr0019GuardOwnership({adrSource, guardRegistry})
 }
 
+const implementationViolationKey = row => `${row.file}::${row.kind}::${row.text}`;
+
+/**
+ * @summary Loads `{file, source}` records from injected test fixtures or a directory walk.
+ * @param {Object} options
+ * @param {String} options.rootDir Repo root.
+ * @param {Array<{file: String, source: String}>} [options.files] Injected file records (test seam).
+ * @param {Function} options.collectPaths Returns absolute paths under `rootDir` when `files` is omitted.
+ * @param {Function} [options.filter] Optional predicate on repo-relative `file` applied to both injected and walked records.
+ * @returns {Array<{file: String, source: String}>}
+ */
+function loadLintRecords({rootDir, files, collectPaths, filter}) {
+    if (files) return filter ? files.filter(({file}) => filter(file)) : files;
+
+    const records = [];
+
+    for (const abs of collectPaths(rootDir)) {
+        const file = normalizeFile(path.relative(rootDir, abs));
+
+        if (filter && !filter(file)) continue;
+        records.push({file, source: fs.readFileSync(abs, 'utf8')});
+    }
+
+    return records;
+}
+
+/**
+ * @summary Partitions live violations against a frozen baseline into new and stale-baseline sets.
+ * @param {Object[]} violations Live violations.
+ * @param {ReadonlyArray<Object>} baseline Expected baseline rows.
+ * @param {Function} keyOf Maps a violation or baseline row to its stable identity key.
+ * @returns {{violations: Object[], newViolations: Object[], staleBaseline: Object[]}}
+ */
+function partitionBaselineViolations(violations, baseline, keyOf) {
+    const baselineKeys  = new Set(baseline.map(keyOf)),
+          violationKeys = new Set(violations.map(keyOf));
+
+    return {
+        violations,
+        newViolations: violations.filter(v => !baselineKeys.has(keyOf(v))),
+        staleBaseline: baseline.filter(b => !violationKeys.has(keyOf(b)))
+    };
+}
+
 /**
  * @summary Core lint: scans config templates and partitions inline-env leaf defaults into
  * baselined, new (unbaselined), and stale-baseline sets.
@@ -2562,28 +2562,10 @@ export function lintAdr0019GuardOwnership({
  * @returns {{violations: Object[], newViolations: Object[], staleBaseline: Object[]}}
  */
 export function lintConfigTemplateSsot({rootDir = ROOT_DIR, files, baseline = BASELINE} = {}) {
-    const records = files || walkImplementationRoots(rootDir, walkConfigTemplates).map(abs => ({
-        file  : path.relative(rootDir, abs).split(path.sep).join('/'),
-        source: fs.readFileSync(abs, 'utf8')
-    }));
+    const records    = loadLintRecords({rootDir, files, collectPaths: dir => walkImplementationRoots(dir, walkConfigTemplates)}),
+          violations = records.flatMap(({file, source}) => INLINE_ENV_LEAF_RULE.detect(source).map(hit => ({file, ...hit})));
 
-    const violations = [];
-
-    for (const {file, source} of records) {
-        for (const hit of INLINE_ENV_LEAF_RULE.detect(source)) {
-            violations.push({file, ...hit});
-        }
-    }
-
-    const keyOf         = row => `${row.file}::${row.env}`,
-          baselineKeys  = new Set(baseline.map(keyOf)),
-          violationKeys = new Set(violations.map(keyOf));
-
-    return {
-        violations,
-        newViolations: violations.filter(v => !baselineKeys.has(keyOf(v))),
-        staleBaseline: baseline.filter(b => !violationKeys.has(keyOf(b)))
-    };
+    return partitionBaselineViolations(violations, baseline, row => `${row.file}::${row.env}`);
 }
 
 /**
@@ -2594,37 +2576,11 @@ export function lintConfigTemplateSsot({rootDir = ROOT_DIR, files, baseline = BA
  * @param {ReadonlyArray<Object>} [options.baseline] Baseline rows.
  * @returns {{violations: Object[], newViolations: Object[], staleBaseline: Object[]}}
  */
-export function lintAiConfigImplementationSsot({
-    rootDir  = ROOT_DIR,
-    files,
-    baseline = AI_CONFIG_IMPLEMENTATION_BASELINE
-} = {}) {
-    const records = files || walkImplementationRoots(rootDir)
-        .map(abs => ({
-            file  : normalizeFile(path.relative(rootDir, abs)),
-            source: fs.readFileSync(abs, 'utf8')
-        }))
-        .filter(({file}) => shouldScanAiConfigImplementation(file));
+export function lintAiConfigImplementationSsot({rootDir = ROOT_DIR, files, baseline = AI_CONFIG_IMPLEMENTATION_BASELINE} = {}) {
+    const records    = loadLintRecords({rootDir, files, collectPaths: walkImplementationRoots, filter: shouldScanAiConfigImplementation}),
+          violations = records.flatMap(({file, source}) => detectAiConfigImplementationViolations(source).map(hit => ({file, ...hit})));
 
-    const violations = [];
-
-    for (const {file, source} of records) {
-        if (!shouldScanAiConfigImplementation(file)) continue;
-
-        for (const hit of detectAiConfigImplementationViolations(source)) {
-            violations.push({file, ...hit});
-        }
-    }
-
-    const keyOf         = row => `${row.file}::${row.kind}::${row.text}`,
-          baselineKeys  = new Set(baseline.map(keyOf)),
-          violationKeys = new Set(violations.map(keyOf));
-
-    return {
-        violations,
-        newViolations: violations.filter(v => !baselineKeys.has(keyOf(v))),
-        staleBaseline: baseline.filter(b => !violationKeys.has(keyOf(b)))
-    };
+    return partitionBaselineViolations(violations, baseline, implementationViolationKey);
 }
 
 /**
@@ -2635,23 +2591,11 @@ export function lintAiConfigImplementationSsot({
  * @param {ReadonlyArray<Object>} [options.baseline] Baseline rows.
  * @returns {{violations: Object[], newViolations: Object[], staleBaseline: Object[]}}
  */
-export async function lintAiConfigModuleScopeCaptures({
-    rootDir  = ROOT_DIR,
-    files,
-    baseline = AI_CONFIG_MODULE_SCOPE_BASELINE
-} = {}) {
-    const records = files || walkImplementationRoots(rootDir)
-        .map(abs => ({
-            file  : normalizeFile(path.relative(rootDir, abs)),
-            source: fs.readFileSync(abs, 'utf8')
-        }))
-        .filter(({file}) => shouldScanAiConfigImplementation(file));
-
-    const violations = [];
+export async function lintAiConfigModuleScopeCaptures({rootDir = ROOT_DIR, files, baseline = AI_CONFIG_MODULE_SCOPE_BASELINE} = {}) {
+    const records    = loadLintRecords({rootDir, files, collectPaths: walkImplementationRoots, filter: shouldScanAiConfigImplementation}),
+          violations = [];
 
     for (const {file, source} of records) {
-        if (!shouldScanAiConfigImplementation(file)) continue;
-
         const configPathKindsByIdentifier = await buildConfigPathKindsByIdentifier({rootDir, file, source});
 
         for (const hit of MODULE_SCOPE_CAPTURE_RULE.detect(source, {configPathKindsByIdentifier})) {
@@ -2659,15 +2603,7 @@ export async function lintAiConfigModuleScopeCaptures({
         }
     }
 
-    const keyOf         = row => `${row.file}::${row.kind}::${row.text}`,
-          baselineKeys  = new Set(baseline.map(keyOf)),
-          violationKeys = new Set(violations.map(keyOf));
-
-    return {
-        violations,
-        newViolations: violations.filter(v => !baselineKeys.has(keyOf(v))),
-        staleBaseline: baseline.filter(b => !violationKeys.has(keyOf(b)))
-    };
+    return partitionBaselineViolations(violations, baseline, implementationViolationKey);
 }
 
 /**
@@ -2679,26 +2615,12 @@ export async function lintAiConfigModuleScopeCaptures({
  * @returns {{violations: Object[]}}
  */
 export function lintNonEntrypointConfigResolvers({
-    rootDir       = ROOT_DIR,
+    rootDir        = ROOT_DIR,
     files,
     configEnvNames = collectDeclaredAiConfigEnvNames(rootDir)
 } = {}) {
-    const records = files || walkImplementationRoots(rootDir)
-        .map(abs => ({
-            file  : normalizeFile(path.relative(rootDir, abs)),
-            source: fs.readFileSync(abs, 'utf8')
-        }))
-        .filter(({file}) => shouldScanAiConfigImplementation(file));
-
-    const violations = [];
-
-    for (const {file, source} of records) {
-        if (!shouldScanAiConfigImplementation(file)) continue;
-
-        for (const hit of C1_RESOLVER_RULE.detect(source, {configEnvNames})) {
-            violations.push({file, ...hit})
-        }
-    }
+    const records    = loadLintRecords({rootDir, files, collectPaths: walkImplementationRoots, filter: shouldScanAiConfigImplementation}),
+          violations = records.flatMap(({file, source}) => C1_RESOLVER_RULE.detect(source, {configEnvNames}).map(hit => ({file, ...hit})));
 
     return {violations};
 }
@@ -2713,22 +2635,14 @@ export function lintNonEntrypointConfigResolvers({
  * @returns {{violations: Object[]}}
  */
 export function lintTestConfigAuthority({rootDir = ROOT_DIR, files} = {}) {
-    const records = files || walkMjsFiles(path.join(rootDir, TEST_SCAN_ROOT_REL)).map(abs => ({
-              file  : normalizeFile(path.relative(rootDir, abs)),
-              source: fs.readFileSync(abs, 'utf8')
-          })),
-          violations = [];
+    const records    = loadLintRecords({rootDir, files, collectPaths: dir => walkMjsFiles(path.join(dir, TEST_SCAN_ROOT_REL))}),
+          violations = records.flatMap(({file, source}) => {
+              const ast = parseModule(source);
 
-    for (const {file, source} of records) {
-        const ast = parseModule(source);
-
-        TEST_CONFIG_RULES.forEach(rule => {
-            violations.push(...rule.detect(source, {file, rootDir, ast}).map(hit => ({
-                ...hit,
-                rule: rule.id
-            })))
-        })
-    }
+              return TEST_CONFIG_RULES.flatMap(rule =>
+                  rule.detect(source, {file, rootDir, ast}).map(hit => ({...hit, rule: rule.id}))
+              );
+          });
 
     return {violations};
 }
@@ -2748,6 +2662,45 @@ const TEST_CONFIG_OVERLAY_FIX_HINT = 'Tests resolve committed config templates, 
     'Config-materialization probes must execute overlays only inside disposable child repositories. ' +
     'Read reactive Providers directly at each assertion/use site; do not export frozen snapshots, derived defaults, ' +
     'or the Provider itself as a second test authority. Authority: ADR 0019 B1/C3.';
+const C1_FIX_HINT            = 'Read the AiConfig leaf at the use site. A non-entrypoint must not export a second resolver for an env the leaf already owns (ADR 0019 C1).';
+const ADR_OWNERSHIP_FIX_HINT = 'Each §3 row must use `[guarded: <guard>]` for executable rule objects or `[unenforced: <reason>]`; declarations and tags must agree both ways.';
+
+const formatFileLineDetail       = (v, suffix) => [`- ${v.file}:${v.line}${suffix}`, `    ${v.text}`];
+const formatGenericFileViolation = v => `  ${v.file}: ${v.kind}${v.error ? ` — ${v.error}` : ''}`;
+const formatKindViolation        = v => formatFileLineDetail(v, `  (${v.kind})`);
+const formatStaleKindRow         = b => `- ${b.file}::${b.kind}::${b.text}  (${b.ticket})`;
+
+/**
+ * @summary Prints one non-empty violation or stale-baseline group in the canonical CLI format.
+ * @param {Object[]} items Entries to report (no-op when empty).
+ * @param {Object} options
+ * @param {String} [options.header] Exact header line; when omitted, formats `[lint-config-template-ssot] FAILED - <count> <label>:\n`.
+ * @param {String} [options.label] Pluralized failure label used when `header` is omitted.
+ * @param {Function} options.formatItem Formats one entry into a line string or array of lines (falsy entries skipped).
+ * @param {String} [options.hint] Optional trailing remediation paragraph.
+ * @returns {void}
+ */
+function reportViolationGroup(items, {header, label, formatItem, hint}) {
+    if (items.length === 0) return;
+
+    console.error(header ?? `[lint-config-template-ssot] FAILED - ${items.length} ${label}:\n`);
+
+    for (const item of items) {
+        const formatted = formatItem(item);
+
+        if (Array.isArray(formatted)) {
+            formatted.filter(Boolean).forEach(line => console.error(line));
+        } else {
+            console.error(formatted);
+        }
+    }
+
+    if (hint) {
+        console.error(`\n${hint}\n`);
+    } else if (!header) {
+        console.error('');
+    }
+}
 
 /**
  * @summary CLI wrapper. Returns an exit code (0 clean, 1 on new violations or stale baseline rows).
@@ -2769,196 +2722,95 @@ export async function runLint(options = {}) {
               adrSource,
               guardRegistry
           } = options,
-          result               = lintConfigTemplateSsot({rootDir, files, baseline}),
-          implementationResult = lintAiConfigImplementationSsot({
-              rootDir,
-              files   : implementationFiles,
-              baseline: implementationBaseline
-          }),
-          moduleScopeResult = await lintAiConfigModuleScopeCaptures({
-              rootDir,
-              files   : moduleScopeFiles,
-              baseline: moduleScopeBaseline
-          }),
-          c1Result = lintNonEntrypointConfigResolvers({
-              rootDir,
-              files: c1Files,
-              configEnvNames
-          }),
-          testConfigResult = lintTestConfigAuthority({rootDir, files: testConfigFiles}),
-          adrOwnershipResult = lintAdr0019GuardOwnership({rootDir, adrSource, guardRegistry}),
-          parityResult     = await detectConfigLeafParityViolations({rootDir}),
+          result                   = lintConfigTemplateSsot({rootDir, files, baseline}),
+          implementationResult     = lintAiConfigImplementationSsot({rootDir, files: implementationFiles, baseline: implementationBaseline}),
+          moduleScopeResult        = await lintAiConfigModuleScopeCaptures({rootDir, files: moduleScopeFiles, baseline: moduleScopeBaseline}),
+          c1Result                 = lintNonEntrypointConfigResolvers({rootDir, files: c1Files, configEnvNames}),
+          testConfigResult         = lintTestConfigAuthority({rootDir, files: testConfigFiles}),
+          adrOwnershipResult       = lintAdr0019GuardOwnership({rootDir, adrSource, guardRegistry}),
+          parityResult             = await detectConfigLeafParityViolations({rootDir}),
           composeDefaultViolations = await detectComposeDefaultRestatements({rootDir}),
           projectionViolations     = await detectUnprojectedBehaviorBindingClocks({rootDir}),
           {violations, newViolations, staleBaseline} = result,
-          hasImplementationFailures = implementationResult.newViolations.length > 0 ||
-              implementationResult.staleBaseline.length > 0,
-          hasModuleScopeFailures = moduleScopeResult.newViolations.length > 0 ||
-              moduleScopeResult.staleBaseline.length > 0,
-          hasC1Failures = c1Result.violations.length > 0,
-          hasTestConfigFailures = testConfigResult.violations.length > 0,
-          hasAdrOwnershipFailures = adrOwnershipResult.violations.length > 0,
-          hasComposeDefaultFailures = composeDefaultViolations.length > 0,
-          hasProjectionFailures     = projectionViolations.length > 0,
           hasParityFailures = Object.keys(parityResult.missing).length > 0 ||
               Object.keys(parityResult.added).length > 0 ||
               Object.keys(parityResult.errors || {}).length > 0 ||
-              parityResult.untracked.length > 0 || parityResult.vanished.length > 0;
+              parityResult.untracked.length > 0 || parityResult.vanished.length > 0,
+          failureGroups = [
+              [newViolations, 'new inline process.env read(s) in a leaf default',
+                  v => formatFileLineDetail(v, v.env ? `  (${v.env})` : ''), FIX_HINT],
+              [staleBaseline, 'baseline row(s) no longer match a live violation (reshape landed — remove the row)',
+                  b => `- ${b.file}::${b.env}  (${b.ticket})`],
+              [implementationResult.newViolations, 'new AiConfig implementation SSOT violation(s)',
+                  formatKindViolation, AI_CONFIG_FIX_HINT],
+              [implementationResult.staleBaseline, 'AiConfig implementation baseline row(s) no longer match live code (cleanup landed — remove the row)',
+                  formatStaleKindRow],
+              [moduleScopeResult.newViolations, 'new module-scope AiConfig capture(s)',
+                  formatKindViolation, AI_CONFIG_MODULE_SCOPE_FIX_HINT],
+              [moduleScopeResult.staleBaseline, 'module-scope AiConfig baseline row(s) no longer match live code (cleanup landed — remove the row)',
+                  formatStaleKindRow],
+              [c1Result.violations, 'non-entrypoint competing config resolver(s)',
+                  v => formatFileLineDetail(v, `  (${v.rule}/${v.env})`), C1_FIX_HINT],
+              [testConfigResult.violations, 'test config-authority violation(s)',
+                  v => formatFileLineDetail(v, `:${v.column}  (${v.kind})`), TEST_CONFIG_OVERLAY_FIX_HINT],
+              [adrOwnershipResult.violations, 'ADR-0019 catalog ownership mismatch(es)',
+                  v => `- ${v.id}${v.guard ? ` / ${v.guard}` : ''}: ${v.kind}${v.line ? ` (ADR line ${v.line})` : ''}`, ADR_OWNERSHIP_FIX_HINT]
+          ],
+          summary = {
+              ...result,
+              implementation : implementationResult,
+              moduleScope    : moduleScopeResult,
+              c1Resolvers    : c1Result,
+              testConfig     : testConfigResult,
+              adrOwnership   : adrOwnershipResult,
+              composeDefaults: {violations: composeDefaultViolations}
+          };
 
-    if (hasParityFailures) {
-        reportConfigLeafParity(parityResult)
-    }
+    if (hasParityFailures) reportConfigLeafParity(parityResult);
 
-    if (hasComposeDefaultFailures) {
-        reportComposeDefaultRestatements(composeDefaultViolations)
-    }
+    reportViolationGroup(composeDefaultViolations, {
+        header    : '[lint-config-template-ssot] Compose default parity FAILED',
+        formatItem: v => (COMPOSE_VIOLATION_FORMATTERS[v.kind] || formatGenericFileViolation)(v)
+    });
+    reportViolationGroup(projectionViolations, {
+        header    : '[lint-config-template-ssot] Behavior-binding clock projection FAILED',
+        formatItem: v => (PROJECTION_VIOLATION_FORMATTERS[v.kind] || formatGenericFileViolation)(v)
+    });
 
-    if (hasProjectionFailures) {
-        reportUnprojectedBehaviorBindingClocks(projectionViolations)
-    }
+    const hasFailures = hasParityFailures || composeDefaultViolations.length > 0 || projectionViolations.length > 0 ||
+        failureGroups.some(([items]) => items.length > 0);
 
-    if (newViolations.length === 0 && staleBaseline.length === 0 && !hasImplementationFailures &&
-        !hasModuleScopeFailures && !hasC1Failures && !hasTestConfigFailures && !hasAdrOwnershipFailures && !hasParityFailures &&
-        !hasComposeDefaultFailures && !hasProjectionFailures
-    ) {
+    if (!hasFailures) {
         console.log(`[lint-config-template-ssot] OK - ${violations.length} inline-env leaf default(s), ${implementationResult.violations.length} AiConfig implementation SSOT hit(s), ${moduleScopeResult.violations.length} module-scope AiConfig capture(s), ${c1Result.violations.length} C1 competing resolver(s), ${testConfigResult.violations.length} test config-authority violation(s), ${adrOwnershipResult.violations.length} ADR ownership mismatch(es), all baselined or target-zero.`);
-        return {
-            exitCode: 0,
-            ...result,
-            implementation : implementationResult,
-            moduleScope    : moduleScopeResult,
-            c1Resolvers    : c1Result,
-            testConfig     : testConfigResult,
-            adrOwnership   : adrOwnershipResult,
-            composeDefaults: {violations: composeDefaultViolations},
-            projection     : {violations: projectionViolations}
-        };
+        return {exitCode: 0, ...summary, projection: {violations: projectionViolations}};
     }
 
-    if (newViolations.length > 0) {
-        console.error(`[lint-config-template-ssot] FAILED - ${newViolations.length} new inline process.env read(s) in a leaf default:\n`);
-
-        for (const v of newViolations) {
-            console.error(`- ${v.file}:${v.line}${v.env ? `  (${v.env})` : ''}`);
-            console.error(`    ${v.text}`);
-        }
-
-        console.error(`\n${FIX_HINT}\n`);
+    for (const [items, label, formatItem, hint] of failureGroups) {
+        reportViolationGroup(items, {label, formatItem, hint});
     }
 
-    if (staleBaseline.length > 0) {
-        console.error(`[lint-config-template-ssot] FAILED - ${staleBaseline.length} baseline row(s) no longer match a live violation (reshape landed — remove the row):\n`);
-
-        for (const b of staleBaseline) {
-            console.error(`- ${b.file}::${b.env}  (${b.ticket})`);
-        }
-
-        console.error('');
-    }
-
-    if (implementationResult.newViolations.length > 0) {
-        console.error(`[lint-config-template-ssot] FAILED - ${implementationResult.newViolations.length} new AiConfig implementation SSOT violation(s):\n`);
-
-        for (const v of implementationResult.newViolations) {
-            console.error(`- ${v.file}:${v.line}  (${v.kind})`);
-            console.error(`    ${v.text}`);
-        }
-
-        console.error(`\n${AI_CONFIG_FIX_HINT}\n`);
-    }
-
-    if (implementationResult.staleBaseline.length > 0) {
-        console.error(`[lint-config-template-ssot] FAILED - ${implementationResult.staleBaseline.length} AiConfig implementation baseline row(s) no longer match live code (cleanup landed — remove the row):\n`);
-
-        for (const b of implementationResult.staleBaseline) {
-            console.error(`- ${b.file}::${b.kind}::${b.text}  (${b.ticket})`);
-        }
-
-        console.error('');
-    }
-
-    if (moduleScopeResult.newViolations.length > 0) {
-        console.error(`[lint-config-template-ssot] FAILED - ${moduleScopeResult.newViolations.length} new module-scope AiConfig capture(s):\n`);
-
-        for (const v of moduleScopeResult.newViolations) {
-            console.error(`- ${v.file}:${v.line}  (${v.kind})`);
-            console.error(`    ${v.text}`);
-        }
-
-        console.error(`\n${AI_CONFIG_MODULE_SCOPE_FIX_HINT}\n`);
-    }
-
-    if (moduleScopeResult.staleBaseline.length > 0) {
-        console.error(`[lint-config-template-ssot] FAILED - ${moduleScopeResult.staleBaseline.length} module-scope AiConfig baseline row(s) no longer match live code (cleanup landed — remove the row):\n`);
-
-        for (const b of moduleScopeResult.staleBaseline) {
-            console.error(`- ${b.file}::${b.kind}::${b.text}  (${b.ticket})`);
-        }
-
-        console.error('');
-    }
-
-    if (c1Result.violations.length > 0) {
-        console.error(`[lint-config-template-ssot] FAILED - ${c1Result.violations.length} non-entrypoint competing config resolver(s):\n`);
-
-        for (const v of c1Result.violations) {
-            console.error(`- ${v.file}:${v.line}  (${v.rule}/${v.env})`);
-            console.error(`    ${v.text}`);
-        }
-
-        console.error('\nRead the AiConfig leaf at the use site. A non-entrypoint must not export a second resolver for an env the leaf already owns (ADR 0019 C1).\n');
-    }
-
-    if (testConfigResult.violations.length > 0) {
-        console.error(`[lint-config-template-ssot] FAILED - ${testConfigResult.violations.length} test config-authority violation(s):\n`);
-
-        for (const v of testConfigResult.violations) {
-            console.error(`- ${v.file}:${v.line}:${v.column}  (${v.kind})`);
-            console.error(`    ${v.text}`);
-        }
-
-        console.error(`\n${TEST_CONFIG_OVERLAY_FIX_HINT}\n`);
-    }
-
-    if (adrOwnershipResult.violations.length > 0) {
-        console.error(`[lint-config-template-ssot] FAILED - ${adrOwnershipResult.violations.length} ADR-0019 catalog ownership mismatch(es):\n`);
-
-        for (const v of adrOwnershipResult.violations) {
-            console.error(`- ${v.id}${v.guard ? ` / ${v.guard}` : ''}: ${v.kind}${v.line ? ` (ADR line ${v.line})` : ''}`)
-        }
-
-        console.error('\nEach §3 row must use `[guarded: <guard>]` for executable rule objects or `[unenforced: <reason>]`; declarations and tags must agree both ways.\n');
-    }
-
-    return {
-        exitCode: 1,
-        ...result,
-        implementation : implementationResult,
-        moduleScope    : moduleScopeResult,
-        c1Resolvers    : c1Result,
-        testConfig     : testConfigResult,
-        adrOwnership   : adrOwnershipResult,
-        composeDefaults: {violations: composeDefaultViolations}
-    };
+    return {exitCode: 1, ...summary};
 }
+
+const HELP_TEXT = `Usage: node ai/scripts/lint/lint-config-template-ssot.mjs
+
+Fails when a config.template.mjs leaf default reads process.env inline
+(outside the BASELINE), when a BASELINE row no longer matches a violation,
+when ai/ or src/ implementation code adds mechanical ADR-19 AiConfig SSOT violations,
+when ai/ or src/ implementation code adds module-scope AiConfig leaf captures,
+when a non-entrypoint exports a competing resolver for an AiConfig-owned env,
+when ADR-0019 catalog tags disagree with executable guard rule objects,
+when test code imports an ignored overlay / exports a config-template-derived authority,
+when Compose restates a config default / derived-retired env,
+or when a declared config path leaves a template surface without updating the snapshot.
+
+  --update-parity   rewrite the config-leaf-parity snapshot from the live templates`;
 
 async function main() {
     const arg = process.argv[2];
 
     if (arg === '--help' || arg === '-h') {
-        console.log('Usage: node ai/scripts/lint/lint-config-template-ssot.mjs');
-        console.log('');
-        console.log('Fails when a config.template.mjs leaf default reads process.env inline');
-        console.log('(outside the BASELINE), when a BASELINE row no longer matches a violation,');
-        console.log('when ai/ or src/ implementation code adds mechanical ADR-19 AiConfig SSOT violations,');
-        console.log('when ai/ or src/ implementation code adds module-scope AiConfig leaf captures,');
-        console.log('when a non-entrypoint exports a competing resolver for an AiConfig-owned env,');
-        console.log('when ADR-0019 catalog tags disagree with executable guard rule objects,');
-        console.log('when test code imports an ignored overlay / exports a config-template-derived authority,');
-        console.log('when Compose restates a config default / derived-retired env,');
-        console.log('or when a declared config path leaves a template surface without updating the snapshot.');
-        console.log('');
-        console.log('  --update-parity   rewrite the config-leaf-parity snapshot from the live templates');
+        console.log(HELP_TEXT);
         process.exit(0);
     }
 
@@ -2968,7 +2820,7 @@ async function main() {
         // run would turn the guard into a rubber stamp for the exact removal it exists to catch.
         const
             parityPath = path.join(ROOT_DIR, CONFIG_LEAF_PARITY_REL),
-            current    = fs.existsSync(parityPath) ? JSON.parse(fs.readFileSync(parityPath, 'utf8')) : {},
+            current    = readParityDocument(ROOT_DIR),
             reserved   = Object.fromEntries(Object.entries(current).filter(([key]) => key.startsWith('$'))),
             snapshot   = await buildConfigLeafParitySnapshot(),
             total      = Object.values(snapshot).reduce((sum, paths) => sum + (Array.isArray(paths) ? paths.length : 0), 0);
