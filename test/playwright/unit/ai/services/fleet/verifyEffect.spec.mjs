@@ -96,6 +96,32 @@ test.describe('verifyEffect', () => {
         expect(plane.calls.addMemory).toHaveLength(1);
     });
 
+    test('the acknowledgement is stamped once, on the host clock, whatever time the plane sends and however late the recall lands', async () => {
+        const run = await scratch();
+
+        let clock = NOW;
+
+        const host  = createHost({now: () => clock});
+        const plane = scriptedPlane({
+            addMemory  : [async () => { clock += 800; return answered }],
+            recentTurns: [turns(rowFor('mk-1'))],
+            recall     : [nothing, args => recalled(args.query)]
+        });
+
+        const written = await performVerify({...run, host, target, plane, mintMarker: () => 'mk-1'});
+        const memory  = {id: 'mem-1', at: answered.timestamp, acknowledgedAt: new Date(NOW + 800).toISOString()};
+
+        expect(written.receipt.outcome).toBe(RECEIPT_OUTCOMES.pending);
+        expect(written.record.verification.memory).toEqual(memory);
+
+        clock += 3600000;
+
+        const recalledLater = await performVerify({...run, host, record: written.record, target, plane});
+
+        expect(recalledLater.receipt).toMatchObject({outcome: RECEIPT_OUTCOMES.accepted, acceptedAt: new Date(clock).toISOString()});
+        expect(recalledLater.record.verification.memory).toEqual(memory)
+    });
+
     test('AC-3 (accepted-resume control): a later query failing then a retry produces exactly one write; the recall landing late keeps the step pending and resumable until it lands', async () => {
         const run   = await scratch();
         const plane = scriptedPlane({
@@ -187,6 +213,7 @@ test.describe('verifyEffect', () => {
         expect(adopted.performed).toBe('adopted');
         expect(adopted.receipt.outcome).toBe(RECEIPT_OUTCOMES.accepted);
         expect(adopted.record.verification).toMatchObject({attempt: {marker: 'mk-7f3a'}, memory: {id: 'mem-1'}, readback: {adopted: true}, recall: {hit: true}, sessionId: 'sess-1'});
+        expect(adopted.record.verification.memory, 'nobody knows when an adopted row was acknowledged').not.toHaveProperty('acknowledgedAt');
         expect(adopted.record.verification.priorAttempts).toEqual([]);
         expect(plane.calls.addMemory).toHaveLength(1);
         expect(plane.calls.recentTurns).toHaveLength(3);
@@ -430,7 +457,7 @@ test.describe('verifyEffect: the row names its exits as data', () => {
             dispatchedAt: new Date(NOW).toISOString(),
             offered     : ['run'],
             composition : 'comp-1',
-            memory      : {id: 'mem-1', at: answered.timestamp}
+            memory      : {id: 'mem-1', at: answered.timestamp, acknowledgedAt: new Date(NOW).toISOString()}
         }]);
         expect(second.record.history).toHaveLength(1);
         expect(second.record.history[0]).toMatchObject({effectId: EFFECT_IDS.verify, receipt: first.receipt});

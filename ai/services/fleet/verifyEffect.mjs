@@ -163,7 +163,8 @@ function acceptedReceipt(section, host) {
  * `resumed`, `refused`, `reconcile-required`, `unchanged`).
  *
  * - no section, or `newAttempt`: a durable attempt first, then ONE write; an answered write records `memory`
- *   and `sessionId`, an explicit refusal settles the attempt, an ambiguous failure leaves the receipt
+ *   and `sessionId` (`memory.at` is the plane's time, `memory.acknowledgedAt` is on the host's clock like every
+ *   other stamp here), an explicit refusal settles the attempt, an ambiguous failure leaves the receipt
  *   `reconcile-required` and the attempt unacknowledged;
  * - an unacknowledged attempt: a read of the recent turns; a row carrying the marker is adopted as `memory`
  *   (visible adoption, `readback` landed); anything else keeps `reconcile-required` with that reason — empty,
@@ -232,7 +233,7 @@ export async function performVerify({record, recordPath, host, target, plane, ne
             return settle(reconcileReceipt(section, host, `the witness write was dispatched and its acknowledgement did not arrive (${reasonOf(error)}); a row carrying the attempt's marker is adopted on re-check, nothing is written again`), 'reconcile-required');
         }
 
-        section = {...section, sessionId: answer?.sessionId ?? null, memory: {id: answer?.id ?? null, at: answer?.timestamp ?? stampOf(host)}};
+        section = {...section, sessionId: answer?.sessionId ?? null, memory: {id: answer?.id ?? null, at: answer?.timestamp ?? stampOf(host), acknowledgedAt: stampOf(host)}};
         await persist(pendingReceipt(section, host, 'the witness was written; its readback and recall have not landed yet'));
         performed = 'written';
     } else if (!section.memory) {
