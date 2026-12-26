@@ -534,7 +534,7 @@ export async function addCollectionData({
 /**
  * @summary Validates that a rewritten collection is readable before promotion / completion.
  *
- * Delegates directly to {@link validateLoadedCollectionByIds} using `data.ids`.
+ * Validates `Array.isArray(data?.ids)` before delegating to {@link validateLoadedCollectionByIds}.
  *
  * @param {Object} options
  * @param {Object} options.collection Chroma collection handle.
@@ -543,11 +543,15 @@ export async function addCollectionData({
  * @returns {Promise<{count: Number}>}
  */
 export async function validateLoadedCollection({collection, data, collectionName} = {}) {
+    if (!Array.isArray(data?.ids)) {
+        throw new TypeError(`Collection '${collectionName}' validation failed: expected an Array 'data.ids'.`)
+    }
+
     return validateLoadedCollectionByIds({collection, ids: data.ids, collectionName})
 }
 
 /**
- * Lists all ids in a collection without requesting embeddings.
+ * @summary Lists all ids in a collection without requesting embeddings, failing closed on non-array `ids` pages.
  *
  * @param {Object} options
  * @param {Object} options.collection Chroma collection handle.
@@ -559,17 +563,20 @@ export async function listCollectionIds({collection, batchSize = 2000} = {}) {
     let   offset = 0;
 
     while (true) {
-        const batch    = await collection.get({limit: batchSize, offset, include: []});
-        const batchIds = batch.ids || [];
+        const batch = await collection.get({limit: batchSize, offset, include: []});
 
-        if (batchIds.length === 0) {
+        if (!Array.isArray(batch?.ids)) {
+            throw new TypeError(`listCollectionIds: collection.get(offset=${offset}) returned non-array ids.`)
+        }
+
+        if (batch.ids.length === 0) {
             break;
         }
 
-        ids.push(...batchIds);
+        ids.push(...batch.ids);
         offset += batchSize;
 
-        if (batchIds.length < batchSize) {
+        if (batch.ids.length < batchSize) {
             break;
         }
     }
