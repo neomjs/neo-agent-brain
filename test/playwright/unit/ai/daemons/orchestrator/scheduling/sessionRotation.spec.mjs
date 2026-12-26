@@ -532,6 +532,32 @@ test.describe('session-rotation lane (#1383)', () => {
         expect(next.notes).toEqual([])
     });
 
+    test('#2409: whichever clock closes the window first, the one note names what the rotation waited for', async () => {
+        const host   = (now, end) => now < end ? {state: 'pending', deferReason: 'app-closed'} : {state: 'failed', outcomeReason: 'session-rotate-expired', deferReason: 'app-closed'},
+              passes = {
+                  'the host first' : {end: NOW,             reason: 'receiver-failed',  record: {receiverReason: 'session-rotate-expired, it waited for: app-closed'}, told: 'it waited for: app-closed.'},
+                  'the plane first': {end: NOW + 2 * 1000,  reason: 'no-fresh-session', record: {receiverWaitedFor: 'app-closed'},                                     told: 'When the plane read it, it was waiting for: app-closed.'}
+              };
+
+        for (const [label, {end, reason, record, told}] of Object.entries(passes)) {
+            const db = createGraph(), notes = [];
+
+            insertRoute(db);
+            insertSelfMessage(db, 'MESSAGE:receipt', WINDOW_MS / MIN, {sessionRotation: {
+                state: 'requested', eventId: rotationEventId('MESSAGE:receipt'), requestedAt: at(WINDOW_MS / MIN), deliveredAt: at(WINDOW_MS / MIN)
+            }});
+
+            // the pass that closes it, and the one after the other clock has closed too
+            for (const now of [NOW, NOW + 5 * 1000]) {
+                notes.push(...(await runLane(db, {now, readRotationRecord: async () => host(now, end)})).notes)
+            }
+
+            expect(rotationOf(db, 'MESSAGE:receipt'), label).toMatchObject({state: 'incomplete', reason, ...record});
+            expect(notes, label).toHaveLength(1);
+            expect(notes[0].body, label).toContain(told)
+        }
+    });
+
     test('#1871 AC-1: the receiver\'s own failed record, read from its records directory, closes the receipt', async () => {
         const db       = createGraph(),
               stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rotation-records-')),
