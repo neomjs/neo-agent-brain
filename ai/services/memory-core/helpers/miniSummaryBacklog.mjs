@@ -18,7 +18,14 @@ export const OWES_MINI_SUMMARY = `json_extract(memory.data, '$.properties.miniSu
               AND json_extract(memory.data, '$.properties.miniSummaryExhaustedAt') IS NULL
               AND json_extract(memory.data, '$.properties.archivedAt') IS NULL`;
 
-/** @summary Queries pending `AGENT_MEMORY` node ids still owing a `miniSummary`, ordered by timestamp and id. */
+/**
+ * @summary Queries pending `AGENT_MEMORY` node ids still owing a `miniSummary`, ordered by timestamp and id.
+ * @param {Object|null|undefined} sqlite Graph SQLite handle exposing `.prepare()`.
+ * @param {Object} [options={}]
+ * @param {'ASC'|'DESC'} [options.direction='DESC'] Sort order for timestamp and id.
+ * @param {Number} [options.limit=50] Maximum number of pending ids to return.
+ * @returns {String[]} Pending `AGENT_MEMORY` node ids.
+ */
 export function queryPendingMiniSummaryIds(sqlite, {direction = 'DESC', limit = 50} = {}) {
     if (direction !== 'ASC' && direction !== 'DESC') {
         throw new TypeError(`queryPendingMiniSummaryIds: direction must be 'ASC' or 'DESC', received ${JSON.stringify(direction)}`)
@@ -41,6 +48,11 @@ export function queryPendingMiniSummaryIds(sqlite, {direction = 'DESC', limit = 
 /**
  * @summary Queries graph-owned `miniSummary` properties into a `nodeId -> miniSummary` map by `ids`
  * (preserving the unary `+` label planner hint for PK `IN (...)` scans) or by `sessionId`.
+ * @param {Object|null|undefined} sqlite Graph SQLite handle exposing `.prepare()`.
+ * @param {Object} [options={}]
+ * @param {String[]} [options.ids] Explicit memory ids (raw or canonical `AGENT_MEMORY:*`) to look up.
+ * @param {String} [options.sessionId] Session identifier to fetch summaries for when `ids` is omitted.
+ * @returns {Map<String, String>} Map from graph node id to stored `miniSummary` string.
  */
 export function queryMiniSummariesMap(sqlite, {ids, sessionId} = {}) {
     if (!sqlite?.prepare) {

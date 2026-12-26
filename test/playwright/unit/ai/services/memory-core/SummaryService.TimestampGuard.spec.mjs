@@ -18,7 +18,7 @@ import Neo                   from 'neo.mjs/src/Neo.mjs';
 import * as core             from 'neo.mjs/src/core/_export.mjs';
 import SummaryService        from '../../../../../../ai/services/memory-core/SummaryService.mjs';
 import StorageRouter         from '../../../../../../ai/services/memory-core/managers/StorageRouter.mjs';
-import {resolveRowTimestamp} from '../../../../../../ai/services/memory-core/helpers/resolveRowTimestamp.mjs';
+import {resolveRowTimestamp} from '../../../../../../ai/services/memory-core/helpers/memoryReadProjection.mjs';
 
 /**
  * Summary-row timestamp projection guard.

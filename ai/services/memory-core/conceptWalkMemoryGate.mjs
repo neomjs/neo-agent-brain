@@ -1,4 +1,4 @@
-import {projectBaseMemoryRow} from './helpers/resolveRowTimestamp.mjs';
+import {projectBaseMemoryRow} from './helpers/memoryReadProjection.mjs';
 
 /**
  * @module ai/services/memory-core/conceptWalkMemoryGate

@@ -1,12 +1,12 @@
 import aiConfig                                                 from '../../mcp/server/memory-core/config.mjs';
 import {isCollectionQuarantined}                                from './helpers/quarantineStore.mjs';
-import {CHANNEL_SEPARATION_NOTICE, buildDegradedQueryResponse, projectQueryScores, resolveRowTimestamp} from './helpers/resolveRowTimestamp.mjs';
+import {CHANNEL_SEPARATION_NOTICE, buildDegradedQueryResponse, buildInvalidTrustTierResponse, projectQueryScores, resolveRowTimestamp} from './helpers/memoryReadProjection.mjs';
 import {matchesLegacyTenant, resolveSharingPolicy}              from './helpers/resolveSharingPolicy.mjs';
 import Base                                                     from 'neo.mjs/src/core/Base.mjs';
 import StorageRouter                                            from './managers/StorageRouter.mjs';
 import logger                                                   from '../../mcp/server/memory-core/logger.mjs';
 import RequestContextService, {SHARED_USER_ID, normalizeUserId} from '../../mcp/server/shared/services/RequestContextService.mjs';
-import {TRUST_TIER_RANKS, buildInvalidTrustTierResponse, isTrustTierAtLeast, resolveSummaryTrustTier} from '../../graph/trustTiers.mjs';
+import {TRUST_TIER_RANKS, isTrustTierAtLeast, resolveSummaryTrustTier} from '../../graph/trustTiers.mjs';
 import GraphService                                             from './GraphService.mjs';
 import {expandGraphAgentIdentityVariants}                       from '../graph/graphIdentityAliases.mjs';
 
@@ -234,7 +234,7 @@ class SummaryService extends Base {
      * @returns {Promise<{count: Number, total: Number, summaries: Object[], malformedTimestamps: (Number|undefined)}>}
      *   A row whose stored `timestamp` is absent or unparseable is returned with `timestamp: null` and
      *   counted in `malformedTimestamps` rather than failing the call — see
-     *   {@link module:ai/services/memory-core/helpers/resolveRowTimestamp~resolveRowTimestamp}. `malformedTimestamps` is omitted when zero.
+     *   {@link module:ai/services/memory-core/helpers/memoryReadProjection~resolveRowTimestamp}. `malformedTimestamps` is omitted when zero.
      */
     async listSummaries({limit=50, offset=0, agentIdentity, category} = {}) {
         // Resolve the optional author-identity scope BEFORE the storage try/catch: a fail-closed
@@ -309,7 +309,7 @@ class SummaryService extends Base {
 
             // Step 2: Filter, sort, and slice.
             if (userId && additivePolicy) {
-                allRecords = allRecords.filter(r => matchesLegacyTenant(r.metadata.userId, userId, SHARED_USER_ID));
+                allRecords = allRecords.filter(r => matchesLegacyTenant({ownerId: r.metadata.userId, userId, sharedUserId: SHARED_USER_ID}));
             }
 
             // Optional author-identity scope (own vs team boot ledger): post-filter on the chroma
@@ -424,7 +424,7 @@ class SummaryService extends Base {
      * @returns {Promise<{query: String, count: Number, reRanked: Boolean, results: Object[], malformedTimestamps: (Number|undefined)}>}
      *   A row whose stored `timestamp` is absent or unparseable is returned with `timestamp: null` and
      *   counted in `malformedTimestamps` rather than failing the call — see
-     *   {@link module:ai/services/memory-core/helpers/resolveRowTimestamp~resolveRowTimestamp}. `malformedTimestamps` is omitted when zero.
+     *   {@link module:ai/services/memory-core/helpers/memoryReadProjection~resolveRowTimestamp}. `malformedTimestamps` is omitted when zero.
      */
     async querySummaries({query, nResults, category, memorySharing, minTrustTier, agentIdentity}) {
         const authorScope    = this.constructor.resolveAuthorScope(agentIdentity);
@@ -529,7 +529,7 @@ class SummaryService extends Base {
 
                 const filteredIndices = [];
                 for (let i = 0; i < rawMetadatas.length; i++) {
-                    const tenantMatch = !userId || !additivePolicy || matchesLegacyTenant(rawMetadatas[i]?.userId, userId, SHARED_USER_ID);
+                    const tenantMatch = !userId || !additivePolicy || matchesLegacyTenant({ownerId: rawMetadatas[i]?.userId, userId, sharedUserId: SHARED_USER_ID});
                     const trustMatch  = this.constructor.matchesMinTrustTier(rawMetadatas[i], minTrustTier);
                     const authorMatch = this.constructor.matchesAuthorScope(rawMetadatas[i]?.sourceAgentIdentities, authorVariants);
 
@@ -585,7 +585,7 @@ class SummaryService extends Base {
                     sourceAgentIdentities: this.constructor.splitMetadataList(metadata.sourceAgentIdentities),
                     sourceTrustTier      : metadata.sourceTrustTier,
                     provenancePolicy     : metadata.provenancePolicy,
-                    ...projectQueryScores(distances, compositeScores, index)
+                    ...projectQueryScores({distances, compositeScores, index})
                 };
             });
 

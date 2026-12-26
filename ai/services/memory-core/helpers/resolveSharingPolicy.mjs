@@ -74,7 +74,14 @@ export function resolveSharingPolicy({requested, configuredDefault}) {
         : {clamped: false, policy: requested}
 }
 
-/** @summary Checks whether a record owner satisfies the legacy/additive sharing policy (untagged, caller-owned, or shared). */
-export function matchesLegacyTenant(ownerId, userId, sharedUserId) {
+/**
+ * @summary Checks whether a record owner satisfies the legacy/additive sharing policy (untagged, caller-owned, or shared).
+ * @param {Object} options
+ * @param {String|null|undefined} options.ownerId Stored record `userId` metadata.
+ * @param {String} options.userId Normalized caller tenant id.
+ * @param {String} options.sharedUserId Canonical shared-commons tenant id.
+ * @returns {Boolean}
+ */
+export function matchesLegacyTenant({ownerId, userId, sharedUserId}) {
     return !ownerId || ownerId === userId || ownerId === sharedUserId
 }

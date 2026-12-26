@@ -1,6 +1,6 @@
 import Base                   from 'neo.mjs/src/core/Base.mjs';
 import StorageRouter          from './managers/StorageRouter.mjs';
-import {CHANNEL_SEPARATION_NOTICE, buildDegradedQueryResponse, projectBaseMemoryRow, projectQueryScores} from './helpers/resolveRowTimestamp.mjs';
+import {CHANNEL_SEPARATION_NOTICE, buildDegradedQueryResponse, buildInvalidTrustTierResponse, projectBaseMemoryRow, projectQueryScores} from './helpers/memoryReadProjection.mjs';
 import {matchesLegacyTenant, resolveSharingPolicy} from './helpers/resolveSharingPolicy.mjs';
 import {canonicalRawMemoryGraphId, RAW_MEMORY_NODE_LABEL} from './helpers/rawMemoryGraphIdentity.mjs';
 import {queryMiniSummariesMap, queryPendingMiniSummaryIds, restoreTimedOutArchives} from './helpers/miniSummaryBacklog.mjs';
@@ -31,7 +31,7 @@ import {buildChatModel}                                         from '../../prov
 import aiConfig                                                 from '../../mcp/server/memory-core/config.mjs';
 import {readSecretCarrier}                                      from '../shared/secretCarrier.mjs';
 import RequestContextService, {SHARED_USER_ID, normalizeUserId} from '../../mcp/server/shared/services/RequestContextService.mjs';
-import {TRUST_TIERS, TRUST_TIER_ORDER, TRUST_TIER_RANKS, buildInvalidTrustTierResponse, isTrustTierAtLeast, resolveSummaryTrustTier} from '../../graph/trustTiers.mjs';
+import {TRUST_TIERS, TRUST_TIER_ORDER, TRUST_TIER_RANKS, isTrustTierAtLeast, resolveSummaryTrustTier} from '../../graph/trustTiers.mjs';
 import {readSafeAgentIdentityNodes, resolveGraphNodeTrustTier}  from '../../graph/agentIdentityTrust.mjs';
 import {normalizeAgentIdentityNodeId}                           from '../../graph/normalizeAgentIdentityNodeId.mjs';
 
@@ -89,12 +89,13 @@ function buildLeaseYieldFields(unprocessed) {
 
 /**
  * @summary Asserts that `value` belongs to `allowed`, throwing `ErrorClass` with `message` otherwise.
- * @param {*} value Candidate value.
- * @param {Array} allowed Permitted values.
- * @param {String} message Diagnostic error message.
- * @param {Function} [ErrorClass=TypeError] Error constructor to throw.
+ * @param {Object} options
+ * @param {*} options.value Candidate value.
+ * @param {Array} options.allowed Permitted values.
+ * @param {String} options.message Diagnostic error message.
+ * @param {Function} [options.ErrorClass=TypeError] Error constructor to throw.
  */
-function assertOneOf(value, allowed, message, ErrorClass = TypeError) {
+function assertOneOf({value, allowed, message, ErrorClass = TypeError}) {
     if (!allowed.includes(value)) {
         throw new ErrorClass(message)
     }
@@ -1138,7 +1139,7 @@ class MemoryService extends Base {
                 const meta = record.metadata || {};
                 if (meta.agentIdentity !== identity || meta.archivedAt) continue;
                 const admitted = policy === 'team' || (policy === 'legacy'
-                    ? matchesLegacyTenant(meta.userId, userId, SHARED_USER_ID)
+                    ? matchesLegacyTenant({ownerId: meta.userId, userId, sharedUserId: SHARED_USER_ID})
                     : normalizeUserId(meta.userId) === userId);
                 if (!admitted) continue;
 
@@ -1437,7 +1438,7 @@ class MemoryService extends Base {
             }).filter(Boolean); // Tombstone exclusion (archived rows returned null above)
 
             if (userId && policy === 'legacy') {
-                records = records.filter(r => matchesLegacyTenant(r._userId, userId, SHARED_USER_ID));
+                records = records.filter(r => matchesLegacyTenant({ownerId: r._userId, userId, sharedUserId: SHARED_USER_ID}));
             }
 
             records.forEach(r => delete r._userId);
@@ -1664,13 +1665,13 @@ class MemoryService extends Base {
             }
 
             if (memorySharing !== undefined) {
-                assertOneOf(memorySharing, SHARING_POLICIES, 'memorySharing must name private, team or legacy.');
+                assertOneOf({value: memorySharing, allowed: SHARING_POLICIES, message: 'memorySharing must name private, team or legacy.'});
             }
 
             const requested = implicitTeam ? 'team' : memorySharing;
             const sharing   = requested === undefined ? null : resolveSharingPolicy({configuredDefault, requested});
             const policy    = sharing?.policy ?? 'private';
-            assertOneOf(policy, SHARING_POLICIES, 'The configured memory sharing policy is unavailable.');
+            assertOneOf({value: policy, allowed: SHARING_POLICIES, message: 'The configured memory sharing policy is unavailable.'});
             if (sharing && policy !== 'private' && (projection !== 'public' || (policy !== 'team' && detail !== 'summary'))) {
                 throw new TypeError('Shared recency reads accept public summaries only (or public full turns under effective team sharing).');
             }
@@ -2396,10 +2397,10 @@ class MemoryService extends Base {
      * @returns {Promise<{query: string, count: number, reRanked: boolean, results: Object[]}>}
      */
     async queryMemories({query, nResults, sessionId, memorySharing, minTrustTier, conceptWalk, agentIdentity, detail = 'full', projection}) {
-        assertOneOf(detail, ['summary', 'full'], `Invalid detail "${detail}". Expected "summary" or "full".`);
+        assertOneOf({value: detail, allowed: ['summary', 'full'], message: `Invalid detail "${detail}". Expected "summary" or "full".`});
 
         if (projection !== undefined) {
-            assertOneOf(projection, ['public', 'private'], `Invalid projection "${projection}". Expected "public" or "private".`);
+            assertOneOf({value: projection, allowed: ['public', 'private'], message: `Invalid projection "${projection}". Expected "public" or "private".`});
         }
 
         const authorScope    = SummaryService.constructor.resolveAuthorScope(agentIdentity);
@@ -2483,7 +2484,7 @@ class MemoryService extends Base {
             if ((userId && policy === 'legacy') || minTrustTier) {
                 const filteredIndices = [];
                 for (let i = 0; i < metadatas.length; i++) {
-                    const tenantMatch = !userId || policy !== 'legacy' || matchesLegacyTenant(metadatas[i]?.userId, userId, SHARED_USER_ID);
+                    const tenantMatch = !userId || policy !== 'legacy' || matchesLegacyTenant({ownerId: metadatas[i]?.userId, userId, sharedUserId: SHARED_USER_ID});
                     const trustMatch  = this.constructor.matchesMinTrustTier(metadatas[i], minTrustTier, trustContext);
 
                     if (tenantMatch && trustMatch) {
@@ -2529,7 +2530,7 @@ class MemoryService extends Base {
                     ...base,
                     agentIdentity: metadata.agentIdentity || null,
                     trustTier,
-                    ...projectQueryScores(distances, compositeScores, index)
+                    ...projectQueryScores({distances, compositeScores, index})
                 }, metadata);
             });
 
@@ -2630,7 +2631,7 @@ class MemoryService extends Base {
         readProjectionReceipt = readCorpusProjectionReceipt,
         projectionCache = contextFrontierProjectionCache
     } = {}) {
-        assertOneOf(projection, ['compact', 'full'], `MemoryService.getContextFrontier: projection must be 'compact' or 'full', received ${JSON.stringify(projection)}`, Error);
+        assertOneOf({value: projection, allowed: ['compact', 'full'], message: `MemoryService.getContextFrontier: projection must be 'compact' or 'full', received ${JSON.stringify(projection)}`, ErrorClass: Error});
 
         const numericNeighborLimit = parsePositiveInt(neighborLimit, 'MemoryService.getContextFrontier: neighborLimit');
 
