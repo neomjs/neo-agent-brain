@@ -2,8 +2,7 @@ import aiConfig       from '../../mcp/server/github-workflow/config.mjs';
 import Base           from 'neo.mjs/src/core/Base.mjs';
 import GraphqlService from './GraphqlService.mjs';
 import logger         from '../../mcp/server/github-workflow/logger.mjs';
-import {commentMatches, isSelectorPresent, malformedCommentIdError, omitScopedBody, parseCommentId}
-                                 from './shared/commentSelector.mjs';
+import {applyCommentSelector}     from './shared/commentSelector.mjs';
 import {projectConversationTrust} from './shared/conversationTrust.mjs';
 import {resolveRepositoryTarget}  from './shared/repositoryTarget.mjs';
 import {
@@ -124,46 +123,7 @@ class DiscussionService extends Base {
                 };
             }
 
-            const allComments = discussion.comments?.nodes || [];
-
-            // Selector precedence mirrors IssueService/PullRequestService.
-            let filtered;
-
-            if (isSelectorPresent(comment_id)) {
-                // The measured case: `discussioncomment-18022679` — the anchor a peer pastes —
-                // matched nothing and returned an empty list with no error, so the caller re-read the
-                // whole 26KB thread to discover the id was merely spelled differently.
-                const selector = parseCommentId(comment_id);
-
-                if (!selector) {
-                    return malformedCommentIdError('comment_id', comment_id);
-                }
-
-                filtered = allComments.filter(comment => commentMatches(comment, selector));
-            } else if (isSelectorPresent(since_comment_id)) {
-                const selector = parseCommentId(since_comment_id);
-
-                if (!selector) {
-                    return malformedCommentIdError('since_comment_id', since_comment_id);
-                }
-
-                const anchorIdx = allComments.findIndex(comment => commentMatches(comment, selector));
-                filtered = anchorIdx === -1 ? [] : allComments.slice(anchorIdx + 1);
-            } else if (typeof last_n === 'number' && last_n > 0) {
-                filtered = allComments.slice(-last_n);
-            } else {
-                return discussion;
-            }
-
-            // Discussions are where this costs most — a scoped fetch from a 26KB body paid the same
-            // as reading the head, so the cheapest correct usage carried the most expensive payload.
-            return omitScopedBody({
-                ...discussion,
-                comments: {
-                    ...discussion.comments,
-                    nodes: filtered
-                }
-            });
+            return applyCommentSelector(discussion, {comment_id, since_comment_id, last_n});
         } catch (error) {
             logger.error(`Error getting conversation for ${target.fullName} discussion #${discussion_number} via GraphQL:`, error);
             return {
