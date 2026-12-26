@@ -1520,6 +1520,45 @@ test.describe('openWorkWakes — a holder silent after a delivered wake escalate
         expect(Object.values(acted.ledger.holding).map(entry => entry.wake.kind)).not.toContain('holder-silent')
     });
 
+    test('a GitHub-routed reviewer gets no wake: four hours after GitHub recorded its request one rotation seat hears of the silence, once (#2593)', () => {
+        const
+            DOROTHY = '@neo-dot-dorothy',
+            login   = 'neo-dot-dorothy',
+            request = minute => ({kind: 'requested', at: iso(minute), actor: {login: 'someone'}, reviewer: {login}}),
+            asked   = (...minutes) => ({ci: 'green', requested: [`login:${login}`], reviewRecords: {historyCoverage: 'complete', events: minutes.map(request)}}),
+            options = {rotationSeats: roster},
+            start   = () => {
+                const run = journey();
+                run.step(0, [{ci: 'pending'}], {}, options);
+                return run
+            },
+            run     = start();
+
+        expect(run.step(1, [asked(1)], {}, options).wakes, 'she has no mailbox on the plane').toEqual([]);
+        expect(run.step(4 * HOURS, [asked(1)], {}, options).wakes, 'one minute short of four hours').toEqual([]);
+
+        const silent = run.step(1 + 4 * HOURS, [asked(1)], {}, options);
+
+        expect(summary(silent)).toEqual([{to: expect.any(String), role: 'rotation', kind: 'holder-silent', holder: DOROTHY}]);
+        expect(roster).toContain(silent.wakes[0].to);
+        expect(run.step(1 + 5 * HOURS, [asked(1)], {}, options).wakes, 'once per head').toEqual([]);
+        expect(run.step(2 + 5 * HOURS, [{...asked(1), ci: 'pending'}], {}, options).wakes, 'checks run again').toEqual([]);
+        expect(run.step(3 + 5 * HOURS, [asked(1)], {}, options).wakes, 'green again').toEqual([]);
+        expect(run.step(4 + 5 * HOURS, [{...asked(1), reviewRecords: null}], {}, options).wakes, 'a round without records').toEqual([]);
+        expect(run.step(5 + 5 * HOURS, [asked(1)], {}, options).wakes, 'read again').toEqual([]);
+
+        const given = {...opinion('APPROVED'), reviewer: `login:${login}`};
+
+        for (const [name, row] of [
+            ['asked again an hour ago, whatever order the records come in', asked(9 * HOURS, 1)],
+            ['no record of the request can be read', {...asked(1), reviewRecords: null}],
+            ['the history breaks off, and a newer request may be missing', {...asked(1), reviewRecords: {...asked(1).reviewRecords, historyCoverage: 'unavailable'}}],
+            ['she has reviewed this head', {...asked(1), requested: [], reviews: [given], opinions: [given]}]
+        ]) {
+            expect(start().step(10 * HOURS, [row], {}, options).wakes.map(wake => wake.kind), name).not.toContain('holder-silent')
+        }
+    });
+
     test('a settled draft wakes its author once, and nobody else when they keep it back or cannot be reached (#2326)', () => {
         for (const draft of [true, false]) {
             const run = journey(), ready = {ci: 'green', draft}, options = {rotationSeats: roster, deliveries: delivered(2)};

@@ -30,7 +30,7 @@ export const OPEN_WORK_WAKE_REASONS = Object.freeze({
     closeout                    : 'every sub of this issue is closed: close it, or file the missing subs',
     unowned                     : "no seat owns this pull request's next action",
     'holder-unreachable'        : "the seat holding this pull request's next action has no deliverable wake route",
-    'holder-silent'             : "the seat holding this pull request's next action has not acted on its delivered wake",
+    'holder-silent'             : "the seat holding this pull request's next action was asked and has not acted",
     'host-disk-pressure'        : 'host disk free space fell below the configured threshold',
     'host-disk-pressure-summary': 'host disk pressure includes asleep seats or shared hotspots'
 });
@@ -43,7 +43,7 @@ export const OPEN_WORK_WAKE_REASONS = Object.freeze({
 const ESCALATION_ASKS = Object.freeze({
     unowned             : 'No seat is named as its author: route the next action to a seat, or take it yourself.',
     'holder-unreachable': "The holder's own wake waits for its route: reach the holder another way, or take the action yourself.",
-    'holder-silent'     : "The holder's wake arrived hours ago: reach the holder another way, or take the action yourself."
+    'holder-silent'     : "The holder was asked hours ago: reach the holder another way, or take the action yourself."
 });
 
 /**
@@ -557,7 +557,8 @@ export function composeOpenWorkWake(observation) {
     const
         {repo, number, head, kind, episode, to, failedChecks, ciRepair, unblocks, holder = null, requestReviewer = null} = observation,
         pr                                                                             = `${repo}#${number}`,
-        reason                                                                         = ciRepair ? 'CI is red on an outside contributor head' : OPEN_WORK_WAKE_REASONS[kind],
+        reason                                                                         = ciRepair ? 'CI is red on an outside contributor head'
+            : requestReviewer && kind === 'review' ? 'a review is due on the current head' : OPEN_WORK_WAKE_REASONS[kind],
         failing                                                                        = kind === 'repair-ci' ? failingOf(failedChecks, !!ciRepair) : null,
         issue                                                                          = kind === 'unblocked' ? unblocks.split('#') : null,
         closeout                                                                       = kind === 'closeout',
