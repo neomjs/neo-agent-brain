@@ -172,6 +172,84 @@ function resolveFailedRequestChunks({error, batchToEmbed, persistedCount = 0}) {
     return []
 }
 
+/**
+ * @summary Clears transient undeliverable-at-geometry evidence for chunks with a successful provider outcome.
+ * @param {Object} evidence Module-level undeliverable evidence state.
+ * @param {Object[]} chunks Chunks covered by the provider success.
+ * @returns {void}
+ */
+function resetUndeliverableEvidence(evidence, chunks) {
+    for (const chunk of chunks) {
+        evidence.strikes.delete(chunk.id);
+        evidence.suspects.delete(chunk.id);
+        evidence.deaths.delete(chunk.id);
+    }
+}
+
+/**
+ * @summary Issues one KB ingestion embedding request through TextEmbeddingService with shared attribution metadata.
+ * @param {String[]} texts Provider input strings.
+ * @param {Object} options
+ * @param {String} options.operationLabel Provider activity operation label.
+ * @param {Function} [options.shouldYield] Cooperative work-yield predicate.
+ * @param {AbortSignal} [options.signal] Shared provider-circuit signal.
+ * @param {Function} [options.onProviderTimeout] Synchronous native-provider timeout hook.
+ * @returns {Promise<Array<Array<Number>>>}
+ */
+function embedKbTexts(texts, {operationLabel, shouldYield, signal, onProviderTimeout}) {
+    return TextEmbeddingService.embedTexts(texts, mcConfig.embeddingProvider, {
+        operationLabel,
+        operationStage          : 'kb-tenant-ingestion-embedding',
+        providerActivityRecorder: KBRecorderService,
+        service                 : 'knowledge-base',
+        shouldYield,
+        signal,
+        onProviderTimeout
+    })
+}
+
+/**
+ * @summary Upserts embedded chunk rows through the KB write-admission gate with canonical metadata serialization.
+ * @param {Object} options
+ * @param {Object} options.writeGate Active KB write-admission gate.
+ * @param {String} options.operation Write-gate operation label.
+ * @param {Object} options.collection Target Chroma collection.
+ * @param {Object[]} options.chunks Tenant-stamped chunks aligned positionally with `embeddings`.
+ * @param {Array<Array<Number>>} options.embeddings Provider embedding vectors.
+ * @returns {Promise<void>}
+ */
+function upsertChunkRows({writeGate, operation, collection, chunks, embeddings}) {
+    return writeGate.runWrite(operation, () => collection.upsert({
+        ids      : chunks.map(chunk => chunk.id),
+        embeddings,
+        metadatas: chunks.map(buildChunkRowMetadata)
+    }))
+}
+
+/**
+ * @summary Persists one undeliverable-at-geometry poison disposition fail-open and clears transient evidence.
+ * @param {Object} options
+ * @param {Function} options.onPoisonEntries Durable poison-state writer.
+ * @param {Object} options.evidence Module-level undeliverable evidence state.
+ * @param {Map} options.evidenceMap Transient strike or death map to clear on persistence.
+ * @param {String} options.chunkId Chunk identifier being fenced.
+ * @param {String} options.warningMessage Graduation warning emitted once persisted.
+ * @returns {Promise<Boolean>} True when durably persisted; false on fail-open write error.
+ */
+async function persistUndeliverableDisposition({onPoisonEntries, evidence, evidenceMap, chunkId, warningMessage}) {
+    try {
+        await onPoisonEntries([{chunkId, reasonCode: KB_VECTOR_EMBED_UNDELIVERABLE_AT_GEOMETRY}]);
+        evidenceMap.delete(chunkId);
+        evidence.suspects.delete(chunkId);
+        logger.warn(warningMessage);
+        return true
+    } catch (persistError) {
+        // Fail-open: a disposition that cannot persist must not suppress provider work — the chunk
+        // stays offered and its transient evidence remains counted.
+        logger.warn(`[VectorService] Could not persist the undeliverable disposition for chunk ${chunkId} (${persistError.message}); the chunk remains offered.`);
+        return false
+    }
+}
 
 const TENANT_GUARDED_FIELDS = ['tenantId', 'repoSlug', 'visibility', 'originAgentIdentity', 'tenantConfigVersion', 'ingestedAt'];
 const STALE_STRATEGIES      = Object.freeze(new Set(['delete-upfront', 'shadow-swap']));
@@ -298,6 +376,8 @@ class VectorService extends Base {
      */
     async deleteCollection({confirmation} = {}) {
         const collectionName = aiConfig.collectionName;
+        let   message        = `Knowledge base collection '${collectionName}' deleted successfully.`;
+
         try {
             await DestructiveOperationGuard.assertDestructiveTargetAllowed({
                 operation: 'knowledge-base.chroma.delete',
@@ -305,11 +385,7 @@ class VectorService extends Base {
                 mode     : 'delete',
                 target   : {
                     collectionName,
-                    chroma: {
-                        host: aiConfig.engines.chroma.host,
-                        port: aiConfig.engines.chroma.port,
-                        path: aiConfig.engines.chroma.dataDir
-                    },
+                    chroma  : {host: aiConfig.engines.chroma.host, port: aiConfig.engines.chroma.port, path: aiConfig.engines.chroma.dataDir},
                     path    : aiConfig.engines.chroma.dataDir,
                     repoRoot: aiConfig.neoRootDir
                 },
@@ -320,17 +396,13 @@ class VectorService extends Base {
             // Forward the operator confirmation so the canonical-name guard accepts it.
             await this.writeGate.runWrite('delete-collection', () => ChromaManager.deleteCollection({name: collectionName, confirmation}));
             ChromaManager.invalidateKnowledgeBaseCollectionCache();
-            const message = `Knowledge base collection '${collectionName}' deleted successfully.`;
-            logger.log(message);
-            return {message};
         } catch (error) {
-            if (error.message.includes(`Collection ${collectionName} does not exist.`)) {
-                const message = `Knowledge base collection '${collectionName}' did not exist. No action taken.`;
-                logger.log(message);
-                return {message};
-            }
-            throw error;
+            if (!error.message.includes(`Collection ${collectionName} does not exist.`)) throw error;
+            message = `Knowledge base collection '${collectionName}' did not exist. No action taken.`;
         }
+
+        logger.log(message);
+        return {message};
     }
 
     /**
@@ -534,15 +606,13 @@ class VectorService extends Base {
      * @returns {{recognized: Boolean, contextLimitTokens: Number, safeProcessingLimitTokens: Number, model: String}}
      */
     resolveEmbeddingGuardrail() {
-        const embeddingProvider         = mcConfig.embeddingProvider;
-        const contextLimitTokens        = Number(aiConfig.localModels.embedding.contextLimitTokens);
-        const safeProcessingLimitTokens = Number(aiConfig.localModels.embedding.safeProcessingLimitTokens);
+        const embeddingProvider = mcConfig.embeddingProvider;
 
         return {
-            recognized: IMPLEMENTED_EMBEDDING_PROVIDERS.includes(embeddingProvider),
-            contextLimitTokens,
-            safeProcessingLimitTokens,
-            model     : resolveEmbeddingProviderModel({embeddingProvider, aiConfig})
+            recognized               : IMPLEMENTED_EMBEDDING_PROVIDERS.includes(embeddingProvider),
+            contextLimitTokens       : Number(aiConfig.localModels.embedding.contextLimitTokens),
+            safeProcessingLimitTokens: Number(aiConfig.localModels.embedding.safeProcessingLimitTokens),
+            model                    : resolveEmbeddingProviderModel({embeddingProvider, aiConfig})
         };
     }
 
@@ -633,29 +703,20 @@ class VectorService extends Base {
      * @returns {Object[]} Original chunks plus deterministic split children.
      */
     expandOversizedEmbeddingChunks(chunks) {
-        const guardrail = this.resolveEmbeddingGuardrail();
-
-        const expanded = [];
+        const guardrail = this.resolveEmbeddingGuardrail(),
+              expanded  = [];
 
         for (const chunk of chunks) {
-            const inputText  = this.buildEmbeddingInputText(chunk),
-                  evaluation = this.measureEmbeddingInput({text: inputText, guardrail});
+            const evaluation = this.measureEmbeddingInput({text: this.buildEmbeddingInputText(chunk), guardrail});
 
-            if (!evaluation.skip) {
+            // Keep within-budget chunks whole; unmeasurable inputs (unresolvable band) also stay whole
+            // because they cannot be split-planned and the pre-invocation boundary refuses them explicitly.
+            if (!evaluation.skip || evaluation.measured === false) {
                 expanded.push(chunk);
                 continue;
             }
 
-            if (evaluation.measured === false) {
-                // An unmeasurable input cannot be split-planned against an unresolvable band;
-                // keep it whole — the pre-invocation boundary refuses it with the same flag.
-                expanded.push(chunk);
-                continue;
-            }
-
-            const splitChunks = this.splitOversizedEmbeddingChunk({chunk, guardrail});
-
-            expanded.push(...splitChunks);
+            expanded.push(...this.splitOversizedEmbeddingChunk({chunk, guardrail}));
         }
 
         return expanded;
@@ -881,24 +942,13 @@ class VectorService extends Base {
               inputTokensEstimate                                    = bytesToTokens(inputBytes),
               {resolved, admissionCeilingTokens, estimateBandTokens} = resolveEmbeddingAdmissionBand(guardrail);
 
-        if (!resolved) {
-            return {
-                skip                  : true,
-                measured              : false,
-                inputBytes,
-                inputTokensEstimate,
-                estimateBandTokens    : null,
-                admissionCeilingTokens: null
-            };
-        }
-
         return {
-            skip    : inputTokensEstimate > estimateBandTokens,
-            measured: true,
+            skip                  : !resolved || inputTokensEstimate > estimateBandTokens,
+            measured              : Boolean(resolved),
             inputBytes,
             inputTokensEstimate,
-            estimateBandTokens,
-            admissionCeilingTokens
+            estimateBandTokens    : resolved ? estimateBandTokens     : null,
+            admissionCeilingTokens: resolved ? admissionCeilingTokens : null
         };
     }
 
@@ -914,44 +964,42 @@ class VectorService extends Base {
     evaluateEmbeddingInput({chunk, text, guardrail}) {
         const evaluation = this.measureEmbeddingInput({text, guardrail});
 
-        if (!evaluation.skip) {
-            return evaluation;
-        }
+        if (!evaluation.skip) return evaluation;
 
-        const {inputBytes, inputTokensEstimate, estimateBandTokens, admissionCeilingTokens} = evaluation,
-              unmeasurable                                                                  = evaluation.measured === false;
+        const {inputBytes, inputTokensEstimate, estimateBandTokens, admissionCeilingTokens} = evaluation;
 
-        emitConsumerFriction({
-            assetRef                 : chunk.id || chunk.source || chunk.name || 'kb-chunk',
-            consumer                 : 'VectorService.embedChunks',
-            model                    : guardrail.model,
-            symptom                  : 'size-precheck-skip',
-            emissionPoint            : 'pre-invocation',
-            suggestionKind           : 'split-document',
+        const limits = {
             inputBytes,
             inputTokensEstimate,
             contextLimitTokens       : guardrail.contextLimitTokens,
-            safeProcessingLimitTokens: guardrail.safeProcessingLimitTokens,
+            safeProcessingLimitTokens: guardrail.safeProcessingLimitTokens
+        };
+
+        emitConsumerFriction({
+            ...limits,
+            assetRef      : chunk.id || chunk.source || chunk.name || 'kb-chunk',
+            consumer      : 'VectorService.embedChunks',
+            model         : guardrail.model,
+            symptom       : 'size-precheck-skip',
+            emissionPoint : 'pre-invocation',
+            suggestionKind: 'split-document',
             // The figures the decision actually used, beside the two leaves it derived them from.
             // Without these a reader sees an input under both declared ceilings and a refusal, and
             // has to re-derive the drift factor to understand why.
             admissionCeilingTokens,
             estimateBandTokens,
             serviceDomain: 'other',
-            note         : unmeasurable
+            note         : evaluation.measured === false
                 ? 'Embedding safe-processing band is unresolvable; refusing to send an unmeasured input.'
                 : 'KB embedding input exceeds safe processing band; split or reduce the source chunk before embedding.'
         });
 
         logger.warn('[VectorService] Skipping over-budget embedding chunk before provider invocation.', {
-            chunkId                  : chunk.id,
-            tenantId                 : chunk.tenantId,
-            repoSlug                 : chunk.repoSlug,
-            source                   : chunk.source,
-            inputBytes,
-            inputTokensEstimate,
-            safeProcessingLimitTokens: guardrail.safeProcessingLimitTokens,
-            contextLimitTokens       : guardrail.contextLimitTokens
+            ...limits,
+            chunkId : chunk.id,
+            tenantId: chunk.tenantId,
+            repoSlug: chunk.repoSlug,
+            source  : chunk.source
         });
 
         return {...evaluation, skip: true};
@@ -1018,19 +1066,12 @@ class VectorService extends Base {
      * @returns {Promise<Array<Array<Number>>>}
      */
     generateIsolationEmbeddings({inputs, shouldYield, signal, onProviderTimeout}) {
-        return TextEmbeddingService.embedTexts(
-            inputs.map(input => input.text),
-            mcConfig.embeddingProvider,
-            {
-                operationLabel          : 'knowledge base tenant ingestion poison isolation',
-                operationStage          : 'kb-tenant-ingestion-embedding',
-                providerActivityRecorder: KBRecorderService,
-                service                 : 'knowledge-base',
-                shouldYield,
-                signal,
-                onProviderTimeout
-            }
-        )
+        return embedKbTexts(inputs.map(input => input.text), {
+            operationLabel: 'knowledge base tenant ingestion poison isolation',
+            shouldYield,
+            signal,
+            onProviderTimeout
+        })
     }
 
     /**
@@ -1045,11 +1086,13 @@ class VectorService extends Base {
             throw new Error(`Poison isolation received ${embeddings?.length ?? 0} embedding(s) for ${inputs.length} input(s).`)
         }
 
-        await this.writeGate.runWrite('upsert-isolation', () => collection.upsert({
-            ids      : inputs.map(input => input.chunk.id),
-            embeddings,
-            metadatas: inputs.map(input => buildChunkRowMetadata(input.chunk))
-        }))
+        await upsertChunkRows({
+            writeGate: this.writeGate,
+            operation: 'upsert-isolation',
+            collection,
+            chunks   : inputs.map(input => input.chunk),
+            embeddings
+        })
     }
 
     /**
@@ -1087,118 +1130,78 @@ class VectorService extends Base {
      * @returns {Promise<{embedded: Number, poisonEntries: Object[], unproved: Boolean}>}
      */
     async isolateFirstFailedBatch({
-        collection,
-        failedInputs,
-        controlCandidates,
-        controlStartIndex,
-        guardrail,
-        excludedIds,
-        preEmbeddedIds,
-        shouldYield,
-        signal,
-        onProviderTimeout,
-        reasonCode,
-        now = Date.now
+        collection, failedInputs, controlCandidates, controlStartIndex, guardrail,
+        excludedIds, preEmbeddedIds, shouldYield, signal, onProviderTimeout, reasonCode, now = Date.now
     }) {
-        const control = this.findPoisonIsolationControl({
-            controlCandidates,
-            startIndex: controlStartIndex,
-            guardrail,
-            excludedIds
-        });
+        const control = this.findPoisonIsolationControl({controlCandidates, startIndex: controlStartIndex, guardrail, excludedIds});
 
         if (!control) return {embedded: 0, poisonEntries: [], unproved: true}
 
-        const controlEmbeddings = await this.generateIsolationEmbeddings({
-            inputs: [control], shouldYield, signal, onProviderTimeout
-        });
-        const controlAlreadyLanded = control.alreadyLanded === true;
+        const embed             = inputs => this.generateIsolationEmbeddings({inputs, shouldYield, signal, onProviderTimeout}),
+              controlEmbeddings = await embed([control]),
+              poisonEntries     = [];
 
-        let   embedded      = 0;
-        const poisonEntries = [];
+        let embedded = 0;
 
-        const createPoisonEntry = (chunkId, error) => ({
-            chunkId,
-            reasonCode: error === undefined ? reasonCode : classifyEmbedFailureError(error),
-            observedAt: new Date(now()).toISOString()
-        });
+        const persistAndMark = async (inputs, embeddings) => {
+            await this.persistIsolationEmbeddings({collection, inputs, embeddings});
+            inputs.forEach(input => preEmbeddedIds.add(input.chunk.id));
+            embedded += inputs.length
+        };
+
+        const retryOrPoisonSingleton = async inputs => {
+            let candidateRetry;
+
+            try {
+                candidateRetry = await embed(inputs);
+            } catch (candidateRetryError) {
+                if (this.isPoisonIsolationForbidden(candidateRetryError, signal)) throw candidateRetryError;
+                poisonEntries.push({
+                    chunkId   : inputs[0].chunk.id,
+                    reasonCode: candidateRetryError === undefined ? reasonCode : classifyEmbedFailureError(candidateRetryError),
+                    observedAt: new Date(now()).toISOString()
+                });
+                return
+            }
+
+            await persistAndMark(inputs, candidateRetry)
+        };
+
+        const bisect = async inputs => {
+            const middle = Math.ceil(inputs.length / 2);
+            await isolate(inputs.slice(0, middle));
+            await isolate(inputs.slice(middle))
+        };
 
         const isolate = async inputs => {
             let embeddings;
 
             try {
-                embeddings = await this.generateIsolationEmbeddings({
-                    inputs, shouldYield, signal, onProviderTimeout
-                });
+                embeddings = await embed(inputs);
             } catch (error) {
                 if (this.isPoisonIsolationForbidden(error, signal)) throw error;
-
-                if (inputs.length > 1) {
-                    const middle = Math.ceil(inputs.length / 2);
-                    await isolate(inputs.slice(0, middle));
-                    await isolate(inputs.slice(middle));
-                    return
-                }
+                if (inputs.length > 1) return bisect(inputs);
 
                 // Paired evidence at the decision boundary. The earlier control success is not enough:
                 // a provider can die during the split walk, and quarantining everything after that point
                 // would turn a transient outage into durable content loss.
-                await this.generateIsolationEmbeddings({
-                    inputs: [control], shouldYield, signal, onProviderTimeout
-                });
-
-                let candidateRetry;
-
-                try {
-                    candidateRetry = await this.generateIsolationEmbeddings({
-                        inputs, shouldYield, signal, onProviderTimeout
-                    });
-                } catch (candidateRetryError) {
-                    if (this.isPoisonIsolationForbidden(candidateRetryError, signal)) throw candidateRetryError;
-                    poisonEntries.push(createPoisonEntry(inputs[0].chunk.id, candidateRetryError));
-                    return
-                }
-
-                await this.persistIsolationEmbeddings({collection, inputs, embeddings: candidateRetry});
-                preEmbeddedIds.add(inputs[0].chunk.id);
-                embedded++;
-                return
+                await embed([control]);
+                return retryOrPoisonSingleton(inputs)
             }
 
             // Persistence is intentionally outside the provider-failure catch. A Chroma write error
             // proves nothing about content and must never be bisected into a poison disposition.
-            await this.persistIsolationEmbeddings({collection, inputs, embeddings});
-            inputs.forEach(input => preEmbeddedIds.add(input.chunk.id));
-            embedded += inputs.length;
+            await persistAndMark(inputs, embeddings)
         };
 
         if (failedInputs.length === 1) {
-            let candidateRetry;
-
-            try {
-                candidateRetry = await this.generateIsolationEmbeddings({
-                    inputs: failedInputs, shouldYield, signal, onProviderTimeout
-                });
-            } catch (candidateRetryError) {
-                if (this.isPoisonIsolationForbidden(candidateRetryError, signal)) throw candidateRetryError;
-                poisonEntries.push(createPoisonEntry(failedInputs[0].chunk.id, candidateRetryError));
-            }
-
-            if (candidateRetry) {
-                await this.persistIsolationEmbeddings({collection, inputs: failedInputs, embeddings: candidateRetry});
-                preEmbeddedIds.add(failedInputs[0].chunk.id);
-                embedded++;
-            }
+            await retryOrPoisonSingleton(failedInputs)
         } else {
-            const middle = Math.ceil(failedInputs.length / 2);
-            await isolate(failedInputs.slice(0, middle));
-            await isolate(failedInputs.slice(middle));
+            await bisect(failedInputs)
         }
 
-        if (!controlAlreadyLanded) {
-            await this.persistIsolationEmbeddings({collection, inputs: [control], embeddings: controlEmbeddings});
-            preEmbeddedIds.add(control.chunk.id);
-            embedded++;
+        if (control.alreadyLanded !== true) {
+            await persistAndMark([control], controlEmbeddings)
         }
 
         return {embedded, poisonEntries, unproved: false}
@@ -1288,19 +1291,11 @@ class VectorService extends Base {
         ]);
 
         if (chunksToProcess.length === 0) {
-            if (knownPoisonEntries.length === 0) {
-                return {embedded: 0, settled: 0, remaining: 0, skipped: 0, yielded: false}
-            }
+            const base = {embedded: 0, settled: acceptedIds.size, remaining: 0, skipped: 0, yielded: false};
 
-            return {
-                embedded      : 0,
-                settled       : acceptedIds.size,
-                remaining     : 0,
-                skipped       : 0,
-                yielded       : false,
-                failedBatches : [],
-                poisonedChunks: knownPoisonEntries.map(entry => ({...entry}))
-            };
+            return knownPoisonEntries.length === 0
+                ? base
+                : {...base, failedBatches: [], poisonedChunks: knownPoisonEntries.map(entry => ({...entry}))};
         }
 
         logger.log(`Using TextEmbeddingService with provider: ${mcConfig.embeddingProvider}.`);
@@ -1366,17 +1361,16 @@ class VectorService extends Base {
                 failureCode  : deathEntry.failureCode
             };
 
-            try {
-                await onPoisonEntries([{chunkId: suspectId, reasonCode: KB_VECTOR_EMBED_UNDELIVERABLE_AT_GEOMETRY}]);
-                evidence.deaths.delete(suspectId);
-                evidence.suspects.delete(suspectId);
-                deathGraduations.push(deathReceipt);
-                logger.warn(`[VectorService] Chunk ${suspectId} graduated to undeliverable-at-geometry after ${deathReceipt.attempts} single-input dispatches that killed the provider (${deathReceipt.failureCode}, ~${deathReceipt.tokenEstimate} tokens); it stops being offered until the embedding generation changes. The provider accepted each request before dying, which is what attributes the death to this input rather than to an outage — it does not prove the lane can serve an input this size.`);
-                return true
-            } catch (persistError) {
-                logger.warn(`[VectorService] Could not persist the undeliverable disposition for chunk ${suspectId} (${persistError.message}); the chunk remains offered.`);
-                return false
-            }
+            const persisted = await persistUndeliverableDisposition({
+                onPoisonEntries,
+                evidence,
+                evidenceMap   : evidence.deaths,
+                chunkId       : suspectId,
+                warningMessage: `[VectorService] Chunk ${suspectId} graduated to undeliverable-at-geometry after ${deathReceipt.attempts} single-input dispatches that killed the provider (${deathReceipt.failureCode}, ~${deathReceipt.tokenEstimate} tokens); it stops being offered until the embedding generation changes. The provider accepted each request before dying, which is what attributes the death to this input rather than to an outage — it does not prove the lane can serve an input this size.`
+            });
+
+            if (persisted) deathGraduations.push(deathReceipt);
+            return persisted
         };
 
         while (cursor < chunksToProcess.length) {
@@ -1413,24 +1407,16 @@ class VectorService extends Base {
                 continue;
             }
 
-            const batchInputs = batch.map(chunk => ({
-                chunk,
-                text: this.buildEmbeddingInputText(chunk)
-            }));
             const embeddable = [];
 
-            for (const input of batchInputs) {
-                const result = this.evaluateEmbeddingInput({
-                    chunk: input.chunk,
-                    text : input.text,
-                    guardrail
-                });
+            for (const chunk of batch) {
+                const text = this.buildEmbeddingInputText(chunk);
 
-                if (result.skip) {
+                if (this.evaluateEmbeddingInput({chunk, text, guardrail}).skip) {
                     skippedCount++;
-                    skippedIds.add(input.chunk.id);
+                    skippedIds.add(chunk.id);
                 } else {
-                    embeddable.push(input);
+                    embeddable.push({chunk, text});
                 }
             }
 
@@ -1497,11 +1483,7 @@ class VectorService extends Base {
 
                 for (;;) {
                     try {
-                        await this.writeGate.runWrite('upsert-carried-prefix', () => collection.upsert({
-                            ids       : partialChunks.map(chunk => chunk.id),
-                            embeddings: carried,
-                            metadatas : partialChunks.map(chunk => buildChunkRowMetadata(chunk))
-                        }));
+                        await upsertChunkRows({writeGate: this.writeGate, operation: 'upsert-carried-prefix', collection, chunks: partialChunks, embeddings: carried});
                         break;
                     } catch (writeError) {
                         if (isKbMaintenanceInProgressError(writeError)) throw writeError;
@@ -1533,11 +1515,8 @@ class VectorService extends Base {
                     if (embeddings === null) {
                         await this.writeGate.assertOpen('embed-batch');
                     }
-                    embeddings ??= await TextEmbeddingService.embedTexts(textsToEmbed, mcConfig.embeddingProvider, {
-                        operationLabel          : 'knowledge base tenant ingestion embedding',
-                        operationStage          : 'kb-tenant-ingestion-embedding',
-                        providerActivityRecorder: KBRecorderService,
-                        service                 : 'knowledge-base',
+                    embeddings ??= await embedKbTexts(textsToEmbed, {
+                        operationLabel: 'knowledge base tenant ingestion embedding',
                         shouldYield,
                         signal,
                         onProviderTimeout
@@ -1547,14 +1526,8 @@ class VectorService extends Base {
                     // it covered — BEFORE the upsert, deliberately: a provider success followed by a
                     // storage failure is still a non-timeout outcome for the chunk, so the
                     // consecutive-timeout chain breaks here regardless of what the write does next.
-                    batchToEmbed.forEach(chunk => {
-                        evidence.strikes.delete(chunk.id);
-                        evidence.suspects.delete(chunk.id);
-                        // A chunk that embeds is not a killer. Its own success clears death evidence
-                        // against it — pending or already proven — for the same reason a non-timeout
-                        // outcome clears its timeout strikes.
-                        evidence.deaths.delete(chunk.id);
-                    });
+                    // A chunk that embeds is not a killer, so its own death evidence clears too.
+                    resetUndeliverableEvidence(evidence, batchToEmbed);
 
                     // The RECOVERY half of the death-class automaton, and the half that makes
                     // the evidence attributable at all. This dispatch succeeded, so the provider is
@@ -1590,13 +1563,7 @@ class VectorService extends Base {
                         await graduateDeathSuspect(suspectId, deathEntry, recoveredTokenEstimate);
                     }
 
-                    const metadatas = batchToEmbed.map(buildChunkRowMetadata);
-
-                    await this.writeGate.runWrite('upsert-batch', () => collection.upsert({
-                        ids: batchToEmbed.map(chunk => chunk.id),
-                        embeddings,
-                        metadatas
-                    }));
+                    await upsertChunkRows({writeGate: this.writeGate, operation: 'upsert-batch', collection, chunks: batchToEmbed, embeddings});
 
                     embeddedCount += batchToEmbed.length;
                     batchToEmbed.forEach(chunk => landedIds.add(chunk.id));
@@ -1631,11 +1598,7 @@ class VectorService extends Base {
                         // here would convert deaths to strikes on a path that is mid-abort, so this arm
                         // only clears what it disproves and leaves graduation to the next ordinary
                         // success. Evidence is deferred, never dropped.
-                        batchToEmbed.slice(0, err.completedTextCount || 0).forEach(chunk => {
-                            evidence.strikes.delete(chunk.id);
-                            evidence.suspects.delete(chunk.id);
-                            evidence.deaths.delete(chunk.id);
-                        });
+                        resetUndeliverableEvidence(evidence, batchToEmbed.slice(0, err.completedTextCount || 0));
 
                         await persistCarriedPrefix(carried, err.completedTextCount, 'Yielded');
 
@@ -1661,11 +1624,7 @@ class VectorService extends Base {
                         // does next, and an input that embedded has disproven its own pending death.
                         // Graduation of OTHER pending deaths is likewise left to the next ordinary
                         // success, for the reason stated on the yield arm.
-                        batchToEmbed.slice(0, err.completedTextCount).forEach(chunk => {
-                            evidence.strikes.delete(chunk.id);
-                            evidence.suspects.delete(chunk.id);
-                            evidence.deaths.delete(chunk.id);
-                        });
+                        resetUndeliverableEvidence(evidence, batchToEmbed.slice(0, err.completedTextCount));
 
                         const persistedCount = await persistCarriedPrefix(err.embeddings || [], err.completedTextCount, 'Failed');
 
@@ -1757,17 +1716,14 @@ class VectorService extends Base {
                                         effectiveCeilingMs: generation.embedCallCeilingMs
                                     };
 
-                                    try {
-                                        await onPoisonEntries([{chunkId: suspect.id, reasonCode: KB_VECTOR_EMBED_UNDELIVERABLE_AT_GEOMETRY}]);
-                                        evidence.strikes.delete(suspect.id);
-                                        evidence.suspects.delete(suspect.id);
+                                    if (await persistUndeliverableDisposition({
+                                        onPoisonEntries,
+                                        evidence,
+                                        evidenceMap   : evidence.strikes,
+                                        chunkId       : suspect.id,
+                                        warningMessage: `[VectorService] Chunk ${suspect.id} graduated to undeliverable-at-geometry after ${receipt.attempts} consecutive single-input call-ceiling expiries (~${receipt.tokenEstimate} tokens against a ${receipt.effectiveCeilingMs}ms ceiling); it stops being offered until the embedding generation (provider, model, dimension, call ceiling) changes.`
+                                    })) {
                                         err.undeliverableGraduation = receipt;
-                                        logger.warn(`[VectorService] Chunk ${suspect.id} graduated to undeliverable-at-geometry after ${receipt.attempts} consecutive single-input call-ceiling expiries (~${receipt.tokenEstimate} tokens against a ${receipt.effectiveCeilingMs}ms ceiling); it stops being offered until the embedding generation (provider, model, dimension, call ceiling) changes.`);
-                                    } catch (persistError) {
-                                        // Fail-open: a disposition that cannot persist must not suppress
-                                        // provider work — the chunk stays offered and the strikes stay
-                                        // counted.
-                                        logger.warn(`[VectorService] Could not persist the undeliverable disposition for chunk ${suspect.id} (${persistError.message}); the chunk remains offered.`);
                                     }
                                 }
                             } else {
@@ -1836,30 +1792,22 @@ class VectorService extends Base {
                         const deathMemberIds = new Set(deathMembers.map(chunk => chunk.id));
 
                         if (deathSuspect) {
-                            const entry = evidence.deaths.get(deathSuspect.id) ?? {
-                                strikes               : 0,
-                                pendingSeq            : null,
-                                tokenEstimate         : 0,
-                                recoveredTokenEstimate: null,
-                                failureCode           : null
-                            };
-
-                            const suspectTokens = bytesToTokens(
-                                Buffer.byteLength(textsToEmbed[batchToEmbed.indexOf(deathSuspect)] || '', 'utf8')
-                            );
+                            const entry         = evidence.deaths.get(deathSuspect.id) ?? {strikes: 0, pendingSeq: null, tokenEstimate: 0, recoveredTokenEstimate: null, failureCode: null},
+                                  suspectTokens = bytesToTokens(Buffer.byteLength(textsToEmbed[batchToEmbed.indexOf(deathSuspect)] || '', 'utf8'));
 
                             // The liveness half of attribution comes from the FAILURE CODE, not from a
                             // recovery probe — see `isAcceptedThenDiedError`. A reset / EPIPE / socket-end
                             // needs an established connection, so the provider was answering when this
                             // input left and this input is the one that was in flight. That is the whole
                             // "provider was alive AND this killed it" pair, at zero extra provider cost.
-                            //
                             if (isAcceptedThenDiedError(err)) {
-                                entry.strikes                += 1;
-                                entry.pendingSeq              = null;
-                                entry.tokenEstimate           = suspectTokens;
-                                entry.recoveredTokenEstimate  = suspectTokens;
-                                entry.failureCode             = classifyEmbedFailureError(err);
+                                Object.assign(entry, {
+                                    strikes               : entry.strikes + 1,
+                                    pendingSeq            : null,
+                                    tokenEstimate         : suspectTokens,
+                                    recoveredTokenEstimate: suspectTokens,
+                                    failureCode           : classifyEmbedFailureError(err)
+                                });
                                 evidence.deaths.set(deathSuspect.id, entry);
 
                                 // Graduating here and not only on the success path: once the suspect is
@@ -1872,9 +1820,11 @@ class VectorService extends Base {
                             // time, because a second refusal while the first is unconfirmed is the same
                             // unproven fact rather than a second strike.
                             else if (entry.pendingSeq === null) {
-                                entry.pendingSeq    = ++evidence.seq;
-                                entry.tokenEstimate = suspectTokens;
-                                entry.failureCode   = classifyEmbedFailureError(err);
+                                Object.assign(entry, {
+                                    pendingSeq   : ++evidence.seq,
+                                    tokenEstimate: suspectTokens,
+                                    failureCode  : classifyEmbedFailureError(err)
+                                });
                                 evidence.deaths.set(deathSuspect.id, entry);
                             }
                         }
@@ -1888,9 +1838,7 @@ class VectorService extends Base {
                             // neighbours. Clearing it here — as the timeout automaton's reset does for
                             // everyone else — would re-batch the suspect and make the observation
                             // unconfirmable, which is precisely the state the fixture caught.
-                            if (!deathMemberIds.has(chunk.id)) {
-                                evidence.suspects.delete(chunk.id)
-                            }
+                            if (!deathMemberIds.has(chunk.id)) evidence.suspects.delete(chunk.id);
                         });
 
                         deathMembers.forEach(chunk => evidence.suspects.add(chunk.id));
@@ -1921,8 +1869,10 @@ class VectorService extends Base {
                     // both leave this loop through earlier mechanisms of their own and never spend the
                     // full budget either, so citing them here would describe a behaviour the code does
                     // not have.
-                    if (classifyEmbedDisposition(classifyEmbedFailureError(err)) === EMBED_DISPOSITION.rejected) {
-                        console.error(`Embedding batch ${batchNumber} was refused as ${classifyEmbedFailureError(err)}; ending the retry budget after one dispatch — a later attempt cannot change this verdict.`, err.message);
+                    const failureCode = classifyEmbedFailureError(err);
+
+                    if (classifyEmbedDisposition(failureCode) === EMBED_DISPOSITION.rejected) {
+                        console.error(`Embedding batch ${batchNumber} was refused as ${failureCode}; ending the retry budget after one dispatch — a later attempt cannot change this verdict.`, err.message);
                         retries = maxRetries;
                         continue
                     }
@@ -1956,11 +1906,7 @@ class VectorService extends Base {
             // control is offered before any split; if it fails, the provider-wide case stops at a fixed ceiling.
             if (!success && !yielded) {
                 if (embeddedCount === 0) {
-                    const abort = this.createFirstBatchAbort({
-                        batchIndex: batchNumber,
-                        maxRetries,
-                        lastError
-                    });
+                    const abort = this.createFirstBatchAbort({batchIndex: batchNumber, maxRetries, lastError});
 
                     // A non-null embedding payload means the provider succeeded and persistence
                     // exhausted its retries. Storage failure is never content evidence.
@@ -1975,35 +1921,18 @@ class VectorService extends Base {
                         break
                     }
 
-                    const excludedIds = new Set([
-                        ...poisonIds,
-                        ...preEmbeddedIds,
-                        ...batchToEmbed.map(chunk => chunk.id)
-                    ]);
-                    let isolation;
+                    const excludedIds = new Set([...poisonIds, ...preEmbeddedIds, ...batchToEmbed.map(chunk => chunk.id)]);
+                    let   isolation;
 
                     try {
                         isolation = await this.isolateFirstFailedBatch({
-                            collection,
-                            failedInputs     : embeddable,
-                            controlCandidates,
-                            controlStartIndex: 0,
-                            guardrail,
-                            excludedIds,
-                            preEmbeddedIds,
-                            shouldYield,
-                            signal,
-                            onProviderTimeout,
-                            reasonCode       : classifyEmbedFailureError(lastError),
-                            now
+                            collection, failedInputs: embeddable, controlCandidates, controlStartIndex: 0,
+                            guardrail, excludedIds, preEmbeddedIds, shouldYield, signal, onProviderTimeout,
+                            reasonCode: classifyEmbedFailureError(lastError), now
                         });
                     } catch (isolationError) {
                         if (isKbMaintenanceInProgressError(isolationError)) throw isolationError;
-                        throw this.createFirstBatchAbort({
-                            batchIndex: batchNumber,
-                            maxRetries,
-                            lastError : isolationError
-                        })
+                        throw this.createFirstBatchAbort({batchIndex: batchNumber, maxRetries, lastError: isolationError})
                     }
 
                     if (isolation.unproved) throw abort;
@@ -2063,15 +1992,9 @@ class VectorService extends Base {
             pending: entry.pendingSeq !== null
         }));
 
-        const
-            settledIds  = new Set([
-                ...landedIds,
-                ...preEmbeddedIds,
-                ...poisonIds,
-                ...skippedIds
-            ]),
-            settled     = [...acceptedIds].reduce((count, id) => count + Number(settledIds.has(id)), 0),
-            remaining   = acceptedIds.size - settled;
+        const settledIds = new Set([...landedIds, ...preEmbeddedIds, ...poisonIds, ...skippedIds]),
+              settled    = [...acceptedIds].reduce((count, id) => count + Number(settledIds.has(id)), 0),
+              remaining  = acceptedIds.size - settled;
 
         if (yielded && onUnsettledIds) {
             await onUnsettledIds([...acceptedIds].filter(id => !settledIds.has(id)))
@@ -2098,6 +2021,15 @@ class VectorService extends Base {
      */
     createSwapCollectionName(phase) {
         return `${aiConfig.collectionName}-${phase}-${Date.now()}-${crypto.randomUUID()}`;
+    }
+
+    /**
+     * @summary Opens an existing shadow collection using the configured dummy embedding function.
+     * @param {String} name Shadow collection name.
+     * @returns {Promise<Object>} Chroma collection handle.
+     */
+    getShadowCollection(name) {
+        return ChromaManager.client.getCollection({name, embeddingFunction: aiConfig.dummyEmbeddingFunction})
     }
 
     /**
@@ -2156,7 +2088,7 @@ class VectorService extends Base {
             try {
                 shadowName       = resumeState.shadowName;
                 attempts         = decision.attempts;
-                shadowCollection = await ChromaManager.client.getCollection({name: shadowName, embeddingFunction: aiConfig.dummyEmbeddingFunction});
+                shadowCollection = await this.getShadowCollection(shadowName);
 
                 shadowExistingIds = await this.readCollectionIds(shadowCollection);
                 const selection = selectResumableChunks({chunks: knowledgeBase, existingIds: shadowExistingIds});
@@ -2224,6 +2156,17 @@ class VectorService extends Base {
                 poisonGenerationId
             });
 
+            const buildSwapResult = (message, {remaining = embedResult.remaining, ...extra} = {}) => ({
+                message,
+                embedded        : embedResult.embedded,
+                settled         : acceptedIds.size - remaining,
+                remaining,
+                deleted         : idsToDeleteCount,
+                staleStrategy   : 'shadow-swap',
+                shadowCollection: shadowName,
+                ...extra
+            });
+
             if (embedResult.yielded) {
                 // Cooperative embedding yield: the shadow holds the completed batches and the write-ahead
                 // resume marker already indexes it, so DO NOT promote and DO NOT clear the marker — the next
@@ -2234,17 +2177,10 @@ class VectorService extends Base {
                 const settled = acceptedIds.size - embedResult.remaining;
 
                 logger.log(`Yielded embedding work mid shadow-swap; preserving shadow '${shadowName}' for resume (${settled} settled, ${embedResult.remaining} remaining).`);
-                return {
-                    message         : `KB embedding yielded at a cooperative boundary after ${settled} chunk(s) settled; the next sweep resumes ${embedResult.remaining} remaining chunk(s) from the preserved shadow.`,
-                    embedded        : embedResult.embedded,
-                    settled,
-                    remaining       : embedResult.remaining,
-                    deleted         : idsToDeleteCount,
-                    staleStrategy   : 'shadow-swap',
-                    yielded         : true,
-                    shadowCollection: shadowName,
-                    poisonedChunks  : embedResult.poisonedChunks || []
-                };
+                return buildSwapResult(
+                    `KB embedding yielded at a cooperative boundary after ${settled} chunk(s) settled; the next sweep resumes ${embedResult.remaining} remaining chunk(s) from the preserved shadow.`,
+                    {yielded: true, poisonedChunks: embedResult.poisonedChunks || []}
+                );
             }
 
             if (embedResult.skipped > 0) {
@@ -2271,25 +2207,12 @@ class VectorService extends Base {
                 const message = `Shadow-swap preserved without promotion; ${embedResult.poisonedChunks.length} proven poison chunk(s) remain fenced for explicit replay or changed content.`;
 
                 logger.warn(`[VectorService] ${message}`);
-                return {
-                    message,
-                    embedded        : embedResult.embedded,
-                    settled         : acceptedIds.size - embedResult.remaining,
-                    remaining       : embedResult.remaining,
-                    deleted         : idsToDeleteCount,
-                    staleStrategy   : 'shadow-swap',
-                    shadowCollection: shadowName,
-                    poisonedChunks  : embedResult.poisonedChunks.map(entry => ({...entry}))
-                }
+                return buildSwapResult(message, {poisonedChunks: embedResult.poisonedChunks.map(entry => ({...entry}))})
             }
 
             // The stale-writer fence, immediately before the renames: refuses unless the view this
             // corpus was built under is still the elected generation at the current epoch.
-            const promoteAdmission = await assertCapturedPromoteView({
-                dir          : electionDir,
-                collectionKey: 'kb.unified',
-                view         : promoteView
-            });
+            const promoteAdmission = await assertCapturedPromoteView({dir: electionDir, collectionKey: 'kb.unified', view: promoteView});
 
             logger.log(`Promoting shadow collection '${shadowName}' to '${aiConfig.collectionName}'.`);
             await this.writeGate.runWrite('promote-shadow-collection', async () => {
@@ -2317,17 +2240,7 @@ class VectorService extends Base {
             const message    = `Embedding complete via shadow-swap. Collection now contains ${count} items. Previous collection parked as '${parkingName}'.`;
             logger.log(message);
 
-            return {
-                message,
-                embedded           : embedResult.embedded,
-                settled            : acceptedIds.size,
-                remaining          : 0,
-                deleted            : idsToDeleteCount,
-                staleStrategy      : 'shadow-swap',
-                shadowCollection   : shadowName,
-                parkedCollection   : parkingName,
-                canonicalCollection: aiConfig.collectionName
-            };
+            return buildSwapResult(message, {remaining: 0, parkedCollection: parkingName, canonicalCollection: aiConfig.collectionName});
         } catch (error) {
             ChromaManager.invalidateKnowledgeBaseCollectionCache();
 
@@ -2424,7 +2337,7 @@ class VectorService extends Base {
      */
     async discardResumeShadow(shadowName) {
         try {
-            const shadowCollection = await ChromaManager.client.getCollection({name: shadowName, embeddingFunction: aiConfig.dummyEmbeddingFunction});
+            const shadowCollection = await this.getShadowCollection(shadowName);
             await this.parkFailedShadowCollection({shadowCollection, shadowName});
         } catch (error) {
             logger.warn(`[VectorService] Could not discard stale resume-shadow '${shadowName}': ${error.message}`);
@@ -2544,18 +2457,14 @@ class VectorService extends Base {
                 }
                 return children;
             }) : this.expandOversizedEmbeddingChunks(knowledgeBase);
-        const poisonStateDir    = this.getResumeStateDir();
-        const poisonCoordinates = this.resolveEmbeddingPoisonCoordinates(tenantStamp);
+        const poisonStateDir          = this.getResumeStateDir(),
+              {scopeId, generationId} = this.resolveEmbeddingPoisonCoordinates(tenantStamp);
 
         if (replayEmbeddingPoison) {
-            await clearEmbeddingPoisonState({dir: poisonStateDir, scopeId: poisonCoordinates.scopeId});
+            await clearEmbeddingPoisonState({dir: poisonStateDir, scopeId});
         }
 
-        const poisonState = await readEmbeddingPoisonState({
-            dir         : poisonStateDir,
-            scopeId     : poisonCoordinates.scopeId,
-            generationId: poisonCoordinates.generationId
-        });
+        const poisonState = await readEmbeddingPoisonState({dir: poisonStateDir, scopeId, generationId});
 
         for (let i = 0; i < expandedKnowledgeBase.length; i++) {
             expandedKnowledgeBase[i] = this.applyTenantStamp(expandedKnowledgeBase[i], tenantStamp);
@@ -2563,34 +2472,30 @@ class VectorService extends Base {
 
         // Enrich with inheritance chains
         const classNameToDataMap = {};
-        expandedKnowledgeBase.forEach(chunk => {
+        for (const chunk of expandedKnowledgeBase) {
             if (chunk.kind === 'module-context' && chunk.className) {
-                classNameToDataMap[chunk.className] = {
-                    source: chunk.source,
-                    parent: chunk.extends || null
-                };
+                classNameToDataMap[chunk.className] = {source: chunk.source, parent: chunk.extends || null};
             }
-        });
+        }
 
-        expandedKnowledgeBase.forEach(chunk => {
-            let   currentClass     = chunk.className; // Metadata is now on every chunk
-            const inheritanceChain = [];
-            const visited          = new Set();
+        for (const chunk of expandedKnowledgeBase) {
+            if (!chunk.className) continue; // Metadata is now on every chunk; non-class files skip
 
-            // If no className metadata (e.g. non-class files), skip
-            if (!currentClass) return;
+            const inheritanceChain = [],
+                  visited          = new Set();
+
+            let currentClass = chunk.className;
 
             while (currentClass && classNameToDataMap[currentClass]?.parent && !visited.has(currentClass)) {
                 visited.add(currentClass);
-                const parentClassName = classNameToDataMap[currentClass].parent;
-                const parentData      = classNameToDataMap[parentClassName];
-                if (parentData) {
-                    inheritanceChain.push({ className: parentClassName, source: parentData.source });
-                }
+                const parentClassName = classNameToDataMap[currentClass].parent,
+                      parentData      = classNameToDataMap[parentClassName];
+
+                if (parentData) inheritanceChain.push({className: parentClassName, source: parentData.source});
                 currentClass = parentClassName;
             }
             chunk.inheritanceChain = inheritanceChain;
-        });
+        }
 
         const collection = await ChromaManager.getKnowledgeBaseCollection();
         logger.log(`Using collection: ${collection.name}`);
@@ -2629,12 +2534,7 @@ class VectorService extends Base {
             const poisonIds = new Set(knownPoisonEntries.map(entry => entry.chunkId));
             chunksToProcess = chunksToProcess.filter(chunk => !poisonIds.has(chunk.id));
         }
-        const persistPoisonEntries = entries => upsertEmbeddingPoisonEntries({
-            dir         : poisonStateDir,
-            scopeId     : poisonCoordinates.scopeId,
-            generationId: poisonCoordinates.generationId,
-            entries
-        });
+        const persistPoisonEntries = entries => upsertEmbeddingPoisonEntries({dir: poisonStateDir, scopeId, generationId, entries});
 
         const idsToDelete  = resolvedStaleStrategy === STALE_STRATEGY_SKIP ? [] : [...existingIds].filter(id => !allIds.has(id));
         const idsToReplace = replace
@@ -2665,7 +2565,6 @@ class VectorService extends Base {
         if (viaMcp && Math.max(workVolume + idsToRefresh.length, idsToDelete.length + idsToReplace.length) > mcpThreshold) {
             // `logPath` is a Provider-owned leaf; read it directly so malformed config
             // shape fails loud instead of silently re-deriving a local default.
-            const logDir       = aiConfig.logPath;
             const errorPayload = {
                 error  : `KB sync work volume exceeds MCP-callable threshold`,
                 message: `${workVolume} chunks need re-embedding, ${idsToRefresh.length} need a config refresh ` +
@@ -2673,7 +2572,7 @@ class VectorService extends Base {
                          `(threshold: ${mcpThreshold}). ` +
                          `Synchronous work at this volume risks agent freeze. ` +
                          `Run via CLI: \`npm run ai:sync-kb\`. ` +
-                         `Tail progress: \`tail -f ${logDir}/kb-server-$(date +%Y-%m-%d).log\`.`,
+                         `Tail progress: \`tail -f ${aiConfig.logPath}/kb-server-$(date +%Y-%m-%d).log\`.`,
                 code           : 'KB_SYNC_VOLUME_EXCEEDED',
                 chunksToProcess: workVolume + idsToRefresh.length,
                 idsToDelete    : idsToDelete.length + idsToReplace.length,
@@ -2711,7 +2610,7 @@ class VectorService extends Base {
                 onProviderTimeout,
                 knownPoisonEntries,
                 onPoisonEntries   : persistPoisonEntries,
-                poisonGenerationId: poisonCoordinates.generationId
+                poisonGenerationId: generationId
             });
             return {...result, accepted: allIds.size};
         }
@@ -2735,7 +2634,7 @@ class VectorService extends Base {
             knownPoisonEntries,
             controlCandidates,
             onPoisonEntries   : persistPoisonEntries,
-            poisonGenerationId: poisonCoordinates.generationId,
+            poisonGenerationId: generationId,
             onUnsettledIds    : onYieldedInputIds && (ids => {
                 const inputs = new Set();
                 for (const id of ids) {
