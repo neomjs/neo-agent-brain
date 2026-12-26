@@ -1,5 +1,6 @@
-import {issueToObservations} from './githubIssueObservations.mjs';
-import {bindCommunityCoverage} from '../../memory-core/communityCoverageContract.mjs';
+import {issueToObservations}                                          from './githubIssueObservations.mjs';
+import {bindCommunityCoverage}                                        from '../../memory-core/communityCoverageContract.mjs';
+import {assertNonNegativePageCaps, assertRequiredSeams, errorMessage} from './reconciliationPrimitives.mjs';
 
 /**
  * @summary The basis marker for the beginning of history — the `fromBasis` of a first run that
@@ -27,7 +28,7 @@ async function exhaustConnection({firstPage, fetchNext, maxPages}) {
     if (!Array.isArray(firstPage?.nodes) || typeof firstPage.pageInfo?.hasNextPage !== 'boolean') {
         throw new Error('ISSUE_RECONCILIATION_CHILD_PAGE_INVALID')
     }
-    const items = [], ids = new Set(), cursors = new Set();
+    const items  = [], ids = new Set(), cursors = new Set();
     const append = values => {
         if (!Array.isArray(values)) throw new Error('ISSUE_RECONCILIATION_CHILD_PAGE_INVALID');
         for (const value of values) {
@@ -92,20 +93,16 @@ async function exhaustConnection({firstPage, fetchNext, maxPages}) {
  * @returns {Promise<{observations: Object[], coverage: Object, nextProviderState: Object}>}
  */
 export async function reconcileIssueActivity(seams, options = {}) {
-    const {fetchIssuesPage, fetchCommentsPage, fetchTimelinePage} = seams || {};
+    assertRequiredSeams(seams, ['fetchIssuesPage', 'fetchCommentsPage', 'fetchTimelinePage'], 'ISSUE_RECONCILIATION_REQUIRES_FETCH_SEAMS');
 
-    if ([fetchIssuesPage, fetchCommentsPage, fetchTimelinePage].some(fn => typeof fn !== 'function')) {
-        throw new Error('ISSUE_RECONCILIATION_REQUIRES_FETCH_SEAMS')
-    }
+    const {fetchIssuesPage, fetchCommentsPage, fetchTimelinePage} = seams;
 
     const {
         fromBasis = null, maxIssuePages = Infinity,
         maxCommentPagesPerIssue = Infinity, maxTimelinePagesPerIssue = Infinity
     } = options;
 
-    for (const cap of [maxIssuePages, maxCommentPagesPerIssue, maxTimelinePagesPerIssue]) {
-        if (cap !== Infinity && (!Number.isInteger(cap) || cap < 0)) throw new Error('ISSUE_RECONCILIATION_PAGE_CAP_INVALID')
-    }
+    assertNonNegativePageCaps([maxIssuePages, maxCommentPagesPerIssue, maxTimelinePagesPerIssue], 'ISSUE_RECONCILIATION_PAGE_CAP_INVALID');
 
     const observations = [],
           rootIds      = new Set(),
@@ -134,7 +131,7 @@ export async function reconcileIssueActivity(seams, options = {}) {
             }
         } catch (error) {
             complete = false;
-            gaps.push({axis: 'issues', reason: error instanceof Error ? error.message : String(error)});
+            gaps.push({axis: 'issues', reason: errorMessage(error)});
             break
         }
 
@@ -171,11 +168,10 @@ export async function reconcileIssueActivity(seams, options = {}) {
                     gaps.push({axis: 'timeline', issueId: issue.id})
                 }
 
-                observations.push(...issueToObservations({...issue, comments: comments.items, timeline: timeline.items}));
+                observations.push(...issueToObservations({...issue, comments: comments.items, timeline: timeline.items}))
             } catch (error) {
                 complete = false;
-                gaps.push({axis: 'issue-conversation', issueId: issue.id,
-                    reason: error instanceof Error ? error.message : String(error)})
+                gaps.push({axis: 'issue-conversation', issueId: issue.id, reason: errorMessage(error)})
             }
         }
 

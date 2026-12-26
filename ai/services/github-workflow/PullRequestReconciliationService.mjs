@@ -1,25 +1,16 @@
-import Base                           from 'neo.mjs/src/core/Base.mjs';
-import CommunityBatchAdmissionService from '../memory-core/CommunityBatchAdmissionService.mjs';
-import GraphqlService                 from './GraphqlService.mjs';
-import SourceRegistryService          from '../memory-core/SourceRegistryService.mjs';
-import {assembleIssueBatch}           from './community/assembleIssueBatch.mjs';
-import {classifyAbsences}             from './community/githubIssueAbsence.mjs';
-import {reconcilePullRequestActivity} from './community/githubPullRequestReconciliation.mjs';
+import Base                                                          from 'neo.mjs/src/core/Base.mjs';
+import CommunityBatchAdmissionService                                from '../memory-core/CommunityBatchAdmissionService.mjs';
+import GraphqlService                                                from './GraphqlService.mjs';
+import SourceRegistryService                                         from '../memory-core/SourceRegistryService.mjs';
+import {reconcilePullRequestActivity}                                from './community/githubPullRequestReconciliation.mjs';
+import {fetchVerifiedEntityNodes, reconcileRegisteredSource}         from './community/reconciliationPrimitives.mjs';
+import {exhaustGraphqlConversation, exhaustRepositoryReviewComments} from './PullRequestHistoryService.mjs';
 import {
-    exhaustGraphqlConversation,
-    exhaustRepositoryReviewComments
-} from './PullRequestHistoryService.mjs';
-import {
-    FETCH_RECONCILE_PULL_REQUEST_CENSUS,
-    FETCH_RECONCILE_PULL_REQUEST_CHILDREN,
-    FETCH_RECONCILE_PULL_REQUEST_CONTENT_REVISIONS,
-    FETCH_RECONCILE_PULL_REQUEST_TIMELINE,
-    FETCH_RECONCILE_PULL_REQUESTS,
-    FETCH_RECONCILE_USER_CONTENT_EDIT_HEADS,
+    FETCH_RECONCILE_PULL_REQUEST_CENSUS, FETCH_RECONCILE_PULL_REQUEST_CHILDREN,
+    FETCH_RECONCILE_PULL_REQUEST_CONTENT_REVISIONS, FETCH_RECONCILE_PULL_REQUEST_TIMELINE,
+    FETCH_RECONCILE_PULL_REQUESTS, FETCH_RECONCILE_USER_CONTENT_EDIT_HEADS,
     FETCH_RECONCILE_USER_CONTENT_EDITS
 } from './queries/pullRequestReconciliationQueries.mjs';
-
-const GRAPHQL_NODE_BATCH_SIZE = 100;
 
 const CONTENT_EDIT_TYPENAMES = new Set([
     'PullRequest', 'IssueComment', 'PullRequestReview', 'PullRequestReviewComment'
@@ -80,88 +71,59 @@ class PullRequestReconciliationService extends Base {
     }) {
         const {rootPage = 50, childPage = 100, timelinePage = 100, editPage = 100} = pageSizes;
 
-        const registration = registryService.getRegistration(sourceInstanceId);
-
-        if (!registration || registration.lifecycleState !== 'ACTIVE') {
-            throw new Error('PULL_REQUEST_RECONCILIATION_SOURCE_NOT_ACTIVE')
-        }
-
-        // The durable checkpoint is the admission CAS basis, never a resume cursor. Mutable roots
-        // and their child families must be re-enumerated from genesis on every pass.
-        const checkpoint            = admissionService.getCheckpoint(sourceInstanceId, resourceFamily),
-              baseCheckpointVersion = checkpoint?.checkpointVersion ?? 0,
-              baseInventoryHash     = checkpoint?.inventoryHash     ?? null,
-              priorInventory        = admissionService.listObservations(sourceInstanceId)
-                  .filter(observation => observation.occurrenceKind === 'pull_request.opened')
-                  .map(observation => observation.providerEntityId),
-              seams                 = this.#buildSeams({
-                  graphqlService, owner, repo, rootPage, childPage, timelinePage, editPage
-              }),
-              runnerResult          = await reconcilePullRequestActivity(seams, caps),
-              currentInventory      = runnerResult.currentInventory,
-              vanished              = priorInventory.filter(id => !currentInventory.includes(id)),
-              deletionEvidenceById  = vanished.length ? await acquireDeletionEvidence(vanished) : {},
-              absences              = classifyAbsences(
-                  priorInventory,
-                  currentInventory,
-                  deletionEvidenceById
-              );
-
-        const batch = assembleIssueBatch({
-            sourceInstanceId,
-            resourceFamily,
-            registrationEpoch         : registration.registrationEpoch,
-            baseCheckpointVersion,
-            baseInventoryHash,
-            runnerResult,
-            absences,
-            currentInventory,
-            batchId,
-            observedAt                : observedAt ?? new Date().toISOString(),
+        return reconcileRegisteredSource({
+            sourceInstanceId, resourceFamily, batchId, observedAt,
+            registryService, admissionService, acquireDeletionEvidence,
+            inactiveSourceError       : 'PULL_REQUEST_RECONCILIATION_SOURCE_NOT_ACTIVE',
+            rootOccurrenceKind        : 'pull_request.opened',
             adapterSchemaVersion      : 'github-pull-request.v1',
             providerStateSchemaVersion: 'github-pull-request-state.v1',
-            deletionOccurrenceKind    : 'pull_request.deleted'
-        });
-
-        // Admission owns receipt persistence and the only durable checkpoint transition.
-        return admissionService.admitBatch(batch)
+            deletionOccurrenceKind    : 'pull_request.deleted',
+            run                       : () => reconcilePullRequestActivity(
+                this.buildSeams({graphqlService, owner, repo, rootPage, childPage, timelinePage, editPage}),
+                caps
+            )
+        })
     }
 
     /**
      * @summary Builds the live acquisition seams consumed by reconcilePullRequestActivity.
      * @param {Object} deps
      * @returns {Object}
-     * @private
+     * @protected
      */
-    #buildSeams({graphqlService, owner, repo, rootPage, childPage, timelinePage, editPage}) {
+    buildSeams({graphqlService, owner, repo, rootPage, childPage, timelinePage, editPage}) {
         const query = (queryString, variables) => graphqlService.query(queryString, variables),
               rest  = (method, path) => graphqlService.rest(method, path);
 
+        const fetchPullRequestsConnection = async (document, variables) => {
+            const connection = (await query(document, variables))?.repository?.pullRequests;
+
+            return {
+                pullRequests: (connection?.nodes ?? []).map(node => ({...node, timeline: node.timelineItems})),
+                pageInfo    : connection?.pageInfo,
+                totalCount  : connection?.totalCount
+            }
+        };
+
+        // Stable node ids bridge REST-enumerated inline comments while keeping high-multiplicity
+        // edit connections out of root/comment/review census queries; isolateNodeErrors keeps one
+        // missing or duplicated node scoped to its owning PR.
+        const verifyNodes = options => fetchVerifiedEntityNodes({
+            query,
+            allowedTypenames  : CONTENT_EDIT_TYPENAMES,
+            mutatedErrorPrefix: 'PULL_REQUEST_RECONCILIATION_CONTENT_MUTATED',
+            isolateNodeErrors : true,
+            ...options
+        });
+
         return {
-            fetchPullRequestsPage: async ({cursor}) => {
-                const data = await query(FETCH_RECONCILE_PULL_REQUESTS, {
-                          owner, repo, after: cursor, rootPage, childPage, timelinePage
-                      }),
-                      connection = data?.repository?.pullRequests;
-
-                return {
-                    pullRequests: (connection?.nodes ?? []).map(node => ({
-                        ...node,
-                        timeline: node.timelineItems
-                    })),
-                    pageInfo  : connection?.pageInfo,
-                    totalCount: connection?.totalCount
-                }
-            },
-
-            exhaustConversation: ({pullRequest}) => exhaustGraphqlConversation({
-                pullRequest,
-                query,
-                owner,
-                repo,
-                childrenQuery: FETCH_RECONCILE_PULL_REQUEST_CHILDREN
+            fetchPullRequestsPage: ({cursor}) => fetchPullRequestsConnection(FETCH_RECONCILE_PULL_REQUESTS, {
+                owner, repo, after: cursor, rootPage, childPage, timelinePage
             }),
-
+            exhaustConversation: ({pullRequest}) => exhaustGraphqlConversation({
+                pullRequest, query, owner, repo, childrenQuery: FETCH_RECONCILE_PULL_REQUEST_CHILDREN
+            }),
             fetchTimelinePage: async ({pullRequestId, cursor}) => {
                 const data = await query(FETCH_RECONCILE_PULL_REQUEST_TIMELINE, {
                           pullRequestId, after: cursor, timelinePage
@@ -177,229 +139,35 @@ class PullRequestReconciliationService extends Base {
                     rootUpdatedAt      : pullRequest?.updatedAt
                 }
             },
-
-            fetchReviewCommentSnapshot: () => exhaustRepositoryReviewComments({
-                rest,
-                owner,
-                repo,
-                includeActorMetadata: true
+            fetchReviewCommentSnapshot: () => exhaustRepositoryReviewComments({rest, owner, repo, includeActorMetadata: true}),
+            fetchContentEditHeads     : ({entities}) => verifyNodes({
+                entities,
+                document         : FETCH_RECONCILE_USER_CONTENT_EDIT_HEADS,
+                extraVariables   : {editPage},
+                missingIdError   : 'PULL_REQUEST_RECONCILIATION_CONTENT_NODE_ID_MISSING',
+                batchInvalidError: 'PULL_REQUEST_RECONCILIATION_CONTENT_EDIT_HEADS_INVALID',
+                verifyCreatedAt  : true,
+                projectValue     : (entity, node) => ({
+                    ...entity,
+                    includesCreatedEdit: node.includesCreatedEdit,
+                    userContentEdits   : node.userContentEdits
+                })
             }),
-
-            fetchContentEditHeads: ({entities}) => this.#hydrateContentEditHeads({
-                entities, query, editPage
+            fetchContentEditsPage: async ({entityNodeId, cursor}) => (await query(
+                FETCH_RECONCILE_USER_CONTENT_EDITS,
+                {entityId: entityNodeId, after: cursor, editPage}
+            ))?.node,
+            verifyContentEntities: ({entities}) => verifyNodes({
+                entities,
+                document         : FETCH_RECONCILE_PULL_REQUEST_CONTENT_REVISIONS,
+                getNodeId        : entity => entity?.id,
+                missingIdError   : 'PULL_REQUEST_RECONCILIATION_CONTENT_VERIFICATION_ID_INVALID',
+                batchInvalidError: 'PULL_REQUEST_RECONCILIATION_CONTENT_VERIFICATION_INVALID'
             }),
-
-            fetchContentEditsPage: async ({entityNodeId, cursor}) => {
-                const data = await query(FETCH_RECONCILE_USER_CONTENT_EDITS, {
-                    entityId: entityNodeId,
-                    after   : cursor,
-                    editPage
-                });
-
-                return data?.node
-            },
-
-            verifyContentEntities: ({entities}) => this.#verifyContentEntities({entities, query}),
-
-            fetchCensusPage: async ({cursor}) => {
-                const data = await query(FETCH_RECONCILE_PULL_REQUEST_CENSUS, {
-                          owner, repo, after: cursor, rootPage
-                      }),
-                      connection = data?.repository?.pullRequests;
-
-                return {
-                    pullRequests: (connection?.nodes ?? []).map(node => ({
-                        ...node,
-                        timeline: node.timelineItems
-                    })),
-                    pageInfo  : connection?.pageInfo,
-                    totalCount: connection?.totalCount
-                }
-            }
-        }
-    }
-
-    /**
-     * @summary Batches GraphQL revision-head hydration for every content entity. Stable node ids
-     * bridge REST-enumerated inline comments while keeping the high-multiplicity edit connection out
-     * of root/comment/review census queries.
-     * @param {Object} options
-     * @returns {Promise<Object[]>} One ordered settled outcome per input entity.
-     * @private
-     */
-    async #hydrateContentEditHeads({entities, query, editPage}) {
-        const outcomes = new Array(entities.length);
-
-        for (let offset = 0; offset < entities.length; offset += GRAPHQL_NODE_BATCH_SIZE) {
-            const batch = entities.slice(offset, offset + GRAPHQL_NODE_BATCH_SIZE)
-                .map((entity, index) => ({entity, index: offset + index})),
-                  valid = [];
-
-            batch.forEach(entry => {
-                const nodeId = entry.entity?.nodeId ?? entry.entity?.id;
-
-                if (typeof nodeId !== 'string' || !nodeId) {
-                    outcomes[entry.index] = {
-                        status: 'rejected', reason: 'PULL_REQUEST_RECONCILIATION_CONTENT_NODE_ID_MISSING'
-                    }
-                } else {
-                    valid.push({...entry, nodeId})
-                }
-            });
-
-            if (valid.length === 0) {
-                continue
-            }
-
-            let nodes;
-
-            try {
-                const data = await query(FETCH_RECONCILE_USER_CONTENT_EDIT_HEADS, {
-                    ids: valid.map(entry => entry.nodeId), editPage
-                });
-
-                nodes = data?.nodes
-            } catch (error) {
-                const reason = error instanceof Error ? error.message : String(error);
-
-                valid.forEach(entry => {
-                    outcomes[entry.index] = {status: 'rejected', reason}
-                });
-                continue
-            }
-
-            if (!Array.isArray(nodes) || nodes.length !== valid.length) {
-                valid.forEach(entry => {
-                    outcomes[entry.index] = {
-                        status: 'rejected', reason: 'PULL_REQUEST_RECONCILIATION_CONTENT_EDIT_HEADS_INVALID'
-                    }
-                });
-                continue
-            }
-
-            const nodesById  = new Map(),
-                  duplicates = new Set();
-
-            for (const node of nodes) {
-                if (!node?.id) {
-                    continue
-                }
-                if (nodesById.has(node.id)) {
-                    duplicates.add(node.id)
-                }
-
-                nodesById.set(node.id, node)
-            }
-
-            valid.forEach(entry => {
-                const {entity, index, nodeId} = entry,
-                      node                    = nodesById.get(nodeId);
-
-                if (!node || duplicates.has(nodeId) || !CONTENT_EDIT_TYPENAMES.has(node.__typename) ||
-                    node.createdAt !== entity.createdAt || node.updatedAt !== entity.updatedAt) {
-                    outcomes[index] = {
-                        status: 'rejected', reason: `PULL_REQUEST_RECONCILIATION_CONTENT_MUTATED:${entity.id}`
-                    };
-                    return
-                }
-
-                outcomes[index] = {
-                    status: 'fulfilled',
-                    value : {
-                        ...entity,
-                        includesCreatedEdit: node.includesCreatedEdit,
-                        userContentEdits   : node.userContentEdits
-                    }
-                }
+            fetchCensusPage: ({cursor}) => fetchPullRequestsConnection(FETCH_RECONCILE_PULL_REQUEST_CENSUS, {
+                owner, repo, after: cursor, rootPage
             })
         }
-
-        return outcomes
-    }
-
-    /**
-     * @summary Re-reads mutable content entity revision tokens in bounded GraphQL node batches.
-     * @param {Object} options
-     * @returns {Promise<Object[]>} One ordered settled outcome per expected revision.
-     * @private
-     */
-    async #verifyContentEntities({entities, query}) {
-        const outcomes = new Array(entities.length);
-
-        for (let offset = 0; offset < entities.length; offset += GRAPHQL_NODE_BATCH_SIZE) {
-            const batch = entities.slice(offset, offset + GRAPHQL_NODE_BATCH_SIZE)
-                .map((entity, index) => ({entity, index: offset + index})),
-                  valid = [];
-
-            batch.forEach(entry => {
-                if (typeof entry.entity?.id !== 'string' || !entry.entity.id) {
-                    outcomes[entry.index] = {
-                        status: 'rejected', reason: 'PULL_REQUEST_RECONCILIATION_CONTENT_VERIFICATION_ID_INVALID'
-                    }
-                } else {
-                    valid.push(entry)
-                }
-            });
-
-            if (valid.length === 0) {
-                continue
-            }
-
-            let nodes;
-
-            try {
-                const data = await query(FETCH_RECONCILE_PULL_REQUEST_CONTENT_REVISIONS, {
-                    ids: valid.map(entry => entry.entity.id)
-                });
-
-                nodes = data?.nodes
-            } catch (error) {
-                const reason = error instanceof Error ? error.message : String(error);
-
-                valid.forEach(entry => {
-                    outcomes[entry.index] = {status: 'rejected', reason}
-                });
-                continue
-            }
-
-            if (!Array.isArray(nodes) || nodes.length !== valid.length) {
-                valid.forEach(entry => {
-                    outcomes[entry.index] = {
-                        status: 'rejected', reason: 'PULL_REQUEST_RECONCILIATION_CONTENT_VERIFICATION_INVALID'
-                    }
-                });
-                continue
-            }
-
-            const nodesById  = new Map(),
-                  duplicates = new Set();
-
-            for (const node of nodes) {
-                if (!node?.id) {
-                    continue
-                }
-                if (nodesById.has(node.id)) {
-                    duplicates.add(node.id)
-                }
-
-                nodesById.set(node.id, node)
-            }
-
-            valid.forEach(({entity, index}) => {
-                const node = nodesById.get(entity.id);
-
-                if (!node || duplicates.has(entity.id) || !CONTENT_EDIT_TYPENAMES.has(node.__typename) ||
-                    node.updatedAt !== entity.updatedAt) {
-                    outcomes[index] = {
-                        status: 'rejected', reason: `PULL_REQUEST_RECONCILIATION_CONTENT_MUTATED:${entity.id}`
-                    }
-                } else {
-                    outcomes[index] = {status: 'fulfilled', value: node}
-                }
-            })
-        }
-
-        return outcomes
     }
 }
 

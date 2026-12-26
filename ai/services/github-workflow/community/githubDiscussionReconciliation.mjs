@@ -1,9 +1,9 @@
 import {GENESIS_BASIS}            from './githubIssueReconciliation.mjs';
 import {discussionToObservations} from './githubDiscussionObservations.mjs';
-import {bindCommunityCoverage} from '../../memory-core/communityCoverageContract.mjs';
-
-/** @summary Normalizes provider and injected failures without losing non-Error values. */
-const reasonOf = error => error instanceof Error ? error.message : String(error);
+import {bindCommunityCoverage}    from '../../memory-core/communityCoverageContract.mjs';
+import {
+    assertNonNegativePageCaps, assertRequiredSeams, errorMessage, stripCreatedEdit
+} from './reconciliationPrimitives.mjs';
 
 /**
  * @summary Exhausts a connection with count, unique-id, and cursor-progress checks. Each family
@@ -94,10 +94,8 @@ async function editsFor(entity, head, seams, maxPages) {
     if (nodes.some(edit => typeof edit.editedAt !== 'string' || !edit.editedAt)) {
         throw new Error('DISCUSSION_RECONCILIATION_EDIT_REVISION_INVALID')
     }
-    if (!head.includesCreatedEdit) return nodes;
-    const creation = nodes.filter(edit => edit.editedAt === entity.createdAt);
-    if (creation.length !== 1) throw new Error('DISCUSSION_RECONCILIATION_CREATION_REVISION_AMBIGUOUS');
-    return nodes.filter(edit => edit !== creation[0]);
+
+    return stripCreatedEdit(nodes, entity.createdAt, head.includesCreatedEdit, 'DISCUSSION_RECONCILIATION_CREATION_REVISION_AMBIGUOUS')
 }
 
 /**
@@ -111,22 +109,23 @@ async function editsFor(entity, head, seams, maxPages) {
  * @returns {Promise<Object>} Metadata observations, coverage, provider state, root and entity inventories.
  */
 export async function reconcileDiscussionActivity(seams, caps={}) {
-    const required = ['fetchDiscussionsPage', 'fetchCommentsPage', 'fetchRepliesPage',
-        'fetchContentEditHeads', 'fetchContentEditsPage', 'verifyContentEntities', 'fetchCensusPage'];
-    if (required.some(key => typeof seams?.[key] !== 'function')) {
-        throw new Error('DISCUSSION_RECONCILIATION_REQUIRES_FETCH_SEAMS')
-    }
+    assertRequiredSeams(seams, [
+        'fetchDiscussionsPage', 'fetchCommentsPage', 'fetchRepliesPage',
+        'fetchContentEditHeads', 'fetchContentEditsPage', 'verifyContentEntities', 'fetchCensusPage'
+    ], 'DISCUSSION_RECONCILIATION_REQUIRES_FETCH_SEAMS');
+
     const {maxRootPages=Infinity, maxCommentPagesPerDiscussion=Infinity,
         maxReplyPagesPerComment=Infinity, maxEditPagesPerEntity=Infinity} = caps;
-    for (const cap of [maxRootPages, maxCommentPagesPerDiscussion, maxReplyPagesPerComment, maxEditPagesPerEntity]) {
-        if (cap !== Infinity && (!Number.isInteger(cap) || cap < 0)) {
-            throw new Error('DISCUSSION_RECONCILIATION_PAGE_CAP_INVALID')
-        }
-    }
+
+    assertNonNegativePageCaps(
+        [maxRootPages, maxCommentPagesPerDiscussion, maxReplyPagesPerComment, maxEditPagesPerEntity],
+        'DISCUSSION_RECONCILIATION_PAGE_CAP_INVALID'
+    );
+
     const gaps  = [],
           roots = [], entitiesSeen = new Set(), candidates = [], observations = [],
           seen  = node => entitiesSeen.add(node.id),
-          gap   = (axis, error, discussionId) => gaps.push({axis, reason: reasonOf(error),
+          gap   = (axis, error, discussionId) => gaps.push({axis, reason: errorMessage(error),
               ...(discussionId ? {discussionId} : {})}),
           rootPage = async (fetch, cursor) => {
               const page = await fetch({cursor});

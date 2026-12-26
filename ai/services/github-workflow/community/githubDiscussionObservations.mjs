@@ -1,52 +1,38 @@
-import {actorKindFromTypename} from './githubIssueObservations.mjs';
+import {
+    UNATTRIBUTED_ACTOR,
+    appendContentEditObservations,
+    appendSnapshotChangeObservation,
+    projectActor
+} from './reconciliationPrimitives.mjs';
 
-/** @summary Keeps provider actor kind separate from source-relative association and attention. */
-function projectActor(actor, sourceAssociation = null) {
-    return {
-        actorId  : actor?.login ?? null,
-        actorKind: actorKindFromTypename(actor?.__typename),
-        sourceAssociation
-    }
+/**
+ * @summary Appends verified discussion edit revisions with `lastEditedAt` consistency checks.
+ * @param {Object[]} observations
+ * @param {Object} entity
+ * @param {String} occurrenceKind
+ * @param {String} revisionOf
+ * @param {String|null} [parentProviderEntityId=null]
+ * @returns {void}
+ */
+function appendEdits(observations, entity, occurrenceKind, revisionOf, parentProviderEntityId = null) {
+    appendContentEditObservations(observations, entity, {
+        occurrenceKind, revisionOf, parentProviderEntityId,
+        errorPrefix: 'DISCUSSION_OBSERVATIONS', verifyLastEditedAt: true
+    })
 }
 
-/** @summary Appends immutable provider revision IDs only after complete edit-history verification. */
-function appendEdits(observations, entity, occurrenceKind, revisionOf, parentProviderEntityId = null) {
-    if (!Array.isArray(entity.contentEdits)) {
-        if (entity.lastEditedAt) {
-            throw new Error(`DISCUSSION_OBSERVATIONS_REQUIRE_EXHAUSTIVE_EDITS:${entity.id}`)
-        }
+/**
+ * @summary Records an explicitly provider-dated deletion without inventing its actor.
+ * @param {Object[]} observations
+ * @param {Object} entity
+ * @param {String} occurrenceKind
+ * @param {String|null} [parentProviderEntityId=null]
+ * @returns {void}
+ */
+function appendDeletion(observations, entity, occurrenceKind, parentProviderEntityId = null) {
+    if (!entity.deletedAt) {
         return
     }
-
-    const ids = new Set();
-
-    for (const edit of entity.contentEdits) {
-        if (!edit?.id || !edit.editedAt || ids.has(edit.id)) {
-            throw new Error(`DISCUSSION_OBSERVATIONS_EDIT_ID_INVALID:${entity.id}`)
-        }
-
-        ids.add(edit.id);
-        observations.push({
-            providerEntityId    : entity.id,
-            ...(parentProviderEntityId ? {parentProviderEntityId} : {}),
-            occurrenceKind,
-            occurrenceCoordinate: edit.id,
-            occurredAt          : edit.editedAt,
-            revisionOf,
-            ...projectActor(edit.editor)
-        })
-    }
-
-    const latestEdit = entity.contentEdits.reduce((latest, edit) =>
-        !latest || edit.editedAt > latest ? edit.editedAt : latest, null);
-    if (Object.hasOwn(entity, 'lastEditedAt') && (entity.lastEditedAt ?? null) !== latestEdit) {
-        throw new Error(`DISCUSSION_OBSERVATIONS_LAST_EDIT_MISMATCH:${entity.id}`)
-    }
-}
-
-/** @summary Records an explicitly provider-dated deletion without inventing its actor. */
-function appendDeletion(observations, entity, occurrenceKind, parentProviderEntityId = null) {
-    if (!entity.deletedAt) return;
 
     observations.push({
         providerEntityId    : entity.id,
@@ -54,16 +40,20 @@ function appendDeletion(observations, entity, occurrenceKind, parentProviderEnti
         occurrenceKind,
         occurrenceCoordinate: `${entity.id}:deleted:${entity.deletedAt}`,
         occurredAt          : entity.deletedAt,
-        actorId             : null,
-        actorKind           : 'unknown',
-        sourceAssociation   : null,
-        absence             : 'deleted',
-        deletionEvidence    : {deletedAt: entity.deletedAt},
-        lossMarker          : 'deleter-unattributed'
+        ...UNATTRIBUTED_ACTOR,
+        absence         : 'deleted',
+        deletionEvidence: {deletedAt: entity.deletedAt},
+        lossMarker      : 'deleter-unattributed'
     })
 }
 
-/** @summary Preserves a nested reply's own identity and its direct comment parent. */
+/**
+ * @summary Preserves a nested reply's own identity and its direct comment parent.
+ * @param {Object[]} observations
+ * @param {Object} reply
+ * @param {String} commentId
+ * @returns {void}
+ */
 function appendReplyObservations(observations, reply, commentId) {
     if (!reply?.id) {
         throw new Error('DISCUSSION_OBSERVATIONS_REQUIRE_REPLY_ID')
@@ -83,7 +73,12 @@ function appendReplyObservations(observations, reply, commentId) {
     appendDeletion(observations, reply, 'discussion.reply-deleted', commentId)
 }
 
-/** @summary Emits `discussion.closed` only from reconciled closure facts (`closed`, `closedAt`); closer stays `'unknown'`. */
+/**
+ * @summary Emits `discussion.closed` only from reconciled closure facts (`closed`, `closedAt`); closer stays `'unknown'`.
+ * @param {Object[]} observations
+ * @param {Object} discussion
+ * @returns {void}
+ */
 function appendClosureState(observations, discussion) {
     if (discussion.closed === true && typeof discussion.closedAt === 'string' && discussion.closedAt) {
         observations.push({
@@ -91,9 +86,7 @@ function appendClosureState(observations, discussion) {
             occurrenceKind      : 'discussion.closed',
             occurrenceCoordinate: `${discussion.id}:closed:${discussion.closedAt}`,
             occurredAt          : discussion.closedAt,
-            actorId             : null,
-            actorKind           : 'unknown',
-            sourceAssociation   : null
+            ...UNATTRIBUTED_ACTOR
         })
     }
 }
@@ -148,25 +141,7 @@ export function discussionToObservations(discussion) {
         }
     }
 
-    if (discussion.updatedAt) {
-        const newestExplained = observations.reduce(
-            (latest, observation) => observation.occurredAt > latest ? observation.occurredAt : latest,
-            discussion.createdAt
-        );
-
-        if (discussion.updatedAt > newestExplained) {
-            observations.push({
-                providerEntityId    : discussion.id,
-                occurrenceKind      : 'discussion.observed-snapshot-change',
-                occurrenceCoordinate: `${discussion.id}:snapshot:${discussion.updatedAt}`,
-                occurredAt          : discussion.updatedAt,
-                actorId             : null,
-                actorKind           : 'unknown',
-                sourceAssociation   : null,
-                lossMarker          : 'snapshot-without-granular-event'
-            })
-        }
-    }
+    appendSnapshotChangeObservation(observations, discussion, 'discussion.observed-snapshot-change', 'snapshot-without-granular-event');
 
     return observations
 }
