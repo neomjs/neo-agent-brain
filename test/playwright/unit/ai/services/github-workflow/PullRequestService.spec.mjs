@@ -514,7 +514,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
         commitsHasNextPage = false,
         // Social prose selects no identity; opener fallback is explicit in the protected fixture.
         body = 'Authored by Vega (Claude Opus 5, Claude Code).',
-        reviews = [{state: 'APPROVED', submittedAt: '2026-07-29T07:00:00.000Z', commit: {oid: HEAD}, author: {login: 'neo-gpt-emmy'}}],
+        reviews = [{state: 'APPROVED', submittedAt: '2026-07-29T07:00:00.000Z', commit: {oid: HEAD}, author: {login: 'neo-gpt-emmy'}, body: ''}],
         reviewsHasPreviousPage = false,
         // A fetched-and-empty comment connection: the default fixture models a PR nobody has held,
         // which is what arms about other rules need. `null` models a connection GitHub did not
@@ -1265,6 +1265,69 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
         expect(summary.checks).toEqual({total: 4, byState: {success: 2, failing: 1, pending: 1}, failing: ['unit'], pending: ['lint']});
         expect(summary.observationId).toBe(full.observationId);
         expect(summary.verdict).toBe(full.verdict);
+    });
+
+    // The verdict's own rules live in `shared/approverMerge.spec.mjs`. These arms hold what only the whole read can break.
+    test('#2772: says who may merge this commit, on facts that the same read fetched', async () => {
+        const ask = async (options = {}, facts = {}, meanwhile = {}) => {
+            const node = {...pullRequest(options), baseRefOid: NEXT_HEAD, changedFiles: 1, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []}, ...facts},
+                deps   = dependencies({snapshots: [node, node, {...node, ...meanwhile}], rules: [RULES, RULES, [{filename: 'src/a.mjs', status: 'modified'}]]}),
+                result = await project(deps);
+
+            return {...result.approverMerge, codes: result.approverMerge.reasons.map(({code}) => code), ...deps.calls(), strict: result.verdict}
+        };
+        const approval = (login, oid = HEAD) => ({state: 'APPROVED', submittedAt: '2026-07-29T07:00:00.000Z', commit: {oid}, author: {login}, body: ''});
+
+        expect(await ask()).toEqual({
+            allowed: true, head: HEAD, reasons: [], codes: [], restCall: 3, queryCall: 3, strict: 'merge-ready-observed',
+            review : {login: 'neo-gpt-emmy', family: 'gpt', submittedAt: '2026-07-29T07:00:00.000Z', commit: HEAD}
+        });
+        expect((await ask({reviews: [approval('neo-gpt-emmy', NEXT_HEAD)]})).codes).toEqual(['APPROVAL_NOT_ON_HEAD']);
+        // Strict readiness holds here: some rival family approved, and somebody approved the head. Nobody did both.
+        const split = await ask({reviews: [approval('neo-gpt-emmy', NEXT_HEAD), approval('neo-opus-ada')]});
+        expect(split.codes).toEqual(['APPROVAL_SAME_FAMILY']);
+        expect(split.review).toBe(null);
+        expect((await ask({}, {timelineItems: {nodes: [{createdAt: '2026-07-29T08:00:00.000Z'}]}})).codes).toEqual(['APPROVAL_BEFORE_FORCE_PUSH']);
+        expect((await ask({body: 'Resolves #1\n\n[MERGE_HOLD]'})).codes).toEqual(['STOP']);
+        expect((await ask({comments: [{author: {login: 'neo-opus-vega'}, createdAt: '2026-07-29T09:00:00.000Z', body: '[MERGE_HOLD] not yet'}]})).codes).toEqual(['STOP']);
+        expect((await ask({reviews: [{...approval('neo-gpt-emmy'), body: 'Good.\n\n[MERGE_HOLD] until Monday'}]})).codes).toEqual(['STOP']);
+        // The account behind this stop is gone. Strict readiness needs a name for its rule, this verdict doesn't.
+        const orphan = body => ask({comments: [{author: null, createdAt: '2026-07-29T09:00:00.000Z', body}]});
+        expect(await orphan('[MERGE_HOLD] not yet')).toMatchObject({codes: ['STOP'], strict: 'merge-ready-observed'});
+        expect((await orphan('Thank you!')).allowed).toBe(true);
+        // Stop, then approve: strict readiness takes the approval as the answer, this verdict doesn't.
+        const held = await ask({comments: [{author: {login: 'neo-gpt-emmy'}, createdAt: '2026-07-29T06:00:00.000Z', body: '[MERGE_HOLD]'}]});
+        expect(held.codes).toEqual(['STOP']);
+        expect((await ask({}, {changedFiles: 2})).codes).toEqual(['PATHS_INCOMPLETE']);
+        // Required is only the first one. The approval is there before the second has an answer.
+        const early = contexts => ask({contexts: [checkRun(), ...contexts]});
+        expect(await early([checkRun('pending', {name: 'e2e-grid'})])).toMatchObject({codes: ['CHECKS_RUNNING'], strict: 'merge-ready-observed'});
+        expect((await early([checkRun('skipped', {name: 'automerge'})])).allowed).toBe(true);
+        // The count stays 1 and both readings before the files agree. Only the one after them sees the move.
+        for (const meanwhile of [{baseRefOid: 'd'.repeat(40)}, {headRefOid: 'd'.repeat(40)}, {body: 'Resolves #1\n\n[MERGE_HOLD]'}]) {
+            expect((await ask({}, {}, meanwhile)).codes, JSON.stringify(meanwhile)).toEqual(['CHANGED_DURING_READ'])
+        }
+        expect((await ask({baseRefName: 'main'})).codes).toEqual(['BASE_NOT_DEFAULT']);
+        // What is not ready asks for no files.
+        expect(await ask({mergeStateStatus: 'DIRTY'})).toMatchObject({codes: ['NOT_READY'], restCall: 2, queryCall: 2})
+    });
+
+    test('#2772: a repository that requires no check and starts none reads as ready, a missing rollup still does not', async () => {
+        const ask = (rules, suites, checkCommit = HEAD) => {
+            const node = pullRequest({checkRollupAvailable: false, checkCommit});
+
+            node.commits.nodes[0].commit.checkSuites = suites;
+            return project(dependencies({snapshots: [node, node], rules: [rules, rules]}))
+        };
+
+        expect(await ask([], {totalCount: 0})).toMatchObject({verdict: 'merge-ready-observed', checksVerdict: 'none', checksGreen: true, blockers: []});
+        // The last two answer for another commit, and for none.
+        for (const unread of [ask([], {totalCount: 1}), ask([], undefined), ask(RULES, {totalCount: 0}), ask([], {totalCount: 0}, NEXT_HEAD), ask([], {totalCount: 0}, null)]) {
+            const result = await unread;
+
+            expect(result).toMatchObject({verdict: 'not-merge-ready', checksVerdict: 'unknown'});
+            expect(result.blockers.map(item => item.code)).toContain('EMITTED_CONTEXTS_UNREADABLE')
+        }
     });
 
     test('#1972: the default reply grows by at most 100 characters per emitted check; the full one by more', async () => {
@@ -6452,7 +6515,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             {action: 'create', state: 'APPROVED',        body: routedApprove, prNumber: 24215, expectedState: 'APPROVED'},
             {action: 'create', state: 'APPROVED',        body: routedMicro,   prNumber: 24215, expectedState: 'APPROVED'}
         ]) {
-            const seenQueries = [];
+            const seenQueries   = [];
             let   mutationCount = 0;
 
             GraphqlService.query = async (queryString, variables) => {
@@ -6750,8 +6813,8 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
 
     test('full-template host-file omission fails, non-class exemptions pass, and RA-N requires CHANGES_REQUESTED state', async () => {
         const
-            omittedHostBody   = fullReviewWithClassAudit('- [x] Checked reactive config naming; no host-file line recorded.'),
-            collapsedNaBody   = VALID_REVIEW_BODY.includes('N/A Audits')
+            omittedHostBody = fullReviewWithClassAudit('- [x] Checked reactive config naming; no host-file line recorded.'),
+            collapsedNaBody = VALID_REVIEW_BODY.includes('N/A Audits')
                 ? VALID_REVIEW_BODY
                 : VALID_REVIEW_BODY.replace(
                     '### 🔬 Depth Floor\n- Documented search: scanned all relevant surfaces.',

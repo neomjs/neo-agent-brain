@@ -1,5 +1,5 @@
-import {test, expect}                     from '@playwright/test';
-import {mergeHoldToken, resolveMergeHold} from '../../../../../../../ai/services/github-workflow/shared/mergeHoldTokens.mjs';
+import {test, expect}                                            from '@playwright/test';
+import {mergeHoldToken, readMergeHoldComments, resolveMergeHold} from '../../../../../../../ai/services/github-workflow/shared/mergeHoldTokens.mjs';
 
 /**
  * Pure arms for the reviewer-hold reader.
@@ -23,6 +23,16 @@ test.describe('mergeHoldTokens', () => {
             // The whole point: otherwise any drive-by comment blocks any PR. An earlier cut
             // returned `true` here, reading "no review yet" as "nothing has cleared it".
             expect(resolveMergeHold({comments: [hold('drive-by', T1)], reviews: []}).held).toBe(false);
+        });
+
+        test('a hold whose account is gone is still read, and gives no standing here', () => {
+            const {nodes} = readMergeHoldComments({nodes: [
+                {author: null, createdAt: T1, databaseId: 5, body: '[MERGE_HOLD] wait'},
+                {author: null, createdAt: T1, databaseId: 6, body: 'thank you'}
+            ]});
+
+            expect(nodes).toEqual([{login: null, createdAt: T1, commentId: 5, token: 'merge_hold'}]);
+            expect(resolveMergeHold({comments: nodes, reviews: [rev('peer-a', T0)]}).held).toBe(false);
         });
 
         test('a commenter who reviewed but never APPROVED is not a holder', () => {

@@ -32,11 +32,11 @@ import {
     unfencedLines,
     unroutedDefect
 } from 'neo-agent-skills/pr-review-policy';
-import GraphqlService                     from './GraphqlService.mjs';
-import aiConfig                           from '../../mcp/server/github-workflow/config.mjs';
-import logger                             from '../../mcp/server/github-workflow/logger.mjs';
-import {validateMergeReady}               from '../../scripts/lifecycle/validateMergeReady.mjs';
-import {mergeHoldToken, resolveMergeHold} from './shared/mergeHoldTokens.mjs';
+import GraphqlService                            from './GraphqlService.mjs';
+import aiConfig                                  from '../../mcp/server/github-workflow/config.mjs';
+import logger                                    from '../../mcp/server/github-workflow/logger.mjs';
+import {validateMergeReady}                      from '../../scripts/lifecycle/validateMergeReady.mjs';
+import {readMergeHoldComments, resolveMergeHold} from './shared/mergeHoldTokens.mjs';
 import {
     createTenantFamilyResolver,
     normalizeFamilyActor,
@@ -63,8 +63,9 @@ import {
     GET_ISSUE_COMPETING_PULL_REQUESTS,
     GET_MERGE_READINESS
 } from './queries/pullRequestQueries.mjs';
+import {readApproverFacts, resolveApproverMerge}  from './shared/approverMerge.mjs';
 import {applyCommentSelector, hasCommentSelector} from './shared/commentSelector.mjs';
-import {projectConversationTrust} from './shared/conversationTrust.mjs';
+import {projectConversationTrust}                 from './shared/conversationTrust.mjs';
 import {
     preflightManagePrReviewDebt,
     scanArchitectureDebtRoutes,
@@ -78,7 +79,7 @@ const execAsync                        = promisify(exec);
 const execFileAsync                    = promisify(execFile);
 const ACKNOWLEDGED_RC_ADDRESSED_PREFIX = 'addressed-by-';
 const ACKNOWLEDGED_RC_EVIDENCE_PREFIX  = 'superior-evidence:';
-const OVERRIDE_AUDIT_FIELDS = [
+const OVERRIDE_AUDIT_FIELDS            = [
     ['reason', 'overrideReason'],
     ['submitted-request-changes', 'submittedRequestChanges'],
     ['ordinary-limit', 'ordinaryLimit'],
@@ -438,8 +439,8 @@ async function admitMergeablePullRequest({
     conflictCode    = 'PR_MERGE_CONFLICT',
     unavailableCode = 'PR_MERGEABILITY_UNAVAILABLE'
 }) {
-    const isApproval    = mode === 'approval',
-          refuse        = (code, message, coordinate, usedAttempts, omitMissingShas = false) => {
+    const isApproval = mode === 'approval',
+          refuse     = (code, message, coordinate, usedAttempts, omitMissingShas = false) => {
               const error   = code === 'PR_MERGE_CONFLICT' ? 'Pull request has merge conflicts' : 'Pull request mergeability unavailable',
                     headSha = coordinate?.headSha,
                     baseSha = coordinate?.baseSha;
@@ -821,23 +822,10 @@ function normalizeMergeReadinessSnapshot(pullRequest, viewer) {
         // Commits past the read may name more families, so a read that did not reach the end says so.
         authorAssociation        : pullRequest.authorAssociation ?? null,
         ...extractOutsideSnapshotEvidence(pullRequest, commentsConnection?.nodes || [], {includeMessages: false}),
-        // DERIVED hold facts, never raw comment bodies. Same reasoning as `authorSelfIdLogin`: this
-        // snapshot is compared by `stableStringify` across two reads, so carrying comment text would
-        // make any peer's unrelated comment invalidate the observation. Only comments bearing a
-        // recognised token survive, reduced to who/when/which — so a hold appearing or clearing moves
-        // the value and ordinary chatter does not.
-        holdComments     : {
-            available: Boolean(commentsConnection && Array.isArray(commentsConnection.nodes)),
-            truncated: Boolean(commentsConnection?.pageInfo?.hasPreviousPage),
-            nodes    : (commentsConnection?.nodes || [])
-                .map(node => ({
-                    login    : node?.author?.login ?? null,
-                    createdAt: node?.createdAt ?? null,
-                    commentId: node?.databaseId ?? null,
-                    token    : mergeHoldToken(node?.body ?? '')
-                }))
-                .filter(node => node.token && node.login && node.createdAt)
-        },
+        // DERIVED facts, never raw text. Same reasoning as `authorSelfIdLogin`: this snapshot is
+        // compared by `stableStringify` across two reads.
+        holdComments : readMergeHoldComments(commentsConnection),
+        approverFacts: readApproverFacts(pullRequest),
         // EVERY submitted review, not just approvals: a hold is cleared by a newer submitted review
         // from the same reviewer in ANY state, so filtering to APPROVED here would leave a
         // CHANGES_REQUESTED-then-re-review sequence reading as still held.
@@ -1163,14 +1151,17 @@ async function buildMergeReadinessProjection({
             };
         }
     };
+    const readSnapshot = async () => {
+        const data = await query(GET_MERGE_READINESS, variables);
+        return normalizeMergeReadinessSnapshot(data?.repository?.pullRequest, data?.viewer);
+    };
     const snapshots = [];
     const ruleSets  = [];
     let   rulesPath;
 
     for (const call of [1, 2]) {
         const snapRead = await readStep('github-graphql:pull-request-readiness', call, async () => {
-            const data = await query(GET_MERGE_READINESS, variables);
-            const snap = normalizeMergeReadinessSnapshot(data?.repository?.pullRequest, data?.viewer);
+            const snap = await readSnapshot();
 
             if (call === 1) {
                 if (!requireIdentity) principals.githubLogin = snap.viewer.login;
@@ -1214,7 +1205,9 @@ async function buildMergeReadinessProjection({
     const reviewSourceReady = snapshot.reviewRequests.available &&
         !snapshot.reviewRequests.hasNextPage &&
         snapshot.reviewRequests.nodes.every(item => item.kind !== 'unknown');
-    const checkSourceReady = snapshot.checks.commitAvailable &&
+    // A commit that starts no check, in a repository that requires none, is no unread rollup.
+    const withoutChecks    = snapshot.approverFacts.withoutChecks && requiredContexts.length === 0;
+    const checkSourceReady = withoutChecks || snapshot.checks.commitAvailable &&
         snapshot.checks.rollupAvailable &&
         !snapshot.checks.hasNextPage &&
         Number.isInteger(snapshot.checks.totalCount) &&
@@ -1224,7 +1217,7 @@ async function buildMergeReadinessProjection({
         snapshot.checks.commitOid === snapshot.headRefOid;
     const checksGreen         = checkSourceReady && comparison.requiredStates.every(item => item.state === 'success');
     const selectedChecksGreen = checkSourceReady && snapshot.checks.nodes.every(item => item.state === 'success');
-    const checksVerdict       = checkSourceReady ? (selectedChecksGreen ? 'green' : 'not-green') : 'unknown';
+    const checksVerdict       = withoutChecks ? 'none' : checkSourceReady ? (selectedChecksGreen ? 'green' : 'not-green') : 'unknown';
     const nonRequiredFailures = checkSourceReady
         ? comparison.emittedOnly.filter(item => item.state === 'failing').map(context => {
             const name  = context?.name || 'unnamed-check',
@@ -1346,8 +1339,11 @@ async function buildMergeReadinessProjection({
                 message
             }))
         ],
-        advisories           : predicate.advisories.map(message => ({code: 'APPROVAL_ANCHOR_STALE', message})),
-        audit                : [
+        approverMerge        : await resolveApproverMerge({
+            repo: observationCore.repo, snapshot, familyVerdict: crossFamilyVerdict, ready: sourceMergeReady, rest, readSnapshot
+        }),
+        advisories: predicate.advisories.map(message => ({code: 'APPROVAL_ANCHOR_STALE', message})),
+        audit     : [
             ...audit,
             ...competing.audit,
             {source: 'validateMergeReady', call: 1, outcome: sourceMergeReady ? 'positive' : 'negative'},
@@ -1504,7 +1500,7 @@ function getRound2DispositionRelationFailure({body, reviews, state}) {
         defects.push(`dispositions ${rows.length} action(s) against the prior round's ${expected.length} — every action gets a row, in order`);
     }
 
-    const stripFormat   = text => String(text || '').replace(/[*_`]/g, '').replace(/\s+/g, ' ').trim(),
+    const stripFormat = text => String(text || '').replace(/[*_`]/g, '').replace(/\s+/g, ' ').trim(),
           collapsePipes = text => String(text || '').replace(/[|\s]+/g, '');
 
     expected.forEach((action, index) => {
@@ -2078,8 +2074,8 @@ function getDemandPacketFailure({body, reviewState, closeTargets = [], subject})
         };
     }
 
-    const owners     = new Set();
-    let unownedCount = 0;
+    const owners       = new Set();
+    let   unownedCount = 0;
 
     for (const item of demanded) {
         const match  = !ACTION_PACKET_NON_OWNER_PATTERN.test(item) && ACTION_PACKET_OWNER_PATTERN.exec(item),
@@ -2263,7 +2259,7 @@ function getReviewBudgetAuditSnapshot(body) {
         managedIndices.length === 1 && overrideIndices[0] < managedIndices[0];
     const structureValid = managedIndices.length <= 1 && overrideIndices.length <= 1 &&
         (overrideIndices.length === 0 || managedIndices.length === 1) && markersFramed && ordered;
-    const firstBlockLine = allIndices.length > 0 ? Math.max(0, Math.min(...allIndices) - 1) : -1;
+    const firstBlockLine         = allIndices.length > 0 ? Math.max(0, Math.min(...allIndices) - 1) : -1;
     const prefixLines            = firstBlockLine >= 0 ? lines.slice(0, firstBlockLine) : lines;
     const auditFieldsOutsideTail = allIndices.length === 0 ? [] : getReviewBudgetAuditFields(prefixLines);
 
@@ -3186,7 +3182,7 @@ class PullRequestService extends Base {
         if (bodyFailure) return bodyFailure;
 
         if (action === 'create') {
-            const event                  = SUBMISSION_EVENT_OF_STATE[state],
+            const event = SUBMISSION_EVENT_OF_STATE[state],
                   createPreflightFailure =
                       typeof pr_number !== 'number'
                           ? badRequest("Missing required argument for 'create': 'pr_number' (number).", 'MISSING_ARGUMENTS')
