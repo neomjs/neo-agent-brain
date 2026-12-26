@@ -23,6 +23,118 @@ const
     SHARING_POLICIES               = new Set(['private', 'legacy', 'team']);
 
 /**
+ * @summary Builds a correlated `EXISTS` predicate over one message's outbound `Edges` of `type`.
+ * @param {String} alias SQL alias for the `Edges` lookup.
+ * @param {String} type Edge type literal (e.g. `'SENT_BY'`, `'PART_OF_THREAD'`, `'TAGGED_CONCEPT'`).
+ * @param {String} targetPredicate SQL comparison applied to `${alias}.target` (e.g. `'= @threadId'`).
+ * @param {Object} [options]
+ * @param {String} [options.sourceExpression='n.id'] Correlated `MESSAGE` node id expression.
+ * @param {Boolean} [options.indexBySource=false] Whether to pin `INDEXED BY idx_edges_source`.
+ * @returns {String}
+ */
+export function sourceEdgeExistsSql(alias, type, targetPredicate, {sourceExpression = 'n.id', indexBySource = false} = {}) {
+    const table = indexBySource ? `Edges ${alias} INDEXED BY idx_edges_source` : `Edges ${alias}`;
+
+    return `EXISTS (SELECT 1 FROM ${table} WHERE ${alias}.source = ${sourceExpression} AND ${alias}.type = '${type}' AND ${alias}.target ${targetPredicate})`
+}
+
+/**
+ * @summary Builds the SQL predicate matching legacy/zero-cohort broadcast routing edges with no `DELIVERED_TO` cohort.
+ * @param {String} edgeAlias Outer `Edges` alias.
+ * @param {String} sourceExpression Correlated `MESSAGE` node id expression.
+ * @param {String} deliveryAlias Inner `DELIVERED_TO` `Edges` alias.
+ * @param {Object} [options]
+ * @param {Boolean} [options.indexDeliveryBySource=false] Whether to pin `INDEXED BY idx_edges_source` on the inner lookup.
+ * @returns {String}
+ */
+export function legacyBroadcastPredicateSql(edgeAlias, sourceExpression, deliveryAlias, {indexDeliveryBySource = false} = {}) {
+    const deliveryTable = indexDeliveryBySource
+        ? `Edges ${deliveryAlias} INDEXED BY idx_edges_source`
+        : `Edges ${deliveryAlias}`;
+
+    return `${edgeAlias}.type = 'SENT_TO'
+        AND ${edgeAlias}.target = 'AGENT:*'
+        AND (
+            json_extract(${edgeAlias}.data, '$.properties.broadcastCohort') = 'legacy-unknown'
+            OR json_extract(${edgeAlias}.data, '$.properties.intendedRecipientCount') = 0
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM ${deliveryTable}
+            WHERE ${deliveryAlias}.source = ${sourceExpression} AND ${deliveryAlias}.type = 'DELIVERED_TO'
+        )`
+}
+
+/**
+ * @summary Builds the canonical ISO-instant `sentAt >= @since` SQL predicate.
+ * @param {String} [nodeAlias='n'] `Nodes` table alias.
+ * @param {String} [paramName='since'] Bound parameter name without `@`.
+ * @returns {String}
+ */
+export function sincePredicateSql(nodeAlias = 'n', paramName = 'since') {
+    return `strftime('%Y-%m-%dT%H:%M:%fZ', json_extract(${nodeAlias}.data, '$.properties.sentAt')) >= @${paramName}`
+}
+
+/**
+ * @summary Appends AND-of-OR `TAGGED_CONCEPT` `EXISTS` predicates and their bound JSON parameters.
+ * @param {String[][]} groups Concept spelling groups.
+ * @param {Object} params Bound SQL parameter object to populate.
+ * @param {String[]} predicates Destination SQL predicate array.
+ * @param {Object} [options]
+ * @param {String} [options.sourceExpression='n.id'] Correlated `MESSAGE` node id expression.
+ * @param {String} [options.edgeAlias='tc'] `Edges` alias for each correlated `EXISTS`.
+ * @param {String} [options.paramPrefix='conceptGroup'] Bound parameter prefix.
+ * @param {Boolean} [options.indexBySource=false] Whether to pin `INDEXED BY idx_edges_source`.
+ * @returns {void}
+ */
+export function appendTaggedConceptGroupPredicates(groups, params, predicates, {
+    sourceExpression = 'n.id',
+    edgeAlias        = 'tc',
+    paramPrefix      = 'conceptGroup',
+    indexBySource    = false
+} = {}) {
+    groups.forEach((group, index) => {
+        const key = `${paramPrefix}${index}`;
+
+        params[key] = JSON.stringify(group);
+        predicates.push(sourceEdgeExistsSql(
+            edgeAlias,
+            'TAGGED_CONCEPT',
+            `IN (SELECT value FROM json_each(@${key}))`,
+            {sourceExpression, indexBySource}
+        ))
+    })
+}
+
+/**
+ * @summary Builds the SQL `CASE` expression ranking message priority (`high` = 0, `normal`/absent = 1, `low` = 2).
+ * @param {String} [nodeAlias='n'] `Nodes` table alias.
+ * @returns {String}
+ */
+export function priorityRankSql(nodeAlias = 'n') {
+    return `CASE COALESCE(json_extract(${nodeAlias}.data, '$.properties.priority'), 'normal') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END`
+}
+
+/**
+ * @summary Builds the SQL predicate restricting `task.state` to a bound JSON array of allowed states.
+ * @param {String} [nodeAlias='n'] `Nodes` table alias.
+ * @param {String} [paramName='taskStates'] Bound parameter name without `@`.
+ * @returns {String}
+ */
+export function taskStatesPredicateSql(nodeAlias = 'n', paramName = 'taskStates') {
+    return `json_extract(${nodeAlias}.data, '$.properties.task.state') IN (SELECT value FROM json_each(@${paramName}))`
+}
+
+/**
+ * @summary Builds the SQL predicate restricting `task.expiredAt` to instants at or after `@expiredSince`.
+ * @param {String} [nodeAlias='n'] `Nodes` table alias.
+ * @param {String} [paramName='expiredSince'] Bound parameter name without `@`.
+ * @returns {String}
+ */
+export function expiredSincePredicateSql(nodeAlias = 'n', paramName = 'expiredSince') {
+    return `datetime(json_extract(${nodeAlias}.data, '$.properties.task.expiredAt')) >= datetime(@${paramName})`
+}
+
+/**
  * @summary Validates and normalizes an optional ISO-8601 instant into canonical UTC millisecond form.
  * @param {*} since Optional ISO-8601 timestamp string.
  * @param {String} [surface='mailbox observation'] Caller name for refusal diagnostics.
@@ -246,34 +358,17 @@ function buildObservationQuery({
         senderFilter = fromVariants.length
             ? jsonMembership(params, 'fromVariants', fromVariants)
             : null,
-        routed = (edgeType, variants, alias) => `EXISTS (
-            SELECT 1 FROM Edges ${alias}
-            WHERE ${alias}.source = n.id AND ${alias}.type = '${edgeType}'
-              AND ${alias}.target ${variants}
-        )`,
-        legacyBroadcastPredicate = (edgeAlias, sourceExpression, deliveryAlias) => `(
-            ${edgeAlias}.type = 'SENT_TO'
-            AND ${edgeAlias}.target = 'AGENT:*'
-            AND (
-                json_extract(${edgeAlias}.data, '$.properties.broadcastCohort') = 'legacy-unknown'
-                OR json_extract(${edgeAlias}.data, '$.properties.intendedRecipientCount') = 0
-            )
-            AND NOT EXISTS (
-                SELECT 1 FROM Edges ${deliveryAlias}
-                WHERE ${deliveryAlias}.source = ${sourceExpression} AND ${deliveryAlias}.type = 'DELIVERED_TO'
-            )
-        )`,
+        routed = (edgeType, variants, alias) => sourceEdgeExistsSql(alias, edgeType, variants),
         senderIsViewer = viewer && routed('SENT_BY', viewer, 'observer_sender'),
         sentToViewer = viewer && routed('SENT_TO', viewer, 'observer_sent_to'),
         deliveredToViewer = viewer && routed('DELIVERED_TO', viewer, 'observer_delivered_to'),
         sentToInbox = inbox && routed('SENT_TO', inbox, 'observer_inbox_sent_to'),
         deliveredToInbox = inbox && routed('DELIVERED_TO', inbox, 'observer_inbox_delivered_to'),
         // a candidate's own edges: the constant `AGENT:*` target would plan a walk of every broadcast
-        ownEdges = alias => `Edges ${alias} INDEXED BY idx_edges_source`,
         legacyBroadcast = `EXISTS (
-            SELECT 1 FROM ${ownEdges('observer_legacy')}
+            SELECT 1 FROM Edges observer_legacy INDEXED BY idx_edges_source
             WHERE observer_legacy.source = n.id
-              AND ${legacyBroadcastPredicate('observer_legacy', 'n.id', 'observer_delivery')}
+              AND ${legacyBroadcastPredicateSql('observer_legacy', 'n.id', 'observer_delivery')}
         )`,
         scopePredicate = scope === 'all' && policy === 'team'
             ? '1 = 1'
@@ -286,16 +381,12 @@ function buildObservationQuery({
 
     if (directOnly) {
         eligibility.push(sentToViewer);
-        eligibility.push(`NOT EXISTS (
-            SELECT 1 FROM ${ownEdges('observer_broadcast')}
-            WHERE observer_broadcast.source = n.id AND observer_broadcast.type = 'SENT_TO'
-              AND observer_broadcast.target = 'AGENT:*'
-        )`)
+        eligibility.push(`NOT ${sourceEdgeExistsSql('observer_broadcast', 'SENT_TO', "= 'AGENT:*'", {indexBySource: true})}`)
     }
 
     if (since !== undefined) {
         params.since = since;
-        eligibility.push(`strftime('%Y-%m-%dT%H:%M:%fZ', json_extract(n.data, '$.properties.sentAt')) >= @since`)
+        eligibility.push(sincePredicateSql('n'))
     }
 
     if (senderFilter) {
@@ -304,32 +395,22 @@ function buildObservationQuery({
 
     if (threadId !== undefined) {
         params.threadId = threadId;
-        eligibility.push(`EXISTS (
-            SELECT 1 FROM Edges observer_thread
-            WHERE observer_thread.source = n.id AND observer_thread.type = 'PART_OF_THREAD'
-              AND observer_thread.target = @threadId
-        )`)
+        eligibility.push(sourceEdgeExistsSql('observer_thread', 'PART_OF_THREAD', '= @threadId'))
     }
 
-    taggedConceptGroups.forEach((group, index) => {
-        const key = `taggedConceptGroup${index}`;
-
-        params[key] = JSON.stringify(group);
-        eligibility.push(`EXISTS (
-            SELECT 1 FROM Edges observer_tag
-            WHERE observer_tag.source = n.id AND observer_tag.type = 'TAGGED_CONCEPT'
-              AND observer_tag.target IN (SELECT value FROM json_each(@${key}))
-        )`)
+    appendTaggedConceptGroupPredicates(taggedConceptGroups, params, eligibility, {
+        edgeAlias  : 'observer_tag',
+        paramPrefix: 'taggedConceptGroup'
     });
 
     if (taskStates !== undefined) {
         params.taskStates = JSON.stringify(taskStates);
-        eligibility.push(`json_extract(n.data, '$.properties.task.state') IN (SELECT value FROM json_each(@taskStates))`)
+        eligibility.push(taskStatesPredicateSql('n'))
     }
 
     if (expiredSince !== undefined) {
         params.expiredSince = expiredSince;
-        eligibility.push(`datetime(json_extract(n.data, '$.properties.task.expiredAt')) >= datetime(@expiredSince)`)
+        eligibility.push(expiredSincePredicateSql('n'))
     }
 
     const candidateBranches = [];
@@ -355,7 +436,7 @@ function buildObservationQuery({
         }
         if (scope !== 'involves-me') {
             candidateBranches.push(`SELECT observer_legacy.source AS messageId FROM Edges observer_legacy
-                WHERE ${legacyBroadcastPredicate('observer_legacy', 'observer_legacy.source', 'observer_delivery')}`)
+                WHERE ${legacyBroadcastPredicateSql('observer_legacy', 'observer_legacy.source', 'observer_delivery')}`)
         }
     }
 
@@ -372,9 +453,7 @@ function buildObservationQuery({
           AND ${eligibility.join('\n          AND ')}
     ), filtered AS (
         SELECT eligible.messageId, n.data,
-               CASE COALESCE(json_extract(n.data, '$.properties.priority'), 'normal')
-                   WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1
-               END AS priorityRank,
+               ${priorityRankSql('n')} AS priorityRank,
                json_extract(n.data, '$.properties.sentAt') AS sentAt,
                json_extract(n.data, '$.properties.task.expiredAt') AS expiredAt
         FROM eligible JOIN Nodes n ON n.id = eligible.messageId

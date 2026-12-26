@@ -5696,11 +5696,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             const result = await MailboxService.countMessages({ box: 'inbox', status: 'unread' });
             expect(result.count).toBe(TARGET_DEPTH);
             expect(result.count).toBeGreaterThan(100); // explicit anti-regression assertion vs old proxy
-
-            // getHealthcheckPreview now uses countMessages — should also be uncapped.
-            const preview = await MailboxService.getHealthcheckPreview();
-            expect(preview.unreadCount).toBe(TARGET_DEPTH);
-            expect(preview.inbox.length).toBe(3); // preview-surface limit unchanged
         });
     });
 
@@ -5812,10 +5807,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
                 includeArchived: true
             });
             expect(withArchived.count).toBe(2);
-
-            const preview = await MailboxService.getHealthcheckPreview();
-            expect(preview.unreadCount).toBe(1);
-            expect(preview.inbox.map(msg => msg.id)).not.toContain(archivedId);
         });
     });
 
@@ -5978,43 +5969,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             const res = await MailboxService.deleteMessage({ messageId });
             expect(res.status).toBe('retracted');
         });
-    });
-
-    test('getHealthcheckPreview returns formatted mailbox metrics', async () => {
-        await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-            await PermissionService.grantPermission({ to: '@alice', scope: 'CAN_REPLY_TO' });
-        });
-
-        await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-            const m1 = await MailboxService.addMessage({ to: '@bob', subject: 'Msg 1', body: '...' });
-            const m2 = await MailboxService.addMessage({ to: '@bob', subject: 'Msg 2', body: '...' });
-
-            // artificially space them to ensure predictable sorting
-            GraphService.db.nodes.get(m1.messageId).properties.sentAt = new Date(1000).toISOString();
-            GraphService.db.nodes.get(m2.messageId).properties.sentAt = new Date(2000).toISOString();
-        });
-
-        // Test from Bob's perspective (Inbox)
-        await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-            const preview = await MailboxService.getHealthcheckPreview();
-            expect(preview.unreadCount).toBe(2);
-            expect(preview.inbox.length).toBe(2);
-            expect(preview.inbox[0].subject).toBe('Msg 2');
-            expect(preview.outboxRecent.length).toBe(0);
-        });
-
-        // Test from Alice's perspective (Outbox)
-        await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-            const preview = await MailboxService.getHealthcheckPreview();
-            expect(preview.unreadCount).toBe(0);
-            expect(preview.inbox.length).toBe(0);
-            expect(preview.outboxRecent.length).toBe(2);
-            expect(preview.outboxRecent[0].subject).toBe('Msg 2');
-        });
-
-        // Test no identity returns null
-        const noIdentityPreview = await MailboxService.getHealthcheckPreview();
-        expect(noIdentityPreview).toBeNull();
     });
 
     // ------------------------------------------------------------------

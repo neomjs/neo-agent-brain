@@ -18,10 +18,17 @@ import {
     resolveGraphIdentityStorageParts
 } from './helpers/mailboxIdentityEndpoints.mjs';
 import {
+    appendTaggedConceptGroupPredicates,
+    expiredSincePredicateSql,
+    legacyBroadcastPredicateSql,
     normalizeMailboxObserver,
+    priorityRankSql,
     projectCompactMailboxRow,
     readMailboxObservation,
-    resolveSinceInstant
+    resolveSinceInstant,
+    sincePredicateSql,
+    sourceEdgeExistsSql,
+    taskStatesPredicateSql
 } from './helpers/mailboxObservation.mjs';
 import {admissionWhere, canReadMessage}                   from './helpers/messageAdmission.mjs';
 import {
@@ -87,7 +94,8 @@ const
         /\blane-override\b/i
     ];
 
-const graphProjectionRepairFailureById     = new Map(),
+const CANDIDATE_SCAN_IN_FLIGHT_KEY         = Symbol('candidateScan'),
+    graphProjectionRepairFailureById       = new Map(),
     graphProjectionRepairPromiseById       = new Map(),
     messageWalCandidateRecordCacheById     = new Map(),
     messageWalCandidateSegmentLoadByKey    = new Map(),
@@ -95,9 +103,8 @@ const graphProjectionRepairFailureById     = new Map(),
     unreadableMessageWalCandidateStateById = new Map(),
     // Broadcast routing edges whose cohort stamp could not be read from the WAL this process; they
     // keep their legacy reading rather than being re-read on every pass.
-    broadcastCohortStampUnreadableIds      = new Set();
-let graphProjectionCandidateScanPromise     = null,
-    graphProjectionRepairCursor             = 0,
+    broadcastCohortStampUnreadableIds       = new Set();
+let graphProjectionRepairCursor             = 0,
     messageWalCandidateSegmentLoadDecisions = 0,
     messageWalCandidateSegmentLoadJoins     = 0;
 
@@ -160,6 +167,7 @@ const
     EXPIRY_NOTICE_SENDING             = 'sending:',
     FORBIDDEN_SECRET_KEY_LOWER_SET    = new Set(REQUEST_PUBLISH_FORBIDDEN_SECRET_KEYS.map(key => key.toLowerCase())),
     TASK_ENVELOPE_ALLOWED_FIELD_SET   = new Set(['id', 'state', 'assignee', 'expiresAt', 'fallback', 'requestPublish']),
+    REQUEST_PUBLISH_FLAT_TASK_KEYS    = Object.freeze(['requestPublish', 'channel', 'format', 'hypothesis', 'account', 'scheduledFor']),
     ADD_MESSAGE_ALLOWED_TOP_KEYS      = new Set([
         'to',
         'subject',
@@ -245,6 +253,91 @@ function refuseRequestPublish(code, detail) {
     error.code   = code;
     error.reason = code;
     return error;
+}
+
+/**
+ * @summary Throws a structured `requestPublish` refusal when `condition` is falsy.
+ * @param {*} condition Invariant expression; truthy passes.
+ * @param {String} code Named refusal code (e.g. `'refused: channel'`).
+ * @param {String} detail Human-readable refusal explanation.
+ * @throws {Error}
+ * @private
+ */
+function assertPublish(condition, code, detail) {
+    if (!condition) throw refuseRequestPublish(code, detail);
+}
+
+/**
+ * @summary Asserts that a supplied revision digest (and optional revision number) matches the expected revision.
+ * @param {*} actual Caller-supplied revision digest.
+ * @param {String|null|undefined} expected Expected revision digest.
+ * @param {Number|undefined} revisionNumber Expected revision number for diagnostics.
+ * @param {Object} [options]
+ * @param {Number|undefined} [options.actualRevisionNumber] Optional caller-supplied revision number guard.
+ * @param {String} [options.code='refused: digest-mismatch'] Named refusal code.
+ * @param {String} [options.label='Revision digest'] Subject label for refusal text.
+ * @param {String} [options.revisionQualifier='current revision'] Revision noun phrase for refusal text.
+ * @throws {Error}
+ * @private
+ */
+function assertPublishDigestMatches(actual, expected, revisionNumber, {
+    actualRevisionNumber,
+    code              = 'refused: digest-mismatch',
+    label             = 'Revision digest',
+    revisionQualifier = 'current revision'
+} = {}) {
+    assertPublish(
+        digestMatches(actual, expected) && (actualRevisionNumber === undefined || actualRevisionNumber === revisionNumber),
+        code,
+        `${label} '${actual}' does not match ${revisionQualifier} ${revisionNumber} digest '${expected}'.`
+    );
+}
+
+/**
+ * @summary Throws when `state` is not a member of {@link TASK_STATES}.
+ * @param {*} state Candidate Task state.
+ * @param {String} prefix Diagnostic prefix before the allowed-state list.
+ * @throws {Error}
+ * @private
+ */
+function assertValidTaskState(state, prefix) {
+    if (!TASK_STATES.includes(state)) {
+        throw new Error(`${prefix}. Must be one of: ${TASK_STATES.join(', ')}`);
+    }
+}
+
+/**
+ * @summary Throws a structural Task invariant error when `condition` is falsy.
+ * @param {*} condition Invariant expression; truthy passes.
+ * @param {String} taskId MESSAGE node id.
+ * @param {String} detail Violation explanation appended after `Task ${taskId}`.
+ * @throws {Error}
+ * @private
+ */
+function assertTaskInvariant(condition, taskId, detail) {
+    if (!condition) throw new Error(`Task ${taskId} ${detail}`);
+}
+
+/**
+ * @summary Builds an unsuccessful optimistic-concurrency Task transition result.
+ * @param {String} reason Human-readable conflict reason.
+ * @param {Object} task Latest stored Task object.
+ * @returns {{success: Boolean, rowsAffected: Number, reason: String, task: Object}}
+ * @private
+ */
+function taskTransitionConflict(reason, task) {
+    return {success: false, rowsAffected: 0, reason, task};
+}
+
+/**
+ * @summary Normalizes an A2A `task.id` into its canonical `TASK:` wake source identifier, or `null`.
+ * @param {*} rawTaskId Stored `task.id` field.
+ * @returns {String|null}
+ * @private
+ */
+function normalizeWakeTaskId(rawTaskId) {
+    if (typeof rawTaskId !== 'string' || !rawTaskId.trim()) return null;
+    return rawTaskId.startsWith('TASK:') ? rawTaskId : `TASK:${rawTaskId}`;
 }
 
 /**
@@ -338,9 +431,7 @@ function observerError(message, code = 'MAILBOX_OBSERVER_INVALID_REQUEST') {
  */
 function assertNoForbiddenPublishSecretKey(value, detail) {
     const secretKey = findForbiddenPublishSecretKey(value);
-    if (secretKey) {
-        throw refuseRequestPublish('refused: secret-field', `Forbidden credential or secret field '${secretKey}' ${detail}.`);
-    }
+    assertPublish(!secretKey, 'refused: secret-field', `Forbidden credential or secret field '${secretKey}' ${detail}.`);
 }
 
 /**
@@ -353,9 +444,7 @@ function assertNoForbiddenPublishSecretKey(value, detail) {
  */
 function assertAllowedPublishKeys(obj, allowedSet, label) {
     const unknownKeys = Object.keys(obj).filter(key => !allowedSet.has(key));
-    if (unknownKeys.length > 0) {
-        throw refuseRequestPublish('refused: unknown-field', `Unsupported field(s) in ${label}: ${unknownKeys.sort().join(', ')}.`);
-    }
+    assertPublish(unknownKeys.length === 0, 'refused: unknown-field', `Unsupported field(s) in ${label}: ${unknownKeys.sort().join(', ')}.`);
 }
 
 /**
@@ -369,9 +458,7 @@ function assertAllowedPublishKeys(obj, allowedSet, label) {
  */
 function requirePublishTargetId(taskId, messageId, methodName) {
     const targetId = taskId || messageId;
-    if (!isNonEmptyString(targetId)) {
-        throw refuseRequestPublish('refused: taskId', `${methodName} requires a valid taskId / messageId.`);
-    }
+    assertPublish(isNonEmptyString(targetId), 'refused: taskId', `${methodName} requires a valid taskId / messageId.`);
     return targetId;
 }
 
@@ -416,27 +503,32 @@ function buildQueuedPublication({textAsRequested, revisionNumber, revisionDigest
 }
 
 /**
- * @summary Builds one immutable `requestPublish` revision record for admission or operator edits.
- * @param {Object} args
- * @param {Number} args.revisionNumber
- * @param {String} args.revisionDigest
- * @param {String} args.timestamp
- * @param {String} args.createdBy
- * @param {Object} args.publishFields
- * @param {Object|null} [args.attestation=null]
- * @returns {Object}
+ * @summary Builds the aligned revision, publication, node, and Task field bundles for `requestPublish` admission or edits.
+ * @param {Object} validated Result of `validateAndNormalizeRequestPublishPayload`.
+ * @param {Object} options
+ * @param {Number} options.revisionNumber Revision index (`1` for admission, `N + 1` for edits).
+ * @param {String} options.timestamp ISO timestamp.
+ * @param {String} options.createdBy Canonical creator identity.
+ * @param {Object|null} [options.attestation=null] Verified attestation record (admission only).
+ * @param {Object[]} [options.existingRevisions=[]] Prior revisions to append onto.
+ * @param {Object|null} [options.basePublication=null] Existing publication state to carry forward on edits.
+ * @param {Object|null} [options.baseTask=null] Existing Task envelope to decorate with publish pointers.
+ * @returns {{publishFields: Object, revisionDigest: String, revision: Object, revisions: Object[], publication: Object, nodeFields: Object, taskFields: Object, task: Object|null}}
  * @private
  */
-function buildPublishRevisionRecord({revisionNumber, revisionDigest, timestamp, createdBy, publishFields, attestation = null}) {
-    return {
-        revisionNumber,
-        revisionDigest,
-        createdAt  : timestamp,
-        createdBy,
-        payload    : {...publishFields},
-        approval   : null,
-        attestation
-    };
+function assemblePublishRevisionBundle(validated, {
+    revisionNumber, timestamp, createdBy, attestation = null, existingRevisions = [], basePublication = null, baseTask = null
+}) {
+    const
+        {revisionDigest, attestation: _rawAttestation, ...publishFields} = validated,
+        revision                                                         = {revisionNumber, revisionDigest, createdAt: timestamp, createdBy, payload: {...publishFields}, approval: null, attestation},
+        revisions                                                        = [...existingRevisions, revision],
+        publication                                                      = buildQueuedPublication({base: basePublication, textAsRequested: publishFields.text, revisionNumber, revisionDigest}),
+        nodeFields                                                       = {requestPublish: publishFields, revision, revisions, publication},
+        taskFields                                                       = {requestPublish: publishFields, revision: toTaskRevisionSummary(revision), publication},
+        task                                                             = baseTask ? {...baseTask, ...taskFields} : null;
+
+    return {publishFields, revisionDigest, revision, revisions, publication, nodeFields, taskFields, task};
 }
 
 /**
@@ -449,9 +541,7 @@ function buildPublishRevisionRecord({revisionNumber, revisionDigest, timestamp, 
  */
 function requireActivePublishRevision(storedState, targetId, verb) {
     const currentRevision = storedState.revision;
-    if (!currentRevision?.revisionDigest) {
-        throw refuseRequestPublish('refused: revision', `Task ${targetId} has no active revision to ${verb}.`);
-    }
+    assertPublish(currentRevision?.revisionDigest, 'refused: revision', `Task ${targetId} has no active revision to ${verb}.`);
     return currentRevision;
 }
 
@@ -532,12 +622,11 @@ function canReadMessageFromEdges(me, messageId, sourceEdges, {
  */
 function assertHumanPublishAssignee(db, me, isAssignee, actionDetail) {
     const principalClass = resolvePrincipalClass(db, me);
-    if (!isAssignee || principalClass !== 'human') {
-        throw refuseRequestPublish(
-            'refused: unauthorized',
-            `Only the assigned human operator may ${actionDetail} (caller='${me}', principalClass='${principalClass}').`
-        );
-    }
+    assertPublish(
+        isAssignee && principalClass === 'human',
+        'refused: unauthorized',
+        `Only the assigned human operator may ${actionDetail} (caller='${me}', principalClass='${principalClass}').`
+    );
 }
 
 /**
@@ -552,18 +641,13 @@ function assertHumanPublishAssignee(db, me, isAssignee, actionDetail) {
  */
 function assertAgentPublishScheduleLock(scheduledFor, nowMs, actionLabel) {
     const schedule = parsePublishSchedule(scheduledFor);
-    if (!schedule) {
-        return;
-    }
-    if (!schedule.ok) {
-        throw refuseRequestPublish(schedule.code, schedule.reason);
-    }
-    if (nowMs > schedule.lockCutoffMs) {
-        throw refuseRequestPublish(
-            'refused: content-lock-window',
-            `${actionLabel} at ${new Date(nowMs).toISOString()} missed the D-1 18:00 ${schedule.timeZone} content-lock cutoff (${schedule.lockCutoffIso}) for scheduledFor '${schedule.scheduledFor}' (target date ${schedule.targetDate}). Re-date scheduledFor forward or route urgent incident/security notices through human operator direction.`
-        );
-    }
+    if (!schedule) return;
+    assertPublish(schedule.ok, schedule.code, schedule.reason);
+    assertPublish(
+        nowMs <= schedule.lockCutoffMs,
+        'refused: content-lock-window',
+        `${actionLabel} at ${new Date(nowMs).toISOString()} missed the D-1 18:00 ${schedule.timeZone} content-lock cutoff (${schedule.lockCutoffIso}) for scheduledFor '${schedule.scheduledFor}' (target date ${schedule.targetDate}). Re-date scheduledFor forward or route urgent incident/security notices through human operator direction.`
+    );
 }
 
 /**
@@ -606,10 +690,7 @@ function findForbiddenPublishSecretKey(value) {
  * @private
  */
 function validateAndNormalizeRequestPublishPayload(rawPayload, {requireHypothesis = true} = {}) {
-    if (!isPlainObject(rawPayload)) {
-        throw refuseRequestPublish('refused: payload', 'requestPublish payload must be a non-null JSON object.');
-    }
-
+    assertPublish(isPlainObject(rawPayload), 'refused: payload', 'requestPublish payload must be a non-null JSON object.');
     assertNoForbiddenPublishSecretKey(rawPayload, 'is not permitted in a requestPublish payload');
     assertAllowedPublishKeys(rawPayload, REQUEST_PUBLISH_ALLOWED_FIELD_SET, 'requestPublish payload');
 
@@ -618,68 +699,41 @@ function validateAndNormalizeRequestPublishPayload(rawPayload, {requireHypothesi
         hypothesis, format, inReplyTo, scheduledFor, attestation
     } = rawPayload;
 
-    if (schemaVersion !== 1) {
-        throw refuseRequestPublish('refused: schemaVersion', `Unsupported requestPublish schemaVersion: ${JSON.stringify(schemaVersion)}. Expected 1.`);
-    }
-    if (typeof channel !== 'string' || !REQUEST_PUBLISH_CHANNEL_SET.has(channel)) {
-        throw refuseRequestPublish('refused: channel', `Invalid or missing channel ${JSON.stringify(channel)}. Expected one of: ${REQUEST_PUBLISH_CHANNELS.join(', ')}.`);
-    }
-    if (!isNonEmptyString(account)) {
-        throw refuseRequestPublish('refused: account', 'Missing or invalid account: must be a non-empty logical account key string.');
-    }
-    if (/^(bearer\s+|oauth|sk-|ghp_|xox[baprs]-)/i.test(account.trim())) {
-        throw refuseRequestPublish('refused: secret-field', 'Account must be a logical account key, never a token or credential.');
-    }
-    if (!isNonEmptyString(text)) {
-        throw refuseRequestPublish('refused: text', 'Missing or invalid text: must be a non-empty string.');
-    }
-    if (!Array.isArray(media)) {
-        throw refuseRequestPublish('refused: media', 'Missing or invalid media: must be an array of media descriptors (use [] when no media is attached).');
-    }
+    assertPublish(schemaVersion === 1, 'refused: schemaVersion', `Unsupported requestPublish schemaVersion: ${JSON.stringify(schemaVersion)}. Expected 1.`);
+    assertPublish(typeof channel === 'string' && REQUEST_PUBLISH_CHANNEL_SET.has(channel), 'refused: channel', `Invalid or missing channel ${JSON.stringify(channel)}. Expected one of: ${REQUEST_PUBLISH_CHANNELS.join(', ')}.`);
+    assertPublish(isNonEmptyString(account), 'refused: account', 'Missing or invalid account: must be a non-empty logical account key string.');
+    assertPublish(!/^(bearer\s+|oauth|sk-|ghp_|xox[baprs]-)/i.test(account.trim()), 'refused: secret-field', 'Account must be a logical account key, never a token or credential.');
+    assertPublish(isNonEmptyString(text), 'refused: text', 'Missing or invalid text: must be a non-empty string.');
+    assertPublish(Array.isArray(media), 'refused: media', 'Missing or invalid media: must be an array of media descriptors (use [] when no media is attached).');
 
     const normalizedMedia = media.map((item, idx) => {
-        if (!isPlainObject(item)) {
-            throw refuseRequestPublish('refused: media', `media[${idx}] must be an object with {uri, sha256, mimeType}.`);
-        }
+        assertPublish(isPlainObject(item), 'refused: media', `media[${idx}] must be an object with {uri, sha256, mimeType}.`);
         assertAllowedPublishKeys(item, MEDIA_DESCRIPTOR_ALLOWED_KEYS, `media[${idx}]`);
-        if (!isNonEmptyString(item.uri)) {
-            throw refuseRequestPublish('refused: media', `media[${idx}].uri must be a non-empty string.`);
-        }
-        if (typeof item.sha256 !== 'string' || !SHA256_HEX_PATTERN.test(item.sha256)) {
-            throw refuseRequestPublish('refused: media', `media[${idx}].sha256 must be a 64-character hexadecimal SHA-256 digest.`);
-        }
-        if (!isNonEmptyString(item.mimeType)) {
-            throw refuseRequestPublish('refused: media', `media[${idx}].mimeType must be a non-empty MIME type string.`);
-        }
+        assertPublish(isNonEmptyString(item.uri), 'refused: media', `media[${idx}].uri must be a non-empty string.`);
+        assertPublish(typeof item.sha256 === 'string' && SHA256_HEX_PATTERN.test(item.sha256), 'refused: media', `media[${idx}].sha256 must be a 64-character hexadecimal SHA-256 digest.`);
+        assertPublish(isNonEmptyString(item.mimeType), 'refused: media', `media[${idx}].mimeType must be a non-empty MIME type string.`);
         return {uri: item.uri.trim(), sha256: item.sha256.toLowerCase(), mimeType: item.mimeType.trim()};
     });
 
-    if (requireHypothesis ? !isNonEmptyString(hypothesis) : (hypothesis != null && !isNonEmptyString(hypothesis))) {
-        throw refuseRequestPublish(
-            'refused: hypothesis',
-            requireHypothesis
-                ? 'Missing or empty hypothesis: a falsifiable statement of why this post is worth shipping is required.'
-                : 'When provided, hypothesis must be a non-empty string.'
-        );
-    }
-    if (typeof format !== 'string' || !REQUEST_PUBLISH_FORMAT_SET.has(format)) {
-        throw refuseRequestPublish('refused: format', `Invalid or missing format ${JSON.stringify(format)}. Expected one of: ${REQUEST_PUBLISH_FORMATS.join(', ')}.`);
-    }
+    assertPublish(
+        requireHypothesis ? isNonEmptyString(hypothesis) : (hypothesis == null || isNonEmptyString(hypothesis)),
+        'refused: hypothesis',
+        requireHypothesis
+            ? 'Missing or empty hypothesis: a falsifiable statement of why this post is worth shipping is required.'
+            : 'When provided, hypothesis must be a non-empty string.'
+    );
+    assertPublish(typeof format === 'string' && REQUEST_PUBLISH_FORMAT_SET.has(format), 'refused: format', `Invalid or missing format ${JSON.stringify(format)}. Expected one of: ${REQUEST_PUBLISH_FORMATS.join(', ')}.`);
 
     let normalizedInReplyTo = null;
     if (format === 'link-reply' || format === 'reply') {
-        if (!isNonEmptyString(inReplyTo)) {
-            throw refuseRequestPublish('refused: inReplyTo', `Format '${format}' requires a non-empty inReplyTo post/thread identifier.`);
-        }
+        assertPublish(isNonEmptyString(inReplyTo), 'refused: inReplyTo', `Format '${format}' requires a non-empty inReplyTo post/thread identifier.`);
         normalizedInReplyTo = inReplyTo.trim();
-    } else if (inReplyTo != null) {
-        throw refuseRequestPublish('refused: inReplyTo', `Format 'post' must not specify inReplyTo (received ${JSON.stringify(inReplyTo)}).`);
+    } else {
+        assertPublish(inReplyTo == null, 'refused: inReplyTo', `Format 'post' must not specify inReplyTo (received ${JSON.stringify(inReplyTo)}).`);
     }
 
     const parsedSchedule = parsePublishSchedule(scheduledFor);
-    if (parsedSchedule && !parsedSchedule.ok) {
-        throw refuseRequestPublish(parsedSchedule.code, parsedSchedule.reason);
-    }
+    if (parsedSchedule) assertPublish(parsedSchedule.ok, parsedSchedule.code, parsedSchedule.reason);
 
     const
         trimmedAccount = account.trim(),
@@ -717,72 +771,47 @@ function validateAndNormalizeRequestPublishPayload(rawPayload, {requireHypothesi
  * @private
  */
 function resolveAndVerifyPublishAttestation({
-    db,
-    attestation,
-    expectedRevisionDigest,
-    revisionNumber,
-    authorIdentity,
+    db, attestation, expectedRevisionDigest, revisionNumber, authorIdentity,
     timestamp = new Date().toISOString(),
     readFamilySource = () => readTenantFamilyRosterSource({aiConfig}),
     observedAt = Date.parse(timestamp)
 }) {
-    if (!isPlainObject(attestation)) {
-        throw refuseRequestPublish('refused: attestation', 'attestation must be an object containing {reviewerMessageId, revisionDigest}.');
-    }
-
+    assertPublish(isPlainObject(attestation), 'refused: attestation', 'attestation must be an object containing {reviewerMessageId, revisionDigest}.');
     assertNoForbiddenPublishSecretKey(attestation, 'in attestation');
     assertAllowedPublishKeys(attestation, ATTESTATION_ALLOWED_KEYS, 'attestation');
 
     const {reviewerMessageId, revisionDigest} = attestation;
-    if (typeof reviewerMessageId !== 'string' || !reviewerMessageId.startsWith('MESSAGE:')) {
-        throw refuseRequestPublish('refused: attestation', 'attestation.reviewerMessageId must be a valid MESSAGE:<uuid> identifier.');
-    }
-    if (!digestMatches(revisionDigest, expectedRevisionDigest)) {
-        throw refuseRequestPublish('refused: attestation', `attestation.revisionDigest '${revisionDigest}' does not match revision ${revisionNumber} digest '${expectedRevisionDigest}'.`);
-    }
+    assertPublish(typeof reviewerMessageId === 'string' && reviewerMessageId.startsWith('MESSAGE:'), 'refused: attestation', 'attestation.reviewerMessageId must be a valid MESSAGE:<uuid> identifier.');
+    assertPublishDigestMatches(revisionDigest, expectedRevisionDigest, revisionNumber, {
+        code: 'refused: attestation', label: 'attestation.revisionDigest', revisionQualifier: 'revision'
+    });
 
     db.getAdjacentNodes?.(reviewerMessageId, 'both');
     const reviewerMessageNode = db.nodes?.get(reviewerMessageId);
-    if (!reviewerMessageNode || getRecordField(reviewerMessageNode, 'label') !== 'MESSAGE') {
-        throw refuseRequestPublish('refused: attestation', `Referenced reviewerMessageId '${reviewerMessageId}' does not exist in the mailbox graph.`);
-    }
+    assertPublish(reviewerMessageNode && getRecordField(reviewerMessageNode, 'label') === 'MESSAGE', 'refused: attestation', `Referenced reviewerMessageId '${reviewerMessageId}' does not exist in the mailbox graph.`);
 
     const sentByTargets = getMailboxGraphEdgeTargets(reviewerMessageId, 'SENT_BY');
     const reviewerFrom  = normalizeMailboxIdentityForComparison(sentByTargets[0] || getRecordProperties(reviewerMessageNode).from);
-    if (!reviewerFrom) {
-        throw refuseRequestPublish('refused: attestation', `Referenced reviewerMessageId '${reviewerMessageId}' has no verifiable sender.`);
-    }
+    assertPublish(reviewerFrom, 'refused: attestation', `Referenced reviewerMessageId '${reviewerMessageId}' has no verifiable sender.`);
 
     const reviewerPrincipalClass = resolvePrincipalClass(db, reviewerFrom);
-    if (reviewerPrincipalClass !== 'agent') {
-        throw refuseRequestPublish('refused: attestation', `Reviewer '${reviewerFrom}' has principal class '${reviewerPrincipalClass}'; cross-family attestation requires an 'agent' reviewer.`);
-    }
+    assertPublish(reviewerPrincipalClass === 'agent', 'refused: attestation', `Reviewer '${reviewerFrom}' has principal class '${reviewerPrincipalClass}'; cross-family attestation requires an 'agent' reviewer.`);
 
     const
         resolver = createTenantFamilyResolver({source: readFamilySource(), observedAt}),
         pair     = resolver.classifyPair(authorIdentity, reviewerFrom);
 
-    if (resolver.sourceState !== 'available') {
-        throw refuseRequestPublish('refused: attestation', `Cannot verify cross-family independence between author '${authorIdentity}' and reviewer '${reviewerFrom}': admitted family source is unavailable (${resolver.code}).`);
-    }
-    if (!pair.first.classified || !pair.second.classified) {
-        throw refuseRequestPublish('refused: attestation', `Cannot verify cross-family independence between author '${authorIdentity}' (state=${pair.first.state}, code=${pair.first.code}) and reviewer '${reviewerFrom}' (state=${pair.second.state}, code=${pair.second.code}).`);
-    }
-    if (!pair.distinct) {
-        throw refuseRequestPublish('refused: same-family', `Reviewer '${reviewerFrom}' belongs to the same model family ('${pair.second.family}') as author '${authorIdentity}'. Cross-family review requires a distinct model family.`);
-    }
+    assertPublish(resolver.sourceState === 'available', 'refused: attestation', `Cannot verify cross-family independence between author '${authorIdentity}' and reviewer '${reviewerFrom}': admitted family source is unavailable (${resolver.code}).`);
+    assertPublish(pair.first.classified && pair.second.classified, 'refused: attestation', `Cannot verify cross-family independence between author '${authorIdentity}' (state=${pair.first.state}, code=${pair.first.code}) and reviewer '${reviewerFrom}' (state=${pair.second.state}, code=${pair.second.code}).`);
+    assertPublish(pair.distinct, 'refused: same-family', `Reviewer '${reviewerFrom}' belongs to the same model family ('${pair.second.family}') as author '${authorIdentity}'. Cross-family review requires a distinct model family.`);
 
     const
         reviewerFamily = pair.second.family,
         reviewerProps  = getRecordProperties(reviewerMessageNode),
         reviewerText   = `${reviewerProps.subject || ''}\n${reviewerProps.bodyText || ''}\n${reviewerProps.attestedRevisionDigest || ''}`;
 
-    if (/(\brejected\b|\brequest[_ -]?changes\b|\bchanges[_ -]?requested\b|\bdo not publish\b)/i.test(reviewerText)) {
-        throw refuseRequestPublish('refused: attestation', `Reviewer message '${reviewerMessageId}' carries a rejection verdict and cannot attest revision digest '${expectedRevisionDigest}'.`);
-    }
-    if (!reviewerText.toLowerCase().includes(expectedRevisionDigest.toLowerCase())) {
-        throw refuseRequestPublish('refused: attestation', `Reviewer message '${reviewerMessageId}' does not attest revision digest '${expectedRevisionDigest}'.`);
-    }
+    assertPublish(!/(\brejected\b|\brequest[_ -]?changes\b|\bchanges[_ -]?requested\b|\bdo not publish\b)/i.test(reviewerText), 'refused: attestation', `Reviewer message '${reviewerMessageId}' carries a rejection verdict and cannot attest revision digest '${expectedRevisionDigest}'.`);
+    assertPublish(reviewerText.toLowerCase().includes(expectedRevisionDigest.toLowerCase()), 'refused: attestation', `Reviewer message '${reviewerMessageId}' does not attest revision digest '${expectedRevisionDigest}'.`);
 
     reviewerProps.revisionDigest         = expectedRevisionDigest;
     reviewerProps.attestedRevisionDigest = expectedRevisionDigest;
@@ -1285,17 +1314,8 @@ function getWakeSuppressionRisk({wakeSuppressed, to, sentBy = null, subject = ''
  * @returns {Object}
  */
 function buildMessageWalRecord({
-    messageId,
-    messageProperties,
-    originSessionId,
-    preNormalizeTo,
-    postNormalizeTo,
-    relatedSessions,
-    relatedTickets,
-    sentBy,
-    senderUserId,
-    timestamp,
-    to
+    messageId, messageProperties, originSessionId, preNormalizeTo, postNormalizeTo,
+    relatedSessions, relatedTickets, sentBy, senderUserId, timestamp, to
 }) {
     const
         broadcastRecipients = to === 'AGENT:*' ? getBroadcastAudience(sentBy) : [],
@@ -1515,23 +1535,20 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
 
     if (since) {
         params.since = since;
-        common.push(`strftime('%Y-%m-%dT%H:%M:%fZ', json_extract(n.data, '$.properties.sentAt')) >= @since`);
+        common.push(sincePredicateSql('n'));
     }
 
     if (fromIdentity) {
         params.senderVariants = JSON.stringify(getMailboxIdentityStorageVariants(fromIdentity, {nodes: identityNodes}));
-        common.push(`EXISTS (SELECT 1 FROM Edges sb INDEXED BY idx_edges_source WHERE sb.source = n.id AND sb.type = 'SENT_BY' AND sb.target IN (SELECT value FROM json_each(@senderVariants)))`);
+        common.push(sourceEdgeExistsSql('sb', 'SENT_BY', 'IN (SELECT value FROM json_each(@senderVariants))', {indexBySource: true}));
     }
 
     if (threadId) {
         params.threadId = threadId;
-        common.push(`EXISTS (SELECT 1 FROM Edges th INDEXED BY idx_edges_source WHERE th.source = n.id AND th.type = 'PART_OF_THREAD' AND th.target = @threadId)`);
+        common.push(sourceEdgeExistsSql('th', 'PART_OF_THREAD', '= @threadId', {indexBySource: true}));
     }
 
-    taggedConceptGroups.forEach((group, index) => {
-        params[`conceptGroup${index}`] = JSON.stringify(group);
-        common.push(`EXISTS (SELECT 1 FROM Edges tc INDEXED BY idx_edges_source WHERE tc.source = n.id AND tc.type = 'TAGGED_CONCEPT' AND tc.target IN (SELECT value FROM json_each(@conceptGroup${index})))`);
-    });
+    appendTaggedConceptGroupPredicates(taggedConceptGroups, params, common, {indexBySource: true});
 
     if (!includeArchived) {
         common.push(`${receipt('archivedAt')} IS NULL`);
@@ -1552,7 +1569,7 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
             unreadOnly
                 ? `SELECT e.source AS messageId FROM Edges e INDEXED BY idx_edges_unread_receipt WHERE e.type = 'DELIVERED_TO' AND json_extract(e.data, '$.properties.readAt') IS NULL AND e.target IN ${targetIn}`
                 : `SELECT messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM target_deliveries`,
-            `SELECT e.source AS messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_legacy_broadcast WHERE e.type = 'SENT_TO' AND e.target = 'AGENT:*' AND (json_extract(e.data, '$.properties.broadcastCohort') = 'legacy-unknown' OR json_extract(e.data, '$.properties.intendedRecipientCount') = 0) AND NOT EXISTS (SELECT 1 FROM Edges de INDEXED BY idx_edges_source WHERE de.source = e.source AND de.type = 'DELIVERED_TO')${isUnread}`
+            `SELECT e.source AS messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_legacy_broadcast WHERE ${legacyBroadcastPredicateSql('e', 'e.source', 'de', {indexDeliveryBySource: true})}${isUnread}`
         );
     }
 
@@ -1658,6 +1675,28 @@ function hasMailboxGraphEdge(source, target, type) {
 }
 
 /**
+ * @summary Builds a comma-separated SQLite `?` placeholder list of length `count`.
+ * @param {Number} count Number of bound positional parameters.
+ * @returns {String}
+ * @private
+ */
+function sqlPlaceholders(count) {
+    return Array(count).fill('?').join(', ');
+}
+
+/**
+ * @summary Resolves storage identity variants and their matching SQLite `IN (?, ...)` placeholder string.
+ * @param {*} identity Direct identity or mailbox sentinel.
+ * @param {Array<*>|null} [precomputed=null] Optional pre-resolved variants.
+ * @returns {{variants: Array<*>, placeholders: String}}
+ * @private
+ */
+function getStorageIdentityInClause(identity, precomputed = null) {
+    const variants = precomputed || getMailboxIdentityStorageVariants(identity);
+    return {variants, placeholders: sqlPlaceholders(variants.length)};
+}
+
+/**
  * @summary Checks storage for a mailbox edge across bounded pre-migration direct-id spellings.
  *
  * The in-memory caches hydrate lazily per vicinity, so a cold cache reads as "missing" for
@@ -1673,8 +1712,7 @@ function hasMailboxGraphEdgeInStorage(source, target, type) {
     const sqlite = GraphService.db?.storage?.db;
     if (!sqlite) return false;
 
-    const variants   = getMailboxIdentityStorageVariants(target),
-        placeholders = variants.map(() => '?').join(', ');
+    const {variants, placeholders} = getStorageIdentityInClause(target);
 
     return (sqlite.prepare(`SELECT count(*) AS count FROM Edges WHERE source = ? AND target IN (${placeholders}) AND type = ?`)
         .get(source, ...variants, type)?.count ?? 0) > 0;
@@ -1716,6 +1754,19 @@ function getMailboxGraphEdgeTargets(source, type) {
     }
 
     return [...targets];
+}
+
+/**
+ * @summary Returns de-duplicated `SENT_BY` and `SENT_TO` edge targets for one message from cache plus SQLite.
+ * @param {String} messageId MESSAGE node id.
+ * @returns {{sentByTargets: String[], sentToTargets: String[]}}
+ * @private
+ */
+function getMessageRouteTargets(messageId) {
+    return {
+        sentByTargets: getMailboxGraphEdgeTargets(messageId, 'SENT_BY'),
+        sentToTargets: getMailboxGraphEdgeTargets(messageId, 'SENT_TO')
+    };
 }
 
 function hasMessageNodeInStorage(messageId) {
@@ -1906,9 +1957,8 @@ function getStorageDeliveryMutableState(messageId, recipient, {includeNull=false
     const sqlite = GraphService.db?.storage?.db;
     if (!sqlite) return {};
 
-    const variants   = recipientVariants || getMailboxIdentityStorageVariants(recipient),
-        placeholders = variants.map(() => '?').join(', '),
-        rows         = sqlite
+    const {variants, placeholders} = getStorageIdentityInClause(recipient, recipientVariants),
+        rows                       = sqlite
             .prepare(`SELECT json_extract(data, '$.properties.readAt') AS readAt, json_extract(data, '$.properties.archivedAt') AS archivedAt FROM Edges WHERE source = ? AND target IN (${placeholders}) AND type = 'DELIVERED_TO' ORDER BY id`)
             .all(messageId, ...variants);
     if (!rows.length) return {};
@@ -2102,7 +2152,7 @@ export function getWakeDeliverySeries({since = null, until = null} = {}) {
     const where = clauses.join(' AND '),
 
           // the message's own routing edge: the constant `AGENT:*` target would plan a walk of every broadcast
-          isBroadcast = "EXISTS (SELECT 1 FROM Edges s INDEXED BY idx_edges_source WHERE s.source = m.id AND s.type = 'SENT_TO' AND s.target = 'AGENT:*')",
+          isBroadcast = sourceEdgeExistsSql('s', 'SENT_TO', "= 'AGENT:*'", {sourceExpression: 'm.id', indexBySource: true}),
 
           rows = sqlite.prepare(`
               SELECT d.target                                                     AS recipient,
@@ -2205,6 +2255,75 @@ function deferUnreadableMessageWalCandidate(id, signature, reason) {
     if (!logged) {
         logger.warn(`[MailboxService] deferred unreadable message WAL candidate ${id}: ${reason}`);
     }
+}
+
+/**
+ * @summary Yields one macrotask turn so chunked SQLite/WAL loops do not block the event loop.
+ * @returns {Promise<void>}
+ * @private
+ */
+function yieldEventLoop() {
+    return new Promise(resolve => setImmediate(resolve));
+}
+
+/**
+ * @summary Returns true when the configured message WAL directory leaf is present.
+ * @returns {Boolean}
+ * @private
+ */
+function hasMessageWalDir() {
+    return getMissingMessageWalLeaves(aiConfig.messageWal, ['dir']).length === 0;
+}
+
+/**
+ * @summary Loads accepted WAL candidate records for `ids`, resolving WAL projection stats when `index` is absent.
+ * @param {String[]} ids Candidate message ids.
+ * @param {Object|null} [index=null] Pre-loaded stats/candidate object providing `segmentById` and `payloadSignatureBySegment`.
+ * @param {Object} [options]
+ * @param {Boolean} [options.bypassUnreadableBackoff=false] Bypass unreadable cooldown for explicit retries.
+ * @returns {Promise<{recordsById: Map<String,Object>, unreadableIds: Set<String>, deferredIds: Set<String>, index: Object|null}>}
+ * @private
+ */
+async function loadWalCandidateRecordsForIndex(ids, index = null, {bypassUnreadableBackoff = false} = {}) {
+    if (!ids.length) return {recordsById: new Map(), unreadableIds: new Set(), deferredIds: new Set(), index};
+
+    const resolvedIndex = index || await getMessageWalGraphProjectionStats({dir: aiConfig.messageWal.dir});
+    return {
+        ...await readMessageWalCandidateRecords({
+            ids,
+            segmentById              : resolvedIndex.segmentById,
+            payloadSignatureBySegment: resolvedIndex.payloadSignatureBySegment,
+            bypassUnreadableBackoff
+        }),
+        index: resolvedIndex
+    };
+}
+
+/**
+ * @summary Copies loaded WAL candidate records and unreadable/deferred sets into target collections.
+ * @param {Object} loaded Result of {@link loadWalCandidateRecordsForIndex}.
+ * @param {Object} [targets]
+ * @param {Map<String,Object>} [targets.recordsById] Destination record map.
+ * @param {Set<String>} [targets.unreadableIds] Destination unreadable id set.
+ * @param {Set<String>} [targets.deferredIds] Destination deferred id set.
+ * @param {Function|null} [targets.filter=null] Optional predicate selecting primary candidate ids.
+ * @param {Function|null} [targets.onExcludedUnreadable=null] Callback for unreadable ids excluded by `filter`.
+ * @returns {Number} Number of deferred ids transferred.
+ * @private
+ */
+function transferLoadedCandidateState(loaded, {recordsById, unreadableIds, deferredIds, filter = null, onExcludedUnreadable = null} = {}) {
+    let deferredCount = 0;
+
+    loaded.recordsById.forEach((record, id) => recordsById?.set(id, record));
+    loaded.unreadableIds.forEach(id => (!filter || filter(id)) ? unreadableIds?.add(id) : onExcludedUnreadable?.(id));
+    loaded.deferredIds.forEach(id => {
+        if (!filter || filter(id)) {
+            deferredIds?.add(id);
+            deferredCount++;
+        }
+    });
+
+    return deferredCount;
 }
 
 /**
@@ -2400,12 +2519,7 @@ export function readMessageWalSegmentLoadObservations() {
  * @returns {Promise<{recordsById: Map<String,Object>, unreadableIds: Set<String>, deferredIds: Set<String>}>}
  * @private
  */
-async function readMessageWalCandidateRecords({
-    ids,
-    segmentById,
-    payloadSignatureBySegment,
-    bypassUnreadableBackoff = false
-}) {
+async function readMessageWalCandidateRecords({ids, segmentById, payloadSignatureBySegment, bypassUnreadableBackoff = false}) {
     const recordsById   = new Map(),
         unreadableIds   = new Set(),
         deferredIds     = new Set(),
@@ -2535,14 +2649,9 @@ function ensureBroadcastCohortStamps() {
     broadcastCohortStampGate = (async () => {
         const sqlite  = GraphService.db?.storage?.db,
               started = Date.now(),
-              result  = {candidates: 0, stamped: 0, unreadable: 0, failed: 0, ms: 0},
-              finish  = () => {
-                  result.ms = Date.now() - started;
-                  if (result.candidates > 0) logger.info(`[MailboxService] broadcast cohort stamp gate: ${JSON.stringify(result)}`);
-                  return result
-              };
+              result  = {candidates: 0, stamped: 0, unreadable: 0, failed: 0, ms: 0};
 
-        if (!sqlite || getMissingMessageWalLeaves(aiConfig.messageWal, ['dir']).length > 0) return null;
+        if (!sqlite || !hasMessageWalDir()) return null;
 
         try {
             const ids = sqlite.prepare(`
@@ -2554,50 +2663,41 @@ function ensureBroadcastCohortStamps() {
             `).all().map(row => row.source);
 
             result.candidates = ids.length;
-            if (ids.length === 0) return finish();
 
-            const stats      = await getMessageWalGraphProjectionStats({dir: aiConfig.messageWal.dir}),
-                  cohortById = new Map(stats.broadcastCohortById);
+            if (ids.length > 0) {
+                const stats      = await getMessageWalGraphProjectionStats({dir: aiConfig.messageWal.dir}),
+                      cohortById = new Map(stats.broadcastCohortById);
 
-            hydrateMetadataMapFromCache(ids, cohortById, 'broadcastCohort');
+                hydrateMetadataMapFromCache(ids, cohortById, 'broadcastCohort');
 
-            const unresolved = ids.filter(id => !cohortById.has(id));
-
-            if (unresolved.length > 0) {
-                const loaded = await readMessageWalCandidateRecords({
-                    ids                      : unresolved,
-                    segmentById              : stats.segmentById,
-                    payloadSignatureBySegment: stats.payloadSignatureBySegment,
-                    bypassUnreadableBackoff  : true
-                });
+                const loaded = await loadWalCandidateRecordsForIndex(ids.filter(id => !cohortById.has(id)), stats, {bypassUnreadableBackoff: true});
 
                 loaded.recordsById.forEach((record, id) => {
                     const cohort = getMessageWalBroadcastCohort(record);
-
                     if (cohort) cohortById.set(id, cohort);
                 });
-            }
 
-            for (let index = 0; index < ids.length; index += MESSAGE_GRAPH_COHORT_STAMP_LIMIT) {
-                for (const id of ids.slice(index, index + MESSAGE_GRAPH_COHORT_STAMP_LIMIT)) {
-                    const cohort = cohortById.get(id);
-
-                    if (!cohort) {
-                        result.unreadable++;
-                    } else if (stampBroadcastCohortEdge(id, cohort)) {
-                        result.stamped++;
-                    } else {
-                        result.failed++;
+                for (let index = 0; index < ids.length; index += MESSAGE_GRAPH_COHORT_STAMP_LIMIT) {
+                    for (const id of ids.slice(index, index + MESSAGE_GRAPH_COHORT_STAMP_LIMIT)) {
+                        const cohort = cohortById.get(id);
+                        if (!cohort) {
+                            result.unreadable++;
+                        } else if (stampBroadcastCohortEdge(id, cohort)) {
+                            result.stamped++;
+                        } else {
+                            result.failed++;
+                        }
                     }
+                    await yieldEventLoop();
                 }
-
-                await new Promise(resolve => setImmediate(resolve));
             }
         } catch (error) {
             logger.warn(`[MailboxService] broadcast cohort stamp gate failed: ${error.message}`);
         }
 
-        return finish()
+        result.ms = Date.now() - started;
+        if (result.candidates > 0) logger.info(`[MailboxService] broadcast cohort stamp gate: ${JSON.stringify(result)}`);
+        return result
     })();
 
     return broadcastCohortStampGate;
@@ -2624,26 +2724,24 @@ function ensureBroadcastCohortStamps() {
  * @private
  */
 async function classifyMailboxGraphProjectionCandidates() {
-    const sqlite = GraphService.db?.storage?.db;
-    const stats  = await getMessageWalGraphProjectionStats({dir: aiConfig.messageWal.dir});
-    const {
-        projectedCount,
-        projectedIds,
-        segmentById,
-        markerConflicts,
-        payloadSignatureBySegment
-    } = stats;
-    const mailboxRoutingById  = new Map(stats.mailboxRoutingById),
-        broadcastCohortById   = new Map(stats.broadcastCohortById),
-        reasonsById           = new Map(),
-        enrichedRecordsById   = new Map(),
-        unreadableIds         = new Set(),
-        deferredUnreadableIds = new Set(),
-        broadcastCohortStamps = [],
-        compatibility         = createWalProjectionCompatibilityStats({
+    const sqlite                                                                                = GraphService.db?.storage?.db,
+        stats                                                                                   = await getMessageWalGraphProjectionStats({dir: aiConfig.messageWal.dir}),
+        {projectedCount, projectedIds, segmentById, markerConflicts, payloadSignatureBySegment} = stats,
+        mailboxRoutingById                                                                      = new Map(stats.mailboxRoutingById),
+        broadcastCohortById                                                                     = new Map(stats.broadcastCohortById),
+        reasonsById                                                                             = new Map(),
+        enrichedRecordsById                                                                     = new Map(),
+        unreadableIds                                                                           = new Set(),
+        deferredUnreadableIds                                                                   = new Set(),
+        broadcastCohortStamps                                                                   = [],
+        compatibility                                                                           = createWalProjectionCompatibilityStats({
             mailboxRoutingConflicts : markerConflicts.mailboxRoutingIds.size,
             broadcastCohortConflicts: markerConflicts.broadcastCohortIds.size
-        });
+        }),
+        result                = {
+            reasonsById, mailboxRoutingById, enrichedRecordsById, unreadableIds, deferredUnreadableIds,
+            segmentById, payloadSignatureBySegment, broadcastCohortStamps, compatibility
+        };
 
     for (const id of unreadableMessageWalCandidateStateById.keys()) {
         if (!projectedIds.has(id)) unreadableMessageWalCandidateStateById.delete(id);
@@ -2657,23 +2755,11 @@ async function classifyMailboxGraphProjectionCandidates() {
     compatibility.cached += hydrateMetadataMapFromCache(projectedIds, mailboxRoutingById, 'mailboxRouting')
         + hydrateMetadataMapFromCache(projectedIds, broadcastCohortById, 'broadcastCohort');
 
-    const result = () => ({
-        reasonsById,
-        mailboxRoutingById,
-        enrichedRecordsById,
-        unreadableIds,
-        deferredUnreadableIds,
-        segmentById,
-        payloadSignatureBySegment,
-        broadcastCohortStamps,
-        compatibility
-    });
-
-    if (projectedCount === 0) return result();
+    if (projectedCount === 0) return result;
 
     if (!sqlite) {
         for (const id of projectedIds) addReason(id, 'graph-storage-unavailable');
-        return result()
+        return result
     }
 
     const orderedProjectedIds    = [...projectedIds],
@@ -2683,7 +2769,7 @@ async function classifyMailboxGraphProjectionCandidates() {
 
     for (let index = 0; index < orderedProjectedIds.length; index += SQLITE_IN_CLAUSE_BATCH_SIZE) {
         const chunk      = orderedProjectedIds.slice(index, index + SQLITE_IN_CLAUSE_BATCH_SIZE),
-            placeholders = chunk.map(() => '?').join(', ');
+            placeholders = sqlPlaceholders(chunk.length);
 
         for (const row of sqlite.prepare(`
             SELECT id
@@ -2711,7 +2797,7 @@ async function classifyMailboxGraphProjectionCandidates() {
         }
 
         // One chunk per loop turn: the whole log in one turn held the loop for 0.4 s on the live store.
-        await new Promise(resolve => setImmediate(resolve));
+        await yieldEventLoop();
     }
 
     const unstampedBroadcastIds = [];
@@ -2733,26 +2819,23 @@ async function classifyMailboxGraphProjectionCandidates() {
         metadataIds = new Set([
             ...[...reasonsById.keys()].filter(id => !mailboxRoutingById.has(id)),
             ...zeroDeliveryBroadcastIds.filter(id => !broadcastCohortById.has(id) || !mailboxRoutingById.has(id))
-        ]);
-    const stampOnlyIds = new Set(stampIds.filter(id => !broadcastCohortById.has(id) && !metadataIds.has(id)));
+        ]),
+        stampOnlyIds = new Set(stampIds.filter(id => !broadcastCohortById.has(id) && !metadataIds.has(id))),
+        idsToLoad    = [...metadataIds, ...stampOnlyIds];
 
     compatibility.cohortStampCandidates = unstampedBroadcastIds.length;
 
-    if (metadataIds.size > 0 || stampOnlyIds.size > 0) {
-        const loaded = await readMessageWalCandidateRecords({
-            ids: [...metadataIds, ...stampOnlyIds],
-            segmentById,
-            payloadSignatureBySegment
-        });
+    if (idsToLoad.length > 0) {
+        const loaded = await loadWalCandidateRecordsForIndex(idsToLoad, stats);
 
-        loaded.recordsById.forEach((record, id) => enrichedRecordsById.set(id, record));
         // A stamp-only id is no repair candidate: an unreadable record settles it for this process
         // (the edge keeps today's legacy reading), a deferred one is retried on a later pass.
-        loaded.unreadableIds.forEach(id => metadataIds.has(id) ? unreadableIds.add(id) : broadcastCohortStampUnreadableIds.add(id));
-        loaded.deferredIds.forEach(id => metadataIds.has(id) && deferredUnreadableIds.add(id));
-        compatibility.unreadableDeferred += [...loaded.deferredIds].filter(id => metadataIds.has(id)).length;
+        compatibility.unreadableDeferred += transferLoadedCandidateState(loaded, {
+            recordsById: enrichedRecordsById, unreadableIds, deferredIds: deferredUnreadableIds,
+            filter     : id => metadataIds.has(id), onExcludedUnreadable: id => broadcastCohortStampUnreadableIds.add(id)
+        });
 
-        for (const id of [...metadataIds, ...stampOnlyIds]) {
+        for (const id of idsToLoad) {
             const record = loaded.recordsById.get(id);
 
             if (!record) {
@@ -2798,11 +2881,8 @@ async function classifyMailboxGraphProjectionCandidates() {
         const cohort = broadcastCohortById.get(id);
 
         if (cohort?.disposition === 'known') {
-            if (cohort.intendedRecipientCount > 0) {
-                addReason(id, 'missing-delivery-cohort');
-            } else {
-                compatibility.knownZero++;
-            }
+            if (cohort.intendedRecipientCount > 0) addReason(id, 'missing-delivery-cohort');
+            else compatibility.knownZero++;
         } else if (cohort?.disposition === 'legacy-unknown') {
             compatibility.legacyUnknown++;
         } else {
@@ -2812,20 +2892,16 @@ async function classifyMailboxGraphProjectionCandidates() {
 
     for (const id of stampIds) {
         const cohort = broadcastCohortById.get(id);
-
         if (cohort) broadcastCohortStamps.push([id, cohort]);
     }
 
     for (const id of enrichedRecordsById.keys()) {
-        if (
-            !reasonsById.has(id) ||
-            mailboxRoutingById.get(id)?.disposition === 'legacy-unknown'
-        ) {
+        if (!reasonsById.has(id) || mailboxRoutingById.get(id)?.disposition === 'legacy-unknown') {
             messageWalCandidateRecordCacheById.delete(id);
         }
     }
 
-    return result()
+    return result
 }
 
 /**
@@ -2834,19 +2910,9 @@ async function classifyMailboxGraphProjectionCandidates() {
  * @returns {Promise<Object>}
  * @private
  */
-async function getMailboxGraphProjectionRepairCandidates() {
-    if (graphProjectionCandidateScanPromise) return graphProjectionCandidateScanPromise;
-
-    const pending = classifyMailboxGraphProjectionCandidates();
-    graphProjectionCandidateScanPromise = pending;
-
-    try {
-        return await pending
-    } finally {
-        if (graphProjectionCandidateScanPromise === pending) {
-            graphProjectionCandidateScanPromise = null;
-        }
-    }
+function getMailboxGraphProjectionRepairCandidates() {
+    return graphProjectionRepairPromiseById.get(CANDIDATE_SCAN_IN_FLIGHT_KEY)
+        || trackInFlightPromise(graphProjectionRepairPromiseById, CANDIDATE_SCAN_IN_FLIGHT_KEY, classifyMailboxGraphProjectionCandidates());
 }
 
 /**
@@ -3070,24 +3136,26 @@ function hasBroadcastDeliveryEdges(messageId, sourceEdges) {
 }
 
 /**
- * @summary Reads one message's route from its source-edge snapshot.
+ * @summary Reads one message's route and thread membership from its source-edge snapshot.
  * @param {Object[]} sourceEdges
- * @returns {{sentBy: String|null, sentTo: String|null, routes: String[]}} `routes` lists every
- * `SENT_TO` target in edge order, and `sentTo` is the last one.
+ * @returns {{sentBy: String|null, sentTo: String|null, routes: String[], partOfThread: String|null}}
+ * `routes` lists every `SENT_TO` target in edge order, and `sentTo` is the last one.
  * @private
  */
 function getMessageRouteFacts(sourceEdges) {
     const routes = [];
-    let   sentBy = null;
+    let   sentBy = null,
+          partOfThread = null;
 
     for (const edge of sourceEdges) {
         const type = getRecordField(edge, 'type');
 
-        if (type === 'SENT_TO') routes.push(getRecordField(edge, 'target'));
-        if (type === 'SENT_BY') sentBy = getRecordField(edge, 'target');
+        if (type === 'SENT_TO')        routes.push(getRecordField(edge, 'target'));
+        if (type === 'SENT_BY')        sentBy       = getRecordField(edge, 'target');
+        if (type === 'PART_OF_THREAD') partOfThread = getRecordField(edge, 'target');
     }
 
-    return {sentBy, sentTo: routes.at(-1) ?? null, routes}
+    return {sentBy, sentTo: routes.at(-1) ?? null, routes, partOfThread}
 }
 
 
@@ -3565,40 +3633,17 @@ class MailboxService extends Base {
      * @returns {Promise<Object>}
      */
     async addMessage(args = {}, {deferProjection = false, messageId: plannedMessageId = null, serverSessionId = null} = {}) {
-        const {
-            to: rawTo,
-            subject,
-            body,
-            originSessionId,
-            relatedSessions = [],
-            relatedTickets = [],
-            inReplyTo,
-            priority      : rawPriority = null,
-            partOfThread,
-            taggedConcepts: rawTaggedConcepts = [],
-            wakeSuppressed: rawWakeSuppressed = null,
-            task          : rawTask,
-            requestPublish: rawRequestPublish,
-            wakeAt,
-            wakeEarly,
-            writerKey,
-            writerTurn
+        let {
+            to, subject, body, originSessionId, relatedSessions = [], relatedTickets = [], inReplyTo,
+            priority = null, partOfThread, taggedConcepts = [], wakeSuppressed = null, task,
+            requestPublish: rawRequestPublish, wakeAt, wakeEarly, writerKey, writerTurn
         } = args || {};
-        let to             = rawTo,
-            priority       = rawPriority,
-            taggedConcepts = Array.isArray(rawTaggedConcepts) ? [...rawTaggedConcepts] : [],
-            wakeSuppressed = rawWakeSuppressed,
-            task           = rawTask;
+        taggedConcepts = Array.isArray(taggedConcepts) ? [...taggedConcepts] : [];
 
         const isRequestPublish = rawRequestPublish !== undefined
             || (isPlainObject(task) && (
-                task.requestPublish !== undefined
-                || task.category === 'requestPublish'
-                || task.channel !== undefined
-                || task.format !== undefined
-                || task.hypothesis !== undefined
-                || task.account !== undefined
-                || task.scheduledFor !== undefined
+                task.category === 'requestPublish'
+                || REQUEST_PUBLISH_FLAT_TASK_KEYS.some(key => task[key] !== undefined)
             ))
             || taggedConcepts.some(concept =>
                 typeof concept === 'string' && ['requestpublish', 'request-publish'].includes(concept.trim().toLowerCase())
@@ -3614,7 +3659,7 @@ class MailboxService extends Base {
         const sentBy         = requireBoundMailboxIdentity('send message');
         // Canonical normalized isolation key for the user_id column. These message nodes/edges are
         // sharedEntity (RLS-moot), but keep the column single-form; `from: sentBy` stays the @-form label.
-        const senderUserId   = normalizeUserId(sentBy);
+        const senderUserId = normalizeUserId(sentBy);
 
         // The server-stamped principal class — resolved from the sender's identity node, never from
         // caller input, so the operator-steering delivery class cannot be forged through compose.
@@ -3628,11 +3673,8 @@ class MailboxService extends Base {
               // collapse into one boolean. `null` is the silence the gate fires on.
               wakeSuppressedBySender = wakeSuppressed === null || wakeSuppressed === undefined ? null : wakeSuppressed;
 
-        if (isRequestPublish && senderPrincipalClass !== 'agent') {
-            throw refuseRequestPublish(
-                'refused: sender',
-                `requestPublish sender '${sentBy}' has principal class '${senderPrincipalClass}'; only an 'agent' principal may submit a publication request.`
-            );
+        if (isRequestPublish) {
+            assertPublish(senderPrincipalClass === 'agent', 'refused: sender', `requestPublish sender '${sentBy}' has principal class '${senderPrincipalClass}'; only an 'agent' principal may submit a publication request.`);
         }
 
         priority       = priority       ?? (operatorSteering ? 'high' : 'normal');
@@ -3685,8 +3727,8 @@ class MailboxService extends Base {
             throw new Error("Cannot send a 'high' priority AGENT:* broadcast without saying what should happen to the wake: broadcasts are quiet by default, so 'high' alone claims urgency nothing wakes for. Set wakeSuppressed: false to interrupt the fleet, wakeSuppressed: true for a durable-high broadcast nobody is woken for, or use priority: 'normal'.");
         }
 
-        if (isRequestPublish && !isNonEmptyString(to)) {
-            throw refuseRequestPublish('refused: recipient', 'requestPublish requires a non-empty recipient targeting the Fleet operator AgentIdentity.');
+        if (isRequestPublish) {
+            assertPublish(isNonEmptyString(to), 'refused: recipient', 'requestPublish requires a non-empty recipient targeting the Fleet operator AgentIdentity.');
         }
 
         // Canonicalize addressing to match the seeded AgentIdentity graph-node IDs. Upstream tool-
@@ -3710,65 +3752,31 @@ class MailboxService extends Base {
                 onFormerAlias   : alias => {resolvedRecipientAlias = alias;}
             });
         } catch (err) {
-            if (isRequestPublish) {
-                throw refuseRequestPublish('refused: recipient', err.message);
-            }
+            if (isRequestPublish) throw refuseRequestPublish('refused: recipient', err.message);
             throw err;
         }
 
-        const messageId = plannedMessageId ?? `MESSAGE:${crypto.randomUUID()}`;
-        const timestamp = new Date(nowMs).toISOString();
-
+        const messageId     = plannedMessageId ?? `MESSAGE:${crypto.randomUUID()}`;
+        const timestamp     = new Date(nowMs).toISOString();
         const isRoleOrHuman = to.startsWith('role:') || to.startsWith('human:');
-
-        let validatedPublishPayload = null,
-            initialRevision         = null,
-            initialPublication      = null;
+        let   publishBundle = null;
 
         if (isRequestPublish) {
-            if (to === 'AGENT:*' || isRoleOrHuman || !to.startsWith('@')) {
-                throw refuseRequestPublish(
-                    'refused: recipient',
-                    `requestPublish recipient '${to}' must be the Fleet's registered human operator AgentIdentity, never a broadcast or role target.`
-                );
-            }
+            assertPublish(to !== 'AGENT:*' && !isRoleOrHuman && to.startsWith('@'), 'refused: recipient', `requestPublish recipient '${to}' must be the Fleet's registered human operator AgentIdentity, never a broadcast or role target.`);
+            assertPublish(isHumanOperatorIdentity(db, to), 'refused: recipient', `requestPublish recipient '${to}' is not the Fleet's registered human operator AgentIdentity.`);
 
-            if (!isHumanOperatorIdentity(db, to)) {
-                throw refuseRequestPublish(
-                    'refused: recipient',
-                    `requestPublish recipient '${to}' is not the Fleet's registered human operator AgentIdentity.`
-                );
-            }
-
-            if (task === undefined) {
-                task = {state: 'Submitted'};
-            }
-            if (!isPlainObject(task)) {
-                throw refuseRequestPublish('refused: task', 'requestPublish requires a Task object envelope.');
-            }
-
-            const taskState = task.state ?? 'Submitted';
-            if (taskState !== 'Submitted') {
-                throw refuseRequestPublish(
-                    'refused: state',
-                    `requestPublish admission requires task.state 'Submitted' (received ${JSON.stringify(task.state)}).`
-                );
-            }
+            if (task === undefined) task = {state: 'Submitted'};
+            assertPublish(isPlainObject(task), 'refused: task', 'requestPublish requires a Task object envelope.');
+            assertPublish((task.state ?? 'Submitted') === 'Submitted', 'refused: state', `requestPublish admission requires task.state 'Submitted' (received ${JSON.stringify(task.state)}).`);
 
             let candidatePayload = rawRequestPublish;
             if (candidatePayload !== undefined || task.requestPublish !== undefined) {
                 assertAllowedPublishKeys(task, TASK_ENVELOPE_ALLOWED_FIELD_SET, 'requestPublish Task envelope');
-                if (candidatePayload === undefined) {
-                    candidatePayload = task.requestPublish;
-                }
+                candidatePayload ??= task.requestPublish;
             } else {
-                const flatCandidate = {};
-                for (const [key, value] of Object.entries(task)) {
-                    if (!['id', 'state', 'assignee', 'expiresAt', 'fallback', 'category'].includes(key)) {
-                        flatCandidate[key] = value;
-                    }
-                }
-                candidatePayload = flatCandidate;
+                candidatePayload = Object.fromEntries(
+                    Object.entries(task).filter(([key]) => !TASK_ENVELOPE_ALLOWED_FIELD_SET.has(key) && key !== 'category')
+                );
             }
 
             const validated = validateAndNormalizeRequestPublishPayload(candidatePayload, {requireHypothesis: true});
@@ -3785,10 +3793,9 @@ class MailboxService extends Base {
                 })
                 : null;
 
-            const {revisionDigest, attestation: _rawAttestation, ...publishFields} = validated;
-            validatedPublishPayload = publishFields;
-            initialRevision    = buildPublishRevisionRecord({revisionNumber: 1, revisionDigest, timestamp, createdBy: sentBy, publishFields, attestation: verifiedAttestation});
-            initialPublication = buildQueuedPublication({textAsRequested: publishFields.text, revisionNumber: 1, revisionDigest});
+            publishBundle = assemblePublishRevisionBundle(validated, {
+                revisionNumber: 1, timestamp, createdBy: sentBy, attestation: verifiedAttestation
+            });
 
             const sanitizedTask = {state: 'Submitted'};
             for (const key of ['id', 'expiresAt', 'fallback']) {
@@ -3796,8 +3803,8 @@ class MailboxService extends Base {
             }
             task = sanitizedTask;
 
-            if (!isNonEmptyString(subject)) subject = `[requestPublish · ${publishFields.channel}/${publishFields.format}] ${publishFields.account}`;
-            if (!isNonEmptyString(body)) body = publishFields.text;
+            if (!isNonEmptyString(subject)) subject = `[requestPublish · ${publishBundle.publishFields.channel}/${publishBundle.publishFields.format}] ${publishBundle.publishFields.account}`;
+            if (!isNonEmptyString(body)) body = publishBundle.publishFields.text;
         }
 
         // Reply permission gate: strict-isolation mode only.
@@ -3819,20 +3826,19 @@ class MailboxService extends Base {
         // `CAN_READ_SESSIONS_OF`) is NOT affected by this setting — reading someone's
         // inbox is categorically different from sending them a message; asymmetric treatment
         // is intentional.
-        const strictReplyPolicy = aiConfig.mailbox.defaultReplyPolicy === 'blocked';
+        const strictReplyPolicy = aiConfig.mailbox.defaultReplyPolicy === 'blocked',
+              isDirectPeer      = !isRoleOrHuman && to !== 'AGENT:*' && !sameMailboxIdentity(to, sentBy);
 
         // @summary Defensive guard enforcing the "Block Wins" negative-intent primitive.
         // Fires in BOTH reply-policy modes ('open' and 'blocked').
         // Explicit blocks override both the 'open' default-allow AND the 'blocked'-mode
         // reachable-counterparty trust-lift. Re-granting CAN_REPLY_TO does not silently
         // re-enable reach. To restore reach, the recipient must revoke the BLOCKED_BY edge.
-        if (!isRoleOrHuman && to !== 'AGENT:*' && !sameMailboxIdentity(to, sentBy)) {
-            if (PermissionService.hasPermission(sentBy, to, 'BLOCKED_BY')) {
-                throw new Error(`Unauthorized: ${to} has blocked messages from ${sentBy}.`);
-            }
+        if (isDirectPeer && PermissionService.hasPermission(sentBy, to, 'BLOCKED_BY')) {
+            throw new Error(`Unauthorized: ${to} has blocked messages from ${sentBy}.`);
         }
 
-        if (strictReplyPolicy && !isRequestPublish && senderPrincipalClass !== 'system' && !isRoleOrHuman && to !== 'AGENT:*' && !sameMailboxIdentity(to, sentBy)) {
+        if (strictReplyPolicy && !isRequestPublish && senderPrincipalClass !== 'system' && isDirectPeer) {
             let canReply = PermissionService.hasPermission(sentBy, to, 'CAN_REPLY_TO');
 
             // Reachable Counterparty trust lift: if `to` ever sent a message that reached the
@@ -3899,9 +3905,7 @@ class MailboxService extends Base {
             }
         }
 
-        if (task?.state && !MailboxService.VALID_TASK_STATES.includes(task.state)) {
-            throw new Error(`Invalid task state: ${task.state}. Must be one of: ${MailboxService.VALID_TASK_STATES.join(', ')}`);
-        }
+        if (task?.state) assertValidTaskState(task.state, `Invalid task state: ${task.state}`);
 
         // The sender's stated plan if the Task expires unanswered: text a reader is shown, never a step anything runs.
         if (task?.fallback !== undefined && (typeof task.fallback !== 'string' || !task.fallback.trim() || task.fallback.length > MailboxService.MAX_TASK_FALLBACK_LENGTH)) {
@@ -3974,27 +3978,17 @@ class MailboxService extends Base {
                 }
             }
         }
-        if (isRequestPublish) {
-            messageProperties.requestPublish = validatedPublishPayload;
-            messageProperties.revision       = initialRevision;
-            messageProperties.revisions      = [initialRevision];
-            messageProperties.publication    = initialPublication;
-
-            if (isPlainObject(messageProperties.task)) {
-                messageProperties.task.requestPublish = validatedPublishPayload;
-                messageProperties.task.revision       = toTaskRevisionSummary(initialRevision);
-                messageProperties.task.publication    = initialPublication;
-            }
+        if (publishBundle) {
+            Object.assign(messageProperties, publishBundle.nodeFields);
+            if (isPlainObject(messageProperties.task)) Object.assign(messageProperties.task, publishBundle.taskFields);
         }
         if (relatedTickets.length > 0) {
             messageProperties.relatedTickets = [...new Set(relatedTickets)].sort();
         }
 
-        const missingMemoryLeaves  = getMissingMemoryWalLeaves(aiConfig.memoryWal, ['dir']);
-        const missingMessageLeaves = getMissingMessageWalLeaves(aiConfig.messageWal, ['dir']);
-        const missingLeaves        = [
-            ...missingMemoryLeaves.map(leaf => `memoryWal.${leaf}`),
-            ...missingMessageLeaves.map(leaf => `messageWal.${leaf}`)
+        const missingLeaves = [
+            ...getMissingMemoryWalLeaves(aiConfig.memoryWal, ['dir']).map(leaf => `memoryWal.${leaf}`),
+            ...getMissingMessageWalLeaves(aiConfig.messageWal, ['dir']).map(leaf => `messageWal.${leaf}`)
         ];
         if (missingLeaves.length > 0) {
             throw new Error(`message WAL config leaves missing: ${missingLeaves.join(', ')} — sync the memoryWal/messageWal blocks from config.template.mjs into the local config.mjs (node ai/scripts/setup/initServerConfigs.mjs --migrate-config) and restart memory-core.`);
@@ -4002,17 +3996,8 @@ class MailboxService extends Base {
 
         const defectNote = inspectDefectNoteCapture({subject, to, taggedConcepts});
         const walRecord  = buildMessageWalRecord({
-            messageId,
-            messageProperties,
-            originSessionId,
-            preNormalizeTo,
-            postNormalizeTo,
-            relatedSessions,
-            relatedTickets,
-            sentBy,
-            senderUserId,
-            timestamp,
-            to
+            messageId, messageProperties, originSessionId, preNormalizeTo, postNormalizeTo,
+            relatedSessions, relatedTickets, sentBy, senderUserId, timestamp, to
         });
 
         await appendWalMessage(walRecord, {
@@ -4045,10 +4030,10 @@ class MailboxService extends Base {
             status    : 'sent',
             visibility: MESSAGE_SEND_VISIBILITY,
             ...(projectionStatus === 'pending' ? {projectionStatus} : {}),
-            ...(isRequestPublish ? {
-                revisionDigest: initialRevision.revisionDigest,
-                revision      : initialRevision,
-                publication   : initialPublication
+            ...(publishBundle ? {
+                revisionDigest: publishBundle.revisionDigest,
+                revision      : publishBundle.revision,
+                publication   : publishBundle.publication
             } : {}),
             ...(defectNote ? {defectNote} : {}),
             ...(resolvedRecipientAlias ? {resolvedRecipientAlias} : {})
@@ -4219,14 +4204,8 @@ class MailboxService extends Base {
         // Optional semantic edges are never issue-flagged by the repair scan, so surgical-repair
         // passes skip them wholesale: only full projection (accept / pending-drain) links them.
         if (!onlyIssues) {
-            if (optionalEdges.originSessionId) {
-                linkOptionalMailboxEdge(messageId, optionalEdges.originSessionId, 'ORIGINATES_IN', 1.0, edgeProperties);
-            }
-            if (optionalEdges.inReplyTo) {
-                linkOptionalMailboxEdge(messageId, optionalEdges.inReplyTo, 'IN_REPLY_TO', 1.0, edgeProperties);
-            }
-            if (optionalEdges.partOfThread) {
-                linkOptionalMailboxEdge(messageId, optionalEdges.partOfThread, 'PART_OF_THREAD', 1.0, edgeProperties);
+            for (const [field, edgeType] of [['originSessionId', 'ORIGINATES_IN'], ['inReplyTo', 'IN_REPLY_TO'], ['partOfThread', 'PART_OF_THREAD']]) {
+                if (optionalEdges[field]) linkOptionalMailboxEdge(messageId, optionalEdges[field], edgeType, 1.0, edgeProperties);
             }
 
             for (const s of getMessageWalArray(optionalEdges.relatedSessions)) {
@@ -4342,15 +4321,12 @@ class MailboxService extends Base {
             compatibility                   : createWalProjectionCompatibilityStats()
         };
 
-        if (getMissingMessageWalLeaves(aiConfig.messageWal, ['dir']).length > 0) {
-            return summary;
-        }
+        if (!hasMessageWalDir()) return summary;
 
-        const idFilter   = Array.isArray(ids) ? new Set(ids) : null,
-            boundedLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : MESSAGE_GRAPH_REPAIR_LIMIT;
-
-        const candidateState = idFilter ? null : await getMailboxGraphProjectionRepairCandidates(),
-            repairIds        = idFilter || new Set(candidateState.reasonsById.keys());
+        const idFilter     = Array.isArray(ids) ? new Set(ids) : null,
+            boundedLimit   = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : MESSAGE_GRAPH_REPAIR_LIMIT,
+            candidateState = idFilter ? null : await getMailboxGraphProjectionRepairCandidates(),
+            repairIds      = idFilter || new Set(candidateState.reasonsById.keys());
 
         summary.candidateCount = repairIds.size;
 
@@ -4388,51 +4364,32 @@ class MailboxService extends Base {
         let selectedIds;
 
         if (idFilter) {
-            selectedIds = [...repairIds].slice(0, boundedLimit);
+            selectedIds                    = [...repairIds].slice(0, boundedLimit);
             summary.matchedCandidateCount  = selectedIds.length;
             summary.deferredCandidateCount = Math.max(0, repairIds.size - selectedIds.length);
         } else {
-            const knownIds = [...repairIds].filter(id => candidateState.mailboxRoutingById.get(id)?.disposition === 'known');
-            const now      = Date.now(),
+            const knownIds  = [...repairIds].filter(id => candidateState.mailboxRoutingById.get(id)?.disposition === 'known'),
+                now         = Date.now(),
                 matchingIds = knownIds.filter(id => {
                     const failure = graphProjectionRepairFailureById.get(id);
                     return !failure || failure.retryAfter <= now
                 });
 
-            summary.matchedCandidateCount         = knownIds.length;
-            summary.deferredFailedCandidateCount  = knownIds.length - matchingIds.length;
-            summary.deferredCandidateCount        = summary.deferredFailedCandidateCount +
-                Math.max(0, matchingIds.length - boundedLimit);
-            summary.quarantinedCandidateCount = [...repairIds].filter(id => {
-                return candidateState.mailboxRoutingById.get(id)?.disposition !== 'known'
-            }).length;
+            summary.matchedCandidateCount        = knownIds.length;
+            summary.deferredFailedCandidateCount = knownIds.length - matchingIds.length;
+            summary.deferredCandidateCount       = summary.deferredFailedCandidateCount + Math.max(0, matchingIds.length - boundedLimit);
+            summary.quarantinedCandidateCount    = repairIds.size - knownIds.length;
 
             if (matchingIds.length === 0) {
                 graphProjectionRepairCursor = 0;
                 selectedIds = [];
             } else {
-                const start   = graphProjectionRepairCursor % matchingIds.length;
-                const rotated = [
-                    ...matchingIds.slice(start),
-                    ...matchingIds.slice(0, start)
-                ];
-
-                selectedIds = rotated.slice(0, boundedLimit);
+                const start = graphProjectionRepairCursor % matchingIds.length;
+                selectedIds         = [...matchingIds.slice(start), ...matchingIds.slice(0, start)].slice(0, boundedLimit);
                 summary.cursorStart = start;
                 summary.cursorNext  = (start + selectedIds.length) % matchingIds.length;
                 graphProjectionRepairCursor = summary.cursorNext;
             }
-        }
-
-        const recordUnreadableCounts = () => {
-            if (!candidateState) return;
-            summary.unreadableCandidateCount         = candidateState.unreadableIds.size;
-            summary.deferredUnreadableCandidateCount = candidateState.deferredUnreadableIds.size;
-        };
-
-        if (selectedIds.length === 0) {
-            recordUnreadableCounts();
-            return summary
         }
 
         const recordById = new Map(),
@@ -4452,22 +4409,16 @@ class MailboxService extends Base {
         }
 
         if (missingIds.length > 0) {
-            const index  = candidateState || await getMessageWalGraphProjectionStats({dir: aiConfig.messageWal.dir}),
-                  loaded = await readMessageWalCandidateRecords({
-                      ids                      : missingIds,
-                      segmentById              : index.segmentById,
-                      payloadSignatureBySegment: index.payloadSignatureBySegment,
-                      bypassUnreadableBackoff  : !candidateState
-                  });
-
-            loaded.recordsById.forEach((record, id) => recordById.set(id, record));
-            if (candidateState) {
-                loaded.unreadableIds.forEach(id => candidateState.unreadableIds.add(id));
-                loaded.deferredIds.forEach(id => candidateState.deferredUnreadableIds.add(id));
-            }
+            const loaded = await loadWalCandidateRecordsForIndex(missingIds, candidateState, {bypassUnreadableBackoff: !candidateState});
+            transferLoadedCandidateState(loaded, {recordsById: recordById, unreadableIds: candidateState?.unreadableIds, deferredIds: candidateState?.deferredUnreadableIds});
         }
 
-        recordUnreadableCounts();
+        if (candidateState) {
+            summary.unreadableCandidateCount         = candidateState.unreadableIds.size;
+            summary.deferredUnreadableCandidateCount = candidateState.deferredUnreadableIds.size;
+        }
+
+        if (selectedIds.length === 0) return summary;
 
         const selectedRecords = selectedIds
             .map(id => recordById.get(id))
@@ -4477,7 +4428,7 @@ class MailboxService extends Base {
         for (const [index, record] of selectedRecords.entries()) {
             // One candidate per loop turn, or a drain's intact candidates hold the loop to the end.
             // The first registers at once, so a concurrent caller for the same id still coalesces.
-            if (index > 0) await new Promise(resolve => setImmediate(resolve));
+            if (index > 0) await yieldEventLoop();
 
             let pending   = graphProjectionRepairPromiseById.get(record.id),
                 coalesced = Boolean(pending);
@@ -4605,13 +4556,14 @@ class MailboxService extends Base {
 
         const
             rawTarget               = normalizeMailboxIdentityForComparison(to || me),
+            rawFromIdentity         = normalizeMailboxIdentityForComparison(fromIdentity),
             aliasDb                 = GraphService.db?.storage?.db,
             formerLogins            = Boolean(to || fromIdentity),
             identityNodes           = formerLogins && typeof aliasDb?.prepare === 'function' ? readAgentIdentityNodes(aliasDb) : null,
-            toAlias                 = to && formerLogins ? resolveGraphFormerLoginAlias(aliasDb, rawTarget, {nodes: identityNodes}) : null,
+            resolveAlias            = (raw, normalized) => raw && formerLogins ? resolveGraphFormerLoginAlias(aliasDb, normalized, {nodes: identityNodes}) : null,
+            toAlias                 = resolveAlias(to, rawTarget),
+            fromIdentityAlias       = resolveAlias(fromIdentity, rawFromIdentity),
             target                  = toAlias?.id ?? rawTarget,
-            rawFromIdentity         = normalizeMailboxIdentityForComparison(fromIdentity),
-            fromIdentityAlias       = fromIdentity && formerLogins ? resolveGraphFormerLoginAlias(aliasDb, rawFromIdentity, {nodes: identityNodes}) : null,
             normalizedFromIdentity  = fromIdentityAlias?.id ?? rawFromIdentity,
             resolvedIdentityAliases = {
                 ...(toAlias ? {to: toAlias} : {}),
@@ -4691,10 +4643,10 @@ class MailboxService extends Base {
             viewSql  = taskView ? `${matchesSql}, tasks AS (
                 SELECT m.messageId, m.sentAt, m.readAt, json_extract(n.data, '$.properties.task') AS task,
                        json_extract(n.data, '$.properties.task.expiredAt') AS expiredAt,
-                       CASE COALESCE(json_extract(n.data, '$.properties.priority'), 'normal') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END AS priorityRank
+                       ${priorityRankSql('n')} AS priorityRank
                 FROM matches m CROSS JOIN Nodes n ON n.id = m.messageId
-                WHERE json_extract(n.data, '$.properties.task.state') IN (SELECT value FROM json_each(@taskStates))
-                ${expiredSince ? `AND datetime(json_extract(n.data, '$.properties.task.expiredAt')) >= datetime(@expiredSince)` : ''}
+                WHERE ${taskStatesPredicateSql('n')}
+                ${expiredSince ? `AND ${expiredSincePredicateSql('n')}` : ''}
             )` : matchesSql,
             view          = taskView ? 'tasks' : 'matches',
             viewParams    = taskView ? {...params, taskStates: JSON.stringify(taskStates), ...(expiredSince ? {expiredSince} : {})} : params,
@@ -4707,7 +4659,7 @@ class MailboxService extends Base {
                         m.messageId AS messageId,
                         json_extract(n.data, '$.properties.subject') AS subject,
                         (SELECT sb.target FROM Edges sb INDEXED BY idx_edges_source WHERE sb.source = m.messageId AND sb.type = 'SENT_BY' ORDER BY sb.rowid DESC LIMIT 1) AS sentBy,
-                        EXISTS (SELECT 1 FROM Edges st INDEXED BY idx_edges_source WHERE st.source = m.messageId AND st.type = 'SENT_TO' AND st.target = 'AGENT:*') AS isBroadcast,
+                        ${sourceEdgeExistsSql('st', 'SENT_TO', "= 'AGENT:*'", {sourceExpression: 'm.messageId', indexBySource: true})} AS isBroadcast,
                         m.readAt AS readAt
                     FROM ${view} m
                     CROSS JOIN Nodes n ON n.id = m.messageId
@@ -4728,10 +4680,11 @@ class MailboxService extends Base {
         }
 
         const
+            queryCount   = () => sqlite.prepare(`${viewSql} SELECT COUNT(*) AS count FROM ${view}`).get(viewParams).count,
             readSnapshot = sqlite.transaction(() => {
                 if (taskView) {
                     return {
-                        totalCount: sqlite.prepare(`${viewSql} SELECT COUNT(*) AS count FROM ${view}`).get(viewParams).count,
+                        totalCount: queryCount(),
                         pageRows  : sqlite
                             .prepare(`${viewSql} SELECT messageId, task FROM ${view} ORDER BY ${orderBy} LIMIT @limit OFFSET @offset`)
                             .all({...viewParams, limit: numericLimit, offset: numericOffset})
@@ -4739,23 +4692,15 @@ class MailboxService extends Base {
                 }
 
                 const pageRows = sqlite
-                    .prepare(`${viewSql} SELECT messageId, COUNT(*) OVER () AS _totalCount FROM ${view} ORDER BY ${orderBy} LIMIT @limit OFFSET @offset`)
-                    .all({...viewParams, limit: numericLimit, offset: numericOffset});
-
-                const totalCount = pageRows.length > 0
-                    ? pageRows[0]._totalCount
-                    : numericOffset === 0
-                        ? 0
-                        : sqlite.prepare(`${viewSql} SELECT COUNT(*) AS count FROM ${view}`).get(viewParams).count;
+                        .prepare(`${viewSql} SELECT messageId, COUNT(*) OVER () AS _totalCount FROM ${view} ORDER BY ${orderBy} LIMIT @limit OFFSET @offset`)
+                        .all({...viewParams, limit: numericLimit, offset: numericOffset}),
+                    totalCount = pageRows.length > 0 ? pageRows[0]._totalCount : (numericOffset === 0 ? 0 : queryCount());
 
                 return {pageRows, totalCount}
             }),
             {totalCount, pageRows} = readSnapshot(),
-            messages      = [],
-            appliedOffset = numericOffset,
-            appliedLimit  = numericLimit;
-
-        const pageTargetVariants = viewParams.targetVariants ? JSON.parse(viewParams.targetVariants) : null;
+            messages               = [],
+            pageTargetVariants     = viewParams.targetVariants ? JSON.parse(viewParams.targetVariants) : null;
 
         for (const row of pageRows) {
             const summary = this._projectMailboxRow(db, row.messageId, target, pageTargetVariants);
@@ -4778,7 +4723,7 @@ class MailboxService extends Base {
         }
 
         const projectedMessages = projection === 'compact'
-            ? messages.map(summary => this._projectCompactMailboxRow(summary))
+            ? messages.map(projectCompactMailboxRow)
             : messages;
 
         // `truncated` states whether rows remain BEYOND this page, which is deliberately not the
@@ -4788,8 +4733,8 @@ class MailboxService extends Base {
         // trust the missing flag cost. The continuation advances by the rows storage SERVED, so a
         // row the cache could not project is skipped, never re-served.
         const
-            truncated  = appliedOffset + pageRows.length < totalCount,
-            nextOffset = truncated ? appliedOffset + pageRows.length : null;
+            truncated  = numericOffset + pageRows.length < totalCount,
+            nextOffset = truncated ? numericOffset + pageRows.length : null;
 
         return {
             _channelSeparation: CHANNEL_SEPARATION_NOTICE,
@@ -4797,21 +4742,11 @@ class MailboxService extends Base {
             totalCount,
             truncated,
             nextOffset,
-            limit             : appliedLimit,
-            offset            : appliedOffset,
+            limit             : numericLimit,
+            offset            : numericOffset,
             ...(expiredSince ? {expiredSince} : {}),
             ...(Object.keys(resolvedIdentityAliases).length > 0 ? {resolvedIdentityAliases} : {})
         };
-    }
-
-    /**
-     * @summary Projects a full mailbox row summary into the 9-field compact projection.
-     * @param {Object} summary Full mailbox row summary.
-     * @returns {Object} Compact mailbox row.
-     * @private
-     */
-    _projectCompactMailboxRow(summary) {
-        return projectCompactMailboxRow(summary);
     }
 
     /**
@@ -4892,43 +4827,18 @@ class MailboxService extends Base {
 
         if (!messageNode || messageNode.label !== 'MESSAGE') return null;
 
-        const sourceEdges = db.edges.getByIndex('source', messageNodeId);
-
-        let sentByNodeId         = null,
-            sentToNodeId         = null,
-            foundThreadId        = null,
-            deliveryEdge         = null,
-            hasDeliveryEdges     = false,
-            isBroadcastRecipient = false;
-
-        for (const sourceEdge of sourceEdges) {
-            const
-                sourceEdgeType   = getRecordField(sourceEdge, 'type'),
-                sourceEdgeTarget = getRecordField(sourceEdge, 'target');
-
-            if (sourceEdgeType === 'SENT_BY') sentByNodeId = sourceEdgeTarget;
-            if (sourceEdgeType === 'SENT_TO') {
-                sentToNodeId = sourceEdgeTarget;
-                if (sourceEdgeTarget === 'AGENT:*') isBroadcastRecipient = true;
-            }
-            if (sourceEdgeType === 'DELIVERED_TO') {
-                hasDeliveryEdges = true;
-                if (!deliveryEdge && sameMailboxIdentity(sourceEdgeTarget, target)) deliveryEdge = sourceEdge;
-            }
-            if (sourceEdgeType === 'PART_OF_THREAD') foundThreadId = sourceEdgeTarget;
-        }
-
-        // The damaged-projection fallback the walk kept: a DELIVERED_TO edge that survives while
-        // SENT_TO is absent names the recipient rather than manufacturing `to: null`.
-        if (!sentToNodeId && deliveryEdge) {
-            sentToNodeId = getRecordField(deliveryEdge, 'target');
-        }
-
-        const {readAt, archivedAt} = resolveReceiptState(
-            messageNode, deliveryEdge, target,
-            Boolean(deliveryEdge) || hasDeliveryEdges || isBroadcastRecipient,
-            targetVariants
-        );
+        const
+            sourceEdges  = db.edges.getByIndex('source', messageNodeId),
+            route        = getMessageRouteFacts(sourceEdges),
+            deliveryEdge = getBroadcastDeliveryEdge(messageNodeId, target, sourceEdges),
+            // The damaged-projection fallback the walk kept: a DELIVERED_TO edge that survives while
+            // SENT_TO is absent names the recipient rather than manufacturing `to: null`.
+            sentToNodeId = route.sentTo || (deliveryEdge ? getRecordField(deliveryEdge, 'target') : null),
+            {readAt, archivedAt} = resolveReceiptState(
+                messageNode, deliveryEdge, target,
+                Boolean(deliveryEdge) || hasBroadcastDeliveryEdges(messageNodeId, sourceEdges) || route.routes.includes('AGENT:*'),
+                targetVariants
+            );
 
         const summary = {
             messageId: messageNode.id,
@@ -4936,7 +4846,7 @@ class MailboxService extends Base {
             priority : messageNode.properties.priority,
             sentAt   : messageNode.properties.sentAt,
             readAt,
-            from     : sentByNodeId,
+            from     : route.sentBy,
             // The write-time stamp, or the honest absent-marker — never inferred at read.
             senderPrincipalClass: messageNode.properties.senderPrincipalClass ?? 'unclassified',
             to                  : sentToNodeId
@@ -4946,7 +4856,7 @@ class MailboxService extends Base {
         projectMessageOptionalFields(summary, messageNode.properties);
         // Thread membership is graph state (the PART_OF_THREAD edge); projected so callers can group
         // a thread without re-walking edges.
-        if (foundThreadId) summary.partOfThread = foundThreadId;
+        if (route.partOfThread) summary.partOfThread = route.partOfThread;
 
         const relatedTickets = getRelatedTicketsForMessage(db, messageNode.id, messageNode, sourceEdges);
         if (relatedTickets.length > 0) summary.relatedTickets = relatedTickets;
@@ -5516,14 +5426,7 @@ class MailboxService extends Base {
      * @private
      */
     async _mutateRecipientReceipt({
-        messageId,
-        field,
-        status,
-        operation,
-        dbContext,
-        receiptOp,
-        repairOnMissing = false,
-        onApplied       = null
+        messageId, field, status, operation, dbContext, receiptOp, repairOnMissing = false, onApplied = null
     }) {
         const
             me = requireBoundMailboxIdentity(operation),
@@ -5602,9 +5505,7 @@ class MailboxService extends Base {
             if (typeof sourceId !== 'string') continue;
 
             if (sourceId.startsWith('MESSAGE:')) {
-                if (readBackgroundDeliveryState(sourceId, owner)?.readAt) {
-                    handled.add(sourceId);
-                }
+                if (readBackgroundDeliveryState(sourceId, owner)?.readAt) handled.add(sourceId);
             } else if (sourceId.startsWith('TASK:')) {
                 taskCandidates.push(sourceId);
             }
@@ -5614,37 +5515,26 @@ class MailboxService extends Base {
             const sqlite = GraphService.db?.storage?.db;
             if (!sqlite) return handled;
 
-            const lookupKeys = new Set();
-            for (const sourceId of taskCandidates) {
-                lookupKeys.add(sourceId);
-                lookupKeys.add(sourceId.slice('TASK:'.length));
-            }
+            const lookupKeys = new Set(taskCandidates.flatMap(sourceId => [sourceId, sourceId.slice('TASK:'.length)])),
+                matchedRows  = sqlite.prepare(`
+                    SELECT id,
+                           json_extract(data, '$.properties.task.id')    AS rawTaskId,
+                           json_extract(data, '$.properties.task.state') AS taskState
+                    FROM Nodes
+                    WHERE json_extract(data, '$.label') = 'MESSAGE'
+                      AND json_extract(data, '$.properties.task.id') IN (SELECT value FROM json_each(?))
+                `).all(JSON.stringify([...lookupKeys])),
+                handledTaskKeys = new Set();
 
-            const matchedRows = sqlite.prepare(`
-                SELECT id,
-                       json_extract(data, '$.properties.task.id')    AS rawTaskId,
-                       json_extract(data, '$.properties.task.state') AS taskState
-                FROM Nodes
-                WHERE json_extract(data, '$.label') = 'MESSAGE'
-                  AND json_extract(data, '$.properties.task.id') IN (SELECT value FROM json_each(?))
-            `).all(JSON.stringify([...lookupKeys]));
-
-            const handledTaskKeys = new Set();
             for (const row of matchedRows) {
-                if (!TERMINAL_TASK_STATE_SET.has(row.taskState) || !readBackgroundDeliveryState(row.id, owner)?.readAt) {
-                    continue;
-                }
+                if (!TERMINAL_TASK_STATE_SET.has(row.taskState) || !readBackgroundDeliveryState(row.id, owner)?.readAt) continue;
 
-                const rawId = typeof row.rawTaskId === 'string' ? row.rawTaskId : '';
-                if (rawId) {
-                    handledTaskKeys.add(rawId.startsWith('TASK:') ? rawId : `TASK:${rawId}`);
-                }
+                const normalizedTaskId = normalizeWakeTaskId(row.rawTaskId);
+                if (normalizedTaskId) handledTaskKeys.add(normalizedTaskId);
             }
 
             for (const sourceId of taskCandidates) {
-                if (handledTaskKeys.has(sourceId)) {
-                    handled.add(sourceId);
-                }
+                if (handledTaskKeys.has(sourceId)) handled.add(sourceId);
             }
         }
 
@@ -5683,10 +5573,10 @@ class MailboxService extends Base {
     async _markUnreadSnapshotRead({includeUnseen = false, includeUnseenBroadcasts = false} = {}) {
         assertExclusiveUnseenFlags(includeUnseen, includeUnseenBroadcasts);
         const
-            me                    = requireBoundMailboxIdentity('mark all messages read'),
-            db                    = GraphService.requireDb('MailboxService.markRead(all)'),
-            sqlite                = db.storage?.db,
-            targetStorageVariants = getMailboxIdentityStorageVariants(me);
+            me                                = requireBoundMailboxIdentity('mark all messages read'),
+            db                                = GraphService.requireDb('MailboxService.markRead(all)'),
+            sqlite                            = db.storage?.db,
+            {variants: targetStorageVariants} = getStorageIdentityInClause(me);
 
         if (!sqlite) {
             throw new Error('Cannot mark all messages read: durable graph storage is unavailable.');
@@ -5758,7 +5648,7 @@ class MailboxService extends Base {
             }
 
             if (offset + MESSAGE_GRAPH_REPAIR_LIMIT < targets.length) {
-                await new Promise(resolve => setImmediate(resolve));
+                await yieldEventLoop();
             }
         }
 
@@ -5928,17 +5818,14 @@ class MailboxService extends Base {
         }
 
         const storedState = getStorageTaskMutableState(taskId);
-        if (!isRequestPublishState(storedState)) {
-            throw refuseRequestPublish('refused: not-requestPublish', `Message ${taskId} is not a requestPublish Task.`);
-        }
+        assertPublish(isRequestPublishState(storedState), 'refused: not-requestPublish', `Message ${taskId} is not a requestPublish Task.`);
 
         const
-            sentByTargets = [...new Set(getMailboxGraphEdgeTargets(taskId, 'SENT_BY'))],
-            sentToTargets = [...new Set(getMailboxGraphEdgeTargets(taskId, 'SENT_TO'))],
-            originator    = sentByTargets[0] || getRecordProperties(messageNode).from || null,
-            assignee      = sentToTargets[0] || getRecordProperties(messageNode).to || null,
-            isOriginator  = Boolean(originator && sameMailboxIdentity(originator, me)),
-            isAssignee    = Boolean(assignee && sameMailboxIdentity(assignee, me));
+            {sentByTargets, sentToTargets} = getMessageRouteTargets(taskId),
+            originator                     = sentByTargets[0] || getRecordProperties(messageNode).from || null,
+            assignee                       = sentToTargets[0] || getRecordProperties(messageNode).to || null,
+            isOriginator                   = Boolean(originator && sameMailboxIdentity(originator, me)),
+            isAssignee                     = Boolean(assignee && sameMailboxIdentity(assignee, me));
 
         return {db, me, messageNode, storedState, originator, assignee, isOriginator, isAssignee};
     }
@@ -6037,23 +5924,17 @@ class MailboxService extends Base {
      */
     async editPublishRequest(args = {}) {
         const {taskId, messageId, patch, ...inlinePatch} = args || {};
-        const targetId = requirePublishTargetId(taskId, messageId, 'editPublishRequest');
+        const targetId                                   = requirePublishTargetId(taskId, messageId, 'editPublishRequest');
 
         const {db, me, messageNode, storedState, isOriginator, isAssignee} =
             this._loadPublishRequestContext(targetId, 'editPublishRequest');
 
-        if (!isAssignee && !isOriginator) {
-            throw refuseRequestPublish('refused: unauthorized', `Caller '${me}' is neither assignee nor originator for ${targetId}.`);
-        }
+        assertPublish(isAssignee || isOriginator, 'refused: unauthorized', `Caller '${me}' is neither assignee nor originator for ${targetId}.`);
 
         const currentPubState  = storedState.publication?.state || 'queued';
         const currentTaskState = storedState.task?.state || 'Submitted';
-        if (currentPubState !== 'queued') {
-            throw refuseRequestPublish('refused: state', `Cannot edit requestPublish ${targetId} while publication state is '${currentPubState}' (must be 'queued').`);
-        }
-        if (!EXPIRABLE_TASK_STATES.includes(currentTaskState)) {
-            throw refuseRequestPublish('refused: state', `Cannot edit requestPublish ${targetId} while Task state is '${currentTaskState}'.`);
-        }
+        assertPublish(currentPubState === 'queued', 'refused: state', `Cannot edit requestPublish ${targetId} while publication state is '${currentPubState}' (must be 'queued').`);
+        assertPublish(EXPIRABLE_TASK_STATES.includes(currentTaskState), 'refused: state', `Cannot edit requestPublish ${targetId} while Task state is '${currentTaskState}'.`);
 
         const rawUpdates = isPlainObject(patch) ? patch : inlinePatch;
         assertNoForbiddenPublishSecretKey(rawUpdates, 'in editPublishRequest');
@@ -6078,48 +5959,27 @@ class MailboxService extends Base {
 
         const existingRevisions  = Array.isArray(storedState.revisions) ? storedState.revisions : (storedState.revision ? [storedState.revision] : []);
         const nextRevisionNumber = (storedState.revision?.revisionNumber || existingRevisions.length || 1) + 1;
-        const {revisionDigest, attestation: _rawAttestation, ...publishFields} = validated;
-
-        const nextRevision    = buildPublishRevisionRecord({revisionNumber: nextRevisionNumber, revisionDigest, timestamp, createdBy: me, publishFields});
-        const nextRevisions   = [...existingRevisions, nextRevision];
-        const nextPublication = buildQueuedPublication({base: storedState.publication, textAsRequested: publishFields.text, revisionNumber: nextRevisionNumber, revisionDigest});
-        const nextTask        = {
-            ...(storedState.task || {state: 'Submitted'}),
-            requestPublish: publishFields,
-            revision      : toTaskRevisionSummary(nextRevision),
-            publication   : nextPublication
-        };
-
+        const bundle             = assemblePublishRevisionBundle(validated, {
+            revisionNumber : nextRevisionNumber, timestamp, createdBy: me,
+            existingRevisions, basePublication: storedState.publication, baseTask: storedState.task || {state: 'Submitted'}
+        });
         const fresh = this._updatePublishNodeProperties(db, messageNode, targetId, {
-            bodyText      : {value: publishFields.text, raw: true},
-            requestPublish: {value: publishFields},
-            revision      : {value: nextRevision},
-            revisions     : {value: nextRevisions},
-            publication   : {value: nextPublication},
-            task          : {value: nextTask}
+            bodyText: {value: bundle.publishFields.text, raw: true},
+            ...Object.fromEntries(Object.entries({...bundle.nodeFields, task: bundle.task}).map(([key, value]) => [key, {value}]))
         }, timestamp);
-        messageNode.properties.bodyText = publishFields.text;
+        messageNode.properties.bodyText = bundle.publishFields.text;
 
         return {
             messageId     : targetId,
             taskId        : targetId,
             revisionNumber: nextRevisionNumber,
-            revisionDigest,
+            revisionDigest: bundle.revisionDigest,
             requestPublish: fresh.requestPublish,
             revision      : fresh.revision,
             revisions     : fresh.revisions,
             publication   : fresh.publication,
             task          : fresh.task
         };
-    }
-
-    /**
-     * @summary Alias for {@link editPublishRequest}.
-     * @param {Object} args
-     * @returns {Promise<Object>}
-     */
-    async revisePublishRequest(args = {}) {
-        return this.editPublishRequest(args);
     }
 
     /**
@@ -6135,7 +5995,7 @@ class MailboxService extends Base {
      */
     async attestPublishRevision(args = {}) {
         const {taskId, messageId, reviewerMessageId, revisionDigest, attestation} = args || {};
-        const targetId = requirePublishTargetId(taskId, messageId, 'attestPublishRevision');
+        const targetId                                                            = requirePublishTargetId(taskId, messageId, 'attestPublishRevision');
 
         const {db, messageNode, storedState, originator} =
             this._loadPublishRequestContext(targetId, 'attestPublishRevision');
@@ -6183,10 +6043,9 @@ class MailboxService extends Base {
         assertHumanPublishAssignee(db, me, isAssignee, 'approve a requestPublish revision');
 
         const currentRevision = requireActivePublishRevision(storedState, targetId, 'approve');
-        if (!digestMatches(revisionDigest, currentRevision.revisionDigest) ||
-            (revisionNumber !== undefined && revisionNumber !== currentRevision.revisionNumber)) {
-            throw refuseRequestPublish('refused: digest-mismatch', `Approval digest '${revisionDigest}' does not match current revision ${currentRevision.revisionNumber} digest '${currentRevision.revisionDigest}'.`);
-        }
+        assertPublishDigestMatches(revisionDigest, currentRevision.revisionDigest, currentRevision.revisionNumber, {
+            actualRevisionNumber: revisionNumber, label: 'Approval digest'
+        });
 
         const timestamp = new Date(this._now()).toISOString();
         const approval  = {
@@ -6217,23 +6076,12 @@ class MailboxService extends Base {
      * @returns {Promise<Object>}
      */
     async transitionPublishState({
-        taskId,
-        messageId,
-        newState,
-        revisionDigest,
-        attemptId,
-        reservedAt,
-        textAsPublished,
-        providerId,
-        readback,
-        readbackAt,
-        refusalReason
+        taskId, messageId, newState, revisionDigest, attemptId, reservedAt,
+        textAsPublished, providerId, readback, readbackAt, refusalReason
     } = {}) {
         const targetId = requirePublishTargetId(taskId, messageId, 'transitionPublishState');
 
-        if (typeof newState !== 'string' || !PUBLICATION_STATE_SET.has(newState)) {
-            throw refuseRequestPublish('refused: invalid-publication-state', `Invalid publication state ${JSON.stringify(newState)}. Must be one of: ${PUBLICATION_STATES.join(', ')}.`);
-        }
+        assertPublish(typeof newState === 'string' && PUBLICATION_STATE_SET.has(newState), 'refused: invalid-publication-state', `Invalid publication state ${JSON.stringify(newState)}. Must be one of: ${PUBLICATION_STATES.join(', ')}.`);
 
         const {db, me, messageNode, storedState, isAssignee} =
             this._loadPublishRequestContext(targetId, 'transitionPublishState');
@@ -6241,9 +6089,7 @@ class MailboxService extends Base {
         assertHumanPublishAssignee(db, me, isAssignee, `transition publication state for ${targetId}`);
 
         const taskState = storedState.task?.state;
-        if (TERMINAL_TASK_STATE_SET.has(taskState)) {
-            throw refuseRequestPublish('refused: task-terminal', `Cannot transition publication state for ${targetId} while Task state is terminal ('${taskState}').`);
-        }
+        assertPublish(!TERMINAL_TASK_STATE_SET.has(taskState), 'refused: task-terminal', `Cannot transition publication state for ${targetId} while Task state is terminal ('${taskState}').`);
 
         const
             currentRevision    = storedState.revision,
@@ -6254,16 +6100,14 @@ class MailboxService extends Base {
             }),
             currentState       = currentPublication.state;
 
-        if (revisionDigest !== undefined && !digestMatches(revisionDigest, currentRevision?.revisionDigest)) {
-            throw refuseRequestPublish('refused: digest-mismatch', `Revision digest '${revisionDigest}' does not match current revision ${currentRevision?.revisionNumber} digest '${currentRevision?.revisionDigest}'.`);
+        if (revisionDigest !== undefined) {
+            assertPublishDigestMatches(revisionDigest, currentRevision?.revisionDigest, currentRevision?.revisionNumber);
         }
 
         const allowedTargets = currentState === 'refused'
             ? (currentPublication.reservation ? null : new Set(['queued']))
             : LEGAL_PUBLICATION_MOVES[currentState];
-        if (!allowedTargets?.has(newState)) {
-            throw refuseRequestPublish('refused: illegal-publication-transition', `Illegal publication state transition \`${currentState} → ${newState}\` for ${targetId}.`);
-        }
+        assertPublish(allowedTargets?.has(newState), 'refused: illegal-publication-transition', `Illegal publication state transition \`${currentState} → ${newState}\` for ${targetId}.`);
 
         const timestamp       = new Date(this._now()).toISOString();
         const textAsRequested = currentPublication.textAsRequested ?? storedState.requestPublish?.text ?? '';
@@ -6291,15 +6135,9 @@ class MailboxService extends Base {
             if (attemptId !== undefined) nextPublication.attemptId = attemptId;
 
             if (newState === 'published') {
-                if (!isNonEmptyString(providerId)) {
-                    throw refuseRequestPublish('refused: missing-providerId', 'Transition to published requires a non-empty providerId.');
-                }
-                if (!isNonEmptyString(textAsPublished)) {
-                    throw refuseRequestPublish('refused: missing-textAsPublished', 'Transition to published requires non-empty textAsPublished from read-back.');
-                }
-                if (!matchesRequestedPublishText(textAsPublished, textAsRequested)) {
-                    throw refuseRequestPublish('refused: text-mismatch', 'textAsPublished does not match textAsRequested; transition publication state to unresolved instead of published.');
-                }
+                assertPublish(isNonEmptyString(providerId), 'refused: missing-providerId', 'Transition to published requires a non-empty providerId.');
+                assertPublish(isNonEmptyString(textAsPublished), 'refused: missing-textAsPublished', 'Transition to published requires non-empty textAsPublished from read-back.');
+                assertPublish(matchesRequestedPublishText(textAsPublished, textAsRequested), 'refused: text-mismatch', 'textAsPublished does not match textAsRequested; transition publication state to unresolved instead of published.');
                 if (readback !== undefined) nextPublication.readback = readback;
                 Object.assign(nextPublication, {providerId: providerId.trim(), textAsPublished, readbackAt: readbackAt || timestamp, refusalReason: null});
             } else {
@@ -6359,9 +6197,7 @@ class MailboxService extends Base {
      * @returns {Promise<Object>} Object containing success boolean, rowsAffected, and updated task object
      */
     async transitionTask({ taskId, newState, expectedCurrentState }) {
-        if (!MailboxService.VALID_TASK_STATES.includes(newState)) {
-            throw new Error(`Invalid new task state: ${newState}. Must be one of: ${MailboxService.VALID_TASK_STATES.join(', ')}`);
-        }
+        assertValidTaskState(newState, `Invalid new task state: ${newState}`);
 
         const me          = requireBoundMailboxIdentity('transition task');
         const db          = GraphService.requireDb('MailboxService.transitionTask');
@@ -6414,12 +6250,11 @@ class MailboxService extends Base {
         }
 
         const
-            currentState    = storedState.task.state,
-            sentByTargets   = [...new Set(getMailboxGraphEdgeTargets(taskId, 'SENT_BY'))],
-            sentToTargets   = [...new Set(getMailboxGraphEdgeTargets(taskId, 'SENT_TO'))],
-            isOriginator    = sentByTargets.some(target => sameMailboxIdentity(target, me)),
-            isBroadcast     = sentToTargets.includes('AGENT:*'),
-            directAssignees = [...new Set(sentToTargets
+            currentState                   = storedState.task.state,
+            {sentByTargets, sentToTargets} = getMessageRouteTargets(taskId),
+            isOriginator                   = sentByTargets.some(target => sameMailboxIdentity(target, me)),
+            isBroadcast                    = sentToTargets.includes('AGENT:*'),
+            directAssignees                = [...new Set(sentToTargets
                 .filter(target => target !== 'AGENT:*')
                 .map(target => getCanonicalTaskAssigneeForTarget(target, db, {admitHuman: true}))
                 .filter(Boolean))],
@@ -6431,24 +6266,12 @@ class MailboxService extends Base {
                 ? getCanonicalTaskAssigneeForTarget(rawStoredAssignee, db)
                 : null;
 
-        if (sentByTargets.length !== 1) {
-            throw new Error(`Task ${taskId} has ambiguous originators: expected 1 SENT_BY edge, got ${sentByTargets.length}`);
-        }
-        if (sentToTargets.length !== 1) {
-            throw new Error(`Task ${taskId} has ambiguous recipients: expected 1 SENT_TO edge, got ${sentToTargets.length}`);
-        }
-        if (directAssignees.length > 1) {
-            throw new Error(`Task ${taskId} has ambiguous direct assignees: ${directAssignees.join(', ')}`);
-        }
-        if (isBroadcast && hasTrustedAssignment && rawStoredAssignee != null && !trustedBroadcastAssignee) {
-            throw new Error(`Task ${taskId} has an invalid authoritative broadcast assignee`);
-        }
-        if (isBroadcast && currentState !== 'Submitted' && !trustedBroadcastAssignee) {
-            throw new Error(`Task ${taskId} has unknown broadcast owner: missing authoritative assignee`);
-        }
-        if (isBroadcast && currentState === 'Submitted' && trustedBroadcastAssignee) {
-            throw new Error(`Task ${taskId} has inconsistent Submitted state with an authoritative assignee`);
-        }
+        assertTaskInvariant(sentByTargets.length === 1, taskId, `has ambiguous originators: expected 1 SENT_BY edge, got ${sentByTargets.length}`);
+        assertTaskInvariant(sentToTargets.length === 1, taskId, `has ambiguous recipients: expected 1 SENT_TO edge, got ${sentToTargets.length}`);
+        assertTaskInvariant(directAssignees.length <= 1, taskId, `has ambiguous direct assignees: ${directAssignees.join(', ')}`);
+        assertTaskInvariant(!(isBroadcast && hasTrustedAssignment && rawStoredAssignee != null && !trustedBroadcastAssignee), taskId, 'has an invalid authoritative broadcast assignee');
+        assertTaskInvariant(!(isBroadcast && currentState !== 'Submitted' && !trustedBroadcastAssignee), taskId, 'has unknown broadcast owner: missing authoritative assignee');
+        assertTaskInvariant(!(isBroadcast && currentState === 'Submitted' && trustedBroadcastAssignee), taskId, 'has inconsistent Submitted state with an authoritative assignee');
 
         const
             isAssignee      = isBroadcast
@@ -6464,13 +6287,7 @@ class MailboxService extends Base {
         // caller-visible data. Return it only after routing and participant authorization succeed.
         if (expectedCurrentState && currentState !== expectedCurrentState) {
             applyStorageTaskMutableState(messageNode, storedState);
-
-            return {
-                success     : false,
-                rowsAffected: 0,
-                reason      : `State mismatch: expected ${expectedCurrentState}, got ${currentState}`,
-                task        : storedState.task
-            };
+            return taskTransitionConflict(`State mismatch: expected ${expectedCurrentState}, got ${currentState}`, storedState.task);
         }
 
         const
@@ -6554,19 +6371,12 @@ class MailboxService extends Base {
         applyStorageTaskMutableState(messageNode, fresh);
 
         if (info.changes === 0) {
-            return {
-                success     : false,
-                rowsAffected: 0,
-                reason      : `Race lost: state changed to ${fresh.task?.state || currentState}`,
-                task        : fresh.task || storedState.task
-            };
+            return taskTransitionConflict(`Race lost: state changed to ${fresh.task?.state || currentState}`, fresh.task || storedState.task);
         }
 
         if (TERMINAL_TASK_STATE_SET.has(newState)) {
             const settleTargets = [...new Set([me, ...(nextAssignee ? [nextAssignee] : [])].filter(Boolean))];
-            const rawTaskId     = typeof fresh.task?.id === 'string' && fresh.task.id.trim()
-                ? (fresh.task.id.startsWith('TASK:') ? fresh.task.id : `TASK:${fresh.task.id}`)
-                : null;
+            const rawTaskId     = normalizeWakeTaskId(fresh.task?.id);
 
             for (const recipient of settleTargets) {
                 const settledIds = [
@@ -6917,44 +6727,6 @@ class MailboxService extends Base {
             // for healthcheck-class callers is safer than throwing during boot/poll.
             return { count: 0 };
         }
-    }
-
-    /**
-     * Generates the mailbox preview for the healthcheck payload.
-     *
-     * Uses `countMessages` for the `unreadCount` field — direct-SQL path with no
-     * upper-bound cap. Inbox + outbox previews retain `listMessages` with
-     * `limit: 3` matching the preview surface size; the previously-implicit cap
-     * of 100 on `unreadCount` is retired.
-     *
-     * @returns {Promise<Object|null>}
-     */
-    async getHealthcheckPreview() {
-        const me = RequestContextService.getAgentIdentityNodeId();
-        if (!me) {
-            return null; // No agent identity bound yet
-        }
-
-        const { count: unreadCount } = await this.countMessages({ box: 'inbox', status: 'unread' });
-        const inboxResult            = await this.listMessages({ box: 'inbox',  limit: 3 });
-        const outboxResult           = await this.listMessages({ box: 'outbox', limit: 3 });
-
-        // Legacy data remediation: messages written before bind-identity enforcement may lack
-        // a SENT_BY edge if the sender was identity-unbound. This fallback ensures schema
-        // compliance; new writes enforce bind-identity discipline.
-        const formatPreviewRow = msg => ({
-            id       : msg.messageId,
-            from     : msg.from || 'unknown',
-            subject  : msg.subject ? msg.subject.substring(0, 60) + (msg.subject.length > 60 ? '...' : '') : '',
-            createdAt: msg.sentAt,
-            priority : msg.priority
-        });
-
-        return {
-            unreadCount,
-            inbox       : inboxResult.messages.map(formatPreviewRow),
-            outboxRecent: outboxResult.messages.map(formatPreviewRow)
-        };
     }
 }
 
