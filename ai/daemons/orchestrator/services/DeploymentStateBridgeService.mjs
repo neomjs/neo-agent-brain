@@ -139,6 +139,17 @@ function hasPositiveRestartSettlementEvidence(entry, serviceKey) {
 }
 
 const EMBEDDING_RECOVERY_PROBE_STATUSES = new Set(['never-started', 'pending', 'healthy', 'failed', 'terminal']);
+const EMPTY_PROVIDER_ACTIVITY_FIELDS = Object.freeze(Object.fromEntries([
+    'totalActivities', 'totalInFlight', 'totalRecentCompletions', 'totalReaped',
+    'inFlightTruncated', 'recentCompletionsTruncated', 'reapedTruncated',
+    'reapedThisRead', 'inFlight', 'recentCompletions', 'reaped'
+].map(key => [key, null])));
+const LOOKUP_FAILURE_REASONS = new Set([
+    'compose-service-no-match', 'compose-service-ambiguous', 'docker-socket-forbidden',
+    'docker-socket-unavailable', 'docker-container-list-failed', 'docker-container-list-invalid-json',
+    'docker-container-list-invalid-shape', 'runtime-access-disabled', 'runtime-mechanism-unsupported',
+    'runtime-sidecar-unimplemented', 'runtime-service-not-allowlisted'
+]);
 
 /**
  * @summary Writes a bounded, graph-independent deployment-state snapshot for KB/MC tools.
@@ -408,36 +419,28 @@ export class DeploymentStateBridgeService extends Base {
             services.push(await this.collectServiceSnapshot({serviceKey}));
         }
 
-        const recoveryRuns      = await this.collectRecoveryRunSnapshot();
-        const selfHeal          = await this.collectSelfHealSnapshot();
-        const tenantRepoSync    = await this.collectTenantRepoSyncSnapshot({observedAt: generatedAt});
-        const bridgeDiagnostics = this.collectBridgeDiagnostics({services, observedAt: generatedAt});
-        // The backup retry phase is read HERE rather than inside the projection: instance state is
-        // legitimate at this call site, and `collectMaintenanceSnapshot` is contractually detached
-        // (a spec invokes it via `.call({})`), so it takes the task state as an argument instead.
-        const maintenance = await this.collectMaintenanceSnapshot({
-            backupTaskState: this.taskStateService?.getTaskState?.('backup') || null,
-            now            : generatedAt
-        });
-        // Same detached-collector contract: the starvation watchdog persists its verdict onto its
-        // own durable task-state envelope, and THIS projection is what makes that verdict consumed —
-        // `inspect_deployment` / `get_deployment_state_snapshot` serve the snapshot even while the
-        // plane is degraded, which is exactly when the receipt is wanted.
-        const heavyMaintenanceStarvation = this.collectHeavyMaintenanceStarvationSnapshot({
-            watchdogTaskState: this.taskStateService?.getTaskState?.('heavy-maintenance-starvation-watchdog') || null
-        });
-        const engineDisk = await this.collectEngineDiskSnapshot({observedAt: generatedAt});
-
         return createDeploymentStateSnapshot({
             generatedAt,
             services,
-            bridgeDiagnostics,
-            recoveryRuns,
-            selfHeal,
-            tenantRepoSync,
-            maintenance,
-            heavyMaintenanceStarvation,
-            engineDisk
+            recoveryRuns              : await this.collectRecoveryRunSnapshot(),
+            selfHeal                  : await this.collectSelfHealSnapshot(),
+            tenantRepoSync            : await this.collectTenantRepoSyncSnapshot({observedAt: generatedAt}),
+            bridgeDiagnostics         : this.collectBridgeDiagnostics({services, observedAt: generatedAt}),
+            // The backup retry phase is read HERE rather than inside the projection: instance state is
+            // legitimate at this call site, and `collectMaintenanceSnapshot` is contractually detached
+            // (a spec invokes it via `.call({})`), so it takes the task state as an argument instead.
+            maintenance               : await this.collectMaintenanceSnapshot({
+                backupTaskState: this.taskStateService?.getTaskState?.('backup') || null,
+                now            : generatedAt
+            }),
+            // Same detached-collector contract: the starvation watchdog persists its verdict onto its
+            // own durable task-state envelope, and THIS projection is what makes that verdict consumed —
+            // `inspect_deployment` / `get_deployment_state_snapshot` serve the snapshot even while the
+            // plane is degraded, which is exactly when the receipt is wanted.
+            heavyMaintenanceStarvation: this.collectHeavyMaintenanceStarvationSnapshot({
+                watchdogTaskState: this.taskStateService?.getTaskState?.('heavy-maintenance-starvation-watchdog') || null
+            }),
+            engineDisk                : await this.collectEngineDiskSnapshot({observedAt: generatedAt})
         });
     }
 
@@ -467,10 +470,7 @@ export class DeploymentStateBridgeService extends Base {
             readFailed = false;
 
         try {
-            result = await this.runtimeAccessService.readObserve({
-                serviceKey: 'docker-engine',
-                operation : 'system-df'
-            });
+            result = await this.runtimeAccessService.readObserve({serviceKey: 'docker-engine', operation: 'system-df'});
         } catch (error) {
             readFailed = true;
             errors.push(summarizeRuntimeAccessError(error, {operation: 'system-df'}));
@@ -478,27 +478,14 @@ export class DeploymentStateBridgeService extends Base {
 
         const data = result?.data && typeof result.data === 'object' ? result.data : null;
 
-        if (!readFailed && !data?.statfs && !data?.df) {
-            return null;
-        }
+        if (!readFailed && !data?.statfs && !data?.df) return null;
 
         let latestSample = null;
         if (data?.statfs || data?.df) {
-            latestSample = {
-                ...data,
-                observedAtMs: observedAt
-            };
-            const sampleWindow = Math.max(1, AiConfig.orchestrator.deploymentStateBridge.statsSampleWindow);
-            this.engineDiskSamples = [...this.engineDiskSamples, latestSample].slice(-sampleWindow);
+            latestSample = {...data, observedAtMs: observedAt};
+            this.engineDiskSamples = [...this.engineDiskSamples, latestSample]
+                .slice(-Math.max(1, AiConfig.orchestrator.deploymentStateBridge.statsSampleWindow));
         }
-
-        const diagnosis = this.diagnosisService.diagnoseEngineDisk({
-            targetId   : 'docker-engine',
-            diskSample : latestSample,
-            diskSamples: this.engineDiskSamples,
-            readFailed,
-            observedAt
-        });
 
         return {
             schemaVersion : 1,
@@ -508,7 +495,13 @@ export class DeploymentStateBridgeService extends Base {
             status        : readFailed ? 'degraded' : 'available',
             statfs        : data?.statfs || null,
             df            : data?.df || null,
-            diagnosis,
+            diagnosis     : this.diagnosisService.diagnoseEngineDisk({
+                targetId   : 'docker-engine',
+                diskSample : latestSample,
+                diskSamples: this.engineDiskSamples,
+                readFailed,
+                observedAt
+            }),
             proof         : result?.proof || null,
             errors
         };
@@ -577,10 +570,9 @@ export class DeploymentStateBridgeService extends Base {
         acknowledgeIntervention = this.acknowledgeDirectProbeIntervention
     }) {
         const bridgeConfig = AiConfig.orchestrator.deploymentStateBridge,
-              urls         = Array.isArray(bridgeConfig.directProbeUrls) ? bridgeConfig.directProbeUrls : [],
               // The URL's hostname IS the compose service key, so the declared list is self-describing
               // and cannot drift out of step with a parallel key list.
-              url          = urls.find(candidate => {
+              url          = copyArray(bridgeConfig.directProbeUrls).find(candidate => {
                   try {
                       return new URL(candidate).hostname === serviceKey
                   } catch {
@@ -816,10 +808,7 @@ export class DeploymentStateBridgeService extends Base {
               });
 
         let deaths    = null,
-            deathRead = makeDeathRead(
-                eventsAllowed ? 'unavailable' : 'disabled',
-                eventsAllowed ? 'event-read-failed' : 'channel-disabled'
-            );
+            deathRead = makeDeathRead('disabled', 'channel-disabled');
 
         if (eventsAllowed) {
             // Contained to the CHANNEL, deliberately. Both validators below throw on a bad
@@ -846,7 +835,7 @@ export class DeploymentStateBridgeService extends Base {
                     this.eventCursorByService.set(serviceKey, events.appliedUntil || eventWindow.until);
                     deathRead = makeDeathRead('available');
                 } else {
-                    deathRead.unavailableReason = errors.find(entry => entry?.operation === 'events')?.reason || 'event-read-failed';
+                    deathRead = makeDeathRead('unavailable', errors.find(entry => entry?.operation === 'events')?.reason || 'event-read-failed');
                 }
             } catch (error) {
                 // A rejected configuration, not a runtime fault: name it distinctly so an operator can
@@ -994,36 +983,14 @@ export class DeploymentStateBridgeService extends Base {
         // `null` is the honest value for "no write was attempted", which is distinct from both
         // outcomes of one that was — a tri-state, because collapsing it to a boolean would make a
         // first observation and a failed write agree.
-        let baselineWrite = null;
-
-        if (diagnosis?.churnBaseline && !churnBaseline?.unreadable) {
-            baselineWrite = this.writeChurnBaseline(serviceKey, diagnosis.churnBaseline) ? 'written' : 'failed';
-        }
+        const baselineWrite = diagnosis?.churnBaseline && !churnBaseline?.unreadable
+            ? (this.writeChurnBaseline(serviceKey, diagnosis.churnBaseline) ? 'written' : 'failed')
+            : null;
 
         // `churnBaseline` is INTERNAL scheduling state, not part of the published contract. The
         // decision carries it back so this service can persist it; publishing it would add an
         // undocumented field to `inspect_deployment` that no Contract Ledger row admits.
         const {churnBaseline: _internalBaseline, ...publishedDiagnosis} = diagnosis || {};
-
-        // Restart-churn is the one diagnosis whose FAILURE is shaped exactly like its healthy verdict:
-        // `collectRestartChurnFacts` emits nothing when there is no churn AND nothing when it cannot
-        // tell, so a plane whose detector was dead published a record indistinguishable from a quiet
-        // one. An unreadable baseline is never overwritten — deliberately, because re-anchoring on a
-        // damaged baseline is the silent-reset path — which means detection stays dead until a human
-        // removes the file, with only an ERROR log to say so. This section is what makes that sayable.
-        //
-        // It reports the detector's own health, never a churn verdict; the verdict remains the
-        // diagnosis service's non-authoritative `restart-churn` fact and no authority moves here.
-        const restartChurn = {
-            baseline       : churnBaseline?.unreadable ? 'unreadable' : churnBaseline ? 'available' : 'absent',
-            baselineWrite,
-            plannedRestarts: {reason: plannedRestarts.reason, status: plannedRestarts.status},
-            // The operator's actual question, answered directly rather than left to be inferred from
-            // the three fields above: can this service produce a churn verdict at all right now?
-            detecting      : !churnBaseline?.unreadable &&
-                plannedRestarts.status === 'available' &&
-                baselineWrite !== 'failed'
-        };
 
         const classification = this.diagnosisService?.describeClassification
             ? this.diagnosisService.describeClassification({
@@ -1100,7 +1067,25 @@ export class DeploymentStateBridgeService extends Base {
             // invisible from outside. Every unavailable arm carries its own reason, so a null here is
             // never mistaken for "configured with the defaults".
             resolvedConfig,
-            restartChurn,
+            // Restart-churn is the one diagnosis whose FAILURE is shaped exactly like its healthy verdict:
+            // `collectRestartChurnFacts` emits nothing when there is no churn AND nothing when it cannot
+            // tell, so a plane whose detector was dead published a record indistinguishable from a quiet
+            // one. An unreadable baseline is never overwritten — deliberately, because re-anchoring on a
+            // damaged baseline is the silent-reset path — which means detection stays dead until a human
+            // removes the file, with only an ERROR log to say so. This section is what makes that sayable.
+            //
+            // It reports the detector's own health, never a churn verdict; the verdict remains the
+            // diagnosis service's non-authoritative `restart-churn` fact and no authority moves here.
+            restartChurn  : {
+                baseline       : churnBaseline?.unreadable ? 'unreadable' : churnBaseline ? 'available' : 'absent',
+                baselineWrite,
+                plannedRestarts: {reason: plannedRestarts.reason, status: plannedRestarts.status},
+                // The operator's actual question, answered directly rather than left to be inferred from
+                // the three fields above: can this service produce a churn verdict at all right now?
+                detecting      : !churnBaseline?.unreadable &&
+                    plannedRestarts.status === 'available' &&
+                    baselineWrite !== 'failed'
+            },
             // EVERY snapshot, independent of load. The classification, the threshold that applies to
             // it, and the measured window state used to live only inside a sustained-saturation fact,
             // so a healthy store exposed none of them and no load-independent claim about the
@@ -1121,23 +1106,15 @@ export class DeploymentStateBridgeService extends Base {
      */
     collectBridgeDiagnostics({services, observedAt}) {
         const
-            runtimeAccess        = AiConfig.orchestrator.deploymentRuntimeAccess,
-            bridge               = AiConfig.orchestrator.deploymentStateBridge,
-            serviceList          = copyArray(services),
-            degradedServices     = serviceList.filter(service => service.status === 'degraded'),
-            allErrors            = serviceList.flatMap(service => service.errors || []),
-            serviceFailureStates = serviceList.map(service => ({
-                serviceKey: service.serviceKey,
-                status    : service.status,
-                reasons   : unique((service.errors || []).map(error => error.reason).filter(Boolean))
-            })),
-            failureReasonCounts           = countBy(allErrors.map(error => error.reason || 'unknown')),
-            operationFailureCounts        = countBy(allErrors.map(error => error.operation || 'unknown')),
-            lookupFailureCount            = serviceList.filter(hasLookupFailure).length,
-            undeclaredHeapCeilingServices = selectUndeclaredHeapCeilingServices(serviceList),
-            allServicesDegraded           = serviceList.length > 0 && degradedServices.length === serviceList.length,
-            broadLookupFailure            = serviceList.length > 0 && lookupFailureCount === serviceList.length,
-            reason                        = broadLookupFailure
+            runtimeAccess       = AiConfig.orchestrator.deploymentRuntimeAccess,
+            bridge              = AiConfig.orchestrator.deploymentStateBridge,
+            serviceList         = copyArray(services),
+            degradedServices    = serviceList.filter(service => service.status === 'degraded'),
+            allErrors           = serviceList.flatMap(service => service.errors || []),
+            failureReasonCounts = countBy(allErrors, error => error.reason || 'unknown'),
+            lookupFailureCount  = serviceList.filter(hasLookupFailure).length,
+            broadLookupFailure  = serviceList.length > 0 && lookupFailureCount === serviceList.length,
+            reason              = broadLookupFailure
                 ? 'broad-service-lookup-failure'
                 : degradedServices.length > 0 ? 'partial-service-observation-failure' : null;
 
@@ -1179,14 +1156,18 @@ export class DeploymentStateBridgeService extends Base {
                 unobservableResidencyKeys   : this.collectUnobservableResidencyKeys()
             },
             serviceResolution: {
-                serviceCount        : serviceList.length,
-                degradedServiceCount: degradedServices.length,
-                allServicesDegraded,
+                serviceCount          : serviceList.length,
+                degradedServiceCount  : degradedServices.length,
+                allServicesDegraded   : serviceList.length > 0 && degradedServices.length === serviceList.length,
                 broadLookupFailure,
                 lookupFailureCount,
                 failureReasonCounts,
-                operationFailureCounts,
-                services            : serviceFailureStates,
+                operationFailureCounts: countBy(allErrors, error => error.operation || 'unknown'),
+                services              : serviceList.map(service => ({
+                    serviceKey: service.serviceKey,
+                    status    : service.status,
+                    reasons   : unique((service.errors || []).map(error => error.reason).filter(Boolean))
+                })),
                 // Observe-only, `record`-terminal: no action, no privilege, no restart. It states
                 // that a Node service was started with no `--max-old-space-size`, which is the
                 // condition under which V8 picks a heuristic well below the container's allowance
@@ -1197,7 +1178,7 @@ export class DeploymentStateBridgeService extends Base {
                 // there becomes candidate evidence for every diagnosis. That is what the earlier
                 // attempt got wrong, and an observability statement is the wrong shape for an
                 // evidence array regardless.
-                undeclaredHeapCeilingServices
+                undeclaredHeapCeilingServices: selectUndeclaredHeapCeilingServices(serviceList)
             },
             hints: buildBridgeHints({reason, failureReasonCounts})
         };
@@ -1388,15 +1369,14 @@ export class DeploymentStateBridgeService extends Base {
               configuredModel = openAiConfig.embeddingModel,
               result          = (state, reason, servedModelIds = null) => ({
                   state, configuredModel: configuredModel || null, servedModelIds, host, observedAt, reason
-              });
+              }),
+              unobservable    = detail => result('unobservable', `${detail}; identity is unobserved, not confirmed`);
 
         if (!configuredModel) {
             return result('unconfigured', 'no embedding model is configured for the OpenAI-compatible lane; nothing to compare against');
         }
 
-        const probe = this.providerModelIdentityProbe || fetchOpenAiCompatibleModelIds;
-
-        let apiKey, servedModelIds = null;
+        let apiKey, servedModelIds;
 
         try {
             apiKey = this.providerModelIdentityKey ? this.providerModelIdentityKey() : readSecretCarrier({
@@ -1404,22 +1384,22 @@ export class DeploymentStateBridgeService extends Base {
                 file     : openAiConfig.apiKeyFile,
                 valueName: 'openAiCompatible.apiKey',
                 fileName : 'openAiCompatible.apiKeyFile'
-            })
+            });
         } catch (error) {
             // a misconfigured key is named in the carrier's own words, never reported as a silent endpoint
-            return result('unobservable', `${error.message} GET /v1/models was not asked; identity is unobserved, not confirmed`);
+            return unobservable(`${error.message} GET /v1/models was not asked`);
         }
 
         try {
-            servedModelIds = await probe({
+            servedModelIds = await (this.providerModelIdentityProbe || fetchOpenAiCompatibleModelIds)({
                 host,
                 timeoutMs: AiConfig.orchestrator.providerReadiness.timeoutMs,
                 apiKey
             });
         } catch (error) {
-            return result('unobservable', error.status === 401 || error.status === 403
-                ? `the endpoint ${apiKey ? 'refused the lane\'s key' : 'wants a key, and the lane has none'} on GET /v1/models (HTTP ${error.status}): check openAiCompatible.apiKey or apiKeyFile; identity is unobserved, not confirmed`
-                : `the endpoint did not answer GET /v1/models (${error.message}); identity is unobserved, not confirmed`
+            return unobservable(error.status === 401 || error.status === 403
+                ? `the endpoint ${apiKey ? "refused the lane's key" : 'wants a key, and the lane has none'} on GET /v1/models (HTTP ${error.status}): check openAiCompatible.apiKey or apiKeyFile`
+                : `the endpoint did not answer GET /v1/models (${error.message})`
             );
         }
 
@@ -1427,7 +1407,7 @@ export class DeploymentStateBridgeService extends Base {
         // 200 carrying nothing enumerable, and zero rows there cannot separate "serves no models"
         // from "does not answer this question". Unobservable, not a mismatch.
         if (!Array.isArray(servedModelIds) || servedModelIds.length === 0) {
-            return result('unobservable', 'the endpoint answered with no enumerable model list; identity is unobserved, not confirmed');
+            return unobservable('the endpoint answered with no enumerable model list');
         }
 
         // Implicit-tag tolerant for the same reason the embed path is: this lane's default host is
@@ -1480,36 +1460,29 @@ export class DeploymentStateBridgeService extends Base {
      * @returns {Promise<Object>}
      */
     async collectProviderActivity({observedAt}) {
-        const unavailable = reason => ({
-            schemaVersion    : 1,
-            recordType       : 'deployment-provider-activity',
-            source           : 'provider-activity-ledger',
-            status           : 'unavailable',
-            unavailableReason: reason,
-            observedAt,
-            sinceMs          : Number.isFinite(this.providerActivityWindowMs) ? this.providerActivityWindowMs : null,
-            // Present-and-empty, matching the projection's own contract. The success arm spreads
-            // the projection so this field flows through automatically; omitting it HERE would make
-            // the degraded arm the only one where a consumer reads `undefined` — and `undefined`
-            // reads as zero demand, the one reassuring answer an unavailable read must not give.
-            // This is the surface an EXTERNAL plane is observed through, which is exactly the plane
-            // that was burning cores with nothing visible.
-            nativeAdmission           : {},
-            totalActivities           : null,
-            totalInFlight             : null,
-            totalRecentCompletions    : null,
-            totalReaped               : null,
-            inFlightTruncated         : null,
-            recentCompletionsTruncated: null,
-            reapedTruncated           : null,
-            reapedThisRead            : null,
-            inFlight                  : null,
-            recentCompletions         : null,
-            reaped                    : null
-        });
+        const base        = {
+                  schemaVersion: 1,
+                  recordType   : 'deployment-provider-activity',
+                  source       : 'provider-activity-ledger',
+                  observedAt
+              },
+              unavailable = reason => ({
+                  ...base,
+                  status           : 'unavailable',
+                  unavailableReason: reason,
+                  sinceMs          : numberOrNull(this.providerActivityWindowMs),
+                  // Present-and-empty, matching the projection's own contract. The success arm spreads
+                  // the projection so this field flows through automatically; omitting it HERE would make
+                  // the degraded arm the only one where a consumer reads `undefined` — and `undefined`
+                  // reads as zero demand, the one reassuring answer an unavailable read must not give.
+                  // This is the surface an EXTERNAL plane is observed through, which is exactly the plane
+                  // that was burning cores with nothing visible.
+                  nativeAdmission  : {},
+                  ...EMPTY_PROVIDER_ACTIVITY_FIELDS
+              });
 
         if (typeof this.providerActivityProbe !== 'function') return unavailable('probe-unconfigured');
-        if (!Number.isFinite(this.providerActivityWindowMs) || this.providerActivityWindowMs <= 0 ||
+        if (positiveNumberOrNull(this.providerActivityWindowMs) === null ||
             !Number.isInteger(this.providerActivityLimit) || this.providerActivityLimit <= 0
         ) {
             return unavailable('projection-bounds-invalid');
@@ -1528,10 +1501,7 @@ export class DeploymentStateBridgeService extends Base {
 
             return {
                 ...projection,
-                schemaVersion    : 1,
-                recordType       : 'deployment-provider-activity',
-                source           : 'provider-activity-ledger',
-                observedAt,
+                ...base,
                 sinceMs          : this.providerActivityWindowMs,
                 unavailableReason: projection.status === 'ok'
                     ? null
@@ -1718,20 +1688,17 @@ export class DeploymentStateBridgeService extends Base {
      * @returns {Promise<Object>} Always an envelope; `text` is `null` whenever `status` is `unavailable`.
      */
     async readStartupLogHead({serviceKey, incarnationStartedAt, config = AiConfig.orchestrator.deploymentStateBridge}) {
-        const base = {
+        const makeRecord  = (status, unavailableReason, fields) => ({
                   schemaVersion       : 1,
                   recordType          : 'deployment-startup-log-head',
                   serviceKey,
-                  incarnationStartedAt: incarnationStartedAt ?? null
-              },
-              unavailable = reason => ({
-                  ...base,
-                  status           : 'unavailable',
-                  unavailableReason: reason,
-                  windowMs         : null,
-                  lines            : null,
-                  text             : null,
-                  truncated        : false
+                  incarnationStartedAt: incarnationStartedAt ?? null,
+                  status,
+                  unavailableReason,
+                  ...fields
+              }),
+              unavailable = reason => makeRecord('unavailable', reason, {
+                  windowMs: null, lines: null, text: null, truncated: false
               });
 
         // A disabled log channel is not evidence that the service reported nothing.
@@ -1816,10 +1783,7 @@ export class DeploymentStateBridgeService extends Base {
         // Same gate as the empty arm, for the same reason: a head read at t+5s holds only what
         // flushed by t+5s. Caching that freezes a PARTIAL banner, losing precisely the resolved
         // geometry line — an engine's KV-cache and compute-buffer sizes — that the head is read for.
-        return cacheIfClosed({
-            ...base,
-            status           : 'available',
-            unavailableReason: null,
+        return cacheIfClosed(makeRecord('available', null, {
             windowMs,
             // Counted on the string that is PUBLISHED. These used to disagree: the count came from
             // the trimmed text while the payload carried the untrimmed one, so a head ending in a
@@ -1833,7 +1797,7 @@ export class DeploymentStateBridgeService extends Base {
             lines    : countLines(bounded.text),
             text     : bounded.text,
             truncated: bounded.truncated
-        });
+        }));
     }
 
     /**
@@ -2012,21 +1976,19 @@ export class DeploymentStateBridgeService extends Base {
         // Checked before the read, because `readRecentRecoveryRunStates` answers a non-finite limit
         // with an empty array — which is indistinguishable from "no planned restarts" and would raise
         // false churn on a misconfigured plane rather than reporting that it cannot count.
-        if (!Number.isFinite(limit) || limit <= 0) return degraded('recovery-run-limit-invalid');
+        if (positiveNumberOrNull(limit) === null) return degraded('recovery-run-limit-invalid');
 
         try {
             // Same injection seam `collectRecoveryRunSnapshot` uses, rather than a second direct
             // reader — one source of recovery-run truth, and testable.
-            const reader     = this.recoveryRunStateReader || readRecentRecoveryRunStatesWithCompleteness,
-                  readResult = await reader({dir: AiConfig.orchestrator.recoveryActuator.recoveryRunStateDir, limit}),
+            const reader = this.recoveryRunStateReader || readRecentRecoveryRunStatesWithCompleteness,
                   // Existing tests and third-party seams may still return the legacy entries array.
                   // Production uses the completeness-bearing reader; treating a caller-injected
                   // array as complete preserves the dependency seam without weakening source reads.
-                  entries       = Array.isArray(readResult) ? readResult : readResult?.entries,
-                  activeEntries = Array.isArray(readResult?.activeEntries)
-                      ? readResult.activeEntries
-                      : entries?.filter(entry => entry?.details?.retentionClass === ACTIVE_RECOVERY_RUN_RETENTION_CLASS),
-                  completeness  = Array.isArray(readResult) ? {status: 'complete'} : readResult?.completeness;
+                  {entries, activeEntries, completeness} = normalizeRecoveryRunRead(
+                      await reader({dir: AiConfig.orchestrator.recoveryActuator.recoveryRunStateDir, limit}),
+                      true
+                  );
 
             if (!Array.isArray(entries) || completeness?.status !== 'complete') return degraded('recovery-run-read-incomplete');
 
@@ -2074,30 +2036,30 @@ export class DeploymentStateBridgeService extends Base {
                 return degraded('recovery-run-window-truncated');
             }
 
-            const windowCandidates = entries
-                .filter(entry => {
-                    const proof = entry?.details?.runtimeAccess;
+            let count = 0;
 
-                    return hasPositiveRestartSettlementEvidence(entry, serviceKey) || (
-                        proof?.capabilityEnvelope === 'lifecycle-write' &&
-                        proof.operation  === 'restart' &&
-                        proof.serviceKey === serviceKey
-                    );
-                })
-                .map(entry => ({
-                    requestedAt: entry?.details?.restartDispatch?.requestedAt,
-                    responseAt : entry?.details?.runtimeAccess?.observedAt
-                }))
+            for (const entry of entries) {
+                const proof     = entry?.details?.runtimeAccess,
+                      isPlanned = hasPositiveRestartSettlementEvidence(entry, serviceKey) || (
+                          proof?.capabilityEnvelope === 'lifecycle-write' &&
+                          proof.operation  === 'restart' &&
+                          proof.serviceKey === serviceKey
+                      );
+
+                if (!isPlanned) continue;
+
+                const requestedAt = entry?.details?.restartDispatch?.requestedAt;
+
                 // A response observed before the baseline proves its dispatch happened before
                 // the baseline too. Legacy rows with no dispatch stamp can therefore age out
                 // honestly instead of degrading every future window until retention removes them.
-                .filter(item => isInBaselineWindow(item.requestedAt, item.responseAt));
+                if (!isInBaselineWindow(requestedAt, proof?.observedAt)) continue;
+                if (isUnboundDispatch(requestedAt)) return degraded('recovery-run-window-unbound');
 
-            if (windowCandidates.some(item => isUnboundDispatch(item.requestedAt))) {
-                return degraded('recovery-run-window-unbound');
+                count++;
             }
 
-            return {count: windowCandidates.filter(item => item.requestedAt <= observedAt).length, reason: null, status: 'available'};
+            return {count, reason: null, status: 'available'};
         } catch {
             // Unknown provenance must not raise churn: an unreadable ledger means we cannot prove a
             // restart was ours, and a false churn alarm costs more than a missed one. Suppressing the
@@ -2198,9 +2160,8 @@ export class DeploymentStateBridgeService extends Base {
             logLabel    : 'recovery-run',
             errorReason : 'recovery-run-read-failed',
             read        : async () => {
-                const reader     = this.recoveryRunStateReader || readRecentRecoveryRunStates,
-                      readResult = await reader({dir: AiConfig.orchestrator.recoveryActuator.recoveryRunStateDir, limit}),
-                      entries    = Array.isArray(readResult) ? readResult : readResult?.entries;
+                const reader    = this.recoveryRunStateReader || readRecentRecoveryRunStates,
+                      {entries} = normalizeRecoveryRunRead(await reader({dir: AiConfig.orchestrator.recoveryActuator.recoveryRunStateDir, limit}));
 
                 if (!Array.isArray(entries)) {
                     throw new TypeError('Recovery-run reader must return an entries array or {entries, completeness}');
@@ -2266,8 +2227,6 @@ export class DeploymentStateBridgeService extends Base {
      */
     async collectTenantRepoSyncSnapshot({observedAt}) {
         const
-            taskName   = 'tenant-repo-sync',
-            source     = 'orchestrator-tenant-repo-sync',
             syncConfig = AiConfig.orchestrator.tenantRepoSync,
             scheduler  = {
                 globalCadenceMs: AiConfig.orchestrator.intervals.tenantRepoSyncMs,
@@ -2276,32 +2235,29 @@ export class DeploymentStateBridgeService extends Base {
                 backoffCapMs   : syncConfig.backoffCapMs,
                 due            : null
             },
-            errors      = [],
-            runSyncRead = (reason, fn) => {
+            errors   = [],
+            readSync = (reason, fn) => {
                 try {
-                    fn();
+                    return fn();
                 } catch (error) {
                     errors.push(summarizeDiagnosticError(error, reason));
+                    return null;
                 }
-            };
+            },
+            enabled   = readSync('tenant-repo-sync-enabled-read-failed', () => {
+                if (typeof this.tenantRepoSyncEnabledReader !== 'function') throw createDiagnosticError('tenant-repo-sync-enabled-reader-missing');
+                return Boolean(this.tenantRepoSyncEnabledReader());
+            }),
+            taskState = readSync('task-state-read-failed', () => {
+                if (!this.taskStateService?.getTaskState) throw createDiagnosticError('task-state-service-missing');
+                return this.taskStateService.getTaskState('tenant-repo-sync') || null;
+            });
 
-        let enabled                    = null,
-            taskState                  = null,
-            configEnumerationAvailable = true,
+        let configEnumerationAvailable = true,
             revisionStateAvailable     = true,
             configSummary              = {status: 'unavailable', repoCount: 0, disabledCount: 0, tierCounts: {}, errors: []},
             repos                      = [],
             persistedRevisions         = {};
-
-        runSyncRead('tenant-repo-sync-enabled-read-failed', () => {
-            if (typeof this.tenantRepoSyncEnabledReader !== 'function') throw createDiagnosticError('tenant-repo-sync-enabled-reader-missing');
-            enabled = Boolean(this.tenantRepoSyncEnabledReader());
-        });
-
-        runSyncRead('task-state-read-failed', () => {
-            if (!this.taskStateService?.getTaskState) throw createDiagnosticError('task-state-service-missing');
-            taskState = this.taskStateService.getTaskState(taskName) || null;
-        });
 
         if (taskState) {
             scheduler.due = Boolean(buildTenantRepoSyncTrigger({
@@ -2337,17 +2293,13 @@ export class DeploymentStateBridgeService extends Base {
             errors.push(summarizeDiagnosticError(error, 'tenant-repo-revision-state-read-failed'));
         }
 
-        const baseEmbeddingRecoveryProbe = summarizeEmbeddingRecoveryProbe(
-            readOptionalServiceMethod(this.tenantRepoSyncService, 'getEmbeddingRecoveryProbeSnapshot')
-        );
         const embeddingRecoveryProbe = annotateEmbeddingProbeSweepDisagreement({
-            probeSnapshot  : baseEmbeddingRecoveryProbe,
-            probeCadenceMs : scheduler.sweepCadenceMs,
+            probeSnapshot: summarizeEmbeddingRecoveryProbe(
+                readOptionalServiceMethod(this.tenantRepoSyncService, 'getEmbeddingRecoveryProbeSnapshot')
+            ),
             repos,
             persistedRevisions,
-            globalCadenceMs: scheduler.globalCadenceMs,
-            jitterRatio    : scheduler.jitterRatio,
-            backoffCapMs   : scheduler.backoffCapMs
+            scheduler
         });
 
         const repoStates = repos.map(repo => summarizeTenantRepoState({
@@ -2356,9 +2308,7 @@ export class DeploymentStateBridgeService extends Base {
             taskState,
             persistedRepoState: persistedRevisions[tenantRepoKey(repo)] || null,
             revisionStateAvailable,
-            globalCadenceMs   : scheduler.globalCadenceMs,
-            jitterRatio       : scheduler.jitterRatio,
-            backoffCapMs      : scheduler.backoffCapMs,
+            scheduler,
             accessReadiness   : readOptionalServiceMethod(this.tenantRepoSyncService, 'getTenantRepoAccessReadiness', repo, {observedAt}),
             embeddingRecoveryProbe
         }));
@@ -2366,7 +2316,7 @@ export class DeploymentStateBridgeService extends Base {
         return {
             schemaVersion: 3,
             recordType   : 'tenant-repo-sync-deployment-state',
-            source,
+            source       : 'orchestrator-tenant-repo-sync',
             observedAt,
             status       : classifyTenantRepoSyncStatus({
                 enabled,
@@ -2380,14 +2330,8 @@ export class DeploymentStateBridgeService extends Base {
             scheduler,
             task                  : summarizeTenantRepoTaskState(taskState),
             config                : configSummary,
-            checkpointRevalidation: summarizeCheckpointRevalidation({
-                repoStates,
-                stateAvailable: configEnumerationAvailable && revisionStateAvailable
-            }),
-            accessReadiness: summarizeTenantRepoAccessReadiness({
-                repoStates,
-                stateAvailable: configEnumerationAvailable
-            }),
+            checkpointRevalidation: summarizeCheckpointRevalidation(repoStates, configEnumerationAvailable && revisionStateAvailable),
+            accessReadiness       : summarizeTenantRepoAccessReadiness(repoStates, configEnumerationAvailable),
             embeddingRecoveryProbe,
             repos                 : repoStates,
             errors
@@ -2515,7 +2459,7 @@ function summarizeInspect(inspect) {
     return {
         name        : inspect.Name || null,
         image       : inspect.Config?.Image || inspect.Image || null,
-        restartCount: Number.isFinite(inspect.RestartCount) ? inspect.RestartCount : null,
+        restartCount: numberOrNull(inspect.RestartCount),
         // Admitted by this ticket's Contract Ledger. Paired with `stats.memoryLimitBytes`, which is
         // already published, it lets a reader see a ceiling declared BELOW the container's own
         // allowance — the shape that aborts Node while the cgroup still looks half-idle.
@@ -2541,7 +2485,7 @@ function summarizeInspect(inspect) {
             health    : state.Health?.Status || null,
             startedAt : state.StartedAt || null,
             finishedAt: state.FinishedAt || null,
-            exitCode  : Number.isFinite(state.ExitCode) ? state.ExitCode : null,
+            exitCode  : numberOrNull(state.ExitCode),
             oomKilled : typeof state.OOMKilled === 'boolean' ? state.OOMKilled : null,
             error     : state.Error || null,
             // Published BESIDE `health`, never folded into it. `health` remains the runtime's own
@@ -2588,7 +2532,7 @@ export function summarizeProbeReliability(health) {
         return {status: 'not-applicable', reason: 'no-healthcheck-declared'};
     }
 
-    const log = Array.isArray(health.Log) ? health.Log : [];
+    const log = copyArray(health.Log);
 
     if (log.length === 0) {
         return {status: 'unavailable', reason: 'no-samples-yet'};
@@ -2616,7 +2560,7 @@ export function summarizeProbeReliability(health) {
         // Rounded to three places: this is read by humans and compared across polls, and an
         // unrounded ratio invites a false precision the 5-entry ring cannot support.
         failureRate  : Math.round((failureCount / sampleCount) * 1000) / 1000,
-        failingStreak: Number.isFinite(health.FailingStreak) ? health.FailingStreak : null
+        failingStreak: numberOrNull(health.FailingStreak)
     };
 }
 
@@ -2644,18 +2588,14 @@ function countLines(text) {
 function summarizeStats(stats) {
     if (!stats || typeof stats !== 'object') return null;
 
-    const
-        memoryUsage = Number(stats.memory_stats?.usage),
-        memoryLimit = Number(stats.memory_stats?.limit);
-
     return {
         cpuPercent      : calculateDockerCpuPercent(stats),
         memoryPercent   : calculateDockerMemoryPercent(stats),
-        memoryUsageBytes: Number.isFinite(memoryUsage) ? memoryUsage : null,
+        memoryUsageBytes: numberOrNull(Number(stats.memory_stats?.usage)),
         // what the percent counts: usage without the file cache the kernel reclaims first
         memoryInUseBytes: calculateDockerMemoryInUseBytes(stats),
-        memoryLimitBytes: Number.isFinite(memoryLimit) ? memoryLimit : null,
-        pidsCurrent     : Number.isFinite(Number(stats.pids_stats?.current)) ? Number(stats.pids_stats.current) : null
+        memoryLimitBytes: numberOrNull(Number(stats.memory_stats?.limit)),
+        pidsCurrent     : numberOrNull(Number(stats.pids_stats?.current))
     };
 }
 
@@ -2682,7 +2622,7 @@ function summarizeLogs(logs, maxBytes, {sameTarget = false, startup = null} = {}
         // same container the stopped fact describes.
         incarnationBounded: logs.bounded === true && sameTarget === true,
         maxBytes          : bounded.maxBytes,
-        tail              : Number.isFinite(logs.tail) ? logs.tail : null,
+        tail              : numberOrNull(logs.tail),
         text              : bounded.text,
         truncated         : bounded.truncated
     };
@@ -2718,19 +2658,7 @@ function sanitizeRuntimeAccessDetails(details) {
 }
 
 function hasLookupFailure(service) {
-    return (service.errors || []).some(error => [
-        'compose-service-no-match',
-        'compose-service-ambiguous',
-        'docker-socket-forbidden',
-        'docker-socket-unavailable',
-        'docker-container-list-failed',
-        'docker-container-list-invalid-json',
-        'docker-container-list-invalid-shape',
-        'runtime-access-disabled',
-        'runtime-mechanism-unsupported',
-        'runtime-sidecar-unimplemented',
-        'runtime-service-not-allowlisted'
-    ].includes(error.reason));
+    return (service.errors || []).some(error => LOOKUP_FAILURE_REASONS.has(error.reason));
 }
 
 function buildBridgeHints({reason, failureReasonCounts}) {
@@ -2756,9 +2684,10 @@ function buildBridgeHints({reason, failureReasonCounts}) {
     return unique(hints);
 }
 
-function countBy(values) {
+function countBy(values, getKey = value => value) {
     return values.reduce((acc, value) => {
-        acc[value] = (acc[value] || 0) + 1;
+        const key = getKey(value);
+        acc[key] = (acc[key] || 0) + 1;
         return acc;
     }, {});
 }
@@ -2783,24 +2712,35 @@ export function foldDockerDeathEvents(events, previous = [], limit = 10) {
         throw new TypeError('foldDockerDeathEvents: limit must be a non-negative integer');
     }
 
+    const merged      = new Map(),
+          recordDeath = (atMs, exitCode, oomKilled) => {
+              if (!Number.isFinite(atMs)) return;
+
+              const normalized = {at: new Date(atMs).toISOString(), exitCode: numberOrNull(exitCode), oomKilled: oomKilled === true},
+                    key        = `${normalized.at}|${normalized.exitCode ?? 'null'}`,
+                    prior      = merged.get(key);
+
+              merged.set(key, prior?.oomKilled ? prior : normalized);
+          };
+
+    for (const record of copyArray(previous)) {
+        recordDeath(Date.parse(record?.at || ''), record?.exitCode, record?.oomKilled);
+    }
+
     const grouped = new Map();
 
-    for (const event of Array.isArray(events) ? events : []) {
-        if (!event || typeof event.containerId !== 'string' || event.containerId.length === 0 ||
-            !Number.isFinite(event.atMs) || event.atMs <= 0) {
+    for (const event of copyArray(events)) {
+        const action = String(event?.action || '').toLowerCase();
+
+        if (!event || typeof event.containerId !== 'string' || !event.containerId ||
+            positiveNumberOrNull(event.atMs) === null || (action !== 'oom' && action !== 'die')) {
             continue;
         }
 
-        const action = String(event.action || '').toLowerCase();
-
-        if (action !== 'oom' && action !== 'die') continue;
-
         const list = grouped.get(event.containerId) || [];
-        list.push(event);
+        list.push({atMs: event.atMs, action, exitCode: event.exitCode});
         grouped.set(event.containerId, list);
     }
-
-    const deaths = [];
 
     for (const list of grouped.values()) {
         let oomSeen = false;
@@ -2808,39 +2748,14 @@ export function foldDockerDeathEvents(events, previous = [], limit = 10) {
         list.sort((left, right) => left.atMs - right.atMs);
 
         for (const event of list) {
-            if (String(event.action).toLowerCase() === 'oom') {
+            if (event.action === 'oom') {
                 oomSeen = true;
                 continue;
             }
 
-            deaths.push({
-                at       : new Date(event.atMs).toISOString(),
-                exitCode : Number.isFinite(event.exitCode) ? event.exitCode : null,
-                oomKilled: oomSeen
-            });
+            recordDeath(event.atMs, event.exitCode, oomSeen);
             oomSeen = false;
         }
-    }
-
-    const merged = new Map();
-
-    for (const record of [
-        ...(Array.isArray(previous) ? previous : []),
-        ...deaths
-    ]) {
-        const atMs = Date.parse(record?.at || '');
-
-        if (!Number.isFinite(atMs)) continue;
-
-        const normalized = {
-                at       : new Date(atMs).toISOString(),
-                exitCode : Number.isFinite(record.exitCode) ? record.exitCode : null,
-                oomKilled: record.oomKilled === true
-            },
-            key = `${normalized.at}|${normalized.exitCode ?? 'null'}`,
-            prior   = merged.get(key);
-
-        merged.set(key, prior?.oomKilled ? prior : normalized);
     }
 
     return [...merged.values()]
@@ -2882,19 +2797,11 @@ function summarizeDiagnosticError(error, reason) {
  * @returns {Object}
  */
 function summarizeTenantRepoConfig(repos, configDiagnostics) {
-    const tierCounts    = {};
-    let   disabledCount = 0;
-
-    for (const repo of repos) {
-        const tier = repo.configTier || 'unreported';
-        tierCounts[tier] = (tierCounts[tier] || 0) + 1;
-
-        if (isTenantRepoDisabled(repo)) disabledCount++;
-    }
-
     const
-        bootstrap = summarizeKbConfigBootstrapDiagnostic(configDiagnostics?.bootstrap),
-        errors    = bootstrap?.errorCode
+        tierCounts    = countBy(repos, repo => repo.configTier || 'unreported'),
+        disabledCount = repos.filter(isTenantRepoDisabled).length,
+        bootstrap     = summarizeKbConfigBootstrapDiagnostic(configDiagnostics?.bootstrap),
+        errors        = bootstrap?.errorCode
             ? [{reason: `kb-config-bootstrap-${bootstrap.status}`, code: bootstrap.errorCode, messageClass: bootstrap.messageClass}]
             : [];
 
@@ -2935,7 +2842,7 @@ function summarizeTenantRepoTaskState(taskState) {
     return {
         running       : taskState.running === true,
         pid           : numberOrNull(taskState.pid),
-        lastRunAt     : Number.isFinite(taskState.lastRunAt) && taskState.lastRunAt > 0 ? new Date(taskState.lastRunAt).toISOString() : null,
+        lastRunAt     : positiveIsoOrNull(taskState.lastRunAt),
         lastSuccessAt : taskState.lastSuccessAt || null,
         lastErrorAt   : taskState.lastErrorAt || null,
         lastExitCode  : numberOrNull(taskState.lastExitCode),
@@ -2977,12 +2884,11 @@ function summarizeTenantRepoOutcome(outcome) {
 /**
  * @summary Builds aggregate, non-identifying checkpoint-revalidation counts for
  * the tenant-repo deployment snapshot.
- * @param {Object} options
- * @param {Object[]} options.repoStates Redacted per-repo diagnostic rows.
- * @param {Boolean} options.stateAvailable Whether repo enumeration and the persisted manifest were readable.
+ * @param {Object[]} repoStates Redacted per-repo diagnostic rows.
+ * @param {Boolean} stateAvailable Whether repo enumeration and the persisted manifest were readable.
  * @returns {Object}
  */
-function summarizeCheckpointRevalidation({repoStates, stateAvailable}) {
+function summarizeCheckpointRevalidation(repoStates, stateAvailable) {
     const initial = stateAvailable ? 0 : null,
           summary = {
               status                      : stateAvailable ? 'available' : 'unavailable',
@@ -3079,23 +2985,12 @@ export function deriveEmbeddingProbeSweepDisagreementInterval({probeCadenceMs, s
  *
  * @param {Object} options
  * @param {Object} options.probeSnapshot Sanitized process-owned probe projection.
- * @param {Number} options.probeCadenceMs Tenant-repo sweep cadence.
  * @param {Object[]} options.repos Effective repository configs.
  * @param {Object} options.persistedRevisions Per-repo checkpoint map.
- * @param {Number} options.globalCadenceMs Global repo cadence fallback.
- * @param {Number} options.jitterRatio Deterministic repo jitter ratio.
- * @param {Number} options.backoffCapMs Repo backoff cap.
+ * @param {Object} options.scheduler Scheduler cadence bounds (`sweepCadenceMs`, `globalCadenceMs`, `jitterRatio`, `backoffCapMs`).
  * @returns {Object} Original probe or an error-classified copy; `status` is never changed.
  */
-function annotateEmbeddingProbeSweepDisagreement({
-    probeSnapshot,
-    probeCadenceMs,
-    repos,
-    persistedRevisions,
-    globalCadenceMs,
-    jitterRatio,
-    backoffCapMs
-}) {
+function annotateEmbeddingProbeSweepDisagreement({probeSnapshot, repos, persistedRevisions, scheduler}) {
     if (probeSnapshot?.status !== 'healthy' || !Number.isFinite(probeSnapshot.checkedAt)) {
         return probeSnapshot
     }
@@ -3103,33 +2998,24 @@ function annotateEmbeddingProbeSweepDisagreement({
     const disagreement = repos.some(repo => {
         if (isTenantRepoDisabled(repo)) return false;
 
-        const checkpoint = normalizeTenantRepoCheckpointState(
-            persistedRevisions[tenantRepoKey(repo)] || null
-        );
-        const lastErrorAt = checkpoint?.lastErrorAt;
-
+        const lastErrorAt = normalizeTenantRepoCheckpointState(persistedRevisions[tenantRepoKey(repo)] || null)?.lastErrorAt;
         if (!Number.isFinite(lastErrorAt)) return false;
 
         const floorState = isRepoDue({
+            ...scheduler,
             repo,
             persistedRepoState: {lastRunAttemptAt: 0, consecutiveFailures: 0},
-            now               : probeSnapshot.checkedAt,
-            globalCadenceMs,
-            jitterRatio,
-            backoffCapMs
+            now               : probeSnapshot.checkedAt
         });
         const intervalMs = deriveEmbeddingProbeSweepDisagreementInterval({
-            probeCadenceMs,
+            probeCadenceMs     : scheduler.sweepCadenceMs,
             sweepBackoffFloorMs: floorState.effectiveCadenceMs
         });
 
         return intervalMs !== null && Math.abs(probeSnapshot.checkedAt - lastErrorAt) <= intervalMs
     });
 
-    return disagreement ? {
-        ...probeSnapshot,
-        errorClassification: 'probe-sweep-disagreement'
-    } : probeSnapshot
+    return disagreement ? {...probeSnapshot, errorClassification: 'probe-sweep-disagreement'} : probeSnapshot
 }
 
 /**
@@ -3155,12 +3041,11 @@ function summarizeTenantRepoAccessState(candidate, disabled) {
 
 /**
  * @summary Builds aggregate access-readiness counts without exposing repository identities.
- * @param {Object} options
- * @param {Object[]} options.repoStates Redacted per-repo diagnostic rows.
- * @param {Boolean} options.stateAvailable Whether effective repo enumeration succeeded.
+ * @param {Object[]} repoStates Redacted per-repo diagnostic rows.
+ * @param {Boolean} stateAvailable Whether effective repo enumeration succeeded.
  * @returns {Object}
  */
-function summarizeTenantRepoAccessReadiness({repoStates, stateAvailable}) {
+function summarizeTenantRepoAccessReadiness(repoStates, stateAvailable) {
     if (!stateAvailable) {
         return {status: 'unknown', requiredCount: null, readyCount: null, degradedCount: null, unknownCount: null, checkedCount: null};
     }
@@ -3178,9 +3063,9 @@ function summarizeTenantRepoAccessReadiness({repoStates, stateAvailable}) {
         if (repo.accessReadiness.checkedAt) summary.checkedCount++;
     }
 
-    if (summary.degradedCount > 0)     summary.status = 'degraded';
-    else if (summary.unknownCount > 0) summary.status = 'unknown';
-    else if (summary.readyCount > 0)   summary.status = 'ready';
+    summary.status = summary.degradedCount > 0
+        ? 'degraded'
+        : summary.unknownCount > 0 ? 'unknown' : summary.readyCount > 0 ? 'ready' : 'not-required';
 
     return summary;
 }
@@ -3194,9 +3079,7 @@ function summarizeTenantRepoAccessReadiness({repoStates, stateAvailable}) {
  * @param {Object|null} options.taskState Current scheduler task state.
  * @param {Object|null} options.persistedRepoState Persisted checkpoint state.
  * @param {Boolean} options.revisionStateAvailable Whether the manifest was readable.
- * @param {Number} options.globalCadenceMs Global per-repo cadence.
- * @param {Number} options.jitterRatio Deterministic jitter ratio.
- * @param {Number} [options.backoffCapMs] Failure-backoff ceiling (the `tenantRepoSync.backoffCapMs` leaf); keeps the observed due-state identical to the lane's own computation.
+ * @param {Object} options.scheduler Scheduler cadence bounds (`globalCadenceMs`, `jitterRatio`, `backoffCapMs`; keeps the observed due-state identical to the lane's own computation).
  * @param {Object|null} options.accessReadiness Process-local access evidence.
  * @param {Object|null} options.embeddingRecoveryProbe Process-owned embedding canary snapshot.
  * @returns {Object}
@@ -3207,37 +3090,27 @@ function summarizeTenantRepoState({
     taskState,
     persistedRepoState,
     revisionStateAvailable,
-    globalCadenceMs,
-    jitterRatio,
-    backoffCapMs,
+    scheduler,
     accessReadiness,
     embeddingRecoveryProbe
 }) {
     const
         normalizedCheckpoint = normalizeTenantRepoCheckpointState(persistedRepoState),
-        checkpointStatus     = revisionStateAvailable
-            ? classifyTenantRepoCheckpoint(normalizedCheckpoint)
-            : 'unavailable',
-        disabled              = isTenantRepoDisabled(repo),
-        dueState              = disabled
+        disabled             = isTenantRepoDisabled(repo),
+        dueState             = disabled
             // `backoffCapped: null` rather than `false`, matching the nulled cadence fields beside it: a
             // disabled repo has no cadence, so "is the cap binding?" has no answer. `false` would read as
             // an observation that it is not.
             ? {due: false, effectiveCadenceMs: null, jitterMs: null, backoffMultiplier: null, backoffCapped: null, lastRunAttemptAt: normalizedCheckpoint?.lastRunAttemptAt || 0}
-            : isRepoDue({repo, persistedRepoState: normalizedCheckpoint, now: observedAt, globalCadenceMs, jitterRatio, backoffCapMs}),
-        nextDueAtMs           = (dueState.recoveryBypass || dueState.partialResume)
+            : isRepoDue({...scheduler, repo, persistedRepoState: normalizedCheckpoint, now: observedAt}),
+        nextDueAtMs          = (dueState.recoveryBypass || dueState.partialResume)
             ? observedAt
             : (Number.isFinite(dueState.effectiveCadenceMs)
                 ? ((dueState.lastRunAttemptAt || 0) > 0 ? dueState.lastRunAttemptAt + dueState.effectiveCadenceMs : observedAt)
                 : null),
-        lastOutcome           = findTenantRepoOutcome(taskState?.lastCompletion, repo),
-        lastAttempt           = normalizedCheckpoint?.lastRunAttemptAt || 0,
-        failures              = normalizedCheckpoint?.consecutiveFailures ?? 0,
-        recoveryState         = classifyEmbeddingRecoveryState({
-            persistedRepoState: normalizedCheckpoint,
-            probeSnapshot     : embeddingRecoveryProbe,
-            observedAt
-        });
+        lastOutcome          = findTenantRepoOutcome(taskState?.lastCompletion, repo),
+        failures             = normalizedCheckpoint?.consecutiveFailures ?? 0,
+        failedCheckpoint     = failures > 0 ? normalizedCheckpoint : null;
 
     return {
         identityHash       : hashTenantRepoIdentity(repo),
@@ -3250,24 +3123,22 @@ function summarizeTenantRepoState({
         due                : disabled ? false : dueState.due,
         nextDueAt          : Number.isFinite(nextDueAtMs) ? new Date(nextDueAtMs).toISOString() : null,
         lastIngestedRev    : shortRevision(normalizedCheckpoint?.lastIngestedRev),
-        lastRunAttemptAt   : lastAttempt > 0 ? new Date(lastAttempt).toISOString() : null,
+        lastRunAttemptAt   : positiveIsoOrNull(normalizedCheckpoint?.lastRunAttemptAt),
         consecutiveFailures: failures,
         // Operator-consumed backoff clears, surfaced where an operator can see them without a
         // shell. Absent until one happens, and NOT cleared by later sweeps: it answers "did someone
         // intervene here, and what did they release", which stays true after the streak moves on.
         backoffClearedAt          : normalizedCheckpoint?.backoffClearedAt ?? null,
         backoffClearedFromFailures: numberOrNull(normalizedCheckpoint?.backoffClearedFromFailures),
-        stopReasonCode            : failures > 0
-            ? (normalizedCheckpoint?.embeddingRecovery?.causeCode
-                || normalizedCheckpoint?.lastSourceErrorCode
-                || normalizedCheckpoint?.lastErrorCode
-                || null)
-            : null,
-        lastErrorCode      : failures > 0 ? (normalizedCheckpoint?.lastErrorCode ?? null) : null,
-        lastSourceErrorCode: failures > 0 ? (normalizedCheckpoint?.lastSourceErrorCode ?? null) : null,
-        lastAccessCode     : failures > 0 ? (normalizedCheckpoint?.lastAccessCode ?? null) : null,
-        recoveryState,
-        checkpointStatus,
+        stopReasonCode            : failedCheckpoint?.embeddingRecovery?.causeCode
+            || failedCheckpoint?.lastSourceErrorCode
+            || failedCheckpoint?.lastErrorCode
+            || null,
+        lastErrorCode      : failedCheckpoint?.lastErrorCode ?? null,
+        lastSourceErrorCode: failedCheckpoint?.lastSourceErrorCode ?? null,
+        lastAccessCode     : failedCheckpoint?.lastAccessCode ?? null,
+        recoveryState      : classifyEmbeddingRecoveryState({persistedRepoState: normalizedCheckpoint, probeSnapshot: embeddingRecoveryProbe, observedAt}),
+        checkpointStatus   : revisionStateAvailable ? classifyTenantRepoCheckpoint(normalizedCheckpoint) : 'unavailable',
         // Published unconditionally, NOT gated on `failures > 0` like the cause codes above. A repo
         // deferring against a slow provider holds its streak at zero by design, so gating this on the
         // failure count would hide the backlog in precisely the state it was built to explain. It
@@ -3436,6 +3307,35 @@ function assertNonNegativeFiniteLimit(name, limit) {
  */
 function copyArray(value) {
     return Array.isArray(value) ? [...value] : [];
+}
+
+/**
+ * @summary Normalizes legacy array and completeness-bearing recovery-run reader results.
+ * @param {Array|Object} readResult            Raw recovery-run reader result.
+ * @param {Boolean}      [includeActive=false] Whether to extract active retention-class entries.
+ * @returns {{entries: Array|undefined, activeEntries?: Array|undefined, completeness: Object|undefined}}
+ */
+function normalizeRecoveryRunRead(readResult, includeActive = false) {
+    const isArray = Array.isArray(readResult),
+          entries = isArray ? readResult : readResult?.entries,
+          result  = {entries, completeness: isArray ? {status: 'complete'} : readResult?.completeness};
+
+    if (includeActive) {
+        result.activeEntries = Array.isArray(readResult?.activeEntries)
+            ? readResult.activeEntries
+            : entries?.filter(entry => entry?.details?.retentionClass === ACTIVE_RECOVERY_RUN_RETENTION_CLASS);
+    }
+
+    return result;
+}
+
+/**
+ * @summary Formats a positive finite epoch timestamp as an ISO string, or `null`.
+ * @param {*} value Candidate epoch ms.
+ * @returns {String|null}
+ */
+function positiveIsoOrNull(value) {
+    return positiveNumberOrNull(value) !== null ? new Date(value).toISOString() : null;
 }
 
 /**
