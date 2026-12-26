@@ -30,6 +30,7 @@ import {
     ROTATION_ATTEMPT_TIMED_OUT,
     ROTATION_EXPIRED,
     ROTATION_SCREEN_LOCKED,
+    ROTATION_SUPERSEDED,
     ROTATION_TIMEOUT_CONFIRMED_DELIVERED,
     SYSTEM_EVENTS_UNAVAILABLE,
     SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION,
@@ -193,9 +194,10 @@ function formatPullRequestStateEcho(summary = {}) {
  *
  * @param {Object} record Durable receiver record (optional pre-built `record.digest` overrides `formatLocalWakeDigest(record.envelope)`).
  * @param {Object} [dependencies] Injectable host effects and optional serialized `beforeDispatch` gate.
- * @returns {Promise<'delivered'|'failed'|'unknown'|{outcome:'delivered'|'failed'|'skipped'|'deferred'|'unknown',outcomeReason:String}>}
- *   A bare outcome string, or `{outcome, outcomeReason}` when a cause was captured. The receiver
- *   accepts either, so the reason channel is additive and no caller needs updating to keep working.
+ * @returns {Promise<'delivered'|'failed'|'unknown'|{outcome:'delivered'|'failed'|'skipped'|'deferred'|'unknown',outcomeReason:String,late?:Promise<*>}>}
+ *   A bare outcome string, or `{outcome, outcomeReason}` when a cause was captured; a timed-out GUI
+ *   rotation also attaches `late` so the receiver can wait for the in-flight attempt to settle before
+ *   asking again. The receiver accepts either shape, so the reason channel is additive.
  *   A skip always names its cause ({@link skipped}).
  */
 export async function dispatchLocalWake(record, dependencies = {}) {
@@ -234,7 +236,11 @@ export async function dispatchLocalWake(record, dependencies = {}) {
     const timeout = new Promise(resolve => {
         timer = setTimeout(() => {
             controller.abort();
-            resolve(abortable ? 'failed' : (rotation ? {outcome: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT} : 'unknown'));
+            resolve(abortable ? 'failed' : (rotation ? {
+                outcome      : 'unknown',
+                outcomeReason: ROTATION_ATTEMPT_TIMED_OUT,
+                late         : attempt.catch(() => null)
+            } : 'unknown'));
         }, timeoutMs);
     });
 
@@ -824,6 +830,7 @@ async function deliverOsascript({adapterConfig, digest, effects, meta, record, s
         const earlyGuard = effects.rotationGuard?.();
         if (earlyGuard === ROTATION_TIMEOUT_CONFIRMED_DELIVERED) return {outcome: 'delivered', outcomeReason: earlyGuard};
         if (earlyGuard === ROTATION_ATTEMPT_TIMED_OUT) return {outcome: 'unknown', outcomeReason: earlyGuard};
+        if (earlyGuard === ROTATION_SUPERSEDED) return {outcome: 'failed', outcomeReason: earlyGuard};
     }
 
     if (addressType === 'pid' || addressType === 'userDataDir') {

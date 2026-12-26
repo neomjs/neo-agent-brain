@@ -22,6 +22,8 @@
  * reads right before Cmd+N. A shorter bound only loses the rotation to a host that stays busy past it. A lost
  * front is asked again too, since no session exists yet ({@link isPreSessionFailure}), but only
  * {@link ROTATION_MAX_ACTIVATION_LOSSES} times: each attempt takes the front from whatever a person has open.
+ * A timed-out attempt stays in view until it returns, settling `delivered` if it landed or a new session id
+ * claimed the seat and otherwise retrying at most {@link ROTATION_MAX_TIMEOUT_RETRIES} time inside the hold.
  * An envelope without a valid hold keeps {@link ROTATION_MAX_AGE_MS}.
  *
  * Pure (no fs, spawn or timers), so Memory Core, the manifest builder, the receiver and its adapters
@@ -180,7 +182,8 @@ export const ROTATION_SUPERSEDED = 'session-rotate-superseded';
 export const ROTATION_ATTEMPT_TIMED_OUT = 'session-rotate-attempt-timed-out';
 
 /**
- * Delivered reason: a timed-out GUI rotation was confirmed by observing a concrete new seat holder.
+ * Delivered reason: a timed-out GUI rotation was confirmed by its late attempt returning delivered
+ * or by observing a concrete new seat session id.
  * @type {String}
  */
 export const ROTATION_TIMEOUT_CONFIRMED_DELIVERED = 'session-rotate-timeout-confirmed-delivered';
@@ -326,30 +329,71 @@ export function seatHolderKey(record) {
     return typeof owner?.sessionId === 'string' && owner.sessionId ? `${owner.sessionId}#${owner.session?.pid ?? ''}` : null
 }
 
-const isConcreteSeatHolder = value => typeof value === 'string' && value.length > 0;
+/**
+ * @summary Extracts the non-empty session id prefix from a {@link seatHolderKey} (`<sessionId>#<pid>`),
+ * or `null` when missing or malformed.
+ * @param {String|null} [holder=null]
+ * @returns {String|null}
+ */
+export function extractHolderSessionId(holder = null) {
+    if (typeof holder !== 'string' || holder.length === 0) return null;
+    const sep = holder.indexOf('#');
+    const id  = sep >= 0 ? holder.slice(0, sep) : holder;
+
+    return id.length > 0 ? id : null
+}
+
+/**
+ * @summary Whether a live seat holder names a concrete new session id relative to the recorded baseline.
+ * A restarted app that restores the same session id under a different process id is not a new session.
+ * @param {String|null} [baseline=null]
+ * @param {String|null} [holder=null]
+ * @returns {Boolean}
+ */
+export function isNewSeatSession(baseline = null, holder = null) {
+    const holderSession = extractHolderSessionId(holder);
+
+    if (!holderSession) return false;
+    if (baseline == null) return true;
+
+    const baseSession = extractHolderSessionId(baseline);
+
+    return baseSession !== null && holderSession !== baseSession
+}
+
+const isDeliveredOutcome = value => value === 'delivered' || value?.outcome === 'delivered';
 
 /**
  * @summary Decides what the receiver does when a GUI rotation attempt times out (`unknown`),
- * from the seat holder observed before and after the attempt.
+ * from the seat holder observed before and after the attempt and any settled late outcome.
  * @param {Object} [options]
  * @param {String|null} [options.baseline=null] Holder recorded before the attempt.
  * @param {String|null} [options.holder=null] Current holder read after the timeout.
  * @param {Boolean} [options.expired=false] Whether the rotation deadline has passed.
  * @param {Number} [options.timeoutRetries=0] Post-timeout retries already consumed.
+ * @param {String|Object|null} [options.lateOutcome=null] Settled late outcome from the timed-out attempt, if known.
  * @returns {{action: 'delivered'|'defer'|'failed'|'unknown', outcomeReason: String}}
  */
-export function evaluateRotationAttemptTimeout({baseline = null, holder = null, expired = false, timeoutRetries = 0} = {}) {
-    if (isConcreteSeatHolder(holder) && holder !== baseline) {
+export function evaluateRotationAttemptTimeout({baseline = null, holder = null, expired = false, timeoutRetries = 0, lateOutcome = null} = {}) {
+    if (isDeliveredOutcome(lateOutcome) || isNewSeatSession(baseline, holder)) {
         return {action: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED}
     }
-    if (isConcreteSeatHolder(baseline) && holder === baseline) {
-        if (expired) return {action: 'failed', outcomeReason: ROTATION_EXPIRED};
-        return {
-            action       : (timeoutRetries || 0) < ROTATION_MAX_TIMEOUT_RETRIES ? 'defer' : 'unknown',
-            outcomeReason: ROTATION_ATTEMPT_TIMED_OUT
-        }
+    const baseSession   = extractHolderSessionId(baseline),
+          holderSession = extractHolderSessionId(holder);
+
+    if (!baseSession || !holderSession) {
+        return {action: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT}
     }
-    return {action: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT}
+    if (expired) {
+        return {action: 'failed', outcomeReason: ROTATION_EXPIRED}
+    }
+    if (holder !== baseline) {
+        return {action: 'failed', outcomeReason: ROTATION_SUPERSEDED}
+    }
+    return {
+        action       : (timeoutRetries || 0) < ROTATION_MAX_TIMEOUT_RETRIES ? 'defer' : 'unknown',
+        outcomeReason: ROTATION_ATTEMPT_TIMED_OUT
+    }
 }
 
 /**
@@ -362,36 +406,42 @@ export function evaluateRotationAttemptTimeout({baseline = null, holder = null, 
  */
 export function evaluateRotationGuard({baseline = null, holder = null, postTimeout = false} = {}) {
     if (!postTimeout) return holder !== (baseline ?? null) ? ROTATION_SUPERSEDED : null;
-    if (isConcreteSeatHolder(holder) && holder !== baseline) return ROTATION_TIMEOUT_CONFIRMED_DELIVERED;
-    if (isConcreteSeatHolder(baseline) && holder === baseline) return null;
-    return ROTATION_ATTEMPT_TIMED_OUT
+    if (isNewSeatSession(baseline, holder)) return ROTATION_TIMEOUT_CONFIRMED_DELIVERED;
+    if (!extractHolderSessionId(baseline) || !extractHolderSessionId(holder)) return ROTATION_ATTEMPT_TIMED_OUT;
+    return holder !== baseline ? ROTATION_SUPERSEDED : null
 }
 
 /**
- * @summary Evaluates pre-dispatch GUI rotation guards (post-timeout confirmation/fail-closed,
- * deadline expiration, holder supersession, and locked-screen deferral).
+ * @summary Evaluates pre-dispatch GUI rotation guards (late-attempt settlement, post-timeout
+ * confirmation/fail-closed, deadline expiration, holder supersession, and locked-screen deferral).
  * @param {Object} options
  * @param {Object} options.record Dispatching receiver record.
  * @param {String|null} options.holder Current seat holder.
  * @param {Number} options.now Clock epoch ms.
  * @param {Boolean|null} options.screenLocked Current host lock state.
- * @returns {Object} Either `{action: 'dispatch', seatHolder, postTimeout}` or `{action: 'transition'|'defer', state, patch, logLevel, log}`.
+ * @param {Boolean} [options.latePending=false] Whether a prior timed-out attempt is still unsettled.
+ * @param {String|Object|null} [options.lateOutcome=null] Settled outcome of the prior timed-out attempt, if any.
+ * @returns {Object} Either `{action: 'dispatch', seatHolder, postTimeout}` or `{action: 'transition'|'defer', state, patch, logLevel, log, retryKind?}`.
  */
-export function evaluateGuiRotationDispatch({record, holder, now, screenLocked}) {
+export function evaluateGuiRotationDispatch({record, holder, now, screenLocked, latePending = false, lateOutcome = null}) {
     const postTimeout = (record.attemptTimeoutCount || 0) > 0,
           baseline    = record.seatHolder === undefined ? holder : record.seatHolder,
           nowIso      = new Date(now).toISOString(),
           sub         = record.subscriptionId,
-          end         = (state, patch, logLevel, log, action = 'transition') => ({action, state, patch, logLevel, log});
+          end         = (state, patch, logLevel, log, action = 'transition', extra = {}) => ({action, state, patch, logLevel, log, ...extra});
 
     if (postTimeout) {
-        if (isConcreteSeatHolder(holder) && holder !== baseline) {
+        if (isDeliveredOutcome(lateOutcome) || isNewSeatSession(baseline, holder)) {
             return end('delivered', {
                 outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED, holdStartedAt: null, lastTranscriptGrowthAt: null,
                 waitStage    : 'delivered', recipientObservedAt: nowIso, dispatchFinishedAt: nowIso
             }, 'log', `[Wake Receiver] rotation delivered ${sub} (${ROTATION_TIMEOUT_CONFIRMED_DELIVERED})`)
         }
-        if (!isConcreteSeatHolder(baseline) || holder === null) {
+        if (latePending && !isRotationExpired(record, now)) {
+            return end('pending', {deferredAt: nowIso, deferReason: ROTATION_ATTEMPT_TIMED_OUT, seatHolder: baseline ?? null},
+                null, null, 'defer', {retryKind: 'app'})
+        }
+        if (!extractHolderSessionId(baseline) || !extractHolderSessionId(holder)) {
             return end('unknown', {
                 outcomeReason: ROTATION_ATTEMPT_TIMED_OUT, holdStartedAt: null, lastTranscriptGrowthAt: null, dispatchFinishedAt: nowIso
             }, 'warn', `[Wake Receiver] rotation unknown ${sub} (${ROTATION_ATTEMPT_TIMED_OUT})`)
@@ -505,7 +555,8 @@ export const TERMINAL_ROTATION_STATES = Object.freeze(['completed', 'incomplete'
 /**
  * The receiver record states that end a rotation without typing its prompt: `failed` (a refusal, a script
  * error, or a front lost too often), `skipped` (the seat's address was not resolvable) and `unknown` (the
- * receiver stopped mid-dispatch, or an attempt outlived its timeout and may still have finished).
+ * receiver stopped mid-dispatch, or a timed-out attempt ended without late confirmation, a new session id,
+ * or remaining bounded re-ask).
  * @type {String[]}
  */
 export const RECEIVER_ENDED_STATES = Object.freeze(['failed', 'skipped', 'unknown']);

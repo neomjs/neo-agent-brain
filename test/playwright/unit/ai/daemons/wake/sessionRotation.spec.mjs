@@ -24,10 +24,14 @@ import {
     admittedEventType,
     buildRotationEnvelope,
     decideRotation,
+    evaluateGuiRotationDispatch,
     evaluateHumanInput,
     evaluateRotationAttemptTimeout,
+    evaluateRotationGuard,
+    extractHolderSessionId,
     hasReceiptIdentity,
     isHumanInputDefer,
+    isNewSeatSession,
     isPreSessionFailure,
     isRotationExpired,
     isSessionRotation,
@@ -270,13 +274,42 @@ test.describe('ai/daemons/wake/sessionRotation — the contract', () => {
         expect(hasReceiptIdentity(rotationEnvelope({payload: {prompt: PROMPT}}))).toBe(false)
     });
 
-    test('#2621: evaluateRotationAttemptTimeout covers every holder/expiry/retry row and readReceiverAnswer treats timed-out defer as waiting', () => {
+    test('#2621: evaluateRotationAttemptTimeout, evaluateRotationGuard, and evaluateGuiRotationDispatch enforce session-id identity and late-attempt witness', () => {
+        expect(extractHolderSessionId('old-session#59730')).toBe('old-session');
+        expect(extractHolderSessionId('old-session#')).toBe('old-session');
+        expect(extractHolderSessionId('old-session')).toBe('old-session');
+        for (const malformed of [null, undefined, '', '#', '#61002', 42]) {
+            expect(extractHolderSessionId(malformed), String(malformed)).toBeNull()
+        }
+
+        expect(isNewSeatSession('old-session#59730', 'new-session#59730')).toBe(true);
+        expect(isNewSeatSession('old-session#59730', 'new-session#61002')).toBe(true);
+        expect(isNewSeatSession(null, 'new-session#8')).toBe(true);
+        expect(isNewSeatSession('old-session#59730', 'old-session#61002')).toBe(false);
+        expect(isNewSeatSession('old-session#59730', 'old-session#59730')).toBe(false);
+        expect(isNewSeatSession('old-session#59730', '#61002')).toBe(false);
+        expect(isNewSeatSession('#59730', 'old-session#61002')).toBe(false);
+
         expect(evaluateRotationAttemptTimeout({baseline: 'old#7', holder: 'new#8', expired: false, timeoutRetries: 0}))
+            .toEqual({action: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED});
+        expect(evaluateRotationAttemptTimeout({baseline: 'old#7', holder: 'new#7', expired: false, timeoutRetries: 0}))
             .toEqual({action: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED});
         expect(evaluateRotationAttemptTimeout({baseline: 'old#7', holder: 'new#8', expired: true, timeoutRetries: 1}))
             .toEqual({action: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED});
         expect(evaluateRotationAttemptTimeout({baseline: null, holder: 'new#8', expired: false, timeoutRetries: 0}))
             .toEqual({action: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED});
+        expect(evaluateRotationAttemptTimeout({baseline: 'old#7', holder: 'old#7', expired: false, timeoutRetries: 0, lateOutcome: 'delivered'}))
+            .toEqual({action: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED});
+        expect(evaluateRotationAttemptTimeout({baseline: 'old#7', holder: null, expired: true, timeoutRetries: 1, lateOutcome: {outcome: 'delivered'}}))
+            .toEqual({action: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED});
+
+        // Same session id with a new PID (restarted app resumed by a person) is superseded, never delivered.
+        expect(evaluateRotationAttemptTimeout({baseline: 'old-session#59730', holder: 'old-session#61002', expired: false, timeoutRetries: 0}))
+            .toEqual({action: 'failed', outcomeReason: ROTATION_SUPERSEDED});
+        expect(evaluateRotationAttemptTimeout({baseline: 'old-session#59730', holder: 'old-session#61002', expired: false, timeoutRetries: 1}))
+            .toEqual({action: 'failed', outcomeReason: ROTATION_SUPERSEDED});
+        expect(evaluateRotationAttemptTimeout({baseline: 'old-session#59730', holder: 'old-session#61002', expired: true, timeoutRetries: 0}))
+            .toEqual({action: 'failed', outcomeReason: ROTATION_EXPIRED});
 
         expect(evaluateRotationAttemptTimeout({baseline: 'old#7', holder: 'old#7', expired: false, timeoutRetries: 0}))
             .toEqual({action: 'defer', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT});
@@ -290,12 +323,47 @@ test.describe('ai/daemons/wake/sessionRotation — the contract', () => {
         for (const args of [
             {baseline: 'old#7', holder: null, expired: false, timeoutRetries: 0},
             {baseline: 'old#7', holder: null, expired: true, timeoutRetries: 0},
+            {baseline: 'old#7', holder: '#61002', expired: false, timeoutRetries: 0},
+            {baseline: '#59730', holder: 'old#61002', expired: false, timeoutRetries: 0},
             {baseline: null, holder: null, expired: false, timeoutRetries: 0},
             {baseline: null, holder: null, expired: true, timeoutRetries: 0}
         ]) {
             expect(evaluateRotationAttemptTimeout(args), JSON.stringify(args))
                 .toEqual({action: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT})
         }
+
+        // evaluateRotationGuard truth table (pre-timeout & post-timeout session-id checks)
+        expect(evaluateRotationGuard({baseline: 'old-session#59730', holder: 'old-session#61002', postTimeout: false})).toBe(ROTATION_SUPERSEDED);
+        expect(evaluateRotationGuard({baseline: 'old-session#59730', holder: 'old-session#61002', postTimeout: true})).toBe(ROTATION_SUPERSEDED);
+        expect(evaluateRotationGuard({baseline: 'old-session#59730', holder: 'new-session#59730', postTimeout: true})).toBe(ROTATION_TIMEOUT_CONFIRMED_DELIVERED);
+        expect(evaluateRotationGuard({baseline: 'old-session#59730', holder: 'new-session#61002', postTimeout: true})).toBe(ROTATION_TIMEOUT_CONFIRMED_DELIVERED);
+        expect(evaluateRotationGuard({baseline: 'old-session#59730', holder: 'old-session#59730', postTimeout: true})).toBeNull();
+        expect(evaluateRotationGuard({baseline: 'old-session#59730', holder: null, postTimeout: true})).toBe(ROTATION_ATTEMPT_TIMED_OUT);
+        expect(evaluateRotationGuard({baseline: 'old-session#59730', holder: '#61002', postTimeout: true})).toBe(ROTATION_ATTEMPT_TIMED_OUT);
+        expect(evaluateRotationGuard({baseline: '#59730', holder: 'old-session#61002', postTimeout: true})).toBe(ROTATION_ATTEMPT_TIMED_OUT);
+
+        // evaluateGuiRotationDispatch truth table (latePending/lateOutcome & PID-only change)
+        const now    = Date.parse('2026-11-15T00:05:00.000Z'),
+              active = {
+                  subscriptionId     : 'WAKE_SUB:rotate',
+                  acceptedAt         : '2026-11-15T00:00:00.000Z',
+                  seatHolder         : 'old-session#59730',
+                  attemptTimeoutCount: 1,
+                  envelope           : rotationEnvelope({payload: {...rotationEnvelope().payload, holdUntil: '2026-11-15T01:00:00.000Z'}})
+              };
+
+        expect(evaluateGuiRotationDispatch({record: active, holder: 'old-session#61002', now, screenLocked: false}))
+            .toMatchObject({action: 'transition', state: 'failed', patch: {outcomeReason: ROTATION_SUPERSEDED}});
+        expect(evaluateGuiRotationDispatch({record: active, holder: 'new-session#59730', now, screenLocked: false}))
+            .toMatchObject({action: 'transition', state: 'delivered', patch: {outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED}});
+        expect(evaluateGuiRotationDispatch({record: active, holder: 'old-session#59730', now, screenLocked: false, lateOutcome: 'delivered'}))
+            .toMatchObject({action: 'transition', state: 'delivered', patch: {outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED}});
+        expect(evaluateGuiRotationDispatch({record: active, holder: 'old-session#59730', now, screenLocked: false, latePending: true}))
+            .toMatchObject({action: 'defer', state: 'pending', retryKind: 'app', patch: {deferReason: ROTATION_ATTEMPT_TIMED_OUT}});
+        expect(evaluateGuiRotationDispatch({record: active, holder: 'old-session#59730', now: Date.parse('2026-11-15T02:00:00.000Z'), screenLocked: false, latePending: true}))
+            .toMatchObject({action: 'transition', state: 'failed', patch: {outcomeReason: ROTATION_EXPIRED}});
+        expect(evaluateGuiRotationDispatch({record: active, holder: '#61002', now, screenLocked: false}))
+            .toMatchObject({action: 'transition', state: 'unknown', patch: {outcomeReason: ROTATION_ATTEMPT_TIMED_OUT}});
 
         const waiting = readReceiverAnswer({state: 'pending', deferReason: ROTATION_ATTEMPT_TIMED_OUT});
         expect(waiting).toEqual({answer: 'waiting', state: 'pending', reason: ROTATION_ATTEMPT_TIMED_OUT});
@@ -451,8 +519,9 @@ test.describe('ai/daemons/wake/sessionRotation — the osascript step', () => {
             })
         );
 
-        expect(result).toEqual({outcome: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT});
-        await new Promise(resolve => setTimeout(resolve, 150));
+        expect(result).toMatchObject({outcome: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT});
+        expect(typeof result.late?.then).toBe('function');
+        expect(await result.late).toEqual({outcome: 'failed', outcomeReason: 'session-rotate-aborted'});
         expect(typedPaste(calls)).toHaveLength(0)
     });
 
@@ -1331,13 +1400,13 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
         }
     });
 
-    test('#2621: slow attempt #1 finishing behind deliveryPromise before attempt #2 rotationGuard confirms delivered with zero second osascript spawn', async () => {
+    test('#2621: slow attempt #1 keeps the record parked while running and settles delivered on return with zero second dispatch', async () => {
         const listenerStateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-rotation-timeout-race-')),
               listenerFile     = path.join(listenerStateDir, 'neo-opus-ada.json'),
               osascriptCalls   = [];
-        let   releaseFirst, secondQueued;
+        let   releaseFirst, firstReturned;
         const firstGate        = new Promise(resolve => { releaseFirst = resolve }),
-              secondQueuedGate = new Promise(resolve => { secondQueued = resolve });
+              firstSettled     = new Promise(resolve => { firstReturned = resolve });
 
         try {
             await fs.writeFile(listenerFile, JSON.stringify({owner: {sessionId: 'old-session', session: {pid: 7}}}));
@@ -1349,9 +1418,9 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
                 appRetryMs: 60_000,
                 listenerStateDir,
                 manifest  : {schemaVersion: 1, routes: {'WAKE_SUB:rotate': route}},
-                dispatch  : (record, deps) => {
+                dispatch  : async (record, deps) => {
                     dispatched.push(record);
-                    const promise = dispatchLocalWake(record, quietEffects({
+                    const res = await dispatchLocalWake(record, quietEffects({
                         ...deps,
                         spawnAsync: async (command, args) => {
                             osascriptCalls.push({command, args});
@@ -1362,35 +1431,40 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
                             return ''
                         }
                     }));
-                    if (dispatched.length === 2) secondQueued();
-                    return promise
+                    res?.late?.then(() => firstReturned());
+                    return res
                 }
             });
 
             await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:r1', envelope: heldEnvelope(), route});
             await quick.drain();
 
-            expect(await state.read(rotationKey)).toMatchObject({
+            const parked = await state.read(rotationKey);
+            expect(parked).toMatchObject({
                 state              : 'pending',
                 deferReason        : ROTATION_ATTEMPT_TIMED_OUT,
                 attemptTimeoutCount: 1
             });
             expect(osascriptCalls).toHaveLength(1);
 
-            // Start the second attempt while the first still holds `deliveryPromise`, wait until it queues behind it, then finish the first.
-            const secondDrain = quick.drain();
-            await secondQueuedGate;
+            // Draining while the first attempt is still running parks without touching the record or launching a second attempt.
+            await quick.drain();
+            expect(await state.read(rotationKey)).toEqual(parked);
+            expect(dispatched).toHaveLength(1);
+
+            // Once the first attempt finishes, the next drain settles delivered with zero second dispatch or spawn.
             releaseFirst();
-            await secondDrain;
+            await firstSettled;
+            await quick.drain();
 
             expect(await state.read(rotationKey)).toMatchObject({
                 state        : 'delivered',
                 outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED
             });
-            expect(dispatched).toHaveLength(2);
+            expect(dispatched).toHaveLength(1);
             expect(osascriptCalls).toHaveLength(1);
 
-            // Also verify post-timeout non-delivered fallback (e.g., osascript plutil caught the change right before Cmd+N).
+            // Also verify post-timeout non-delivered fallback (e.g., after a restart without `late`, osascript plutil catches the change right before Cmd+N).
             const kPlutil = getWakeRecordKey({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:plutil'});
             await fs.writeFile(listenerFile, JSON.stringify({owner: {sessionId: 'old-p', session: {pid: 7}}}));
             await state.accept({
@@ -1413,6 +1487,112 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
             expect(await state.read(kPlutil)).toMatchObject({state: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED})
         } finally {
             releaseFirst?.();
+            await fs.rm(listenerStateDir, {recursive: true, force: true})
+        }
+    });
+
+    for (const [label, firstProbeMs, typingMs] of [['as it happened', 612, 128], ['the first attempt comes back right after its limit', 305, 219]]) {
+        test(`#2621: a second attempt gets its full time limit: ${label}`, async () => {
+            const listenerStateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-rotation-timeout-queue-')),
+                  listenerFile     = path.join(listenerStateDir, 'neo-opus-ada.json'),
+                  wait             = ms => new Promise(resolve => setTimeout(resolve, ms)),
+                  route            = {...manifest.routes['WAKE_SUB:rotate'], adapterConfig: {attemptTimeoutMs: 300}};
+            let   probes = 0, typed = 0;
+
+            try {
+                await fs.writeFile(listenerFile, JSON.stringify({owner: {sessionId: 'old-session', session: {pid: 7}}}));
+
+                const quick = rotationReceiver([], {
+                    appRetryMs: 50, rotationRetryMs: 10, listenerStateDir,
+                    manifest  : {schemaVersion: 1, routes: {'WAKE_SUB:rotate': route}},
+                    dispatch  : (record, deps) => dispatchLocalWake(record, quietEffects({
+                        ...deps,
+                        spawnAsync: async (command, args) => {
+                            if (args.some(arg => String(arg).includes('interactiveDialogProbe'))) {
+                                await wait(++probes === 1 ? firstProbeMs : 3);
+                                throw new Error('could not probe')
+                            }
+                            typed++;
+                            await wait(typingMs);
+                            await fs.writeFile(listenerFile, JSON.stringify({owner: {sessionId: 'new-session', session: {pid: 8}}}));
+                            return ''
+                        }
+                    }))
+                });
+
+                await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:r1', envelope: heldEnvelope(), route});
+                await quick.drain();
+                await expect.poll(async () => ['pending', 'dispatching'].includes((await state.read(rotationKey)).state), {timeout: 5_000, intervals: [5]}).toBe(false);
+                expect({state: (await state.read(rotationKey)).state, typed}).toEqual({state: 'delivered', typed: 1})
+            } finally {
+                await fs.rm(listenerStateDir, {recursive: true, force: true})
+            }
+        })
+    }
+
+    test('#2621 RA-1: a late success from attempt #1 whose listener claim never updates settles delivered and types one session', async () => {
+        const listenerStateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-rotation-timeout-noclaim-')),
+              listenerFile     = path.join(listenerStateDir, 'neo-opus-ada.json'),
+              wait             = ms => new Promise(resolve => setTimeout(resolve, ms)),
+              route            = {...manifest.routes['WAKE_SUB:rotate'], adapterConfig: {attemptTimeoutMs: 150, dialogProbe: false}};
+        let   typed = 0;
+
+        try {
+            await fs.writeFile(listenerFile, JSON.stringify({owner: {sessionId: 'old-session', session: {pid: 7}}}));
+
+            const quick = rotationReceiver([], {
+                appRetryMs: 40, rotationRetryMs: 10, listenerStateDir,
+                manifest  : {schemaVersion: 1, routes: {'WAKE_SUB:rotate': route}},
+                dispatch  : (record, deps) => dispatchLocalWake(record, quietEffects({
+                    ...deps,
+                    spawnAsync: async () => {
+                        typed++;
+                        await wait(320);
+                        // Listener claim file deliberately never updates (e.g. 10s hook timeout).
+                        return ''
+                    }
+                }))
+            });
+
+            await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:r1', envelope: heldEnvelope(), route});
+            await quick.drain();
+            await expect.poll(async () => ['pending', 'dispatching'].includes((await state.read(rotationKey)).state), {timeout: 5_000, intervals: [5]}).toBe(false);
+            expect(await state.read(rotationKey)).toMatchObject({
+                state        : 'delivered',
+                outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED
+            });
+            expect(typed).toBe(1)
+        } finally {
+            await fs.rm(listenerStateDir, {recursive: true, force: true})
+        }
+    });
+
+    test('#2621 RA-2: same session id with a new PID after a timeout supersedes the rotation instead of claiming delivered', async () => {
+        const listenerStateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-rotation-timeout-pid-')),
+              listenerFile     = path.join(listenerStateDir, 'neo-opus-ada.json'),
+              writeHolder      = pid => fs.writeFile(listenerFile, JSON.stringify({owner: {sessionId: 'old-session', session: {pid}}}));
+
+        try {
+            await writeHolder(59730);
+            const quick = rotationReceiver(
+                [{outcome: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT}, 'delivered'],
+                {appRetryMs: 60_000, listenerStateDir}
+            );
+
+            await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:r1', envelope: heldEnvelope()});
+            await quick.drain();
+            expect(await state.read(rotationKey)).toMatchObject({state: 'pending', attemptTimeoutCount: 1, seatHolder: 'old-session#59730'});
+
+            // App closed, restarted, and a person prompted the restored old session (same sessionId, new PID).
+            await writeHolder(61002);
+            await quick.drain();
+
+            expect(await state.read(rotationKey)).toMatchObject({
+                state        : 'failed',
+                outcomeReason: ROTATION_SUPERSEDED
+            });
+            expect(dispatched).toHaveLength(1)
+        } finally {
             await fs.rm(listenerStateDir, {recursive: true, force: true})
         }
     });

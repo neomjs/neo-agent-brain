@@ -7,6 +7,7 @@ import {
 } from '../../../../../../ai/daemons/wake/localWakeAdapters.mjs';
 import {
     ROTATION_ATTEMPT_TIMED_OUT,
+    ROTATION_SUPERSEDED,
     ROTATION_TIMEOUT_CONFIRMED_DELIVERED
 } from '../../../../../../ai/daemons/wake/sessionRotation.mjs';
 import {
@@ -218,15 +219,17 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
             }
         });
 
-        expect(await dispatchLocalWake(hangingRotation, {
+        const timedOut = await dispatchLocalWake(hangingRotation, {
             platform             : 'darwin',
             resolveGuiInstancePid: async () => 44567,
             readHumanIdleMs      : async () => { await new Promise(resolve => setTimeout(resolve, 40)); return 20_000 },
             readProcessStartTime : () => null,
             readScreenLocked     : () => false,
             spawnAsync           : async () => ''
-        })).toEqual({outcome: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT});
-        await new Promise(resolve => setTimeout(resolve, 60));
+        });
+        expect(timedOut).toMatchObject({outcome: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT});
+        expect(typeof timedOut.late?.then).toBe('function');
+        expect(await timedOut.late).toEqual({outcome: 'failed', outcomeReason: 'session-rotate-aborted'});
     });
 
     test('rotationGuard returning ROTATION_TIMEOUT_CONFIRMED_DELIVERED confirms delivered without spawning osascript (#2621)', async () => {
@@ -269,6 +272,16 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
             rotationGuard        : () => (++guardChecks === 1 ? null : ROTATION_TIMEOUT_CONFIRMED_DELIVERED),
             spawnAsync           : async () => { spawns++; return '' }
         })).toEqual({outcome: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED});
+        // Superseded at entry (same session id resumed in a new process after restart).
+        expect(await dispatchLocalWake(rotation, {
+            platform             : 'darwin',
+            resolveGuiInstancePid: async () => 44567,
+            readHumanIdleMs      : () => 20_000,
+            readProcessStartTime : () => null,
+            readScreenLocked     : () => false,
+            rotationGuard        : () => ROTATION_SUPERSEDED,
+            spawnAsync           : async () => { spawns++; return '' }
+        })).toEqual({outcome: 'failed', outcomeReason: ROTATION_SUPERSEDED});
         expect(spawns).toBe(0);
     });
 
