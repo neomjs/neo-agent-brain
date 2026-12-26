@@ -1228,6 +1228,19 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
         expect(dispatched).toHaveLength(1)
     });
 
+    test('#2409: a lookup that fails is not a closed app: the rotation is tried again', async () => {
+        const quick = rotationReceiver([{outcome: 'deferred', outcomeReason: ROTATION_APP_CLOSED}], {
+            appRetryMs : 20,
+            findSeatApp: async () => { throw Error('ps failed') }
+        });
+
+        await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:r1', envelope: rotationEnvelope()});
+        await quick.drain();
+
+        await expect.poll(async () => (await state.read(rotationKey)).state, {timeout: 2_000}).toBe('delivered');
+        expect(dispatched).toHaveLength(2)
+    });
+
     test('#2409: a rotation that waits for its app does not slow down one that waits for a pause', async () => {
         const eventId = 'session-rotate:MESSAGE:r2',
               quick   = rotationReceiver(
