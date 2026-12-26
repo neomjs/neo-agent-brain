@@ -85,10 +85,38 @@ const MEMORY_CORE_UNSAFE_MESSAGE  =
     'Memory Core defrag is disabled until a safe multi-collection shadow/parking promotion exists. ' +
     'MC is an irreplaceable store; use backup/restore or a purpose-built repair lane instead of delete/recreate defrag.';
 const ACCEPTED_LOSS_STATE_SCHEMA_VERSION = 1;
+const FETCH_INCLUDE                      = ['embeddings', 'metadatas', 'documents'];
+const formatMb                           = bytes => (bytes / 1024 / 1024).toFixed(2);
 
 registerNeoChromaEmbeddingFunctions({
     dummyEmbeddingFunction: AiConfig.dummyEmbeddingFunction
 });
+
+/**
+ * @summary Adapts a target config's shared Chroma coordinates and target-specific fields.
+ * @param {Object} cfg Target config singleton.
+ * @param {Object} extra Target-specific adapted fields.
+ * @returns {Object}
+ */
+function adaptChromaTarget(cfg, extra) {
+    return {
+        host: cfg.engines.chroma.host,
+        path: cfg.engines.chroma.dataDir,
+        port: cfg.engines.chroma.port,
+        ...extra
+    }
+}
+
+/**
+ * @summary Creates an Error carrying a stable machine-readable `code` and optional metadata.
+ * @param {String} message Error message.
+ * @param {String} code Machine-readable error code.
+ * @param {Object} [extra] Additional error properties.
+ * @returns {Error}
+ */
+function createCodedError(message, code, extra) {
+    return Object.assign(new Error(message), {code, ...extra})
+}
 
 // Configuration Mapping
 // Maps CLI target names to their collection-group config files. Both targets resolve
@@ -96,19 +124,11 @@ registerNeoChromaEmbeddingFunctions({
 export const TARGETS = {
     'knowledge-base': {
         configPath: '../../mcp/server/knowledge-base/config.mjs',
-        adapt     : (cfg) => ({
-            host       : cfg.engines.chroma.host,
-            path       : cfg.engines.chroma.dataDir,
-            port       : cfg.engines.chroma.port,
-            collections: [cfg.collectionName]
-        })
+        adapt     : cfg => adaptChromaTarget(cfg, {collections: [cfg.collectionName]})
     },
     'memory-core'   : {
         configPath: '../../mcp/server/memory-core/config.mjs',
-        adapt     : (cfg) => ({
-            host             : cfg.engines.chroma.host,
-            path             : cfg.engines.chroma.dataDir,
-            port             : cfg.engines.chroma.port,
+        adapt     : cfg => adaptChromaTarget(cfg, {
             embeddingProvider: cfg.embeddingProvider,
             collections      : [
                 cfg.collections.memory,
@@ -189,9 +209,7 @@ export function resolveDefragSnapshotRetention({
  */
 export function assertDefragTargetSupported({targetName, allowMemoryCore = false} = {}) {
     if (targetName === 'memory-core' && !allowMemoryCore) {
-        const error = new Error(MEMORY_CORE_UNSAFE_MESSAGE);
-        error.code  = 'DEFRAG_MEMORY_CORE_UNSAFE';
-        throw error
+        throw createCodedError(MEMORY_CORE_UNSAFE_MESSAGE, 'DEFRAG_MEMORY_CORE_UNSAFE')
     }
 }
 
@@ -242,23 +260,18 @@ export function resolveDefragStatePath({
  * @returns {Promise<Object|undefined>} Existing resumable state, when allowed.
  */
 export async function assertNoIncompleteDefragState({statePath, allowedPhases = [], fsModule = fs} = {}) {
-    if (!await fsModule.pathExists(statePath)) {
-        return
-    }
+    if (!await fsModule.pathExists(statePath)) return;
 
     const state = await fsModule.readJson(statePath);
 
-    if (allowedPhases.includes(state.phase)) {
-        return state
-    }
+    if (allowedPhases.includes(state.phase)) return state;
 
-    const error = new Error(
+    throw createCodedError(
         `Incomplete Chroma defrag state found at ${statePath}. ` +
-        `Phase '${state.phase}' for target '${state.targetName || 'unknown'}' must be recovered or cleared before rerun.`
-    );
-    error.code  = 'DEFRAG_INCOMPLETE_STATE';
-    error.state = state;
-    throw error
+        `Phase '${state.phase}' for target '${state.targetName || 'unknown'}' must be recovered or cleared before rerun.`,
+        'DEFRAG_INCOMPLETE_STATE',
+        {state}
+    )
 }
 
 /**
@@ -330,30 +343,17 @@ export async function cleanOldBackups(backupDir, retention = resolveDefragSnapsh
     try {
         if (!await fs.pathExists(backupDir)) return;
 
-        const keepMinimum = Number.isInteger(retention?.keepMinimum) ? retention.keepMinimum : 3;
-        const maxDays     = Number.isFinite(retention?.maxDays) ? retention.maxDays : 7;
+        const keepMinimum = Number.isInteger(retention?.keepMinimum) ? retention.keepMinimum : 3,
+              maxDays     = Number.isFinite(retention?.maxDays)      ? retention.maxDays     : 7,
+              cutoff      = Date.now() - (maxDays * 24 * 60 * 60 * 1000),
+              backups     = (await fs.readdir(backupDir, {withFileTypes: true}))
+                  .filter(e => e.isDirectory() && e.name.startsWith('backup-'))
+                  // timestamp is the last part; filter out any filenames that didn't match the parsing logic
+                  .map(e => ({name: e.name, path: path.join(backupDir, e.name), time: parseInt(e.name.split('-').at(-1))}))
+                  .filter(b => !isNaN(b.time))
+                  .sort((a, b) => b.time - a.time); // Newest first
 
-        const entries = await fs.readdir(backupDir, {withFileTypes: true});
-        const backups = entries
-            .filter(e => e.isDirectory() && e.name.startsWith('backup-'))
-            .map(e => {
-                const parts = e.name.split('-');
-                // timestamp is the last part
-                const timestamp = parseInt(parts[parts.length - 1]);
-                return {
-                    name: e.name,
-                    path: path.join(backupDir, e.name),
-                    time: timestamp
-                };
-            })
-            // Filter out any filenames that didn't match the parsing logic
-            .filter(b => !isNaN(b.time))
-            .sort((a, b) => b.time - a.time); // Newest first
-
-        const toCheck = backups.slice(keepMinimum);
-        const cutoff  = Date.now() - (maxDays * 24 * 60 * 60 * 1000);
-
-        for (const backup of toCheck) {
+        for (const backup of backups.slice(keepMinimum)) {
             if (backup.time < cutoff) {
                 console.log(`   🗑️  Removing old backup: ${backup.name}`);
                 await fs.remove(backup.path);
@@ -371,18 +371,13 @@ export async function cleanOldBackups(backupDir, retention = resolveDefragSnapsh
  * @returns {Promise<Number>} The total size in bytes.
  */
 async function getDirSize(dir) {
-    const files = await fs.readdir(dir, {withFileTypes: true});
-    let   size  = 0;
+    let size = 0;
 
-    for (const file of files) {
+    for (const file of await fs.readdir(dir, {withFileTypes: true})) {
         const filePath = path.join(dir, file.name);
-        if (file.isDirectory()) {
-            size += await getDirSize(filePath);
-        } else {
-            const stats = await fs.stat(filePath);
-            size += stats.size;
-        }
+        size += file.isDirectory() ? await getDirSize(filePath) : (await fs.stat(filePath)).size;
     }
+
     return size;
 }
 
@@ -614,13 +609,40 @@ export async function validateLoadedCollectionByIds({collection, ids = [], colle
 }
 
 /**
- * @summary Swaps a loaded shadow collection into the canonical name with bounded rollback.
+ * @summary Builds the parking name and shared durable state payload for shadow promotion.
+ * @param {Object} options
+ * @param {String} options.collectionName Canonical collection name.
+ * @param {String} options.shadowName Loaded shadow collection name.
+ * @param {Number} options.sourceCount Expected row count.
+ * @param {Object} [options.stateBase={}] Stable fields written into every phase marker.
+ * @param {Number} [options.timestamp=Date.now()] Stable run timestamp.
+ * @param {Function} [options.uuidFactory=crypto.randomUUID] Unique id factory.
+ * @returns {{parkingName: String, baseState: Object}}
+ */
+function createSwapBaseState({
+    collectionName,
+    shadowName,
+    sourceCount,
+    stateBase   = {},
+    timestamp   = Date.now(),
+    uuidFactory = crypto.randomUUID
+}) {
+    const parkingName = createSwapCollectionName(collectionName, 'parking', {timestamp, uuid: uuidFactory()});
+
+    return {
+        parkingName,
+        baseState: {...stateBase, collectionName, sourceCount, shadowName, parkingName}
+    }
+}
+
+/**
+ * @summary Validates a loaded shadow collection and swaps it into the canonical name with bounded rollback.
  *
- * Performs the `live -> parking` / `shadow -> canonical` rename pair, validates the canonical
- * replacement, and deletes or retains the parked source according to `deleteParking`. On failure
- * after parking but before promotion, rolls back the live collection (`live-rollback-complete`).
- * Callers that created a fresh shadow supply `onUnparkedFailure` so an abort with the live
- * collection unparked or rolled back discards the shadow via {@link discardAbortedShadow};
+ * Validates `shadowCollection` against `sourceIds`, records `loadedPhase`, performs the `live -> parking` /
+ * `shadow -> canonical` rename pair, validates the canonical replacement, and deletes or retains the parked
+ * source according to `deleteParking`. On failure after parking but before promotion, rolls back the live
+ * collection (`live-rollback-complete`). Callers that created a fresh shadow supply `onUnparkedFailure` so an
+ * abort with the live collection unparked or rolled back discards the shadow via {@link discardAbortedShadow};
  * resumable callers omit it to preserve the loaded shadow.
  *
  * @param {Object} options
@@ -633,13 +655,14 @@ export async function validateLoadedCollectionByIds({collection, ids = [], colle
  * @param {Object} options.embeddingFunction Chroma embedding function.
  * @param {String} options.statePath Durable state marker path.
  * @param {Object} options.baseState Stable fields written into every phase marker.
+ * @param {String} options.loadedPhase Durable phase recorded after shadow validation succeeds.
  * @param {Boolean} [options.deleteParking=true] Delete parked source after canonical validation when true; retain with `parking-retained` marker when false.
  * @param {Function|null} [options.onUnparkedFailure=null] Optional cleanup hook invoked when failure leaves the live collection unparked or rolled back.
  * @param {Function} [options.writeStateFn=writeDefragState] State writer seam.
  * @param {Function} [options.warn=console.warn] Warning sink.
  * @returns {Promise<Object>}
  */
-async function swapLoadedShadowIntoCanonical({
+async function validateAndSwapShadow({
     client,
     collectionName,
     shadowCollection,
@@ -649,6 +672,7 @@ async function swapLoadedShadowIntoCanonical({
     embeddingFunction,
     statePath,
     baseState,
+    loadedPhase,
     deleteParking     = true,
     onUnparkedFailure = null,
     writeStateFn      = writeDefragState,
@@ -662,6 +686,9 @@ async function swapLoadedShadowIntoCanonical({
         parkingDeleted = false;
 
     try {
+        await validateLoadedCollectionByIds({collection: shadowCollection, ids: sourceIds, collectionName: shadowName});
+        await markPhase(loadedPhase);
+
         liveCollection = await client.getCollection({name: collectionName, embeddingFunction});
 
         await liveCollection.modify({name: parkingName});
@@ -736,19 +763,9 @@ async function swapLoadedShadowIntoCanonical({
  * @returns {Promise<Object>}
  */
 export async function rewriteCollectionViaShadowPromotion({
-    client,
-    collectionName,
-    data,
-    sourceIds,
-    loadShadowFn,
-    embeddingFunction,
-    statePath,
-    stateBase     = {},
-    timestamp     = Date.now(),
-    uuidFactory   = crypto.randomUUID,
-    log           = console.log,
-    warn          = console.warn,
-    writeProgress
+    client, collectionName, data, sourceIds, loadShadowFn, embeddingFunction,
+    statePath, stateBase = {}, timestamp = Date.now(), uuidFactory = crypto.randomUUID,
+    log = console.log, warn = console.warn, writeProgress
 } = {}) {
     const usesStreamLoader = typeof loadShadowFn === 'function';
 
@@ -759,18 +776,13 @@ export async function rewriteCollectionViaShadowPromotion({
         throw new TypeError("rewriteCollectionViaShadowPromotion requires an Array 'sourceIds' when 'loadShadowFn' is used.");
     }
 
-    const expectedIds = usesStreamLoader ? sourceIds : data.ids,
-          shadowName  = createSwapCollectionName(collectionName, 'shadow',  {timestamp, uuid: uuidFactory()}),
-          parkingName = createSwapCollectionName(collectionName, 'parking', {timestamp, uuid: uuidFactory()}),
-          baseState   = {
-              ...stateBase,
-              collectionName,
-              sourceCount: expectedIds.length,
-              shadowName,
-              parkingName
-          },
-          markPhase     = phase => writeDefragState({statePath, state: {...baseState, phase}}),
-          discardShadow = async () => {
+    const expectedIds              = usesStreamLoader ? sourceIds : data.ids,
+          shadowName               = createSwapCollectionName(collectionName, 'shadow', {timestamp, uuid: uuidFactory()}),
+          {parkingName, baseState} = createSwapBaseState({
+              collectionName, shadowName, sourceCount: expectedIds.length, stateBase, timestamp, uuidFactory
+          }),
+          markPhase                = phase => writeDefragState({statePath, state: {...baseState, phase}}),
+          discardShadow            = async () => {
               // While the canonical collection has its name, the shadow is only an unfinished copy of it. Once it lost
               // the name, everything stays: the marker is the only record of where the original is parked. The discard
               // asks Chroma for the name, because a rename can land although its response is lost.
@@ -796,23 +808,18 @@ export async function rewriteCollectionViaShadowPromotion({
         } else {
             await addCollectionData({collection: shadowCollection, data, writeProgress, log});
         }
-        await validateLoadedCollectionByIds({collection: shadowCollection, ids: expectedIds, collectionName: shadowName});
-        await markPhase('shadow-loaded');
     } catch (error) {
         await discardShadow();
         throw error
     }
 
-    return swapLoadedShadowIntoCanonical({
-        client,
-        collectionName,
-        shadowCollection,
-        shadowName,
-        parkingName,
+    return validateAndSwapShadow({
+        client, collectionName, shadowCollection, shadowName, parkingName,
         sourceIds        : expectedIds,
         embeddingFunction,
         statePath,
         baseState,
+        loadedPhase      : 'shadow-loaded',
         deleteParking    : true,
         onUnparkedFailure: discardShadow,
         warn
@@ -852,45 +859,19 @@ export async function rewriteCollectionViaShadowPromotion({
  * @returns {Promise<Object>}
  */
 export async function promoteLoadedShadowCollection({
-    client,
-    collectionName,
-    shadowCollection,
-    shadowName,
-    sourceIds,
-    embeddingFunction,
-    statePath,
-    stateBase     = {},
-    deleteParking = true,
-    timestamp     = Date.now(),
-    uuidFactory   = crypto.randomUUID,
-    writeStateFn  = writeDefragState,
-    warn          = console.warn
+    client, collectionName, shadowCollection, shadowName, sourceIds, embeddingFunction,
+    statePath, stateBase = {}, deleteParking = true, timestamp = Date.now(),
+    uuidFactory = crypto.randomUUID, writeStateFn = writeDefragState, warn = console.warn
 } = {}) {
-    const parkingName = createSwapCollectionName(collectionName, 'parking', {timestamp, uuid: uuidFactory()}),
-          baseState   = {
-              ...stateBase,
-              collectionName,
-              sourceCount: sourceIds.length,
-              shadowName,
-              parkingName
-          };
+    const {parkingName, baseState} = createSwapBaseState({
+        collectionName, shadowName, sourceCount: sourceIds.length, stateBase, timestamp, uuidFactory
+    });
 
-    await validateLoadedCollectionByIds({collection: shadowCollection, ids: sourceIds, collectionName: shadowName});
-    await writeStateFn({statePath, state: {...baseState, phase: 'memory-core-repair-shadow-loaded'}});
-
-    return swapLoadedShadowIntoCanonical({
-        client,
-        collectionName,
-        shadowCollection,
-        shadowName,
-        parkingName,
-        sourceIds,
-        embeddingFunction,
-        statePath,
-        baseState,
-        deleteParking,
-        writeStateFn,
-        warn
+    return validateAndSwapShadow({
+        client, collectionName, shadowCollection, shadowName, parkingName, sourceIds,
+        embeddingFunction, statePath, baseState,
+        loadedPhase: 'memory-core-repair-shadow-loaded',
+        deleteParking, writeStateFn, warn
     })
 }
 
@@ -959,24 +940,58 @@ function selectMemoryCoreRepairCoverageRow({
  * @param {Function} [options.log=console.log] Log sink.
  * @returns {Promise<Object>} Repair result.
  */
+/**
+ * @summary Partitions per-collection repair results into name buckets by outcome class.
+ * @param {Object[]} results Per-collection repair results.
+ * @returns {{aborted: String[], partialPromoted: String[], promoted: String[], nonClean: String[]}}
+ */
+function partitionRepairResultNames(results) {
+    const names           = pred => results.filter(pred).map(result => result.collectionName),
+          aborted         = names(result => result.aborted),
+          partialPromoted = names(result => result.partialPromoted);
+
+    return {
+        aborted,
+        partialPromoted,
+        promoted: names(result => result.promotion),
+        nonClean: [...aborted, ...partialPromoted]
+    }
+}
+
+/**
+ * @summary Builds the durable state fields shared across non-clean Memory Core repair markers.
+ * @param {Object} options
+ * @param {String} options.phase Repair marker phase.
+ * @param {Array} [options.unrecoverable] Unrecoverable rows for the active collection.
+ * @param {Boolean} [options.normalizePreview=true] True formats via `createUnrecoverablePreview`; false keeps raw `slice(0, 20)`.
+ * @param {Boolean} [options.includeUnrecoverable=false] True includes the full `unrecoverable` array.
+ * @param {Object} [options.extra] Additional phase-specific fields.
+ * @returns {Object}
+ */
+function buildNonCleanRepairState({
+    phase,
+    unrecoverable,
+    normalizePreview     = true,
+    includeUnrecoverable = false,
+    ...extra
+}) {
+    return {
+        ...extra,
+        phase,
+        unrecoverableCount  : unrecoverable?.length,
+        unrecoverablePreview: normalizePreview
+            ? createUnrecoverablePreview(unrecoverable)
+            : (unrecoverable || []).slice(0, 20),
+        ...(includeUnrecoverable ? {unrecoverable: unrecoverable || []} : {})
+    }
+}
+
 export async function repairMemoryCoreCollectionViaResumableShadow({
-    client,
-    collectionName,
-    collection,
-    allIds = [],
-    missingVectorIds = [],
-    embedFn,
-    embeddingFunction,
-    statePath,
-    stateBase = {},
-    resumeState = null,
-    extractFn = extractMemoryCoreCollectionData,
-    addDataFn = addCollectionData,
-    listIdsFn = listCollectionIds,
-    promoteLoadedFn = promoteLoadedShadowCollection,
-    writeStateFn = writeDefragState,
-    timestamp = Date.now(),
-    uuidFactory = crypto.randomUUID,
+    client, collectionName, collection, allIds = [], missingVectorIds = [],
+    embedFn, embeddingFunction, statePath, stateBase = {}, resumeState = null,
+    extractFn = extractMemoryCoreCollectionData, addDataFn = addCollectionData,
+    listIdsFn = listCollectionIds, promoteLoadedFn = promoteLoadedShadowCollection,
+    writeStateFn = writeDefragState, timestamp = Date.now(), uuidFactory = crypto.randomUUID,
     log = console.log
 } = {}) {
     const sourceCount = allIds.length,
@@ -994,9 +1009,7 @@ export async function repairMemoryCoreCollectionViaResumableShadow({
         shadowName = createSwapCollectionName(collectionName, 'shadow', {timestamp, uuid: uuidFactory()});
         await markState({phase: 'memory-core-repair-shadow-creating'});
         shadowCollection = await client.createCollection({
-            name    : shadowName,
-            embeddingFunction,
-            metadata: {"hnsw:space": "cosine"}
+            name: shadowName, embeddingFunction, metadata: {"hnsw:space": "cosine"}
         });
     }
 
@@ -1014,20 +1027,10 @@ export async function repairMemoryCoreCollectionViaResumableShadow({
     await markState({phase: 'memory-core-repair-shadow-loading', loadedCount});
 
     const {unrecoverable, counts} = await extractFn({
-        collection,
-        allIds,
-        missingVectorIds,
-        embedFn,
-        skipIds,
+        collection, allIds, missingVectorIds, embedFn, skipIds,
         collectData: false,
         onDataBatch: async (batchData, event = {}) => {
-            await addDataFn({
-                collection   : shadowCollection,
-                data         : batchData,
-                writeProgress: () => {},
-                log          : () => {}
-            });
-
+            await addDataFn({collection: shadowCollection, data: batchData, writeProgress: () => {}, log: () => {}});
             loadedCount += batchData.ids.length;
             await markState({phase: 'memory-core-repair-shadow-loading', loadedCount, counts: event.counts});
         },
@@ -1038,43 +1041,34 @@ export async function repairMemoryCoreCollectionViaResumableShadow({
           promoteIds = isPartial ? await listIdsFn({collection: shadowCollection}) : allIds;
 
     if (isPartial && promoteIds.length === 0) {
-        await markState({
-            phase               : 'memory-core-repair-aborted',
-            loadedCount,
-            unrecoverableCount  : unrecoverable.length,
-            unrecoverablePreview: createUnrecoverablePreview(unrecoverable),
-            counts
-        });
+        await markState(buildNonCleanRepairState({
+            phase: 'memory-core-repair-aborted', loadedCount, unrecoverable, counts
+        }));
 
         return {collectionName, aborted: true, unrecoverable, counts, shadowName, loadedCount, sourceCount}
     }
 
-    await markState({
-        phase: 'memory-core-repair-shadow-loaded',
-        loadedCount,
-        counts,
-        ...(isPartial ? {
+    await markState(isPartial
+        ? buildNonCleanRepairState({
+            phase               : 'memory-core-repair-shadow-loaded',
+            loadedCount,
+            counts,
             partial             : true,
             recoveredCount      : promoteIds.length,
-            unrecoverableCount  : unrecoverable.length,
-            unrecoverablePreview: unrecoverable.slice(0, 20),
-            unrecoverable
-        } : {})
-    });
+            unrecoverable,
+            normalizePreview    : false,
+            includeUnrecoverable: true
+        })
+        : {phase: 'memory-core-repair-shadow-loaded', loadedCount, counts});
 
     log(isPartial
         ? `   🚚 '${collectionName}': partial shadow promotion starting for ${promoteIds.length}/${sourceCount} recovered row(s); ${unrecoverable.length} unrecoverable row(s) stay in parked source...`
         : `   🚚 '${collectionName}': shadow promotion starting for ${loadedCount} recovered row(s)...`);
 
     const promotion = await promoteLoadedFn({
-        client,
-        collectionName,
-        shadowCollection,
-        shadowName,
+        client, collectionName, shadowCollection, shadowName,
         sourceIds: promoteIds,
-        embeddingFunction,
-        statePath,
-        stateBase,
+        embeddingFunction, statePath, stateBase,
         ...(isPartial ? {deleteParking: false} : {}),
         writeStateFn
     });
@@ -1084,12 +1078,7 @@ export async function repairMemoryCoreCollectionViaResumableShadow({
         : `   ✅ '${collectionName}': shadow promotion complete.`);
 
     return {
-        collectionName,
-        promotion,
-        counts,
-        shadowName,
-        loadedCount,
-        sourceCount,
+        collectionName, promotion, counts, shadowName, loadedCount, sourceCount,
         ...(isPartial ? {partialPromoted: true, unrecoverable, recoveredCount: promoteIds.length} : {})
     }
 }
@@ -1144,30 +1133,15 @@ export async function repairMemoryCoreCollectionViaResumableShadow({
  *   aborts the promotion/report.
  */
 export async function repairMemoryCoreCollectionsViaFullEnumeration({
-    client,
-    collections,
-    snapshotPath,
-    persistDir,
-    embedFn,
-    embeddingFunction,
-    statePath,
-    stateBase = {},
-    dryRun    = false,
-    auditFn      = auditChromaVectorCoverage,
-    extractFn    = extractMemoryCoreCollectionData,
+    client, collections, snapshotPath, persistDir, embedFn, embeddingFunction,
+    statePath, stateBase = {}, dryRun = false,
+    auditFn = auditChromaVectorCoverage, extractFn = extractMemoryCoreCollectionData,
     repairCollectionFn = repairMemoryCoreCollectionViaResumableShadow,
-    resumeState  = null,
-    clearStateFn = clearDefragState,
-    writeStateFn = writeDefragState,
-    log          = console.log
+    resumeState = null, clearStateFn = clearDefragState, writeStateFn = writeDefragState,
+    log = console.log
 } = {}) {
     log(`   🔎 Enumerating Memory Core metadata/vector coverage for ${collections.length} collection(s)...`);
-    const coverage = await auditFn({
-        snapshotPath,
-        persistDir,
-        collectionNames: collections,
-        includeFullIds : true
-    });
+    const coverage = await auditFn({snapshotPath, persistDir, collectionNames: collections, includeFullIds: true});
     log(`   ✅ Coverage enumeration complete (${coverage.collections.length} coverage row(s)).`);
     const results = [];
 
@@ -1189,58 +1163,38 @@ export async function repairMemoryCoreCollectionsViaFullEnumeration({
             continue;
         }
 
-        const
-            coverageRows = coverage.collections.filter(entry => entry.name === collectionName),
-            collection   = await client.getCollection({name: collectionName, embeddingFunction});
+        const coverageRows = coverage.collections.filter(entry => entry.name === collectionName),
+              collection   = await client.getCollection({name: collectionName, embeddingFunction});
 
         if (coverageRows.length === 0) {
             throw new Error(`repairMemoryCoreCollectionsViaFullEnumeration: no coverage row for '${collectionName}' — refusing to promote a collection the enumeration never saw.`);
         }
 
-        const cov = selectMemoryCoreRepairCoverageRow({
-            collectionName,
-            coverageRows,
-            liveCollectionId: collection.id
-        });
+        const cov         = selectMemoryCoreRepairCoverageRow({collectionName, coverageRows, liveCollectionId: collection.id}),
+              extractBase = {collection, allIds: cov.allIds, missingVectorIds: cov.missingVectorIds, embedFn};
 
         log(`   📦 '${collectionName}': metadata=${cov.metadataRowCount ?? cov.allIds?.length ?? 0}, vector=${cov.vectorIndexIdCount ?? cov.vectorIds?.length ?? 0}, missing=${cov.missingFromVectorCount ?? cov.missingVectorIds?.length ?? 0}, extra=${cov.extraInVectorCount ?? cov.extraVectorIds?.length ?? 0}`);
 
-        const {allIds, missingVectorIds} = cov;
-
         if (dryRun) {
             const {unrecoverable, counts} = await extractFn({
-                collection,
-                allIds,
-                missingVectorIds,
-                embedFn,
+                ...extractBase,
                 onProgress: event => log(formatMemoryCoreRepairProgress({collectionName, event}))
             });
 
             if (unrecoverable.length > 0) {
                 log(`   ⚠️  '${collectionName}': DRY-RUN found ${unrecoverable.length} unrecoverable row(s) — no promotion attempted. Reasons: ${formatUnrecoverablePreview(unrecoverable)}. Counts: ${JSON.stringify(counts)}`);
                 results.push({collectionName, dryRun: true, aborted: true, unrecoverable, counts});
-                continue;
+            } else {
+                log(`   🧪 '${collectionName}': DRY-RUN extraction/re-embed succeeded; no promotion attempted. Counts: ${JSON.stringify(counts)}`);
+                results.push({collectionName, dryRun: true, counts});
             }
-
-            log(`   🧪 '${collectionName}': DRY-RUN extraction/re-embed succeeded; no promotion attempted. Counts: ${JSON.stringify(counts)}`);
-            results.push({collectionName, dryRun: true, counts});
             continue;
         }
 
         const result = await repairCollectionFn({
-            client,
-            collectionName,
-            collection,
-            allIds,
-            missingVectorIds,
-            embedFn,
-            embeddingFunction,
-            statePath,
-            stateBase,
+            client, collectionName, ...extractBase, embeddingFunction, statePath, stateBase,
             resumeState: resumeState?.collectionName === collectionName ? resumeState : null,
-            extractFn,
-            writeStateFn,
-            log
+            extractFn, writeStateFn, log
         });
 
         if (result.aborted) {
@@ -1262,27 +1216,24 @@ export async function repairMemoryCoreCollectionsViaFullEnumeration({
     // either the active shadow resume handle or the retained parking collection + unrecoverable manifest.
     if (statePath && !dryRun) {
         if (anyRepairNonClean(results)) {
-            const nonClean                  = results.filter(result => result.aborted || result.partialPromoted),
-                  activeNonClean            = nonClean[0],
-                  unrecoverableByCollection = Object.fromEntries(nonClean.map(result => [result.collectionName, result.unrecoverable || []]));
+            const nonClean                             = results.filter(result => result.aborted || result.partialPromoted),
+                  active                               = nonClean[0],
+                  {aborted, partialPromoted, promoted} = partitionRepairResultNames(results),
+                  unrecoverableByCollection            = Object.fromEntries(nonClean.map(result => [result.collectionName, result.unrecoverable || []]));
 
-            await writeStateFn({statePath, state: {
+            await writeStateFn({statePath, state: buildNonCleanRepairState({
                 ...stateBase,
-                phase               : activeNonClean?.partialPromoted ? 'memory-core-repair-partial-promoted' : 'memory-core-repair-aborted',
-                collectionName      : activeNonClean?.collectionName,
-                shadowName          : activeNonClean?.shadowName,
-                parkingName         : activeNonClean?.promotion?.parkingName,
-                sourceCount         : activeNonClean?.sourceCount,
-                loadedCount         : activeNonClean?.loadedCount,
-                recoveredCount      : activeNonClean?.recoveredCount,
-                unrecoverableCount  : activeNonClean?.unrecoverable?.length,
-                unrecoverablePreview: createUnrecoverablePreview(activeNonClean?.unrecoverable),
-                unrecoverable       : activeNonClean?.unrecoverable || [],
-                unrecoverableByCollection,
-                aborted             : results.filter(result => result.aborted).map(result => result.collectionName),
-                partialPromoted     : results.filter(result => result.partialPromoted).map(result => result.collectionName),
-                promoted            : results.filter(result => result.promotion).map(result => result.collectionName)
-            }});
+                phase               : active?.partialPromoted ? 'memory-core-repair-partial-promoted' : 'memory-core-repair-aborted',
+                collectionName      : active?.collectionName,
+                shadowName          : active?.shadowName,
+                parkingName         : active?.promotion?.parkingName,
+                sourceCount         : active?.sourceCount,
+                loadedCount         : active?.loadedCount,
+                recoveredCount      : active?.recoveredCount,
+                unrecoverable       : active?.unrecoverable,
+                includeUnrecoverable: true,
+                unrecoverableByCollection, aborted, partialPromoted, promoted
+            })});
         } else {
             await clearStateFn({statePath});
         }
@@ -1290,6 +1241,13 @@ export async function repairMemoryCoreCollectionsViaFullEnumeration({
 
     return {results};
 }
+
+const REPAIR_PROGRESS_PHASES = {
+    start            : (e, c) => ['⏳', `extraction starting (total=${e.total}, intact=${c.intact || 0}, reEmbedded=${c.reEmbedded || 0}, unrecoverable=${c.unrecoverable || 0})`],
+    'intact-extract' : (e, c) => ['⏳', `intact-vector extraction ${e.percent}% (${e.processed}/${e.total}; intact=${c.intact || 0})`],
+    'missing-reembed': (e, c) => ['⏳', `missing-vector re-embed ${e.percent}% (${e.processed}/${e.total}; reEmbedded=${c.reEmbedded || 0}, unrecoverable=${c.unrecoverable || 0})`],
+    complete         : (_, c) => ['✅', `extraction complete; counts ${JSON.stringify(c)}`]
+};
 
 /**
  * @summary Formats progress events from Memory Core repair extraction for operator terminals.
@@ -1300,21 +1258,10 @@ export async function repairMemoryCoreCollectionsViaFullEnumeration({
  * @returns {String}
  */
 export function formatMemoryCoreRepairProgress({collectionName, event, now = new Date()} = {}) {
-    const counts    = event.counts || {},
-          timestamp = new Date(now).toISOString();
+    const [icon, detail] = REPAIR_PROGRESS_PHASES[event.phase]?.(event, event.counts || {})
+        || ['⏳', `${event.phase || 'progress'} ${event.percent ?? '?'}% (${event.processed ?? '?'}/${event.total ?? '?'})`];
 
-    switch (event.phase) {
-        case 'start':
-            return `   [${timestamp}] ⏳ '${collectionName}': extraction starting (total=${event.total}, intact=${counts.intact || 0}, reEmbedded=${counts.reEmbedded || 0}, unrecoverable=${counts.unrecoverable || 0})`;
-        case 'intact-extract':
-            return `   [${timestamp}] ⏳ '${collectionName}': intact-vector extraction ${event.percent}% (${event.processed}/${event.total}; intact=${counts.intact || 0})`;
-        case 'missing-reembed':
-            return `   [${timestamp}] ⏳ '${collectionName}': missing-vector re-embed ${event.percent}% (${event.processed}/${event.total}; reEmbedded=${counts.reEmbedded || 0}, unrecoverable=${counts.unrecoverable || 0})`;
-        case 'complete':
-            return `   [${timestamp}] ✅ '${collectionName}': extraction complete; counts ${JSON.stringify(counts)}`;
-        default:
-            return `   [${timestamp}] ⏳ '${collectionName}': ${event.phase || 'progress'} ${event.percent ?? '?'}% (${event.processed ?? '?'}/${event.total ?? '?'})`;
-    }
+    return `   [${new Date(now).toISOString()}] ${icon} '${collectionName}': ${detail}`
 }
 
 /**
@@ -1323,22 +1270,12 @@ export function formatMemoryCoreRepairProgress({collectionName, event, now = new
  * @returns {Object} Structured unrecoverable row entry.
  */
 export function normalizeUnrecoverableEntry(entry) {
-    if (entry && typeof entry === 'object') {
-        const normalized = {
-            id    : String(entry.id ?? ''),
-            reason: entry.reason || 'unknown'
-        };
-
-        if (entry.message) {
-            normalized.message = String(entry.message);
-        }
-
-        return normalized
-    }
+    if (!entry || typeof entry !== 'object') return {id: String(entry), reason: 'unknown'};
 
     return {
-        id    : String(entry),
-        reason: 'unknown'
+        id    : String(entry.id ?? ''),
+        reason: entry.reason || 'unknown',
+        ...(entry.message ? {message: String(entry.message)} : {})
     }
 }
 
@@ -1426,42 +1363,31 @@ export function anyRepairNonClean(results = []) {
  * @returns {Promise<Object>} `{settled, perCollection}` — `settled` true iff every non-clean collection auto-settled and the marker was cleared.
  */
 export async function applyAutonomousSettlement({
-    results,
-    statePath,
-    auditDir,
-    normalizeResidue = normalizeUnrecoverableEntry,
-    provider         = '',
-    contextBudget    = '',
-    strategyVersion  = AiConfig.memoryRepair.strategyVersion,
-    appendFn         = appendAutoAcceptedLoss,
+    results, statePath, auditDir,
+    normalizeResidue         = normalizeUnrecoverableEntry,
+    provider                 = '',
+    contextBudget            = '',
+    strategyVersion          = AiConfig.memoryRepair.strategyVersion,
+    appendFn                 = appendAutoAcceptedLoss,
     writeAcceptedLossStateFn = writeAutoAcceptedLossState,
-    clearFn          = clearDefragState,
-    now              = () => new Date().toISOString(),
+    clearFn                  = clearDefragState,
+    now                      = () => new Date().toISOString(),
     writeLog
 } = {}) {
-    const settleExit = resolveAutonomousRepairExit({results, normalizeResidue, provider, contextBudget, strategyVersion});
+    const {allSettled, perCollection} = resolveAutonomousRepairExit({results, normalizeResidue, provider, contextBudget, strategyVersion});
 
-    if (!settleExit.allSettled) {
-        return {settled: false, perCollection: settleExit.perCollection};
-    }
+    if (!allSettled) return {settled: false, perCollection};
 
-    const settledCollections = [];
+    const resultList         = Array.isArray(results) ? results : [],
+          settledCollections = [];
 
-    for (const entry of settleExit.perCollection) {
-        const result     = (Array.isArray(results) ? results : []).find(item => item?.collectionName === entry.collectionName),
-              auditEntry = {...entry.auditRecord, collectionName: entry.collectionName, parkingName: result?.promotion?.parkingName ?? null};
+    for (const {collectionName, reasonCode, auditRecord} of perCollection) {
+        const result                                                                = resultList.find(item => item?.collectionName === collectionName),
+              auditEntry                                                            = {...auditRecord, collectionName, parkingName: result?.promotion?.parkingName ?? null},
+              {fingerprint, acceptedIds, residueCount, collectionSize, parkingName} = auditEntry;
 
         await appendFn(auditEntry, {dir: auditDir});
-
-        settledCollections.push({
-            collectionName: entry.collectionName,
-            reasonCode    : entry.reasonCode,
-            fingerprint   : auditEntry.fingerprint,
-            acceptedIds   : auditEntry.acceptedIds,
-            residueCount  : auditEntry.residueCount,
-            collectionSize: auditEntry.collectionSize,
-            parkingName   : auditEntry.parkingName
-        });
+        settledCollections.push({collectionName, reasonCode, fingerprint, acceptedIds, residueCount, collectionSize, parkingName});
     }
 
     await writeAcceptedLossStateFn({
@@ -1478,10 +1404,57 @@ export async function applyAutonomousSettlement({
     // Resolve the non-clean marker the repair wrote — the run is now genuinely settled across runs, not just for
     // this process's exit code.
     await clearFn({statePath});
+    writeLog?.(perCollection.length);
 
-    writeLog?.(settleExit.perCollection.length);
+    return {settled: true, perCollection};
+}
 
-    return {settled: true, perCollection: settleExit.perCollection};
+/**
+ * @summary Formats one Memory Core repair collection result line for operator CLI output.
+ * @param {Object} result Per-collection repair result.
+ * @param {Boolean} dryRun Whether the CLI ran in dry-run mode.
+ * @returns {String}
+ */
+function formatMemoryCoreResultStatus(result, dryRun) {
+    const counts = JSON.stringify(result.counts);
+
+    if (result.aborted)         return `   ⚠️  ${result.collectionName}: ${dryRun ? 'DRY-RUN WOULD ABORT' : 'ABORTED'} — ${result.unrecoverable.length} unrecoverable row(s); counts ${counts}`;
+    if (result.partialPromoted) return `   ⚠️  ${result.collectionName}: PARTIAL PROMOTED — ${result.recoveredCount}/${result.sourceCount} recovered row(s), ${result.unrecoverable.length} unrecoverable row(s), parked source retained at ${result.promotion?.parkingName}; counts ${counts}`;
+
+    return dryRun
+        ? `   🧪 ${result.collectionName}: dry-run report clean; no promotion; counts ${counts}`
+        : `   ✅ ${result.collectionName}: repaired + promoted; counts ${counts}`;
+}
+
+/**
+ * @summary Extracts one chunk of collection rows with item-by-item rescue fallback on corrupted embeddings.
+ * @param {Object} options
+ * @param {Object} options.collection Chroma collection handle.
+ * @param {String[]} options.chunk Batch of IDs to fetch.
+ * @param {Function} options.appendRows Accumulator callback receiving Chroma get payloads.
+ * @returns {Promise<void>}
+ */
+async function extractCollectionChunk({collection, chunk, appendRows}) {
+    try {
+        appendRows(await collection.get({ids: chunk, include: FETCH_INCLUDE}));
+        console.log('ok');
+    } catch (e) {
+        console.log(`\n     ⚠️ Chunk failed (${e.message}). Falling back to item-by-item extraction...`);
+        let rescued = 0;
+
+        for (const id of chunk) {
+            try {
+                const singleData = await collection.get({ids: [id], include: FETCH_INCLUDE});
+                if (singleData.ids.length > 0) {
+                    appendRows(singleData);
+                    rescued++;
+                }
+            } catch {
+                // Silently skip corrupted ghost entries to avoid log spam
+            }
+        }
+        console.log(`     ✅ Rescued ${rescued} items. Skipped ${chunk.length - rescued} corrupted ghost entries.`);
+    }
 }
 
 /**
@@ -1547,16 +1520,15 @@ async function defragChromaDB() {
 
         // 0.1 Initial Size Check
         const initialSize = await getDirSize(DB_PATH);
-        console.log(`   📊 Initial Size: ${(initialSize / 1024 / 1024).toFixed(2)} MB`);
+        console.log(`   📊 Initial Size: ${formatMb(initialSize)} MB`);
 
         // 1. Pre-Nuke Snapshot (Defrag-Internal Safety)
         // Fast physical copy preserving exact HNSW index state. This is defrag-exclusive —
         // it is NOT the canonical backup. For portable JSONL snapshots see `ai/scripts/maintenance/backup.mjs`.
         // Peer architecture: neither script calls the other.
-        const timestamp  = Date.now();
-        const backupRoot = path.resolve(PROJECT_ROOT, 'dist', 'chromadb-backups', targetName);
-        const backupName = `backup-${timestamp}`;
-        const backupPath = path.join(backupRoot, backupName);
+        const timestamp  = Date.now(),
+              backupRoot = path.resolve(PROJECT_ROOT, 'dist', 'chromadb-backups', targetName),
+              backupPath = path.join(backupRoot, `backup-${timestamp}`);
 
         console.log(`\n1️⃣  Creating pre-nuke snapshot at ${backupPath}...`);
         await fs.ensureDir(backupRoot);
@@ -1568,10 +1540,7 @@ async function defragChromaDB() {
 
         // 2. Connect
         console.log(`\n2️⃣  Connecting to ChromaDB...`);
-        const client = new ChromaClient({
-            host: config.host,
-            port: config.port
-        });
+        const client = new ChromaClient({host: config.host, port: config.port});
 
         // Dummy embedding function — single source of truth: Tier-1 AiConfig.dummyEmbeddingFunction.
         // Satisfies the Chroma client for raw embeddings without re-generating via a provider.
@@ -1607,18 +1576,8 @@ async function defragChromaDB() {
                 resumeState
             });
 
-            for (const result of results) {
-                console.log(result.aborted
-                    ? `   ⚠️  ${result.collectionName}: ${dryRun ? 'DRY-RUN WOULD ABORT' : 'ABORTED'} — ${result.unrecoverable.length} unrecoverable row(s); counts ${JSON.stringify(result.counts)}`
-                    : result.partialPromoted
-                        ? `   ⚠️  ${result.collectionName}: PARTIAL PROMOTED — ${result.recoveredCount}/${result.sourceCount} recovered row(s), ${result.unrecoverable.length} unrecoverable row(s), parked source retained at ${result.promotion?.parkingName}; counts ${JSON.stringify(result.counts)}`
-                        : dryRun
-                            ? `   🧪 ${result.collectionName}: dry-run report clean; no promotion; counts ${JSON.stringify(result.counts)}`
-                            : `   ✅ ${result.collectionName}: repaired + promoted; counts ${JSON.stringify(result.counts)}`);
-            }
-
-            const finalSize = await getDirSize(DB_PATH);
-            console.log(`   📊 Final Size: ${(finalSize / 1024 / 1024).toFixed(2)} MB`);
+            results.forEach(result => console.log(formatMemoryCoreResultStatus(result, dryRun)));
+            console.log(`   📊 Final Size: ${formatMb(await getDirSize(DB_PATH))} MB`);
 
             // Fail loud at the operator boundary: non-clean repair work is NOT a successful repair
             // (mirrors the KB extractionErrors / hasRestoreErrors -> process.exit(1) discipline below).
@@ -1630,23 +1589,18 @@ async function defragChromaDB() {
                 // (heal-path → the data-recovery actuator) or a systemic-fault (mass terminal = a misconfigured
                 // embedder, frozen) keeps the loud non-clean exit below.
                 if (!dryRun) {
-                    const settlement = await applyAutonomousSettlement({
-                        results,
-                        statePath,
-                        auditDir     : path.dirname(statePath),
-                        provider     : config.embeddingProvider,
-                        contextBudget: embedBudgetTokens,
-                        writeLog     : settledCount => console.log(`   ♻️  Autonomous accepted-loss: all ${settledCount} non-clean collection(s) held only bounded, deterministically-terminal residue — settled + recorded to ${path.join(path.dirname(statePath), 'auto-accepted-loss.jsonl')} and ${path.join(path.dirname(statePath), 'auto-accepted-loss-state.json')}, and the defrag marker cleared so the next run is unblocked. No operator page; zero ack.`)
-                    });
+                    const auditDir   = path.dirname(statePath),
+                          settlement = await applyAutonomousSettlement({
+                              results, statePath, auditDir,
+                              provider     : config.embeddingProvider,
+                              contextBudget: embedBudgetTokens,
+                              writeLog     : settledCount => console.log(`   ♻️  Autonomous accepted-loss: all ${settledCount} non-clean collection(s) held only bounded, deterministically-terminal residue — settled + recorded to ${path.join(auditDir, 'auto-accepted-loss.jsonl')} and ${path.join(auditDir, 'auto-accepted-loss-state.json')}, and the defrag marker cleared so the next run is unblocked. No operator page; zero ack.`)
+                          });
 
-                    if (settlement.settled) {
-                        return;
-                    }
+                    if (settlement.settled) return;
                 }
 
-                const abortedNames  = results.filter(result => result.aborted).map(result => result.collectionName),
-                      partialNames  = results.filter(result => result.partialPromoted).map(result => result.collectionName),
-                      nonCleanNames = [...abortedNames, ...partialNames];
+                const {aborted: abortedNames, partialPromoted: partialNames, nonClean: nonCleanNames} = partitionRepairResultNames(results);
                 console.error(dryRun
                     ? `❌ Memory Core repair dry-run found unrecoverable rows for ${abortedNames.join(', ')} — no promotion was attempted; resolve the unrecoverable rows before running the mutating repair. Counts and reasons logged above.`
                     : `❌ Memory Core repair non-clean for ${nonCleanNames.join(', ')} (aborted: ${abortedNames.join(', ') || 'none'}; partial-promoted: ${partialNames.join(', ') || 'none'}) — recovered rows are durable where partial-promoted, but this is NOT a successful repair. Resolve unrecoverable rows using the retained parking/source state. Counts and reasons logged above.`);
@@ -1663,19 +1617,13 @@ async function defragChromaDB() {
         for (const colName of config.collections) {
             console.log(`   Processing collection: ${colName}`);
             try {
-                const collection = await client.getCollection({
-                    name             : colName,
-                    embeddingFunction: dummyEf
-                });
-
-                const count = await collection.count();
-                console.log(`     Found ${count} items.`);
+                const collection = await client.getCollection({name: colName, embeddingFunction: dummyEf});
+                console.log(`     Found ${await collection.count()} items.`);
 
                 const colData    = {ids: [], embeddings: [], metadatas: [], documents: []},
-                      appendRows = src => ['ids', 'embeddings', 'metadatas', 'documents'].forEach(key => colData[key].push(...src[key]));
-
-                // 3.1 Fetch all IDs first (avoids HNSW index to prevent "Error finding id")
-                const allIds = await listCollectionIds({collection});
+                      appendRows = src => ['ids', ...FETCH_INCLUDE].forEach(key => colData[key].push(...src[key])),
+                      // 3.1 Fetch all IDs first (avoids HNSW index to prevent "Error finding id")
+                      allIds     = await listCollectionIds({collection});
 
                 console.log(`     Fetched ${allIds.length} IDs. Now extracting data...`);
 
@@ -1684,32 +1632,7 @@ async function defragChromaDB() {
                 for (let i = 0; i < allIds.length; i += chunkSize) {
                     const chunk = allIds.slice(i, i + chunkSize);
                     process.stdout.write(`     Extracting data for IDs ${i} to ${i + chunk.length}... `);
-                    try {
-                        const batchData = await collection.get({
-                            ids    : chunk,
-                            include: ['embeddings', 'metadatas', 'documents']
-                        });
-                        appendRows(batchData);
-                        console.log('ok');
-                    } catch (e) {
-                        console.log(`\n     ⚠️ Chunk failed (${e.message}). Falling back to item-by-item extraction...`);
-                        let rescued = 0;
-                        for (const id of chunk) {
-                            try {
-                                const singleData = await collection.get({
-                                    ids    : [id],
-                                    include: ['embeddings', 'metadatas', 'documents']
-                                });
-                                if (singleData.ids.length > 0) {
-                                    appendRows(singleData);
-                                    rescued++;
-                                }
-                            } catch (err) {
-                                // Silently skip corrupted ghost entries to avoid log spam
-                            }
-                        }
-                        console.log(`     ✅ Rescued ${rescued} items. Skipped ${chunk.length - rescued} corrupted ghost entries.`);
-                    }
+                    await extractCollectionChunk({collection, chunk, appendRows});
                 }
 
                 buffer[colName] = colData;
@@ -1741,25 +1664,13 @@ async function defragChromaDB() {
 
                 console.log(`   Rewriting ${colName}...`);
                 const result = await rewriteCollectionViaShadowPromotion({
-                    client,
-                    collectionName   : colName,
-                    data,
-                    embeddingFunction: dummyEf,
-                    statePath,
-                    stateBase        : {
-                        targetName,
-                        dbPath      : DB_PATH,
-                        snapshotPath: backupPath,
-                        startedAt   : new Date(timestamp).toISOString()
-                    }
+                    client, collectionName: colName, data, embeddingFunction: dummyEf, statePath,
+                    stateBase: {targetName, dbPath: DB_PATH, snapshotPath: backupPath, startedAt: new Date(timestamp).toISOString()}
                 });
 
                 console.log(`     Promoted ${result.shadowName} to ${colName}.`);
-                if (result.parkingDeleted) {
-                    console.log(`     Deleted parked pre-defrag collection ${result.parkingName}.`);
-                } else {
-                    console.warn(`     Parked pre-defrag collection remains for manual cleanup: ${result.parkingName}.`);
-                }
+                if (result.parkingDeleted) console.log(`     Deleted parked pre-defrag collection ${result.parkingName}.`);
+                else console.warn(`     Parked pre-defrag collection remains for manual cleanup: ${result.parkingName}.`);
             } catch (e) {
                 console.error(`❌ Failed to restore ${colName}: ${e.message}`);
                 hasRestoreErrors = true;
@@ -1792,13 +1703,13 @@ async function defragChromaDB() {
         console.log(`\n🎉 Defragmentation Complete!`);
 
         // Final Size Check & Reporting
-        const finalSize        = await getDirSize(DB_PATH);
-        const reduction        = initialSize - finalSize;
-        const reductionPercent = initialSize > 0 ? (reduction / initialSize) * 100 : 0;
+        const finalSize        = await getDirSize(DB_PATH),
+              reduction        = initialSize - finalSize,
+              reductionPercent = initialSize > 0 ? (reduction / initialSize) * 100 : 0;
 
-        console.log(`   📉 Initial Size : ${(initialSize / 1024 / 1024).toFixed(2)} MB`);
-        console.log(`   📉 Final Size   : ${(finalSize / 1024 / 1024).toFixed(2)} MB`);
-        console.log(`   🔥 Reduction    : ${(reduction / 1024 / 1024).toFixed(2)} MB (${reductionPercent.toFixed(1)}%)`);
+        console.log(`   📉 Initial Size : ${formatMb(initialSize)} MB`);
+        console.log(`   📉 Final Size   : ${formatMb(finalSize)} MB`);
+        console.log(`   🔥 Reduction    : ${formatMb(reduction)} MB (${reductionPercent.toFixed(1)}%)`);
 
     } catch (e) {
         console.error(`\n❌ Fatal Error: ${e.message}`);
