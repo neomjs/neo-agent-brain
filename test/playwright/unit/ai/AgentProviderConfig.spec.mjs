@@ -14,55 +14,39 @@ import QAProfile                from '../../../../ai/agent/profile/QA.mjs';
 import {resolveProviderConfig}  from '../../../../ai/provider/resolveProviderClass.mjs';
 
 /**
- * @summary Offline profile subclasses inherit each real profile's `modelProvider` and `providerConfig`
- * defaults while clearing `servers` so unit runs exercise real provider construction without spawning
- * MCP server subprocesses.
+ * @summary Builds an offline profile subclass inheriting each real profile's `modelProvider` and
+ * `providerConfig` defaults while clearing `servers` so unit runs exercise real provider
+ * construction without spawning MCP server subprocesses.
+ * @param {Function} BaseProfile Real profile or `Agent` base class.
+ * @param {String} suffix Distinct Neo `className` suffix.
+ * @param {Object} [overrides={}] Optional static config overrides.
+ * @returns {Function} Registered Neo class.
  */
-class OfflineQAProfile extends QAProfile {
-    static config = {
-        className: 'Test.ai.AgentProviderConfig.OfflineQA',
-        servers  : []
+function createOfflineProfile(BaseProfile, suffix, overrides = {}) {
+    class OfflineProfile extends BaseProfile {
+        static config = {
+            className: `Test.ai.AgentProviderConfig.${suffix}`,
+            servers  : [],
+            ...overrides
+        }
     }
-}
-Neo.setupClass(OfflineQAProfile);
 
-class OfflineBrowserProfile extends BrowserProfile {
-    static config = {
-        className: 'Test.ai.AgentProviderConfig.OfflineBrowser',
-        servers  : []
-    }
+    return Neo.setupClass(OfflineProfile);
 }
-Neo.setupClass(OfflineBrowserProfile);
 
-class OfflineLibrarianProfile extends LibrarianProfile {
-    static config = {
-        className: 'Test.ai.AgentProviderConfig.OfflineLibrarian',
-        servers  : []
-    }
-}
-Neo.setupClass(OfflineLibrarianProfile);
-
-class OfflineOpenAiProfile extends Agent {
-    static config = {
-        className    : 'Test.ai.AgentProviderConfig.OfflineOpenAi',
-        modelProvider: 'openAiCompatible',
-        servers      : [],
-        systemPrompt : 'OpenAI-compatible test profile'
-    }
-}
-Neo.setupClass(OfflineOpenAiProfile);
-
-class ExplicitOverrideProfile extends QAProfile {
-    static config = {
-        className     : 'Test.ai.AgentProviderConfig.ExplicitOverride',
-        providerConfig: {
-            host     : 'http://127.0.0.1:24444',
-            modelName: 'profile-override:7b'
-        },
-        servers: []
-    }
-}
-Neo.setupClass(ExplicitOverrideProfile);
+const OfflineQAProfile        = createOfflineProfile(QAProfile, 'OfflineQA'),
+      OfflineBrowserProfile   = createOfflineProfile(BrowserProfile, 'OfflineBrowser'),
+      OfflineLibrarianProfile = createOfflineProfile(LibrarianProfile, 'OfflineLibrarian'),
+      OfflineOpenAiProfile    = createOfflineProfile(Agent, 'OfflineOpenAi', {
+          modelProvider: 'openAiCompatible',
+          systemPrompt : 'OpenAI-compatible test profile'
+      }),
+      ExplicitOverrideProfile = createOfflineProfile(QAProfile, 'ExplicitOverride', {
+          providerConfig: {
+              host     : 'http://127.0.0.1:24444',
+              modelName: 'profile-override:7b'
+          }
+      });
 
 /**
  * @summary Runs `fn` with a temporary `GEMINI_API_KEY` when unset, restoring the exact original env state.

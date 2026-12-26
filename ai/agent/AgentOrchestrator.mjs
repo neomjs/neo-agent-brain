@@ -199,24 +199,24 @@ class AgentOrchestrator extends Base {
 
     /**
      * @summary Creates the underlying autonomous agent paired with its resolved provider configuration.
-     * Kept as a seam so issue-outcome tests can drive execute() without booting real MCP servers.
+     * When `agentFactory` is supplied, invokes it immediately with zero arguments before built-in
+     * provider resolution so host runtimes stay independent of default model selection.
      * @returns {Neo.ai.Agent|Object}
      */
     createAgent() {
-        const modelProvider  = this.modelProvider ?? AiConfig.modelProvider,
-              providerConfig = this.providerConfig ?? resolveProviderConfig(modelProvider),
-              agentConfig    = {
-                  maxSubAgentLifespan: 20,
-                  modelProvider,
-                  providerConfig,
-                  servers            : ['knowledge-base', 'file-system', 'github-workflow']
-              };
-
         if (this.agentFactory) {
-            return this.agentFactory(agentConfig);
+            return this.agentFactory();
         }
 
-        return Neo.create(Agent, agentConfig);
+        const modelProvider  = this.modelProvider ?? AiConfig.modelProvider,
+              providerConfig = this.providerConfig ?? resolveProviderConfig(modelProvider);
+
+        return Neo.create(Agent, {
+            maxSubAgentLifespan: 20,
+            modelProvider,
+            providerConfig,
+            servers            : ['knowledge-base', 'file-system', 'github-workflow']
+        });
     }
 
     /**
