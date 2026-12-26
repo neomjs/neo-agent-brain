@@ -197,7 +197,7 @@ test.describe('gitlabLaneReader — GitLab forge lane facts & self-hosted reader
             [`${HOST}/api/graphql`,      'POST', 'Bearer glpat-internal-1', 'error'],
             [`${OTHERHOST}/api/graphql`, 'POST', 'Bearer glpat-port-2',     'error']
         ]);
-        expect(requests.some(req => req.url.includes('gitlab.com'))).toBe(false);
+        expect(requests.some(req => new URL(req.url).hostname === 'gitlab.com')).toBe(false);
         expect(requests[0].body.variables).toEqual({fullPath: 'corp/sub/app', first: 50});
         expect(requests[1].body.variables).toEqual({assigneeUsernames: ['neo-lab-port'], first: 50});
 
@@ -407,7 +407,7 @@ test.describe('gitlabLaneReader — GitLab forge lane facts & self-hosted reader
         await source.readActivitySnapshot();
 
         expect(fetchedUrls.every(url => url === `${HOST}/api/graphql` || url === `${OTHERHOST}/api/graphql`)).toBe(true);
-        expect(fetchedUrls.some(url => url.includes('gitlab.com'))).toBe(false);
+        expect(fetchedUrls.some(url => new URL(url).hostname === 'gitlab.com')).toBe(false);
 
         const privateRoster = createFleetCockpitStatus({agents, laneStatus: source.readHeldLaneSnapshot()});
 
