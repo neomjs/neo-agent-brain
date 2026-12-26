@@ -103,6 +103,9 @@ export function dockerSocketRequest({
             return error
         };
 
+        const makeTransportError = (message, code, reason) =>
+            asTransportFailure(Object.assign(new Error(message), {code, reason}));
+
         const req = http.request({
             socketPath,
             method,
@@ -133,20 +136,11 @@ export function dockerSocketRequest({
                     return;
                 }
 
-                resolve({
-                    statusCode: res.statusCode,
-                    headers   : res.headers,
-                    body      : binary ? responseBytes : responseBody
-                });
+                resolve({statusCode: res.statusCode, headers: res.headers, body: binary ? responseBytes : responseBody});
             });
-            res.on('aborted', () => {
-                const error = new Error(`Docker API ${method} ${path} response aborted before completion`);
-
-                error.code   = 'ECONNRESET';
-                error.reason = 'docker-api-response-aborted';
-
-                reject(asTransportFailure(error))
-            });
+            res.on('aborted', () => reject(makeTransportError(
+                `Docker API ${method} ${path} response aborted before completion`, 'ECONNRESET', 'docker-api-response-aborted'
+            )));
             res.on('error', error => reject(asTransportFailure(error)));
         });
 
@@ -159,14 +153,9 @@ export function dockerSocketRequest({
         req.on('finish', () => {
             requestFinished = true
         });
-        req.on('timeout', () => {
-            const error = new Error(`Docker API ${method} ${path} timed out after ${timeoutMs}ms`);
-
-            error.code   = 'ETIMEDOUT';
-            error.reason = 'docker-api-timeout';
-
-            req.destroy(asTransportFailure(error))
-        });
+        req.on('timeout', () => req.destroy(makeTransportError(
+            `Docker API ${method} ${path} timed out after ${timeoutMs}ms`, 'ETIMEDOUT', 'docker-api-timeout'
+        )));
         req.on('error', error => reject(asTransportFailure(error)));
 
         if (body !== null) {
@@ -317,23 +306,13 @@ export class DeploymentRuntimeAccessService extends Base {
 
         const target = await this.resolveServiceTarget(serviceKey);
 
-        if (operation === 'inspect') {
-            return this.inspectTarget(target);
+        switch (operation) {
+            case 'inspect': return this.inspectTarget(target);
+            case 'logs'   : return this.readTargetLogs(target, {tail, since, until});
+            case 'events' : return this.readTargetEvents(target, {since, until});
+            case 'stats'  : return this.readTargetStats(target);
+            default       : throw new TypeError(`Unsupported read-observe operation '${operation}'`);
         }
-
-        if (operation === 'logs') {
-            return this.readTargetLogs(target, {tail, since, until});
-        }
-
-        if (operation === 'events') {
-            return this.readTargetEvents(target, {since, until});
-        }
-
-        if (operation === 'stats') {
-            return this.readTargetStats(target);
-        }
-
-        throw new TypeError(`Unsupported read-observe operation '${operation}'`);
     }
 
     /**
@@ -384,33 +363,18 @@ export class DeploymentRuntimeAccessService extends Base {
         // boundary from PREVENTING a displaced write to bounding it and making it observable —
         // callers record the authority state their post-effect writes were made under rather than
         // pretending the race was eliminated.
-        if (typeof isAuthorityHeld === 'function' && isAuthorityHeld() !== true) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-authority-lost',
-                message: `Authority moved while resolving '${serviceKey}'; refusing the lifecycle write. `
-                    + 'A displaced holder must not mutate a plane another holder now owns.',
-                details: {serviceKey, operation}
-            });
-        }
-
-        if (typeof expectedContainerId === 'string' && target.containerId !== expectedContainerId) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-target-incarnation-changed',
-                message: `Container '${serviceKey}' changed from '${expectedContainerId}' to '${target.containerId}' before lifecycle write; refusing stale recovery.`,
-                details: {serviceKey, operation, expectedContainerId, actualContainerId: target.containerId}
-            });
-        }
-
-        // Last-owned dynamic safety predicate. It intentionally follows target resolution and the
-        // incarnation check, leaving no await before the Docker mutation. For residual provider load,
-        // a request admitted during controller/actuator preparation therefore vetoes the restart.
-        if (typeof isEffectStillAdmitted === 'function' && isEffectStillAdmitted() !== true) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-effect-not-admitted',
-                message: `Lifecycle write for '${serviceKey}' is no longer admitted by live evidence.`,
-                details: {serviceKey, operation}
-            });
-        }
+        this.assertLifecycleGuards({
+            isAuthorityHeld,
+            isEffectStillAdmitted,
+            authorityMessage: `Authority moved while resolving '${serviceKey}'; refusing the lifecycle write. `
+                + 'A displaced holder must not mutate a plane another holder now owns.',
+            details         : {serviceKey, operation},
+            incarnation     : {
+                expectedContainerId,
+                actualContainerId: target.containerId,
+                message          : `Container '${serviceKey}' changed from '${expectedContainerId}' to '${target.containerId}' before lifecycle write; refusing stale recovery.`
+            }
+        });
 
         if (operation === 'restart') {
             return this.restartTarget(target, {
@@ -430,16 +394,79 @@ export class DeploymentRuntimeAccessService extends Base {
     }
 
     /**
+     * @summary Throws a structured runtime-access error with stable reason and diagnostic details.
+     * @param {String} reason Stable machine reason.
+     * @param {String} message Human-readable error message.
+     * @param {Object|null} [details=null] Bounded diagnostic details.
+     * @param {Object} [options] Optional error constructor and low-level code.
+     * @param {Function} [options.Type=Error] Error constructor.
+     * @param {String|null} [options.code=null] Optional low-level error code.
+     * @returns {never}
+     */
+    throwAccessError(reason, message, details = null, {Type = Error, code = null} = {}) {
+        throw createRuntimeAccessError({Type, reason, message, code, details});
+    }
+
+    /**
+     * @summary Throws a runtime-access error populated with the effective config summary.
+     * @param {String} reason Stable machine reason.
+     * @param {String} message Human-readable error message.
+     * @param {Object|null} [extraDetails=null] Additional diagnostic fields merged into details.
+     * @param {Object} [options] Optional error constructor and low-level code.
+     * @returns {never}
+     */
+    throwConfigError(reason, message, extraDetails = null, options) {
+        const summary = this.createEffectiveConfigSummary();
+        this.throwAccessError(reason, message, extraDetails ? {...summary, ...extraDetails} : summary, options);
+    }
+
+    /**
+     * @summary Enforces authority, optional incarnation, and live-admission guards before a lifecycle mutation.
+     * @param {Object} options
+     * @param {Function|null} [options.isAuthorityHeld=null] Current-authority oracle.
+     * @param {Function|null} [options.isEffectStillAdmitted=null] Live effect-admission oracle.
+     * @param {String} options.authorityMessage Message when authority was lost.
+     * @param {String} [options.admissionMessage] Message when live admission was withdrawn.
+     * @param {Object} options.details Structured error details.
+     * @param {Object|null} [options.incarnation=null] Optional expected vs actual container incarnation check.
+     * @returns {void}
+     */
+    assertLifecycleGuards({
+        isAuthorityHeld = null,
+        isEffectStillAdmitted = null,
+        authorityMessage,
+        admissionMessage,
+        details,
+        incarnation = null
+    }) {
+        if (typeof isAuthorityHeld === 'function' && isAuthorityHeld() !== true) {
+            this.throwAccessError('runtime-authority-lost', authorityMessage, details);
+        }
+
+        if (incarnation && typeof incarnation.expectedContainerId === 'string' && incarnation.actualContainerId !== incarnation.expectedContainerId) {
+            this.throwAccessError('runtime-target-incarnation-changed', incarnation.message, {
+                ...details,
+                expectedContainerId: incarnation.expectedContainerId,
+                actualContainerId  : incarnation.actualContainerId
+            });
+        }
+
+        if (typeof isEffectStillAdmitted === 'function' && isEffectStillAdmitted() !== true) {
+            this.throwAccessError(
+                'runtime-effect-not-admitted',
+                admissionMessage ?? `Lifecycle write for '${details.serviceKey}' is no longer admitted by live evidence.`,
+                details
+            );
+        }
+    }
+
+    /**
      * Ensures deployment runtime access is explicitly enabled.
      * @returns {void}
      */
     assertEnabled() {
         if (!this.configValues.enabled) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-access-disabled',
-                message: 'Deployment runtime access is disabled',
-                details: this.createEffectiveConfigSummary()
-            });
+            this.throwConfigError('runtime-access-disabled', 'Deployment runtime access is disabled');
         }
     }
 
@@ -449,19 +476,14 @@ export class DeploymentRuntimeAccessService extends Base {
      */
     assertMechanismSupported() {
         if (!DEPLOYMENT_RUNTIME_MECHANISMS.includes(this.mechanism)) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-mechanism-unsupported',
-                message: `Unsupported deployment runtime mechanism '${this.mechanism}'`,
-                details: this.createEffectiveConfigSummary()
-            });
+            this.throwConfigError('runtime-mechanism-unsupported', `Unsupported deployment runtime mechanism '${this.mechanism}'`);
         }
 
         if (this.mechanism === 'sidecar') {
-            throw createRuntimeAccessError({
-                reason : 'runtime-sidecar-unimplemented',
-                message: 'Deployment runtime sidecar mechanism is documented fallback only; docker-socket is the MVP implementation',
-                details: this.createEffectiveConfigSummary()
-            });
+            this.throwConfigError(
+                'runtime-sidecar-unimplemented',
+                'Deployment runtime sidecar mechanism is documented fallback only; docker-socket is the MVP implementation'
+            );
         }
     }
 
@@ -480,27 +502,11 @@ export class DeploymentRuntimeAccessService extends Base {
             : DEPLOYMENT_RUNTIME_LIFECYCLE_OPERATIONS;
 
         if (!Array.isArray(allowed) || !allowed.includes(operation)) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-operation-not-allowlisted',
-                message: `Deployment runtime ${envelope} operation '${operation}' is not allowlisted`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    envelope,
-                    operation
-                }
-            });
+            this.throwConfigError('runtime-operation-not-allowlisted', `Deployment runtime ${envelope} operation '${operation}' is not allowlisted`, {envelope, operation});
         }
 
         if (!closedSet.includes(operation)) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-operation-disallowed',
-                message: `Deployment runtime ${envelope} operation '${operation}' is outside the closed L0 operation set`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    envelope,
-                    operation
-                }
-            });
+            this.throwConfigError('runtime-operation-disallowed', `Deployment runtime ${envelope} operation '${operation}' is outside the closed L0 operation set`, {envelope, operation});
         }
     }
 
@@ -514,21 +520,13 @@ export class DeploymentRuntimeAccessService extends Base {
         this.assertServiceKeyAllowed(serviceKey);
 
         const composeProject = this.resolveComposeProject(),
-              filters        = {
-                  label: [
-                      `com.docker.compose.service=${serviceKey}`,
-                      `com.docker.compose.project=${composeProject}`
-                  ]
-              };
+              filters        = {label: [`com.docker.compose.service=${serviceKey}`, `com.docker.compose.project=${composeProject}`]};
 
         let response,
             containers;
 
         try {
-            response = await this.dockerRequest({
-                method: 'GET',
-                path  : `/containers/json?all=true&filters=${encodeURIComponent(JSON.stringify(filters))}`
-            });
+            response = await this.dockerRequest({method: 'GET', path: `/containers/json?all=true&filters=${encodeURIComponent(JSON.stringify(filters))}`});
         } catch (error) {
             throw this.createDockerListError({serviceKey, filters, error});
         }
@@ -536,35 +534,19 @@ export class DeploymentRuntimeAccessService extends Base {
         try {
             containers = this.parseJson(response.body, 'container list');
         } catch (error) {
-            throw createRuntimeAccessError({
-                reason : 'docker-container-list-invalid-json',
-                message: error.message,
-                details: this.createLookupDetails({serviceKey, filters})
-            });
+            this.throwAccessError('docker-container-list-invalid-json', error.message, this.createLookupDetails({serviceKey, filters}));
         }
 
         if (!Array.isArray(containers)) {
-            throw createRuntimeAccessError({
-                reason : 'docker-container-list-invalid-shape',
-                message: 'Docker API container list response is not an array',
-                details: this.createLookupDetails({serviceKey, filters})
-            });
+            this.throwAccessError('docker-container-list-invalid-shape', 'Docker API container list response is not an array', this.createLookupDetails({serviceKey, filters}));
         }
 
         if (containers.length === 0) {
-            throw createRuntimeAccessError({
-                reason : 'compose-service-no-match',
-                message: `No Docker container found for compose service '${serviceKey}'`,
-                details: this.createLookupDetails({serviceKey, filters, matchCount: 0})
-            });
+            this.throwAccessError('compose-service-no-match', `No Docker container found for compose service '${serviceKey}'`, this.createLookupDetails({serviceKey, filters, matchCount: 0}));
         }
 
         if (containers.length > 1) {
-            throw createRuntimeAccessError({
-                reason : 'compose-service-ambiguous',
-                message: `Compose service '${serviceKey}' resolved to ${containers.length} containers inside the configured Compose project`,
-                details: this.createLookupDetails({serviceKey, filters, matchCount: containers.length})
-            });
+            this.throwAccessError('compose-service-ambiguous', `Compose service '${serviceKey}' resolved to ${containers.length} containers inside the configured Compose project`, this.createLookupDetails({serviceKey, filters, matchCount: containers.length}));
         }
 
         const [container] = containers;
@@ -595,11 +577,7 @@ export class DeploymentRuntimeAccessService extends Base {
         const composeProject = this.configValues.composeProject;
 
         if (typeof composeProject !== 'string' || composeProject.trim().length === 0) {
-            throw createRuntimeAccessError({
-                reason : 'compose-project-unavailable',
-                message: 'Deployment runtime access requires an explicit Compose project identity',
-                details: this.createEffectiveConfigSummary()
-            });
+            this.throwConfigError('compose-project-unavailable', 'Deployment runtime access requires an explicit Compose project identity');
         }
 
         return composeProject.trim();
@@ -624,19 +602,11 @@ export class DeploymentRuntimeAccessService extends Base {
             : {};
 
         if (labels['com.docker.compose.project'] !== composeProject) {
-            throw createRuntimeAccessError({
-                reason : 'compose-project-mismatch',
-                message: 'Docker target did not prove the configured Compose project identity',
-                details: this.createLookupDetails({serviceKey, filters, matchCount: 1})
-            });
+            this.throwAccessError('compose-project-mismatch', 'Docker target did not prove the configured Compose project identity', this.createLookupDetails({serviceKey, filters, matchCount: 1}));
         }
 
         if (labels['com.docker.compose.service'] !== serviceKey) {
-            throw createRuntimeAccessError({
-                reason : 'compose-service-mismatch',
-                message: 'Docker target did not prove the requested Compose service identity',
-                details: this.createLookupDetails({serviceKey, filters, matchCount: 1})
-            });
+            this.throwAccessError('compose-service-mismatch', 'Docker target did not prove the requested Compose service identity', this.createLookupDetails({serviceKey, filters, matchCount: 1}));
         }
     }
 
@@ -645,13 +615,8 @@ export class DeploymentRuntimeAccessService extends Base {
      *
      * The allowlist is one list for both envelopes — `readObserve` and `applyLifecycle` both resolve
      * through `resolveServiceTarget` — so allowlisting the orchestrator for reads necessarily
-     * allowlists it for restart as well. This is the asymmetry that makes "readable but not
-     * restartable" expressible without a second config surface to keep in sync.
-     *
-     * Deliberately NOT configurable. Restarting the orchestrator through the bridge the orchestrator
-     * publishes kills the process serving the request mid-flight: the caller gets a dropped connection
-     * rather than an outcome, and the audit record dies with the writer. A knob here would only offer
-     * a way to be wrong.
+     * allowlists it for restart as well. Deliberately NOT configurable: restarting the orchestrator
+     * through the bridge it publishes kills the process serving the request mid-flight.
      *
      * @param {String} serviceKey Compose service key.
      * @returns {void}
@@ -659,17 +624,14 @@ export class DeploymentRuntimeAccessService extends Base {
      */
     assertNotSelfLifecycleTarget(serviceKey) {
         if (serviceKey === DEPLOYMENT_RUNTIME_SELF_SERVICE_KEY) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-self-lifecycle-refused',
-                message: `Deployment runtime lifecycle operations cannot target '${serviceKey}' — it publishes `
+            this.throwConfigError(
+                'runtime-self-lifecycle-refused',
+                `Deployment runtime lifecycle operations cannot target '${serviceKey}' — it publishes `
                     + 'this bridge, so restarting it through the bridge would kill the process serving the '
                     + 'request before any outcome could be reported. Read operations on it ARE permitted; '
                     + 'restart it from the host.',
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey
-                }
-            });
+                {serviceKey}
+            );
         }
     }
 
@@ -680,37 +642,17 @@ export class DeploymentRuntimeAccessService extends Base {
      */
     assertServiceKeyAllowed(serviceKey) {
         if (typeof serviceKey !== 'string' || serviceKey.length === 0) {
-            throw createRuntimeAccessError({
-                Type   : TypeError,
-                reason : 'runtime-service-key-required',
-                message: 'Deployment runtime serviceKey is required',
-                details: this.createEffectiveConfigSummary()
-            });
+            this.throwConfigError('runtime-service-key-required', 'Deployment runtime serviceKey is required', null, {Type: TypeError});
         }
 
         if (!/^[a-zA-Z0-9_.-]+$/.test(serviceKey)) {
-            throw createRuntimeAccessError({
-                Type   : TypeError,
-                reason : 'runtime-service-key-invalid',
-                message: `Deployment runtime serviceKey '${serviceKey}' contains unsupported characters`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey
-                }
-            });
+            this.throwConfigError('runtime-service-key-invalid', `Deployment runtime serviceKey '${serviceKey}' contains unsupported characters`, {serviceKey}, {Type: TypeError});
         }
 
         const allowedServices = this.configValues.allowedServices;
 
         if (!Array.isArray(allowedServices) || !allowedServices.includes(serviceKey)) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-service-not-allowlisted',
-                message: `Deployment runtime service '${serviceKey}' is not allowlisted`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey
-                }
-            });
+            this.throwConfigError('runtime-service-not-allowlisted', `Deployment runtime service '${serviceKey}' is not allowlisted`, {serviceKey});
         }
     }
 
@@ -786,22 +728,35 @@ export class DeploymentRuntimeAccessService extends Base {
     }
 
     /**
-     * Reads Docker inspect data for a resolved target.
+     * @summary Executes a read-observe JSON GET against one resolved container endpoint.
      * @param {Object} target Resolved target.
+     * @param {Object} options
+     * @param {String} options.operation Read operation name.
+     * @param {String} options.pathSuffix Container sub-path (e.g. `'/json'`).
+     * @param {String} options.label Parse-error label.
      * @returns {Promise<Object>}
      */
-    async inspectTarget(target) {
+    async readTargetJson(target, {operation, pathSuffix, label}) {
         const response = await this.dockerRequest({
             method: 'GET',
-            path  : `/containers/${encodeURIComponent(target.containerId)}/json`
+            path  : `/containers/${encodeURIComponent(target.containerId)}${pathSuffix}`
         });
 
         return {
             ok        : true,
-            data      : this.parseJson(response.body, 'container inspect'),
-            proof     : this.createProofMetadata({envelope: 'read-observe', operation: 'inspect', target}),
+            data      : this.parseJson(response.body, label),
+            proof     : this.createProofMetadata({envelope: 'read-observe', operation, target}),
             statusCode: response.statusCode
         };
+    }
+
+    /**
+     * Reads Docker inspect data for a resolved target.
+     * @param {Object} target Resolved target.
+     * @returns {Promise<Object>}
+     */
+    inspectTarget(target) {
+        return this.readTargetJson(target, {operation: 'inspect', pathSuffix: '/json', label: 'container inspect'});
     }
 
     /**
@@ -813,22 +768,12 @@ export class DeploymentRuntimeAccessService extends Base {
      */
     async readTargetLogs(target, {tail, since, until} = {}) {
         const
-            tailCount     = tail ?? this.configValues.logTail ?? 200,
-            // The interval is what makes the slice attributable. Docker's log stream spans
-            // restarts, so an unbounded tail can carry a fatal line from a PREVIOUS incarnation —
-            // `since` removes that poison, and `until` additionally excludes output from an
-            // auto-restart that races after the inspect this interval was derived from. Both
-            // bounds or none: a half-bounded slice is not the run the stopped fact names.
-            // The endpoints travel at FULL precision, as Unix seconds with their fraction — the
-            // spelling the Engine API takes (`toDockerQueryTime`). Flooring to whole seconds would
-            // be wrong in both directions: a floored `since` reaches back into the previous
-            // incarnation, and a floored `until` cuts the final sub-second, which is exactly when
-            // V8 writes its fatal line. Truncating the upper edge can discard the evidence sought.
-            sinceStamp    = normalizeDockerTime(since),
-            untilStamp    = normalizeDockerTime(until),
-            bounded       = sinceStamp !== null && untilStamp !== null &&
-                            Date.parse(untilStamp) >= Date.parse(sinceStamp),
-            query         = [
+            tailCount                         = tail ?? this.configValues.logTail ?? 200,
+            // Both bounds or none, at full sub-second precision via `toDockerQueryTime`: a floored
+            // `since` reaches back into a previous incarnation, and a floored `until` cuts the final
+            // sub-second where V8 writes its fatal line.
+            {sinceStamp, untilStamp, bounded} = normalizeDockerWindow(since, until),
+            query                             = [
                 'stdout=1',
                 'stderr=1',
                 `tail=${encodeURIComponent(String(tailCount))}`,
@@ -879,16 +824,10 @@ export class DeploymentRuntimeAccessService extends Base {
      * @returns {Promise<Object>}
      */
     async readTargetEvents(target, {since, until} = {}) {
-        const
-            sinceStamp = normalizeDockerTime(since),
-            untilStamp = normalizeDockerTime(until);
+        const {sinceStamp, untilStamp, bounded} = normalizeDockerWindow(since, until);
 
-        if (sinceStamp === null || untilStamp === null || Date.parse(untilStamp) < Date.parse(sinceStamp)) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-event-window-required',
-                message: 'Docker event reads require a valid bounded since/until window',
-                details: this.createLookupDetails({serviceKey: target.serviceKey, filters: {event: ['oom', 'die']}})
-            });
+        if (!bounded) {
+            this.throwAccessError('runtime-event-window-required', 'Docker event reads require a valid bounded since/until window', this.createLookupDetails({serviceKey: target.serviceKey, filters: {event: ['oom', 'die']}}));
         }
 
         const filters = {
@@ -909,11 +848,7 @@ export class DeploymentRuntimeAccessService extends Base {
         try {
             events = parseDockerEvents(response.body);
         } catch (error) {
-            throw createRuntimeAccessError({
-                reason : 'docker-events-invalid-json',
-                message: error.message,
-                details: this.createLookupDetails({serviceKey: target.serviceKey, filters})
-            });
+            this.throwAccessError('docker-events-invalid-json', error.message, this.createLookupDetails({serviceKey: target.serviceKey, filters}));
         }
 
         return {
@@ -935,18 +870,8 @@ export class DeploymentRuntimeAccessService extends Base {
      * @param {Object} target Resolved target.
      * @returns {Promise<Object>}
      */
-    async readTargetStats(target) {
-        const response = await this.dockerRequest({
-            method: 'GET',
-            path  : `/containers/${encodeURIComponent(target.containerId)}/stats?stream=false`
-        });
-
-        return {
-            ok        : true,
-            data      : this.parseJson(response.body, 'container stats'),
-            proof     : this.createProofMetadata({envelope: 'read-observe', operation: 'stats', target}),
-            statusCode: response.statusCode
-        };
+    readTargetStats(target) {
+        return this.readTargetJson(target, {operation: 'stats', pathSuffix: '/stats?stream=false', label: 'container stats'});
     }
 
     /**
@@ -990,56 +915,39 @@ export class DeploymentRuntimeAccessService extends Base {
                   startedAt  : normalizeDockerTime(inspection.data?.State?.StartedAt)
               };
 
+        const guardDetails = {serviceKey: target.serviceKey, operation: 'restart'};
+
         if (inspectedId !== target.containerId) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-target-incarnation-changed',
-                message: `Container '${target.serviceKey}' changed from '${target.containerId}' to '${inspectedId}' before restart dispatch.`,
-                details: {serviceKey: target.serviceKey, operation: 'restart', expectedContainerId: target.containerId, actualContainerId: inspectedId}
-            });
+            this.throwAccessError(
+                'runtime-target-incarnation-changed',
+                `Container '${target.serviceKey}' changed from '${target.containerId}' to '${inspectedId}' before restart dispatch.`,
+                {...guardDetails, expectedContainerId: target.containerId, actualContainerId: inspectedId}
+            );
         }
 
-        // The baseline inspect above is awaited, so the guards in `applyLifecycle` are no longer at
-        // the last-owned boundary. Re-ask both immediately before the POST; no await separates these
-        // checks from the mutating request.
-        if (typeof isAuthorityHeld === 'function' && isAuthorityHeld() !== true) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-authority-lost',
-                message: `Authority moved while preparing '${target.serviceKey}'; refusing the restart.`,
-                details: {serviceKey: target.serviceKey, operation: 'restart'}
-            });
-        }
-        if (typeof isEffectStillAdmitted === 'function' && isEffectStillAdmitted() !== true) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-effect-not-admitted',
-                message: `Lifecycle write for '${target.serviceKey}' is no longer admitted by live evidence.`,
-                details: {serviceKey: target.serviceKey, operation: 'restart'}
-            });
-        }
+        // Re-check after the awaited baseline inspect, then again after any durable interlock write.
+        this.assertLifecycleGuards({
+            isAuthorityHeld,
+            isEffectStillAdmitted,
+            authorityMessage: `Authority moved while preparing '${target.serviceKey}'; refusing the restart.`,
+            details         : guardDetails
+        });
 
         if (typeof onBeforeRestartDispatch === 'function') {
             await onBeforeRestartDispatch({
                 baseline,
                 clientTimeoutMs,
                 restartTimeoutSeconds: timeoutSeconds
-            })
+            });
         }
 
-        // The durable marker above is awaited. Re-ask both guards so neither the marker write nor its
-        // filesystem latency opens a stale-holder / stale-admission window before the POST.
-        if (typeof isAuthorityHeld === 'function' && isAuthorityHeld() !== true) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-authority-lost',
-                message: `Authority moved after preparing '${target.serviceKey}'; refusing the restart.`,
-                details: {serviceKey: target.serviceKey, operation: 'restart'}
-            });
-        }
-        if (typeof isEffectStillAdmitted === 'function' && isEffectStillAdmitted() !== true) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-effect-not-admitted',
-                message: `Lifecycle write for '${target.serviceKey}' is no longer admitted after preparation.`,
-                details: {serviceKey: target.serviceKey, operation: 'restart'}
-            });
-        }
+        this.assertLifecycleGuards({
+            isAuthorityHeld,
+            isEffectStillAdmitted,
+            authorityMessage: `Authority moved after preparing '${target.serviceKey}'; refusing the restart.`,
+            admissionMessage: `Lifecycle write for '${target.serviceKey}' is no longer admitted after preparation.`,
+            details         : guardDetails
+        });
 
         // Docker's `t` is the daemon-side graceful-stop budget. The HTTP client remains alive for
         // that whole interval PLUS its validated ordinary request margin.
@@ -1111,39 +1019,16 @@ export class DeploymentRuntimeAccessService extends Base {
      * @returns {Promise<Object>}
      */
     async updateTargetMemoryLimit(target, {memoryLimitBytes, reason} = {}) {
+        const targetDetails = {serviceKey: target.serviceKey};
+
         if (!Number.isFinite(memoryLimitBytes) || memoryLimitBytes <= 0) {
-            throw createRuntimeAccessError({
-                Type   : TypeError,
-                reason : 'runtime-memory-limit-invalid',
-                message: `update-memory-limit requires a positive finite memoryLimitBytes, received ${JSON.stringify(memoryLimitBytes)}`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey: target.serviceKey
-                }
-            });
+            this.throwConfigError('runtime-memory-limit-invalid', `update-memory-limit requires a positive finite memoryLimitBytes, received ${JSON.stringify(memoryLimitBytes)}`, targetDetails, {Type: TypeError});
         }
 
-        // A bound is only real when every authority-bearing path inherits it (reviewer falsifier,
-        // review 1: the raw op under flat allowlists could lower chroma, exceed the cap, or resize
-        // a transient — bypassing everything the knob enforces one layer up). The boundary therefore
-        // consults the SAME closed registry the actuator validates against — one band source, never
-        // a second constant able to drift — and refuses before any Docker access:
-        //
-        // 1. Only a service some ceiling knob DECLARES is resizable at all. The registry's closed
-        //    set is the sanctioned-target list; a transient or unknown service has no knob, so the
-        //    op cannot address it.
-        // 2. That knob must govern THIS resource. `role: 'ceiling'` says a leaf is an upper bound; it
-        //    does not say of WHAT. This op widens the cgroup envelope (`HostConfig.Memory`), and a
-        //    ceiling over any other resource — a process-internal V8 old-space cap, say — is a
-        //    different authority that happens to share the word. Matching on the role alone would let
-        //    such a leaf sanction an envelope move for a service that declares no envelope knob, so
-        //    the resource is required rather than inferred. Fail-closed by construction: a leaf that
-        //    omits `resource` matches nothing here instead of defaulting to envelope.
-        // 3. The value must sit inside that knob's band. The cap that terminates the autonomous
-        //    ratchet holds here too — a caller with L0 access cannot express what the knob forbids.
-        //    A knob with no finite band therefore sanctions NOTHING: comparing a value against an
-        //    absent bound is NaN-false in BOTH directions, so an unbanded knob would silently delete
-        //    the cap rather than tighten it, leaving raise-only as the only surviving bound.
+        // Consult the same closed RECOVERY_KNOBS registry the actuator validates against before any
+        // Docker access: fail-closed unless a knob declares `role: 'ceiling'` AND
+        // `resource: 'container-memory'` with finite `min`/`max` bounds (an unbanded knob produces
+        // NaN-false in both directions and would silently drop the cap).
         const containerCeilingLeafOf = knob => knob.leaves.find(
             leaf => leaf.role === 'ceiling' && leaf.resource === 'container-memory'
         );
@@ -1153,67 +1038,34 @@ export class DeploymentRuntimeAccessService extends Base {
         );
 
         if (!ceilingKnob) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-memory-limit-unsanctioned-target',
-                message: `update-memory-limit refuses '${target.serviceKey}': no container-memory ceiling knob in the closed registry declares this service`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey: target.serviceKey
-                }
-            });
+            this.throwConfigError('runtime-memory-limit-unsanctioned-target', `update-memory-limit refuses '${target.serviceKey}': no container-memory ceiling knob in the closed registry declares this service`, targetDetails);
         }
 
         const ceilingLeaf = containerCeilingLeafOf(ceilingKnob);
 
         if (!Number.isFinite(ceilingLeaf.min) || !Number.isFinite(ceilingLeaf.max)) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-memory-limit-unbanded-knob',
-                message: `update-memory-limit refuses '${target.serviceKey}': its container-memory ceiling knob declares no finite band, so it sanctions no value`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey: target.serviceKey
-                }
-            });
+            this.throwConfigError('runtime-memory-limit-unbanded-knob', `update-memory-limit refuses '${target.serviceKey}': its container-memory ceiling knob declares no finite band, so it sanctions no value`, targetDetails);
         }
 
         if (memoryLimitBytes < ceilingLeaf.min || memoryLimitBytes > ceilingLeaf.max) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-memory-limit-out-of-band',
-                message: `update-memory-limit refuses ${memoryLimitBytes} for '${target.serviceKey}': outside the registry band ${ceilingLeaf.min}..${ceilingLeaf.max}`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey: target.serviceKey
-                }
-            });
+            this.throwConfigError('runtime-memory-limit-out-of-band', `update-memory-limit refuses ${memoryLimitBytes} for '${target.serviceKey}': outside the registry band ${ceilingLeaf.min}..${ceilingLeaf.max}`, targetDetails);
         }
 
-        // 3. Raise-only, bound against what the container ACTUALLY enforces — evaluated INSIDE the
-        //    per-target critical section, because the check is only as strong as its freshness.
-        //    Cycle-2 falsifier (@neo-gpt, run red at the previous head): two concurrent callers both
-        //    inspect 8 GiB; the 16 GiB update lands; the 12 GiB call — validated against its stale
-        //    read — then lands a LOWERING each call individually forbids. Docker's update endpoint
-        //    has no compare-and-set, so exclusion across inspect-through-update is the honest
-        //    primitive. Docker reports 0 for an unlimited ceiling, and lowering a store's limit is
-        //    an OOM instruction — the corpus does not shrink to fit. Within-band lowerings are
-        //    exactly the case the band alone cannot catch. Monotonic-raise plus the band cap also
-        //    bounds the direct path's total travel: it ratchets to the cap and then refuses forever.
+        // Raise-only against live inspect INSIDE the per-target critical section (Docker's update
+        // API has no CAS; without exclusion two concurrent callers can land a net lowering, and
+        // Docker reports 0 for an unlimited ceiling).
         return this.withMemoryLimitExclusion(target.serviceKey, async () => {
             const inspection     = await this.inspectTarget(target),
                   liveLimitBytes = Number(inspection.data?.HostConfig?.Memory);
 
             if (!Number.isFinite(liveLimitBytes) || liveLimitBytes <= 0 || memoryLimitBytes <= liveLimitBytes) {
-                throw createRuntimeAccessError({
-                    reason : 'runtime-memory-limit-not-a-raise',
-                    message: !Number.isFinite(liveLimitBytes)
-                        ? `update-memory-limit refuses '${target.serviceKey}': the live memory limit is unreadable from inspect`
-                        : liveLimitBytes <= 0
-                            ? `update-memory-limit refuses '${target.serviceKey}': the container reports an unlimited ceiling, which cannot be raised`
-                            : `update-memory-limit refuses ${memoryLimitBytes} for '${target.serviceKey}': at or below the live limit ${liveLimitBytes}`,
-                    details: {
-                        ...this.createEffectiveConfigSummary(),
-                        serviceKey: target.serviceKey
-                    }
-                });
+                const message = !Number.isFinite(liveLimitBytes)
+                    ? `update-memory-limit refuses '${target.serviceKey}': the live memory limit is unreadable from inspect`
+                    : liveLimitBytes <= 0
+                        ? `update-memory-limit refuses '${target.serviceKey}': the container reports an unlimited ceiling, which cannot be raised`
+                        : `update-memory-limit refuses ${memoryLimitBytes} for '${target.serviceKey}': at or below the live limit ${liveLimitBytes}`;
+
+                this.throwConfigError('runtime-memory-limit-not-a-raise', message, targetDetails);
             }
 
             const response = await this.dockerRequest({
@@ -1233,33 +1085,40 @@ export class DeploymentRuntimeAccessService extends Base {
     }
 
     /**
+     * @summary Serializes an async critical section per key using a self-cleaning promise tail map.
+     *
+     * A predecessor's failure releases its successor and the stored tail never rejects, so one
+     * failed operation cannot poison the lane; the entry is deleted once its tail drains.
+     *
+     * @param {Map} lockMap Per-key promise tail map.
+     * @param {String} key Serialization key.
+     * @param {Function} criticalSection Async section to serialize per key.
+     * @returns {Promise<*>}
+     */
+    async withKeyedExclusion(lockMap, key, criticalSection) {
+        const previous = lockMap.get(key) ?? Promise.resolve(),
+              run      = previous.then(criticalSection, criticalSection),
+              tail     = run.then(() => {}, () => {});
+
+        lockMap.set(key, tail);
+
+        try {
+            return await run;
+        } finally {
+            if (lockMap.get(key) === tail) {
+                lockMap.delete(key);
+            }
+        }
+    }
+
+    /**
      * @summary Serializes the memory-limit check-through-write critical section per target.
-     *
-     * A raise-only check evaluated against a stale read is not raise-only: without exclusion, two
-     * concurrent callers can both validate against the same live limit and the later, smaller update
-     * lands a lowering each call individually forbids. The queue is a per-service promise chain — a
-     * predecessor's FAILURE releases its successor (its error was already thrown to its own caller),
-     * and the stored tail never rejects, so one refused raise cannot poison the lane for the next.
-     * The map entry is deleted when its tail drains, so the map tracks in-flight targets only.
-     *
      * @param {String} serviceKey Identity-proven compose service key.
      * @param {Function} criticalSection Async section spanning the live read through the update.
      * @returns {Promise<*>}
      */
-    async withMemoryLimitExclusion(serviceKey, criticalSection) {
-        const previous = this.memoryLimitLocksByService.get(serviceKey) ?? Promise.resolve(),
-              run      = previous.then(criticalSection, criticalSection),
-              tail     = run.then(() => {}, () => {});
-
-        this.memoryLimitLocksByService.set(serviceKey, tail);
-
-        try {
-            return await run
-        } finally {
-            if (this.memoryLimitLocksByService.get(serviceKey) === tail) {
-                this.memoryLimitLocksByService.delete(serviceKey)
-            }
-        }
+    withMemoryLimitExclusion(serviceKey, criticalSection) {
+        return this.withKeyedExclusion(this.memoryLimitLocksByService, serviceKey, criticalSection);
     }
 
     /**
@@ -1272,25 +1131,13 @@ export class DeploymentRuntimeAccessService extends Base {
     async readEngineSystemDf({serviceKey} = {}) {
         const targetId = this.resolveEngineTargetId(serviceKey),
               statfs   = await this.readDataMountStatfs(),
-              response = await this.dockerRequest({
-                  method: 'GET',
-                  path  : '/system/df'
-              }),
-              parsed   = this.parseJson(response.body, 'system df'),
-              df       = normalizeDockerSystemDf(parsed);
+              response = await this.dockerRequest({method: 'GET', path: '/system/df'}),
+              df       = normalizeDockerSystemDf(this.parseJson(response.body, 'system df'));
 
         return {
-            ok  : true,
-            data: {
-                targetId,
-                statfs,
-                df
-            },
-            proof     : this.createEngineProofMetadata({
-                envelope : 'read-observe',
-                operation: 'system-df',
-                targetId
-            }),
+            ok        : true,
+            data      : {targetId, statfs, df},
+            proof     : this.createEngineProofMetadata({envelope: 'read-observe', operation: 'system-df', targetId}),
             statusCode: response.statusCode
         };
     }
@@ -1314,38 +1161,20 @@ export class DeploymentRuntimeAccessService extends Base {
         isAuthorityHeld = null,
         isEffectStillAdmitted = null
     } = {}) {
-        const targetId = this.resolveEngineTargetId(serviceKey);
+        const targetId     = this.resolveEngineTargetId(serviceKey),
+              guardDetails = {serviceKey: targetId, targetId, operation: 'prune-build-cache'};
 
         if (!Number.isInteger(keepStorageBytes) || keepStorageBytes <= 0) {
-            throw createRuntimeAccessError({
-                Type   : TypeError,
-                reason : 'runtime-build-cache-prune-warm-floor-required',
-                message: `prune-build-cache requires a positive integer warm floor (keepStorageBytes), received ${JSON.stringify(keepStorageBytes)}`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey: targetId,
-                    targetId,
-                    operation : 'prune-build-cache'
-                }
-            });
+            this.throwConfigError('runtime-build-cache-prune-warm-floor-required', `prune-build-cache requires a positive integer warm floor (keepStorageBytes), received ${JSON.stringify(keepStorageBytes)}`, guardDetails, {Type: TypeError});
         }
 
         return this.withEnginePruneExclusion(targetId, async () => {
-            if (typeof isAuthorityHeld === 'function' && isAuthorityHeld() !== true) {
-                throw createRuntimeAccessError({
-                    reason : 'runtime-authority-lost',
-                    message: `Authority moved while preparing '${targetId}'; refusing prune-build-cache.`,
-                    details: {serviceKey: targetId, targetId, operation: 'prune-build-cache'}
-                });
-            }
-
-            if (typeof isEffectStillAdmitted === 'function' && isEffectStillAdmitted() !== true) {
-                throw createRuntimeAccessError({
-                    reason : 'runtime-effect-not-admitted',
-                    message: `Lifecycle write for '${targetId}' is no longer admitted by live evidence.`,
-                    details: {serviceKey: targetId, targetId, operation: 'prune-build-cache'}
-                });
-            }
+            this.assertLifecycleGuards({
+                isAuthorityHeld,
+                isEffectStillAdmitted,
+                authorityMessage: `Authority moved while preparing '${targetId}'; refusing prune-build-cache.`,
+                details         : guardDetails
+            });
 
             const statfsBefore = await this.readDataMountStatfs(),
                   encodedFloor = encodeURIComponent(String(keepStorageBytes)),
@@ -1376,12 +1205,7 @@ export class DeploymentRuntimeAccessService extends Base {
                     statfsBefore,
                     statfsAfter
                 },
-                proof     : this.createEngineProofMetadata({
-                    envelope : 'lifecycle-write',
-                    operation: 'prune-build-cache',
-                    targetId,
-                    reason
-                }),
+                proof     : this.createEngineProofMetadata({envelope: 'lifecycle-write', operation: 'prune-build-cache', targetId, reason}),
                 statusCode: response.statusCode
             };
         });
@@ -1394,20 +1218,8 @@ export class DeploymentRuntimeAccessService extends Base {
      * @param {Function} criticalSection Async section spanning `statfsBefore -> /build/prune -> statfsAfter`.
      * @returns {Promise<*>}
      */
-    async withEnginePruneExclusion(targetId, criticalSection) {
-        const previous = this.buildCachePruneLocksByEngine.get(targetId) ?? Promise.resolve(),
-              run      = previous.then(criticalSection, criticalSection),
-              tail     = run.then(() => {}, () => {});
-
-        this.buildCachePruneLocksByEngine.set(targetId, tail);
-
-        try {
-            return await run;
-        } finally {
-            if (this.buildCachePruneLocksByEngine.get(targetId) === tail) {
-                this.buildCachePruneLocksByEngine.delete(targetId);
-            }
-        }
+    withEnginePruneExclusion(targetId, criticalSection) {
+        return this.withKeyedExclusion(this.buildCachePruneLocksByEngine, targetId, criticalSection);
     }
 
     /**
@@ -1422,14 +1234,7 @@ export class DeploymentRuntimeAccessService extends Base {
         }
 
         if (serviceKey !== DEPLOYMENT_RUNTIME_ENGINE_TARGET_ID) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-engine-target-invalid',
-                message: `Engine operation requires target '${DEPLOYMENT_RUNTIME_ENGINE_TARGET_ID}', received '${String(serviceKey)}'`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey: String(serviceKey)
-                }
-            });
+            this.throwConfigError('runtime-engine-target-invalid', `Engine operation requires target '${DEPLOYMENT_RUNTIME_ENGINE_TARGET_ID}', received '${String(serviceKey)}'`, {serviceKey: String(serviceKey)});
         }
 
         return DEPLOYMENT_RUNTIME_ENGINE_TARGET_ID;
@@ -1449,15 +1254,7 @@ export class DeploymentRuntimeAccessService extends Base {
         try {
             raw = await statfsFn(mountPath);
         } catch (error) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-statfs-failed',
-                message: `Failed to read statfs for '${mountPath}': ${error.message}`,
-                code   : error.code || null,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    mountPath
-                }
-            });
+            this.throwConfigError('runtime-statfs-failed', `Failed to read statfs for '${mountPath}': ${error.message}`, {mountPath}, {code: error.code || null});
         }
 
         let totalBytes,
@@ -1477,14 +1274,7 @@ export class DeploymentRuntimeAccessService extends Base {
         }
 
         if (!Number.isFinite(totalBytes) || totalBytes <= 0 || !Number.isFinite(freeBytes) || freeBytes < 0) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-statfs-invalid',
-                message: `statfs for '${mountPath}' returned invalid capacity values`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    mountPath
-                }
-            });
+            this.throwConfigError('runtime-statfs-invalid', `statfs for '${mountPath}' returned invalid capacity values`, {mountPath});
         }
 
         const usedBytes   = Math.max(0, totalBytes - freeBytes),
@@ -1501,6 +1291,34 @@ export class DeploymentRuntimeAccessService extends Base {
     }
 
     /**
+     * @summary Builds the shared structured proof metadata envelope for service and engine operations.
+     * @param {Object} options
+     * @param {'read-observe'|'lifecycle-write'} options.envelope Capability envelope.
+     * @param {String} options.operation Operation name.
+     * @param {String} options.serviceKey Service key or engine target id.
+     * @param {'compose-service'|'engine'} options.targetKind Target identity kind.
+     * @param {Object} options.target Target payload.
+     * @param {String} [options.reason] Optional lifecycle reason.
+     * @returns {Object}
+     */
+    buildProofEnvelope({envelope, operation, serviceKey, targetKind, target, reason}) {
+        return {
+            schemaVersion     : 1,
+            recordType        : 'deployment-runtime-access',
+            runtimeMechanism  : this.mechanism,
+            capabilityEnvelope: envelope,
+            operation,
+            auditLabel        : `${envelope}:${operation}`,
+            auditMode         : this.configValues.auditMode || 'metadata',
+            serviceKey,
+            targetIdentity    : {kind: targetKind, id: serviceKey},
+            target,
+            observedAt        : this.nowFn ? this.nowFn() : Date.now(),
+            reason            : reason || null
+        };
+    }
+
+    /**
      * @summary Creates structured proof metadata for engine-scoped runtime operations.
      *
      * @param {Object} options
@@ -1511,28 +1329,14 @@ export class DeploymentRuntimeAccessService extends Base {
      * @returns {Object}
      */
     createEngineProofMetadata({envelope, operation, targetId = DEPLOYMENT_RUNTIME_ENGINE_TARGET_ID, reason} = {}) {
-        const observedAt = this.nowFn ? this.nowFn() : Date.now();
-
-        return {
-            schemaVersion     : 1,
-            recordType        : 'deployment-runtime-access',
-            runtimeMechanism  : this.mechanism,
-            capabilityEnvelope: envelope,
+        return this.buildProofEnvelope({
+            envelope,
             operation,
-            auditLabel        : `${envelope}:${operation}`,
-            auditMode         : this.configValues.auditMode || 'metadata',
-            serviceKey        : targetId,
-            targetIdentity    : {
-                kind: 'engine',
-                id  : targetId
-            },
-            target: {
-                targetId,
-                composeProject: this.configValues.composeProject || null
-            },
-            observedAt,
-            reason: reason || null
-        };
+            serviceKey: targetId,
+            targetKind: 'engine',
+            target    : {targetId, composeProject: this.configValues.composeProject || null},
+            reason
+        });
     }
 
     /**
@@ -1575,33 +1379,16 @@ export class DeploymentRuntimeAccessService extends Base {
      * @returns {Object}
      */
     createProofMetadata({envelope, operation, target, reason} = {}) {
-        const observedAt = this.nowFn ? this.nowFn() : Date.now();
+        const {containerId, names, image, state, status, composeProject, labels} = target;
 
-        return {
-            schemaVersion     : 1,
-            recordType        : 'deployment-runtime-access',
-            runtimeMechanism  : this.mechanism,
-            capabilityEnvelope: envelope,
+        return this.buildProofEnvelope({
+            envelope,
             operation,
-            auditLabel        : `${envelope}:${operation}`,
-            auditMode         : this.configValues.auditMode || 'metadata',
-            serviceKey        : target.serviceKey,
-            targetIdentity    : {
-                kind: 'compose-service',
-                id  : target.serviceKey
-            },
-            target: {
-                containerId   : target.containerId,
-                names         : target.names,
-                image         : target.image,
-                state         : target.state,
-                status        : target.status,
-                composeProject: target.composeProject,
-                labels        : target.labels
-            },
-            observedAt,
-            reason: reason || null
-        };
+            serviceKey: target.serviceKey,
+            targetKind: 'compose-service',
+            target    : {containerId, names, image, state, status, composeProject, labels},
+            reason
+        });
     }
 }
 
@@ -1650,6 +1437,20 @@ function normalizeDockerTime(value) {
     if (!Number.isFinite(parsed) || parsed <= 0) return null;
 
     return stamp
+}
+
+/**
+ * @summary Validates a `since`/`until` Docker timestamp pair as a closed non-inverted window.
+ * @param {String|Number|null} since Lower bound.
+ * @param {String|Number|null} until Upper bound.
+ * @returns {{sinceStamp: String|null, untilStamp: String|null, bounded: Boolean}}
+ */
+function normalizeDockerWindow(since, until) {
+    const sinceStamp = normalizeDockerTime(since),
+          untilStamp = normalizeDockerTime(until),
+          bounded    = sinceStamp !== null && untilStamp !== null && Date.parse(untilStamp) >= Date.parse(sinceStamp);
+
+    return {sinceStamp, untilStamp, bounded};
 }
 
 /**
@@ -1754,77 +1555,52 @@ function normalizeDockerEvent(event) {
  */
 function normalizeDockerSystemDf(parsed) {
     const raw         = parsed && typeof parsed === 'object' ? parsed : {},
+          nonNeg      = value => Math.max(0, Number(value) || 0),
+          sumBy       = (items, fn) => items.reduce((sum, item) => sum + fn(item), 0),
           imagesList  = Array.isArray(raw.Images) ? raw.Images : [],
           volumesList = Array.isArray(raw.Volumes) ? raw.Volumes : [],
           cacheList   = Array.isArray(raw.BuildCache)
               ? raw.BuildCache
-              : (Array.isArray(raw.BuildCacheUsage?.Items) ? raw.BuildCacheUsage.Items : []);
+              : (Array.isArray(raw.BuildCacheUsage?.Items) ? raw.BuildCacheUsage.Items : []),
+          layersSize  = Number(raw.LayersSize),
+          summarize   = (usage, list, {isActive, itemSize, itemReclaimable, usageTotalFallback = 0, usageReclaimableFromList = false, classicTotalBytes}) => {
+              const activeCount = list.filter(isActive).length;
 
-    const images = raw.ImageUsage && typeof raw.ImageUsage === 'object'
-        ? {
-            totalCount      : Math.max(0, Number(raw.ImageUsage.TotalCount ?? imagesList.length ?? 0) || 0),
-            activeCount     : Math.max(0, Number(raw.ImageUsage.ActiveCount ?? imagesList.filter(img => Number(img?.Containers) > 0).length ?? 0) || 0),
-            totalBytes      : Math.max(0, Number(raw.ImageUsage.TotalSize ?? raw.LayersSize ?? 0) || 0),
-            reclaimableBytes: Math.max(0, Number(raw.ImageUsage.Reclaimable ?? 0) || 0)
-        }
-        : {
-            totalCount : imagesList.length,
-            activeCount: imagesList.filter(img => Number(img?.Containers) > 0).length,
-            totalBytes : Number.isFinite(Number(raw.LayersSize)) && Number(raw.LayersSize) >= 0
-                ? Number(raw.LayersSize)
-                : imagesList.reduce((sum, img) => sum + Math.max(0, Number(img?.Size) || 0), 0),
-            reclaimableBytes: imagesList.reduce((sum, img) => sum + (
-                Number(img?.Containers) > 0
-                    ? 0
-                    : Math.max(0, (Number(img?.Size) || 0) - Math.max(0, Number(img?.SharedSize) || 0))
-            ), 0)
-        };
+              if (usage && typeof usage === 'object') {
+                  return {
+                      totalCount      : nonNeg(usage.TotalCount ?? list.length),
+                      activeCount     : nonNeg(usage.ActiveCount ?? activeCount),
+                      totalBytes      : nonNeg(usage.TotalSize ?? usageTotalFallback),
+                      reclaimableBytes: nonNeg(usage.Reclaimable ?? (usageReclaimableFromList ? sumBy(list, itemReclaimable) : 0))
+                  };
+              }
 
-    const volumes = raw.VolumeUsage && typeof raw.VolumeUsage === 'object'
-        ? {
-            totalCount      : Math.max(0, Number(raw.VolumeUsage.TotalCount ?? volumesList.length ?? 0) || 0),
-            activeCount     : Math.max(0, Number(raw.VolumeUsage.ActiveCount ?? volumesList.filter(vol => Number(vol?.UsageData?.RefCount) > 0).length ?? 0) || 0),
-            totalBytes      : Math.max(0, Number(raw.VolumeUsage.TotalSize ?? 0) || 0),
-            reclaimableBytes: Math.max(0, Number(raw.VolumeUsage.Reclaimable ?? 0) || 0)
-        }
-        : {
-            totalCount      : volumesList.length,
-            activeCount     : volumesList.filter(vol => Number(vol?.UsageData?.RefCount) > 0).length,
-            totalBytes      : volumesList.reduce((sum, vol) => sum + Math.max(0, Number(vol?.UsageData?.Size) || 0), 0),
-            reclaimableBytes: volumesList.reduce((sum, vol) => sum + (
-                Number(vol?.UsageData?.RefCount) > 0
-                    ? 0
-                    : Math.max(0, Number(vol?.UsageData?.Size) || 0)
-            ), 0)
-        };
-
-    const buildCache = raw.BuildCacheUsage && typeof raw.BuildCacheUsage === 'object'
-        ? {
-            totalCount      : Math.max(0, Number(raw.BuildCacheUsage.TotalCount ?? cacheList.length ?? 0) || 0),
-            activeCount     : Math.max(0, Number(raw.BuildCacheUsage.ActiveCount ?? cacheList.filter(item => item?.InUse === true).length ?? 0) || 0),
-            totalBytes      : Math.max(0, Number(raw.BuildCacheUsage.TotalSize ?? 0) || 0),
-            reclaimableBytes: Math.max(0, Number(
-                raw.BuildCacheUsage.Reclaimable ?? cacheList.reduce((sum, item) => sum + (
-                    !item?.InUse && !item?.Shared
-                        ? Math.max(0, Number(item?.Size) || 0)
-                        : 0
-                ), 0)
-            ) || 0)
-        }
-        : {
-            totalCount      : cacheList.length,
-            activeCount     : cacheList.filter(item => item?.InUse === true).length,
-            totalBytes      : cacheList.reduce((sum, item) => sum + Math.max(0, Number(item?.Size) || 0), 0),
-            reclaimableBytes: cacheList.reduce((sum, item) => sum + (
-                !item?.InUse && !item?.Shared
-                    ? Math.max(0, Number(item?.Size) || 0)
-                    : 0
-            ), 0)
-        };
+              return {
+                  totalCount      : list.length,
+                  activeCount,
+                  totalBytes      : classicTotalBytes !== undefined ? classicTotalBytes : sumBy(list, itemSize),
+                  reclaimableBytes: sumBy(list, itemReclaimable)
+              };
+          };
 
     return {
-        images,
-        volumes,
-        buildCache
+        images: summarize(raw.ImageUsage, imagesList, {
+            isActive          : img => Number(img?.Containers) > 0,
+            itemSize          : img => nonNeg(img?.Size),
+            itemReclaimable   : img => Number(img?.Containers) > 0 ? 0 : Math.max(0, (Number(img?.Size) || 0) - nonNeg(img?.SharedSize)),
+            usageTotalFallback: raw.LayersSize,
+            classicTotalBytes : Number.isFinite(layersSize) && layersSize >= 0 ? layersSize : undefined
+        }),
+        volumes: summarize(raw.VolumeUsage, volumesList, {
+            isActive       : vol => Number(vol?.UsageData?.RefCount) > 0,
+            itemSize       : vol => nonNeg(vol?.UsageData?.Size),
+            itemReclaimable: vol => Number(vol?.UsageData?.RefCount) > 0 ? 0 : nonNeg(vol?.UsageData?.Size)
+        }),
+        buildCache: summarize(raw.BuildCacheUsage, cacheList, {
+            isActive                : item => item?.InUse === true,
+            itemSize                : item => nonNeg(item?.Size),
+            itemReclaimable         : item => !item?.InUse && !item?.Shared ? nonNeg(item?.Size) : 0,
+            usageReclaimableFromList: true
+        })
     };
 }
