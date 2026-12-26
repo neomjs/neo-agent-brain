@@ -1,48 +1,23 @@
-import Ajv2020           from 'ajv/dist/2020.js';
-import Base              from 'neo.mjs/src/core/Base.mjs';
-import ChromaManager     from './ChromaManager.mjs';
-import GraphService      from '../memory-core/GraphService.mjs';
-import KBRecorderService from './KBRecorderService.mjs';
-import kbWriteGate, {
-    isKbMaintenanceInProgressError
-}                        from './helpers/kbWriteGate.mjs';
-import {
-    bytesToTokens,
-    emitConsumerFriction
-}                            from '../memory-core/helpers/consumerFrictionHelper.mjs';
-import RequestContextService,
-       {normalizeUserId}    from '../../mcp/server/shared/services/RequestContextService.mjs';
-import SourceRegistry       from './source/_export.mjs';
-import {
-    assertDispatchableParser,
-    loadTenantParser
-}                           from './source/tenantParserLoader.mjs';
-import {
-    loadTenantExtractor
-}                           from './source/tenantExtractorLoader.mjs';
-import ExtractorCatalogue, {
-    createExtractorCatalogue
-}                           from './source/ExtractorCatalogue.mjs';
-import {
-    createExtractionProfileIdentity,
-    normalizeExtractionProfile
-}                           from './helpers/extractionProfileContract.mjs';
-import {normalizeTenantRepoConfig}
-                            from './helpers/tenantRepoAccessContract.mjs';
-import {normalizeSettlementCounts}
-                            from './helpers/corpusOutstanding.mjs';
-import {createTenantRepoMaterializationDigest}
-                            from './helpers/tenantRepoIngestEnvelopeBuilder.mjs';
-import RepositoryClassHierarchyResolver
-                            from './helpers/repositoryClassHierarchyResolver.mjs';
-import {isChromaConnectionError}
-                            from '../shared/vector/chromaClientPrimitives.mjs';
-import {
-    createBundlePayloadWriteStream,
-    endBundlePayload
-}                           from '../shared/bundlePayload.mjs';
-import {resolveEmbeddingAdmissionBand}
-                            from '../../embeddingSafeBand.mjs';
+import Ajv2020                                                       from 'ajv/dist/2020.js';
+import Base                                                          from 'neo.mjs/src/core/Base.mjs';
+import ChromaManager                                                 from './ChromaManager.mjs';
+import GraphService                                                  from '../memory-core/GraphService.mjs';
+import KBRecorderService                                             from './KBRecorderService.mjs';
+import kbWriteGate, {isKbMaintenanceInProgressError}                 from './helpers/kbWriteGate.mjs';
+import {bytesToTokens, emitConsumerFriction}                         from '../memory-core/helpers/consumerFrictionHelper.mjs';
+import RequestContextService, {normalizeUserId}                      from '../../mcp/server/shared/services/RequestContextService.mjs';
+import SourceRegistry                                                from './source/_export.mjs';
+import {assertDispatchableParser, loadTenantParser}                  from './source/tenantParserLoader.mjs';
+import {loadTenantExtractor}                                         from './source/tenantExtractorLoader.mjs';
+import ExtractorCatalogue, {createExtractorCatalogue}                from './source/ExtractorCatalogue.mjs';
+import {createExtractionProfileIdentity, normalizeExtractionProfile} from './helpers/extractionProfileContract.mjs';
+import {normalizeTenantRepoConfig}                                   from './helpers/tenantRepoAccessContract.mjs';
+import {normalizeSettlementCounts}                                   from './helpers/corpusOutstanding.mjs';
+import {createTenantRepoMaterializationDigest}                       from './helpers/tenantRepoIngestEnvelopeBuilder.mjs';
+import RepositoryClassHierarchyResolver                              from './helpers/repositoryClassHierarchyResolver.mjs';
+import {isChromaConnectionError}                                     from '../shared/vector/chromaClientPrimitives.mjs';
+import {createBundlePayloadWriteStream, endBundlePayload}            from '../shared/bundlePayload.mjs';
+import {resolveEmbeddingAdmissionBand}                               from '../../embeddingSafeBand.mjs';
 import {
     EMBED_FAILURE_STAGE,
     KB_VECTOR_EMBED_UNCLASSIFIED,
@@ -54,24 +29,21 @@ import {
     isDurableFenceRow,
     isEmbedFailureCode,
     traceEmbedFailure
-}
-                            from './helpers/embedFailureClassification.mjs';
-import VectorService   from './VectorService.mjs';
-import {buildEmbeddingInputText}
-                       from './helpers/embeddingInputFormat.mjs';
-import aiConfig        from '../../mcp/server/knowledge-base/config.mjs';
-import crypto          from 'crypto';
-import {once}          from 'events';
-import fs              from 'fs-extra';
-import logger          from '../../mcp/server/knowledge-base/logger.mjs';
-import mcConfig        from '../../mcp/server/memory-core/config.mjs';
-import os              from 'os';
-import path            from 'path';
-import {finished}      from 'stream/promises';
-import * as yaml       from 'js-yaml';
-import {fileURLToPath} from 'url';
-import {IMPLEMENTED_EMBEDDING_PROVIDERS, resolveEmbeddingProviderModel}
-                       from '../../embeddingProviders.mjs';
+} from './helpers/embedFailureClassification.mjs';
+import VectorService                                                    from './VectorService.mjs';
+import {buildEmbeddingInputText}                                        from './helpers/embeddingInputFormat.mjs';
+import aiConfig                                                         from '../../mcp/server/knowledge-base/config.mjs';
+import crypto                                                           from 'crypto';
+import {once}                                                           from 'events';
+import fs                                                               from 'fs-extra';
+import logger                                                           from '../../mcp/server/knowledge-base/logger.mjs';
+import mcConfig                                                         from '../../mcp/server/memory-core/config.mjs';
+import os                                                               from 'os';
+import path                                                             from 'path';
+import {finished}                                                       from 'stream/promises';
+import * as yaml                                                        from 'js-yaml';
+import {fileURLToPath}                                                  from 'url';
+import {IMPLEMENTED_EMBEDDING_PROVIDERS, resolveEmbeddingProviderModel} from '../../embeddingProviders.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -111,6 +83,115 @@ export function resolveIdleProgressStatus(lastRunSummary) {
 const MATERIALIZATION_ATTEMPT_ID_PATTERN = /^[a-f0-9]{32}$/u;
 const MATERIALIZATION_DIGEST_PATTERN     = /^[a-f0-9]{64}$/u;
 const EXTRACTION_IDENTITY_PATTERN        = /^[a-f0-9]{64}$/u;
+const PARSED_CHUNK_SCHEMA_PATH           = path.join(__dirname, 'parser/parsed-chunk-v1.schema.json');
+const INGESTION_PROGRESS_SCOPE_FIELDS    = Object.freeze({
+    observedScope   : INGESTION_PROGRESS_OBSERVED_SCOPE,
+    crossProcessHint: INGESTION_PROGRESS_CROSS_PROCESS_HINT
+});
+const ZERO_PROGRESS_COUNTERS = Object.freeze({
+    totalSources  : 0,
+    seenSources   : 0,
+    totalChunks   : 0,
+    embeddedChunks: 0,
+    skippedChunks : 0,
+    deletedRows   : 0,
+    errorCount    : 0
+});
+const MANIFEST_PUBLIC_FIELDS           = Object.freeze(['repoSlug', 'pathsAfterPush']);
+const MANIFEST_AUTHORITY_FIELDS        = Object.freeze(['yieldedSourcePaths', 'extractionIdentity']);
+const PROFILE_PROVENANCE_KEYS          = Object.freeze(['extractorId', 'extractorVersion', 'extractionIdentity']);
+const FILE_PROFILE_FORBIDDEN_FIELDS    = Object.freeze(['profileChunk', ...PROFILE_PROVENANCE_KEYS]);
+const PARSED_CHUNK_DEFAULT_HASH_INPUTS = Object.freeze(['kind', 'name', 'content', 'sourcePath', 'parserId', 'parserVersion']);
+const PARSED_CHUNK_OPTIONAL_FIELDS     = Object.freeze(['line_start', 'line_end', 'className', 'extends']);
+const LEGACY_CHUNK_STANDARD_KEYS       = new Set([
+    'schemaVersion', 'tenantId', 'repoSlug', 'rootKind', 'sourcePath', 'source',
+    'content', 'description', 'hash', 'hashInputs', 'parserId', 'parserVersion',
+    ...PROFILE_PROVENANCE_KEYS, 'kind', 'name', ...PARSED_CHUNK_OPTIONAL_FIELDS, 'customMeta'
+]);
+const KB_CONFIG_BOOTSTRAP_FAILURE_DETAILS = Object.freeze({
+    'read-failed'  : {errorCode: 'KB_CONFIG_BOOTSTRAP_READ_FAILED',   messageClass: 'filesystem-read'},
+    'parse-failed' : {errorCode: 'KB_CONFIG_BOOTSTRAP_PARSE_FAILED',  messageClass: 'yaml-parse'},
+    'invalid-shape': {errorCode: 'KB_CONFIG_BOOTSTRAP_INVALID_SHAPE', messageClass: 'document-shape'}
+});
+
+const isPlainObject      = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isPositiveSafeInt  = value => Number.isSafeInteger(value) && value > 0;
+const nonNegativeSafeInt = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const isNonEmptyString   = value => typeof value === 'string' && value.length > 0;
+const trimString         = value => typeof value === 'string' ? value.trim() : '';
+const canonicalTenantId  = value => normalizeUserId(value) || value;
+const hasAnyOwnKey       = (obj, keys) => Boolean(obj) && typeof obj === 'object' && keys.some(key => Object.hasOwn(obj, key));
+
+/**
+ * @summary Creates an `Error` tagged with a stable `KB_*` error code.
+ * @param {String} code Machine-readable error code.
+ * @param {String} message Human-readable error message.
+ * @returns {Error}
+ */
+function createCodedError(code, message) {
+    return Object.assign(new Error(message), {code});
+}
+
+/**
+ * @summary Copies only truthy named properties from `source` into a fresh plain object.
+ * @param {Object} source Source record.
+ * @param {ReadonlyArray<String>} keys Property names to preserve when truthy.
+ * @returns {Object}
+ */
+function pickTruthyFields(source, keys) {
+    const picked = {};
+
+    for (const key of keys) {
+        if (source[key]) picked[key] = source[key];
+    }
+
+    return picked;
+}
+
+/**
+ * @summary Validates a strict `yieldedSourcePaths` array + 64-hex `extractionIdentity` pair.
+ * @param {Object} source Candidate authority carrier.
+ * @param {Function} normalizePaths Path-set normalizer bound to the service.
+ * @returns {{yieldedSourcePaths: Array<String>, extractionIdentity: String}|null}
+ */
+function normalizeExtractionIdentityAndYield(source, normalizePaths) {
+    const
+        rawPaths           = source?.yieldedSourcePaths,
+        yieldedSourcePaths = Array.isArray(rawPaths) && rawPaths.every(isNonEmptyString)
+            ? normalizePaths(rawPaths)
+            : null,
+        extractionIdentity = trimString(source?.extractionIdentity);
+
+    return yieldedSourcePaths && EXTRACTION_IDENTITY_PATTERN.test(extractionIdentity)
+        ? {yieldedSourcePaths, extractionIdentity}
+        : null;
+}
+
+/**
+ * @summary Assembles the shared `parsed-chunk-v1` envelope for legacy and raw-file records.
+ * @param {Object} options
+ * @returns {Object}
+ */
+function buildParsedChunkRecord({
+    file, tenantContext, sourcePath, content, hashInputs,
+    parserId, parserVersion, kind, name, optionalSource, extra
+}) {
+    return {
+        schemaVersion: '1.0.0',
+        tenantId     : tenantContext.tenantId,
+        repoSlug     : file.repoSlug || tenantContext.repoSlug,
+        rootKind     : file.rootKind || 'external-source',
+        sourcePath,
+        content,
+        hashInputs   : hashInputs || [...PARSED_CHUNK_DEFAULT_HASH_INPUTS],
+        parserId,
+        parserVersion: parserVersion || '1.0.0',
+        ...extra,
+        kind,
+        name         : name || sourcePath,
+        ...pickTruthyFields(optionalSource, PARSED_CHUNK_OPTIONAL_FIELDS)
+    };
+}
 
 /**
  * @summary Classifies receipt reuse separately from extraction-snapshot advancement.
@@ -126,19 +207,13 @@ const EXTRACTION_IDENTITY_PATTERN        = /^[a-f0-9]{64}$/u;
  */
 export function classifyManifestProofCompatibility(summary = {}) {
     const
-        errors                 = Array.isArray(summary.errors) ? summary.errors : [],
-        durableFenceOnly       = errors.length > 0 && errors.every(isDurableFenceRow),
-        receiptErrorsComplete  = errors.length === 0 || durableFenceOnly,
-        receiptReuseCompatible = errors.length === 0
-            || (durableFenceOnly && summary.yielded !== true),
+        errors                    = Array.isArray(summary.errors) ? summary.errors : [],
+        durableFenceOnly          = errors.length > 0 && errors.every(isDurableFenceRow),
+        receiptErrorsComplete     = errors.length === 0 || durableFenceOnly,
+        receiptReuseCompatible    = errors.length === 0 || (durableFenceOnly && summary.yielded !== true),
         snapshotAdvanceCompatible = receiptErrorsComplete && summary.yielded !== true;
 
-    return Object.freeze({
-        durableFenceOnly,
-        receiptErrorsComplete,
-        receiptReuseCompatible,
-        snapshotAdvanceCompatible
-    })
+    return Object.freeze({durableFenceOnly, receiptErrorsComplete, receiptReuseCompatible, snapshotAdvanceCompatible});
 }
 
 /**
@@ -153,9 +228,7 @@ export function classifyManifestProofCompatibility(summary = {}) {
  * @returns {{chunkId: String, tokenEstimate: Number, attempts: Number, effectiveCeilingMs: Number}|null}
  */
 function normalizeUndeliverableGraduation(candidate) {
-    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
-        return null;
-    }
+    if (!isPlainObject(candidate)) return null;
 
     const {chunkId, tokenEstimate, attempts, effectiveCeilingMs} = candidate;
 
@@ -166,21 +239,6 @@ function normalizeUndeliverableGraduation(candidate) {
 
     return {chunkId, tokenEstimate, attempts, effectiveCeilingMs};
 }
-const PARSED_CHUNK_SCHEMA_PATH            = path.join(__dirname, 'parser/parsed-chunk-v1.schema.json');
-const KB_CONFIG_BOOTSTRAP_FAILURE_DETAILS = Object.freeze({
-    'read-failed': {
-        errorCode   : 'KB_CONFIG_BOOTSTRAP_READ_FAILED',
-        messageClass: 'filesystem-read'
-    },
-    'parse-failed': {
-        errorCode   : 'KB_CONFIG_BOOTSTRAP_PARSE_FAILED',
-        messageClass: 'yaml-parse'
-    },
-    'invalid-shape': {
-        errorCode   : 'KB_CONFIG_BOOTSTRAP_INVALID_SHAPE',
-        messageClass: 'document-shape'
-    }
-});
 
 /**
  * @summary Orchestrates tenant-aware Knowledge Base ingestion pushes.
@@ -355,40 +413,22 @@ class IngestionService extends Base {
 
             const expected = trustBoundary.materializationAttempt?.tenantConfigVersion;
 
-            if (expected != null && (expected !== tenantContext.configVersion ||
-                !activeProfiles?.has(tenantContext.repoSlug))) {
-                throw Object.assign(new Error('Tenant sync no longer matches the active configuration.'), {
-                    code: 'KB_INGEST_ENVELOPE_CONFIG_MISMATCH'
-                });
-            }
-
-            if (!Array.isArray(payload.files)) {
-                summary.errors.push(this.createError({
-                    code   : 'KB_INGEST_FILES_INVALID',
-                    message: '`files` must be an array.'
-                }));
+            if (expected != null && (expected !== tenantContext.configVersion || !activeProfiles?.has(tenantContext.repoSlug))) {
+                throw createCodedError('KB_INGEST_ENVELOPE_CONFIG_MISMATCH', 'Tenant sync no longer matches the active configuration.');
             }
 
             const files = Array.isArray(payload.files) ? payload.files : [];
 
-            this.startIngestionProgress({
-                startedAt,
-                tenantContext,
-                totalSources: files.length
-            });
+            if (!Array.isArray(payload.files)) {
+                summary.errors.push(this.createError({code: 'KB_INGEST_FILES_INVALID', message: '`files` must be an array.'}));
+            }
+
+            this.startIngestionProgress({startedAt, tenantContext, totalSources: files.length});
 
             const chunks = await this.collectParsedChunks({
-                files,
-                tenantContext,
-                summary,
-                ancestry,
-                trustedProfileEnvelope: trustBoundary.trusted
+                files, tenantContext, summary, ancestry, trustedProfileEnvelope: trustBoundary.trusted
             });
-            this.updateIngestionProgress({
-                errorCount : summary.errors.length,
-                phase      : 'filtering',
-                totalChunks: chunks.length
-            });
+            this.updateIngestionProgress({errorCount: summary.errors.length, phase: 'filtering', totalChunks: chunks.length});
 
             // A delayed replay from a superseded profile must not retire the current rows,
             // even if its own body already exists. Reject before tombstones or proof changes.
@@ -399,9 +439,10 @@ class IngestionService extends Base {
                 };
 
                 if (stale(payload) || stale(trustBoundary.manifestSnapshot) || chunks.some(stale)) {
-                    throw Object.assign(new Error('Tenant sync no longer matches the active extraction profile.'), {
-                        code: 'KB_INGEST_ENVELOPE_EXTRACTION_IDENTITY_MISMATCH'
-                    });
+                    throw createCodedError(
+                        'KB_INGEST_ENVELOPE_EXTRACTION_IDENTITY_MISMATCH',
+                        'Tenant sync no longer matches the active extraction profile.'
+                    );
                 }
             }
 
@@ -414,12 +455,12 @@ class IngestionService extends Base {
             this.updateIngestionProgress({
                 embeddableChunks: embeddableChunks.length,
                 errorCount      : summary.errors.length,
+                phase           : 'deleting',
                 remainingChunks : summary.remaining,
                 settledChunks   : summary.settled,
                 skippedChunks   : summary.skippedOversized
             });
 
-            this.updateIngestionProgress({phase: 'deleting'});
             summary.deleted = await this.applyDeletionSignals({
                 deleted         : payload.deleted,
                 manifestSnapshot: trustBoundary.manifestSnapshot,
@@ -469,21 +510,15 @@ class IngestionService extends Base {
                 await controls.onYieldedRecords([...unfinished]);
             }
             this.recordMetric(summary, tenantContext);
-            this.finishIngestionProgress({
-                summary,
-                status: summary.errors.length > 0 ? 'completed_with_errors' : 'completed'
-            });
+            this.finishIngestionProgress({summary, status: summary.errors.length > 0 ? 'completed_with_errors' : 'completed'});
         } catch (error) {
+            summary.durationMs = Date.now() - startedAt;
+
             if (isKbMaintenanceInProgressError(error)) {
-                summary.durationMs = Date.now() - startedAt;
                 this.finishIngestionProgress({summary, status: 'failed'});
                 throw error;
             }
-            summary.errors.push(this.createError({
-                code   : this.classifyIngestionFailureCode(error),
-                message: error.message
-            }));
-            summary.durationMs = Date.now() - startedAt;
+            summary.errors.push(this.createError({code: this.classifyIngestionFailureCode(error), message: error.message}));
             this.recordMetric(summary, {
                 tenantId: summary.tenantId || aiConfig.defaultTenantId,
                 repoSlug: aiConfig.defaultRepoSlug
@@ -508,10 +543,7 @@ class IngestionService extends Base {
      * @returns {Promise<Object>} The canonical ingestion summary.
      */
     async ingestSourceFilesForTenantSync(payload = {}, controls = {}) {
-        return this.ingestSourceFiles(payload, {
-            ...controls,
-            trustedProfileEnvelope: true
-        })
+        return this.ingestSourceFiles(payload, {...controls, trustedProfileEnvelope: true});
     }
 
     /**
@@ -524,27 +556,12 @@ class IngestionService extends Base {
         const trusted = controls?.trustedProfileEnvelope === true;
 
         if (trusted) {
-            return {
-                trusted,
-                manifestSnapshot      : payload.manifestSnapshot,
-                materializationAttempt: payload.materializationAttempt
-            }
+            return {trusted, manifestSnapshot: payload.manifestSnapshot, materializationAttempt: payload.materializationAttempt};
         }
 
-        const
-            manifest                 = payload.manifestSnapshot,
-            manifestCarriesAuthority = Boolean(
-                manifest
-                && typeof manifest === 'object'
-                && (
-                    Object.hasOwn(manifest, 'yieldedSourcePaths')
-                    || Object.hasOwn(manifest, 'extractionIdentity')
-                )
-            ),
-            topLevelCarriesAuthority = payload.materializationAttempt != null
-                || payload.extractionIdentity != null;
+        const manifest = payload.manifestSnapshot;
 
-        if (manifestCarriesAuthority || topLevelCarriesAuthority) {
+        if (hasAnyOwnKey(manifest, MANIFEST_AUTHORITY_FIELDS) || payload.materializationAttempt != null || payload.extractionIdentity != null) {
             summary.errors.push(this.createError({
                 code   : 'KB_PROFILE_ENVELOPE_FORBIDDEN',
                 message: 'Extraction profile identity, yielded paths, and materialization attempts are internal tenant-sync fields.'
@@ -554,15 +571,10 @@ class IngestionService extends Base {
         return {
             trusted,
             manifestSnapshot: manifest && typeof manifest === 'object'
-                ? {
-                    ...(Object.hasOwn(manifest, 'repoSlug') ? {repoSlug: manifest.repoSlug} : {}),
-                    ...(Object.hasOwn(manifest, 'pathsAfterPush')
-                        ? {pathsAfterPush: manifest.pathsAfterPush}
-                        : {})
-                }
+                ? Object.fromEntries(MANIFEST_PUBLIC_FIELDS.filter(key => Object.hasOwn(manifest, key)).map(key => [key, manifest[key]]))
                 : manifest,
             materializationAttempt: null
-        }
+        };
     }
 
     /**
@@ -577,26 +589,25 @@ class IngestionService extends Base {
         if (Array.isArray(deleted)) {
             tombstones.push(...deleted);
         } else if (deleted != null) {
-            summary.errors.push(this.createError({
-                code   : 'KB_DELETE_SIGNAL_INVALID',
-                message: '`deleted` must be an array when provided.'
-            }));
+            summary.errors.push(this.createError({code: 'KB_DELETE_SIGNAL_INVALID', message: '`deleted` must be an array when provided.'}));
         }
 
         if (baseRevision || headRevision) {
-            tombstones.push(...await this.resolveRevisionTombstones({
-                baseRevision,
-                headRevision,
-                tenantContext,
-                summary
-            }));
+            tombstones.push(...await this.resolveRevisionTombstones({baseRevision, headRevision, tenantContext, summary}));
         }
 
-        const collection = await this.chromaManager.getKnowledgeBaseCollection();
-        const ids        = new Set();
+        const collection = await this.chromaManager.getKnowledgeBaseCollection(),
+              ids        = new Set();
+        let   tenantRows     = null;
+        const loadTenantRows = async () => tenantRows ??= await this.getTenantRows(collection, tenantContext.tenantId),
+              collectIds     = (rows, predicate) => {
+                  for (const row of rows) {
+                      if (predicate(row)) ids.add(row.id);
+                  }
+              };
 
         if (tombstones.length > 0) {
-            const rows = await this.getTenantRows(collection, tenantContext.tenantId);
+            const rows = await loadTenantRows();
 
             for (const tombstone of tombstones) {
                 if (!tombstone?.sourcePath) {
@@ -609,9 +620,7 @@ class IngestionService extends Base {
                 }
 
                 const repoSlug = tombstone.repoSlug || tenantContext.repoSlug;
-                rows
-                    .filter(row => row.metadata.repoSlug === repoSlug && row.metadata.sourcePath === tombstone.sourcePath)
-                    .forEach(row => ids.add(row.id));
+                collectIds(rows, row => row.metadata.repoSlug === repoSlug && row.metadata.sourcePath === tombstone.sourcePath);
             }
         }
 
@@ -619,11 +628,7 @@ class IngestionService extends Base {
 
         if (normalizedManifest) {
             const livePaths = new Set(normalizedManifest.pathsAfterPush);
-            const rows      = await this.getTenantRows(collection, tenantContext.tenantId);
-
-            rows
-                .filter(row => row.metadata.repoSlug === normalizedManifest.repoSlug && !livePaths.has(row.metadata.sourcePath))
-                .forEach(row => ids.add(row.id));
+            collectIds(await loadTenantRows(), row => row.metadata.repoSlug === normalizedManifest.repoSlug && !livePaths.has(row.metadata.sourcePath));
         }
 
         if (ids.size === 0) return 0;
@@ -651,36 +656,40 @@ class IngestionService extends Base {
      * @protected
      */
     async embedChunkGroups({
-        activeProfiles,
-        chunks,
-        tenantContext,
-        summary,
-        viaMcp = true,
-        signal,
-        onProviderTimeout,
-        replaceSourceRevisions = false,
-        replayEmbeddingPoison = false,
-        shouldYield,
-        ancestry,
-        unfinished
+        activeProfiles, chunks, tenantContext, summary, viaMcp = true, signal, onProviderTimeout,
+        replaceSourceRevisions = false, replayEmbeddingPoison = false, shouldYield, ancestry, unfinished
     }) {
         const groups               = new Map();
         let   settlementObservable = true;
+        const clearSettlement      = () => {
+            settlementObservable            = false;
+            summary.settled                 = null;
+            summary.remaining               = null;
+            summary.acceptedEmbeddingChunks = null;
+        };
+        const pushError    = error => summary.errors.push(this.createError(error));
+        const syncProgress = (extra = {}) => this.updateIngestionProgress({
+            embeddedChunks : summary.embeddingsGenerated,
+            errorCount     : summary.errors.length,
+            remainingChunks: summary.remaining,
+            settledChunks  : summary.settled,
+            ...extra
+        });
 
         for (const chunk of chunks) {
             const repoSlug = chunk.repoSlug || tenantContext.repoSlug;
-            if (!groups.has(repoSlug)) {
-                groups.set(repoSlug, []);
-            }
-            groups.get(repoSlug).push(chunk);
+            let   list     = groups.get(repoSlug);
+            if (!list) groups.set(repoSlug, list = []);
+            list.push(chunk);
         }
 
         for (const [repoSlug, group] of groups.entries()) {
             const tempFile      = await this.writeTempJsonl(group);
             const originalsById = new Map();
             if (ancestry) for (const chunk of group) {
-                if (!originalsById.has(chunk.id)) originalsById.set(chunk.id, new Set());
-                for (const record of ancestry.get(chunk) || []) originalsById.get(chunk.id).add(record);
+                let set = originalsById.get(chunk.id);
+                if (!set) originalsById.set(chunk.id, set = new Set());
+                for (const record of ancestry.get(chunk) || []) set.add(record);
             }
             let custodyObserved = false;
 
@@ -705,56 +714,46 @@ class IngestionService extends Base {
                 });
 
                 if (ancestry && result?.yielded === true && !custodyObserved) {
-                    throw new Error('Yielded vector work did not report unsettled input identities')
+                    throw new Error('Yielded vector work did not report unsettled input identities');
                 }
 
                 const
-                    hasSettled   = Object.hasOwn(result || {}, 'settled'),
-                    hasRemaining = Object.hasOwn(result || {}, 'remaining'),
-                    hasAccepted  = Object.hasOwn(result || {}, 'accepted'),
-                    accepted     = hasAccepted ? result.accepted : group.length;
+                    resultObj    = result || {},
+                    hasSettled   = Object.hasOwn(resultObj, 'settled'),
+                    hasRemaining = Object.hasOwn(resultObj, 'remaining'),
+                    accepted     = Object.hasOwn(resultObj, 'accepted') ? result.accepted : group.length;
 
                 if (!hasSettled && !hasRemaining) {
                     // Legacy producer: absence is unobserved, not a reassuring zero and not an
                     // error. Sticky across the remaining groups because a partial aggregate has no
                     // honest corpus meaning.
-                    settlementObservable = false;
-                    summary.settled       = null;
-                    summary.remaining     = null;
-                    summary.acceptedEmbeddingChunks = null
+                    clearSettlement();
                 } else {
-                    const counts = normalizeSettlementCounts({
-                        accepted,
-                        settled  : result?.settled,
-                        remaining: result?.remaining
-                    });
+                    const counts = normalizeSettlementCounts({accepted, settled: result?.settled, remaining: result?.remaining});
 
                     if (!counts) {
-                        settlementObservable = false;
-                        summary.settled       = null;
-                        summary.remaining     = null;
-                        summary.acceptedEmbeddingChunks = null;
-                        summary.errors.push(this.createError({
+                        clearSettlement();
+                        pushError({
                             code   : 'KB_VECTOR_EMBED_SETTLEMENT_INVALID',
                             message: 'VectorService returned a malformed or inconsistent settlement tuple.',
                             details: {
                                 repoSlug,
-                                accepted : Number.isSafeInteger(accepted) ? accepted : null,
-                                settled  : Number.isFinite(result?.settled) ? result.settled : null,
+                                accepted : Number.isSafeInteger(accepted)     ? accepted         : null,
+                                settled  : Number.isFinite(result?.settled)   ? result.settled   : null,
                                 remaining: Number.isFinite(result?.remaining) ? result.remaining : null
                             }
-                        }))
+                        });
                     } else if (settlementObservable) {
                         summary.acceptedEmbeddingChunks += accepted;
-                        summary.settled   += counts.settled;
-                        summary.remaining += counts.remaining - group.length
+                        summary.settled                 += counts.settled;
+                        summary.remaining               += counts.remaining - group.length;
                     }
                 }
 
                 if (result?.error) {
                     const code = classifyEmbedFailureCode(result.code);
 
-                    summary.errors.push(this.createError({
+                    pushError({
                         // Classified rather than defaulted. A provider code is truthy, so the old
                         // `|| 'KB_VECTOR_EMBED_FAILED'` never fired for one — it recorded the
                         // provider's own vocabulary, which the durable `^KB_` filter then dropped to
@@ -765,13 +764,8 @@ class IngestionService extends Base {
                         trace  : code === KB_VECTOR_EMBED_UNCLASSIFIED
                             ? traceEmbedFailure({stage: EMBED_FAILURE_STAGE.returned, error: result.error, codeCarrier: result})
                             : undefined
-                    }));
-                    this.updateIngestionProgress({
-                        embeddedChunks : summary.embeddingsGenerated,
-                        errorCount     : summary.errors.length,
-                        remainingChunks: summary.remaining,
-                        settledChunks  : summary.settled
                     });
+                    syncProgress();
                     continue;
                 }
 
@@ -781,11 +775,11 @@ class IngestionService extends Base {
                 // chunks did not land, so the run must say so: without this, a sync over a corpus with a hole in
                 // it reports as complete and nothing ever revisits the gap.
                 for (const failure of result?.failedBatches || []) {
-                    summary.errors.push(this.createError({
+                    pushError({
                         code   : 'KB_EMBED_BATCH_SKIPPED',
                         message: `Embedding batch ${failure.batchIndex} was skipped after exhausting its retries: ${failure.reason}`,
                         details: {repoSlug, batchIndex: failure.batchIndex, chunkIds: failure.chunkIds}
-                    }));
+                    });
                 }
 
                 for (const poison of result?.poisonedChunks || []) {
@@ -798,7 +792,7 @@ class IngestionService extends Base {
                     // tells an operator to fix a file whose only fault is the plane's ceiling.
                     const undeliverable = reasonCode === KB_VECTOR_EMBED_UNDELIVERABLE_AT_GEOMETRY;
 
-                    summary.errors.push(this.createError({
+                    pushError({
                         code   : reasonCode,
                         message: undeliverable
                             ? 'A chunk remains fenced as undeliverable at the current embedding geometry, pending a ceiling/geometry change, changed content, or explicit replay.'
@@ -809,7 +803,7 @@ class IngestionService extends Base {
                             observedAt : poison.observedAt,
                             disposition: undeliverable ? 'undeliverable-at-geometry' : 'proven-content-poison'
                         }
-                    }));
+                    });
                 }
 
                 // `result.embedded` or nothing — never `group.length`. The old fallback credited the
@@ -818,33 +812,18 @@ class IngestionService extends Base {
                 // landed when it did not. Cumulative completion now comes from the independently
                 // validated settlement tuple above, so `embeddingsGenerated` remains exactly what
                 // its name promises. Under-counting is recoverable; over-counting is not.
-                summary.embeddingsGenerated += Number.isSafeInteger(result?.embedded) && result.embedded >= 0
-                    ? result.embedded
-                    : 0;
-                summary.deleted += Number.isSafeInteger(result?.deleted) && result.deleted >= 0
-                    ? result.deleted
-                    : 0;
+                summary.embeddingsGenerated += nonNegativeSafeInt(result?.embedded);
+                summary.deleted             += nonNegativeSafeInt(result?.deleted);
 
                 // A slice that stopped early is not a corpus that finished. Sticky across groups:
                 // one yielded group means the run as a whole did not exhaust its work, and a later
                 // complete group must not clear that.
-                if (result?.yielded === true) {
-                    summary.yielded = true;
-                }
+                if (result?.yielded === true) summary.yielded = true;
 
-                this.updateIngestionProgress({
-                    embeddedChunks : summary.embeddingsGenerated,
-                    deletedRows    : summary.deleted,
-                    errorCount     : summary.errors.length,
-                    remainingChunks: summary.remaining,
-                    settledChunks  : summary.settled
-                });
+                syncProgress({deletedRows: summary.deleted});
             } catch (error) {
                 if (isKbMaintenanceInProgressError(error) || ancestry) throw error;
-                settlementObservable = false;
-                summary.settled       = null;
-                summary.remaining     = null;
-                summary.acceptedEmbeddingChunks = null;
+                clearSettlement();
                 const residencyDisposition = classifyEmbedResidencyDisposition(error);
                 // The graduation receipt travels ON the original timeout rather than replacing it:
                 // the code below still names the timeout, and this bounded evidence — a hash and
@@ -854,7 +833,7 @@ class IngestionService extends Base {
                 const graduation = normalizeUndeliverableGraduation(error?.undeliverableGraduation);
                 const code       = classifyEmbedFailureError(error);
 
-                summary.errors.push(this.createError({
+                pushError({
                     // The throw path carries the provider's code most often — a consumer-deadline
                     // timeout or an upstream abort — so this is the site where the inversion bit
                     // hardest: the better-classified the failure, the emptier the receipt.
@@ -874,13 +853,8 @@ class IngestionService extends Base {
                     trace: code === KB_VECTOR_EMBED_UNCLASSIFIED
                         ? traceEmbedFailure({stage: EMBED_FAILURE_STAGE.thrown, error})
                         : undefined
-                }));
-                this.updateIngestionProgress({
-                    embeddedChunks : summary.embeddingsGenerated,
-                    errorCount     : summary.errors.length,
-                    remainingChunks: null,
-                    settledChunks  : null
                 });
+                syncProgress();
             } finally {
                 await fs.remove(tempFile);
             }
@@ -900,23 +874,13 @@ class IngestionService extends Base {
             const file = files[fileIndex];
 
             try {
-                const parsed = await this.resolveFileChunks({
-                    file,
-                    fileIndex,
-                    tenantContext,
-                    trustedProfileEnvelope
-                });
+                const parsed = await this.resolveFileChunks({file, fileIndex, tenantContext, trustedProfileEnvelope});
 
                 for (let chunkIndex = 0; chunkIndex < parsed.length; chunkIndex++) {
-                    const record     = parsed[chunkIndex];
-                    const normalized = await this.validateAndNormalizeParsedChunk({
-                        record,
-                        fileIndex,
-                        chunkIndex,
-                        tenantContext,
-                        summary,
-                        trustedProfileEnvelope
-                    });
+                    const record     = parsed[chunkIndex],
+                          normalized = await this.validateAndNormalizeParsedChunk({
+                              record, fileIndex, chunkIndex, tenantContext, summary, trustedProfileEnvelope
+                          });
 
                     if (normalized) {
                         ancestry?.set(normalized, new Set([record]));
@@ -931,11 +895,7 @@ class IngestionService extends Base {
                 }));
             }
 
-            this.updateIngestionProgress({
-                errorCount : summary.errors.length,
-                seenSources: fileIndex + 1,
-                totalChunks: chunks.length
-            });
+            this.updateIngestionProgress({errorCount: summary.errors.length, seenSources: fileIndex + 1, totalChunks: chunks.length});
         }
 
         return chunks;
@@ -1071,28 +1031,17 @@ class IngestionService extends Base {
 
         if (this.activeIngestionProgress) {
             return {
-                ...this.createIngestionProgressSnapshot({
-                    progress: this.activeIngestionProgress,
-                    active  : true,
-                    now,
-                    staleAfterMs
-                }),
+                ...this.createIngestionProgressSnapshot({progress: this.activeIngestionProgress, active: true, now, staleAfterMs}),
                 // Carried on the ACTIVE state too, not only the idle one. Scope is a property of this
                 // surface itself, so disclosing it on one branch would mean a caller that happens to
                 // poll during a run cannot tell what the number covers — and a partial disclosure is
                 // read as a complete one.
-                observedScope   : INGESTION_PROGRESS_OBSERVED_SCOPE,
-                crossProcessHint: INGESTION_PROGRESS_CROSS_PROCESS_HINT
+                ...INGESTION_PROGRESS_SCOPE_FIELDS
             };
         }
 
         const lastRunSummary = this.lastIngestionProgress
-            ? this.createIngestionProgressSnapshot({
-                progress: this.lastIngestionProgress,
-                active  : false,
-                now,
-                staleAfterMs
-            })
+            ? this.createIngestionProgressSnapshot({progress: this.lastIngestionProgress, active: false, now, staleAfterMs})
             : null;
 
         return {
@@ -1116,25 +1065,19 @@ class IngestionService extends Base {
             // `never-attempted` is not evidence that the deployment has never ingested — it cannot see
             // that lane at all. Cross-process ingestion state lives in the deployment-state bridge
             // snapshot (`tenantRepoSync`), which is where a wedged pull lane is actually visible.
-            observedScope   : INGESTION_PROGRESS_OBSERVED_SCOPE,
-            crossProcessHint: INGESTION_PROGRESS_CROSS_PROCESS_HINT,
-            startedAt       : null,
-            updatedAt       : lastRunSummary?.updatedAt ?? null,
-            lastProgressAt  : null,
-            completedAt     : lastRunSummary?.completedAt ?? null,
-            durationMs      : 0,
+            ...INGESTION_PROGRESS_SCOPE_FIELDS,
+            startedAt     : null,
+            updatedAt     : lastRunSummary?.updatedAt   ?? null,
+            lastProgressAt: null,
+            completedAt   : lastRunSummary?.completedAt ?? null,
+            durationMs    : 0,
             staleAfterMs,
-            stalled         : false,
-            totalSources    : 0,
-            seenSources     : 0,
-            totalChunks     : 0,
-            embeddedChunks  : 0,
-            skippedChunks   : 0,
-            remaining       : 0,
-            deletedRows     : 0,
+            stalled       : false,
+            ...ZERO_PROGRESS_COUNTERS,
+            remaining     : 0,
             // Carried from the last run rather than pinned to 0. A zero count beside a failed run is
             // the same false reassurance as the status was.
-            errorCount    : lastRunSummary?.errorCount ?? 0,
+            errorCount    : lastRunSummary?.errorCount  ?? 0,
             lastRunSummary
         };
     }
@@ -1147,6 +1090,7 @@ class IngestionService extends Base {
      */
     startIngestionProgress({startedAt, tenantContext, totalSources}) {
         this.activeIngestionProgress = {
+            ...ZERO_PROGRESS_COUNTERS,
             status          : 'running',
             phase           : 'collecting',
             startedAt,
@@ -1156,15 +1100,9 @@ class IngestionService extends Base {
             tenantId        : tenantContext.tenantId,
             repoSlug        : tenantContext.repoSlug,
             totalSources,
-            seenSources     : 0,
-            totalChunks     : 0,
             embeddableChunks: 0,
-            embeddedChunks  : 0,
             settledChunks   : null,
-            remainingChunks : null,
-            skippedChunks   : 0,
-            deletedRows     : 0,
-            errorCount      : 0
+            remainingChunks : null
         };
     }
 
@@ -1178,10 +1116,7 @@ class IngestionService extends Base {
         if (!this.activeIngestionProgress) return;
 
         const now = Date.now();
-        Object.assign(this.activeIngestionProgress, updates, {
-            updatedAt     : now,
-            lastProgressAt: now
-        });
+        Object.assign(this.activeIngestionProgress, updates, {updatedAt: now, lastProgressAt: now});
     }
 
     /**
@@ -1191,19 +1126,16 @@ class IngestionService extends Base {
      * @protected
      */
     finishIngestionProgress({summary, status}) {
-        const active = this.activeIngestionProgress;
-        const now    = Date.now();
+        const now = Date.now();
 
         this.lastIngestionProgress = {
-            ...(active || {
+            ...(this.activeIngestionProgress || {
+                ...ZERO_PROGRESS_COUNTERS,
                 startedAt       : now - (summary.durationMs || 0),
                 tenantId        : summary.tenantId,
                 repoSlug        : aiConfig.defaultRepoSlug,
-                totalSources    : 0,
-                seenSources     : 0,
                 totalChunks     : summary.ingested + summary.skippedOversized,
-                embeddableChunks: summary.ingested,
-                skippedChunks   : summary.skippedOversized
+                embeddableChunks: summary.ingested
             }),
             status,
             phase         : 'completed',
@@ -1211,10 +1143,9 @@ class IngestionService extends Base {
             lastProgressAt: now,
             completedAt   : now,
             embeddedChunks: summary.embeddingsGenerated,
-            ...(Object.hasOwn(summary, 'settled') && Object.hasOwn(summary, 'remaining') ? {
-                settledChunks  : summary.settled,
-                remainingChunks: summary.remaining
-            } : {}),
+            ...(Object.hasOwn(summary, 'settled') && Object.hasOwn(summary, 'remaining')
+                ? {settledChunks: summary.settled, remainingChunks: summary.remaining}
+                : {}),
             skippedChunks: summary.skippedOversized,
             deletedRows  : summary.deleted,
             errorCount   : summary.errors.length
@@ -1230,22 +1161,22 @@ class IngestionService extends Base {
      * @protected
      */
     createIngestionProgressSnapshot({progress, active, now, staleAfterMs}) {
-        const startedAt        = progress.startedAt;
-        const completedAt      = progress.completedAt;
-        const durationMs       = completedAt ? Math.max(0, completedAt - startedAt) : Math.max(0, now - startedAt);
-        const totalChunks      = progress.totalChunks || 0;
-        const embeddableChunks = progress.embeddableChunks || 0;
-        const embeddedChunks   = progress.embeddedChunks || 0;
-        const skippedChunks    = progress.skippedChunks || 0;
-        const targetChunks     = embeddableChunks > 0 || skippedChunks > 0 ? embeddableChunks : totalChunks;
-        const remaining        = Object.hasOwn(progress, 'remainingChunks')
-            ? progress.remainingChunks
-            : Math.max(0, targetChunks - embeddedChunks);
-        const stalled         = active && staleAfterMs > 0 && now - progress.lastProgressAt > staleAfterMs;
-        const chunksPerSecond = durationMs > 0 ? embeddedChunks / (durationMs / 1000) : 0;
-        const etaMs           = active && Number.isSafeInteger(remaining) && chunksPerSecond > 0
-            ? Math.ceil((remaining / chunksPerSecond) * 1000)
-            : null;
+        const
+            {startedAt, completedAt} = progress,
+            durationMs               = Math.max(0, (completedAt || now) - startedAt),
+            totalChunks              = progress.totalChunks      || 0,
+            embeddableChunks         = progress.embeddableChunks || 0,
+            embeddedChunks           = progress.embeddedChunks   || 0,
+            skippedChunks            = progress.skippedChunks    || 0,
+            targetChunks             = embeddableChunks > 0 || skippedChunks > 0 ? embeddableChunks : totalChunks,
+            remaining                = Object.hasOwn(progress, 'remainingChunks')
+                ? progress.remainingChunks
+                : Math.max(0, targetChunks - embeddedChunks),
+            stalled                  = active && staleAfterMs > 0 && now - progress.lastProgressAt > staleAfterMs,
+            chunksPerSecond          = durationMs > 0 ? embeddedChunks / (durationMs / 1000) : 0,
+            etaMs                    = active && Number.isSafeInteger(remaining) && chunksPerSecond > 0
+                ? Math.ceil((remaining / chunksPerSecond) * 1000)
+                : null;
 
         return {
             status        : progress.status,
@@ -1261,16 +1192,14 @@ class IngestionService extends Base {
             tenantId      : progress.tenantId,
             repoSlug      : progress.repoSlug,
             totalSources  : progress.totalSources || 0,
-            seenSources   : progress.seenSources || 0,
+            seenSources   : progress.seenSources  || 0,
             totalChunks,
             embeddedChunks,
             skippedChunks,
             remaining,
             deletedRows   : progress.deletedRows || 0,
-            errorCount    : progress.errorCount || 0,
-            rate          : {
-                chunksPerSecond
-            },
+            errorCount    : progress.errorCount  || 0,
+            rate          : {chunksPerSecond},
             etaMs
         };
     }
@@ -1313,28 +1242,21 @@ class IngestionService extends Base {
      * @protected
      */
     async getTenantRows(collection, tenantId) {
-        const rows   = [];
-        const limit  = 2000;
-        let   offset = 0;
-        let batch;
+        const rows  = [],
+              limit = 2000;
+        let   offset = 0,
+              count;
 
         do {
-            batch = await collection.get({
-                include: ['metadatas'],
-                limit,
-                offset,
-                where  : {tenantId}
-            });
+            const batch = await collection.get({include: ['metadatas'], limit, offset, where: {tenantId}});
+            count       = batch.ids?.length || 0;
 
-            for (let i = 0; i < (batch.ids?.length || 0); i++) {
-                rows.push({
-                    id      : batch.ids[i],
-                    metadata: batch.metadatas?.[i] || {}
-                });
+            for (let i = 0; i < count; i++) {
+                rows.push({id: batch.ids[i], metadata: batch.metadatas?.[i] || {}});
             }
 
             offset += limit;
-        } while ((batch.ids?.length || 0) === limit);
+        } while (count === limit);
 
         return rows;
     }
@@ -1356,30 +1278,25 @@ class IngestionService extends Base {
 
         await this.graphService.ready();
 
-        const record = this.graphService.getNodeRecord({id: `kb-manifest:${resolvedTenant}`}),
-              source = record?.properties?.manifests;
+        const source = this.graphService.getNodeRecord({id: `kb-manifest:${resolvedTenant}`})?.properties?.manifests;
 
-        if (!source || typeof source !== 'object' || Array.isArray(source)) {
-            return {};
-        }
+        if (!isPlainObject(source)) return {};
 
-        return Object.fromEntries(Object.entries(source)
-            .map(([repoSlug, manifest]) => {
-                const
-                    paths                  = this.normalizeManifestPaths(manifest?.pathsAfterPush),
-                    extractionSnapshot     = this.normalizeExtractionSnapshot(manifest?.extractionSnapshot),
-                    legacyReceipt          = this.normalizeMaterializationReceipt(manifest?.materializationReceipt),
-                    materializationReceipt = extractionSnapshot?.proof || legacyReceipt;
+        return Object.fromEntries(Object.entries(source).map(([repoSlug, manifest]) => {
+            const paths = this.normalizeManifestPaths(manifest?.pathsAfterPush);
 
-                return paths ? [repoSlug, {
-                    repoSlug,
-                    pathsAfterPush: paths,
-                    updatedAt     : manifest.updatedAt || 0,
-                    extractionSnapshot,
-                    materializationReceipt
-                }] : null;
-            })
-            .filter(Boolean));
+            if (!paths) return null;
+
+            const extractionSnapshot = this.normalizeExtractionSnapshot(manifest?.extractionSnapshot);
+
+            return [repoSlug, {
+                repoSlug,
+                pathsAfterPush        : paths,
+                updatedAt             : manifest.updatedAt || 0,
+                extractionSnapshot,
+                materializationReceipt: extractionSnapshot?.proof || this.normalizeMaterializationReceipt(manifest?.materializationReceipt)
+            }];
+        }).filter(Boolean));
     }
 
     /**
@@ -1390,9 +1307,8 @@ class IngestionService extends Base {
      * @returns {Promise<{tenantId: String, repoSlug: String, source: String, pathsAfterPush: Array<String>, updatedAt: Number, extractionSnapshot: Object|null, materializationReceipt: Object|null}>}
      */
     async getTenantManifest({tenantId, repoSlug} = {}) {
-        const {tenantId: resolvedTenant, repoSlug: resolvedRepo} = this.resolveTenantContext({tenantId, repoSlug});
-        const manifests                                          = await this.getTenantManifests({tenantId: resolvedTenant});
-        const manifest                                           = manifests[resolvedRepo];
+        const {tenantId: resolvedTenant, repoSlug: resolvedRepo} = this.resolveTenantContext({tenantId, repoSlug}),
+              manifest                                           = (await this.getTenantManifests({tenantId: resolvedTenant}))[resolvedRepo];
 
         return {
             tenantId              : resolvedTenant,
@@ -1423,49 +1339,34 @@ class IngestionService extends Base {
      * @param {Object} [data.materializationReceipt] Legacy top-level pull-attempt proof.
      * @returns {Promise<{tenantId: String, repoSlug: String, pathsAfterPush: Array<String>, updatedAt: Number, extractionSnapshot: Object|null, materializationReceipt: Object|null}|{error: String, code: String, message: String}>}
      */
-    async setTenantManifest({
-        tenantId,
-        repoSlug,
-        pathsAfterPush,
-        extractionSnapshot,
-        materializationReceipt
-    } = {}) {
+    async setTenantManifest({tenantId, repoSlug, pathsAfterPush, extractionSnapshot, materializationReceipt} = {}) {
         try {
             const
                 tenantContext     = this.resolveTenantContext({tenantId, repoSlug}),
                 paths             = this.normalizeManifestPaths(pathsAfterPush),
                 receipt           = this.normalizeMaterializationReceipt(materializationReceipt),
-                snapshotCandidate = extractionSnapshot == null
-                    ? null
-                    : this.normalizeExtractionSnapshotCandidate(extractionSnapshot);
+                snapshotCandidate = extractionSnapshot == null ? null : this.normalizeExtractionSnapshotCandidate(extractionSnapshot),
+                invalidMessage    = !paths
+                    ? '`pathsAfterPush` must be an array.'
+                    : materializationReceipt != null && !receipt
+                        ? '`materializationReceipt` has an invalid shape.'
+                        : extractionSnapshot != null && !snapshotCandidate
+                            ? '`extractionSnapshot` has an invalid shape.'
+                            : null;
 
-            if (
-                !paths
-                || (materializationReceipt != null && !receipt)
-                || (extractionSnapshot != null && !snapshotCandidate)
-            ) {
-                return {
-                    error  : 'Tenant manifest write failed',
-                    code   : 'KB_TENANT_MANIFEST_INVALID',
-                    message: !paths
-                        ? '`pathsAfterPush` must be an array.'
-                        : materializationReceipt != null && !receipt
-                            ? '`materializationReceipt` has an invalid shape.'
-                            : '`extractionSnapshot` has an invalid shape.'
-                };
+            if (invalidMessage) {
+                return {error: 'Tenant manifest write failed', code: 'KB_TENANT_MANIFEST_INVALID', message: invalidMessage};
             }
 
             await this.graphService.ready();
 
-            const nodeId           = `kb-manifest:${tenantContext.tenantId}`,
-                  existing         = this.graphService.getNodeRecord({id: nodeId}),
-                  manifests        = {...(existing?.properties?.manifests || {})},
-                  previousManifest = manifests[tenantContext.repoSlug],
-                  previousSnapshot = this.normalizeExtractionSnapshot(previousManifest?.extractionSnapshot),
-                  updatedAt        = Date.now(),
-                  storedSnapshot   = snapshotCandidate
-                      ? {...snapshotCandidate, updatedAt}
-                      : previousSnapshot;
+            const
+                nodeId           = `kb-manifest:${tenantContext.tenantId}`,
+                existing         = this.graphService.getNodeRecord({id: nodeId}),
+                manifests        = {...(existing?.properties?.manifests || {})},
+                previousSnapshot = this.normalizeExtractionSnapshot(manifests[tenantContext.repoSlug]?.extractionSnapshot),
+                updatedAt        = Date.now(),
+                storedSnapshot   = snapshotCandidate ? {...snapshotCandidate, updatedAt} : previousSnapshot;
 
             manifests[tenantContext.repoSlug] = {
                 repoSlug      : tenantContext.repoSlug,
@@ -1478,12 +1379,7 @@ class IngestionService extends Base {
             await this.graphService.upsertNode({
                 id        : nodeId,
                 type      : 'KnowledgeBaseTenantManifest',
-                properties: {
-                    tenantId  : tenantContext.tenantId,
-                    manifests,
-                    updatedAt,
-                    visibility: 'team'
-                }
+                properties: {tenantId: tenantContext.tenantId, manifests, updatedAt, visibility: 'team'}
             });
 
             return {
@@ -1498,11 +1394,7 @@ class IngestionService extends Base {
                 materializationReceipt: snapshotCandidate?.proof || (!storedSnapshot ? receipt : null)
             };
         } catch (error) {
-            return {
-                error  : 'Tenant manifest write failed',
-                code   : error.code || 'KB_TENANT_MANIFEST_WRITE_FAILED',
-                message: error.message
-            };
+            return {error: 'Tenant manifest write failed', code: error.code || 'KB_TENANT_MANIFEST_WRITE_FAILED', message: error.message};
         }
     }
 
@@ -1512,19 +1404,10 @@ class IngestionService extends Base {
      * @returns {Promise<void>}
      * @protected
      */
-    async persistManifestSnapshot({
-        manifestSnapshot,
-        files,
-        headRevision,
-        materializationAttempt,
-        tenantContext,
-        summary
-    }) {
+    async persistManifestSnapshot({manifestSnapshot, files, headRevision, materializationAttempt, tenantContext, summary}) {
         const normalized = this.normalizeManifestSnapshot({manifestSnapshot, tenantContext});
 
-        if (!normalized) {
-            return;
-        }
+        if (!normalized) return;
 
         let attempt = this.normalizeMaterializationAttempt(materializationAttempt);
 
@@ -1538,35 +1421,23 @@ class IngestionService extends Base {
             attempt = null;
         }
 
-        let receipt = null;
-        // Hoisted out of the `attempt` block purely so the no-receipt diagnostic below can state
-        // whether a prior receipt existed to fall back on — the branch that distinguishes
-        // "first materialization" from "retry whose prior proof did not match".
-        let priorReceiptPresent = false;
+        let receipt = null,
+            // Hoisted out of the `attempt` block purely so the no-receipt diagnostic below can state
+            // whether a prior receipt existed to fall back on — the branch that distinguishes
+            // "first materialization" from "retry whose prior proof did not match".
+            priorReceiptPresent = false,
+            envelopeDigest      = null;
         // Method-scoped because the no-receipt diagnostic below must report the same decision that
         // gated mint/reuse. Computing it once before the attempt block keeps every no-receipt path
         // attributable before `setTenantManifest` clears stale proof.
-        const {
-            durableFenceOnly,
-            receiptReuseCompatible,
-            snapshotAdvanceCompatible
-        } = classifyManifestProofCompatibility(summary);
-
-        let envelopeDigest = null;
+        const {durableFenceOnly, receiptReuseCompatible, snapshotAdvanceCompatible} = classifyManifestProofCompatibility(summary);
 
         if (attempt && normalized.extractionCandidate) {
             const
                 candidate      = normalized.extractionCandidate,
-                digestManifest = {
-                    repoSlug          : normalized.repoSlug,
-                    pathsAfterPush    : normalized.pathsAfterPush,
-                    yieldedSourcePaths: candidate.yieldedSourcePaths,
-                    extractionIdentity: candidate.extractionIdentity
-                },
-                existing = await this.getTenantManifest({
-                    tenantId: tenantContext.tenantId,
-                    repoSlug: normalized.repoSlug
-                });
+                digestManifest = {repoSlug: normalized.repoSlug, pathsAfterPush: normalized.pathsAfterPush, ...candidate},
+                existing       = await this.getTenantManifest({tenantId: tenantContext.tenantId, repoSlug: normalized.repoSlug}),
+                prior          = existing?.materializationReceipt;
 
             envelopeDigest = createTenantRepoMaterializationDigest({
                 repoSlug          : normalized.repoSlug,
@@ -1576,47 +1447,37 @@ class IngestionService extends Base {
                 files
             });
 
-            const
-                // `yielded` is a hard veto on minting, and it belongs HERE rather than only at the
-                // caller. A materialization receipt is a claim that the corpus is WHOLE: the next
-                // sweep matches it against the envelope digest and, on a hit, skips ingestion
-                // entirely. A bounded slice has positive effect — chunks really landed — so an
-                // effect-only test mints proof of completeness for a corpus with a remainder, and
-                // the checkpoint then settles over work that never landed. The slice is real
-                // progress and none of it is lost; what it is not is finished.
-                //
-                // This does NOT weaken crash-after-complete recovery: a run that exhausted its
-                // corpus reports `yielded: false` and mints exactly as before.
-                hasEffect      = snapshotAdvanceCompatible
-                    && [summary.ingested, summary.deleted]
-                        .some(value => Number.isSafeInteger(value) && value > 0);
+            // `yielded` is a hard veto on minting, and it belongs HERE rather than only at the
+            // caller. A materialization receipt is a claim that the corpus is WHOLE: the next
+            // sweep matches it against the envelope digest and, on a hit, skips ingestion
+            // entirely. A bounded slice has positive effect — chunks really landed — so an
+            // effect-only test mints proof of completeness for a corpus with a remainder, and
+            // the checkpoint then settles over work that never landed. The slice is real
+            // progress and none of it is lost; what it is not is finished.
+            //
+            // This does NOT weaken crash-after-complete recovery: a run that exhausted its
+            // corpus reports `yielded: false` and mints exactly as before.
+            const hasEffect = snapshotAdvanceCompatible && (isPositiveSafeInt(summary.ingested) || isPositiveSafeInt(summary.deleted));
 
-            priorReceiptPresent = Boolean(existing?.materializationReceipt);
+            priorReceiptPresent = Boolean(prior);
 
             if (
                 !hasEffect && receiptReuseCompatible
-                && existing.materializationReceipt?.ingestContractVersion === attempt.ingestContractVersion
-                && existing.materializationReceipt.envelopeDigest === envelopeDigest
-                && (!attempt.tenantConfigVersion || existing.materializationReceipt.tenantConfigVersion === attempt.tenantConfigVersion)
+                && prior?.ingestContractVersion === attempt.ingestContractVersion
+                && prior.envelopeDigest === envelopeDigest
+                && (!attempt.tenantConfigVersion || prior.tenantConfigVersion === attempt.tenantConfigVersion)
             ) {
                 // A crash after KB commit can settle once. An earlier config's matching content
                 // digest alone cannot attest to the metadata update.
-                receipt = existing.materializationReceipt;
+                receipt = prior;
             } else if (hasEffect || (snapshotAdvanceCompatible && candidate.yieldedSourcePaths.length === 0)) {
                 // An explicitly empty yield is complete even when Git still carries files.
                 receipt = {...attempt, envelopeDigest, recordedAt: Date.now()};
             }
         }
 
-        const extractionSnapshot = receipt
-            && envelopeDigest
-            && normalized.extractionCandidate
-            && snapshotAdvanceCompatible
-            && receipt.envelopeDigest === envelopeDigest
-            ? {
-                ...normalized.extractionCandidate,
-                proof: receipt
-            }
+        const extractionSnapshot = receipt && envelopeDigest && normalized.extractionCandidate && snapshotAdvanceCompatible && receipt.envelopeDigest === envelopeDigest
+            ? {...normalized.extractionCandidate, proof: receipt}
             : null;
 
         // A manifest that persists WITHOUT a receipt is the shape that rejects an otherwise
@@ -1662,10 +1523,7 @@ class IngestionService extends Base {
         });
 
         if (result?.error) {
-            summary.errors.push(this.createError({
-                code   : result.code,
-                message: result.message
-            }));
+            summary.errors.push(this.createError({code: result.code, message: result.message}));
         } else if (result.materializationReceipt || (receipt && receiptReuseCompatible)) {
             // `setTenantManifest` intentionally does not return retained snapshot proof to an
             // incomplete caller. Clean yielded retries are the one narrower exception: the digest
@@ -1682,22 +1540,14 @@ class IngestionService extends Base {
      * @protected
      */
     normalizeMaterializationAttempt(attempt) {
-        if (
-            !attempt
-            || typeof attempt !== 'object'
-            || Array.isArray(attempt)
-            || !MATERIALIZATION_ATTEMPT_ID_PATTERN.test(attempt.attemptId)
-            || !Number.isSafeInteger(attempt.ingestContractVersion)
-            || attempt.ingestContractVersion <= 0
-        ) {
+        if (!isPlainObject(attempt) || !MATERIALIZATION_ATTEMPT_ID_PATTERN.test(attempt.attemptId) || !isPositiveSafeInt(attempt.ingestContractVersion)) {
             return null;
         }
 
         return {
             attemptId            : attempt.attemptId,
             ingestContractVersion: attempt.ingestContractVersion,
-            ...(Number.isSafeInteger(attempt.tenantConfigVersion) && attempt.tenantConfigVersion > 0
-                ? {tenantConfigVersion: attempt.tenantConfigVersion} : {})
+            ...(isPositiveSafeInt(attempt.tenantConfigVersion) ? {tenantConfigVersion: attempt.tenantConfigVersion} : {})
         };
     }
 
@@ -1710,12 +1560,9 @@ class IngestionService extends Base {
     normalizeMaterializationReceipt(receipt) {
         const attempt = this.normalizeMaterializationAttempt(receipt);
 
-        if (!attempt || !MATERIALIZATION_DIGEST_PATTERN.test(receipt.envelopeDigest)
-            || !Number.isSafeInteger(receipt.recordedAt) || receipt.recordedAt <= 0) {
-            return null;
-        }
-
-        return {...attempt, envelopeDigest: receipt.envelopeDigest, recordedAt: receipt.recordedAt};
+        return attempt && MATERIALIZATION_DIGEST_PATTERN.test(receipt.envelopeDigest) && isPositiveSafeInt(receipt.recordedAt)
+            ? {...attempt, envelopeDigest: receipt.envelopeDigest, recordedAt: receipt.recordedAt}
+            : null;
     }
 
     /**
@@ -1725,31 +1572,12 @@ class IngestionService extends Base {
      * @protected
      */
     normalizeExtractionSnapshotCandidate(candidate) {
-        if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
-            return null;
-        }
+        if (!isPlainObject(candidate)) return null;
 
-        const
-            yieldedSourcePaths = this.normalizeManifestPaths(candidate.yieldedSourcePaths),
-            extractionIdentity = typeof candidate.extractionIdentity === 'string'
-                ? candidate.extractionIdentity.trim()
-                : '',
-            proof              = this.normalizeMaterializationReceipt(candidate.proof);
+        const authority = normalizeExtractionIdentityAndYield(candidate, paths => this.normalizeManifestPaths(paths)),
+              proof     = this.normalizeMaterializationReceipt(candidate.proof);
 
-        if (
-            !yieldedSourcePaths
-            || candidate.yieldedSourcePaths.some(path => typeof path !== 'string' || path.length === 0)
-            || !EXTRACTION_IDENTITY_PATTERN.test(extractionIdentity)
-            || !proof
-        ) {
-            return null;
-        }
-
-        return {
-            yieldedSourcePaths,
-            extractionIdentity,
-            proof
-        };
+        return authority && proof ? {...authority, proof} : null;
     }
 
     /**
@@ -1761,18 +1589,7 @@ class IngestionService extends Base {
     normalizeExtractionSnapshot(snapshot) {
         const candidate = this.normalizeExtractionSnapshotCandidate(snapshot);
 
-        if (
-            !candidate
-            || !Number.isSafeInteger(snapshot.updatedAt)
-            || snapshot.updatedAt <= 0
-        ) {
-            return null;
-        }
-
-        return {
-            ...candidate,
-            updatedAt: snapshot.updatedAt
-        };
+        return candidate && isPositiveSafeInt(snapshot.updatedAt) ? {...candidate, updatedAt: snapshot.updatedAt} : null;
     }
 
     /**
@@ -1782,9 +1599,7 @@ class IngestionService extends Base {
      * @protected
      */
     normalizeManifestSnapshot({manifestSnapshot, tenantContext, summary}) {
-        if (!manifestSnapshot) {
-            return null;
-        }
+        if (!manifestSnapshot) return null;
 
         const pathsAfterPush = this.normalizeManifestPaths(manifestSnapshot.pathsAfterPush);
 
@@ -1796,42 +1611,23 @@ class IngestionService extends Base {
             return null;
         }
 
-        const
-            declaresYieldSet = Object.hasOwn(manifestSnapshot, 'yieldedSourcePaths'),
-            declaresIdentity = Object.hasOwn(manifestSnapshot, 'extractionIdentity');
-        let extractionCandidate;
+        const declaresYieldSet = Object.hasOwn(manifestSnapshot, 'yieldedSourcePaths'),
+              declaresIdentity = Object.hasOwn(manifestSnapshot, 'extractionIdentity');
+        let   extractionCandidate;
 
         if (declaresYieldSet || declaresIdentity) {
-            const
-                yieldedSourcePaths = Array.isArray(manifestSnapshot.yieldedSourcePaths)
-                    ? this.normalizeManifestPaths(manifestSnapshot.yieldedSourcePaths)
-                    : null,
-                extractionIdentity = typeof manifestSnapshot.extractionIdentity === 'string'
-                    ? manifestSnapshot.extractionIdentity.trim()
-                    : '',
-                physicalPaths      = new Set(pathsAfterPush),
-                validYieldMembers  = Array.isArray(manifestSnapshot.yieldedSourcePaths)
-                    && manifestSnapshot.yieldedSourcePaths
-                        .every(path => typeof path === 'string' && path.length > 0),
-                yieldWithinPhysical = yieldedSourcePaths
-                    && yieldedSourcePaths.every(path => physicalPaths.has(path));
+            const physicalPaths = new Set(pathsAfterPush),
+                  authority     = declaresYieldSet && declaresIdentity
+                      ? normalizeExtractionIdentityAndYield(manifestSnapshot, paths => this.normalizeManifestPaths(paths))
+                      : null;
 
-            if (
-                !declaresYieldSet
-                || !declaresIdentity
-                || !validYieldMembers
-                || !yieldWithinPhysical
-                || !EXTRACTION_IDENTITY_PATTERN.test(extractionIdentity)
-            ) {
+            if (!authority || !authority.yieldedSourcePaths.every(sourcePath => physicalPaths.has(sourcePath))) {
                 summary?.errors.push(this.createError({
                     code   : 'KB_MANIFEST_EXTRACTION_SNAPSHOT_INVALID',
                     message: 'Manifest extraction authority requires a valid identity and yielded paths within the physical manifest.'
                 }));
             } else {
-                extractionCandidate = {
-                    yieldedSourcePaths,
-                    extractionIdentity
-                };
+                extractionCandidate = authority;
             }
         }
 
@@ -1849,11 +1645,7 @@ class IngestionService extends Base {
      * @protected
      */
     normalizeManifestPaths(pathsAfterPush) {
-        if (!Array.isArray(pathsAfterPush)) {
-            return null;
-        }
-
-        return [...new Set(pathsAfterPush.filter(path => typeof path === 'string' && path.length > 0))].sort();
+        return Array.isArray(pathsAfterPush) ? [...new Set(pathsAfterPush.filter(isNonEmptyString))].sort() : null;
     }
 
     /**
@@ -1951,9 +1743,9 @@ class IngestionService extends Base {
      * @protected
      */
     filterEmbeddingInputBudget({chunks, tenantContext, summary, ancestry}) {
-        const guardrail = this.resolveEmbeddingInputGuardrail();
-
-        const embeddable = [];
+        const guardrail  = this.resolveEmbeddingInputGuardrail(),
+              embeddable = [],
+              recordSkip = (chunk, budget) => this.recordOversizedEmbeddingSkip({chunk, guardrail, summary, tenantContext, ...budget});
 
         for (const chunk of chunks) {
             const budget = this.evaluateEmbeddingInputBudget(chunk, guardrail);
@@ -1968,25 +1760,16 @@ class IngestionService extends Base {
             // the chunk whole, mirroring `VectorService.expandOversizedEmbeddingChunks`; the send
             // boundary refuses it with the same unmeasurable flag rather than silently shipping
             // parts cut to a band nobody validated.
-            if (budget.estimateBandTokens === null) {
-                this.recordOversizedEmbeddingSkip({chunk, guardrail, summary, tenantContext, ...budget});
-                continue;
-            }
-
-            const splitChunks = this.vectorService.splitOversizedEmbeddingChunk({
-                chunk,
-                guardrail,
-                createHash: splitChunk => this.createChunkHash(splitChunk, tenantContext)
-            });
-
-            if (splitChunks.length <= 1) {
-                this.recordOversizedEmbeddingSkip({
+            const splitChunks = budget.estimateBandTokens === null
+                ? []
+                : this.vectorService.splitOversizedEmbeddingChunk({
                     chunk,
                     guardrail,
-                    summary,
-                    tenantContext,
-                    ...budget
+                    createHash: splitChunk => this.createChunkHash(splitChunk, tenantContext)
                 });
+
+            if (splitChunks.length <= 1) {
+                recordSkip(chunk, budget);
                 continue;
             }
 
@@ -1994,18 +1777,8 @@ class IngestionService extends Base {
                 if (ancestry) ancestry.set(splitChunk, ancestry.get(chunk));
                 const splitBudget = this.evaluateEmbeddingInputBudget(splitChunk, guardrail);
 
-                if (!splitBudget.skip) {
-                    embeddable.push(splitChunk);
-                    continue;
-                }
-
-                this.recordOversizedEmbeddingSkip({
-                    chunk: splitChunk,
-                    guardrail,
-                    summary,
-                    tenantContext,
-                    ...splitBudget
-                });
+                if (splitBudget.skip) recordSkip(splitChunk, splitBudget);
+                else                  embeddable.push(splitChunk);
             }
         }
 
@@ -2046,20 +1819,24 @@ class IngestionService extends Base {
      * @protected
      */
     recordOversizedEmbeddingSkip({chunk, guardrail, inputBytes, inputTokensEstimate, summary, tenantContext}) {
-        const details = {
-            tenantId                 : tenantContext.tenantId,
-            repoSlug                 : chunk.repoSlug || tenantContext.repoSlug,
-            sourcePath               : chunk.sourcePath || chunk.source || chunk.name,
-            parserId                 : chunk.parserId,
-            parserVersion            : chunk.parserVersion,
-            kind                     : chunk.kind || chunk.type,
-            inputBytes,
-            inputTokensEstimate,
-            contextLimitTokens       : guardrail.contextLimitTokens,
-            safeProcessingLimitTokens: guardrail.safeProcessingLimitTokens,
-            embeddingProvider        : guardrail.embeddingProvider,
-            model                    : guardrail.model
-        };
+        const
+            budgetFields = {
+                inputBytes,
+                inputTokensEstimate,
+                contextLimitTokens       : guardrail.contextLimitTokens,
+                safeProcessingLimitTokens: guardrail.safeProcessingLimitTokens,
+                model                    : guardrail.model
+            },
+            details = {
+                tenantId         : tenantContext.tenantId,
+                repoSlug         : chunk.repoSlug || tenantContext.repoSlug,
+                sourcePath       : chunk.sourcePath || chunk.source || chunk.name,
+                parserId         : chunk.parserId,
+                parserVersion    : chunk.parserVersion,
+                kind             : chunk.kind || chunk.type,
+                embeddingProvider: guardrail.embeddingProvider,
+                ...budgetFields
+            };
 
         summary.skippedOversized++;
         summary.errors.push(this.createError({
@@ -2069,18 +1846,14 @@ class IngestionService extends Base {
         }));
 
         emitConsumerFriction({
-            assetRef                 : `${details.tenantId}:${details.repoSlug}:${details.sourcePath}`,
-            consumer                 : 'IngestionService.ingestSourceFiles',
-            model                    : guardrail.model,
-            symptom                  : 'size-precheck-skip',
-            emissionPoint            : 'pre-invocation',
-            suggestionKind           : 'split-document',
-            inputBytes,
-            inputTokensEstimate,
-            contextLimitTokens       : guardrail.contextLimitTokens,
-            safeProcessingLimitTokens: guardrail.safeProcessingLimitTokens,
-            serviceDomain            : 'other',
-            note                     : 'KB ingestion chunk exceeds local embedding safe-processing band; add parser chunking or skip this source file.'
+            assetRef      : `${details.tenantId}:${details.repoSlug}:${details.sourcePath}`,
+            consumer      : 'IngestionService.ingestSourceFiles',
+            symptom       : 'size-precheck-skip',
+            emissionPoint : 'pre-invocation',
+            suggestionKind: 'split-document',
+            serviceDomain : 'other',
+            note          : 'KB ingestion chunk exceeds local embedding safe-processing band; add parser chunking or skip this source file.',
+            ...budgetFields
         });
 
         logger.warn('[IngestionService] Skipping oversized ingestion chunk before embedding.', details);
@@ -2093,42 +1866,26 @@ class IngestionService extends Base {
      * @protected
      */
     async resolveFileChunks({file, fileIndex, tenantContext, trustedProfileEnvelope = false}) {
-        if (
-            !trustedProfileEnvelope
-            && ['profileChunk', 'extractorId', 'extractorVersion', 'extractionIdentity']
-                .some(field => Object.hasOwn(file || {}, field))
-        ) {
-            const error = new Error('Route-bound profile chunks and extraction provenance are internal tenant-sync fields.');
-
-            error.code = 'KB_PROFILE_ENVELOPE_FORBIDDEN';
-            throw error
+        if (!trustedProfileEnvelope && hasAnyOwnKey(file, FILE_PROFILE_FORBIDDEN_FIELDS)) {
+            throw createCodedError(
+                'KB_PROFILE_ENVELOPE_FORBIDDEN',
+                'Route-bound profile chunks and extraction provenance are internal tenant-sync fields.'
+            );
         }
 
         if (file?.profileChunk) {
-            return [this.legacyChunkToParsedRecord({
-                chunk   : file.profileChunk,
-                file,
-                parserId: file.parserId,
-                tenantContext
-            })]
+            return [this.legacyChunkToParsedRecord({chunk: file.profileChunk, file, parserId: file.parserId, tenantContext})];
         }
 
-        if (file?.schemaVersion === '1.0.0') {
-            return [file];
-        }
-
-        if (Array.isArray(file?.parsedChunks)) {
-            return file.parsedChunks;
-        }
-
-        if (Array.isArray(file?.chunks)) {
-            return file.chunks;
-        }
+        if (file?.schemaVersion === '1.0.0') return [file];
+        if (Array.isArray(file?.parsedChunks)) return file.parsedChunks;
+        if (Array.isArray(file?.chunks))       return file.chunks;
 
         if (typeof file?.content !== 'string') {
-            const error = new Error('File payload requires `parsedChunks`, `chunks`, a parsed-chunk-v1 record, or string `content`.');
-            error.code  = 'KB_FILE_PAYLOAD_INVALID';
-            throw error;
+            throw createCodedError(
+                'KB_FILE_PAYLOAD_INVALID',
+                'File payload requires `parsedChunks`, `chunks`, a parsed-chunk-v1 record, or string `content`.'
+            );
         }
 
         const parserId = file.parserId || 'raw-text';
@@ -2145,9 +1902,7 @@ class IngestionService extends Base {
         const parser = await this.resolveTenantParser({parserId, tenantContext}) ?? this.resolveParser(parserId);
 
         if (file.parserId && !parser) {
-            const error = new Error(`Parser '${file.parserId}' is not registered.`);
-            error.code  = 'KB_PARSER_NOT_REGISTERED';
-            throw error;
+            throw createCodedError('KB_PARSER_NOT_REGISTERED', `Parser '${file.parserId}' is not registered.`);
         }
 
         if (parser?.parseIngestionFile) {
@@ -2157,12 +1912,7 @@ class IngestionService extends Base {
         if (parser?.parse) {
             const legacyChunks = await parser.parse(file.content, file.sourcePath, file.type || 'external-source', file.hierarchy || {});
 
-            return legacyChunks.map(chunk => this.legacyChunkToParsedRecord({
-                chunk,
-                file,
-                parserId,
-                tenantContext
-            }));
+            return legacyChunks.map(chunk => this.legacyChunkToParsedRecord({chunk, file, parserId, tenantContext}));
         }
 
         return [this.rawFileToParsedRecord({file, fileIndex, parserId, tenantContext})];
@@ -2209,25 +1959,16 @@ class IngestionService extends Base {
     async resolveTenantParser({parserId, tenantContext} = {}) {
         const tenantId = tenantContext?.tenantId;
 
-        if (!tenantId || !parserId) {
-            return null
-        }
+        if (!tenantId || !parserId) return null;
 
         // The declaration is read BEFORE the cache is consulted, because the declaration is what the
         // cache key is made of. `getTenantConfig` is an in-memory `getNodeRecord` lookup behind an
         // already-resolved `ready()`, so this is not the cost the cache exists to avoid — that cost
         // is the containment syscalls and the module resolution below.
-        const declared = (await this.getTenantConfig({tenantId}))?.customParsers;
+        const declared = (await this.getTenantConfig({tenantId}))?.customParsers,
+              entry    = Array.isArray(declared) ? declared.find(candidate => (candidate?.parserId || null) === parserId) : null;
 
-        if (!Array.isArray(declared)) {
-            return null
-        }
-
-        const entry = declared.find(candidate => (candidate?.parserId || null) === parserId);
-
-        if (!entry) {
-            return null
-        }
+        if (!entry) return null;
 
         // A live class reference still wins — the JS-config tier is unchanged by this path, and
         // caching an object the caller already handed us would buy nothing. It is validated for
@@ -2235,21 +1976,14 @@ class IngestionService extends Base {
         // guard placed only under `parserModule` would leave this branch degrading to raw-text
         // exactly as before.
         if (entry.ParserClass) {
-            return assertDispatchableParser(
-                entry.ParserClass,
-                `tenant parser '${parserId}' was declared as a live ParserClass`
-            )
+            return assertDispatchableParser(entry.ParserClass, `tenant parser '${parserId}' was declared as a live ParserClass`);
         }
 
-        if (!entry.parserModule) {
-            return null
-        }
+        if (!entry.parserModule) return null;
 
         const cacheKey = `${tenantId}::${parserId}::${entry.parserModule}::${entry.exportName ?? ''}`;
 
-        if (this.#tenantParserCache.has(cacheKey)) {
-            return this.#tenantParserCache.get(cacheKey)
-        }
+        if (this.#tenantParserCache.has(cacheKey)) return this.#tenantParserCache.get(cacheKey);
 
         const ParserClass = await loadTenantParser({
             specifier : entry.parserModule,
@@ -2258,8 +1992,7 @@ class IngestionService extends Base {
         });
 
         this.#tenantParserCache.set(cacheKey, ParserClass);
-
-        return ParserClass
+        return ParserClass;
     }
 
     /**
@@ -2274,15 +2007,12 @@ class IngestionService extends Base {
      * @returns {{resolve: Function}}
      */
     createTenantParserResolver({tenantId} = {}) {
-        const resolvedTenant = normalizeUserId(tenantId) || tenantId;
+        const resolvedTenant = canonicalTenantId(tenantId);
 
         return Object.freeze({
             resolve: async ({parserId} = {}) =>
-                await this.resolveTenantParser({
-                    parserId,
-                    tenantContext: {tenantId: resolvedTenant}
-                }) ?? this.resolveParser(parserId)
-        })
+                await this.resolveTenantParser({parserId, tenantContext: {tenantId: resolvedTenant}}) ?? this.resolveParser(parserId)
+        });
     }
 
     /**
@@ -2330,43 +2060,35 @@ class IngestionService extends Base {
      * @protected
      */
     async resolveRevisionTombstones({baseRevision, headRevision, tenantContext, summary}) {
-        if (!baseRevision) {
+        if (!baseRevision) return [];
+
+        const fail = (code, message, details) => {
+            summary.errors.push(this.createError({code, message, details}));
             return [];
-        }
+        };
 
         if (!headRevision) {
-            summary.errors.push(this.createError({
-                code   : 'KB_REVISION_BOUNDARY_INVALID',
-                message: '`headRevision` is required when `baseRevision` is provided.'
-            }));
-            return [];
+            return fail('KB_REVISION_BOUNDARY_INVALID', '`headRevision` is required when `baseRevision` is provided.');
         }
 
         if (!this.revisionResolver?.resolveDeletedPaths) {
-            summary.errors.push(this.createError({
-                code   : 'KB_REVISION_BOUNDARY_UNAVAILABLE',
-                message: 'Revision-boundary deletion detection is not wired on this deployment, so a caller-requested deletion set cannot be derived. Supply explicit tombstones instead.'
-            }));
-            return [];
+            return fail(
+                'KB_REVISION_BOUNDARY_UNAVAILABLE',
+                'Revision-boundary deletion detection is not wired on this deployment, so a caller-requested deletion set cannot be derived. Supply explicit tombstones instead.'
+            );
         }
 
         try {
-            const resolved = await this.revisionResolver.resolveDeletedPaths({
-                baseRevision,
-                headRevision,
-                tenantContext
-            });
-
+            const resolved = await this.revisionResolver.resolveDeletedPaths({baseRevision, headRevision, tenantContext});
             return Array.isArray(resolved) ? resolved : [];
         } catch (error) {
             // Neither the message nor the raw code is copied: both are upstream-controlled and this
             // record travels verbatim into consumer-visible summaries. See boundResolverFailureReason.
-            summary.errors.push(this.createError({
-                code   : 'KB_REVISION_BOUNDARY_RESOLVER_FAILED',
-                message: 'The revision-boundary resolver failed to resolve deleted paths.',
-                details: {reason: this.boundResolverFailureReason(error)}
-            }));
-            return [];
+            return fail(
+                'KB_REVISION_BOUNDARY_RESOLVER_FAILED',
+                'The revision-boundary resolver failed to resolve deleted paths.',
+                {reason: this.boundResolverFailureReason(error)}
+            );
         }
     }
 
@@ -2381,15 +2103,14 @@ class IngestionService extends Base {
         const requestedTenant = normalizeUserId(payload.tenantId);
 
         if (activeTenant && requestedTenant && activeTenant !== requestedTenant) {
-            const error = new Error(`Tenant '${requestedTenant}' does not match authenticated tenant '${activeTenant}'.`);
-            error.code  = 'KB_INGEST_TENANT_MISMATCH';
-            throw error;
+            throw createCodedError(
+                'KB_INGEST_TENANT_MISMATCH',
+                `Tenant '${requestedTenant}' does not match authenticated tenant '${activeTenant}'.`
+            );
         }
 
-        const tenantId = activeTenant || requestedTenant || aiConfig.defaultTenantId;
-
         return {
-            tenantId,
+            tenantId           : activeTenant || requestedTenant || aiConfig.defaultTenantId,
             repoSlug           : payload.repoSlug || this.resolvePayloadRepoSlug(payload) || aiConfig.defaultRepoSlug,
             visibility         : payload.visibility || aiConfig.defaultVisibility,
             originAgentIdentity: this.requestContextService.getAgentIdentityNodeId?.() || payload.originAgentIdentity
@@ -2421,47 +2142,29 @@ class IngestionService extends Base {
      * @protected
      */
     normalizeCustomExtractorDeclarations(value) {
-        if (value === undefined || value === null) {
-            return []
-        }
+        if (value == null) return [];
 
         if (!Array.isArray(value)) {
-            const error = new Error('customExtractors must be an array of module declarations.');
-
-            error.code = 'KB_TENANT_EXTRACTORS_INVALID';
-            throw error
+            throw createCodedError('KB_TENANT_EXTRACTORS_INVALID', 'customExtractors must be an array of module declarations.');
         }
 
         return value.map((entry, index) => {
-            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-                const error = new Error(`customExtractors[${index}] must be an object declaration.`);
-
-                error.code = 'KB_TENANT_EXTRACTORS_INVALID';
-                throw error
+            if (!isPlainObject(entry)) {
+                throw createCodedError('KB_TENANT_EXTRACTORS_INVALID', `customExtractors[${index}] must be an object declaration.`);
             }
 
-            const extras = Object.keys(entry)
-                .filter(key => key !== 'extractorModule' && key !== 'exportName');
-            const extractorModule = typeof entry.extractorModule === 'string'
-                ? entry.extractorModule.trim()
-                : '';
-            const exportName = typeof entry.exportName === 'string'
-                ? entry.exportName.trim()
-                : '';
+            const extras          = Object.keys(entry).filter(key => key !== 'extractorModule' && key !== 'exportName'),
+                  extractorModule = trimString(entry.extractorModule),
+                  exportName      = trimString(entry.exportName);
 
             if (extras.length || !extractorModule || (Object.hasOwn(entry, 'exportName') && !exportName)) {
-                const error = new Error(
+                throw createCodedError(
+                    'KB_TENANT_EXTRACTORS_INVALID',
                     `customExtractors[${index}] requires extractorModule, optional exportName, and no other fields.`
                 );
-
-                error.code = 'KB_TENANT_EXTRACTORS_INVALID';
-                throw error
             }
 
-            return {
-                extractorModule,
-                ...(exportName ? {exportName} : {})
-            }
+            return {extractorModule, ...(exportName ? {exportName} : {})};
         }).sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
     }
 
@@ -2478,12 +2181,10 @@ class IngestionService extends Base {
      * @returns {Promise<Object>}
      */
     async resolveTenantExtractorCatalogue({tenantId, declarations = []} = {}) {
-        const normalized = this.normalizeCustomExtractorDeclarations(declarations);
-        const cacheKey   = JSON.stringify({tenantId, declarations: normalized});
+        const normalized = this.normalizeCustomExtractorDeclarations(declarations),
+              cacheKey   = JSON.stringify({tenantId, declarations: normalized});
 
-        if (this.#tenantExtractorCatalogueCache.has(cacheKey)) {
-            return this.#tenantExtractorCatalogueCache.get(cacheKey)
-        }
+        if (this.#tenantExtractorCatalogueCache.has(cacheKey)) return this.#tenantExtractorCatalogueCache.get(cacheKey);
 
         const custom = [];
 
@@ -2492,17 +2193,13 @@ class IngestionService extends Base {
                 specifier : declaration.extractorModule,
                 exportName: declaration.exportName,
                 root      : aiConfig.tenantExtractorRoot
-            }))
+            }));
         }
 
-        const catalogue = createExtractorCatalogue([
-            ...ExtractorCatalogue.list(),
-            ...custom
-        ]);
+        const catalogue = createExtractorCatalogue([...ExtractorCatalogue.list(), ...custom]);
 
         this.#tenantExtractorCatalogueCache.set(cacheKey, catalogue);
-
-        return catalogue
+        return catalogue;
     }
 
     /**
@@ -2517,49 +2214,30 @@ class IngestionService extends Base {
      * @protected
      */
     synthesizeLegacyExtractionProfile({sourcePaths = {}, parserId, parserVersion} = {}) {
-        if (typeof parserId === 'string' && parserId.trim()) {
-            return {
-                profileSchemaVersion: 1,
-                routes              : [{
-                    territory: {
-                        roots  : ['.'],
-                        include: ['**/*']
-                    },
-                    extractorId: 'ParserSource',
-                    options    : {
-                        parserId     : parserId.trim(),
-                        parserVersion: typeof parserVersion === 'string' && parserVersion.trim()
-                            ? parserVersion.trim()
-                            : '1.0.0'
-                    }
-                }],
-                fallback: {action: 'exclude'}
+        const trimmedParserId = trimString(parserId);
+        let   root            = '.',
+              extractorId     = 'RawRepoSource',
+              options         = {};
+
+        if (trimmedParserId) {
+            extractorId = 'ParserSource';
+            options     = {parserId: trimmedParserId, parserVersion: trimString(parserVersion) || '1.0.0'};
+        } else {
+            const raw = sourcePaths?.RawRepoSource;
+
+            if (typeof raw === 'string') {
+                root = trimString(raw) || '.';
+            } else if (isPlainObject(raw)) {
+                ({root = '.', ...options} = raw);
+                root = trimString(root) || '.';
             }
-        }
-
-        const raw  = sourcePaths?.RawRepoSource;
-        let   root = '.',
-            options = {};
-
-        if (typeof raw === 'string') {
-            root = raw.trim() || '.';
-        } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-            ({root = '.', ...options} = raw);
-            root = typeof root === 'string' && root.trim() ? root.trim() : '.';
         }
 
         return {
             profileSchemaVersion: 1,
-            routes              : [{
-                territory: {
-                    roots  : [root],
-                    include: ['**/*']
-                },
-                extractorId: 'RawRepoSource',
-                options
-            }],
-            fallback: {action: 'exclude'}
-        }
+            routes              : [{territory: {roots: [root], include: ['**/*']}, extractorId, options}],
+            fallback            : {action: 'exclude'}
+        };
     }
 
     /**
@@ -2573,38 +2251,28 @@ class IngestionService extends Base {
      * @protected
      */
     async projectTenantConfig({tenantId, source, version = 0, config = {}} = {}) {
-        const normalizedConfig = normalizeTenantRepoConfig(config);
-        const customExtractors = this.normalizeCustomExtractorDeclarations(normalizedConfig.customExtractors);
-        const catalogue        = await this.resolveTenantExtractorCatalogue({
-            tenantId,
-            declarations: customExtractors
-        });
-        const sourcePaths = normalizedConfig.sourcePaths || {};
+        const normalizedConfig  = normalizeTenantRepoConfig(config),
+              customExtractors  = this.normalizeCustomExtractorDeclarations(normalizedConfig.customExtractors),
+              catalogue         = await this.resolveTenantExtractorCatalogue({tenantId, declarations: customExtractors}),
+              sourcePaths       = normalizedConfig.sourcePaths || {},
+              hierarchyIdentity = {id: RepositoryClassHierarchyResolver.id, version: RepositoryClassHierarchyResolver.version};
+
         // Per-repository input cannot assert config currency. Derive it from the winning
         // graph node only. The write-side projection has no version and stores no such field.
         const tenantRepos = (normalizedConfig.tenantRepos || []).map(({tenantConfigVersion, ...repo}) => {
             const extractionProfile = normalizeExtractionProfile(
                 repo.extractionProfile || this.synthesizeLegacyExtractionProfile({
-                    sourcePaths,
-                    parserId     : repo.parserId,
-                    parserVersion: repo.parserVersion
+                    sourcePaths, parserId: repo.parserId, parserVersion: repo.parserVersion
                 }),
                 {catalogue}
             );
 
             return {
                 ...repo,
-                ...(Number.isSafeInteger(version) && version > 0 ? {tenantConfigVersion: version} : {}),
+                ...(isPositiveSafeInt(version) ? {tenantConfigVersion: version} : {}),
                 extractionProfile,
-                extractionIdentity: createExtractionProfileIdentity({
-                    profile          : extractionProfile,
-                    catalogue,
-                    hierarchyIdentity: {
-                        id     : RepositoryClassHierarchyResolver.id,
-                        version: RepositoryClassHierarchyResolver.version
-                    }
-                })
-            }
+                extractionIdentity: createExtractionProfileIdentity({profile: extractionProfile, catalogue, hierarchyIdentity})
+            };
         });
 
         return {
@@ -2619,7 +2287,7 @@ class IngestionService extends Base {
             customExtractors,
             sourcePaths,
             tenantRepos
-        }
+        };
     }
 
     /**
@@ -2644,26 +2312,37 @@ class IngestionService extends Base {
                 source  : 'graph',
                 version : record.properties.version || 0,
                 config  : record.properties
-            })
+            });
         }
 
         // Tier 2 — kb-config.yaml deployment bootstrap (first-deploy convenience; the graph node is canonical).
         const bootstrap = this.readKbConfigBootstrap()?.tenants?.[resolvedTenant];
 
-        if (bootstrap) {
-            return await this.projectTenantConfig({
-                tenantId: resolvedTenant,
-                source  : 'yaml',
-                config  : bootstrap
-            })
-        }
-
-        // Tier 3 — default source/parser registry.
+        // Tier 3 — default source/parser registry when absent from both graph and YAML.
         return await this.projectTenantConfig({
             tenantId: resolvedTenant,
-            source  : 'default',
-            config  : aiConfig
-        })
+            source  : bootstrap ? 'yaml' : 'default',
+            config  : bootstrap || this.readDefaultTenantConfig()
+        });
+    }
+
+    /**
+     * @summary Builds the Tier-3 default tenant configuration snapshot from inline `aiConfig` leaves.
+     * @param {Array} [tenantRepos=aiConfig.tenantRepos] Effective tenant repository list.
+     * @returns {Object}
+     * @protected
+     */
+    readDefaultTenantConfig(tenantRepos = aiConfig.tenantRepos) {
+        return {
+            useDefaultSources: aiConfig.useDefaultSources,
+            rawRepoSource    : aiConfig.rawRepoSource,
+            useDefaultParsers: aiConfig.useDefaultParsers,
+            customSources    : aiConfig.customSources,
+            customParsers    : aiConfig.customParsers,
+            customExtractors : aiConfig.customExtractors,
+            sourcePaths      : aiConfig.sourcePaths,
+            tenantRepos
+        };
     }
 
     /**
@@ -2680,39 +2359,28 @@ class IngestionService extends Base {
      * @protected
      */
     readKbConfigBootstrapResult({fileSystem = fs} = {}) {
+        const bootstrapResult = (status, document = null, tenantCount = 0) => {
+            const failure = KB_CONFIG_BOOTSTRAP_FAILURE_DETAILS[status];
+
+            return {
+                status,
+                document,
+                tenantCount : failure ? null : tenantCount,
+                errorCode   : failure?.errorCode ?? null,
+                messageClass: failure?.messageClass ?? null
+            };
+        };
+
         let source;
 
         try {
-            const bootstrapPath = path.join(aiConfig.neoRootDir, 'kb-config.yaml');
-
-            source = fileSystem.readFileSync(bootstrapPath, 'utf8');
+            source = fileSystem.readFileSync(path.join(aiConfig.neoRootDir, 'kb-config.yaml'), 'utf8');
         } catch (error) {
-            if (error && error.code === 'ENOENT') {
-                return {
-                    status      : 'missing',
-                    document    : null,
-                    tenantCount : 0,
-                    errorCode   : null,
-                    messageClass: null
-                };
-            }
-
-            return {
-                status     : 'read-failed',
-                document   : null,
-                tenantCount: null,
-                ...KB_CONFIG_BOOTSTRAP_FAILURE_DETAILS['read-failed']
-            };
+            return bootstrapResult(error?.code === 'ENOENT' ? 'missing' : 'read-failed');
         }
 
         if (source.split(/\r?\n/u).every(line => /^\s*(?:#.*)?$/u.test(line))) {
-            return {
-                status      : 'empty',
-                document    : null,
-                tenantCount : 0,
-                errorCode   : null,
-                messageClass: null
-            };
+            return bootstrapResult('empty');
         }
 
         let document;
@@ -2720,47 +2388,16 @@ class IngestionService extends Base {
         try {
             document = yaml.load(source);
         } catch {
-            return {
-                status     : 'parse-failed',
-                document   : null,
-                tenantCount: null,
-                ...KB_CONFIG_BOOTSTRAP_FAILURE_DETAILS['parse-failed']
-            };
+            return bootstrapResult('parse-failed');
         }
 
-        if (document === null || document === undefined) {
-            return {
-                status      : 'empty',
-                document    : null,
-                tenantCount : 0,
-                errorCode   : null,
-                messageClass: null
-            };
+        if (document == null) return bootstrapResult('empty');
+
+        if (!isPlainObject(document) || !Object.hasOwn(document, 'tenants') || !isPlainObject(document.tenants)) {
+            return bootstrapResult('invalid-shape');
         }
 
-        if (
-            typeof document !== 'object' ||
-            Array.isArray(document) ||
-            !Object.hasOwn(document, 'tenants') ||
-            !document.tenants ||
-            typeof document.tenants !== 'object' ||
-            Array.isArray(document.tenants)
-        ) {
-            return {
-                status     : 'invalid-shape',
-                document   : null,
-                tenantCount: null,
-                ...KB_CONFIG_BOOTSTRAP_FAILURE_DETAILS['invalid-shape']
-            };
-        }
-
-        return {
-            status      : 'loaded',
-            document,
-            tenantCount : Object.keys(document.tenants).length,
-            errorCode   : null,
-            messageClass: null
-        };
+        return bootstrapResult('loaded', document, Object.keys(document.tenants).length);
     }
 
     /**
@@ -2800,63 +2437,39 @@ class IngestionService extends Base {
         await this.graphService.ready();
 
         const bootstrapResult = this.readKbConfigBootstrapResult(),
-              bootstrap       = bootstrapResult.document,
-              yamlTenants     = (bootstrap && bootstrap.tenants) || {},
+              yamlTenants     = bootstrapResult.document?.tenants || {},
               defaultRepos    = Array.isArray(aiConfig.tenantRepos) ? aiConfig.tenantRepos : [],
-              graphRecords    = this.listTenantConfigRecords(),
               graphByTenantId = new Map(),
-              tenantIds       = new Set();
+              tenantIds       = new Set(Object.keys(yamlTenants));
 
-        graphRecords.forEach(record => {
-            const rawTenantId = record?.properties?.tenantId || record?.id?.slice('kb-config:'.length),
-                  tenantId    = rawTenantId ? (normalizeUserId(rawTenantId) || rawTenantId) : null;
+        for (const record of this.listTenantConfigRecords()) {
+            const rawTenantId = record?.properties?.tenantId || record?.id?.slice('kb-config:'.length);
 
-            if (tenantId) {
+            if (rawTenantId) {
+                const tenantId = canonicalTenantId(rawTenantId);
                 tenantIds.add(tenantId);
                 graphByTenantId.set(tenantId, record);
             }
-        });
+        }
 
-        Object.keys(yamlTenants).forEach(key => tenantIds.add(key));
-        defaultRepos.forEach(entry => {
-            const id = entry && entry.tenantId;
-            if (id) tenantIds.add(normalizeUserId(id) || id);
-        });
+        for (const entry of defaultRepos) {
+            if (entry?.tenantId) tenantIds.add(canonicalTenantId(entry.tenantId));
+        }
 
         const effective = [];
 
         for (const tenantId of tenantIds) {
             const graphRecord = graphByTenantId.get(tenantId) || this.graphService.getNodeRecord({id: `kb-config:${tenantId}`}),
-                  yamlEntry   = yamlTenants[tenantId];
-
-            // Tier winner is chosen by tier PRESENCE (matching getTenantConfig), NOT by a
-            // non-empty array: a graph record / yaml entry that declares `tenantRepos: []`
-            // intentionally means "no repos for this tenant" and MUST suppress lower tiers
-            // wholesale — selecting on `length > 0` would leak lower-tier repos through.
-            let rawConfig,
-                configTier;
-
-            if (graphRecord?.properties) {
-                rawConfig  = graphRecord.properties;
-                configTier = 'graph';
-            } else if (yamlEntry) {
-                rawConfig  = yamlEntry;
-                configTier = 'yaml';
-            } else {
-                rawConfig = {
-                    useDefaultSources: aiConfig.useDefaultSources,
-                    rawRepoSource    : aiConfig.rawRepoSource,
-                    useDefaultParsers: aiConfig.useDefaultParsers,
-                    customSources    : aiConfig.customSources,
-                    customParsers    : aiConfig.customParsers,
-                    customExtractors : aiConfig.customExtractors,
-                    sourcePaths      : aiConfig.sourcePaths,
-                    tenantRepos      : defaultRepos.filter(entry =>
-                        (normalizeUserId(entry.tenantId) || entry.tenantId) === tenantId
-                    )
-                };
-                configTier = 'aiConfig';
-            }
+                  yamlEntry   = yamlTenants[tenantId],
+                  // Tier winner is chosen by tier PRESENCE (matching getTenantConfig), NOT by a
+                  // non-empty array: a graph record / yaml entry that declares `tenantRepos: []`
+                  // intentionally means "no repos for this tenant" and MUST suppress lower tiers
+                  // wholesale — selecting on `length > 0` would leak lower-tier repos through.
+                  [configTier, rawConfig] = graphRecord?.properties
+                      ? ['graph', graphRecord.properties]
+                      : yamlEntry
+                          ? ['yaml', yamlEntry]
+                          : ['aiConfig', this.readDefaultTenantConfig(defaultRepos.filter(entry => canonicalTenantId(entry.tenantId) === tenantId))];
 
             const projected = await this.projectTenantConfig({
                 tenantId,
@@ -2872,16 +2485,11 @@ class IngestionService extends Base {
             }));
         }
 
+        const {status, tenantCount, errorCode, messageClass} = bootstrapResult;
+
         return {
             tenantRepos      : effective,
-            configDiagnostics: {
-                bootstrap: {
-                    status      : bootstrapResult.status,
-                    tenantCount : bootstrapResult.tenantCount,
-                    errorCode   : bootstrapResult.errorCode,
-                    messageClass: bootstrapResult.messageClass
-                }
-            }
+            configDiagnostics: {bootstrap: {status, tenantCount, errorCode, messageClass}}
         };
     }
 
@@ -2898,11 +2506,7 @@ class IngestionService extends Base {
             throw new Error('GraphService.listNodeRecordsByType is required for tenant config discovery.');
         }
 
-        const result = this.graphService.listNodeRecordsByType({
-            type    : 'KnowledgeBaseTenantConfig',
-            idPrefix: 'kb-config:'
-        });
-
+        const result = this.graphService.listNodeRecordsByType({type: 'KnowledgeBaseTenantConfig', idPrefix: 'kb-config:'});
         return Array.isArray(result?.records) ? result.records : [];
     }
 
@@ -2930,48 +2534,35 @@ class IngestionService extends Base {
      */
     async setTenantConfig({tenantId, config = {}} = {}) {
         try {
-            const {tenantId: resolvedTenant} = this.resolveTenantContext({tenantId});
-            const projected                  = await this.projectTenantConfig({
-                tenantId: resolvedTenant,
-                source  : 'graph',
-                config
-            });
+            const {tenantId: resolvedTenant} = this.resolveTenantContext({tenantId}),
+                  projected                  = await this.projectTenantConfig({tenantId: resolvedTenant, source: 'graph', config});
 
             await this.graphService.ready();
 
             const nodeId   = `kb-config:${resolvedTenant}`,
                   existing = this.graphService.getNodeRecord({id: nodeId}),
-                  version  = (existing?.properties?.version || 0) + 1;
+                  version  = (existing?.properties?.version || 0) + 1,
+                  {
+                      useDefaultSources, rawRepoSource, useDefaultParsers,
+                      customSources, customParsers, customExtractors, sourcePaths
+                  }        = projected;
 
             await this.graphService.upsertNode({
                 id        : nodeId,
                 type      : 'KnowledgeBaseTenantConfig',
                 properties: {
-                    tenantId         : resolvedTenant,
-                    useDefaultSources: projected.useDefaultSources,
-                    rawRepoSource    : projected.rawRepoSource,
-                    useDefaultParsers: projected.useDefaultParsers,
-                    customSources    : projected.customSources,
-                    customParsers    : projected.customParsers,
-                    customExtractors : projected.customExtractors,
-                    sourcePaths      : projected.sourcePaths,
-                    tenantRepos      : projected.tenantRepos.map(repo => {
-                        const {extractionIdentity, ...persisted} = repo;
-
-                        return persisted
-                    }),
+                    tenantId   : resolvedTenant,
+                    useDefaultSources, rawRepoSource, useDefaultParsers,
+                    customSources, customParsers, customExtractors, sourcePaths,
+                    tenantRepos: projected.tenantRepos.map(({extractionIdentity, ...persisted}) => persisted),
                     version,
-                    visibility       : 'team'
+                    visibility : 'team'
                 }
             });
 
             return {tenantId: resolvedTenant, version};
         } catch (error) {
-            return {
-                error  : 'Tenant config write failed',
-                code   : error.code || 'KB_TENANT_CONFIG_WRITE_FAILED',
-                message: error.message
-            };
+            return {error: 'Tenant config write failed', code: error.code || 'KB_TENANT_CONFIG_WRITE_FAILED', message: error.message};
         }
     }
 
@@ -2982,14 +2573,8 @@ class IngestionService extends Base {
      * @protected
      */
     resolveMetricEventType(summary) {
-        if (summary.errors.length > 0) {
-            return 'error';
-        }
-
-        if (summary.ingested > 0 && summary.deleted > 0) {
-            return 'reconcile';
-        }
-
+        if (summary.errors.length > 0)            return 'error';
+        if (summary.ingested > 0 && summary.deleted > 0) return 'reconcile';
         return summary.deleted > 0 ? 'tombstone' : 'ingest';
     }
 
@@ -3000,51 +2585,32 @@ class IngestionService extends Base {
      * @protected
      */
     legacyChunkToParsedRecord({chunk, file, parserId, tenantContext}) {
-        const
-            sourcePath   = chunk.sourcePath || chunk.source || file.sourcePath,
-            kind         = chunk.kind || chunk.type || 'doc-section',
-            standardKeys = new Set([
-                'schemaVersion', 'tenantId', 'repoSlug', 'rootKind', 'sourcePath', 'source',
-                'content', 'description', 'hash', 'hashInputs', 'parserId', 'parserVersion',
-                'extractorId', 'extractorVersion', 'extractionIdentity', 'kind', 'name',
-                'line_start', 'line_end', 'className', 'extends', 'customMeta'
-            ]),
-            customMeta = {
-                ...(chunk.customMeta && typeof chunk.customMeta === 'object' && !Array.isArray(chunk.customMeta)
-                    ? chunk.customMeta
-                    : {})
-            };
+        const sourcePath = chunk.sourcePath || chunk.source || file.sourcePath,
+              customMeta = {...(isPlainObject(chunk.customMeta) ? chunk.customMeta : {})};
 
-        Object.entries(chunk).forEach(([key, value]) => {
-            if (!standardKeys.has(key)) customMeta[key] = value
-        });
+        for (const [key, value] of Object.entries(chunk)) {
+            if (!LEGACY_CHUNK_STANDARD_KEYS.has(key)) customMeta[key] = value;
+        }
 
-        const hashInputs = Array.from(new Set([
-            ...(Array.isArray(chunk.hashInputs) && chunk.hashInputs.length
-                ? chunk.hashInputs
-                : ['kind', 'name', 'content', 'sourcePath', 'parserId', 'parserVersion']),
+        const hashInputs = [...new Set([
+            ...(Array.isArray(chunk.hashInputs) && chunk.hashInputs.length ? chunk.hashInputs : PARSED_CHUNK_DEFAULT_HASH_INPUTS),
             ...(file.extractionIdentity ? ['extractionIdentity'] : [])
-        ]));
+        ])];
 
         return {
-            schemaVersion: '1.0.0',
-            tenantId     : tenantContext.tenantId,
-            repoSlug     : file.repoSlug || tenantContext.repoSlug,
-            rootKind     : file.rootKind || 'external-source',
-            sourcePath,
-            content      : chunk.content || chunk.description || '',
-            hashInputs,
-            parserId     : file.parserId || parserId,
-            parserVersion: file.parserVersion || chunk.parserVersion || '1.0.0',
-            ...(file.extractorId ? {extractorId: file.extractorId} : {}),
-            ...(file.extractorVersion ? {extractorVersion: file.extractorVersion} : {}),
-            ...(file.extractionIdentity ? {extractionIdentity: file.extractionIdentity} : {}),
-            kind,
-            name         : chunk.name || sourcePath,
-            ...(chunk.line_start ? {line_start: chunk.line_start} : {}),
-            ...(chunk.line_end ? {line_end: chunk.line_end} : {}),
-            ...(chunk.className ? {className: chunk.className} : {}),
-            ...(chunk.extends ? {extends: chunk.extends} : {}),
+            ...buildParsedChunkRecord({
+                file,
+                tenantContext,
+                sourcePath,
+                content       : chunk.content || chunk.description || '',
+                hashInputs,
+                parserId      : file.parserId || parserId,
+                parserVersion : file.parserVersion || chunk.parserVersion,
+                kind          : chunk.kind || chunk.type || 'doc-section',
+                name          : chunk.name,
+                optionalSource: chunk,
+                extra         : pickTruthyFields(file, PROFILE_PROVENANCE_KEYS)
+            }),
             ...(Object.keys(customMeta).length ? {customMeta} : {})
         };
     }
@@ -3056,24 +2622,18 @@ class IngestionService extends Base {
      * @protected
      */
     rawFileToParsedRecord({file, fileIndex, parserId, tenantContext}) {
-        const sourcePath = file.sourcePath || `inline-${fileIndex}.txt`;
-
         return {
-            schemaVersion: '1.0.0',
-            tenantId     : tenantContext.tenantId,
-            repoSlug     : file.repoSlug || tenantContext.repoSlug,
-            rootKind     : file.rootKind || 'external-source',
-            sourcePath,
-            content      : file.content,
-            hashInputs   : ['kind', 'name', 'content', 'sourcePath', 'parserId', 'parserVersion'],
-            parserId,
-            parserVersion: file.parserVersion || '1.0.0',
-            kind         : file.kind || 'doc-section',
-            name         : file.name || sourcePath,
-            ...(file.line_start ? {line_start: file.line_start} : {}),
-            ...(file.line_end ? {line_end: file.line_end} : {}),
-            ...(file.className ? {className: file.className} : {}),
-            ...(file.extends ? {extends: file.extends} : {}),
+            ...buildParsedChunkRecord({
+                file,
+                tenantContext,
+                sourcePath    : file.sourcePath || `inline-${fileIndex}.txt`,
+                content       : file.content,
+                parserId,
+                parserVersion : file.parserVersion,
+                kind          : file.kind || 'doc-section',
+                name          : file.name,
+                optionalSource: file
+            }),
             ...(file.customMeta ? {customMeta: file.customMeta} : {})
         };
     }
@@ -3084,57 +2644,36 @@ class IngestionService extends Base {
      * @returns {Promise<Object|null>}
      * @protected
      */
-    async validateAndNormalizeParsedChunk({
-        record,
-        fileIndex,
-        chunkIndex,
-        tenantContext,
-        summary,
-        trustedProfileEnvelope = false
-    }) {
-        if (
-            !trustedProfileEnvelope
-            && ['extractorId', 'extractorVersion', 'extractionIdentity']
-                .some(field => Object.hasOwn(record || {}, field))
-        ) {
-            summary.errors.push(this.createError({
-                code   : 'KB_PROFILE_ENVELOPE_FORBIDDEN',
-                message: 'Extractor provenance and extraction identity are server-derived tenant-sync fields.',
-                details: {fileIndex, chunkIndex}
-            }));
+    async validateAndNormalizeParsedChunk({record, fileIndex, chunkIndex, tenantContext, summary, trustedProfileEnvelope = false}) {
+        const pushInvalid = (code, message, extra) => {
+            summary.errors.push(this.createError({code, message, details: {fileIndex, chunkIndex, ...extra}}));
             return null;
+        };
+
+        if (!trustedProfileEnvelope && hasAnyOwnKey(record, PROFILE_PROVENANCE_KEYS)) {
+            return pushInvalid(
+                'KB_PROFILE_ENVELOPE_FORBIDDEN',
+                'Extractor provenance and extraction identity are server-derived tenant-sync fields.'
+            );
         }
 
-        if (Object.prototype.hasOwnProperty.call(record || {}, 'embedding')) {
-            summary.errors.push(this.createError({
-                code   : 'KB_PARSED_CHUNK_EMBEDDING_REJECTED',
-                message: 'parsed-chunk-v1 records must not carry `embedding`; use manageDatabaseBackup({action: \'import\'}) for restore payloads.',
-                details: {fileIndex, chunkIndex, restorePath: 'manageDatabaseBackup({action: \'import\'})'}
-            }));
-            return null;
+        if (hasAnyOwnKey(record, ['embedding'])) {
+            return pushInvalid(
+                'KB_PARSED_CHUNK_EMBEDDING_REJECTED',
+                'parsed-chunk-v1 records must not carry `embedding`; use manageDatabaseBackup({action: \'import\'}) for restore payloads.',
+                {restorePath: 'manageDatabaseBackup({action: \'import\'})'}
+            );
         }
 
         const validate = await this.getParsedChunkValidator();
 
         if (!validate(record)) {
-            summary.errors.push(this.createError({
-                code   : 'KB_PARSED_CHUNK_INVALID',
-                message: 'Record does not conform to parsed-chunk-v1.',
-                details: {fileIndex, chunkIndex, errors: validate.errors}
-            }));
-            return null;
+            return pushInvalid('KB_PARSED_CHUNK_INVALID', 'Record does not conform to parsed-chunk-v1.', {errors: validate.errors});
         }
 
         const hash = this.createChunkHash(record, tenantContext);
 
-        return {
-            ...record,
-            hash,
-            id         : hash,
-            source     : record.sourcePath,
-            type       : record.kind,
-            description: record.content
-        };
+        return {...record, hash, id: hash, source: record.sourcePath, type: record.kind, description: record.content};
     }
 
     /**
