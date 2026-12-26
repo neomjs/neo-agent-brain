@@ -2536,6 +2536,63 @@ class ConfigBase extends ConfigProvider {
                     pollIntervalMs: leaf(3000, 'NEO_WAKE_DAEMON_POLL_INTERVAL_MS', 'positiveInt')
                 },
                 /**
+                 * Wake-plane self-healing detector, bounded actuator, receipt, and routing policy.
+                 * Consumes the existing wake delivery projection (`wakeDeliveryProjection`) with zero
+                 * duplicate polling watchdog. Both detector thresholds (`consecutiveFailuresThreshold`
+                 * and `sustainedDurationMs`) are declared here as reactive AiConfig SSOT leaves so
+                 * deployments calibrate sensitivity without code changes.
+                 * @type {Object}
+                 */
+                wakeSelfHeal: {
+                    /**
+                     * Consecutive delivery failure floor (`N`) a subscription must meet before
+                     * qualifying for a sustained-failure diagnosis.
+                     * @type {Number}
+                     */
+                    consecutiveFailuresThreshold: leaf(3, 'NEO_WAKE_SELF_HEAL_CONSECUTIVE_FAILURES', 'positiveInt'),
+                    /**
+                     * Minimum sustained duration (`T`, ms) a subscription must remain at or above
+                     * `consecutiveFailuresThreshold` before emitting a diagnosis (default 5 min).
+                     * @type {Number}
+                     */
+                    sustainedDurationMs: leaf(5 * 60 * 1000, 'NEO_WAKE_SELF_HEAL_SUSTAINED_DURATION_MS', 'positiveInt'),
+                    /**
+                     * Persisted anti-thrash window (ms) bounding Class 1 (receiver relaunch) and
+                     * Class 2 (owner-scoped route resume) actions per target (default 30 min).
+                     * @type {Number}
+                     */
+                    antiThrashWindowMs: leaf(30 * 60 * 1000, 'NEO_WAKE_SELF_HEAL_ANTI_THRASH_WINDOW_MS', 'positiveInt'),
+                    /**
+                     * Maximum recovery actions admitted per target inside `antiThrashWindowMs`
+                     * (default 1 — one bounded action per diagnosis window).
+                     * @type {Number}
+                     */
+                    maxActionsPerWindow: leaf(1, 'NEO_WAKE_SELF_HEAL_MAX_ACTIONS_PER_WINDOW', 'positiveInt'),
+                    /**
+                     * Deduplication window (ms) per failing seat for `[wake-repair]` peer tasks
+                     * and operator escalations (default 60 min).
+                     * @type {Number}
+                     */
+                    repairTaskWindowMs: leaf(60 * 60 * 1000, 'NEO_WAKE_SELF_HEAL_REPAIR_TASK_WINDOW_MS', 'positiveInt'),
+                    /**
+                     * Wait bound (ms) after a Class 1 or Class 2 action before an unconfirmed
+                     * action records `receipt-failed` and routes a `[wake-repair]` task (default 10 min).
+                     * @type {Number}
+                     */
+                    receiptTimeoutMs: leaf(10 * 60 * 1000, 'NEO_WAKE_SELF_HEAL_RECEIPT_TIMEOUT_MS', 'positiveInt'),
+                    /**
+                     * Keep-most-recent event retention cap for the wake self-heal JSONL ledger.
+                     * @type {Number}
+                     */
+                    ledgerMaxEvents: leaf(2000, 'NEO_WAKE_SELF_HEAL_LEDGER_MAX_EVENTS', 'positiveInt'),
+                    /**
+                     * Byte threshold triggering amortized keep-most-recent pruning of the wake
+                     * self-heal JSONL ledger on append.
+                     * @type {Number}
+                     */
+                    ledgerPruneTriggerBytes: leaf(1024 * 1024, 'NEO_WAKE_SELF_HEAL_LEDGER_PRUNE_TRIGGER_BYTES', 'positiveInt')
+                },
+                /**
                  * Local-only maintenance lane switches. Cloud deployments can disable these
                  * without changing remote graph-backed A2A / Memory Core behavior.
                  * `null` means "use the deployment profile default" (`local` enables,

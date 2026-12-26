@@ -34,6 +34,7 @@ import {
 import {checkAllAgentIdle as checkAllAgentIdleScript}     from '../../../scripts/lifecycle/checkAllAgentIdle.mjs';
 import {idleOutNudge as idleOutNudgeScript}               from '../../../scripts/lifecycle/idleOutNudge.mjs';
 import WakeSubscriptionService                            from '../../../services/memory-core/WakeSubscriptionService.mjs';
+import WakeSelfHealService                                from '../../../services/memory-core/WakeSelfHealService.mjs';
 import wakeDecisionServiceInstance, {WakeDecisionService} from './WakeDecisionService.mjs';
 import {swarmWakeCooldown as swarmWakeCooldownScript}     from '../../../scripts/lifecycle/swarmWakeCooldown.mjs';
 import {
@@ -427,6 +428,31 @@ class SwarmHeartbeatService extends Base {
         // source is gated by repo remote and deduped by GitHub notification id;
         // it never mutates GitHub's own notification read/unread state.
         await this.emitGitHubNotificationWakes(pulseIdentities);
+
+        // Step 5: Wake-plane self-healing consumer over the existing delivery
+        // projection — reuses the heartbeat cadence with zero second polling watchdog.
+        await this.reconcileWakeSelfHeal();
+    }
+
+    /**
+     * @summary Runs one wake-plane self-healing reconciliation pass over the existing delivery
+     * projection on the heartbeat cadence. Fails soft so a self-heal error never aborts a pulse.
+     * Test-stubbable seam.
+     * @returns {Promise<Object|null>}
+     * @protected
+     */
+    async reconcileWakeSelfHeal() {
+        if (!AiConfig.fleet.wakeReceiverRecordsDir) {
+            return null;
+        }
+
+        try {
+            this._wakeSelfHealService ??= Neo.create(WakeSelfHealService);
+            return await this._wakeSelfHealService.reconcile();
+        } catch (err) {
+            logger.warn(`[SwarmHeartbeatService] Wake self-healing reconciliation skipped: ${err.message}`);
+            return null;
+        }
     }
 
     /**

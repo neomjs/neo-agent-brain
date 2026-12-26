@@ -38,6 +38,10 @@ import {
     projectReceiverLiveness,
     readReceiverLiveness
 } from '../../daemons/wake/receiverLiveness.mjs';
+import {
+    readWakeSelfHealLedger,
+    summarizeWakeSelfHealLedger
+} from './wakeSelfHealLedgerStore.mjs';
 
 /**
  * What every answer that could not read the directory says about the receiver: unknown, never fresh.
@@ -114,18 +118,20 @@ export async function readWakeRecord({subscriptionId, eventId, recordsDir}) {
  * @param {String[]} [options.messageIds] Wake message ids to answer a delivery verdict for.
  * @param {Boolean} [options.includeStages=false] Whether to project stage and split-latency breakdowns.
  * @param {Boolean} [options.includePendingRecords=false] Whether to attach `pendingRecords` for settled-source reconciliation.
+ * @param {Boolean} [options.includeSelfHealLedger=false] Whether to attach `selfHealLedger` (events + folded summary from `wake-self-heal.ndjson`).
  * @param {Object|Object[]} [options.policyQueue] Optional pending coalescing policy snapshot.
  * @param {Number|String|Date|null} [options.now=null] Optional observation clock for open wait durations.
- * @returns {Promise<{deliveryReadable: Boolean, deliveryReadReason: String, subscriptions: Object, receiver: Object, messages?: Object, messageStages?: Object, pendingRecords?: Object[]}>}
+ * @returns {Promise<{deliveryReadable: Boolean, deliveryReadReason: String, subscriptions: Object, receiver: Object, messages?: Object, messageStages?: Object, pendingRecords?: Object[], selfHealLedger?: Object}>}
  */
-export async function readWakeDelivery({recordsDir, messageIds, includeStages = false, includePendingRecords = false, policyQueue = {}, now = null} = {}) {
+export async function readWakeDelivery({recordsDir, messageIds, includeStages = false, includePendingRecords = false, includeSelfHealLedger = false, policyQueue = {}, now = null} = {}) {
     const directory = recordsDir ?? aiConfig.fleet.wakeReceiverRecordsDir;
 
     if (!directory) {
         return {deliveryReadable: false, deliveryReadReason: 'unconfigured', subscriptions: {}, receiver: RECEIVER_UNKNOWN,
             ...(messageIds ? {messages: projectMessageDelivery(null, messageIds)} : {}),
             ...(includeStages ? {messageStages: projectWakeDeliveryStages(null, {messageIds, policyQueue, now})} : {}),
-            ...(includePendingRecords ? {pendingRecords: []} : {})};
+            ...(includePendingRecords ? {pendingRecords: []} : {}),
+            ...(includeSelfHealLedger ? {selfHealLedger: {readable: false, reason: 'unconfigured', events: [], summary: summarizeWakeSelfHealLedger([])}} : {})};
     }
 
     let state = directories.get(directory);
@@ -141,7 +147,7 @@ export async function readWakeDelivery({recordsDir, messageIds, includeStages = 
 
     const {result, records, listing} = await state.reading;
 
-    if (!messageIds && !includeStages && !includePendingRecords) return result;
+    if (!messageIds && !includeStages && !includePendingRecords && !includeSelfHealLedger) return result;
 
     let scoped = result.deliveryReadable ? records : null;
 
@@ -160,11 +166,27 @@ export async function readWakeDelivery({recordsDir, messageIds, includeStages = 
         scoped = retired && [...records, ...new Set(messageIds.flatMap(id => retired.get(id) ?? []))]
     }
 
+    let selfHealLedger;
+
+    if (includeSelfHealLedger) {
+        if (!result.deliveryReadable) {
+            selfHealLedger = {readable: false, reason: result.deliveryReadReason, events: [], summary: summarizeWakeSelfHealLedger([])};
+        } else {
+            const ledgerRead = await readWakeSelfHealLedger({dir: directory});
+
+            selfHealLedger = {
+                ...ledgerRead,
+                summary: summarizeWakeSelfHealLedger(ledgerRead.events)
+            };
+        }
+    }
+
     return {
         ...result,
         ...(messageIds ? {messages: projectMessageDelivery(scoped, messageIds)} : {}),
         ...(includeStages ? {messageStages: projectWakeDeliveryStages(scoped, {messageIds, policyQueue, now})} : {}),
-        ...(includePendingRecords ? {pendingRecords: result.deliveryReadable ? records.filter(record => record?.state === 'pending') : []} : {})
+        ...(includePendingRecords ? {pendingRecords: result.deliveryReadable ? records.filter(record => record?.state === 'pending') : []} : {}),
+        ...(includeSelfHealLedger ? {selfHealLedger} : {})
     }
 }
 

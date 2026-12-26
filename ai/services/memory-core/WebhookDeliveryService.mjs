@@ -1,7 +1,8 @@
-import Base         from 'neo.mjs/src/core/Base.mjs';
-import crypto       from 'crypto';
-import GraphService from './GraphService.mjs';
-import logger       from '../../mcp/server/memory-core/logger.mjs';
+import Base                    from 'neo.mjs/src/core/Base.mjs';
+import crypto                  from 'crypto';
+import GraphService            from './GraphService.mjs';
+import logger                  from '../../mcp/server/memory-core/logger.mjs';
+import {WITHDRAWAL_PROVENANCE} from './wakeSubscriptionStatusPolicy.mjs';
 
 /**
  * The receiver's error code for a route id that is absent from the manifest it currently serves
@@ -116,12 +117,12 @@ class WebhookDeliveryService extends Base {
         // silent wakes before the state becomes visible — bounded and self-clearing, unlike forever.
         if (!url) {
             logger.error(`WebhookDeliveryService: Subscription ${subscription.id} is missing URL.`);
-            await this._recordConsecutiveFailure(subscription.id);
+            await this._recordConsecutiveFailure(subscription.id, {reason: 'missing-url'});
             return 'failed';
         }
         if (!signingKey) {
             logger.error(`WebhookDeliveryService: Subscription ${subscription.id} is missing signing key; refusing unsigned Shape-B delivery.`);
-            await this._recordConsecutiveFailure(subscription.id);
+            await this._recordConsecutiveFailure(subscription.id, {reason: 'missing-signing-key'});
             return 'failed';
         }
         if (!Number.isFinite(this.attemptTimeoutMs)) {
@@ -138,9 +139,10 @@ class WebhookDeliveryService extends Base {
 
         headers['X-Neo-Wake-Signature'] = this._generateSignature(bodyString, signingKey);
 
-        const maxRetries = 3;
-        let   attempt    = 0;
-        let   backoff    = 1000; // 1s -> 2s -> 4s
+        const maxRetries      = 3;
+        let   attempt         = 0;
+        let   backoff         = 1000; // 1s -> 2s -> 4s
+        let   lastFailureNote = 'http-delivery-failures';
 
         while (attempt <= maxRetries) {
             try {
@@ -180,22 +182,24 @@ class WebhookDeliveryService extends Base {
                     if (response.status === 404 && await this._isUnknownSubscriptionResponse(response)) {
                         logger.warn(`WebhookDeliveryService: Receiver does not yet know ${subscription.id} (manifest may be stale). Counting toward the failure threshold rather than degrading.`);
                         this._keepRefusal(subscription.id, NOT_IN_RECEIVER_MANIFEST);
-                        await this._recordConsecutiveFailure(subscription.id);
+                        await this._recordConsecutiveFailure(subscription.id, {reason: NOT_IN_RECEIVER_MANIFEST});
                         return 'failed';
                     }
 
                     logger.warn(`WebhookDeliveryService: Client error ${response.status} delivering to ${subscription.id}. Marking degraded.`);
                     this._keepRefusal(subscription.id, null);
-                    await this._markDegraded(subscription.id);
+                    await this._markDegraded(subscription.id, {reason: `http-client-error-${response.status}`, consecutiveFailures: 1});
                     return 'skipped';
                 }
 
                 // 5xx: network error / server error, retry. The receiver looks the route up before
                 // anything that can 5xx, so this answer still proves it knows the route.
                 this._keepRefusal(subscription.id, null);
+                lastFailureNote = `http-server-error-${response.status}`;
                 logger.warn(`WebhookDeliveryService: Server error ${response.status} delivering to ${subscription.id}. Attempt ${attempt + 1}/${maxRetries + 1}`);
             } catch (error) {
                 // Network error, retry
+                lastFailureNote = `http-delivery-error:${error?.name || error?.code || 'network'}:${String(error?.message || '').slice(0, 120)}`;
                 logger.error(`WebhookDeliveryService: Network error delivering to ${subscription.id}: ${error.message}. Attempt ${attempt + 1}/${maxRetries + 1}`);
             }
 
@@ -207,7 +211,7 @@ class WebhookDeliveryService extends Base {
         }
 
         // Exhausted retries
-        await this._recordConsecutiveFailure(subscription.id);
+        await this._recordConsecutiveFailure(subscription.id, {reason: lastFailureNote});
         return 'failed';
     }
 
@@ -319,17 +323,35 @@ class WebhookDeliveryService extends Base {
             .digest('hex');
     }
 
-    async _recordConsecutiveFailure(subscriptionId) {
+    /**
+     * @summary Increments consecutive delivery failure counter and degrades the route at threshold.
+     * @param {String} subscriptionId
+     * @param {Object} [options]
+     * @param {String} [options.reason='http-delivery-failures']
+     * @returns {Promise<void>}
+     * @protected
+     */
+    async _recordConsecutiveFailure(subscriptionId, {reason = 'http-delivery-failures'} = {}) {
         const failures = (this.consecutiveFailures.get(subscriptionId) || 0) + 1;
         this.consecutiveFailures.set(subscriptionId, failures);
 
         if (failures >= 3) {
             logger.warn(`WebhookDeliveryService: 3 consecutive failures for ${subscriptionId}. Marking degraded.`);
-            await this._markDegraded(subscriptionId);
+            await this._markDegraded(subscriptionId, {reason, consecutiveFailures: failures});
         }
     }
 
-    async _markDegraded(subscriptionId) {
+    /**
+     * @summary Persists automatic route withdrawal (`status: 'degraded'`) with provenance metadata so
+     * wake self-healing can distinguish automatic delivery withdrawals from intentional owner pauses.
+     * @param {String} subscriptionId
+     * @param {Object} [options]
+     * @param {String} [options.reason='http-delivery-failures']
+     * @param {Number|null} [options.consecutiveFailures=null]
+     * @returns {Promise<void>}
+     * @protected
+     */
+    async _markDegraded(subscriptionId, {reason = 'http-delivery-failures', consecutiveFailures = null} = {}) {
         try {
             // Context-free read. This runs from a background delivery flush with no bound request, where an
             // RLS-scoped read (`GraphService.getNode`) resolves a null requester, fails every visibility
@@ -354,10 +376,17 @@ class WebhookDeliveryService extends Base {
             // heartbeat push exclusion (`SwarmHeartbeatService`). Writing 'degraded' into `harnessTarget` left
             // BOTH blind — the sunset check still classified the dead route as active and heartbeats kept
             // being pushed at it — while corrupting routing into CoalescingEngineService's unknown-target
-            // drop branch. `upsertNode` merges onto the stored properties, so this touches `status` only.
+            // drop branch. `upsertNode` merges onto the stored properties, so this touches degradation fields only.
             GraphService.upsertNode({
                 id        : subscriptionId,
-                properties: {status: 'degraded'}
+                properties: {
+                    status              : 'degraded',
+                    withdrawalProvenance: WITHDRAWAL_PROVENANCE.AUTOMATIC,
+                    withdrawalReason    : reason,
+                    withdrawnAt         : new Date().toISOString(),
+                    withdrawnBy         : 'system:webhook-delivery',
+                    ...(Number.isFinite(consecutiveFailures) ? {degradedConsecutiveFailures: consecutiveFailures} : {})
+                }
             });
 
             this.degradedSubscriptions.add(subscriptionId);

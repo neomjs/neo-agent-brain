@@ -68,16 +68,17 @@ function attemptTime(record) {
 
 /**
  * @summary Builds the empty verdict — the shape every unreadable outcome degrades to.
- * @returns {{state: String, consecutiveFailures: Number, consecutiveSkips: Number, lastOutcomeReason: String|null, lastDeliveredAt: String|null, lastAttemptedAt: String|null}}
+ * @returns {{state: String, consecutiveFailures: Number, consecutiveSkips: Number, lastOutcomeReason: String|null, lastDeliveredAt: String|null, lastAttemptedAt: String|null, failureStreakStartedAt: String|null}}
  */
 function unknownVerdict() {
     return {
-        state              : 'unknown',
-        consecutiveFailures: 0,
-        consecutiveSkips   : 0,
-        lastOutcomeReason  : null,
-        lastDeliveredAt    : null,
-        lastAttemptedAt    : null
+        state                 : 'unknown',
+        consecutiveFailures   : 0,
+        consecutiveSkips      : 0,
+        lastOutcomeReason     : null,
+        lastDeliveredAt       : null,
+        lastAttemptedAt       : null,
+        failureStreakStartedAt: null
     };
 }
 
@@ -169,6 +170,9 @@ export function projectWakeDelivery(records = []) {
 
                 if (streakOpen) {
                     verdict.consecutiveFailures++;
+                    if (when) {
+                        verdict.failureStreakStartedAt = when;
+                    }
                 }
 
                 continue;

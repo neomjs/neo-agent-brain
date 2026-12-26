@@ -77,6 +77,17 @@ export const WAKE_SUBSCRIPTION_DEFAULT_STATUS = 'active';
 export const WITHDRAWN_WAKE_SUBSCRIPTION_STATUS = 'degraded';
 
 /**
+ * @summary Provenance tags distinguishing an automatic delivery-failure withdrawal from an owner's
+ * intentional pause. Class 2 wake self-healing resumes ONLY `'automatic'` withdrawals and refuses
+ * `'intentional'` (and unproven/absent) withdrawals.
+ * @type {Readonly<{AUTOMATIC: 'automatic', INTENTIONAL: 'intentional'}>}
+ */
+export const WITHDRAWAL_PROVENANCE = Object.freeze({
+    AUTOMATIC  : 'automatic',
+    INTENTIONAL: 'intentional'
+});
+
+/**
  * @summary Decides whether a subscription's `status` admits it to wake delivery.
  *
  * Absent / `null` / `undefined` resolve to {@link WAKE_SUBSCRIPTION_DEFAULT_STATUS}. Any other

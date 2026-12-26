@@ -1587,8 +1587,8 @@ class WakeSubscriptionService extends Base {
 
         const wasDegraded = subscription.status === 'degraded';
 
-        // Durable half. `upsertNode` merges onto the stored properties, so this moves `status` only.
-        GraphService.upsertNode({id: subscriptionId, properties: {status: 'active'}});
+        // Durable half. `upsertNode` merges onto the stored properties, restoring active status and clearing withdrawal provenance.
+        GraphService.upsertNode({id: subscriptionId, properties: {status: 'active', withdrawalProvenance: null, withdrawalReason: null, withdrawnAt: null, withdrawnBy: null, degradedConsecutiveFailures: null}});
 
         // In-flight half: the process-local degraded marker plus the failure streak, so the route
         // does not re-degrade on the very next failure from a stale count.
@@ -3167,7 +3167,7 @@ class WakeSubscriptionService extends Base {
 
         const refreshed = {
             ...subscription,
-            status               : 'active',
+            status               : 'active', withdrawalProvenance: null, withdrawalReason: null, withdrawnAt: null, withdrawnBy: null, degradedConsecutiveFailures: null,
             filters,
             harnessTargetMetadata: mergedMetadata,
             updatedAt            : new Date().toISOString()

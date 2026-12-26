@@ -150,6 +150,8 @@ test.describe('Neo.ai.daemons.SwarmHeartbeatService', () => {
         SwarmHeartbeatService.checkAllAgentIdle  = async () => null;
         SwarmHeartbeatService.swarmWakeCooldown  = async () => {};
         SwarmHeartbeatService.emitGitHubNotificationWakes = async () => {};
+        SwarmHeartbeatService.reconcileWakeSelfHeal       = async () => null;
+        delete SwarmHeartbeatService._wakeSelfHealService;
         delete SwarmHeartbeatService._volatileGitHubNotificationSeenIds;
         SwarmHeartbeatService.getWakeSubscriptionIdentities = async () => [];
         SwarmHeartbeatService.runScriptJson      = async () => null;
@@ -182,6 +184,8 @@ test.describe('Neo.ai.daemons.SwarmHeartbeatService', () => {
         SwarmHeartbeatService.targetSource    = null;
         SwarmHeartbeatService.explicitTargets = null;
         delete SwarmHeartbeatService._volatileGitHubNotificationSeenIds;
+        delete SwarmHeartbeatService._wakeSelfHealService;
+        delete SwarmHeartbeatService.reconcileWakeSelfHeal;
         delete SwarmHeartbeatService.getGraphDb;
     });
 
@@ -992,5 +996,26 @@ test.describe('Neo.ai.daemons.SwarmHeartbeatService', () => {
             AiConfig.wakeDaemonHeartbeatAlivePath = original;
             await fs.rm(alivePath, {force: true});
         }
+    });
+
+    test('pulse() invokes reconcileWakeSelfHeal on the existing heartbeat cadence (no second watchdog) and fails soft', async () => {
+        applyDefaultStubs();
+
+        let called = 0;
+        SwarmHeartbeatService.reconcileWakeSelfHeal = async () => {
+            called++;
+            return {state: 'observed', diagnoses: [], actions: [], receipts: [], routed: []};
+        };
+
+        await SwarmHeartbeatService.pulse();
+        expect(called).toBe(1);
+
+        // Un-stub to verify the real method fails soft when reconciliation throws.
+        delete SwarmHeartbeatService.reconcileWakeSelfHeal;
+        SwarmHeartbeatService._wakeSelfHealService = {
+            reconcile: async () => { throw new Error('simulated self-heal fault'); }
+        };
+
+        await expect(SwarmHeartbeatService.reconcileWakeSelfHeal()).resolves.toBeNull();
     });
 });

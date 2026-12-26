@@ -93,6 +93,30 @@ const ROUTES_SQL = `
 `
 
 /**
+ * Extended durable wake-route query carrying withdrawal provenance and transport adapter metadata
+ * for the wake self-healing consumer (AC-1 / AC-3 / AC-7). Separated from {@link ROUTES_SQL} so
+ * existing callers and unit specs observe the exact redacted 6-column shape unless opted in.
+ */
+const ROUTES_WITH_PROVENANCE_SQL = `
+    SELECT id,
+           json_extract(data, '$.properties.agentIdentity') AS agentIdentity,
+           ${resolvedWakeSubscriptionStatusSql()} = '${WITHDRAWN_WAKE_SUBSCRIPTION_STATUS}' AS withdrawn,
+           json_extract(data, '$.properties.lastRefusal') AS refusal,
+           ${PULL_ROUTE_SQL} AS pull,
+           json_extract(data, '$.properties.lastPollAt') AS lastPollAt,
+           json_extract(data, '$.properties.withdrawalProvenance') AS withdrawalProvenance,
+           json_extract(data, '$.properties.withdrawalReason') AS withdrawalReason,
+           json_extract(data, '$.properties.withdrawnAt') AS withdrawnAt,
+           json_extract(data, '$.properties.withdrawnBy') AS withdrawnBy,
+           json_extract(data, '$.properties.degradedConsecutiveFailures') AS degradedConsecutiveFailures,
+           json_extract(data, '$.properties.harnessTarget') AS harnessTarget,
+           json_extract(data, '$.properties.harnessTargetMetadata.adapter') AS adapter
+    FROM Nodes
+    WHERE json_extract(data, '$.label') = 'WAKE_SUBSCRIPTION'
+      AND ${reusableWakeSubscriptionStatusSql()}
+`
+
+/**
  * How far back a seat's sunset receipt may lie for its rotation to be read: the Fleet shows a seat's latest
  * rotation decision, and a receipt older than a day is the activity journal's history, not the seat's state.
  * @type {Number}
@@ -265,27 +289,48 @@ function latestStamp(held, stamped) {
  * @param {Object} [options]
  * @param {Object} [options.graphService] Injectable service exposing `ready()` + `db`; defaults to
  *     the memory-core `GraphService` singleton, imported lazily.
- * @returns {Promise<Map<String, Object[]>>} identity → its routes, `{id, withdrawn, refusal, pull, lastPollAt}`.
+ * @param {Boolean} [options.includeWithdrawalProvenance=false] When true, attaches withdrawal
+ *     provenance (`withdrawalProvenance`, `withdrawalReason`, `withdrawnAt`, `withdrawnBy`,
+ *     `degradedConsecutiveFailures`) and transport metadata (`harnessTarget`, `adapter`).
+ * @returns {Promise<Map<String, Object[]>>} identity → its routes, `{id, withdrawn, refusal, pull, lastPollAt, ...}`.
  * @throws {Error} When no read surface is reachable.
  */
-export async function readWakeRoutesByIdentity({graphService = null} = {}) {
+export async function readWakeRoutesByIdentity({graphService = null, includeWithdrawalProvenance = false} = {}) {
     const
         {sqlite, items} = await graphReadSurfaces(graphService),
         byIdentity      = new Map(),
-        add             = (identity, id, withdrawn, refusal, pull, lastPollAt) => {
+        add             = (identity, id, withdrawn, refusal, pull, lastPollAt, extra = null) => {
             if (typeof identity === 'string' && identity !== '' && typeof id === 'string' && id !== '') {
-                byIdentity.set(identity, [...(byIdentity.get(identity) ?? []), {
+                const entry = {
                     id,
                     withdrawn : Boolean(withdrawn),
                     refusal   : refusal || null,
                     pull      : Boolean(pull),
                     lastPollAt: lastPollAt || null
-                }])
+                };
+
+                if (includeWithdrawalProvenance) {
+                    entry.withdrawalProvenance        = extra?.withdrawalProvenance || null;
+                    entry.withdrawalReason            = extra?.withdrawalReason || null;
+                    entry.withdrawnAt                 = extra?.withdrawnAt || null;
+                    entry.withdrawnBy                 = extra?.withdrawnBy || null;
+                    entry.degradedConsecutiveFailures = Number.isFinite(Number(extra?.degradedConsecutiveFailures))
+                        ? Number(extra.degradedConsecutiveFailures)
+                        : null;
+                    entry.harnessTarget               = extra?.harnessTarget || null;
+                    entry.adapter                     = extra?.adapter || null;
+                }
+
+                byIdentity.set(identity, [...(byIdentity.get(identity) ?? []), entry])
             }
         }
 
     if (sqlite) {
-        for (const row of sqlite.prepare(ROUTES_SQL).all()) add(row.agentIdentity, row.id, row.withdrawn, row.refusal, row.pull, row.lastPollAt)
+        const sql = includeWithdrawalProvenance ? ROUTES_WITH_PROVENANCE_SQL : ROUTES_SQL;
+
+        for (const row of sqlite.prepare(sql).all()) {
+            add(row.agentIdentity, row.id, row.withdrawn, row.refusal, row.pull, row.lastPollAt, row)
+        }
 
         return byIdentity
     }
@@ -302,7 +347,16 @@ export async function readWakeRoutesByIdentity({graphService = null} = {}) {
             const props = node.properties ?? {};
 
             add(props.agentIdentity, node.id, status === WITHDRAWN_WAKE_SUBSCRIPTION_STATUS, props.lastRefusal,
-                props.trigger === 'SENT_TO_ME' && props.harnessTarget === PULL_HARNESS_TARGET, props.lastPollAt)
+                props.trigger === 'SENT_TO_ME' && props.harnessTarget === PULL_HARNESS_TARGET, props.lastPollAt,
+                includeWithdrawalProvenance ? {
+                    withdrawalProvenance       : props.withdrawalProvenance ?? null,
+                    withdrawalReason           : props.withdrawalReason ?? null,
+                    withdrawnAt                : props.withdrawnAt ?? null,
+                    withdrawnBy                : props.withdrawnBy ?? null,
+                    degradedConsecutiveFailures: props.degradedConsecutiveFailures ?? null,
+                    harnessTarget              : props.harnessTarget ?? null,
+                    adapter                    : props.harnessTargetMetadata?.adapter ?? null
+                } : null)
         }
     }
 
