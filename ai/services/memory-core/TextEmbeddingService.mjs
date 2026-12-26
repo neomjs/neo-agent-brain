@@ -354,12 +354,14 @@ function settleLifecycle(lifecycle, success, failureStage) {
  * @returns {'A'|'B'|'C'|null}
  */
 function classifyModelLoadErrorShape(message = '') {
-    if (message.includes('HTTP 400')) {
-        if (message.includes('Model was unloaded')) return 'A';
-        if (message.includes('Failed to load model') && message.includes('Operation canceled')) return 'B';
-    }
+    const isModelLoad = (message.includes('HTTP 400') && (
+        message.includes('Model was unloaded') ||
+        (message.includes('Failed to load model') && message.includes('Operation canceled'))
+    )) || message.includes('HTTP 404');
 
-    return message.includes('HTTP 404') ? 'C' : null;
+    if (!isModelLoad) return null;
+
+    return message.includes('Model was unloaded') ? 'A' : message.includes('HTTP 404') ? 'C' : 'B';
 }
 
 /**
@@ -995,24 +997,25 @@ class TextEmbeddingService extends Base {
             throw new TypeError('TextEmbeddingService: openAiCompatible.embeddingModel is required for embedding context enforcement');
         }
 
-        const assertContext   = this.#shouldAssertOpenAiCompatibleEmbeddingContext(),
-              readinessHelper = await import('../graph/providerReadinessHelper.mjs');
-
-        throwIfEmbeddingAborted(signal, operationLabel);
-
         let loadedModels;
 
         try {
             if (this.openAiCompatibleLoadedModelsProbe) {
                 loadedModels = await this.openAiCompatibleLoadedModelsProbe({timeoutMs, signal});
-            } else if (assertContext) {
-                loadedModels = await readinessHelper.fetchLmsLoadedModels({timeoutMs, signal});
             } else {
-                // `null` means UNANSWERABLE (proxy/minimal runtime returned 200 with no enumerable ids);
-                // `[]` means answered-and-empty (`lms ps` or injected test probe).
-                const ids = await readinessHelper.fetchOpenAiCompatibleModelIds({host: aiConfig.openAiCompatible.host, timeoutMs});
+                const readinessHelper = await import('../graph/providerReadinessHelper.mjs');
 
-                loadedModels = ids.length > 0 ? ids.map(id => ({id})) : null;
+                throwIfEmbeddingAborted(signal, operationLabel);
+
+                if (this.#shouldAssertOpenAiCompatibleEmbeddingContext()) {
+                    loadedModels = await readinessHelper.fetchLmsLoadedModels({timeoutMs, signal});
+                } else {
+                    // `null` means UNANSWERABLE (proxy/minimal runtime returned 200 with no enumerable ids);
+                    // `[]` means answered-and-empty (`lms ps` or injected test probe).
+                    const ids = await readinessHelper.fetchOpenAiCompatibleModelIds({host: aiConfig.openAiCompatible.host, timeoutMs});
+
+                    loadedModels = ids.length > 0 ? ids.map(id => ({id})) : null;
+                }
             }
         } catch (error) {
             if (isCallerAbortError(error, signal)) throw getEmbeddingAbortError(signal, operationLabel);
@@ -1020,7 +1023,7 @@ class TextEmbeddingService extends Base {
             // The LM Studio lane refuses when its orchestrator-owned `lms ps` probe fails; other
             // OpenAI-compatible endpoints degrade to unknown rather than turning an observability gap
             // into an outage.
-            if (assertContext) {
+            if (this.#shouldAssertOpenAiCompatibleEmbeddingContext()) {
                 throw new Error(`TextEmbeddingService: unable to verify LM Studio embedding context for '${model}': ${error.message}`);
             }
 
@@ -1030,10 +1033,14 @@ class TextEmbeddingService extends Base {
         throwIfEmbeddingAborted(signal, operationLabel);
         if (loadedModels === null) return null;
 
-        const loadedModel = loadedModels.find(item => readinessHelper.satisfiesRequiredModelIdOnOpenAiCompatibleLane(model, item.id));
+        const {satisfiesRequiredModelIdOnOpenAiCompatibleLane} = await import('../graph/providerReadinessHelper.mjs');
+
+        throwIfEmbeddingAborted(signal, operationLabel);
+
+        const loadedModel = loadedModels.find(item => satisfiesRequiredModelIdOnOpenAiCompatibleLane(model, item.id));
 
         if (!loadedModel) {
-            const lane        = assertContext ? 'LM Studio' : 'OpenAI-compatible',
+            const lane        = this.#shouldAssertOpenAiCompatibleEmbeddingContext() ? 'LM Studio' : 'OpenAI-compatible',
                   observedIds = loadedModels.map(item => item.id).filter(Boolean).slice(0, 5).join(', ') || 'none',
                   error       = markErrorCode(
                       new Error(`TextEmbeddingService: ${lane} embedding model '${model}' is not resident under its configured identifier; observed=${observedIds}`),
@@ -1044,7 +1051,7 @@ class TextEmbeddingService extends Base {
             throw error;
         }
 
-        if (assertContext && !Neo.isNumber(loadedModel.contextLength)) {
+        if (this.#shouldAssertOpenAiCompatibleEmbeddingContext() && !Neo.isNumber(loadedModel.contextLength)) {
             throw new Error(`TextEmbeddingService: LM Studio embedding model '${model}' has unknown loaded context; configured>=${configuredContextLength}`);
         }
 
@@ -1650,13 +1657,16 @@ class TextEmbeddingService extends Base {
         if (yielded) {
             operation.phase = 'lease-yield';
 
-            const yieldError = markErrorCode(
-                new Error(`openAiCompatible batch embedding yielded the heavy-maintenance lease after ${carried.chunkCount}/${totalChunkCount} provider chunk(s), ${carried.textCount} embedding(s) carried`),
-                EMBEDDING_BATCH_YIELDED_CODE
+            const yieldError = attachCarriedEmbeddings(
+                markErrorCode(
+                    new Error(`openAiCompatible batch embedding yielded the heavy-maintenance lease after ${carried.chunkCount}/${totalChunkCount} provider chunk(s), ${carried.textCount} embedding(s) carried`),
+                    EMBEDDING_BATCH_YIELDED_CODE
+                ),
+                {carried, totalChunkCount, data}
             );
 
             yieldError.droppedCompletedChunkCount = carried.droppedChunkCount;
-            throw attachCarriedEmbeddings(yieldError, {carried, totalChunkCount, data});
+            throw yieldError;
         }
 
         return toOrderedEmbeddings(data, texts.length);
