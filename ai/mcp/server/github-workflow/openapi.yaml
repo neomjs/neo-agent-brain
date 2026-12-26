@@ -1484,16 +1484,18 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
 
     post:
-      summary: Open a new GitHub issue with body, labels, assignees, or ProjectV2 links; use when filing a scoped ticket.
+      summary: Open a GitHub issue under queue-stock ceilings (<=50 issues, <=25 PRs); use when filing a scoped ticket.
       operationId: create_issue
       x-neo-tool-tier: write
       x-pass-as-object: true
       x-annotations:
         readOnlyHint: false
       description: |
-        Creates a new GitHub issue. **MANDATORY** pre-step: read `.agents/skills/ticket-create/SKILL.md` — the skill contains the full creation protocol (duplicate sweep, Fat Ticket body, label rules, post-creation chaining).
+        Creates a new GitHub issue. **MANDATORY** pre-step: read `.agents/skills/ticket-create/SKILL.md` for duplicate sweeps, body structure, labels, and chaining.
 
-        **ProjectV2 membership:** Use the `projects` parameter to atomically attach the new issue to one or more org-level ProjectV2 boards. This is the substrate-correct primitive — labels and projects are independent first-class GitHub primitives, and `release:v*` label-as-project-proxy is a deprecated anti-pattern (#11233).
+        **Queue-stock admission:** Checks separate live open issues (refuses projected >50) and open PRs including drafts (refuses >25) per repo, failing closed when telemetry is unavailable (`QUEUE_PRESSURE_DEFERRED` / `QUEUE_STOCK_UNKNOWN`). Pass structured `admissionException` (`category`, `reason`, `owner`) only for narrow critical items. Enforces shared MCP `create_issue` only (not direct `gh` CLI or browser UI writes).
+
+        **ProjectV2 membership:** Use `projects` to attach the issue to org-level ProjectV2 boards atomically instead of deprecated `release:v*` proxy labels.
       tags: [Issues]
       requestBody:
         required: true
@@ -1536,11 +1538,29 @@ paths:
                       projectNumber:
                         type: integer
                         description: The org-level ProjectV2 number (e.g., `12` for "v13 Release").
-                  description: |
-                    (Optional) Array of ProjectV2 memberships to add atomically after issue creation.
-                    Each entry specifies a project number; the issue is added via the `addProjectV2ItemById` GraphQL mutation.
-                    Replaces the deprecated `release:v*` label-as-proxy pattern.
+                  description: Optional ProjectV2 memberships added atomically after issue creation via `addProjectV2ItemById`.
                   default: []
+                admissionException:
+                  type: object
+                  additionalProperties: false
+                  required:
+                    - category
+                    - reason
+                    - owner
+                  description: Structured critical exception admitting issue creation under red or unknown stock; never a boolean bypass.
+                  properties:
+                    category:
+                      type: string
+                      enum: [urgent-release-blocker, capacity-repair, outside-defect-report, existing-correction]
+                      description: Allowed critical exception category.
+                    reason:
+                      type: string
+                      minLength: 1
+                      description: Concise factual evidence justifying admission under red or unknown stock.
+                    owner:
+                      type: string
+                      minLength: 1
+                      description: Accountable owner handle or login for the exception.
       responses:
         '201':
           description: Issue created successfully.
@@ -1548,8 +1568,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CreateIssueResponse'
+        '400':
+          description: Invalid repository target or malformed `admissionException` (`INVALID_ADMISSION_EXCEPTION`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Deferred under queue stock pressure (`QUEUE_PRESSURE_DEFERRED`) or unavailable telemetry (`QUEUE_STOCK_UNKNOWN`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
-          description: Internal server error, e.g., `gh` command failed.
+          description: Internal server error, e.g., GitHub API failure.
           content:
             application/json:
               schema:
@@ -2806,6 +2838,98 @@ components:
           type: string
           example: "GH_CLI_ERROR"
 
+    IssueStockAdmission:
+      type: object
+      description: Typed per-repository queue-stock admission evaluation for shared MCP issue creation.
+      properties:
+        schemaVersion:
+          type: string
+          enum: [issue-stock-admission.v1]
+          description: Admission schema discriminator.
+        status:
+          type: string
+          enum: [admitted, admitted-exception, deferred, held-unknown, rejected-invalid-exception]
+          description: Admission decision status.
+        reasonCode:
+          type: string
+          enum:
+            - stock-within-limits
+            - named-exception
+            - projected-issues-ceiling-exceeded
+            - issues-ceiling-exceeded
+            - prs-ceiling-exceeded
+            - issues-and-prs-ceiling-exceeded
+            - stock-telemetry-unavailable
+            - invalid-admission-exception
+          description: Machine-readable admission reason code.
+        blockedBy:
+          type: string
+          enum:
+            - projected-issues-ceiling-exceeded
+            - issues-ceiling-exceeded
+            - prs-ceiling-exceeded
+            - issues-and-prs-ceiling-exceeded
+          description: Underlying pressure reason overridden by a valid critical exception.
+        repo:
+          type: string
+          nullable: true
+          description: Target owner/name repository evaluated.
+        observedAt:
+          type: string
+          format: date-time
+          description: ISO-8601 evaluation timestamp.
+        thresholds:
+          type: object
+          description: Active open issue and open pull request ceilings.
+          properties:
+            maxOpenIssues:
+              type: integer
+              description: Maximum admitted projected open issues.
+            maxOpenPullRequests:
+              type: integer
+              description: Maximum admitted open pull requests including drafts.
+        stock:
+          type: object
+          description: Observed separate open issue and open pull request stock.
+          properties:
+            openIssues:
+              type: integer
+              nullable: true
+              description: Observed open issue count excluding PRs, or null when unknown.
+            openPullRequests:
+              type: integer
+              nullable: true
+              description: Observed open pull request count including drafts, or null when unknown.
+            projectedOpenIssues:
+              type: integer
+              nullable: true
+              description: Projected open issue count after creation, or null when unknown.
+            state:
+              type: string
+              enum: [green, red, unknown]
+              description: Queue pressure band derived from observed stock.
+            error:
+              type: string
+              description: Diagnostic detail when stock telemetry was unavailable or incomplete.
+        exception:
+          type: object
+          description: Validated critical exception recorded on admission.
+          properties:
+            category:
+              type: string
+              enum: [urgent-release-blocker, capacity-repair, outside-defect-report, existing-correction]
+              description: Critical exception category.
+            reason:
+              type: string
+              description: Trimmed factual justification.
+            owner:
+              type: string
+              description: Trimmed accountable owner handle or login.
+        enforcementBoundary:
+          type: string
+          enum: [shared-mcp-create-issue-only]
+          description: Honest enforcement scope naming shared MCP create_issue only.
+
     CreateIssueResponse:
       type: object
       properties:
@@ -2816,6 +2940,8 @@ components:
           type: string
           format: uri
           description: The URL of the newly created issue.
+        admission:
+          $ref: '#/components/schemas/IssueStockAdmission'
 
     SignalStateTransitionResponse:
       type: object

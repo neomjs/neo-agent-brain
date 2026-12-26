@@ -102,6 +102,52 @@ test.describe('GitHub Workflow MCP Server Tool Registration', () => {
         expect(assignees.example).toContain('@me');
     });
 
+    test('create_issue declares structured admissionException and IssueStockAdmission within description budget', async () => {
+        const filePath = path.resolve(__dirname, '../../../../../../../ai/mcp/server/github-workflow/openapi.yaml');
+        const doc      = yaml.load(fs.readFileSync(filePath, 'utf8'));
+        const op       = doc.paths['/issues'].post;
+        const props    = op.requestBody.content['application/json'].schema.properties;
+        const exSchema = props.admissionException;
+        const allowed  = ['urgent-release-blocker', 'capacity-repair', 'outside-defect-report', 'existing-correction'];
+
+        expect(op.operationId).toBe('create_issue');
+        expect(op.summary.length).toBeLessThanOrEqual(120);
+        expect(op.description.length).toBeLessThanOrEqual(1024);
+
+        expect(exSchema.type).toBe('object');
+        expect(exSchema.additionalProperties).toBe(false);
+        expect(exSchema.required).toEqual(['category', 'reason', 'owner']);
+        expect(exSchema.description).not.toContain('\n');
+        expect(exSchema.properties.category.enum).toEqual(allowed);
+        expect(exSchema.properties.category.description).not.toContain('\n');
+        expect(exSchema.properties.reason.description).not.toContain('\n');
+        expect(exSchema.properties.owner.description).not.toContain('\n');
+
+        expect(doc.components.schemas.CreateIssueResponse.properties.admission.$ref)
+            .toBe('#/components/schemas/IssueStockAdmission');
+        expect(doc.components.schemas.IssueStockAdmission.properties.enforcementBoundary.enum)
+            .toEqual(['shared-mcp-create-issue-only']);
+
+        const {listTools, callTool} = await import('../../../../../../../ai/mcp/server/github-workflow/toolService.mjs');
+        const listedTool            = listTools().tools.find(tool => tool.name === 'create_issue');
+        const handbook              = await callTool('get_mcp_tool_handbook', {toolId: 'create_issue'});
+
+        expect(listedTool.inputSchema.properties.admissionException).toMatchObject({
+            type                : 'object',
+            additionalProperties: false,
+            required            : ['category', 'reason', 'owner'],
+            properties          : {
+                category: {type: 'string', enum: allowed},
+                reason  : {type: 'string'},
+                owner   : {type: 'string'}
+            }
+        });
+        expect(handbook.found).toBe(true);
+        expect(handbook.handbook).toContain('QUEUE_PRESSURE_DEFERRED');
+        expect(handbook.handbook).toContain('QUEUE_STOCK_UNKNOWN');
+        expect(handbook.handbook).toContain('admissionException');
+    });
+
     test('list_issues declares the cursor input its endCursor tells callers to use', () => {
         const filePath = path.resolve(__dirname, '../../../../../../../ai/mcp/server/github-workflow/openapi.yaml');
 
