@@ -205,9 +205,10 @@ const PRODUCTION_ADAPTERS      = new Set([
 ]);
 /**
  * How long one receiver step may stay unsettled before the process counts as stuck. A promise that
- * never settles throws nothing, so its age is the only signal it leaves. A dispatch is bounded by its
- * route's own `attemptTimeoutMs`, which the adapter already races, so `dispatch` here is only the
- * settlement headroom on top of it.
+ * never settles throws nothing, so its age is the only signal it leaves. A step of many reads reports
+ * each of them and is measured from the last, so a slow host doesn't count as stuck. A dispatch is
+ * bounded by its route's own `attemptTimeoutMs`, which the adapter already races, so `dispatch` here is
+ * only the settlement headroom on top of it.
  * @type {Object<String, Number>}
  */
 const STEP_BOUNDS_MS            = {accept: 15 * 1000, reload: 15 * 1000, drain: 60 * 1000, dispatch: 30 * 1000, prune: 60 * 1000};
@@ -466,17 +467,17 @@ export function createWakeReceiver({
     /**
      * @summary Holds a step under the watchdog until it settles.
      * @param {String} step A {@link STEP_BOUNDS_MS} key.
-     * @param {Promise} promise
+     * @param {Promise|Function} work The promise, or `moved => promise`, which calls `moved()` whenever it got further.
      * @param {Number} [boundMs=stepBoundsMs[step]]
      * @param {String} [subscriptionId] The route a dispatch serves, named if it sticks.
      * @returns {Promise} The same outcome.
      */
-    const track = (step, promise, boundMs = stepBoundsMs[step], subscriptionId) => {
-        const entry = {step, boundMs, subscriptionId, startedAt: Date.now()};
+    const track = (step, work, boundMs = stepBoundsMs[step], subscriptionId) => {
+        const entry = {step, boundMs, subscriptionId, movedAt: Date.now()};
 
         inFlight.add(entry);
 
-        return Promise.resolve(promise).finally(() => inFlight.delete(entry))
+        return Promise.resolve(typeof work === 'function' ? work(() => { entry.movedAt = Date.now() }) : work).finally(() => inFlight.delete(entry))
     };
 
     // Reports the first step that outlives its bound, once. A stuck step leaves nothing to catch, and
@@ -484,11 +485,11 @@ export function createWakeReceiver({
     const watchdog = setInterval(() => {
         const now = Date.now();
 
-        for (const {step, boundMs, subscriptionId, startedAt} of inFlight) {
-            if (now - startedAt > boundMs) {
+        for (const {step, boundMs, subscriptionId, movedAt} of inFlight) {
+            if (now - movedAt > boundMs) {
                 clearInterval(watchdog);
-                logger.error?.(`[Wake Receiver] STUCK: ${step}${subscriptionId ? ` for ${subscriptionId}` : ''} unsettled for ${now - startedAt} ms (bound ${boundMs} ms)`);
-                onStuck?.({step, subscriptionId, ageMs: now - startedAt});
+                logger.error?.(`[Wake Receiver] STUCK: ${step}${subscriptionId ? ` for ${subscriptionId}` : ''} unsettled for ${now - movedAt} ms (bound ${boundMs} ms)`);
+                onStuck?.({step, subscriptionId, ageMs: now - movedAt});
                 return
             }
         }
@@ -499,7 +500,7 @@ export function createWakeReceiver({
     // Every state call below runs under the watchdog.
     const watched = {
         accept    : options   => track('accept', state.accept(options)).then(accepted => (onAccepted?.(), accepted)),
-        list      : filter    => track('drain', state.list(filter)),
+        list      : filter    => track('drain', moved => state.list(filter, {moved})),
         transition: (...args) => track('drain', state.transition(...args))
     };
 
@@ -1063,7 +1064,7 @@ export function createWakeReceiver({
      * never interleaves with a drain pass. A failed pass is logged and retried on the next interval.
      * @returns {Promise<Number|undefined>} Records retired, or `undefined` when the pass failed.
      */
-    const prune = () => withStateMutex(() => track('prune', state.pruneRecords()))
+    const prune = () => withStateMutex(() => track('prune', moved => state.pruneRecords({moved})))
         .then(retired => {
             retired > 0 && logger.log?.(`[Wake Receiver] retired ${retired} terminal record(s) past the retention window`);
             return retired

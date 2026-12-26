@@ -1356,6 +1356,7 @@ test.describe('ai/daemons/wake/receiver — a step that never settles', () => {
         stepBoundsMs      = bounds
     } = {}) {
         const stuck = [];
+        let   drain;
 
         stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-wake-stuck-'));
 
@@ -1371,7 +1372,7 @@ test.describe('ai/daemons/wake/receiver — a step that never settles', () => {
             };
         }
 
-        ({server} = createWakeReceiver({
+        ({server, drain} = createWakeReceiver({
             manifest          : manifestFor(attemptTimeoutMs),
             state,
             dispatch,
@@ -1385,7 +1386,7 @@ test.describe('ai/daemons/wake/receiver — a step that never settles', () => {
             server.listen(0, '127.0.0.1', resolve);
         });
 
-        return {stuck, url: `http://127.0.0.1:${server.address().port}/wake`};
+        return {drain, state, stuck, url: `http://127.0.0.1:${server.address().port}/wake`};
     }
 
     function post(url, signal) {
@@ -1450,6 +1451,39 @@ test.describe('ai/daemons/wake/receiver — a step that never settles', () => {
         await new Promise(resolve => setTimeout(resolve, 1200));
         expect(stuck, 'still inside the route budget').toEqual([]);
         await expect.poll(() => stuck.map(entry => entry.step)).toEqual(['dispatch']);
+    });
+
+    test('a drain that reads on for longer than its bound is slow; one read that never comes back is stuck', async () => {
+        const {drain, state, stuck} = await start({stepBoundsMs: {...bounds, drain: 300}}),
+              readFile              = fs.readFile,
+              add                   = eventId => state.accept({subscriptionId, eventId, envelope: {eventId}, route: {agentIdentity}});
+        let   wait                  = () => new Promise(resolve => setTimeout(resolve, 60));
+
+        for (let i = 0; i < 12; i++) {
+            const {record} = await add(`finished-${i}`);
+
+            await state.transition(record.recordKey, 'pending', 'skipped');
+        }
+
+        fs.readFile = async (file, ...rest) => {
+            if (path.dirname(String(file)) === state.recordsDir) await wait();
+            return readFile(file, ...rest)
+        };
+
+        try {
+            const startedAt = Date.now();
+
+            await drain();
+            expect(Date.now() - startedAt, 'the pass outlived its bound').toBeGreaterThan(300);
+            expect(stuck).toEqual([]);
+
+            await add('waiting');
+            wait = never;
+            void drain();
+            await expect.poll(() => stuck.map(entry => entry.step)).toEqual(['drain'])
+        } finally {
+            fs.readFile = readFile
+        }
     });
 
     test('steps that settle inside their bounds never trip the watchdog', async () => {

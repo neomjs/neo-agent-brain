@@ -133,6 +133,41 @@ test.describe('ai/daemons/wake/receiverState', () => {
         expect(await state.transition(accepted.record.recordKey, 'pending', 'dispatching')).not.toBeNull();
     });
 
+    test('a finished record is read once: later passes open only what can still change', async () => {
+        const add      = async id => (await accept({sourceEventIds: [id]})).record.recordKey,
+              keys     = async wanted => (await state.list(wanted)).map(record => record.recordKey),
+              done     = await add('MESSAGE:done'),
+              waiting  = await add('MESSAGE:waiting'),
+              running  = await add('MESSAGE:running'),
+              readFile = fs.readFile,
+              opened   = new Set();
+
+        await state.transition(done, 'pending', 'delivered');
+        await state.transition(running, 'pending', 'dispatching');
+        expect(await keys('pending')).toEqual([waiting]);
+
+        fs.readFile = (file, ...rest) => (opened.add(path.basename(file, '.json')), readFile(file, ...rest));
+
+        try {
+            expect(await keys('dispatching')).toEqual([running]);
+            expect(await state.pruneRecords()).toBe(0);
+            expect(opened).toEqual(new Set([waiting, running]));
+
+            // Another process finishes one, and a new one comes in.
+            await new WakeReceiverState({stateDir}).transition(waiting, 'pending', 'delivered');
+            const fresh = await add('MESSAGE:fresh');
+
+            expect(await keys('pending')).toEqual([fresh]);
+            opened.clear();
+            expect(await keys('pending')).toEqual([fresh]);
+            expect(opened).toEqual(new Set([running, fresh]))
+        } finally {
+            fs.readFile = readFile
+        }
+
+        expect((await keys('delivered')).sort()).toEqual([done, waiting].sort());
+    });
+
     test.describe('retention (#1931)', () => {
         const now     = Date.now(),
               expired = new Date(now - RECORD_RETENTION_MS - DAY).toISOString(),
@@ -166,6 +201,15 @@ test.describe('ai/daemons/wake/receiverState', () => {
             }
             expect(await exists(liveness)).toBe(true);
             expect((await fs.stat(state.archiveDir)).mode & 0o777).toBe(0o700);
+        });
+
+        test('retires a record it already holds as finished once the window has passed, and lets go of it', async () => {
+            const key = await acceptDelivered({acceptedAt: recent});
+
+            expect(await state.pruneRecords({now})).toBe(0);
+            expect(await state.pruneRecords({now: now + RECORD_RETENTION_MS})).toBe(1);
+            expect(await exists(state.getRecordPath(key))).toBe(false);
+            expect(state.finished.size).toBe(0);
         });
 
         test('keeps each retired fate in the retired index, never its envelope or route, and never as a record', async () => {
