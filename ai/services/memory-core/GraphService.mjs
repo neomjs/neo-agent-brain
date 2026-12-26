@@ -2169,19 +2169,20 @@ class GraphService extends Base {
      * record proves nothing about its use: many are written edgeless by construction (the decay clock,
      * a KB tenant's manifest, an NL archive, presence), and a defect can strip the edges of any durable
      * one (a message, a session summary, a raw memory).
+     * @param {String[]} [labels=ORPHAN_COLLECTABLE_LABELS]
      * @returns {String[]} Array of node IDs mapping to orphaned vectors.
      */
-    getOrphanedNodes() {
+    getOrphanedNodes(labels = ORPHAN_COLLECTABLE_LABELS) {
         if (!this.db || !this.db.storage || !this.db.storage.db) return [];
 
         return this.db.storage.db.prepare(`
             SELECT n.id
             FROM Nodes n
-            WHERE json_extract(n.data, '$.label') IN (${ORPHAN_COLLECTABLE_LABELS.map(() => '?').join(', ')})
+            WHERE json_extract(n.data, '$.label') IN (${labels.map(() => '?').join(', ')})
               AND json_extract(n.data, '$.properties.payloadHash') IS NULL
               AND NOT EXISTS (SELECT 1 FROM Edges WHERE source = n.id)
               AND NOT EXISTS (SELECT 1 FROM Edges WHERE target = n.id)
-        `).pluck().all(...ORPHAN_COLLECTABLE_LABELS);
+        `).pluck().all(...labels);
     }
 
     /**

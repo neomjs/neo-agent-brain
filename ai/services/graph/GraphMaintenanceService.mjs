@@ -4,6 +4,12 @@ import { Memory_GraphService as GraphService }   from '../../services.mjs';
 import logger                                    from '../../mcp/server/memory-core/logger.mjs';
 
 /**
+ * Labels nothing writes or reads any more. Every run deletes their edgeless nodes, without the opt-in
+ * that protects concepts. A label leaves this list once no deployment can still hold such a node.
+ */
+const RETIRED_LABELS = Object.freeze(['HARNESS_PRESENCE']);
+
+/**
  * @class Neo.ai.daemons.services.GraphMaintenanceService
  * @extends Neo.core.Base
  * @singleton
@@ -23,7 +29,7 @@ class GraphMaintenanceService extends Base {
     }
 
     /**
-     * @summary Executes unanchored-edge pruning and gated orphaned-`CONCEPT` apoptosis.
+     * @summary Executes unanchored-edge pruning, the removal of retired labels and gated orphaned-`CONCEPT` apoptosis.
      *
      * An edge is unanchored only when an endpoint is missing from storage. The node cache is lazy and
      * LRU-bounded, so a node absent from it is usually just not loaded, and severing on that absence
@@ -60,17 +66,21 @@ class GraphMaintenanceService extends Base {
 
         logger.info(`[GraphMaintenanceService] Garbage Collection complete. Severed ${cullCount} unanchored edges.`);
 
+        const retiredCount = GraphService.removeNodes(GraphService.getOrphanedNodes(RETIRED_LABELS));
+
+        logger.info(`[GraphMaintenanceService] Removed ${retiredCount} nodes of retired labels.`);
+
         // Vector Apoptosis: Identify orphans and purge from Hybrid Store only when explicitly opted in.
         logger.info('[GraphMaintenanceService] Initializing Vector Apoptosis (Orphaned Node Cleanup)...');
         const orphaned = GraphService.getOrphanedNodes();
 
         if (orphaned.length === 0) {
-            return {severedEdges: cullCount, orphanedCount: 0, removedNodes: 0, pruned: false};
+            return {severedEdges: cullCount, orphanedCount: 0, removedNodes: retiredCount, pruned: false};
         }
 
         if (!pruneOrphanedConcepts) {
             logger.info(`[GraphMaintenanceService] Apoptosis dry-run census detected ${orphaned.length} orphaned unowned CONCEPT node(s); skipping deletion (pass {pruneOrphanedConcepts: true} to prune).`);
-            return {severedEdges: cullCount, orphanedCount: orphaned.length, removedNodes: 0, pruned: false};
+            return {severedEdges: cullCount, orphanedCount: orphaned.length, removedNodes: retiredCount, pruned: false};
         }
 
         logger.info(`[GraphMaintenanceService] Apoptosis detected ${orphaned.length} orphaned nodes. Commencing eradication...`);
@@ -95,7 +105,7 @@ class GraphMaintenanceService extends Base {
             logger.warn(`[GraphMaintenanceService] Apoptosis soft-failure on Vector purge: ${e.message}`);
         }
 
-        return {severedEdges: cullCount, orphanedCount: orphaned.length, removedNodes: removed.length, pruned: true};
+        return {severedEdges: cullCount, orphanedCount: orphaned.length, removedNodes: retiredCount + removed.length, pruned: true};
     }
 }
 

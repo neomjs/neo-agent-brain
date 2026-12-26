@@ -8,11 +8,10 @@ import {writerStamp}                            from '../../daemons/wake/sunsetR
 /**
  * @summary Graph-backed active-turn presence writer for agent liveness beacons.
  *
- * `HARNESS_PRESENCE` is a wake-routing overlay: it says whether a receiver route appears
- * addressable. This service records a separate `AGENT_TURN_PRESENCE` interval: a trusted harness
- * turn began, may refresh progress, and eventually expires or terminalizes. `who_is_online` reads
- * `add_memory` recency first and a fresh interval as its mid-turn rescue
- * ({@link TurnPresenceService#getFreshTurnPresence}); both reads are roster-scoped.
+ * Records an `AGENT_TURN_PRESENCE` interval for a seat's active turn: a trusted harness turn began,
+ * may refresh progress, and eventually expires or terminalizes. The earlier `HARNESS_PRESENCE`
+ * wake-routing overlay is retired, leaving this service as the live graph presence surface. `who_is_online` reads `add_memory` recency first and a fresh interval as its mid-turn
+ * rescue ({@link TurnPresenceService#getFreshTurnPresence}); both reads are roster-scoped.
  *
  * @class Neo.ai.services.memory-core.TurnPresenceService
  * @extends Neo.core.Base

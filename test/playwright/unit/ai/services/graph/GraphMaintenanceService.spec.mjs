@@ -185,6 +185,22 @@ test.describe('Neo.ai.services.graph.GraphMaintenanceService', () => {
         expect(orphaned, 'a faded, unowned concept is still collectable').toContain('CONCEPT:gc-faded')
     });
 
+    test('nodes of a retired label leave storage in every run, a concept only with the opt-in (#2729)', async () => {
+        GraphService.db.addNode({id: 'HARNESS_PRESENCE:@seat:cached', label: 'HARNESS_PRESENCE', properties: {}});
+        GraphService.db.addNode({id: 'HARNESS_PRESENCE:@seat:stored', label: 'HARNESS_PRESENCE', properties: {}});
+        GraphService.db.addNode({id: 'AGENT_TURN_PRESENCE:live-seat', label: 'AGENT_TURN_PRESENCE', properties: {}});
+        GraphService.db.addNode({id: 'CONCEPT:gc-kept', label: 'CONCEPT', properties: {}});
+        evict('HARNESS_PRESENCE:@seat:stored');
+
+        const summary = await GraphMaintenanceService.runGarbageCollection();
+
+        expect(summary).toEqual({severedEdges: 0, orphanedCount: 1, removedNodes: 2, pruned: false});
+        expect(nodeRow('HARNESS_PRESENCE:@seat:cached')).toBeUndefined();
+        expect(nodeRow('HARNESS_PRESENCE:@seat:stored'), 'the evicted one also left storage').toBeUndefined();
+        expect(nodeRow('AGENT_TURN_PRESENCE:live-seat')).toBeDefined();
+        expect(nodeRow('CONCEPT:gc-kept')).toBeDefined()
+    });
+
     test('default runGarbageCollection runs dry-run census on orphaned CONCEPTs without deleting rows or vectors (#517)', async () => {
         GraphService.db.addNode({id: 'CONCEPT:gc-cached-census', label: 'CONCEPT', properties: {}});
         GraphService.db.addNode({id: 'CONCEPT:gc-stored-census', label: 'CONCEPT', properties: {}});
