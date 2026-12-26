@@ -7108,12 +7108,13 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             };
         };
 
-        // 1. Happy path APPROVE -> merges pinned to HEAD and deletes branch.
+        // 1. Happy path APPROVE with matching head_sha -> merges pinned to HEAD and deletes branch.
         {
             const fx     = makeFixture();
             const result = await PullRequestService.managePrReview({
                 action   : 'create',
                 pr_number: PR_NUM,
+                head_sha : HEAD,
                 state    : 'APPROVED',
                 body     : VALID_REVIEW_BODY
             }, fx.deps);
@@ -7140,12 +7141,70 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             expect(fx.getCounts().branchDeletes).toHaveLength(1);
         }
 
+        // 1b. Push BEFORE manage_pr_review (reviewed head_sha !== live head) -> refuses BEFORE creating review.
+        {
+            const OTHER_HEAD = 'b'.repeat(40);
+            const fx         = makeFixture();
+            const result     = await PullRequestService.managePrReview({
+                action   : 'create',
+                pr_number: PR_NUM,
+                head_sha : OTHER_HEAD,
+                state    : 'APPROVED',
+                body     : VALID_REVIEW_BODY
+            }, fx.deps);
+
+            expect(result.code).toBe('HEAD_SHA_MISMATCH');
+            expect(result.expectedHeadSha).toBe(OTHER_HEAD);
+            expect(result.observedHeadSha).toBe(HEAD);
+            expect(fx.getCounts().reviewWrites).toBe(0);
+            expect(fx.getCounts().mergePuts).toHaveLength(0);
+
+            const badSha = await PullRequestService.managePrReview({
+                action   : 'create',
+                pr_number: PR_NUM,
+                head_sha : 'not-a-sha',
+                state    : 'APPROVED',
+                body     : VALID_REVIEW_BODY
+            }, fx.deps);
+
+            expect(badSha.code).toBe('INVALID_HEAD_SHA');
+            expect(fx.getCounts().reviewWrites).toBe(0);
+        }
+
+        // 1c. APPROVED omitting head_sha -> records approval as today and does NOT merge (points to merge_approved_pull_request).
+        {
+            const fx     = makeFixture();
+            const result = await PullRequestService.managePrReview({
+                action   : 'create',
+                pr_number: PR_NUM,
+                state    : 'APPROVED',
+                body     : VALID_REVIEW_BODY
+            }, fx.deps);
+
+            expect(result.error).toBeUndefined();
+            expect(result.state).toBe('APPROVED');
+            expect(result.autoMerge).toMatchObject({
+                attempted: false,
+                merged   : false,
+                sha      : null,
+                head     : HEAD,
+                attempts : 0,
+                reasons  : [{code: 'APPROVAL_HEAD_SHA_REQUIRED', message: expect.stringContaining('merge_approved_pull_request')}]
+            });
+            expect(result.autoMerge.summary).toContain('merge_approved_pull_request');
+            expect(fx.getCounts().reviewWrites).toBe(1);
+            expect(fx.getCounts().switchReads).toBe(0);
+            expect(fx.getCounts().readinessReads).toBe(0);
+            expect(fx.getCounts().mergePuts).toHaveLength(0);
+        }
+
         // 2. Non-fatal isolation on 409 conflict: review STILL commits 200 with autoMerge receipt.
         {
             const fx     = makeFixture({mergeError: new Error(`GitHub REST request failed: PUT /repos/neomjs/neo/pulls/${PR_NUM}/merge -> 409 Conflict`)});
             const result = await PullRequestService.managePrReview({
                 action   : 'create',
                 pr_number: PR_NUM,
+                head_sha : HEAD,
                 state    : 'APPROVED',
                 body     : VALID_REVIEW_BODY
             }, fx.deps);
@@ -7166,6 +7225,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             const result = await PullRequestService.managePrReview({
                 action   : 'create',
                 pr_number: PR_NUM,
+                head_sha : HEAD,
                 state    : 'APPROVED',
                 body     : VALID_REVIEW_BODY
             }, fx.deps);
@@ -7334,6 +7394,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             const firstApprove = await PullRequestService.managePrReview({
                 action   : 'create',
                 pr_number: PR_NUM,
+                head_sha : HEAD,
                 state    : 'APPROVED',
                 body     : VALID_REVIEW_BODY
             }, fx.deps);
@@ -7355,6 +7416,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             const secondApprove = await PullRequestService.managePrReview({
                 action   : 'create',
                 pr_number: PR_NUM,
+                head_sha : HEAD,
                 state    : 'APPROVED',
                 body     : VALID_REVIEW_BODY
             }, fx.deps);

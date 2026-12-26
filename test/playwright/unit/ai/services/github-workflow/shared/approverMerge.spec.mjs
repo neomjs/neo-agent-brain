@@ -14,12 +14,12 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
         repo = 'neomjs/neo', files = ['src/a.mjs'], changedFiles, onHead = [{login: 'reviewer', family: 'gpt', submittedAt: at('10:00')}],
         approvals = [{oid: HEAD}], comments = [], reviews = [], truncated = '', known = true, ready = true, rest, node = {}, base = 'dev', checks = [{name: 'unit', state: 'success'}], readSnapshot
     } = {}) => {
-        const rows = files.map(file => typeof file === 'string' ? {filename: file, status: 'modified'} : file), paths = [],
-            talk = (name, rows) => rows && {pageInfo: {hasPreviousPage: truncated === name}, nodes: rows.map(row => row && {author: row[0] && {login: row[0]}, bodyHTML: row[1]})},
+        const rows   = files.map(file => typeof file === 'string' ? {filename: file, status: 'modified'} : file), paths = [],
+            talk     = (name, rows) => rows && {pageInfo: {hasPreviousPage: truncated === name}, nodes: rows.map(row => row && {author: row[0] && {login: row[0]}, bodyHTML: row[1]})},
             snapshot = {
                 number       : 7, baseRefName: base, baseRefOid: OLD, headRefOid: HEAD, approvals: {available: known, nodes: approvals}, checks: {nodes: checks},
                 approverFacts: readApproverFacts({
-                    author: {login: 'author'}, bodyHTML: '<p>Resolves #1</p>', changedFiles: changedFiles ?? files.length, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []},
+                    author  : {login: 'author'}, bodyHTML: '<p>Resolves #1</p>', changedFiles: changedFiles ?? files.length, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []},
                     comments: talk('comments', comments), reviews: talk('reviews', reviews), ...node
                 })
             };
@@ -141,15 +141,15 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
     });
 
     test('the files that form this verdict wait for the operator themselves', async () => {
-        const root     = new URL('../../../../../../../', import.meta.url),
-              service  = 'ai/services/github-workflow/PullRequestService.mjs',
-              imports  = file => [...fs.readFileSync(new URL(file, root), 'utf8').matchAll(/^import\s+([^;]*?)\s+from\s+'(\.[^']+)';/gm)]
+        const root    = new URL('../../../../../../../', import.meta.url),
+              service = 'ai/services/github-workflow/PullRequestService.mjs',
+              imports = file => [...fs.readFileSync(new URL(file, root), 'utf8').matchAll(/^import\s+([^;]*?)\s+from\s+'(\.[^']+)';/gm)]
                   .map(([, names, from]) => ({names: names.split(/[\s{},]+/), file: path.posix.join(path.posix.dirname(file), from)}))
                   .filter(({file}) => !/(^|\/)(config|logger)\.mjs$/.test(file)),
               deciders = new Set();
 
         // Where the service takes each part of the answer from, and what those modules take from others in turn.
-        for (const name of ['resolveApproverMerge', 'resolveMergeHold', 'validateMergeReady', 'createTenantFamilyResolver', 'resolveMergeReadinessCrossFamilyVerdict', 'GET_MERGE_READINESS']) {
+        for (const name of ['resolveApproverMerge', 'resolveMergeHold', 'validateMergeReady', 'createTenantFamilyResolver', 'resolveMergeReadinessCrossFamilyVerdict', 'summarizeMergeReadinessChecks', 'GET_MERGE_READINESS']) {
             deciders.add(imports(service).find(({names}) => names.includes(name)).file)
         }
         for (const file of deciders) imports(file).forEach(({file}) => deciders.add(file));

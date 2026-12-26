@@ -64,10 +64,10 @@ import {
     GET_ISSUE_COMPETING_PULL_REQUESTS,
     GET_MERGE_READINESS
 } from './queries/pullRequestQueries.mjs';
-import {readApproverFacts, resolveApproverMerge}             from './shared/approverMerge.mjs';
-import {executeApproverMerge, parsePullRequestBranchContext} from './shared/approverMergeExecution.mjs';
-import {applyCommentSelector, hasCommentSelector}            from './shared/commentSelector.mjs';
-import {projectConversationTrust}                            from './shared/conversationTrust.mjs';
+import {readApproverFacts, resolveApproverMerge}                                          from './shared/approverMerge.mjs';
+import {buildHeadShaRequiredReceipt, executeApproverMerge, parsePullRequestBranchContext} from './shared/approverMergeExecution.mjs';
+import {applyCommentSelector, hasCommentSelector}                                         from './shared/commentSelector.mjs';
+import {projectConversationTrust}                                                         from './shared/conversationTrust.mjs';
 import {
     classifyEmittedContext,
     compareRequiredAndEmittedContexts,
@@ -2949,6 +2949,7 @@ class PullRequestService extends Base {
         acknowledgedRequestChanges,
         action,
         pr_number,
+        head_sha,
         state,
         body,
         review_id,
@@ -2975,7 +2976,11 @@ class PullRequestService extends Base {
         if (bodyFailure) return bodyFailure;
 
         if (action === 'create') {
-            const event = SUBMISSION_EVENT_OF_STATE[state],
+            if (head_sha !== undefined && (typeof head_sha !== 'string' || !/^[0-9a-f]{40}$/i.test(head_sha))) {
+                return badRequest("Invalid argument: 'head_sha' must be a 40-character hexadecimal commit SHA.", 'INVALID_HEAD_SHA');
+            }
+            const expectedReviewedHead = typeof head_sha === 'string' ? head_sha.toLowerCase() : null;
+            const event                = SUBMISSION_EVENT_OF_STATE[state],
                   createPreflightFailure =
                       typeof pr_number !== 'number'
                           ? badRequest("Missing required argument for 'create': 'pr_number' (number).", 'MISSING_ARGUMENTS')
@@ -3002,6 +3007,15 @@ class PullRequestService extends Base {
                 });
                 const pullRequestId = pullRequest?.id;
                 if (!pullRequestId) return notFound(`Pull request #${pr_number} not found or returned no id.`, 'PR_NOT_FOUND');
+
+                if (expectedReviewedHead && pullRequest.headRefOid?.toLowerCase() !== expectedReviewedHead) {
+                    return failEnvelope(
+                        'HEAD_SHA_MISMATCH',
+                        'Pull Request Head Moved',
+                        `PR #${pr_number} live head is '${pullRequest.headRefOid ?? 'unknown'}', not reviewed head_sha '${expectedReviewedHead}'; no review was created and no merge was attempted. Re-read the new commit before submitting.`,
+                        {expectedHeadSha: expectedReviewedHead, observedHeadSha: pullRequest.headRefOid ?? null}
+                    );
+                }
 
                 const viewer = normalizeFamilyActor(idData?.viewer);
                 if (!isBoundUserViewer(viewer)) {
@@ -3121,14 +3135,23 @@ class PullRequestService extends Base {
                         mode           : 'approval',
                         pr_number,
                         target,
-                        expectedHeadOid: pullRequest.headRefOid,
+                        expectedHeadOid: expectedReviewedHead ?? pullRequest.headRefOid,
                         readRaw        : () => operation.rest('GET', `/repos/${target.fullName}/pulls/${pr_number}`),
                         waitFn         : dependencies.waitFn ?? waitForReviewAdmissionMergeability,
                         attempts       : dependencies.mergeabilityAttempts ?? REVIEW_ADMISSION_MERGEABILITY_ATTEMPTS
                     });
                     if (admission.failure) return admission.failure;
 
-                    verifiedCommitOid = admission.headSha;
+                    if (expectedReviewedHead && admission.headSha?.toLowerCase() !== expectedReviewedHead) {
+                        return failEnvelope(
+                            'HEAD_SHA_MISMATCH',
+                            'Pull Request Head Moved',
+                            `PR #${pr_number} live head moved to '${admission.headSha ?? 'unknown'}' before review submission (reviewed head_sha was '${expectedReviewedHead}'); no review was created and no merge was attempted.`,
+                            {expectedHeadSha: expectedReviewedHead, observedHeadSha: admission.headSha ?? null}
+                        );
+                    }
+
+                    verifiedCommitOid = expectedReviewedHead ?? admission.headSha;
                     branchContext     = admission.branchContext;
                 }
 
@@ -3139,34 +3162,36 @@ class PullRequestService extends Base {
                 if (!review) return graphqlError('addPullRequestReview returned no pullRequestReview node.');
 
                 const autoMerge = event === 'APPROVE'
-                    ? await executeApproverMerge({
-                        mode           : 'approval',
-                        owner          : target.owner,
-                        repo           : target.repo,
-                        prNumber       : pr_number,
-                        verifiedCommitOid,
-                        viewer,
-                        submittedReview: review,
-                        branchContext,
-                        readReadiness  : () => buildMergeReadinessProjection({
-                            prNumber        : pr_number,
-                            identityAssertion,
-                            owner           : target.owner,
-                            repo            : target.repo,
-                            query           : operation.query,
-                            rest            : operation.rest,
-                            source          : operation.source,
-                            readFamilySource: dependencies.readFamilySource,
-                            requireIdentity,
-                            ...(dependencies.now ? {now: dependencies.now} : {})
-                        }),
-                        rest           : operation.rest,
-                        ...(dependencies.isEnabled ? {isEnabled: dependencies.isEnabled} : {}),
-                        ...(dependencies.readRemoteSwitch ? {readRemoteSwitch: dependencies.readRemoteSwitch} : {}),
-                        ...(dependencies.approverMergeWaitFn || dependencies.waitFn
-                            ? {waitFn: dependencies.approverMergeWaitFn ?? dependencies.waitFn}
-                            : {})
-                    })
+                    ? (expectedReviewedHead
+                        ? await executeApproverMerge({
+                            mode           : 'approval',
+                            owner          : target.owner,
+                            repo           : target.repo,
+                            prNumber       : pr_number,
+                            verifiedCommitOid,
+                            viewer,
+                            submittedReview: review,
+                            branchContext,
+                            readReadiness  : () => buildMergeReadinessProjection({
+                                prNumber        : pr_number,
+                                identityAssertion,
+                                owner           : target.owner,
+                                repo            : target.repo,
+                                query           : operation.query,
+                                rest            : operation.rest,
+                                source          : operation.source,
+                                readFamilySource: dependencies.readFamilySource,
+                                requireIdentity,
+                                ...(dependencies.now ? {now: dependencies.now} : {})
+                            }),
+                            rest           : operation.rest,
+                            ...(dependencies.isEnabled ? {isEnabled: dependencies.isEnabled} : {}),
+                            ...(dependencies.readRemoteSwitch ? {readRemoteSwitch: dependencies.readRemoteSwitch} : {}),
+                            ...(dependencies.approverMergeWaitFn || dependencies.waitFn
+                                ? {waitFn: dependencies.approverMergeWaitFn ?? dependencies.waitFn}
+                                : {})
+                        })
+                        : buildHeadShaRequiredReceipt({prNumber: pr_number, head: verifiedCommitOid}))
                     : null;
 
                 const machineOwnedTail = getReviewBudgetAuditSnapshot(submissionBody).tail;

@@ -64,23 +64,28 @@ test.describe('ai/services/github-workflow/shared/approverMergeExecution (#2784)
         };
     };
 
-    /** @summary Builds a mock REST dispatcher handling the live remote switch, merge PUT, and branch DELETE. */
+    /** @summary Builds a mock REST dispatcher handling the live remote switch, PR reconcile GET, merge PUT, and branch DELETE. */
     const makeRest = ({
         switchHandler = () => ({name: APPROVER_MERGE_SWITCH_VARIABLE, value: 'on'}),
+        prHandler     = () => ({merged: false, merge_commit_sha: null, merged_by: null, head: {sha: HEAD}}),
         mergeHandler  = () => ({merged: true, sha: MERGE_SHA}),
         deleteHandler = () => null
     } = {}) => {
         const calls = [];
 
-        const rest = async (method, requestPath, body = null) => {
-            calls.push({method, path: requestPath, body});
+        const rest = async (method, requestPath, body = null, options = undefined) => {
+            calls.push({method, path: requestPath, body, ...(options !== undefined ? {options} : {})});
 
             if (method === 'GET' && requestPath === APPROVER_MERGE_SWITCH_PATH) {
                 return switchHandler(calls.filter(item => item.path === APPROVER_MERGE_SWITCH_PATH).length);
             }
 
+            if (method === 'GET' && requestPath === `/repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}`) {
+                return prHandler(requestPath);
+            }
+
             if (method === 'PUT' && requestPath.endsWith('/merge')) {
-                return mergeHandler(body, requestPath);
+                return mergeHandler(body, requestPath, options);
             }
 
             if (method === 'DELETE' && requestPath.includes('/git/refs/heads/')) {
@@ -141,9 +146,10 @@ test.describe('ai/services/github-workflow/shared/approverMergeExecution (#2784)
 
             expect(switchReads).toHaveLength(2);
             expect(mergeCalls).toEqual([{
-                method: 'PUT',
-                path  : `/repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}/merge`,
-                body  : {sha: HEAD, merge_method: 'squash'}
+                method : 'PUT',
+                path   : `/repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}/merge`,
+                body   : {sha: HEAD, merge_method: 'squash'},
+                options: {retry: false}
             }]);
             expect(deleteCalls).toEqual([{
                 method: 'DELETE',
@@ -973,6 +979,7 @@ test.describe('ai/services/github-workflow/shared/approverMergeExecution (#2784)
             ['422 already gone', {headRefName: 'feat/a', isCrossRepository: false, deleteBranchOnMerge: false}, () => { throw new Error('HTTP 422'); }, true, 1],
             ['500 non-fatal', {headRefName: 'feat/a', isCrossRepository: false, deleteBranchOnMerge: false}, () => { throw new Error('HTTP 500'); }, false, 1],
             ['fork PR', {headRefName: 'feat/a', isCrossRepository: true, deleteBranchOnMerge: false}, () => { throw new Error('must not delete fork'); }, null, 0],
+            ['isCrossRepository null', {headRefName: 'feat/unknown-repo', isCrossRepository: null, deleteBranchOnMerge: false}, () => { throw new Error('must not delete when cross-repo is unknown'); }, null, 0],
             ['head equals base', {headRefName: 'dev', isCrossRepository: false, deleteBranchOnMerge: false}, () => { throw new Error('must not delete base'); }, null, 0]
         ];
 
@@ -1284,5 +1291,223 @@ test.describe('ai/services/github-workflow/shared/approverMergeExecution (#2784)
         expect(loser.attempted).toBe(true);
         expect(loser.reasons.map(r => r.code)).toEqual(['MERGE_NOT_ALLOWED']);
         expect(loser.summary).toContain('HTTP 405');
+    });
+
+    test('a merge whose answer got lost (502 or network reset) is reported as merged, and is sent once with real GraphqlService.rest', async () => {
+        const {default: GraphqlService} = await import('../../../../../../../ai/services/github-workflow/GraphqlService.mjs'),
+              json                      = (status, body) => new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json'}}),
+              before                    = globalThis.fetch,
+              beforeToken               = GraphqlService.authTokenOverride;
+
+        GraphqlService.authTokenOverride = 'test-token-ra2';
+
+        // 1. 502 after GitHub actually merged: sent ONCE, reconciled as merged, never says "left open".
+        {
+            let merged = false, sent = 0;
+
+            globalThis.fetch = async (url, {method}) => {
+                if (String(url).includes('/actions/variables/')) return json(200, {value: 'on'});
+                if (method === 'GET') return json(200, {merged, merge_commit_sha: MERGE_SHA, head: {sha: HEAD}});
+                sent++;
+                if (merged) return json(405, {message: 'Pull Request is not mergeable'});
+                merged = true;
+                return json(502, {message: 'Server Error'});
+            };
+
+            try {
+                const receipt = await executeApproverMerge({
+                    mode             : 'approval',
+                    owner            : OWNER,
+                    repo             : REPO,
+                    prNumber         : PR_NUMBER,
+                    verifiedCommitOid: HEAD,
+                    viewer           : VIEWER,
+                    readReadiness    : async () => readyObservation(),
+                    rest             : GraphqlService.rest.bind(GraphqlService),
+                    isEnabled        : () => true
+                });
+
+                expect(sent).toBe(1);
+                expect(receipt).toMatchObject({attempted: true, merged: true, sha: MERGE_SHA, reasons: []});
+                expect(receipt.summary).not.toContain('left open');
+            } finally {
+                globalThis.fetch = before;
+            }
+        }
+
+        // 2. Network reset after GitHub actually merged: sent ONCE, reconciled as merged.
+        {
+            let merged = false, sent = 0;
+
+            globalThis.fetch = async (url, {method}) => {
+                if (String(url).includes('/actions/variables/')) return json(200, {value: 'on'});
+                if (method === 'GET') return json(200, {merged, merge_commit_sha: MERGE_SHA, merged_by: {login: VIEWER.login}, head: {sha: HEAD}});
+                sent++;
+                merged = true;
+                throw new Error('fetch failed: socket hang up');
+            };
+
+            try {
+                const receipt = await executeApproverMerge({
+                    mode             : 'approval',
+                    owner            : OWNER,
+                    repo             : REPO,
+                    prNumber         : PR_NUMBER,
+                    verifiedCommitOid: HEAD,
+                    viewer           : VIEWER,
+                    readReadiness    : async () => readyObservation(),
+                    rest             : GraphqlService.rest.bind(GraphqlService),
+                    isEnabled        : () => true
+                });
+
+                expect(sent).toBe(1);
+                expect(receipt).toMatchObject({attempted: true, merged: true, sha: MERGE_SHA, mergedBy: VIEWER.login, reasons: []});
+                expect(receipt.summary).not.toContain('left open');
+            } finally {
+                globalThis.fetch                 = before;
+                GraphqlService.authTokenOverride = beforeToken;
+            }
+        }
+    });
+
+    test('already-merged PR (in readiness or merged concurrently by another actor on PUT 405) is never reported as open', async () => {
+        // 1. Already MERGED observed in readiness (0 PUT calls, reconciled commit + mergedBy).
+        {
+            const {rest, calls} = makeRest({
+                prHandler: () => ({merged: true, merge_commit_sha: MERGE_SHA, merged_by: {login: 'neo-opus-ada'}, head: {sha: HEAD}})
+            });
+
+            const receipt = await executeApproverMerge({
+                mode             : 'approval',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : VIEWER,
+                submittedReview  : {submittedAt: AT_10},
+                readReadiness    : async () => readyObservation({
+                    verdict      : 'not-merge-ready',
+                    state        : 'MERGED',
+                    mergedAt     : AT_10_05,
+                    blockers     : [{code: 'STRICT_MERGE_READINESS', message: "state is 'MERGED', not OPEN"}],
+                    approverMerge: {allowed: false, head: HEAD, review: null, reasons: [{code: 'NOT_READY', message: 'not ready'}]}
+                }),
+                rest,
+                isEnabled        : () => true
+            });
+
+            expect(receipt).toMatchObject({
+                attempted    : false,
+                merged       : true,
+                sha          : MERGE_SHA,
+                mergedBy     : 'neo-opus-ada',
+                branchDeleted: null,
+                reasons      : []
+            });
+            expect(receipt.summary).toContain('already merged');
+            expect(receipt.summary).toContain(MERGE_SHA.slice(0, 12));
+            expect(receipt.summary).toContain('@neo-opus-ada');
+            expect(receipt.summary).not.toContain('left open');
+            expect(calls.filter(c => c.method === 'PUT')).toHaveLength(0);
+        }
+
+        // 2. Concurrent merge by another actor between readiness and PUT /merge -> 405 reconciled truthfully.
+        {
+            const {rest, calls} = makeRest({
+                mergeHandler: () => { throw httpError(405, 'Pull Request is not mergeable'); },
+                prHandler   : () => ({merged: true, merge_commit_sha: MERGE_SHA, merged_by: {login: 'neo-opus-ada'}, head: {sha: HEAD}})
+            });
+
+            const receipt = await executeApproverMerge({
+                mode             : 'approval',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : VIEWER,
+                submittedReview  : {submittedAt: AT_10},
+                branchContext    : {headRefName: 'feat/concurrent', isCrossRepository: false, deleteBranchOnMerge: false},
+                readReadiness    : async () => readyObservation(),
+                rest,
+                isEnabled        : () => true
+            });
+
+            expect(receipt).toMatchObject({
+                attempted    : true,
+                merged       : true,
+                sha          : MERGE_SHA,
+                mergedBy     : 'neo-opus-ada',
+                branchDeleted: null,
+                reasons      : []
+            });
+            expect(receipt.summary).toContain('already merged');
+            expect(receipt.summary).toContain('@neo-opus-ada');
+            expect(receipt.summary).not.toContain('left open');
+            expect(calls.filter(c => c.method === 'DELETE')).toHaveLength(0);
+        }
+    });
+
+    test('passesStrictPostReadGate refuses re-check when standing approval commit or readiness head differs from pinned head_sha', async () => {
+        const cases = [
+            [
+                'approval stands on OTHER while re-check names HEAD',
+                readyObservation({
+                    head         : HEAD,
+                    approverMerge: {
+                        allowed: true,
+                        head   : HEAD,
+                        review : {login: VIEWER.login, family: 'gpt', submittedAt: AT_10, commit: OTHER},
+                        reasons: []
+                    }
+                }),
+                'APPROVAL_NOT_ON_HEAD'
+            ],
+            [
+                'approverMerge.head is OTHER while re-check names HEAD',
+                readyObservation({
+                    head         : HEAD,
+                    approverMerge: {
+                        allowed: true,
+                        head   : OTHER,
+                        review : {login: VIEWER.login, family: 'gpt', submittedAt: AT_10, commit: HEAD},
+                        reasons: []
+                    }
+                }),
+                'HEAD_CHANGED_AFTER_APPROVAL'
+            ],
+            [
+                'readiness.head is OTHER while re-check names HEAD',
+                readyObservation({
+                    head         : OTHER,
+                    approverMerge: {
+                        allowed: true,
+                        head   : HEAD,
+                        review : {login: VIEWER.login, family: 'gpt', submittedAt: AT_10, commit: HEAD},
+                        reasons: []
+                    }
+                }),
+                'HEAD_CHANGED_AFTER_APPROVAL'
+            ]
+        ];
+
+        for (const [label, obs, expectedCode] of cases) {
+            const {rest, calls} = makeRest();
+            const receipt       = await executeApproverMerge({
+                mode             : 'recheck',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : VIEWER,
+                readReadiness    : async () => obs,
+                rest,
+                isEnabled        : () => true
+            });
+
+            expect(receipt.merged, label).toBe(false);
+            expect(receipt.attempted, label).toBe(false);
+            expect(receipt.reasons.map(r => r.code), label).toEqual([expectedCode]);
+            expect(calls.filter(c => c.method === 'PUT'), label).toHaveLength(0);
+        }
     });
 });

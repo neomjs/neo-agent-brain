@@ -1140,11 +1140,9 @@ paths:
       x-annotations:
         readOnlyHint: false
       description: |
-        Create or update a formal PR review using `.agents/skills/pr-review/SKILL.md` templates (`create`: `pr_number`, `state`, `body`; `update`: `review_id`, `body`).
+        Create or update a PR review (`create`: `pr_number`, `state`, `body`, optional `head_sha`; `update`: `review_id`, `body`). Submitting `APPROVED` with `head_sha` may squash-merge immediately (`autoMerge`, gated by `NEO_APPROVER_MERGE_ENABLED=on` and `NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED`); omitting `head_sha` records approval without merging (`APPROVAL_HEAD_SHA_REQUIRED` -> `merge_approved_pull_request`), while a moved head refuses before review creation (`HEAD_SHA_MISMATCH`).
 
-        Enforces host-file disposition and verifies `escalated: #N @maintainer` architecture-debt routes in one bounded read (`ARCHITECTURE_DEBT_UNROUTED` / `ARCHITECTURE_DEBT_UNVERIFIED`).
-
-        APPROVED requires `acknowledgedRequestChanges` for live current-head RCs, polls live REST mergeability (`PR_MERGE_CONFLICT` / `PR_MERGEABILITY_UNAVAILABLE`), binds `commitOID`, and non-fatally runs commit-pinned approver auto-merge (`autoMerge`, gated by `NEO_APPROVER_MERGE_ENABLED=on` and `NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED`). REQUEST_CHANGES is budgeted (two submitted RCs max on post-cutover PRs unless `reviewBudgetOverrideReason` is set); CREATE must not supply `[review-budget-managed]` / `[review-budget-override]` markers or reserved audit fields (rejects them before GitHub access).
+        Enforces `.agents/skills/pr-review/SKILL.md` templates, host-file disposition, and `escalated: #N @maintainer` debt routes (`ARCHITECTURE_DEBT_UNROUTED` / `ARCHITECTURE_DEBT_UNVERIFIED`). APPROVED checks `acknowledgedRequestChanges` and mergeability (`PR_MERGE_CONFLICT` / `PR_MERGEABILITY_UNAVAILABLE`). REQUEST_CHANGES allows two submitted RCs max unless `reviewBudgetOverrideReason` is set; CREATE forbids `[review-budget-managed]` / `[review-budget-override]` markers and rejects them before GitHub access.
       tags: [Pull Requests]
       parameters:
         - name: pr_number
@@ -1174,6 +1172,11 @@ paths:
                   type: integer
                   description: The pull request number (required for `create`).
                   example: 11273
+                head_sha:
+                  type: string
+                  pattern: '^[0-9a-fA-F]{40}$'
+                  description: Exact 40-character hex commit SHA the reviewer read (optional on `create`; required to trigger `APPROVED` auto-merge — refuses with `HEAD_SHA_MISMATCH` before writing if the live head moved, and omitting it on `APPROVED` records the approval without merging).
+                  example: "0123456789abcdef0123456789abcdef01234567"
                 state:
                   type: string
                   enum: [APPROVED, REQUEST_CHANGES, COMMENT]
@@ -2716,6 +2719,10 @@ components:
             - type: boolean
             - type: string
               enum: [repo-managed]
+        mergedBy:
+          type: string
+          nullable: true
+          description: Login of the actor who merged the PR when reconciled from live GitHub state (null on direct merge or unmerged receipts).
         review:
           $ref: '#/components/schemas/ApproverMergeReview'
         stopObserved:
@@ -2759,6 +2766,10 @@ components:
             - type: boolean
             - type: string
               enum: [repo-managed]
+        mergedBy:
+          type: string
+          nullable: true
+          description: Login of the actor who merged the PR when reconciled from live GitHub state (null on direct merge or unmerged receipts).
         review:
           $ref: '#/components/schemas/ApproverMergeReview'
         stopObserved:

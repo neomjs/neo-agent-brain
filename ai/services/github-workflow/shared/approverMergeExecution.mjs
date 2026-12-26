@@ -374,8 +374,17 @@ function expandReadinessReasons(readiness) {
  * @returns {String}
  * @private
  */
-function buildSummary({mode, prNumber, merged, sha, head, branchDeleted, reasons}) {
+function buildSummary({mode, prNumber, merged, alreadyMerged = false, mergedBy = null, sha, head, branchDeleted, reasons}) {
     if (merged) {
+        const shaNote = sha ? ` at ${sha.slice(0, 12)}` : '';
+
+        if (alreadyMerged) {
+            const prefix = mode === 'recheck' ? 'Re-check observed' : 'Approval recorded;';
+            const byNote = mergedBy ? ` by @${mergedBy}` : '';
+
+            return `${prefix} PR #${prNumber} is already merged${shaNote}${byNote}.`;
+        }
+
         const prefix     = mode === 'recheck' ? 'Re-check passed' : 'Approval recorded',
               branchNote = branchDeleted === 'repo-managed'
                   ? '; branch deletion is repo-managed'
@@ -385,12 +394,15 @@ function buildSummary({mode, prNumber, merged, sha, head, branchDeleted, reasons
                           ? '; head branch deletion failed (non-fatal)'
                           : '';
 
-        return `${prefix} and PR #${prNumber} squash-merged at ${sha.slice(0, 12)} (head ${(head || '').slice(0, 12)})${branchNote}.`;
+        return `${prefix} and PR #${prNumber} squash-merged${shaNote} (head ${(head || '').slice(0, 12)})${branchNote}.`;
     }
 
     const prefix = mode === 'recheck' ? 'Re-check stopped; PR left open.' : 'Approval recorded; PR left open.',
           codes  = new Set(reasons.map(item => item.code)),
           detail = (() => {
+              if (codes.has('APPROVAL_HEAD_SHA_REQUIRED')) {
+                  return `manage_pr_review omitted head_sha, so auto-merge did not run; verify commit ${(head || '').slice(0, 12) || 'head'} and run merge_approved_pull_request to merge.`;
+              }
               if (codes.has('APPROVER_MERGE_DISABLED')) {
                   return 'Per-seat approver auto-merge is disabled; the operator can re-enable NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED or merge manually.';
               }
@@ -486,6 +498,8 @@ function buildReceipt({
     readiness = null,
     attempted = false,
     merged = false,
+    alreadyMerged = false,
+    mergedBy = null,
     sha = null,
     head = null,
     branchDeleted = null,
@@ -502,6 +516,7 @@ function buildReceipt({
         sha,
         head         : resolvedHead,
         branchDeleted,
+        mergedBy     : mergedBy ?? null,
         review       : resolvedReview ? {...resolvedReview} : null,
         stopObserved : resolveStopObserved(readiness),
         checksVerdict: readiness?.checksVerdict ?? null,
@@ -511,12 +526,79 @@ function buildReceipt({
             mode,
             prNumber,
             merged,
+            alreadyMerged,
+            mergedBy: mergedBy ?? null,
             sha,
-            head   : resolvedHead,
+            head    : resolvedHead,
             branchDeleted,
-            reasons: dedupedReasons
+            reasons : dedupedReasons
         })
     };
+}
+
+/**
+ * @summary Builds the non-merge receipt returned when `manage_pr_review` (`APPROVED`) omits
+ * `head_sha`, recording the approval without running auto-merge and pointing to `merge_approved_pull_request`.
+ * @param {Object} options
+ * @param {Number} options.prNumber Pull request number.
+ * @param {String|null} options.head Live commit SHA captured on the submitted approval.
+ * @returns {Object} Canonical approver-merge receipt.
+ */
+export function buildHeadShaRequiredReceipt({prNumber, head = null}) {
+    return buildReceipt({
+        mode    : 'approval',
+        prNumber,
+        head,
+        attempts: 0,
+        reasons : [{
+            code   : 'APPROVAL_HEAD_SHA_REQUIRED',
+            message: 'manage_pr_review APPROVED omitted head_sha, so auto-merge did not run. Pass head_sha matching the reviewed commit, or run merge_approved_pull_request({pr_number, head_sha}) after verifying the approved head.'
+        }]
+    });
+}
+
+/**
+ * @summary Detects whether a live readiness observation already reports the pull request as merged.
+ * @param {Object|null|undefined} readiness
+ * @returns {Boolean}
+ * @private
+ */
+function isReadinessAlreadyMerged(readiness) {
+    if (!readiness) return false;
+    if (readiness.state === 'MERGED' || readiness.mergedAt != null) return true;
+
+    return Array.isArray(readiness.blockers) &&
+        readiness.blockers.some(item => String(item?.message || '').includes("state is 'MERGED'"));
+}
+
+/**
+ * @summary Reads the live pull request once via REST to reconcile whether GitHub actually merged it
+ * (e.g. after a lost 502/network answer on `PUT /merge` or a concurrent merge by another actor).
+ * @param {Object} options
+ * @param {String} options.owner
+ * @param {String} options.repo
+ * @param {Number} options.prNumber
+ * @param {Function} options.rest
+ * @returns {Promise<{merged: Boolean, sha: String|null, headSha: String|null, mergedBy: String|null}|null>}
+ * @private
+ */
+async function reconcileLivePullRequestMergeState({owner, repo, prNumber, rest}) {
+    if (typeof rest !== 'function') return null;
+
+    try {
+        const pr = await rest('GET', `/repos/${owner}/${repo}/pulls/${prNumber}`);
+
+        if (!pr || typeof pr !== 'object') return null;
+
+        return {
+            merged  : pr.merged === true,
+            sha     : typeof pr.merge_commit_sha === 'string' && pr.merge_commit_sha.length > 0 ? pr.merge_commit_sha : null,
+            headSha : typeof pr.head?.sha === 'string' && pr.head.sha.length > 0 ? pr.head.sha : null,
+            mergedBy: typeof pr.merged_by?.login === 'string' && pr.merged_by.login.trim().length > 0 ? pr.merged_by.login.trim() : null
+        };
+    } catch {
+        return null;
+    }
 }
 
 /**
@@ -943,6 +1025,25 @@ export async function executeApproverMerge({
         });
 
         if (!lastClass.retry) {
+            if (isReadinessAlreadyMerged(readiness)) {
+                const live = await reconcileLivePullRequestMergeState({owner, repo, prNumber, rest: resolvedRest});
+
+                return buildReceipt({
+                    mode         : resolvedMode,
+                    prNumber,
+                    readiness,
+                    attempted    : false,
+                    merged       : true,
+                    alreadyMerged: true,
+                    mergedBy     : live?.mergedBy ?? null,
+                    sha          : live?.sha ?? null,
+                    head         : live?.headSha ?? readiness?.head ?? verifiedCommitOid ?? null,
+                    branchDeleted: null,
+                    attempts,
+                    reasons      : []
+                });
+            }
+
             return buildReceipt({
                 mode   : resolvedMode,
                 prNumber,
@@ -1015,29 +1116,65 @@ export async function executeApproverMerge({
         });
     }
 
-    // Commit-pinned REST squash merge.
-    let mergeResponse;
+    // Commit-pinned REST squash merge — sent exactly once (`retry: false`) so a lost 502/network
+    // answer never fires a second delayed merge after switch/stop checks or turns a succeeded merge
+    // into a false HTTP 405 refusal. Anything short of a clear `{merged: true, sha}` reads the live
+    // PR once to report the real outcome truthfully.
+    let mergeResponse = null,
+        mergeError    = null;
 
     try {
         mergeResponse = await resolvedRest('PUT', `/repos/${owner}/${repo}/pulls/${prNumber}/merge`, {
             sha         : readiness.approverMerge.head,
             merge_method: 'squash'
-        });
+        }, {retry: false});
     } catch (error) {
-        return buildReceipt({
-            mode     : resolvedMode,
-            prNumber,
-            readiness,
-            attempted: true,
-            merged   : false,
-            sha      : null,
-            head     : readiness.head,
-            attempts,
-            reasons  : [mapMergeErrorReason(error)]
-        });
+        mergeError = error;
     }
 
-    if (mergeResponse?.merged !== true || typeof mergeResponse?.sha !== 'string' || mergeResponse.sha.length === 0) {
+    const clearMergeSuccess = !mergeError &&
+        mergeResponse?.merged === true &&
+        typeof mergeResponse?.sha === 'string' &&
+        mergeResponse.sha.length > 0;
+
+    if (!clearMergeSuccess) {
+        const live = await reconcileLivePullRequestMergeState({owner, repo, prNumber, rest: resolvedRest});
+
+        if (live?.merged === true) {
+            const mergedByOther = Boolean(live.mergedBy && live.mergedBy.toLowerCase() !== viewerLoginLower),
+                  branchDeleted = mergedByOther
+                      ? null
+                      : await deleteMergedHeadBranch({
+                          owner,
+                          repo,
+                          baseRefName  : readiness.base ?? null,
+                          branchContext: resolvedBranchContext,
+                          rest         : resolvedRest
+                      });
+
+            return buildReceipt({
+                mode         : resolvedMode,
+                prNumber,
+                readiness,
+                attempted    : true,
+                merged       : true,
+                alreadyMerged: mergedByOther,
+                mergedBy     : live.mergedBy,
+                sha          : live.sha,
+                head         : live.headSha ?? readiness.head,
+                branchDeleted,
+                attempts,
+                reasons      : []
+            });
+        }
+
+        const failureReason = mergeError
+            ? mapMergeErrorReason(mergeError)
+            : {
+                code   : 'MERGE_RESPONSE_UNVERIFIABLE',
+                message: 'GitHub PUT /merge did not return both `merged: true` and a non-empty merge commit `sha`.'
+            };
+
         return buildReceipt({
             mode     : resolvedMode,
             prNumber,
@@ -1047,10 +1184,7 @@ export async function executeApproverMerge({
             sha      : null,
             head     : readiness.head,
             attempts,
-            reasons  : [{
-                code   : 'MERGE_RESPONSE_UNVERIFIABLE',
-                message: 'GitHub PUT /merge did not return both `merged: true` and a non-empty merge commit `sha`.'
-            }]
+            reasons  : [failureReason]
         });
     }
 
