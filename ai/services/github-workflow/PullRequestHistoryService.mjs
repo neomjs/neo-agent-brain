@@ -21,18 +21,73 @@ const SEARCH_PAGE_SIZE  = 100,
       MODEL_BATCH_CHARS = 60_000,
       // JSON control-character escaping can expand one input character to six output characters. Keeping raw
       // fragments at 8k leaves deterministic headroom beneath the 60k prompt batch even for worst-case bodies.
-      MODEL_RECORD_BODY_CHARS   = 8_000,
-      MAX_REDUCTION_ROUNDS      = 5,
-      MAX_SEARCH_SPLIT_DEPTH    = 30,
-      MAX_OBSERVATIONS          = 16,
+      MODEL_RECORD_BODY_CHARS       = 8_000,
+      MAX_REDUCTION_ROUNDS          = 5,
+      MAX_SEARCH_SPLIT_DEPTH        = 30,
+      MAX_OBSERVATIONS              = 16,
       MAX_OBSERVATION_SUMMARY_CHARS = 500,
-      MAX_SYNTHESIS_SECTIONS    = 8,
-      MAX_SECTION_SOURCE_IDS    = 16,
-      MAX_SYNTHESIS_WORDS       = 500,
-      MAX_SYNTHESIS_CHARS       = 8_000,
-      OBSERVATION_CATEGORIES    = new Set(['theme', 'decision', 'friction', 'outcome', 'notable_event']),
-      RESOLUTION_FILTERS        = new Set(['merged', 'closed_unmerged', 'all_resolved']),
-      DURATION_PRESETS          = new Set(['daily', '3-day', 'weekly', 'monthly', 'quarterly']);
+      MAX_SYNTHESIS_SECTIONS        = 8,
+      MAX_SECTION_SOURCE_IDS        = 16,
+      MAX_SYNTHESIS_WORDS           = 500,
+      MAX_SYNTHESIS_CHARS           = 8_000,
+      OBSERVATION_CATEGORY_BUCKETS  = {
+          theme        : 'themes',
+          decision     : 'decisions',
+          friction     : 'friction',
+          outcome      : 'outcomes',
+          notable_event: 'notableEvents'
+      },
+      CHILD_CITATION_SPECS          = [
+          {kind: 'comment',        field: 'commentId',       bucket: 'comments'},
+          {kind: 'review',         field: 'reviewId',        bucket: 'reviews'},
+          {kind: 'review_comment', field: 'reviewCommentId', bucket: 'reviewComments'}
+      ],
+      CORPUS_INCOMPLETE_KEYS        = ['missingRoots', 'missingIds', 'corruptIds', 'projectionDriftIds', 'legacyUnknownIds'],
+      RESOLUTION_FILTERS            = new Set(['merged', 'closed_unmerged', 'all_resolved']),
+      DURATION_PRESETS              = new Set(['daily', '3-day', 'weekly', 'monthly', 'quarterly']);
+
+/**
+ * @summary Throws a service-prefixed error.
+ * @param {String} message
+ */
+function failHistory(message) {
+    throw new Error(`PullRequestHistoryService: ${message}`)
+}
+
+/**
+ * @summary Asserts an invariant and throws a service-prefixed error when violated.
+ * @param {*} condition
+ * @param {String} message
+ */
+function assertHistory(condition, message) {
+    if (!condition) failHistory(message)
+}
+
+/**
+ * @summary Extracts the author login string or `null` from a conversation node.
+ * @param {Object} node
+ * @returns {String|null}
+ */
+function authorLogin(node) {
+    return node?.author?.login || null
+}
+
+/**
+ * @summary Creates a zeroed GitHub search-slice telemetry record.
+ * @returns {{queries: Number, pages: Number, splitCount: Number, maxSliceIssueCount: Number}}
+ */
+function createSearchStats() {
+    return {queries: 0, pages: 0, splitCount: 0, maxSliceIssueCount: 0}
+}
+
+/**
+ * @summary Extracts the revision timestamp tuple used to detect PR mutation across census reads.
+ * @param {Object} pullRequest
+ * @returns {Array<String|null>}
+ */
+function prRevisionTuple(pullRequest) {
+    return [pullRequest.updatedAt || null, pullRequest.closedAt || null, pullRequest.mergedAt || null]
+}
 
 /**
  * @summary Produces a stable SHA-256 digest for content-sensitive source revisions.
@@ -85,25 +140,26 @@ function buildResolvedSearchQuery({owner, repo, start, end}) {
 }
 
 /**
- * @summary Appends one validated search page while rejecting hidden nulls and duplicate PR identities.
- * @param {Object[]} target
- * @param {Set<Number>} numbers
- * @param {Object[]} nodes
+ * @summary Appends one validated page of unique nodes while rejecting missing or duplicate identities.
+ * @param {Object} options
+ * @param {Object[]} options.target
+ * @param {Set} options.seen
+ * @param {Object[]} options.nodes
+ * @param {Function} options.getKey Returns the unique key, or `null` when the node is invalid.
+ * @param {String} options.pageError
+ * @param {String} options.invalidError
+ * @param {Function} options.duplicateError
  */
-function appendSearchNodes(target, numbers, nodes) {
-    if (!Array.isArray(nodes)) {
-        throw new Error('PullRequestHistoryService: GitHub search page has no nodes array')
-    }
+function appendUniqueNodes({target, seen, nodes, getKey, pageError, invalidError, duplicateError}) {
+    assertHistory(Array.isArray(nodes), pageError);
 
     for (const node of nodes) {
-        if (!node || !Number.isInteger(node.number)) {
-            throw new Error('PullRequestHistoryService: GitHub search returned a null or invalid pull-request node')
-        }
-        if (numbers.has(node.number)) {
-            throw new Error(`PullRequestHistoryService: GitHub search repeated PR #${node.number} within one slice`)
-        }
+        const key = getKey(node);
 
-        numbers.add(node.number);
+        assertHistory(key !== null, invalidError);
+        if (seen.has(key)) failHistory(duplicateError(key));
+
+        seen.add(key);
         target.push(node)
     }
 }
@@ -122,25 +178,18 @@ async function readSearchSlice({
 }) {
     stats.queries++;
 
-    const variables = {
-              query     : buildResolvedSearchQuery({owner, repo, start, end}),
-              limit     : SEARCH_PAGE_SIZE,
-              cursor    : null,
-              childLimit: CHILD_PAGE_SIZE
-          },
+    const variables = {query: buildResolvedSearchQuery({owner, repo, start, end}), limit: SEARCH_PAGE_SIZE, cursor: null, childLimit: CHILD_PAGE_SIZE},
           firstData = await query(document, variables),
           first     = firstData?.search;
 
-    if (!first || !Number.isInteger(first.issueCount) || first.issueCount < 0 || !first.pageInfo || !Array.isArray(first.nodes)) {
-        throw new Error('PullRequestHistoryService: GitHub search returned an invalid census page')
-    }
+    assertHistory(first && Number.isInteger(first.issueCount) && first.issueCount >= 0 && first.pageInfo && Array.isArray(first.nodes),
+        'GitHub search returned an invalid census page');
 
     stats.maxSliceIssueCount = Math.max(stats.maxSliceIssueCount, first.issueCount);
 
     if (first.issueCount >= SEARCH_RESULT_CAP) {
-        if (depth >= MAX_SEARCH_SPLIT_DEPTH || end - start <= 1) {
-            throw new Error(`PullRequestHistoryService: resolved-PR census remains above GitHub's 1,000-result cap at ${start}..${end}`)
-        }
+        assertHistory(depth < MAX_SEARCH_SPLIT_DEPTH && end - start > 1,
+            `resolved-PR census remains above GitHub's 1,000-result cap at ${start}..${end}`);
 
         const midpoint = Math.floor(start + (end - start) / 2);
         stats.splitCount++;
@@ -154,17 +203,24 @@ async function readSearchSlice({
     }
 
     const nodes   = [],
-          numbers = new Set();
+          numbers = new Set(),
+          append  = pageNodes => appendUniqueNodes({
+              target        : nodes,
+              seen          : numbers,
+              nodes         : pageNodes,
+              getKey        : node => (node && Number.isInteger(node.number) ? node.number : null),
+              pageError     : 'GitHub search page has no nodes array',
+              invalidError  : 'GitHub search returned a null or invalid pull-request node',
+              duplicateError: number => `GitHub search repeated PR #${number} within one slice`
+          });
 
-    appendSearchNodes(nodes, numbers, first.nodes);
+    append(first.nodes);
 
     let pageInfo = first.pageInfo;
     stats.pages++;
 
     while (pageInfo.hasNextPage) {
-        if (!pageInfo.endCursor) {
-            throw new Error('PullRequestHistoryService: GitHub search pagination hasNextPage without endCursor')
-        }
+        assertHistory(pageInfo.endCursor, 'GitHub search pagination hasNextPage without endCursor');
 
         variables.cursor = pageInfo.endCursor;
         stats.queries++;
@@ -172,22 +228,17 @@ async function readSearchSlice({
         const data = await query(document, variables),
               page = data?.search;
 
-        if (!page || !page.pageInfo || !Array.isArray(page.nodes) || page.issueCount !== first.issueCount) {
-            throw new Error('PullRequestHistoryService: GitHub search returned an invalid continuation page')
-        }
+        assertHistory(page && page.pageInfo && Array.isArray(page.nodes) && page.issueCount === first.issueCount,
+            'GitHub search returned an invalid continuation page');
+        assertHistory(!page.pageInfo.hasNextPage || page.pageInfo.endCursor !== pageInfo.endCursor,
+            'GitHub search cursor made no progress');
 
-        if (page.pageInfo.hasNextPage && page.pageInfo.endCursor === pageInfo.endCursor) {
-            throw new Error('PullRequestHistoryService: GitHub search cursor made no progress')
-        }
-
-        appendSearchNodes(nodes, numbers, page.nodes);
+        append(page.nodes);
         pageInfo = page.pageInfo;
         stats.pages++
     }
 
-    if (nodes.length !== first.issueCount) {
-        throw new Error(`PullRequestHistoryService: GitHub search exhausted at ${nodes.length}/${first.issueCount} results`)
-    }
+    assertHistory(nodes.length === first.issueCount, `GitHub search exhausted at ${nodes.length}/${first.issueCount} results`);
 
     return nodes
 }
@@ -203,77 +254,43 @@ async function readSearchSlice({
  * @returns {Promise<{pullRequests: Object[], evidence: Object}>}
  */
 export async function fetchResolvedPullRequestsForHistory({window, resolution, query, owner, repo}) {
-    const stats             = {queries: 0, pages: 0, splitCount: 0, maxSliceIssueCount: 0},
-          verificationStats = {queries: 0, pages: 0, splitCount: 0, maxSliceIssueCount: 0},
-          raw               = await readSearchSlice({
-              query,
-              owner,
-              repo,
-              start: window.windowStart,
-              end  : window.windowEnd,
-              stats
-          }),
-          verificationRaw = await readSearchSlice({
-              query,
-              document: FETCH_RESOLVED_PULL_REQUEST_CENSUS_REVISION,
-              owner,
-              repo,
-              start   : window.windowStart,
-              end     : window.windowEnd,
-              stats   : verificationStats
-          });
-
-    const canonicalize = items => {
+    const baseSlice         = {query, owner, repo, start: window.windowStart, end: window.windowEnd},
+          stats             = createSearchStats(),
+          verificationStats = createSearchStats(),
+          raw               = await readSearchSlice({...baseSlice, stats}),
+          verificationRaw   = await readSearchSlice({...baseSlice, document: FETCH_RESOLVED_PULL_REQUEST_CENSUS_REVISION, stats: verificationStats}),
+          canonicalize      = items => {
               const result = new Map();
 
               for (const pullRequest of items) {
-                  const prior         = result.get(pullRequest.number),
-                        priorRevision = prior && JSON.stringify([
-                            prior.updatedAt, prior.closedAt, prior.mergedAt
-                        ]),
-                        nextRevision = JSON.stringify([
-                            pullRequest.updatedAt, pullRequest.closedAt, pullRequest.mergedAt
-                        ]);
+                  const prior = result.get(pullRequest.number);
 
-                  if (prior && priorRevision !== nextRevision) {
-                      throw new Error(`PullRequestHistoryService: PR #${pullRequest.number} changed across overlapping census slices`)
-                  }
-
+                  assertHistory(!prior || JSON.stringify(prRevisionTuple(prior)) === JSON.stringify(prRevisionTuple(pullRequest)),
+                      `PR #${pullRequest.number} changed across overlapping census slices`);
                   result.set(pullRequest.number, pullRequest)
               }
 
               return result
           },
-          byNumber = canonicalize(raw),
-          verificationByNumber = canonicalize(verificationRaw);
+          byNumber             = canonicalize(raw),
+          verificationByNumber = canonicalize(verificationRaw),
+          revisionKey          = items => JSON.stringify([...items]
+              .map(pullRequest => [pullRequest.number, ...prRevisionTuple(pullRequest)])
+              .sort((left, right) => left[0] - right[0]));
 
-    const revisionKey = items => JSON.stringify([...items]
-        .map(pullRequest => [
-            pullRequest.number,
-            pullRequest.updatedAt || null,
-            pullRequest.closedAt || null,
-            pullRequest.mergedAt || null
-        ])
-        .sort((left, right) => left[0] - right[0]));
-
-    if (revisionKey(byNumber.values()) !== revisionKey(verificationByNumber.values())) {
-        throw new Error('PullRequestHistoryService: resolved-PR census mutated during its verification pass')
-    }
+    assertHistory(revisionKey(byNumber.values()) === revisionKey(verificationByNumber.values()),
+        'resolved-PR census mutated during its verification pass');
 
     const pullRequests = [...byNumber.values()]
         .filter(pullRequest => {
             const event = getResolutionEvent(pullRequest);
 
-            return event &&
-                matchesResolution(event.resolution, resolution) &&
-                event.resolvedAtMs >= window.windowStart &&
-                event.resolvedAtMs < window.windowEnd
+            return event && matchesResolution(event.resolution, resolution) &&
+                event.resolvedAtMs >= window.windowStart && event.resolvedAtMs < window.windowEnd
         })
-        .sort((left, right) => {
-            const byTime = getResolutionEvent(left).resolvedAtMs - getResolutionEvent(right).resolvedAtMs;
-
-            return byTime || left.number - right.number
-        });
+        .sort((left, right) => (
+            getResolutionEvent(left).resolvedAtMs - getResolutionEvent(right).resolvedAtMs || left.number - right.number
+        ));
 
     return {
         pullRequests,
@@ -290,122 +307,86 @@ export async function fetchResolvedPullRequestsForHistory({window, resolution, q
 }
 
 /**
- * @summary Appends one GraphQL child page while rejecting missing or duplicate stable IDs.
- * @param {Object[]} target
- * @param {Set<String>} ids
- * @param {Object[]} nodes
- * @param {String} kind
- */
-function appendGraphqlChildren(target, ids, nodes, kind) {
-    if (!Array.isArray(nodes)) {
-        throw new Error(`PullRequestHistoryService: ${kind} page has no nodes array`)
-    }
-
-    for (const node of nodes) {
-        if (!node?.id) throw new Error(`PullRequestHistoryService: ${kind} child is missing its stable id`);
-        if (ids.has(node.id)) throw new Error(`PullRequestHistoryService: duplicate ${kind} id ${node.id}`);
-
-        ids.add(node.id);
-        target.push(node)
-    }
-}
-
-/**
  * @summary Exhausts the issue-comment and pull-request-review GraphQL connections for one PR.
  * @param {Object} options
  * @returns {Promise<Object>}
  */
 export async function exhaustGraphqlConversation({
-    pullRequest, query, owner, repo,
-    childrenQuery = FETCH_PULL_REQUEST_HISTORY_CHILDREN
+    pullRequest, query, owner, repo, childrenQuery = FETCH_PULL_REQUEST_HISTORY_CHILDREN
 }) {
-    const comments       = [],
-          reviews        = [],
-          commentIds     = new Set(),
-          reviewIds      = new Set(),
-          initialComment = pullRequest.comments,
-          initialReview  = pullRequest.reviews;
+    const streams = [{prop: 'comments', kind: 'comment'}, {prop: 'reviews', kind: 'review'}].map(({prop, kind}) => {
+              const initial = pullRequest[prop];
 
-    if (!Number.isFinite(initialComment?.totalCount) || !initialComment?.pageInfo ||
-        !Number.isFinite(initialReview?.totalCount) || !initialReview?.pageInfo) {
-        throw new Error(`PullRequestHistoryService: PR #${pullRequest.number} has unproven child totals`)
-    }
+              assertHistory(Number.isFinite(initial?.totalCount) && initial?.pageInfo,
+                  `PR #${pullRequest.number} has unproven child totals`);
 
-    appendGraphqlChildren(comments, commentIds, initialComment.nodes, 'comment');
-    appendGraphqlChildren(reviews, reviewIds, initialReview.nodes, 'review');
+              return {
+                  prop, kind, initial, expected: initial.totalCount, nodes: [], ids: new Set(),
+                  done: !initial.pageInfo.hasNextPage, cursor: initial.pageInfo.endCursor
+              }
+          }),
+          appendStream = (stream, nodes) => appendUniqueNodes({
+              target        : stream.nodes,
+              seen          : stream.ids,
+              nodes,
+              getKey        : node => (node?.id ? node.id : null),
+              pageError     : `${stream.kind} page has no nodes array`,
+              invalidError  : `${stream.kind} child is missing its stable id`,
+              duplicateError: id => `duplicate ${stream.kind} id ${id}`
+          }),
+          [comments, reviews] = streams;
 
-    let commentsDone   = !initialComment.pageInfo.hasNextPage,
-        reviewsDone    = !initialReview.pageInfo.hasNextPage,
-        commentsCursor = initialComment.pageInfo.endCursor,
-        reviewsCursor  = initialReview.pageInfo.endCursor,
-        pageQueries    = 0;
+    streams.forEach(stream => appendStream(stream, stream.initial.nodes));
 
-    while (!commentsDone || !reviewsDone) {
-        if (!commentsDone && !commentsCursor || !reviewsDone && !reviewsCursor) {
-            throw new Error(`PullRequestHistoryService: PR #${pullRequest.number} child pagination has no progress cursor`)
-        }
+    let pageQueries = 0;
+
+    while (streams.some(stream => !stream.done)) {
+        assertHistory(streams.every(stream => stream.done || stream.cursor),
+            `PR #${pullRequest.number} child pagination has no progress cursor`);
 
         const data = await query(childrenQuery, {
-                  owner,
-                  repo,
-                  prNumber  : pullRequest.number,
-                  childLimit: CHILD_PAGE_SIZE,
-                  commentsCursor,
-                  reviewsCursor
+                  owner, repo, prNumber: pullRequest.number, childLimit: CHILD_PAGE_SIZE,
+                  commentsCursor: comments.cursor, reviewsCursor: reviews.cursor
               }),
               current = data?.repository?.pullRequest;
 
         pageQueries++;
+        assertHistory(current && current.updatedAt === pullRequest.updatedAt,
+            `PR #${pullRequest.number} mutated while its conversation was paginated`);
 
-        if (!current || current.updatedAt !== pullRequest.updatedAt) {
-            throw new Error(`PullRequestHistoryService: PR #${pullRequest.number} mutated while its conversation was paginated`)
-        }
+        for (const stream of streams) {
+            if (stream.done) continue;
 
-        if (!commentsDone) {
-            const previous = commentsCursor;
-            appendGraphqlChildren(comments, commentIds, current.comments?.nodes, 'comment');
-            commentsDone   = !current.comments?.pageInfo?.hasNextPage;
-            commentsCursor = current.comments?.pageInfo?.endCursor;
+            const previous = stream.cursor,
+                  page     = current[stream.prop];
 
-            if (!commentsDone && (!commentsCursor || commentsCursor === previous)) {
-                throw new Error(`PullRequestHistoryService: PR #${pullRequest.number} comment cursor made no progress`)
-            }
-        }
-
-        if (!reviewsDone) {
-            const previous = reviewsCursor;
-            appendGraphqlChildren(reviews, reviewIds, current.reviews?.nodes, 'review');
-            reviewsDone   = !current.reviews?.pageInfo?.hasNextPage;
-            reviewsCursor = current.reviews?.pageInfo?.endCursor;
-
-            if (!reviewsDone && (!reviewsCursor || reviewsCursor === previous)) {
-                throw new Error(`PullRequestHistoryService: PR #${pullRequest.number} review cursor made no progress`)
-            }
+            appendStream(stream, page?.nodes);
+            stream.done   = !page?.pageInfo?.hasNextPage;
+            stream.cursor = page?.pageInfo?.endCursor;
+            assertHistory(stream.done || (stream.cursor && stream.cursor !== previous),
+                `PR #${pullRequest.number} ${stream.kind} cursor made no progress`)
         }
     }
 
-    if (comments.length !== initialComment.totalCount || reviews.length !== initialReview.totalCount) {
-        throw new Error(
-            `PullRequestHistoryService: PR #${pullRequest.number} child exhaustion mismatch ` +
-            `(comments ${comments.length}/${initialComment.totalCount}, reviews ${reviews.length}/${initialReview.totalCount})`
-        )
-    }
+    assertHistory(streams.every(stream => stream.nodes.length === stream.expected),
+        `PR #${pullRequest.number} child exhaustion mismatch ` +
+        `(comments ${comments.nodes.length}/${comments.expected}, reviews ${reviews.nodes.length}/${reviews.expected})`);
 
     return {
-        comments,
-        reviews,
+        comments: comments.nodes,
+        reviews : reviews.nodes,
         evidence: {
-            comments: {expected: initialComment.totalCount, fetched: comments.length, exhausted: true},
-            reviews : {expected: initialReview.totalCount, fetched: reviews.length, exhausted: true},
+            ...Object.fromEntries(streams.map(s => [s.prop, {expected: s.expected, fetched: s.nodes.length, exhausted: true}])),
             pageQueries
         }
     }
 }
 
 /**
- * @summary Reads one complete, explicitly ordered pass of GitHub's inline review-comment collection.
- * @param {Object} options
- * @returns {Promise<{reviewComments: Object[], pageQueries: Number}>}
+ * @summary Projects one raw REST inline review comment into the canonical history/reconciliation shape.
+ * @param {Object} comment
+ * @param {Boolean} includeActorMetadata
+ * @returns {Object}
  */
 function projectReviewComment(comment, includeActorMetadata) {
     return {
@@ -426,43 +407,53 @@ function projectReviewComment(comment, includeActorMetadata) {
 }
 
 /**
- * @summary Reads one complete, explicitly ordered pass of one PR's inline review comments.
+ * @summary Reads one complete, explicitly ordered pass of a GitHub REST inline review-comment endpoint.
  * @param {Object} options
- * @returns {Promise<{reviewComments: Object[], pageQueries: Number}>}
+ * @param {Function} options.rest
+ * @param {String} options.endpoint
+ * @param {String} options.pageError
+ * @param {Function} options.project
+ * @returns {Promise<{items: Object[], pageQueries: Number}>}
  */
-async function readReviewCommentPass({pullRequest, rest, owner, repo, includeActorMetadata}) {
-    const reviewComments = [],
-          ids            = new Set();
+async function readRestReviewCommentPass({rest, endpoint, pageError, project}) {
+    const items = [],
+          ids   = new Set();
     let page = 1;
 
     for (;;) {
-        const raw = await rest(
-            'GET',
-            `/repos/${owner}/${repo}/pulls/${pullRequest.number}/comments` +
-            `?per_page=${REST_PAGE_SIZE}&page=${page}&sort=created&direction=asc`
-        );
+        const raw = await rest('GET', `${endpoint}?per_page=${REST_PAGE_SIZE}&page=${page}&sort=created&direction=asc`);
 
-        if (!Array.isArray(raw)) {
-            throw new Error(`PullRequestHistoryService: PR #${pullRequest.number} review-comment page is not an array`)
-        }
+        assertHistory(Array.isArray(raw), pageError);
 
         for (const comment of raw) {
-            if (!Number.isInteger(comment?.id)) {
-                throw new Error(`PullRequestHistoryService: PR #${pullRequest.number} review comment is missing its numeric id`)
-            }
-            if (ids.has(comment.id)) {
-                throw new Error(`PullRequestHistoryService: duplicate review-comment id ${comment.id}`)
-            }
+            const projected = project(comment);
 
+            if (ids.has(comment.id)) failHistory(`duplicate review-comment id ${comment.id}`);
             ids.add(comment.id);
-            reviewComments.push(projectReviewComment(comment, includeActorMetadata))
+            items.push(projected)
         }
 
         if (raw.length < REST_PAGE_SIZE) break;
         page++
     }
 
-    return {reviewComments, pageQueries: page}
+    return {items, pageQueries: page}
+}
+
+/**
+ * @summary Builds the two-pass REST exhaustion evidence payload shared by PR and repository readers.
+ * @param {{items: Object[], pageQueries: Number}} first
+ * @param {{items: Object[], pageQueries: Number}} verification
+ * @returns {Object}
+ */
+function buildVerifiedRestEvidence(first, verification) {
+    return {
+        fetched         : first.items.length,
+        exhausted       : true,
+        pageQueries     : first.pageQueries + verification.pageQueries,
+        snapshotVerified: true,
+        validationPasses: 2
+    }
 }
 
 /**
@@ -475,116 +466,67 @@ async function readReviewCommentPass({pullRequest, rest, owner, repo, includeAct
  * reconciliation without changing the resolved-history projection or its revision digest.
  * @returns {Promise<{reviewComments: Object[], evidence: Object}>}
  */
-export async function exhaustReviewComments({
-    pullRequest, rest, owner, repo, includeActorMetadata = false
-}) {
-    const options      = {pullRequest, rest, owner, repo, includeActorMetadata},
-          first        = await readReviewCommentPass(options),
-          verification = await readReviewCommentPass(options);
+export async function exhaustReviewComments({pullRequest, rest, owner, repo, includeActorMetadata = false}) {
+    const passOptions = {
+              rest,
+              endpoint : `/repos/${owner}/${repo}/pulls/${pullRequest.number}/comments`,
+              pageError: `PR #${pullRequest.number} review-comment page is not an array`,
+              project  : comment => {
+                  assertHistory(Number.isInteger(comment?.id), `PR #${pullRequest.number} review comment is missing its numeric id`);
+                  return projectReviewComment(comment, includeActorMetadata)
+              }
+          },
+          first        = await readRestReviewCommentPass(passOptions),
+          verification = await readRestReviewCommentPass(passOptions);
 
-    if (JSON.stringify(first.reviewComments) !== JSON.stringify(verification.reviewComments)) {
-        throw new Error(`PullRequestHistoryService: PR #${pullRequest.number} review comments mutated during verification`)
-    }
+    assertHistory(JSON.stringify(first.items) === JSON.stringify(verification.items),
+        `PR #${pullRequest.number} review comments mutated during verification`);
 
-    return {
-        reviewComments: first.reviewComments,
-        evidence      : {
-            fetched         : first.reviewComments.length,
-            exhausted       : true,
-            pageQueries     : first.pageQueries + verification.pageQueries,
-            snapshotVerified: true,
-            validationPasses: 2
-        }
-    }
-}
-
-/**
- * @summary Reads one repository-wide pass of inline review comments. GitHub's repository endpoint
- * avoids a guaranteed two-REST-requests-per-PR floor while retaining stable ordering, duplicate-id
- * rejection, and the PR-number correlation needed to restore independent child families.
- * @param {Object} options
- * @returns {Promise<{entries: Object[], pageQueries: Number}>}
- */
-async function readRepositoryReviewCommentPass({rest, owner, repo, includeActorMetadata}) {
-    const entries = [],
-          ids     = new Set();
-
-    let page = 1;
-
-    for (;;) {
-        const raw = await rest(
-            'GET',
-            `/repos/${owner}/${repo}/pulls/comments` +
-            `?per_page=${REST_PAGE_SIZE}&page=${page}&sort=created&direction=asc`
-        );
-
-        if (!Array.isArray(raw)) {
-            throw new Error('PullRequestHistoryService: repository review-comment page is not an array')
-        }
-
-        for (const comment of raw) {
-            const match = typeof comment?.pull_request_url === 'string'
-                ? comment.pull_request_url.match(/\/pulls\/(\d+)$/)
-                : null;
-
-            if (!Number.isInteger(comment?.id) || !match) {
-                throw new Error('PullRequestHistoryService: repository review comment is missing its stable id or PR correlation')
-            }
-            if (ids.has(comment.id)) {
-                throw new Error(`PullRequestHistoryService: duplicate review-comment id ${comment.id}`)
-            }
-
-            ids.add(comment.id);
-            entries.push({
-                pullRequestNumber: Number(match[1]),
-                comment          : projectReviewComment(comment, includeActorMetadata)
-            })
-        }
-
-        if (raw.length < REST_PAGE_SIZE) break;
-        page++
-    }
-
-    return {entries, pageQueries: page}
+    return {reviewComments: first.items, evidence: buildVerifiedRestEvidence(first, verification)}
 }
 
 /**
  * @summary Exhausts and independently revalidates the repository-wide inline review-comment
  * collection, then groups the verified snapshot by PR number. This is the reconciliation path:
- * its request count scales with comment pages, not repository PR count.
+ * GitHub's repository endpoint avoids a guaranteed two-REST-requests-per-PR floor so request count
+ * scales with comment pages rather than repository PR count, while retaining stable ordering,
+ * duplicate-id rejection, and the PR-number correlation needed to restore independent child families.
  * @param {Object} options
  * @param {Boolean} [options.includeActorMetadata=false]
  * @returns {Promise<{reviewCommentsByPullRequestNumber: Map<Number,Object[]>, failuresByPullRequestNumber: Map<Number,String>, evidence: Object}>}
  */
-export async function exhaustRepositoryReviewComments({
-    rest, owner, repo, includeActorMetadata = false
-}) {
-    const options      = {rest, owner, repo, includeActorMetadata},
-          first        = await readRepositoryReviewCommentPass(options),
-          verification = await readRepositoryReviewCommentPass(options);
+export async function exhaustRepositoryReviewComments({rest, owner, repo, includeActorMetadata = false}) {
+    const passOptions = {
+              rest,
+              endpoint : `/repos/${owner}/${repo}/pulls/comments`,
+              pageError: 'repository review-comment page is not an array',
+              project  : comment => {
+                  const match = typeof comment?.pull_request_url === 'string'
+                      ? comment.pull_request_url.match(/\/pulls\/(\d+)$/) : null;
 
-    const group = entries => {
+                  assertHistory(Number.isInteger(comment?.id) && match,
+                      'repository review comment is missing its stable id or PR correlation');
+                  return {pullRequestNumber: Number(match[1]), comment: projectReviewComment(comment, includeActorMetadata)}
+              }
+          },
+          first        = await readRestReviewCommentPass(passOptions),
+          verification = await readRestReviewCommentPass(passOptions),
+          group        = entries => {
               const groups = new Map();
 
               for (const {pullRequestNumber, comment} of entries) {
-                  if (!groups.has(pullRequestNumber)) {
-                      groups.set(pullRequestNumber, [])
-                  }
-
+                  if (!groups.has(pullRequestNumber)) groups.set(pullRequestNumber, []);
                   groups.get(pullRequestNumber).push(comment)
               }
 
               return groups
           },
-          firstGroups                       = group(first.entries),
-          verificationGroups                = group(verification.entries),
+          firstGroups                       = group(first.items),
+          verificationGroups                = group(verification.items),
           reviewCommentsByPullRequestNumber = new Map(),
-          failuresByPullRequestNumber       = new Map(),
-          pullRequestNumbers                = new Set([
-              ...firstGroups.keys(), ...verificationGroups.keys()
-          ]);
+          failuresByPullRequestNumber       = new Map();
 
-    for (const pullRequestNumber of pullRequestNumbers) {
+    for (const pullRequestNumber of new Set([...firstGroups.keys(), ...verificationGroups.keys()])) {
         const firstComments        = firstGroups.get(pullRequestNumber) ?? [],
               verificationComments = verificationGroups.get(pullRequestNumber) ?? [];
 
@@ -601,13 +543,7 @@ export async function exhaustRepositoryReviewComments({
     return {
         reviewCommentsByPullRequestNumber,
         failuresByPullRequestNumber,
-        evidence: {
-            fetched         : first.entries.length,
-            exhausted       : true,
-            pageQueries     : first.pageQueries + verification.pageQueries,
-            snapshotVerified: true,
-            validationPasses: 2
-        }
+        evidence: buildVerifiedRestEvidence(first, verification)
     }
 }
 
@@ -622,34 +558,25 @@ async function buildPullRequestSource({pullRequest, query, rest, owner, repo, pr
               exhaustReviewComments({pullRequest, rest, owner, repo})
           ]),
           finalSnapshot = await query(FETCH_PULL_REQUEST_HISTORY_CHILDREN, {
-              owner,
-              repo,
-              prNumber      : pullRequest.number,
-              childLimit    : 1,
-              commentsCursor: null,
-              reviewsCursor : null
+              owner, repo, prNumber: pullRequest.number, childLimit: 1, commentsCursor: null, reviewsCursor: null
           }),
           finalUpdatedAt = finalSnapshot?.repository?.pullRequest?.updatedAt,
-          projectedRoot = projectConversationTrust({
-              ...pullRequest,
-              comments: {...pullRequest.comments, nodes: graphqlChildren.comments}
+          projectedRoot  = projectConversationTrust({
+              ...pullRequest, comments: {...pullRequest.comments, nodes: graphqlChildren.comments}
           }, {productNameDenylist, trustByLogin}),
-          summary = projectedRoot.contentTrust,
-          reviews = graphqlChildren.reviews.map(review => projectAuthoredNodeTrust(review, {
-              summary, productNameDenylist, trustByLogin, path: `review:${review.id}`
+          summary      = projectedRoot.contentTrust,
+          projectTrust = (items, prefix) => items.map(item => projectAuthoredNodeTrust(item, {
+              summary, productNameDenylist, trustByLogin, path: `${prefix}:${item.id}`
           }).node),
-          reviewComments = reviewCommentResult.reviewComments.map(comment => projectAuthoredNodeTrust(comment, {
-              summary, productNameDenylist, trustByLogin, path: `review-comment:${comment.id}`
-          }).node),
-          event = getResolutionEvent(pullRequest),
+          event        = getResolutionEvent(pullRequest),
           conversation = {
-              title       : projectedRoot.title || '',
-              body        : projectedRoot.body || '',
-              author      : projectedRoot.author || null,
-              comments    : projectedRoot.comments.nodes,
-              reviews,
-              reviewComments,
-              contentTrust: summary
+              title         : projectedRoot.title || '',
+              body          : projectedRoot.body || '',
+              author        : projectedRoot.author || null,
+              comments      : projectedRoot.comments.nodes,
+              reviews       : projectTrust(graphqlChildren.reviews, 'review'),
+              reviewComments: projectTrust(reviewCommentResult.reviewComments, 'review-comment'),
+              contentTrust  : summary
           },
           revision = sha256(JSON.stringify({
               number    : pullRequest.number,
@@ -659,32 +586,24 @@ async function buildPullRequestSource({pullRequest, query, rest, owner, repo, pr
               conversation
           }));
 
-    if (!finalUpdatedAt || finalUpdatedAt !== pullRequest.updatedAt) {
-        throw new Error(`PullRequestHistoryService: PR #${pullRequest.number} mutated while its live conversation snapshot was assembled`)
-    }
+    assertHistory(finalUpdatedAt && finalUpdatedAt === pullRequest.updatedAt,
+        `PR #${pullRequest.number} mutated while its live conversation snapshot was assembled`);
 
     return {
-        id         : `pull:${pullRequest.number}`,
-        type       : 'pull_request',
-        ref        : pullRequest.url,
-        number     : pullRequest.number,
-        title      : pullRequest.title || '',
-        url        : pullRequest.url,
-        resolution : event.resolution,
-        resolvedAt : event.resolvedAt,
-        updatedAt  : pullRequest.updatedAt,
+        id           : `pull:${pullRequest.number}`,
+        type         : 'pull_request',
+        ref          : pullRequest.url,
+        number       : pullRequest.number,
+        title        : pullRequest.title || '',
+        url          : pullRequest.url,
+        resolution   : event.resolution,
+        resolvedAt   : event.resolvedAt,
+        updatedAt    : pullRequest.updatedAt,
         revision,
-        manifestKey: revision,
-        drillDown  : {
-            operation: 'get_conversation',
-            arguments: {pr_number: pullRequest.number, repo: `${owner}/${repo}`}
-        },
+        manifestKey  : revision,
+        drillDown    : {operation: 'get_conversation', arguments: {pr_number: pullRequest.number, repo: `${owner}/${repo}`}},
         conversation,
-        childEvidence: {
-            ...graphqlChildren.evidence,
-            reviewComments  : reviewCommentResult.evidence,
-            snapshotVerified: true
-        }
+        childEvidence: {...graphqlChildren.evidence, reviewComments: reviewCommentResult.evidence, snapshotVerified: true}
     }
 }
 
@@ -699,10 +618,7 @@ async function collectCorpusPaths({root, location, byNumber, stats}) {
     try {
         entries = await fs.readdir(root, {withFileTypes: true})
     } catch (error) {
-        if (error?.code === 'ENOENT') {
-            stats.missingRoots.push(root);
-            return
-        }
+        if (error?.code === 'ENOENT') { stats.missingRoots.push(root); return }
         throw error
     }
 
@@ -728,6 +644,32 @@ async function collectCorpusPaths({root, location, byNumber, stats}) {
 }
 
 /**
+ * @summary Creates the baseline local-corpus audit statistics record.
+ * @param {Object} [overrides]
+ * @returns {Object}
+ */
+function createEmptyCorpusStats(overrides = {}) {
+    return {
+        indexBypassed     : true,
+        scannedFiles      : 0,
+        activeFiles       : 0,
+        archivedFiles     : 0,
+        missingRoots      : [],
+        selectedPresent   : 0,
+        selectedActive    : 0,
+        selectedArchived  : 0,
+        missingIds        : [],
+        corruptIds        : [],
+        duplicateIds      : [],
+        divergentIds      : [],
+        projectionDriftIds: [],
+        legacyUnknownIds  : [],
+        canonicalSource   : 'live-github',
+        ...overrides
+    }
+}
+
+/**
  * @summary Audits selected live sources against the active + archived local PR corpus.
  *
  * `_index.json` is deliberately bypassed: it is a regeneratable projection and can carry stale archive paths.
@@ -738,23 +680,7 @@ async function collectCorpusPaths({root, location, byNumber, stats}) {
  */
 export async function scanPullRequestCorpus({pullsDir, archiveRoot, sources}) {
     const byNumber = new Map(),
-          stats    = {
-              indexBypassed     : true,
-              scannedFiles      : 0,
-              activeFiles       : 0,
-              archivedFiles     : 0,
-              missingRoots      : [],
-              selectedPresent   : 0,
-              selectedActive    : 0,
-              selectedArchived  : 0,
-              missingIds        : [],
-              corruptIds        : [],
-              duplicateIds      : [],
-              divergentIds      : [],
-              projectionDriftIds: [],
-              legacyUnknownIds  : [],
-              canonicalSource   : 'live-github'
-          };
+          stats    = createEmptyCorpusStats();
 
     await Promise.all([
         collectCorpusPaths({root: pullsDir, location: 'active', byNumber, stats}),
@@ -806,12 +732,8 @@ export async function scanPullRequestCorpus({pullsDir, archiveRoot, sources}) {
         if (drift) stats.projectionDriftIds.push(source.id)
     }
 
-    stats.legacyUnknownIds = [...new Set(stats.legacyUnknownIds)];
-    stats.complete = stats.missingRoots.length === 0 &&
-        stats.missingIds.length === 0 &&
-        stats.corruptIds.length === 0 &&
-        stats.projectionDriftIds.length === 0 &&
-        stats.legacyUnknownIds.length === 0;
+    stats.legacyUnknownIds                = [...new Set(stats.legacyUnknownIds)];
+    stats.complete                        = CORPUS_INCOMPLETE_KEYS.every(key => stats[key].length === 0);
     stats.canonicalizedDivergenceFromLive = stats.divergentIds.length > 0;
 
     return stats
@@ -824,12 +746,9 @@ export async function scanPullRequestCorpus({pullsDir, archiveRoot, sources}) {
  * @returns {Error} `code: 'unknown-origin'`, `origin` echoed.
  */
 function createUnknownOriginError(origin, reason) {
-    const error = new Error(`PullRequestHistoryService: unknown-origin "${origin}" — ${reason}`);
-
-    error.code   = 'unknown-origin';
-    error.origin = origin;
-
-    return error
+    return Object.assign(new Error(`PullRequestHistoryService: unknown-origin "${origin}" — ${reason}`), {
+        code: 'unknown-origin', origin
+    })
 }
 
 /**
@@ -857,41 +776,27 @@ function createUnknownOriginError(origin, reason) {
  * @returns {{owner: String, repo: String, pullsDir: String, archiveRoot: String, origin: String|null}}
  */
 export function resolvePullRequestOrigin({origin, owner, repo, pullsDir, archiveRoot, contentRoot, readContentOrigins = resolveContentOrigins}) {
-    if (origin === undefined || origin === null || origin === '') {
-        return {owner, repo, pullsDir, archiveRoot, origin: null}
-    }
+    if (origin === undefined || origin === null || origin === '') return {owner, repo, pullsDir, archiveRoot, origin: null};
 
     const match = typeof origin === 'string' ? origin.match(/^([\w.-]+)\/([\w.-]+)$/) : null;
 
-    if (!match) {
-        throw createUnknownOriginError(origin, 'expected the form "owner/repo"')
-    }
+    if (!match) throw createUnknownOriginError(origin, 'expected the form "owner/repo"');
 
     const [, requestedOwner, requestedRepo] = match;
 
-    if (requestedRepo === '.' || requestedRepo === '..') {
-        throw createUnknownOriginError(origin, 'a path segment is not a repository')
-    }
-
-    if (requestedOwner !== owner) {
-        throw createUnknownOriginError(origin, `this plane holds ${owner}'s repositories`)
-    }
+    if (requestedRepo === '.' || requestedRepo === '..') throw createUnknownOriginError(origin, 'a path segment is not a repository');
+    if (requestedOwner !== owner) throw createUnknownOriginError(origin, `this plane holds ${owner}'s repositories`);
 
     const catalogued = readContentOrigins(contentRoot).find(entry => entry.repoSlug === requestedRepo);
 
     if (catalogued) {
         return {
-            owner,
-            repo       : requestedRepo,
-            pullsDir   : catalogued.pullsDir,
-            archiveRoot: path.join(path.dirname(catalogued.pullsDir), 'archive'),
-            origin
+            owner, repo: requestedRepo, pullsDir: catalogued.pullsDir,
+            archiveRoot: path.join(path.dirname(catalogued.pullsDir), 'archive'), origin
         }
     }
 
-    if (requestedRepo === repo) {
-        return {owner, repo, pullsDir, archiveRoot, origin}
-    }
+    if (requestedRepo === repo) return {owner, repo, pullsDir, archiveRoot, origin};
 
     throw createUnknownOriginError(origin, `not a corpus origin under ${contentRoot}`)
 }
@@ -910,25 +815,21 @@ export async function resolveReleaseWindow({release, query, owner, repo}) {
         const data = await query(FETCH_RELEASES_FOR_HISTORY, {owner, repo, limit: SEARCH_PAGE_SIZE, cursor}),
               page = data?.repository?.releases;
 
-        if (!page || !Number.isFinite(page.totalCount) || !page.pageInfo || !Array.isArray(page.nodes)) {
-            throw new Error('PullRequestHistoryService: GitHub releases returned an invalid page')
-        }
+        assertHistory(page && Number.isFinite(page.totalCount) && page.pageInfo && Array.isArray(page.nodes),
+            'GitHub releases returned an invalid page');
 
         releases.push(...page.nodes.filter(node => node?.publishedAt && !node.isDraft));
         hasNextPage = page.pageInfo.hasNextPage;
-
-        if (hasNextPage && (!page.pageInfo.endCursor || page.pageInfo.endCursor === cursor)) {
-            throw new Error('PullRequestHistoryService: release cursor made no progress')
-        }
-
+        assertHistory(!hasNextPage || (page.pageInfo.endCursor && page.pageInfo.endCursor !== cursor),
+            'release cursor made no progress');
         cursor = page.pageInfo.endCursor
     }
 
     const ordered = releases.sort((left, right) => Date.parse(left.publishedAt) - Date.parse(right.publishedAt)),
           index   = ordered.findIndex(item => item.tagName === release);
 
-    if (index === -1) throw new Error(`PullRequestHistoryService: unknown release tag "${release}"`);
-    if (index === 0) throw new Error(`PullRequestHistoryService: release "${release}" has no preceding cut`);
+    assertHistory(index !== -1, `unknown release tag "${release}"`);
+    assertHistory(index !== 0, `release "${release}" has no preceding cut`);
 
     return {
         release,
@@ -962,22 +863,26 @@ function fragmentBody(body) {
  * @returns {Object[]}
  */
 export function buildPullRequestEvidenceRecords(sources) {
-    const records = [];
+    const records          = [],
+          metadataBuilders = {
+              comment       : item => ({author: authorLogin(item), createdAt: item.createdAt, updatedAt: item.updatedAt, authorTrust: item.authorTrust}),
+              review        : item => ({author: authorLogin(item), submittedAt: item.submittedAt, updatedAt: item.updatedAt, state: item.state, authorTrust: item.authorTrust}),
+              review_comment: item => ({reviewId: item.reviewId, author: authorLogin(item), createdAt: item.createdAt, updatedAt: item.updatedAt, inReplyToId: item.inReplyToId, authorTrust: item.authorTrust})
+          },
+          add = ({source, kind, childId = null, body, metadata = {}}) => {
+              const fragments = fragmentBody(body);
 
-    const add = ({source, kind, childId = null, body, metadata = {}}) => {
-        const fragments = fragmentBody(body);
-
-        fragments.forEach((fragment, index) => records.push({
-            sourceId     : source.id,
-            prNumber     : source.number,
-            kind,
-            childId,
-            fragmentIndex: index,
-            fragmentCount: fragments.length,
-            metadata,
-            content      : fragment
-        }))
-    };
+              fragments.forEach((fragment, index) => records.push({
+                  sourceId     : source.id,
+                  prNumber     : source.number,
+                  kind,
+                  childId,
+                  fragmentIndex: index,
+                  fragmentCount: fragments.length,
+                  metadata,
+                  content      : fragment
+              }))
+          };
 
     for (const source of sources) {
         add({
@@ -986,32 +891,16 @@ export function buildPullRequestEvidenceRecords(sources) {
             body    : source.conversation.body,
             metadata: {
                 title     : source.conversation.title,
-                author    : source.conversation.author?.login || null,
+                author    : authorLogin(source.conversation),
                 resolution: source.resolution,
                 resolvedAt: source.resolvedAt
             }
         });
 
-        for (const comment of source.conversation.comments) {
-            add({source, kind: 'comment', childId: comment.id, body: comment.body, metadata: {
-                author     : comment.author?.login || null, createdAt: comment.createdAt, updatedAt: comment.updatedAt,
-                authorTrust: comment.authorTrust
-            }})
-        }
-
-        for (const review of source.conversation.reviews) {
-            add({source, kind: 'review', childId: review.id, body: review.body, metadata: {
-                author: review.author?.login || null, submittedAt: review.submittedAt, updatedAt: review.updatedAt,
-                state : review.state, authorTrust: review.authorTrust
-            }})
-        }
-
-        for (const comment of source.conversation.reviewComments) {
-            add({source, kind: 'review_comment', childId: comment.id, body: comment.body, metadata: {
-                reviewId   : comment.reviewId, author: comment.author?.login || null,
-                createdAt  : comment.createdAt, updatedAt: comment.updatedAt,
-                inReplyToId: comment.inReplyToId, authorTrust: comment.authorTrust
-            }})
+        for (const {bucket, kind} of CHILD_CITATION_SPECS) {
+            for (const item of source.conversation[bucket]) {
+                add({source, kind, childId: item.id, body: item.body, metadata: metadataBuilders[kind](item)})
+            }
         }
     }
 
@@ -1027,14 +916,12 @@ export function buildPullRequestEvidenceRecords(sources) {
 function packJsonLines(records, maxChars = MODEL_BATCH_CHARS) {
     const batches = [];
     let   current = [],
-        length  = 0;
+          length  = 0;
 
     for (const record of records) {
         const line = JSON.stringify(record);
 
-        if (line.length > maxChars) {
-            throw new Error('PullRequestHistoryService: one evidence record exceeds the inference batch bound')
-        }
+        assertHistory(line.length <= maxChars, 'one evidence record exceeds the inference batch bound');
 
         if (current.length > 0 && length + line.length + 1 > maxChars) {
             batches.push(current);
@@ -1057,15 +944,40 @@ function packJsonLines(records, maxChars = MODEL_BATCH_CHARS) {
  * @returns {Object}
  */
 function parseModelJson(text) {
-    if (typeof text !== 'string') throw new Error('PullRequestHistoryService: synthesis returned no text');
+    assertHistory(typeof text === 'string', 'synthesis returned no text');
 
     const trimmed = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''),
           start   = trimmed.indexOf('{'),
           end     = trimmed.lastIndexOf('}');
 
-    if (start === -1 || end < start) throw new Error('PullRequestHistoryService: synthesis returned no JSON object');
+    assertHistory(start !== -1 && end >= start, 'synthesis returned no JSON object');
 
     return JSON.parse(trimmed.slice(start, end + 1))
+}
+
+/**
+ * @summary Extracts normalized non-empty child citation ID fields from one observation record.
+ * @param {Object} item
+ * @returns {Object}
+ */
+function pickChildCitationFields(item) {
+    const picked = {};
+
+    for (const {field} of CHILD_CITATION_SPECS) {
+        const value = item[field] == null ? '' : String(item[field]);
+
+        if (value) picked[field] = value
+    }
+
+    return picked
+}
+
+/**
+ * @summary Creates the empty deterministic category-bucket structure for synthesis details.
+ * @returns {{themes: Object[], decisions: Object[], friction: Object[], outcomes: Object[], notableEvents: Object[]}}
+ */
+function createEmptySynthesisDetails() {
+    return Object.fromEntries(Object.values(OBSERVATION_CATEGORY_BUCKETS).map(bucket => [bucket, []]))
 }
 
 /**
@@ -1076,9 +988,9 @@ function parseModelJson(text) {
 function buildCitationCatalog(sources) {
     return new Map(sources.map(source => [source.id, {
         source,
-        comments      : new Set(source.conversation.comments.map(item => String(item.id))),
-        reviews       : new Set(source.conversation.reviews.map(item => String(item.id))),
-        reviewComments: new Set(source.conversation.reviewComments.map(item => String(item.id)))
+        ...Object.fromEntries(CHILD_CITATION_SPECS.map(({bucket}) => [
+            bucket, new Set(source.conversation[bucket].map(item => String(item.id)))
+        ]))
     }]))
 }
 
@@ -1096,32 +1008,27 @@ function buildBatchCitationCatalog(lines, catalog, mode) {
         const record = JSON.parse(line),
               source = catalog.get(record.sourceId);
 
-        if (!source) {
-            throw new Error(`PullRequestHistoryService: model batch contains unknown source ${record.sourceId}`)
-        }
+        assertHistory(source, `model batch contains unknown source ${record.sourceId}`);
 
         let entry = batchCatalog.get(record.sourceId);
 
         if (!entry) {
             entry = {
-                source        : source.source,
-                comments      : new Set(),
-                reviews       : new Set(),
-                reviewComments: new Set()
+                source: source.source,
+                ...Object.fromEntries(CHILD_CITATION_SPECS.map(({bucket}) => [bucket, new Set()]))
             };
             batchCatalog.set(record.sourceId, entry)
         }
 
         if (mode === 'evidence') {
-            const childId = record.childId == null ? null : String(record.childId);
+            const childId = record.childId == null ? null : String(record.childId),
+                  spec    = childId && CHILD_CITATION_SPECS.find(item => item.kind === record.kind);
 
-            if (record.kind === 'comment' && childId) entry.comments.add(childId);
-            if (record.kind === 'review' && childId) entry.reviews.add(childId);
-            if (record.kind === 'review_comment' && childId) entry.reviewComments.add(childId)
+            if (spec) entry[spec.bucket].add(childId)
         } else {
-            if (record.commentId != null) entry.comments.add(String(record.commentId));
-            if (record.reviewId != null) entry.reviews.add(String(record.reviewId));
-            if (record.reviewCommentId != null) entry.reviewComments.add(String(record.reviewCommentId))
+            for (const {field, bucket} of CHILD_CITATION_SPECS) {
+                if (record[field] != null) entry[bucket].add(String(record[field]))
+            }
         }
     }
 
@@ -1135,39 +1042,25 @@ function buildBatchCitationCatalog(lines, catalog, mode) {
  * @returns {Object[]}
  */
 function validateObservations(observations, catalog) {
-    if (!Array.isArray(observations) || observations.length > MAX_OBSERVATIONS) {
-        throw new Error(`PullRequestHistoryService: synthesis observations must contain at most ${MAX_OBSERVATIONS} items`)
-    }
+    assertHistory(Array.isArray(observations) && observations.length <= MAX_OBSERVATIONS,
+        `synthesis observations must contain at most ${MAX_OBSERVATIONS} items`);
 
     return observations.map((observation, index) => {
-        if (!OBSERVATION_CATEGORIES.has(observation?.category) ||
-            typeof observation.summary !== 'string' || observation.summary.trim().length === 0 ||
-            observation.summary.trim().length > MAX_OBSERVATION_SUMMARY_CHARS ||
-            typeof observation.sourceId !== 'string' || !catalog.has(observation.sourceId)) {
-            throw new Error(`PullRequestHistoryService: invalid synthesis observation at index ${index}`)
-        }
+        const summary = typeof observation?.summary === 'string' ? observation.summary.trim() : '';
 
-        const entry           = catalog.get(observation.sourceId),
-              commentId       = observation.commentId == null ? null : String(observation.commentId),
-              reviewId        = observation.reviewId == null ? null : String(observation.reviewId),
-              reviewCommentId = observation.reviewCommentId == null ? null : String(observation.reviewCommentId),
-              childKinds      = [commentId, reviewId, reviewCommentId].filter(Boolean);
+        assertHistory(Object.hasOwn(OBSERVATION_CATEGORY_BUCKETS, observation?.category) &&
+            summary.length > 0 && summary.length <= MAX_OBSERVATION_SUMMARY_CHARS &&
+            typeof observation.sourceId === 'string' && catalog.has(observation.sourceId),
+            `invalid synthesis observation at index ${index}`);
 
-        if (childKinds.length > 1 ||
-            commentId && !entry.comments.has(commentId) ||
-            reviewId && !entry.reviews.has(reviewId) ||
-            reviewCommentId && !entry.reviewComments.has(reviewCommentId)) {
-            throw new Error(`PullRequestHistoryService: synthesis observation ${index} cites an unknown child`)
-        }
+        const entry       = catalog.get(observation.sourceId),
+              childFields = pickChildCitationFields(observation),
+              cited       = CHILD_CITATION_SPECS.filter(({field}) => field in childFields);
 
-        return {
-            category: observation.category,
-            summary : observation.summary.trim(),
-            sourceId: observation.sourceId,
-            ...(commentId ? {commentId} : {}),
-            ...(reviewId ? {reviewId} : {}),
-            ...(reviewCommentId ? {reviewCommentId} : {})
-        }
+        assertHistory(cited.length <= 1 && cited.every(({field, bucket}) => entry[bucket].has(childFields[field])),
+            `synthesis observation ${index} cites an unknown child`);
+
+        return {category: observation.category, summary, sourceId: observation.sourceId, ...childFields}
     })
 }
 
@@ -1223,9 +1116,7 @@ async function reduceObservations({observations, generate, catalog, window}) {
         round   = 0;
 
     while (current.length > MAX_OBSERVATIONS || JSON.stringify(current).length > MODEL_BATCH_CHARS) {
-        if (round++ >= MAX_REDUCTION_ROUNDS) {
-            throw new Error('PullRequestHistoryService: observation reduction did not converge')
-        }
+        assertHistory(round++ < MAX_REDUCTION_ROUNDS, 'observation reduction did not converge');
 
         const batches = packJsonLines(current),
               reduced = [];
@@ -1240,9 +1131,7 @@ async function reduceObservations({observations, generate, catalog, window}) {
               countProgress = current.length <= MAX_OBSERVATIONS || next.length < current.length,
               byteProgress  = currentLength <= MODEL_BATCH_CHARS || nextLength < currentLength;
 
-        if (!countProgress || !byteProgress) {
-            throw new Error('PullRequestHistoryService: observation reduction made no progress')
-        }
+        assertHistory(countProgress && byteProgress, 'observation reduction made no progress');
         current = next
     }
 
@@ -1256,27 +1145,15 @@ async function reduceObservations({observations, generate, catalog, window}) {
  * @returns {Object}
  */
 function buildSynthesisDetails(observations, catalog) {
-    const details          = {themes: [], decisions: [], friction: [], outcomes: [], notableEvents: []},
-          targetByCategory = {
-              theme        : 'themes',
-              decision     : 'decisions',
-              friction     : 'friction',
-              outcome      : 'outcomes',
-              notable_event: 'notableEvents'
-          };
+    const details = createEmptySynthesisDetails();
 
     for (const observation of observations) {
-        const source   = catalog.get(observation.sourceId).source,
-              citation = {
-                  sourceId: source.id,
-                  prNumber: source.number,
-                  url     : source.url,
-                  ...(observation.commentId ? {commentId: observation.commentId} : {}),
-                  ...(observation.reviewId ? {reviewId: observation.reviewId} : {}),
-                  ...(observation.reviewCommentId ? {reviewCommentId: observation.reviewCommentId} : {})
-              };
+        const source = catalog.get(observation.sourceId).source;
 
-        details[targetByCategory[observation.category]].push({summary: observation.summary, citation})
+        details[OBSERVATION_CATEGORY_BUCKETS[observation.category]].push({
+            summary : observation.summary,
+            citation: {sourceId: source.id, prNumber: source.number, url: source.url, ...pickChildCitationFields(observation)}
+        })
     }
 
     return details
@@ -1297,7 +1174,7 @@ export async function synthesizePullRequestHistory({window, sources, generate}) 
         return {
             narrative        : 'No pull requests resolved in this window.',
             inferenceInputIds: [],
-            synthesisDetails : {themes: [], decisions: [], friction: [], outcomes: [], notableEvents: []}
+            synthesisDetails : createEmptySynthesisDetails()
         }
     }
 
@@ -1311,9 +1188,7 @@ export async function synthesizePullRequestHistory({window, sources, generate}) 
 
     const reduced = await reduceObservations({observations, generate, catalog, window});
 
-    if (reduced.length === 0) {
-        throw new Error('PullRequestHistoryService: synthesis produced no cite-backed observations')
-    }
+    assertHistory(reduced.length > 0, 'synthesis produced no cite-backed observations');
 
     const observedIds = new Set(reduced.map(observation => observation.sourceId)),
           finalPrompt = [
@@ -1328,36 +1203,26 @@ export async function synthesizePullRequestHistory({window, sources, generate}) 
           finalResult = parseModelJson(await generate({prompt: finalPrompt})),
           sections    = finalResult.sections;
 
-    if (!Array.isArray(sections) || sections.length === 0 || sections.length > MAX_SYNTHESIS_SECTIONS) {
-        throw new Error(
-            `PullRequestHistoryService: final synthesis must contain 1-${MAX_SYNTHESIS_SECTIONS} sections`
-        )
-    }
+    assertHistory(Array.isArray(sections) && sections.length > 0 && sections.length <= MAX_SYNTHESIS_SECTIONS,
+        `final synthesis must contain 1-${MAX_SYNTHESIS_SECTIONS} sections`);
 
     const renderedSections = sections.map((section, index) => {
-        if (typeof section?.text !== 'string' || section.text.trim().length === 0 ||
-            !Array.isArray(section.sourceIds) || section.sourceIds.length === 0 ||
-            section.sourceIds.length > MAX_SECTION_SOURCE_IDS ||
-            section.sourceIds.some(id => typeof id !== 'string' || !catalog.has(id) || !observedIds.has(id))) {
-            throw new Error(`PullRequestHistoryService: invalid final synthesis section at index ${index}`)
-        }
+        const text = typeof section?.text === 'string' ? section.text.trim() : '';
 
-        const text = section.text.trim(),
-              ids  = [...new Set(section.sourceIds)];
+        assertHistory(text.length > 0 && Array.isArray(section.sourceIds) && section.sourceIds.length > 0 &&
+            section.sourceIds.length <= MAX_SECTION_SOURCE_IDS &&
+            section.sourceIds.every(id => typeof id === 'string' && catalog.has(id) && observedIds.has(id)),
+            `invalid final synthesis section at index ${index}`);
 
-        return `${text} ${ids.map(id => `[${id}]`).join(' ')}`
+        return `${text} ${[...new Set(section.sourceIds)].map(id => `[${id}]`).join(' ')}`
     });
 
     const narrative  = renderedSections.join('\n\n'),
           totalWords = narrative.split(/\s+/u).filter(Boolean).length,
           totalChars = narrative.length;
 
-    if (totalWords > MAX_SYNTHESIS_WORDS || totalChars > MAX_SYNTHESIS_CHARS) {
-        throw new Error(
-            `PullRequestHistoryService: final synthesis exceeds density bounds ` +
-            `(${totalWords}/${MAX_SYNTHESIS_WORDS} words, ${totalChars}/${MAX_SYNTHESIS_CHARS} chars)`
-        )
-    }
+    assertHistory(totalWords <= MAX_SYNTHESIS_WORDS && totalChars <= MAX_SYNTHESIS_CHARS,
+        `final synthesis exceeds density bounds (${totalWords}/${MAX_SYNTHESIS_WORDS} words, ${totalChars}/${MAX_SYNTHESIS_CHARS} chars)`);
 
     return {
         narrative,
@@ -1376,30 +1241,53 @@ async function resolveRequest({options, query, owner, repo}) {
           hasExplicit = options.windowStart !== undefined || options.windowEnd !== undefined,
           preset      = options.preset ?? (hasExplicit ? undefined : 'weekly');
 
-    if (!RESOLUTION_FILTERS.has(resolution)) {
-        throw new Error(`PullRequestHistoryService: unknown resolution "${resolution}"`)
-    }
-
-    if (hasExplicit && preset !== undefined) {
-        throw new Error('PullRequestHistoryService: pass either a preset or windowStart/windowEnd, not both')
-    }
+    assertHistory(RESOLUTION_FILTERS.has(resolution), `unknown resolution "${resolution}"`);
+    assertHistory(!hasExplicit || preset === undefined, 'pass either a preset or windowStart/windowEnd, not both');
 
     if (preset === 'release') {
-        if (!options.release) throw new Error('PullRequestHistoryService: preset "release" requires a release tag');
-        if (hasExplicit) throw new Error('PullRequestHistoryService: release preset cannot be combined with explicit bounds');
-
+        assertHistory(options.release, 'preset "release" requires a release tag');
         return {resolution, preset, releaseWindow: await resolveReleaseWindow({release: options.release, query, owner, repo})}
     }
 
-    if (options.release !== undefined) {
-        throw new Error('PullRequestHistoryService: release is valid only when preset is "release"')
-    }
-
-    if (preset !== undefined && !DURATION_PRESETS.has(preset)) {
-        throw new Error(`PullRequestHistoryService: unknown preset "${preset}"`)
-    }
+    assertHistory(options.release === undefined, 'release is valid only when preset is "release"');
+    assertHistory(preset === undefined || DURATION_PRESETS.has(preset), `unknown preset "${preset}"`);
 
     return {resolution, preset, releaseWindow: null}
+}
+
+/**
+ * @summary Aggregates per-PR GraphQL and REST child exhaustion evidence into one window summary.
+ * @param {Object[]} sources
+ * @param {Number} attempted
+ * @param {Object[]} failures
+ * @returns {Object}
+ */
+function aggregateChildEvidence(sources, attempted, failures) {
+    const totals = {
+        comments          : {expected: 0, fetched: 0, exhausted: true},
+        reviews           : {expected: 0, fetched: 0, exhausted: true},
+        reviewComments    : {fetched: 0, exhausted: true, snapshotsVerified: 0, validationPasses: 0},
+        attempted,
+        completed         : sources.length,
+        failures,
+        snapshotsVerified : sources.length,
+        graphqlPageQueries: 0,
+        restPageQueries   : 0
+    };
+
+    for (const {childEvidence: item} of sources) {
+        for (const kind of ['comments', 'reviews']) {
+            totals[kind].expected += item[kind].expected;
+            totals[kind].fetched  += item[kind].fetched
+        }
+        totals.reviewComments.fetched           += item.reviewComments.fetched;
+        totals.reviewComments.snapshotsVerified += item.reviewComments.snapshotVerified ? 1 : 0;
+        totals.reviewComments.validationPasses  += item.reviewComments.validationPasses;
+        totals.graphqlPageQueries               += item.pageQueries;
+        totals.restPageQueries                  += item.reviewComments.pageQueries
+    }
+
+    return totals
 }
 
 /**
@@ -1460,17 +1348,11 @@ class PullRequestHistoryService extends Base {
     } = {}) {
         options = options || {};
 
-        if (typeof runTemporal !== 'function' || typeof generate !== 'function' ||
-            typeof query !== 'function' || typeof rest !== 'function' || typeof scanCorpus !== 'function' ||
-            !Array.isArray(productNameDenylist)) {
-            throw new Error(
-                'PullRequestHistoryService: runTemporal, generate, query, rest, scanCorpus, and the AiConfig productNameDenylist are required'
-            )
-        }
-
-        if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
-            throw new Error('PullRequestHistoryService: an injected valid Date `now` is required')
-        }
+        assertHistory(typeof runTemporal === 'function' && typeof generate === 'function' &&
+            typeof query === 'function' && typeof rest === 'function' && typeof scanCorpus === 'function' &&
+            Array.isArray(productNameDenylist),
+            'runTemporal, generate, query, rest, scanCorpus, and the AiConfig productNameDenylist are required');
+        assertHistory(now instanceof Date && Number.isFinite(now.getTime()), 'an injected valid Date `now` is required');
 
         // The origin decides which repository the live reads, the release window and the corpus roots
         // address; an unknown one is refused here, before any read.
@@ -1479,95 +1361,31 @@ class PullRequestHistoryService extends Base {
         }));
 
         const request         = await resolveRequest({options, query, owner, repo}),
-              partition       = `repository:${owner}/${repo}:${request.resolution}`,
-              temporalOptions = request.releaseWindow ? {
-                  partition,
-                  windowStart: request.releaseWindow.windowStart,
-                  windowEnd  : request.releaseWindow.windowEnd
-              } : options.windowStart !== undefined || options.windowEnd !== undefined ? {
-                  partition,
-                  windowStart: options.windowStart,
-                  windowEnd  : options.windowEnd
-              } : {
-                  partition,
-                  preset: request.preset
+              bounds          = request.releaseWindow ?? (options.windowStart !== undefined || options.windowEnd !== undefined ? options : null),
+              temporalOptions = {
+                  partition: `repository:${owner}/${repo}:${request.resolution}`,
+                  ...(bounds ? {windowStart: bounds.windowStart, windowEnd: bounds.windowEnd} : {preset: request.preset})
               },
               retrieve = async ({window}) => {
-                  const census = await fetchResolvedPullRequestsForHistory({
-                            window,
-                            resolution: request.resolution,
-                            query,
-                            owner,
-                            repo
-                        }),
-                        sources = [],
-                        conversationFailures = [];
+                  const census               = await fetchResolvedPullRequestsForHistory({window, resolution: request.resolution, query, owner, repo}),
+                        sources              = [],
+                        conversationFailures = [],
+                        resolvedTrustByLogin = await readTrustByLogin?.() ?? trustByLogin;
 
-                  const resolvedTrustByLogin = await readTrustByLogin?.() ?? trustByLogin;
                   for (const pullRequest of census.pullRequests) {
                       try {
                           sources.push(await buildPullRequestSource({
-                              pullRequest,
-                              query,
-                              rest,
-                              owner,
-                              repo,
-                              productNameDenylist,
-                              trustByLogin: resolvedTrustByLogin
+                              pullRequest, query, rest, owner, repo, productNameDenylist, trustByLogin: resolvedTrustByLogin
                           }))
                       } catch (error) {
-                          conversationFailures.push({
-                              sourceId: `pull:${pullRequest.number}`,
-                              reason  : errorMessage(error)
-                          })
+                          conversationFailures.push({sourceId: `pull:${pullRequest.number}`, reason: errorMessage(error)})
                       }
                   }
 
-                  const auditSources = census.pullRequests.map(pullRequest => ({
-                            id       : `pull:${pullRequest.number}`,
-                            number   : pullRequest.number,
-                            updatedAt: pullRequest.updatedAt
-                        })),
-                        corpus = await scanCorpus({pullsDir, archiveRoot, sources: auditSources})
-                            .catch(error => ({
-                                indexBypassed     : true,
-                                complete          : false,
-                                error             : errorMessage(error),
-                                missingRoots      : [],
-                                missingIds        : [],
-                                corruptIds        : [],
-                                projectionDriftIds: [],
-                                legacyUnknownIds  : []
-                            })),
-                        childEvidence = sources.reduce((totals, source) => {
-                            totals.comments.expected += source.childEvidence.comments.expected;
-                            totals.comments.fetched  += source.childEvidence.comments.fetched;
-                            totals.reviews.expected  += source.childEvidence.reviews.expected;
-                            totals.reviews.fetched   += source.childEvidence.reviews.fetched;
-                            totals.reviewComments.fetched += source.childEvidence.reviewComments.fetched;
-                            totals.reviewComments.snapshotsVerified +=
-                                source.childEvidence.reviewComments.snapshotVerified ? 1 : 0;
-                            totals.reviewComments.validationPasses +=
-                                source.childEvidence.reviewComments.validationPasses;
-                            totals.graphqlPageQueries += source.childEvidence.pageQueries;
-                            totals.restPageQueries    += source.childEvidence.reviewComments.pageQueries;
-                            return totals
-                        }, {
-                            comments      : {expected: 0, fetched: 0, exhausted: true},
-                            reviews       : {expected: 0, fetched: 0, exhausted: true},
-                            reviewComments: {
-                                fetched          : 0,
-                                exhausted        : true,
-                                snapshotsVerified: 0,
-                                validationPasses : 0
-                            },
-                            attempted         : census.pullRequests.length,
-                            completed         : sources.length,
-                            failures          : conversationFailures,
-                            snapshotsVerified : sources.length,
-                            graphqlPageQueries: 0,
-                            restPageQueries   : 0
-                        }),
+                  const auditSources = census.pullRequests.map(({number, updatedAt}) => ({id: `pull:${number}`, number, updatedAt})),
+                        corpus       = await scanCorpus({pullsDir, archiveRoot, sources: auditSources})
+                            .catch(error => createEmptyCorpusStats({complete: false, error: errorMessage(error)})),
+                        childEvidence   = aggregateChildEvidence(sources, census.pullRequests.length, conversationFailures),
                         degradedReasons = [];
 
                   if (!corpus.complete) {
@@ -1578,7 +1396,6 @@ class PullRequestHistoryService extends Base {
                               `drift=${corpus.projectionDriftIds.length}, legacyUnknown=${corpus.legacyUnknownIds.length}`
                       )
                   }
-
                   if (conversationFailures.length > 0) {
                       degradedReasons.push(`conversation-incomplete: ${conversationFailures.length}/${census.pullRequests.length}`)
                   }
@@ -1597,37 +1414,21 @@ class PullRequestHistoryService extends Base {
                       }
                   }
               },
-              synthesize = ({window, sources}) => synthesizePullRequestHistory({window, sources, generate}),
-              envelope = await runTemporal({
-                  ...temporalOptions,
-                  now,
-                  generatedAt: now,
-                  retrieve,
-                  synthesize
-              });
+              synthesize    = ({window, sources}) => synthesizePullRequestHistory({window, sources, generate}),
+              envelope      = await runTemporal({...temporalOptions, now, generatedAt: now, retrieve, synthesize}),
+              releaseWindow = request.releaseWindow;
 
         return {
             ...envelope,
             resolution: request.resolution,
-            window    : request.releaseWindow ? {
+            window    : {
                 ...envelope.window,
-                preset         : 'release',
-                release        : request.releaseWindow.release,
-                previousRelease: request.releaseWindow.previousRelease,
+                ...(releaseWindow ? {preset: 'release', release: releaseWindow.release, previousRelease: releaseWindow.previousRelease} : {}),
                 windowSemantics: {
                     ...envelope.window.windowSemantics,
                     filterSet: {
                         ...envelope.window.windowSemantics.filterSet,
-                        grain     : 'release',
-                        resolution: request.resolution
-                    }
-                }
-            } : {
-                ...envelope.window,
-                windowSemantics: {
-                    ...envelope.window.windowSemantics,
-                    filterSet: {
-                        ...envelope.window.windowSemantics.filterSet,
+                        ...(releaseWindow ? {grain: 'release'} : {}),
                         resolution: request.resolution
                     }
                 }
