@@ -1,4 +1,8 @@
-import {actorKindFromTypename} from './githubIssueObservations.mjs';
+import {
+    appendContentEditObservations,
+    appendSnapshotChangeObservation,
+    projectActor
+} from './reconciliationPrimitives.mjs';
 
 /**
  * @summary Pull-request timeline-event whitelist. Dedicated comment/review axes own their create
@@ -15,71 +19,18 @@ export const PULL_REQUEST_TIMELINE_KIND_BY_TYPENAME = {
 };
 
 /**
- * @summary Projects provider identity kind and source-relative association as separate axes.
- * @param {Object|null} actor
- * @param {String|null} [sourceAssociation=null]
- * @returns {{actorId: String|null, actorKind: String, sourceAssociation: String|null}}
- */
-function projectActor(actor, sourceAssociation=null) {
-    return {
-        actorId  : actor?.login ?? null,
-        actorKind: actorKindFromTypename(actor?.__typename),
-        sourceAssociation
-    }
-}
-
-/**
- * @summary Projects an edit actor only when GitHub supplied the editor node. Missing editor
- * evidence stays explicitly unattributed; the original author is never reused as the editor.
- * @param {Object|null} editor
- * @returns {Object}
- */
-function projectEditor(editor) {
-    return editor
-        ? projectActor(editor)
-        : {
-            actorId          : null,
-            actorKind        : 'unknown',
-            sourceAssociation: null
-        }
-}
-
-/**
- * @summary Adds every provider-backed user-content revision for one entity. Revision coordinates
- * use GitHub's stable `UserContentEdit.id`; timestamps are never used as revision identity.
+ * @summary Appends verified pull-request user-content edits using PR observation error codes.
  * @param {Object[]} observations
  * @param {Object} entity
- * @param {String} editKind
+ * @param {String} occurrenceKind
  * @param {String} revisionOf
  * @param {String|null} [parentProviderEntityId=null]
+ * @returns {void}
  */
-function appendEditObservations(observations, entity, editKind, revisionOf, parentProviderEntityId=null) {
-    if (!Array.isArray(entity.contentEdits)) {
-        if (entity.lastEditedAt) {
-            throw new Error(`PULL_REQUEST_OBSERVATIONS_REQUIRE_EXHAUSTIVE_EDITS:${entity.id}`)
-        }
-        return
-    }
-
-    const ids = new Set();
-
-    for (const edit of entity.contentEdits) {
-        if (!edit?.id || !edit.editedAt || ids.has(edit.id)) {
-            throw new Error(`PULL_REQUEST_OBSERVATIONS_EDIT_ID_INVALID:${entity.id}`)
-        }
-
-        ids.add(edit.id);
-
-        observations.push({
-            providerEntityId    : entity.id,
-            ...(parentProviderEntityId ? {parentProviderEntityId} : {}),
-            occurrenceKind      : editKind,
-            occurrenceCoordinate: edit.id,
-            occurredAt          : edit.editedAt,
-            revisionOf,
-            ...projectEditor(edit.editor)
-        })
-    }
+function appendEdits(observations, entity, occurrenceKind, revisionOf, parentProviderEntityId = null) {
+    appendContentEditObservations(observations, entity, {
+        occurrenceKind, revisionOf, parentProviderEntityId, errorPrefix: 'PULL_REQUEST_OBSERVATIONS'
+    })
 }
 
 /**
@@ -89,6 +40,7 @@ function appendEditObservations(observations, entity, editKind, revisionOf, pare
  * @param {String} pullRequestId
  * @param {String} createKind
  * @param {String} editKind
+ * @returns {void}
  */
 function appendCommentObservations(observations, comment, pullRequestId, createKind, editKind) {
     if (!comment?.id) {
@@ -106,7 +58,7 @@ function appendCommentObservations(observations, comment, pullRequestId, createK
         ...projectActor(comment.author, comment.authorAssociation ?? null)
     });
 
-    appendEditObservations(observations, comment, editKind, createCoordinate, pullRequestId)
+    appendEdits(observations, comment, editKind, createCoordinate, pullRequestId)
 }
 
 /**
@@ -156,21 +108,10 @@ export function pullRequestToObservations(pullRequest) {
         ...projectActor(pullRequest.author, pullRequest.authorAssociation ?? null)
     }];
 
-    appendEditObservations(
-        observations,
-        pullRequest,
-        'pull_request.edited',
-        `${pullRequest.id}:opened`
-    );
+    appendEdits(observations, pullRequest, 'pull_request.edited', `${pullRequest.id}:opened`);
 
     for (const comment of pullRequest.comments ?? []) {
-        appendCommentObservations(
-            observations,
-            comment,
-            pullRequest.id,
-            'pull_request.comment',
-            'pull_request.comment-edited'
-        )
+        appendCommentObservations(observations, comment, pullRequest.id, 'pull_request.comment', 'pull_request.comment-edited')
     }
 
     for (const review of pullRequest.reviews ?? []) {
@@ -211,23 +152,11 @@ export function pullRequestToObservations(pullRequest) {
             })
         }
 
-        appendEditObservations(
-            observations,
-            review,
-            'pull_request.review-edited',
-            `${review.id}:created`,
-            pullRequest.id
-        )
+        appendEdits(observations, review, 'pull_request.review-edited', `${review.id}:created`, pullRequest.id)
     }
 
     for (const comment of pullRequest.reviewComments ?? []) {
-        appendCommentObservations(
-            observations,
-            comment,
-            pullRequest.id,
-            'pull_request.review-comment',
-            'pull_request.review-comment-edited'
-        )
+        appendCommentObservations(observations, comment, pullRequest.id, 'pull_request.review-comment', 'pull_request.review-comment-edited')
     }
 
     for (const event of pullRequest.timeline ?? []) {
@@ -250,9 +179,7 @@ export function pullRequestToObservations(pullRequest) {
 
         const observation = {
             providerEntityId,
-            ...(event.__typename === 'ReviewDismissedEvent'
-                ? {parentProviderEntityId: pullRequest.id}
-                : {}),
+            ...(event.__typename === 'ReviewDismissedEvent' ? {parentProviderEntityId: pullRequest.id} : {}),
             occurrenceKind,
             occurrenceCoordinate: event.id,
             occurredAt          : event.createdAt,
@@ -273,24 +200,7 @@ export function pullRequestToObservations(pullRequest) {
 
     // PR updatedAt also advances for provider facts outside the declared matrix (e.g. commits).
     // Preserve the unexplained revision honestly without inventing an actor or event type.
-    if (pullRequest.updatedAt) {
-        const newestExplained = observations.reduce(
-            (max, observation) => observation.occurredAt > max ? observation.occurredAt : max,
-            pullRequest.createdAt
-        );
-
-        if (pullRequest.updatedAt > newestExplained) {
-            observations.push({
-                providerEntityId    : pullRequest.id,
-                occurrenceKind      : 'pull_request.observed-snapshot-change',
-                occurrenceCoordinate: `${pullRequest.id}:snapshot:${pullRequest.updatedAt}`,
-                occurredAt          : pullRequest.updatedAt,
-                actorId             : null,
-                actorKind           : 'unknown',
-                sourceAssociation   : null
-            })
-        }
-    }
+    appendSnapshotChangeObservation(observations, pullRequest, 'pull_request.observed-snapshot-change');
 
     return observations
 }

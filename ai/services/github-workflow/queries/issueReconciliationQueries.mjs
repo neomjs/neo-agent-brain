@@ -1,3 +1,11 @@
+import {
+    ACTOR_SELECTION,
+    buildNodeSelectionQuery,
+    buildRepositoryConnectionQuery,
+    connectionSelection,
+    inlineFragments
+} from '../community/reconciliationPrimitives.mjs';
+
 /**
  * @summary Exhaustive issue-reconciliation GraphQL queries — distinct from the snapshot-oriented
  * sync query. Three deliberate differences make them reconciliation-grade:
@@ -22,81 +30,50 @@ export const RECONCILE_TIMELINE_ITEM_TYPES = [
     'MILESTONED_EVENT', 'DEMILESTONED_EVENT', 'REFERENCED_EVENT', 'CROSS_REFERENCED_EVENT'
 ];
 
-const TIMELINE_ITEM_TYPES_ARG = RECONCILE_TIMELINE_ITEM_TYPES.join(', ');
-
-// One id + createdAt + actor selection per lifecycle event type; each such event is a Node with an id.
-const TIMELINE_NODE_SELECTION = `
-      __typename
-      ... on ClosedEvent          { id createdAt actor { login __typename } }
-      ... on ReopenedEvent        { id createdAt actor { login __typename } }
-      ... on LabeledEvent         { id createdAt actor { login __typename } }
-      ... on UnlabeledEvent       { id createdAt actor { login __typename } }
-      ... on AssignedEvent        { id createdAt actor { login __typename } }
-      ... on UnassignedEvent      { id createdAt actor { login __typename } }
-      ... on RenamedTitleEvent    { id createdAt actor { login __typename } }
-      ... on MilestonedEvent      { id createdAt actor { login __typename } }
-      ... on DemilestonedEvent    { id createdAt actor { login __typename } }
-      ... on ReferencedEvent      { id createdAt actor { login __typename } }
-      ... on CrossReferencedEvent { id createdAt actor { login __typename } }`;
-
-const COMMENT_NODE_SELECTION = `id createdAt lastEditedAt authorAssociation author { login __typename }`;
+const TIMELINE_ITEM_TYPES_ARG = RECONCILE_TIMELINE_ITEM_TYPES.join(', '),
+      TIMELINE_EVENT_TYPES    = [
+          'ClosedEvent', 'ReopenedEvent', 'LabeledEvent', 'UnlabeledEvent',
+          'AssignedEvent', 'UnassignedEvent', 'RenamedTitleEvent',
+          'MilestonedEvent', 'DemilestonedEvent', 'ReferencedEvent', 'CrossReferencedEvent'
+      ],
+      // One id + createdAt + actor selection per lifecycle event type; each such event is a Node with an id.
+      TIMELINE_NODE_SELECTION = `__typename\n${inlineFragments(TIMELINE_EVENT_TYPES, `id createdAt actor { ${ACTOR_SELECTION} }`, '      ')}`,
+      COMMENT_NODE_SELECTION  = `id createdAt lastEditedAt authorAssociation author { ${ACTOR_SELECTION} }`;
 
 /**
  * @summary The issue-list axis: open and closed roots, ascending, with the first page of each
  * issue's comments and timeline inline so single-page issues need no continuation fetch.
  * @member {String}
  */
-export const FETCH_RECONCILE_ISSUES = `
-query ReconcileIssues($owner: String!, $repo: String!, $after: String, $issuePage: Int!, $commentPage: Int!, $timelinePage: Int!) {
-  repository(owner: $owner, name: $repo) {
-    issues(first: $issuePage, after: $after, states: [OPEN, CLOSED], orderBy: {field: CREATED_AT, direction: ASC}) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        id createdAt updatedAt lastEditedAt authorAssociation
-        author { login __typename }
-        comments(first: $commentPage) {
-          pageInfo { hasNextPage endCursor }
-          nodes { ${COMMENT_NODE_SELECTION} }
-        }
-        timelineItems(first: $timelinePage, itemTypes: [${TIMELINE_ITEM_TYPES_ARG}]) {
-          pageInfo { hasNextPage endCursor }
-          nodes {${TIMELINE_NODE_SELECTION}
-          }
-        }
-      }
-    }
-  }
-}`;
+export const FETCH_RECONCILE_ISSUES = buildRepositoryConnectionQuery({
+    signature        : 'ReconcileIssues($owner: String!, $repo: String!, $after: String, $issuePage: Int!, $commentPage: Int!, $timelinePage: Int!)',
+    field            : 'issues',
+    args             : 'first: $issuePage, after: $after, states: [OPEN, CLOSED], orderBy: {field: CREATED_AT, direction: ASC}',
+    includeTotalCount: false,
+    nodeSelection    : `id createdAt updatedAt lastEditedAt authorAssociation
+        author { ${ACTOR_SELECTION} }
+        ${connectionSelection('comments', 'first: $commentPage', COMMENT_NODE_SELECTION, null)}
+        ${connectionSelection('timelineItems', `first: $timelinePage, itemTypes: [${TIMELINE_ITEM_TYPES_ARG}]`, TIMELINE_NODE_SELECTION, null)}`
+});
 
 /**
  * @summary The per-issue comments continuation axis, exhausted independently of the timeline.
  * @member {String}
  */
-export const FETCH_RECONCILE_COMMENTS_PAGE = `
-query ReconcileComments($issueId: ID!, $after: String, $commentPage: Int!) {
-  node(id: $issueId) {
-    ... on Issue {
-      comments(first: $commentPage, after: $after) {
-        pageInfo { hasNextPage endCursor }
-        nodes { ${COMMENT_NODE_SELECTION} }
-      }
-    }
-  }
-}`;
+export const FETCH_RECONCILE_COMMENTS_PAGE = buildNodeSelectionQuery({
+    signature : 'ReconcileComments($issueId: ID!, $after: String, $commentPage: Int!)',
+    idVariable: 'issueId',
+    typeName  : 'Issue',
+    selection : connectionSelection('comments', 'first: $commentPage, after: $after', COMMENT_NODE_SELECTION, null)
+});
 
 /**
  * @summary The per-issue timeline continuation axis, exhausted independently of comments.
  * @member {String}
  */
-export const FETCH_RECONCILE_TIMELINE_PAGE = `
-query ReconcileTimeline($issueId: ID!, $after: String, $timelinePage: Int!) {
-  node(id: $issueId) {
-    ... on Issue {
-      timelineItems(first: $timelinePage, after: $after, itemTypes: [${TIMELINE_ITEM_TYPES_ARG}]) {
-        pageInfo { hasNextPage endCursor }
-        nodes {${TIMELINE_NODE_SELECTION}
-        }
-      }
-    }
-  }
-}`;
+export const FETCH_RECONCILE_TIMELINE_PAGE = buildNodeSelectionQuery({
+    signature : 'ReconcileTimeline($issueId: ID!, $after: String, $timelinePage: Int!)',
+    idVariable: 'issueId',
+    typeName  : 'Issue',
+    selection : connectionSelection('timelineItems', `first: $timelinePage, after: $after, itemTypes: [${TIMELINE_ITEM_TYPES_ARG}]`, TIMELINE_NODE_SELECTION, null)
+});
