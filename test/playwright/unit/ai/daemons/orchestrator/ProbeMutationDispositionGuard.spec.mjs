@@ -26,9 +26,9 @@ const
      * Complete production census of every module under `ai/` that constructs `new AbortController()`
      * or arms `AbortSignal.timeout()`.
      *
-     * Keying on one spelling misses the other. Every module in this 31-module population is
+     * Keying on one spelling misses the other. Every module in this 32-module population is
      * accounted for here and partitioned into:
-     * - `probeSurface: true` (13 modules): modules carrying probe / canary / liveness / readiness
+     * - `probeSurface: true` (14 modules): modules carrying probe / canary / liveness / readiness
      *   entry points that must declare `@probeDisposition` in `PROBE_POPULATION_CENSUS`.
      * - `probeSurface: false` (18 modules): workload request transports, OAuth/PAT verification,
      *   daemon lifecycle shutdown signals, or outbound delivery clients that are not probes.
@@ -168,6 +168,11 @@ const
             probeSurface     : true,
             deadlineSpellings: ['AbortSignal.timeout()'],
             role             : 'Provider model discovery, embedding-serving canary, `/slots` probe, `/api/ps` probe, and model residency warm/load helpers.'
+        },
+        'services/graph/roleResidencyProbe.mjs': {
+            probeSurface     : true,
+            deadlineSpellings: ['AbortSignal.timeout()'],
+            role             : 'Per-role model residency observers (`fetchLmStudioHttpLoadedModels`, `fetchOllamaRoleResidencyModels`, `observeConfiguredRoleResidency`) probing native LM Studio and Ollama endpoints.'
         },
         'services/ingestion/githubActions.mjs': {
             probeSurface     : false,
@@ -343,6 +348,30 @@ const
             effects          : ['abort-in-flight'],
             armsDeadlineAbort: false,
             note             : 'Loops `checkProvider` across retry attempts.'
+        },
+        {
+            module           : 'services/graph/roleResidencyProbe.mjs',
+            symbol           : 'fetchLmStudioHttpLoadedModels',
+            disposition      : 'intervention',
+            effects          : ['abort-in-flight'],
+            armsDeadlineAbort: true,
+            note             : 'Issues `GET /api/v0/models` with `AbortSignal.timeout(timeoutMs)`.'
+        },
+        {
+            module           : 'services/graph/roleResidencyProbe.mjs',
+            symbol           : 'fetchOllamaRoleResidencyModels',
+            disposition      : 'intervention',
+            effects          : ['abort-in-flight'],
+            armsDeadlineAbort: true,
+            note             : 'Issues `GET /api/ps` with `AbortSignal.timeout(timeoutMs)`.'
+        },
+        {
+            module           : 'services/graph/roleResidencyProbe.mjs',
+            symbol           : 'observeConfiguredRoleResidency',
+            disposition      : 'intervention',
+            effects          : ['abort-in-flight'],
+            armsDeadlineAbort: false,
+            note             : 'Coordinates per-role residency adapters (`fetchLmsLoadedModels`, `fetchLmStudioHttpLoadedModels`, `fetchOllamaRoleResidencyModels`), inheriting their HTTP deadline abort.'
         },
         {
             module           : 'services/shared/embeddingProbe.mjs',
@@ -1212,7 +1241,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(31);
+        expect(liveModules.length).toBe(32);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];

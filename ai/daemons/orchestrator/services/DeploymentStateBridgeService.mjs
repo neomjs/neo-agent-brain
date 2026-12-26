@@ -19,7 +19,7 @@ import {
     deriveMemoryPressure,
     foldMemoryPressureIntoStatus
 }                                          from './memoryPressureDisposition.mjs';
-import {readSecretCarrier}   from '../../../services/shared/secretCarrier.mjs';
+import {readSecretCarrier}      from '../../../services/shared/secretCarrier.mjs';
 import {projectRuntimeRevision} from '../../../services/shared/projectRuntimeRevision.mjs';
 import {
     RUN_HEALTHCHECK_PROBE_DISPOSITION,
@@ -80,6 +80,15 @@ import {
     normalizeTenantRepoCheckpointState,
     TENANT_REPO_INGEST_CONTRACT_VERSION
 } from './tenantRepoCheckpointValidity.mjs';
+import {
+    buildUnknownRoleResidencyMap,
+    observeConfiguredRoleResidency
+} from '../../../services/graph/roleResidencyProbe.mjs';
+import {
+    hasPositiveRestartSettlementEvidence,
+    isAppliedRestartSettlementCandidate,
+    PLANNED_RESTART_ACTIONS
+} from './plannedRestartSettlement.mjs';
 
 const KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS = Object.freeze({
     missing: {
@@ -112,55 +121,6 @@ const KB_CONFIG_BOOTSTRAP_FAILURE_STATUSES = new Set([
     'parse-failed',
     'invalid-shape'
 ]);
-/**
- * Restart-bearing recovery actions whose positive settlement moves Docker's restart count.
- * @member {Set<String>} PLANNED_RESTART_ACTIONS
- */
-const PLANNED_RESTART_ACTIONS = new Set(['reconfigure', 'restart']);
-
-/**
- * @summary Identifies a terminal that claims an uncertain restart settled as applied.
- * @param {Object} entry Recovery-run entry.
- * @param {String} serviceKey Compose service whose count is being projected.
- * @returns {Boolean}
- */
-function isAppliedRestartSettlementCandidate(entry, serviceKey) {
-    const details = entry?.details;
-
-    return details?.reasonCode === 'restart-effect-observed-applied' &&
-        details?.effectDisposition === 'applied' &&
-        details?.serviceKey === serviceKey &&
-        PLANNED_RESTART_ACTIONS.has(details?.action) &&
-        entry?.targetIdentity?.kind === 'compose-service' &&
-        entry.targetIdentity.id === serviceKey;
-}
-
-/**
- * @summary Verifies the same-container StartedAt movement behind an applied settlement claim.
- * @param {Object} entry Recovery-run entry.
- * @param {String} serviceKey Compose service whose count is being projected.
- * @returns {Boolean}
- */
-function hasPositiveRestartSettlementEvidence(entry, serviceKey) {
-    if (!isAppliedRestartSettlementCandidate(entry, serviceKey)) return false;
-    if (
-        entry.status !== 'actioned' ||
-        entry.reobserveRequest !== null ||
-        entry.details?.status !== 'actioned' ||
-        !Number.isFinite(entry.completedAt)
-    ) return false;
-
-    const baseline      = entry.details?.reobservation?.baseline,
-          observed      = entry.details?.reobservation?.observed,
-          baselineAt    = Date.parse(baseline?.startedAt || ''),
-          observedAt    = Date.parse(observed?.startedAt || ''),
-          sameContainer = typeof baseline?.containerId === 'string' &&
-              baseline.containerId.length > 0 &&
-              baseline.containerId === observed?.containerId;
-
-    return sameContainer && Number.isFinite(baselineAt) && Number.isFinite(observedAt) && observedAt > baselineAt;
-}
-
 const EMBEDDING_RECOVERY_PROBE_STATUSES = new Set([
     'never-started',
     'pending',
@@ -223,6 +183,14 @@ export class DeploymentStateBridgeService extends Base {
          * @protected
          */
         providerResidencyProbe: null,
+        /**
+         * Per-role residency observer seam: `async ({observedAt, timeoutMs}) => roleResidencyMap`.
+         * Keyed by configured model role (`chat`, `embedding`, plus `graph` when distinct) and
+         * independent of Compose service enumeration. Falls back to {@link observeConfiguredRoleResidency}.
+         * @member {Function|null} roleResidencyProbe=null
+         * @protected
+         */
+        roleResidencyProbe: null,
         /**
          * One-shot embedding-lane `/slots` reader: `async ({host, timeoutMs}) => payload`.
          * Injected so specs can drive every shape — undersized, non-uniform, unreachable — without a
@@ -454,7 +422,8 @@ export class DeploymentStateBridgeService extends Base {
         const heavyMaintenanceStarvation = this.collectHeavyMaintenanceStarvationSnapshot({
             watchdogTaskState: this.taskStateService?.getTaskState?.('heavy-maintenance-starvation-watchdog') || null
         });
-        const engineDisk = await this.collectEngineDiskSnapshot({observedAt: generatedAt});
+        const engineDisk    = await this.collectEngineDiskSnapshot({observedAt: generatedAt});
+        const roleResidency = await this.collectRoleResidency({observedAt: generatedAt});
 
         return createDeploymentStateSnapshot({
             generatedAt,
@@ -465,8 +434,38 @@ export class DeploymentStateBridgeService extends Base {
             tenantRepoSync,
             maintenance,
             heavyMaintenanceStarvation,
-            engineDisk
+            engineDisk,
+            roleResidency
         });
+    }
+
+    /**
+     * @summary Observes model residency per configured logical role (`chat`, `embedding`, plus
+     * `graph` when separately configured/resolved) against each role's configured provider endpoint.
+     *
+     * Keyed strictly by role, never gated on Compose service enumeration (`allowedServices` or
+     * `providerResidencyServiceKeys`). An injected `roleResidencyProbe` returning falsy omits the
+     * block; a throwing probe degrades every configured role to `unknown` with the probe error
+     * rather than failing snapshot generation or reporting `resident`.
+     *
+     * @param {Object} [options]
+     * @param {Number} [options.observedAt=this.now()] Epoch ms observation clock.
+     * @returns {Promise<Object|null>} Role-keyed residency map, or `null` when an injected probe declines.
+     */
+    async collectRoleResidency({observedAt = this.now()} = {}) {
+        const timeoutMs = AiConfig.orchestrator.providerReadiness.timeoutMs;
+
+        try {
+            const result = this.roleResidencyProbe
+                ? await this.roleResidencyProbe({observedAt, timeoutMs})
+                : await observeConfiguredRoleResidency({observedAt, timeoutMs});
+
+            return result && typeof result === 'object' ? result : null;
+        } catch (error) {
+            this.writeLog?.('WARN', `[DeploymentStateBridge] per-role residency observation failed: ${error.message}`);
+
+            return buildUnknownRoleResidencyMap({observedAt, error});
+        }
     }
 
     /**
@@ -640,13 +639,13 @@ export class DeploymentStateBridgeService extends Base {
             const isMemoryCore = serviceKey === 'mc-server',
                   probeResult  = await probe({
                       url,
-                      clientName               : 'neo-orchestrator-direct-probe',
-                      expectedStatus           : bridgeConfig.directProbeExpectedStatus,
-                      identity                 : 'neo-orchestrator-direct-probe',
-                      timeoutMs                : bridgeConfig.directProbeTimeoutMs,
+                      clientName           : 'neo-orchestrator-direct-probe',
+                      expectedStatus       : bridgeConfig.directProbeExpectedStatus,
+                      identity             : 'neo-orchestrator-direct-probe',
+                      timeoutMs            : bridgeConfig.directProbeTimeoutMs,
                       bearerToken,
-                      reportServedPlane        : isMemoryCore,
-                      reportRuntimeRevision    : isMemoryCore || serviceKey === 'kb-server'
+                      reportServedPlane    : isMemoryCore,
+                      reportRuntimeRevision: isMemoryCore || serviceKey === 'kb-server'
                   });
 
             return {

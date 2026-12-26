@@ -9,6 +9,7 @@ import GraphService                    from '../../../services/memory-core/Graph
 import {readGraphIdentityTrustByLogin} from '../../../graph/agentIdentityTrust.mjs';
 import HealthService, {
     foldHeavyMaintenanceStarvation,
+    foldProviderRoleResidency,
     foldServiceMemoryPressure,
     noteHealthAdvisory,
     resolveComposedBackupBlock
@@ -536,6 +537,29 @@ export function composeMemoryCoreHealthcheck({
             atCap: [],
             error: error?.message ?? String(error)
         }
+    }
+
+    // Per-role model residency rides the same request-fresh deployment inspection and attaches
+    // `providers.<role>.residency` on every configured role (absent record renders `unknown`,
+    // never `resident`). Unlike maintenance advisories, a `missing` or `mis-shaped` configured
+    // role is a serving impairment and degrades `status` while naming the affected role.
+    try {
+        const residencyPayload = {...composed};
+
+        foldProviderRoleResidency({
+            payload     : residencyPayload,
+            inspection  : deploymentInspection,
+            cfg         : AiConfig,
+            now         : starvationNow,
+            staleAfterMs: deploymentInspection?.staleAfterMs ?? AiConfig.orchestrator.deploymentStateBridge.staleAfterMs
+        });
+
+        composed = residencyPayload
+    } catch (error) {
+        composed.details = [
+            ...(Array.isArray(composed.details) ? composed.details : []),
+            `Provider role residency fold failed: ${error?.message ?? String(error)}`
+        ];
     }
 
     return composed

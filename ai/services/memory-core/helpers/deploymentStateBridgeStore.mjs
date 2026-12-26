@@ -15,12 +15,13 @@ const CURRENT_SNAPSHOT_SECTIONS = [
     'tenantRepoSync',
     'maintenance',
     'heavyMaintenanceStarvation',
-    'engineDisk'
+    'engineDisk',
+    'roleResidency'
 ];
 
 // Additive schema-compatible sections: produced when present, tolerated absent in older snapshots
 // (a snapshot predating the section's introduction stays valid, never degraded for its absence).
-const ADDITIVE_SNAPSHOT_SECTIONS = ['maintenance', 'heavyMaintenanceStarvation', 'engineDisk'];
+const ADDITIVE_SNAPSHOT_SECTIONS = ['maintenance', 'heavyMaintenanceStarvation', 'engineDisk', 'roleResidency'];
 
 const CURRENT_PRODUCER_METADATA = Object.freeze({
     name         : 'orchestrator-deployment-state-bridge',
@@ -51,6 +52,10 @@ const CURRENT_PRODUCER_METADATA = Object.freeze({
  * `leaseOwner`, since the check-time holder is identical across every breach and cannot name any one
  * waiter's cause); additive/tolerated-absent, consumed by the Memory Core aggregate-health fold, which
  * degrades only on a FRESH `degraded` posture.
+ * @param {Object|null} [options.engineDisk=null] Bounded Docker engine disk snapshot.
+ * @param {Object|null} [options.roleResidency=null] Per-role model residency map keyed by logical
+ * model role (`chat`, `embedding`, plus `graph` when separately configured/resolved), observed
+ * directly against each role's configured provider endpoint rather than gated on Compose services.
  * @param {Object} [options.producer=CURRENT_PRODUCER_METADATA] Bounded snapshot producer metadata.
  * @returns {Object}
  */
@@ -65,6 +70,7 @@ export function createDeploymentStateSnapshot({
     maintenance = null,
     heavyMaintenanceStarvation = null,
     engineDisk = null,
+    roleResidency = null,
     producer = CURRENT_PRODUCER_METADATA
 } = {}) {
     if (!Number.isFinite(generatedAt)) {
@@ -103,6 +109,10 @@ export function createDeploymentStateSnapshot({
 
     if (engineDisk !== null && engineDisk !== undefined) {
         snapshot.engineDisk = engineDisk
+    }
+
+    if (roleResidency !== null && roleResidency !== undefined) {
+        snapshot.roleResidency = roleResidency
     }
 
     return snapshot

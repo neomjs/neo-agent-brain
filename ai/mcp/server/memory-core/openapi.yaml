@@ -5753,11 +5753,11 @@ components:
               example: true
         providers:
           type: object
-          description: "Active model provider observability. Exposes provider keys, model names, endpoints, and booleans only; never secret values."
+          description: "Active model provider observability keyed by role (`embedding`, `chat`, legacy `summary`, plus `graph` when separately configured). Exposes provider keys, model names, endpoints, residency observations, and booleans only; never secret values."
           properties:
             embedding:
               type: object
-              description: "Active ChromaDB embedding provider route."
+              description: "Active ChromaDB embedding provider route and per-role residency observation."
               properties:
                 active:
                   type: string
@@ -5777,9 +5777,32 @@ components:
                   type: string
                   nullable: true
                   example: null
+                residency:
+                  $ref: '#/components/schemas/ProviderRoleResidency'
+            chat:
+              type: object
+              description: "Active chat / generation provider route and per-role residency observation."
+              properties:
+                active:
+                  type: string
+                  example: "openAiCompatible"
+                host:
+                  type: string
+                  nullable: true
+                  example: "http://127.0.0.1:1234"
+                model:
+                  type: string
+                  nullable: true
+                  example: "google/gemma-4-26b-a4b"
+                local:
+                  type: boolean
+                  description: "True when the configured endpoint is localhost / loopback."
+                  example: true
+                residency:
+                  $ref: '#/components/schemas/ProviderRoleResidency'
             summary:
               type: object
-              description: "Active session-summary provider route."
+              description: "Active session-summary provider route (mirrors chat role residency)."
               properties:
                 active:
                   type: string
@@ -5796,6 +5819,28 @@ components:
                   type: boolean
                   description: "True when the configured endpoint is localhost / loopback."
                   example: true
+                residency:
+                  $ref: '#/components/schemas/ProviderRoleResidency'
+            graph:
+              type: object
+              description: "Separately configured graph-extraction provider route and per-role residency observation (present when `graphProvider` diverges from `modelProvider`)."
+              properties:
+                active:
+                  type: string
+                  example: "ollama"
+                host:
+                  type: string
+                  nullable: true
+                  example: "http://127.0.0.1:11434"
+                model:
+                  type: string
+                  nullable: true
+                  example: "gemma4:26b"
+                local:
+                  type: boolean
+                  example: true
+                residency:
+                  $ref: '#/components/schemas/ProviderRoleResidency'
         identity:
           type: object
           description: |
@@ -5842,6 +5887,41 @@ components:
       # contractually required, and widening this list is a separate decision per field — this entry is
       # narrow on purpose rather than the start of a convention.
       required: [deployedRevision]
+
+    ProviderRoleResidency:
+      type: object
+      description: "Per-role model residency observation projected from the orchestrator deployment-state snapshot. Absent, stale, or unreadable records render `unknown`, never `resident`. `missing` or `mis-shaped` degrades healthcheck status and names the affected role."
+      properties:
+        role:
+          type: string
+          enum: [chat, embedding, graph]
+        provider:
+          type: string
+          nullable: true
+        model:
+          type: string
+          nullable: true
+        state:
+          type: string
+          enum: [resident, transient, missing, mis-shaped, external, unknown]
+        contextLength:
+          type: integer
+          nullable: true
+        requiredContextLength:
+          type: integer
+          nullable: true
+        observedAt:
+          oneOf:
+            - type: number
+            - type: string
+              format: date-time
+          nullable: true
+        detail:
+          type: string
+          nullable: true
+        error:
+          type: string
+          nullable: true
 
     DatabaseLifecycleResponse:
       type: object

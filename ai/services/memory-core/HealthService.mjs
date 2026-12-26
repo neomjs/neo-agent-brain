@@ -43,6 +43,13 @@ import {
     probeLoopbackFamilies,
     tcpConnectProbe
 } from './helpers/loopbackFamilyProbe.mjs';
+import {
+    buildConfiguredProvidersWithDefaultResidency,
+    buildSingleEmbeddingProviderBlock,
+    foldProviderRoleResidency
+} from './helpers/providerRoleResidencyHealth.mjs';
+
+export {foldProviderRoleResidency};
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -240,49 +247,6 @@ export async function buildEmbeddingWriteCanaryBlock({
         operationLabel: 'Embedding write canary',
         timeoutMs
     });
-}
-
-/**
- * Projects one embedding provider selector into the common healthcheck sub-block shape.
- * @param {Object} cfg aiConfig-shaped input.
- * @param {String} active The selected provider key.
- * @param {String} configName The aiConfig key name used in scoped error messages.
- * @returns {{active: String, host: String|null, model: String|null, dimensions: Number, error: String|undefined}}
- */
-function buildSingleEmbeddingProviderBlock(cfg, active, configName) {
-    const dimensions = cfg.vectorDimension;
-
-    switch (active) {
-        case 'openAiCompatible':
-            return {
-                active,
-                host : cfg.openAiCompatible?.host || null,
-                model: cfg.openAiCompatible?.embeddingModel || null,
-                dimensions
-            };
-        case 'ollama':
-            return {
-                active,
-                host : cfg.ollama?.host || null,
-                model: cfg.ollama?.embeddingModel || null,
-                dimensions
-            };
-        case 'gemini':
-            return {
-                active,
-                host : null,
-                model: cfg.embeddingModel || null,
-                dimensions
-            };
-        default:
-            return {
-                active,
-                host : null,
-                model: null,
-                dimensions,
-                error: `Unrecognized ${configName}: '${active}'. Expected 'gemini' | 'openAiCompatible' | 'ollama'.`
-            };
-    }
 }
 
 /**
@@ -2483,10 +2447,10 @@ class HealthService extends Base {
                 wake         : await buildWakeFeaturesBlock()
             },
             identity : buildIdentityBlock(this.#stdioIdentityState),
-            providers: {
+            providers: buildConfiguredProvidersWithDefaultResidency(aiConfig, {
                 embedding: buildEmbeddingProviderBlock(aiConfig),
                 summary  : buildSummaryProviderBlock(aiConfig)
-            },
+            }),
             startup : {
                 dependencies: this.getStartupDependencyState()
             },
@@ -2576,18 +2540,33 @@ class HealthService extends Base {
     }
 
     /**
-     * @summary Hands a health payload to the calling request with that request's own session.
+     * @summary Hands a health payload to the calling request with that request's own session and
+     * optional per-role residency fold.
      *
      * A payload can serve many callers: a healthy one is cached for five minutes, and a caller that
      * arrives during another caller's check joins its promise. So the payload never holds a session;
      * this shallow copy adds the caller's, read through `SessionService.currentSessionId` (the
-     * request-bound `Mcp-Session-Id` first) in the caller's own request context.
+     * request-bound `Mcp-Session-Id` first) in the caller's own request context. When an explicit
+     * `deploymentInspection` is supplied, per-role residency is folded onto this caller copy without
+     * mutating the cached payload.
      * @param {Object} payload Health payload, possibly shared.
+     * @param {Object|null} [deploymentInspection=null] Optional deployment-state snapshot inspection.
      * @returns {Object} A copy carrying `session.currentId`; the shared payload is never mutated.
      * @private
      */
-    #forCaller(payload) {
-        return {...payload, session: {currentId: Neo.ns('Neo.ai.services.memory-core.SessionService', false)?.currentSessionId}}
+    #forCaller(payload, deploymentInspection = null) {
+        const copy = {...payload, session: {currentId: Neo.ns('Neo.ai.services.memory-core.SessionService', false)?.currentSessionId}};
+
+        if (deploymentInspection !== null && deploymentInspection !== undefined) {
+            foldProviderRoleResidency({
+                payload     : copy,
+                inspection  : deploymentInspection,
+                cfg         : aiConfig,
+                staleAfterMs: deploymentInspection.staleAfterMs ?? aiConfig.orchestrator.deploymentStateBridge.staleAfterMs
+            });
+        }
+
+        return copy
     }
 
     /**
@@ -2611,11 +2590,15 @@ class HealthService extends Base {
      * @param {Object} [options]
      * @param {Boolean} [options.freshObservability=true] Refresh request-facing fields on cached healthy results.
      * @param {Number} [options.chromaProbeTimeoutMs=aiConfig.healthcheck.chromaProbeTimeoutMs] Chroma probe timeout budget.
+     * @param {Object} [internalOptions] Non-MCP internal caller options.
+     * @param {Object|null} [internalOptions.deploymentInspection=null] Optional deployment-state snapshot inspection for per-role residency folding.
      * @returns {Promise<object>} A health status payload with session information
      */
     async healthcheck({
         freshObservability = true,
         chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs
+    } = {}, {
+        deploymentInspection = null
     } = {}) {
         try {
             const now = Date.now();
@@ -2633,7 +2616,7 @@ class HealthService extends Base {
                     logger.fileDebug(`[HealthService] Using cached health status (age: ${Math.round(age / 1000)}s)`);
 
                     if (!freshObservability) {
-                        return this.#forCaller(this.#applyEmbeddingWriteCanary(this.#cachedHealth));
+                        return this.#forCaller(this.#applyEmbeddingWriteCanary(this.#cachedHealth), deploymentInspection);
                     }
 
                     const freshCachedHealth = await this.#buildRequestFreshCachedHealth(this.#cachedHealth, now, {
@@ -2641,7 +2624,7 @@ class HealthService extends Base {
                     });
 
                     if (freshCachedHealth) {
-                        return this.#forCaller(freshCachedHealth);
+                        return this.#forCaller(freshCachedHealth, deploymentInspection);
                     }
 
                     this.clearCache();
@@ -2651,7 +2634,7 @@ class HealthService extends Base {
             // Check for in-flight request (deduplication)
             if (this.#healthCheckPromise) {
                 logger.fileDebug('[HealthService] Joining in-flight health check...');
-                return this.#forCaller(await this.#healthCheckPromise);
+                return this.#forCaller(await this.#healthCheckPromise, deploymentInspection);
             }
 
             // Cache is stale, was unhealthy, or doesn't exist - perform a fresh check
@@ -2687,7 +2670,7 @@ class HealthService extends Base {
             this.#lastCheckTime  = now;
             this.#previousStatus = health.status;
 
-            return this.#forCaller(health);
+            return this.#forCaller(health, deploymentInspection);
         } catch (error) {
             logger.error('[HealthService] Unexpected error during health check:', error);
             return this.#applyEmbeddingWriteCanary({

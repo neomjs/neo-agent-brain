@@ -14,9 +14,9 @@ import {
     foldDockerDeathEvents,
     summarizeProbeReliability
 } from '../../../../../../../ai/daemons/orchestrator/services/DeploymentStateBridgeService.mjs';
-import {ContainerHealthDiagnosisService} from '../../../../../../../ai/daemons/orchestrator/services/ContainerHealthDiagnosisService.mjs';
-import {DeploymentRuntimeAccessService}  from '../../../../../../../ai/daemons/orchestrator/services/DeploymentRuntimeAccessService.mjs';
-import {readSecretCarrier}               from '../../../../../../../ai/services/shared/secretCarrier.mjs';
+import {ContainerHealthDiagnosisService}  from '../../../../../../../ai/daemons/orchestrator/services/ContainerHealthDiagnosisService.mjs';
+import {DeploymentRuntimeAccessService}   from '../../../../../../../ai/daemons/orchestrator/services/DeploymentRuntimeAccessService.mjs';
+import {readSecretCarrier}                from '../../../../../../../ai/services/shared/secretCarrier.mjs';
 import {projectDeploymentServiceForFleet} from '../../../../../../../ai/services/fleet/projectDeploymentStateForFleet.mjs';
 import {
     createRecoveryDiagnosisEvent,
@@ -111,6 +111,7 @@ function createService({
     diagnosisService,
     directProbeFn = null,
     providerResidencyProbe = async () => null,
+    roleResidencyProbe = async () => null,
     providerLaneShapeProbe = null,
     providerModelIdentityProbe = null,
     providerModelIdentityKey = null,
@@ -135,6 +136,7 @@ function createService({
         directProbeFn,
         writeLog,
         providerResidencyProbe,
+        roleResidencyProbe,
         providerLaneShapeProbe,
         providerModelIdentityProbe,
         providerModelIdentityKey,
@@ -3373,6 +3375,7 @@ test.describe('DeploymentStateBridgeService — the classification projection is
               service = Neo.create(DeploymentStateBridgeService, {
             runtimeAccessService: healthyRuntime(),
             diagnosisService    : Neo.create(ContainerHealthDiagnosisService, {}),
+            roleResidencyProbe  : async () => null,
             writeLog            : () => {},
             nowFn               : () => clock.now
         });
@@ -3427,6 +3430,7 @@ test.describe('DeploymentStateBridgeService — the classification projection is
         const service = Neo.create(DeploymentStateBridgeService, {
             runtimeAccessService: healthyRuntime(),
             diagnosisService    : {diagnose: () => null},
+            roleResidencyProbe  : async () => null,
             writeLog            : () => {}
         });
 
@@ -5142,17 +5146,17 @@ test.describe('direct-probe bearer credential — evidence that cannot authentic
     });
 
     test('snapshot writer and fleet projection retain the actual two Brain service cuts', async () => {
-        const a = 'a'.repeat(40), b = 'b'.repeat(40), checkedAt = '2026-12-23T08:00:00.000Z', calls = [];
+        const a      = 'a'.repeat(40), b = 'b'.repeat(40), checkedAt = '2026-12-23T08:00:00.000Z', calls = [];
         const bridge = createService({
             runtimeAccessService: {readObserve: async ({operation}) => ({data: operation === 'inspect' ? {State: {Status: 'running'}} : null, proof: {operation}})},
-            directProbeFn: async options => {
+            directProbeFn       : async options => {
                 calls.push(options);
                 return {status: 'healthy', runtimeRevision: {revision: options.url.includes('mc-server') ? a : b,
                     behindBy: 3, comparedTo: 'dev', checkedAt, reason: null, secret: 'private-marker'}}
             }
         });
-        const mc = await bridge.collectServiceSnapshot({serviceKey: 'mc-server'}),
-              kb = await bridge.collectServiceSnapshot({serviceKey: 'kb-server'}),
+        const mc        = await bridge.collectServiceSnapshot({serviceKey: 'mc-server'}),
+              kb        = await bridge.collectServiceSnapshot({serviceKey: 'kb-server'}),
               projected = [mc, kb].map(projectDeploymentServiceForFleet);
         expect(calls.map(call => call.reportRuntimeRevision)).toEqual([true, true]);
         expect(projected.map(row => row.runtimeRevision)).toEqual([a, b].map(revision => ({revision, behindBy: 3, comparedTo: 'dev', checkedAt, reason: null})));
@@ -5167,8 +5171,8 @@ test.describe('direct-probe bearer credential — evidence that cannot authentic
             directProbeFn: async options => {
                 captured = options;
                 return {
-                    status: 'healthy',
-                    plane : {id: 'neo-local-canonical', dataRoot: '/app/.neo-ai-data'},
+                    status         : 'healthy',
+                    plane          : {id: 'neo-local-canonical', dataRoot: '/app/.neo-ai-data'},
                     runtimeRevision: {revision: 'a'.repeat(40), behindBy: 3, comparedTo: 'dev', checkedAt: '2026-12-23T08:00:00.000Z', reason: null}
                 };
             }
