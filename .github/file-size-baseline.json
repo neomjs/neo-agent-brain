@@ -1,6 +1,5 @@
 {
     "ai/daemons/orchestrator/Orchestrator.mjs": 1042,
-    "ai/daemons/orchestrator/services/ContainerHealthDiagnosisService.mjs": 1421,
     "ai/daemons/orchestrator/services/DeploymentStateBridgeService.mjs": 1701,
     "ai/daemons/orchestrator/services/TenantRepoSyncService.mjs": 1791,
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1464,
