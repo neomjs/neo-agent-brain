@@ -414,7 +414,10 @@ paths:
         three principals carries a copyable `[merge-eligible][B-prime:...]` marker. Negative or
         unreadable observations contain diagnostics and no marker. This resident-local observation
         reports what was merge-ready at `observedAt`; it never grants merge authority or promises
-        later validity. It also reports `competingPullRequests`: open sibling pull requests that
+        later validity. `approverMerge` (`{allowed, head, review, reasons}`) is stricter, for a step that
+        acts on an approval without another look: a seat of another family approved this very commit
+        after the last force-push, no `[MERGE_HOLD]` stands, no changed path governs the team, and the
+        target is the default branch. It also reports `competingPullRequests`: open sibling pull requests that
         close the same target issue(s) as `{number, author, createdAt, isDraft}` in creation order
         (`[]` when no close target is declared or no other PR is open; `'unknown'` when the lookup
         fails or truncates, never an empty list).

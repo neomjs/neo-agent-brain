@@ -392,6 +392,19 @@ export const GET_MERGE_READINESS = buildPullRequestQuery('GetMergeReadiness', ''
   reviewDecision
   body
   authorAssociation
+  changedFiles
+  baseRepository {
+    defaultBranchRef {
+      name
+    }
+  }
+  timelineItems(last: 1, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
+    nodes {
+      ... on HeadRefForcePushedEvent {
+        createdAt
+      }
+    }
+  }
   ${AUTHOR_USER_SELECTION}
   ${OUTSIDE_COMMITS_CONNECTION}
   reviewRequests(first: 100) {
@@ -409,6 +422,7 @@ export const GET_MERGE_READINESS = buildPullRequestQuery('GetMergeReadiness', ''
   ${buildBoundedLastConnection('comments', `
     databaseId
     createdAt
+    lastEditedAt
     authorAssociation
     ${AUTHOR_USER_SELECTION}
     body
@@ -417,6 +431,9 @@ export const GET_MERGE_READINESS = buildPullRequestQuery('GetMergeReadiness', ''
     nodes {
       commit {
         oid
+        checkSuites(first: 1) {
+          totalCount
+        }
         statusCheckRollup {
           contexts(first: 100) {
             totalCount
