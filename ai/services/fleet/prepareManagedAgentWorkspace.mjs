@@ -4,14 +4,26 @@ import {writeFileAtomic}                              from '../shared/atomicFile
 import {verifyAgentRepoTrust}                         from './ensureAgentRepo.mjs';
 import path                                           from 'node:path';
 import os                                             from 'node:os';
-import crypto                                         from 'node:crypto';
 import {isDeepStrictEqual}                            from 'node:util';
 import {parse as parseToml}                           from 'smol-toml';
 import {hydrateCurrentWorktree}                       from '../../scripts/migrations/bootstrapWorktree.mjs';
 import {MCP_SERVERS, mcpCatalogFor, resolveMcpMatrix} from '../../../src/fleet/contract/mcpServers.mjs';
-import {applyCodexSeatSettings, parseTomlTableHeader} from './codexConfigToml.mjs';
-import {deriveNodeRuntimeEnv}                         from './deriveNodeRuntimeEnv.mjs';
-import {PACKAGE_RECEIPT_PATH}                         from './runtimeGeneration.mjs';
+import {
+    CODEX_HOME_CONFIG,
+    CODEX_REMOTE_TRUST_BEGIN,
+    CODEX_REMOTE_TRUST_END,
+    applyCodexSeatSettings,
+    codexHomeOwnedProjection,
+    findTomlMcpTable,
+    mergeCodexTransport,
+    projectCodexOwnedProjection,
+    renderCodexMcpTable,
+    renderCodexProjectConfig,
+    renderCodexRemoteTrustBlock,
+    rewriteCodexProjectSwitches
+} from './codexConfigToml.mjs';
+import {deriveNodeRuntimeEnv} from './deriveNodeRuntimeEnv.mjs';
+import {PACKAGE_RECEIPT_PATH} from './runtimeGeneration.mjs';
 import {
     DESKTOP_PROFILE_RECEIPT,
     OPENCODE_HOME_CONFIG,
@@ -32,12 +44,39 @@ import {
 } from './launchProfileCustody.mjs';
 import {
     ManagedWorkspacePreparationError,
+    SHA256_HEX_PATTERN,
     WORKSPACE_ARTIFACT_STATES,
+    artifactRecord,
     assertNoSymlinkSegments,
+    assertNonEmptyString,
+    backupAndPublishJson,
+    canonicalize,
     convergeJsonSetting,
+    convergeReceiptedProjection,
+    convergeTextArtifact,
     divergentArtifact,
+    divergentError,
+    ensureDirectoryArtifact,
+    hashContent,
+    ignoreEnoent,
+    isJsonObject,
+    markUpdatedIfMatched,
+    parseOptionalJsonObject,
     publishTextAtomically,
-    readOptionalText
+    readContentReceipt,
+    readJsonReceipt,
+    readOptionalText,
+    readProjectionReceipt,
+    readSafeOptionalJson,
+    readTrustedText,
+    relativeWithin,
+    removeReceiptFile,
+    retireReceiptBoundFile,
+    sameJson,
+    writeJsonReceipt,
+    writeManagedFile,
+    writeProjectionReceipt,
+    writtenStatus
 } from './residentFile.mjs';
 import {KIMI_SEAT_SERVERS, generateKimiSeatConfig}                                            from './generateKimiSeatConfig.mjs';
 import {ANTIGRAVITY_MEMORY_FILE, ANTIGRAVITY_MCP_WORKSPACE_FILE, generateAntigravityMcpFiles} from './generateAntigravityMcpFiles.mjs';
@@ -53,7 +92,12 @@ import {
     createManagedAgentWorkspacePlan,
     createRemoteServerMap,
     launchRowEnvNames,
-    selectEnabledSeatServers
+    localizePlan,
+    previousNodeRuntimePlan,
+    previousPlacementPlan,
+    previousVocabularyPlans,
+    selectEnabledSeatServers,
+    validateManagedAgentWorkspacePlan
 } from './managedAgentWorkspacePlan.mjs';
 import {LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR, isLaunchIdentity}                                            from './mcpLaunchAdmission.mjs';
 import {
@@ -78,167 +122,17 @@ export {createManagedAgentWorkspacePlan}                             from './man
 export {ManagedWorkspacePreparationError, WORKSPACE_ARTIFACT_STATES} from './residentFile.mjs';
 
 const
-    NEO_MCP_NAME_PREFIX      = 'neo-mjs-',
-    CANONICAL_MCP_NAMES      = Object.freeze(MCP_SERVERS.map(({key}) => `${NEO_MCP_NAME_PREFIX}${key}`)),
-    ANTIGRAVITY_MCP_NAMES    = new Set(CANONICAL_MCP_NAMES),
-    CODEX_TRUST_OWNED_KEY    = 'projects.<managed-repo>.trust_level',
-    CODEX_REMOTE_TRUST_BEGIN = '# Fleet-managed remote MCP project trust begin',
-    CODEX_REMOTE_TRUST_END   = '# Fleet-managed remote MCP project trust end',
-    CODEX_PROJECT_HEADER     = '# Fleet-managed Neo MCP tables: executable paths come from the installed canonical checkout; cwd/project paths stay bound to this prepared resident checkout; `enabled = false` marks a server the Fleet switches off, the others follow the seat\'s own switch.',
-    // The header an earlier Fleet wrote, while the tables still carried `enabled`.
-    CODEX_PROJECT_HEADER_V1  = '# Fleet-managed Neo MCP tables: executable paths come from the installed canonical checkout; cwd/project paths stay bound to this prepared resident checkout; enabled values are the current Brain projection.',
-    CODEX_HOME_CONFIG        = [
-        '# Fleet-owned Codex home policy. Authentication material itself is created by Codex login, never by Fleet.',
-        'cli_auth_credentials_store = "file"',
-        'mcp_oauth_credentials_store = "file"',
-        '',
-        '[features]',
-        'memories = true',
-        ''
-    ].join('\n'),
-    CLAUDE_HARNESS_TYPES     = new Set(['claude-code', 'claude-desktop']),
-    CLAUDE_MEMORY_SETTING    = 'autoMemoryDirectory',
-    BRIDGE_ENTRYPOINT        = 'ai/mcp/client/stdioToStreamableHttp.mjs',
-    SHA256_HEX_PATTERN       = /^[a-f0-9]{64}$/,
+    NEO_MCP_NAME_PREFIX   = 'neo-mjs-',
+    CANONICAL_MCP_NAMES   = Object.freeze(MCP_SERVERS.map(({key}) => `${NEO_MCP_NAME_PREFIX}${key}`)),
+    ANTIGRAVITY_MCP_NAMES = new Set(CANONICAL_MCP_NAMES),
+    CODEX_TRUST_OWNED_KEY = 'projects.<managed-repo>.trust_level',
+    CLAUDE_HARNESS_TYPES  = new Set(['claude-code', 'claude-desktop']),
+    CLAUDE_MEMORY_SETTING = 'autoMemoryDirectory',
+    BRIDGE_ENTRYPOINT     = 'ai/mcp/client/stdioToStreamableHttp.mjs',
     // A packaged runtime's organism root inside its bundle: an app bundle, or a generation's host.runtime.
-    PACKAGED_ORGANISM        = path.dirname(PACKAGE_RECEIPT_PATH),
-    isNeoMcpName             = name => name.startsWith(NEO_MCP_NAME_PREFIX),
-    isAntigravityMcpName     = name => ANTIGRAVITY_MCP_NAMES.has(name);
-
-/**
- * @typedef {Object} ManagedAgentWorkspacePlanInput
- * @property {{id: String, harnessType: String}} agent Closed opaque seat + harness intent.
- * @property {Object<String, Boolean>} mcpMatrix Complete canonical MCP enablement matrix.
- * @property {Object|null} [mcpTarget=null] Closed non-secret tenant resource intent.
- */
-
-/**
- * @typedef {Object} ManagedAgentWorkspaceMcpPlan
- * @property {String} key Canonical MCP catalog key.
- * @property {String} name Curated harness-facing server name.
- * @property {Boolean} enabled Whether the server is enabled for this seat.
- * @property {'resident'|'tenant'} target Resource ownership intent.
- * @property {'stdio'|'streamable-http'} transport Curated transport intent.
- * @property {String|null} entrypoint Repository-relative curated entrypoint.
- * @property {String|null} url Public remote resource URL.
- * @property {String|null} credentialEnvVar Credential slot name, never its value.
- * @property {String[]} runtimeEnv Child-runtime environment slot names.
- * @property {String[]} requiredRuntimeEnv Required child-runtime environment slot names.
- * @property {String[]} secretEnv Secret-bearing child-runtime environment slot names.
- */
-
-/**
- * @typedef {Object} ManagedAgentWorkspacePlan
- * @property {{id: String, harnessType: String}} agent Closed opaque seat + harness intent.
- * @property {String} artifactProfile Curated harness artifact profile.
- * @property {Object<String, Boolean>} mcpMatrix Complete canonical MCP enablement matrix.
- * @property {ManagedAgentWorkspaceMcpPlan[]} mcpServers Closed logical MCP plan.
- */
-
-const
-    LOGICAL_PLAN_KEYS   = Object.freeze(['agent', 'artifactProfile', 'mcpMatrix', 'mcpServers']),
-    LOGICAL_SERVER_KEYS = Object.freeze([
-        'key',
-        'name',
-        'enabled',
-        'target',
-        'transport',
-        'entrypoint',
-        'url',
-        'credentialEnvVar',
-        'runtimeEnv',
-        'requiredRuntimeEnv',
-        'secretEnv'
-    ]),
-    FORBIDDEN_LOGICAL_FIELDS = new Set([
-        'args',
-        'auth',
-        'authorization',
-        'bearer',
-        'command',
-        'credential',
-        'cwd',
-        'grant',
-        'grants',
-        'agentosRuntimeRoot',
-        'instanceRoot',
-        'mainCheckout',
-        'nodePath',
-        'owner',
-        'ownerPrincipal',
-        'repoPath',
-        'targetRepoRoot',
-        'secret',
-        'token'
-    ].map(key => key.toLowerCase()));
-
-/**
- * @summary Prove that one closed logical plan is internally coherent by re-deriving its canonical
- * projection from the plan's own agent, MCP-matrix, and tenant-resource inputs. This is a coherence
- * gate, not a provenance gate: it does not prove that a registry authorized those logical inputs.
- * A future cross-process plan/apply seam must authenticate that origin independently.
- * @param {ManagedAgentWorkspacePlan} plan Candidate logical plan.
- * @returns {ManagedAgentWorkspacePlan} The recursively frozen canonical projection.
- * @private
- */
-function validateManagedAgentWorkspacePlan(plan) {
-    assertSafeLogicalTree(plan, 'plan');
-    assertExactRecord(plan, 'plan', LOGICAL_PLAN_KEYS);
-    assertLogicalString(plan.artifactProfile, 'plan.artifactProfile');
-    assertApply(isDenseArray(plan.mcpServers) && plan.mcpServers.length === MCP_SERVERS.length, 'plan.mcpServers must be a dense canonical array.');
-
-    for (const [index, server] of plan.mcpServers.entries()) {
-        const label = `plan.mcpServers[${index}]`;
-
-        assertExactRecord(server, label, LOGICAL_SERVER_KEYS);
-        for (const field of ['key', 'name']) assertLogicalString(server[field], `${label}.${field}`);
-        assertApply(typeof server.enabled === 'boolean', `'${label}.enabled' must be boolean.`);
-        assertApply(['resident', 'tenant'].includes(server.target), `'${label}.target' is malformed.`);
-        assertApply(['stdio', 'streamable-http'].includes(server.transport), `'${label}.transport' is malformed.`);
-        for (const field of ['entrypoint', 'url', 'credentialEnvVar']) {
-            if (server[field] !== null) assertLogicalString(server[field], `${label}.${field}`)
-        }
-        for (const field of ['runtimeEnv', 'requiredRuntimeEnv', 'secretEnv']) {
-            assertApply(
-                isDenseArray(server[field]) && server[field].every(item => typeof item === 'string' && item.length > 0),
-                `'${label}.${field}' must be a dense string array.`
-            )
-        }
-    }
-
-    const tenantRows = plan.mcpServers.filter(server => server.target === 'tenant');
-    let   mcpTarget  = null;
-
-    if (tenantRows.length) {
-        const
-            memoryCore    = tenantRows.find(server => server.key === 'memory-core'),
-            knowledgeBase = tenantRows.find(server => server.key === 'knowledge-base');
-
-        assertApply(
-            memoryCore && knowledgeBase && memoryCore.credentialEnvVar === knowledgeBase.credentialEnvVar,
-            'tenant plan must bind both canonical resources through one credential slot.'
-        );
-
-        mcpTarget = {
-            kind            : 'tenant',
-            credentialEnvVar: memoryCore.credentialEnvVar,
-            resources       : {
-                'memory-core'   : {url: memoryCore.url},
-                'knowledge-base': {url: knowledgeBase.url}
-            }
-        }
-    }
-
-    const expected = createManagedAgentWorkspacePlan({
-        agent    : plan.agent,
-        mcpMatrix: plan.mcpMatrix,
-        mcpTarget
-    });
-
-    assertApply(isDeepStrictEqual(plan, expected), 'plan does not match the canonical logical projection.');
-
-    return expected
-}
+    PACKAGED_ORGANISM     = path.dirname(PACKAGE_RECEIPT_PATH),
+    isNeoMcpName          = name => name.startsWith(NEO_MCP_NAME_PREFIX),
+    isAntigravityMcpName  = name => ANTIGRAVITY_MCP_NAMES.has(name);
 
 /**
  * @summary One server's host invocation: the executable, the AgentOS root it runs from, and the entrypoint
@@ -581,32 +475,6 @@ export async function prepareManagedAgentWorkspace({
 }
 
 /**
- * @summary Throw a `TypeError` with `message` when `condition` is falsy.
- * @param {*}      condition Guard condition.
- * @param {String} message   Exact `TypeError` message.
- * @private
- */
-function assertType(condition, message) {
-    if (!condition) throw new TypeError(message)
-}
-
-/**
- * @summary Assert a logical-plan or host-apply type invariant with its canonical prefix.
- * @private
- */
-const
-    assertPlan  = (condition, message) => assertType(condition, `createManagedAgentWorkspacePlan: ${message}`),
-    assertApply = (condition, message) => assertType(condition, `applyManagedAgentWorkspacePlan: ${message}`);
-
-/**
- * @summary Report whether two JSON-serializable values serialize identically.
- * @private
- */
-function sameJson(left, right) {
-    return JSON.stringify(left) === JSON.stringify(right)
-}
-
-/**
  * @summary Report whether any valid candidate projection matches `target` under `slice`.
  * @private
  */
@@ -629,68 +497,6 @@ function pickMcpEntries(bag, match = isNeoMcpName) {
 function stripNeoMcpKeys(target, match = isNeoMcpName, replacement = null) {
     for (const name of Object.keys(target)) if (match(name)) delete target[name];
     if (replacement) Object.assign(target, replacement)
-}
-
-/**
- * @summary Guard symlink segments under `trustedRoot`, then read UTF-8 text (`null` when absent and optional).
- * @private
- */
-async function readTrustedText({filePath, trustedRoot, fileSystem, label, optional = true}) {
-    await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: filePath, fileSystem, label});
-    return optional ? readOptionalText(filePath, fileSystem) : fileSystem.readFile(filePath, 'utf8')
-}
-
-/**
- * @summary Guard symlink segments, read optional UTF-8 text, and parse it as a plain JSON object.
- * @private
- */
-async function readSafeOptionalJson({filePath, trustedRoot, ownedLabel, invalidReason, select = null, fileSystem}) {
-    const source = await readTrustedText({filePath, trustedRoot, fileSystem, label: ownedLabel});
-    try {
-        return {source, parsed: parseOptionalJsonObject(source, select)}
-    } catch {
-        throw divergentArtifact(filePath, ownedLabel, invalidReason)
-    }
-}
-
-/**
- * @summary Build a workspace artifact observation record and map create/update status from `isNew`.
- * @private
- */
-function artifactRecord(filePath, status, ownedKeys) {
-    return {path: filePath, status, ownedKeys}
-}
-
-const writtenStatus = isNew => isNew ? WORKSPACE_ARTIFACT_STATES.CREATED : WORKSPACE_ARTIFACT_STATES.UPDATED;
-
-/**
- * @summary Return `fallback` when `promise` rejects with `ENOENT`, rethrowing all other errors.
- * @private
- */
-function ignoreEnoent(promise, fallback) {
-    return promise.catch(error => {
-        if (error?.code === 'ENOENT') return fallback;
-        throw error
-    })
-}
-
-/**
- * @summary Return `targetPath` relative to `rootPath` when contained inside it, or `null` otherwise.
- * @private
- */
-function relativeWithin(rootPath, targetPath) {
-    const relative = path.relative(rootPath, targetPath);
-    return relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) ? null : relative
-}
-
-/**
- * @summary Promote a matched artifact observation to `UPDATED` when a follow-up step mutated it.
- * @private
- */
-function markUpdatedIfMatched(artifact, changed = true) {
-    if (changed && artifact?.status === WORKSPACE_ARTIFACT_STATES.MATCH) {
-        artifact.status = WORKSPACE_ARTIFACT_STATES.UPDATED
-    }
 }
 
 /**
@@ -740,98 +546,6 @@ async function assertInstalledFile(fileSystem, filePath, missingMessage, {stat =
         try { await fileSystem.access(filePath, mode) }
         catch { throw unsupported(accessMessage) }
     }
-}
-
-/**
- * @summary Report whether `value` is a non-null, non-array object.
- * @param {*} value Candidate value.
- * @returns {Boolean}
- * @private
- */
-function isJsonObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
-
-/**
- * @summary Report whether `value` is an array with sequential own index keys.
- * @param {*} value Candidate value.
- * @returns {Boolean}
- * @private
- */
-function isDenseArray(value) {
-    return Array.isArray(value) && !Object.keys(value).some((key, index) => key !== String(index))
-}
-
-/**
- * @summary Parse optional JSON text as a plain object and validate optional nested object values.
- * @param {String|null} source   JSON text, or `null` to default to `{}`.
- * @param {Function}   [select]  Optional `(parsed) => Array<*>` selecting nested values that must be plain objects when defined.
- * @returns {Object} Parsed plain JSON object.
- * @private
- */
-function parseOptionalJsonObject(source, select = null) {
-    const parsed = source === null ? {} : JSON.parse(source);
-
-    assertType(isJsonObject(parsed), 'Expected a JSON object.');
-
-    if (select) {
-        for (const value of select(parsed)) {
-            assertType(value === undefined || isJsonObject(value), 'Expected a JSON object.')
-        }
-    }
-
-    return parsed
-}
-
-/** @private */
-function assertSafeLogicalTree(value, label, ancestors=new WeakSet()) {
-    if (typeof value === 'string') {
-        assertPlan(!isPortableAbsolutePath(value), `'${label}' must not contain an absolute host path.`);
-        return
-    }
-
-    if (value === null || value === undefined || typeof value !== 'object') return;
-
-    const prototype = Object.getPrototypeOf(value);
-    assertPlan(Array.isArray(value) || prototype === Object.prototype || prototype === null, `'${label}' must contain plain data only.`);
-    assertPlan(!Object.getOwnPropertySymbols(value).length, `'${label}' must not contain symbol fields.`);
-    assertPlan(!ancestors.has(value), `'${label}' must not contain a reference cycle.`);
-
-    ancestors.add(value);
-
-    try {
-        for (const key of Object.keys(value)) {
-            const descriptor = Object.getOwnPropertyDescriptor(value, key);
-
-            assertPlan(descriptor && !descriptor.get && !descriptor.set, `'${label}.${key}' must be a data field, not an accessor.`);
-            assertPlan(!FORBIDDEN_LOGICAL_FIELDS.has(key.toLowerCase()), `forbidden logical field '${key}'.`);
-            assertSafeLogicalTree(descriptor.value, `${label}.${key}`, ancestors)
-        }
-    } finally {
-        ancestors.delete(value)
-    }
-}
-
-/** @private */
-function assertExactRecord(value, label, allowedKeys, requiredKeys=allowedKeys) {
-    assertPlan(isJsonObject(value), `'${label}' must be an object.`);
-
-    const
-        unknown = Object.keys(value).find(key => !allowedKeys.includes(key)),
-        missing = requiredKeys.find(key => !Object.hasOwn(value, key));
-
-    assertPlan(!unknown, `unknown field '${label}.${unknown}'.`);
-    assertPlan(!missing, `missing field '${label}.${missing}'.`)
-}
-
-/** @private */
-function assertLogicalString(value, label) {
-    assertNonEmptyString(value, label, {prefix: 'createManagedAgentWorkspacePlan', ErrorType: TypeError})
-}
-
-/** @private */
-function isPortableAbsolutePath(value) {
-    return path.isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value) || /^\\\\/.test(value)
 }
 
 /** @private */
@@ -1613,11 +1327,10 @@ export async function convergeAntigravityWorkspaceMcp({targetRepoRoot, instanceH
 
     const filePath    = path.join(targetRepoRoot, relativePath),
           receiptPath = path.join(instanceHome, '.neo-fleet-antigravity-workspace.json'),
-          adapter     = 'antigravity';
-    await assertNoSymlinkSegments({rootPath: targetRepoRoot, targetPath: filePath, fileSystem, label: 'Antigravity workspace MCP'});
+          adapter     = 'antigravity',
+          existing    = await readTrustedText({filePath, trustedRoot: targetRepoRoot, fileSystem, label: 'Antigravity workspace MCP'});
     await assertNoSymlinkSegments({rootPath: instanceHome, targetPath: receiptPath, fileSystem, label: 'Antigravity workspace receipt'});
-    const existing = await readOptionalText(filePath, fileSystem);
-    let   owned    = {};
+    let owned = {};
     if (existing !== null) {
         try {
             owned = pickMcpEntries(JSON.parse(existing).mcpServers, isAntigravityMcpName)
@@ -2378,116 +2091,6 @@ function everyLine(source) {
 }
 
 /**
- * @summary Render only structurally valid Fleet-owned MCP tables from the resolved plan. Disabled
- * `streamable-http` rows with no plane target (`url: null`) are omitted rather than written without
- * a transport (`codex mcp list` rejects tables lacking both `url` and `command`). Project policy
- * belongs to the resident; convergence preserves existing settings without a runtime-root setup template.
- * @private
- */
-function renderCodexProjectConfig(plan) {
-    return [
-        CODEX_PROJECT_HEADER,
-        plan.filter(server => server.transport !== 'streamable-http' || Boolean(server.url)).map(renderCodexMcpTable).join('\n\n'),
-        ''
-    ].join('\n');
-}
-
-/**
- * @summary One Codex project table. Only a server the Fleet switches off carries `enabled`
- * ({@link convergeCodexProjectSwitches}).
- * @private
- */
-function renderCodexMcpTable(server) {
-    const transportLines = server.transport === 'streamable-http'
-        ? [
-            `url = ${JSON.stringify(server.url)}`,
-            `bearer_token_env_var = ${JSON.stringify(server.credentialEnvVar)}`
-        ]
-        : [
-            `command = ${JSON.stringify(server.command)}`,
-            `args = ${JSON.stringify(server.args)}`,
-            ...(server.environment ? [`env = { ${Object.entries(server.environment)
-                .map(([key, value]) => `${key} = ${JSON.stringify(value)}`).join(', ')} }`] : []),
-            `env_vars = ${JSON.stringify(server.runtimeEnv)}`
-        ];
-
-    return [
-        `[mcp_servers."${server.name}"]`,
-        ...transportLines,
-        'startup_timeout_sec = 30',
-        'tool_timeout_sec = 120',
-        ...(server.enabled ? [] : ['enabled = false'])
-    ].join('\n');
-}
-
-/**
- * @summary Extract a Codex MCP server name from one parsed TOML table header.
- * @param {{array: Boolean, body: String}|null} header
- * @returns {String|null}
- * @private
- */
-function codexMcpServerName(header) {
-    if (!header || header.array) return null;
-
-    return header.body.match(/^mcp_servers\."([^"]+)"$/)?.[1] ?? null
-}
-
-/** @private */
-function projectCodexOwnedProjection(source) {
-    const lines   = source.split(/\r?\n/), result = {};
-    let   current = null, buffer = [];
-
-    const flush = () => {
-        if (current && isNeoMcpName(current)) {
-            result[current] = trimTomlTableSuffix(buffer.map(line => line.trimEnd()).join('\n')).trim();
-        }
-    };
-
-    for (const line of lines) {
-        const header = parseTomlTableHeader(line);
-
-        if (header) {
-            flush();
-            current = codexMcpServerName(header);
-            buffer  = current ? [line] : [];
-            continue;
-        }
-        if (current) buffer.push(line);
-    }
-    flush();
-
-    return canonicalize(result);
-}
-
-/** @private */
-function codexHomeOwnedProjection(source) {
-    const wanted = new Set([
-        'cli_auth_credentials_store',
-        'mcp_oauth_credentials_store',
-        'features.memories'
-    ]), result = {};
-    let table = '';
-
-    for (const rawLine of source.split(/\r?\n/)) {
-        const header = parseTomlTableHeader(rawLine);
-
-        if (header) {
-            table = header.array ? '' : header.body;
-            continue
-        }
-
-        const line = rawLine.replace(/\s+#.*$/, '').trim();
-        if (!line) continue;
-        const entry = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
-        if (!entry) continue;
-        const key = table ? `${table}.${entry[1]}` : entry[1];
-        if (wanted.has(key)) result[key] = entry[2].trim();
-    }
-
-    return canonicalize(result);
-}
-
-/**
  * @summary Bring the `enabled` line of each `neo-mjs-*` table in a Codex project config to the plan:
  * `enabled = false` closes a table the Fleet switches off, and a switched-on table carries none, so
  * the seat's own switch decides. The app's switch writes the seat's Codex home (the user layer), and
@@ -2510,39 +2113,7 @@ async function convergeCodexProjectSwitches({filePath, plan, instanceHome, adapt
     const source = await readOptionalText(filePath, fileSystem);
     if (source === null) return false;
 
-    const
-        off    = new Set(plan.filter(server => !server.enabled).map(server => server.name)),
-        output = [];
-    let table = null, lastContent = -1;
-
-    const close = () => {
-        if (table && off.has(table)) output.splice(lastContent + 1, 0, 'enabled = false')
-    };
-
-    for (const line of source.replace(CODEX_PROJECT_HEADER_V1, CODEX_PROJECT_HEADER).split('\n')) {
-        const header = parseTomlTableHeader(line);
-
-        if (header) {
-            const name = codexMcpServerName(header);
-
-            close();
-            table       = name && isNeoMcpName(name) ? name : null;
-            output.push(line);
-            lastContent = output.length - 1;
-            continue
-        }
-
-        if (table && /^\s*enabled\s*=\s*(?:true|false)\s*(?:#.*)?\r?$/.test(line)) continue;
-
-        output.push(line);
-
-        if (table && line.trim() && !line.trim().startsWith('#')) lastContent = output.length - 1
-    }
-
-    close();
-
-    const converged = output.join('\n');
-
+    const converged = rewriteCodexProjectSwitches(source, plan);
     if (converged === source) return false;
 
     await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: filePath, fileSystem, label: 'mcp_servers."neo-mjs-*".enabled'});
@@ -2656,16 +2227,6 @@ async function convergeCodexRemoteTrust({filePath, repoPath, previousRepoPaths =
     return publishTrust(source.slice(0, featureHeader.index) + expectedBlock + '\n\n' + source.slice(featureHeader.index))
 }
 
-/** @private */
-function renderCodexRemoteTrustBlock(repoPath) {
-    return [
-        CODEX_REMOTE_TRUST_BEGIN,
-        `[projects.${JSON.stringify(repoPath)}]`,
-        'trust_level = "trusted"',
-        CODEX_REMOTE_TRUST_END
-    ].join('\n')
-}
-
 /** @summary Read native TOML trust without exposing resident source in parser diagnostics. @private */
 function readCodexProjectTrust(source, repoPath, filePath) {
     try {
@@ -2690,59 +2251,6 @@ const CODEX_LAUNCH_RECEIPT = '.neo-fleet-codex-launch.json';
 
 // Beside an OpenCode home config: the projection of the launcher rows Fleet last wrote there.
 const OPENCODE_LAUNCH_RECEIPT = '.neo-fleet-opencode-launch.json';
-
-/**
- * @summary Recognize the former exact invocation without widening any other managed setting.
- * Retirement trigger: delete once every active seat has recorded `PROJECT_MCP_RECEIPT_FILE` past the pre-receipt rollback horizon.
- * @private
- */
-function previousNodeRuntimePlan(plan) {
-    return plan.some(server => server.environment)
-        ? plan.map(({environment, ...server}) => server)
-        : null;
-}
-
-/**
- * @summary Exact pre-placement slot vocabulary for upgrading only an untouched Fleet projection.
- * Descriptor history is bounded here; unrelated operator edits remain a divergence.
- * Retirement trigger: delete once every active seat has recorded `PROJECT_MCP_RECEIPT_FILE` past the pre-receipt rollback horizon.
- * @param {Object[]} plan Bound current plan.
- * @returns {Object[]} Prior generated plan.
- * @private
- */
-function previousPlacementPlan(plan) {
-    return plan.map(server => ({...server,
-        runtimeEnv        : [...(MCP_SERVER_DESCRIPTORS[server.key].legacyRuntimeEnv || MCP_SERVER_DESCRIPTORS[server.key].runtimeEnv)],
-        requiredRuntimeEnv: [...MCP_SERVER_DESCRIPTORS[server.key].requiredRuntimeEnv]
-    }))
-}
-
-/**
- * @summary Enumerate independent prior vocabularies declared by the fixed server catalog. Each server
- * keeps its current row or drops only its latest added names, preserving resident placement and all
- * other bytes. This recognizes mixed generations without accepting an arbitrary edited row.
- * Retirement trigger: delete once every active seat has recorded `PROJECT_MCP_RECEIPT_FILE` past the pre-receipt rollback horizon.
- * @param {Object[]} plan Bound current plan.
- * @returns {Object[][]} Prior generated plans; empty when no server declares an applicable addition.
- * @private
- */
-function previousVocabularyPlans(plan) {
-    const variants = [plan];
-
-    for (const server of plan) {
-        const {previousRuntimeEnv, runtimeEnv} = MCP_SERVER_DESCRIPTORS[server.key];
-        const dropped                          = previousRuntimeEnv ? runtimeEnv.filter(name => !previousRuntimeEnv.includes(name)) : [];
-
-        if (!dropped.some(name => server.runtimeEnv.includes(name))) continue;
-
-        variants.push(...variants.map(candidate => candidate.map(row => row.key === server.key ? {...row,
-            runtimeEnv        : row.runtimeEnv.filter(name => !dropped.includes(name)),
-            requiredRuntimeEnv: row.requiredRuntimeEnv.filter(name => !dropped.includes(name))
-        } : row)))
-    }
-
-    return variants.slice(1)
-}
 
 /**
  * @summary The packaged runtime a seat's existing Codex project rows run, when an install has since moved
@@ -2794,13 +2302,6 @@ function priorPackagedCodexRuntime(source, plan) {
 /** @summary The bound plan as another runtime ran it: only each row's invocation moves. @private */
 function rebindRuntime(plan, {agentosRuntimeRoot, nodePath}) {
     return plan.map(server => ({...server, ...runtimeInvocation(server, agentosRuntimeRoot, nodePath)}))
-}
-
-/** @private */
-function localizePlan(plan) {
-    return plan.map(server => server.target === 'tenant' || server.transport === 'streamable-http'
-        ? {...server, target: 'resident', transport: 'stdio', url: null, credentialEnvVar: null}
-        : {...server});
 }
 
 /** @private */
@@ -2942,262 +2443,7 @@ function splitTransportProjection(projection) {
 
 /** @private */
 function hashProjection(projection) {
-    return crypto.createHash('sha256').update(JSON.stringify(canonicalize(projection))).digest('hex')
-}
-
-/**
- * @summary Create a new 0600 file with `flag: 'wx'` or atomically replace an existing file after creating
- * parent directories and re-checking symlink segments under `trustedRoot`.
- * @param {Object}  options
- * @param {String}  options.filePath
- * @param {String}  options.content
- * @param {Boolean} options.isNew
- * @param {String}  options.trustedRoot
- * @param {String}  options.label
- * @param {Object}  options.fileSystem
- * @param {Boolean} [options.ensureCreateMode=false]
- * @returns {Promise<void>}
- * @private
- */
-async function writeManagedFile({filePath, content, isNew, trustedRoot, label, fileSystem, ensureCreateMode = false}) {
-    await fileSystem.mkdir(path.dirname(filePath), {recursive: true});
-    await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: filePath, fileSystem, label});
-
-    if (isNew) {
-        await fileSystem.writeFile(filePath, content, {encoding: 'utf8', flag: 'wx', mode: 0o600});
-        if (ensureCreateMode) await fileSystem.chmod(filePath, 0o600)
-    } else {
-        await publishTextAtomically({filePath, content, fileSystem})
-    }
-}
-
-/**
- * @summary Back up an existing resident JSON file under `instanceHome`, verify no concurrent rewrite
- * occurred since `source` was read, and atomically publish the updated JSON payload.
- * @param {Object}      options
- * @param {String}      options.filePath
- * @param {String}      options.instanceHome
- * @param {String}      options.backupName
- * @param {String}      options.backupLabel
- * @param {String}      options.ownedLabel
- * @param {String|null} options.source
- * @param {Object}      options.parsed
- * @param {String}      options.conflictReason
- * @param {Number}     [options.dirMode]
- * @param {String|null}[options.targetDir=null]
- * @param {Object}      options.fileSystem
- * @returns {Promise<void>}
- * @private
- */
-async function backupAndPublishJson({filePath, instanceHome, backupName, backupLabel, ownedLabel, source, parsed, conflictReason, dirMode, targetDir = null, fileSystem}) {
-    const
-        backup  = path.join(instanceHome, backupName),
-        dirOpts = dirMode ? {recursive: true, mode: dirMode} : {recursive: true};
-
-    await assertNoSymlinkSegments({rootPath: instanceHome, targetPath: backup, fileSystem, label: backupLabel});
-    await fileSystem.mkdir(instanceHome, dirOpts);
-    if (source !== null) await publishTextAtomically({filePath: backup, content: source, fileSystem});
-
-    if (await readOptionalText(filePath, fileSystem) !== source) {
-        throw divergentArtifact(filePath, ownedLabel, conflictReason)
-    }
-
-    if (targetDir) await fileSystem.mkdir(targetDir, dirOpts);
-    await publishTextAtomically({filePath, content: JSON.stringify(parsed, null, 2) + '\n', fileSystem})
-}
-
-/**
- * @summary Read and parse one JSON receipt, optionally guarding symlink segments first.
- * @param {Object}  options
- * @param {String}  options.receiptPath       Receipt file path.
- * @param {Object}  options.fileSystem        Promise filesystem seam.
- * @param {String} [options.trustedRoot=null] Optional root bounding symlink checks before reading.
- * @param {String} [options.label='receipt']  Label for symlink divergence errors.
- * @returns {Promise<*|null>} Parsed JSON value, or `null` when absent or malformed.
- * @private
- */
-async function readJsonReceipt({receiptPath, fileSystem, trustedRoot = null, label = 'receipt'}) {
-    const raw = trustedRoot
-        ? await readTrustedText({filePath: receiptPath, trustedRoot, fileSystem, label})
-        : await readOptionalText(receiptPath, fileSystem);
-    if (raw === null) return null;
-
-    try { return JSON.parse(raw) }
-    catch (error) {
-        if (error instanceof SyntaxError) return null;
-        throw error
-    }
-}
-
-/**
- * @summary Serialize and atomically publish one JSON receipt, ensuring its parent directory exists.
- * @param {Object}   options
- * @param {String}   options.receiptPath          Receipt file path.
- * @param {*}        options.payload              JSON-serializable receipt payload.
- * @param {Object}   options.fileSystem           Promise filesystem seam.
- * @param {String}  [options.trustedRoot=null]    Optional root bounding symlink checks before writing.
- * @param {String}  [options.label='receipt']     Label for symlink divergence errors.
- * @param {Boolean} [options.skipUnchanged=false] Skip writing when on-disk bytes already match.
- * @returns {Promise<Boolean>} Whether the receipt was written.
- * @private
- */
-async function writeJsonReceipt({receiptPath, payload, fileSystem, trustedRoot = null, label = 'receipt', skipUnchanged = false}) {
-    if (trustedRoot) await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: receiptPath, fileSystem, label});
-
-    const content = JSON.stringify(payload, null, 2) + '\n';
-    if (skipUnchanged && await readOptionalText(receiptPath, fileSystem) === content) return false;
-
-    await fileSystem.mkdir(path.dirname(receiptPath), {recursive: true});
-    await publishTextAtomically({filePath: receiptPath, content, fileSystem});
-    return true
-}
-
-/**
- * @summary Remove one receipt file if present, guarding symlink segments first.
- * @param {Object} options
- * @param {String} options.receiptPath Receipt file path.
- * @param {String} options.trustedRoot Root bounding symlink checks.
- * @param {String} options.label       Label for symlink divergence errors.
- * @param {Object} options.fileSystem  Promise filesystem seam.
- * @returns {Promise<Boolean>} `true` when unlinked, `false` when already absent (`ENOENT`).
- * @private
- */
-async function removeReceiptFile({receiptPath, trustedRoot, label, fileSystem}) {
-    await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: receiptPath, fileSystem, label});
-
-    return ignoreEnoent(fileSystem.unlink(receiptPath).then(() => true), false)
-}
-
-/**
- * @summary The owned-projection digests a projection receipt admits: the one Fleet wrote last, and the
- * one before it while that write is in flight. Empty when no receipt can vouch.
- * @param {Object}      options
- * @param {String}      options.receiptPath                   Receipt file path.
- * @param {String}      options.artifact                      Expected target artifact basename.
- * @param {Number}     [options.version=1]                    Expected receipt schema version.
- * @param {String|null}[options.trustedRoot=null]             Optional root bounding symlink checks.
- * @param {String}     [options.label='project MCP receipt']  Label for symlink divergence errors.
- * @param {Object}      options.fileSystem                    Promise filesystem seam.
- * @returns {Promise<String[]>} Validated sha256 digests admitted by the receipt.
- * @private
- */
-async function readProjectionReceipt({receiptPath, artifact, version = 1, trustedRoot = null, label = 'project MCP receipt', fileSystem}) {
-    const receipt = await readJsonReceipt({receiptPath, trustedRoot, label, fileSystem});
-
-    return receipt?.version === version && receipt.artifact === artifact
-        ? [receipt.sha256, receipt.previous].filter(hash => SHA256_HEX_PATTERN.test(hash ?? ''))
-        : []
-}
-
-/**
- * @summary Record the owned-projection digest Fleet wrote to a managed artifact, keeping the prior digest
- * admissible while the target write is in flight.
- * @param {Object}      options
- * @param {String}      options.receiptPath                   Receipt file path.
- * @param {String}      options.artifact                      Target artifact basename.
- * @param {Number}     [options.version=1]                    Receipt schema version.
- * @param {String}      options.sha256                        Desired owned-projection sha256 digest.
- * @param {String|null}[options.previous=null]                Prior owned-projection sha256 digest.
- * @param {String|null}[options.trustedRoot=null]             Optional root bounding symlink checks.
- * @param {String}     [options.label='project MCP receipt']  Label for symlink divergence errors.
- * @param {Object}      options.fileSystem                    Promise filesystem seam.
- * @returns {Promise<void>}
- * @private
- */
-async function writeProjectionReceipt({receiptPath, artifact, version = 1, sha256, previous = null, trustedRoot = null, label = 'project MCP receipt', fileSystem}) {
-    await writeJsonReceipt({
-        receiptPath,
-        payload: {version, artifact, sha256, previous: previous && previous !== sha256 ? previous : null},
-        trustedRoot, label, fileSystem
-    })
-}
-
-/**
- * @summary Converge one Fleet-owned projection inside a resident config file under a sha256 custody receipt.
- * Only a projection admitted by the receipt (or `isFormerProjection`) may be replaced; the receipt names
- * the desired digest with the prior digest before the target file is atomically published.
- * @param {Object} options Convergence paths, callbacks, and policy flags.
- * @returns {Promise<Object|null>} Artifact observation, or `null` when skipped.
- * @private
- */
-async function convergeReceiptedProjection(options) {
-    const {
-        filePath, receiptPath, receiptVersion = 1, receiptLabel, ownedLabel, trustedRoot, fileSystem,
-        requireExisting = false, skipWhenAbsent = false, skipEmptyMatch = false, recordEmptyMatch = false,
-        chmodOnMatch = null, parseSource, resolveDesired, renderContent, isFormerProjection = null,
-        invalidReason, divergentReason, concurrentWriteReason = null
-    } = options;
-
-    await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: filePath, fileSystem, label: ownedLabel});
-    await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: receiptPath, fileSystem, label: receiptLabel});
-
-    const source = requireExisting ? await fileSystem.readFile(filePath, 'utf8') : await readOptionalText(filePath, fileSystem);
-    if (source === null && skipWhenAbsent) return null;
-
-    let actual, context;
-    try { ({actual, context} = parseSource(source)) }
-    catch { throw divergentArtifact(filePath, ownedLabel, invalidReason) }
-
-    const
-        {desired, content: preRendered} = resolveDesired({source, actual, context}),
-        artifact                        = path.basename(filePath),
-        hasActual                       = Object.keys(actual).length > 0,
-        actualHash                      = hashContent(JSON.stringify(actual)),
-        desiredHash                     = hashContent(JSON.stringify(desired)),
-        recorded                        = await readProjectionReceipt({receiptPath, artifact, version: receiptVersion, fileSystem}),
-        record                          = previous => writeProjectionReceipt({receiptPath, artifact, version: receiptVersion, sha256: desiredHash, previous, fileSystem});
-
-    if (source !== null && actualHash === desiredHash) {
-        if (skipEmptyMatch && !hasActual) return null;
-        if (chmodOnMatch) await fileSystem.chmod(filePath, chmodOnMatch);
-        if ((recordEmptyMatch || hasActual) && !recorded.includes(desiredHash)) await record(null);
-        return artifactRecord(filePath, WORKSPACE_ARTIFACT_STATES.MATCH, ownedLabel)
-    }
-
-    if (hasActual && !recorded.includes(actualHash) && !isFormerProjection?.(actual)) {
-        throw divergentArtifact(filePath, ownedLabel, divergentReason)
-    }
-
-    const output = preRendered ?? renderContent({source, actual, context, desired, desiredHash});
-
-    await fileSystem.mkdir(path.dirname(filePath), {recursive: true});
-    await record(hasActual ? actualHash : null);
-
-    if (concurrentWriteReason && await readOptionalText(filePath, fileSystem) !== source) {
-        throw divergentArtifact(filePath, ownedLabel, concurrentWriteReason)
-    }
-
-    await publishTextAtomically({filePath, content: output, fileSystem});
-    return artifactRecord(filePath, writtenStatus(source === null), ownedLabel)
-}
-
-/**
- * @summary Retire a Fleet-written file only when its bytes still match Fleet's content receipt.
- * @param {Object} options
- * @param {String} options.filePath     Target file path.
- * @param {String} options.receiptPath  Sibling content receipt path.
- * @param {String} options.trustedRoot  Root bounding symlink checks.
- * @param {Object} options.fileSystem   Promise filesystem seam.
- * @param {String} options.ownedLabel   Label for symlink checks, divergence errors, and artifact observation.
- * @param {String} options.editedReason Divergence reason when on-disk bytes differ from the receipt.
- * @returns {Promise<{artifact: Object|null, unreceipted: Boolean}>}
- * @private
- */
-async function retireReceiptBoundFile({filePath, receiptPath, trustedRoot, fileSystem, ownedLabel, editedReason}) {
-    const existing = await readTrustedText({filePath, trustedRoot, fileSystem, label: ownedLabel});
-    if (existing === null) {
-        await removeReceiptFile({receiptPath, trustedRoot, label: 'content receipt', fileSystem});
-        return {artifact: null, unreceipted: false}
-    }
-
-    const recorded = await readContentReceipt({receiptPath, filePath, trustedRoot, fileSystem});
-    if (recorded === null) return {artifact: null, unreceipted: true};
-    if (recorded !== hashContent(existing)) throw divergentArtifact(filePath, ownedLabel, editedReason);
-
-    await fileSystem.unlink(filePath);
-    await removeReceiptFile({receiptPath, trustedRoot, label: 'content receipt', fileSystem});
-
-    return {artifact: artifactRecord(filePath, WORKSPACE_ARTIFACT_STATES.UPDATED, `${ownedLabel} retired`), unreceipted: false}
+    return hashContent(JSON.stringify(canonicalize(projection)))
 }
 
 /** @private */
@@ -3234,96 +2480,6 @@ async function convergeTransportReceipt({receiptPath, adapter, filePath, project
     await writeJsonReceipt({receiptPath, payload: desired, fileSystem});
 
     return artifactRecord(receiptPath, writtenStatus(!existing), 'transport receipt')
-}
-
-/** @private */
-function hashContent(content) {
-    return crypto.createHash('sha256').update(content, 'utf8').digest('hex')
-}
-
-/**
- * @summary The sha256 a content receipt records for its file, or `null` when no receipt can vouch for
- * it: absent, malformed, or naming another file. `null` grants no authority, so the caller fails closed.
- * @private
- */
-async function readContentReceipt({receiptPath, filePath, trustedRoot, fileSystem}) {
-    const receipt = await readJsonReceipt({receiptPath, fileSystem, trustedRoot, label: 'content receipt'});
-
-    return receipt?.version === 1 && receipt.artifact === path.basename(filePath) && SHA256_HEX_PATTERN.test(receipt.sha256 ?? '')
-        ? receipt.sha256
-        : null
-}
-
-/**
- * @summary Replace each named managed table with its desired one. A table only one side has moves with the
- * server's carrier or retires when a disabled `streamable-http` server has no plane target (omitted so
- * `codex mcp list` stays valid). The caller's recognised projection vouched for the transition.
- * @private
- */
-function mergeCodexTransport(existing, desired, names = TRANSPORT_SERVER_NAMES) {
-    let   output       = existing;
-    const added        = [];
-    const replacements = names.flatMap(name => {
-        const
-            current = findTomlMcpTable(existing, name),
-            target  = findTomlMcpTable(desired, name);
-
-        if (!current && !target) return [];
-        if (!current) {
-            added.push(target.value);
-            return []
-        }
-
-        if (target) return [{start: current.start, end: current.end, value: target.value}];
-
-        const after = existing.slice(current.end).startsWith('\n\n') ? 2 : existing.slice(current.end).startsWith('\n') ? 1 : 0;
-        const start = !after && existing.slice(Math.max(0, current.start - 2), current.start) === '\n\n' ? current.start - 1 : current.start;
-
-        return [{start, end: current.end + after, value: ''}]
-    }).sort((a, b) => b.start - a.start);
-
-    for (const replacement of replacements) {
-        output = output.slice(0, replacement.start) + replacement.value + output.slice(replacement.end)
-    }
-
-    return added.length ? output.replace(/\s*$/, '\n\n') + added.join('\n\n') + '\n' : output
-}
-
-/**
- * @summary Exclude resident separator whitespace and comment lines from an owned TOML table.
- * @private
- */
-function trimTomlTableSuffix(source) {
-    return source.replace(/(?:\r?\n[ \t]*(?:#[^\r\n]*)?)*[ \t]*$/, '');
-}
-
-/** @private */
-function findTomlMcpTable(source, name) {
-    let start = null, boundary = source.length, lineStart = 0;
-
-    while (lineStart < source.length) {
-        const
-            lineEnd = source.indexOf('\n', lineStart),
-            line    = source.slice(lineStart, lineEnd === -1 ? source.length : lineEnd),
-            header  = parseTomlTableHeader(line);
-
-        if (start === null) {
-            if (codexMcpServerName(header) === name) start = lineStart
-        } else if (header) {
-            boundary = lineStart;
-            break
-        }
-
-        if (lineEnd === -1) break;
-
-        lineStart = lineEnd + 1
-    }
-
-    if (start === null) return null;
-
-    const value = trimTomlTableSuffix(source.slice(start, boundary));
-
-    return {start, end: start + value.length, value}
 }
 
 /** @private */
@@ -3371,17 +2527,6 @@ function parseJsonLike(source) {
     return JSON.parse(normalizeJsonc(source))
 }
 
-/**
- * @summary Build a fail-closed `FLEET_WORKSPACE_DIVERGENT` error carrying a structured artifact payload.
- * @private
- */
-function divergentError(message, {path: filePath, ownedKeys, reason}) {
-    return new ManagedWorkspacePreparationError(message, {
-        code    : 'FLEET_WORKSPACE_DIVERGENT',
-        artifact: {path: filePath, status: WORKSPACE_ARTIFACT_STATES.DIVERGENT, ownedKeys, ...(reason ? {reason} : {})}
-    })
-}
-
 /** @private */
 function transportDivergence(filePath, ownedKeys, reason) {
     return divergentError(
@@ -3390,110 +2535,12 @@ function transportDivergence(filePath, ownedKeys, reason) {
     )
 }
 
-/**
- * @summary Converges one Fleet-owned text file: create it when absent, match it when its owned
- * projection agrees, refuse the start otherwise. With a `receiptPath`, a file that still hashes to
- * Fleet's last write is Fleet's to replace, so generated content can follow its source; a person's
- * edit, or a missing or malformed receipt, still refuses. Matching bytes do not establish authorship:
- * only an actual Fleet create/update records a write.
- * @private
- */
-async function convergeTextArtifact({filePath, desiredContent, ownedProjection, ownedLabel, trustedRoot, fileSystem, receiptPath = null}) {
-    const recordWrite = content => receiptPath && writeJsonReceipt({
-        receiptPath,
-        payload      : {version: 1, artifact: path.basename(filePath), sha256: hashContent(content)},
-        trustedRoot, label: 'content receipt', skipUnchanged: true, fileSystem
-    });
-
-    let existing = await readTrustedText({filePath, trustedRoot, fileSystem, label: ownedLabel});
-    if (existing === null) {
-        await fileSystem.mkdir(path.dirname(filePath), {recursive: true});
-        await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: filePath, fileSystem, label: ownedLabel});
-        try {
-            await fileSystem.writeFile(filePath, desiredContent, {encoding: 'utf8', flag: 'wx', mode: 0o600});
-            await recordWrite(desiredContent);
-            return artifactRecord(filePath, WORKSPACE_ARTIFACT_STATES.CREATED, ownedLabel);
-        } catch (writeError) {
-            if (writeError?.code !== 'EEXIST') throw writeError;
-            existing = await fileSystem.readFile(filePath, 'utf8');
-        }
-    }
-
-    const
-        actual  = ownedProjection(existing),
-        desired = ownedProjection(desiredContent);
-
-    if (sameJson(actual, desired)) {
-        return artifactRecord(filePath, WORKSPACE_ARTIFACT_STATES.MATCH, ownedLabel);
-    }
-
-    if (receiptPath && await readContentReceipt({receiptPath, filePath, trustedRoot, fileSystem}) === hashContent(existing)) {
-        await publishTextAtomically({filePath, content: desiredContent, fileSystem});
-        await recordWrite(desiredContent);
-        return artifactRecord(filePath, WORKSPACE_ARTIFACT_STATES.UPDATED, ownedLabel);
-    }
-
-    throw divergentError(
-        `prepareManagedAgentWorkspace: refusing to overwrite divergent Fleet-owned content at '${filePath}' (${ownedLabel}).`,
-        {path: filePath, ownedKeys: ownedLabel, reason: actual.__invalidJson ? 'invalid JSON' : 'Fleet-owned keys differ or are missing'}
-    );
-}
-
-/**
- * @summary Converges one directory: create it when absent (with `mode` when given), match it when it
- * is a real directory, refuse a symlink or any other entry. An existing directory keeps its mode.
- * @private
- */
-async function ensureDirectoryArtifact(directoryPath, trustedRoot, fileSystem, {mode} = {}) {
-    const stat = await ignoreEnoent(fileSystem.lstat(directoryPath), null);
-
-    if (stat) {
-        if (stat.isSymbolicLink()) {
-            throw divergentArtifact(directoryPath, 'directory', 'symlinked resident-owned directory');
-        }
-        if (!stat.isDirectory()) {
-            throw divergentError(
-                `prepareManagedAgentWorkspace: expected directory '${directoryPath}', found another filesystem entry.`,
-                {path: directoryPath, ownedKeys: 'directory'}
-            );
-        }
-        return artifactRecord(directoryPath, WORKSPACE_ARTIFACT_STATES.MATCH, 'directory');
-    }
-
-    await fileSystem.mkdir(directoryPath, {recursive: true, ...(mode ? {mode} : {})});
-    await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: directoryPath, fileSystem, label: 'directory'});
-    return artifactRecord(directoryPath, WORKSPACE_ARTIFACT_STATES.CREATED, 'directory');
-}
-
-/** @private */
-function canonicalize(value) {
-    if (Array.isArray(value)) return value.map(canonicalize);
-    if (!value || typeof value !== 'object') return value;
-
-    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalize(value[key])]));
-}
-
 /** @private */
 function unsupported(reason) {
     return new ManagedWorkspacePreparationError(
         `prepareManagedAgentWorkspace: unsupported adapter state — ${reason}.`,
         {code: 'FLEET_WORKSPACE_UNSUPPORTED'}
     );
-}
-
-/**
- * @summary Assert that `value` is a non-empty string, throwing the requested error class with exact prefix.
- * @param {*}        value
- * @param {String}   name
- * @param {Object}  [options]
- * @param {String}  [options.prefix='prepareManagedAgentWorkspace']
- * @param {Function}[options.ErrorType=ManagedWorkspacePreparationError]
- * @private
- */
-function assertNonEmptyString(value, name, {prefix = 'prepareManagedAgentWorkspace', ErrorType = ManagedWorkspacePreparationError} = {}) {
-    if (typeof value !== 'string' || value.length === 0) {
-        throw new ErrorType(`${prefix}: '${name}' must be a non-empty string.`)
-    }
 }
 
 /** @private */
