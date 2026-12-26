@@ -63,8 +63,8 @@ test.describe('FleetServerComposition - ingress and compose polarity for the wak
         })
     }
 
-    test('the composed fleet-server declares its dialable wake self-address by service DNS', () => {
-        expect(composeYaml).toContain('NEO_FLEET_WAKE_SELF_BASE: http://fleet-server:8083')
+    test('the composed fleet-server defaults its dialable wake self-address by service DNS while allowing an empty opt-out', () => {
+        expect(composeYaml).toContain('NEO_FLEET_WAKE_SELF_BASE: ${NEO_FLEET_WAKE_SELF_BASE-http://fleet-server:8083}')
     });
 
     test('the composed fleet-server carries a dialable, policy-admissible MC arming path', () => {
