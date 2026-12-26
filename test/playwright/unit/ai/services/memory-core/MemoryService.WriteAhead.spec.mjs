@@ -462,6 +462,15 @@ test.describe('Neo.ai.services.memory-core.MemoryService.writeAhead', () => {
 
         expect(afterRow.status).toBe('terminal');
         expect(afterRow.terminalState).toBe('completed');
+        expect(afterRow.closedBy).toBe(result.id); // the sunset reader joins the two by it
+
+        // It belongs to that one close. A turn that starts again under its id is open, and what ends it next is no save.
+        for (const [action, status] of [['start', 'active'], ['terminal', 'terminal']]) {
+            const again = await asTenant(() => TurnPresenceService.recordTurnPresence({action, turnId: started.turnId, terminalState: 'aborted', source: 'effect-arm-again'}));
+
+            expect(again).not.toHaveProperty('closedBy');
+            expect(JSON.parse(readInterval().data).properties).toMatchObject({status, closedBy: null})
+        }
     });
 
     test('a stamped save closes its own turn: the newer parallel turn stays open, and its progress lands', async () => {

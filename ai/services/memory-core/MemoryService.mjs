@@ -759,9 +759,9 @@ class MemoryService extends Base {
                 // completed on the line above. Deferring through `then` makes the value a real
                 // thenable AND converts a synchronous throw into a rejection this block can classify.
                 const presenceWrite = Promise.resolve().then(() => TurnPresenceService.recordTurnPresence({
-                    action       : 'terminal',
-                    terminalState: 'completed',
-                    source       : 'add_memory',
+                    action  : 'terminal',
+                    source  : 'add_memory',
+                    closedBy: memoryId,
                     ...(stamp.writerTurn ? {turnId: stamp.writerTurn} : {})
                 }));
                 presenceWrite.catch(error => logger.warn(`[MemoryService] Late turn-presence terminal failed (non-fatal): ${error.message}`));

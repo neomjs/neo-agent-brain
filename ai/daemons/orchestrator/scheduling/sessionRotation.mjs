@@ -13,6 +13,7 @@ import {
     writeSessionRotation
 } from '../../wake/sunsetReceipt.mjs';
 import {
+    WRITER_CLOSE_WAIT_MS,
     buildRotationEnvelope,
     buildRotationPrompt,
     decideRotation,
@@ -57,8 +58,11 @@ import {
  *   not that a session started. With no successor marker `deliveredWithoutSuccessorMs` after the record's
  *   `dispatchFinishedAt`, the receipt closes as `incomplete` (`no-successor-after-delivery`), which ends the
  *   hold; a record without that time keeps the window.
+ * - **A close that never comes ends the wait:** a repeat receipt needs its writer's save. With no turn of the seat
+ *   live and no such save {@link WRITER_CLOSE_WAIT_MS} after it was due, the receipt closes as `incomplete`
+ *   (`writer-close-missing`), which ends the hold.
  * - **`incomplete` is told:** an ERROR line alone reaches nobody, so one `defect-note:` per receipt reports
- *   what the plane knows (the receiver's end state and reason, or that no successor marker arrived) and
+ *   what the plane knows (the receiver's end state and reason, or that no save or successor marker arrived) and
  *   asks for the seat's window to be checked before anyone starts a session by hand: a session may have
  *   started without sending its marker, or the released wakes may have resumed the old one. Its hand-start
  *   prompt says the session was started by hand, never that the plane opened it.
@@ -75,13 +79,16 @@ import {
  * @returns {{subject: String, body: String, taggedConcepts: String[]}}
  */
 export function composeIncompleteRotationNote({identity, receipt, rotation, reason, windowMs}) {
-    const due = receipt.wakeAt ? `the wake time ${receipt.wakeAt} of its` : 'its';
+    const due                       = receipt.wakeAt ? `the wake time ${receipt.wakeAt} of its` : 'its',
+          [missing, boundMs, cause] = reason === 'writer-close-missing'
+              ? ['save of its writer', WRITER_CLOSE_WAIT_MS, 'no save closed the turn that wrote the handover and no turn of the seat is live, so it never asked for a fresh session.']
+              : ['successor marker',   windowMs,             'no successor marker answered the handover in time.'];
 
     return {
-        subject: `defect-note: session rotation broke ${identity}: no successor marker within ${Math.round(windowMs / 60000)} min of ${due} sunset handover ${receipt.id}`,
+        subject: `defect-note: session rotation broke ${identity}: no ${missing} within ${Math.round(boundMs / 60000)} min of ${due} sunset handover ${receipt.id}`,
         body   : [
-            `The plane recorded the rotation incomplete (${reason}): no successor marker answered the handover in time.`,
-            'The plane cannot see whether a session opened without sending one.',
+            `The plane recorded the rotation incomplete (${reason}): ${cause}`,
+            'The plane cannot see whether a session opened without sending a successor marker.',
             `- handover: ${receipt.id}, sent ${receipt.sentAt}`,
             `- rotation: requested ${rotation?.requestedAt ?? 'never'}, delivered ${rotation?.deliveredAt ?? 'never'}`,
             '',

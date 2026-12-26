@@ -60,11 +60,11 @@ export function parseFocusItemsReceipt(subject) {
 }
 
 /**
- * How far apart the writer's `add_memory` and the interval it closes may land and still be one close. The
- * two writes are one tool call: measured 1–2 ms apart (2026-11-14), so the bound only absorbs a slow store.
+ * How long after the writer's close another interval may still report progress and be its tail: the call that
+ * saved reports its own end right after it.
  * @type {Number}
  */
-export const WRITER_CLOSE_SKEW_MS = 5 * 1000;
+export const WRITER_TAIL_MS = 5 * 1000;
 
 /**
  * How long a handover waits for a save after it when its turn saved before it. A session that still works in
@@ -215,11 +215,12 @@ function receiptReadStart(db, identity, {sinceIso, nowIso}) {
  *
  * **The receipt's turn ends at its writer's close.** One turn leaves several intervals whose turn ids never
  * join (the prompt's, a tool-progress beacon's, the one `add_memory` closes), and presence names no session,
- * so an interval alone cannot say whose turn it was. The writer's `add_memory` can: its memory lands within
- * {@link WRITER_CLOSE_SKEW_MS} of the `terminal` interval it closes, under the writer's Memory Core session
- * (the old session). The close is the earliest such interval at or after the receipt; any other close is
- * unattributed and authorizes nothing. A session first seen after the receipt attributes nothing either: it
- * may be the writer's reconnect or a new session, so the turn then waits on presence alone.
+ * so an interval alone cannot say whose turn it was. The writer's `add_memory` can: the interval it closes names
+ * that memory (`closedBy`), and the memory names the writer's Memory Core session (the old session). The two are
+ * joined by that id and never by their times, which one slow store pulls apart. The close is the earliest
+ * interval that a save after the receipt closed; any other close is unattributed and authorizes nothing. A
+ * session first seen after the receipt attributes nothing either: it may be the writer's reconnect or a new
+ * session, so the turn then waits on presence alone.
  * - Before the close, the turn is live while any interval is, since an interval opened after the receipt may
  *   still be the writer's own tail.
  * - After it, the turn holds nothing. A prompted turn is then an interval that started after the receipt and
@@ -335,7 +336,7 @@ export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso =
           `).get(identity, sentAt),
           oldSessionId = (!predecessor && receipt.properties.originSessionId) || memory?.sessionId || null,
           memories     = db.prepare(`
-              SELECT json_extract(data, '$.properties.timestamp') AS at, json_extract(data, '$.properties.sessionId') AS sessionId
+              SELECT id, json_extract(data, '$.properties.timestamp') AS at, json_extract(data, '$.properties.sessionId') AS sessionId
               FROM Nodes
               WHERE json_extract(data, '$.label') = 'AGENT_MEMORY'
                 AND json_extract(data, '$.properties.agentIdentity') = ?
@@ -345,7 +346,7 @@ export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso =
           // writer's reconnect or a new session, so it neither closes the turn nor refuses it.
           before       = new Set(memories.filter(row => row.at <= sentAt).map(row => row.sessionId)),
           after        = memories.filter(row => row.at > sentAt),
-          writerSaves  = after.filter(row => row.sessionId === oldSessionId).map(row => Date.parse(row.at)),
+          writerSaves  = new Set(after.filter(row => row.sessionId === oldSessionId).map(row => row.id)),
           otherSaveAt  = after.filter(row => row.sessionId !== oldSessionId && before.has(row.sessionId)).map(row => row.at).sort()[0] || null,
           intervals    = db.prepare(`
               SELECT json_extract(data, '$.properties.startedAt') AS startedAt,
@@ -353,24 +354,22 @@ export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso =
                      COALESCE(json_extract(data, '$.properties.status'), 'active') AS status,
                      json_extract(data, '$.properties.expiresAt') AS expiresAt,
                      json_extract(data, '$.properties.turnId') AS turnId,
-                     json_extract(data, '$.properties.writerKey') AS writerKey
+                     json_extract(data, '$.properties.writerKey') AS writerKey,
+                     json_extract(data, '$.properties.closedBy') AS closedBy
               FROM Nodes
               WHERE id >= ? AND id < ?
                 AND COALESCE(json_extract(data, '$.properties.lastProgressAt'), json_extract(data, '$.properties.startedAt')) >= ?
           `).all(...turnRange, sinceIso),
-          savedBy      = at => writerSaves.some(save => Math.abs(Date.parse(at) - save) <= WRITER_CLOSE_SKEW_MS),
-          closedAt     = intervals.filter(row => row.status === 'terminal' && row.lastProgressAt >= sentAt && savedBy(row.lastProgressAt))
-                                  .map(row => row.lastProgressAt).sort()[0] || null,
+          closes       = intervals.filter(row => row.status === 'terminal' && writerSaves.has(row.closedBy)),
+          closedAt     = closes.map(row => row.lastProgressAt).sort()[0] || null,
           liveUntil    = closedAt ? null : intervals.filter(row => row.status === 'active' && row.expiresAt > nowIso)
                                                     .map(row => row.expiresAt).sort().at(-1) || null,
           prompted     = intervals.filter(row => !(ownKey && row.writerKey === ownKey)).flatMap(row => {
               if (!closedAt) return liveUntil || !(row.startedAt > sentAt) ? [] : [row.startedAt];
 
-              const writersTail = row.status === 'terminal' && savedBy(row.lastProgressAt);
-
               return [
-                  ...(row.startedAt > sentAt && !writersTail ? [row.startedAt] : []),
-                  ...(Date.parse(row.lastProgressAt) > Date.parse(closedAt) + WRITER_CLOSE_SKEW_MS ? [row.lastProgressAt] : [])
+                  ...(row.startedAt > sentAt && !closes.includes(row) ? [row.startedAt] : []),
+                  ...(Date.parse(row.lastProgressAt) > Date.parse(closedAt) + WRITER_TAIL_MS ? [row.lastProgressAt] : [])
               ]
           }),
           promptedAt   = [...prompted, ...(otherSaveAt ? [otherSaveAt] : [])].sort()[0] || null;
@@ -469,7 +468,7 @@ export function releaseByWriterStamp(db, identity, {receipt, predecessorMarker, 
           others     = intervals.filter(row => row.turnId !== turn),
           laterTurn  = others.filter(startsSeat).flatMap(row => [
               ...(row.startedAt > sentAt ? [row.startedAt] : []),
-              ...(Date.parse(row.lastProgressAt) > Date.parse(closedAt) + WRITER_CLOSE_SKEW_MS ? [row.lastProgressAt] : [])
+              ...(Date.parse(row.lastProgressAt) > Date.parse(closedAt) + WRITER_TAIL_MS ? [row.lastProgressAt] : [])
           ]),
           ownStart   = intervals.find(row => row.turnId === turn)?.startedAt
                     || writes.filter(write => write.writerKey === key && write.writerTurn === turn).map(write => write.at).sort()[0]

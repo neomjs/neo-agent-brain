@@ -123,7 +123,8 @@ export const PARITY_BASELINE = Object.freeze({
     'memory-core.save_nl_transaction.now'         : 'Injected clock (test seam) with a working default; agent-settable time would let a caller backdate an archive stamp a reader trusts. Deliberately internal.',
     'memory-core.mark_nl_transaction_replayed.now': 'Injected clock (test seam) with a working default; agent-settable time would let a caller backdate a replay mark. Deliberately internal.',
     'memory-core.admit_nl_actions.now'            : 'Injected clock (test seam) with a working default; agent-settable time would let a caller place telemetry outside the window an aggregate is computed over. Deliberately internal.',
-    'memory-core.set_operator_presence.now'       : 'Injected clock (test seam) with a working default; caller-supplied time would backdate the `since` readers trust and move the `until` check. Deliberately internal.',
+    'memory-core.record_turn_presence.closedBy'   : 'The memory that closed the turn, named by `add_memory` in the same process. A caller that could set it would end another turn on its own word. Deliberately internal.',
+    'memory-core.set_operator_presence.now'       :'Injected clock (test seam) with a working default; caller-supplied time would backdate the `since` readers trust and move the `until` check. Deliberately internal.',
     'memory-core.set_seat_sleep.now'              : 'Injected clock (test seam) with a working default; caller-supplied time would backdate `since`/`wokenAt` and move the `wakeAt` check. Deliberately internal.',
 
     // DEBT — genuine contract gaps awaiting individual disposition; each row's reason names the
