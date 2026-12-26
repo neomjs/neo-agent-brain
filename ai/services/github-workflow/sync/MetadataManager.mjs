@@ -135,6 +135,7 @@ class MetadataManager extends Base {
         for (const [key, value] of Object.entries(metadata.releases || {})) {
             prunedMetadata.releases[key] = {
                 publishedAt: value.publishedAt,
+                updatedAt  : value.updatedAt,
                 contentHash: value.contentHash
             };
         }

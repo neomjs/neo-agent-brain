@@ -20,7 +20,7 @@ const exists = filePath => fs.access(filePath).then(() => true, () => false);
  *
  * This service is responsible for:
  * - Fetching release data from GitHub, optimized with an "early exit" strategy to avoid fetching old history
- * - Detecting new releases by comparing against cached data
+ * - Detecting a new release, or an edit to the latest one, by comparing against cached data
  * - Generating and updating local Markdown files for each release
  * - Sorting releases chronologically to support issue archiving logic
  *
@@ -109,7 +109,7 @@ class ReleaseNotesSyncer extends Base {
      * The two phases are necessary because the GitHub GraphQL `releases` endpoint does not
      * support a `since` parameter, making simple delta-based fetching impossible.
      *
-     * First, a quick check sees whether the latest release is already cached (fast-path no-op).
+     * First, a quick check sees whether the latest release is already cached and not edited since (fast-path no-op).
      * If not, it performs a full paginated fetch of the COMPLETE release history (bounded only by
      * the `maxReleases` safety cap). The full set populates `sortedReleases`, the bucketing
      * reference for closed Issues/PRs/Discussions; release-NOTES are floored to `syncStartDate`
@@ -151,10 +151,11 @@ class ReleaseNotesSyncer extends Base {
 
                 const upToDate = latestRelease && cachedLatest &&
                     latestRelease.tagName === cachedLatest.tagName &&
-                    latestRelease.publishedAt === cachedLatest.publishedAt;
+                    latestRelease.publishedAt === cachedLatest.publishedAt &&
+                    latestRelease.updatedAt === cachedLatest.updatedAt;
 
                 if (!upToDate) {
-                    logger.info(`New release detected: ${latestRelease?.tagName} (cached was: ${cachedLatest?.tagName})`);
+                    logger.info(`New or edited release detected: ${latestRelease?.tagName} (cached was: ${cachedLatest?.tagName})`);
                 } else if (needNotes && !await this.#notesMaterialized(cachedReleaseArray)) {
                     logger.info('Release notes are missing on disk, fetching the release history with bodies.');
                 } else {
