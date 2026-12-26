@@ -1,12 +1,12 @@
-import FleetControlBridge              from './FleetControlBridge.mjs';
-import {createFleetActivityReadSource} from './fleetActivityComposer.mjs';
-import {readFleetA2AActivitySnapshot}  from './fleetA2AActivityAdapter.mjs';
+import FleetControlBridge                  from './FleetControlBridge.mjs';
+import {createFleetActivityReadSource}     from './fleetActivityComposer.mjs';
+import {readFleetA2AActivitySnapshot}      from './fleetA2AActivityAdapter.mjs';
 import {readFleetRotationActivitySnapshot} from './fleetRotationActivityAdapter.mjs';
-import {makeReadPrLaneSnapshot}        from './readPrLaneActivitySnapshot.mjs';
-import {withProducerPrLane}            from './producerPrLaneEvents.mjs';
-import {resolveContentOrigins}         from '../graph/contentOrigins.mjs';
-import {CORPUS_PROJECTION_ORIGIN}      from '../graph/corpusProjectionContract.mjs';
-import {normalizeMailboxObserver}      from '../memory-core/helpers/mailboxObservation.mjs';
+import {makeReadPrLaneSnapshot}            from './readPrLaneActivitySnapshot.mjs';
+import {withProducerPrLane}                from './producerPrLaneEvents.mjs';
+import {resolveContentOrigins}             from '../graph/contentOrigins.mjs';
+import {CORPUS_PROJECTION_ORIGIN}          from '../graph/corpusProjectionContract.mjs';
+import {normalizeMailboxObserver}          from '../memory-core/helpers/mailboxObservation.mjs';
 
 /**
  * @module ai/services/fleet/wireFleetActivityReadSource
@@ -81,6 +81,8 @@ function makeReadA2ASnapshot(listMessages) {
  * @param {Function} [options.readPrLane] A PR/lane slot reader in place of a local tree (plane mode:
  *     `planePrLaneActivityReader`); with one, no content root is read.
  * @param {Function} [options.readGitLabLanes] Optional GitLab forge lane reader (`createGitLabLaneReader`).
+ * @param {Function} [options.readGitLabActivity] Optional GitLab activity reader (`createGitLabActivityReader`)
+ *     contributing `gitlab-workflow:merge-requests` and `gitlab-workflow:issues` events in its own slot.
  * @param {Object|Function} [options.openWorkProducer] The open-work producer (`{getState}`), or a function
  *     answering it at read time. With one, the slot's pull-request events are the producer's transitions
  *     for every repository (`withProducerPrLane`); the tree or plane reader keeps the issue, lane-claim
@@ -103,6 +105,7 @@ export function wireFleetActivityReadSource({
     pullsDir,
     readPrLane,
     readGitLabLanes = null,
+    readGitLabActivity = null,
     openWorkProducer = null,
     readWakeRoutes,
     resolveViewerIdentity,
@@ -119,10 +122,11 @@ export function wireFleetActivityReadSource({
 
     const hasA2A      = typeof listMessages === 'function',
           hasProducer = Boolean(openWorkProducer),
-          hasPrLane   = injected || origins.length > 0 || hasProducer;
+          hasPrLane   = injected || origins.length > 0 || hasProducer,
+          hasGitLab   = typeof readGitLabActivity === 'function';
 
     // No readable slot at all → leave the seam unwired (honest not-wired), never fabricate a source.
-    if (!hasA2A && !hasPrLane) {
+    if (!hasA2A && !hasPrLane && !hasGitLab) {
         return null
     }
 
@@ -143,11 +147,14 @@ export function wireFleetActivityReadSource({
         ? params => readFleetRotationActivitySnapshot({readWakeRoutes, limit: params.limit})
         : null;
 
+    const readGitLabActivitySnapshot = hasGitLab ? readGitLabActivity : null;
+
     bridge.activitySource = createSource({
         readA2ASnapshot,
         readPrLaneSnapshot,
         readRotationSnapshot,
         readGitLabLanes: typeof readGitLabLanes === 'function' ? readGitLabLanes : null,
+        readGitLabActivitySnapshot,
         resolveViewerIdentity,
         limit,
         laneClaimStore,

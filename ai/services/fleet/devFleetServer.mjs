@@ -88,34 +88,35 @@ import {createPlaneWhoIsOnlineReader}     from './planeWhoIsOnlineReader.mjs';
 import {createPlaneDeploymentStateReader} from './planeDeploymentStateReader.mjs';
 import {createPlanePrLaneActivityReader}  from './planePrLaneActivityReader.mjs';
 import {createGitLabLaneReader}           from './gitlabLaneReader.mjs';
+import {createGitLabActivityReader}       from './gitlabActivityReader.mjs';
 import {readActiveWakeSubscriptionIdentities,
         readActiveWakeSubscriptionObservations}                          from '../memory-core/readActiveWakeSubscriptionIdentities.mjs';
-import {wireBootIdentityReadSource}                                      from './wireBootIdentityReadSource.mjs';
-import {wireDeploymentStateReadSource}                                   from './wireDeploymentStateReadSource.mjs';
-import {wireFleetActivityReadSource}                                     from './wireFleetActivityReadSource.mjs';
-import {wireFleetCatchUpSource}                                          from './wireFleetCatchUpSource.mjs';
-import {wireFleetTasksSource}                                            from './wireFleetTasksSource.mjs';
-import {wireFleetGoldenPathSource}                                       from './wireFleetGoldenPathSource.mjs';
-import {wireFleetGraphSceneSource}                                       from './wireFleetGraphSceneSource.mjs';
-import {wireFleetHarnessAcquisition}                                     from './wireFleetHarnessAcquisition.mjs';
-import {wireFleetMemoriesSource}                                         from './wireFleetMemoriesSource.mjs';
-import {fileStore, seatReaders, wireFleetOpenWorkSource}                 from './wireFleetOpenWorkSource.mjs';
-import {createExternalIssueReplyRound}                                   from './externalIssueReplyWakes.mjs';
-import {wireFleetOpenWorkWakes}                                          from './wireFleetOpenWorkWakes.mjs';
-import {wireFleetHostAxes}                                               from './wireFleetHostAxes.mjs';
-import {wireFleetHostDiskPressure}                                       from './wireFleetHostDiskPressure.mjs';
-import {wireFleetOpenWorkCopy}                                           from './wireFleetOpenWorkCopy.mjs';
-import {wireFleetRecentTurnsSource}                                      from './wireFleetRecentTurnsSource.mjs';
-import {wireFleetSessionMemoriesSource}                                  from './wireFleetSessionMemoriesSource.mjs';
-import {wireFleetWakeRoutesSource}                                       from './wireFleetWakeRoutesSource.mjs';
-import {wireOperatorComposeWriter}                                       from './wireOperatorComposeWriter.mjs';
-import {bindCurrentRuntime, runtimeGenerationPin}                        from './runtimeGeneration.mjs';
-import {createRetainedRuntimePrefetch}                                   from './runtimeGenerationRecovery.mjs';
-import {createHash}                                                      from 'node:crypto';
-import net                                                               from 'node:net';
-import path                                                              from 'node:path';
-import {fileURLToPath}                                                   from 'node:url';
-import {isEntryModule}                                                   from '../shared/isEntryModule.mjs';
+import {wireBootIdentityReadSource}                      from './wireBootIdentityReadSource.mjs';
+import {wireDeploymentStateReadSource}                   from './wireDeploymentStateReadSource.mjs';
+import {wireFleetActivityReadSource}                     from './wireFleetActivityReadSource.mjs';
+import {wireFleetCatchUpSource}                          from './wireFleetCatchUpSource.mjs';
+import {wireFleetTasksSource}                            from './wireFleetTasksSource.mjs';
+import {wireFleetGoldenPathSource}                       from './wireFleetGoldenPathSource.mjs';
+import {wireFleetGraphSceneSource}                       from './wireFleetGraphSceneSource.mjs';
+import {wireFleetHarnessAcquisition}                     from './wireFleetHarnessAcquisition.mjs';
+import {wireFleetMemoriesSource}                         from './wireFleetMemoriesSource.mjs';
+import {fileStore, seatReaders, wireFleetOpenWorkSource} from './wireFleetOpenWorkSource.mjs';
+import {createExternalIssueReplyRound}                   from './externalIssueReplyWakes.mjs';
+import {wireFleetOpenWorkWakes}                          from './wireFleetOpenWorkWakes.mjs';
+import {wireFleetHostAxes}                               from './wireFleetHostAxes.mjs';
+import {wireFleetHostDiskPressure}                       from './wireFleetHostDiskPressure.mjs';
+import {wireFleetOpenWorkCopy}                           from './wireFleetOpenWorkCopy.mjs';
+import {wireFleetRecentTurnsSource}                      from './wireFleetRecentTurnsSource.mjs';
+import {wireFleetSessionMemoriesSource}                  from './wireFleetSessionMemoriesSource.mjs';
+import {wireFleetWakeRoutesSource}                       from './wireFleetWakeRoutesSource.mjs';
+import {wireOperatorComposeWriter}                       from './wireOperatorComposeWriter.mjs';
+import {bindCurrentRuntime, runtimeGenerationPin}        from './runtimeGeneration.mjs';
+import {createRetainedRuntimePrefetch}                   from './runtimeGenerationRecovery.mjs';
+import {createHash}                                      from 'node:crypto';
+import net                                               from 'node:net';
+import path                                              from 'node:path';
+import {fileURLToPath}                                   from 'node:url';
+import {isEntryModule}                                   from '../shared/isEntryModule.mjs';
 
 export const FLEET_BOOT_PHASES = Object.freeze([
     'runtime bind',
@@ -352,16 +353,17 @@ async function boot() {
           }) : null;
 
     let
-        fleetWakeStreamConsumer = null,
-        armedAdmissionBearer    = '',
-        openWork                = null,
-        harnessAcquisition      = null,
-        hostAxesRound           = null,
-        hostDiskPressureRound   = null,
-        nativeWakePump          = null,
-        wakeRound               = null,
-        server                  = null,
-        lastOpenWorkObservation = null,
+        fleetWakeStreamConsumer       = null,
+        armedAdmissionBearer          = '',
+        openWork                      = null,
+        harnessAcquisition            = null,
+        hostAxesRound                 = null,
+        hostDiskPressureRound         = null,
+        nativeWakePump                = null,
+        wakeRound                     = null,
+        server                        = null,
+        lastOpenWorkObservation       = null,
+        lastGitLabOpenWorkObservation = null,
         viewer;
 
     const
@@ -369,10 +371,20 @@ async function boot() {
         emitFleetTopic = (topic, observedAt = null) => viewer?.agentIdentityNodeId
             ? eventFanout.publishTopic(viewer.agentIdentityNodeId, {topic, observedAt})
             : null,
-        recordOpenWorkPulse = state => {
+        recordOpenWorkPulse = (state, gitlabState = null) => {
             const outcome = didOpenWorkPulseMutate(state, lastOpenWorkObservation);
             lastOpenWorkObservation = outcome.next;
-            outcome.changed && emitFleetTopic('open-work', state?.observedAt ?? null)
+            let changed = outcome.changed, observedAt = state?.observedAt ?? null;
+
+            if (gitlabState?.active) {
+                const glOutcome = didOpenWorkPulseMutate(gitlabState, lastGitLabOpenWorkObservation);
+                lastGitLabOpenWorkObservation = glOutcome.next;
+                if (glOutcome.changed) {
+                    changed = true;
+                    observedAt = gitlabState.observedAt ?? observedAt
+                }
+            }
+            changed && emitFleetTopic('open-work', observedAt)
         },
         bridgeDispatch      = createBridgeTopicDispatch({
             emitTopic          : topic => emitFleetTopic(topic),
@@ -738,12 +750,16 @@ async function boot() {
     // singleton leaves activitySource unwired.
     // Each seat's lane outlives the held page and this process: its record lives beside the registry,
     // saved for the mailbox it was read from, so a restart against another plane never shows this one's.
-    const laneClaimStore  = fileStore(path.join(FleetRegistryService.getDataDir(), 'lane-claims.json')),
-          laneClaimSource = planeClient ? `plane:${planeBase.replace(/\/+$/, '')}` : 'host',
+    const laneClaimStore     = fileStore(path.join(FleetRegistryService.getDataDir(), 'lane-claims.json')),
+          laneClaimSource    = planeClient ? `plane:${planeBase.replace(/\/+$/, '')}` : 'host',
           // the rotation slot reads only the subscription-backed rotation rows from wake-routes,
           // keeping one projection without pulling `who_is_online` into every `fleetActivity` read
-          readWakeRoutes  = wakeRoutes ? () => (wakeRoutes.readRotationRoutes ?? wakeRoutes.readWakeRoutes)() : null,
-          readGitLabLanes = createGitLabLaneReader({
+          readWakeRoutes     = wakeRoutes ? () => (wakeRoutes.readRotationRoutes ?? wakeRoutes.readWakeRoutes)() : null,
+          readGitLabLanes    = createGitLabLaneReader({
+              listDefinitions  : () => FleetRegistryService.listAgents(),
+              resolveCredential: id => FleetRegistryService.resolveCredential(id)
+          }),
+          readGitLabActivity = createGitLabActivityReader({
               listDefinitions  : () => FleetRegistryService.listAgents(),
               resolveCredential: id => FleetRegistryService.resolveCredential(id)
           });
@@ -760,6 +776,7 @@ async function boot() {
             listMessages         : args => planeClient.listMessages(args),
             readPrLane           : createPlanePrLaneActivityReader(planeClient),
             readGitLabLanes,
+            readGitLabActivity,
             openWorkProducer     : () => openWork?.producer ?? null,
             readWakeRoutes,
             resolveViewerIdentity: () => RequestContextService.getAgentIdentityNodeId(),
@@ -806,6 +823,7 @@ async function boot() {
                 listMessages         : MailboxService.listMessages.bind(MailboxService),
                 graphService         : GraphService,
                 readGitLabLanes,
+                readGitLabActivity,
                 openWorkProducer     : () => openWork?.producer ?? null,
                 readWakeRoutes,
                 resolveViewerIdentity: () => RequestContextService.getAgentIdentityNodeId(),
@@ -1054,8 +1072,8 @@ async function boot() {
         }) : null;
 
         openWork = wireFleetOpenWorkSource({registry: FleetRegistryService, readPresence,
-            onPulse: state => {
-                recordOpenWorkPulse(state);
+            onPulse: (state, {gitlabState} = {}) => {
+                recordOpenWorkPulse(state, gitlabState);
                 const externalIssueRead = externalIssueRound?.().catch(() => {
                     console.warn('[fleet] external issue watch list or checkpoints unreadable for this pulse.');
                 });

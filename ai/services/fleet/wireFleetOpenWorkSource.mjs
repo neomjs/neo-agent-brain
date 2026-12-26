@@ -23,6 +23,7 @@ import AiConfig                                                     from '../../
 import boundRosterRead                                              from './boundRosterRead.mjs';
 import FleetControlBridge                                           from './FleetControlBridge.mjs';
 import {createFleetOpenWorkSource}                                  from './fleetOpenWorkSource.mjs';
+import {createGitLabOpenWorkProducer, gitlabSeatIdentities, gitlabSeatReaders} from './gitlabOpenWorkProducer.mjs';
 import {createOpenWorkProducer}                                     from './openWorkProducer.mjs';
 import {participationOf, PRESENCE_STATES, presenceIdentityForAgent} from './fleetPresenceStateAdapter.mjs';
 import {attachCredentialRefusal, classifyHttpCredentialRefusal}     from './seatGitIdentity.mjs';
@@ -34,30 +35,47 @@ import {writeFileAtomicSync}                                        from '../sha
 const PULSE_MS = 60 * 1000;
 
 /**
- * @summary Resolve a social name (through the plane's identity rows) or a login (the registry's seats, then the
- * rows) to a seat. Distinct identities may carry one name, so a shared name resolves only to the one whose
- * handle is the author's login; row order is no evidence of authorship.
+ * @summary Resolve a GitHub social name (through the plane's identity rows) or a GitHub login (the registry's
+ * GitHub seats, then plane rows not exclusively registered on a non-GitHub forge) to a seat. Distinct identities
+ * may carry one name, so a shared name resolves only to the one whose handle is the author's login; row order is
+ * no evidence of authorship.
  * @param {Function} listDefinitions `() → Object[]`, read at each lookup.
  * @param {Function} [identityRows] `() → Object[]|null`: the plane's `who_is_online` rows (`{identity, name}`), or `null` when unanswered.
  * @returns {{complete: Function, byName: Function, byLogin: Function}} `complete()`, `byName(name, login)` and `byLogin(login)`
  */
 export function seatIdentities(listDefinitions, identityRows = () => []) {
     const
-        bare   = login => String(login ?? '').replace(/^@/, ''),
-        rows   = () => {
+        bare = login => String(login ?? '').replace(/^@/, ''),
+        rows = () => {
             const current = identityRows();
 
             return Array.isArray(current) ? current : null
         },
+        scope = () => {
+            const
+                defs         = listDefinitions?.() || [],
+                githubDefs   = defs.filter(definition => (definition?.forge ?? 'github') === 'github'),
+                githubLogins = new Set(githubDefs.map(def => bare(def.githubUsername).toLowerCase()).filter(Boolean)),
+                foreignOnly  = new Set(defs
+                    .filter(def => (def?.forge ?? 'github') !== 'github')
+                    .map(def => bare(def.githubUsername).toLowerCase())
+                    .filter(login => login && !githubLogins.has(login)));
+
+            return {githubDefs, foreignOnly}
+        },
         lookup = login => {
             const clean = bare(login);
             if (!clean) return null;
-            const lower = clean.toLowerCase();
-            const def   = listDefinitions().find(definition => bare(definition.githubUsername).toLowerCase() === lower);
+            const
+                lower                    = clean.toLowerCase(),
+                {githubDefs, foreignOnly} = scope(),
+                def                      = githubDefs.find(definition => bare(definition.githubUsername).toLowerCase() === lower);
             if (def) return `@${bare(def.githubUsername)}`;
             const row = rows()?.find(item =>
-                bare(item.identity).toLowerCase() === lower ||
-                (Array.isArray(item.formerLogins) && item.formerLogins.some(former => bare(former).toLowerCase() === lower))
+                !foreignOnly.has(bare(item.identity).toLowerCase()) && (
+                    bare(item.identity).toLowerCase() === lower ||
+                    (Array.isArray(item.formerLogins) && item.formerLogins.some(former => bare(former).toLowerCase() === lower))
+                )
             );
             return row?.identity ?? null
         };
@@ -69,7 +87,11 @@ export function seatIdentities(listDefinitions, identityRows = () => []) {
 
             if (!current) return null;
 
-            const seats = [...new Set(current.filter(row => row.name === name).map(row => row.identity).filter(Boolean))];
+            const
+                {foreignOnly} = scope(),
+                seats         = [...new Set(current
+                    .filter(row => row.name === name && row.identity && !foreignOnly.has(bare(row.identity).toLowerCase()))
+                    .map(row => row.identity))];
 
             return seats.length === 1 ? seats[0] : seats.find(seat => bare(seat) === login) ?? null
         },
@@ -440,12 +462,15 @@ export function fileStore(filePath, {fsync = false} = {}) {
  * @param {Object}   [options.bridge]
  * @param {Function} [options.query]      Replaces every seat's GitHub call, credential included (tests).
  * @param {Function} [options.createQuery] `(token) → query`; replaces the GitHub call per token (tests).
+ * @param {Function} [options.gitlabQuery] Replaces every GitLab seat's GraphQL call, credential included (tests).
+ * @param {Function} [options.createGitLabQuery] `({forgeHost, token, seat}) → query`; replaces the GitLab call per host/token (tests).
+ * @param {Function} [options.gitlabFetchImpl] Fetch implementation for GitLab GraphQL reads (tests).
  * @param {Function} [options.readPresence] The roster's `who_is_online` read; without it no seat is benched.
  * @param {Number}   [options.presenceTimeoutMs=AiConfig.fleet.rosterAxisTimeoutMs] Axis timeout bounding `readPresence` via {@link module:ai/services/fleet/boundRosterRead} so a slow plane serves retained presence while younger than `AiConfig.fleet.rosterRetainedMaxAgeMs`, and expires past it.
  * @param {Function} [options.now]
  * @param {String} [options.apiBase] Existing query endpoint, recorded with quota evidence.
  * @param {Function|null} [options.onPulse] Awaited after the existing pulse; concurrent rounds share it.
- * @returns {{producer: Object, source: Object, pulse: Function, stop: Function}|null} null without a registry.
+ * @returns {{producer: Object, gitlabProducer: Object, source: Object, pulse: Function, stop: Function}|null} null without a registry.
  */
 export function wireFleetOpenWorkSource({
     registry,
@@ -453,6 +478,9 @@ export function wireFleetOpenWorkSource({
     bridge            = FleetControlBridge,
     query,
     createQuery,
+    gitlabQuery,
+    createGitLabQuery,
+    gitlabFetchImpl,
     readPresence      = null,
     presenceTimeoutMs = AiConfig.fleet.rosterAxisTimeoutMs,
     now,
@@ -496,6 +524,8 @@ export function wireFleetOpenWorkSource({
                 recordPresence(report);
                 return report
             }),
+        identities          = seatIdentities(listDefinitions, currentIdentityRows),
+        gitlabIdentities    = gitlabSeatIdentities(listDefinitions, currentIdentityRows),
         producer            = createOpenWorkProducer({
             readers   : seatReaders({
                 listDefinitions,
@@ -505,13 +535,26 @@ export function wireFleetOpenWorkSource({
                 ...(query ? {createQuery: () => query} : createQuery ? {createQuery} : {})
             }),
             repos     : async () => githubSlugsOf(listDefinitions()),
-            identities: seatIdentities(listDefinitions, currentIdentityRows),
+            identities,
             store     : fileStore(path.join(registry.getDataDir(), 'open-work.json')),
             intervalMs: pulseMs,
             ...(now ? {now} : {})
         }),
+        gitlabProducer      = createGitLabOpenWorkProducer({
+            readers   : gitlabSeatReaders({
+                listDefinitions,
+                resolveCredential: id => gitlabQuery ? 'injected' : registry.resolveCredential?.(id) ?? null,
+                readPresence     : readRows,
+                ...(gitlabFetchImpl ? {fetchImpl: gitlabFetchImpl} : {}),
+                ...(gitlabQuery ? {createQuery: () => gitlabQuery} : createGitLabQuery ? {createQuery: createGitLabQuery} : {})
+            }),
+            identities: gitlabIdentities,
+            store     : fileStore(path.join(registry.getDataDir(), 'gitlab-open-work.json')),
+            ...(now ? {now} : {})
+        }),
         pulse               = () => stopped ? (running ?? Promise.resolve(producer.getState())) :
-            running ??= producer.pulse().then(async state => { await onPulse?.(state); return state })
+            running ??= Promise.all([producer.pulse(), gitlabProducer.pulse()])
+                .then(async ([state, gitlabState]) => { await onPulse?.(state, {gitlabState}); return state })
                 .catch(error => console.error('[fleet] open-work pulse failed:', error)).finally(() => { running = null }),
         timer               = setInterval(pulse, pulseMs);
 
@@ -520,6 +563,7 @@ export function wireFleetOpenWorkSource({
     // decides with
     bridge.openWorkSource = createFleetOpenWorkSource({
         producer,
+        gitlabProducer,
         ...(now ? {now: nowMs} : {}),
         seatFamilies: () => {
             const rows = currentIdentityRows();
@@ -540,7 +584,7 @@ export function wireFleetOpenWorkSource({
     pulse();
 
     return {
-        producer, source: bridge.openWorkSource, pulse,
+        producer, gitlabProducer, source: bridge.openWorkSource, pulse,
         /** @summary Stops admission and awaits the existing pulse and callback before its dependencies close. */
         stop() {
             stopped = true;

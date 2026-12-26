@@ -32,10 +32,14 @@ const UNVERIFIABLE_FAMILIES_REASON = 'seat model families unavailable — extern
  * @private
  */
 function summaryOf(row, stale, decide) {
-    const {repo, number, title, head, ci, verdict, mergeable, draft, reviews, reviewRecords, observedAt} = row;
+    const {repo, number, title, head, ci, verdict, mergeable, draft, reviews, reviewRecords, observedAt, forge, forgeHost, url} = row;
 
     return {repo, number, title: title ?? null, head, ci, verdict, mergeable, draft, reviews: reviews ?? [],
-        ...reviewRecords ? {reviewRecords} : {}, observedAt, stale, holder: holderOf(row, decide)}
+        ...reviewRecords ? {reviewRecords} : {},
+        ...forge ? {forge} : {},
+        ...forgeHost ? {forgeHost} : {},
+        ...url ? {url} : {},
+        observedAt, stale, holder: holderOf(row, decide)}
 }
 
 /**
@@ -142,10 +146,135 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
     }
 }
 
+const GITHUB_ABSENT_REASONS = new Set([
+    'no seat works on a GitHub repository',
+    'no seat has a GitHub login'
+]);
+
 /**
- * @summary The Fleet bridge's open-work source over one producer.
+ * @summary Merges per-seat open-work entries from a secondary forge projection (e.g. GitLab)
+ * into a primary projection (GitHub) without mutating either input.
+ * @param {Object} primarySeats
+ * @param {Object} secondarySeats
+ * @returns {Object}
+ * @private
+ */
+function mergeSeatMaps(primarySeats, secondarySeats) {
+    const merged = {};
+
+    for (const [id, entry] of Object.entries(primarySeats ?? {})) {
+        merged[id] = {
+            authored         : [...entry.authored],
+            reviewing        : [...entry.reviewing],
+            credentialRefusal: entry.credentialRefusal ?? null,
+            tokenExpiresAt   : entry.tokenExpiresAt ?? null
+        }
+    }
+
+    for (const [id, entry] of Object.entries(secondarySeats ?? {})) {
+        if (!merged[id]) {
+            merged[id] = {
+                authored         : [...entry.authored],
+                reviewing        : [...entry.reviewing],
+                credentialRefusal: entry.credentialRefusal ?? null,
+                tokenExpiresAt   : entry.tokenExpiresAt ?? null
+            };
+            continue
+        }
+
+        merged[id].authored.push(...entry.authored);
+        merged[id].reviewing.push(...entry.reviewing);
+        merged[id].credentialRefusal ??= entry.credentialRefusal ?? null;
+        merged[id].tokenExpiresAt    ??= entry.tokenExpiresAt ?? null
+    }
+
+    return merged
+}
+
+/**
+ * @summary Picks the newer ISO observation instant from two timestamps.
+ * @param {String|null} left
+ * @param {String|null} right
+ * @returns {String|null}
+ * @private
+ */
+function newerIso(left, right) {
+    if (!left)  return right ?? null;
+    if (!right) return left;
+
+    return Date.parse(right) > Date.parse(left) ? right : left
+}
+
+/**
+ * @summary Composes the primary (GitHub) and secondary (GitLab) open-work projections. When the
+ * secondary producer is inactive (zero GitLab seats registered), returns `primary` unchanged.
+ * On a GitLab-only fleet (primary unavailable solely because no seat works on GitHub), returns
+ * the GitLab projection directly without degrading its state or coverage.
+ * @param {Object}      primary        GitHub projection from {@link projectOpenWork}.
+ * @param {Object|null} secondaryState Raw state of the GitLab open-work producer.
+ * @param {Object}      options        Projection options forwarded to {@link projectOpenWork}.
+ * @returns {Object}
+ */
+export function mergeOpenWorkProjections(primary, secondaryState, options) {
+    if (!secondaryState?.active) {
+        return primary
+    }
+
+    const
+        secondary    = projectOpenWork(secondaryState, options),
+        githubAbsent = primary.state === 'unavailable' && Object.keys(primary.seats ?? {}).length === 0 &&
+            (primary.reason === null || GITHUB_ABSENT_REASONS.has(primary.reason));
+
+    if (githubAbsent) {
+        return secondary
+    }
+
+    const
+        seats         = mergeSeatMaps(primary.seats, secondary.seats),
+        awaitingMerge = [...primary.awaitingMerge, ...secondary.awaitingMerge],
+        unobserved    = (primary.unobserved ?? 0) + (secondary.unobserved ?? 0),
+        reasons       = [primary.reason, secondary.reason].filter(Boolean);
+
+    if (primary.state === 'unavailable' && secondary.state === 'unavailable') {
+        return {
+            state     : 'unavailable',
+            observedAt: newerIso(primary.observedAt, secondary.observedAt),
+            coverage  : 'unavailable',
+            reason    : reasons.length ? reasons.join('; ') : null,
+            detail    : primary.detail ?? secondary.detail ?? null,
+            unobserved,
+            seats,
+            awaitingMerge
+        }
+    }
+
+    const
+        bothLive = primary.state !== 'unavailable' && secondary.state !== 'unavailable',
+        state    = bothLive
+            ? (primary.state === 'stale' || secondary.state === 'stale' ? 'stale' : 'ok')
+            : (primary.state !== 'unavailable' ? primary.state : secondary.state),
+        coverage = bothLive && primary.coverage === 'complete' && secondary.coverage === 'complete'
+            ? 'complete'
+            : 'partial';
+
+    return {
+        state,
+        observedAt: newerIso(primary.observedAt, secondary.observedAt),
+        coverage,
+        reason    : reasons.length ? reasons.join('; ') : null,
+        detail    : primary.detail ?? secondary.detail ?? null,
+        unobserved,
+        seats,
+        awaitingMerge
+    }
+}
+
+/**
+ * @summary The Fleet bridge's open-work source over one primary (GitHub) producer and an optional
+ * secondary (GitLab) producer.
  * @param {Object}   options
  * @param {{getState: Function}} options.producer
+ * @param {{getState: Function}|null} [options.gitlabProducer=null]
  * @param {Function} [options.now]
  * @param {Function} [options.seatFamilies] `() → Object<String,String>|null`, the seats' families at each read.
  * @param {Function} [options.absentSeats] `() → String[]|null`, the seats showing no sign of acting at each read.
@@ -153,7 +282,7 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
  * @param {Number}   [options.unavailableAfterMs]
  * @returns {{readOpenWork: Function}}
  */
-export function createFleetOpenWorkSource({producer, now = () => Date.now(), seatFamilies = () => null, unclassifiedSeats = () => null, familyResolver = () => null, absentSeats = () => null, ...bounds}) {
+export function createFleetOpenWorkSource({producer, gitlabProducer = null, now = () => Date.now(), seatFamilies = () => null, unclassifiedSeats = () => null, familyResolver = () => null, absentSeats = () => null, ...bounds}) {
     return {
         /**
          * @summary One seat's open work, or every seat's, under the producer's envelope. The
@@ -163,7 +292,12 @@ export function createFleetOpenWorkSource({producer, now = () => Date.now(), sea
          * @returns {Object}
          */
         readOpenWork({seat = null} = {}) {
-            const projection = projectOpenWork(producer.getState(), {now, ...bounds, seatFamilies: seatFamilies(), unclassifiedSeats: unclassifiedSeats(), familyResolver: familyResolver(), absentSeats: absentSeats()});
+            const
+                options    = {now, ...bounds, seatFamilies: seatFamilies(), unclassifiedSeats: unclassifiedSeats(), familyResolver: familyResolver(), absentSeats: absentSeats()},
+                primary    = projectOpenWork(producer.getState(), options),
+                projection = gitlabProducer
+                    ? mergeOpenWorkProjections(primary, gitlabProducer.getState(), options)
+                    : primary;
 
             return seat
                 ? {...projection, seats: {[seat]: projection.seats[seat] ?? emptySeatWork()}}
