@@ -4,6 +4,8 @@ import {
     assertAdmissibleStartingState,
     assertOnDevBranch,
     buildReleaseChildEnvironment,
+    buildUploadScriptArgs,
+    parsePostReleaseSyncArgs,
     resolveReleaseVersion,
     resolveTargetRepoRoot,
     SEMVER_PATTERN
@@ -132,6 +134,68 @@ test.describe('postReleasePreflight (#17239)', () => {
 
             expect(run).toThrow(/src\/Neo\.mjs/);
             expect(run).toThrow(/scratch\.mjs/);
+        });
+    });
+
+    test.describe('parsePostReleaseSyncArgs & buildUploadScriptArgs — sanctioned containerized export handoff', () => {
+        const
+            resolvePath     = value => ({
+                brain : '/runtime/brain',
+                engine: '/targets/neo'
+            }[value] ?? value),
+            readPackageJson = root => root === '/targets/neo' ? {name: 'neo.mjs'} : {name: 'neo-agent-brain'};
+
+        test('accepts default host-loopback and --chroma-container modes', () => {
+            expect(parsePostReleaseSyncArgs({
+                argv: ['--target-repo-root', 'engine'], readPackageJson, resolvePath, runtimeRoot: 'brain'
+            })).toEqual({
+                targetRepoRoot : '/targets/neo',
+                chromaContainer: null
+            });
+
+            expect(parsePostReleaseSyncArgs({
+                argv: ['--target-repo-root', 'engine', '--chroma-container', 'neo-local-agent-os-orchestrator-1'],
+                readPackageJson, resolvePath, runtimeRoot: 'brain'
+            })).toEqual({
+                targetRepoRoot : '/targets/neo',
+                chromaContainer: 'neo-local-agent-os-orchestrator-1'
+            });
+        });
+
+        test('refuses missing target root, retired --from-export, unknown flags, version overrides, and positionals', () => {
+            expect(() => parsePostReleaseSyncArgs({
+                argv: ['--chroma-container', 'neo-local-agent-os-orchestrator-1'],
+                readPackageJson, resolvePath, runtimeRoot: 'brain'
+            })).toThrow(/required explicitly/);
+
+            for (const extra of [['--from-export', '/tmp/kb'], ['--tag', '13.3.0'], ['--version', '13.3.0'], ['extra']]) {
+                expect(() => parsePostReleaseSyncArgs({
+                    argv: ['--target-repo-root', 'engine', ...extra],
+                    readPackageJson, resolvePath, runtimeRoot: 'brain'
+                }), `unexpected ${JSON.stringify(extra)} must be refused`).toThrow(/Unknown option|Unexpected argument/);
+            }
+        });
+
+        test('refuses shell-injection and option-injection container targets', () => {
+            for (const bad of ['-it', '--privileged', 'foo; rm -rf /', '$(whoami)', 'a/b', 'has space', '']) {
+                expect(() => parsePostReleaseSyncArgs({
+                    argv: ['--target-repo-root', 'engine', '--chroma-container', bad],
+                    readPackageJson, resolvePath, runtimeRoot: 'brain'
+                }), `container ${JSON.stringify(bad)} must be refused`).toThrow(/Invalid Docker container target|argument is ambiguous/);
+            }
+
+            expect(() => parsePostReleaseSyncArgs({
+                argv: ['--target-repo-root', 'engine', '--chroma-container=-it'],
+                readPackageJson, resolvePath, runtimeRoot: 'brain'
+            })).toThrow(/Invalid Docker container target/);
+        });
+
+        test('buildUploadScriptArgs builds sanitized argv arrays', () => {
+            expect(buildUploadScriptArgs()).toEqual([]);
+            expect(buildUploadScriptArgs({chromaContainer: 'neo-local-agent-os-orchestrator-1'}))
+                .toEqual(['--chroma-container', 'neo-local-agent-os-orchestrator-1']);
+            expect(() => buildUploadScriptArgs({chromaContainer: '--bad'}))
+                .toThrow(/Invalid Docker container target/);
         });
     });
 });

@@ -76,6 +76,30 @@ export const ARTIFACT_VECTORS_FILENAME = 'kb-vectors-fp16.bin';
 export const ARTIFACT_SCHEMA_VERSION = 2;
 
 /**
+ * Strict Docker container name / ID shape: starts with an alphanumeric character (preventing
+ * leading-dash option injection) and contains only `[A-Za-z0-9_.-]` up to 128 characters.
+ * @type {RegExp}
+ */
+export const CONTAINER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+
+/**
+ * @summary Validates a Docker container target name or ID before passing it to `docker` argv.
+ * @param {String} containerName Candidate container name or ID.
+ * @returns {String} The validated container name.
+ * @throws {Error} When absent, non-string, or containing disallowed characters / leading dashes.
+ */
+export function assertValidContainerName(containerName) {
+    if (typeof containerName !== 'string' || !CONTAINER_NAME_PATTERN.test(containerName)) {
+        throw new Error(
+            `Invalid Docker container target ${JSON.stringify(containerName)}: ` +
+            'expected a container name or ID matching /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.'
+        );
+    }
+
+    return containerName;
+}
+
+/**
  * Canonical wire byte order for the packed sidecar. `Float16Array` writes in the **agent's** native
  * order, which ECMAScript leaves at the implementation's `[[LittleEndian]]` setting — and Node ships
  * a big-endian s390x build, so producer and consumer are not guaranteed to agree. The wire is
@@ -387,23 +411,18 @@ export async function packArtifactToV2({artifactDir, jsonlPath, dimension, fsMod
 }
 
 /**
- * Restores a v2 artifact directory to v1 shape (embeddings inline in the JSONL) so the KB import SDK
- * consumes it unchanged. A genuine v1 artifact is a no-op, which is what keeps older assets importable.
+ * @summary Verifies a Knowledge Base artifact's v2 schema contract, fp16 sidecar length, JSONL
+ * row count, and record-order digest in bounded memory without copying or rewriting files.
  *
- * **Fails closed on the STAMPED contract, not on sidecar presence.** Schema state is read from the
- * metadata: a v2 artifact whose sidecar is missing is an error, never a silent v1 import that would
- * ingest every record with no embedding at all. Unknown versions, a non-`fp16` encoding, an absent
- * digest, a foreign byte order, a row-count mismatch, or a reordered JSONL all abort — positional
- * re-attachment is only safe while every one of those is proven.
+ * Shared by {@link rehydrateArtifactFromV2} (download side) and {@link verifyStagedArtifact}
+ * (host post-copy check).
  *
- * Bounded memory: rows stream and each vector is read from the sidecar at its own offset, so peak
- * retention is one row rather than the whole corpus.
  * @param {Object} options
- * @param {String} options.artifactDir Unzipped artifact directory.
+ * @param {String} options.artifactDir Artifact directory.
  * @param {Object} [options.fsModule=fs] Filesystem seam (tests).
- * @returns {Promise<{rehydrated: Boolean, recordCount: Number}>}
+ * @returns {Promise<Object>} `{isV2: false, recordCount: 0}` for v1, or verified v2 paths + geometry.
  */
-export async function rehydrateArtifactFromV2({artifactDir, fsModule = fs}) {
+export async function verifyArtifactV2({artifactDir, fsModule = fs}) {
     const metaPath    = path.join(artifactDir, ARTIFACT_META_FILENAME),
           vectorsPath = path.join(artifactDir, ARTIFACT_VECTORS_FILENAME),
           hasSidecar  = await fsModule.pathExists(vectorsPath),
@@ -413,12 +432,17 @@ export async function rehydrateArtifactFromV2({artifactDir, fsModule = fs}) {
         if (hasSidecar) {
             throw new Error(`Artifact carries '${ARTIFACT_VECTORS_FILENAME}' but no '${ARTIFACT_META_FILENAME}' — the sidecar is undecodable without its stamped record count, dimension and digest.`);
         }
-        // No metadata and no sidecar: a pre-provenance v1 asset. Nothing to re-attach.
-        return {rehydrated: false, recordCount: 0}
+        // No metadata and no sidecar: a pre-provenance v1 asset.
+        return {isV2: false, recordCount: 0};
     }
 
-    const meta                                                                               = JSON.parse(await fsModule.readFile(metaPath, 'utf8')),
-          {artifactVersion, vectorEncoding, dimension, recordCount, vectorDigest, byteOrder} = meta;
+    const meta = JSON.parse(await fsModule.readFile(metaPath, 'utf8'));
+
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+        throw new Error(`Artifact '${ARTIFACT_META_FILENAME}' must be a JSON object.`);
+    }
+
+    const {artifactVersion, vectorEncoding, dimension, recordCount, vectorDigest, byteOrder} = meta;
 
     // Schema state comes from the STAMP. Deriving it from sidecar presence is what let a v2 artifact
     // with a lost sidecar import as vectorless v1 — the failure a consumer can least afford to guess at.
@@ -428,7 +452,7 @@ export async function rehydrateArtifactFromV2({artifactDir, fsModule = fs}) {
         if (hasSidecar) {
             throw new Error(`Artifact declares artifactVersion 1 but carries '${ARTIFACT_VECTORS_FILENAME}'. Refusing a contradictory artifact rather than choosing which half to believe.`);
         }
-        return {rehydrated: false, recordCount: 0}
+        return {isV2: false, recordCount: 0};
     }
 
     if (declaredVersion !== ARTIFACT_SCHEMA_VERSION) {
@@ -511,7 +535,42 @@ export async function rehydrateArtifactFromV2({artifactDir, fsModule = fs}) {
         );
     }
 
-    const rehydratedTmp = `${jsonlPath}.v1.tmp`,
+    return {
+        isV2           : true,
+        artifactVersion: declaredVersion,
+        meta,
+        jsonlPath,
+        metaPath,
+        vectorsPath,
+        dimension,
+        recordCount,
+        rowBytes,
+        vectorDigest,
+        byteOrder
+    };
+}
+
+/**
+ * Restores a v2 artifact directory to v1 shape (embeddings inline in the JSONL) so the KB import SDK
+ * consumes it unchanged. A genuine v1 artifact is a no-op, which is what keeps older assets importable.
+ *
+ * Delegates all fail-closed schema, sidecar-length, row-count, and record-order checks to
+ * {@link verifyArtifactV2} before streaming each vector from the sidecar at its own offset.
+ *
+ * @param {Object} options
+ * @param {String} options.artifactDir Unzipped artifact directory.
+ * @param {Object} [options.fsModule=fs] Filesystem seam (tests).
+ * @returns {Promise<{rehydrated: Boolean, recordCount: Number}>}
+ */
+export async function rehydrateArtifactFromV2({artifactDir, fsModule = fs}) {
+    const verified = await verifyArtifactV2({artifactDir, fsModule});
+
+    if (!verified.isV2) {
+        return {rehydrated: false, recordCount: 0};
+    }
+
+    const {jsonlPath, vectorsPath, dimension, recordCount, rowBytes} = verified,
+          rehydratedTmp = `${jsonlPath}.v1.tmp`,
           sink          = fs.createWriteStream(rehydratedTmp),
           handle        = await openFileHandle(vectorsPath, 'r'),
           rowBuffer     = Buffer.allocUnsafe(rowBytes);
@@ -646,4 +705,122 @@ export async function assertTenantScopedRows({artifactDir, tenantId, fsModule = 
         rows,
         pairs: [...counts].map(([repoSlug, count]) => ({tenantId, repoSlug, count})).sort((a, b) => String(a.repoSlug).localeCompare(String(b.repoSlug)))
     }
+}
+
+/**
+ * @summary Verifies a copied 3-file v2 artifact directory in place on the host before zipping
+ * and uploading, with `kb-artifact-meta.json` as the sole handoff record and zero scratch copy.
+ *
+ * Checks collection scope + regular-file membership, v2 sidecar geometry + record-order digest
+ * ({@link verifyArtifactV2}), metadata release coordinates, and row-level tenant scope
+ * ({@link assertTenantScopedRows}).
+ *
+ * @param {Object} options
+ * @param {String} options.artifactDir        Flat directory containing the 3 staged release files.
+ * @param {String} options.expectedTag        Host-resolved Engine release tag/version.
+ * @param {String} options.expectedCollection Host-configured KB collection name.
+ * @param {String} options.expectedTenantId   Host-configured default tenant id.
+ * @param {Object} [options.fsModule=fs]      Filesystem seam (tests).
+ * @returns {Promise<{artifactDir: String, jsonlPath: String, metaPath: String, vectorsPath: String, meta: Object, recordCount: Number, tenantScope: Object}>}
+ */
+export async function verifyStagedArtifact({
+    artifactDir,
+    expectedTag,
+    expectedCollection,
+    expectedTenantId,
+    fsModule = fs
+}) {
+    if (typeof artifactDir !== 'string' || !artifactDir.trim()) {
+        throw new Error('Staged artifact violation: artifactDir must be a non-empty path.');
+    }
+
+    const resolvedDir = path.resolve(artifactDir);
+
+    if (!await fsModule.pathExists(resolvedDir)) {
+        throw new Error(`Staged artifact directory not found: ${resolvedDir}`);
+    }
+
+    const rootStat = await fsModule.lstat(resolvedDir);
+
+    if (!rootStat.isDirectory()) {
+        throw new Error(`Staged artifact violation: '${resolvedDir}' must be a regular directory (symlinks are refused).`);
+    }
+
+    // Collection-scope check first so SQLite / Memory Core leaks surface with their specific diagnostic.
+    const {entries} = await assertCollectionScopedArtifact({artifactDir: resolvedDir, fsModule});
+
+    for (const entry of entries) {
+        const entryStat = await fsModule.lstat(path.join(resolvedDir, entry));
+
+        if (!entryStat.isFile()) {
+            throw new Error(`Staged artifact violation: member '${entry}' must be a regular file.`);
+        }
+    }
+
+    const verified = await verifyArtifactV2({artifactDir: resolvedDir, fsModule});
+
+    if (!verified.isV2) {
+        throw new Error(
+            `Staged artifact violation: '${resolvedDir}' must be a schema v${ARTIFACT_SCHEMA_VERSION} ` +
+            `artifact with '${ARTIFACT_META_FILENAME}' and '${ARTIFACT_VECTORS_FILENAME}'.`
+        );
+    }
+
+    if (entries.length !== 3) {
+        throw new Error(
+            `Staged artifact violation: '${resolvedDir}' must contain exactly 3 files; ` +
+            `found [${entries.sort().join(', ')}].`
+        );
+    }
+
+    const {meta} = verified;
+
+    if (typeof expectedTag !== 'string' || !expectedTag || meta.neoVersion !== expectedTag) {
+        throw new Error(
+            `Staged artifact violation: metadata neoVersion ${JSON.stringify(meta.neoVersion)} ` +
+            `does not match target release tag ${JSON.stringify(expectedTag)}.`
+        );
+    }
+
+    if (typeof expectedCollection !== 'string' || !expectedCollection || meta.collection !== expectedCollection) {
+        throw new Error(
+            `Staged artifact violation: metadata collection ${JSON.stringify(meta.collection)} ` +
+            `does not match expected collection ${JSON.stringify(expectedCollection)}.`
+        );
+    }
+
+    if (typeof meta.embeddingProvider !== 'string' || !meta.embeddingProvider.trim()) {
+        throw new Error('Staged artifact violation: metadata embeddingProvider must be a non-empty string.');
+    }
+
+    if (typeof expectedTenantId !== 'string' || !expectedTenantId || meta.tenantScope?.tenantId !== expectedTenantId) {
+        throw new Error(
+            `Staged artifact violation: metadata tenantScope ${JSON.stringify(meta.tenantScope?.tenantId)} ` +
+            `does not match host default tenant ${JSON.stringify(expectedTenantId)}.`
+        );
+    }
+
+    // Re-verify every row against the host's independently resolved default tenant.
+    const tenantScope = await assertTenantScopedRows({
+        artifactDir: resolvedDir,
+        tenantId   : expectedTenantId,
+        fsModule
+    });
+
+    if (tenantScope.rows !== verified.recordCount) {
+        throw new Error(
+            `Staged artifact violation: JSONL holds ${tenantScope.rows} row(s), ` +
+            `but metadata attests ${verified.recordCount}.`
+        );
+    }
+
+    return {
+        artifactDir: resolvedDir,
+        jsonlPath  : verified.jsonlPath,
+        metaPath   : verified.metaPath,
+        vectorsPath: verified.vectorsPath,
+        meta,
+        recordCount: verified.recordCount,
+        tenantScope
+    };
 }

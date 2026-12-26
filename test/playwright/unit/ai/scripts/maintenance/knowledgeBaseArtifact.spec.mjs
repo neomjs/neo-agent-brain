@@ -42,7 +42,8 @@ test.describe('Knowledge Base release artifact — collection-scoped contract (#
     let ARTIFACT_VECTORS_FILENAME, ARTIFACT_SCHEMA_VERSION, packVectorsFp16, unpackVectorsFp16, recordOrderDigest;
     let shortestFp16Decimal;
     let packArtifactToV2, rehydrateArtifactFromV2, resolveSingleArtifactJsonl, ARTIFACT_VECTOR_BYTE_ORDER;
-    let uploadKnowledgeBase, downloadKnowledgeBase;
+    let assertValidContainerName, verifyArtifactV2, verifyStagedArtifact;
+    let uploadKnowledgeBase, exportKnowledgeBaseArtifact, parseUploadArgs, downloadKnowledgeBase;
     let workRoot;
 
     const silentLogger = {log: () => {}, warn: () => {}, error: () => {}};
@@ -155,6 +156,7 @@ test.describe('Knowledge Base release artifact — collection-scoped contract (#
         ({
             assertCollectionScopedArtifact,
             assertTenantScopedRows,
+            assertValidContainerName,
             ARTIFACT_BASENAME,
             ARTIFACT_META_FILENAME,
             KB_BACKUP_FILE_PREFIX,
@@ -167,10 +169,16 @@ test.describe('Knowledge Base release artifact — collection-scoped contract (#
             rehydrateArtifactFromV2,
             resolveSingleArtifactJsonl,
             shortestFp16Decimal,
+            verifyArtifactV2,
+            verifyStagedArtifact,
             ARTIFACT_VECTOR_BYTE_ORDER
         } = await import('../../../../../../ai/scripts/maintenance/knowledgeBaseArtifact.mjs'));
 
-        ({uploadKnowledgeBase}   = await import('../../../../../../ai/scripts/maintenance/uploadKnowledgeBase.mjs'));
+        ({
+            uploadKnowledgeBase,
+            exportKnowledgeBaseArtifact,
+            parseUploadArgs
+        } = await import('../../../../../../ai/scripts/maintenance/uploadKnowledgeBase.mjs'));
         ({downloadKnowledgeBase} = await import('../../../../../../ai/scripts/maintenance/downloadKnowledgeBase.mjs'));
 
         workRoot = path.resolve(process.cwd(), 'tmp', `kb-artifact-${process.pid}-${Date.now()}`);
@@ -1005,5 +1013,587 @@ test.describe('Knowledge Base release artifact — collection-scoped contract (#
         expect(result.status).toBe('error');
         expect(result.reason).toMatch(/does not match the stamped vector digest/);
         expect(downloadDbSeam.calls.filter(call => call.action === 'import')).toHaveLength(0);
+    });
+
+    // ───────── containerized export handoff & host-side boundary hardening ─────────
+
+    /**
+     * Produces a real flat 3-file v2 export directory via the container-side
+     * `exportKnowledgeBaseArtifact` entrypoint so every host-side verification and tampering test
+     * operates on a genuine producer output.
+     */
+    const stageExportDirectory = async ({
+        label,
+        ids          = ['kb-1', 'kb-2', 'kb-3'],
+        tagName      = '99.0.0',
+        dimension    = FIXTURE_DIMENSION,
+        exportResult = null,
+        tenantOf     = () => KB_CONFIG.defaultTenantId
+    }) => {
+        const exportDir = path.join(workRoot, `handoff-${label}`);
+
+        const staged = await exportKnowledgeBaseArtifact({
+            exportDir,
+            tagName,
+            databaseService: {
+                manageDatabaseBackup: async ({action, backupPath, defaultTenantOnly}) => {
+                    expect(action).toBe('export');
+                    expect(defaultTenantOnly).toBe(true);
+                    fs.writeFileSync(
+                        path.join(backupPath, `${KB_BACKUP_FILE_PREFIX}${label}.jsonl`),
+                        jsonlFixture(ids, tenantOf)
+                    );
+                    return exportResult ?? {
+                        message     : `Export complete. Exported ${ids.length} knowledge base chunks.`,
+                        status      : 'complete',
+                        reason      : null,
+                        count       : ids.length,
+                        expected    : ids.length,
+                        collectionId: 'col-kb-uuid',
+                        scope       : {tenantId: KB_CONFIG.defaultTenantId}
+                    };
+                }
+            },
+            lifecycleService   : readyLifecycleSeam(),
+            embeddingConfig    : {embeddingProvider: 'openAiCompatible', vectorDimension: dimension},
+            knowledgeBaseConfig: KB_CONFIG,
+            logger             : silentLogger
+        });
+
+        return {exportDir, staged};
+    };
+
+    test('parseUploadArgs accepts sanctioned modes and rejects retired, conflicting, or unsafe flags', () => {
+        expect(parseUploadArgs([])).toEqual({
+            exportOnly     : false,
+            exportDir      : null,
+            chromaContainer: null,
+            tagName        : undefined
+        });
+        expect(parseUploadArgs(['--export-only', '--export-dir', '/tmp/kb', '--tag', '13.3.0'])).toEqual({
+            exportOnly     : true,
+            exportDir      : '/tmp/kb',
+            chromaContainer: null,
+            tagName        : '13.3.0'
+        });
+        expect(parseUploadArgs(['--chroma-container', 'neo-local-agent-os-orchestrator-1']))
+            .toMatchObject({chromaContainer: 'neo-local-agent-os-orchestrator-1'});
+
+        expect(() => parseUploadArgs(['--from-export', '/tmp/kb'])).toThrow(/Unknown option/);
+        expect(() => parseUploadArgs(['--export-only'])).toThrow(/requires '--export-dir/);
+        expect(() => parseUploadArgs(['--export-only', '--export-dir', ''])).toThrow(/requires a non-empty value/);
+        expect(() => parseUploadArgs(['--export-dir', '/tmp/kb'])).toThrow(/only be used together with '--export-only'/);
+        expect(() => parseUploadArgs(['--export-only', '--export-dir', '/tmp/a', '--chroma-container', 'c1'])).toThrow(/mutually exclusive/);
+        expect(() => parseUploadArgs(['--chroma-container', 'bad; rm -rf /'])).toThrow(/Invalid Docker container target/);
+        expect(() => parseUploadArgs(['--chroma-container', '--privileged'])).toThrow(/argument is ambiguous/);
+        expect(() => parseUploadArgs(['--chroma-container=--privileged'])).toThrow(/Invalid Docker container target/);
+        expect(() => parseUploadArgs(['--tag', '13.3.0; whoami'])).toThrow(/Invalid release tag/);
+        expect(() => parseUploadArgs(['--unknown'])).toThrow(/Unknown option/);
+        expect(() => parseUploadArgs(['positional'])).toThrow(/Unexpected argument/);
+        expect(() => assertValidContainerName('-leading-dash')).toThrow(/Invalid Docker container target/);
+    });
+
+    test('exportKnowledgeBaseArtifact stages strictly 3 flat v2 files and refuses invalid tag, non-empty dir, or degraded export', async () => {
+        await expect(exportKnowledgeBaseArtifact({
+            exportDir          : path.join(workRoot, 'exp-no-tag'),
+            tagName            : '0.0.0',
+            databaseService    : makeDatabaseServiceSeam({}),
+            lifecycleService   : readyLifecycleSeam(),
+            embeddingConfig    : {embeddingProvider: 'openAiCompatible', vectorDimension: FIXTURE_DIMENSION},
+            knowledgeBaseConfig: KB_CONFIG,
+            logger             : silentLogger
+        })).rejects.toThrow(/explicit '--tag <version>'/);
+
+        const nonEmptyDir = path.join(workRoot, 'exp-non-empty');
+        await fsExtra.ensureDir(nonEmptyDir);
+        fs.writeFileSync(path.join(nonEmptyDir, 'stale.txt'), 'old');
+
+        await expect(exportKnowledgeBaseArtifact({
+            exportDir          : nonEmptyDir,
+            tagName            : '99.0.0',
+            databaseService    : makeDatabaseServiceSeam({}),
+            lifecycleService   : readyLifecycleSeam(),
+            embeddingConfig    : {embeddingProvider: 'openAiCompatible', vectorDimension: FIXTURE_DIMENSION},
+            knowledgeBaseConfig: KB_CONFIG,
+            logger             : silentLogger
+        })).rejects.toThrow(/is not empty/);
+
+        await expect(stageExportDirectory({
+            label       : 'degraded-producer',
+            exportResult: {
+                status  : 'degraded',
+                reason  : 'source-grew-during-export',
+                count   : 3,
+                expected: 2,
+                scope   : {tenantId: KB_CONFIG.defaultTenantId}
+            }
+        })).rejects.toThrow(/did not complete cleanly \(status=degraded/);
+
+        expect(fs.existsSync(path.join(workRoot, 'handoff-degraded-producer'))).toBe(false);
+
+        const {exportDir, staged} = await stageExportDirectory({label: 'flat-three-files', ids: ['kb-1', 'kb-2']}),
+              entries             = fs.readdirSync(exportDir).sort();
+
+        expect(entries).toHaveLength(3);
+        expect(entries).toContain(ARTIFACT_META_FILENAME);
+        expect(entries).toContain(ARTIFACT_VECTORS_FILENAME);
+        expect(entries).toContain(path.basename(staged.jsonlPath));
+        expect(staged.meta.neoVersion).toBe('99.0.0');
+        expect(staged.meta.recordCount).toBe(2);
+    });
+
+    test('containerized --chroma-container handoff stages via docker exec + cp (no inspect), verifies in place, zips 3 files, uploads, and cleans container temp dir', async () => {
+        const dockerCalls   = [],
+              ghCalls       = [],
+              containerRoot = path.join(workRoot, 'simulated-container-fs'),
+              stageRoot     = path.join(workRoot, 'container-host-stage');
+
+        await fsExtra.ensureDir(containerRoot);
+        await fsExtra.ensureDir(stageRoot);
+
+        let hostDbCalled        = false,
+            hostLifecycleCalled = false,
+            copiedZipBytes      = null;
+
+        const runDocker = async args => {
+            dockerCalls.push(args);
+
+            if (args[0] === 'exec' && args[2] === 'node') {
+                const exportDirIdx = args.indexOf('--export-dir'),
+                      tagIdx       = args.indexOf('--tag'),
+                      remoteDir    = args[exportDirIdx + 1],
+                      remoteTag    = args[tagIdx + 1],
+                      mappedDir    = path.join(containerRoot, path.basename(remoteDir));
+
+                await exportKnowledgeBaseArtifact({
+                    exportDir      : mappedDir,
+                    tagName        : remoteTag,
+                    databaseService: {
+                        manageDatabaseBackup: async ({backupPath}) => {
+                            fs.writeFileSync(
+                                path.join(backupPath, `${KB_BACKUP_FILE_PREFIX}container.jsonl`),
+                                jsonlFixture(['kb-1', 'kb-2', 'kb-3'])
+                            );
+                            return {
+                                status      : 'complete',
+                                reason      : null,
+                                count       : 3,
+                                expected    : 3,
+                                collectionId: 'col-container-uuid',
+                                scope       : {tenantId: KB_CONFIG.defaultTenantId}
+                            };
+                        }
+                    },
+                    lifecycleService   : readyLifecycleSeam(),
+                    embeddingConfig    : {embeddingProvider: 'openAiCompatible', vectorDimension: FIXTURE_DIMENSION},
+                    knowledgeBaseConfig: KB_CONFIG,
+                    logger             : silentLogger
+                });
+                return {stdout: 'staged\n', stderr: ''};
+            }
+
+            if (args[0] === 'cp') {
+                const [, srcSpec, destPath] = args,
+                      remoteDir             = srcSpec.split(':')[1],
+                      mappedDir             = path.join(containerRoot, path.basename(remoteDir));
+
+                await fsExtra.copy(mappedDir, destPath);
+                return {stdout: '', stderr: ''};
+            }
+
+            if (args[0] === 'exec' && args[2] === 'rm') {
+                const mappedDir = path.join(containerRoot, path.basename(args[4]));
+                await fsExtra.remove(mappedDir);
+                return {stdout: '', stderr: ''};
+            }
+
+            throw new Error(`Unexpected docker invocation: ${JSON.stringify(args)}`);
+        };
+
+        const result = await uploadKnowledgeBase({
+            tagName            : '99.0.0',
+            chromaContainer    : 'neo-local-agent-os-orchestrator-1',
+            databaseService    : {manageDatabaseBackup: async () => { hostDbCalled = true; throw new Error('host chroma must not be dialed'); }},
+            lifecycleService   : {ready: async () => { hostLifecycleCalled = true; }},
+            embeddingConfig    : {embeddingProvider: 'openAiCompatible', vectorDimension: FIXTURE_DIMENSION},
+            knowledgeBaseConfig: KB_CONFIG,
+            runDocker,
+            runGh              : async args => {
+                ghCalls.push(args);
+                if (args[0] === 'release' && args[1] === 'upload') {
+                    copiedZipBytes = fs.readFileSync(args[3]);
+                }
+            },
+            stageRoot,
+            logger             : silentLogger
+        });
+
+        expect(hostDbCalled).toBe(false);
+        expect(hostLifecycleCalled).toBe(false);
+        expect(result.recordCount).toBe(3);
+
+        // Exact docker lifecycle: exec --export-only -> cp -> finally exec rm -rf (no inspect pre-check).
+        expect(dockerCalls.map(args => args[0] === 'cp' ? 'cp' : `${args[0]}:${args[2]}`)).toEqual([
+            'exec:node',
+            'cp',
+            'exec:rm'
+        ]);
+        expect(fs.readdirSync(containerRoot)).toEqual([]);
+
+        // Verify gh release view happened BEFORE upload, and the uploaded zip contains ONLY the 3 v2 files
+        // and round-trips through downloadKnowledgeBase.
+        expect(ghCalls[0]).toEqual(['release', 'view', '99.0.0']);
+        expect(ghCalls[1][0]).toBe('release');
+        expect(ghCalls[1][1]).toBe('upload');
+        expect(copiedZipBytes).toBeTruthy();
+
+        const inspectZipPath = path.join(workRoot, 'container-uploaded.zip'),
+              inspectUnpack  = path.join(workRoot, 'container-uploaded-unpack');
+        fs.writeFileSync(inspectZipPath, copiedZipBytes);
+        await fsExtra.ensureDir(inspectUnpack);
+        await unzipTo(inspectZipPath, inspectUnpack);
+
+        const zipEntries = fs.readdirSync(inspectUnpack).sort();
+        expect(zipEntries).toHaveLength(3);
+        expect(zipEntries).toContain(ARTIFACT_META_FILENAME);
+        expect(zipEntries).toContain(ARTIFACT_VECTORS_FILENAME);
+        readArtifactRecords(inspectUnpack).forEach(row => expect(row).not.toHaveProperty('embedding'));
+
+        let   importedRecords = null;
+        const dlRes           = await downloadKnowledgeBase({
+            tagName        : '99.0.0',
+            chromaManager  : {getKnowledgeBaseCollection: async () => ({count: async () => 0})},
+            databaseService: makeDatabaseServiceSeam({
+                importResult: {message: 'ok', imported: 3, mode: 'merge'},
+                onImport    : async ({file}) => { importedRecords = readArtifactRecords(file); }
+            }),
+            lifecycleService: readyLifecycleSeam(),
+            embeddingConfig : {embeddingProvider: 'openAiCompatible', vectorDimension: FIXTURE_DIMENSION},
+            fetchImpl       : async () => ({
+                ok         : true,
+                status     : 200,
+                arrayBuffer: async () => copiedZipBytes.buffer.slice(copiedZipBytes.byteOffset, copiedZipBytes.byteOffset + copiedZipBytes.byteLength)
+            }),
+            workRoot: path.join(workRoot, 'dl-from-container-zip'),
+            logger  : silentLogger
+        });
+
+        expect(dlRes.status).toBe('imported');
+        expect(importedRecords.map(r => r.embedding)).toEqual([fixtureVector(1), fixtureVector(2), fixtureVector(3)]);
+    });
+
+    test('verifyStagedArtifact checks size, count, order digest, and tenant scope IN PLACE with zero copies or writes', async () => {
+        const {exportDir, staged} = await stageExportDirectory({label: 'in-place-verify', ids: ['kb-1', 'kb-2']});
+        const before              = {
+            jsonl  : fs.readFileSync(staged.jsonlPath),
+            meta   : fs.readFileSync(staged.metaPath),
+            vectors: fs.readFileSync(staged.vectorsPath)
+        };
+
+        const writeOps   = [],
+              readOnlyFs = {
+                  pathExists      : (...a) => fsExtra.pathExists(...a),
+                  lstat           : (...a) => fsExtra.lstat(...a),
+                  stat            : (...a) => fsExtra.stat(...a),
+                  readdir         : (...a) => fsExtra.readdir(...a),
+                  readFile        : (...a) => fsExtra.readFile(...a),
+                  copyFile        : (...a) => { writeOps.push(['copyFile', ...a]); throw new Error('unexpected copyFile'); },
+                  ensureDir       : (...a) => { writeOps.push(['ensureDir', ...a]); throw new Error('unexpected ensureDir'); },
+                  createWriteStream: (...a) => { writeOps.push(['createWriteStream', ...a]); throw new Error('unexpected write'); },
+                  move            : (...a) => { writeOps.push(['move', ...a]); throw new Error('unexpected move'); },
+                  remove          : (...a) => { writeOps.push(['remove', ...a]); throw new Error('unexpected remove'); }
+              };
+
+        const verified = await verifyStagedArtifact({
+            artifactDir       : exportDir,
+            expectedTag       : '99.0.0',
+            expectedCollection: KB_CONFIG.collectionName,
+            expectedTenantId  : KB_CONFIG.defaultTenantId,
+            fsModule          : readOnlyFs
+        });
+
+        expect(writeOps).toEqual([]);
+        expect(verified.recordCount).toBe(2);
+        expect(verified.meta.neoVersion).toBe('99.0.0');
+        expect(verified.tenantScope.rows).toBe(2);
+        expect(fs.readdirSync(exportDir).sort()).toHaveLength(3);
+        expect(fs.readFileSync(staged.jsonlPath).equals(before.jsonl)).toBe(true);
+        expect(fs.readFileSync(staged.metaPath).equals(before.meta)).toBe(true);
+        expect(fs.readFileSync(staged.vectorsPath).equals(before.vectors)).toBe(true);
+        readArtifactRecords(exportDir).forEach(row => expect(row).not.toHaveProperty('embedding'));
+
+        // Shared verifyArtifactV2 helper returns exact geometry directly without mutating files.
+        const v2 = await verifyArtifactV2({artifactDir: exportDir, fsModule: readOnlyFs});
+        expect(v2.isV2).toBe(true);
+        expect(v2.recordCount).toBe(2);
+        expect(v2.dimension).toBe(FIXTURE_DIMENSION);
+    });
+
+    test('host boundary refuses tampering: missing/foreign tenant, SQLite, Memory Core, stray file, second JSONL, count mismatch, reordered rows, truncated sidecar, wrong metadata, and symlinks', async () => {
+        const verify = artifactDir => verifyStagedArtifact({
+            artifactDir,
+            expectedTag       : '99.0.0',
+            expectedCollection: KB_CONFIG.collectionName,
+            expectedTenantId  : KB_CONFIG.defaultTenantId
+        });
+
+        const cloneArtifact = async (sourceDir, name) => {
+            const dest = path.join(workRoot, `tamper-${name}`);
+            await fsExtra.copy(sourceDir, dest);
+            return dest;
+        };
+
+        const {exportDir: baseDir, staged} = await stageExportDirectory({label: 'tamper-base', ids: ['kb-1', 'kb-2', 'kb-3']}),
+              jsonlName                    = path.basename(staged.jsonlPath);
+
+        // 1. Missing tenant on a staged row
+        {
+            const dir       = await cloneArtifact(baseDir, 'missing-tenant'),
+                  jsonlPath = path.join(dir, jsonlName),
+                  rows      = fs.readFileSync(jsonlPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+            delete rows[1].metadata.tenantId;
+            fs.writeFileSync(jsonlPath, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+            await expect(verify(dir)).rejects.toThrow(/carries tenantId '\(none\)'/);
+        }
+
+        // 2. Foreign tenant on a staged row (both with original meta and with meta tampered to foreign tenant)
+        {
+            const dir       = await cloneArtifact(baseDir, 'foreign-tenant'),
+                  jsonlPath = path.join(dir, jsonlName),
+                  rows      = fs.readFileSync(jsonlPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+            rows[2].metadata.tenantId = 'tenant-evil';
+            fs.writeFileSync(jsonlPath, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+            await expect(verify(dir)).rejects.toThrow(/carries tenantId 'tenant-evil'/);
+
+            const metaPath = path.join(dir, ARTIFACT_META_FILENAME),
+                  meta     = fsExtra.readJsonSync(metaPath);
+            meta.tenantScope.tenantId = 'tenant-evil';
+            fsExtra.writeJsonSync(metaPath, meta);
+            await expect(verify(dir)).rejects.toThrow(/does not match host default tenant "neo-shared"/);
+        }
+
+        // 3. SQLite payload inside artifact dir
+        {
+            const dir = await cloneArtifact(baseDir, 'sqlite-artifact');
+            fs.writeFileSync(path.join(dir, 'memory-core-graph.sqlite'), 'sqlite');
+            await expect(verify(dir)).rejects.toThrow(/SQLite payload/);
+        }
+
+        // 4. Memory Core filename inside artifact dir
+        {
+            const dir = await cloneArtifact(baseDir, 'mc-leak');
+            fs.writeFileSync(path.join(dir, 'neo-agent-memory-backup-2026.jsonl'), '{"id":"m1"}\n');
+            await expect(verify(dir)).rejects.toThrow(/Memory Core collection 'neo-agent-memory'/);
+        }
+
+        // 5. Stray unexpected file inside artifact dir
+        {
+            const dir = await cloneArtifact(baseDir, 'stray-file');
+            fs.writeFileSync(path.join(dir, 'extra.json'), '{}');
+            await expect(verify(dir)).rejects.toThrow(/unexpected entry 'extra\.json'/);
+        }
+
+        // 6. Second KB JSONL inside artifact dir
+        {
+            const dir = await cloneArtifact(baseDir, 'second-jsonl');
+            fs.writeFileSync(path.join(dir, `${KB_BACKUP_FILE_PREFIX}extra.jsonl`), '{"id":"x"}\n');
+            await expect(verify(dir)).rejects.toThrow(/Expected exactly one .* found 2/);
+        }
+
+        // 7. Row-count mismatch (meta claims 4; AND JSONL truncated to 2)
+        {
+            const dir      = await cloneArtifact(baseDir, 'count-mismatch-meta'),
+                  metaPath = path.join(dir, ARTIFACT_META_FILENAME),
+                  meta     = fsExtra.readJsonSync(metaPath);
+            meta.recordCount = 4;
+            fsExtra.writeJsonSync(metaPath, meta);
+            await expect(verify(dir)).rejects.toThrow(/Artifact is truncated or its metadata is wrong/);
+
+            const dir2      = await cloneArtifact(baseDir, 'count-mismatch-jsonl'),
+                  jsonlPath = path.join(dir2, jsonlName),
+                  lines     = fs.readFileSync(jsonlPath, 'utf8').trim().split('\n');
+            fs.writeFileSync(jsonlPath, lines.slice(0, 2).join('\n') + '\n');
+            await expect(verify(dir2)).rejects.toThrow(/Artifact JSONL holds 2 records but metadata claims 3/);
+        }
+
+        // 8. Reordered rows in JSONL — same count, same sidecar byte length, refused in place without mutating files
+        {
+            const dir       = await cloneArtifact(baseDir, 'reordered-rows'),
+                  jsonlPath = path.join(dir, jsonlName),
+                  lines     = fs.readFileSync(jsonlPath, 'utf8').trim().split('\n'),
+                  permuted  = [lines[0], lines[2], lines[1]].join('\n') + '\n';
+            fs.writeFileSync(jsonlPath, permuted);
+
+            await expect(verify(dir)).rejects.toThrow(/does not match the stamped vector digest/);
+            expect(fs.readFileSync(jsonlPath, 'utf8')).toBe(permuted);
+            expect(fs.existsSync(path.join(dir, ARTIFACT_VECTORS_FILENAME))).toBe(true);
+        }
+
+        // 9. Truncated fp16 sidecar
+        {
+            const dir         = await cloneArtifact(baseDir, 'truncated-vectors'),
+                  vectorsPath = path.join(dir, ARTIFACT_VECTORS_FILENAME);
+            fs.writeFileSync(vectorsPath, fs.readFileSync(vectorsPath).subarray(0, 8));
+            await expect(verify(dir)).rejects.toThrow(/Artifact is truncated or its metadata is wrong/);
+        }
+
+        // 10. Wrong tag, wrong collection, empty provider, or missing metadata
+        for (const [label, mutate, expectedPattern] of [
+            ['wrong-tag', m => { m.neoVersion = '98.0.0'; }, /does not match target release tag "99\.0\.0"/],
+            ['wrong-collection', m => { m.collection = 'other-col'; }, /does not match expected collection/],
+            ['empty-provider', m => { m.embeddingProvider = ''; }, /embeddingProvider must be a non-empty string/],
+            ['zero-count', m => { m.recordCount = 0; }, /'recordCount' must be a positive integer/]
+        ]) {
+            const dir      = await cloneArtifact(baseDir, `meta-${label}`),
+                  metaPath = path.join(dir, ARTIFACT_META_FILENAME),
+                  meta     = fsExtra.readJsonSync(metaPath);
+            mutate(meta);
+            fsExtra.writeJsonSync(metaPath, meta);
+            await expect(verify(dir), `tamper case ${label} must fail`).rejects.toThrow(expectedPattern);
+        }
+
+        {
+            const dir = await cloneArtifact(baseDir, 'missing-meta');
+            fs.rmSync(path.join(dir, ARTIFACT_META_FILENAME));
+            await expect(verify(dir)).rejects.toThrow(/no 'kb-artifact-meta\.json'/);
+        }
+
+        // 11. Symlink inside artifact dir is refused
+        {
+            const dir       = await cloneArtifact(baseDir, 'symlink-artifact'),
+                  outside   = path.join(workRoot, 'outside-target.jsonl'),
+                  jsonlPath = path.join(dir, jsonlName);
+            fs.copyFileSync(jsonlPath, outside);
+            fs.rmSync(jsonlPath);
+            fs.symlinkSync(outside, jsonlPath);
+            await expect(verify(dir)).rejects.toThrow(/must be a regular file/);
+        }
+
+        // 12. Missing artifact directory
+        await expect(verify(path.join(workRoot, 'does-not-exist'))).rejects.toThrow(/Staged artifact directory not found/);
+    });
+
+    test('fail-closed refusal when host Chroma is unreachable or container export fails', async () => {
+        const ghCalls   = [],
+              stageRoot = path.join(workRoot, 'fail-closed-stage');
+        await fsExtra.ensureDir(stageRoot);
+
+        // 1. Direct host mode when host loopback Chroma is unbound/unreachable
+        let unreachableErr;
+        try {
+            await uploadKnowledgeBase({
+                tagName        : '99.0.0',
+                databaseService: {
+                    manageDatabaseBackup: async () => {
+                        const err = new Error('DATABASE_EXPORT_ERROR: Failed to connect to chromadb');
+                        err.code  = 'DATABASE_EXPORT_ERROR';
+                        throw err;
+                    }
+                },
+                lifecycleService   : readyLifecycleSeam(),
+                embeddingConfig    : {embeddingProvider: 'openAiCompatible', vectorDimension: FIXTURE_DIMENSION},
+                knowledgeBaseConfig: KB_CONFIG,
+                chromaEndpoint     : '127.0.0.1:8000',
+                runGh              : async args => { ghCalls.push(args); },
+                skipReleaseCheck   : true,
+                stageRoot,
+                logger             : silentLogger
+            });
+        } catch (error) {
+            unreachableErr = error;
+        }
+
+        expect(unreachableErr?.code).toBe('CHROMA_HOST_UNREACHABLE');
+        expect(unreachableErr?.message).toContain('http://127.0.0.1:8000');
+        expect(unreachableErr?.message).toContain('--chroma-container');
+        expect(unreachableErr?.message).toContain('orchestrator');
+        expect(unreachableErr?.message).not.toContain('--from-export');
+        expect(unreachableErr?.message).not.toContain('kb-server');
+        expect(ghCalls).toEqual([]);
+
+        // 2. Missing or stopped container fails directly in docker exec (no docker inspect call)
+        const dockerCallsMissing = [];
+        let missingErr;
+        try {
+            await uploadKnowledgeBase({
+                tagName            : '99.0.0',
+                chromaContainer    : 'neo-local-agent-os-orchestrator-1',
+                embeddingConfig    : {embeddingProvider: 'openAiCompatible', vectorDimension: FIXTURE_DIMENSION},
+                knowledgeBaseConfig: KB_CONFIG,
+                runDocker          : async args => {
+                    dockerCallsMissing.push(args);
+                    const err = new Error('exit 1');
+                    err.stderr = 'Error response from daemon: No such container: neo-local-agent-os-orchestrator-1';
+                    throw err;
+                },
+                runGh           : async args => { ghCalls.push(args); },
+                skipReleaseCheck: true,
+                stageRoot,
+                logger          : silentLogger
+            });
+        } catch (error) {
+            missingErr = error;
+        }
+
+        expect(missingErr?.code).toBe('CONTAINER_EXPORT_FAILED');
+        expect(missingErr?.message).toContain('No such container: neo-local-agent-os-orchestrator-1');
+        expect(dockerCallsMissing.some(args => args[0] === 'inspect')).toBe(false);
+
+        // 3. Container exec export fails mid-run — still cleans up remote temp dir in finally
+        const execFailureCalls = [];
+        await expect(uploadKnowledgeBase({
+            tagName            : '99.0.0',
+            chromaContainer    : 'neo-local-agent-os-orchestrator-1',
+            embeddingConfig    : {embeddingProvider: 'openAiCompatible', vectorDimension: FIXTURE_DIMENSION},
+            knowledgeBaseConfig: KB_CONFIG,
+            runDocker          : async args => {
+                execFailureCalls.push(args);
+                if (args[0] === 'exec' && args[2] === 'node') {
+                    const err = new Error('exit 1');
+                    err.stderr = 'DATABASE_EXPORT_ERROR: chroma timeout';
+                    throw err;
+                }
+                if (args[0] === 'exec' && args[2] === 'rm') return {stdout: '', stderr: ''};
+                throw new Error('unexpected');
+            },
+            runGh           : async args => { ghCalls.push(args); },
+            skipReleaseCheck: true,
+            stageRoot,
+            logger          : silentLogger
+        })).rejects.toMatchObject({code: 'CONTAINER_EXPORT_FAILED'});
+        expect(execFailureCalls.some(args => args[0] === 'exec' && args[2] === 'rm')).toBe(true);
+
+        // 4. Missing GitHub Release fails fast BEFORE touching Docker
+        const skippedDocker = [];
+        await expect(uploadKnowledgeBase({
+            tagName            : '99.0.0',
+            chromaContainer    : 'neo-local-agent-os-orchestrator-1',
+            embeddingConfig    : {embeddingProvider: 'openAiCompatible', vectorDimension: FIXTURE_DIMENSION},
+            knowledgeBaseConfig: KB_CONFIG,
+            runDocker          : async args => { skippedDocker.push(args); },
+            runGh              : async () => { throw new Error('release not found'); },
+            stageRoot,
+            logger             : silentLogger
+        })).rejects.toThrow(/Release 99\.0\.0 not found on GitHub/);
+        expect(skippedDocker).toEqual([]);
+        expect(ghCalls).toEqual([]);
+
+        // 5. Direct host mode refuses a degraded SDK export before zip/upload
+        await expect(uploadKnowledgeBase({
+            tagName        : '99.0.0',
+            databaseService: {
+                manageDatabaseBackup: async ({backupPath}) => {
+                    fs.writeFileSync(path.join(backupPath, `${KB_BACKUP_FILE_PREFIX}deg.jsonl`), jsonlFixture(['kb-1']));
+                    return {status: 'degraded', reason: 'source-grew-during-export', count: 1, expected: 1};
+                }
+            },
+            lifecycleService   : readyLifecycleSeam(),
+            embeddingConfig    : {embeddingProvider: 'openAiCompatible', vectorDimension: FIXTURE_DIMENSION},
+            knowledgeBaseConfig: KB_CONFIG,
+            runGh              : async args => { ghCalls.push(args); },
+            skipReleaseCheck   : true,
+            stageRoot,
+            logger             : silentLogger
+        })).rejects.toThrow(/did not complete cleanly \(status=degraded/);
     });
 });

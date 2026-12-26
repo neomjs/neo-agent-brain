@@ -1,4 +1,6 @@
-import path from 'node:path';
+import path                       from 'node:path';
+import {parseArgs}                from 'node:util';
+import {assertValidContainerName} from '../maintenance/knowledgeBaseArtifact.mjs';
 
 /**
  * @summary Fail-closed preflight for the Brain-side post-release lifecycle — the safety envelope the
@@ -88,6 +90,72 @@ export function resolveTargetRepoRoot({argv, readPackageJson, runtimeRoot, resol
     }
 
     return targetRoot
+}
+
+/**
+ * @summary Parses and validates all CLI flags for `ai:post-release-sync` before any cwd mutation
+ * or upload step runs.
+ *
+ * Accepts the mandatory `--target-repo-root <path>` plus the optional `--chroma-container <name>`
+ * flag for containerized Agent OS planes. Uses `node:util` `parseArgs` in strict mode so unknown
+ * flags, version overrides, extra positional arguments, and missing values fail closed.
+ *
+ * @param {Object}   config
+ * @param {String[]} config.argv CLI arguments after the script path.
+ * @param {Function} config.readPackageJson Reads `<target>/package.json` (test seam).
+ * @param {String}   config.runtimeRoot Absolute or relative Brain runtime root.
+ * @param {Function} [config.resolvePath=path.resolve] Path resolver (test seam).
+ * @returns {{targetRepoRoot: String, chromaContainer: String|null}}
+ * @throws {Error} On missing target root, unknown/malformed flags, or invalid container target.
+ */
+export function parsePostReleaseSyncArgs({argv, readPackageJson, runtimeRoot, resolvePath = path.resolve}) {
+    const {values} = parseArgs({
+        args            : argv,
+        strict          : true,
+        allowPositionals: false,
+        options         : {
+            'target-repo-root': {type: 'string'},
+            'chroma-container': {type: 'string'}
+        }
+    });
+
+    const targetRaw = values['target-repo-root'];
+
+    if (!targetRaw?.trim()) {
+        throw new Error(
+            'Post-release sync refused: target repository root is required explicitly. ' +
+            'Usage: npm run ai:post-release-sync -- --target-repo-root /absolute/path/to/neo ' +
+            '[--chroma-container <container>]. ' +
+            'Ambient process.cwd() is never a target-root fallback.'
+        );
+    }
+
+    const chromaContainer = values['chroma-container'] !== undefined
+        ? assertValidContainerName(values['chroma-container'])
+        : null;
+
+    return {
+        targetRepoRoot: resolveTargetRepoRoot({
+            argv: ['--target-repo-root', targetRaw],
+            readPackageJson,
+            runtimeRoot,
+            resolvePath
+        }),
+        chromaContainer
+    };
+}
+
+/**
+ * @summary Builds the argv array forwarded to `uploadKnowledgeBase.mjs`.
+ * @param {Object} [options]
+ * @param {String|null} [options.chromaContainer=null] Validated Docker container target.
+ * @returns {String[]} Child argv tokens (never shell-interpolated).
+ * @throws {Error} When `chromaContainer` fails container-name validation.
+ */
+export function buildUploadScriptArgs({chromaContainer = null} = {}) {
+    return chromaContainer !== null
+        ? ['--chroma-container', assertValidContainerName(chromaContainer)]
+        : [];
 }
 
 /**
