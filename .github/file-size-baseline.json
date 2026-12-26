@@ -11,7 +11,7 @@
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
     "ai/services/fleet/FleetControlBridge.mjs": 1127,
     "ai/services/fleet/FleetLifecycleService.mjs": 2384,
-    "ai/services/fleet/FleetManager.mjs": 1274,
+    "ai/services/fleet/FleetManager.mjs": 1095,
     "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 2631,
     "ai/services/fleet/publishExecutor.mjs": 1358,
     "ai/services/github-workflow/IssueService.mjs": 1364,

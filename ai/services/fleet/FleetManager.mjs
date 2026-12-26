@@ -95,6 +95,32 @@ function nativeWakeSeat(agent, managedRoot, lifecycle) {
 }
 
 /**
+ * @summary Reports whether a freshly observed status still matches an earlier running launch.
+ * @param {Object|null} current
+ * @param {Object|null} expected
+ * @param {String}      [expectedStartedAt=expected?.startedAt]
+ * @returns {Boolean}
+ * @private
+ */
+function isSameRunningLaunch(current, expected, expectedStartedAt = expected?.startedAt) {
+    return Boolean(current?.running) && current.pid === expected?.pid &&
+        current.startedAt === expectedStartedAt &&
+        current.harnessGeneration?.generationId === expected?.harnessGeneration?.generationId
+}
+
+/**
+ * @summary Reports whether a wire payload is a plain object carrying only allowed keys.
+ * @param {*}        payload
+ * @param {String[]} allowedKeys
+ * @returns {Boolean}
+ * @private
+ */
+function hasOnlyKeys(payload, allowedKeys) {
+    return Boolean(payload) && typeof payload === 'object' && !Array.isArray(payload) &&
+        Object.keys(payload).every(key => allowedKeys.includes(key))
+}
+
+/**
  * @summary Derive the bound-plane endpoint that `replaceSeatCredential({scope: 'forge-and-bound-plane'})`
  * and `FleetControlBridge#getAgent(id).planeCredential` inspect for a seat: a `'plane'` placement's
  * resolved endpoint, else the Fleet's own `planeBase` (or `null` when this Fleet serves no plane).
@@ -670,6 +696,13 @@ class FleetManager extends Base {
                 const cleanupLaunch = () => family === 'antigravity' && stateDir
                     ? cleanupAntigravityLaunchCensus({stateDir, agentId, launchId: nativeLaunchId}).catch(() => {})
                     : Promise.resolve();
+                const stageAntigravityCensus = details => stageAntigravityLaunchCensus({
+                    stateDir,
+                    launchId  : nativeLaunchId,
+                    agentId,
+                    authorized: true,
+                    ...details
+                });
                 const prepareNativeWake = managed && declared ? async input => {
                     startSignal.throwIfAborted();
                     if (input?.agent?.id !== agentId || input.agent.harnessType !== family || input.instanceHome !== managed.instanceHome ||
@@ -679,15 +712,11 @@ class FleetManager extends Base {
                         allowSharedConfig});
                     startSignal.throwIfAborted();
                     if (!wasRunning && allowSharedConfig && result?.state === 'prepared' && input.antigravityProject?.id && input.appDataDir) {
-                        await stageAntigravityLaunchCensus({
-                            stateDir,
+                        await stageAntigravityCensus({
                             appDataDir  : input.appDataDir,
-                            launchId    : nativeLaunchId,
-                            agentId,
                             instanceHome: input.instanceHome,
                             projectId   : input.antigravityProject.id,
-                            projectRoot : input.workspaceRoot,
-                            authorized  : true
+                            projectRoot : input.workspaceRoot
                         });
                         startSignal.throwIfAborted();
                     }
@@ -730,9 +759,7 @@ class FleetManager extends Base {
                             antigravityAppDataDir = path.join(hostHome, '.gemini/antigravity')
                         }
                         startSignal.throwIfAborted();
-                        const recheck = lifecycle.status(agentId);
-                        if (!recheck.running || recheck.pid !== live.pid || recheck.startedAt !== live.startedAt ||
-                            recheck.harnessGeneration?.generationId !== live.harnessGeneration.generationId) throw new Error('launch changed');
+                        if (!isSameRunningLaunch(lifecycle.status(agentId), live)) throw new Error('launch changed');
                         if (family === 'codex-desktop') assertCodexRuntimeStart(lifecycle, record, live.runtimeGeneration);
                         const hookRuntime = family === 'codex-desktop' ? await resolveCodexWakeRuntime({agentId, instanceHome:live.instanceHome,
                             workspaceRoot:record.cwd, manifestPath, stateDir, runtime:live.runtimeGeneration, enrolled:false, verifyRuntime:verifyWakeRuntime}) : {};
@@ -741,17 +768,13 @@ class FleetManager extends Base {
                         }
                         preparation = await prepareNativeWake({agent, instanceHome:live.instanceHome, workspaceRoot:record.cwd, configDir, ...hookRuntime});
                         if (family === 'antigravity' && preparation?.state === 'prepared' && antigravityReceipt) {
-                            await stageAntigravityLaunchCensus({
-                                stateDir,
+                            await stageAntigravityCensus({
                                 appDataDir     : antigravityAppDataDir,
-                                launchId       : nativeLaunchId,
-                                agentId,
                                 instanceHome   : live.instanceHome,
                                 projectId      : antigravityReceipt.projectId,
                                 projectRoot    : record.cwd,
                                 generation     : `${live.pid}:${live.startedAt}`,
-                                resetGeneration: false,
-                                authorized     : true
+                                resetGeneration: false
                             });
                         }
                     } catch (error) { preparation = {state:'refused', reason:error?.code === 'CODEX_WAKE_COMPATIBILITY_UNPROVEN'
@@ -760,8 +783,7 @@ class FleetManager extends Base {
                 if (startSignal.aborted) { await cleanupLaunch(); startSignal.throwIfAborted() }
                 if (activateNativeWake) {
                     const current = lifecycle.status(agentId);
-                    if (!current?.running || current.startedAt !== expectedStartedAt || current.pid !== status?.pid ||
-                        current.harnessGeneration?.generationId !== status?.harnessGeneration?.generationId) {
+                    if (!isSameRunningLaunch(current, status, expectedStartedAt)) {
                         await cleanupLaunch();
                         return {...current, nativeWakePreparation:{state:'refused', reason:'running-seat-changed'}}
                     }
@@ -777,7 +799,7 @@ class FleetManager extends Base {
                 if (preparation?.state === 'refused') {
                     await cleanupLaunch();
                     const liveWakeRoute = status?.wakeRoute?.state === 'ready' ? status.wakeRoute : lifecycle.status(agentId)?.wakeRoute;
-                    let preserved       = wasRunning && liveWakeRoute?.state === 'ready' ? liveWakeRoute : null;
+                    let   preserved     = wasRunning && liveWakeRoute?.state === 'ready' ? liveWakeRoute : null;
                     if (!preserved && wasRunning && manifestPath) {
                         const wakeId = `@${(agent?.githubUsername ?? agentId).replace(/^@+/, '')}`;
                         try {
@@ -859,6 +881,18 @@ class FleetManager extends Base {
 
         let wakeRoute, rotationRoute = null, tenantService = null, primarySession = null;
 
+        const armArgs = (routePrimarySession, extra = {}) => ({
+            agent,
+            startSignal,
+            instanceHome  : status?.instanceHome,
+            planeBase     : this.planeBase,
+            receiverBase  : options.wakeReceiverBase,
+            manifestPath  : options.wakeReceiverManifestPath,
+            primarySession: routePrimarySession,
+            tenantService,
+            ...extra
+        });
+
         try {
             tenantService = agent?.mcpTarget?.kind === 'tenant' || this.planeBase
                 ? await this.getTenantService() : null;
@@ -892,23 +926,12 @@ class FleetManager extends Base {
                     }
                     primarySession = {...primarySession, projectId: receipt.projectId, projectRoot: record.cwd};
                 }
-                const recheck = lifecycle.status(agentId);
-                if (!recheck.running || recheck.pid !== live.pid || recheck.startedAt !== live.startedAt ||
-                    recheck.harnessGeneration?.generationId !== live.harnessGeneration.generationId) throw new Error('native wake launch changed during admission');
+                if (!isSameRunningLaunch(lifecycle.status(agentId), live)) throw new Error('native wake launch changed during admission');
                 if (agent.harnessType === 'codex-desktop') {
                     recheckCodexRuntimeStart(lifecycle, agentId, status, record, live.runtimeGeneration)
                 }
             }
-            wakeRoute = await this.getWakeArmFn()({
-                agent,
-                startSignal,
-                instanceHome: status?.instanceHome,
-                planeBase   : this.planeBase,
-                receiverBase: options.wakeReceiverBase,
-                manifestPath: options.wakeReceiverManifestPath,
-                primarySession,
-                tenantService
-            })
+            wakeRoute = await this.getWakeArmFn()(armArgs(primarySession))
         } catch (error) {
             wakeRoute = {state: 'unarmed', reason: redactReadFailure(`wake arming failed: ${error?.message ?? error}`)}
         }
@@ -917,12 +940,10 @@ class FleetManager extends Base {
         // the wake route because both publish into the one receiver manifest.
         if (!startSignal?.aborted) {
             try {
-                rotationRoute = await this.getRotationArmFn()({
-                    agent, startSignal, instanceHome: status?.instanceHome, planeBase: this.planeBase,
-                    receiverBase  : options.wakeReceiverBase, manifestPath: options.wakeReceiverManifestPath,
-                    primarySession: agent?.harnessType === 'antigravity' ? primarySession : null,
-                    tenantService, routeClass: 'rotation'
-                })
+                rotationRoute = await this.getRotationArmFn()(armArgs(
+                    agent?.harnessType === 'antigravity' ? primarySession : null,
+                    {routeClass: 'rotation'}
+                ))
             } catch (error) {
                 rotationRoute = {state: 'unarmed', reason: redactReadFailure(`rotation arming failed: ${error?.message ?? error}`)}
             }
@@ -1441,8 +1462,7 @@ class FleetManager extends Base {
      * null for an unknown seat. Filesystem failure may leave a partially removed checkout.
      */
     async removeRepoCheckout(payload = {}) {
-        if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
-            Object.keys(payload).some(key => !['id', 'repoSlug'].includes(key)) || typeof payload.id !== 'string' || !payload.id.trim()) {
+        if (!hasOnlyKeys(payload, ['id', 'repoSlug']) || typeof payload.id !== 'string' || !payload.id.trim()) {
             throw new Error('FleetManager.removeRepoCheckout: name only a seat id and repository slug.')
         }
         try {
@@ -1503,8 +1523,7 @@ class FleetManager extends Base {
      * repos, reason?}`; null for an unknown seat. Missing launch identity requires the next Start.
      */
     async prepareRepos(payload = {}) {
-        if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
-            Object.keys(payload).some(key => key !== 'id') || typeof payload.id !== 'string' || !payload.id.trim()) {
+        if (!hasOnlyKeys(payload, ['id']) || typeof payload.id !== 'string' || !payload.id.trim()) {
             throw new Error('FleetManager.prepareRepos: name exactly one seat id.')
         }
 
@@ -1628,67 +1647,72 @@ class FleetManager extends Base {
      * @returns {Promise<Object>}
      */
     async replaceSeatCredential(payload = {}) {
-        if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
-            Object.keys(payload).some(key => !['id', 'credential', 'scope'].includes(key))) {
-            return {
-                status : 'rejected',
-                cause  : 'indeterminate',
-                reason : 'replaceSeatCredential accepts only {id, credential, scope}',
-                receipt: buildCredentialReplacementReceipt({scope: payload?.scope, forge: 'unchanged'})
-            }
+        let id = null, scope = null, boundPlane = null;
+
+        const reject = (reason, {
+            cause             = 'indeterminate',
+            surface,
+            incomplete        = false,
+            credentialRefusal,
+            forge             = 'unchanged',
+            plane,
+            receiptScope      = scope,
+            receiptBoundPlane = boundPlane,
+            session           = 'stopped'
+        } = {}) => ({
+            status: 'rejected',
+            ...(id                ? {id}                : {}),
+            ...(scope             ? {scope}             : {}),
+            ...(surface           ? {surface}           : {}),
+            cause,
+            ...(incomplete        ? {incomplete: true}  : {}),
+            reason,
+            ...(credentialRefusal ? {credentialRefusal} : {}),
+            receipt: buildCredentialReplacementReceipt({
+                scope     : receiptScope,
+                forge,
+                plane,
+                boundPlane: receiptBoundPlane,
+                coherent  : !incomplete,
+                incomplete,
+                session
+            })
+        });
+
+        if (!hasOnlyKeys(payload, ['id', 'credential', 'scope'])) {
+            return reject('replaceSeatCredential accepts only {id, credential, scope}', {receiptScope: payload?.scope})
+        }
+        if (!REPLACE_SEAT_CREDENTIAL_SCOPES.includes(payload.scope)) {
+            return reject("scope must be 'forge' or 'forge-and-bound-plane'", {receiptScope: null, plane: 'not-selected'})
         }
 
-        const {scope} = payload;
-        if (!REPLACE_SEAT_CREDENTIAL_SCOPES.includes(scope)) {
-            return {
-                status : 'rejected',
-                cause  : 'indeterminate',
-                reason : "scope must be 'forge' or 'forge-and-bound-plane'",
-                receipt: buildCredentialReplacementReceipt({scope: null, forge: 'unchanged', plane: 'not-selected'})
-            }
-        }
+        scope = payload.scope;
+        id    = typeof payload.id === 'string' ? payload.id.trim() : '';
 
         const
-            id      = typeof payload.id === 'string' ? payload.id.trim() : '',
-            trimmed = typeof payload.credential === 'string' ? payload.credential.trim() : '';
+            trimmed      = typeof payload.credential === 'string' ? payload.credential.trim() : '',
+            includePlane = scope === 'forge-and-bound-plane';
 
-        if (!id) {
-            return {
-                status : 'rejected',
-                scope,
-                cause  : 'indeterminate',
-                reason : 'a seat id is required',
-                receipt: buildCredentialReplacementReceipt({scope, forge: 'unchanged'})
-            }
-        }
-
-        if (!trimmed) {
-            return {
-                status : 'rejected',
-                id,
-                scope,
-                cause  : 'indeterminate',
-                reason : 'credential is required',
-                receipt: buildCredentialReplacementReceipt({scope, forge: 'unchanged'})
-            }
-        }
+        if (!id)      return reject('a seat id is required');
+        if (!trimmed) return reject('credential is required');
 
         return this.withSeatHome(id, async () => {
             const
-                lifecycle = this.getLifecycleService(),
-                registry  = lifecycle.getRegistry(),
-                agent     = registry.getDefinition?.(id) ?? registry.getAgent?.(id);
+                lifecycle        = this.getLifecycleService(),
+                registry         = lifecycle.getRegistry(),
+                agent            = registry.getDefinition?.(id) ?? registry.getAgent?.(id),
+                rejectIncomplete = (reason, {
+                    surface,
+                    forge,
+                    plane = includePlane ? 'unchanged' : 'not-selected',
+                    cause = 'indeterminate',
+                    credentialRefusal
+                }) => {
+                    try { registry.markCredentialReplacementIncomplete?.(id, {surface, forge, plane, reason}) } catch {}
+                    return reject(reason, {surface, cause, forge, plane, incomplete: true, credentialRefusal})
+                };
 
-            if (!agent) {
-                return {
-                    status : 'rejected',
-                    id,
-                    scope,
-                    cause  : 'indeterminate',
-                    reason : `no agent '${id}' is registered`,
-                    receipt: buildCredentialReplacementReceipt({scope, forge: 'unchanged'})
-                }
-            }
+            if (!agent) return reject(`no agent '${id}' is registered`);
 
             const
                 status       = typeof lifecycle.status === 'function' ? lifecycle.status(id) : null,
@@ -1696,62 +1720,39 @@ class FleetManager extends Base {
 
             if (lifecycle.isRunning?.(id) || pendingCount > 0 || status?.running === true ||
                 status?.state === 'running' || status?.state === 'stopping') {
-                return {
-                    status : 'rejected',
-                    id,
-                    scope,
+                return reject(`agent '${id}' is running; stop it before replacing its credential`, {
                     cause  : 'seat-running',
-                    reason : `agent '${id}' is running; stop it before replacing its credential`,
-                    receipt: buildCredentialReplacementReceipt({scope, forge: 'unchanged', session: 'running'})
-                }
+                    session: 'running'
+                })
             }
 
             if (status?.cleanupUnresolved === true || status?.ownershipUnresolved === true) {
-                return {
-                    status : 'rejected',
-                    id,
-                    scope,
-                    cause  : 'profile-in-use',
-                    reason : `agent '${id}' has unresolved helper processes holding its profile; resolve or stop them before replacing its credential`,
-                    receipt: buildCredentialReplacementReceipt({scope, forge: 'unchanged'})
-                }
+                return reject(
+                    `agent '${id}' has unresolved helper processes holding its profile; resolve or stop them before replacing its credential`,
+                    {cause: 'profile-in-use'}
+                )
             }
 
             if (['claude-desktop', 'antigravity'].includes(agent.harnessType) &&
                 typeof lifecycle.desktopProfileInUse === 'function') {
                 const inUse = lifecycle.desktopProfileInUse(agent);
                 if (inUse !== false) {
-                    return {
-                        status: 'rejected',
-                        id,
-                        scope,
-                        cause : 'profile-in-use',
-                        reason: inUse
-                            ? `agent '${id}' has its desktop profile open in another process; quit that application before replacing its credential`
-                            : `the process table could not be read to confirm agent '${id}'s desktop profile is closed`,
-                        receipt: buildCredentialReplacementReceipt({scope, forge: 'unchanged'})
-                    }
+                    return reject(inUse
+                        ? `agent '${id}' has its desktop profile open in another process; quit that application before replacing its credential`
+                        : `the process table could not be read to confirm agent '${id}'s desktop profile is closed`,
+                    {cause: 'profile-in-use'})
                 }
             }
 
-            const
-                otherSeats    = registry.listAgents?.() ?? [],
-                runningShared = otherSeats.find(other =>
-                    other?.id && other.id !== id &&
-                    other.seatHome && agent.seatHome &&
-                    other.seatHome === agent.seatHome &&
-                    lifecycle.isRunning?.(other.id)
-                );
-
+            const runningShared = (registry.listAgents?.() ?? []).find(other =>
+                other?.id && other.id !== id && other.seatHome && other.seatHome === agent.seatHome &&
+                lifecycle.isRunning?.(other.id)
+            );
             if (runningShared) {
-                return {
-                    status : 'rejected',
-                    id,
-                    scope,
-                    cause  : 'profile-in-use',
-                    reason : `agent '${id}' shares its seat home with running agent '${runningShared.id}'; stop it before replacing its credential`,
-                    receipt: buildCredentialReplacementReceipt({scope, forge: 'unchanged'})
-                }
+                return reject(
+                    `agent '${id}' shares its seat home with running agent '${runningShared.id}'; stop it before replacing its credential`,
+                    {cause: 'profile-in-use'}
+                )
             }
 
             const priorReplacement = typeof registry.getCredentialReplacementState === 'function'
@@ -1759,62 +1760,33 @@ class FleetManager extends Base {
                 : null;
 
             if (priorReplacement?.state === 'corrupt') {
-                return {
-                    status    : 'rejected',
-                    id,
-                    scope,
-                    surface   : 'forge',
-                    cause     : 'indeterminate',
-                    incomplete: true,
-                    reason    : priorReplacement.reason,
-                    receipt   : buildCredentialReplacementReceipt({scope, forge: 'unchanged', coherent: false, incomplete: true})
-                }
+                return reject(priorReplacement.reason, {surface: 'forge', incomplete: true})
             }
 
-            if (priorReplacement && priorReplacement.scope === 'forge-and-bound-plane' && scope === 'forge') {
-                return {
-                    status    : 'rejected',
-                    id,
-                    scope,
-                    surface   : 'plane',
-                    cause     : 'indeterminate',
-                    incomplete: true,
-                    reason    : `agent '${id}' has an incomplete 'forge-and-bound-plane' replacement; re-run with scope 'forge-and-bound-plane' to reconcile both stores`,
-                    receipt   : buildCredentialReplacementReceipt({scope, forge: 'unchanged', plane: 'unchanged', boundPlane: priorReplacement.boundPlane ? {endpoint: priorReplacement.planeBase, ...priorReplacement.boundPlane} : null, coherent: false, incomplete: true})
-                }
+            if (priorReplacement && priorReplacement.scope === 'forge-and-bound-plane' && !includePlane) {
+                return reject(
+                    `agent '${id}' has an incomplete 'forge-and-bound-plane' replacement; re-run with scope 'forge-and-bound-plane' to reconcile both stores`,
+                    {
+                        surface          : 'plane',
+                        incomplete       : true,
+                        plane            : 'unchanged',
+                        receiptBoundPlane: priorReplacement.boundPlane
+                            ? {endpoint: priorReplacement.planeBase, ...priorReplacement.boundPlane}
+                            : null
+                    }
+                )
             }
 
             if (typeof registry.canPersistCredential === 'function') {
                 const forgeCheck = registry.canPersistCredential(id);
-                if (!forgeCheck.ok) {
-                    return {
-                        status : 'rejected',
-                        id,
-                        scope,
-                        surface: 'forge',
-                        cause  : 'indeterminate',
-                        reason : forgeCheck.reason,
-                        receipt: buildCredentialReplacementReceipt({scope, forge: 'unchanged'})
-                    }
-                }
+                if (!forgeCheck.ok) return reject(forgeCheck.reason, {surface: 'forge'})
             }
 
-            let tenantService = null, boundPlane = null;
+            let tenantService = null, expectedPlane = null;
 
-            if (scope === 'forge-and-bound-plane') {
+            if (includePlane) {
                 const planeEndpoint = this.boundPlaneEndpointFor(agent);
-
-                if (!planeEndpoint) {
-                    return {
-                        status : 'rejected',
-                        id,
-                        scope,
-                        surface: 'plane',
-                        cause  : 'indeterminate',
-                        reason : 'this Fleet serves no bound plane for this seat',
-                        receipt: buildCredentialReplacementReceipt({scope, forge: 'unchanged', plane: 'unchanged'})
-                    }
-                }
+                if (!planeEndpoint) return reject('this Fleet serves no bound plane for this seat', {surface: 'plane'});
 
                 tenantService = await this.getTenantService();
                 const planeCheck = tenantService.canPersistBoundSeatPlaneCredential({
@@ -1823,22 +1795,11 @@ class FleetManager extends Base {
                 });
 
                 if (!planeCheck.ok) {
-                    return {
-                        status : 'rejected',
-                        id,
-                        scope,
-                        surface: 'plane',
-                        cause  : planeCheck.cause || 'indeterminate',
-                        reason : planeCheck.reason,
-                        receipt: buildCredentialReplacementReceipt({scope, forge: 'unchanged', plane: 'unchanged'})
-                    }
+                    return reject(planeCheck.reason, {surface: 'plane', cause: planeCheck.cause || 'indeterminate'})
                 }
 
-                boundPlane = {
-                    endpoint: planeCheck.endpoint,
-                    id      : planeCheck.plane.id,
-                    dataRoot: planeCheck.plane.dataRoot
-                }
+                expectedPlane = {id: planeCheck.plane.id, dataRoot: planeCheck.plane.dataRoot};
+                boundPlane    = {endpoint: planeCheck.endpoint, ...expectedPlane}
             }
 
             const forgeProof = await this.getForgeProofFn()({agent, credential: trimmed});
@@ -1852,224 +1813,103 @@ class FleetManager extends Base {
                             ? `the ${forgeName} forge could not be reached to prove '${agent.githubUsername}'`
                             : `the ${forgeName} forge rejected the PAT for '${agent.githubUsername}'`);
 
-                return {
-                    status           : 'rejected',
-                    id,
-                    scope,
-                    surface          : 'forge',
-                    cause            : refusal.cause,
-                    reason,
-                    credentialRefusal: refusal,
-                    receipt          : buildCredentialReplacementReceipt({
-                        scope,
-                        forge: 'unchanged',
-                        plane: scope === 'forge-and-bound-plane' ? 'unchanged' : 'not-selected',
-                        boundPlane
-                    })
-                }
+                return reject(reason, {surface: 'forge', cause: refusal.cause, credentialRefusal: refusal})
             }
 
-            if (scope === 'forge-and-bound-plane') {
+            if (includePlane) {
                 const
                     expectedIdentity = `@${String(agent.githubUsername).trim().replace(/^@/, '')}`,
                     planeProof       = await tenantService.probeSeatPlaneCredential({
-                        planeBase    : boundPlane.endpoint,
-                        credential   : trimmed,
+                        planeBase : boundPlane.endpoint,
+                        credential: trimmed,
                         expectedIdentity,
-                        expectedPlane: {id: boundPlane.id, dataRoot: boundPlane.dataRoot}
+                        expectedPlane
                     });
 
                 if (!planeProof?.ok) {
                     const refusal = credentialRefusalOf(planeProof, 'plane');
-                    return {
-                        status           : 'rejected',
-                        id,
-                        scope,
+                    return reject(planeProof?.reason || refusal.reason, {
                         surface          : 'plane',
                         cause            : refusal.cause,
-                        reason           : planeProof?.reason || refusal.reason,
-                        credentialRefusal: refusal,
-                        receipt          : buildCredentialReplacementReceipt({
-                            scope,
-                            forge: 'unchanged',
-                            plane: 'unchanged',
-                            boundPlane
-                        })
-                    }
-                }
-            }
-
-            try {
-                registry.beginCredentialReplacement?.({
-                    id,
-                    scope,
-                    planeBase: boundPlane?.endpoint ?? null,
-                    boundPlane
-                })
-            } catch {
-                return {
-                    status : 'rejected',
-                    id,
-                    scope,
-                    surface: 'forge',
-                    cause  : 'indeterminate',
-                    reason : 'the credential replacement journal could not be written',
-                    receipt: buildCredentialReplacementReceipt({
-                        scope,
-                        forge: 'unchanged',
-                        plane: scope === 'forge-and-bound-plane' ? 'unchanged' : 'not-selected',
-                        boundPlane
+                        credentialRefusal: refusal
                     })
                 }
             }
 
             try {
-                if (typeof registry.replaceCredential === 'function') {
-                    registry.replaceCredential(id, trimmed)
-                } else {
-                    registry.storeCredential(id, trimmed)
-                }
+                registry.beginCredentialReplacement?.({id, scope, planeBase: boundPlane?.endpoint ?? null, boundPlane})
             } catch {
-                const currentForge = registry.resolveCredential?.(id);
+                return reject('the credential replacement journal could not be written', {surface: 'forge'})
+            }
+
+            try {
+                typeof registry.replaceCredential === 'function'
+                    ? registry.replaceCredential(id, trimmed)
+                    : registry.storeCredential(id, trimmed)
+            } catch {
+                const
+                    currentForge = registry.resolveCredential?.(id),
+                    reason       = 'forge credential could not be persisted';
+
                 if (currentForge !== trimmed && !priorReplacement) {
                     try { registry.completeCredentialReplacement?.(id) } catch {}
-                    return {
-                        status : 'rejected',
-                        id,
-                        scope,
-                        surface: 'forge',
-                        cause  : 'indeterminate',
-                        reason : 'forge credential could not be persisted',
-                        receipt: buildCredentialReplacementReceipt({
-                            scope,
-                            forge: 'unchanged',
-                            plane: scope === 'forge-and-bound-plane' ? 'unchanged' : 'not-selected',
-                            boundPlane
-                        })
-                    }
+                    return reject(reason, {surface: 'forge'})
                 }
-                try {
-                    registry.markCredentialReplacementIncomplete?.(id, {
-                        surface: 'forge',
-                        forge  : currentForge === trimmed ? 'replaced' : 'unchanged',
-                        plane  : scope === 'forge-and-bound-plane' ? 'unchanged' : 'not-selected',
-                        reason : 'forge credential could not be persisted'
-                    })
-                } catch {}
-                return {
-                    status    : 'rejected',
-                    id,
-                    scope,
-                    surface   : 'forge',
-                    cause     : 'indeterminate',
-                    incomplete: true,
-                    reason    : 'forge credential could not be persisted',
-                    receipt   : buildCredentialReplacementReceipt({
-                        scope,
-                        forge     : currentForge === trimmed ? 'replaced' : 'unchanged',
-                        plane     : scope === 'forge-and-bound-plane' ? 'unchanged' : 'not-selected',
-                        boundPlane,
-                        coherent  : false,
-                        incomplete: true
-                    })
-                }
+
+                return rejectIncomplete(reason, {
+                    surface: 'forge',
+                    forge  : currentForge === trimmed ? 'replaced' : 'unchanged'
+                })
             }
 
-            if (scope === 'forge-and-bound-plane') {
+            if (includePlane) {
                 let planePersisted;
                 try {
                     planePersisted = await tenantService.persistBoundSeatPlaneCredential({
-                        planeBase    : boundPlane.endpoint,
-                        agentId      : id,
-                        credential   : trimmed,
-                        expectedPlane: {id: boundPlane.id, dataRoot: boundPlane.dataRoot}
+                        planeBase : boundPlane.endpoint,
+                        agentId   : id,
+                        credential: trimmed,
+                        expectedPlane
                     })
-                } catch {
-                    planePersisted = {status: 'rejected', cause: 'indeterminate', reason: 'seat plane credential could not be persisted'}
-                }
+                } catch {}
 
                 if (planePersisted?.status !== 'stored') {
                     const
                         reason = planePersisted?.reason || 'seat plane credential could not be persisted',
                         cause  = planePersisted?.cause  || 'indeterminate';
 
-                    try {
-                        registry.markCredentialReplacementIncomplete?.(id, {
-                            surface: 'plane',
-                            forge  : 'replaced',
-                            plane  : 'unchanged',
-                            reason
-                        })
-                    } catch {}
-
-                    return {
-                        status           : 'rejected',
-                        id,
-                        scope,
+                    return rejectIncomplete(reason, {
                         surface          : 'plane',
                         cause,
-                        incomplete       : true,
-                        reason,
-                        credentialRefusal: Object.freeze({surface: 'plane', cause, verdict: 'refused', status: null, reason}),
-                        receipt          : buildCredentialReplacementReceipt({
-                            scope,
-                            forge     : 'replaced',
-                            plane     : 'unchanged',
-                            boundPlane,
-                            coherent  : false,
-                            incomplete: true
-                        })
-                    }
+                        forge            : 'replaced',
+                        plane            : 'unchanged',
+                        credentialRefusal: Object.freeze({surface: 'plane', cause, verdict: 'refused', status: null, reason})
+                    })
                 }
             }
 
             const
                 verifiedForge = registry.resolveCredential?.(id),
-                verifiedPlane = scope === 'forge-and-bound-plane'
+                verifiedPlane = includePlane
                     ? tenantService.resolveSeatPlaneCredential({planeBase: boundPlane.endpoint, agentId: id})
                     : null;
 
             if (verifiedForge !== trimmed || (
-                scope === 'forge-and-bound-plane' && (
+                includePlane && (
                     verifiedPlane?.credential !== trimmed ||
                     verifiedPlane?.plane?.id !== boundPlane.id ||
                     verifiedPlane?.plane?.dataRoot !== boundPlane.dataRoot
                 )
             )) {
-                const
-                    failedSurface = verifiedForge !== trimmed ? 'forge' : 'plane',
-                    reason        = `${failedSurface} credential readback verification failed`;
+                const failedSurface = verifiedForge !== trimmed ? 'forge' : 'plane';
 
-                try {
-                    registry.markCredentialReplacementIncomplete?.(id, {
-                        surface: failedSurface,
-                        forge  : verifiedForge === trimmed ? 'replaced' : 'unchanged',
-                        plane  : scope === 'forge-and-bound-plane'
-                            ? (verifiedPlane?.credential === trimmed ? 'replaced' : 'unchanged')
-                            : 'not-selected',
-                        reason
-                    })
-                } catch {}
-
-                return {
-                    status    : 'rejected',
-                    id,
-                    scope,
-                    surface   : failedSurface,
-                    cause     : 'indeterminate',
-                    incomplete: true,
-                    reason,
-                    receipt   : buildCredentialReplacementReceipt({
-                        scope,
-                        forge: verifiedForge === trimmed ? 'replaced' : 'unchanged',
-                        plane: scope === 'forge-and-bound-plane'
-                            ? (verifiedPlane?.credential === trimmed ? 'replaced' : 'unchanged')
-                            : 'not-selected',
-                        boundPlane,
-                        coherent  : false,
-                        incomplete: true
-                    })
-                }
+                return rejectIncomplete(`${failedSurface} credential readback verification failed`, {
+                    surface: failedSurface,
+                    forge  : verifiedForge === trimmed ? 'replaced' : 'unchanged',
+                    plane  : includePlane
+                        ? (verifiedPlane?.credential === trimmed ? 'replaced' : 'unchanged')
+                        : 'not-selected'
+                })
             }
 
             registry.completeCredentialReplacement?.(id);
@@ -2080,11 +1920,9 @@ class FleetManager extends Base {
                 scope,
                 receipt: buildCredentialReplacementReceipt({
                     scope,
-                    forge     : 'replaced',
-                    plane     : scope === 'forge-and-bound-plane' ? 'replaced' : 'not-selected',
-                    boundPlane,
-                    coherent  : true,
-                    incomplete: false
+                    forge: 'replaced',
+                    plane: includePlane ? 'replaced' : 'not-selected',
+                    boundPlane
                 })
             }
         })
