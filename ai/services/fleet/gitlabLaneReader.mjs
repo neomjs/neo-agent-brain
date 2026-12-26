@@ -1,8 +1,8 @@
-import {FLEET_COCKPIT_SOURCES}                              from '../../../src/fleet/contract/cockpit.mjs';
-import {LIST_ASSIGNED_LANE_ISSUES, LIST_PROJECT_LANE_ISSUES} from '../gitlab-workflow/queries/issueQueries.mjs';
-import {LANE_CLAIM_PATTERN}                                  from './fleetPrLaneActivityAdapter.mjs';
-import {isOnInstance}                                        from './provisionAgentRepo.mjs';
-import {redactCredentials}                                   from './redactCredentials.mjs';
+import {FLEET_COCKPIT_SOURCES}                                                    from '../../../src/fleet/contract/cockpit.mjs';
+import {LIST_ASSIGNED_LANE_ISSUES, LIST_PROJECT_ISSUE_NOTES, LIST_PROJECT_LANE_ISSUES} from '../gitlab-workflow/queries/issueQueries.mjs';
+import {LANE_CLAIM_PATTERN}                                                        from './fleetPrLaneActivityAdapter.mjs';
+import {isOnInstance}                                                              from './provisionAgentRepo.mjs';
+import {redactCredentials}                                                         from './redactCredentials.mjs';
 
 /**
  * @module ai/services/fleet/gitlabLaneReader
@@ -10,8 +10,12 @@ import {redactCredentials}                                   from './redactCrede
  * from each seat's own `forgeHost` and PAT, mapping them onto the Fleet cockpit lane-fact contract.
  */
 
-export const DEFAULT_GITLAB_LANE_TIMEOUT_MS  = 15000;
-export const DEFAULT_GITLAB_LANE_ISSUE_LIMIT = 50;
+export const DEFAULT_GITLAB_LANE_TIMEOUT_MS        = 15000;
+export const DEFAULT_GITLAB_LANE_ISSUE_LIMIT       = 50;
+export const DEFAULT_GITLAB_LANE_NOTE_LIMIT        = 50;
+export const DEFAULT_GITLAB_LANE_MAX_ISSUE_PAGES   = 5;
+export const DEFAULT_GITLAB_LANE_MAX_NOTE_PAGES    = 5;
+export const DEFAULT_GITLAB_LANE_MAX_NOTE_REQUESTS = 20;
 
 const REASON_MAX = 200;
 
@@ -180,8 +184,10 @@ export function createGitLabGraphqlQuery({forgeHost, token, fetchImpl = globalTh
 
 /**
  * @summary Builds the injectable GitLab lane reader consumed by `fleetActivityComposer`.
- * Reads every registered GitLab seat from its own `forgeHost` using its own PAT. Returns `null` when
- * no GitLab seats are registered (zero network I/O on GitHub-only fleets).
+ * Reads every registered GitLab seat from its own `forgeHost` using its own PAT, following issue
+ * and note cursors within explicit bounds and degrading whenever a bound or malformed collection
+ * prevents complete coverage. Returns `null` when no GitLab seats are registered (zero network I/O
+ * on GitHub-only fleets).
  * @param {Object}   options
  * @param {Function} options.listDefinitions   `() => Object[]` registry definitions.
  * @param {Function} options.resolveCredential `(agentId) => String|null` seat PAT resolver.
@@ -189,21 +195,35 @@ export function createGitLabGraphqlQuery({forgeHost, token, fetchImpl = globalTh
  * @param {Function} [options.createQuery]     `({forgeHost, token}) => query` transport seam.
  * @param {Number}   [options.timeoutMs=DEFAULT_GITLAB_LANE_TIMEOUT_MS]
  * @param {Number}   [options.issueLimit=DEFAULT_GITLAB_LANE_ISSUE_LIMIT]
+ * @param {Number}   [options.noteLimit=DEFAULT_GITLAB_LANE_NOTE_LIMIT]
+ * @param {Number}   [options.maxIssuePages=DEFAULT_GITLAB_LANE_MAX_ISSUE_PAGES]
+ * @param {Number}   [options.maxNotePages=DEFAULT_GITLAB_LANE_MAX_NOTE_PAGES]
+ * @param {Number}   [options.maxNoteRequests=DEFAULT_GITLAB_LANE_MAX_NOTE_REQUESTS]
  * @param {Function} [options.now]             `() => epoch ms`.
  * @returns {Function} `() => Promise<{capability, claims, assignments, seats}|null>`
  */
 export function createGitLabLaneReader({
     listDefinitions,
     resolveCredential,
-    fetchImpl   = globalThis.fetch,
-    createQuery = ({forgeHost, token}) => createGitLabGraphqlQuery({forgeHost, token, fetchImpl, timeoutMs}),
-    timeoutMs   = DEFAULT_GITLAB_LANE_TIMEOUT_MS,
-    issueLimit  = DEFAULT_GITLAB_LANE_ISSUE_LIMIT,
-    now         = () => Date.now()
+    fetchImpl       = globalThis.fetch,
+    createQuery     = ({forgeHost, token}) => createGitLabGraphqlQuery({forgeHost, token, fetchImpl, timeoutMs}),
+    timeoutMs       = DEFAULT_GITLAB_LANE_TIMEOUT_MS,
+    issueLimit      = DEFAULT_GITLAB_LANE_ISSUE_LIMIT,
+    noteLimit       = DEFAULT_GITLAB_LANE_NOTE_LIMIT,
+    maxIssuePages   = DEFAULT_GITLAB_LANE_MAX_ISSUE_PAGES,
+    maxNotePages    = DEFAULT_GITLAB_LANE_MAX_NOTE_PAGES,
+    maxNoteRequests = DEFAULT_GITLAB_LANE_MAX_NOTE_REQUESTS,
+    now             = () => Date.now()
 } = {}) {
     if (typeof listDefinitions !== 'function' || typeof resolveCredential !== 'function') {
         throw new TypeError('[gitlabLaneReader] listDefinitions and resolveCredential must be injected')
     }
+
+    assertPositiveInt(issueLimit,    'issueLimit');
+    assertPositiveInt(noteLimit,     'noteLimit');
+    assertPositiveInt(maxIssuePages, 'maxIssuePages');
+    assertPositiveInt(maxNotePages,  'maxNotePages');
+    assertNonNegativeInt(maxNoteRequests, 'maxNoteRequests');
 
     return async () => {
         const gitlabSeats = asArray(listDefinitions()).filter(seat => seat?.forge === 'gitlab');
@@ -252,63 +272,96 @@ export function createGitLabLaneReader({
             }
 
             const
-                cleanToken    = token.trim(),
-                query         = createQuery({forgeHost, token: cleanToken}),
-                projects      = gitlabProjectsOf({...seat, forgeHost}),
-                seatIssues    = [],
-                seatFailures  = [];
+                cleanToken   = token.trim(),
+                query        = createQuery({forgeHost, token: cleanToken}),
+                projects     = gitlabProjectsOf({...seat, forgeHost}),
+                seatIssues   = [],
+                seatFailures = [];
 
             if (projects.length > 0) {
-                const projectOutcomes = await Promise.all(projects.map(async projectPath => {
-                    try {
-                        const data = await runQuery(`project\0${forgeHost}\0${cleanToken}\0${projectPath}`, () =>
-                            query(LIST_PROJECT_LANE_ISSUES, {fullPath: projectPath, first: issueLimit})
-                        );
+                const projectOutcomes = await Promise.all(projects.map(projectPath =>
+                    runQuery(`project\0${forgeHost}\0${cleanToken}\0${projectPath}`, () =>
+                        readPaginatedIssues({
+                            label            : projectPath,
+                            fetchPage        : after => query(LIST_PROJECT_LANE_ISSUES, {
+                                fullPath  : projectPath,
+                                first     : issueLimit,
+                                after,
+                                notesLimit: noteLimit
+                            }),
+                            extractConnection: data => {
+                                if (!isRecord(data)) {
+                                    return {error: `${projectPath}: malformed GraphQL response`}
+                                }
+                                if (!isRecord(data.project)) {
+                                    return {error: `${projectPath}: project not found or unreadable`}
+                                }
 
-                        if (!data?.project) {
-                            return {ok: false, reason: `${projectPath}: project not found or unreadable`}
-                        }
+                                const resolvedPath = typeof data.project.fullPath === 'string' && data.project.fullPath.trim()
+                                    ? data.project.fullPath.trim()
+                                    : projectPath;
 
-                        const
-                            resolvedPath = typeof data.project.fullPath === 'string' && data.project.fullPath.trim()
-                                ? data.project.fullPath.trim()
-                                : projectPath,
-                            nodes        = asArray(data.project.issues?.nodes).filter(Boolean)
-                                .map(node => ({...node, projectPath: node.projectPath ?? resolvedPath}));
-
-                        return {ok: true, nodes}
-                    } catch (error) {
-                        return {ok: false, reason: `${projectPath}: ${normalizeReason(error)}`}
-                    }
-                }));
+                                return {connection: data.project.issues, fallbackProjectPath: resolvedPath}
+                            },
+                            forgeHost,
+                            cleanToken,
+                            query,
+                            runQuery,
+                            noteLimit,
+                            maxIssuePages,
+                            maxNotePages,
+                            maxNoteRequests
+                        })
+                    )
+                ));
 
                 for (const outcome of projectOutcomes) {
-                    if (outcome.ok) seatIssues.push(...outcome.nodes);
-                    else            seatFailures.push(outcome.reason)
+                    seatIssues.push(...outcome.issues);
+                    seatFailures.push(...outcome.failures)
                 }
             } else {
-                try {
-                    const data = await runQuery(`assigned\0${forgeHost}\0${cleanToken}\0${login.toLowerCase()}`, () =>
-                        query(LIST_ASSIGNED_LANE_ISSUES, {assigneeUsernames: [login], first: issueLimit})
-                    );
+                const outcome = await runQuery(`assigned\0${forgeHost}\0${cleanToken}\0${login.toLowerCase()}`, () =>
+                    readPaginatedIssues({
+                        label            : null,
+                        fetchPage        : after => query(LIST_ASSIGNED_LANE_ISSUES, {
+                            assigneeUsernames: [login],
+                            first            : issueLimit,
+                            after,
+                            notesLimit       : noteLimit
+                        }),
+                        extractConnection: data => {
+                            if (!isRecord(data)) {
+                                return {error: 'malformed GraphQL response'}
+                            }
+                            return {connection: data.issues, fallbackProjectPath: null}
+                        },
+                        forgeHost,
+                        cleanToken,
+                        query,
+                        runQuery,
+                        noteLimit,
+                        maxIssuePages,
+                        maxNotePages,
+                        maxNoteRequests
+                    })
+                );
 
-                    seatIssues.push(...asArray(data?.issues?.nodes).filter(Boolean))
-                } catch (error) {
-                    seatFailures.push(normalizeReason(error))
-                }
+                seatIssues.push(...outcome.issues);
+                seatFailures.push(...outcome.failures)
             }
 
             const
-                facts      = createGitLabIssueLaneFacts(seatIssues, {capturedAt, forgeHost}),
-                loginLower = login.toLowerCase(),
-                forSeat    = list => list
+                uniqueFailures = [...new Set(seatFailures)],
+                facts          = createGitLabIssueLaneFacts(seatIssues, {capturedAt, forgeHost}),
+                loginLower     = login.toLowerCase(),
+                forSeat        = list => list
                     .filter(fact => fact.agentId.toLowerCase() === loginLower)
                     .map(fact => ({...fact, agentId: login}));
 
             return {
                 seatId,
-                state      : seatFailures.length > 0 ? 'degraded' : 'wired',
-                reason     : seatFailures.length > 0 ? normalizeReason(seatFailures.join(' · ')) : null,
+                state      : uniqueFailures.length > 0 ? 'degraded' : 'wired',
+                reason     : uniqueFailures.length > 0 ? normalizeReason(uniqueFailures.join(' · ')) : null,
                 claims     : forSeat(facts.claims),
                 assignments: forSeat(facts.assignments)
             }
@@ -345,6 +398,330 @@ export function createGitLabLaneReader({
             assignments: [...allAssignments.values()],
             seats
         }
+    }
+}
+
+/**
+ * @summary Follows forward issue cursors up to `maxIssuePages`, validates every GraphQL connection
+ * and entry, and hydrates backward note pages on open issues within explicit bounds.
+ * @param {Object} options
+ * @returns {Promise<{issues: Object[], failures: String[]}>}
+ * @private
+ */
+async function readPaginatedIssues({
+    label,
+    fetchPage,
+    extractConnection,
+    forgeHost,
+    cleanToken,
+    query,
+    runQuery,
+    noteLimit,
+    maxIssuePages,
+    maxNotePages,
+    maxNoteRequests
+}) {
+    const
+        issues      = [],
+        failures    = [],
+        seenCursors = new Set(),
+        noteBudget  = {used: 0},
+        prefix      = message => (label ? `${label}: ${message}` : message);
+
+    let after = null,
+        pages = 0;
+
+    while (true) {
+        let data;
+
+        try {
+            data = await fetchPage(after)
+        } catch (error) {
+            failures.push(prefix(normalizeReason(error)));
+            break
+        }
+
+        const extracted = extractConnection(data);
+
+        if (extracted.error) {
+            failures.push(extracted.error);
+            break
+        }
+
+        const {connection, fallbackProjectPath} = extracted;
+
+        if (!isRecord(connection)) {
+            failures.push(prefix('missing or malformed issues connection'));
+            break
+        }
+
+        if (!Array.isArray(connection.nodes)) {
+            failures.push(prefix('missing or malformed issues list'));
+            break
+        }
+
+        const pageIssues = [];
+
+        if (collectValidObjects(connection.nodes, pageIssues)) {
+            failures.push(prefix('malformed issue entry in issues list'))
+        }
+
+        for (const rawIssue of pageIssues) {
+            const
+                issue    = fallbackProjectPath
+                    ? {...rawIssue, projectPath: rawIssue.projectPath ?? fallbackProjectPath}
+                    : {...rawIssue},
+                hydrated = await hydrateIssueCollections(issue, {
+                    fallbackProjectPath,
+                    forgeHost,
+                    cleanToken,
+                    query,
+                    runQuery,
+                    noteLimit,
+                    maxNotePages,
+                    maxNoteRequests,
+                    noteBudget
+                });
+
+            issues.push(hydrated.issue);
+            if (hydrated.failures.length > 0) {
+                failures.push(...hydrated.failures)
+            }
+        }
+
+        pages++;
+
+        const pageInfo = connection.pageInfo;
+
+        if (!isRecord(pageInfo) || typeof pageInfo.hasNextPage !== 'boolean') {
+            failures.push(prefix('missing or malformed issues pageInfo'));
+            break
+        }
+
+        if (!pageInfo.hasNextPage) {
+            break
+        }
+
+        const nextCursor = nonEmptyString(pageInfo.endCursor);
+
+        if (!nextCursor) {
+            failures.push(prefix('issues pageInfo advertised more pages without endCursor'));
+            break
+        }
+
+        if (seenCursors.has(nextCursor)) {
+            failures.push(prefix('issues pagination repeated endCursor'));
+            break
+        }
+
+        if (pages >= maxIssuePages) {
+            failures.push(prefix(`open issues truncated at ${maxIssuePages}-page bound`));
+            break
+        }
+
+        seenCursors.add(nextCursor);
+        after = nextCursor
+    }
+
+    return {issues, failures}
+}
+
+/**
+ * @summary Validates an open GraphQL issue's `assignees` and `notes` connections and paginates
+ * earlier note pages backward via `LIST_PROJECT_ISSUE_NOTES` when `notes.pageInfo.hasPreviousPage`
+ * is `true`, recording degraded coverage whenever a bound or malformed page stops completion.
+ * @param {Object} issue
+ * @param {Object} options
+ * @returns {Promise<{issue: Object, failures: String[]}>}
+ * @private
+ */
+async function hydrateIssueCollections(issue, {
+    fallbackProjectPath,
+    forgeHost,
+    cleanToken,
+    query,
+    runQuery,
+    noteLimit,
+    maxNotePages,
+    maxNoteRequests,
+    noteBudget
+}) {
+    const
+        issueFailures = [],
+        iid           = getPositiveInt(issue.iid),
+        resolvedPath  = resolveProjectPath(issue, fallbackProjectPath),
+        issueRef      = `${resolvedPath ?? fallbackProjectPath ?? ''}#${iid ?? '?'}`;
+
+    if (iid === null) {
+        return {issue, failures: [`${issueRef}: malformed issue without valid iid`]}
+    }
+
+    if (typeof issue.state !== 'string' || !issue.state.trim()) {
+        return {issue, failures: [`${issueRef}: malformed issue without state`]}
+    }
+
+    if (!isOpenState(issue.state)) {
+        return {issue, failures: []}
+    }
+
+    if (!isRecord(issue.assignees) || !Array.isArray(issue.assignees.nodes)) {
+        issueFailures.push(`${issueRef}: missing or malformed assignees list`)
+    } else if (hasMalformedObjects(issue.assignees.nodes)) {
+        issueFailures.push(`${issueRef}: malformed entry in assignees list`)
+    }
+
+    const notesConn = issue.notes;
+
+    if (!isRecord(notesConn)) {
+        issueFailures.push(`${issueRef}: missing or malformed notes connection`);
+        return {issue, failures: issueFailures}
+    }
+
+    if (!Array.isArray(notesConn.nodes)) {
+        issueFailures.push(`${issueRef}: missing or malformed notes list`);
+        return {issue, failures: issueFailures}
+    }
+
+    const collectedNotes = [];
+
+    if (collectValidObjects(notesConn.nodes, collectedNotes)) {
+        issueFailures.push(`${issueRef}: malformed entry in notes list`)
+    }
+
+    const inlinePageInfo = notesConn.pageInfo;
+
+    if (!isRecord(inlinePageInfo) || typeof inlinePageInfo.hasPreviousPage !== 'boolean') {
+        issueFailures.push(`${issueRef}: missing or malformed notes pageInfo`);
+        return {issue: {...issue, notes: {nodes: collectedNotes}}, failures: issueFailures}
+    }
+
+    if (!inlinePageInfo.hasPreviousPage) {
+        return {issue: {...issue, notes: {nodes: collectedNotes}}, failures: issueFailures}
+    }
+
+    if (!resolvedPath) {
+        issueFailures.push(`${issueRef}: cannot paginate earlier notes without project path`);
+        return {issue: {...issue, notes: {nodes: collectedNotes}}, failures: issueFailures}
+    }
+
+    const seenNoteCursors = new Set();
+    let   pagesRead       = 1,
+          hasPreviousPage = true,
+          beforeCursor    = nonEmptyString(inlinePageInfo.startCursor);
+
+    while (hasPreviousPage) {
+        if (!beforeCursor) {
+            issueFailures.push(`${issueRef}: notes pageInfo advertised earlier pages without startCursor`);
+            break
+        }
+
+        if (seenNoteCursors.has(beforeCursor)) {
+            issueFailures.push(`${issueRef}: notes pagination repeated startCursor`);
+            break
+        }
+
+        if (pagesRead >= maxNotePages) {
+            issueFailures.push(`${issueRef}: notes truncated at ${maxNotePages}-page bound`);
+            break
+        }
+
+        if (noteBudget.used >= maxNoteRequests) {
+            issueFailures.push(`${issueRef}: notes truncated at ${maxNoteRequests}-request bound`);
+            break
+        }
+
+        seenNoteCursors.add(beforeCursor);
+        noteBudget.used++;
+
+        const cursorForPage = beforeCursor;
+        let   noteData;
+
+        try {
+            noteData = await runQuery(
+                `notes\0${forgeHost}\0${cleanToken}\0${resolvedPath}\0${iid}\0${cursorForPage}`,
+                () => query(LIST_PROJECT_ISSUE_NOTES, {
+                    fullPath: resolvedPath,
+                    iid     : String(iid),
+                    last    : noteLimit,
+                    before  : cursorForPage
+                })
+            )
+        } catch (error) {
+            issueFailures.push(`${issueRef}: notes read failed: ${normalizeReason(error)}`);
+            break
+        }
+
+        const nextNotes = noteData?.project?.issue?.notes;
+
+        if (!isRecord(nextNotes) || !Array.isArray(nextNotes.nodes)) {
+            issueFailures.push(`${issueRef}: missing or malformed notes page`);
+            break
+        }
+
+        if (collectValidObjects(nextNotes.nodes, collectedNotes)) {
+            issueFailures.push(`${issueRef}: malformed entry in notes page`)
+        }
+
+        pagesRead++;
+
+        const nextPageInfo = nextNotes.pageInfo;
+
+        if (!isRecord(nextPageInfo) || typeof nextPageInfo.hasPreviousPage !== 'boolean') {
+            issueFailures.push(`${issueRef}: missing or malformed notes pageInfo`);
+            break
+        }
+
+        hasPreviousPage = nextPageInfo.hasPreviousPage;
+        beforeCursor    = nonEmptyString(nextPageInfo.startCursor)
+    }
+
+    return {issue: {...issue, notes: {nodes: collectedNotes}}, failures: issueFailures}
+}
+
+function isRecord(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function collectValidObjects(list, target) {
+    let malformed = false;
+
+    for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+
+        if (!Object.hasOwn(list, i) || !isRecord(item)) {
+            malformed = true;
+            continue
+        }
+
+        target.push(item)
+    }
+
+    return malformed
+}
+
+function hasMalformedObjects(list) {
+    for (let i = 0; i < list.length; i++) {
+        if (!Object.hasOwn(list, i) || !isRecord(list[i])) {
+            return true
+        }
+    }
+
+    return false
+}
+
+function nonEmptyString(value) {
+    return typeof value === 'string' && value.trim() ? value : null
+}
+
+function assertPositiveInt(value, name) {
+    if (!Number.isInteger(value) || value < 1) {
+        throw new TypeError(`[gitlabLaneReader] ${name} must be a positive integer`)
+    }
+}
+
+function assertNonNegativeInt(value, name) {
+    if (!Number.isInteger(value) || value < 0) {
+        throw new TypeError(`[gitlabLaneReader] ${name} must be a non-negative integer`)
     }
 }
 

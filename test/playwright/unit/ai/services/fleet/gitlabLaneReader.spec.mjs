@@ -24,6 +24,11 @@ import {
     gitlabProjectsOf,
     normalizeGitLabForgeHost
 } from '../../../../../../ai/services/fleet/gitlabLaneReader.mjs';
+import {
+    LIST_ASSIGNED_LANE_ISSUES,
+    LIST_PROJECT_ISSUE_NOTES,
+    LIST_PROJECT_LANE_ISSUES
+} from '../../../../../../ai/services/gitlab-workflow/queries/issueQueries.mjs';
 import {createFleetCockpitStatus}                                        from '../../../../../../ai/services/fleet/fleetCockpitStatus.mjs';
 import {createFleetActivityReadSource, FLEET_LANE_OBSERVATION_INTERVAL} from '../../../../../../ai/services/fleet/fleetActivityComposer.mjs';
 import {createFleetPrLaneActivitySnapshot}                               from '../../../../../../ai/services/fleet/fleetPrLaneActivityAdapter.mjs';
@@ -35,6 +40,16 @@ const jsonResponse = (payload, {ok = true, status = 200, statusText = 'OK'} = {}
     status,
     statusText,
     json: async () => payload
+});
+
+const issuePage = (nodes = [], {hasNextPage = false, endCursor = null} = {}) => ({
+    pageInfo: {hasNextPage, endCursor},
+    nodes
+});
+
+const notePage = (nodes = [], {hasPreviousPage = false, startCursor = null} = {}) => ({
+    pageInfo: {hasPreviousPage, startCursor},
+    nodes
 });
 
 test.describe('gitlabLaneReader — GitLab forge lane facts & self-hosted reader', () => {
@@ -128,14 +143,14 @@ test.describe('gitlabLaneReader — GitLab forge lane facts & self-hosted reader
                     data: {
                         project: {
                             fullPath: 'corp/sub/app',
-                            issues  : {nodes: [{
+                            issues  : issuePage([{
                                 iid      : '17',
                                 title    : 'Self-hosted issue',
                                 state    : 'opened',
                                 updatedAt: T2,
                                 assignees: {nodes: [{username: 'neo-lab'}]},
-                                notes    : {nodes: [{id: 'gid://gitlab/Note/17', author: {username: 'neo-lab'}, body: '[lane-claim] working #17', createdAt: T1, system: false}]}
-                            }]}
+                                notes    : notePage([{id: 'gid://gitlab/Note/17', author: {username: 'neo-lab'}, body: '[lane-claim] working #17', createdAt: T1, system: false}])
+                            }])
                         }
                     }
                 })
@@ -144,15 +159,15 @@ test.describe('gitlabLaneReader — GitLab forge lane facts & self-hosted reader
             if (url === `${OTHERHOST}/api/graphql`) {
                 return jsonResponse({
                     data: {
-                        issues: {nodes: [{
+                        issues: issuePage([{
                             iid      : '5',
                             title    : 'Assigned across projects',
                             state    : 'opened',
                             reference: 'team/service#5',
                             updatedAt: T3,
                             assignees: {nodes: [{username: 'neo-lab-port'}]},
-                            notes    : {nodes: []}
-                        }]}
+                            notes    : notePage([])
+                        }])
                     }
                 })
             }
@@ -198,8 +213,8 @@ test.describe('gitlabLaneReader — GitLab forge lane facts & self-hosted reader
             [`${OTHERHOST}/api/graphql`, 'POST', 'Bearer glpat-port-2',     'error']
         ]);
         expect(requests.some(req => new URL(req.url).hostname === 'gitlab.com')).toBe(false);
-        expect(requests[0].body.variables).toEqual({fullPath: 'corp/sub/app', first: 50});
-        expect(requests[1].body.variables).toEqual({assigneeUsernames: ['neo-lab-port'], first: 50});
+        expect(requests[0].body.variables).toEqual({fullPath: 'corp/sub/app', first: 50, after: null, notesLimit: 50});
+        expect(requests[1].body.variables).toEqual({assigneeUsernames: ['neo-lab-port'], first: 50, after: null, notesLimit: 50});
 
         expect(snapshot.capability).toEqual({
             source    : FLEET_COCKPIT_SOURCES.gitlabCommentLane,
@@ -282,14 +297,14 @@ test.describe('gitlabLaneReader — GitLab forge lane facts & self-hosted reader
                     data: {
                         project: {
                             fullPath: 'acme/app',
-                            issues  : {nodes: [{
+                            issues  : issuePage([{
                                 iid      : '9',
                                 title    : 'Healthy lane',
                                 state    : 'opened',
                                 updatedAt: T2,
                                 assignees: {nodes: [{username: 'Neo-Good'}, {username: 'neo-nopat'}]},
-                                notes    : {nodes: []}
-                            }]}
+                                notes    : notePage([])
+                            }])
                         }
                     }
                 })
@@ -342,16 +357,16 @@ test.describe('gitlabLaneReader — GitLab forge lane facts & self-hosted reader
                     data: {
                         project: {
                             fullPath: 'acme/core',
-                            issues  : {nodes: [
+                            issues  : issuePage([
                                 {
                                     iid      : '101',
                                     title    : 'Assigned GitLab issue',
                                     state    : 'opened',
                                     updatedAt: T2,
                                     assignees: {nodes: [{username: 'lab-assigned'}, {username: 'lab-comment'}]},
-                                    notes    : {nodes: [
+                                    notes    : notePage([
                                         {id: 'gid://gitlab/Note/1', author: {username: 'lab-comment'}, body: '[lane-claim] claiming #101', createdAt: T3, system: false}
-                                    ]}
+                                    ])
                                 },
                                 {
                                     iid      : '102',
@@ -359,18 +374,18 @@ test.describe('gitlabLaneReader — GitLab forge lane facts & self-hosted reader
                                     state    : 'opened',
                                     updatedAt: T1,
                                     assignees: {nodes: [{username: 'lab-a2a'}]},
-                                    notes    : {nodes: [
+                                    notes    : notePage([
                                         {id: 'gid://gitlab/Note/2', author: {username: 'lab-a2a'}, body: '[lane-claim] taking #102', createdAt: T1, system: false}
-                                    ]}
+                                    ])
                                 }
-                            ]}
+                            ])
                         }
                     }
                 })
             }
 
             if (url === `${OTHERHOST}/api/graphql`) {
-                return jsonResponse({data: {project: {fullPath: 'other/app', issues: {nodes: []}}}})
+                return jsonResponse({data: {project: {fullPath: 'other/app', issues: issuePage([])}}})
             }
 
             throw new Error(`unexpected host ${url}`)
@@ -456,5 +471,490 @@ test.describe('gitlabLaneReader — GitLab forge lane facts & self-hosted reader
             laneSource   : {source: FLEET_COCKPIT_SOURCES.gitlabIssue, confidence: 'inferred'},
             sources      : {forgeLane: {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, state: 'wired', confidence: 'observed', reason: null}}
         })
+    });
+
+    test('GraphQL lane queries carry forward issue and backward note pageInfo cursors', () => {
+        for (const query of [LIST_PROJECT_LANE_ISSUES, LIST_ASSIGNED_LANE_ISSUES]) {
+            expect(query).toContain('$after: String');
+            expect(query).toContain('$notesLimit: Int');
+            expect(query).toContain('hasNextPage');
+            expect(query).toContain('endCursor');
+            expect(query).toContain('hasPreviousPage');
+            expect(query).toContain('startCursor')
+        }
+
+        expect(LIST_PROJECT_ISSUE_NOTES).toContain('$before: String');
+        expect(LIST_PROJECT_ISSUE_NOTES).toContain('hasPreviousPage');
+        expect(LIST_PROJECT_ISSUE_NOTES).toContain('startCursor')
+    });
+
+    test('follows issue and note cursors onto page 2 across both query paths and projects wired claims through createFleetCockpitStatus', async () => {
+        const calls = [];
+        const agents = [
+            {
+                id            : 'lab-proj-p2',
+                githubUsername: 'lab-proj-p2',
+                forge         : 'gitlab',
+                forgeHost     : HOST,
+                metadata      : {repo: {repoSlug: 'acme/core', forge: 'gitlab', cloneUrl: `${HOST}/acme/core.git`}}
+            },
+            {
+                id            : 'lab-assigned-p2',
+                githubUsername: 'lab-assigned-p2',
+                forge         : 'gitlab',
+                forgeHost     : OTHERHOST
+            }
+        ];
+
+        const reader = createGitLabLaneReader({
+            listDefinitions  : () => agents,
+            resolveCredential: id => `glpat-${id}`,
+            createQuery      : ({forgeHost}) => async (query, variables) => {
+                calls.push({forgeHost, query, variables});
+
+                if (query === LIST_PROJECT_LANE_ISSUES) {
+                    if (variables.after === null) {
+                        return {
+                            project: {
+                                fullPath: 'acme/core',
+                                issues  : issuePage([
+                                    {
+                                        iid      : '10',
+                                        title    : 'Page one noise issue',
+                                        state    : 'opened',
+                                        updatedAt: T1,
+                                        assignees: {nodes: [{username: 'someone-else'}]},
+                                        notes    : notePage([])
+                                    }
+                                ], {hasNextPage: true, endCursor: 'proj-cursor-2'})
+                            }
+                        }
+                    }
+
+                    if (variables.after === 'proj-cursor-2') {
+                        return {
+                            project: {
+                                fullPath: 'acme/core',
+                                issues  : issuePage([
+                                    {
+                                        iid      : '20',
+                                        title    : 'Page two project lane',
+                                        state    : 'opened',
+                                        updatedAt: T2,
+                                        assignees: {nodes: []},
+                                        notes    : notePage([
+                                            {id: 'gid://gitlab/Note/201', author: {username: 'someone-else'}, body: 'chatter on latest page', createdAt: T3, system: false}
+                                        ], {hasPreviousPage: true, startCursor: 'note-cursor-2'})
+                                    }
+                                ], {hasNextPage: false, endCursor: null})
+                            }
+                        }
+                    }
+                }
+
+                if (query === LIST_PROJECT_ISSUE_NOTES && variables.fullPath === 'acme/core' && variables.iid === '20' && variables.before === 'note-cursor-2') {
+                    return {
+                        project: {
+                            issue: {
+                                notes: notePage([
+                                    {id: 'gid://gitlab/Note/200', author: {username: 'lab-proj-p2'}, body: '[lane-claim] taking #20 on note page 2', createdAt: T2, system: false}
+                                ], {hasPreviousPage: false, startCursor: null})
+                            }
+                        }
+                    }
+                }
+
+                if (query === LIST_ASSIGNED_LANE_ISSUES) {
+                    if (variables.after === null) {
+                        return {
+                            issues: issuePage([
+                                {
+                                    iid      : '30',
+                                    title    : 'Assigned page one issue',
+                                    state    : 'opened',
+                                    reference: 'team/svc#30',
+                                    updatedAt: T1,
+                                    assignees: {nodes: [{username: 'lab-assigned-p2'}]},
+                                    notes    : notePage([])
+                                }
+                            ], {hasNextPage: true, endCursor: 'assigned-cursor-2'})
+                        }
+                    }
+
+                    if (variables.after === 'assigned-cursor-2') {
+                        return {
+                            issues: issuePage([
+                                {
+                                    iid      : '31',
+                                    title    : 'Assigned page two claim',
+                                    state    : 'opened',
+                                    reference: 'team/svc#31',
+                                    updatedAt: T3,
+                                    assignees: {nodes: [{username: 'lab-assigned-p2'}]},
+                                    notes    : notePage([
+                                        {id: 'gid://gitlab/Note/311', author: {username: 'reviewer'}, body: 'looks good', createdAt: T4, system: false}
+                                    ], {hasPreviousPage: true, startCursor: 'assigned-note-2'})
+                                }
+                            ], {hasNextPage: false, endCursor: null})
+                        }
+                    }
+                }
+
+                if (query === LIST_PROJECT_ISSUE_NOTES && variables.fullPath === 'team/svc' && variables.iid === '31' && variables.before === 'assigned-note-2') {
+                    return {
+                        project: {
+                            issue: {
+                                notes: notePage([
+                                    {id: 'gid://gitlab/Note/310', author: {username: 'lab-assigned-p2'}, body: '[lane-claim] claiming #31', createdAt: T3, system: false}
+                                ], {hasPreviousPage: false, startCursor: null})
+                            }
+                        }
+                    }
+                }
+
+                throw new Error(`unexpected query ${JSON.stringify(variables)}`)
+            },
+            now: () => Date.parse(T4)
+        });
+
+        const gitlab   = await reader();
+        const snapshot = createFleetCockpitStatus({agents, laneStatus: {gitlab}});
+
+        expect(calls).toHaveLength(6);
+        expect(gitlab.capability).toMatchObject({state: 'wired', confidence: 'observed', reason: null});
+        expect(snapshot.rows.map(row => [row.id, row.laneLine, row.laneClaimedAt, row.laneSource, row.sources.forgeLane])).toEqual([
+            [
+                'lab-proj-p2',
+                'acme/core#20 Page two project lane',
+                T2,
+                {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, confidence: 'observed'},
+                {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, state: 'wired', confidence: 'observed', reason: null}
+            ],
+            [
+                'lab-assigned-p2',
+                'team/svc#31 Assigned page two claim',
+                T3,
+                {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, confidence: 'observed'},
+                {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, state: 'wired', confidence: 'observed', reason: null}
+            ]
+        ])
+    });
+
+    test('degrades coverage through seat projection when issue/note page caps or broken cursors prevent a complete read', async () => {
+        const agents = [
+            {id: 'cap-issues-empty',   githubUsername: 'cap-issues-empty',   forge: 'gitlab', forgeHost: HOST,      metadata: {repo: {repoSlug: 'acme/many',     forge: 'gitlab'}}},
+            {id: 'cap-issues-partial', githubUsername: 'cap-issues-partial', forge: 'gitlab', forgeHost: HOST,      metadata: {repo: {repoSlug: 'acme/partial',  forge: 'gitlab'}}},
+            {id: 'cap-assigned',       githubUsername: 'cap-assigned',       forge: 'gitlab', forgeHost: OTHERHOST},
+            {id: 'cap-notes-pages',    githubUsername: 'cap-notes-pages',    forge: 'gitlab', forgeHost: HOST,      metadata: {repo: {repoSlug: 'acme/chatty',   forge: 'gitlab'}}},
+            {id: 'cap-notes-budget',   githubUsername: 'cap-notes-budget',   forge: 'gitlab', forgeHost: HOST,      metadata: {repo: {repoSlug: 'acme/budget',   forge: 'gitlab'}}},
+            {id: 'missing-cursor',     githubUsername: 'missing-cursor',     forge: 'gitlab', forgeHost: HOST,      metadata: {repo: {repoSlug: 'acme/nocursor', forge: 'gitlab'}}},
+            {id: 'repeat-cursor',      githubUsername: 'repeat-cursor',      forge: 'gitlab', forgeHost: HOST,      metadata: {repo: {repoSlug: 'acme/cycle',    forge: 'gitlab'}}},
+            {id: 'missing-note-cur',   githubUsername: 'missing-note-cur',   forge: 'gitlab', forgeHost: HOST,      metadata: {repo: {repoSlug: 'acme/nonotecur', forge: 'gitlab'}}},
+            {id: 'repeat-note-cur',    githubUsername: 'repeat-note-cur',    forge: 'gitlab', forgeHost: HOST,      metadata: {repo: {repoSlug: 'acme/notecycle', forge: 'gitlab'}}}
+        ];
+
+        const counts = new Map();
+        const bump   = key => counts.set(key, (counts.get(key) ?? 0) + 1);
+
+        const reader = createGitLabLaneReader({
+            listDefinitions  : () => agents,
+            resolveCredential: id => `glpat-${id}`,
+            maxIssuePages    : 2,
+            maxNotePages     : 2,
+            maxNoteRequests  : 1,
+            createQuery      : () => async (query, variables) => {
+                if (query === LIST_PROJECT_LANE_ISSUES) {
+                    bump(`proj:${variables.fullPath}`);
+
+                    if (variables.fullPath === 'acme/many') {
+                        return {
+                            project: {
+                                fullPath: 'acme/many',
+                                issues  : issuePage([], {hasNextPage: true, endCursor: variables.after ? 'many-p3' : 'many-p2'})
+                            }
+                        }
+                    }
+
+                    if (variables.fullPath === 'acme/partial') {
+                        return {
+                            project: {
+                                fullPath: 'acme/partial',
+                                issues  : issuePage(
+                                    variables.after === null
+                                        ? [{
+                                            iid      : '51',
+                                            title    : 'Observed before cap',
+                                            state    : 'opened',
+                                            updatedAt: T2,
+                                            assignees: {nodes: [{username: 'cap-issues-partial'}]},
+                                            notes    : notePage([
+                                                {id: 'gid://gitlab/Note/51', author: {username: 'cap-issues-partial'}, body: '[lane-claim] #51', createdAt: T2, system: false}
+                                            ])
+                                        }]
+                                        : [],
+                                    {hasNextPage: true, endCursor: variables.after ? 'partial-p3' : 'partial-p2'}
+                                )
+                            }
+                        }
+                    }
+
+                    if (variables.fullPath === 'acme/chatty') {
+                        return {
+                            project: {
+                                fullPath: 'acme/chatty',
+                                issues  : issuePage([{
+                                    iid      : '61',
+                                    title    : 'Very long thread',
+                                    state    : 'opened',
+                                    updatedAt: T2,
+                                    assignees: {nodes: []},
+                                    notes    : notePage([], {hasPreviousPage: true, startCursor: 'chat-n2'})
+                                }])
+                            }
+                        }
+                    }
+
+                    if (variables.fullPath === 'acme/budget') {
+                        return {
+                            project: {
+                                fullPath: 'acme/budget',
+                                issues  : issuePage([
+                                    {iid: '71', title: 'First chatty',  state: 'opened', updatedAt: T3, assignees: {nodes: []}, notes: notePage([], {hasPreviousPage: true, startCursor: 'b71-n2'})},
+                                    {iid: '72', title: 'Second chatty', state: 'opened', updatedAt: T2, assignees: {nodes: []}, notes: notePage([], {hasPreviousPage: true, startCursor: 'b72-n2'})}
+                                ])
+                            }
+                        }
+                    }
+
+                    if (variables.fullPath === 'acme/nocursor') {
+                        return {project: {fullPath: 'acme/nocursor', issues: issuePage([], {hasNextPage: true, endCursor: null})}}
+                    }
+
+                    if (variables.fullPath === 'acme/cycle') {
+                        return {project: {fullPath: 'acme/cycle', issues: issuePage([], {hasNextPage: true, endCursor: 'stuck-cursor'})}}
+                    }
+
+                    if (variables.fullPath === 'acme/nonotecur') {
+                        return {
+                            project: {
+                                fullPath: 'acme/nonotecur',
+                                issues  : issuePage([{
+                                    iid      : '81',
+                                    title    : 'Missing note cursor',
+                                    state    : 'opened',
+                                    updatedAt: T2,
+                                    assignees: {nodes: []},
+                                    notes    : notePage([], {hasPreviousPage: true, startCursor: ''})
+                                }])
+                            }
+                        }
+                    }
+
+                    if (variables.fullPath === 'acme/notecycle') {
+                        return {
+                            project: {
+                                fullPath: 'acme/notecycle',
+                                issues  : issuePage([{
+                                    iid      : '82',
+                                    title    : 'Repeating note cursor',
+                                    state    : 'opened',
+                                    updatedAt: T2,
+                                    assignees: {nodes: []},
+                                    notes    : notePage([], {hasPreviousPage: true, startCursor: 'stuck-note'})
+                                }])
+                            }
+                        }
+                    }
+                }
+
+                if (query === LIST_ASSIGNED_LANE_ISSUES) {
+                    bump('assigned:cap-assigned');
+                    return {
+                        issues: issuePage([], {hasNextPage: true, endCursor: variables.after ? 'as-p3' : 'as-p2'})
+                    }
+                }
+
+                if (query === LIST_PROJECT_ISSUE_NOTES) {
+                    bump(`notes:${variables.fullPath}#${variables.iid}`);
+
+                    if (variables.fullPath === 'acme/chatty') {
+                        return {project: {issue: {notes: notePage([], {hasPreviousPage: true, startCursor: 'chat-n3'})}}}
+                    }
+                    if (variables.fullPath === 'acme/budget') {
+                        return {project: {issue: {notes: notePage([], {hasPreviousPage: false, startCursor: null})}}}
+                    }
+                    if (variables.fullPath === 'acme/notecycle') {
+                        return {project: {issue: {notes: notePage([], {hasPreviousPage: true, startCursor: 'stuck-note'})}}}
+                    }
+                }
+
+                throw new Error(`unexpected call ${JSON.stringify(variables)}`)
+            },
+            now: () => Date.parse(T4)
+        });
+
+        const gitlab   = await reader();
+        const snapshot = createFleetCockpitStatus({agents, laneStatus: {gitlab}});
+        const rowOf    = id => snapshot.rows.find(row => row.id === id);
+
+        // Hard bounds stop fetching immediately at the cap / cycle
+        expect(counts.get('proj:acme/many')).toBe(2);
+        expect(counts.get('proj:acme/partial')).toBe(2);
+        expect(counts.get('assigned:cap-assigned')).toBe(2);
+        expect(counts.get('notes:acme/chatty#61')).toBe(1);
+        expect(counts.get('notes:acme/budget#71')).toBe(1);
+        expect(counts.get('notes:acme/budget#72')).toBeUndefined();
+        expect(counts.get('proj:acme/nocursor')).toBe(1);
+        expect(counts.get('proj:acme/cycle')).toBe(2);
+        expect(counts.get('notes:acme/notecycle#82')).toBe(1);
+
+        expect(rowOf('cap-issues-empty')).toMatchObject({
+            laneLine: null,
+            sources : {forgeLane: {state: 'degraded', confidence: 'none', reason: expect.stringMatching(/truncated at 2-page bound/)}}
+        });
+        // Observed partial claim survives while source honestly reports degraded coverage
+        expect(rowOf('cap-issues-partial')).toMatchObject({
+            laneLine     : 'acme/partial#51 Observed before cap',
+            laneClaimedAt: T2,
+            sources      : {forgeLane: {state: 'degraded', confidence: 'none', reason: expect.stringMatching(/truncated at 2-page bound/)}}
+        });
+        expect(rowOf('cap-assigned').sources.forgeLane).toMatchObject({
+            state: 'degraded', confidence: 'none', reason: expect.stringMatching(/truncated at 2-page bound/)
+        });
+        expect(rowOf('cap-notes-pages').sources.forgeLane).toMatchObject({
+            state: 'degraded', confidence: 'none', reason: expect.stringMatching(/notes truncated at 2-page bound/)
+        });
+        expect(rowOf('cap-notes-budget').sources.forgeLane).toMatchObject({
+            state: 'degraded', confidence: 'none', reason: expect.stringMatching(/notes truncated at 1-request bound/)
+        });
+        expect(rowOf('missing-cursor').sources.forgeLane).toMatchObject({
+            state: 'degraded', confidence: 'none', reason: expect.stringMatching(/without endCursor/)
+        });
+        expect(rowOf('repeat-cursor').sources.forgeLane).toMatchObject({
+            state: 'degraded', confidence: 'none', reason: expect.stringMatching(/repeated endCursor/)
+        });
+        expect(rowOf('missing-note-cur').sources.forgeLane).toMatchObject({
+            state: 'degraded', confidence: 'none', reason: expect.stringMatching(/without startCursor/)
+        });
+        expect(rowOf('repeat-note-cur').sources.forgeLane).toMatchObject({
+            state: 'degraded', confidence: 'none', reason: expect.stringMatching(/repeated startCursor/)
+        })
+    });
+
+    test('degrades null or malformed project, issues, assignees, notes, and pageInfo collections through seat projection', async () => {
+        const cases = [
+            {id: 'proj-null',          slug: 'acme/p1',  response: () => ({project: null}),                                                                            pattern: /project not found/},
+            {id: 'proj-issues-null',   slug: 'acme/p2',  response: () => ({project: {fullPath: 'acme/p2', issues: null}}),                                             pattern: /issues connection/},
+            {id: 'proj-nodes-null',    slug: 'acme/p3',  response: () => ({project: {fullPath: 'acme/p3', issues: {nodes: null, pageInfo: {hasNextPage: false}}}}),    pattern: /issues list/},
+            {id: 'proj-no-pageinfo',   slug: 'acme/p4',  response: () => ({project: {fullPath: 'acme/p4', issues: {nodes: []}}}),                                      pattern: /issues pageInfo/},
+            {id: 'assigned-null',      slug: null,       response: () => ({issues: null}),                                                                             pattern: /issues connection/},
+            {id: 'assigned-nodes-bad', slug: null,       response: () => ({issues: {nodes: 'bad', pageInfo: {hasNextPage: false}}}),                                   pattern: /issues list/},
+            {id: 'assigned-no-pi',     slug: null,       response: () => ({issues: {nodes: []}}),                                                                      pattern: /issues pageInfo/},
+            {id: 'notes-null',         slug: 'acme/p5',  response: () => ({project: {fullPath: 'acme/p5', issues: issuePage([{iid: '1', title: 'X', state: 'opened', updatedAt: T1, assignees: {nodes: []}, notes: null}])}}), pattern: /notes connection/},
+            {id: 'notes-nodes-null',   slug: 'acme/p6',  response: () => ({project: {fullPath: 'acme/p6', issues: issuePage([{iid: '1', title: 'X', state: 'opened', updatedAt: T1, assignees: {nodes: []}, notes: {nodes: null, pageInfo: {hasPreviousPage: false}}}] )}}), pattern: /notes list/},
+            {id: 'notes-no-pageinfo',  slug: 'acme/p7',  response: () => ({project: {fullPath: 'acme/p7', issues: issuePage([{iid: '1', title: 'X', state: 'opened', updatedAt: T1, assignees: {nodes: []}, notes: {nodes: []}}])}}), pattern: /notes pageInfo/},
+            {id: 'assignees-null',     slug: 'acme/p8',  response: () => ({project: {fullPath: 'acme/p8', issues: issuePage([{iid: '1', title: 'X', state: 'opened', updatedAt: T1, assignees: null, notes: notePage([])}])}}), pattern: /assignees list/},
+            {id: 'notes-page2-null',   slug: 'acme/p9',  response: query => query === LIST_PROJECT_ISSUE_NOTES
+                ? {project: {issue: null}}
+                : {project: {fullPath: 'acme/p9', issues: issuePage([{iid: '1', title: 'X', state: 'opened', updatedAt: T1, assignees: {nodes: []}, notes: notePage([], {hasPreviousPage: true, startCursor: 'c2'})}])}},
+                pattern: /malformed notes page/
+            }
+        ];
+
+        for (const item of cases) {
+            const agent = {
+                id            : item.id,
+                githubUsername: item.id,
+                forge         : 'gitlab',
+                forgeHost     : HOST,
+                ...(item.slug ? {metadata: {repo: {repoSlug: item.slug, forge: 'gitlab'}}} : {})
+            };
+
+            const reader = createGitLabLaneReader({
+                listDefinitions  : () => [agent],
+                resolveCredential: () => `glpat-${item.id}`,
+                createQuery      : () => async query => item.response(query),
+                now              : () => Date.parse(T4)
+            });
+
+            const gitlab   = await reader();
+            const snapshot = createFleetCockpitStatus({agents: [agent], laneStatus: {gitlab}});
+
+            expect(gitlab.capability.state, item.id).toBe('degraded');
+            expect(snapshot.rows[0].laneLine, item.id).toBeNull();
+            expect(snapshot.rows[0].sources.forgeLane, item.id).toEqual({
+                source    : FLEET_COCKPIT_SOURCES.gitlabCommentLane,
+                state     : 'degraded',
+                confidence: 'none',
+                reason    : expect.stringMatching(item.pattern)
+            })
+        }
+    });
+
+    test('distinguishes a genuinely empty wired result across both query paths through seat projection', async () => {
+        const agents = [
+            {id: 'empty-project',  githubUsername: 'empty-project',  forge: 'gitlab', forgeHost: HOST,      metadata: {repo: {repoSlug: 'acme/empty', forge: 'gitlab'}}},
+            {id: 'empty-assigned', githubUsername: 'empty-assigned', forge: 'gitlab', forgeHost: OTHERHOST}
+        ];
+
+        const reader = createGitLabLaneReader({
+            listDefinitions  : () => agents,
+            resolveCredential: id => `glpat-${id}`,
+            createQuery      : () => async query => {
+                if (query === LIST_PROJECT_LANE_ISSUES) {
+                    return {project: {fullPath: 'acme/empty', issues: issuePage([])}}
+                }
+                if (query === LIST_ASSIGNED_LANE_ISSUES) {
+                    return {issues: issuePage([])}
+                }
+                throw new Error('unexpected query')
+            },
+            now: () => Date.parse(T4)
+        });
+
+        const gitlab   = await reader();
+        const snapshot = createFleetCockpitStatus({agents, laneStatus: {gitlab}});
+
+        expect(gitlab.capability).toEqual({
+            source    : FLEET_COCKPIT_SOURCES.gitlabCommentLane,
+            state     : 'wired',
+            confidence: 'observed',
+            reason    : null,
+            capturedAt: T4
+        });
+        expect(gitlab.claims).toEqual([]);
+        expect(gitlab.assignments).toEqual([]);
+        expect(snapshot.rows.map(row => ({
+            id           : row.id,
+            laneLine     : row.laneLine,
+            laneClaimedAt: row.laneClaimedAt,
+            laneSource   : row.laneSource,
+            forgeLane    : row.sources.forgeLane
+        }))).toEqual([
+            {
+                id           : 'empty-project',
+                laneLine     : null,
+                laneClaimedAt: null,
+                laneSource   : null,
+                forgeLane    : {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, state: 'wired', confidence: 'observed', reason: null}
+            },
+            {
+                id           : 'empty-assigned',
+                laneLine     : null,
+                laneClaimedAt: null,
+                laneSource   : null,
+                forgeLane    : {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, state: 'wired', confidence: 'observed', reason: null}
+            }
+        ])
+    });
+
+    test('refuses non-positive pagination bounds at construction', () => {
+        const base = {listDefinitions: () => [], resolveCredential: () => null};
+
+        expect(() => createGitLabLaneReader({...base, issueLimit: 0})).toThrow(/issueLimit/);
+        expect(() => createGitLabLaneReader({...base, noteLimit: -1})).toThrow(/noteLimit/);
+        expect(() => createGitLabLaneReader({...base, maxIssuePages: 0})).toThrow(/maxIssuePages/);
+        expect(() => createGitLabLaneReader({...base, maxNotePages: 0})).toThrow(/maxNotePages/);
+        expect(() => createGitLabLaneReader({...base, maxNoteRequests: -1})).toThrow(/maxNoteRequests/)
     })
 });
