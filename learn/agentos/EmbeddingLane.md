@@ -315,11 +315,32 @@ Each of these cost a real session, and each was answerable from something alread
 committed.
 
 - **The 32 GiB memory ceiling looks unjustified until you read the Compose
-  comment that derives it.** KV cache is *linear*, not quadratic:
-  `ctx × layers × kv_heads × head_dim × 2 × 2`. The n² term is the attention score
-  matrix and scales with `UBATCH`, which is what the ceiling is actually sized
-  for. Asking for more memory before reading that derivation is asking a
-  deployment to pay for a misreading.
+  comment that derives it — and the physical batch (`LLAMA_ARG_UBATCH` /
+  `NEO_PROVIDER_LANE_EMBEDDING_UBATCH_TOKENS`) is the lever that controls it.**
+  KV cache is *linear*, not quadratic:
+  `ctx × layers × kv_heads × head_dim × 2 × 2` (`4,608 MiB` for one `32,768`-token
+  slot on `Qwen3-Embedding-8B-Q4_K_M`). The quadratic/batch-scaled term is the
+  compute buffer (`sched_reserve`), which scales with `UBATCH` — what the old
+  32 GiB ceiling was sized for when composition required `ubatch === totalContext`.
+  **Plane measurement (`2026-12-26`, pinned
+  `ghcr.io/ggml-org/llama.cpp:server-b10380`, `Qwen3-Embedding-8B-Q4_K_M.gguf`,
+  `qwen3.pooling_type = 3` last-token pooling, 1 slot, `n_ctx = 32768`, CPU
+  `flash_attn = auto`):** `ubatch = 32768` reserves `21,519.00 MiB` (`21.01 GiB`)
+  of CPU compute buffer at startup alone (`33.71 GiB` total buffers / `34.05 GiB`
+  `VmSize` before any request), whereas `ubatch = 512` reserves `336.23 MiB`
+  (`64×` less), splits `9,016`- and `24,988`-token inputs cleanly with
+  `cosine = 1.00000000` against both `ubatch = 4096` and single-pass `9,016`,
+  and peaks at `13.46 GiB` cgroup current (`9.05 GiB` anon, `4.38 GiB` file) on
+  `24,988` tokens (`15.01 GiB` peak / `13.37 GiB` anon at `ubatch = 4096`).
+  `ai:provider-lane-composition` enforces `ubatchTokens <= batchTokens <= totalContextTokens`
+  (`embedding-batch-ordering`), so a single-slot `32,768`-window CPU deployment
+  lowering `UBATCH` to `512` can size its ceiling around `16 GiB` (or `~18 GiB`
+  at `ubatch = 4096` for ~20% lower long-input latency) rather than `32+ GiB`.
+  Re-read startup allocations with `LLAMA_ARG_LOG_VERBOSITY=10` (`sched_reserve:
+  CPU compute buffer size`) and live cgroup peaks from
+  `/sys/fs/cgroup/memory.current` + `memory.stat`. Asking for more memory before
+  checking `UBATCH` is asking a deployment to pay for a physical batch it does
+  not need.
 - **Fused attention is not an unexplored win.** It was attempted and produced no
   reduction; the same Compose comment records it.
 - **A guard's docblock describes what the guard does, never that anything calls
