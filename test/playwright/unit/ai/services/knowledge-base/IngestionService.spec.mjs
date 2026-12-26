@@ -34,6 +34,7 @@ import {
     closeBundlePayload,
     openBundlePayload
 } from '../../../../../../ai/services/shared/bundlePayload.mjs';
+import {snapshotAiConfig} from '../memory-core/util.mjs';
 
 const TEST_EXTRACTION_IDENTITY = 'e'.repeat(64);
 
@@ -1780,6 +1781,85 @@ test.describe('IngestionService.ingestSourceFiles', () => {
         expect(summary.errors).toEqual([]);
         expect(vectorCalls[0].options.tenantContext.configVersion).toBe(0);
     });
+
+    test('scopes default-tier tenantRepos validation per tenant so one bad entry fails only its own tenant (#2668)', async () => {
+        const originalReadBootstrap = Service.readKbConfigBootstrap,
+              restoreAiConfig       = snapshotAiConfig(aiConfig, {
+                  tenantRepos: [
+                      {
+                          tenantId     : 'tenant-a',
+                          cloneUrl     : 'https://github.com/neomjs/a.git',
+                          credentialRef: 'env:A'
+                      },
+                      {
+                          tenantId: 'tenant-b',
+                          cloneUrl: 'https://github.com/neomjs/b.git'
+                      }
+                  ]
+              });
+
+        Service.getTenantConfig       = originals.getTenantConfig;
+        Service.readKbConfigBootstrap = () => null;
+
+        try {
+            const configA = await Service.getTenantConfig({tenantId: 'tenant-a'});
+
+            expect(configA.source).toBe('default');
+            expect(configA.tenantRepos).toHaveLength(1);
+            expect(configA.tenantRepos[0]).toMatchObject({
+                tenantId     : 'tenant-a',
+                cloneUrl     : 'https://github.com/neomjs/a.git',
+                credentialRef: 'env:A',
+                repoSlug     : 'github.com/neomjs/a'
+            });
+
+            await expect(Service.getTenantConfig({tenantId: 'tenant-b'})).rejects.toMatchObject({
+                code: 'KB_TENANT_REPO_CREDENTIAL_REF_REQUIRED'
+            });
+
+            const configC = await Service.getTenantConfig({tenantId: 'tenant-c'});
+            expect(configC.source).toBe('default');
+            expect(configC.tenantRepos).toEqual([]);
+
+            // A raw-file push resolves getTenantConfig via resolveTenantParser: the healthy
+            // tenant lands cleanly while the tenant owning the invalid default entry fails.
+            Service.requestContextService = {
+                getAgentIdentityNodeId: () => '@tenant-a',
+                getUserId             : () => 'tenant-a'
+            };
+
+            const summaryA = await Service.ingestSourceFiles({
+                tenantId: 'tenant-a',
+                repoSlug: 'github.com/neomjs/a',
+                files   : [{sourcePath: 'src/ok.js', content: 'export const ok = 1;'}]
+            });
+
+            expect(summaryA.errors).toEqual([]);
+            expect(summaryA.ingested).toBe(1);
+            expect(summaryA.embeddingsGenerated).toBe(1);
+            expect(vectorCalls).toHaveLength(1);
+
+            Service.requestContextService = {
+                getAgentIdentityNodeId: () => '@tenant-b',
+                getUserId             : () => 'tenant-b'
+            };
+
+            const summaryB = await Service.ingestSourceFiles({
+                tenantId: 'tenant-b',
+                repoSlug: 'github.com/neomjs/b',
+                files   : [{sourcePath: 'src/bad.js', content: 'export const bad = 1;'}]
+            });
+
+            expect(summaryB.ingested).toBe(0);
+            expect(summaryB.embeddingsGenerated).toBe(0);
+            expect(summaryB.errors).toHaveLength(1);
+            expect(summaryB.errors[0].code).toBe('KB_TENANT_REPO_CREDENTIAL_REF_REQUIRED');
+            expect(vectorCalls).toHaveLength(1);
+        } finally {
+            Service.readKbConfigBootstrap = originalReadBootstrap;
+            restoreAiConfig();
+        }
+    });
 });
 
 test.describe('IngestionService.persistManifestSnapshot receipt-absence diagnostic', () => {
@@ -2941,6 +3021,41 @@ test.describe('IngestionService.listConfiguredTenantRepos (#12145)', () => {
         });
         expect(JSON.stringify(configDiagnostics)).not.toContain('token-secret');
         expect(JSON.stringify(configDiagnostics)).not.toContain('/srv/private');
+    });
+
+    test('preserves exact graph -> yaml -> aiConfig tenant enumeration order (#2668)', async () => {
+        seedGraphConfig('tenant-z-graph', [{cloneUrl: 'https://github.com/neomjs/g1.git', credentialRef: 'env:G1'}], 2);
+        seedGraphConfig('tenant-m-both',  [{cloneUrl: 'https://github.com/neomjs/g2.git', credentialRef: 'env:G2'}], 3);
+        setBootstrapDocument({
+            tenants: {
+                'tenant-a-yaml': {tenantRepos: [{cloneUrl: 'https://github.com/neomjs/y1.git', credentialRef: 'env:Y1'}]},
+                'tenant-m-both': {tenantRepos: [{cloneUrl: 'https://github.com/neomjs/y2.git', credentialRef: 'env:Y2'}]},
+                'tenant-b-yaml': {tenantRepos: [{cloneUrl: 'https://github.com/neomjs/y3.git', credentialRef: 'env:Y3'}]}
+            }
+        });
+
+        const restoreAiConfig = snapshotAiConfig(aiConfig, {
+            tenantRepos: [
+                {tenantId: 'tenant-a-yaml',    cloneUrl: 'https://github.com/neomjs/d0.git', credentialRef: 'env:D0'},
+                {tenantId: 'tenant-0-default', cloneUrl: 'https://github.com/neomjs/d1.git', credentialRef: 'env:D1'},
+                {tenantId: 'tenant-c-default', cloneUrl: 'https://github.com/neomjs/d2.git', credentialRef: 'env:D2'}
+            ]
+        });
+
+        try {
+            const {tenantRepos} = await Service.listConfiguredTenantRepos();
+
+            expect(tenantRepos.map(({tenantId, configTier, repoSlug}) => ({tenantId, configTier, repoSlug}))).toEqual([
+                {tenantId: 'tenant-z-graph',   configTier: 'graph',    repoSlug: 'github.com/neomjs/g1'},
+                {tenantId: 'tenant-m-both',    configTier: 'graph',    repoSlug: 'github.com/neomjs/g2'},
+                {tenantId: 'tenant-a-yaml',    configTier: 'yaml',     repoSlug: 'github.com/neomjs/y1'},
+                {tenantId: 'tenant-b-yaml',    configTier: 'yaml',     repoSlug: 'github.com/neomjs/y3'},
+                {tenantId: 'tenant-0-default', configTier: 'aiConfig', repoSlug: 'github.com/neomjs/d1'},
+                {tenantId: 'tenant-c-default', configTier: 'aiConfig', repoSlug: 'github.com/neomjs/d2'}
+            ]);
+        } finally {
+            restoreAiConfig();
+        }
     });
 });
 
