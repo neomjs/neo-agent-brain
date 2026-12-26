@@ -80,8 +80,9 @@ test.describe('MailboxService ↔ WakeSubscriptionService ↔ createWakeReceiver
             },
             state,
             // Park every dispatch as deferred so accepted digests remain `pending` in WakeReceiverState.
-            dispatch: async () => ({outcome: 'deferred', outcomeReason: 'interactive-dialog-pending'}),
-            logger  : {error() {}, warn() {}, log() {}}
+            dispatch       : async () => ({outcome: 'deferred', outcomeReason: 'system-events-recycled'}),
+            rotationRetryMs: 60_000,
+            logger         : {error() {}, warn() {}, log() {}}
         });
 
         await new Promise((resolve, reject) => {
