@@ -17,25 +17,20 @@ import {
     recoverSessionSummaryReceipts,
     stageSessionSummaryReceipt
 } from './helpers/sessionSummaryReceiptStore.mjs';
-import crypto       from 'crypto';
-import GraphService from './GraphService.mjs';
-import {
-    CORPUS_GRAPH_ORIGIN,
-    CORPUS_PROJECTION_ORIGIN
-} from '../graph/corpusProjectionContract.mjs';
+import crypto                                                from 'crypto';
+import GraphService                                          from './GraphService.mjs';
+import {CORPUS_GRAPH_ORIGIN, CORPUS_PROJECTION_ORIGIN}       from '../graph/corpusProjectionContract.mjs';
 import {capSessionsForSweep}                                 from './capSessionsForSweep.mjs';
 import {TRUST_TIERS, TRUST_TIER_ORDER}                       from '../../graph/trustTiers.mjs';
 import {lookupIdentityTrustTier, readGraphIdentityTrustById} from '../../graph/agentIdentityTrust.mjs';
 
-import StorageRouter from './managers/StorageRouter.mjs';
-import Json          from 'neo.mjs/src/util/Json.mjs';
-import fs            from 'fs';
-import path          from 'path';
-import os            from 'os';
-import logger        from '../../mcp/server/memory-core/logger.mjs';
-import {
-    activeWakeSubscriptionStatusSql
-} from './wakeSubscriptionStatusPolicy.mjs';
+import StorageRouter                     from './managers/StorageRouter.mjs';
+import Json                              from 'neo.mjs/src/util/Json.mjs';
+import fs                                from 'fs';
+import path                              from 'path';
+import os                                from 'os';
+import logger                            from '../../mcp/server/memory-core/logger.mjs';
+import {activeWakeSubscriptionStatusSql} from './wakeSubscriptionStatusPolicy.mjs';
 import RequestContextService, {
     SHARED_USER_ID,
     normalizeUserId,
@@ -45,12 +40,77 @@ import MemoryCoreRecorderService from './MemoryCoreRecorderService.mjs';
 
 const CHROMA_SESSION_READ_TIMEOUT_MS = 10000;
 
-const NEO_REPO_ALIASES = new Set([
-    CORPUS_PROJECTION_ORIGIN,
-    'neo.mjs',
-    CORPUS_GRAPH_ORIGIN,
-    'neomjs/neo.mjs'
-]);
+const NEO_REPO_ALIASES = new Set([CORPUS_PROJECTION_ORIGIN, 'neo.mjs', CORPUS_GRAPH_ORIGIN, 'neomjs/neo.mjs']);
+
+/**
+ * @summary Returns the active SQLite handle backing `GraphService`, or `null` when unavailable.
+ * @returns {Object|null}
+ */
+function getGraphDb() {
+    return GraphService.db?.storage?.db || null;
+}
+
+/**
+ * @summary Runs a synchronous SQLite callback against the active graph DB with uniform missing/error handling.
+ * @param {String} errorLabel Prefix for `[SessionService]` warning logs on error.
+ * @param {*} fallback Return value on SQLite error (and when DB is absent unless `missingFallback` overrides).
+ * @param {Function} fn Callback receiving the live SQLite handle.
+ * @param {Object} [options]
+ * @param {*} [options.missingFallback=fallback] Return value when the graph DB is absent.
+ * @param {String} [options.missingMessage] Optional warning message logged when the graph DB is absent.
+ * @returns {*}
+ */
+function withGraphDb(errorLabel, fallback, fn, {missingFallback = fallback, missingMessage} = {}) {
+    const db = getGraphDb();
+
+    if (!db) {
+        if (missingMessage) logger.warn(`[SessionService] ${missingMessage}`);
+        return missingFallback;
+    }
+
+    try {
+        return fn(db);
+    } catch (error) {
+        logger.warn(`[SessionService] ${errorLabel}: ${error.message}`);
+        return fallback;
+    }
+}
+
+/**
+ * @summary Extracts bounded tool identifiers from a serialized `toolsUsed` turn metadata value.
+ * @param {String} rawTools
+ * @param {Set<String>} targetSet
+ */
+function recordToolsUsed(rawTools, targetSet) {
+    const add    = value => targetSet.add(String(value).substring(0, 50)),
+          toolId = entry => entry.name || entry.toolAction || entry.toolSummary || 'unknown_tool';
+
+    try {
+        const parsed = JSON.parse(rawTools);
+
+        if (!Array.isArray(parsed)) {
+            add(parsed);
+            return;
+        }
+
+        for (const item of parsed) {
+            if (!item) continue;
+
+            if (typeof item !== 'string') {
+                add(toolId(item));
+                continue;
+            }
+
+            try {
+                add(toolId(JSON.parse(item)));
+            } catch {
+                add(item);
+            }
+        }
+    } catch {
+        add(rawTools);
+    }
+}
 
 /**
  * @summary Normalizes an `owner/repo` or short repository alias to a canonical repository token.
@@ -93,51 +153,37 @@ export function extractSessionDiscussedIssueIds(...texts) {
           toPositiveInt  = raw => {
               const n = Number(raw);
               return Number.isSafeInteger(n) && n > 0 ? n : null;
+          },
+          recordRepo     = rawRepo => {
+              const repo = normalizeRepoToken(rawRepo);
+              if (repo) sessionRepos.add(repo);
+              return repo;
+          },
+          recordIssueRef = (rawRepo, rawNum) => {
+              const repo = recordRepo(rawRepo),
+                    num  = toPositiveInt(rawNum);
+              if (repo === CORPUS_PROJECTION_ORIGIN && num !== null) linkedIssues.add(`issue-${num}`);
+              return ' ';
           };
 
     for (const rawText of texts) {
         if (typeof rawText !== 'string' || !rawText) continue;
 
-        for (const match of rawText.matchAll(urlRepoRegex)) {
-            const repo = normalizeRepoToken(match[1]);
-            if (repo) sessionRepos.add(repo);
-        }
+        for (const match of rawText.matchAll(urlRepoRegex))  recordRepo(match[1]);
+        for (const match of rawText.matchAll(pathRepoRegex)) recordRepo(`neomjs/${match[1]}`);
 
-        for (const match of rawText.matchAll(pathRepoRegex)) {
-            const repo = normalizeRepoToken(`neomjs/${match[1]}`);
-            if (repo) sessionRepos.add(repo);
-        }
-
-        let masked = rawText.replace(urlIssueRegex, (_, rawRepo, rawNum) => {
-            const repo = normalizeRepoToken(rawRepo),
-                  num  = toPositiveInt(rawNum);
-            if (repo) sessionRepos.add(repo);
-            if (repo === CORPUS_PROJECTION_ORIGIN && num !== null) {
-                linkedIssues.add(`issue-${num}`);
-            }
-            return ' ';
-        });
-
-        masked = masked.replace(qualifiedRegex, (_, fullRepo, neoSlug, shortLabel, rawNum) => {
-            const repo = normalizeRepoToken(fullRepo || neoSlug || shortLabel),
-                  num  = toPositiveInt(rawNum);
-            if (repo) sessionRepos.add(repo);
-            if (repo === CORPUS_PROJECTION_ORIGIN && num !== null) {
-                linkedIssues.add(`issue-${num}`);
-            }
-            return ' ';
-        });
-
-        residualTexts.push(masked);
+        residualTexts.push(
+            rawText
+                .replace(urlIssueRegex,  (_, rawRepo, rawNum) => recordIssueRef(rawRepo, rawNum))
+                .replace(qualifiedRegex, (_, fullRepo, neoSlug, shortLabel, rawNum) => recordIssueRef(fullRepo || neoSlug || shortLabel, rawNum))
+        );
     }
 
     if (sessionRepos.size === 1 && sessionRepos.has(CORPUS_PROJECTION_ORIGIN)) {
         for (const masked of residualTexts) {
             for (const match of masked.matchAll(bareIssueRegex)) {
                 const num = toPositiveInt(match[1]);
-                if (num !== null) {
-                    linkedIssues.add(`issue-${num}`);
-                }
+                if (num !== null) linkedIssues.add(`issue-${num}`);
             }
         }
     }
@@ -226,30 +272,20 @@ class SessionService extends Base {
      * @param {Map<String, String>} [identityTiers] Pre-read graph trust map (defaults to live GraphService SQLite).
      * @returns {{sourceAgentIdentities: String[], sourceTrustTier: String, unclassifiedSourceCount: Number}}
      */
-    static resolveSummarySourceProvenance(metadatas = [], identityTiers = readGraphIdentityTrustById(GraphService.db?.storage?.db)) {
-        const sourceAgentIdentities = new Set();
-        let   sourceTrustTier       = null,
-            unclassifiedSourceCount = 0;
+    static resolveSummarySourceProvenance(metadatas = [], identityTiers = readGraphIdentityTrustById(getGraphDb())) {
+        const sourceAgentIdentities = new Set(),
+              unclassifiedRank      = this.trustTierRanks.get(TRUST_TIERS.UNCLASSIFIED),
+              rankOf                = tier => this.trustTierRanks.get(tier) ?? unclassifiedRank;
+        let   sourceTrustTier         = null,
+              unclassifiedSourceCount = 0;
 
         for (const metadata of metadatas || []) {
-            const
-                agentIdentity = typeof metadata?.agentIdentity === 'string' && metadata.agentIdentity ? metadata.agentIdentity : null,
-                trustTier     = lookupIdentityTrustTier(identityTiers, agentIdentity);
+            const agentIdentity = typeof metadata?.agentIdentity === 'string' && metadata.agentIdentity ? metadata.agentIdentity : null,
+                  trustTier     = lookupIdentityTrustTier(identityTiers, agentIdentity);
 
-            if (agentIdentity) {
-                sourceAgentIdentities.add(agentIdentity);
-            }
-
-            if (trustTier === TRUST_TIERS.UNCLASSIFIED) {
-                unclassifiedSourceCount++;
-            }
-
-            const highestRank = this.trustTierRanks.get(trustTier) ?? this.trustTierRanks.get(TRUST_TIERS.UNCLASSIFIED),
-                  currentRank = this.trustTierRanks.get(sourceTrustTier) ?? this.trustTierRanks.get(TRUST_TIERS.UNCLASSIFIED);
-
-            if (sourceTrustTier === null || highestRank > currentRank) {
-                sourceTrustTier = trustTier;
-            }
+            if (agentIdentity) sourceAgentIdentities.add(agentIdentity);
+            if (trustTier === TRUST_TIERS.UNCLASSIFIED) unclassifiedSourceCount++;
+            if (sourceTrustTier === null || rankOf(trustTier) > rankOf(sourceTrustTier)) sourceTrustTier = trustTier;
         }
 
         return {
@@ -347,16 +383,15 @@ class SessionService extends Base {
      * @returns {Set<String>} Session ids considered active outside the current process.
      */
     getExternallyActiveSessionIds({now = Date.now()} = {}) {
-        const sqlite = GraphService.db?.storage?.db;
-        if (!sqlite) return new Set();
+        if (!getGraphDb()) return new Set();
 
         const nowMs = typeof now === 'number' ? now : new Date(now).getTime();
         if (!Number.isFinite(nowMs)) return new Set();
 
-        const thresholdMs = aiConfig.orchestrator.swarmHeartbeat.idleThresholdMs;
-        const cutoffMs    = nowMs - thresholdMs;
+        const cutoffMs = nowMs - aiConfig.orchestrator.swarmHeartbeat.idleThresholdMs;
 
-        try {
+        return withGraphDb('Failed to resolve externally active sessions', new Set(), sqlite => {
+
             // The subscribed identities are a handful of rows, so they are materialized once and the
             // memories are matched against them. A correlated EXISTS here re-scanned every node for
             // every memory row: minutes of synchronous CPU per drift sweep on a 230k-node graph.
@@ -389,18 +424,11 @@ class SessionService extends Base {
 
             for (const row of rows) {
                 const timestampMs = this.resolveGraphTimestampMs(row.timestampField, row.nameField);
-                if (timestampMs === null) continue;
-
-                if (timestampMs >= cutoffMs) {
-                    activeSessionIds.add(row.sessionId);
-                }
+                if (timestampMs !== null && timestampMs >= cutoffMs) activeSessionIds.add(row.sessionId);
             }
 
             return activeSessionIds;
-        } catch (error) {
-            logger.warn(`[SessionService] Failed to resolve externally active sessions: ${error.message}`);
-            return new Set();
-        }
+        });
     }
 
     /**
@@ -410,25 +438,15 @@ class SessionService extends Base {
      * @returns {Number|null}
      */
     resolveGraphTimestampMs(timestampField, nameField) {
-        let value = timestampField;
+        const value = !timestampField && typeof nameField === 'string'
+            ? (nameField.match(/^Memory:\s+(.+)$/)?.[1] || null)
+            : timestampField;
 
-        if (!value && typeof nameField === 'string') {
-            value = nameField.match(/^Memory:\s+(.+)$/)?.[1] || null;
-        }
+        if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+        if (typeof value !== 'string' || value.trim() === '') return null;
 
-        if (typeof value === 'number') {
-            return Number.isFinite(value) ? value : null;
-        }
-
-        if (typeof value === 'string' && value.trim() !== '') {
-            const numeric = Number(value);
-            if (Number.isFinite(numeric)) return numeric;
-
-            const parsed = Date.parse(value);
-            return Number.isFinite(parsed) ? parsed : null;
-        }
-
-        return null;
+        const parsed = Number.isFinite(Number(value)) ? Number(value) : Date.parse(value);
+        return Number.isFinite(parsed) ? parsed : null;
     }
 
     /**
@@ -464,126 +482,74 @@ class SessionService extends Base {
      * @returns {Promise<String[]>} List of Session IDs requiring summarization.
      */
     async findSessionsToSummarize({now = Date.now()} = {}) {
-        // 1. Get metadata for memories — all-time scope. (The prior 30-day window was an obsolete
-        // boot/healthcheck-timeout safeguard from when MC summarized on server boot.)
-        const limit         = aiConfig.summarizationBatchLimit;
-        const maxIterations = 1000; // Safety break: max 2M records (2000 * 1000)
+        // 1. Get metadata for memories and summaries — all-time scope. (The prior 30-day window
+        // was an obsolete boot/healthcheck-timeout safeguard from when MC summarized on server boot.)
+        const limit                   = aiConfig.summarizationBatchLimit,
+              maxIterations           = 1000, // Safety break: max 2M records (2000 * 1000)
+              scanCollectionMetadatas = async (collection, label, onMetadata) => {
+                  let offset = 0, iterations = 0, count = 0;
 
-        let offset              = 0;
-        let hasMore             = true;
-        let iterations          = 0;
-        let memoryMetadataCount = 0;
+                  while (true) {
+                      if (iterations++ > maxIterations) {
+                          logger.warn(`[SessionService] Scanned ${iterations * limit} ${label} records. Stopping safety break.`);
+                          break;
+                      }
 
-        // Build query options dynamically to avoid passing `where: undefined`
-        const baseQueryOptions = {
-            include: ['metadatas'],
-            limit
-        };
+                      // Omit `where` dynamically to avoid passing `where: undefined`
+                      const batch = await collection.get({include: ['metadatas'], limit, offset});
+                      if (batch.ids.length === 0) break;
 
-        const
-            memoryQueryOptions = { ...baseQueryOptions },
-            sessions           = new Map(); // sessionId => {count, lastActivity}
+                      count += batch.metadatas.length;
+                      batch.metadatas.forEach(onMetadata);
+                      offset += limit;
 
-        while (hasMore) {
-            if (iterations++ > maxIterations) {
-                logger.warn(`[SessionService] Scanned ${iterations * limit} memory records. Stopping safety break.`);
-                break;
-            }
+                      if (batch.ids.length < limit) break;
+                  }
 
-            memoryQueryOptions.offset = offset;
-            const batch = await this.memoryCollection.get(memoryQueryOptions);
+                  return count;
+              };
 
-            if (batch.ids.length === 0) {
-                hasMore = false;
-            } else {
-                memoryMetadataCount += batch.metadatas.length;
+        const sessions            = new Map(), // sessionId => {count, lastActivity}
+              memoryMetadataCount = await scanCollectionMetadatas(this.memoryCollection, 'memory', metadata => {
+                  const {sessionId} = metadata;
+                  if (!sessionId) return;
 
-                batch.metadatas.forEach(metadata => {
-                    const {sessionId} = metadata;
+                  let sessionData = sessions.get(sessionId);
+                  if (!sessionData) {
+                      sessionData = {count: 0, lastActivity: 0};
+                      sessions.set(sessionId, sessionData);
+                  }
+                  sessionData.count++;
 
-                    if (!sessionId) return;
-
-                    let sessionData = sessions.get(sessionId);
-
-                    if (!sessionData) {
-                        sessionData = {count: 0, lastActivity: 0};
-                        sessions.set(sessionId, sessionData)
-                    }
-
-                    sessionData.count++;
-
-                    // Normalize to epoch-ms (numeric, numeric-string, ISO, and the legacy
-                    // `Memory: <iso>` name formats are all in play) so lastActivity is a reliable
-                    // clock for the churn-gate below — mirrors getExternallyActiveSessionIds.
-                    const tsMs = this.resolveGraphTimestampMs(metadata.timestamp, metadata.name);
-
-                    if (tsMs !== null && tsMs > sessionData.lastActivity) {
-                        sessionData.lastActivity = tsMs
-                    }
-                });
-
-                offset += limit;
-
-                if (batch.ids.length < limit) {
-                    hasMore = false;
-                }
-            }
-        }
+                  // Normalize to epoch-ms (numeric, numeric-string, ISO, and the legacy
+                  // `Memory: <iso>` name formats are all in play) so lastActivity is a reliable
+                  // clock for the churn-gate below — mirrors getExternallyActiveSessionIds.
+                  const tsMs = this.resolveGraphTimestampMs(metadata.timestamp, metadata.name);
+                  if (tsMs !== null && tsMs > sessionData.lastActivity) sessionData.lastActivity = tsMs;
+              });
 
         if (memoryMetadataCount === 0) return [];
 
-        // 3. Fetch existing summaries
-        // Matches the all-time scope of the memory fetch.
-        offset = 0;
-        hasMore = true;
-        iterations = 0;
-
-        const
-            summaryQueryOptions = { ...baseQueryOptions },
-            summaryMap          = new Map(); // sessionId => memoryCount
-
-        while (hasMore) {
-            if (iterations++ > maxIterations) {
-                logger.warn(`[SessionService] Scanned ${iterations * limit} summary records. Stopping safety break.`);
-                break;
-            }
-
-            summaryQueryOptions.offset = offset;
-            const batch = await this.sessionsCollection.get(summaryQueryOptions);
-
-            if (batch.ids.length === 0) {
-                hasMore = false;
-            } else {
-                batch.metadatas.forEach(metadata => {
-                    if (metadata.sessionId) {
-                        summaryMap.set(metadata.sessionId, metadata.memoryCount || 0)
-                    }
-                });
-
-                offset += limit;
-
-                if (batch.ids.length < limit) {
-                    hasMore = false;
-                }
-            }
-        }
+        // 3. Fetch existing summaries (matches the all-time scope of the memory fetch)
+        const summaryMap = new Map(); // sessionId => memoryCount
+        await scanCollectionMetadatas(this.sessionsCollection, 'summary', metadata => {
+            if (metadata.sessionId) summaryMap.set(metadata.sessionId, metadata.memoryCount || 0);
+        });
 
         // 4. Determine candidates
         const nowMs = typeof now === 'number' ? now : new Date(now).getTime();
         // Re-summary churn-gate threshold. Reuses the swarm idle definition — one idle
         // concept, no new config leaf. A session whose newest memory is within this window
         // is still actively receiving turns, so summarizing it now is stale-on-write and re-churns.
-        const churnCooldownMs            = aiConfig.orchestrator.swarmHeartbeat.idleThresholdMs;
-        const externallyActiveSessionIds = this.getExternallyActiveSessionIds({now: nowMs});
-        const sessionsToUpdate           = [];
+        const churnCooldownMs            = aiConfig.orchestrator.swarmHeartbeat.idleThresholdMs,
+              externallyActiveSessionIds = this.getExternallyActiveSessionIds({now: nowMs}),
+              sessionsToUpdate           = [];
 
         sessions.forEach((sessionData, sessionId) => {
             const summaryCount = summaryMap.get(sessionId);
 
             // Skip the in-process current session (it summarizes on its own sunset).
-            if (sessionId === this.currentSessionId) {
-                return;
-            }
+            if (sessionId === this.currentSessionId) return;
 
             // PRIMARY churn-gate: an actively-growing session trips the Case-B count mismatch
             // below on EVERY sweep (measured: 7 sessions re-summarized 16-22×/day while holding the
@@ -602,9 +568,7 @@ class SessionService extends Base {
             //     stays 0 (falsy) and bypasses this gate — fail-open, since a session we cannot time
             //     is better summarized than stranded.
             const idleMs = nowMs - sessionData.lastActivity;
-            if (sessionData.lastActivity && idleMs >= 0 && idleMs < churnCooldownMs) {
-                return;
-            }
+            if (sessionData.lastActivity && idleMs >= 0 && idleMs < churnCooldownMs) return;
 
             // Secondary cross-harness skip — now largely subsumed by the idle-gate above; retained as
             // defense-in-depth pending the follow-up cleanup (idle-gate ⊇ this for fresh rows).
@@ -613,16 +577,13 @@ class SessionService extends Base {
                 return;
             }
 
-            // Case A: Completely Missing Summary (within the scoped window)
-            if (summaryCount === undefined) {
-                sessionsToUpdate.push({ sessionId, lastActivity: sessionData.lastActivity });
-            }
-            // Case B: Partial / Outdated Summary
-            // If the memory count differs (new memories added OR deleted), we update.
+            // Case A (missing summary) or Case B (count mismatch — new memories added OR deleted).
             // This self-corrects: once updated, the counts match, and it won't run again.
-            else if (sessionData.count !== summaryCount) {
-                logger.info(`[SessionService] Updating active session ${sessionId} (DB: ${sessionData.count} !== Summary: ${summaryCount})`);
-                sessionsToUpdate.push({ sessionId, lastActivity: sessionData.lastActivity });
+            if (summaryCount === undefined || sessionData.count !== summaryCount) {
+                if (summaryCount !== undefined) {
+                    logger.info(`[SessionService] Updating active session ${sessionId} (DB: ${sessionData.count} !== Summary: ${summaryCount})`);
+                }
+                sessionsToUpdate.push({sessionId, lastActivity: sessionData.lastActivity});
             }
         });
 
@@ -649,9 +610,9 @@ class SessionService extends Base {
         // to the first page). Real Chroma respects offset, so this gathers the full set; dedup-by-id +
         // stop-when-a-page-adds-nothing-new is a defensive guard that safely terminates even if a backing
         // collection (e.g. an offset-blind mock) repeats a page, instead of looping forever.
-        const memories   = {ids: [], documents: [], metadatas: []};
-        const pageLimit  = aiConfig.summarizationBatchLimit;
-        const seenIds    = new Set();
+        let   memories   = {ids: [], documents: [], metadatas: []};
+        const pageLimit  = aiConfig.summarizationBatchLimit,
+              seenIds    = new Set();
         let   pageOffset = 0;
 
         while (true) {
@@ -687,71 +648,38 @@ class SessionService extends Base {
 
         if (memories.ids.length === 0) return null;
 
-        const canonicalMemories = canonicalizeSessionTurnInput(memories);
-
-        memories.ids       = canonicalMemories.ids;
-        memories.documents = canonicalMemories.documents;
-        memories.metadatas = canonicalMemories.metadatas;
+        memories = canonicalizeSessionTurnInput(memories);
 
         // Natively bypass arbitrary Context Windows or chunking loops.
         // We enforce strict Lossless extraction for local performance consistency.
         // NOTE: Large sessions natively require the backing daemon (MLX/OpenAiCompatible) to have
         // sufficient `n_ctx` capabilities (128k+).
-        const aggregatedContent  = memories.documents.join('\n\n---\n\n');
-        const dreamInputRevision = computeSessionTurnInputRevision(memories);
+        const aggregatedContent  = memories.documents.join('\n\n---\n\n'),
+              dreamInputRevision = computeSessionTurnInputRevision(memories);
 
-        let   lastActivity    = Date.now();
-        let   firstActivity   = lastActivity;
-        const extractedAgents = new Set();
-        const extractedModels = new Set();
-        let   totalToolCalls  = 0;
-        const allToolsUsed    = new Set();
+        let   lastActivity    = Date.now(),
+              firstActivity   = lastActivity,
+              totalToolCalls  = 0;
+        const extractedAgents = new Set(),
+              extractedModels = new Set(),
+              allToolsUsed    = new Set(),
+              timestamps      = (memories.metadatas || []).map(m => m.timestamp).filter(Boolean);
 
-        if (memories.metadatas && memories.metadatas.length > 0) {
-            const timestamps = memories.metadatas.map(m => m.timestamp).filter(Boolean);
-            if (timestamps.length > 0) {
-                firstActivity = Math.min(...timestamps);
-                lastActivity = Math.max(...timestamps);
-            }
-            memories.metadatas.forEach(m => {
-                if (m.agent) extractedAgents.add(m.agent);
-                if (m.model) extractedModels.add(m.model);
-                if (m.amountToolCalls) {
-                    const parsed = parseInt(m.amountToolCalls, 10);
-                    if (!isNaN(parsed)) totalToolCalls += parsed;
-                }
-                if (m.toolsUsed) {
-                    try {
-                        const parsedTools = JSON.parse(m.toolsUsed);
-                        if (Array.isArray(parsedTools)) {
-                            parsedTools.forEach(t => {
-                                if (t) {
-                                    if (typeof t === 'string') {
-                                        try {
-                                            const inner      = JSON.parse(t);
-                                            const identifier = inner.name || inner.toolAction || inner.toolSummary || 'unknown_tool';
-                                            allToolsUsed.add(String(identifier).substring(0, 50));
-                                        } catch (e) {
-                                            allToolsUsed.add(t.substring(0, 50));
-                                        }
-                                    } else {
-                                        const identifier = t.name || t.toolAction || t.toolSummary || 'unknown_tool';
-                                        allToolsUsed.add(String(identifier).substring(0, 50));
-                                    }
-                                }
-                            });
-                        } else {
-                            allToolsUsed.add(String(parsedTools).substring(0, 50));
-                        }
-                    } catch (e) {
-                        allToolsUsed.add(String(m.toolsUsed).substring(0, 50));
-                    }
-                }
-            });
+        if (timestamps.length > 0) {
+            firstActivity = Math.min(...timestamps);
+            lastActivity  = Math.max(...timestamps);
         }
 
-        const participatingAgents = Array.from(extractedAgents);
-        const models              = Array.from(extractedModels);
+        for (const m of memories.metadatas || []) {
+            if (m.agent) extractedAgents.add(m.agent);
+            if (m.model) extractedModels.add(m.model);
+            const parsedCalls = m.amountToolCalls ? parseInt(m.amountToolCalls, 10) : NaN;
+            if (!isNaN(parsedCalls)) totalToolCalls += parsedCalls;
+            if (m.toolsUsed) recordToolsUsed(m.toolsUsed, allToolsUsed);
+        }
+
+        const participatingAgents = Array.from(extractedAgents),
+              models              = Array.from(extractedModels);
 
         const buildSummaryPrompt = sessionContent => `
 Analyze the following development session and provide a structured summary in JSON format. The JSON object should have the following properties:
@@ -787,16 +715,12 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
             aiConfig.modelProvider === 'openAiCompatible' ? aiConfig.openAiCompatible.model :
             aiConfig.modelProvider === 'ollama'           ? aiConfig.ollama.model :
             aiConfig.modelName;
-        const consumerContextTokens = aiConfig.localModels.chat.contextLimitTokens;
-        const consumerSafeTokens    = aiConfig.localModels.chat.safeProcessingLimitTokens;
-        const summaryTimeoutMs      = aiConfig.sessionSummaryTimeoutMs;
 
         // Per-task no-think + grammar-constrained structured output for the summary.
         // `summaryReasoningEffort` (default 'none') disables the gemma MoE's hidden thinking pass
         // (~2× faster, no measured quality loss). `summarySchema` enforces valid, fence-free JSON via
         // the provider's json_schema path. Passing `undefined` effort omits the param (model default).
-        const summaryReasoningEffort = aiConfig.localModels.chat.summaryReasoningEffort;
-        const summarySchema          = {
+        const summarySchema = {
             type      : 'object',
             properties: {
                 summary     : {type: 'string'},
@@ -817,21 +741,24 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
         // in-size-band but slow local synthesis grinds to the provider socket cap — the ~30-min stall
         // that strands SummarizationJobs leases past expiry. On timeout the guardrail emits a `timeout`
         // friction symptom, which the degraded fallback below treats like an oversize skip.
-        const runGuardrailed = (prompt, note) => invokeWithGuardrail({
-            invocationFn             : () => withTimeout(
-                this.model.generateContent(prompt, {timeoutMs: summaryTimeoutMs, operationLabel: 'session summarization', operationStage: 'mc-session-summary', priority: 'batch', reasoning_effort: summaryReasoningEffort || undefined, responseSchema: summarySchema, responseSchemaName: 'sessionSummary'}),
-                summaryTimeoutMs,
-                'session summarization'
-            ),
-            inputPayload             : prompt,
-            model                    : consumerModel,
-            assetRef                 : sessionId,
-            consumer                 : 'SessionService.summarizeSession',
-            contextLimitTokens       : consumerContextTokens,
-            safeProcessingLimitTokens: consumerSafeTokens,
-            serviceDomain            : 'memory-core',
-            note
-        });
+        const runGuardrailed = (prompt, note) => {
+            const summaryTimeoutMs = aiConfig.sessionSummaryTimeoutMs;
+            return invokeWithGuardrail({
+                invocationFn             : () => withTimeout(
+                    this.model.generateContent(prompt, {timeoutMs: summaryTimeoutMs, operationLabel: 'session summarization', operationStage: 'mc-session-summary', priority: 'batch', reasoning_effort: aiConfig.localModels.chat.summaryReasoningEffort || undefined, responseSchema: summarySchema, responseSchemaName: 'sessionSummary'}),
+                    summaryTimeoutMs,
+                    'session summarization'
+                ),
+                inputPayload             : prompt,
+                model                    : consumerModel,
+                assetRef                 : sessionId,
+                consumer                 : 'SessionService.summarizeSession',
+                contextLimitTokens       : aiConfig.localModels.chat.contextLimitTokens,
+                safeProcessingLimitTokens: aiConfig.localModels.chat.safeProcessingLimitTokens,
+                serviceDomain            : 'memory-core',
+                note
+            });
+        };
 
         // Raw turns are the preferred, full-fidelity input.
         let summarySourceTier = 'raw',
@@ -893,14 +820,14 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
             return null;
         }
 
-        const { summary, title, category, quality, productivity, impact, complexity, technologies } = summaryData;
+        const {summary, title, category, quality, productivity, impact, complexity, technologies} = summaryData;
 
-        const summaryId = `summary_${sessionId}`;
-        const timestamp = new Date(lastActivity).toISOString();
+        const summaryId = `summary_${sessionId}`,
+              timestamp = new Date(lastActivity).toISOString();
 
         // Multi-tenant isolation tag: graph-trusted non-external sessions use `shared`;
         // private sessions keep the active request userId or unanimous background source tenant.
-        const identityTiers    = readGraphIdentityTrustById(GraphService.db?.storage?.db),
+        const identityTiers    = readGraphIdentityTrustById(getGraphDb()),
               sourceProvenance = this.constructor.resolveSummarySourceProvenance(memories.metadatas, identityTiers),
               userId           = resolveSummaryVisibilityUserId({
                   userId               : RequestContextService.getUserId(),
@@ -908,31 +835,32 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
                   sourceAgentIdentities: sourceProvenance.sourceAgentIdentities,
                   trustedIdentities    : identityTiers,
                   sourceUserIds        : memories.metadatas?.map(m => m?.userId)
-              });
+              }),
+              provenanceProps  = {
+                  sessionId,
+                  sourceTrustTier : sourceProvenance.sourceTrustTier,
+                  provenancePolicy: 'most-restrictive-source',
+                  sourceTier      : summarySourceTier,
+                  degraded        : summaryDegraded,
+                  rawCanonical    : true,
+                  ...(userId ? {userId} : {})
+              },
+              summaryMetadata  = {
+                  ...provenanceProps,
+                  timestamp  : lastActivity,
+                  memoryCount: memories.ids.length,
+                  dreamInputRevision,
+                  title, category, quality, productivity, impact, complexity,
+                  technologies           : (technologies || []).join(','),
+                  participatingAgents    : participatingAgents.join(','),
+                  models                 : models.join(','),
+                  totalToolCalls,
+                  toolsUsed              : Array.from(allToolsUsed).join(','),
+                  sourceAgentIdentities  : sourceProvenance.sourceAgentIdentities.join(','),
+                  unclassifiedSourceCount: sourceProvenance.unclassifiedSourceCount
+              };
 
-        const summaryMetadata = {
-            sessionId, timestamp: lastActivity, memoryCount: memories.ids.length, dreamInputRevision,
-            title, category, quality, productivity, impact, complexity,
-            technologies           : (technologies || []).join(','),
-            participatingAgents    : participatingAgents.join(','),
-            models                 : models.join(','),
-            totalToolCalls,
-            toolsUsed              : Array.from(allToolsUsed).join(','),
-            sourceAgentIdentities  : sourceProvenance.sourceAgentIdentities.join(','),
-            sourceTrustTier        : sourceProvenance.sourceTrustTier,
-            unclassifiedSourceCount: sourceProvenance.unclassifiedSourceCount,
-            provenancePolicy       : 'most-restrictive-source',
-            sourceTier             : summarySourceTier,
-            degraded               : summaryDegraded,
-            rawCanonical           : true
-        };
-        if (userId) summaryMetadata.userId = userId;
-
-        await this.sessionsCollection.upsert({
-            ids      : [summaryId],
-            documents: [summary],
-            metadatas: [summaryMetadata]
-        });
+        await this.sessionsCollection.upsert({ids: [summaryId], documents: [summary], metadatas: [summaryMetadata]});
 
         // Atomic-write Prevent floor: the upsert relies on Chroma auto-embed (no explicit vector), so confirm
         // a vector actually persisted. A metadata-only summary is logged loud for the recovery actuator; the
@@ -947,25 +875,16 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
             description     : `${category} session by ${participatingAgents.join(', ')}`,
             semanticVectorId: summaryId,
             properties      : {
-                sessionId,
-                sourceAgentIdentities: sourceProvenance.sourceAgentIdentities,
-                sourceTrustTier      : sourceProvenance.sourceTrustTier,
-                provenancePolicy     : 'most-restrictive-source',
-                sourceTier           : summarySourceTier,
-                degraded             : summaryDegraded,
-                rawCanonical         : true,
-                ...(userId ? {userId} : {})
+                ...provenanceProps,
+                sourceAgentIdentities: sourceProvenance.sourceAgentIdentities
             }
         });
 
         // Tie the summary strategically to the current focal point
         GraphService.linkNodes('frontier', summaryId, 'SESSION_COMPLETED', 1.0);
 
-        const graphAgentIdentities = sourceProvenance.sourceAgentIdentities.filter(
-            agentIdentity => lookupIdentityTrustTier(identityTiers, agentIdentity) !== TRUST_TIERS.UNCLASSIFIED
-        );
-
-        for (const agentIdentity of graphAgentIdentities) {
+        for (const agentIdentity of sourceProvenance.sourceAgentIdentities) {
+            if (lookupIdentityTrustTier(identityTiers, agentIdentity) === TRUST_TIERS.UNCLASSIFIED) continue;
             GraphService.linkNodes(summaryId, agentIdentity, 'AUTHORED_BY', 1.0, {
                 timestamp,
                 userId          : normalizeUserId(agentIdentity),
@@ -975,12 +894,10 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
         }
 
         // --- 2. Semantic Extraction (Repository-Qualified Linkage) ---
-        const linkedIssues = extractSessionDiscussedIssueIds(summary, aggregatedContent);
-
-        linkedIssues.forEach(issueId => {
+        for (const issueId of extractSessionDiscussedIssueIds(summary, aggregatedContent)) {
             // Tie the summary session logically to the issues being discussed
             GraphService.linkNodes(summaryId, issueId, 'DISCUSSED_IN', 0.8);
-        });
+        }
 
         // 3. Antigravity Artifact Ingestion (Passive Scan)
         // Add a 12-hour buffer window for offline drafting match
@@ -989,14 +906,9 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
         // Durable receipt boundary: this is deliberately the final side effect before return.
         // If SQLite staging fails, summarizeSession throws and the caller cannot count/complete the
         // result. Once staged, recovery can reconstruct this exact Chroma row without the model.
-        this.stageSessionSummaryReceipt({
-            sessionId,
-            summaryId,
-            document: summary,
-            metadata: summaryMetadata
-        });
+        this.stageSessionSummaryReceipt({sessionId, summaryId, document: summary, metadata: summaryMetadata});
 
-        return { sessionId, summaryId, title, memoryCount: memories.ids.length };
+        return {sessionId, summaryId, title, memoryCount: memories.ids.length};
     }
 
     /**
@@ -1011,8 +923,8 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      * @returns {Map<String,String>} memory id → miniSummary (only turns that have one; empty when none / graph unavailable).
      */
     getSessionMiniSummaries(sessionId) {
-        const map    = new Map();
-        const sqlite = GraphService.db?.storage?.db;
+        const map    = new Map(),
+              sqlite = getGraphDb();
         if (!sqlite) return map;
 
         const rows = sqlite.prepare(`
@@ -1042,65 +954,58 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      */
     async ingestAntigravityArtifacts(sessionId, summaryId, minTimeMs, maxTimeMs) {
         try {
-            const homeDir  = os.homedir();
-            const brainDir = path.join(homeDir, '.gemini', 'antigravity', 'brain');
-
+            const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
             if (!fs.existsSync(brainDir)) return;
 
-            const conversations = fs.readdirSync(brainDir);
-            for (const convId of conversations) {
+            for (const convId of fs.readdirSync(brainDir)) {
                 const planPath = path.join(brainDir, convId, 'implementation_plan.md');
-                if (fs.existsSync(planPath)) {
-                    const stats = fs.statSync(planPath);
-                    // Match artifact to session timeframe
-                    if (stats.mtimeMs >= minTimeMs && stats.mtimeMs <= maxTimeMs) {
-                        const content    = fs.readFileSync(planPath, 'utf8');
-                        const artifactId = `plan_${convId}`;
+                if (!fs.existsSync(planPath)) continue;
 
-                        logger.info(`[SessionService] Ingesting Antigravity artifact: ${planPath}`);
+                const stats = fs.statSync(planPath);
+                // Match artifact to session timeframe
+                if (!(stats.mtimeMs >= minTimeMs && stats.mtimeMs <= maxTimeMs)) continue;
 
-                        // Push into ChromaDB
-                        try {
-                            // Tenant tag: attribute the ingested artifact to the user who
-                            // triggered the summarization cycle. In a multi-tenant cloud deploy,
-                            // concurrent users summarizing overlapping time windows each produce
-                            // their own tenant-tagged copy; cross-tenant isolation holds because
-                            // the ChromaDB id is also conversation-scoped.
-                            const planUserId   = RequestContextService.getUserId();
-                            const planMetadata = {
-                                sessionId,
-                                timestamp: stats.mtimeMs,
-                                type     : 'implementation_plan',
-                                source   : 'antigravity'
-                            };
-                            if (planUserId) planMetadata.userId = planUserId;
+                const content    = fs.readFileSync(planPath, 'utf8'),
+                      artifactId = `plan_${convId}`;
 
-                            await this.memoryCollection.upsert({
-                                ids      : [artifactId],
-                                metadatas: [planMetadata],
-                                documents: [content]
-                            });
+                logger.info(`[SessionService] Ingesting Antigravity artifact: ${planPath}`);
 
-                            // Atomic-write Prevent floor: confirm the auto-embed actually persisted a vector;
-                            // a metadata-only plan is logged for the recovery actuator (never deleted/thrown).
-                            await verifyPersistedVector(this.memoryCollection, artifactId, aiConfig.vectorDimension, logger, 'antigravity plan');
-                        } catch (e) {
-                            logger.warn(`[SessionService] Failed to vector-upsert plan: ${e.message}`);
-                        }
+                // Push into ChromaDB
+                try {
+                    // Tenant tag: attribute the ingested artifact to the user who
+                    // triggered the summarization cycle. In a multi-tenant cloud deploy,
+                    // concurrent users summarizing overlapping time windows each produce
+                    // their own tenant-tagged copy; cross-tenant isolation holds because
+                    // the ChromaDB id is also conversation-scoped.
+                    const planUserId   = RequestContextService.getUserId(),
+                          planMetadata = {
+                              sessionId,
+                              timestamp: stats.mtimeMs,
+                              type     : 'implementation_plan',
+                              source   : 'antigravity',
+                              ...(planUserId ? {userId: planUserId} : {})
+                          };
 
-                        // Tie it structurally into Graph
-                        GraphService.upsertNode({
-                            id              : artifactId,
-                            type            : 'IMPLEMENTATION_PLAN',
-                            name            : `Antigravity Plan (${convId})`,
-                            description     : `Strategically generated implementation plan via Antigravity Brain for session ${sessionId}.`,
-                            semanticVectorId: artifactId
-                        });
+                    await this.memoryCollection.upsert({ids: [artifactId], metadatas: [planMetadata], documents: [content]});
 
-                        // Link it to the current Session summary node
-                        GraphService.linkNodes(summaryId, artifactId, 'CONTAINED_PLAN', 1.0);
-                    }
+                    // Atomic-write Prevent floor: confirm the auto-embed actually persisted a vector;
+                    // a metadata-only plan is logged for the recovery actuator (never deleted/thrown).
+                    await verifyPersistedVector(this.memoryCollection, artifactId, aiConfig.vectorDimension, logger, 'antigravity plan');
+                } catch (e) {
+                    logger.warn(`[SessionService] Failed to vector-upsert plan: ${e.message}`);
                 }
+
+                // Tie it structurally into Graph
+                GraphService.upsertNode({
+                    id              : artifactId,
+                    type            : 'IMPLEMENTATION_PLAN',
+                    name            : `Antigravity Plan (${convId})`,
+                    description     : `Strategically generated implementation plan via Antigravity Brain for session ${sessionId}.`,
+                    semanticVectorId: artifactId
+                });
+
+                // Link it to the current Session summary node
+                GraphService.linkNodes(summaryId, artifactId, 'CONTAINED_PLAN', 1.0);
             }
         } catch (e) {
             logger.warn(`[SessionService] Antigravity artifacts ingestion failed: ${e.message}`);
@@ -1200,46 +1105,41 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
 
         // Fast SQLite check on summarization-job state — gates FINALIZED + BUSY error paths
         // before the more expensive Chroma read.
-        const sqlite              = GraphService.db?.storage?.db;
         let   summarizationStatus = 'none';
-        if (sqlite) {
-            try {
-                const row = sqlite.prepare(
-                    'SELECT status, expires_at FROM SummarizationJobs WHERE session_id = ?'
-                ).get(sessionId);
-                if (row) {
-                    summarizationStatus = row.status;
+        const jobRow              = withGraphDb(
+            `validateSessionForResume: error checking SummarizationJobs for ${sessionId}`,
+            null,
+            db => db.prepare('SELECT status, expires_at FROM SummarizationJobs WHERE session_id = ?').get(sessionId)
+        );
+        if (jobRow) {
+            summarizationStatus = jobRow.status;
 
-                    if (row.status === 'completed') {
-                        return {
-                            error              : 'Session has been finalized via summarization. Resuming would append to a closed-book session; start fresh instead.',
-                            code               : 'SESSION_FINALIZED',
-                            sessionId,
-                            summarizationStatus: 'completed'
-                        };
-                    }
-
-                    if (row.status === 'in_progress' && row.expires_at > Date.now()) {
-                        return {
-                            error              : 'Session is currently being summarized by another worker (lease active). Retry shortly or start fresh.',
-                            code               : 'SESSION_BUSY',
-                            sessionId,
-                            summarizationStatus: 'in_progress',
-                            leaseExpiresAt     : new Date(row.expires_at).toISOString()
-                        };
-                    }
-                    // status === 'pending' / 'failed' / expired 'in_progress': resumable below.
-                }
-            } catch (e) {
-                logger.warn(`[SessionService] validateSessionForResume: error checking SummarizationJobs for ${sessionId}: ${e.message}`);
-                // Fall through — treat as no summarization-job row.
+            if (jobRow.status === 'completed') {
+                return {
+                    error              : 'Session has been finalized via summarization. Resuming would append to a closed-book session; start fresh instead.',
+                    code               : 'SESSION_FINALIZED',
+                    sessionId,
+                    summarizationStatus: 'completed'
+                };
             }
+
+            if (jobRow.status === 'in_progress' && jobRow.expires_at > Date.now()) {
+                return {
+                    error              : 'Session is currently being summarized by another worker (lease active). Retry shortly or start fresh.',
+                    code               : 'SESSION_BUSY',
+                    sessionId,
+                    summarizationStatus: 'in_progress',
+                    leaseExpiresAt     : new Date(jobRow.expires_at).toISOString()
+                };
+            }
+            // status === 'pending' / 'failed' / expired 'in_progress': resumable below.
         }
 
         // Memory-collection probe for count + last activity. Tenant-aware filter consistent
         // with MemoryService.listMemories — userId tag plus SHARED_USER_ID legacy commons.
-        let memoryCount    = 0;
-        let lastActivityAt = null;
+        const userId      = normalizeUserId(RequestContextService.getUserId());
+        let   memoryCount = 0,
+              lastActivityAt = null;
         try {
             const collection = await withTimeout(
                 StorageRouter.getMemoryCollection(),
@@ -1247,31 +1147,20 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
                 'validateSessionForResume getMemoryCollection'
             );
             if (collection) {
-                const userId = normalizeUserId(RequestContextService.getUserId());
-                const where  = userId
-                    ? {$and: [{sessionId}, {$or: [{userId}, {userId: SHARED_USER_ID}]}]}
-                    : {sessionId};
-
-                const result = await withTimeout(
-                    collection.get({
-                        where,
-                        include: ['metadatas']
-                    }),
-                    chromaTimeoutMs,
-                    'validateSessionForResume collection.get'
-                );
+                const where  = userId ? {$and: [{sessionId}, {$or: [{userId}, {userId: SHARED_USER_ID}]}]} : {sessionId},
+                      result = await withTimeout(
+                          collection.get({where, include: ['metadatas']}),
+                          chromaTimeoutMs,
+                          'validateSessionForResume collection.get'
+                      );
 
                 memoryCount = result.ids?.length || 0;
 
                 if (memoryCount > 0) {
                     const timestamps = (result.metadatas || [])
-                        .map(m => m?.timestamp)
-                        .filter(Boolean)
-                        .map(t => new Date(t).getTime())
-                        .filter(n => Number.isFinite(n));
-                    if (timestamps.length > 0) {
-                        lastActivityAt = new Date(Math.max(...timestamps)).toISOString();
-                    }
+                        .map(m => (m?.timestamp ? new Date(m.timestamp).getTime() : NaN))
+                        .filter(Number.isFinite);
+                    if (timestamps.length > 0) lastActivityAt = new Date(Math.max(...timestamps)).toISOString();
                 }
             }
         } catch (e) {
@@ -1283,29 +1172,26 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
         // this validator exists to health-check) may not be in Chroma yet — and a Chroma outage
         // lands here too. The AGENT_MEMORY graph rows are written synchronously; consult them
         // (same tenant predicate as the Chroma where above) before declaring SESSION_NOT_FOUND.
-        if (memoryCount === 0 && sqlite) {
-            try {
-                const userId       = normalizeUserId(RequestContextService.getUserId());
-                const tenantClause = userId
-                    ? `AND (json_extract(data, '$.properties.userId') = ? OR json_extract(data, '$.properties.userId') = ?)`
-                    : '';
-                const params = userId ? [sessionId, userId, SHARED_USER_ID] : [sessionId];
-
-                const row = sqlite.prepare(`
+        if (memoryCount === 0) {
+            const tenantClause = userId
+                ? `AND (json_extract(data, '$.properties.userId') = ? OR json_extract(data, '$.properties.userId') = ?)`
+                : '';
+            const row = withGraphDb(
+                `validateSessionForResume: graph fallback failed for ${sessionId}`,
+                null,
+                db => db.prepare(`
                     SELECT COUNT(*)                                          AS count,
                            MAX(json_extract(data, '$.properties.timestamp')) AS lastTimestamp
                     FROM Nodes
                     WHERE json_extract(data, '$.label') = 'AGENT_MEMORY'
                       AND json_extract(data, '$.properties.sessionId') = ?
                       ${tenantClause}
-                `).get(...params);
+                `).get(...(userId ? [sessionId, userId, SHARED_USER_ID] : [sessionId]))
+            );
 
-                if (row?.count > 0) {
-                    memoryCount    = row.count;
-                    lastActivityAt = row.lastTimestamp || lastActivityAt;
-                }
-            } catch (e) {
-                logger.warn(`[SessionService] validateSessionForResume: graph fallback failed for ${sessionId}: ${e.message}`);
+            if (row?.count > 0) {
+                memoryCount    = row.count;
+                lastActivityAt = row.lastTimestamp || lastActivityAt;
             }
         }
 
@@ -1317,14 +1203,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
             };
         }
 
-        return {
-            success: true,
-            sessionId,
-            status : 'resumable',
-            memoryCount,
-            lastActivityAt,
-            summarizationStatus
-        };
+        return {success: true, sessionId, status: 'resumable', memoryCount, lastActivityAt, summarizationStatus};
     }
 
     /**
@@ -1359,17 +1238,9 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      * @returns {Boolean} true when the marker was written, false otherwise.
      */
     queueSummarizationJob(sessionId, now = Date.now()) {
-        if (!sessionId || typeof sessionId !== 'string') {
-            return false;
-        }
+        if (!sessionId || typeof sessionId !== 'string') return false;
 
-        const db = GraphService.db?.storage?.db;
-        if (!db) {
-            logger.warn(`[SessionService] queueSummarizationJob skipped for ${sessionId}: SQLite graph is not available.`);
-            return false;
-        }
-
-        try {
+        return withGraphDb(`Error queueing summarization job for ${sessionId}`, false, db => {
             db.prepare(`
                 INSERT INTO SummarizationJobs (session_id, status, lease_token, expires_at, retry_count)
                 VALUES (?, 'pending', NULL, NULL, 0)
@@ -1383,10 +1254,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
             `).run(sessionId, now);
 
             return true;
-        } catch (e) {
-            logger.warn(`[SessionService] Error queueing summarization job for ${sessionId}: ${e.message}`);
-            return false;
-        }
+        }, {missingMessage: `queueSummarizationJob skipped for ${sessionId}: SQLite graph is not available.`});
     }
 
     /**
@@ -1399,23 +1267,14 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      * @returns {String[]}
      */
     getPendingSummarizationJobIds({limit = 50} = {}) {
-        const db = GraphService.db?.storage?.db;
-        if (!db) return [];
-
         const numericLimit = Number.isInteger(limit) && limit > 0 ? limit : 50;
 
-        try {
-            return db.prepare(`
-                SELECT session_id
-                FROM SummarizationJobs
-                WHERE status = 'pending'
-                ORDER BY rowid ASC
-                LIMIT ?
-            `).all(numericLimit).map(row => row.session_id).filter(Boolean);
-        } catch (e) {
-            logger.warn(`[SessionService] Error reading pending summarization jobs: ${e.message}`);
-            return [];
-        }
+        return withGraphDb('Error reading pending summarization jobs', [], db =>
+            db.prepare(`SELECT session_id FROM SummarizationJobs WHERE status = 'pending' ORDER BY rowid ASC LIMIT ?`)
+                .all(numericLimit)
+                .map(row => row.session_id)
+                .filter(Boolean)
+        );
     }
 
     /**
@@ -1429,8 +1288,8 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      * @returns {Promise<{processed: number, sessions: object[], pending: number}>}
      */
     async summarizePendingSessions({limit = 50} = {}) {
-        const sessionIds = this.getPendingSummarizationJobIds({limit});
-        const processed  = [];
+        const sessionIds = this.getPendingSummarizationJobIds({limit}),
+              processed  = [];
 
         for (const sessionId of sessionIds) {
             const result = await this.summarizeSessions({sessionId});
@@ -1440,16 +1299,10 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
                 continue;
             }
 
-            if (Array.isArray(result?.sessions)) {
-                processed.push(...result.sessions);
-            }
+            if (Array.isArray(result?.sessions)) processed.push(...result.sessions);
         }
 
-        return {
-            pending  : sessionIds.length,
-            processed: processed.length,
-            sessions : processed
-        };
+        return {pending: sessionIds.length, processed: processed.length, sessions: processed};
     }
 
     /**
@@ -1463,10 +1316,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      * @returns {{bytes:Number,encoding:String,stagedAt:Number}}
      */
     stageSessionSummaryReceipt(receipt) {
-        return stageSessionSummaryReceipt({
-            db: GraphService.db?.storage?.db,
-            ...receipt
-        });
+        return stageSessionSummaryReceipt({db: getGraphDb(), ...receipt});
     }
 
     /**
@@ -1478,7 +1328,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      */
     async recoverSessionSummaryReceipts({sessionId = null} = {}) {
         return recoverSessionSummaryReceipts({
-            db               : GraphService.db?.storage?.db,
+            db               : getGraphDb(),
             collection       : this.sessionsCollection,
             sessionId,
             expectedDimension: aiConfig.vectorDimension,
@@ -1499,76 +1349,46 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      * @returns {Boolean} true if the lease was claimed successfully, false otherwise.
      */
     claimSummarizationJob(sessionId, leaseToken, ttlMs = 300000, options = {}) {
-        const db = GraphService.db?.storage?.db;
-        if (!db) return true; // Fallback: allow execution if DB is somehow missing
-
         if (ttlMs && typeof ttlMs === 'object') {
             options = ttlMs;
             ttlMs   = 300000;
         }
 
-        const allowCompletedRepair = options.allowCompletedRepair === true;
-        const now                  = Date.now();
-        const expiresAt            = now + ttlMs;
+        const allowCompletedRepair = options.allowCompletedRepair === true,
+              now                  = Date.now(),
+              expiresAt            = now + ttlMs;
 
-        try {
-            const claimTx = db.transaction(() => {
-                const existing = db.prepare('SELECT status, expires_at FROM SummarizationJobs WHERE session_id = ?').get(sessionId);
+        // Fallback: allow execution if DB is somehow missing
+        return withGraphDb(`Error claiming job for ${sessionId}`, false, db => db.transaction(() => {
+            const existing = db.prepare('SELECT status, expires_at FROM SummarizationJobs WHERE session_id = ?').get(sessionId);
 
-                if (!existing) {
-                    db.prepare(`
-                        INSERT INTO SummarizationJobs (session_id, status, lease_token, expires_at, retry_count)
-                        VALUES (?, 'in_progress', ?, ?, 0)
-                    `).run(sessionId, leaseToken, expiresAt);
-                    return true;
-                }
+            if (!existing) {
+                db.prepare(`
+                    INSERT INTO SummarizationJobs (session_id, status, lease_token, expires_at, retry_count)
+                    VALUES (?, 'in_progress', ?, ?, 0)
+                `).run(sessionId, leaseToken, expiresAt);
+                return true;
+            }
 
-                if (existing.status === 'completed') {
-                    if (allowCompletedRepair) {
-                        db.prepare(`
-                            UPDATE SummarizationJobs
-                            SET status                  = 'in_progress',
-                                lease_token             = ?,
-                                expires_at              = ?,
-                                retry_count             = retry_count + 1,
-                                result_envelope         = NULL,
-                                result_encoding         = NULL,
-                                result_staged_at        = NULL,
-                                result_acknowledged_at  = NULL,
-                                result_last_replayed_at = NULL
-                            WHERE session_id = ?
-                        `).run(leaseToken, expiresAt, sessionId);
-                        return true;
-                    }
-                    return false;
-                }
+            const isCompletedRepair = existing.status === 'completed' && allowCompletedRepair,
+                  canClaim          = isCompletedRepair
+                      || existing.status === 'pending'
+                      || existing.status === 'failed'
+                      || (existing.status === 'in_progress' && existing.expires_at < now);
 
-                if (existing.status === 'in_progress' && existing.expires_at < now) {
-                    db.prepare(`
-                        UPDATE SummarizationJobs
-                        SET lease_token = ?, expires_at = ?, retry_count = retry_count + 1
-                        WHERE session_id = ?
-                    `).run(leaseToken, expiresAt, sessionId);
-                    return true;
-                }
+            if (!canClaim) return false;
 
-                if (existing.status === 'pending' || existing.status === 'failed') {
-                     db.prepare(`
-                        UPDATE SummarizationJobs
-                        SET status = 'in_progress', lease_token = ?, expires_at = ?, retry_count = retry_count + 1
-                        WHERE session_id = ?
-                    `).run(leaseToken, expiresAt, sessionId);
-                    return true;
-                }
+            const clearReceiptSql = isCompletedRepair
+                ? ', result_envelope = NULL, result_encoding = NULL, result_staged_at = NULL, result_acknowledged_at = NULL, result_last_replayed_at = NULL'
+                : '';
 
-                return false;
-            });
-
-            return claimTx();
-        } catch (e) {
-            logger.warn(`[SessionService] Error claiming job for ${sessionId}: ${e.message}`);
-            return false;
-        }
+            db.prepare(`
+                UPDATE SummarizationJobs
+                SET status = 'in_progress', lease_token = ?, expires_at = ?, retry_count = retry_count + 1${clearReceiptSql}
+                WHERE session_id = ?
+            `).run(leaseToken, expiresAt, sessionId);
+            return true;
+        })(), {missingFallback: true});
     }
 
     /**
@@ -1579,10 +1399,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      * @returns {Boolean}
      */
     completeSummarizationJob(sessionId) {
-        return acknowledgeSessionSummaryReceipt({
-            db: GraphService.db?.storage?.db,
-            sessionId
-        });
+        return acknowledgeSessionSummaryReceipt({db: getGraphDb(), sessionId});
     }
 
     /**
@@ -1596,9 +1413,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      * @param {Number} [now=Date.now()]
      */
     failSummarizationJob(sessionId, now = Date.now()) {
-        const db = GraphService.db?.storage?.db;
-        if (!db) return;
-        try {
+        withGraphDb(`Error failing job for ${sessionId}`, undefined, db => {
             // The doubling stops at the fewest steps that reach the cap, so the cap binds for any
             // declared policy and the shift cannot overflow.
             db.prepare(`
@@ -1614,9 +1429,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
                 aiConfig.summaryFailureBackoffMaxMs,
                 sessionId
             );
-        } catch (e) {
-            logger.warn(`[SessionService] Error failing job for ${sessionId}: ${e.message}`);
-        }
+        });
     }
 
     /**
@@ -1625,12 +1438,10 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      * @returns {Set<String>}
      */
     getSessionIdsInFailureBackoff(now = Date.now()) {
-        const db = GraphService.db?.storage?.db;
-        if (!db) return new Set();
-
-        return new Set(db.prepare(`
-            SELECT session_id FROM SummarizationJobs WHERE status = 'failed' AND expires_at > ?
-        `).pluck().all(now));
+        const db = getGraphDb();
+        return db
+            ? new Set(db.prepare(`SELECT session_id FROM SummarizationJobs WHERE status = 'failed' AND expires_at > ?`).pluck().all(now))
+            : new Set();
     }
 
     /**
@@ -1642,8 +1453,36 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      */
     async summarizeSessions({ sessionId } = {}) {
         try {
-            let   processed  = [];
-            const leaseToken = crypto.randomUUID();
+            const processed               = [],
+                  leaseToken              = crypto.randomUUID(),
+                  runClaimedSummarization = async (id, {claimOptions, onCompleted, onFailed, onSkipped} = {}) => {
+                      const claimed = claimOptions
+                          ? this.claimSummarizationJob(id, leaseToken, claimOptions)
+                          : this.claimSummarizationJob(id, leaseToken);
+
+                      if (!claimed) {
+                          onSkipped?.();
+                          logger.info(`[SessionService] Skipping session ${id} - active lease held by another instance or already completed.`);
+                          return null;
+                      }
+
+                      try {
+                          const result = await this.summarizeSession(id);
+                          if (result) {
+                              this.completeSummarizationJob(id);
+                              onCompleted?.(id);
+                              return result;
+                          }
+                          this.failSummarizationJob(id);
+                          onFailed?.();
+                      } catch (err) {
+                          this.failSummarizationJob(id);
+                          onFailed?.();
+                          logger.error(`[SessionService] Summarization failed for ${id}:`, err);
+                      }
+
+                      return null;
+                  };
 
             // Exact durable replay wins over model re-synthesis. For new receipts, this repairs
             // Chroma before drift detection; legacy completed rows without an envelope still flow
@@ -1651,22 +1490,8 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
             await this.recoverSessionSummaryReceipts({sessionId: sessionId || null});
 
             if (sessionId) {
-                if (this.claimSummarizationJob(sessionId, leaseToken)) {
-                    try {
-                        const result = await this.summarizeSession(sessionId);
-                        if (result) {
-                            this.completeSummarizationJob(sessionId);
-                            processed.push(result);
-                        } else {
-                            this.failSummarizationJob(sessionId);
-                        }
-                    } catch (err) {
-                        this.failSummarizationJob(sessionId);
-                        logger.error(`[SessionService] Summarization failed for ${sessionId}:`, err);
-                    }
-                } else {
-                    logger.info(`[SessionService] Skipping session ${sessionId} - active lease held by another instance or already completed.`);
-                }
+                const result = await runClaimedSummarization(sessionId);
+                if (result) processed.push(result);
             } else {
                 // Cap the per-sweep drain so the child releases the heavy-maintenance lease after a
                 // small batch — the fair picker then interleaves dream / golden-path / backfill rather
@@ -1677,19 +1502,13 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
                       backedOff           = this.getSessionIdsInFailureBackoff(),
                       eligible            = driftCandidates.filter(id => !backedOff.has(id)),
                       backoffCount        = driftCandidates.length - eligible.length,
-                      sessionsToSummarize = capSessionsForSweep(eligible, aiConfig.maxSessionsPerSummarySweep);
-
-                // Hardware concurrency scaling
-                let batchSize;
-                if (aiConfig.modelProvider === 'gemini') {
-                    // Gemini (Cloud) scales over parallel network connections based on host CPU
-                    batchSize = Math.max(1, Math.floor(os.cpus().length * 0.75));
-                } else {
-                    // Local LLMs with massive-context bounds MUST strictly track serial execution to prevent VRAM OOM
-                    batchSize = 1;
-                }
-
-                const total = sessionsToSummarize.length;
+                      sessionsToSummarize = capSessionsForSweep(eligible, aiConfig.maxSessionsPerSummarySweep),
+                      // Hardware concurrency scaling: Gemini (Cloud) scales over host CPU;
+                      // local LLMs with massive-context bounds MUST run serially to prevent VRAM OOM.
+                      batchSize           = aiConfig.modelProvider === 'gemini'
+                          ? Math.max(1, Math.floor(os.cpus().length * 0.75))
+                          : 1,
+                      total               = sessionsToSummarize.length;
 
                 logger.info(`[SessionService] Found ${total} sessions to summarize. Processing in batches of ${batchSize}...`);
 
@@ -1701,54 +1520,30 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
                     const chunk = sessionsToSummarize.slice(i, i + batchSize);
                     logger.info(`[SessionService] Processing batch ${Math.floor(i / batchSize) + 1}/${Math.ceil(total / batchSize)} (${chunk.length} sessions)...`);
 
-                    const promises = chunk.map(async (id) => {
-                        if (!this.claimSummarizationJob(id, leaseToken, {allowCompletedRepair: true})) {
-                            skippedClaims++;
-                            logger.info(`[SessionService] Skipping session ${id} - active lease held by another instance or already completed.`);
-                            return null;
+                    const results = await Promise.all(chunk.map(id => runClaimedSummarization(id, {
+                        claimOptions: {allowCompletedRepair: true},
+                        onSkipped   : () => { skippedClaims++; },
+                        onFailed    : () => { failedCount++; },
+                        onCompleted : () => {
+                            // Per-session completion progress so a 15-30 min run emits output,
+                            // not silence. This occurs AFTER the durable acknowledgement, so
+                            // "done" cannot get ahead of the recoverable result receipt.
+                            // Direct stderr is captured by ProcessSupervisor into orchestrator.log.
+                            console.error(`[INFO] [SessionService] session summarization: ${++completed}/${total} done (${id})`);
                         }
+                    })));
 
-                        try {
-                            const result = await this.summarizeSession(id);
-                            if (result) {
-                                this.completeSummarizationJob(id);
-                                // Per-session completion progress so a 15-30 min run emits output,
-                                // not silence. This occurs AFTER the durable acknowledgement, so
-                                // "done" cannot get ahead of the recoverable result receipt.
-                                // Direct stderr is captured by ProcessSupervisor into orchestrator.log.
-                                console.error(`[INFO] [SessionService] session summarization: ${++completed}/${total} done (${id})`);
-                                return result;
-                            } else {
-                                this.failSummarizationJob(id);
-                                failedCount++;
-                                return null;
-                            }
-                        } catch (err) {
-                            this.failSummarizationJob(id);
-                            failedCount++;
-                            logger.error(`[SessionService] Summarization failed for ${id}:`, err);
-                            return null;
-                        }
-                    });
-
-                    const results     = await Promise.all(promises);
-                    const batchResult = results.filter(Boolean);
-
-                    processed.push(...batchResult);
+                    processed.push(...results.filter(Boolean));
                 }
 
                 console.error(`[INFO] [SessionService] session summarization drift complete: candidates=${total}; processed=${processed.length}; failed=${failedCount}; skippedClaims=${skippedClaims}; backoff=${backoffCount}`);
             }
 
-            return { processed: processed.length, sessions: processed };
+            return {processed: processed.length, sessions: processed};
 
         } catch (error) {
             logger.error('[SessionService] Error during session summarization:', error);
-            return {
-                error  : 'Session summarization failed',
-                message: error.message,
-                code   : 'SUMMARIZATION_ERROR'
-            };
+            return {error: 'Session summarization failed', message: error.message, code: 'SUMMARIZATION_ERROR'};
         }
     }
 
@@ -1762,14 +1557,13 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      */
     async purgeSession({ sessionId }) {
         if (!sessionId || typeof sessionId !== 'string') {
-            return { error: 'Invalid sessionId', code: 'INVALID_SESSION_ID' };
+            return {error: 'Invalid sessionId', code: 'INVALID_SESSION_ID'};
         }
 
         try {
-            const userId = normalizeUserId(RequestContextService.getUserId());
-
-            // Construct filter: ensure tenant isolation.
-            const where = userId ? { '$and': [{ sessionId }, { userId }] } : { sessionId };
+            const userId = normalizeUserId(RequestContextService.getUserId()),
+                  // Construct filter: ensure tenant isolation.
+                  where  = userId ? {'$and': [{sessionId}, {userId}]} : {sessionId};
 
             // Tombstone the WAL-pending records BEFORE the content-store delete below — this
             // ordering is the load-bearing purge contract with the embed daemon: the daemon
@@ -1792,32 +1586,20 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
                 logger.warn(`[SessionService] WAL tombstone pass for ${sessionId} failed: ${walError.message}`);
             }
 
-            let deletedMemories = 0;
-            if (this.memoryCollection) {
-                const memBefore = await this.memoryCollection.get({ where, include: [] });
-                if (memBefore && memBefore.ids && memBefore.ids.length > 0) {
-                    deletedMemories = memBefore.ids.length;
-                    await this.memoryCollection.delete({ ids: memBefore.ids });
-                }
-            }
+            const deleteMatchingFromCollection = async collection => {
+                if (!collection) return 0;
+                const found = await collection.get({where, include: []});
+                if (!found?.ids?.length) return 0;
+                await collection.delete({ids: found.ids});
+                return found.ids.length;
+            };
 
-            let deletedSummaries = 0;
-            if (this.sessionsCollection) {
-                const sumBefore = await this.sessionsCollection.get({ where, include: [] });
-                if (sumBefore && sumBefore.ids && sumBefore.ids.length > 0) {
-                    deletedSummaries = sumBefore.ids.length;
-                    await this.sessionsCollection.delete({ ids: sumBefore.ids });
-                }
-            }
+            const deletedMemories  = await deleteMatchingFromCollection(this.memoryCollection),
+                  deletedSummaries = await deleteMatchingFromCollection(this.sessionsCollection);
 
-            try {
-                const db = GraphService.db?.storage?.db;
-                if (db) {
-                    db.prepare('DELETE FROM SummarizationJobs WHERE session_id = ?').run(sessionId);
-                }
-            } catch (jobError) {
-                logger.warn(`[SessionService] Error cleaning up SummarizationJobs for ${sessionId}: ${jobError.message}`);
-            }
+            withGraphDb(`Error cleaning up SummarizationJobs for ${sessionId}`, undefined, db => {
+                db.prepare('DELETE FROM SummarizationJobs WHERE session_id = ?').run(sessionId);
+            });
 
             return {
                 success: true,
@@ -1827,11 +1609,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
             };
         } catch (error) {
             logger.error(`[SessionService] Error purging session ${sessionId}:`, error);
-            return {
-                error  : 'Failed to purge session',
-                message: error.message,
-                code   : 'PURGE_SESSION_ERROR'
-            };
+            return {error: 'Failed to purge session', message: error.message, code: 'PURGE_SESSION_ERROR'};
         }
     }
 }

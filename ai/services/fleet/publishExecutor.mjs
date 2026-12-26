@@ -136,7 +136,62 @@ const X_RAW_COUNT_ALIAS_KEYS = new Set(
     Object.entries(X_METRIC_FIELD_ALIASES).flatMap(([key, aliases]) => aliases.filter(alias => alias !== key))
 );
 
+const CHANNEL_METRIC_DEFAULTS = Object.freeze({
+    [PUBLISH_CHANNELS.x]       : Object.freeze({source: 'x-v2-owned-object-metrics', window: '30d'}),
+    [PUBLISH_CHANNELS.linkedin]: Object.freeze({source: 'linkedin-community-management-api', window: 'lifetime'})
+});
+
+const METRIC_META_KEYS = new Set([
+    'public_metrics', 'non_public_metrics', 'statistics', 'metrics',
+    'source', 'window', 'claimClass', 'providerId', 'channel', 'account'
+]);
+
 const SECRET_KEY_PATTERN = /(token|secret|password|credential|authorization|api[_-]?key|private[_-]?key|client[_-]?secret|refresh[_-]?token|access[_-]?token)/i;
+
+/**
+ * @summary Parses an ISO timestamp string or numeric epoch value into epoch milliseconds, returning
+ * `NaN` when absent or unparseable.
+ * @param {Number|String|Date|null|undefined} value
+ * @returns {Number}
+ */
+function parseEpochMs(value) {
+    return typeof value === 'number' ? value : (value ? Date.parse(String(value)) : NaN);
+}
+
+/**
+ * @summary Prefixes `reason` with `${code} — ` unless it already begins with that prefix.
+ * @param {String} code
+ * @param {String} reason
+ * @returns {String}
+ */
+function formatRefusalReason(code, reason) {
+    return reason.startsWith(`${code} — `) ? reason : `${code} — ${reason}`;
+}
+
+/**
+ * @summary Builds a standard refusal response `{ok: false, ..., refused, ..., reason}`, optionally
+ * prefixing `reason` with `${refused} — `.
+ * @param {String}      refused
+ * @param {String}      reason
+ * @param {Object|null} [extra=null]
+ * @param {Boolean}     [prefix=false]
+ * @returns {Object}
+ */
+function refusalResponse(refused, reason, extra = null, prefix = false) {
+    const formatted = prefix ? formatRefusalReason(refused, reason) : reason;
+    if (!extra) {
+        return {ok: false, refused, reason: formatted};
+    }
+    const {state, publicationState, ...rest} = extra;
+    return {
+        ok: false,
+        ...(Object.hasOwn(extra, 'state') ? {state} : {}),
+        ...(publicationState !== undefined ? {publicationState} : {}),
+        refused,
+        ...rest,
+        reason: formatted
+    };
+}
 
 /**
  * @summary Reads a message record from `MailboxService#getMessage({messageId})`, returning `null`
@@ -168,11 +223,7 @@ async function readMailboxMessage(mailbox, messageId) {
  */
 async function transitionMailboxPublishState(mailbox, transition) {
     if (typeof mailbox?.transitionPublishState !== 'function') {
-        return {
-            ok     : false,
-            refused: REFUSAL_CODES.publishingInFlight,
-            reason : 'mailbox.transitionPublishState verb is required to mutate publication state'
-        };
+        return refusalResponse(REFUSAL_CODES.publishingInFlight, 'mailbox.transitionPublishState verb is required to mutate publication state');
     }
 
     let result;
@@ -191,46 +242,31 @@ async function transitionMailboxPublishState(mailbox, transition) {
             refusalReason  : transition.refusalReason
         });
     } catch (error) {
-        return {
-            ok     : false,
-            state  : error?.publicationState ?? undefined,
-            refused: error?.code ?? REFUSAL_CODES.publishingInFlight,
-            reason : error?.message || String(error)
-        };
+        return refusalResponse(error?.code ?? REFUSAL_CODES.publishingInFlight, error?.message || String(error), {
+            state: error?.publicationState ?? undefined
+        });
     }
 
-    if (
-        !result ||
-        typeof result !== 'object' ||
-        result.success === false ||
-        result.ok === false ||
-        result.publication?.state !== transition.state
-    ) {
-        return {
-            ok     : false,
-            state  : result?.publication?.state ?? result?.state ?? undefined,
-            refused: result?.refused ?? result?.code ?? REFUSAL_CODES.publishingInFlight,
-            reason : result?.reason ?? `mailbox.transitionPublishState did not confirm state '${transition.state}'`
-        };
+    if (!result || typeof result !== 'object' || result.success === false || result.ok === false || result.publication?.state !== transition.state) {
+        return refusalResponse(
+            result?.refused ?? result?.code ?? REFUSAL_CODES.publishingInFlight,
+            result?.reason ?? `mailbox.transitionPublishState did not confirm state '${transition.state}'`,
+            {state: result?.publication?.state ?? result?.state ?? undefined}
+        );
     }
 
-    return {
-        ok         : true,
-        publication: result.publication
-    };
+    return {ok: true, publication: result.publication};
 }
 
 /**
- * @summary Builds an internal validation refusal `{ok: false, code, reason, ...}` prefixed with
+ * @summary Builds an internal validation refusal `{ok: false, code, reason}` prefixed with
  * `${code} — ` unless `reason` already begins with that prefix.
- * @param {String}      code
- * @param {String}      reason
- * @param {Object|null} [extra=null]
+ * @param {String} code
+ * @param {String} reason
  * @returns {{ok: Boolean, code: String, reason: String}}
  */
-function refuse(code, reason, extra = null) {
-    const formattedReason = reason.startsWith(`${code} — `) ? reason : `${code} — ${reason}`;
-    return extra ? {ok: false, code, reason: formattedReason, ...extra} : {ok: false, code, reason: formattedReason};
+function refuse(code, reason) {
+    return {ok: false, code, reason: formatRefusalReason(code, reason)};
 }
 
 /**
@@ -434,35 +470,25 @@ export function createAdmittedPublishFamilyResolver({
     now              = () => Date.now()
 } = {}) {
     const acquireResolver = async observedAt => {
-        const at = observedAt ?? now();
-        if (typeof readFamilySource !== 'function') {
-            return createTenantFamilyResolver({
-                source    : {state: 'unavailable', code: 'family-source-uninitialized'},
-                observedAt: at
-            });
+        const at     = observedAt ?? now();
+        let   source = {state: 'unavailable', code: 'family-source-uninitialized'};
+        if (typeof readFamilySource === 'function') {
+            try {
+                source = await readFamilySource();
+            } catch (error) {
+                source = {state: 'unavailable', code: typeof error?.code === 'string' && error.code ? error.code : 'family-source-unavailable'};
+            }
         }
-        try {
-            const source = await readFamilySource();
-            return createTenantFamilyResolver({source, observedAt: at});
-        } catch (error) {
-            const code = typeof error?.code === 'string' && error.code ? error.code : 'family-source-unavailable';
-            return createTenantFamilyResolver({
-                source    : {state: 'unavailable', code},
-                observedAt: at
-            });
-        }
+        return createTenantFamilyResolver({source, observedAt: at});
     };
 
     const resolveIdentityFamily = async (identityId, {observedAt} = {}) => {
-        const resolver = await acquireResolver(observedAt);
-        const result   = resolver.classifyIdentity(identityId);
+        const result = (await acquireResolver(observedAt)).classifyIdentity(identityId);
         return result.classified ? result.family : null;
     };
 
-    resolveIdentityFamily.resolvePair = async (requester, reviewerFrom, {observedAt} = {}) => {
-        const resolver = await acquireResolver(observedAt);
-        return resolver.classifyPair(requester, reviewerFrom);
-    };
+    resolveIdentityFamily.resolvePair = async (requester, reviewerFrom, {observedAt} = {}) =>
+        (await acquireResolver(observedAt)).classifyPair(requester, reviewerFrom);
 
     return resolveIdentityFamily;
 }
@@ -544,18 +570,20 @@ async function evaluateSwitchAndApproval({
             return refuse(REFUSAL_CODES.digest, `attestation digest '${String(attestedDigest)}' does not match revision digest '${revisionDigest}'`);
         }
 
+        const failAttestation = reason => refuse(REFUSAL_CODES.attestation, reason);
+
         if (!reviewerMessageId || typeof mailbox?.getMessage !== 'function') {
-            return refuse(REFUSAL_CODES.attestation, `reviewerMessageId '${String(reviewerMessageId)}' could not be verified from the mailbox store`);
+            return failAttestation(`reviewerMessageId '${String(reviewerMessageId)}' could not be verified from the mailbox store`);
         }
 
         const reviewMsg = await readMailboxMessage(mailbox, reviewerMessageId);
         if (!reviewMsg || typeof reviewMsg !== 'object') {
-            return refuse(REFUSAL_CODES.attestation, `cited review message '${reviewerMessageId}' does not exist in the mailbox store`);
+            return failAttestation(`cited review message '${reviewerMessageId}' does not exist in the mailbox store`);
         }
 
         const reviewerFrom = reviewMsg.from ?? null;
         if (!reviewerFrom || reviewerFrom === requester) {
-            return refuse(REFUSAL_CODES.attestation, `reviewer identity '${String(reviewerFrom)}' must be a distinct peer seat from '${String(requester)}'`);
+            return failAttestation(`reviewer identity '${String(reviewerFrom)}' must be a distinct peer seat from '${String(requester)}'`);
         }
 
         const pairResolver = typeof resolveIdentityFamily?.resolvePair === 'function'
@@ -564,27 +592,26 @@ async function evaluateSwitchAndApproval({
                 ? createAdmittedPublishFamilyResolver({readFamilySource, now: () => nowMs})
                 : null;
 
+        let requesterFamily, reviewerFamily, distinct;
         if (pairResolver) {
             const pair = await pairResolver.resolvePair(requester, reviewerFrom, {observedAt: nowMs});
-
             if (pair.sourceState !== 'available') {
-                return refuse(REFUSAL_CODES.attestation, `admitted family source is unavailable (${pair.code})`);
+                return failAttestation(`admitted family source is unavailable (${pair.code})`);
             }
-
             if (!pair.first?.classified || !pair.second?.classified) {
-                return refuse(REFUSAL_CODES.attestation, `cannot verify cross-family independence between '${requester}' (${pair.first?.state ?? 'unavailable'}/${pair.first?.code ?? 'unknown'}) and '${reviewerFrom}' (${pair.second?.state ?? 'unavailable'}/${pair.second?.code ?? 'unknown'})`);
+                return failAttestation(`cannot verify cross-family independence between '${requester}' (${pair.first?.state ?? 'unavailable'}/${pair.first?.code ?? 'unknown'}) and '${reviewerFrom}' (${pair.second?.state ?? 'unavailable'}/${pair.second?.code ?? 'unknown'})`);
             }
-
-            if (!pair.distinct) {
-                return refuse(REFUSAL_CODES.attestation, `reviewer family '${String(pair.second.family)}' is not a distinct model family from '${String(pair.first.family)}'`);
-            }
+            requesterFamily = pair.first.family;
+            reviewerFamily  = pair.second.family;
+            distinct        = Boolean(pair.distinct);
         } else {
-            const requesterFamily = await resolveIdentityFamily(requester),
-                  reviewerFamily  = await resolveIdentityFamily(reviewerFrom);
+            requesterFamily = await resolveIdentityFamily(requester);
+            reviewerFamily  = await resolveIdentityFamily(reviewerFrom);
+            distinct        = Boolean(requesterFamily && reviewerFamily && requesterFamily !== reviewerFamily);
+        }
 
-            if (!requesterFamily || !reviewerFamily || requesterFamily === reviewerFamily) {
-                return refuse(REFUSAL_CODES.attestation, `reviewer family '${String(reviewerFamily)}' is not a distinct model family from '${String(requesterFamily)}'`);
-            }
+        if (!distinct) {
+            return failAttestation(`reviewer family '${String(reviewerFamily)}' is not a distinct model family from '${String(requesterFamily)}'`);
         }
 
         // Accept attestation ONLY through the review message's structured `revisionDigest`
@@ -592,7 +619,7 @@ async function evaluateSwitchAndApproval({
         const msgDigest = reviewMsg.revisionDigest ?? reviewMsg.attestedRevisionDigest ?? null;
 
         if (msgDigest !== revisionDigest) {
-            return refuse(REFUSAL_CODES.attestation, `review message '${reviewerMessageId}' does not carry a structured revisionDigest matching '${revisionDigest}'`);
+            return failAttestation(`review message '${reviewerMessageId}' does not carry a structured revisionDigest matching '${revisionDigest}'`);
         }
 
         return {ok: true};
@@ -600,6 +627,35 @@ async function evaluateSwitchAndApproval({
 
     // switchState === SWITCH_STATES.autoApprove
     return {ok: true};
+}
+
+/**
+ * @summary Verifies that a `link-reply` target belongs to the publishing account, returning the
+ * resolved provider post id or `null` when ownership cannot be proven.
+ * @param {Object} mailbox
+ * @param {Object} platform
+ * @param {Object} payload
+ * @returns {Promise<String|null>}
+ */
+async function verifyLinkReplyTarget(mailbox, platform, payload) {
+    const targetRef = payload.inReplyTo;
+    if (typeof targetRef !== 'string' || !targetRef) {
+        return null;
+    }
+    if (targetRef.startsWith('MESSAGE:')) {
+        const parent = normalizeRequestRecord(await readMailboxMessage(mailbox, targetRef));
+        if (parent?.publication.state === PUBLICATION_STATES.published && parent.publication.providerId
+            && parent.currentRevision?.payload?.account === payload.account
+            && parent.currentRevision?.payload?.channel === payload.channel) {
+            return parent.publication.providerId;
+        }
+        return null;
+    }
+    if (typeof platform?.verifyOwnedPost === 'function') {
+        const verified = await platform.verifyOwnedPost({channel: payload.channel, account: payload.account, providerId: targetRef});
+        return verified === true ? targetRef : null;
+    }
+    return null;
 }
 
 /**
@@ -616,8 +672,9 @@ async function verifyMediaAttachments(media = [], mediaReader = null) {
         return {ok: true, verifiedMedia: []};
     }
 
+    const failDigest = reason => refuse(REFUSAL_CODES.digest, reason);
     if (typeof mediaReader !== 'function') {
-        return refuse(REFUSAL_CODES.digest, 'mediaReader is required to verify media byte digests before upload');
+        return failDigest('mediaReader is required to verify media byte digests before upload');
     }
 
     const verifiedMedia = [];
@@ -628,32 +685,28 @@ async function verifyMediaAttachments(media = [], mediaReader = null) {
               mimeType       = descriptor?.mimeType;
 
         if (!uri || !/^[0-9a-f]{64}$/.test(expectedSha256) || !mimeType) {
-            return refuse(REFUSAL_CODES.digest, 'media descriptor requires {uri, sha256, mimeType}');
+            return failDigest('media descriptor requires {uri, sha256, mimeType}');
         }
 
         let bytes;
         try {
             bytes = await mediaReader(uri);
         } catch {
-            return refuse(REFUSAL_CODES.digest, `media bytes at '${uri}' could not be read for digest verification`);
+            return failDigest(`media bytes at '${uri}' could not be read for digest verification`);
         }
 
         if (bytes === null || bytes === undefined) {
-            return refuse(REFUSAL_CODES.digest, `mediaReader returned no bytes for '${uri}'`);
+            return failDigest(`mediaReader returned no bytes for '${uri}'`);
         }
 
         const buffer       = Buffer.from(bytes),
               actualSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
 
         if (actualSha256 !== expectedSha256) {
-            return refuse(REFUSAL_CODES.digest, `media byte digest '${actualSha256}' for '${uri}' does not match approved sha256 '${expectedSha256}'`);
+            return failDigest(`media byte digest '${actualSha256}' for '${uri}' does not match approved sha256 '${expectedSha256}'`);
         }
 
-        verifiedMedia.push({
-            bytes : buffer,
-            sha256: expectedSha256,
-            mimeType
-        });
+        verifiedMedia.push({bytes: buffer, sha256: expectedSha256, mimeType});
     }
 
     return {ok: true, verifiedMedia};
@@ -667,39 +720,26 @@ async function verifyMediaAttachments(media = [], mediaReader = null) {
  * @returns {Object}
  */
 export function normalizeOwnedMetrics(rawMetrics = {}, channel = PUBLISH_CHANNELS.x) {
-    const keys   = CHANNEL_METRIC_KEYS[channel] ?? CHANNEL_METRIC_KEYS.x,
-          merged = {
-              ...(rawMetrics?.public_metrics ?? {}),
-              ...(rawMetrics?.non_public_metrics ?? {}),
-              ...(rawMetrics?.statistics ?? {}),
-              ...(rawMetrics?.metrics ?? {}),
-              ...(rawMetrics ?? {})
+    const keys     = CHANNEL_METRIC_KEYS[channel] ?? CHANNEL_METRIC_KEYS.x,
+          toMetric = value => (typeof value === 'number' && Number.isFinite(value)) ? value : 'unknown',
+          merged   = {
+              ...rawMetrics?.public_metrics,
+              ...rawMetrics?.non_public_metrics,
+              ...rawMetrics?.statistics,
+              ...rawMetrics?.metrics,
+              ...rawMetrics
           },
           normalized = {};
 
     for (const key of keys) {
-        const candidates = (channel === PUBLISH_CHANNELS.x && X_METRIC_FIELD_ALIASES[key])
-            ? X_METRIC_FIELD_ALIASES[key]
-            : [key];
-        let resolvedValue;
-        for (const candidateKey of candidates) {
-            if (merged[candidateKey] !== undefined) {
-                resolvedValue = merged[candidateKey];
-                break;
-            }
-        }
-        normalized[key] = (typeof resolvedValue === 'number' && Number.isFinite(resolvedValue)) ? resolvedValue : 'unknown';
+        const candidates = (channel === PUBLISH_CHANNELS.x && X_METRIC_FIELD_ALIASES[key]) || [key],
+              matchKey   = candidates.find(candidateKey => merged[candidateKey] !== undefined);
+        normalized[key] = toMetric(matchKey !== undefined ? merged[matchKey] : undefined);
     }
 
     for (const [key, value] of Object.entries(merged)) {
-        if (['public_metrics', 'non_public_metrics', 'statistics', 'metrics', 'source', 'window', 'claimClass', 'providerId', 'channel', 'account'].includes(key)) {
-            continue;
-        }
-        if (X_RAW_COUNT_ALIAS_KEYS.has(key) || SECRET_KEY_PATTERN.test(key)) {
-            continue;
-        }
-        if (!Object.hasOwn(normalized, key)) {
-            normalized[key] = (typeof value === 'number' && Number.isFinite(value)) ? value : 'unknown';
+        if (!METRIC_META_KEYS.has(key) && !X_RAW_COUNT_ALIAS_KEYS.has(key) && !SECRET_KEY_PATTERN.test(key) && !Object.hasOwn(normalized, key)) {
+            normalized[key] = toMetric(value);
         }
     }
 
@@ -748,11 +788,36 @@ export function createPublishExecutor(config = {}) {
           publishedByProviderId = new Map();
 
     function safeLog(level, event, details = {}, secrets = []) {
-        if (!logger || typeof logger[level] !== 'function') {
-            return;
+        if (logger && typeof logger[level] === 'function') {
+            logger[level](scrubSecrets({event, ...details}, secrets));
         }
-        const sanitized = scrubSecrets({event, ...details}, secrets);
-        logger[level](sanitized);
+    }
+
+    /**
+     * @summary Caches `{channel, account, requestId}` under `providerId` when all identifying fields are present.
+     * @param {String|null|undefined} providerId
+     * @param {Object|null|undefined} record
+     */
+    function rememberPublished(providerId, record) {
+        if (providerId && record?.channel && record?.account) {
+            publishedByProviderId.set(String(providerId), {channel: record.channel, account: record.account, requestId: record.requestId});
+        }
+    }
+
+    /**
+     * @summary Invokes a required single-writer `MailboxService` verb with `{taskId, messageId, ...fields}`.
+     * @param {String} verb
+     * @param {String} requestId
+     * @param {Object} fields
+     * @param {Object} [options={}]
+     * @returns {Promise<Object>}
+     */
+    function invokeMailboxVerb(verb, requestId, fields, options = {}) {
+        const mailbox = options.mailbox ?? config.mailbox;
+        if (typeof mailbox?.[verb] !== 'function') {
+            throw new Error(`mailbox.${verb} is required`);
+        }
+        return mailbox[verb]({taskId: requestId, messageId: requestId, ...fields});
     }
 
     /**
@@ -764,22 +829,15 @@ export function createPublishExecutor(config = {}) {
      * @returns {Promise<String>}
      */
     async function readSwitchAtPublishTime(SwitchStoreSeam, peer, channel) {
-        if (!SwitchStoreSeam || !peer || !channel) {
-            return SWITCH_STATES.approveEach;
-        }
-        if (typeof SwitchStoreSeam === 'function') {
-            return (await SwitchStoreSeam({peer, channel})) ?? SWITCH_STATES.approveEach;
-        }
-        if (typeof SwitchStoreSeam.getSwitchState === 'function') {
-            return (await SwitchStoreSeam.getSwitchState({peer, channel})) ?? SWITCH_STATES.approveEach;
-        }
-        if (typeof SwitchStoreSeam.read === 'function') {
-            return (await SwitchStoreSeam.read({peer, channel})) ?? SWITCH_STATES.approveEach;
+        if (!SwitchStoreSeam || !peer || !channel) return SWITCH_STATES.approveEach;
+        const fn = typeof SwitchStoreSeam === 'function'
+            ? SwitchStoreSeam
+            : (typeof SwitchStoreSeam.getSwitchState === 'function' ? SwitchStoreSeam.getSwitchState : SwitchStoreSeam.read);
+        if (typeof fn === 'function') {
+            return (await fn.call(fn === SwitchStoreSeam ? undefined : SwitchStoreSeam, {peer, channel})) ?? SWITCH_STATES.approveEach;
         }
         const compositeKey = `${peer}:${channel}`;
-        if (Object.hasOwn(SwitchStoreSeam, compositeKey)) {
-            return SwitchStoreSeam[compositeKey];
-        }
+        if (Object.hasOwn(SwitchStoreSeam, compositeKey)) return SwitchStoreSeam[compositeKey];
         if (SwitchStoreSeam[peer] && typeof SwitchStoreSeam[peer] === 'object' && Object.hasOwn(SwitchStoreSeam[peer], channel)) {
             return SwitchStoreSeam[peer][channel];
         }
@@ -792,19 +850,12 @@ export function createPublishExecutor(config = {}) {
      * single positive match without issuing a second write; transitions to `unresolved` when zero
      * or multiple candidates match.
      */
-    async function reconcilePublishingAttempt({
-        request,
-        requestedDigest,
-        mailbox,
-        custodySeam,
-        platform,
-        nowMs
-    }) {
+    async function reconcilePublishingAttempt({request, requestedDigest, mailbox, custodySeam, platform, nowMs}) {
         const {requestId, currentRevision, publication} = request,
               reservedDigest                            = publication.revisionDigest ?? currentRevision?.revisionDigest,
               attemptId                                 = publication.attemptId ?? publication.reservation?.attemptId ?? 'attempt-reconcile',
               reservedAtIso                             = publication.reservedAt ?? publication.reservation?.reservedAt ?? null,
-              reservedAtMs                              = reservedAtIso ? Date.parse(String(reservedAtIso)) : NaN,
+              reservedAtMs                              = parseEpochMs(reservedAtIso),
               targetRevision                            = request.revisions.find(rev => rev.revisionDigest === reservedDigest) ?? currentRevision,
               payload                                   = targetRevision?.payload ?? {},
               channel                                   = payload.channel,
@@ -817,58 +868,45 @@ export function createPublishExecutor(config = {}) {
               };
 
         if (requestedDigest && reservedDigest && requestedDigest !== reservedDigest) {
-            return {
-                ok            : false,
-                state         : PUBLICATION_STATES.publishing,
-                refused       : REFUSAL_CODES.publishingInFlight,
-                requestId,
-                attemptId,
-                revisionDigest: reservedDigest,
-                reason        : `${REFUSAL_CODES.publishingInFlight} — attempt '${attemptId}' for digest '${reservedDigest}' is in flight and must be reconciled before '${requestedDigest}'`
-            };
+            return refusalResponse(
+                REFUSAL_CODES.publishingInFlight,
+                `attempt '${attemptId}' for digest '${reservedDigest}' is in flight and must be reconciled before '${requestedDigest}'`,
+                {state: PUBLICATION_STATES.publishing, requestId, attemptId, revisionDigest: reservedDigest},
+                true
+            );
         }
 
-        const cred    = await custodySeam.readCredential({channel, account, nowMs});
-        const secrets = cred.token ? [cred.token] : [];
+        const cred    = await custodySeam.readCredential({channel, account, nowMs}),
+              secrets = cred.token ? [cred.token] : [];
 
-        const markUnresolved = async reason => {
-            const safeReason = scrubSecrets(reason, secrets);
+        const markUnresolved = async detail => {
+            const safeReason = scrubSecrets(`${REFUSAL_CODES.unresolved} — ${detail}`, secrets);
             await transitionPublishRequest(mailbox, transitionContext, PUBLICATION_STATES.unresolved, {attemptId, refusalReason: safeReason});
             safeLog('warn', 'publish.reconcile.unresolved', {requestId, attemptId, revisionDigest: reservedDigest, reason: safeReason}, secrets);
-            return {
-                ok            : false,
+            return refusalResponse(REFUSAL_CODES.unresolved, safeReason, {
                 state         : PUBLICATION_STATES.unresolved,
-                refused       : REFUSAL_CODES.unresolved,
                 reconciled    : false,
                 requestId,
                 attemptId,
-                revisionDigest: reservedDigest,
-                reason        : safeReason
-            };
+                revisionDigest: reservedDigest
+            });
         };
 
         if (!Number.isFinite(reservedAtMs)) {
-            return markUnresolved(`${REFUSAL_CODES.unresolved} — publishing reservation for '${requestId}' carries no valid reservedAt timestamp to bound reconciliation`);
+            return markUnresolved(`publishing reservation for '${requestId}' carries no valid reservedAt timestamp to bound reconciliation`);
         }
-
         if (!cred.ok) {
-            return markUnresolved(`${REFUSAL_CODES.unresolved} — post-crash reconciliation could not read custody credential (${cred.reason})`);
+            return markUnresolved(`post-crash reconciliation could not read custody credential (${cred.reason})`);
         }
-
         if (typeof platform?.listRecentPosts !== 'function') {
-            return markUnresolved(`${REFUSAL_CODES.unresolved} — platform recent-posts reader is unavailable; cannot prove whether attempt '${attemptId}' landed`);
+            return markUnresolved(`platform recent-posts reader is unavailable; cannot prove whether attempt '${attemptId}' landed`);
         }
 
         let recentResult;
         try {
-            recentResult = await platform.listRecentPosts({
-                channel,
-                account,
-                token: cred.token,
-                limit: RECONCILE_RECENT_POSTS_LIMIT
-            });
+            recentResult = await platform.listRecentPosts({channel, account, token: cred.token, limit: RECONCILE_RECENT_POSTS_LIMIT});
         } catch (error) {
-            return markUnresolved(`${REFUSAL_CODES.unresolved} — recent-posts reconciliation read failed: ${scrubSecrets(error, secrets)}`);
+            return markUnresolved(`recent-posts reconciliation read failed: ${scrubSecrets(error, secrets)}`);
         }
 
         const posts = Array.isArray(recentResult)
@@ -876,36 +914,26 @@ export function createPublishExecutor(config = {}) {
             : (Array.isArray(recentResult?.posts) ? recentResult.posts : (Array.isArray(recentResult?.data) ? recentResult.data : null));
 
         if (!posts) {
-            return markUnresolved(`${REFUSAL_CODES.unresolved} — recent-posts reconciliation returned no list`);
+            return markUnresolved('recent-posts reconciliation returned no list');
         }
 
         // Adopt only a post created at or after the reservation's `reservedAt`, and treat
         // zero or several candidates as `unresolved`.
         const candidates = posts.filter(post => {
-            const createdRaw = post?.createdAt ?? post?.created_at ?? post?.publishedAt ?? null,
-                  createdMs  = typeof createdRaw === 'number'
-                      ? createdRaw
-                      : (createdRaw ? Date.parse(String(createdRaw)) : NaN);
-
+            const createdMs = parseEpochMs(post?.createdAt ?? post?.created_at ?? post?.publishedAt ?? null);
             if (!Number.isFinite(createdMs) || createdMs < reservedAtMs) {
                 return false;
             }
-
-            if (post?.attemptId && post.attemptId === attemptId) {
-                return true;
-            }
-            if (post?.revisionDigest && post.revisionDigest === reservedDigest) {
-                return true;
-            }
-            return typeof post?.text === 'string' && matchesRequestedPublishText(post.text, payload.text);
+            return (post?.attemptId && post.attemptId === attemptId)
+                || (post?.revisionDigest && post.revisionDigest === reservedDigest)
+                || (typeof post?.text === 'string' && matchesRequestedPublishText(post.text, payload.text));
         });
 
         if (candidates.length === 0) {
-            return markUnresolved(`${REFUSAL_CODES.unresolved} — attempt '${attemptId}' not found in recent posts created at or after ${reservedAtIso} (${posts.length} inspected); negative search does not prove absence`);
+            return markUnresolved(`attempt '${attemptId}' not found in recent posts created at or after ${reservedAtIso} (${posts.length} inspected); negative search does not prove absence`);
         }
-
         if (candidates.length > 1) {
-            return markUnresolved(`${REFUSAL_CODES.unresolved} — ambiguous reconciliation: ${candidates.length} candidate posts created at or after ${reservedAtIso} matched attempt '${attemptId}'`);
+            return markUnresolved(`ambiguous reconciliation: ${candidates.length} candidate posts created at or after ${reservedAtIso} matched attempt '${attemptId}'`);
         }
 
         const [match]         = candidates,
@@ -922,20 +950,13 @@ export function createPublishExecutor(config = {}) {
         });
 
         if (!transitioned.ok) {
-            return markUnresolved(`${REFUSAL_CODES.unresolved} — reconciliation could not record published state: ${transitioned.reason}`);
+            return markUnresolved(`reconciliation could not record published state: ${transitioned.reason}`);
         }
 
-        publishedByProviderId.set(providerId, {channel, account, requestId});
+        rememberPublished(providerId, {channel, account, requestId});
         safeLog('info', 'publish.reconcile.adopted', {requestId, attemptId, revisionDigest: reservedDigest, providerId}, secrets);
 
-        return buildPublishedResponse(transitionContext, {
-            noop      : false,
-            reconciled: true,
-            attemptId,
-            providerId,
-            readbackAt,
-            textAsPublished
-        });
+        return buildPublishedResponse(transitionContext, {noop: false, reconciled: true, attemptId, providerId, readbackAt, textAsPublished});
     }
 
     return {
@@ -947,16 +968,7 @@ export function createPublishExecutor(config = {}) {
          * @returns {Promise<Object>}
          */
         async approveRevision(requestId, revisionDigest, options = {}) {
-            const mailbox = options.mailbox ?? config.mailbox;
-            if (typeof mailbox?.approvePublishRevision !== 'function') {
-                throw new Error('mailbox.approvePublishRevision is required');
-            }
-            return mailbox.approvePublishRevision({
-                taskId        : requestId,
-                messageId     : requestId,
-                revisionDigest,
-                revisionNumber: options.revisionNumber
-            });
+            return invokeMailboxVerb('approvePublishRevision', requestId, {revisionDigest, revisionNumber: options.revisionNumber}, options);
         },
 
         /**
@@ -967,17 +979,11 @@ export function createPublishExecutor(config = {}) {
          * @returns {Promise<Object>}
          */
         async attestRevision(requestId, attestation = {}, options = {}) {
-            const mailbox = options.mailbox ?? config.mailbox;
-            if (typeof mailbox?.attestPublishRevision !== 'function') {
-                throw new Error('mailbox.attestPublishRevision is required');
-            }
-            return mailbox.attestPublishRevision({
-                taskId           : requestId,
-                messageId        : requestId,
+            return invokeMailboxVerb('attestPublishRevision', requestId, {
                 reviewerMessageId: attestation.reviewerMessageId,
                 revisionDigest   : attestation.revisionDigest,
                 attestation
-            });
+            }, options);
         },
 
         /**
@@ -997,30 +1003,18 @@ export function createPublishExecutor(config = {}) {
                   nowMs                 = (callOptions.now ?? now)(),
                   resolveIdentityFamily = callOptions.resolveIdentityFamily
                       ?? config.resolveIdentityFamily
-                      ?? (typeof readFamilySource === 'function'
-                          ? createAdmittedPublishFamilyResolver({readFamilySource, now: () => nowMs})
-                          : createAdmittedPublishFamilyResolver({now: () => nowMs}));
+                      ?? createAdmittedPublishFamilyResolver({
+                          ...(typeof readFamilySource === 'function' ? {readFamilySource} : {}),
+                          now: () => nowMs
+                      });
 
             if (typeof requestId !== 'string' || !requestId.startsWith('MESSAGE:')) {
-                return {
-                    ok     : false,
-                    state  : PUBLICATION_STATES.refused,
-                    refused: REFUSAL_CODES.notFound,
-                    reason : `${REFUSAL_CODES.notFound} — requestId must be a canonical 'MESSAGE:<uuid>' identifier`
-                };
+                return refusalResponse(REFUSAL_CODES.notFound, "requestId must be a canonical 'MESSAGE:<uuid>' identifier", {state: PUBLICATION_STATES.refused}, true);
             }
 
-            const rawRequest = await readMailboxMessage(mailbox, requestId);
-            const request    = normalizeRequestRecord(rawRequest);
-
+            const request = normalizeRequestRecord(await readMailboxMessage(mailbox, requestId));
             if (!request || !request.currentRevision) {
-                return {
-                    ok     : false,
-                    state  : PUBLICATION_STATES.refused,
-                    refused: REFUSAL_CODES.notFound,
-                    requestId,
-                    reason : `${REFUSAL_CODES.notFound} — publish request '${requestId}' was not found`
-                };
+                return refusalResponse(REFUSAL_CODES.notFound, `publish request '${requestId}' was not found`, {state: PUBLICATION_STATES.refused, requestId}, true);
             }
 
             const {currentRevision, publication, requester} = request,
@@ -1029,13 +1023,7 @@ export function createPublishExecutor(config = {}) {
             // Per-state dispatch table — explicit handling for every publication state:
             // 1. `published`: idempotent no-op for the same revisionDigest; refuse a different digest.
             if (currentState === PUBLICATION_STATES.published) {
-                if (publication.providerId && currentRevision?.payload?.channel && currentRevision?.payload?.account) {
-                    publishedByProviderId.set(String(publication.providerId), {
-                        channel: currentRevision.payload.channel,
-                        account: currentRevision.payload.account,
-                        requestId
-                    });
-                }
+                rememberPublished(publication.providerId, {...currentRevision?.payload, requestId});
 
                 if (publication.revisionDigest === revisionDigest) {
                     return buildPublishedResponse({requestId, ...publication}, {
@@ -1047,52 +1035,35 @@ export function createPublishExecutor(config = {}) {
                     });
                 }
 
-                return {
-                    ok            : false,
-                    state         : PUBLICATION_STATES.published,
-                    refused       : REFUSAL_CODES.alreadyPublished,
-                    requestId,
-                    providerId    : publication.providerId,
-                    revisionDigest: publication.revisionDigest,
-                    reason        : `${REFUSAL_CODES.alreadyPublished} — request '${requestId}' is already published at digest '${publication.revisionDigest}' (providerId '${publication.providerId}')`
-                };
+                return refusalResponse(
+                    REFUSAL_CODES.alreadyPublished,
+                    `request '${requestId}' is already published at digest '${publication.revisionDigest}' (providerId '${publication.providerId}')`,
+                    {state: PUBLICATION_STATES.published, requestId, providerId: publication.providerId, revisionDigest: publication.revisionDigest},
+                    true
+                );
             }
 
             // 2. `unresolved`: terminal ambiguity until explicit operator resolution; never bypassed.
             if (currentState === PUBLICATION_STATES.unresolved) {
-                return {
-                    ok            : false,
-                    state         : PUBLICATION_STATES.unresolved,
-                    refused       : REFUSAL_CODES.unresolved,
-                    requestId,
-                    attemptId     : publication.attemptId,
-                    revisionDigest: publication.revisionDigest,
-                    reason        : publication.refusalReason || `${REFUSAL_CODES.unresolved} — request '${requestId}' holds an unresolved attempt '${publication.attemptId}' and requires operator reconciliation`
-                };
+                return refusalResponse(
+                    REFUSAL_CODES.unresolved,
+                    publication.refusalReason || `${REFUSAL_CODES.unresolved} — request '${requestId}' holds an unresolved attempt '${publication.attemptId}' and requires operator reconciliation`,
+                    {state: PUBLICATION_STATES.unresolved, requestId, attemptId: publication.attemptId, revisionDigest: publication.revisionDigest}
+                );
             }
 
             // 3. `publishing`: an earlier attempt reserved `publishing` and did not settle; reconcile against recent posts.
             if (currentState === PUBLICATION_STATES.publishing) {
-                return reconcilePublishingAttempt({
-                    request,
-                    requestedDigest: revisionDigest,
-                    mailbox,
-                    custodySeam,
-                    platform,
-                    nowMs
-                });
+                return reconcilePublishingAttempt({request, requestedDigest: revisionDigest, mailbox, custodySeam, platform, nowMs});
             }
 
             // 4. `refused`: remains refused unless re-queued or revised.
             if (currentState === PUBLICATION_STATES.refused) {
-                return {
-                    ok            : false,
-                    state         : PUBLICATION_STATES.refused,
-                    refused       : publication.refusalReason ?? REFUSAL_CODES.digest,
-                    requestId,
-                    revisionDigest: publication.revisionDigest,
-                    reason        : publication.refusalReason ?? 'request is in refused state'
-                };
+                return refusalResponse(
+                    publication.refusalReason ?? REFUSAL_CODES.digest,
+                    publication.refusalReason ?? 'request is in refused state',
+                    {state: PUBLICATION_STATES.refused, requestId, revisionDigest: publication.revisionDigest}
+                );
             }
 
             // 5. `queued`: run pre-dispatch gates before reserving `publishing`.
@@ -1103,16 +1074,12 @@ export function createPublishExecutor(config = {}) {
             // revision's digest (e.g. a duplicate click from a pre-Edit card), refuse the call
             // WITHOUT writing `refused` to the valid stored request.
             if (!revisionDigest || revisionDigest !== currentRevision.revisionDigest) {
-                const reason = `${REFUSAL_CODES.digest} — requested digest '${String(revisionDigest)}' does not match current revision digest '${currentRevision.revisionDigest}'`;
-                return {
-                    ok              : false,
-                    state           : PUBLICATION_STATES.refused,
-                    publicationState: currentState,
-                    refused         : REFUSAL_CODES.digest,
-                    requestId,
-                    revisionDigest  : currentRevision.revisionDigest,
-                    reason
-                };
+                return refusalResponse(
+                    REFUSAL_CODES.digest,
+                    `requested digest '${String(revisionDigest)}' does not match current revision digest '${currentRevision.revisionDigest}'`,
+                    {state: PUBLICATION_STATES.refused, publicationState: currentState, requestId, revisionDigest: currentRevision.revisionDigest},
+                    true
+                );
             }
 
             const transitionContext = {
@@ -1131,20 +1098,17 @@ export function createPublishExecutor(config = {}) {
              * @returns {Promise<Object>}
              */
             const refuseAndRecord = async (code, reason, extra = {}) => {
-                const {primarySource, ...rest} = extra,
-                      transitionFields         = rest.attemptId !== undefined
-                          ? {attemptId: rest.attemptId, refusalReason: reason}
-                          : {refusalReason: reason};
-                await transitionPublishRequest(mailbox, transitionContext, PUBLICATION_STATES.refused, transitionFields);
-                return {
-                    ok     : false,
-                    state  : PUBLICATION_STATES.refused,
-                    refused: code,
+                const {primarySource, ...rest} = extra;
+                await transitionPublishRequest(mailbox, transitionContext, PUBLICATION_STATES.refused, {
+                    ...(rest.attemptId !== undefined ? {attemptId: rest.attemptId} : {}),
+                    refusalReason: reason
+                });
+                return refusalResponse(code, reason, {
+                    state: PUBLICATION_STATES.refused,
                     ...(primarySource !== undefined ? {primarySource} : {}),
                     requestId,
-                    ...rest,
-                    reason
-                };
+                    ...rest
+                });
             };
 
             if (currentRevision.revisionDigest !== computedDigest) {
@@ -1167,18 +1131,19 @@ export function createPublishExecutor(config = {}) {
             }
 
             if (schedule && nowMs < schedule.earliestReleaseMs) {
-                const reason = `${REFUSAL_CODES.scheduleNotReached} — request '${requestId}' is scheduled for '${schedule.scheduledFor}' (earliest release ${schedule.earliestReleaseIso}); holding in queued state at ${new Date(nowMs).toISOString()}`;
-                return {
-                    ok               : false,
-                    state            : PUBLICATION_STATES.queued,
-                    publicationState : PUBLICATION_STATES.queued,
-                    refused          : REFUSAL_CODES.scheduleNotReached,
-                    requestId,
-                    revisionDigest,
-                    scheduledFor     : schedule.scheduledFor,
-                    earliestReleaseAt: schedule.earliestReleaseIso,
-                    reason
-                };
+                return refusalResponse(
+                    REFUSAL_CODES.scheduleNotReached,
+                    `request '${requestId}' is scheduled for '${schedule.scheduledFor}' (earliest release ${schedule.earliestReleaseIso}); holding in queued state at ${new Date(nowMs).toISOString()}`,
+                    {
+                        state            : PUBLICATION_STATES.queued,
+                        publicationState : PUBLICATION_STATES.queued,
+                        requestId,
+                        revisionDigest,
+                        scheduledFor     : schedule.scheduledFor,
+                        earliestReleaseAt: schedule.earliestReleaseIso
+                    },
+                    true
+                );
             }
 
             // Gate 5c: Dispatch-time reply-classification check.
@@ -1192,56 +1157,19 @@ export function createPublishExecutor(config = {}) {
 
             let resolvedInReplyToProviderId = null;
             if (payload.format === PUBLISH_FORMATS.linkReply) {
-                const targetRef           = payload.inReplyTo;
-                let   sameAccountVerified = false;
-
-                if (typeof targetRef === 'string' && targetRef.startsWith('MESSAGE:')) {
-                    const parentRaw = await readMailboxMessage(mailbox, targetRef),
-                          parent    = normalizeRequestRecord(parentRaw);
-
-                    if (
-                        parent &&
-                        parent.publication.state === PUBLICATION_STATES.published &&
-                        parent.publication.providerId &&
-                        parent.currentRevision?.payload?.account === payload.account &&
-                        parent.currentRevision?.payload?.channel === payload.channel
-                    ) {
-                        sameAccountVerified         = true;
-                        resolvedInReplyToProviderId = parent.publication.providerId;
-                    }
-                } else if (typeof targetRef === 'string' && targetRef.length > 0 && typeof platform?.verifyOwnedPost === 'function') {
-                    const verified = await platform.verifyOwnedPost({
-                        channel   : payload.channel,
-                        account   : payload.account,
-                        providerId: targetRef
-                    });
-                    if (verified === true) {
-                        sameAccountVerified         = true;
-                        resolvedInReplyToProviderId = targetRef;
-                    }
-                }
-
-                if (!sameAccountVerified) {
+                resolvedInReplyToProviderId = await verifyLinkReplyTarget(mailbox, platform, payload);
+                if (!resolvedInReplyToProviderId) {
                     return refuseAndRecord(
                         REFUSAL_CODES.replyClassificationUnresolved,
-                        `${REFUSAL_CODES.replyClassificationUnresolved} — link-reply target '${String(targetRef)}' is not proven to belong to publishing account '${payload.account}'; third-party replies are disabled pending ${REPLY_CLASSIFICATION_PRIMARY_SOURCE}`,
+                        `${REFUSAL_CODES.replyClassificationUnresolved} — link-reply target '${String(payload.inReplyTo)}' is not proven to belong to publishing account '${payload.account}'; third-party replies are disabled pending ${REPLY_CLASSIFICATION_PRIMARY_SOURCE}`,
                         {primarySource: REPLY_CLASSIFICATION_PRIMARY_SOURCE}
                     );
                 }
             }
 
             // Gate 5d: Read the `(peer, channel)` switch at publish time and verify approval/attestation.
-            const switchState = await readSwitchAtPublishTime(switchStore, requester, payload.channel);
-            const switchCheck = await evaluateSwitchAndApproval({
-                switchState,
-                currentRevision,
-                revisionDigest,
-                requester,
-                mailbox,
-                resolveIdentityFamily,
-                readFamilySource,
-                nowMs
-            });
+            const switchState = await readSwitchAtPublishTime(switchStore, requester, payload.channel),
+                  switchCheck = await evaluateSwitchAndApproval({switchState, currentRevision, revisionDigest, requester, mailbox, resolveIdentityFamily, readFamilySource, nowMs});
 
             if (!switchCheck.ok) {
                 return refuseAndRecord(switchCheck.code, switchCheck.reason);
@@ -1250,12 +1178,11 @@ export function createPublishExecutor(config = {}) {
             // Gate 5d.1: Defense-in-depth D-1 18:00 Europe/Berlin lock check for dated revisions
             // released without an explicit human operator approval on the current revision.
             if (schedule && !currentRevision.approval) {
-                const createdAtMs    = currentRevision.createdAt ? Date.parse(String(currentRevision.createdAt)) : NaN,
-                      attestationObj = currentRevision.attestation ?? null,
-                      attestedAtRaw  = attestationObj?.attestedAt ?? attestationObj?.timestamp ?? null,
-                      attestedAtMs   = attestedAtRaw ? Date.parse(String(attestedAtRaw)) : NaN,
-                      lateRevision   = Number.isFinite(createdAtMs) && createdAtMs > schedule.lockCutoffMs,
-                      lateAttest     = Number.isFinite(attestedAtMs) && attestedAtMs > schedule.lockCutoffMs;
+                const createdAtMs   = parseEpochMs(currentRevision.createdAt),
+                      attestedAtRaw = currentRevision.attestation?.attestedAt ?? currentRevision.attestation?.timestamp ?? null,
+                      attestedAtMs  = parseEpochMs(attestedAtRaw),
+                      lateRevision  = Number.isFinite(createdAtMs) && createdAtMs > schedule.lockCutoffMs,
+                      lateAttest    = Number.isFinite(attestedAtMs) && attestedAtMs > schedule.lockCutoffMs;
 
                 if (lateRevision || lateAttest) {
                     const lateDetail = lateRevision
@@ -1276,11 +1203,7 @@ export function createPublishExecutor(config = {}) {
             }
 
             // Gate 5f: Load and validate the target account's token from Fleet custody.
-            const cred = await custodySeam.readCredential({
-                channel: payload.channel,
-                account: payload.account,
-                nowMs
-            });
+            const cred = await custodySeam.readCredential({channel: payload.channel, account: payload.account, nowMs});
 
             if (!cred.ok) {
                 const safeReason = scrubSecrets(cred.reason),
@@ -1298,13 +1221,11 @@ export function createPublishExecutor(config = {}) {
             const reserved = await transitionPublishRequest(mailbox, transitionContext, PUBLICATION_STATES.publishing, {attemptId, reservedAt});
 
             if (!reserved.ok) {
-                return {
-                    ok     : false,
-                    state  : reserved.state ?? PUBLICATION_STATES.refused,
-                    refused: reserved.refused ?? REFUSAL_CODES.publishingInFlight,
-                    requestId,
-                    reason : scrubSecrets(reserved.reason ?? 'concurrent publish reservation conflict', secrets)
-                };
+                return refusalResponse(
+                    reserved.refused ?? REFUSAL_CODES.publishingInFlight,
+                    scrubSecrets(reserved.reason ?? 'concurrent publish reservation conflict', secrets),
+                    {state: reserved.state ?? PUBLICATION_STATES.refused, requestId}
+                );
             }
 
             safeLog('info', 'publish.publishing.reserved', {
@@ -1379,10 +1300,8 @@ export function createPublishExecutor(config = {}) {
                     textAsPublished,
                     refusalReason: unresolvedReason
                 });
-                return scrubSecrets({
-                    ok             : false,
+                return scrubSecrets(refusalResponse(REFUSAL_CODES.unresolved, unresolvedReason, {
                     state          : PUBLICATION_STATES.unresolved,
-                    refused        : REFUSAL_CODES.unresolved,
                     requestId,
                     attemptId,
                     revisionNumber : currentRevision.revisionNumber,
@@ -1390,16 +1309,11 @@ export function createPublishExecutor(config = {}) {
                     providerId     : providerIdStr,
                     readbackAt,
                     textAsRequested: publication.textAsRequested,
-                    textAsPublished,
-                    reason         : unresolvedReason
-                }, secrets);
+                    textAsPublished
+                }), secrets);
             }
 
-            publishedByProviderId.set(providerIdStr, {
-                channel: payload.channel,
-                account: payload.account,
-                requestId
-            });
+            rememberPublished(providerIdStr, {channel: payload.channel, account: payload.account, requestId});
 
             safeLog('info', 'publish.published', {
                 requestId,
@@ -1437,17 +1351,12 @@ export function createPublishExecutor(config = {}) {
                   nowMs       = (options.now ?? now)();
 
             if (!providerId || typeof providerId !== 'string') {
-                return {
-                    ok     : false,
-                    refused: REFUSAL_CODES.notFound,
-                    reason : `${REFUSAL_CODES.notFound} — providerId is required to read owned-object metrics`
-                };
+                return refusalResponse(REFUSAL_CODES.notFound, 'providerId is required to read owned-object metrics', null, true);
             }
 
             let derivedRecord = publishedByProviderId.get(providerId) ?? null;
             if ((!derivedRecord?.channel || !derivedRecord?.account) && options.requestId) {
-                const rawReq = await readMailboxMessage(mailbox, options.requestId),
-                      norm   = normalizeRequestRecord(rawReq);
+                const norm = normalizeRequestRecord(await readMailboxMessage(mailbox, options.requestId));
                 if (norm?.currentRevision?.payload) {
                     derivedRecord = {
                         channel  : norm.currentRevision.payload.channel,
@@ -1460,60 +1369,39 @@ export function createPublishExecutor(config = {}) {
                 const found = await findPublishedRecordByProviderId(mailbox, providerId);
                 if (found) {
                     derivedRecord = found;
-                    publishedByProviderId.set(String(providerId), found);
+                    rememberPublished(providerId, found);
                 }
             }
 
             const channel = options.channel ?? derivedRecord?.channel ?? PUBLISH_CHANNELS.x,
-                  account = options.account ?? derivedRecord?.account ?? null;
+                  account = options.account ?? derivedRecord?.account ?? null,
+                  cred    = await custodySeam.readCredential({channel, account, nowMs});
 
-            const cred = await custodySeam.readCredential({channel, account, nowMs});
             if (!cred.ok) {
                 const safeReason = scrubSecrets(cred.reason);
                 safeLog('warn', 'readMetrics.refused.credential', {providerId, channel, account, reason: safeReason});
-                return {
-                    ok     : false,
-                    refused: REFUSAL_CODES.credential,
-                    reason : safeReason
-                };
+                return refusalResponse(REFUSAL_CODES.credential, safeReason);
             }
 
             const secrets = [cred.token];
             let raw;
             try {
-                raw = await platform.readMetrics({
-                    providerId,
-                    channel,
-                    account,
-                    token: cred.token
-                });
+                raw = await platform.readMetrics({providerId, channel, account, token: cred.token});
             } catch (error) {
                 const safeReason = scrubSecrets(error, secrets);
                 safeLog('error', 'readMetrics.failed', {providerId, channel, account, reason: safeReason}, secrets);
-                return {
-                    ok     : false,
-                    refused: 'refused: metrics-unavailable',
-                    reason : safeReason
-                };
+                return refusalResponse('refused: metrics-unavailable', safeReason);
             }
 
-            const metrics    = normalizeOwnedMetrics(raw, channel),
-                  source     = raw?.source ?? (channel === PUBLISH_CHANNELS.linkedin ? 'linkedin-community-management-api' : 'x-v2-owned-object-metrics'),
-                  window     = raw?.window ?? (channel === PUBLISH_CHANNELS.linkedin ? 'lifetime' : '30d'),
+            const defaults   = CHANNEL_METRIC_DEFAULTS[channel] ?? CHANNEL_METRIC_DEFAULTS[PUBLISH_CHANNELS.x],
+                  metrics    = normalizeOwnedMetrics(raw, channel),
+                  source     = raw?.source ?? defaults.source,
+                  window     = raw?.window ?? defaults.window,
                   claimClass = raw?.claimClass ?? 'owned-object-telemetry';
 
             safeLog('info', 'readMetrics.ok', {providerId, channel, account, source, window, claimClass}, secrets);
 
-            return scrubSecrets({
-                ok        : true,
-                providerId: String(providerId),
-                channel,
-                account,
-                source,
-                window,
-                claimClass,
-                metrics
-            }, secrets);
+            return scrubSecrets({ok: true, providerId: String(providerId), channel, account, source, window, claimClass, metrics}, secrets);
         },
 
         /**
@@ -1524,16 +1412,8 @@ export function createPublishExecutor(config = {}) {
          */
         async reply(options = {}) {
             const reason = `${REFUSAL_CODES.replyClassificationUnresolved} — the reply verb is disabled until verified against the primary source (${REPLY_CLASSIFICATION_PRIMARY_SOURCE}) or written approval from X`;
-            safeLog('warn', 'reply.refused.disabled', {
-                primarySource: REPLY_CLASSIFICATION_PRIMARY_SOURCE,
-                target       : options?.inReplyTo ?? null
-            });
-            return {
-                ok           : false,
-                refused      : REFUSAL_CODES.replyClassificationUnresolved,
-                primarySource: REPLY_CLASSIFICATION_PRIMARY_SOURCE,
-                reason
-            };
+            safeLog('warn', 'reply.refused.disabled', {primarySource: REPLY_CLASSIFICATION_PRIMARY_SOURCE, target: options?.inReplyTo ?? null});
+            return refusalResponse(REFUSAL_CODES.replyClassificationUnresolved, reason, {primarySource: REPLY_CLASSIFICATION_PRIMARY_SOURCE});
         }
     };
 }

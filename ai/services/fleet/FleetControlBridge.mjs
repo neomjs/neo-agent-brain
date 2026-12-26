@@ -61,11 +61,192 @@ const PLANE_DECLARATION_FIELDS = Object.freeze([
 ]);
 
 /**
- * @summary Compare two secret strings in constant time over fixed-width SHA-256 digests so neither byte
- * mismatches nor token lengths leak through timing.
- * @param {String} left
- * @param {String} right
- * @returns {Boolean}
+ * Caller-supplied identity keys stripped at the bridge boundary from `editPublishRequest` patches.
+ * @type {Set<String>}
+ */
+const PUBLISH_PATCH_IDENTITY_KEYS = new Set([
+    'from', 'editedBy', 'createdBy', 'approvedBy', 'actor', 'who', 'sender', 'viewer', 'viewerIdentity'
+]);
+
+/**
+ * @summary Reports whether `value` is a non-null, non-array object.
+ * @private
+ */
+function isPlainObject(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * @summary Reports whether `value` is a non-blank string.
+ * @private
+ */
+function isNonEmptyString(value) {
+    return typeof value === 'string' && value.trim().length > 0
+}
+
+/**
+ * @summary Reports whether `target` names a concrete remote MCP tenant selection.
+ * @private
+ */
+function isTenantMcpTarget(target) {
+    return target?.kind === 'tenant' && isNonEmptyString(target.tenantId)
+}
+
+/**
+ * @summary Copies whitelisted properties from `source` matching `predicate`.
+ * @private
+ */
+function pickKeys(source, keys, predicate = value => value !== undefined) {
+    return Object.fromEntries(keys.filter(key => predicate(source[key], key)).map(key => [key, source[key]]))
+}
+
+/**
+ * @summary Copies whitelisted string properties from `source`, optionally skipping empty strings.
+ * @private
+ */
+function pickStrings(source, keys, {nonEmpty = false} = {}) {
+    return pickKeys(source, keys, value => typeof value === 'string' && (!nonEmpty || value.length > 0))
+}
+
+/**
+ * @summary Delegates a read-observe or runtime-write verb to an optional injected source, returning an unavailable or not-wired envelope when absent.
+ * @private
+ */
+function delegateReadSource(source, method, params, label, fallback = null) {
+    if (typeof source?.[method] === 'function') {
+        return source[method](params)
+    }
+
+    const reason = `fleet ${label} source not wired`;
+
+    return fallback === null
+        ? {status: 'not-wired', reason}
+        : {capability: {state: 'unavailable', reason}, ...(typeof fallback === 'function' ? fallback() : fallback)}
+}
+
+/**
+ * @summary Builds the viewer-scoped paged unavailable fallback body for memory and turn reads.
+ * @private
+ */
+function unavailablePagedRead(idKey, idValue, page, itemsKey, tail) {
+    return {viewer: null, [idKey]: idValue || null, page, [itemsKey]: [], count: 0, ...tail}
+}
+
+/**
+ * @summary Reads the fleet registry's custody directory when `getDataDir` is exposed.
+ * @private
+ */
+function getCustodyDir(bridge) {
+    const registry = bridge.getRegistry();
+
+    return typeof registry?.getDataDir === 'function' ? registry.getDataDir() : null
+}
+
+/**
+ * @summary Memoizes `target[valueKey]` while `deps` match `target[depsKey]` by `===`, rebuilding on mismatch or external reset.
+ * @private
+ */
+function memoizeWithDeps(target, valueKey, depsKey, deps, create) {
+    const prev = target[depsKey];
+
+    if (!target[valueKey] || !prev || prev.length !== deps.length || deps.some((dep, i) => dep !== prev[i])) {
+        target[depsKey]  = deps;
+        target[valueKey] = create()
+    }
+
+    return target[valueKey]
+}
+
+/**
+ * @summary Runs `run(executor)` when `executor[method]` is wired, otherwise returns the not-wired refusal envelope.
+ * @private
+ */
+function requirePublishExecutor(bridge, method, run) {
+    const executor = bridge.getPublishExecutor();
+
+    return typeof executor?.[method] === 'function'
+        ? run(executor)
+        : {status: 'not-wired', reason: 'fleet: publish executor not wired'}
+}
+
+/**
+ * @summary Executes one operator publish-mutation verb on `composeWriter`, bumping the questions cache on success and mapping thrown refusals.
+ * @private
+ */
+async function runPublishWrite(writer, {op, unwiredLabel, params, buildPayload, refusedFallback}) {
+    if (typeof writer?.[op] !== 'function') {
+        return {status: 'not-wired', reason: `fleet: operator publish ${unwiredLabel} writer not wired`}
+    }
+
+    const targetId = params?.taskId ?? params?.messageId;
+
+    if (!isNonEmptyString(targetId)) {
+        return {status: 'rejected', reason: `${op}: taskId / messageId must be a non-empty string`}
+    }
+
+    const fields = buildPayload(params);
+
+    if (fields?.status === 'rejected') {
+        return fields
+    }
+
+    const id = targetId.trim();
+
+    try {
+        const result = await writer[op]({taskId: id, messageId: id, ...fields});
+
+        questionsCacheEpoch++;
+        return result
+    } catch (error) {
+        const code = error?.code || 'refused';
+
+        return {ok: false, refused: code, code, reason: error?.message || refusedFallback}
+    }
+}
+
+/**
+ * @summary Normalizes a mailbox observer descriptor without throwing, returning `{observer}` or `{error}`.
+ * @private
+ */
+function parseMailboxObserver(observer) {
+    try {
+        return {observer: normalizeMailboxObserver(observer)}
+    } catch (error) {
+        return {error: error?.message ?? 'observer is invalid'}
+    }
+}
+
+/**
+ * @summary Relays a manual seat-family confirm/correct act to `planeFleet` when bound, or delegates to `manualFamilyActHandler` with fail-closed fallback.
+ * @private
+ */
+function dispatchManualFamilyAct(bridge, verb, methodName, params, admission) {
+    if (bridge.planeFleet) {
+        return relayManualFamilyAct(verb, params,
+            seatId => bridge.getRegistry().getDefinition(seatId)?.planeBindingIncarnation,
+            request => bridge.planeFleet[methodName](request))
+    }
+
+    return bridge.manualFamilyActHandler?.[methodName]?.(params, admission)
+        ?? unwiredManualFamilyActResponse(verb, params, admission)
+}
+
+/**
+ * @summary Parses an optional structured start or restart wire request and runs it through {@link startOutcome}.
+ * @private
+ */
+async function dispatchStartRequest(bridge, method, parseRequest, request) {
+    if (typeof request === 'string') return startOutcome(() => bridge.getManager()[method](request));
+
+    const parsed = parseRequest(request);
+
+    return parsed.status === 'rejected'
+        ? parsed
+        : startOutcome(() => bridge.getManager()[method](parsed.agentId, parsed.options))
+}
+
+/**
+ * @summary Compares two secret strings in constant time over fixed-width SHA-256 digests.
  * @private
  */
 function timingSafeEqualStrings(left, right) {
@@ -209,32 +390,29 @@ async function readOwnQuestions(seam, page, view = QUESTION_VIEWS.open, {timeout
         return unavailable(`fleet: the ${view.label} read failed`)
     }
 
-    if (!Number.isInteger(answer?.totalCount) || !Array.isArray(answer?.messages)) {
-        return unavailable(`fleet: the ${view.label} read answered without a complete count`)
+    const invalid = !Number.isInteger(answer?.totalCount) || !Array.isArray(answer?.messages) ? 'a complete count'
+        : typeof answer.truncated !== 'boolean' ? 'its continuation'
+        : windowed && typeof answer.expiredSince !== 'string' ? 'its window'
+        : null;
+
+    if (invalid) {
+        return unavailable(`fleet: the ${view.label} read answered without ${invalid}`)
     }
 
-    if (typeof answer.truncated !== 'boolean') {
-        return unavailable(`fleet: the ${view.label} read answered without its continuation`)
-    }
-
-    if (windowed && typeof answer.expiredSince !== 'string') {
-        return unavailable(`fleet: the ${view.label} read answered without its window`)
-    }
-
-    const
-        observedAt = new Date().toISOString(),
-        rows       = answer.messages.filter(Boolean).map(message => createFleetMailboxMirrorRow(message, observedAt)),
-        window     = {
-            limit : Number.isInteger(answer.limit)  ? answer.limit  : page.limit,
-            offset: Number.isInteger(answer.offset) ? answer.offset : page.offset
-        };
+    const observedAt = new Date().toISOString(),
+          rows       = answer.messages.filter(Boolean).map(message => createFleetMailboxMirrorRow(message, observedAt));
 
     return {
-        state     : 'ok',
-        reason    : null,
-        count     : answer.totalCount,
+        state : 'ok',
+        reason: null,
+        count : answer.totalCount,
         rows,
-        page      : {...window, count: rows.length, hasMore: answer.truncated},
+        page  : {
+            limit  : Number.isInteger(answer.limit)  ? answer.limit  : page.limit,
+            offset : Number.isInteger(answer.offset) ? answer.offset : page.offset,
+            count  : rows.length,
+            hasMore: answer.truncated
+        },
         capturedAt: observedAt,
         ...(windowed ? {since: answer.expiredSince} : {})
     }
@@ -252,42 +430,36 @@ async function readOwnQuestions(seam, page, view = QUESTION_VIEWS.open, {timeout
  * @private
  */
 async function readRetainedQuestions(bridge, {timeoutMs = null, maxAgeMs = 0, now = Date.now} = {}) {
-    const
-        writer         = bridge?.composeWriter ?? null,
-        viewerIdentity = typeof bridge?.viewerIdentitySource?.resolveViewerIdentity === 'function'
-            ? bridge.viewerIdentitySource.resolveViewerIdentity()
-            : null,
-        clock          = typeof now === 'function' ? now : Date.now,
-        nowMs          = () => {
-            const value = clock();
-            return typeof value === 'number' ? value : new Date(value).getTime()
-        },
-        fetchPair      = async () => {
-            const [open, expired] = await Promise.all([
-                readOwnQuestions(writer, {limit: 1, offset: 0}, QUESTION_VIEWS.open,    {timeoutMs}),
-                readOwnQuestions(writer, {limit: 1, offset: 0}, QUESTION_VIEWS.expired, {timeoutMs})
-            ]);
+    const writer         = bridge?.composeWriter ?? null,
+          viewerIdentity = typeof bridge?.viewerIdentitySource?.resolveViewerIdentity === 'function'
+              ? bridge.viewerIdentitySource.resolveViewerIdentity()
+              : null,
+          clock          = typeof now === 'function' ? now : Date.now,
+          nowMs          = () => {
+              const value = clock();
+              return typeof value === 'number' ? value : new Date(value).getTime()
+          },
+          fetchPair      = async () => {
+              const page            = {limit: 1, offset: 0},
+                    [open, expired] = await Promise.all([
+                        readOwnQuestions(writer, page, QUESTION_VIEWS.open,    {timeoutMs}),
+                        readOwnQuestions(writer, page, QUESTION_VIEWS.expired, {timeoutMs})
+                    ]);
 
-            return {
-                state  : open.state,
-                count  : open.count,
-                reason : open.reason,
-                expired: {state: expired.state, count: expired.count, since: expired.since, reason: expired.reason}
-            }
-        };
+              return {
+                  state  : open.state,
+                  count  : open.count,
+                  reason : open.reason,
+                  expired: {state: expired.state, count: expired.count, since: expired.since, reason: expired.reason}
+              }
+          };
 
     if (!writer || typeof viewerIdentity !== 'string' || !viewerIdentity || !(Number.isFinite(maxAgeMs) && maxAgeMs >= 0)) {
         return fetchPair()
     }
 
-    let byViewer = QUESTIONS_CACHE_BY_WRITER.get(writer);
-
-    if (!byViewer) {
-        byViewer = new Map();
-        QUESTIONS_CACHE_BY_WRITER.set(writer, byViewer)
-    }
-
-    const entry = byViewer.get(viewerIdentity);
+    const byViewer = QUESTIONS_CACHE_BY_WRITER.get(writer) ?? QUESTIONS_CACHE_BY_WRITER.set(writer, new Map()).get(writer),
+          entry    = byViewer.get(viewerIdentity);
 
     if (maxAgeMs > 0 && entry?.epoch === questionsCacheEpoch && entry.value && nowMs() - entry.settledAtMs <= maxAgeMs) {
         return entry.value
@@ -297,30 +469,28 @@ async function readRetainedQuestions(bridge, {timeoutMs = null, maxAgeMs = 0, no
         return entry.inFlight
     }
 
-    const
-        startEpoch = questionsCacheEpoch,
-        inFlight   = fetchPair().then(questions => {
-            const current = byViewer.get(viewerIdentity);
+    const startEpoch = questionsCacheEpoch,
+          inFlight   = (async () => {
+              try {
+                  const questions = await fetchPair();
 
-            if (current?.inFlight === inFlight) current.inFlight = null;
+                  if (maxAgeMs > 0 && startEpoch === questionsCacheEpoch && questions.state === 'ok' && questions.expired.state === 'ok') {
+                      byViewer.set(viewerIdentity, {
+                          value        : questions,
+                          settledAtMs  : nowMs(),
+                          epoch        : startEpoch,
+                          inFlight     : null,
+                          inFlightEpoch: startEpoch
+                      })
+                  }
 
-            if (maxAgeMs > 0 && startEpoch === questionsCacheEpoch && questions.state === 'ok' && questions.expired.state === 'ok') {
-                byViewer.set(viewerIdentity, {
-                    value        : questions,
-                    settledAtMs  : nowMs(),
-                    epoch        : startEpoch,
-                    inFlight     : null,
-                    inFlightEpoch: startEpoch
-                })
-            }
+                  return questions
+              } finally {
+                  const current = byViewer.get(viewerIdentity);
 
-            return questions
-        }, error => {
-            const current = byViewer.get(viewerIdentity);
-
-            if (current?.inFlight === inFlight) current.inFlight = null;
-            throw error
-        });
+                  if (current?.inFlight === inFlight) current.inFlight = null
+              }
+          })();
 
     byViewer.set(viewerIdentity, {...(entry ?? {}), inFlight, inFlightEpoch: startEpoch});
 
@@ -348,17 +518,12 @@ const MAILBOX_OBSERVER_IDENTITY_FIELDS = Object.freeze([
  * @returns {Object}
  */
 function mailboxObserverListArgs(params, observer) {
-    const args = {
+    return {
         observer,
-        limit : params.limit === undefined ? DEFAULT_FLEET_MAILBOX_MIRROR_LIMIT : params.limit,
-        offset: params.offset === undefined ? 0 : params.offset
-    };
-
-    MAILBOX_OBSERVER_LIST_FILTERS.forEach(field => {
-        if (params[field] !== undefined) args[field] = params[field]
-    });
-
-    return args
+        limit : params.limit  === undefined ? DEFAULT_FLEET_MAILBOX_MIRROR_LIMIT : params.limit,
+        offset: params.offset === undefined ? 0 : params.offset,
+        ...pickKeys(params, MAILBOX_OBSERVER_LIST_FILTERS)
+    }
 }
 
 /**
@@ -393,6 +558,21 @@ function rejectionOf(error, callers) {
     return caller
         ? {status: 'rejected', reason: error.message.slice(caller.length + 1).trim()}
         : null
+}
+
+/**
+ * @summary Returns the controlled rejection if `error` is a named refusal from `callers`, otherwise rethrows.
+ * @param {Error}           error
+ * @param {String|String[]} callers
+ * @returns {{status: 'rejected', reason: String}}
+ * @private
+ */
+function rethrowUnlessRejection(error, callers) {
+    const rejection = rejectionOf(error, callers);
+
+    if (rejection) return rejection;
+
+    throw error
 }
 
 /**
@@ -453,11 +633,9 @@ async function startOutcome(start) {
             return {status: 'rejected', reason: `the seat's workspace could not be prepared (${error.code}); the Fleet log names the artifact.`}
         }
 
-        if (error?.name === 'RuntimeReferencesHeldError' && error.code === 'RUNTIME_REFERENCES_HELD') {
-            return {status: 'rejected', reason: error.message, code: error.code}
+        if ((error?.name === 'RuntimeReferencesHeldError' && error.code === 'RUNTIME_REFERENCES_HELD') || error?.isCodexHookRefusal) {
+            return {status: 'rejected', code: error.code, reason: error.message}
         }
-
-        if (error?.isCodexHookRefusal) return {status: 'rejected', code: error.code, reason: error.message};
 
         const rejection = rejectionOf(error, START_REFUSAL_CALLERS);
 
@@ -487,11 +665,7 @@ function definitionOutcome(update, id, caller) {
             ? {status: 'accepted', agent}
             : {status: 'rejected', reason: `Unknown agent '${id ?? ''}'.`}
     } catch (error) {
-        const rejection = rejectionOf(error, caller);
-
-        if (rejection) return rejection;
-
-        throw error
+        return rethrowUnlessRejection(error, caller)
     }
 }
 
@@ -811,20 +985,16 @@ class FleetControlBridge extends Base {
      * @protected
      */
     getPublishSwitchStore() {
-        if (this.publishSwitchStore) {
-            return this.publishSwitchStore;
-        }
-        const custodyDir = typeof this.getRegistry()?.getDataDir === 'function'
-            ? this.getRegistry().getDataDir()
-            : null;
-        if (typeof custodyDir === 'string' && custodyDir.trim()) {
-            if (!this._defaultPublishSwitchStore || this._defaultPublishSwitchStoreCustodyDir !== custodyDir) {
-                this._defaultPublishSwitchStoreCustodyDir = custodyDir;
-                this._defaultPublishSwitchStore           = createPublishSwitchStore({custodyDir});
-            }
-            return this._defaultPublishSwitchStore;
-        }
-        return null;
+        if (this.publishSwitchStore) return this.publishSwitchStore;
+
+        const custodyDir = getCustodyDir(this);
+
+        if (!isNonEmptyString(custodyDir)) return null;
+
+        return memoizeWithDeps(
+            this, '_defaultPublishSwitchStore', '_defaultPublishSwitchStoreDeps', [custodyDir],
+            () => createPublishSwitchStore({custodyDir})
+        )
     }
 
     /**
@@ -838,7 +1008,7 @@ class FleetControlBridge extends Base {
             readFamilySource: typeof this.publishFamilySource === 'function'
                 ? this.publishFamilySource
                 : () => ({state: 'unavailable', code: 'family-source-uninitialized'})
-        });
+        })
     }
 
     /**
@@ -846,38 +1016,27 @@ class FleetControlBridge extends Base {
      * @protected
      */
     getPublishExecutor() {
-        if (this.publishExecutor) {
-            return this.publishExecutor;
+        if (this.publishExecutor) return this.publishExecutor;
+
+        const writer = this.composeWriter;
+
+        if (typeof writer?.getMessage !== 'function' || typeof writer?.transitionPublishState !== 'function') {
+            return null
         }
-        if (
-            typeof this.composeWriter?.getMessage === 'function' &&
-            typeof this.composeWriter?.transitionPublishState === 'function'
-        ) {
-            const custodyDir = typeof this.getRegistry()?.getDataDir === 'function'
-                ? this.getRegistry().getDataDir()
-                : null;
-            const switchStore = this.getPublishSwitchStore();
-            if (
-                !this._defaultPublishExecutor ||
-                this._defaultPublishExecutorMailbox !== this.composeWriter ||
-                this._defaultPublishExecutorCustodyDir !== custodyDir ||
-                this._defaultPublishExecutorSwitchStore !== switchStore ||
-                this._defaultPublishExecutorFamilySource !== this.publishFamilySource
-            ) {
-                this._defaultPublishExecutorMailbox      = this.composeWriter;
-                this._defaultPublishExecutorCustodyDir   = custodyDir;
-                this._defaultPublishExecutorSwitchStore  = switchStore;
-                this._defaultPublishExecutorFamilySource = this.publishFamilySource;
-                this._defaultPublishExecutor             = createPublishExecutor({
-                    mailbox              : this.composeWriter,
-                    custodyDir,
-                    switchStore,
-                    resolveIdentityFamily: this.getPublishIdentityFamilyResolver()
-                });
-            }
-            return this._defaultPublishExecutor;
-        }
-        return null;
+
+        const custodyDir  = getCustodyDir(this),
+              switchStore = this.getPublishSwitchStore();
+
+        return memoizeWithDeps(
+            this, '_defaultPublishExecutor', '_defaultPublishExecutorDeps',
+            [writer, custodyDir, switchStore, this.publishFamilySource],
+            () => createPublishExecutor({
+                mailbox              : writer,
+                custodyDir,
+                switchStore,
+                resolveIdentityFamily: this.getPublishIdentityFamilyResolver()
+            })
+        )
     }
 
     // ---- capability allowlist (the ONLY pane-reachable operations) ----------
@@ -928,9 +1087,7 @@ class FleetControlBridge extends Base {
 
         const answer = await this.planeFleet.defineAgent(definition);
 
-        if (answer.status !== 'defined') {
-            return answer
-        }
+        if (answer.status !== 'defined') return answer;
 
         const accepted = answer.definition;
 
@@ -938,13 +1095,11 @@ class FleetControlBridge extends Base {
             return {status: 'rejected', reason: `the plane answered no accepted definition for '${agentId}', so this host applied nothing`}
         }
 
-        const local = Object.fromEntries(PLANE_DECLARATION_FIELDS.filter(key => Object.hasOwn(accepted, key)).map(key => [key, accepted[key]]));
+        const local = pickKeys(accepted, PLANE_DECLARATION_FIELDS, (_, key) => Object.hasOwn(accepted, key));
 
         local.credential = definition.credential;
 
-        if (definition.launchOwner !== undefined) {
-            local.launchOwner = definition.launchOwner
-        }
+        if (definition.launchOwner !== undefined) local.launchOwner = definition.launchOwner;
 
         let applied;
 
@@ -970,28 +1125,18 @@ class FleetControlBridge extends Base {
      */
     defineAgentHere(definition, admission, planeBindingIncarnation=null) {
         try {
-            const
-                registry        = this.getRegistry(),
-                target          = definition?.mcpTarget,
-                selectingTenant = target?.kind === 'tenant' &&
-                    typeof target.tenantId === 'string' &&
-                    !!target.tenantId.trim(),
-                agentId  = definition?.id || definition?.githubUsername,
-                existing = selectingTenant && agentId ? registry.getAgent(agentId) : null,
-                rejected = selectingTenant && !existing &&
-                    this.rejectUnavailableMcpTarget(target);
+            const registry        = this.getRegistry(),
+                  target          = definition?.mcpTarget,
+                  selectingTenant = isTenantMcpTarget(target),
+                  agentId         = definition?.id || definition?.githubUsername,
+                  existing        = selectingTenant && agentId ? registry.getAgent(agentId) : null,
+                  rejected        = selectingTenant && !existing && this.rejectUnavailableMcpTarget(target);
 
             if (rejected) return rejected;
 
             return registry.defineAgent(definition, admission ?? {}, planeBindingIncarnation)
         } catch (error) {
-            const prefix = 'FleetRegistryService.defineAgent:';
-
-            if (error?.message?.startsWith(prefix)) {
-                return {status: 'rejected', reason: error.message.slice(prefix.length).trim()}
-            }
-
-            throw error
+            return rethrowUnlessRejection(error, 'FleetRegistryService.defineAgent')
         }
     }
 
@@ -1048,18 +1193,12 @@ class FleetControlBridge extends Base {
      */
     async applyConfiguration(intent) {
         try {
-            const
-                registry        = this.getRegistry(),
-                target          = intent && Object.hasOwn(intent, 'mcpTarget') ? intent.mcpTarget : null,
-                selectingTenant = target?.kind === 'tenant' &&
-                    typeof target.tenantId === 'string' &&
-                    !!target.tenantId.trim(),
-                existing  = selectingTenant ? registry.getAgent(intent?.id) : null,
-                unchanged = target?.kind === 'tenant' &&
-                    existing?.mcpTarget?.kind === 'tenant' &&
-                    existing.mcpTarget.tenantId === target.tenantId,
-                rejected = existing && !unchanged &&
-                    this.rejectUnavailableMcpTarget(target);
+            const registry        = this.getRegistry(),
+                  target          = intent && Object.hasOwn(intent, 'mcpTarget') ? intent.mcpTarget : null,
+                  selectingTenant = isTenantMcpTarget(target),
+                  existing        = selectingTenant ? registry.getAgent(intent?.id) : null,
+                  unchanged       = selectingTenant && existing?.mcpTarget?.kind === 'tenant' && existing.mcpTarget.tenantId === target.tenantId,
+                  rejected        = existing && !unchanged && this.rejectUnavailableMcpTarget(target);
 
             if (rejected) return rejected;
 
@@ -1073,11 +1212,7 @@ class FleetControlBridge extends Base {
                 ? {status: 'accepted', ...configured}
                 : {status: 'rejected', reason: `Unknown agent '${intent?.id ?? ''}'.`}
         } catch (error) {
-            const rejection = rejectionOf(error, 'FleetRegistryService.configureAgent');
-
-            if (rejection) return rejection;
-
-            throw error
+            return rethrowUnlessRejection(error, 'FleetRegistryService.configureAgent')
         }
     }
 
@@ -1091,18 +1226,11 @@ class FleetControlBridge extends Base {
      * @protected
      */
     rejectUnavailableMcpTarget(target) {
-        if (target?.kind !== 'tenant' ||
-            typeof target.tenantId !== 'string' ||
-            !target.tenantId.trim()) {
+        if (!isTenantMcpTarget(target) || this.getTenantService().resolveMcpResources(target.tenantId)) {
             return null
         }
 
-        if (this.getTenantService().resolveMcpResources(target.tenantId)) return null;
-
-        return {
-            status: 'rejected',
-            reason: `MCP tenant '${target.tenantId}' is unavailable.`
-        }
+        return {status: 'rejected', reason: `MCP tenant '${target.tenantId}' is unavailable.`}
     }
 
     /**
@@ -1120,11 +1248,10 @@ class FleetControlBridge extends Base {
 
         if (!agent) return null;
 
-        const
-            lifecycle = this.getManager().getLifecycleService(),
-            state     = lifecycle.isRunning(agent.id) ? 'is running'
-                : await seatHoldsMemory({agent, instanceRoot: lifecycle.getInstanceRoot()}) ? 'already holds its memory'
-                : null;
+        const lifecycle = this.getManager().getLifecycleService(),
+              state     = lifecycle.isRunning(agent.id) ? 'is running'
+                  : await seatHoldsMemory({agent, instanceRoot: lifecycle.getInstanceRoot()}) ? 'already holds its memory'
+                  : null;
 
         return state && {
             status: 'rejected',
@@ -1151,51 +1278,37 @@ class FleetControlBridge extends Base {
      * @returns {Object|null}
      */
     getAgent(id) {
-        const
-            registry = this.getRegistry(),
-            agent    = registry.getAgent(id);
+        const registry = this.getRegistry(),
+              agent    = registry.getAgent(id);
 
-        if (!agent) {
-            return null
+        if (!agent) return null;
+
+        const manager       = this.getManager(),
+              planeEndpoint = typeof manager?.boundPlaneEndpointFor === 'function'
+                  ? manager.boundPlaneEndpointFor(agent)
+                  : resolveBoundPlaneEndpoint(agent, manager?.planeBase ?? null);
+
+        let planeCredential = 'none';
+
+        if (planeEndpoint) {
+            const tenantService = this.getTenantService(),
+                  planeRead     = typeof tenantService?.inspectBoundSeatPlaneCredential === 'function'
+                      ? tenantService.inspectBoundSeatPlaneCredential({planeBase: planeEndpoint, agentId: id})
+                      : null,
+                  forgeRead     = typeof registry.readCredentialStrict === 'function'
+                      ? registry.readCredentialStrict(id)
+                      : null;
+
+            planeCredential = !planeRead || !forgeRead || planeRead.state === 'unreadable' || forgeRead.state === 'unreadable'
+                ? 'unreadable'
+                : planeRead.state === 'none'
+                    ? 'none'
+                    : forgeRead.credential && timingSafeEqualStrings(planeRead.credential, forgeRead.credential)
+                        ? 'same-as-forge'
+                        : 'distinct'
         }
 
-        const
-            manager       = this.getManager(),
-            planeEndpoint = typeof manager?.boundPlaneEndpointFor === 'function'
-                ? manager.boundPlaneEndpointFor(agent)
-                : resolveBoundPlaneEndpoint(agent, manager?.planeBase ?? null);
-
-        if (!planeEndpoint) {
-            return {...agent, planeCredential: 'none'}
-        }
-
-        const
-            tenantService = this.getTenantService(),
-            planeRead     = typeof tenantService?.inspectBoundSeatPlaneCredential === 'function'
-                ? tenantService.inspectBoundSeatPlaneCredential({planeBase: planeEndpoint, agentId: id})
-                : null,
-            forgeRead     = typeof registry.readCredentialStrict === 'function'
-                ? registry.readCredentialStrict(id)
-                : null;
-
-        if (!planeRead || !forgeRead || planeRead.state === 'unreadable' || forgeRead.state === 'unreadable') {
-            return {...agent, planeCredential: 'unreadable'}
-        }
-
-        if (planeRead.state === 'none') {
-            return {...agent, planeCredential: 'none'}
-        }
-
-        if (!forgeRead.credential) {
-            return {...agent, planeCredential: 'distinct'}
-        }
-
-        return {
-            ...agent,
-            planeCredential: timingSafeEqualStrings(planeRead.credential, forgeRead.credential)
-                ? 'same-as-forge'
-                : 'distinct'
-        }
+        return {...agent, planeCredential}
     }
 
     /**
@@ -1211,10 +1324,8 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>} The lifecycle status and wake result, or a typed refusal (including
      * `code: 'generation-not-waiting'` when `trialGenerationId` is proven, rejected, or gone).
      */
-    async startAgent(request) {
-        if (typeof request === 'string') return startOutcome(() => this.getManager().startAgent(request));
-        const parsed = parseStartAgentWireRequest(request);
-        return parsed.status === 'rejected' ? parsed : startOutcome(() => this.getManager().startAgent(parsed.agentId, parsed.options));
+    startAgent(request) {
+        return dispatchStartRequest(this, 'startAgent', parseStartAgentWireRequest, request)
     }
 
     /**
@@ -1244,10 +1355,8 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>} the agent's lifecycle status, or `{status: 'rejected', reason, code?}`
      * (including `code: 'generation-not-waiting'` when `trialGenerationId` is proven, rejected, or gone).
      */
-    async restartAgent(request) {
-        if (typeof request === 'string') return startOutcome(() => this.getManager().restartAgent(request));
-        const parsed = parseRestartAgentWireRequest(request);
-        return parsed.status === 'rejected' ? parsed : startOutcome(() => this.getManager().restartAgent(parsed.agentId, parsed.options));
+    restartAgent(request) {
+        return dispatchStartRequest(this, 'restartAgent', parseRestartAgentWireRequest, request)
     }
 
     /**
@@ -1464,16 +1573,13 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     fleetHistory(params = {}) {
-        return typeof this.historySource?.readHistory === 'function'
-            ? this.historySource.readHistory(params)
-            : {
-                capability         : {state: 'unavailable', reason: 'fleet history source not wired'},
-                needsFirstUseWindow: false,
-                partition          : params.partition || 'unified',
-                viewerState        : {lastSeen: null, lastVisitAt: null},
-                window             : null,
-                sources            : null
-            };
+        return delegateReadSource(this.historySource, 'readHistory', params, 'history', () => ({
+            needsFirstUseWindow: false,
+            partition          : params.partition || 'unified',
+            viewerState        : {lastSeen: null, lastVisitAt: null},
+            window             : null,
+            sources            : null
+        }))
     }
 
     /**
@@ -1484,17 +1590,8 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     fleetMemories(params = {}) {
-        return typeof this.memoriesSource?.readMemories === 'function'
-            ? this.memoriesSource.readMemories(params)
-            : {
-                capability: {state: 'unavailable', reason: 'fleet memories source not wired'},
-                viewer    : null,
-                target    : params.agentIdentity || null,
-                page      : {offset: params.offset ?? 0, limit: null},
-                sessions  : [],
-                count     : 0,
-                total     : null
-            };
+        return delegateReadSource(this.memoriesSource, 'readMemories', params, 'memories',
+            () => unavailablePagedRead('target', params.agentIdentity, {offset: params.offset ?? 0, limit: null}, 'sessions', {total: null}))
     }
 
     /**
@@ -1506,17 +1603,8 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     fleetSessionMemories(params = {}) {
-        return typeof this.sessionMemoriesSource?.readSessionMemories === 'function'
-            ? this.sessionMemoriesSource.readSessionMemories(params)
-            : {
-                capability: {state: 'unavailable', reason: 'fleet session-memories source not wired'},
-                viewer    : null,
-                sessionId : params.sessionId || null,
-                page      : {offset: params.offset ?? 0, limit: null},
-                turns     : [],
-                count     : 0,
-                total     : null
-            };
+        return delegateReadSource(this.sessionMemoriesSource, 'readSessionMemories', params, 'session-memories',
+            () => unavailablePagedRead('sessionId', params.sessionId, {offset: params.offset ?? 0, limit: null}, 'turns', {total: null}))
     }
 
     /**
@@ -1527,18 +1615,8 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     fleetRecentTurns(params = {}) {
-        return typeof this.recentTurnsSource?.readRecentTurns === 'function'
-            ? this.recentTurnsSource.readRecentTurns(params)
-            : {
-                capability   : {state: 'unavailable', reason: 'fleet recent-turns source not wired'},
-                viewer       : null,
-                target       : params.agentIdentity || null,
-                page         : {limit: null, before: null},
-                turns        : [],
-                count        : 0,
-                nextCursor   : null,
-                memorySharing: null
-            };
+        return delegateReadSource(this.recentTurnsSource, 'readRecentTurns', params, 'recent-turns',
+            () => unavailablePagedRead('target', params.agentIdentity, {limit: null, before: null}, 'turns', {nextCursor: null, memorySharing: null}))
     }
 
     /**
@@ -1553,9 +1631,8 @@ class FleetControlBridge extends Base {
     fleetMemoryCandidates(params = {}) {
         const unavailable = reason => ({capability: {state: 'unavailable', reason}, candidates: [], count: 0});
 
-        if (!params || typeof params !== 'object' || Array.isArray(params) ||
-            Object.keys(params).some(key => key !== 'id') ||
-            (Object.hasOwn(params, 'id') && (typeof params.id !== 'string' || !params.id.trim()))) {
+        if (!isPlainObject(params) || Object.keys(params).some(key => key !== 'id') ||
+            (Object.hasOwn(params, 'id') && !isNonEmptyString(params.id))) {
             return unavailable('memory discovery accepts only an optional, non-empty seat id')
         }
 
@@ -1596,14 +1673,8 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     fleetWakeRoutes(params = {}) {
-        return typeof this.wakeRoutesSource?.readWakeRoutes === 'function'
-            ? this.wakeRoutesSource.readWakeRoutes(params)
-            : {
-                capability: {state: 'unavailable', reason: 'fleet wake-routes source not wired'},
-                viewer    : null,
-                count     : 0,
-                seats     : []
-            };
+        return delegateReadSource(this.wakeRoutesSource, 'readWakeRoutes', params, 'wake-routes',
+            () => ({viewer: null, count: 0, seats: []}))
     }
 
     /**
@@ -1615,17 +1686,14 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     fleetTasks(params = {}) {
-        return typeof this.tasksSource?.readTasks === 'function'
-            ? this.tasksSource.readTasks(params)
-            : {
-                capability: {state: 'unavailable', reason: 'fleet tasks source not wired'},
-                viewer    : null,
-                sources   : {},
-                running   : [],
-                queued    : [],
-                recent    : [],
-                counts    : {running: 0, queued: 0, recent: 0}
-            };
+        return delegateReadSource(this.tasksSource, 'readTasks', params, 'tasks', () => ({
+            viewer : null,
+            sources: {},
+            running: [],
+            queued : [],
+            recent : [],
+            counts : {running: 0, queued: 0, recent: 0}
+        }))
     }
 
     /**
@@ -1643,14 +1711,11 @@ class FleetControlBridge extends Base {
      * @param {Function} [options.now=Date.now] Clock seam for deterministic freshness checks.
      * @returns {Promise<Object>} the source envelope plus `questions: {state, count, reason, expired: {state, count, since, reason}}`.
      */
-    async fleetOpenWork(
-        params = {},
-        {
-            timeoutMs = AiConfig.fleet.rosterAxisTimeoutMs,
-            maxAgeMs  = AiConfig.fleet.questionsRetainedMaxAgeMs,
-            now       = Date.now
-        } = {}
-    ) {
+    async fleetOpenWork(params = {}, {
+        timeoutMs = AiConfig.fleet.rosterAxisTimeoutMs,
+        maxAgeMs  = AiConfig.fleet.questionsRetainedMaxAgeMs,
+        now       = Date.now
+    } = {}) {
         const [openWork, questions] = await Promise.all([
             typeof this.openWorkSource?.readOpenWork === 'function'
                 ? this.openWorkSource.readOpenWork(params)
@@ -1658,10 +1723,7 @@ class FleetControlBridge extends Base {
             readRetainedQuestions(this, {timeoutMs, maxAgeMs, now})
         ]);
 
-        return {
-            ...openWork,
-            questions
-        }
+        return {...openWork, questions}
     }
 
     /**
@@ -1696,15 +1758,8 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     fleetGoldenPath(params = {}) {
-        return typeof this.goldenPathSource?.readGoldenPath === 'function'
-            ? this.goldenPathSource.readGoldenPath(params)
-            : {
-                capability: {state: 'unavailable', reason: 'fleet golden path source not wired'},
-                admission : null,
-                route     : null,
-                rem       : null,
-                sources   : {}
-            };
+        return delegateReadSource(this.goldenPathSource, 'readGoldenPath', params, 'golden path',
+            () => ({admission: null, route: null, rem: null, sources: {}}))
     }
 
     /**
@@ -1722,15 +1777,8 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     fleetGraphScene(params = {}) {
-        return typeof this.graphSceneSource?.readGraphScene === 'function'
-            ? this.graphSceneSource.readGraphScene(params)
-            : {
-                capability: {state: 'unavailable', reason: 'fleet graph scene source not wired'},
-                admission : null,
-                scene     : null,
-                snapshotId: null,
-                capturedAt: null
-            };
+        return delegateReadSource(this.graphSceneSource, 'readGraphScene', params, 'graph scene',
+            () => ({admission: null, scene: null, snapshotId: null, capturedAt: null}))
     }
 
     /**
@@ -1741,9 +1789,7 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     markFleetCaughtUp(params = {}) {
-        return typeof this.historySource?.markCaughtUp === 'function'
-            ? this.historySource.markCaughtUp(params)
-            : {status: 'not-wired', reason: 'fleet history source not wired'};
+        return delegateReadSource(this.historySource, 'markCaughtUp', params, 'history')
     }
 
     /**
@@ -1781,14 +1827,13 @@ class FleetControlBridge extends Base {
         const writer = this.composeWriter;
 
         if (typeof writer?.addMessage !== 'function') {
-            return {status: 'not-wired', reason: 'fleet: operator compose writer not wired'};
+            return {status: 'not-wired', reason: 'fleet: operator compose writer not wired'}
         }
 
-        const {to, subject, body, priority, wakeSuppressed, relatedTickets, inReplyTo} = params;
-        const payload                                                                  = {to, subject, body};
+        const {to, subject, body, relatedTickets, inReplyTo} = params;
 
         if (inReplyTo !== undefined && typeof inReplyTo !== 'string') {
-            return {status: 'rejected', reason: 'inReplyTo must be a message id string'};
+            return {status: 'rejected', reason: 'inReplyTo must be a message id string'}
         }
 
         // Shape-guard the one array-typed whitelisted field. The fleet wire has NO schema layer (the
@@ -1798,15 +1843,13 @@ class FleetControlBridge extends Base {
         // than corrupt the coordination fabric; `undefined` still omits (sender-class defaults stay
         // the primitive's decision). The whitelist governs WHICH fields cross; this governs the SHAPE.
         if (relatedTickets !== undefined && !Array.isArray(relatedTickets)) {
-            return {status: 'rejected', reason: 'relatedTickets must be an array'};
+            return {status: 'rejected', reason: 'relatedTickets must be an array'}
         }
 
-        if (priority       !== undefined) payload.priority       = priority;
-        if (wakeSuppressed !== undefined) payload.wakeSuppressed = wakeSuppressed;
-        if (relatedTickets !== undefined) payload.relatedTickets = relatedTickets;
-        if (inReplyTo      !== undefined) payload.inReplyTo      = inReplyTo;
-
-        return invalidateQuestionsAfter(writer.addMessage(payload))
+        return invalidateQuestionsAfter(writer.addMessage({
+            to, subject, body,
+            ...pickKeys(params, ['priority', 'wakeSuppressed', 'relatedTickets', 'inReplyTo'])
+        }))
     }
 
     /**
@@ -1919,19 +1962,11 @@ class FleetControlBridge extends Base {
      *     installed, or `{status:'rejected'}` for a missing id or invalid observer.
      */
     fleetOwnMessage(params = {}) {
-        const {messageId, observer} = params ?? {};
-        const args                  = {messageId};
-        let   invalid               = null;
+        const {messageId, observer} = params ?? {},
+              parsed                = observer === undefined ? null : parseMailboxObserver(observer),
+              args                  = parsed && !('error' in parsed) ? {messageId, observer: parsed.observer} : {messageId};
 
-        if (observer !== undefined) {
-            try {
-                args.observer = normalizeMailboxObserver(observer)
-            } catch (error) {
-                invalid = error?.message ?? 'observer is invalid'
-            }
-        }
-
-        return callOwnInbox(this.composeWriter, 'getMessage', messageId, args, invalid)
+        return callOwnInbox(this.composeWriter, 'getMessage', messageId, args, parsed?.error ?? null)
     }
 
     /**
@@ -1983,18 +2018,9 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     publish(requestOrId, revisionDigest) {
-        const executor = this.getPublishExecutor();
-        if (typeof executor?.publish !== 'function') {
-            return {status: 'not-wired', reason: 'fleet: publish executor not wired'};
-        }
-
-        if (requestOrId && typeof requestOrId === 'object' && !Array.isArray(requestOrId)) {
-            const targetId     = requestOrId.requestId ?? requestOrId.messageId,
-                  targetDigest = requestOrId.revisionDigest ?? revisionDigest;
-            return executor.publish(targetId, targetDigest);
-        }
-
-        return executor.publish(requestOrId, revisionDigest);
+        return requirePublishExecutor(this, 'publish', executor => isPlainObject(requestOrId)
+            ? executor.publish(requestOrId.requestId ?? requestOrId.messageId, requestOrId.revisionDigest ?? revisionDigest)
+            : executor.publish(requestOrId, revisionDigest))
     }
 
     /**
@@ -2006,21 +2032,9 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     readMetrics(providerOrParams) {
-        const executor = this.getPublishExecutor();
-        if (typeof executor?.readMetrics !== 'function') {
-            return {status: 'not-wired', reason: 'fleet: publish executor not wired'};
-        }
-
-        if (providerOrParams && typeof providerOrParams === 'object' && !Array.isArray(providerOrParams)) {
-            const {providerId, channel, account, requestId} = providerOrParams,
-                  safeOptions                               = {};
-            if (typeof channel === 'string' && channel)     safeOptions.channel   = channel;
-            if (typeof account === 'string' && account)     safeOptions.account   = account;
-            if (typeof requestId === 'string' && requestId) safeOptions.requestId = requestId;
-            return executor.readMetrics(providerId, safeOptions);
-        }
-
-        return executor.readMetrics(providerOrParams);
+        return requirePublishExecutor(this, 'readMetrics', executor => isPlainObject(providerOrParams)
+            ? executor.readMetrics(providerOrParams.providerId, pickStrings(providerOrParams, ['channel', 'account', 'requestId'], {nonEmpty: true}))
+            : executor.readMetrics(providerOrParams))
     }
 
     /**
@@ -2030,18 +2044,10 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>}
      */
     reply(params = {}) {
-        const executor = this.getPublishExecutor() ?? createPublishExecutor({
-                  resolveIdentityFamily: this.getPublishIdentityFamilyResolver()
-              }),
-              safeParams = (params && typeof params === 'object' && !Array.isArray(params))
-                  ? {
-                      ...(typeof params.inReplyTo === 'string' ? {inReplyTo: params.inReplyTo} : {}),
-                      ...(typeof params.text === 'string' ? {text: params.text} : {}),
-                      ...(typeof params.channel === 'string' ? {channel: params.channel} : {}),
-                      ...(typeof params.account === 'string' ? {account: params.account} : {})
-                  }
-                  : {};
-        return executor.reply(safeParams);
+        const executor   = this.getPublishExecutor() ?? createPublishExecutor({resolveIdentityFamily: this.getPublishIdentityFamilyResolver()}),
+              safeParams = isPlainObject(params) ? pickStrings(params, ['inReplyTo', 'text', 'channel', 'account']) : {};
+
+        return executor.reply(safeParams)
     }
 
     /**
@@ -2054,43 +2060,19 @@ class FleetControlBridge extends Base {
      * @param {Number} [params.revisionNumber]
      * @returns {Promise<Object>|Object}
      */
-    async approvePublishRevision(params = {}) {
-        if (typeof this.composeWriter?.approvePublishRevision !== 'function') {
-            return {status: 'not-wired', reason: 'fleet: operator publish approval writer not wired'};
-        }
-
-        const targetId       = params?.taskId ?? params?.messageId,
-              revisionDigest = params?.revisionDigest,
-              revisionNumber = params?.revisionNumber;
-
-        if (typeof targetId !== 'string' || !targetId.trim()) {
-            return {status: 'rejected', reason: 'approvePublishRevision: taskId / messageId must be a non-empty string'};
-        }
-
-        if (typeof revisionDigest !== 'string' || !revisionDigest.trim()) {
-            return {status: 'rejected', reason: 'approvePublishRevision: revisionDigest must be a non-empty string'};
-        }
-
-        const id = targetId.trim();
-
-        try {
-            const approved = await this.composeWriter.approvePublishRevision({
-                taskId        : id,
-                messageId     : id,
-                revisionDigest: revisionDigest.trim(),
-                ...(revisionNumber !== undefined ? {revisionNumber} : {})
-            });
-            questionsCacheEpoch++;
-            return approved;
-        } catch (error) {
-            const code = error?.code || 'refused';
-            return {
-                ok     : false,
-                refused: code,
-                code,
-                reason : error?.message || 'approval refused'
-            };
-        }
+    approvePublishRevision(params = {}) {
+        return runPublishWrite(this.composeWriter, {
+            op             : 'approvePublishRevision',
+            unwiredLabel   : 'approval',
+            params,
+            refusedFallback: 'approval refused',
+            buildPayload   : ({revisionDigest, revisionNumber}) => !isNonEmptyString(revisionDigest)
+                ? {status: 'rejected', reason: 'approvePublishRevision: revisionDigest must be a non-empty string'}
+                : {
+                    revisionDigest: revisionDigest.trim(),
+                    ...(revisionNumber !== undefined ? {revisionNumber} : {})
+                }
+        })
     }
 
     /**
@@ -2106,49 +2088,16 @@ class FleetControlBridge extends Base {
      * @param {Object} params.patch
      * @returns {Promise<Object>|Object}
      */
-    async editPublishRequest(params = {}) {
-        if (typeof this.composeWriter?.editPublishRequest !== 'function') {
-            return {status: 'not-wired', reason: 'fleet: operator publish edit writer not wired'};
-        }
-
-        const targetId = params?.taskId ?? params?.messageId,
-              patch    = params?.patch;
-
-        if (typeof targetId !== 'string' || !targetId.trim()) {
-            return {status: 'rejected', reason: 'editPublishRequest: taskId / messageId must be a non-empty string'};
-        }
-
-        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-            return {status: 'rejected', reason: 'editPublishRequest: patch must be a plain object'};
-        }
-
-        const id        = targetId.trim(),
-              safePatch = {};
-
-        for (const [key, value] of Object.entries(patch)) {
-            if (['from', 'editedBy', 'createdBy', 'approvedBy', 'actor', 'who', 'sender', 'viewer', 'viewerIdentity'].includes(key)) {
-                continue;
-            }
-            safePatch[key] = value;
-        }
-
-        try {
-            const edited = await this.composeWriter.editPublishRequest({
-                taskId   : id,
-                messageId: id,
-                patch    : safePatch
-            });
-            questionsCacheEpoch++;
-            return edited;
-        } catch (error) {
-            const code = error?.code || 'refused';
-            return {
-                ok     : false,
-                refused: code,
-                code,
-                reason : error?.message || 'edit refused'
-            };
-        }
+    editPublishRequest(params = {}) {
+        return runPublishWrite(this.composeWriter, {
+            op             : 'editPublishRequest',
+            unwiredLabel   : 'edit',
+            params,
+            refusedFallback: 'edit refused',
+            buildPayload   : ({patch}) => !isPlainObject(patch)
+                ? {status: 'rejected', reason: 'editPublishRequest: patch must be a plain object'}
+                : {patch: Object.fromEntries(Object.entries(patch).filter(([key]) => !PUBLISH_PATCH_IDENTITY_KEYS.has(key)))}
+        })
     }
 
     /**
@@ -2160,16 +2109,16 @@ class FleetControlBridge extends Base {
      */
     readPublishSwitches(params = {}) {
         const store = this.getPublishSwitchStore();
+
         if (typeof store?.readPeerSwitches !== 'function') {
-            return {status: 'not-wired', state: 'unavailable', reason: 'fleet: publish switch store not wired'};
+            return {status: 'not-wired', state: 'unavailable', reason: 'fleet: publish switch store not wired'}
         }
 
-        const peer = params?.peer;
-        if (typeof peer !== 'string' || !peer.trim()) {
-            return {status: 'rejected', state: 'unavailable', reason: 'readPublishSwitches: peer must be a non-empty string'};
+        if (!isNonEmptyString(params?.peer)) {
+            return {status: 'rejected', state: 'unavailable', reason: 'readPublishSwitches: peer must be a non-empty string'}
         }
 
-        return store.readPeerSwitches({peer: peer.trim()});
+        return store.readPeerSwitches({peer: params.peer.trim()})
     }
 
     /**
@@ -2186,14 +2135,14 @@ class FleetControlBridge extends Base {
      */
     setPublishSwitch(params = {}) {
         const store = this.getPublishSwitchStore();
+
         if (typeof store?.setSwitch !== 'function') {
-            return {status: 'not-wired', reason: 'fleet: publish switch store not wired'};
+            return {status: 'not-wired', reason: 'fleet: publish switch store not wired'}
         }
 
         const viewer = this.resolveViewerIdentity();
-        if (!viewer?.ok) {
-            return viewer;
-        }
+
+        if (!viewer?.ok) return viewer;
 
         const {peer, channel, to, expectedFrom, reason} = params ?? {};
 
@@ -2204,7 +2153,7 @@ class FleetControlBridge extends Base {
             expectedFrom,
             reason,
             who: viewer.agentIdentityNodeId
-        });
+        })
     }
 
     /**
@@ -2239,19 +2188,17 @@ class FleetControlBridge extends Base {
                 return {status: 'rejected', reason: 'fleet: observer reads do not accept caller identity selectors'}
             }
 
-            let observer;
+            const parsed = parseMailboxObserver(params.observer);
 
-            try {
-                observer = normalizeMailboxObserver(params.observer)
-            } catch (error) {
-                return {status: 'rejected', reason: `fleet: ${error?.message ?? 'observer is invalid'}`}
+            if ('error' in parsed) {
+                return {status: 'rejected', reason: `fleet: ${parsed.error}`}
             }
 
             if (typeof this.composeWriter?.observeMessages !== 'function') {
                 return {status: 'not-wired', reason: 'fleet: operator inbox observer read not wired'}
             }
 
-            return this.composeWriter.observeMessages(mailboxObserverListArgs(params, observer))
+            return this.composeWriter.observeMessages(mailboxObserverListArgs(params, parsed.observer))
         }
 
         return this.mailboxMirrorSource
@@ -2387,13 +2334,7 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Readonly<Object>>|Readonly<Object>}
      */
     confirmSeatFamily(params, admission = null) {
-        if (this.planeFleet) {
-            return relayManualFamilyAct('confirm', params,
-                seatId => this.getRegistry().getDefinition(seatId)?.planeBindingIncarnation,
-                request => this.planeFleet.confirmSeatFamily(request));
-        }
-        return this.manualFamilyActHandler?.confirmSeatFamily?.(params, admission)
-            ?? unwiredManualFamilyActResponse('confirm', params, admission)
+        return dispatchManualFamilyAct(this, 'confirm', 'confirmSeatFamily', params, admission)
     }
 
     /**
@@ -2405,13 +2346,7 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Readonly<Object>>|Readonly<Object>}
      */
     correctSeatFamily(params, admission = null) {
-        if (this.planeFleet) {
-            return relayManualFamilyAct('correct', params,
-                seatId => this.getRegistry().getDefinition(seatId)?.planeBindingIncarnation,
-                request => this.planeFleet.correctSeatFamily(request));
-        }
-        return this.manualFamilyActHandler?.correctSeatFamily?.(params, admission)
-            ?? unwiredManualFamilyActResponse('correct', params, admission)
+        return dispatchManualFamilyAct(this, 'correct', 'correctSeatFamily', params, admission)
     }
 
     /**

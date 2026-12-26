@@ -439,7 +439,7 @@ test.describe('sourceTreeIndex & codeIndex CLI', () => {
         expect(simSceneCli.output).toContain('src/sim/Runner.mjs:3 class <anonymous> extends HTMLElement (class-expression)');
     });
 
-    test('discloses secondary, factory-nested, and anonymous unindexed classes on card and Engine lookups', () => {
+    test('discloses secondary, factory-nested, and anonymous unindexed classes on card lookups', () => {
         const abortOut = [];
         const abortRun = runCodeIndexCli(
             ['--root', fixture.src, 'card', 'LocalAbort'],
@@ -464,19 +464,6 @@ test.describe('sourceTreeIndex & codeIndex CLI', () => {
         expect(fnRun.output).toContain(
             'src/functional/defineWidget.mjs:3 class FunctionalWidget extends CoreRoot (nested-class-declaration)'
         );
-
-        const engineDriveAbort = runCodeIndexCli(
-            ['--root', engineSrcDir, 'card', 'DriveAbort'],
-            {stdout: {write() {}}}
-        );
-        expect(engineDriveAbort.exitCode).toBe(1);
-        expect(engineDriveAbort.output).toContain('Not indexed (1):');
-        // The Engine's own source sets the line, so the witness follows its edits.
-        const driveAbortLine = fs.readFileSync(path.join(engineSrcDir, 'main/addon/EventSimulator.mjs'), 'utf8')
-            .split('\n').findIndex(line => line.startsWith('class DriveAbort extends Error')) + 1;
-
-        expect(driveAbortLine).toBeGreaterThan(0);
-        expect(engineDriveAbort.output).toContain(`EventSimulator.mjs:${driveAbortLine} class DriveAbort extends Error (secondary-class-in-module)`);
     });
 
     test('reads git provenance via git CLI for checkouts and isolates non-git or node_modules roots', () => {

@@ -10,9 +10,7 @@ import Json                                                    from 'neo.mjs/src
 import logger                                                  from '../../mcp/server/memory-core/logger.mjs';
 import {isEntityTenantVisible}                                 from '../memory-core/helpers/graphRlsVisibility.mjs';
 import {buildGraphProvider, resolveGraphModelProvider}         from './providerDispatch.mjs';
-import {
-    formatGoldenPathCapturedAt as formatGoldenPathTimestamp
-} from './goldenPathTimestamp.mjs';
+import {formatGoldenPathCapturedAt}                            from './goldenPathTimestamp.mjs';
 import {
     buildEmbeddingDimensionMismatchMessage,
     getEmbeddingModelName,
@@ -20,19 +18,17 @@ import {
 } from './embeddingDimension.mjs';
 import {
     buildComputedRouteFromPass,
-    buildFailureOutcome                          as buildRouteFailureOutcome,
-    evaluateDiscussionLiveness                   as evaluateRouteDiscussionLiveness,
-    findComputedFocusContradiction               as findRouteFocusContradiction,
+    buildFailureOutcome,
+    evaluateDiscussionLiveness,
+    findComputedFocusContradiction,
     getComputedIssueEmphasisMultiplier,
-    getComputedRecommendationExclusionLabels     as getRouteExclusionLabels,
-    getRoutingConflictReasons                    as getRouteConflictReasons,
-    isActionableComputedRecommendation           as isActionableRouteRecommendation,
-    isContentComputedRecommendation              as isContentRouteRecommendation,
-    isRoutingConflictFocusCandidate              as isRouteConflictFocusCandidate,
+    getComputedRecommendationExclusionLabels,
+    getRoutingConflictReasons            as getRouteConflictReasons,
+    isActionableComputedRecommendation   as isActionableRouteRecommendation,
     readInternalAuthorLogins,
-    renderComputedGoldenPathContradictionSection as renderRouteContradictionSection,
-    renderComputedGoldenPathEmptySection         as renderRouteEmptySection,
-    renderComputedGoldenPathFailureSection       as renderRouteFailureSection
+    renderComputedGoldenPathContradictionSection,
+    renderComputedGoldenPathEmptySection,
+    renderComputedGoldenPathFailureSection
 } from './computedGoldenPathRouting.mjs';
 import {
     CORPUS_PROJECTION_CONSUMER,
@@ -50,10 +46,8 @@ import {
     DISCUSSION_LIVENESS_REJECTION_STAGE
 } from './typeGateRejectionLedgerStore.mjs';
 import {
-    getActivePrCycleStatus                      as resolveActivePrCycleStatus,
-    renderActivePrCycleState                    as renderActivePrCycleStateSection,
-    renderRecentOpenPrSummary                   as renderRecentOpenPrSummarySection,
-    renderStrategicInterpretationDegradedReason as renderStrategicDegradedReason
+    renderActivePrCycleState as renderActivePrCycleStateSection,
+    renderStrategicInterpretationDegradedReason
 } from './activePrCycleSection.mjs';
 import {
     getRecentSummaryDocuments      as resolveRecentSummaryDocuments,
@@ -68,33 +62,24 @@ import {
     renderDeclaredIntentFallback
 } from './goldenPathPickupBridge.mjs';
 import {
-    buildCurrentFocusCandidates as buildIssueFocusCurrentFocusCandidates,
-    buildSilentThreadCandidates as buildIssueFocusSilentThreadCandidates,
-    buildStaleAssignmentCandidates as buildIssueFocusStaleAssignmentCandidates,
-    buildWorkGraphStallFindings as buildIssueFocusWorkGraphStallFindings,
-    collectIssueMarkdownFiles as collectIssueFocusMarkdownFiles,
-    extractAssignmentEvents as extractIssueFocusAssignmentEvents,
-    extractIssueCommentBlocks as extractIssueFocusCommentBlocks,
-    findLastQualifyingAssignmentActivity as findIssueFocusLastQualifyingAssignmentActivity,
-    findLatestIssueActivity as findIssueFocusLatestActivity,
-    getIssueStructuralWeight as getIssueFocusStructuralWeight,
-    getStaleAssignmentMaintainers as getIssueFocusStaleAssignmentMaintainers,
-    hasOpenIssueBlocker as hasIssueFocusOpenBlocker,
-    normalizeLabels as normalizeIssueFocusLabels,
-    renderCurrentFocusCandidatesSection as renderIssueFocusCurrentFocusCandidatesSection,
-    renderSilentThreadCandidatesSection as renderIssueFocusSilentThreadCandidatesSection,
+    buildCurrentFocusCandidates,
+    buildSilentThreadCandidates            as buildIssueFocusSilentThreadCandidates,
+    buildStaleAssignmentCandidates         as buildIssueFocusStaleAssignmentCandidates,
+    buildWorkGraphStallFindings            as buildIssueFocusWorkGraphStallFindings,
+    findLastQualifyingAssignmentActivity   as findIssueFocusLastQualifyingAssignmentActivity,
+    getIssueStructuralWeight               as getIssueFocusStructuralWeight,
+    getStaleAssignmentMaintainers          as getIssueFocusStaleAssignmentMaintainers,
+    hasOpenIssueBlocker                    as hasIssueFocusOpenBlocker,
+    renderCurrentFocusCandidatesSection,
+    renderSilentThreadCandidatesSection    as renderIssueFocusSilentThreadCandidatesSection,
     renderStaleAssignmentCandidatesSection as renderIssueFocusStaleAssignmentCandidatesSection,
-    renderWorkGraphStallFindingsSection as renderIssueFocusWorkGraphStallFindingsSection,
-    scoreCurrentFocusIssue as scoreIssueFocusCurrentIssue
+    renderWorkGraphStallFindingsSection    as renderIssueFocusWorkGraphStallFindingsSection
 } from './issueFocusSections.mjs';
 import {
     CLOUD_PLANE_HOST_EDGE_ABSENT_REASON,
     createFocusV1HostEdgeReader,
     createFocusV1ProjectionReader,
-    evaluateViewReceipts      as evaluateFocusV1ViewReceipts,
-    parseRowStateLine         as parseFocusV1RowStateLine,
-    projectPublicBusinessRows as projectFocusV1PublicBusinessRows,
-    renderFocusV1Section      as renderFocusV1HandoffSection
+    renderFocusV1Section
 } from './focusV1Section.mjs';
 import {BUSINESS_FOCUS_NODE_ID, resolveBusinessFocus} from './businessFocusSection.mjs';
 
@@ -105,6 +90,7 @@ import {BUSINESS_FOCUS_NODE_ID, resolveBusinessFocus} from './businessFocusSecti
 const SEMANTIC_QUERY_INITIAL_WIDTH = 20;
 const SEMANTIC_QUERY_MAX_WIDTH     = 4096;
 const SQLITE_ID_CHUNK_SIZE         = 500;
+const OPEN_NODE_SQL                = "(json_extract(n.data, '$.properties.state') = 'OPEN' OR json_extract(n.data, '$.state') = 'OPEN')";
 
 /**
  * Scoring-algorithm + route-version token stamped into every `computed-route.v1` this pass emits.
@@ -112,6 +98,105 @@ const SQLITE_ID_CHUNK_SIZE         = 500;
  * @type {String}
  */
 const ROUTE_ALGORITHM_VERSION = 'golden-path.tri-vector.v1';
+
+/**
+ * @summary Ordered capability-gap tag prefixes and their handoff section headings; the first entry
+ * doubles as the fallback bucket for unlabeled or unparseable gap entries.
+ * @type {ReadonlyArray<{tag: String, heading: String}>}
+ */
+const CAPABILITY_GAP_CATEGORIES = Object.freeze([
+    {tag: '[TEST_GAP]',             heading: '🧪 Critical Test Constraints'},
+    {tag: '[GUIDE_GAP]',            heading: '🗺️ Guide Disconnects'},
+    {tag: '[EXAMPLE_GAP]',          heading: '💡 Example Disconnects'},
+    {tag: '[ORPHAN_CONCEPT]',       heading: '⚠️ Orphaned Concepts'},
+    {tag: '[CONCEPT_REVERIFY_DUE]', heading: 'Concept Reverification Queue'},
+    {tag: '[KB_DEMAND_GAP]',        heading: 'Agent FAQ Demand Gaps'}
+]);
+
+/**
+ * @summary Normalizes a Date or numeric epoch value into a finite epoch millisecond timestamp.
+ * @param {Date|Number} now Synthesis-pass clock value.
+ * @returns {Number|null}
+ */
+function toEpochMs(now) {
+    const nowMs = now instanceof Date ? now.getTime() : now;
+    return Number.isFinite(nowMs) ? nowMs : null
+}
+
+/**
+ * @summary Parses a serialized JSON payload, returning `fallback` on syntax or input error.
+ * @param {String} raw Serialized JSON string.
+ * @param {*} [fallback=null] Value returned when parsing fails.
+ * @returns {*}
+ */
+function parseJsonSafe(raw, fallback = null) {
+    try {
+        return JSON.parse(raw)
+    } catch {
+        return fallback
+    }
+}
+
+/**
+ * @summary Resolves the display title of a graph node across property and top-level schema variants.
+ * @param {Object} node Graph node record.
+ * @param {String|null} [fallback='Unknown Title'] Fallback when no title or name is present.
+ * @returns {String|null}
+ */
+function getNodeTitle(node, fallback = 'Unknown Title') {
+    return node?.properties?.title || node?.properties?.name || node?.name || fallback
+}
+
+/**
+ * @summary Creates the per-attempt candidate-admission counter block shared by `scoringStats` and each widening pass.
+ * @param {Number} [semanticCandidates=0] Unique semantic candidates evaluated in the attempt.
+ * @returns {Object}
+ */
+function createAttemptScoringStats(semanticCandidates = 0) {
+    return {
+        semanticCandidates,
+        sqliteOpenMatches           : 0,
+        blockedCandidates           : 0,
+        nonActionableCandidates     : 0,
+        discussionLivenessRejections: 0
+    }
+}
+
+/**
+ * @summary Builds a `computed-route.v1` payload stamped with this pass's route identity and configured TTL.
+ * @param {Object} options Pass outcome inputs forwarded to `buildComputedRouteFromPass`.
+ * @returns {Object}
+ */
+function buildRoutePayload(options) {
+    return buildComputedRouteFromPass({
+        ttlMs           : aiConfig.goldenPathRouteTtlMs,
+        routeVersion    : ROUTE_ALGORITHM_VERSION,
+        algorithmVersion: ROUTE_ALGORITHM_VERSION,
+        ...options
+    })
+}
+
+/**
+ * @summary Fail-open ledger persistence shared by route-attribution and type-gate rejection seams.
+ * @param {Object[]} records Prepared ledger records.
+ * @param {Function} appendFn Store append function (`appendRouteAttribution` / `appendTypeGateRejection`).
+ * @param {String} label Human-readable ledger name for non-fatal warning logs.
+ * @param {Object} [ledger={}] Resolved ledger directory and retention parameters.
+ * @returns {Promise<void>}
+ */
+async function appendLedgerRecords(records, appendFn, label, {dir, maxEvents, triggerBytes} = {}) {
+    if (records.length === 0 || typeof dir !== 'string' || dir.length === 0) return;
+
+    try {
+        const retention = validateRouteAttributionRetention(maxEvents, triggerBytes);
+
+        for (const record of records) {
+            await appendFn(record, {dir, ...retention})
+        }
+    } catch (error) {
+        logger.warn(`[GoldenPathSynthesizer] ${label} ledger write failed (non-fatal): ${error?.message || error}`)
+    }
+}
 
 // The embedding-dimension helpers were extracted to ./embeddingDimension.mjs (the SRP decomposition). They are
 // imported above for the internal dimension guard, and re-exported here so the public API stays stable.
@@ -190,34 +275,6 @@ class GoldenPathSynthesizer extends Base {
     }
 
     /**
-     * @summary Delegates issue markdown discovery to the focused issue-focus helper module.
-     * @param {String} rootDir Directory containing synced issue markdown files.
-     * @returns {String[]} Absolute markdown file paths sorted lexically for deterministic output.
-     */
-    static collectIssueMarkdownFiles(rootDir) {
-        return collectIssueFocusMarkdownFiles(rootDir)
-    }
-
-    /**
-     * @summary Delegates issue comment parsing to the focused issue-focus helper module.
-     * @param {String} content Markdown body without frontmatter.
-     * @returns {Array<{author: String, createdAt: String, body: String}>}
-     */
-    static extractIssueCommentBlocks(content) {
-        return extractIssueFocusCommentBlocks(content)
-    }
-
-    /**
-     * @summary Delegates assignment event parsing to the focused issue-focus helper module.
-     * @param {String} content Markdown body without frontmatter.
-     * @param {String[]} assignees Current assignee logins.
-     * @returns {Array<{author: String, createdAt: String, assignee: String}>}
-     */
-    static extractAssignmentEvents(content, assignees = []) {
-        return extractIssueFocusAssignmentEvents(content, assignees)
-    }
-
-    /**
      * @summary Delegates stale-assignment activity detection to the focused issue-focus helper module.
      * @param {Object} issue Parsed issue record.
      * @param {String[]} issue.assignees Current assignee logins.
@@ -259,18 +316,6 @@ class GoldenPathSynthesizer extends Base {
             ...options,
             limit: options.limit ?? aiConfig.goldenPathStaleAssignmentRenderLimit
         })
-    }
-
-    /**
-     * @summary Delegates latest issue activity detection to the focused issue-focus helper module.
-     * @param {Object} issue Parsed issue record.
-     * @param {String} issue.content Markdown body without frontmatter.
-     * @param {String} issue.createdAt Issue creation timestamp.
-     * @param {String} issue.updatedAt Issue update timestamp.
-     * @returns {{createdAt: Date, author: String, reason: String}|null}
-     */
-    static findLatestIssueActivity(issue) {
-        return findIssueFocusLatestActivity(issue)
     }
 
     /**
@@ -354,40 +399,12 @@ class GoldenPathSynthesizer extends Base {
     }
 
     /**
-     * @summary Delegates Golden Path label normalization to the issue-focus helper module.
-     * @param {Array<*>} labels Raw label values.
-     * @returns {String[]} Lowercase label names.
-     */
-    static normalizeLabels(labels = []) {
-        return normalizeIssueFocusLabels(labels)
-    }
-
-    /**
      * @summary Delegates computed-recommendation actionability to `computedGoldenPathRouting.mjs`.
      * @param {Object} nodeData Parsed graph node payload.
      * @returns {Boolean}
      */
     static isActionableComputedRecommendation(nodeData) {
         return isActionableRouteRecommendation(nodeData)
-    }
-
-    /**
-     * @summary Delegates computed-route exclusion-label discovery to `computedGoldenPathRouting.mjs`.
-     * @param {Object} nodeData Parsed computed recommendation node.
-     * @returns {String[]} Normalized labels that reject immediate computed routing.
-     */
-    static getComputedRecommendationExclusionLabels(nodeData) {
-        return getRouteExclusionLabels(nodeData)
-    }
-
-    /**
-     * @summary Delegates the distinct Discussion-liveness gate to the pure routing authority.
-     * @param {Object} nodeData Parsed graph node payload.
-     * @param {Number} decayingWeight RLS-visible non-protected inbound support.
-     * @returns {{eligible: Boolean, rejectionBucket: String[]}}
-     */
-    static evaluateDiscussionLiveness(nodeData, decayingWeight) {
-        return evaluateRouteDiscussionLiveness(nodeData, decayingWeight)
     }
 
     /**
@@ -402,47 +419,6 @@ class GoldenPathSynthesizer extends Base {
         return Number.isFinite(numericValue) && numericValue > 0
             ? Math.max(1, Math.floor(numericValue))
             : 1
-    }
-
-    /**
-     * @summary Delegates routing-conflict focus detection to `computedGoldenPathRouting.mjs`.
-     * @param {Object} candidate Current Focus candidate.
-     * @returns {Boolean}
-     */
-    static isRoutingConflictFocusCandidate(candidate) {
-        return isRouteConflictFocusCandidate(candidate)
-    }
-
-    /**
-     * @summary Delegates content/narrative recommendation detection to `computedGoldenPathRouting.mjs`.
-     * @param {Object} nodeData Parsed computed recommendation node.
-     * @returns {Boolean}
-     */
-    static isContentComputedRecommendation(nodeData) {
-        return isContentRouteRecommendation(nodeData)
-    }
-
-    /**
-     * @summary Delegates computed-vs-focus contradiction detection to `computedGoldenPathRouting.mjs`.
-     * @param {Object} options
-     * @param {Array<Object>} [options.topNodes=[]] Computed Golden Path recommendations.
-     * @param {Array<Object>} [options.currentFocusCandidates=[]] Current Focus candidates.
-     * @returns {{focusCandidates: Array<Object>, blockedNodes: Array<Object>, blockedIds: Set<String>}|null}
-     */
-    static findComputedFocusContradiction(options) {
-        return findRouteFocusContradiction(options)
-    }
-
-    /**
-     * @summary Delegates the computed-route contradiction diagnostic to `computedGoldenPathRouting.mjs`.
-     * @param {Object} options
-     * @param {Object} options.contradiction Result from `findComputedFocusContradiction`.
-     * @param {Object} [options.stats={}] Candidate-count diagnostics for the current pass.
-     * @param {Date|String} [options.capturedAt=new Date()] Current pass capture timestamp.
-     * @returns {String} Markdown section.
-     */
-    static renderComputedGoldenPathContradictionSection(options) {
-        return renderRouteContradictionSection(options)
     }
 
     /**
@@ -492,23 +468,9 @@ class GoldenPathSynthesizer extends Base {
      * @param {Number} [ledger.triggerBytes] Prune byte-trigger (validated here).
      * @returns {Promise<void>}
      */
-    static async recordRouteAttribution(focusContradiction, now, {dir, maxEvents, triggerBytes} = {}) {
-        const nowMs   = now instanceof Date ? now.getTime() : now,
-              records = this.buildRouteAttributionRecords(focusContradiction, Number.isFinite(nowMs) ? nowMs : null);
-
-        if (records.length === 0) return;
-
-        try {
-            if (typeof dir !== 'string' || dir.length === 0) return;
-
-            const retention = validateRouteAttributionRetention(maxEvents, triggerBytes);
-
-            for (const record of records) {
-                await appendRouteAttribution(record, {dir, ...retention})
-            }
-        } catch (error) {
-            logger.warn(`[GoldenPathSynthesizer] route-attribution ledger write failed (non-fatal): ${error?.message || error}`)
-        }
+    static async recordRouteAttribution(focusContradiction, now, ledger) {
+        const records = this.buildRouteAttributionRecords(focusContradiction, toEpochMs(now));
+        await appendLedgerRecords(records, appendRouteAttribution, 'route-attribution', ledger)
     }
 
     /**
@@ -521,11 +483,8 @@ class GoldenPathSynthesizer extends Base {
      */
     static buildTypeGateRejectionRecords(rejections, nowMs) {
         return (Array.isArray(rejections) ? rejections : [])
-            .filter(item =>
-                typeof item?.nodeId === 'string' &&
-                item.nodeId.length > 0 &&
-                (item.stage == null || [TYPE_GATE_REJECTION_STAGE, DISCUSSION_LIVENESS_REJECTION_STAGE].includes(item.stage))
-            )
+            .filter(item => typeof item?.nodeId === 'string' && item.nodeId.length > 0 &&
+                (item.stage == null || item.stage === TYPE_GATE_REJECTION_STAGE || item.stage === DISCUSSION_LIVENESS_REJECTION_STAGE))
             .map(item => ({
                 nodeId         : item.nodeId,
                 rejectionBucket: Array.isArray(item.rejectionBucket) ? item.rejectionBucket : [],
@@ -550,23 +509,9 @@ class GoldenPathSynthesizer extends Base {
      * @param {Number} [ledger.triggerBytes] Prune byte-trigger (validated before the store write).
      * @returns {Promise<void>}
      */
-    static async recordTypeGateRejections(rejections, now, {dir, maxEvents, triggerBytes} = {}) {
-        const nowMs   = now instanceof Date ? now.getTime() : now,
-              records = this.buildTypeGateRejectionRecords(rejections, Number.isFinite(nowMs) ? nowMs : null);
-
-        if (records.length === 0) return;
-
-        try {
-            if (typeof dir !== 'string' || dir.length === 0) return;
-
-            const retention = validateRouteAttributionRetention(maxEvents, triggerBytes);
-
-            for (const record of records) {
-                await appendTypeGateRejection(record, {dir, ...retention})
-            }
-        } catch (error) {
-            logger.warn(`[GoldenPathSynthesizer] type-gate rejection ledger write failed (non-fatal): ${error?.message || error}`)
-        }
+    static async recordTypeGateRejections(rejections, now, ledger) {
+        const records = this.buildTypeGateRejectionRecords(rejections, toEpochMs(now));
+        await appendLedgerRecords(records, appendTypeGateRejection, 'type-gate rejection', ledger)
     }
 
     /**
@@ -578,16 +523,6 @@ class GoldenPathSynthesizer extends Base {
      */
     static pruneStaleFrontierGuideEdges(options) {
         return pruneFrontierGuideEdges(options)
-    }
-
-    /**
-     * @summary Delegates the empty-pass Computed Golden Path diagnostic to `computedGoldenPathRouting.mjs`.
-     * @param {Object} [stats={}] Candidate-count diagnostics for the current pass.
-     * @param {Date|String} [capturedAt=new Date()] Current pass capture timestamp.
-     * @returns {String} Markdown section.
-     */
-    static renderComputedGoldenPathEmptySection(stats, capturedAt) {
-        return renderRouteEmptySection(stats, capturedAt)
     }
 
     /**
@@ -636,16 +571,13 @@ class GoldenPathSynthesizer extends Base {
 
         let openIssues, inboundStmt, stateStmt;
         try {
-            openIssues  = sqliteDb.prepare(`
-                SELECT n.id, n.data FROM Nodes n
-                WHERE n.id LIKE 'issue-%'
-                  AND (json_extract(n.data, '$.properties.state') = 'OPEN' OR json_extract(n.data, '$.state') = 'OPEN')
-                ORDER BY json_extract(n.data, '$.properties.createdAt') DESC
-                LIMIT ${FALLBACK_CANDIDATE_CAP}
-            `).all();
+            openIssues  = sqliteDb.prepare(
+                `SELECT n.id, n.data FROM Nodes n WHERE n.id LIKE 'issue-%' AND ${OPEN_NODE_SQL} ` +
+                `ORDER BY json_extract(n.data, '$.properties.createdAt') DESC LIMIT ${FALLBACK_CANDIDATE_CAP}`
+            ).all();
             inboundStmt = sqliteDb.prepare(`SELECT source, type FROM Edges WHERE target = ?`);
             stateStmt   = sqliteDb.prepare(`SELECT json_extract(data, '$.properties.state') AS s1, json_extract(data, '$.state') AS s2 FROM Nodes WHERE id = ?`);
-        } catch (error) {
+        } catch {
             return {items: [], cause: null};
         }
 
@@ -653,31 +585,27 @@ class GoldenPathSynthesizer extends Base {
             const row = stateStmt.get(nodeId);
             return !!row && (row.s1 === 'OPEN' || row.s2 === 'OPEN');
         };
-
         const items = [];
 
         for (const {id, data} of openIssues) {
-            let nodeData;
-            try { nodeData = JSON.parse(data); } catch (error) { continue; }
-            if (!this.isActionableComputedRecommendation(nodeData)) continue;
+            const nodeData = parseJsonSafe(data);
+            if (!nodeData || !this.isActionableComputedRecommendation(nodeData)) continue;
 
             const inbound    = inboundStmt.all(id),
-                  blocked    = inbound.some(e => e.type === 'BLOCKS' && isOpenNode(e.source)),
-                  parentEdge = inbound.find(e => e.type === 'PARENT_OF'),
-                  inOpenEpic = !!(parentEdge && isOpenNode(parentEdge.source));
+                  parentEdge = inbound.find(e => e.type === 'PARENT_OF');
 
             // Open-epic TREE leaves only (the AC): a standalone open issue is not a tree leaf, so an
             // all-standalone empty pass still renders the normal empty section.
-            if (!inOpenEpic) continue;
+            if (!parentEdge || !isOpenNode(parentEdge.source)) continue;
 
             items.push({
                 id          : String(id).replace(/^issue-/, ''),
                 // Carried for the typed route's advisory slot, which needs a human label; the
                 // rendered section shows the id alone and ignores it.
-                title       : nodeData.properties?.title || nodeData.properties?.name || null,
-                inOpenEpic,
+                title       : getNodeTitle(nodeData, null),
+                inOpenEpic  : true,
                 epicActivity: getIssueFocusStructuralWeight(parentEdge.source),
-                blocked,
+                blocked     : inbound.some(e => e.type === 'BLOCKS' && isOpenNode(e.source)),
                 filedAt     : nodeData.properties?.createdAt || nodeData.properties?.filedAt || null
             });
         }
@@ -687,27 +615,15 @@ class GoldenPathSynthesizer extends Base {
         // projects a fallback 0 / [] plus an `axisErrors` marker. Those sentinels must NOT become asserted
         // GP causes — a failed axis reads as unknown (undefined) so the classifier degrades to UNATTRIBUTED
         // rather than a confident COLD_START / REM_STALLED from a fallback value.
-        const axisErrors = remState.axisErrors || {};
-        const cause      = classifyFrontierEmptyCause({
-            digested        : axisErrors.digested     ? undefined : remState.digested,
-            undigested      : axisErrors.undigested   ? undefined : remState.undigested,
-            recentCycleCount: axisErrors.recentCycles ? undefined
-                               : (Array.isArray(remState.recentCycles) ? remState.recentCycles.length : undefined),
-            frontierAnchorEmpty: true
-        });
+        const axisErrors = remState.axisErrors || {},
+              cause      = classifyFrontierEmptyCause({
+                  digested           : axisErrors.digested     ? undefined : remState.digested,
+                  undigested         : axisErrors.undigested   ? undefined : remState.undigested,
+                  recentCycleCount   : axisErrors.recentCycles ? undefined : (Array.isArray(remState.recentCycles) ? remState.recentCycles.length : undefined),
+                  frontierAnchorEmpty: true
+              });
 
         return {items: rankByDeclaredIntent(items), cause};
-    }
-
-    /**
-     * @summary Delegates Golden Path failure-outcome shaping to `computedGoldenPathRouting.mjs`.
-     * @param {String} reasonCode Stable machine-readable failure reason.
-     * @param {*} error Error object or message payload.
-     * @param {Object} [extra={}] Additional diagnostics for downstream task-state / health surfaces.
-     * @returns {{status: String, reasonCode: String, error: String}} Failure outcome.
-     */
-    static buildFailureOutcome(reasonCode, error, extra) {
-        return buildRouteFailureOutcome(reasonCode, error, extra)
     }
 
     /**
@@ -729,24 +645,35 @@ class GoldenPathSynthesizer extends Base {
      * @returns {void}
      */
     static publishUnavailableComputedRoute(now, runId) {
+        this.writeComputedRouteSidecar(
+            () => buildRoutePayload({routeFailure: {status: 'failed'}, routedTopNodes: [], scoredSourceIds: [], now, runId}),
+            '[GoldenPathSynthesizer] Could not publish the unavailable computed-route; quarantining any prior sidecar instead'
+        )
+    }
+
+    /**
+     * @summary Writes a serialized `computed-route.v1` sidecar beside the handoff, or quarantines
+     * any prior sidecar when the route is absent or serialization/write fails.
+     * @param {Object|Function|null} routeOrBuilder Ready route object, lazy builder, or `null` when absent.
+     * @param {String} errorPrefix Warning prefix logged before `: <error.message>` on failure.
+     * @param {String} [missingMessage] Warning logged when `routeOrBuilder` evaluates to nullish.
+     * @returns {void}
+     * @protected
+     */
+    static writeComputedRouteSidecar(routeOrBuilder, errorPrefix, missingMessage) {
         const routePath = path.join(path.dirname(aiConfig.handoffFilePath), 'computed-route.json');
 
         try {
-            const route = buildComputedRouteFromPass({
-                routeFailure    : {status: 'failed'},
-                routedTopNodes  : [],
-                scoredSourceIds : [],
-                now,
-                runId,
-                ttlMs           : aiConfig.goldenPathRouteTtlMs,
-                routeVersion    : ROUTE_ALGORITHM_VERSION,
-                algorithmVersion: ROUTE_ALGORITHM_VERSION
-            });
+            const route = typeof routeOrBuilder === 'function' ? routeOrBuilder() : routeOrBuilder;
+            if (!route) {
+                logger.warn(missingMessage);
+                return this.quarantineComputedRouteSidecar(routePath)
+            }
 
             fs.mkdirSync(path.dirname(routePath), {recursive: true});
             fs.writeFileSync(routePath, JSON.stringify(route, null, 2) + '\n', 'utf-8')
         } catch (error) {
-            logger.warn(`[GoldenPathSynthesizer] Could not publish the unavailable computed-route; quarantining any prior sidecar instead: ${error.message}`);
+            logger.warn(`${errorPrefix}: ${error.message}`);
             this.quarantineComputedRouteSidecar(routePath)
         }
     }
@@ -770,86 +697,6 @@ class GoldenPathSynthesizer extends Base {
     }
 
     /**
-     * @summary Delegates the fail-loud Computed Golden Path section to `computedGoldenPathRouting.mjs`.
-     * @param {Object} options
-     * @param {Object} options.failure Failure outcome from `buildFailureOutcome()`.
-     * @param {Object} [options.stats={}] Candidate-count diagnostics for the current pass.
-     * @param {Date|String} [options.capturedAt=new Date()] Current pass capture timestamp.
-     * @returns {String} Markdown section.
-     */
-    static renderComputedGoldenPathFailureSection(options) {
-        return renderRouteFailureSection(options)
-    }
-
-    /**
-     * @summary Scores one synced issue as a current release / incident focus candidate.
-     *
-     * This is deliberately a local-sync signal, not graph-centrality routing. It
-     * gives the handoff a deterministic "what is hot now" section even when the
-     * graph has not accumulated edges for a same-day regression or release ticket.
-     *
-     * @param {Object} options
-     * @param {Object} options.meta Issue frontmatter.
-     * @param {String} [options.content=''] Markdown body without frontmatter.
-     * @param {Date} [options.now=new Date()] Current clock.
-     * @param {Number} [options.windowMs=CURRENT_FOCUS_WINDOW_MS] Freshness window.
-     * @returns {Object|null}
-     */
-    static scoreCurrentFocusIssue(options) {
-        return scoreIssueFocusCurrentIssue(options)
-    }
-
-    /**
-     * @summary Delegates current release / incident focus candidate building to the helper module.
-     * @param {Object} options
-     * @param {String} options.issuesDir Local synced issue directory.
-     * @param {Date} [options.now=new Date()] Current clock for deterministic tests.
-     * @param {Number} [options.windowMs=CURRENT_FOCUS_WINDOW_MS] Freshness window.
-     * @returns {Array<Object>} Candidates sorted by score, freshness, then issue number.
-     */
-    static buildCurrentFocusCandidates(options) {
-        return buildIssueFocusCurrentFocusCandidates(options)
-    }
-
-    /**
-     * @summary Delegates current release / incident focus rendering to the helper module.
-     * @param {Array<Object>} candidates Current focus candidates.
-     * @param {Object} options
-     * @param {Date} [options.capturedAt=new Date()] Capture timestamp.
-     * @param {Number} [options.limit=5] Maximum candidates to render.
-     * @returns {String}
-     */
-    static renderCurrentFocusCandidatesSection(candidates, options = {}) {
-        return renderIssueFocusCurrentFocusCandidatesSection(candidates, options)
-    }
-
-    /**
-     * @summary Delegates the recent-open-PR summary to `activePrCycleSection.mjs`.
-     * @param {Object[]} prs GitHub PR payloads.
-     * @param {Object} [options]
-     * @param {Number} [options.limit=aiConfig.goldenPathRecentOpenPrRenderLimit] Maximum PRs to render.
-     * @returns {String}
-     */
-    static renderRecentOpenPrSummary(prs, options = {}) {
-        return renderRecentOpenPrSummarySection(prs, {
-            ...options,
-            limit: options.limit ?? aiConfig.goldenPathRecentOpenPrRenderLimit
-        })
-    }
-
-    /**
-     * @summary Delegates Active PR Cycle freshness status to `activePrCycleSection.mjs`.
-     * @param {Object} options
-     * @param {Date|String} options.capturedAt Snapshot timestamp.
-     * @param {Date|String} options.now Freshness comparison timestamp.
-     * @param {Number} options.freshnessMs Freshness SLA in milliseconds.
-     * @returns {String}
-     */
-    static getActivePrCycleStatus(options) {
-        return resolveActivePrCycleStatus(options)
-    }
-
-    /**
      * @summary Delegates the Active PR Cycle State section to `activePrCycleSection.mjs`.
      * @param {Object} [options] See `activePrCycleSection.renderActivePrCycleState`.
      * @returns {String}
@@ -860,27 +707,6 @@ class GoldenPathSynthesizer extends Base {
             freshnessMs: options.freshnessMs ?? aiConfig.goldenPathActivePrStateFreshnessMs,
             limit      : options.limit ?? aiConfig.goldenPathRecentOpenPrRenderLimit
         })
-    }
-
-    /**
-     * @summary Delegates the degraded Strategic Interpretation reason to `activePrCycleSection.mjs`.
-     * @param {Object} options
-     * @param {String} options.reasonCode Stable machine-readable degradation reason.
-     * @param {String} [options.error=''] Sanitized provider or parser error.
-     * @returns {String}
-     */
-    static renderStrategicInterpretationDegradedReason(options) {
-        return renderStrategicDegradedReason(options)
-    }
-
-    /**
-     * @summary Delegates Golden Path capture-timestamp formatting to the shared helper module.
-     *
-     * @param {Date|String} capturedAt Capture timestamp.
-     * @returns {String}
-     */
-    static formatGoldenPathCapturedAt(capturedAt) {
-        return formatGoldenPathTimestamp(capturedAt)
     }
 
     /**
@@ -934,53 +760,13 @@ class GoldenPathSynthesizer extends Base {
     }
 
     /**
-     * @summary Delegates raw `Row state:` line parsing to `focusV1Section.mjs`.
-     * @param {String} text Raw Epic body or `Row state:` line.
-     * @returns {{found: Boolean, rawLine: (String|null), stateWord: String}}
-     */
-    static parseRowStateLine(text) {
-        return parseFocusV1RowStateLine(text)
-    }
-
-    /**
-     * @summary Delegates installed-over-source view receipt evaluation to `focusV1Section.mjs`.
-     * @param {Object[]} [receipts=[]] View receipts on the views epic.
-     * @param {Object} [options={}]
-     * @returns {{swept: Number, needingLove: Number, unassessed: String[], byKey: Object<String, Object>}}
-     */
-    static evaluateViewReceipts(receipts = [], options = {}) {
-        return evaluateFocusV1ViewReceipts(receipts, options)
-    }
-
-    /**
-     * @summary Delegates `publicFlag` business-row projection to `focusV1Section.mjs`.
-     * @param {Object[]} [rows=[]] Candidate metric or outbound ledger rows.
-     * @param {Object} [options={}]
-     * @returns {Object[]}
-     */
-    static projectPublicBusinessRows(rows = [], options = {}) {
-        return projectFocusV1PublicBusinessRows(rows, options)
-    }
-
-    /**
-     * @summary Delegates `## Focus (v1)` handoff section rendering to `focusV1Section.mjs`.
-     * @param {Object} [options={}] See `focusV1Section.renderFocusV1Section`.
-     * @returns {String}
-     */
-    static renderFocusV1Section(options = {}) {
-        return renderFocusV1HandoffSection(options)
-    }
-
-    /**
      * Resolves the issue corpus directory from an explicit argument or the materialized
      * corpus projection when enabled, refusing when neither is configured.
      * @param {String} [issuesDir] Explicit issue corpus directory override.
      * @returns {String}
      */
     static resolveIssuesDir(issuesDir) {
-        if (typeof issuesDir === 'string' && issuesDir.trim().length > 0) {
-            return issuesDir;
-        }
+        if (typeof issuesDir === 'string' && issuesDir.trim().length > 0) return issuesDir;
 
         if (aiConfig.orchestrator.corpusProjection.enabled && aiConfig.orchestrator.corpusProjection.materializedRoot) {
             return path.resolve(aiConfig.orchestrator.corpusProjection.materializedRoot, 'issues');
@@ -989,7 +775,7 @@ class GoldenPathSynthesizer extends Base {
         throw new Error(
             'GoldenPathSynthesizer#resolveIssuesDir: no issuesDir supplied and orchestrator.corpusProjection.enabled is false ' +
             '(set orchestrator.corpusProjection.enabled / orchestrator.corpusProjection.materializedRoot or pass issuesDir).'
-        );
+        )
     }
 
     /**
@@ -1018,40 +804,42 @@ class GoldenPathSynthesizer extends Base {
         now   = new Date(),
         runId = randomUUID()
     } = {}) {
+        const Synthesizer      = this.constructor;
+        const capturedAt       = now instanceof Date ? now : new Date(now);
+        const abortUnavailable = (reasonCode, error, logMessage, logError) => {
+            logError === undefined ? logger.warn(logMessage) : logger.warn(logMessage, logError);
+            Synthesizer.publishUnavailableComputedRoute(now, runId);
+            return buildFailureOutcome(reasonCode, error);
+        };
+        const withholdProjection = (reasonCode, admission, message) => {
+            logger.warn(message);
+            return {status: 'withheld', reasonCode, wroteHandoff: false, admission}
+        };
+
         logger.info(`[GoldenPathSynthesizer] Initializing Hybrid GraphRAG Strategic Traversal (run ${runId})...`);
 
-        const projectionAdmission = await this.constructor.getCorpusProjectionAdmission();
+        const projectionAdmission = await Synthesizer.getCorpusProjectionAdmission();
 
         if (!projectionAdmission.admitted) {
-            logger.warn(
+            return withholdProjection(
+                'corpus-projection-not-current',
+                projectionAdmission,
                 `[GoldenPathSynthesizer] Withholding live-store read; corpus projection is not current ` +
                 `(${projectionAdmission.reasonCode}; stale=${projectionAdmission.staleFacets.join(',') || 'unknown'}). ` +
                 'Preserving the last-known-good handoff.'
-            );
-
-            return {
-                status      : 'withheld',
-                reasonCode  : 'corpus-projection-not-current',
-                wroteHandoff: false,
-                admission   : projectionAdmission
-            }
+            )
         }
 
-        let graphColl   = null;
-        let summaryColl = null;
+        let graphColl, summaryColl;
         try {
-            graphColl = await StorageRouter.getGraphCollection();
+            graphColl   = await StorageRouter.getGraphCollection();
             summaryColl = await StorageRouter.getSummaryCollection();
         } catch (e) {
-            logger.warn('[GoldenPathSynthesizer] StorageRouter unavailable. Skipping Golden Path extraction.');
-            this.constructor.publishUnavailableComputedRoute(now, runId);
-            return this.constructor.buildFailureOutcome('storage-router-unavailable', e);
+            return abortUnavailable('storage-router-unavailable', e, '[GoldenPathSynthesizer] StorageRouter unavailable. Skipping Golden Path extraction.');
         }
 
         if (!graphColl || !summaryColl) {
-            logger.warn('[GoldenPathSynthesizer] Collections missing. Skipping Golden Path extraction.');
-            this.constructor.publishUnavailableComputedRoute(now, runId);
-            return this.constructor.buildFailureOutcome('collections-missing', 'graph or summary collection missing');
+            return abortUnavailable('collections-missing', 'graph or summary collection missing', '[GoldenPathSynthesizer] Collections missing. Skipping Golden Path extraction.');
         }
 
         // Generate the Frontier Baseline Vector from the N MOST-RECENT session summaries.
@@ -1059,54 +847,37 @@ class GoldenPathSynthesizer extends Base {
         // to arbitrary/old summaries so recent work never ranked into the candidate pool.)
         let frontierEmbedding = null;
         try {
-            const recent = await this.constructor.getRecentSummaryDocuments(summaryColl, 2);
-
-            let frontierText = "Neo.mjs Active Strategic Context: ";
-            if (recent && recent.documents && recent.documents.length > 0) {
-                frontierText += recent.documents.join("\n\n");
-            } else {
-                frontierText += "Initialization and Stabilization.";
-            }
+            const recent       = await Synthesizer.getRecentSummaryDocuments(summaryColl, 2),
+                  frontierText = 'Neo.mjs Active Strategic Context: ' +
+                      (recent?.documents?.length > 0 ? recent.documents.join('\n\n') : 'Initialization and Stabilization.');
 
             logger.debug('[GoldenPathSynthesizer] Computing Frontier Baseline Vector...');
             frontierEmbedding = await TextEmbeddingService.embedText(frontierText, aiConfig.embeddingProvider);
         } catch (e) {
-            logger.warn('[GoldenPathSynthesizer] Failed to generate Frontier Baseline Vector. Aborting Hybrid route.', e);
-            this.constructor.publishUnavailableComputedRoute(now, runId);
-            return this.constructor.buildFailureOutcome('frontier-embedding-failed', e);
+            return abortUnavailable('frontier-embedding-failed', e, '[GoldenPathSynthesizer] Failed to generate Frontier Baseline Vector. Aborting Hybrid route.', e);
         }
 
-        const actualDimension     = getEmbeddingVectorLength(frontierEmbedding);
-        const configuredDimension = Number(aiConfig.vectorDimension);
+        const actualDimension     = getEmbeddingVectorLength(frontierEmbedding),
+              configuredDimension = Number(aiConfig.vectorDimension);
 
-        if (!Number.isInteger(actualDimension) ||
-            !Number.isInteger(configuredDimension) ||
-            configuredDimension <= 0 ||
-            actualDimension !== configuredDimension) {
-            const provider = aiConfig.embeddingProvider;
-            const model    = getEmbeddingModelName(aiConfig, provider);
-
+        if (!Number.isInteger(configuredDimension) || configuredDimension <= 0 || actualDimension !== configuredDimension) {
             const message = buildEmbeddingDimensionMismatchMessage({
-                provider,
-                model,
+                provider: aiConfig.embeddingProvider,
+                model   : getEmbeddingModelName(aiConfig, aiConfig.embeddingProvider),
                 configuredDimension,
                 actualDimension
             });
 
-            logger.warn(message);
-            this.constructor.publishUnavailableComputedRoute(now, runId);
-            return this.constructor.buildFailureOutcome('embedding-dimension-mismatch', message);
+            return abortUnavailable('embedding-dimension-mismatch', message, message);
         }
 
-        let   scoredNodes                  = [];
-        let   typeGateRejections           = [];
-        let   discussionLivenessRejections = [];
-        const scoringStats                 = {
-            semanticCandidates          : 0,
-            sqliteOpenMatches           : 0,
-            blockedCandidates           : 0,
-            nonActionableCandidates     : 0,
-            discussionLivenessRejections: 0,
+        let   scoredNodes                  = [],
+              typeGateRejections           = [],
+              discussionLivenessRejections = [],
+              routeFailure                 = null,
+              semanticCorpusSize           = null;
+        const scoringStats = {
+            ...createAttemptScoringStats(),
             scoredCandidates            : 0,
             selectedTopNodes            : 0,
             prunedGuideEdges            : 0,
@@ -1118,35 +889,31 @@ class GoldenPathSynthesizer extends Base {
             semanticCorpusExhausted     : false,
             candidateAdmissionStopReason: null
         };
-        const SEMANTIC_WEIGHT    = 2.0;
-        const STRUCTURAL_WEIGHT  = 1.0;
-        const admissionTarget    = this.constructor.normalizeAdmissionTarget(aiConfig.goldenPathTopNodeRenderLimit);
-        let   routeFailure       = null;
-        let   semanticCorpusSize = null;
+        const SEMANTIC_WEIGHT   = 2.0,
+              STRUCTURAL_WEIGHT = 1.0,
+              admissionTarget   = Synthesizer.normalizeAdmissionTarget(aiConfig.goldenPathTopNodeRenderLimit),
+              setRouteFailure   = (reasonCode, err) => {
+                  routeFailure  = buildFailureOutcome(reasonCode, err);
+                  scoringStats.candidateAdmissionStopReason = reasonCode;
+              };
 
         try {
             if (typeof graphColl.count === 'function') {
                 const count = Number(await graphColl.count());
-
-                if (!Number.isInteger(count) || count < 0) {
-                    throw new Error(`Graph collection returned invalid corpus count: ${count}`)
-                }
-
-                semanticCorpusSize = count;
-                scoringStats.semanticCorpusSize = count
+                if (!Number.isInteger(count) || count < 0) throw new Error(`Graph collection returned invalid corpus count: ${count}`);
+                semanticCorpusSize = scoringStats.semanticCorpusSize = count
             }
         } catch (error) {
             logger.warn('[GoldenPathSynthesizer] Failed to count semantic graph candidates.', error);
-            routeFailure = this.constructor.buildFailureOutcome('semantic-query-failed', error);
-            scoringStats.candidateAdmissionStopReason = 'semantic-query-failed'
+            setRouteFailure('semantic-query-failed', error)
         }
 
         const admissionCeiling = Math.min(
             semanticCorpusSize === null ? SEMANTIC_QUERY_MAX_WIDTH : Math.max(1, semanticCorpusSize + 1),
             SEMANTIC_QUERY_MAX_WIDTH
         );
-        let requestedWidth = Math.min(SEMANTIC_QUERY_INITIAL_WIDTH, admissionCeiling);
-        let admissionDone  = semanticCorpusSize === 0;
+        let requestedWidth = Math.min(SEMANTIC_QUERY_INITIAL_WIDTH, admissionCeiling),
+            admissionDone  = semanticCorpusSize === 0;
 
         if (admissionDone) {
             scoringStats.semanticCorpusExhausted      = true;
@@ -1162,8 +929,8 @@ class GoldenPathSynthesizer extends Base {
         // state/blocker/actionability/liveness chain, then commits only the final successful attempt.
         // A returned prefix shorter than requested is the only corpus-exhaustion proof; equality widens.
         while (!routeFailure && !admissionDone) {
-            let semanticIds       = [];
-            let semanticDistances = [];
+            const semanticIds       = [],
+                  semanticDistances = [];
 
             scoringStats.semanticQueryPasses++;
             scoringStats.semanticQueryRequestedWidth = requestedWidth;
@@ -1179,59 +946,44 @@ class GoldenPathSynthesizer extends Base {
                     throw new Error(semanticResults._degradedReason || 'Graph semantic query returned a degraded envelope')
                 }
 
-                const
-                    idsEnvelope       = semanticResults?.ids,
-                    distancesEnvelope = semanticResults?.distances;
-
-                if (!Array.isArray(idsEnvelope) || idsEnvelope.length !== 1 || !Array.isArray(idsEnvelope[0])) {
-                    throw new Error('Graph semantic query returned an invalid ids envelope; expected exactly one nested query-result array')
-                }
-                if (!Array.isArray(distancesEnvelope) || distancesEnvelope.length !== 1 || !Array.isArray(distancesEnvelope[0])) {
-                    throw new Error('Graph semantic query returned an invalid distances envelope; expected exactly one nested query-result array')
-                }
-
-                const
-                    rawIds       = idsEnvelope[0],
-                    rawDistances = distancesEnvelope[0];
+                const [rawIds, rawDistances] = ['ids', 'distances'].map(key => {
+                    const envelope = semanticResults?.[key];
+                    if (!Array.isArray(envelope) || envelope.length !== 1 || !Array.isArray(envelope[0])) {
+                        throw new Error(`Graph semantic query returned an invalid ${key} envelope; expected exactly one nested query-result array`)
+                    }
+                    return envelope[0]
+                });
 
                 if (rawIds.length !== rawDistances.length) {
                     throw new Error(`Graph semantic query returned ${rawIds.length} ids but ${rawDistances.length} distances`)
                 }
-                if (rawIds.some(id => typeof id !== 'string' || id.trim().length === 0)) {
+                if (rawIds.some(id => typeof id !== 'string' || !id.trim())) {
                     throw new Error('Graph semantic query returned a non-string or empty id')
                 }
-                if (rawDistances.some(distance => typeof distance !== 'number' || !Number.isFinite(distance) || distance < 0)) {
+                if (rawDistances.some(d => typeof d !== 'number' || !Number.isFinite(d) || d < 0)) {
                     throw new Error('Graph semantic query returned a non-finite, non-numeric, or negative distance')
                 }
 
                 const seenIds = new Set();
                 rawIds.forEach((id, index) => {
-                    if (!seenIds.has(id)) {
-                        seenIds.add(id);
-                        semanticIds.push(id);
-                        semanticDistances.push(rawDistances[index])
-                    }
+                    if (seenIds.has(id)) return;
+                    seenIds.add(id);
+                    semanticIds.push(id);
+                    semanticDistances.push(rawDistances[index])
                 });
 
-                scoringStats.semanticUniqueCandidates = semanticIds.length;
+                scoringStats.semanticUniqueCandidates   = semanticIds.length;
                 scoringStats.semanticReturnedCandidates = rawIds.length;
             } catch (e) {
                 logger.warn('[GoldenPathSynthesizer] Failed to query semantic vectors from ChromaDB.', e);
-                routeFailure = this.constructor.buildFailureOutcome('semantic-query-failed', e);
-                scoringStats.candidateAdmissionStopReason = 'semantic-query-failed';
+                setRouteFailure('semantic-query-failed', e);
                 break
             }
 
-            const attemptScoredNodes                  = [];
-            const attemptTypeGateRejections           = [];
-            const attemptDiscussionLivenessRejections = [];
-            const attemptStats                        = {
-                semanticCandidates          : semanticIds.length,
-                sqliteOpenMatches           : 0,
-                blockedCandidates           : 0,
-                nonActionableCandidates     : 0,
-                discussionLivenessRejections: 0
-            };
+            const attemptScoredNodes                  = [],
+                  attemptTypeGateRejections           = [],
+                  attemptDiscussionLivenessRejections = [],
+                  attemptStats                        = createAttemptScoringStats(semanticIds.length);
 
             try {
                 if (semanticIds.length > 0) {
@@ -1241,27 +993,23 @@ class GoldenPathSynthesizer extends Base {
                         const
                             idChunk      = semanticIds.slice(offset, offset + SQLITE_ID_CHUNK_SIZE),
                             placeholders = idChunk.map(() => '?').join(','),
-                            stmt         = GraphService.db.storage.db.prepare(`
-                                SELECT n.id, n.data
-                                FROM Nodes n
-                                WHERE (json_extract(n.data, '$.properties.state') = 'OPEN' OR json_extract(n.data, '$.state') = 'OPEN')
-                                  AND n.id IN (${placeholders})
-                            `);
+                            stmt         = GraphService.db.storage.db.prepare(
+                                `SELECT n.id, n.data FROM Nodes n WHERE ${OPEN_NODE_SQL} AND n.id IN (${placeholders})`
+                            );
 
                         stmt.all(...idChunk).forEach(row => resultById.set(row.id, row))
                     }
 
                     // Preserve semantic prefix order after chunked SQLite hydration.
-                    for (const issueId of semanticIds) {
-                        const row = resultById.get(issueId);
+                    for (let i = 0; i < semanticIds.length; i++) {
+                        const issueId = semanticIds[i],
+                              row     = resultById.get(issueId);
                         if (!row) continue;
-                        let   nodeData = null;
-                        try { nodeData = JSON.parse(row.data); } catch (e) {}
-                        nodeData ||= {id: issueId};
 
-                        // One cache-loading, RLS-safe projection owns direct support, blockers, and parent facts.
-                        // Operational failures throw into this pass's fail-loud mapping boundary.
-                        const structuralSupport = GraphService.getInboundStructuralSupport({id: issueId});
+                        const nodeData = parseJsonSafe(row.data) || {id: issueId},
+                              // One cache-loading, RLS-safe projection owns direct support, blockers, and parent facts.
+                              // Operational failures throw into this pass's fail-loud mapping boundary.
+                              structuralSupport = GraphService.getInboundStructuralSupport({id: issueId});
                         if (!structuralSupport) continue;
                         attemptStats.sqliteOpenMatches++;
 
@@ -1270,16 +1018,16 @@ class GoldenPathSynthesizer extends Base {
                             continue
                         }
 
-                        if (!this.constructor.isActionableComputedRecommendation(nodeData)) {
+                        if (!Synthesizer.isActionableComputedRecommendation(nodeData)) {
                             attemptStats.nonActionableCandidates++;
                             attemptTypeGateRejections.push({
                                 nodeId         : issueId,
-                                rejectionBucket: this.constructor.getComputedRecommendationExclusionLabels(nodeData)
+                                rejectionBucket: getComputedRecommendationExclusionLabels(nodeData)
                             });
                             continue
                         }
 
-                        const liveness = this.constructor.evaluateDiscussionLiveness(nodeData, structuralSupport.decayingWeight);
+                        const liveness = evaluateDiscussionLiveness(nodeData, structuralSupport.decayingWeight);
                         if (!liveness.eligible) {
                             attemptStats.discussionLivenessRejections++;
                             attemptDiscussionLivenessRejections.push({
@@ -1295,11 +1043,7 @@ class GoldenPathSynthesizer extends Base {
 
                         // Parent inheritance can lift an ISSUE score, but never supplies the decaying
                         // support used by the Discussion-liveness decision above.
-                        if (
-                            issueId.startsWith('issue-') &&
-                            rawStructScore <= STRUCTURAL_COLD_START_EPSILON &&
-                            structuralSupport.parentId
-                        ) {
+                        if (issueId.startsWith('issue-') && rawStructScore <= STRUCTURAL_COLD_START_EPSILON && structuralSupport.parentId) {
                             const parentSupport = GraphService.getInboundStructuralSupport({id: structuralSupport.parentId});
                             if (parentSupport) {
                                 struct_score = inheritParentStructuralWeight({
@@ -1311,16 +1055,11 @@ class GoldenPathSynthesizer extends Base {
 
                         struct_score *= getComputedIssueEmphasisMultiplier(nodeData, internalAuthorLogins);
 
-                        const index             = semanticIds.indexOf(issueId);
-                        const semantic_distance = semanticDistances[index];
-
                         // Lower distance = Higher significance. (Add 0.1 to avoid div by 0 and curb massive asymptotes)
-                        const semanticScore = 1.0 / (semantic_distance + 0.1);
-                        const priority      = (semanticScore * SEMANTIC_WEIGHT) + (struct_score * STRUCTURAL_WEIGHT);
-
+                        const semanticScore = 1.0 / (semanticDistances[i] + 0.1);
                         attemptScoredNodes.push({
                             node      : nodeData,
-                            score     : priority,
+                            score     : (semanticScore * SEMANTIC_WEIGHT) + (struct_score * STRUCTURAL_WEIGHT),
                             semantic  : semanticScore,
                             structural: struct_score
                         })
@@ -1328,14 +1067,12 @@ class GoldenPathSynthesizer extends Base {
                 }
             } catch (e) {
                 logger.warn('[GoldenPathSynthesizer] Error executing hybrid mapping across local Graph Store.', e);
-                routeFailure = this.constructor.buildFailureOutcome('graph-store-mapping-failed', e);
-                scoringStats.candidateAdmissionStopReason = 'graph-store-mapping-failed';
+                setRouteFailure('graph-store-mapping-failed', e);
                 break
             }
 
-            const corpusExhausted      = scoringStats.semanticReturnedCandidates < requestedWidth;
-            const renderableCount      = attemptScoredNodes.filter(node => node.score > -5000).length;
-            const renderLimitSatisfied = renderableCount >= admissionTarget;
+            const corpusExhausted      = scoringStats.semanticReturnedCandidates < requestedWidth,
+                  renderLimitSatisfied = attemptScoredNodes.filter(node => node.score > -5000).length >= admissionTarget;
 
             if (renderLimitSatisfied || corpusExhausted) {
                 scoredNodes                  = attemptScoredNodes;
@@ -1349,10 +1086,9 @@ class GoldenPathSynthesizer extends Base {
             } else if (requestedWidth >= admissionCeiling) {
                 const message = `Adaptive candidate admission reached its safe width ${admissionCeiling}` +
                     ` without ${admissionTarget} unique admissible candidates or verified exhaustion.`;
-                scoredNodes                  = attemptScoredNodes;
+                scoredNodes = attemptScoredNodes;
                 Object.assign(scoringStats, attemptStats, {semanticCorpusExhausted: false});
-                routeFailure = this.constructor.buildFailureOutcome('candidate-admission-budget-exhausted', message);
-                scoringStats.candidateAdmissionStopReason = 'candidate-admission-budget-exhausted';
+                setRouteFailure('candidate-admission-budget-exhausted', message);
             } else {
                 requestedWidth = Math.min(requestedWidth * 2, admissionCeiling)
             }
@@ -1368,56 +1104,48 @@ class GoldenPathSynthesizer extends Base {
         // Remove mathematically rejected targets (Negative ROI), then slice
         const topNodes = routeFailure ? [] : scoredNodes.filter(n => n.score > -5000).slice(0, admissionTarget);
 
-        let currentFocusCandidates = [];
-        if (repoEnrichmentEnabled) {
+        let   resolvedIssuesDir;
+        const runRepoSection = (label, fn, fallback = '') => {
+            if (!repoEnrichmentEnabled) return fallback;
             try {
-                currentFocusCandidates = this.constructor.buildCurrentFocusCandidates({
-                    issuesDir: this.constructor.resolveIssuesDir(issuesDir),
-                    now
-                });
+                return fn(fn.length > 0 ? (resolvedIssuesDir ??= Synthesizer.resolveIssuesDir(issuesDir)) : undefined);
             } catch (e) {
-                logger.warn('[GoldenPathSynthesizer] Failed to generate Current Release / Incident Focus', e);
+                logger.warn(`[GoldenPathSynthesizer] Failed to generate ${label}`, e);
+                return fallback;
             }
-        }
+        };
 
-        const focusContradiction = this.constructor.findComputedFocusContradiction({
-            currentFocusCandidates,
-            topNodes
-        });
-        const routedTopNodes = focusContradiction
-            ? topNodes.filter(item => !focusContradiction.blockedIds.has(item.node.id))
-            : topNodes;
-        const goldenIds = new Set(routedTopNodes.map(item => item.node.id));
+        const currentFocusCandidates = runRepoSection(
+            'Current Release / Incident Focus',
+            dir => buildCurrentFocusCandidates({issuesDir: dir, now}),
+            []
+        );
+
+        const focusContradiction = findComputedFocusContradiction({currentFocusCandidates, topNodes}),
+              routedTopNodes     = focusContradiction ? topNodes.filter(item => !focusContradiction.blockedIds.has(item.node.id)) : topNodes,
+              goldenIds          = new Set(routedTopNodes.map(item => item.node.id));
         scoringStats.scoredCandidates = scoredNodes.length;
         scoringStats.selectedTopNodes = routedTopNodes.length;
-        scoringStats.prunedGuideEdges = this.constructor.pruneStaleFrontierGuideEdges({
-            currentTargetIds: goldenIds
-        });
+        scoringStats.prunedGuideEdges = Synthesizer.pruneStaleFrontierGuideEdges({currentTargetIds: goldenIds});
+
+        const routeLedger = {
+            dir         : aiConfig.goldenPathRouteAttributionLedgerDir,
+            maxEvents   : aiConfig.goldenPathRouteAttributionLedgerMaxEvents,
+            triggerBytes: aiConfig.goldenPathRouteAttributionLedgerPruneTriggerBytes
+        };
 
         // Record which computed candidates the routing guard filtered — covers BOTH the partial-block branch
         // (some survived) and the no-survivor branch — into the route-attribution ledger. Fail-open inside the
         // method; never gates synthesis. This is the live record-seam the one-shot measurement dataset snapshotted.
         if (focusContradiction) {
-            await this.constructor.recordRouteAttribution(focusContradiction, now, {
-                dir         : aiConfig.goldenPathRouteAttributionLedgerDir,
-                maxEvents   : aiConfig.goldenPathRouteAttributionLedgerMaxEvents,
-                triggerBytes: aiConfig.goldenPathRouteAttributionLedgerPruneTriggerBytes
-            })
+            await Synthesizer.recordRouteAttribution(focusContradiction, now, routeLedger)
         }
 
         // Record the FINAL adaptive pass's actionability + Discussion-liveness rejections once into the
         // existing stage-discriminated sibling ledger. Provisional widening passes never write evidence.
-        await this.constructor.recordTypeGateRejections([
-            ...typeGateRejections,
-            ...discussionLivenessRejections
-        ], now, {
-            dir         : aiConfig.goldenPathRouteAttributionLedgerDir,
-            maxEvents   : aiConfig.goldenPathRouteAttributionLedgerMaxEvents,
-            triggerBytes: aiConfig.goldenPathRouteAttributionLedgerPruneTriggerBytes
-        })
+        await Synthesizer.recordTypeGateRejections([...typeGateRejections, ...discussionLivenessRejections], now, routeLedger);
 
-        const handoffTimestamp = now instanceof Date ? now : new Date(now);
-        let   markdownAppend   = '';
+        let markdownAppend = '';
 
         // The declared-intent advisory exists only for an empty route and costs a REM read plus a
         // bounded SQLite walk, so it is computed on that branch alone — but BEFORE the renderer runs,
@@ -1436,7 +1164,7 @@ class GoldenPathSynthesizer extends Base {
                 logger.warn(`[GoldenPathSynthesizer] REM pipeline state unavailable for fallback cause: ${error.message}`)
             }
 
-            declaredIntent = this.constructor.buildDeclaredIntentItems(remState)
+            declaredIntent = Synthesizer.buildDeclaredIntentItems(remState)
         }
 
         // Typed once: the canonical pass assembles `computed-route.v1` BEFORE any renderer, and the
@@ -1449,7 +1177,7 @@ class GoldenPathSynthesizer extends Base {
         let   computedRoute   = null;
 
         try {
-            computedRoute = buildComputedRouteFromPass({
+            computedRoute = buildRoutePayload({
                 routeFailure,
                 routedTopNodes,
                 focusContradiction,
@@ -1458,12 +1186,9 @@ class GoldenPathSynthesizer extends Base {
                     title: item.title || `Open-epic tree leaf #${item.id}`
                 })),
                 scoredSourceIds,
-                now             : handoffTimestamp,
+                now        : capturedAt,
                 runId,
-                ttlMs           : aiConfig.goldenPathRouteTtlMs,
-                routeVersion    : ROUTE_ALGORITHM_VERSION,
-                algorithmVersion: ROUTE_ALGORITHM_VERSION,
-                renderLimit     : aiConfig.goldenPathTopNodeRenderLimit
+                renderLimit: aiConfig.goldenPathTopNodeRenderLimit
             })
         } catch (routeError) {
             computedRoute = null;
@@ -1471,44 +1196,32 @@ class GoldenPathSynthesizer extends Base {
         }
 
         if (routeFailure) {
-            markdownAppend = this.constructor.renderComputedGoldenPathFailureSection({
-                capturedAt: handoffTimestamp,
-                failure   : routeFailure,
-                stats     : scoringStats
-            });
+            markdownAppend = renderComputedGoldenPathFailureSection({capturedAt, failure: routeFailure, stats: scoringStats});
             logger.warn(`[GoldenPathSynthesizer] Golden Path route failed loud: ${routeFailure.reasonCode} — rendered degraded handoff section.`);
         } else if (routedTopNodes.length > 0) {
             logger.info(`[GoldenPathSynthesizer] Top Issue 1 (${routedTopNodes[0].node.id}): Priority ${routedTopNodes[0].score.toFixed(2)} [Sem: ${routedTopNodes[0].semantic.toFixed(2)} / Struc: ${routedTopNodes[0].structural.toFixed(2)}]`);
 
             // Explicitly anchor this to the frontier context so the Agent NEVER loses sight of it
-            markdownAppend = `\n## Computed Golden Path (Strategic Recommendation)\n\n`;
-            markdownAppend += `Captured at: ${this.constructor.formatGoldenPathCapturedAt(handoffTimestamp)}\n\n`;
-            markdownAppend += `Based on the latest Tri-Vector Synthesis and Topological Priorities, the following tasks are mathematically recommended as the next immediate focus:\n\n`;
+            markdownAppend = `\n## Computed Golden Path (Strategic Recommendation)\n\n` +
+                `Captured at: ${formatGoldenPathCapturedAt(capturedAt)}\n\n` +
+                `Based on the latest Tri-Vector Synthesis and Topological Priorities, the following tasks are mathematically recommended as the next immediate focus:\n\n`;
 
             // Render FROM the typed route: it owns the item set, order, rank and score, so this section
             // and the machine route cannot disagree. The tri-vector breakdown is presentation detail the
             // v1 contract deliberately does not carry, so it is looked up per id — never re-ordered here.
             // A null typed route (assembly failed) falls back to the pass data so the handoff survives;
             // there is no typed route to diverge from in that case.
-            const scoredById = new Map(
-                routedTopNodes.filter(entry => entry?.node?.id).map(entry => [entry.node.id, entry])
-            );
-
-            const renderedRows = computedRoute?.route?.items?.length > 0
-                ? computedRoute.route.items.map(routeItem => ({
-                      id    : routeItem.id,
-                      rank  : routeItem.rank,
-                      score : routeItem.score,
-                      title : routeItem.title,
-                      scored: scoredById.get(routeItem.id)
-                  }))
-                : routedTopNodes.filter(entry => entry?.node?.id).map((entry, index) => ({
-                      id    : entry.node.id,
-                      rank  : index + 1,
-                      score : entry.score,
-                      title : entry.node.properties?.title || entry.node.properties?.name || entry.node.name || 'Unknown Title',
-                      scored: entry
-                  }));
+            const validTopNodes = routedTopNodes.filter(entry => entry?.node?.id),
+                  scoredById    = new Map(validTopNodes.map(entry => [entry.node.id, entry])),
+                  renderedRows  = computedRoute?.route?.items?.length > 0
+                      ? computedRoute.route.items.map(item => ({...item, scored: scoredById.get(item.id)}))
+                      : validTopNodes.map((entry, index) => ({
+                            id    : entry.node.id,
+                            rank  : index + 1,
+                            score : entry.score,
+                            title : getNodeTitle(entry.node),
+                            scored: entry
+                        }));
 
             // The GUIDES edges below all originate at the shared `frontier` hub. linkNodes
             // culls an edge whose endpoint is missing and reports no error, so an absent hub
@@ -1575,10 +1288,9 @@ Mandatory Schema:
 DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide purely the JSON object.
 `;
 
-                const result = await provider.generate(interpretPrompt);
-
-                const payload = Json.extract(result.content);
-                if (payload && payload.strategic_brief) {
+                const result  = await provider.generate(interpretPrompt),
+                      payload = Json.extract(result.content);
+                if (payload?.strategic_brief) {
                     strategicBrief = payload.strategic_brief;
                     logger.info('[GoldenPathSynthesizer] Successfully appended semantic strategic brief to Golden Path.');
                 } else {
@@ -1591,12 +1303,10 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
                 logger.warn('[GoldenPathSynthesizer] Failed to generate semantic interpretation for Golden Path. Rendering degraded reason.', e);
             }
 
-            if (!strategicBrief) {
-                strategicBrief = this.constructor.renderStrategicInterpretationDegradedReason({
-                    error     : strategicInterpretationError,
-                    reasonCode: strategicInterpretationReasonCode
-                });
-            }
+            strategicBrief ||= renderStrategicInterpretationDegradedReason({
+                error     : strategicInterpretationError,
+                reasonCode: strategicInterpretationReasonCode
+            });
 
             markdownAppend += `\n> **Strategic Interpretation:**\n> ${strategicBrief}\n\n`;
         } else if (focusContradiction) {
@@ -1604,8 +1314,8 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
             // items, so the human rows and the executable route are one set. A `kind: 'none'` route
             // (visibility-only focus — epic umbrella / not-code-ready) passes no items and keeps the
             // diagnostic-only branch, which is the honest "no immediate machine route" state.
-            markdownAppend = this.constructor.renderComputedGoldenPathContradictionSection({
-                capturedAt   : handoffTimestamp,
+            markdownAppend = renderComputedGoldenPathContradictionSection({
+                capturedAt,
                 contradiction: focusContradiction,
                 routeItems   : computedRoute?.route?.kind === 'current-focus-substitution' ? computedRoute.route.items : [],
                 stats        : scoringStats
@@ -1615,80 +1325,53 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
             // The declared-intent set was computed above, before the typed assembly, so ONE bounded walk
             // feeds both this section and the route's advisory slot — they cannot describe different
             // leaves.
-            const declaredIntentFallback = renderDeclaredIntentFallback(
-                declaredIntent.items,
-                aiConfig.goldenPathTopNodeRenderLimit,
-                declaredIntent.cause
-            );
+            const declaredIntentFallback = renderDeclaredIntentFallback(declaredIntent.items, aiConfig.goldenPathTopNodeRenderLimit, declaredIntent.cause);
 
             if (declaredIntentFallback) {
                 markdownAppend = declaredIntentFallback;
                 logger.info('[GoldenPathSynthesizer] Frontier empty — rendered declared-intent fallback (unblocked open-epic tree leaves).');
             } else {
-                markdownAppend = this.constructor.renderComputedGoldenPathEmptySection(scoringStats, handoffTimestamp);
+                markdownAppend = renderComputedGoldenPathEmptySection(scoringStats, capturedAt);
                 logger.info('[GoldenPathSynthesizer] No actionable unblocked issues found. Golden path empty.');
             }
         }
 
         // Centralize full generation of sandman_handoff.md here, enforcing completely idempotent behavior.
-        // TTL pruning and centralized overwrite happen in the same render pass.
-        let handoffContent = `# Autonomous Handoff (Dream Pipeline & Golden Path)\n\n`;
-        handoffContent += `The Native Edge Graph has audited the codebase structurally. The following architectural coverage gaps currently exist natively within the SQLite matrix.\n\n`;
-
-        const TTL_MS           = 7 * 24 * 60 * 60 * 1000; // 7 days TTL (Time-to-Live)
-        const gapNow           = Date.now();
-        let   gapElementsCount = 0;
-        let   prunedGaps       = 0;
-
-        let testGaps = [], guideGaps = [], exampleGaps = [], orphanConcepts = [], reverifyDue = [], kbDemandGaps = [];
+        // TTL pruning and centralized overwrite happen in the same render pass (7-day TTL).
+        let handoffContent = `# Autonomous Handoff (Dream Pipeline & Golden Path)\n\n` +
+            `The Native Edge Graph has audited the codebase structurally. The following architectural coverage gaps currently exist natively within the SQLite matrix.\n\n`;
+        const TTL_MS     = 7 * 24 * 60 * 60 * 1000,
+              gapNow     = Date.now(),
+              gapBuckets = CAPABILITY_GAP_CATEGORIES.map(category => ({...category, items: []}));
+        let   gapElementsCount = 0,
+              prunedGaps       = 0;
 
         GraphService.db.nodes.items.forEach(node => {
             // Plane-wide sandman_handoff.md must never disclose non-core tenant concept names.
-            if (node.properties?.capabilityGap && isEntityTenantVisible(node, null)) {
-                const age = gapNow - (node.properties.lastGapCheck || gapNow);
-                if (age > TTL_MS) {
-                    // Stale, prune it!
-                    delete node.properties.capabilityGap;
-                    GraphService.upsertNode(node);
-                    prunedGaps++;
-                } else {
-                    try {
-                        // Parse JSON encoded array if possible, otherwise fallback to traditional string
-                        let gaps = [];
-                        if (node.properties.capabilityGap.startsWith('[')) {
-                            gaps = JSON.parse(node.properties.capabilityGap);
-                        } else {
-                            gaps = node.properties.capabilityGap.split(/\\n|\n/);
-                        }
-                        gaps = [...new Set(gaps)];
-                        gaps.forEach(gapMessage => {
-                            let msg = gapMessage.trim();
-                            if (msg.length > 0) {
-                                gapElementsCount++;
-                                if (msg.includes('[TEST_GAP]')) {
-                                    testGaps.push({ id: node.id, msg: msg.replace('[TEST_GAP]', '').trim() });
-                                } else if (msg.includes('[GUIDE_GAP]')) {
-                                    guideGaps.push({ id: node.id, msg: msg.replace('[GUIDE_GAP]', '').trim() });
-                                } else if (msg.includes('[EXAMPLE_GAP]')) {
-                                    exampleGaps.push({ id: node.id, msg: msg.replace('[EXAMPLE_GAP]', '').trim() });
-                                } else if (msg.includes('[ORPHAN_CONCEPT]')) {
-                                    orphanConcepts.push({ id: node.id, msg: msg.replace('[ORPHAN_CONCEPT]', '').trim() });
-                                } else if (msg.includes('[CONCEPT_REVERIFY_DUE]')) {
-                                    reverifyDue.push({ id: node.id, msg: msg.replace('[CONCEPT_REVERIFY_DUE]', '').trim() });
-                                } else if (msg.includes('[KB_DEMAND_GAP]')) {
-                                    kbDemandGaps.push({ id: node.id, msg: msg.replace('[KB_DEMAND_GAP]', '').trim() });
-                                } else {
-                                    // Fallback for unlabeled
-                                    testGaps.push({ id: node.id, msg });
-                                }
-                            }
-                        });
-                    } catch (e) {
-                         const sanitizedMessage = node.properties.capabilityGap.replace(/\\n/g, ' ').replace(/\\n/g, ' ');
-                         testGaps.push({ id: node.id, msg: sanitizedMessage });
-                         gapElementsCount++;
-                    }
+            const rawGap = node.properties?.capabilityGap;
+            if (!rawGap || !isEntityTenantVisible(node, null)) return;
+
+            if (gapNow - (node.properties.lastGapCheck || gapNow) > TTL_MS) {
+                // Stale, prune it!
+                delete node.properties.capabilityGap;
+                GraphService.upsertNode(node);
+                prunedGaps++;
+                return;
+            }
+
+            try {
+                // Parse JSON encoded array if possible, otherwise fallback to traditional string
+                for (const gapMessage of new Set(rawGap.startsWith('[') ? JSON.parse(rawGap) : rawGap.split(/\\n|\n/))) {
+                    const msg = gapMessage.trim();
+                    if (!msg) continue;
+
+                    gapElementsCount++;
+                    const matched = gapBuckets.find(bucket => msg.includes(bucket.tag));
+                    (matched || gapBuckets[0]).items.push({id: node.id, msg: matched ? msg.replace(matched.tag, '').trim() : msg})
                 }
+            } catch (e) {
+                gapBuckets[0].items.push({id: node.id, msg: rawGap.replace(/\\n/g, ' ')});
+                gapElementsCount++;
             }
         });
 
@@ -1696,34 +1379,10 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
             handoffContent += `*No architectural gaps detected at this time. Codebase is aligned with structural jsdoc graph expectations.*\n`;
         } else {
             const limit = 5;
-            if (testGaps.length > 0) {
-                handoffContent += `### 🧪 Critical Test Constraints (\`${Math.min(testGaps.length, limit)}\` of \`${testGaps.length}\` items)\n`;
-                testGaps.slice(0, limit).forEach(g => handoffContent += `- **\`${g.id}\`**: ${g.msg}\n`);
-                handoffContent += `\n`;
-            }
-            if (guideGaps.length > 0) {
-                handoffContent += `### 🗺️ Guide Disconnects (\`${Math.min(guideGaps.length, limit)}\` of \`${guideGaps.length}\` items)\n`;
-                guideGaps.slice(0, limit).forEach(g => handoffContent += `- **\`${g.id}\`**: ${g.msg}\n`);
-                handoffContent += `\n`;
-            }
-            if (exampleGaps.length > 0) {
-                handoffContent += `### 💡 Example Disconnects (\`${Math.min(exampleGaps.length, limit)}\` of \`${exampleGaps.length}\` items)\n`;
-                exampleGaps.slice(0, limit).forEach(g => handoffContent += `- **\`${g.id}\`**: ${g.msg}\n`);
-                handoffContent += `\n`;
-            }
-            if (orphanConcepts.length > 0) {
-                handoffContent += `### ⚠️ Orphaned Concepts (\`${Math.min(orphanConcepts.length, limit)}\` of \`${orphanConcepts.length}\` items)\n`;
-                orphanConcepts.slice(0, limit).forEach(g => handoffContent += `- **\`${g.id}\`**: ${g.msg}\n`);
-                handoffContent += `\n`;
-            }
-            if (reverifyDue.length > 0) {
-                handoffContent += `### Concept Reverification Queue (\`${Math.min(reverifyDue.length, limit)}\` of \`${reverifyDue.length}\` items)\n`;
-                reverifyDue.slice(0, limit).forEach(g => handoffContent += `- **\`${g.id}\`**: ${g.msg}\n`);
-                handoffContent += `\n`;
-            }
-            if (kbDemandGaps.length > 0) {
-                handoffContent += `### Agent FAQ Demand Gaps (\`${Math.min(kbDemandGaps.length, limit)}\` of \`${kbDemandGaps.length}\` items)\n`;
-                kbDemandGaps.slice(0, limit).forEach(g => handoffContent += `- **\`${g.id}\`**: ${g.msg}\n`);
+            for (const {heading, items} of gapBuckets) {
+                if (items.length === 0) continue;
+                handoffContent += `### ${heading} (\`${Math.min(items.length, limit)}\` of \`${items.length}\` items)\n`;
+                items.slice(0, limit).forEach(g => handoffContent += `- **\`${g.id}\`**: ${g.msg}\n`);
                 handoffContent += `\n`;
             }
         }
@@ -1732,158 +1391,101 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
             logger.info(`[GoldenPathSynthesizer] TTL Pruning eradicated ${prunedGaps} stale Gaps from the Native Graph.`);
         }
 
-        // --- Brain-Pillar Consumer-Friction Channel V1 (visibility-only) ---
-        // Surface ConsumerFriction records emitted by upstream brain consumers (e.g.,
-        // SemanticGraphExtractor, SessionService.summarizeSession) when substrate payloads
-        // were the wrong shape for them (context-overflow, parse-failure, size-precheck-skip,
-        // etc.). Visibility-only: no orchestrator routing changes; the section is
-        // human/swarm-reading substrate so operators / peers can see consumer-side friction
-        // and decide whether to adjust upstream emission (e.g. smaller summarization windows,
-        // larger-context consumer choice).
-        try {
-            const {renderConsumerFrictionSection} = await import('../../services/memory-core/helpers/consumerFrictionHelper.mjs');
-            const frictionSection                 = renderConsumerFrictionSection();
-
-            if (frictionSection) {
-                handoffContent += frictionSection + '\n';
+        const appendHandoffSection = async (label, renderFn, fallbackFn = null) => {
+            try {
+                const section = await renderFn();
+                if (section) handoffContent += section
+            } catch (e) {
+                logger.warn(`[GoldenPathSynthesizer] ${label} section render failed: ${e.message}`);
+                if (fallbackFn) handoffContent += fallbackFn()
             }
-        } catch (err) {
-            // Defensive: ConsumerFrictionHelper failure must not break handoff rendering.
-            // Log + continue with the rest of the handoff content.
-            logger.warn(`[GoldenPathSynthesizer] ConsumerFriction section render failed: ${err.message}`);
-        }
+        };
+
+        // --- Brain-Pillar Consumer-Friction Channel V1 (visibility-only) ---
+        await appendHandoffSection('ConsumerFriction', async () => {
+            const {renderConsumerFrictionSection} = await import('../../services/memory-core/helpers/consumerFrictionHelper.mjs'),
+                  frictionSection                 = renderConsumerFrictionSection();
+            return frictionSection ? frictionSection + '\n' : ''
+        });
 
         // --- Business focus: the dashboard's first screen as the first addressable `## ` section,
         // when the deployment configures a source; an empty leaf writes nothing, with no error.
-        try {
-            const businessFocusSourcePath = aiConfig.businessFocusSourcePath;
+        await appendHandoffSection('Business focus', () => {
+            if (!aiConfig.businessFocusSourcePath) return '';
 
-            if (businessFocusSourcePath) {
-                // The stored node, not a projection: `projectNode` exposes a type's public fact set only, and
-                // the previous in-cap block is private by design. Warm the cache the way `upsertNode` does.
-                GraphService.db.getAdjacentNodes(BUSINESS_FOCUS_NODE_ID, 'both');
+            // The stored node, not a projection: `projectNode` exposes a type's public fact set only, and
+            // the previous in-cap block is private by design. Warm the cache the way `upsertNode` does.
+            GraphService.db.getAdjacentNodes(BUSINESS_FOCUS_NODE_ID, 'both');
 
-                const focus = resolveBusinessFocus({
-                    sourcePath  : businessFocusSourcePath,
-                    previousNode: GraphService.db.nodes.get(BUSINESS_FOCUS_NODE_ID) ?? null,
-                    now
-                });
+            const focus = resolveBusinessFocus({
+                sourcePath  : aiConfig.businessFocusSourcePath,
+                previousNode: GraphService.db.nodes.get(BUSINESS_FOCUS_NODE_ID) ?? null,
+                now
+            });
 
-                if (focus.node) {
-                    GraphService.upsertNode(focus.node);
-                }
-
-                if (focus.section) {
-                    handoffContent += '\n' + focus.section;
-                }
-            }
-        } catch (e) {
-            logger.warn(`[GoldenPathSynthesizer] Business focus section render failed: ${e.message}`);
-        }
+            if (focus.node) GraphService.upsertNode(focus.node);
+            return focus.section ? '\n' + focus.section : ''
+        });
 
         // --- Consolidation Gaps (consolidation-liveness: undigested sessions made visible) ---
-        try {
-            const gapsSection = await this.constructor.renderConsolidationGapsSection(summaryColl);
-            if (gapsSection) {
-                handoffContent += gapsSection;
-            }
-        } catch (e) {
-            logger.warn(`[GoldenPathSynthesizer] Consolidation Gaps section render failed: ${e.message}`);
-        }
+        await appendHandoffSection('Consolidation Gaps', () => Synthesizer.renderConsolidationGapsSection(summaryColl));
 
         // --- Focus (v1): v1 rows, views, reach and outbound, what waits for the operator's word ---
-        let focusV1Append = '';
-        try {
-            const capturedAt      = now instanceof Date ? now : new Date(now);
-            let   resolvedFocus   = focusV1Inputs && typeof focusV1Inputs === 'object' ? focusV1Inputs : null;
-            const effectiveReader = focusV1Reader ?? createFocusV1ProjectionReader({
-                projectionPath    : aiConfig.focusV1ProjectionPath,
-                outboundLedgerPath: aiConfig.outboundLedgerSourcePath,
-                ...(repoEnrichmentEnabled === false ? {absentReason: CLOUD_PLANE_HOST_EDGE_ABSENT_REASON} : {})
-            });
+        await appendHandoffSection('Focus (v1)', async () => {
+            let resolvedFocus = focusV1Inputs && typeof focusV1Inputs === 'object' ? focusV1Inputs : null;
 
-            if (!resolvedFocus && typeof effectiveReader === 'function') {
-                resolvedFocus = await effectiveReader({now: capturedAt});
-            } else if (!resolvedFocus && typeof effectiveReader?.readFocusV1Inputs === 'function') {
-                resolvedFocus = await effectiveReader.readFocusV1Inputs({now: capturedAt});
+            if (!resolvedFocus) {
+                const effectiveReader = focusV1Reader ?? createFocusV1ProjectionReader({
+                    projectionPath    : aiConfig.focusV1ProjectionPath,
+                    outboundLedgerPath: aiConfig.outboundLedgerSourcePath,
+                    ...(repoEnrichmentEnabled === false ? {absentReason: CLOUD_PLANE_HOST_EDGE_ABSENT_REASON} : {})
+                });
+                const readFn = typeof effectiveReader === 'function' ? effectiveReader : effectiveReader?.readFocusV1Inputs?.bind(effectiveReader);
+                if (readFn) resolvedFocus = await readFn({now: capturedAt});
             }
 
-            focusV1Append = '\n' + this.constructor.renderFocusV1Section({
+            return '\n' + renderFocusV1Section({
                 ...(resolvedFocus && typeof resolvedFocus === 'object' ? resolvedFocus : {}),
                 capturedAt
-            });
-        } catch (e) {
-            logger.warn(`[GoldenPathSynthesizer] Focus (v1) section render failed: ${e.message}`);
-            focusV1Append = '\n' + this.constructor.renderFocusV1Section({
-                capturedAt: now instanceof Date ? now : new Date(now)
-            });
-        }
+            })
+        }, () => '\n' + renderFocusV1Section({capturedAt}));
 
         // --- Current Release / Incident Focus ---
-        let currentFocusAppend = '';
-        if (repoEnrichmentEnabled) {
-            try {
-                currentFocusAppend = this.constructor.renderCurrentFocusCandidatesSection(currentFocusCandidates, {capturedAt: now instanceof Date ? now : new Date(now)});
-            } catch (e) {
-                logger.warn('[GoldenPathSynthesizer] Failed to generate Current Release / Incident Focus', e);
-            }
-        }
+        const currentFocusAppend = runRepoSection(
+            'Current Release / Incident Focus',
+            () => renderCurrentFocusCandidatesSection(currentFocusCandidates, {capturedAt})
+        );
 
         // --- Stale Assignment Candidates ---
-        let staleAssignmentAppend = '';
-        if (repoEnrichmentEnabled) {
-            try {
-                const Synthesizer     = this.constructor;
-                const staleCandidates = Synthesizer.buildStaleAssignmentCandidates({
-                    issuesDir: Synthesizer.resolveIssuesDir(issuesDir),
-                    now
-                });
-
-                staleAssignmentAppend = Synthesizer.renderStaleAssignmentCandidatesSection(staleCandidates, {capturedAt: now instanceof Date ? now : new Date(now)});
-            } catch (e) {
-                logger.warn('[GoldenPathSynthesizer] Failed to generate Stale Assignment Candidates', e);
-            }
-        }
+        const staleAssignmentAppend = runRepoSection(
+            'Stale Assignment Candidates',
+            dir => Synthesizer.renderStaleAssignmentCandidatesSection(
+                Synthesizer.buildStaleAssignmentCandidates({issuesDir: dir, now}),
+                {capturedAt}
+            )
+        );
 
         // --- Silent Threads ---
-        let silentThreadsAppend = '';
-        if (repoEnrichmentEnabled) {
-            try {
-                const Synthesizer            = this.constructor;
-                const silentThreadCandidates = Synthesizer.buildSilentThreadCandidates({
-                    issuesDir: Synthesizer.resolveIssuesDir(issuesDir),
-                    now,
-                    goldenIds
-                });
-
-                silentThreadsAppend = Synthesizer.renderSilentThreadCandidatesSection(silentThreadCandidates, {capturedAt: now instanceof Date ? now : new Date(now)});
-            } catch (e) {
-                logger.warn('[GoldenPathSynthesizer] Failed to generate Silent Threads', e);
-            }
-        }
+        const silentThreadsAppend = runRepoSection(
+            'Silent Threads',
+            dir => Synthesizer.renderSilentThreadCandidatesSection(
+                Synthesizer.buildSilentThreadCandidates({issuesDir: dir, now, goldenIds}),
+                {capturedAt}
+            )
+        );
 
         // --- Active PR Cycle State ---
-        let openPrs       = [];
-        let prStateAppend = '';
+        let openPrs       = [],
+            prStateAppend = '';
         if (repoEnrichmentEnabled) {
             try {
-                const Synthesizer = this.constructor,
-                      prs         = await this.fetchOpenPRs({readFamilySource, now}),
-                      capturedAt  = now instanceof Date ? now : new Date(now);
-
-                if (!Array.isArray(prs)) {
-                    throw new Error('fetchOpenPRs did not return an array');
-                }
-
+                const prs = await this.fetchOpenPRs({readFamilySource, now});
+                if (!Array.isArray(prs)) throw new Error('fetchOpenPRs did not return an array');
                 openPrs       = prs;
                 prStateAppend = Synthesizer.renderActivePrCycleState({prs, capturedAt, now: capturedAt});
             } catch (e) {
                 logger.warn('[GoldenPathSynthesizer] Failed to generate Active PR Cycle State', e);
-                prStateAppend = this.constructor.renderActivePrCycleState({
-                    capturedAt: now instanceof Date ? now : new Date(now),
-                    error     : e,
-                    now       : now instanceof Date ? now : new Date(now)
-                });
+                prStateAppend = Synthesizer.renderActivePrCycleState({capturedAt, error: e, now: capturedAt});
             }
         }
 
@@ -1894,67 +1496,47 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
         // substrate; the runtime views build source-complete adapters under their own contract.
 
         // --- Work-Graph Stall Inference ---
-        let stallFindingsAppend = '';
-        if (repoEnrichmentEnabled) {
-            try {
-                const Synthesizer = this.constructor,
-                      capturedAt  = now instanceof Date ? now : new Date(now),
-                      findings    = Synthesizer.buildWorkGraphStallFindings({
-                          issuesDir: Synthesizer.resolveIssuesDir(issuesDir),
-                          now      : capturedAt,
-                          prs      : openPrs
-                      });
-
-                stallFindingsAppend = Synthesizer.renderWorkGraphStallFindingsSection(findings, {capturedAt});
-            } catch (e) {
-                logger.warn('[GoldenPathSynthesizer] Failed to generate Work-Graph Stall Inference', e);
-            }
-        }
+        const stallFindingsAppend = runRepoSection(
+            'Work-Graph Stall Inference',
+            dir => Synthesizer.renderWorkGraphStallFindingsSection(
+                Synthesizer.buildWorkGraphStallFindings({issuesDir: dir, now: capturedAt, prs: openPrs}),
+                {capturedAt}
+            )
+        );
 
         // --- Executive Priority Backlog ---
-        let backlogAppend = '';
-        if (repoEnrichmentEnabled) {
-            try {
-                const filesRaw       = fs.readdirSync(this.constructor.resolveIssuesDir(issuesDir));
-                const mdFiles        = filesRaw.filter(f => f.endsWith('.md'));
-                const openIssuesData = [];
-                for (const file of mdFiles) {
-                    const issueId = file.replace(/\\.md$/, '');
-                    if (goldenIds.has(issueId)) continue; // Skip if already in Golden Path
+        const backlogAppend = runRepoSection('Latest Priority Backlog', dir => {
+            const openIssuesData = [];
+            for (const file of fs.readdirSync(dir)) {
+                if (!file.endsWith('.md')) continue;
+                const issueId = file.replace(/\\.md$/, '');
+                if (goldenIds.has(issueId)) continue; // Skip if already in Golden Path
 
-                    // Query SQLite GraphService natively instead of reading the filesystem content again
-                    const dbNode = GraphService.db.nodes.get(issueId);
-                    if (dbNode && (dbNode.state === 'OPEN' || dbNode.properties?.state === 'OPEN')) {
-                        if (!dbNode.properties?.labels?.includes('needs-re-triage')) {
-                            const numericId = parseInt(issueId.replace('issue-', ''), 10) || 0;
-                            openIssuesData.push({ id: issueId, numericId, node: dbNode });
-                        }
-                    }
+                // Query SQLite GraphService natively instead of reading the filesystem content again
+                const dbNode = GraphService.db.nodes.get(issueId);
+                if (dbNode && (dbNode.state === 'OPEN' || dbNode.properties?.state === 'OPEN') && !dbNode.properties?.labels?.includes('needs-re-triage')) {
+                    openIssuesData.push({id: issueId, numericId: parseInt(issueId.replace('issue-', ''), 10) || 0, node: dbNode});
                 }
-
-                openIssuesData.sort((a, b) => b.numericId - a.numericId);
-                const latest5 = openIssuesData.slice(0, 5);
-
-                if (latest5.length > 0) {
-                    backlogAppend += `\n## 📋 Latest Priority Backlog\n\nThe following open tickets represent the most recently created structural objectives.\n\n`;
-                    latest5.forEach((item, idx) => {
-                       const title     = item.node.properties?.title || item.node.properties?.name || item.node.name || 'Unknown Title';
-                       const labels    = item.node.properties?.labels || [];
-                       const labelTags = labels.length > 0 ? ' [\\`' + labels.join('\\`, \\`') + '\\`]' : '';
-                       backlogAppend += `${idx + 1}. **${item.id}**${labelTags}\n   - *${title}*\n`;
-                    });
-                }
-            } catch (e) {
-                logger.warn('[GoldenPathSynthesizer] Failed to generate Latest Priority Backlog', e);
             }
-        }
 
-        handoffContent += `${focusV1Append}${currentFocusAppend}${staleAssignmentAppend}${silentThreadsAppend}${prStateAppend}${stallFindingsAppend}${backlogAppend}${markdownAppend}`;
+            const latest5 = openIssuesData.sort((a, b) => b.numericId - a.numericId).slice(0, 5);
+            if (latest5.length === 0) return '';
+
+            let section = `\n## 📋 Latest Priority Backlog\n\nThe following open tickets represent the most recently created structural objectives.\n\n`;
+            latest5.forEach((item, idx) => {
+                const labels    = item.node.properties?.labels || [],
+                      labelTags = labels.length > 0 ? ' [\\`' + labels.join('\\`, \\`') + '\\`]' : '';
+                section += `${idx + 1}. **${item.id}**${labelTags}\n   - *${getNodeTitle(item.node)}*\n`;
+            });
+            return section;
+        });
+
+        handoffContent += `${currentFocusAppend}${staleAssignmentAppend}${silentThreadsAppend}${prStateAppend}${stallFindingsAppend}${backlogAppend}${markdownAppend}`;
 
         // Close the pre-read admission TOCTOU window at the publish boundary. The writer stamps its
         // projecting receipt before touching either live store; if that fingerprint moved during
         // this pass, discard the newly rendered artifacts and retain the prior handoff/route.
-        const projectionRecheck = await this.constructor.getCorpusProjectionAdmission();
+        const projectionRecheck = await Synthesizer.getCorpusProjectionAdmission();
 
         if (!projectionRecheck.admitted || projectionRecheck.fingerprint !== projectionAdmission.fingerprint) {
             const admission = projectionRecheck.admitted
@@ -1967,19 +1549,15 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
                 }
                 : projectionRecheck;
 
-            logger.warn('[GoldenPathSynthesizer] Corpus projection moved during synthesis; preserving last-known-good artifacts.');
-
-            return {
-                status      : 'withheld',
-                reasonCode  : 'corpus-projection-changed-during-read',
-                wroteHandoff: false,
-                admission
-            }
+            return withholdProjection(
+                'corpus-projection-changed-during-read',
+                admission,
+                '[GoldenPathSynthesizer] Corpus projection moved during synthesis; preserving last-known-good artifacts.'
+            )
         }
 
-        const handoffFile = aiConfig.handoffFilePath;
-        fs.mkdirSync(path.dirname(handoffFile), {recursive: true});
-        fs.writeFileSync(handoffFile, handoffContent.trim() + '\n', 'utf-8');
+        fs.mkdirSync(path.dirname(aiConfig.handoffFilePath), {recursive: true});
+        fs.writeFileSync(aiConfig.handoffFilePath, handoffContent.trim() + '\n', 'utf-8');
         logger.info(`[GoldenPathSynthesizer] sandman_handoff.md freshly generated via Centralized Pipeline. Golden Path integrated.`);
 
         logger.info(`[GoldenPathSynthesizer] Mathematical Golden Path established. Anchored ${topNodes.length} strategic nodes to frontier.`);
@@ -1992,29 +1570,14 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
         // Every pass owns the CURRENT typed state: when this pass produced no typed route, a prior
         // pass's sidecar must not survive as an executable route. Absence is safe (consumers fail
         // open to zero directives); a stale route is not.
-        const routeSidecarPath = path.join(path.dirname(handoffFile), 'computed-route.json');
+        Synthesizer.writeComputedRouteSidecar(
+            computedRoute,
+            '[GoldenPathSynthesizer] Typed computed-route sidecar write failed; quarantining any prior route',
+            '[GoldenPathSynthesizer] No typed computed-route this pass; quarantining any prior route sidecar.'
+        );
 
-        if (computedRoute) {
-            try {
-                fs.writeFileSync(routeSidecarPath, JSON.stringify(computedRoute, null, 2) + '\n', 'utf-8')
-            } catch (writeError) {
-                logger.warn(`[GoldenPathSynthesizer] Typed computed-route sidecar write failed; quarantining any prior route: ${writeError.message}`);
-                this.constructor.quarantineComputedRouteSidecar(routeSidecarPath)
-            }
-        } else {
-            logger.warn('[GoldenPathSynthesizer] No typed computed-route this pass; quarantining any prior route sidecar.');
-            this.constructor.quarantineComputedRouteSidecar(routeSidecarPath)
-        }
-
-        return routeFailure ? {
-            ...routeFailure,
-            wroteHandoff    : true,
-            selectedTopNodes: scoringStats.selectedTopNodes,
-            prunedGuideEdges: scoringStats.prunedGuideEdges,
-            scoringStats,
-            computedRoute
-        } : {
-            status          : 'completed',
+        return {
+            ...(routeFailure || {status: 'completed'}),
             wroteHandoff    : true,
             selectedTopNodes: scoringStats.selectedTopNodes,
             prunedGuideEdges: scoringStats.prunedGuideEdges,
