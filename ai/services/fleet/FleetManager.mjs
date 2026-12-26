@@ -121,6 +121,94 @@ function hasOnlyKeys(payload, allowedKeys) {
 }
 
 /**
+ * @summary Resolves the agent registry for `FleetManager` or a borrowed stub exposing `getLifecycleService`.
+ * @param {Object} manager
+ * @returns {Object}
+ * @private
+ */
+function registryOf(manager) {
+    return manager.getRegistry ? manager.getRegistry() : manager.getLifecycleService().getRegistry()
+}
+
+/**
+ * @summary Resolves a seat definition from the registry, falling back to `getAgent` on minimal stubs.
+ * @param {Object} registry
+ * @param {String} id
+ * @returns {Object|null|undefined}
+ * @private
+ */
+function resolveSeatDefinition(registry, id) {
+    return registry.getDefinition?.(id) ?? registry.getAgent?.(id)
+}
+
+/**
+ * @summary Reports whether a harness family participates in native desktop wake.
+ * @param {String} harnessType
+ * @returns {Boolean}
+ * @private
+ */
+function isNativeWakeFamily(harnessType) {
+    return harnessType === 'codex-desktop' || harnessType === 'antigravity'
+}
+
+/**
+ * @summary Reports whether wake receiver manifest and state paths are normalized absolute strings.
+ * @param {Object|null} options
+ * @returns {Boolean}
+ * @private
+ */
+function hasDeclaredWakeReceiverPaths(options) {
+    return [options?.wakeReceiverManifestPath, options?.wakeReceiverStateDir]
+        .every(value => typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value)
+}
+
+/**
+ * @summary Attaches a native wake preparation refusal envelope to a lifecycle status snapshot.
+ * @param {Object} status
+ * @param {String} reason
+ * @returns {Object}
+ * @private
+ */
+function nativeWakeRefusal(status, reason) {
+    return {...status, nativeWakePreparation: {state: 'refused', reason}}
+}
+
+/**
+ * @summary Builds the shared Antigravity launch census and generation-binding payload.
+ * @param {Object} fields
+ * @returns {Object}
+ * @private
+ */
+function buildAntigravityLaunchBinding({stateDir, agentId, launchId, instanceHome, projectId, projectRoot, ...extra}) {
+    return {stateDir, agentId, launchId, instanceHome, projectId, projectRoot, ...extra}
+}
+
+/**
+ * @summary Asserts that a wire payload carries only allowed keys and a non-empty string seat id.
+ * @param {*}        payload
+ * @param {String[]} allowedKeys
+ * @param {String}   message
+ * @private
+ */
+function assertSeatIdPayload(payload, allowedKeys, message) {
+    if (!hasOnlyKeys(payload, allowedKeys) || typeof payload.id !== 'string' || !payload.id.trim()) {
+        throw new Error(message)
+    }
+}
+
+/**
+ * @summary Reports whether a seat definition owns its expected managed checkout home.
+ * @param {Object} agent
+ * @param {String} managedRoot
+ * @param {String} id
+ * @returns {Boolean}
+ * @private
+ */
+function hasMatchingManagedHome(agent, managedRoot, id) {
+    return !agent.metadata?.launch && agent.seatHome === path.resolve(managedRoot, id)
+}
+
+/**
  * @summary Derive the bound-plane endpoint that `replaceSeatCredential({scope: 'forge-and-bound-plane'})`
  * and `FleetControlBridge#getAgent(id).planeCredential` inspect for a seat: a `'plane'` placement's
  * resolved endpoint, else the Fleet's own `planeBase` (or `null` when this Fleet serves no plane).
@@ -150,19 +238,16 @@ function buildCredentialReplacementReceipt({
     forge,
     plane,
     boundPlane = null,
-    coherent = true,
     incomplete = false,
-    session = 'stopped'
+    session    = 'stopped'
 } = {}) {
-    const
-        normalizedScope = REPLACE_SEAT_CREDENTIAL_SCOPES.includes(scope) ? scope : null,
-        planeState      = plane ?? (normalizedScope === 'forge-and-bound-plane' ? 'unchanged' : 'not-selected');
+    const normalizedScope = REPLACE_SEAT_CREDENTIAL_SCOPES.includes(scope) ? scope : null;
 
     return {
         scope             : normalizedScope,
-        persistedAuthority: {forge, plane: planeState},
+        persistedAuthority: {forge, plane: plane ?? (normalizedScope === 'forge-and-bound-plane' ? 'unchanged' : 'not-selected')},
         boundPlane        : boundPlane ? {endpoint: boundPlane.endpoint, id: boundPlane.id, dataRoot: boundPlane.dataRoot} : null,
-        coherent,
+        coherent          : !incomplete,
         incomplete,
         carrier           : 'deferred-until-start',
         session,
@@ -191,39 +276,32 @@ function buildCredentialReplacementReceipt({
  * @private
  */
 function repoCoordinates({repoSlug, cloneUrl, forge = 'github'}, caller) {
-    if (!REPO_FORGES.includes(forge)) {
-        throw new Error(`${caller}: forge must be one of ${REPO_FORGES.join(', ')}.`)
-    }
+    const fail = reason => { throw new Error(`${caller}: ${reason}`) };
+
+    if (!REPO_FORGES.includes(forge)) fail(`forge must be one of ${REPO_FORGES.join(', ')}.`);
 
     let segments;
-
     try {
         segments = assertRepoSlug(repoSlug, caller)
     } catch {
-        throw new Error(`${caller}: repoSlug must be '<owner>/<repo>' in lowercase seat segments (a GitLab slug may name nested groups), never a reserved owner.`)
+        fail("repoSlug must be '<owner>/<repo>' in lowercase seat segments (a GitLab slug may name nested groups), never a reserved owner.")
     }
 
-    if (forge === 'github' && segments.length !== 2) {
-        throw new Error(`${caller}: repoSlug must be exactly '<owner>/<repo>' on GitHub.`)
-    }
-
-    if (forge !== 'github' && cloneUrl == null) {
-        throw new Error(`${caller}: a ${forge} repository needs its clone URL, because its host cannot be derived.`)
-    }
+    if (forge === 'github' && segments.length !== 2) fail("repoSlug must be exactly '<owner>/<repo>' on GitHub.");
+    if (forge !== 'github' && cloneUrl == null) fail(`a ${forge} repository needs its clone URL, because its host cannot be derived.`);
 
     // The matcher below reads text, not a parsed URL: a query or fragment before the path would let a remote
     // that names another path pass it, and a non-string would be coerced into one.
     if (cloneUrl != null && (typeof cloneUrl !== 'string' || /[?#\s]/.test(cloneUrl))) {
-        throw new Error(`${caller}: the clone URL must be a plain remote string, with no query, fragment or whitespace.`)
+        fail('the clone URL must be a plain remote string, with no query, fragment or whitespace.')
     }
 
-    const
-        escaped = repoSlug.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&'),
-        remote  = new RegExp(`^(?:https://[^/@\\s]+/|ssh://(?:[\\w.-]+@)?[^/@\\s:]+(?::\\d+)?/|[\\w.-]+@[\\w.-]+:)${escaped}(?:\\.git)?$`, 'i'),
-        repo    = {repoSlug, cloneUrl: cloneUrl ?? `https://github.com/${repoSlug}.git`, ...(forge === 'github' ? {} : {forge})};
+    const escaped = repoSlug.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&'),
+          remote  = new RegExp(`^(?:https://[^/@\\s]+/|ssh://(?:[\\w.-]+@)?[^/@\\s:]+(?::\\d+)?/|[\\w.-]+@[\\w.-]+:)${escaped}(?:\\.git)?$`, 'i'),
+          repo    = {repoSlug, cloneUrl: cloneUrl ?? `https://github.com/${repoSlug}.git`, ...(forge === 'github' ? {} : {forge})};
 
     if (!remote.test(repo.cloneUrl)) {
-        throw new Error(`${caller}: the clone URL must be an https, ssh or SCP-like remote naming ${repoSlug}, with no credentials and no local source.`)
+        fail(`the clone URL must be an https, ssh or SCP-like remote naming ${repoSlug}, with no credentials and no local source.`)
     }
 
     return repo
@@ -311,19 +389,43 @@ class FleetManager extends Base {
         if (live.pid !== resident.pid || record.cwd !== resident.workspaceRoot || config.instanceHome !== live.instanceHome ||
             generation.appBundle !== config.appBundle || (record.pidStartedAt && record.pidStartedAt !== resident.startedAt)) return false;
         assertCodexRuntimeStart(lifecycle, record, live.runtimeGeneration);
-        let route = this.#codexWakeRoutes.get(record);
-        if (!route || !isDeepStrictEqual(route.runtime, live.runtimeGeneration)) {
-            const options = this.wakeStateOptions;
-            let unchanged;
-            const selected = await resolveCodexWakeRuntime({agentId:id, instanceHome:live.instanceHome, workspaceRoot:record.cwd,
-                manifestPath:options.wakeReceiverManifestPath, stateDir:options.wakeReceiverStateDir, runtime:live.runtimeGeneration,
-                enrolled:true, retainArtifact:check => { unchanged = check }});
-            route = {...selected, runtime:live.runtimeGeneration, unchanged};
-            this.#codexWakeRoutes.set(record, route)
-        }
+        const route = await this.resolveCodexWakeRoute({agentId: id, live, record, options: this.wakeStateOptions, useCache: true});
         if (!matchesCodexWakeRouteConfig(route, config) || (route.unchanged && !await route.unchanged())) return false;
         recheckCodexRuntimeStart(lifecycle, id, live, record, live.runtimeGeneration);
         return true
+    }
+
+    /**
+     * @summary Resolves and caches a Codex seat's enrolled native wake route on its live process record.
+     * @param {Object}    params
+     * @param {String}    params.agentId
+     * @param {Object}    params.live
+     * @param {Object}    params.record
+     * @param {Object}    params.options
+     * @param {Function} [params.verifyRuntime]
+     * @param {Boolean}  [params.useCache=false]
+     * @param {Boolean}  [params.requireHookFile=false]
+     * @returns {Promise<Object>}
+     * @protected
+     */
+    async resolveCodexWakeRoute({agentId, live, record, options, verifyRuntime, useCache = false, requireHookFile = false}) {
+        const cached = useCache ? this.#codexWakeRoutes.get(record) : null;
+        if (cached && isDeepStrictEqual(cached.runtime, live.runtimeGeneration)) return cached;
+
+        let unchanged;
+        const selected = await resolveCodexWakeRuntime({
+            agentId, instanceHome: live.instanceHome, workspaceRoot: record.cwd,
+            manifestPath: options.wakeReceiverManifestPath, stateDir: options.wakeReceiverStateDir,
+            runtime     : live.runtimeGeneration, enrolled: true,
+            ...(verifyRuntime ? {verifyRuntime} : {}),
+            retainArtifact: check => { unchanged = check }
+        });
+        if (requireHookFile && !(await fs.stat(selected.hookModulePath)).isFile()) {
+            throw new Error('native wake hook module is unavailable')
+        }
+        const route = {...selected, launcherPath: selected.launcherPath ?? null, runtime: live.runtimeGeneration, unchanged};
+        this.#codexWakeRoutes.set(record, route);
+        return route
     }
 
     static config = {
@@ -510,6 +612,60 @@ class FleetManager extends Base {
     }
 
     /**
+     * @summary Returns the agent registry owned by the lifecycle collaborator.
+     * @returns {Object}
+     * @protected
+     */
+    getRegistry() {
+        return this.getLifecycleService().getRegistry()
+    }
+
+    /**
+     * @summary Stops an agent and throws when residual helper processes remain ambiguous.
+     * @param {String} agentId Registry agent id.
+     * @param {String} caller  Calling method name for the error origin.
+     * @param {String} suffix  Action clause appended after `refusing to `.
+     * @returns {Promise<Object>}
+     * @protected
+     */
+    async stopAgentOrThrow(agentId, caller, suffix) {
+        const stopped = await this.stopAgent(agentId);
+
+        if (stopped.cleanupUnresolved) {
+            throw new Error(`FleetManager.${caller}: cleanup failed for agent '${agentId}'; refusing to ${suffix} ambiguous residual processes.`);
+        }
+
+        return stopped
+    }
+
+    /**
+     * @summary Resolves a seat definition for a read-only probe and wraps its read with redacted fallback handling.
+     * @param {String}   id
+     * @param {Object}   fallback Base fallback fields returned on missing seat or probe failure.
+     * @param {String}   label    Probe label interpolated into error reasons.
+     * @param {Function} fn       Callback receiving `{lifecycle, registry, agent, run}`.
+     * @returns {Promise<Object>}
+     * @protected
+     */
+    async readSeatProbe(id, fallback, label, fn) {
+        const lifecycle = this.getLifecycleService(),
+              registry  = lifecycle.getRegistry(),
+              agent     = typeof id === 'string' && id ? resolveSeatDefinition(registry, id) : null;
+
+        if (!agent) return {...fallback, reason: `no agent '${id}' is registered`};
+
+        const run = async probe => {
+            try {
+                return await probe()
+            } catch (error) {
+                return {...fallback, reason: redactReadFailure(`the ${label} read failed: ${error?.message ?? error}`)}
+            }
+        };
+
+        return fn({lifecycle, registry, agent, run})
+    }
+
+    /**
      * @returns {Function} the provision-then-start composer (injected stub or `startAgentProvisioned`).
      * @protected
      */
@@ -553,25 +709,16 @@ class FleetManager extends Base {
      * @returns {Promise<Object>} `{state: 'declared'|'derived'|'missing'|'mismatch'|'unknown', source?, name?, email?, found?, reason?}`.
      */
     async fleetSeatGitIdentity({id} = {}) {
-        const
-            registry = this.getLifecycleService().getRegistry(),
-            agent    = typeof id === 'string' && id ? registry.getDefinition?.(id) ?? registry.getAgent(id) : null;
+        return this.readSeatProbe(id, {state: 'unknown'}, 'identity', ({registry, agent, run}) => {
+            const declared   = Boolean(agent.gitName && agent.gitEmail),
+                  credential = declared ? null : registry.resolveCredential(id);
 
-        if (!agent) return {state: 'unknown', reason: `no agent '${id}' is registered`};
+            if (!declared && (typeof credential !== 'string' || !credential.trim())) {
+                return {state: 'unknown', reason: 'no PAT is stored for it'}
+            }
 
-        const
-            declared   = Boolean(agent.gitName && agent.gitEmail),
-            credential = declared ? null : registry.resolveCredential(id);
-
-        if (!declared && (typeof credential !== 'string' || !credential.trim())) {
-            return {state: 'unknown', reason: 'no PAT is stored for it'}
-        }
-
-        try {
-            return await this.getGitIdentityFn()({agent, credential})
-        } catch (error) {
-            return {state: 'unknown', reason: redactReadFailure(`the identity read failed: ${error?.message ?? error}`)}
-        }
+            return run(() => this.getGitIdentityFn()({agent, credential}))
+        })
     }
 
     /**
@@ -588,24 +735,15 @@ class FleetManager extends Base {
      * @returns {Promise<Object>} `{state: 'complete'|'partial'|'unavailable'|'unsupported', models, efforts?, reason, observedAt?}`.
      */
     async fleetSeatModelCatalog({id} = {}) {
-        const
-            lifecycle = this.getLifecycleService(),
-            registry  = lifecycle.getRegistry(),
-            agent     = typeof id === 'string' && id ? registry.getDefinition?.(id) ?? registry.getAgent(id) : null;
+        const fallback = {state: 'unavailable', models: []};
 
-        if (!agent) return {state: 'unavailable', models: [], reason: `no agent '${id}' is registered`};
-
-        return this.withSeatHome(id, async () => {
+        return this.readSeatProbe(id, fallback, 'catalog', ({lifecycle, agent, run}) => this.withSeatHome(id, () => {
             if (lifecycle.isRunning(id)) {
-                return lifecycle.seatCatalogOf(id) ?? {state: 'unavailable', models: [], reason: 'the seat has run since before this Fleet started, so its catalog is read at its next start'}
+                return lifecycle.seatCatalogOf(id) ?? {...fallback, reason: 'the seat has run since before this Fleet started, so its catalog is read at its next start'}
             }
 
-            try {
-                return await this.getModelCatalogFn()({agent, instanceRoot: lifecycle.getInstanceRoot(), lifecycleService: lifecycle})
-            } catch (error) {
-                return {state: 'unavailable', models: [], reason: redactReadFailure(`the catalog read failed: ${error?.message ?? error}`)}
-            }
-        })
+            return run(() => this.getModelCatalogFn()({agent, instanceRoot: lifecycle.getInstanceRoot(), lifecycleService: lifecycle}))
+        }))
     }
 
     /**
@@ -659,10 +797,10 @@ class FleetManager extends Base {
      */
     async startAgent(agentId, {activateNativeWake = false, expectedStartedAt = null, trialGenerationId} = {}) {
         this.assertStartPermitted('startAgent', agentId);
-        if (trialGenerationId !== undefined) assertWaitingTrialGeneration({lifecycle: this.getLifecycleService(), agentId, trialGenerationId, caller: 'FleetManager.startAgent'});
+        const lifecycle = this.getLifecycleService();
+        if (trialGenerationId !== undefined) assertWaitingTrialGeneration({lifecycle, agentId, trialGenerationId, caller: 'FleetManager.startAgent'});
 
-        const lifecycle            = this.getLifecycleService(),
-              startSignal          = lifecycle.beginStart(agentId),
+        const startSignal          = lifecycle.beginStart(agentId),
               nativeLaunchId       = randomUUID(),
               admissionMark        = lifecycle.getLaunchAdmission?.()?.revocationMark(agentId) ?? null,
               verifiedWakeRuntimes = new Map(),
@@ -683,26 +821,24 @@ class FleetManager extends Base {
                 if (activateNativeWake) {
                     const live = lifecycle.status(agentId);
                     if (!wasRunning || !live?.running || typeof expectedStartedAt !== 'string' || !expectedStartedAt || live.startedAt !== expectedStartedAt) {
-                        return {...live, nativeWakePreparation:{state:'refused', reason:'running-seat-changed'}}
+                        return nativeWakeRefusal(live, 'running-seat-changed')
                     }
                 }
-                const registry = lifecycle.getRegistry(), agent = registry.getDefinition?.(agentId) ?? registry.getAgent(agentId);
-                const family   = agent?.harnessType, supported = ['codex-desktop', 'antigravity'].includes(family);
-                const managed  = supported ? nativeWakeSeat(agent, this.getManagedRoot(), lifecycle) : null;
-                if (activateNativeWake && !managed) return {...lifecycle.status(agentId), nativeWakePreparation:{state:'refused', reason:'unsupported-seat'}};
-                const manifestPath = options.wakeReceiverManifestPath, stateDir = options.wakeReceiverStateDir;
-                const declared     = [manifestPath, stateDir].every(value => typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value) && Boolean(options.wakeReceiverBase);
+                const agent     = resolveSeatDefinition(lifecycle.getRegistry(), agentId),
+                      family    = agent?.harnessType,
+                      supported = isNativeWakeFamily(family),
+                      managed   = supported ? nativeWakeSeat(agent, this.getManagedRoot(), lifecycle) : null;
+                if (activateNativeWake && !managed) return nativeWakeRefusal(lifecycle.status(agentId), 'unsupported-seat');
+                const manifestPath = options.wakeReceiverManifestPath,
+                      stateDir     = options.wakeReceiverStateDir,
+                      declared     = hasDeclaredWakeReceiverPaths(options) && Boolean(options.wakeReceiverBase);
                 let   preparation;
                 const cleanupLaunch = () => family === 'antigravity' && stateDir
                     ? cleanupAntigravityLaunchCensus({stateDir, agentId, launchId: nativeLaunchId}).catch(() => {})
                     : Promise.resolve();
-                const stageAntigravityCensus = details => stageAntigravityLaunchCensus({
-                    stateDir,
-                    launchId  : nativeLaunchId,
-                    agentId,
-                    authorized: true,
-                    ...details
-                });
+                const stageAntigravityCensus = details => stageAntigravityLaunchCensus(
+                    buildAntigravityLaunchBinding({stateDir, agentId, launchId: nativeLaunchId, authorized: true, ...details})
+                );
                 const prepareNativeWake = managed && declared ? async input => {
                     startSignal.throwIfAborted();
                     if (input?.agent?.id !== agentId || input.agent.harnessType !== family || input.instanceHome !== managed.instanceHome ||
@@ -713,10 +849,8 @@ class FleetManager extends Base {
                     startSignal.throwIfAborted();
                     if (!wasRunning && allowSharedConfig && result?.state === 'prepared' && input.antigravityProject?.id && input.appDataDir) {
                         await stageAntigravityCensus({
-                            appDataDir  : input.appDataDir,
-                            instanceHome: input.instanceHome,
-                            projectId   : input.antigravityProject.id,
-                            projectRoot : input.workspaceRoot
+                            appDataDir: input.appDataDir, instanceHome: input.instanceHome,
+                            projectId : input.antigravityProject.id, projectRoot: input.workspaceRoot
                         });
                         startSignal.throwIfAborted();
                     }
@@ -733,8 +867,7 @@ class FleetManager extends Base {
                         provisionPlaneCredential: this.provisionPlaneCredential,
                         readParticipation       : () => this.seatParticipation(agentId),
                         dependencySkipSignal    : lifecycle.dependencySkipSignal(agentId, startSignal),
-                        admissionMark,
-                        prepareNativeWake,
+                        admissionMark, prepareNativeWake,
                         wakeBinding             : managed && declared && family === 'codex-desktop' ? {manifestPath, stateDir} : null,
                         startSignal, agentId, ...(trialGenerationId !== undefined ? {trialGenerationId} : {})
                     });
@@ -750,51 +883,47 @@ class FleetManager extends Base {
                 }
                 if (wasRunning && prepareNativeWake) {
                     try {
-                        const {live, record} = nativeWakeLaunch(lifecycle, agentId, status, family);
-                        let configDir, antigravityReceipt = null, antigravityAppDataDir = null;
-                        if (family === 'antigravity') {
-                            const {receipt, hostHome} = await proveAntigravityNativeWakeProject({lifecycle, agentId, live, record});
-                            configDir             = path.join(hostHome, '.gemini/config');
-                            antigravityReceipt    = receipt;
-                            antigravityAppDataDir = path.join(hostHome, '.gemini/antigravity')
-                        }
+                        const {live, record} = nativeWakeLaunch(lifecycle, agentId, status, family),
+                              antigravity    = family === 'antigravity' ? await proveAntigravityNativeWakeProject({lifecycle, agentId, live, record}) : null;
                         startSignal.throwIfAborted();
                         if (!isSameRunningLaunch(lifecycle.status(agentId), live)) throw new Error('launch changed');
-                        if (family === 'codex-desktop') assertCodexRuntimeStart(lifecycle, record, live.runtimeGeneration);
-                        const hookRuntime = family === 'codex-desktop' ? await resolveCodexWakeRuntime({agentId, instanceHome:live.instanceHome,
-                            workspaceRoot:record.cwd, manifestPath, stateDir, runtime:live.runtimeGeneration, enrolled:false, verifyRuntime:verifyWakeRuntime}) : {};
+                        let hookRuntime = {};
                         if (family === 'codex-desktop') {
+                            assertCodexRuntimeStart(lifecycle, record, live.runtimeGeneration);
+                            hookRuntime = await resolveCodexWakeRuntime({
+                                agentId, instanceHome: live.instanceHome, workspaceRoot: record.cwd, manifestPath, stateDir,
+                                runtime: live.runtimeGeneration, enrolled: false, verifyRuntime: verifyWakeRuntime
+                            });
                             recheckCodexRuntimeStart(lifecycle, agentId, status, record, live.runtimeGeneration)
                         }
-                        preparation = await prepareNativeWake({agent, instanceHome:live.instanceHome, workspaceRoot:record.cwd, configDir, ...hookRuntime});
-                        if (family === 'antigravity' && preparation?.state === 'prepared' && antigravityReceipt) {
+                        const configDir = antigravity ? path.join(antigravity.hostHome, '.gemini/config') : undefined;
+                        preparation = await prepareNativeWake({agent, instanceHome: live.instanceHome, workspaceRoot: record.cwd, configDir, ...hookRuntime});
+                        if (antigravity && preparation?.state === 'prepared') {
                             await stageAntigravityCensus({
-                                appDataDir     : antigravityAppDataDir,
-                                instanceHome   : live.instanceHome,
-                                projectId      : antigravityReceipt.projectId,
-                                projectRoot    : record.cwd,
-                                generation     : `${live.pid}:${live.startedAt}`,
-                                resetGeneration: false
+                                appDataDir: path.join(antigravity.hostHome, '.gemini/antigravity'), instanceHome: live.instanceHome,
+                                projectId : antigravity.receipt.projectId, projectRoot: record.cwd,
+                                generation: `${live.pid}:${live.startedAt}`, resetGeneration: false
                             });
                         }
-                    } catch (error) { preparation = {state:'refused', reason:error?.code === 'CODEX_WAKE_COMPATIBILITY_UNPROVEN'
-                        ? 'codex-wake-compatibility-unproven' : 'running-seat-unproven'} }
+                    } catch (error) {
+                        preparation = {state: 'refused', reason: error?.code === 'CODEX_WAKE_COMPATIBILITY_UNPROVEN' ? 'codex-wake-compatibility-unproven' : 'running-seat-unproven'}
+                    }
                 } else if (!preparation) preparation = status?.nativeWakePreparation;
                 if (startSignal.aborted) { await cleanupLaunch(); startSignal.throwIfAborted() }
                 if (activateNativeWake) {
                     const current = lifecycle.status(agentId);
                     if (!isSameRunningLaunch(current, status, expectedStartedAt)) {
                         await cleanupLaunch();
-                        return {...current, nativeWakePreparation:{state:'refused', reason:'running-seat-changed'}}
+                        return nativeWakeRefusal(current, 'running-seat-changed')
                     }
                 }
                 if (activateNativeWake && supported && !declared && !preparation) preparation = {state:'refused', reason:'receiver-not-declared'};
                 if (preparation?.state === 'prepared' && family === 'codex-desktop') {
-                    preparation = {...preparation, trust:'unverified', nextStep:'Review the seat hook in Codex settings and submit an ordinary prompt to confirm it runs in this session.'}
-                } else if (preparation?.reason === 'codex-wake-compatibility-unproven') {
-                    preparation = {...preparation, nextStep:'Keep this chat running. At its next planned managed Start, Fleet stages the installed hook; review it in Codex Settings → Hooks if requested.'}
-                } else if (preparation?.state === 'refused') {
-                    preparation = {...preparation, nextStep:'Check the seat wake setup and receiver configuration, then try again.'}
+                    preparation = {...preparation, trust: 'unverified', nextStep: 'Review the seat hook in Codex settings and submit an ordinary prompt to confirm it runs in this session.'}
+                } else if (preparation?.state === 'refused' || preparation?.reason === 'codex-wake-compatibility-unproven') {
+                    preparation = {...preparation, nextStep: preparation.reason === 'codex-wake-compatibility-unproven'
+                        ? 'Keep this chat running. At its next planned managed Start, Fleet stages the installed hook; review it in Codex Settings → Hooks if requested.'
+                        : 'Check the seat wake setup and receiver configuration, then try again.'}
                 }
                 if (preparation?.state === 'refused') {
                     await cleanupLaunch();
@@ -808,28 +937,26 @@ class FleetManager extends Base {
                             if (published) preserved = {state: 'ready', adapter: published.harnessTargetMetadata?.adapter ?? 'primary-session'};
                         } catch {}
                     }
-                    const wakeRoute = preserved
-                        ? {...preserved, reason: 'Native wake preparation needs operator attention; the existing route was preserved.'}
-                        : {state: 'unarmed', adapter: 'primary-session', reason: 'Native wake preparation needs operator attention; the seat wake route remains unarmed.'};
+                    const wakeRoute = {
+                        ...(preserved ?? {state: 'unarmed', adapter: 'primary-session'}),
+                        reason: `Native wake preparation needs operator attention; ${preserved ? 'the existing route was preserved.' : 'the seat wake route remains unarmed.'}`
+                    };
                     return {...status, nativeWakePreparation: preparation, wakeRoute}
                 }
 
                 // Keep the home until a late subscription has been withdrawn after cancellation;
                 // otherwise that cleanup could remove the next Start's canonical subscription.
-                const armed = await this.armSeatWake(agentId, status, startSignal, {verifyRuntime:verifyWakeRuntime, nativeLaunchId});
+                const armed = await this.armSeatWake(agentId, status, startSignal, {verifyRuntime: verifyWakeRuntime, nativeLaunchId});
 
                 if (!startSignal.aborted) {
                     if (armed?.wakeRoute?.state !== 'ready') await cleanupLaunch();
-                    return preparation ? {...armed, nativeWakePreparation:preparation} : armed
+                    return preparation ? {...armed, nativeWakePreparation: preparation} : armed
                 }
 
                 await cleanupLaunch();
-
-                let wakeRoute = armed?.wakeRoute;
-
-                if (wakeRoute?.state === 'ready') {
-                    wakeRoute = {...wakeRoute, state: 'unarmed', reason: 'start canceled by Stop', cleanupUnresolved: true}
-                }
+                const wakeRoute = armed?.wakeRoute?.state === 'ready'
+                    ? {...armed.wakeRoute, state: 'unarmed', reason: 'start canceled by Stop', cleanupUnresolved: true}
+                    : armed?.wakeRoute;
                 return {...lifecycle.canceledStart(agentId), ...(wakeRoute ? {wakeRoute} : {})}
             })
         } catch (error) {
@@ -873,56 +1000,47 @@ class FleetManager extends Base {
      * @returns {Promise<Object>} `status`, plus `wakeRoute` and `rotationRoute` where each applies to the seat.
      */
     async armSeatWake(agentId, status, startSignal, {verifyRuntime = readRuntimeGeneration, nativeLaunchId = null} = {}) {
-        const
-            lifecycle = this.getLifecycleService(),
-            registry  = lifecycle.getRegistry(),
-            agent     = registry.getDefinition?.(agentId) ?? registry.getAgent(agentId),
-            options   = this.wakeStateOptions || {};
+        const lifecycle = this.getLifecycleService(),
+              agent     = resolveSeatDefinition(lifecycle.getRegistry(), agentId),
+              options   = this.wakeStateOptions || {};
 
-        let wakeRoute, rotationRoute = null, tenantService = null, primarySession = null;
+        let tenantService = null, primarySession = null;
 
         const armArgs = (routePrimarySession, extra = {}) => ({
-            agent,
-            startSignal,
-            instanceHome  : status?.instanceHome,
-            planeBase     : this.planeBase,
-            receiverBase  : options.wakeReceiverBase,
-            manifestPath  : options.wakeReceiverManifestPath,
-            primarySession: routePrimarySession,
-            tenantService,
-            ...extra
+            agent, startSignal, instanceHome: status?.instanceHome, planeBase: this.planeBase,
+            receiverBase  : options.wakeReceiverBase, manifestPath: options.wakeReceiverManifestPath,
+            primarySession: routePrimarySession, tenantService, ...extra
         });
+        const armRoute = async (label, fn) => {
+            try {
+                return await fn()
+            } catch (error) {
+                return {state: 'unarmed', reason: redactReadFailure(`${label} arming failed: ${error?.message ?? error}`)}
+            }
+        };
 
-        try {
+        const wakeRoute = await armRoute('wake', async () => {
             tenantService = agent?.mcpTarget?.kind === 'tenant' || this.planeBase
                 ? await this.getTenantService() : null;
 
             startSignal?.throwIfAborted();
-            if (['codex-desktop', 'antigravity'].includes(agent?.harnessType) && options.wakeReceiverManifestPath && options.wakeReceiverStateDir) {
+            if (isNativeWakeFamily(agent?.harnessType) && options.wakeReceiverManifestPath && options.wakeReceiverStateDir) {
                 const {live, record, generation} = nativeWakeLaunch(lifecycle, agentId, status, agent.harnessType);
                 primarySession = {instanceHome: live.instanceHome, appBundle: generation.appBundle, agentId, family: agent.harnessType};
                 if (agent.harnessType === 'codex-desktop') {
                     assertCodexRuntimeStart(lifecycle, record, live.runtimeGeneration);
-                    let unchanged;
-                    const {nodePath:hookNodePath, hookModulePath, launcherPath:hookLauncherPath} = await resolveCodexWakeRuntime({agentId, instanceHome:live.instanceHome,
-                        workspaceRoot:record.cwd, manifestPath:options.wakeReceiverManifestPath, stateDir:options.wakeReceiverStateDir,
-                        runtime:live.runtimeGeneration, enrolled:true, verifyRuntime, retainArtifact:check => { unchanged = check }});
-                    if (!(await fs.stat(hookModulePath)).isFile()) throw new Error('native wake hook module is unavailable');
+                    const {nodePath: hookNodePath, hookModulePath, launcherPath: hookLauncherPath} = await this.resolveCodexWakeRoute({
+                        agentId, live, record, options, verifyRuntime, requireHookFile: true
+                    });
                     primarySession = {...primarySession, hookNodePath, hookModulePath, ...(hookLauncherPath ? {hookLauncherPath} : {})};
-                    this.#codexWakeRoutes.set(record, {nodePath:hookNodePath, hookModulePath, launcherPath:hookLauncherPath ?? null, runtime:live.runtimeGeneration, unchanged});
-                }
-                if (agent.harnessType === 'antigravity') {
+                } else {
                     const {receipt} = await proveAntigravityNativeWakeProject({lifecycle, agentId, live, record});
                     if (nativeLaunchId) {
-                        await bindAntigravityLaunchGeneration({
-                            stateDir    : options.wakeReceiverStateDir,
-                            agentId,
-                            launchId    : nativeLaunchId,
-                            instanceHome: live.instanceHome,
-                            projectId   : receipt.projectId,
-                            projectRoot : record.cwd,
+                        await bindAntigravityLaunchGeneration(buildAntigravityLaunchBinding({
+                            stateDir    : options.wakeReceiverStateDir, agentId, launchId: nativeLaunchId,
+                            instanceHome: live.instanceHome, projectId: receipt.projectId, projectRoot: record.cwd,
                             generation  : `${live.pid}:${live.startedAt}`
-                        });
+                        }));
                     }
                     primarySession = {...primarySession, projectId: receipt.projectId, projectRoot: record.cwd};
                 }
@@ -931,23 +1049,15 @@ class FleetManager extends Base {
                     recheckCodexRuntimeStart(lifecycle, agentId, status, record, live.runtimeGeneration)
                 }
             }
-            wakeRoute = await this.getWakeArmFn()(armArgs(primarySession))
-        } catch (error) {
-            wakeRoute = {state: 'unarmed', reason: redactReadFailure(`wake arming failed: ${error?.message ?? error}`)}
-        }
+            return this.getWakeArmFn()(armArgs(primarySession))
+        });
 
         // The rotation route opens the seat's fresh session after its sunset handover. It is armed after
         // the wake route because both publish into the one receiver manifest.
-        if (!startSignal?.aborted) {
-            try {
-                rotationRoute = await this.getRotationArmFn()(armArgs(
-                    agent?.harnessType === 'antigravity' ? primarySession : null,
-                    {routeClass: 'rotation'}
-                ))
-            } catch (error) {
-                rotationRoute = {state: 'unarmed', reason: redactReadFailure(`rotation arming failed: ${error?.message ?? error}`)}
-            }
-        }
+        const rotationRoute = startSignal?.aborted ? null : await armRoute('rotation', () => this.getRotationArmFn()(armArgs(
+            agent?.harnessType === 'antigravity' ? primarySession : null,
+            {routeClass: 'rotation'}
+        )));
 
         // Arming can outlive the launch it was started for; the record takes both routes only from that launch.
         if (!startSignal?.aborted) {
@@ -978,7 +1088,7 @@ class FleetManager extends Base {
      */
     fleetRepoStatus() {
         return this.getRepoStatusFn()({
-            registry   : this.getLifecycleService().getRegistry(),
+            registry   : registryOf(this),
             managedRoot: this.getManagedRoot()
         });
     }
@@ -1056,12 +1166,11 @@ class FleetManager extends Base {
                 source    : 'fleet:runtimeStatus'
             };
             const wake = this.wakeStateOptions || {};
-            if (status.running && agent.launchOwner === 'fleet' && ['codex-desktop', 'antigravity'].includes(agent.harnessType) &&
+            if (status.running && agent.launchOwner === 'fleet' && isNativeWakeFamily(agent.harnessType) &&
                 Number.isSafeInteger(status.pid) && status.pid > 1 && typeof status.startedAt === 'string' &&
                 Number.isFinite(Date.parse(status.startedAt)) && path.isAbsolute(status.instanceHome || '') && this.planeBase &&
                 typeof wake.wakeReceiverBase === 'string' && /^https?:\/\//.test(wake.wakeReceiverBase) &&
-                [wake.wakeReceiverManifestPath, wake.wakeReceiverStateDir].every(value =>
-                    typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value)) {
+                hasDeclaredWakeReceiverPaths(wake)) {
                 try {
                     const managed = nativeWakeSeat(agent, this.getManagedRoot(), lifecycle);
                     if (!managed || managed.instanceHome !== status.instanceHome || managed.workspaceRoot !== lifecycle.processes?.get(agent.id)?.cwd) throw new Error('unmanaged seat');
@@ -1073,10 +1182,10 @@ class FleetManager extends Base {
 
             // The cause travels with the fact: downstream normalization keeps a producer's reason
             // verbatim and is forbidden from inventing one, so the honest "why" has to originate here.
-            if (inferred) {
-                row.reason = 'no fleet process record: this fleet is the seat\'s only launcher, so it is stopped'
-            } else if (!observed) {
-                row.reason = 'no fleet process record: this agent runs outside fleet supervision'
+            if (!observed) {
+                row.reason = inferred
+                    ? 'no fleet process record: this fleet is the seat\'s only launcher, so it is stopped'
+                    : 'no fleet process record: this agent runs outside fleet supervision'
             }
 
             if (status.cleanupUnresolved) row.cleanupUnresolved = true;
@@ -1129,7 +1238,7 @@ class FleetManager extends Base {
         const options = this.wakeStateOptions || {}, {listActiveSubscriptionIdentities: scan} = options;
 
         return readFleetWakeStateSnapshot({
-            agents: this.getLifecycleService().getRegistry().listAgents(),
+            agents: registryOf(this).listAgents(),
             ...options,
             ...(scan && {listActiveSubscriptionIdentities: boundRosterRead(scan, 'wake', timeoutMs)})
         });
@@ -1175,7 +1284,7 @@ class FleetManager extends Base {
      */
     fleetThrottleStatus() {
         return readFleetThrottleStateSnapshot({
-            agents: this.getLifecycleService().getRegistry().listAgents(),
+            agents: registryOf(this).listAgents(),
             ...(this.throttleStateOptions || {})
         });
     }
@@ -1213,39 +1322,27 @@ class FleetManager extends Base {
      * capability envelope, and the operator's mode the same report carried.
      */
     fleetPresenceStatus({timeoutMs = AiConfig.fleet.rosterAxisTimeoutMs, now} = {}) {
-        const {onLatePresence, readPresence, ...adapterOptions} = this.presenceStateOptions || {};
+        const {onLatePresence, readPresence, ...adapterOptions} = this.presenceStateOptions || {},
+              isRetainedFor                                     = () => this.retainedPresenceSnapshot?.reader === readPresence;
 
-        if (!readPresence) {
-            this.clearRetainedPresenceSnapshot();
+        if (!readPresence || !isRetainedFor()) this.clearRetainedPresenceSnapshot();
 
-            return readFleetPresenceSnapshot({
-                agents: this.getLifecycleService().getRegistry().listAgents(),
-                ...adapterOptions
-            })
-        }
-
-        if (this.retainedPresenceSnapshot?.reader !== readPresence) {
-            this.clearRetainedPresenceSnapshot()
-        }
-
-        const
-            clock    = typeof now === 'function' ? now : Date.now,
-            isActive = payload => Array.isArray(payload?.agents) && this.presenceStateOptions?.readPresence === readPresence;
+        const isActive = payload => Array.isArray(payload?.agents) && this.presenceStateOptions?.readPresence === readPresence;
 
         return readFleetPresenceSnapshot({
-            agents      : this.getLifecycleService().getRegistry().listAgents(),
+            agents: registryOf(this).listAgents(),
             ...adapterOptions,
-            readPresence: boundRosterRead(readPresence, 'presence', timeoutMs, {
-                maxRetainedAgeMs: AiConfig.fleet.rosterRetainedMaxAgeMs,
-                now             : clock,
-                onLateAnswer    : (payload, settledAtMs) => isActive(payload) && onLatePresence?.(payload, settledAtMs),
-                readRetained    : () => this.retainedPresenceSnapshot?.reader === readPresence ? this.retainedPresenceSnapshot : null,
-                writeRetained   : (payload, settledAtMs) => {
-                    if (isActive(payload)) {
-                        this.retainedPresenceSnapshot = {reader: readPresence, payload, settledAtMs}
+            ...(readPresence ? {
+                readPresence: boundRosterRead(readPresence, 'presence', timeoutMs, {
+                    maxRetainedAgeMs: AiConfig.fleet.rosterRetainedMaxAgeMs,
+                    now             : typeof now === 'function' ? now : Date.now,
+                    onLateAnswer    : (payload, settledAtMs) => isActive(payload) && onLatePresence?.(payload, settledAtMs),
+                    readRetained    : () => isRetainedFor() ? this.retainedPresenceSnapshot : null,
+                    writeRetained   : (payload, settledAtMs) => {
+                        if (isActive(payload)) this.retainedPresenceSnapshot = {reader: readPresence, payload, settledAtMs}
                     }
-                }
-            })
+                })
+            } : {})
         });
     }
 
@@ -1265,26 +1362,15 @@ class FleetManager extends Base {
      * @returns {Promise<Object>} the agent's lifecycle status (see {@link startAgent}).
      */
     async restartAgent(agentId, {expectedRuntimeGeneration, trialGenerationId} = {}) {
-        const lifecycle = this.getLifecycleService();
+        const lifecycle     = this.getLifecycleService(),
+              assertRuntime = () => expectedRuntimeGeneration !== undefined && assertRuntimeRestartTarget({installedRuntime: lifecycle.installedRuntime, expectedRuntimeGeneration});
 
         this.assertStartPermitted('restartAgent', agentId, await this.seatParticipation(agentId));
+        assertRuntime();
+        if (trialGenerationId !== undefined) assertWaitingTrialGeneration({lifecycle, agentId, trialGenerationId, caller: 'FleetManager.restartAgent'});
 
-        if (expectedRuntimeGeneration !== undefined) {
-            assertRuntimeRestartTarget({installedRuntime: lifecycle.installedRuntime, expectedRuntimeGeneration});
-        }
-        if (trialGenerationId !== undefined) {
-            assertWaitingTrialGeneration({lifecycle, agentId, trialGenerationId, caller: 'FleetManager.restartAgent'});
-        }
-
-        const stopped = await this.stopAgent(agentId);
-
-        if (stopped.cleanupUnresolved) {
-            throw new Error(`FleetManager.restartAgent: cleanup failed for agent '${agentId}'; refusing to spawn a replacement over ambiguous residual processes.`);
-        }
-
-        if (expectedRuntimeGeneration !== undefined) {
-            assertRuntimeRestartTarget({installedRuntime: lifecycle.installedRuntime, expectedRuntimeGeneration});
-        }
+        await this.stopAgentOrThrow(agentId, 'restartAgent', 'spawn a replacement over');
+        assertRuntime();
 
         return this.startAgent(agentId, trialGenerationId !== undefined ? {trialGenerationId} : undefined);
     }
@@ -1298,7 +1384,7 @@ class FleetManager extends Base {
      * @private
      */
     assertStartPermitted(method, agentId, participation = null) {
-        const refusal = launchRefusalOf(this.getLifecycleService().getRegistry().getAgent(agentId), participation);
+        const refusal = launchRefusalOf(registryOf(this).getAgent(agentId), participation);
 
         if (refusal) {
             throw new Error(`FleetManager.${method}: agent '${agentId}' was ${refusal}.`)
@@ -1314,7 +1400,7 @@ class FleetManager extends Base {
      * @protected
      */
     async seatParticipation(agentId) {
-        const agent = this.getLifecycleService().getRegistry().getAgent(agentId);
+        const agent = registryOf(this).getAgent(agentId);
 
         if (!agent || !this.presenceStateOptions?.readPresence) return null;
 
@@ -1339,14 +1425,9 @@ class FleetManager extends Base {
      * existed and was deregistered).
      */
     async removeAgent(agentId) {
-        const
-            lifecycle = this.getLifecycleService(),
-            registry  = lifecycle.getRegistry(),
-            stopped   = await this.stopAgent(agentId);
+        const registry = registryOf(this);
 
-        if (stopped.cleanupUnresolved) {
-            throw new Error(`FleetManager.removeAgent: cleanup failed for agent '${agentId}'; refusing to deregister an agent with ambiguous residual processes.`);
-        }
+        await this.stopAgentOrThrow(agentId, 'removeAgent', 'deregister an agent with');
 
         return registry.removeAgent(agentId);
     }
@@ -1379,11 +1460,10 @@ class FleetManager extends Base {
      * of the seat's other repositories.
      */
     setRepo({id, cloneUrl, forge, repoSlug} = {}) {
-        const
-            caller   = 'FleetManager.setRepo',
-            registry = this.getLifecycleService().getRegistry(),
-            seat     = registry.getAgent(id),
-            repo     = repoSlug != null || cloneUrl != null || forge != null
+        const caller   = 'FleetManager.setRepo',
+              registry = registryOf(this),
+              seat     = registry.getAgent(id),
+            repo       = repoSlug != null || cloneUrl != null || forge != null
                 ? repoCoordinates(seatRepoEntry({repoSlug, cloneUrl, forge}, seat), caller)
                 : {};
 
@@ -1414,34 +1494,24 @@ class FleetManager extends Base {
      * repository, or a seat that has no working repository.
      */
     setRepos({id, repos} = {}) {
-        const
-            caller   = 'FleetManager.setRepos',
-            registry = this.getLifecycleService().getRegistry();
+        const caller   = 'FleetManager.setRepos',
+              registry = registryOf(this),
+              fail     = reason => { throw new Error(`${caller}: ${reason}`) };
 
-        if (!Array.isArray(repos)) {
-            throw new Error(`${caller}: 'repos' must be an array of {repoSlug, cloneUrl}.`)
-        }
+        if (!Array.isArray(repos)) fail("'repos' must be an array of {repoSlug, cloneUrl}.");
 
         const agent = registry.getAgent(id);
-
         if (!agent) return null;
 
-        const
-            identity = repo => `${repo.forge ?? 'github'}:${repo.repoSlug}`,
-            working  = agent.metadata?.repo,
-            entries  = repos.map(entry => repoCoordinates(seatRepoEntry(entry && typeof entry === 'object' ? entry : {}, agent), caller)),
-            ids      = entries.map(identity);
+        const identity = repo => `${repo.forge ?? 'github'}:${repo.repoSlug}`,
+              working  = agent.metadata?.repo,
+              entries  = repos.map(entry => repoCoordinates(seatRepoEntry(entry && typeof entry === 'object' ? entry : {}, agent), caller)),
+              ids      = entries.map(identity);
 
         // worded for the operator, who reads these reasons in Accounts
-        if (entries.length && !working?.repoSlug) {
-            throw new Error(`${caller}: this seat has no working repository yet; set it first, then its other repositories.`)
-        }
-        if (ids.includes(identity(working ?? {}))) {
-            throw new Error(`${caller}: the working repository is already this seat's own; list only its other repositories.`)
-        }
-        if (new Set(ids).size !== ids.length) {
-            throw new Error(`${caller}: a repository is listed twice.`)
-        }
+        if (entries.length && !working?.repoSlug) fail('this seat has no working repository yet; set it first, then its other repositories.');
+        if (ids.includes(identity(working ?? {}))) fail("the working repository is already this seat's own; list only its other repositories.");
+        if (new Set(ids).size !== ids.length) fail('a repository is listed twice.');
 
         entries.length && assertNoCheckoutCollision([working.repoSlug, ...entries.map(entry => entry.repoSlug)], caller);
 
@@ -1462,9 +1532,7 @@ class FleetManager extends Base {
      * null for an unknown seat. Filesystem failure may leave a partially removed checkout.
      */
     async removeRepoCheckout(payload = {}) {
-        if (!hasOnlyKeys(payload, ['id', 'repoSlug']) || typeof payload.id !== 'string' || !payload.id.trim()) {
-            throw new Error('FleetManager.removeRepoCheckout: name only a seat id and repository slug.')
-        }
+        assertSeatIdPayload(payload, ['id', 'repoSlug'], 'FleetManager.removeRepoCheckout: name only a seat id and repository slug.');
         try {
             assertRepoSlug(payload.repoSlug, 'FleetManager.removeRepoCheckout')
         } catch {
@@ -1477,8 +1545,9 @@ class FleetManager extends Base {
             if (!agent) return null;
             const managedRoot = this.getManagedRoot(), options = this.repoRemovalOptions || {},
                   repoPath    = deriveAgentRepoPath({managedRoot, agentId: id, repoSlug}),
+                  refuse      = reason => ({removed: false, reason}),
                   refusal     = current => {
-                      if (current.metadata?.launch || current.seatHome !== path.resolve(managedRoot, id) || managedRoot !== this.getManagedRoot()) {
+                      if (!hasMatchingManagedHome(current, managedRoot, id) || managedRoot !== this.getManagedRoot()) {
                           return 'The seat has no matching managed home; reconcile its placement before deleting a checkout.'
                       }
                       const overlaps = slug => slug && (slug === repoSlug || slug.startsWith(`${repoSlug}/`) || repoSlug.startsWith(`${slug}/`));
@@ -1487,26 +1556,26 @@ class FleetManager extends Base {
                       return null
                   };
             let reason = refusal(agent);
-            if (reason) return {removed: false, reason};
+            if (reason) return refuse(reason);
 
             const inspection = inspectAgentRepo({repoPath});
-            if (!inspection.isCheckout) return {removed: false, reason: 'No readable checkout was found at the managed path; nothing was deleted.'};
+            if (!inspection.isCheckout) return refuse('No readable checkout was found at the managed path; nothing was deleted.');
 
             const receipt = readDependencyReceipt(path.join(agent.seatHome, DEPENDENCY_RECEIPT)),
                   guard   = await inspectRepoRemoval({managedRoot, repoPath, dependenciesOwned: receipt[repoSlug]?.state === 'installed', readGit: options.readGit});
-            if (!guard.safe) return {removed: false, reason: guard.reason};
+            if (!guard.safe) return refuse(guard.reason);
 
             const current = registry.getDefinition(id);
             if (!current) return null;
             reason = refusal(current);
-            if (reason) return {removed: false, reason};
+            if (reason) return refuse(reason);
 
             try {
                 const result = removeAgentRepo({managedRoot, agentId: id, repoSlug, removeDir: options.removeDir});
                 if (result.removed) lifecycle.retireRepoOutcome(id, repoSlug);
-                return result.removed ? {removed: true, repoPath: result.repoPath} : {removed: false, reason: 'The checkout is no longer readable at its managed path.'}
+                return result.removed ? {removed: true, repoPath: result.repoPath} : refuse('The checkout is no longer readable at its managed path.')
             } catch {
-                return {removed: false, reason: 'The checkout could not be fully removed. Inspect the remaining files before retrying.'}
+                return refuse('The checkout could not be fully removed. Inspect the remaining files before retrying.')
             }
         })
     }
@@ -1523,9 +1592,7 @@ class FleetManager extends Base {
      * repos, reason?}`; null for an unknown seat. Missing launch identity requires the next Start.
      */
     async prepareRepos(payload = {}) {
-        if (!hasOnlyKeys(payload, ['id']) || typeof payload.id !== 'string' || !payload.id.trim()) {
-            throw new Error('FleetManager.prepareRepos: name exactly one seat id.')
-        }
+        assertSeatIdPayload(payload, ['id'], 'FleetManager.prepareRepos: name exactly one seat id.');
 
         const {id}  = payload, lifecycle = this.getLifecycleService(), registry = lifecycle.getRegistry(),
               agent = registry.getDefinition(id);
@@ -1547,7 +1614,7 @@ class FleetManager extends Base {
             if (!isCurrent()) return {state: 'superseded', repos: []};
 
             const managedRoot = this.getManagedRoot();
-            if (agent.metadata?.launch || agent.seatHome !== path.resolve(managedRoot, id)) {
+            if (!hasMatchingManagedHome(agent, managedRoot, id)) {
                 throw new Error('FleetManager.prepareRepos: the seat has no matching managed home; reconcile its placement before preparing repositories.')
             }
 
@@ -1590,10 +1657,7 @@ class FleetManager extends Base {
      * @returns {Object|null} The updated public definition, or `null` if the agent doesn't exist.
      */
     setAvatar({id, avatarUrl} = {}) {
-        const metadata = {};
-        if (avatarUrl != null) metadata.avatarUrl = avatarUrl;
-
-        return this.getLifecycleService().getRegistry().updateAgent(id, {metadata});
+        return registryOf(this).updateAgent(id, {metadata: avatarUrl != null ? {avatarUrl} : {}});
     }
 
     /**
@@ -1620,7 +1684,7 @@ class FleetManager extends Base {
     async setPlaneCredential({id, credential} = {}) {
         if (!this.planeBase) return {status: 'rejected', reason: 'this Fleet serves no plane'};
 
-        const agent = this.getLifecycleService().getRegistry().getAgent(id);
+        const agent = registryOf(this).getAgent(id);
 
         if (!agent) return {status: 'rejected', reason: 'unknown agent'};
 
@@ -1649,17 +1713,8 @@ class FleetManager extends Base {
     async replaceSeatCredential(payload = {}) {
         let id = null, scope = null, boundPlane = null;
 
-        const reject = (reason, {
-            cause             = 'indeterminate',
-            surface,
-            incomplete        = false,
-            credentialRefusal,
-            forge             = 'unchanged',
-            plane,
-            receiptScope      = scope,
-            receiptBoundPlane = boundPlane,
-            session           = 'stopped'
-        } = {}) => ({
+        const reject = (reason, {cause = 'indeterminate', surface, incomplete = false, credentialRefusal, forge = 'unchanged',
+            plane, receiptScope = scope, receiptBoundPlane = boundPlane, session = 'stopped'} = {}) => ({
             status: 'rejected',
             ...(id                ? {id}                : {}),
             ...(scope             ? {scope}             : {}),
@@ -1668,15 +1723,7 @@ class FleetManager extends Base {
             ...(incomplete        ? {incomplete: true}  : {}),
             reason,
             ...(credentialRefusal ? {credentialRefusal} : {}),
-            receipt: buildCredentialReplacementReceipt({
-                scope     : receiptScope,
-                forge,
-                plane,
-                boundPlane: receiptBoundPlane,
-                coherent  : !incomplete,
-                incomplete,
-                session
-            })
+            receipt: buildCredentialReplacementReceipt({scope: receiptScope, forge, plane, boundPlane: receiptBoundPlane, incomplete, session})
         });
 
         if (!hasOnlyKeys(payload, ['id', 'credential', 'scope'])) {
@@ -1689,90 +1736,64 @@ class FleetManager extends Base {
         scope = payload.scope;
         id    = typeof payload.id === 'string' ? payload.id.trim() : '';
 
-        const
-            trimmed      = typeof payload.credential === 'string' ? payload.credential.trim() : '',
-            includePlane = scope === 'forge-and-bound-plane';
+        const trimmed      = typeof payload.credential === 'string' ? payload.credential.trim() : '',
+              includePlane = scope === 'forge-and-bound-plane';
 
         if (!id)      return reject('a seat id is required');
         if (!trimmed) return reject('credential is required');
 
         return this.withSeatHome(id, async () => {
-            const
-                lifecycle        = this.getLifecycleService(),
-                registry         = lifecycle.getRegistry(),
-                agent            = registry.getDefinition?.(id) ?? registry.getAgent?.(id),
-                rejectIncomplete = (reason, {
-                    surface,
-                    forge,
-                    plane = includePlane ? 'unchanged' : 'not-selected',
-                    cause = 'indeterminate',
-                    credentialRefusal
-                }) => {
-                    try { registry.markCredentialReplacementIncomplete?.(id, {surface, forge, plane, reason}) } catch {}
-                    return reject(reason, {surface, cause, forge, plane, incomplete: true, credentialRefusal})
-                };
+            const lifecycle        = this.getLifecycleService(),
+                  registry         = lifecycle.getRegistry(),
+                  agent            = resolveSeatDefinition(registry, id),
+                  planeDefault     = includePlane ? 'unchanged' : 'not-selected',
+                  rejectIncomplete = (reason, options) => {
+                      const plane = options.plane ?? planeDefault;
+                      try { registry.markCredentialReplacementIncomplete?.(id, {surface: options.surface, forge: options.forge, plane, reason}) } catch {}
+                      return reject(reason, {...options, plane, incomplete: true})
+                  },
+                  rejectProof      = (surface, proof, reason) => {
+                      const refusal = credentialRefusalOf(proof, surface);
+                      return reject(typeof reason === 'function' ? reason(refusal) : (reason || refusal.reason), {
+                          surface, cause: refusal.cause, credentialRefusal: refusal
+                      })
+                  };
 
             if (!agent) return reject(`no agent '${id}' is registered`);
 
-            const
-                status       = typeof lifecycle.status === 'function' ? lifecycle.status(id) : null,
-                pendingCount = lifecycle.pendingStarts?.get?.(id)?.size ?? 0;
-
-            if (lifecycle.isRunning?.(id) || pendingCount > 0 || status?.running === true ||
-                status?.state === 'running' || status?.state === 'stopping') {
-                return reject(`agent '${id}' is running; stop it before replacing its credential`, {
-                    cause  : 'seat-running',
-                    session: 'running'
-                })
+            const status = typeof lifecycle.status === 'function' ? lifecycle.status(id) : null;
+            if (lifecycle.isRunning?.(id) || (lifecycle.pendingStarts?.get?.(id)?.size ?? 0) > 0 ||
+                status?.running === true || status?.state === 'running' || status?.state === 'stopping') {
+                return reject(`agent '${id}' is running; stop it before replacing its credential`, {cause: 'seat-running', session: 'running'})
             }
 
+            let profileInUseReason = null;
             if (status?.cleanupUnresolved === true || status?.ownershipUnresolved === true) {
-                return reject(
-                    `agent '${id}' has unresolved helper processes holding its profile; resolve or stop them before replacing its credential`,
-                    {cause: 'profile-in-use'}
-                )
-            }
-
-            if (['claude-desktop', 'antigravity'].includes(agent.harnessType) &&
-                typeof lifecycle.desktopProfileInUse === 'function') {
+                profileInUseReason = `agent '${id}' has unresolved helper processes holding its profile; resolve or stop them before replacing its credential`
+            } else if (['claude-desktop', 'antigravity'].includes(agent.harnessType) && typeof lifecycle.desktopProfileInUse === 'function') {
                 const inUse = lifecycle.desktopProfileInUse(agent);
                 if (inUse !== false) {
-                    return reject(inUse
+                    profileInUseReason = inUse
                         ? `agent '${id}' has its desktop profile open in another process; quit that application before replacing its credential`
-                        : `the process table could not be read to confirm agent '${id}'s desktop profile is closed`,
-                    {cause: 'profile-in-use'})
+                        : `the process table could not be read to confirm agent '${id}'s desktop profile is closed`
                 }
             }
-
-            const runningShared = (registry.listAgents?.() ?? []).find(other =>
-                other?.id && other.id !== id && other.seatHome && other.seatHome === agent.seatHome &&
-                lifecycle.isRunning?.(other.id)
-            );
-            if (runningShared) {
-                return reject(
-                    `agent '${id}' shares its seat home with running agent '${runningShared.id}'; stop it before replacing its credential`,
-                    {cause: 'profile-in-use'}
-                )
+            if (!profileInUseReason) {
+                const runningShared = (registry.listAgents?.() ?? []).find(other =>
+                    other?.id && other.id !== id && other.seatHome && other.seatHome === agent.seatHome && lifecycle.isRunning?.(other.id)
+                );
+                if (runningShared) profileInUseReason = `agent '${id}' shares its seat home with running agent '${runningShared.id}'; stop it before replacing its credential`
             }
+            if (profileInUseReason) return reject(profileInUseReason, {cause: 'profile-in-use'});
 
-            const priorReplacement = typeof registry.getCredentialReplacementState === 'function'
-                ? registry.getCredentialReplacementState(id)
-                : null;
-
-            if (priorReplacement?.state === 'corrupt') {
-                return reject(priorReplacement.reason, {surface: 'forge', incomplete: true})
-            }
-
-            if (priorReplacement && priorReplacement.scope === 'forge-and-bound-plane' && !includePlane) {
+            const priorReplacement = typeof registry.getCredentialReplacementState === 'function' ? registry.getCredentialReplacementState(id) : null;
+            if (priorReplacement?.state === 'corrupt') return reject(priorReplacement.reason, {surface: 'forge', incomplete: true});
+            if (priorReplacement?.scope === 'forge-and-bound-plane' && !includePlane) {
                 return reject(
                     `agent '${id}' has an incomplete 'forge-and-bound-plane' replacement; re-run with scope 'forge-and-bound-plane' to reconcile both stores`,
                     {
-                        surface          : 'plane',
-                        incomplete       : true,
-                        plane            : 'unchanged',
-                        receiptBoundPlane: priorReplacement.boundPlane
-                            ? {endpoint: priorReplacement.planeBase, ...priorReplacement.boundPlane}
-                            : null
+                        surface          : 'plane', incomplete: true, plane: 'unchanged',
+                        receiptBoundPlane: priorReplacement.boundPlane ? {endpoint: priorReplacement.planeBase, ...priorReplacement.boundPlane} : null
                     }
                 )
             }
@@ -1782,58 +1803,36 @@ class FleetManager extends Base {
                 if (!forgeCheck.ok) return reject(forgeCheck.reason, {surface: 'forge'})
             }
 
-            let tenantService = null, expectedPlane = null;
-
+            let tenantService = null, expectedPlane = null, planeTarget = null;
             if (includePlane) {
                 const planeEndpoint = this.boundPlaneEndpointFor(agent);
                 if (!planeEndpoint) return reject('this Fleet serves no bound plane for this seat', {surface: 'plane'});
-
                 tenantService = await this.getTenantService();
-                const planeCheck = tenantService.canPersistBoundSeatPlaneCredential({
-                    planeBase: planeEndpoint,
-                    agentId  : id
-                });
-
-                if (!planeCheck.ok) {
-                    return reject(planeCheck.reason, {surface: 'plane', cause: planeCheck.cause || 'indeterminate'})
-                }
-
+                const planeCheck = tenantService.canPersistBoundSeatPlaneCredential({planeBase: planeEndpoint, agentId: id});
+                if (!planeCheck.ok) return reject(planeCheck.reason, {surface: 'plane', cause: planeCheck.cause || 'indeterminate'});
                 expectedPlane = {id: planeCheck.plane.id, dataRoot: planeCheck.plane.dataRoot};
-                boundPlane    = {endpoint: planeCheck.endpoint, ...expectedPlane}
+                boundPlane    = {endpoint: planeCheck.endpoint, ...expectedPlane};
+                planeTarget   = {planeBase: boundPlane.endpoint, agentId: id}
             }
 
             const forgeProof = await this.getForgeProofFn()({agent, credential: trimmed});
             if (!forgeProof?.ok) {
-                const
-                    refusal   = credentialRefusalOf(forgeProof, 'forge'),
-                    forgeName = agent.forge === 'gitlab' ? 'GitLab' : 'GitHub',
-                    reason    = refusal.cause === 'wrong-identity'
-                        ? `the ${forgeName} PAT belongs to another forge account, not to '${agent.githubUsername}'`
-                        : (refusal.cause === 'transport-unavailable'
-                            ? `the ${forgeName} forge could not be reached to prove '${agent.githubUsername}'`
-                            : `the ${forgeName} forge rejected the PAT for '${agent.githubUsername}'`);
-
-                return reject(reason, {surface: 'forge', cause: refusal.cause, credentialRefusal: refusal})
+                const forgeName = agent.forge === 'gitlab' ? 'GitLab' : 'GitHub';
+                return rejectProof('forge', forgeProof, ({cause}) => cause === 'wrong-identity'
+                    ? `the ${forgeName} PAT belongs to another forge account, not to '${agent.githubUsername}'`
+                    : cause === 'transport-unavailable'
+                        ? `the ${forgeName} forge could not be reached to prove '${agent.githubUsername}'`
+                        : `the ${forgeName} forge rejected the PAT for '${agent.githubUsername}'`)
             }
 
             if (includePlane) {
-                const
-                    expectedIdentity = `@${String(agent.githubUsername).trim().replace(/^@/, '')}`,
-                    planeProof       = await tenantService.probeSeatPlaneCredential({
-                        planeBase : boundPlane.endpoint,
-                        credential: trimmed,
-                        expectedIdentity,
-                        expectedPlane
-                    });
-
-                if (!planeProof?.ok) {
-                    const refusal = credentialRefusalOf(planeProof, 'plane');
-                    return reject(planeProof?.reason || refusal.reason, {
-                        surface          : 'plane',
-                        cause            : refusal.cause,
-                        credentialRefusal: refusal
-                    })
-                }
+                const planeProof = await tenantService.probeSeatPlaneCredential({
+                    planeBase       : boundPlane.endpoint,
+                    credential      : trimmed,
+                    expectedIdentity: `@${String(agent.githubUsername).trim().replace(/^@/, '')}`,
+                    expectedPlane
+                });
+                if (!planeProof?.ok) return rejectProof('plane', planeProof, planeProof?.reason)
             }
 
             try {
@@ -1843,40 +1842,28 @@ class FleetManager extends Base {
             }
 
             try {
-                typeof registry.replaceCredential === 'function'
-                    ? registry.replaceCredential(id, trimmed)
-                    : registry.storeCredential(id, trimmed)
+                (typeof registry.replaceCredential === 'function' ? registry.replaceCredential : registry.storeCredential).call(registry, id, trimmed)
             } catch {
-                const
-                    currentForge = registry.resolveCredential?.(id),
-                    reason       = 'forge credential could not be persisted';
+                const currentForge = registry.resolveCredential?.(id),
+                      reason       = 'forge credential could not be persisted';
 
                 if (currentForge !== trimmed && !priorReplacement) {
                     try { registry.completeCredentialReplacement?.(id) } catch {}
                     return reject(reason, {surface: 'forge'})
                 }
 
-                return rejectIncomplete(reason, {
-                    surface: 'forge',
-                    forge  : currentForge === trimmed ? 'replaced' : 'unchanged'
-                })
+                return rejectIncomplete(reason, {surface: 'forge', forge: currentForge === trimmed ? 'replaced' : 'unchanged'})
             }
 
             if (includePlane) {
                 let planePersisted;
                 try {
-                    planePersisted = await tenantService.persistBoundSeatPlaneCredential({
-                        planeBase : boundPlane.endpoint,
-                        agentId   : id,
-                        credential: trimmed,
-                        expectedPlane
-                    })
+                    planePersisted = await tenantService.persistBoundSeatPlaneCredential({...planeTarget, credential: trimmed, expectedPlane})
                 } catch {}
 
                 if (planePersisted?.status !== 'stored') {
-                    const
-                        reason = planePersisted?.reason || 'seat plane credential could not be persisted',
-                        cause  = planePersisted?.cause  || 'indeterminate';
+                    const reason = planePersisted?.reason || 'seat plane credential could not be persisted',
+                          cause  = planePersisted?.cause  || 'indeterminate';
 
                     return rejectIncomplete(reason, {
                         surface          : 'plane',
@@ -1888,27 +1875,22 @@ class FleetManager extends Base {
                 }
             }
 
-            const
-                verifiedForge = registry.resolveCredential?.(id),
-                verifiedPlane = includePlane
-                    ? tenantService.resolveSeatPlaneCredential({planeBase: boundPlane.endpoint, agentId: id})
-                    : null;
+            const forgeVerified = registry.resolveCredential?.(id) === trimmed,
+                  verifiedPlane = includePlane ? tenantService.resolveSeatPlaneCredential(planeTarget) : null,
+                  planeVerified = !includePlane || (
+                      verifiedPlane?.credential === trimmed &&
+                      verifiedPlane?.plane?.id === boundPlane.id &&
+                      verifiedPlane?.plane?.dataRoot === boundPlane.dataRoot
+                  ),
+                  planeState    = includePlane ? (verifiedPlane?.credential === trimmed ? 'replaced' : 'unchanged') : 'not-selected';
 
-            if (verifiedForge !== trimmed || (
-                includePlane && (
-                    verifiedPlane?.credential !== trimmed ||
-                    verifiedPlane?.plane?.id !== boundPlane.id ||
-                    verifiedPlane?.plane?.dataRoot !== boundPlane.dataRoot
-                )
-            )) {
-                const failedSurface = verifiedForge !== trimmed ? 'forge' : 'plane';
+            if (!forgeVerified || !planeVerified) {
+                const failedSurface = forgeVerified ? 'plane' : 'forge';
 
                 return rejectIncomplete(`${failedSurface} credential readback verification failed`, {
                     surface: failedSurface,
-                    forge  : verifiedForge === trimmed ? 'replaced' : 'unchanged',
-                    plane  : includePlane
-                        ? (verifiedPlane?.credential === trimmed ? 'replaced' : 'unchanged')
-                        : 'not-selected'
+                    forge  : forgeVerified ? 'replaced' : 'unchanged',
+                    plane  : planeState
                 })
             }
 
@@ -1918,12 +1900,7 @@ class FleetManager extends Base {
                 status : 'replaced',
                 id,
                 scope,
-                receipt: buildCredentialReplacementReceipt({
-                    scope,
-                    forge: 'replaced',
-                    plane: includePlane ? 'replaced' : 'not-selected',
-                    boundPlane
-                })
+                receipt: buildCredentialReplacementReceipt({scope, forge: 'replaced', plane: planeState, boundPlane})
             }
         })
     }
@@ -1938,7 +1915,7 @@ class FleetManager extends Base {
      * @returns {Object|null} The updated public definition, or `null` if the agent doesn't exist.
      */
     adoptAgent({id} = {}) {
-        return this.getLifecycleService().getRegistry().setLaunchOwner(id, 'fleet');
+        return registryOf(this).setLaunchOwner(id, 'fleet');
     }
 
     /**
@@ -1949,7 +1926,7 @@ class FleetManager extends Base {
      * @returns {Object|null} The updated public definition, or `null` if the agent doesn't exist.
      */
     releaseAgent({id} = {}) {
-        return this.getLifecycleService().getRegistry().setLaunchOwner(id, 'external');
+        return registryOf(this).setLaunchOwner(id, 'external');
     }
 }
 
