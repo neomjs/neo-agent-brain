@@ -600,7 +600,7 @@ export function createWakeReceiver({
         if (lateEntry?.pending && !isNewSeatSession(record.seatHolder, readSeatHolder(record.envelope.agentIdentity))) return appRetryMs;
         if (record.attemptTimeoutCount > 0 && readSeatHolder(record.envelope.agentIdentity) !== record.seatHolder) return null;
         if (record.deferReason === ROTATION_SCREEN_LOCKED && readScreenLocked() === true) return rotationRetryMs;
-        if (record.deferReason === ROTATION_APP_CLOSED && await trackDrain(findSeatApp(record), undefined) === null) return appRetryMs;
+        if (record.deferReason === ROTATION_APP_CLOSED && await trackDrain(findSeatApp(record), false) === null) return appRetryMs;
         return null;
     };
 
