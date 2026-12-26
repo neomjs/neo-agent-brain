@@ -5,7 +5,8 @@ import {buildChatModel}                              from '../../provider/buildC
 import {invokeWithGuardrail}                         from './helpers/consumerFrictionHelper.mjs';
 import {withTimeout}                                 from './helpers/withTimeout.mjs';
 import {appendWalEmbedMarker, readPendingWalRecords} from './helpers/memoryWalStore.mjs';
-import {verifyPersistedVector}                       from './helpers/verifyPersistedVector.mjs';
+import {queryMiniSummariesMap}                         from './helpers/miniSummaryBacklog.mjs';
+import {verifyPersistedVector}                         from './helpers/verifyPersistedVector.mjs';
 import {
     canonicalizeSessionTurnInput,
     computeSessionTurnInputRevision,
@@ -21,7 +22,7 @@ import crypto                                                from 'crypto';
 import GraphService                                          from './GraphService.mjs';
 import {CORPUS_GRAPH_ORIGIN, CORPUS_PROJECTION_ORIGIN}       from '../graph/corpusProjectionContract.mjs';
 import {capSessionsForSweep}                                 from './capSessionsForSweep.mjs';
-import {TRUST_TIERS, TRUST_TIER_ORDER}                       from '../../graph/trustTiers.mjs';
+import {TRUST_TIERS, TRUST_TIER_RANKS}                       from '../../graph/trustTiers.mjs';
 import {lookupIdentityTrustTier, readGraphIdentityTrustById} from '../../graph/agentIdentityTrust.mjs';
 
 import StorageRouter                     from './managers/StorageRouter.mjs';
@@ -258,7 +259,7 @@ class SessionService extends Base {
         writtenSessionIds: null
     }
 
-    static trustTierRanks = new Map(TRUST_TIER_ORDER.map((tier, index) => [tier, index]))
+    static trustTierRanks = TRUST_TIER_RANKS
 
     /**
      * @summary Resolves source-memory provenance for a derived session summary.
@@ -923,24 +924,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      * @returns {Map<String,String>} memory id → miniSummary (only turns that have one; empty when none / graph unavailable).
      */
     getSessionMiniSummaries(sessionId) {
-        const map    = new Map(),
-              sqlite = getGraphDb();
-        if (!sqlite) return map;
-
-        const rows = sqlite.prepare(`
-            SELECT memory.id                                             AS id,
-                   json_extract(memory.data, '$.properties.miniSummary') AS miniSummary
-            FROM Nodes memory
-            WHERE json_extract(memory.data, '$.label')                  = 'AGENT_MEMORY'
-              AND json_extract(memory.data, '$.properties.sessionId')   = ?
-              AND json_extract(memory.data, '$.properties.miniSummary') IS NOT NULL
-        `).all(sessionId);
-
-        for (const row of rows) {
-            if (row.miniSummary) map.set(row.id, row.miniSummary);
-        }
-
-        return map;
+        return queryMiniSummariesMap(getGraphDb(), {sessionId});
     }
 
     /**

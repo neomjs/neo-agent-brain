@@ -2,7 +2,7 @@ import fs                              from 'fs-extra';
 import {validateComputedRouteResult}   from '../../graph/computedRouteResult.mjs';
 import {
     CORPUS_PROJECTION_CONSUMER,
-    evaluateCorpusProjectionAdmission
+    resolveCorpusProjectionAdmission
 } from '../../graph/corpusProjectionContract.mjs';
 import {readCorpusProjectionReceipt}   from '../../graph/corpusProjectionReceiptStore.mjs';
 
@@ -45,7 +45,15 @@ export async function readComputedRoute({
     now         = Date.now(),
     maxBytes    = DEFAULT_MAX_BYTES
 } = {}) {
-    const admission = await readAdmission({projectionEnabled, receiptPath, sourceRepository, sourceRef, readReceipt, now});
+    const {admission} = await resolveCorpusProjectionAdmission({
+        enabled         : Boolean(projectionEnabled),
+        consumer        : CORPUS_PROJECTION_CONSUMER.computedGoldenPath,
+        receiptPath,
+        sourceRepository,
+        sourceRef,
+        readReceipt,
+        now
+    });
 
     if (!filePath) {
         return unavailable({status: 'missing', reason: 'route-path-unconfigured', admission})
@@ -88,42 +96,6 @@ export async function readComputedRoute({
         route,
         admission
     }
-}
-
-/**
- * @summary The projection admission for the computed Golden Path — the contract the Context
- * Frontier read applies, for this consumer. A disabled gate admits by the contract's own word; an
- * unreadable receipt is evaluated as absent, which the contract refuses on its own terms.
- * @param {Object} options
- * @returns {Promise<Object>}
- * @private
- */
-async function readAdmission({projectionEnabled, receiptPath, sourceRepository, sourceRef, readReceipt, now}) {
-    if (!projectionEnabled) {
-        return {
-            admitted      : true,
-            fallback      : 'current',
-            reasonCode    : 'projection-gate-disabled',
-            requiredFacets: ['issues', 'discussions'],
-            staleFacets   : []
-        }
-    }
-
-    let receipt = null;
-
-    try {
-        receipt = await readReceipt(receiptPath)
-    } catch {
-        // an unreadable receipt is an absent receipt: the contract names the refusal itself
-    }
-
-    return evaluateCorpusProjectionAdmission({
-        consumer                : CORPUS_PROJECTION_CONSUMER.computedGoldenPath,
-        receipt,
-        expectedSourceRepository: sourceRepository,
-        expectedSourceRef       : sourceRef,
-        now
-    })
 }
 
 function unavailable({filePath = null, status, reason, details = null, admission}) {
