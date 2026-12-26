@@ -167,6 +167,32 @@ const failSync = (code, message, phase, extra) => {
 };
 
 /**
+ * @summary Builds a non-spread persisted checkpoint from the 6 explicit core identity/contract
+ * fields plus `lastRunAttemptAt` and transition `overrides`.
+ *
+ * Deliberately never spreads `priorState` so transient or terminal fields (`terminalStop`,
+ * `embeddingRecovery`, `backoffClearedAt`) cannot leak across bootstrap, `completed`, or
+ * `failed` transitions.
+ *
+ * @param {Object|null} priorState Existing checkpoint state (`null` for bootstrap seeds).
+ * @param {Number} lastRunAttemptAt Attempt start epoch ms.
+ * @param {Object} [overrides] Transition-specific field overrides.
+ * @returns {Object}
+ */
+function buildCheckpointState(priorState, lastRunAttemptAt, overrides = {}) {
+    return {
+        lastIngestedRev                      : priorState?.lastIngestedRev || null,
+        lastRunAttemptAt,
+        consecutiveFailures                  : 0,
+        ingestContractVersion                : priorState?.ingestContractVersion ?? null,
+        lastAttemptedIngestContractVersion   : null,
+        lastCommittedMaterializationAttemptId: priorState?.lastCommittedMaterializationAttemptId || null,
+        extractionIdentity                   : priorState?.extractionIdentity || null,
+        ...overrides
+    }
+}
+
+/**
  * @summary Builds a persisted checkpoint that retains prior fields while advancing attempt state.
  *
  * Used only by retained transitions (`deferred`, `partial-progress`, `stopped`, and crashed
@@ -242,15 +268,6 @@ function createConcurrencySemaphore({limit, timeoutMs = 0}) {
     let   active  = 0;
     const waiters = [];
 
-    const handoffSlot = () => {
-        while (active < limit && waiters.length > 0) {
-            const waiter = waiters.shift();
-            if (waiter.timeoutId) clearTimeout(waiter.timeoutId);
-            active++;
-            waiter.resolve();
-        }
-    };
-
     return {
         async acquire() {
             if (active < limit) {
@@ -277,7 +294,12 @@ function createConcurrencySemaphore({limit, timeoutMs = 0}) {
         },
         release() {
             if (active > 0) active--;
-            handoffSlot();
+            while (active < limit && waiters.length > 0) {
+                const waiter = waiters.shift();
+                if (waiter.timeoutId) clearTimeout(waiter.timeoutId);
+                active++;
+                waiter.resolve();
+            }
         }
     };
 }
@@ -553,17 +575,6 @@ function classifyIngestionOutcome(summary) {
 }
 
 /**
- * @summary Creates the bounded reason used to stop never-dispatched repository embeds in one sweep.
- * @returns {Error} Internal circuit-open error safe for the KB failure classifier.
- */
-function createProviderTimeoutCircuitError() {
-    return codedError(
-        'Tenant-repo embedding deferred because an earlier native provider request timed out in this sweep.',
-        KB_VECTOR_EMBED_PROVIDER_CIRCUIT_OPEN
-    )
-}
-
-/**
  * @summary Builds one repo's corpus-outstanding observation from the run's own ingestion summary.
  *
  * `remaining` is already derived from durable collection ids, closed fences, terminal skips, and
@@ -644,6 +655,20 @@ function buildFenceCensus(summary, dispositionValue) {
     return {
         count: rows.length,
         ids  : ids.slice(0, UNDELIVERABLE_CENSUS_MAX_IDS)
+    };
+}
+
+/**
+ * @summary Builds both durable fence censuses (`undeliverableChunks`, `contentPoisonChunks`)
+ * from one ingestion summary, optionally preserving prior censuses on deferred aborts.
+ * @param {Object} summary Ingestion summary returned by the run.
+ * @param {Object|null} [fallbackState=null] Optional prior checkpoint state to carry forward on deferral.
+ * @returns {{undeliverableChunks: Object|null, contentPoisonChunks: Object|null}}
+ */
+function buildFenceCensuses(summary, fallbackState = null) {
+    return {
+        undeliverableChunks: buildFenceCensus(summary, 'undeliverable-at-geometry') ?? fallbackState?.undeliverableChunks ?? null,
+        contentPoisonChunks: buildFenceCensus(summary, 'proven-content-poison') ?? fallbackState?.contentPoisonChunks ?? null
     };
 }
 
@@ -1071,29 +1096,23 @@ class TenantRepoSyncService extends Base {
      * @returns {Object}
      */
     getEmbeddingRecoveryProbeSnapshot() {
-        const snapshot = this.embeddingRecoveryGate?.snapshot?.() || {
-                  status       : 'never-started',
-                  failureStreak: 0,
-                  backoffMs    : 0,
-                  nextAttemptAt: null,
-                  terminal     : false,
-                  stopReason   : null,
-                  cached       : null
-              },
+        const {
+                  status        = 'never-started',
+                  failureStreak = 0,
+                  backoffMs     = 0,
+                  nextAttemptAt = null,
+                  terminal      = false,
+                  stopReason    = null,
+                  cached        = null
+              } = this.embeddingRecoveryGate?.snapshot?.() || {},
               delivered = this.embeddingRecoveryLastResult,
-              failure   = delivered?.status === 'healthy'
-                  ? null
-                  : (delivered || snapshot.cached?.result || null);
+              failure   = delivered?.status === 'healthy' ? null : (delivered || cached?.result || null);
 
         return {
-            status             : snapshot.status,
-            checkedAt          : delivered?.gate?.checkedAt ?? snapshot.cached?.checkedAt ?? null,
+            status,
+            checkedAt          : delivered?.gate?.checkedAt ?? cached?.checkedAt ?? null,
             lastDemandCached   : delivered?.gate?.cached ?? null,
-            failureStreak      : snapshot.failureStreak,
-            backoffMs          : snapshot.backoffMs,
-            nextAttemptAt      : snapshot.nextAttemptAt,
-            terminal           : snapshot.terminal,
-            stopReason         : snapshot.stopReason,
+            failureStreak, backoffMs, nextAttemptAt, terminal, stopReason,
             errorClassification: failure?.errorClassification || null,
             errorCode          : failure?.errorCode || null,
             // The size the verdict was reached AT, carried from whichever result this snapshot is
@@ -1105,7 +1124,7 @@ class TenantRepoSyncService extends Base {
             // public surface as three permanently-empty fields. **A verdict that reports its
             // coverage as absent, always, is worse than one that does not report it at all** —
             // it looks answered.
-            ...projectProbeCoverage(delivered ?? snapshot.cached?.result ?? null)
+            ...projectProbeCoverage(delivered ?? cached?.result ?? null)
         };
     }
 
@@ -1413,6 +1432,27 @@ class TenantRepoSyncService extends Base {
     }
 
     /**
+     * @summary Writes one normalized entry into `this.accessReadinessCache`.
+     * @param {Object} options
+     * @param {String} options.key Tenant/repo cache key.
+     * @param {String} options.status Readiness status.
+     * @param {String} options.code Bounded readiness code.
+     * @param {String} options.checkedAt ISO observation timestamp.
+     * @param {Number} options.maxAgeMs Evidence lifetime in ms.
+     * @param {Number} [options.expiresAt=Date.now() + options.maxAgeMs] Expiration epoch ms.
+     * @param {Boolean} [options.mergePrevious=false] Whether to preserve existing cached fields.
+     * @param {Object} [options.extra] Additional fields to store on the entry.
+     * @returns {void}
+     * @protected
+     */
+    setAccessReadinessCacheEntry({key, status, code, checkedAt, maxAgeMs, expiresAt = Date.now() + maxAgeMs, mergePrevious = false, extra}) {
+        this.accessReadinessCache.set(key, {
+            ...(mergePrevious ? this.accessReadinessCache.get(key) : null),
+            status, code, checkedAt, expiresAt, maxAgeMs, ...extra
+        });
+    }
+
+    /**
      * @summary Refreshes one process-local access-readiness cache entry.
      * @param {Object} options
      * @param {Object} options.repo Effective tenant repository.
@@ -1427,7 +1467,8 @@ class TenantRepoSyncService extends Base {
             key        = tenantRepoKey(repo),
             checkedAt  = new Date().toISOString(),
             maxAgeMs   = getAccessReadinessMaxAgeMs(repo, globalCadenceMs),
-            nextExpiry = Date.now() + maxAgeMs;
+            nextExpiry = Date.now() + maxAgeMs,
+            safeCall   = async fn => { try { return await fn() } catch { return null } };
 
         let configFingerprint = null;
 
@@ -1438,44 +1479,34 @@ class TenantRepoSyncService extends Base {
          * @param {String} entry.code Bounded readiness code.
          * @param {String} [entry.entryCheckedAt=checkedAt] ISO observation timestamp.
          * @param {String|null} [entry.credentialFingerprint=null] Local/remote credential fingerprint.
+         * @param {Boolean} [entry.warn=false] Emit degraded preflight warning when status is not READY.
          * @returns {void}
          */
-        const setEntry = ({status, code, entryCheckedAt = checkedAt, credentialFingerprint = null}) => {
-            this.accessReadinessCache.set(key, {
-                status,
-                code,
-                checkedAt: entryCheckedAt,
-                configFingerprint,
-                credentialFingerprint,
-                expiresAt: nextExpiry,
-                maxAgeMs
+        const setEntry = ({status, code, entryCheckedAt = checkedAt, credentialFingerprint = null, warn = false}) => {
+            this.setAccessReadinessCacheEntry({
+                key, status, code, checkedAt: entryCheckedAt, maxAgeMs, expiresAt: nextExpiry,
+                extra: {configFingerprint, credentialFingerprint}
             });
+
+            if (warn && status !== TenantRepoAccessStatus.READY) {
+                writeLog?.('WARN', `[TenantRepoSync] Access preflight degraded for ${key}: ${code}.`);
+            }
         };
 
         try {
             configFingerprint = hashTenantRepoAccessConfig(repo);
         } catch {
-            setEntry({status: TenantRepoAccessStatus.DEGRADED, code: TenantRepoAccessCode.CREDENTIAL_INVALID});
-            return;
+            return setEntry({status: TenantRepoAccessStatus.DEGRADED, code: TenantRepoAccessCode.CREDENTIAL_INVALID});
         }
 
         if (typeof gitMirror?.inspectCredentialReadiness !== 'function' || typeof gitMirror?.probeRemoteAccess !== 'function') {
-            setEntry({status: TenantRepoAccessStatus.UNKNOWN, code: TenantRepoAccessCode.PROBE_UNAVAILABLE});
-            return;
+            return setEntry({status: TenantRepoAccessStatus.UNKNOWN, code: TenantRepoAccessCode.PROBE_UNAVAILABLE});
         }
 
-        let local;
-
-        try {
-            local = await gitMirror.inspectCredentialReadiness({credentialRef: repo.credentialRef});
-        } catch {
-            local = null;
-        }
+        const local = await safeCall(() => gitMirror.inspectCredentialReadiness({credentialRef: repo.credentialRef}));
 
         if (local?.status !== TenantRepoAccessStatus.READY || typeof local.cacheFingerprint !== 'string' || !local.cacheFingerprint) {
-            setEntry({status: TenantRepoAccessStatus.DEGRADED, code: TenantRepoAccessCode.CREDENTIAL_INVALID});
-            writeLog?.('WARN', `[TenantRepoSync] Access preflight degraded for ${key}: ${TenantRepoAccessCode.CREDENTIAL_INVALID}.`);
-            return;
+            return setEntry({status: TenantRepoAccessStatus.DEGRADED, code: TenantRepoAccessCode.CREDENTIAL_INVALID, warn: true});
         }
 
         const previous = this.accessReadinessCache.get(key);
@@ -1485,36 +1516,24 @@ class TenantRepoSyncService extends Base {
             return;
         }
 
-        let probe;
-
-        try {
-            probe = await gitMirror.probeRemoteAccess({
+        const
+            probe        = await safeCall(() => gitMirror.probeRemoteAccess({
                 cloneUrl     : repo.cloneUrl,
                 credentialRef: repo.credentialRef,
                 mirrorRoot   : repo.mirrorRoot,
                 ref          : repo.branchRef || 'HEAD'
-            });
-        } catch {
-            probe = null;
-        }
-
-        const
-            validOutcome = isTenantRepoAccessReadinessOutcome(probe?.status, probe?.code),
-            status       = validOutcome ? probe.status : TenantRepoAccessStatus.DEGRADED,
-            code         = validOutcome ? probe.code : TenantRepoAccessCode.PROBE_FAILED;
+            })),
+            validOutcome = isTenantRepoAccessReadinessOutcome(probe?.status, probe?.code);
 
         setEntry({
-            status,
-            code,
+            status               : validOutcome ? probe.status : TenantRepoAccessStatus.DEGRADED,
+            code                 : validOutcome ? probe.code : TenantRepoAccessCode.PROBE_FAILED,
             entryCheckedAt       : safeAccessReadinessTimestamp(probe?.checkedAt, checkedAt),
             credentialFingerprint: typeof probe?.cacheFingerprint === 'string' && probe.cacheFingerprint
                 ? probe.cacheFingerprint
-                : local.cacheFingerprint
+                : local.cacheFingerprint,
+            warn                 : true
         });
-
-        if (status !== TenantRepoAccessStatus.READY) {
-            writeLog?.('WARN', `[TenantRepoSync] Access preflight degraded for ${key}: ${code}.`);
-        }
     }
 
     /**
@@ -1533,27 +1552,18 @@ class TenantRepoSyncService extends Base {
         error,
         globalCadenceMs = AiConfig.data.orchestrator.intervals.tenantRepoSyncMs
     } = {}) {
-        const
-            key       = tenantRepoKey(repo),
-            previous  = this.accessReadinessCache.get(key) || {},
-            checkedAt = new Date().toISOString(),
-            maxAgeMs  = getAccessReadinessMaxAgeMs(repo, globalCadenceMs),
-            // Classified through the shared lane classifier, NOT flattened to SYNC_FAILED. This
-            // previously recognised one error code and collapsed every other cause, so an
-            // under-scoped credential, an absent repository and an unreachable host all persisted
-            // as "sync failed" — three different operator fixes behind one indistinguishable code,
-            // which is exactly the state that left a wedged deployment undiagnosable from outside.
-            code      = ready
-                ? TenantRepoAccessCode.READY
-                : classifySyncFailure(error);
-
-        this.accessReadinessCache.set(key, {
-            ...previous,
-            status   : ready ? TenantRepoAccessStatus.READY : TenantRepoAccessStatus.DEGRADED,
-            code,
-            checkedAt,
-            expiresAt: Date.now() + maxAgeMs,
-            maxAgeMs
+        // Classified through the shared lane classifier, NOT flattened to SYNC_FAILED. This
+        // previously recognised one error code and collapsed every other cause, so an
+        // under-scoped credential, an absent repository and an unreachable host all persisted
+        // as "sync failed" — three different operator fixes behind one indistinguishable code,
+        // which is exactly the state that left a wedged deployment undiagnosable from outside.
+        this.setAccessReadinessCacheEntry({
+            key          : tenantRepoKey(repo),
+            status       : ready ? TenantRepoAccessStatus.READY : TenantRepoAccessStatus.DEGRADED,
+            code         : ready ? TenantRepoAccessCode.READY : classifySyncFailure(error),
+            checkedAt    : new Date().toISOString(),
+            maxAgeMs     : getAccessReadinessMaxAgeMs(repo, globalCadenceMs),
+            mergePrevious: true
         });
     }
 
@@ -1611,36 +1621,15 @@ class TenantRepoSyncService extends Base {
         taskStateService,
         healthService,
         writeLog,
-        tenantReposConfig,
-        gitMirror = GitMirror,
-        knowledgeBaseIngestionService,
-        onlyRepoSlugs,
-        fullReplay = false,
         revisionsFilePath,
-        // The OUTER lease's fairness vote, supplied by whichever acquisition dispatched this run —
-        // the scheduler's via `taskOptions`, the CLI's from its own `withLease` descriptor. Absent
-        // for every in-process caller that holds no outer lease, which is why the default is `null`
-        // rather than a predicate: see `createLeaseYieldVoter` for why those are not equivalent.
-        leaseYieldVoter   = null,
-        envelopeBuilder   = buildIngestEnvelope,
-        globalCadenceMs   = AiConfig.data.orchestrator.intervals.tenantRepoSyncMs,
-        jitterRatio       = AiConfig.data.orchestrator.tenantRepoSync.jitterRatio,
         leaseStaleAfterMs = AiConfig.data.orchestrator.tenantRepoSync.leaseStaleAfterMs,
         backoffCapMs      = AiConfig.data.orchestrator.tenantRepoSync.backoffCapMs,
         starvedAfterMs    = AiConfig.data.orchestrator.tenantRepoSync.starvedAfterMs,
-        // Deliberately NO leaf-read defaults on these two: `runTask` never consumes them itself,
-        // so it relays only an explicit per-call override (undefined otherwise) and the consuming
-        // method (`syncTenantRepos`) resolves the leaves at its own use site — exactly one SSOT
-        // read per consumption site, no pass-along of a resolved value.
-        concurrencyLimit,
-        concurrencyGateTimeoutMs,
         leaseRenewalIntervalMs,
-        seedBootstrap     = true,
-        embeddingRecoveryProbe,
-        embeddingRecoveryClock           = Date.now,
-        embeddingRecoveryProbeTimeoutMs  = EMBEDDING_RECOVERY_PROBE_TIMEOUT_MS,
-        embeddingRecoveryFailureTtlMs    = EMBEDDING_RECOVERY_FAILURE_TTL_MS,
-        embeddingRecoveryFailureTtlMaxMs = EMBEDDING_RECOVERY_FAILURE_TTL_MAX_MS
+        // Remaining sweep options (including leaf-backed knobs like globalCadenceMs, jitterRatio,
+        // concurrencyLimit, concurrencyGateTimeoutMs) pass through untouched so `syncTenantRepos`
+        // resolves its own AiConfig defaults at the use site without B5 pass-along.
+        ...syncOptions
     } = {}) {
         // One-time deployment sanity check on the two tuning leaves' RELATIONSHIP (never a
         // throw — a noisy alert beats a dead lane): an inverted floor makes ordinary capped
@@ -1651,12 +1640,40 @@ class TenantRepoSyncService extends Base {
             writeLog?.('WARN', `[TenantRepoSync] tenantRepoSync.starvedAfterMs (${starvedAfterMs}) does not exceed backoffCapMs (${backoffCapMs}): a lane in ordinary capped backoff crosses the starved duration floor and emits heal records for a transient outage. Set starvedAfterMs above the cap, or 0 to disable the record.`);
         }
 
+        /**
+         * @summary Routes task-state persistence and health telemetry for a runTask exit.
+         * @param {String} status Task outcome status.
+         * @param {Object} details Outcome details payload.
+         * @param {Object} [options]
+         * @param {Boolean} [options.markState=true] Whether to update `taskStateService` (false when already running).
+         * @returns {void}
+         */
+        const recordTaskOutcome = (status, details, {markState = true} = {}) => {
+            if (markState) {
+                const payload = {status, ...details};
+
+                if (status === 'completed' || status === 'starved' || status === 'yielded') {
+                    // A starved reading is a CLEAN sweep reporting a starved lane — the machinery
+                    // ran, so the run bookkeeping (lastSuccessAt) must still advance. A yielded
+                    // reading is likewise clean: its active cohort committed before the outer wrapper
+                    // released, while `lastCompletion.status` preserves that the corpus is unfinished.
+                    taskStateService.markCompleted(taskName, payload);
+                } else if (status === 'failed') {
+                    taskStateService.markFailed(taskName, null, payload);
+                } else {
+                    taskStateService.markSkipped(taskName, payload);
+                }
+            }
+
+            healthService?.recordTaskOutcome?.(taskName, status, details);
+        };
+
         const state = taskStateService.getTaskState(taskName);
 
         if (state?.running) {
             const details = {reason, skippedAt: new Date().toISOString(), reasonCode: 'already-running', pid: state.pid};
             writeLog?.('INFO', `[TenantRepoSync] Skipping; task already running.`);
-            healthService?.recordTaskOutcome?.(taskName, 'skipped', details);
+            recordTaskOutcome('skipped', details, {markState: false});
             return {status: 'skipped', details};
         }
 
@@ -1682,9 +1699,8 @@ class TenantRepoSyncService extends Base {
          */
         const failTask = ({phase, reasonCode, error, logDetail = error, meta}) => {
             const details = {reason, phase, error, reasonCode, ...(meta ? {meta} : {})};
-            taskStateService.markFailed(taskName, null, {status: 'failed', ...details});
             writeLog?.('ERROR', `[TenantRepoSync] Failed: ${reasonCode} (${logDetail})`);
-            healthService?.recordTaskOutcome?.(taskName, 'failed', details);
+            recordTaskOutcome('failed', details);
             return {status: 'failed', details};
         };
 
@@ -1718,8 +1734,7 @@ class TenantRepoSyncService extends Base {
                 leaseExpiresAt : heldLease?.expiresAt || null
             };
             writeLog?.('INFO', `[TenantRepoSync] Deferring; cross-process lease held by ${details.leaseOwner}.`);
-            taskStateService.markSkipped(taskName, {status: 'skipped', ...details});
-            healthService?.recordTaskOutcome?.(taskName, 'skipped', details);
+            recordTaskOutcome('skipped', details);
             return {status: 'skipped', details};
         }
 
@@ -1800,35 +1815,14 @@ class TenantRepoSyncService extends Base {
 
         try {
             const result = await this.syncTenantRepos({
-                writeLog, tenantReposConfig, gitMirror, knowledgeBaseIngestionService, onlyRepoSlugs,
-                fullReplay, taskStateService, healthService, taskName, envelopeBuilder, leaseGuard,
-                leaseYieldVoter,
+                ...syncOptions,
+                writeLog, taskStateService, healthService, taskName, leaseGuard,
                 leasePath        : resolvedLeasePath,
                 revisionsFilePath: resolvedRevisionsPath,
-                globalCadenceMs, jitterRatio, backoffCapMs, starvedAfterMs, seedBootstrap,
-                concurrencyLimit, concurrencyGateTimeoutMs,
-                embeddingRecoveryProbe,
-                embeddingRecoveryClock,
-                embeddingRecoveryProbeTimeoutMs,
-                embeddingRecoveryFailureTtlMs,
-                embeddingRecoveryFailureTtlMaxMs
+                backoffCapMs, starvedAfterMs
             });
-            const {status}       = result;
-            const lastCompletion = {status, reason, ...result.details};
 
-            if (status === 'completed' || status === 'starved' || status === 'yielded') {
-                // A starved reading is a CLEAN sweep reporting a starved lane — the machinery
-                // ran, so the run bookkeeping (lastSuccessAt) must still advance. A yielded
-                // reading is likewise clean: its active cohort committed before the outer wrapper
-                // released, while `lastCompletion.status` preserves that the corpus is unfinished.
-                taskStateService.markCompleted(taskName, lastCompletion);
-            } else if (status === 'failed') {
-                taskStateService.markFailed(taskName, null, lastCompletion);
-            } else {
-                taskStateService.markSkipped(taskName, lastCompletion);
-            }
-
-            healthService?.recordTaskOutcome?.(taskName, status, {reason, ...result.details});
+            recordTaskOutcome(result.status, {reason, ...result.details});
             return result;
         } catch (e) {
             // Propagate stable error code + meta when the throw is a TenantRepoSyncError;
@@ -1855,10 +1849,10 @@ class TenantRepoSyncService extends Base {
      * Iterates configured tenantRepos and refreshes each via GitMirror → envelope → KB.
      *
      * @param {Object} options Forwarded from `runTask`.
-     * @returns {Promise<Object>} `{status, details: {repoCount, disabledCount, completedCount, deferredCount, stoppedCount, partialProgressCount, failedCount, leaseYielded, leaseDeferredCount, repos}}`.
+     * @returns {Promise<Object>} `{status, details: {repoCount, disabledCount, completedCount, deferredCount, stoppedCount, failedCount, partialProgressCount, notDueCount, revalidationDeferredCount, leaseYielded, observedYieldCause, leaseDeferredCount, repos}}`.
      */
     async syncTenantRepos({
-        writeLog, tenantReposConfig, gitMirror, knowledgeBaseIngestionService, onlyRepoSlugs,
+        writeLog, tenantReposConfig, gitMirror = GitMirror, knowledgeBaseIngestionService, onlyRepoSlugs,
         fullReplay = false, taskStateService, healthService, taskName, revisionsFilePath, envelopeBuilder = buildIngestEnvelope,
         leaseGuard         = async () => {},
         leasePath          = null,
@@ -1933,48 +1927,42 @@ class TenantRepoSyncService extends Base {
         // Evaluated over ALL configured repos, not the selected subset: a scoped CLI run must not
         // hide a collapsed margin on a repo it happened to skip.
         if (!this.backoffMarginWarned) {
-            const collapsed = allRepos
-                .map(repo => {
-                    const baseCadenceMs = resolveRepoBaseCadenceMs({repo, globalCadenceMs});
+            const groups         = new Map();
+            let   collapsedCount = 0,
+                  highestMinimum = -Infinity;
 
-                    return {
-                        label       : `${repo.tenantId}/${repo.repoSlug}`,
-                        baseCadenceMs,
-                        minimumCapMs: resolveMinimumBackoffCapMs({baseCadenceMs, jitterRatio}),
-                        collapsed   : isBackoffMarginCollapsed({backoffCapMs, baseCadenceMs, jitterRatio})
-                    }
-                })
-                .filter(entry => entry.collapsed);
+            // Grouped by required minimum, and the minimum comes from the same helper the
+            // predicate compares against rather than being recomputed here. A per-repo
+            // `cadenceMs` override is the case this check moved to the sweep boundary to catch,
+            // so naming only the global base would hand exactly that operator the wrong number
+            // to work from — and the latch means they never see the message twice.
+            for (const repo of allRepos) {
+                const baseCadenceMs = resolveRepoBaseCadenceMs({repo, globalCadenceMs});
 
-            if (collapsed.length > 0) {
-                // Grouped by required minimum, and the minimum comes from the same helper the
-                // predicate compares against rather than being recomputed here. A per-repo
-                // `cadenceMs` override is the case this check moved to the sweep boundary to catch,
-                // so naming only the global base would hand exactly that operator the wrong number
-                // to work from — and the latch means they never see the message twice.
-                const groups = new Map();
+                if (!isBackoffMarginCollapsed({backoffCapMs, baseCadenceMs, jitterRatio})) continue;
 
-                for (const entry of collapsed) {
-                    const key = `${entry.minimumCapMs}/${entry.baseCadenceMs}`;
+                const
+                    minimumCapMs = resolveMinimumBackoffCapMs({baseCadenceMs, jitterRatio}),
+                    key          = `${minimumCapMs}/${baseCadenceMs}`;
 
-                    groups.has(key) || groups.set(key, {...entry, labels: []});
-                    groups.get(key).labels.push(entry.label);
-                }
+                if (!groups.has(key)) groups.set(key, {minimumCapMs, baseCadenceMs, labels: []});
+                groups.get(key).labels.push(`${repo.tenantId}/${repo.repoSlug}`);
+                collapsedCount++;
+                highestMinimum = Math.max(highestMinimum, minimumCapMs);
+            }
 
+            if (collapsedCount > 0) {
                 // Identities are capped per group and the elision is stated: a silent truncation
                 // reads as a complete list, and this list is what an operator edits config from.
-                const detail = [...groups.values()].map(group => {
-                    const shown      = group.labels.slice(0, IDENTITIES_PER_WARN_GROUP),
-                          elided     = group.labels.length - shown.length,
-                          identities = elided > 0 ? `${shown.join(', ')}, +${elided} more` : shown.join(', ');
+                const detail = [...groups.values()].map(({minimumCapMs, baseCadenceMs, labels}) => {
+                    const shown  = labels.slice(0, IDENTITIES_PER_WARN_GROUP),
+                          elided = labels.length - shown.length;
 
-                    return `needs >= ${group.minimumCapMs} for base ${group.baseCadenceMs} (${identities})`;
+                    return `needs >= ${minimumCapMs} for base ${baseCadenceMs} (${shown.join(', ')}${elided > 0 ? `, +${elided} more` : ''})`;
                 }).join('; ');
 
-                const highestMinimum = Math.max(...collapsed.map(entry => entry.minimumCapMs));
-
                 this.backoffMarginWarned = true;
-                writeLog?.('WARN', `[TenantRepoSync] tenantRepoSync.backoffCapMs (${backoffCapMs}) is below the minimum that binds only on failure streaks, for ${collapsed.length}/${allRepos.length} repo(s): ${detail}. At this cap those repos are capped at consecutiveFailures=0, so failure backoff never becomes a delay and backoffCapped reads true for a healthy repo. Raise backoffCapMs to at least ${highestMinimum}, or lower those repos' cadenceMs. jitterRatio=${jitterRatio}.`);
+                writeLog?.('WARN', `[TenantRepoSync] tenantRepoSync.backoffCapMs (${backoffCapMs}) is below the minimum that binds only on failure streaks, for ${collapsedCount}/${allRepos.length} repo(s): ${detail}. At this cap those repos are capped at consecutiveFailures=0, so failure backoff never becomes a delay and backoffCapped reads true for a healthy repo. Raise backoffCapMs to at least ${highestMinimum}, or lower those repos' cadenceMs. jitterRatio=${jitterRatio}.`);
             }
         }
 
@@ -2021,7 +2009,12 @@ class TenantRepoSyncService extends Base {
             signal: providerTimeoutCircuit.signal,
             ...(fullReplay ? {replayEmbeddingPoison: true} : {}),
             onProviderTimeout: () => {
-                if (!providerTimeoutCircuit.signal.aborted) providerTimeoutCircuit.abort(createProviderTimeoutCircuitError());
+                if (!providerTimeoutCircuit.signal.aborted) {
+                    providerTimeoutCircuit.abort(codedError(
+                        'Tenant-repo embedding deferred because an earlier native provider request timed out in this sweep.',
+                        KB_VECTOR_EMBED_PROVIDER_CIRCUIT_OPEN
+                    ));
+                }
             }
         };
         const persistedRevisions = await this.readPersistedRevisions({filePath: resolvedRevisionsPath, strict: true});
@@ -2036,26 +2029,20 @@ class TenantRepoSyncService extends Base {
         });
 
         const tenantExecutionContexts       = new Map();
-        const resolveTenantExecutionContext = async repo => {
-            if (tenantExecutionContexts.has(repo.tenantId)) return tenantExecutionContexts.get(repo.tenantId);
+        const resolveTenantExecutionContext = async ({tenantId}) => {
+            if (tenantExecutionContexts.has(tenantId)) return tenantExecutionContexts.get(tenantId);
 
-            const customExtractors = typeof ingestionService.getTenantConfig === 'function'
-                ? (await ingestionService.getTenantConfig({tenantId: repo.tenantId}))?.customExtractors || []
-                : [];
+            const
+                declarations = (await ingestionService.getTenantConfig?.({tenantId}))?.customExtractors || [],
+                context      = {
+                    extractorCatalogue: await ingestionService.resolveTenantExtractorCatalogue?.({tenantId, declarations}),
+                    parserResolver    : ingestionService.createTenantParserResolver?.({tenantId}),
+                    // Module-owned id/version are materialization input. No config surface restates
+                    // them, and the runner retains its coded refusal when this capability is absent.
+                    hierarchyResolver : RepositoryClassHierarchyResolver
+                };
 
-            const context = {
-                extractorCatalogue: typeof ingestionService.resolveTenantExtractorCatalogue === 'function'
-                    ? await ingestionService.resolveTenantExtractorCatalogue({tenantId: repo.tenantId, declarations: customExtractors})
-                    : undefined,
-                parserResolver: typeof ingestionService.createTenantParserResolver === 'function'
-                    ? ingestionService.createTenantParserResolver({tenantId: repo.tenantId})
-                    : undefined,
-                // Module-owned id/version are materialization input. No config surface restates
-                // them, and the runner retains its coded refusal when this capability is absent.
-                hierarchyResolver: RepositoryClassHierarchyResolver
-            };
-
-            tenantExecutionContexts.set(repo.tenantId, context);
+            tenantExecutionContexts.set(tenantId, context);
 
             return context
         };
@@ -2080,7 +2067,7 @@ class TenantRepoSyncService extends Base {
          * `guardStaleAfterMs` can be legitimately evicted, and a resumed evicted holder has to
          * DEFER rather than write.
          *
-         * @param {Function} work Receives `assertStillOwned`; returns nothing meaningful.
+         * @param {Function} work Receives `assertStillOwned`; returns truthy when the transaction committed.
          * @returns {Promise<Boolean>} Whether the transaction committed.
          */
         const withSidecarTransaction = async (work, {bestEffort = true} = {}) => {
@@ -2103,8 +2090,7 @@ class TenantRepoSyncService extends Base {
                 const assertStillOwned = async () => !guard ||
                     await verifyLifecycleGuardOwnership({ownerFilePath: guard.ownerFilePath, fsModule: fs});
 
-                await work(assertStillOwned);
-                return true
+                return Boolean(await work(assertStillOwned))
             } catch (e) {
                 // `bestEffort` is per CALLER, not per helper. A sidecar write is genuinely
                 // best-effort: losing it costs one unrecorded attempt, and throwing from the
@@ -2212,12 +2198,12 @@ class TenantRepoSyncService extends Base {
                     state.embeddingRecovery = {...state.embeddingRecovery, generationId, observedAt, bypassConsumedAt: null};
                 }
 
-                let   manifestCommitted    = false;
-                const transactionCommitted = await withSidecarTransaction(async assertStillOwned => {
-                    manifestCommitted = (await commitRevisions(assertStillOwned)).committed;
-                }, {bestEffort: false});
+                const committed = await withSidecarTransaction(
+                    async assertStillOwned => (await commitRevisions(assertStillOwned)).committed,
+                    {bestEffort: false}
+                );
 
-                if (!transactionCommitted || !manifestCommitted) {
+                if (!committed) {
                     for (const [label, recovery] of previous) persistedRevisions[label].embeddingRecovery = recovery;
                 } else {
                     this.embeddingAuthorizationRequest = null;
@@ -2265,8 +2251,7 @@ class TenantRepoSyncService extends Base {
                 // then write is check-then-act: earlier revisions fenced harder and only MOVED the
                 // window (check→write became read→write). A lock that does not span the read and
                 // the write cannot close it.
-                let   sidecarCommitted     = false;
-                const transactionCommitted = await withSidecarTransaction(async assertStillOwned => {
+                return withSidecarTransaction(async assertStillOwned => {
                     // Merge against live state rather than publishing this sweep's whole view.
                     // Entries owned by another run are carried forward untouched; only our own are
                     // written or removed. `runId` is defence-in-depth for the residual the guard's
@@ -2278,38 +2263,33 @@ class TenantRepoSyncService extends Base {
                             ...inFlightAttempts
                         };
 
-                    if (!await assertStillOwned()) return;
+                    if (!await assertStillOwned()) return false;
 
-                    sidecarCommitted = await this.writeInFlightAttempts({filePath: inFlightPath, attempts: merged});
+                    return this.writeInFlightAttempts({filePath: inFlightPath, attempts: merged});
                 });
-
-                return transactionCommitted && sidecarCommitted;
             });
 
             return inFlightChain
         };
 
-        const repoStates     = [];
-        let   completedCount = 0;
-        let   deferredCount  = 0;
-        let   failedCount    = 0;
-        // Counted separately from `deferredCount`: a sweep where every repo rotated on its budget is
-        // healthy and making progress, while a sweep where every repo deferred is a lane in trouble.
-        // Folding them would make the two indistinguishable in the one number an operator reads.
-        let partialProgressCount      = 0;
-        let abortedCount              = 0;
-        let stoppedCount              = 0;
-        let notDueCount               = 0;
-        let revalidationDeferredCount = 0;
-        // A lease cause belongs to the SWEEP rather than to one repo. Once any active repo observes
-        // it, queued repos must not enter protected work; repos already holding a semaphore slot are
-        // the active cohort and finish normally so their resumable state can be committed together.
-        let leaseYielded       = false;
-        let leaseDeferredCount = 0;
-        // The strongest yield cause observed by ANY repo in this sweep — `lease` outranks `slice`,
-        // and the first observation wins within a rank. Reported on the cycle summary so the
-        // starvation receipt can name why this holder released (or never did).
-        let sweepYieldCause = null;
+        const
+            repoStates = [],
+            // `partialProgressCount` stays separate from `deferredCount`: a sweep where every repo
+            // rotated on its budget is healthy and making progress, while a sweep where every repo
+            // deferred is a lane in trouble. `abortedCount` stays local so it never leaks into details.
+            counts     = {
+                completedCount: 0, deferredCount: 0, stoppedCount: 0, failedCount: 0,
+                partialProgressCount: 0, notDueCount: 0, revalidationDeferredCount: 0, leaseDeferredCount: 0
+            };
+        let abortedCount    = 0,
+            // A lease cause belongs to the SWEEP rather than to one repo. Once any active repo observes
+            // it, queued repos must not enter protected work; repos already holding a semaphore slot are
+            // the active cohort and finish normally so their resumable state can be committed together.
+            leaseYielded    = false,
+            // The strongest yield cause observed by ANY repo in this sweep — `lease` outranks `slice`,
+            // and the first observation wins within a rank. Reported on the cycle summary so the
+            // starvation receipt can name why this holder released (or never did).
+            sweepYieldCause = null;
 
         /**
          * @summary Evaluates per-repo scheduling cadence using this sweep's resolved timing knobs.
@@ -2399,7 +2379,7 @@ class TenantRepoSyncService extends Base {
          * @returns {void}
          */
         const recordLeaseYieldDeferral = ({repo, repoLabel, priorState, checkpointStatus}) => {
-            leaseDeferredCount++;
+            counts.leaseDeferredCount++;
             writeLog?.('INFO', `[TenantRepoSync] ${repoLabel} deferred because the active cohort yielded the outer lease.`);
             pushPriorRepoState(repo, priorState, 'lease-yield-deferred', checkpointStatus);
         };
@@ -2433,15 +2413,7 @@ class TenantRepoSyncService extends Base {
                 const repoLabel = tenantRepoKey(repo);
                 if (!persistedRevisions[repoLabel]) {
                     const baseCadenceMs = resolveRepoBaseCadenceMs({repo, globalCadenceMs});
-                    persistedRevisions[repoLabel] = {
-                        lastIngestedRev                      : null,
-                        lastRunAttemptAt                     : sweepStartedMs - baseCadenceMs,
-                        consecutiveFailures                  : 0,
-                        ingestContractVersion                : null,
-                        lastAttemptedIngestContractVersion   : null,
-                        lastCommittedMaterializationAttemptId: null,
-                        extractionIdentity                   : null
-                    };
+                    persistedRevisions[repoLabel] = buildCheckpointState(null, sweepStartedMs - baseCadenceMs);
                     seededAny = true;
                     writeLog?.('INFO', `[TenantRepoSync] Bootstrap-seeding ${repoLabel} (sync scheduled within jitter window).`);
                 }
@@ -2497,7 +2469,7 @@ class TenantRepoSyncService extends Base {
             const currentRef = repo.branchRef || 'HEAD';
 
             if (isStoppedForCurrentInput({terminalStop: priorState?.terminalStop, currentRef})) {
-                stoppedCount++;
+                counts.stoppedCount++;
                 writeLog?.('WARN', `[TenantRepoSync] ${repoLabel} STOPPED (no attempt): ` +
                     `${priorState.terminalStop.sourceErrorCode} for ref '${currentRef}'. ` +
                     `Elapsed time will not retry this. Repoint branchRef, or push the ref.`);
@@ -2526,7 +2498,7 @@ class TenantRepoSyncService extends Base {
                         // is also the only place the distinction can be drawn.
                         backoffSuppressed = failureCount > 0;
 
-                    notDueCount++;
+                    counts.notDueCount++;
                     writeLog?.('INFO', `[TenantRepoSync] ${repoLabel} ${backoffSuppressed ? 'suppressed by backoff' : 'not yet due'} (next ~${new Date(nextDueAtMs).toISOString()}, consecutiveFailures=${failureCount}, backoffX=${dueState.backoffMultiplier}${backoffSuppressed ? `, lastErrorCode=${priorState?.lastErrorCode ?? 'none'}` : ''}).`);
                     // `backoffCapped` was computed by `isRepoDue` and dropped here, so the one cadence
                     // number an operator reads was ambiguous: an `effectiveCadenceMs` of 7200000 is
@@ -2558,7 +2530,7 @@ class TenantRepoSyncService extends Base {
             }
 
             if (revalidationRequired && !onlyRepoSlugs && !revalidationAdmissionLabels.has(repoLabel)) {
-                revalidationDeferredCount++;
+                counts.revalidationDeferredCount++;
                 writeLog?.('INFO', `[TenantRepoSync] ${repoLabel} checkpoint replay deferred by the per-sweep admission cap.`);
                 // Guarded like every sibling row. It was previously safe unguarded ONLY because
                 // the checkpoint classifier returned `uninitialized` for an absent rev before it
@@ -2625,7 +2597,7 @@ class TenantRepoSyncService extends Base {
                 // the generation unconsumed for the next sweep.
                 if (recoveryGrant && !inFlightPersisted) {
                     delete inFlightAttempts[repoLabel];
-                    notDueCount++;
+                    counts.notDueCount++;
                     writeLog?.('WARN', `[TenantRepoSync] ${repoLabel} recovery retry deferred because its write-ahead receipt could not be committed.`);
                     pushPriorRepoState(repo, priorState, 'recovery-receipt-deferred', checkpointStatus, {
                         recoveryState: 'recovery-observed/retry-pending'
@@ -2656,6 +2628,9 @@ class TenantRepoSyncService extends Base {
                 accessConfirmed = true;
                 this.recordTenantRepoAccessOutcome({repo, ready: true, globalCadenceMs});
 
+                // The clone and fetch above are not the last authenticated operations of this
+                // sweep. On a blobless mirror the envelope acquires blobs in bulk and then reads
+                // per file, and both hops authenticate via `mirrorTarget.credentialRef`.
                 const envelope = await envelopeBuilder({
                     ...mirrorTarget,
                     lastIngestedRev   : fullReplay || revalidationRequired ? null : (priorState?.lastIngestedRev || null),
@@ -2666,12 +2641,7 @@ class TenantRepoSyncService extends Base {
                     extractionProfile : repo.extractionProfile,
                     extractionIdentity: repo.extractionIdentity,
                     ...await resolveTenantExecutionContext(repo),
-                    gitMirror,
-                    // The clone and fetch above are not the last authenticated operations of this
-                    // sweep. On a blobless mirror the envelope acquires blobs in bulk and then reads
-                    // per file, and both hops authenticate — so a repo whose remote refuses anonymous
-                    // reads lists fine, then loses the bulk tier and fails again on the fallback.
-                    credentialRef: repo.credentialRef
+                    gitMirror
                 });
 
                 // A refused bulk prefetch does not fail the run: its blobs were read one round trip
@@ -2819,13 +2789,12 @@ class TenantRepoSyncService extends Base {
                 // Counts only. Paths, file names, and repo content stay out — the same
                 // credential-boundary reasoning that keeps ingestion error messages unprojected.
                 // `repoLabel` is `tenantId/repoSlug`: operator-configured identifiers, not content.
+                const summaryCounts = includeDeleted =>
+                    `ingested=${rawSummary?.ingested ?? 0}${includeDeleted ? ` deleted=${rawSummary?.deleted ?? 0}` : ''} embeddings=${rawSummary?.embeddingsGenerated ?? 0}`;
+
                 writeLog?.('INFO', `[TenantRepoSync] ${repoLabel} materialized: ` +
-                    `envelopeFiles=${envelope?.files?.length ?? 0} ` +
-                    `envelopeDeleted=${envelope?.deleted?.length ?? 0} ` +
-                    `ingested=${rawSummary?.ingested ?? 0} ` +
-                    `deleted=${rawSummary?.deleted ?? 0} ` +
-                    `embeddings=${rawSummary?.embeddingsGenerated ?? 0} ` +
-                    `errors=${rawSummary?.errors?.length ?? 0}`);
+                    `envelopeFiles=${envelope?.files?.length ?? 0} envelopeDeleted=${envelope?.deleted?.length ?? 0} ` +
+                    `${summaryCounts(true)} errors=${rawSummary?.errors?.length ?? 0}`);
 
                 // An unclassified failure's code-authored trace, once per attempt and before both
                 // outcome guards, so a deferred attempt and a failed one name where they failed.
@@ -2886,16 +2855,14 @@ class TenantRepoSyncService extends Base {
                     // summary), so an absent census here is "not observed this run", never "no
                     // fences". Carrying the prior census forward keeps AC-3 visibility through the
                     // deferral; the next completed or fence-bearing run replaces it authoritatively.
-                    const deferredCensus       = buildFenceCensus(rawSummary, 'undeliverable-at-geometry') ?? priorState?.undeliverableChunks ?? null;
-                    const deferredPoisonCensus = buildFenceCensus(rawSummary, 'proven-content-poison') ?? priorState?.contentPoisonChunks ?? null;
+                    const deferredCensuses = buildFenceCensuses(rawSummary, priorState);
 
                     persistedRevisions[repoLabel] = buildRetainedCheckpointState(priorState, startedMs, {
                         lastSourceErrorCode: deferredCauseCode,
                         lastErrorAt        : startedMs,
                         corpusOutstanding  : deferredOutstanding,
                         // A deferral retains a cause; the clean-partial resume marker does not survive it.
-                        undeliverableChunks: deferredCensus,
-                        contentPoisonChunks: deferredPoisonCensus,
+                        ...deferredCensuses,
                         // Recovery eligibility, on the SAME episode a failure would advance. A
                         // consumed generation folds into `lastConsumedGenerationId/At` and spends the
                         // episode's bypass, so a still-starved provider cannot buy one retry per sweep
@@ -2906,12 +2873,8 @@ class TenantRepoSyncService extends Base {
                     });
 
                     // Counts and bounded codes only — same credential boundary as the failure path.
-                    writeLog?.('WARN', `[TenantRepoSync] ${repoLabel} deferred: ` +
-                        `embedding incomplete, checkpoint held at ${shortRev(priorState?.lastIngestedRev, 'none')} ` +
-                        `codes=${ingestOutcome.deferredCodes.join(',')} ` +
-                        `ingested=${rawSummary?.ingested ?? 0} ` +
-                        `embeddings=${rawSummary?.embeddingsGenerated ?? 0} ` +
-                        `(streak held at ${priorState?.consecutiveFailures ?? 0})`);
+                    writeLog?.('WARN', `[TenantRepoSync] ${repoLabel} deferred: embedding incomplete, checkpoint held at ${shortRev(priorState?.lastIngestedRev, 'none')} ` +
+                        `codes=${ingestOutcome.deferredCodes.join(',')} ${summaryCounts()} (streak held at ${priorState?.consecutiveFailures ?? 0})`);
 
                     pushAttemptRepoState(repo, 'deferred', checkpointStatus, priorState?.lastIngestedRev ?? null, {
                         lastSourceErrorCode: deferredCauseCode,
@@ -2921,13 +2884,12 @@ class TenantRepoSyncService extends Base {
                         // retry-pending classification is invisible to every snapshot consumer.
                         recoveryState      : classifyRecovery(persistedRevisions[repoLabel], startedMs),
                         corpusOutstanding  : deferredOutstanding,
-                        undeliverableChunks: deferredCensus,
-                        contentPoisonChunks: deferredPoisonCensus
+                        ...deferredCensuses
                     });
 
                     recordRepoOutcome('deferred', {codes: ingestOutcome.deferredCodes});
 
-                    deferredCount++;
+                    counts.deferredCount++;
 
                     return
                 }
@@ -3019,12 +2981,8 @@ class TenantRepoSyncService extends Base {
                     // stuck at the cap. `42 -> 0` says which of the two this is in one glance.
                     const priorStreak = priorState?.consecutiveFailures ?? 0;
 
-                    writeLog?.('INFO', `[TenantRepoSync] ${repoLabel} partial-progress: ` +
-                        `slice budget reached, checkpoint held at ${shortRev(priorState?.lastIngestedRev, 'none')} ` +
-                        `ingested=${rawSummary?.ingested ?? 0} ` +
-                        `embeddings=${rawSummary?.embeddingsGenerated ?? 0} ` +
-                        `(clean slice: streak ${priorStreak} -> 0` +
-                        `${priorStreak > 0 ? ', backoff cleared' : ''}; repo due next sweep)`);
+                    writeLog?.('INFO', `[TenantRepoSync] ${repoLabel} partial-progress: slice budget reached, checkpoint held at ${shortRev(priorState?.lastIngestedRev, 'none')} ` +
+                        `${summaryCounts()} (clean slice: streak ${priorStreak} -> 0${priorStreak > 0 ? ', backoff cleared' : ''}; repo due next sweep)`);
 
                     // The operator-facing point of this row: a plane owner must be able to see
                     // every repo advancing rather than infer it from a total. Without the
@@ -3035,7 +2993,7 @@ class TenantRepoSyncService extends Base {
 
                     recordRepoOutcome('partial-progress');
 
-                    partialProgressCount++;
+                    counts.partialProgressCount++;
 
                     return
                 }
@@ -3050,8 +3008,7 @@ class TenantRepoSyncService extends Base {
                 // between the operator and "N documents silently missing". Both families are written
                 // in this one checkpoint object, so completion cannot land while the signal it replaces
                 // the held checkpoint with is lost.
-                const completedCensus       = buildFenceCensus(ingestResult, 'undeliverable-at-geometry');
-                const completedPoisonCensus = buildFenceCensus(ingestResult, 'proven-content-poison');
+                const completedCensuses = buildFenceCensuses(ingestResult);
 
                 const materializationReceipt      = assertFullMaterializationEffect(envelope, ingestResult, priorState, materializationAttempt);
                 let   committedExtractionIdentity = priorState?.extractionIdentity || null;
@@ -3074,34 +3031,31 @@ class TenantRepoSyncService extends Base {
                 // to 0 (backoff is the multiplier-component of effectiveCadence; reset on
                 // successful sync). lastRunAttemptAt advances to
                 // startedMs so subsequent due-checks measure from the actual attempt.
-                persistedRevisions[repoLabel] = {
-                    lastIngestedRev                      : envelope.headRevision || priorState?.lastIngestedRev || null,
-                    lastRunAttemptAt                     : startedMs,
-                    consecutiveFailures                  : 0,
-                    ingestContractVersion                : TENANT_REPO_INGEST_CONTRACT_VERSION,
-                    lastAttemptedIngestContractVersion   : TENANT_REPO_INGEST_CONTRACT_VERSION,
-                    lastCommittedMaterializationAttemptId: materializationReceipt?.attemptId || priorState?.lastCommittedMaterializationAttemptId || null,
-                    extractionIdentity                   : committedExtractionIdentity,
+                persistedRevisions[repoLabel] = buildCheckpointState(priorState, startedMs, {
+                    ...(envelope.headRevision ? {lastIngestedRev: envelope.headRevision} : {}),
+                    ingestContractVersion             : TENANT_REPO_INGEST_CONTRACT_VERSION,
+                    lastAttemptedIngestContractVersion: TENANT_REPO_INGEST_CONTRACT_VERSION,
+                    ...(materializationReceipt?.attemptId ? {lastCommittedMaterializationAttemptId: materializationReceipt.attemptId} : {}),
+                    extractionIdentity                : committedExtractionIdentity,
                     ...(tenantConfigVersion ? {tenantConfigVersion} : {}),
                     // The corpus is whole, so the clean-partial resume marker is spent.
-                    partialProgressAt                    : null,
+                    partialProgressAt                 : null,
                     // Cleared explicitly, not merely omitted. The retained cause is now durable, so a
                     // repo that heals would otherwise keep publishing the reason it used to fail —
                     // a stale cause beside a zero failure count is worse than none, because it reads
                     // as a live fault. Written as nulls so the shape stays uniform across both paths.
-                    lastErrorCode      : null,
-                    lastSourceErrorCode: null,
-                    lastAccessCode     : null,
-                    lastErrorAt        : null,
+                    lastErrorCode                     : null,
+                    lastSourceErrorCode               : null,
+                    lastAccessCode                    : null,
+                    lastErrorAt                       : null,
                     // Written on the success path too, and this is the negative control rather than
                     // bookkeeping: a completed run must report zero outstanding, so a genuinely finished
                     // corpus is distinguishable from one whose delta was never computed. Omitting it here
                     // would leave `corpusOutstanding` absent on exactly the state that proves the
                     // observable can reach zero, and an absent field reads as unknown.
-                    corpusOutstanding  : completedOutstanding,
-                    undeliverableChunks: completedCensus,
-                    contentPoisonChunks: completedPoisonCensus
-                };
+                    corpusOutstanding                 : completedOutstanding,
+                    ...completedCensuses
+                });
 
                 const durationMs = Date.now() - startedMs;
                 const shortHead  = shortRev(envelope.headRevision);
@@ -3113,10 +3067,9 @@ class TenantRepoSyncService extends Base {
                 pushAttemptRepoState(repo, 'active', TenantRepoCheckpointStatus.COMPLETE, shortHead, {
                     lastSyncDeletedCount: deleted,
                     corpusOutstanding   : completedOutstanding,
-                    undeliverableChunks : completedCensus,
-                    contentPoisonChunks : completedPoisonCensus
+                    ...completedCensuses
                 });
-                completedCount++;
+                counts.completedCount++;
                 recordRepoOutcome('completed', {
                     repoSlug        : repo.repoSlug,
                     ingested,
@@ -3191,7 +3144,7 @@ class TenantRepoSyncService extends Base {
                         terminalStop       : buildTerminalStop({ref: currentRef, sourceErrorCode, at: startedMs})
                     });
 
-                    stoppedCount++;
+                    counts.stoppedCount++;
 
                     pushAttemptRepoState(repo, 'stopped-unresolvable-ref', checkpointStatus, priorState?.lastIngestedRev ?? null, {
                         unresolvedRef      : currentRef,
@@ -3214,17 +3167,12 @@ class TenantRepoSyncService extends Base {
                         ? buildEmbeddingRecoveryEpisode({priorRecovery: priorState?.embeddingRecovery || null, causeCode: embeddingRecoveryCause, failedAt: startedMs})
                         : (!workStarted ? (priorState?.embeddingRecovery || null) : null);
 
-                persistedRevisions[repoLabel] = {
-                    lastIngestedRev                      : priorState?.lastIngestedRev || null,
-                    lastRunAttemptAt                     : startedMs,
-                    consecutiveFailures                  : nextFailureCount,
-                    ingestContractVersion                : priorState?.ingestContractVersion ?? null,
-                    lastAttemptedIngestContractVersion   : TENANT_REPO_INGEST_CONTRACT_VERSION,
-                    lastCommittedMaterializationAttemptId: priorState?.lastCommittedMaterializationAttemptId || null,
-                    extractionIdentity                   : priorState?.extractionIdentity || null,
+                persistedRevisions[repoLabel] = buildCheckpointState(priorState, startedMs, {
+                    consecutiveFailures               : nextFailureCount,
+                    lastAttemptedIngestContractVersion: TENANT_REPO_INGEST_CONTRACT_VERSION,
                     ...(priorState?.tenantConfigVersion ? {tenantConfigVersion: priorState.tenantConfigVersion} : {}),
                     // A failed slice ends the clean-partial resume; the backoff below paces the retry.
-                    partialProgressAt                    : null,
+                    partialProgressAt                 : null,
                     // PERSIST the cause, not just the count. Before this, `lastErrorCode` existed only
                     // on the in-memory record for the sweep that failed: it was published for one
                     // cadence and then overwritten by the next sweep, which — once backoff parked the
@@ -3244,12 +3192,12 @@ class TenantRepoSyncService extends Base {
                     // host. Operation plus counter told an operator that acquisition failed; only the
                     // cause tells them which fix to apply, and without host access it is the only thing
                     // that can.
-                    lastErrorCode      : code ?? null,
-                    lastSourceErrorCode: sourceErrorCode ?? null,
-                    lastAccessCode     : classifySyncFailure(e),
-                    lastErrorAt        : Date.now(),
+                    lastErrorCode                     : code ?? null,
+                    lastSourceErrorCode               : sourceErrorCode ?? null,
+                    lastAccessCode                    : classifySyncFailure(e),
+                    lastErrorAt                       : Date.now(),
                     embeddingRecovery
-                };
+                });
 
                 const failedRepoState = pushAttemptRepoState(
                     repo, 'degraded', classifyTenantRepoCheckpoint(persistedRevisions[repoLabel]), shortRev(priorState?.lastIngestedRev),
@@ -3260,7 +3208,7 @@ class TenantRepoSyncService extends Base {
                         ...(sourceErrorCode ? {lastSourceErrorCode: sourceErrorCode} : {})
                     }
                 );
-                failedCount++;
+                counts.failedCount++;
                 recordRepoOutcome('failed', {
                     repoSlug: repo.repoSlug,
                     error   : e.message,
@@ -3317,6 +3265,7 @@ class TenantRepoSyncService extends Base {
         // healthy while the KB it feeds cannot receive content; calling that `completed`
         // is what hid the incident class). 'failed' only when actual work failed and no
         // actual work succeeded.
+        const {completedCount, deferredCount, stoppedCount, failedCount, partialProgressCount, notDueCount, revalidationDeferredCount, leaseDeferredCount} = counts;
         const attemptedCount = completedCount + failedCount;
         const detection      = detectStarvedTenantSync({
             repoStates,
@@ -3345,13 +3294,11 @@ class TenantRepoSyncService extends Base {
         // `deferred` because it is the stronger statement about the same cohort.
         const ordinaryStatus = detection.starved
             ? 'starved'
-            : (completedCount === 0 && failedCount === 0 && deferredCount === 0 && stoppedCount > 0
+            : attemptedCount === 0 && deferredCount === 0 && stoppedCount > 0
                 ? 'stopped'
-                : (completedCount === 0 && failedCount === 0 && deferredCount > 0
+                : attemptedCount === 0 && deferredCount > 0
                     ? 'deferred'
-                    : (attemptedCount === 0
-                        ? 'completed' // all repos were not-due; cycle ran cleanly
-                        : (failedCount === 0 ? 'completed' : (completedCount > 0 ? 'completed' : 'failed')))));
+                    : failedCount > 0 && completedCount === 0 ? 'failed' : 'completed';
         // Failure and ordinary deferral retain their stronger status even when the lease bound also
         // fired: both already mean non-completed work and keep their existing markFailed/markSkipped
         // task-state semantics. On a CLEAN active cohort, `yielded` is reserved for an observed lease
@@ -3392,28 +3339,18 @@ class TenantRepoSyncService extends Base {
         return {
             status,
             details: {
-                repoCount: repos.length,
+                repoCount         : repos.length,
                 disabledCount,
-                completedCount,
-                deferredCount,
-                stoppedCount,
-                failedCount,
-                // Reported alongside the others rather than folded into either. A repo that rotated
-                // on its budget neither completed nor deferred, and collapsing it into `completed`
-                // would tell a plane owner the corpus is done while a remainder is outstanding —
-                // collapsing it into `deferred` would report a healthy rotating lane as one in
-                // trouble. The per-repo rows carry the outstanding stamp; this is the total.
-                partialProgressCount,
-                notDueCount,
-                revalidationDeferredCount,
+                // Reported alongside the others (`partialProgressCount` separate from `completedCount`
+                // and `deferredCount` so a healthy rotating lane stays distinct from both).
+                ...counts,
                 leaseYielded,
                 // The strongest cause observed anywhere in the sweep (`lease` outranks `slice`), so the
                 // starvation receipt can say why this holder let the lease go — or that it never did.
                 observedYieldCause: sweepYieldCause,
-                leaseDeferredCount,
                 ...(detection.starved ? {starved: true, starvedEvidence: detection.evidence} : {}),
-                starvedEventAt: detection.starvedEventAt,
-                repos         : repoStates
+                starvedEventAt    : detection.starvedEventAt,
+                repos             : repoStates
             }
         };
     }
