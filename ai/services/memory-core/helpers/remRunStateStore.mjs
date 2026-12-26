@@ -1,8 +1,13 @@
-import fs                from 'fs/promises';
-import path              from 'path';
-import {writeFileAtomic} from '../../shared/atomicFileWrite.mjs';
+import fs                                                                                                       from 'fs/promises';
+import {appendJsonlLine, createPerRunJsonlStore, getJsonlLedgerFilePath, readJsonStateFile, writeJsonStateFile} from '../../shared/jsonlLedgerStore.mjs';
 
 const ACTIVE_REM_CALL_FILE = 'active-rem-call.json';
+
+const perRunStore = createPerRunJsonlStore({
+    getFileNameCaller: 'getRemRunStateFileName',
+    getSortTime      : entry => Number.isFinite(entry.completedAt) ? entry.completedAt : 0,
+    idParamName      : 'runId'
+});
 
 /**
  * @summary Builds the gitignored file name used for one REM run state artifact.
@@ -10,13 +15,7 @@ const ACTIVE_REM_CALL_FILE = 'active-rem-call.json';
  * @param {String} runId Stable cycle id.
  * @returns {String} JSONL file name.
  */
-export function getRemRunStateFileName(runId) {
-    if (typeof runId !== 'string' || runId.length === 0) {
-        throw new TypeError('getRemRunStateFileName: runId is required');
-    }
-
-    return `${runId.replace(/[^a-zA-Z0-9_.-]/g, '_')}.jsonl`;
-}
+export const getRemRunStateFileName = perRunStore.getFileName;
 
 /**
  * @summary Builds the gitignored active-call state file path used while REM is in flight.
@@ -25,11 +24,7 @@ export function getRemRunStateFileName(runId) {
  * @returns {String} Active-call state file path.
  */
 export function getActiveRemCallStateFilePath(dir) {
-    if (!dir) {
-        throw new TypeError('getActiveRemCallStateFilePath: dir is required');
-    }
-
-    return path.join(dir, ACTIVE_REM_CALL_FILE);
+    return getJsonlLedgerFilePath(dir, ACTIVE_REM_CALL_FILE, 'getActiveRemCallStateFilePath');
 }
 
 /**
@@ -155,39 +150,7 @@ export function createRemRunStateEntry({
  *   Non-positive / non-finite values disable pruning (no-op).
  * @returns {Promise<Number>} Count of artifacts removed.
  */
-export async function pruneRemRunStates({dir, retentionLimit} = {}) {
-    if (!dir || !Number.isFinite(retentionLimit) || retentionLimit <= 0) {
-        return 0;
-    }
-
-    let names;
-    try {
-        names = await fs.readdir(dir);
-    } catch (e) {
-        if (e?.code === 'ENOENT') return 0;
-        throw e;
-    }
-
-    const jsonlNames = names.filter(name => name.endsWith('.jsonl'));
-    if (jsonlNames.length <= retentionLimit) {
-        return 0;
-    }
-
-    const files = await Promise.all(jsonlNames.map(async name => {
-        const filePath = path.join(dir, name);
-        const stat     = await fs.stat(filePath);
-        return {filePath, mtimeMs: stat.mtimeMs};
-    }));
-
-    // Newest first; everything beyond the retention bound is the oldest and gets removed.
-    const toRemove = files
-        .sort((a, b) => b.mtimeMs - a.mtimeMs)
-        .slice(retentionLimit);
-
-    await Promise.all(toRemove.map(file => fs.rm(file.filePath, {force: true})));
-
-    return toRemove.length;
-}
+export const pruneRemRunStates = perRunStore.prune;
 
 /**
  * @summary Appends one REM run state entry into its per-run JSONL artifact, then applies a
@@ -205,10 +168,7 @@ export async function appendRemRunState(entry, {dir, retentionLimit} = {}) {
         throw new TypeError('appendRemRunState: dir is required');
     }
 
-    await fs.mkdir(dir, {recursive: true});
-
-    const filePath = path.join(dir, getRemRunStateFileName(entry.runId));
-    await fs.appendFile(filePath, `${JSON.stringify(entry)}\n`, 'utf8');
+    const {filePath} = await appendJsonlLine(dir, getRemRunStateFileName(entry.runId), entry);
 
     // Write-side retention cap: bound the artifact count (and thus the read-path stat fan-out)
     // on each append, instead of relying on a separate orchestrator cleanup lane.
@@ -236,13 +196,9 @@ export async function writeActiveRemCallState(state, {dir} = {}) {
         throw new TypeError('writeActiveRemCallState: dir is required');
     }
 
-    const filePath = getActiveRemCallStateFilePath(dir);
-
     // Was a fixed `${filePath}.tmp`: two REM runs in one process raced the same scratch, and a throw
     // between write and rename stranded it beside the state file. The primitive owns both.
-    await writeFileAtomic(filePath, `${JSON.stringify(state, null, 2)}\n`);
-
-    return filePath;
+    return writeJsonStateFile(getActiveRemCallStateFilePath(dir), state);
 }
 
 /**
@@ -272,11 +228,7 @@ export async function readActiveRemCallState({dir} = {}) {
         return null;
     }
 
-    try {
-        return JSON.parse(await fs.readFile(getActiveRemCallStateFilePath(dir), 'utf8'));
-    } catch (e) {
-        return null;
-    }
+    return readJsonStateFile(getActiveRemCallStateFilePath(dir), {swallowErrors: true});
 }
 
 /**
@@ -287,49 +239,5 @@ export async function readActiveRemCallState({dir} = {}) {
  * @param {Number} options.limit Maximum entries to return.
  * @returns {Promise<Object[]>} Most recent state entries, newest first.
  */
-export async function readRecentRemRunStates({dir, limit} = {}) {
-    if (!dir || !Number.isFinite(limit) || limit <= 0) {
-        return [];
-    }
-
-    let names;
-    try {
-        names = await fs.readdir(dir);
-    } catch (e) {
-        if (e?.code === 'ENOENT') return [];
-        throw e;
-    }
-
-    const files = await Promise.all(names
-        .filter(name => name.endsWith('.jsonl'))
-        .map(async name => {
-            const filePath = path.join(dir, name);
-            const stat     = await fs.stat(filePath);
-            return {filePath, mtimeMs: stat.mtimeMs};
-        }));
-
-    const entries = [];
-
-    for (const file of files.sort((a, b) => b.mtimeMs - a.mtimeMs)) {
-        if (entries.length >= limit) break;
-
-        const text  = await fs.readFile(file.filePath, 'utf8');
-        const lines = text.trim().split('\n').filter(Boolean);
-        const line  = lines.length > 0 ? lines[lines.length - 1] : null;
-        if (!line) continue;
-
-        try {
-            entries.push(JSON.parse(line));
-        } catch (e) {
-            // A corrupt diagnostic artifact should not take down the healthcheck surface.
-        }
-    }
-
-    return entries
-        .sort((a, b) => {
-            const aCompletedAt = Number.isFinite(a.completedAt) ? a.completedAt : 0;
-            const bCompletedAt = Number.isFinite(b.completedAt) ? b.completedAt : 0;
-            return bCompletedAt - aCompletedAt;
-        })
-        .slice(0, limit);
-}
+// A corrupt diagnostic artifact should not take down the healthcheck surface.
+export const readRecentRemRunStates = perRunStore.readRecent;

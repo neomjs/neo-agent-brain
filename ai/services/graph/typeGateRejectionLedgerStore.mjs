@@ -1,9 +1,4 @@
-import {stat, writeFile} from 'fs/promises';
-import {
-    appendRouteAttribution,
-    getRouteAttributionLedgerFilePath,
-    readRouteAttributionLedger
-} from './routeAttributionLedgerStore.mjs';
+import {createJsonlLedgerStore, incrementLedgerCount, queryJsonlRecords} from '../shared/jsonlLedgerStore.mjs';
 
 /**
  * @module ai/services/graph/typeGateRejectionLedgerStore
@@ -18,8 +13,8 @@ import {
  * physical file carries two independently retained stage views.
  *
  * The producer (the emit at the gate's real filter point) lives in `GoldenPathSynthesizer`; this module owns
- * the filename + record `stage` + the queryable fold (`summarize`/`query`) the disposition reads. I/O reuses
- * the shape-agnostic `routeAttributionLedgerStore` primitives via the `filename` seam — no duplicated append.
+ * the filename + record `stage` + the queryable fold (`summarize`/`query`) the disposition reads. Low-level
+ * JSONL I/O delegates to the shared `jsonlLedgerStore` primitives — no duplicated append or rewrite.
  */
 
 /**
@@ -52,8 +47,46 @@ const REJECTION_STAGES = new Set([
  * @returns {String|null}
  */
 function normalizeRejectionStage(stage) {
-    return REJECTION_STAGES.has(stage) ? stage : null
+    return REJECTION_STAGES.has(stage) ? stage : null;
 }
+
+/**
+ * @summary Retains the newest `maxEvents` rows per producer-owned stage while preserving global
+ * append order and discarding invalid-stage rows.
+ * @param {Object[]} records Physical ledger rows in append order.
+ * @param {Number} maxEvents Per-stage retention cap.
+ * @returns {Object[]} Retained rows in append order.
+ */
+function selectPerStageRetained(records, maxEvents) {
+    const counts   = new Map([...REJECTION_STAGES].map(stage => [stage, 0])),
+          retained = [];
+
+    for (let index = records.length - 1; index >= 0; index--) {
+        const record = records[index],
+              stage  = normalizeRejectionStage(record?.stage);
+
+        if (stage && counts.get(stage) < maxEvents) {
+            counts.set(stage, counts.get(stage) + 1);
+            retained.push(record);
+        }
+    }
+
+    retained.reverse();
+
+    return retained;
+}
+
+// Preserve the legacy caller prefixes inherited when delegating through `routeAttributionLedgerStore`.
+// Observability must not gate synthesis; stat/prune failures are swallowed so the next append retries.
+const ledger = createJsonlLedgerStore({
+    appendCaller  : 'appendRouteAttribution',
+    filename      : TYPE_GATE_REJECTION_FILENAME,
+    getPathCaller : 'getRouteAttributionLedgerFilePath',
+    maxEventsLabel: 'the AiConfig leaf',
+    pruneCaller   : 'pruneTypeGateRejectionLedger',
+    selectRetained: selectPerStageRetained,
+    stampAt       : true
+});
 
 /**
  * @summary Appends one candidate-admission rejection to the shared physical rejection stream, then applies the
@@ -69,71 +102,24 @@ function normalizeRejectionStage(stage) {
  * @returns {Promise<String>} The physical ledger file path written to.
  * @throws {TypeError} when the row has no producer-owned stage.
  */
-export async function appendTypeGateRejection(entry, {dir, now, triggerBytes, maxEvents} = {}) {
+export async function appendTypeGateRejection(entry, options = {}) {
     if (!entry || typeof entry !== 'object' || !normalizeRejectionStage(entry.stage)) {
-        throw new TypeError('appendTypeGateRejection: entry.stage must be a producer-owned rejection stage')
+        throw new TypeError('appendTypeGateRejection: entry.stage must be a producer-owned rejection stage');
     }
 
-    const filePath = await appendRouteAttribution(entry, {
-        dir,
-        filename: TYPE_GATE_REJECTION_FILENAME,
-        now
-    });
-
-    if (Number.isFinite(triggerBytes) && Number.isFinite(maxEvents)) {
-        try {
-            const {size} = await stat(filePath);
-            if (size > triggerBytes) await pruneTypeGateRejectionLedger({dir, maxEvents})
-        } catch (error) {
-            // Observability must not gate synthesis; the next append re-tries the bounded prune.
-        }
-    }
-
-    return filePath
+    return ledger.append(entry, options);
 }
 
 /**
  * @summary Bounds each producer-owned stage within the one physical rejection stream to its newest `maxEvents`
- * rows while preserving global append order among retained rows. Invalid-stage rows are discarded during a
- * rewrite because no reader can treat them as candidate-admission evidence.
+ * rows while preserving global append order among retained rows. Invalid-stage rows are discarded during an
+ * atomic rewrite because no reader can treat them as candidate-admission evidence.
  * @param {Object} options
  * @param {String} options.dir The durable state directory.
  * @param {Number} options.maxEvents Per-stage retention cap from the existing AiConfig leaf.
  * @returns {Promise<{pruned: Number, retained: Number}>} Physical row counts after stage-aware pruning.
  */
-export async function pruneTypeGateRejectionLedger({dir, maxEvents} = {}) {
-    if (typeof dir !== 'string' || dir.length === 0) {
-        throw new TypeError('pruneTypeGateRejectionLedger: dir is required')
-    }
-    if (!Number.isFinite(maxEvents) || maxEvents < 0) {
-        throw new TypeError(`pruneTypeGateRejectionLedger: a finite, non-negative maxEvents is required (the AiConfig leaf), got ${maxEvents}`)
-    }
-
-    const records  = await readRouteAttributionLedger({dir, filename: TYPE_GATE_REJECTION_FILENAME}),
-          counts   = new Map([...REJECTION_STAGES].map(stage => [stage, 0])),
-          retained = [];
-
-    for (let index = records.length - 1; index >= 0; index--) {
-        const record = records[index],
-              stage  = normalizeRejectionStage(record?.stage);
-
-        if (stage && counts.get(stage) < maxEvents) {
-            counts.set(stage, counts.get(stage) + 1);
-            retained.push(record)
-        }
-    }
-
-    retained.reverse();
-
-    if (retained.length === records.length) {
-        return {pruned: 0, retained: retained.length}
-    }
-
-    const text = retained.length ? `${retained.map(record => JSON.stringify(record)).join('\n')}\n` : '';
-    await writeFile(getRouteAttributionLedgerFilePath(dir, TYPE_GATE_REJECTION_FILENAME), text, 'utf8');
-
-    return {pruned: records.length - retained.length, retained: retained.length}
-}
+export const pruneTypeGateRejectionLedger = ledger.prune;
 
 /**
  * @summary Reads one exact rejection stage (oldest → newest) from the sibling ledger file. Delegates to
@@ -148,8 +134,7 @@ export async function readTypeGateRejectionLedger({dir, stage = TYPE_GATE_REJECT
     const normalizedStage = normalizeRejectionStage(stage);
     if (!normalizedStage) return [];
 
-    const records = await readRouteAttributionLedger({dir, filename: TYPE_GATE_REJECTION_FILENAME});
-    return records.filter(record => record?.stage === normalizedStage)
+    return (await ledger.read({dir})).filter(record => record?.stage === normalizedStage);
 }
 
 /**
@@ -166,8 +151,9 @@ export function summarizeTypeGateRejectionLedger(records = [], {stage = TYPE_GAT
     const normalizedStage = normalizeRejectionStage(stage),
           rows            = normalizedStage && Array.isArray(records)
               ? records.filter(record => record?.stage === normalizedStage)
-              : [],
-          byRejectionBucket  = {},
+              : [];
+
+    const byRejectionBucket  = {},
           rejectedNodeCounts = {};
 
     let lastEventAt = null;
@@ -176,14 +162,10 @@ export function summarizeTypeGateRejectionLedger(records = [], {stage = TYPE_GAT
         if (!record || typeof record !== 'object') continue;
 
         for (const label of Array.isArray(record.rejectionBucket) ? record.rejectionBucket : []) {
-            if (typeof label === 'string' && label.length > 0) {
-                byRejectionBucket[label] = (byRejectionBucket[label] ?? 0) + 1;
-            }
+            incrementLedgerCount(byRejectionBucket, label);
         }
 
-        if (typeof record.nodeId === 'string' && record.nodeId.length > 0) {
-            rejectedNodeCounts[record.nodeId] = (rejectedNodeCounts[record.nodeId] ?? 0) + 1;
-        }
+        incrementLedgerCount(rejectedNodeCounts, record.nodeId);
 
         if (Number.isFinite(record.at) && (lastEventAt === null || record.at > lastEventAt)) {
             lastEventAt = record.at;
@@ -216,35 +198,17 @@ export function summarizeTypeGateRejectionLedger(records = [], {stage = TYPE_GAT
  * @param {Number} [options.limit] Max records returned (newest-first); omitted → all matches.
  * @returns {Object[]} The matching records, newest-first.
  */
-export function queryTypeGateRejectionLedger(records = [], {
-    sinceMs,
-    untilMs,
-    rejectionLabels,
-    rejectionBuckets,
-    nodeIds,
-    limit,
-    stage = TYPE_GATE_REJECTION_STAGE
-} = {}) {
-    const normalizedStage = normalizeRejectionStage(stage),
-          rows            = Array.isArray(records) ? records : [],
-          buckets         = Array.isArray(rejectionBuckets) ? rejectionBuckets : rejectionLabels,
-          labelSet        = Array.isArray(buckets) && buckets.length ? new Set(buckets) : null,
-          nodeSet         = Array.isArray(nodeIds)         && nodeIds.length         ? new Set(nodeIds)         : null;
+export function queryTypeGateRejectionLedger(records = [], options = {}) {
+    const {sinceMs, untilMs, rejectionLabels, rejectionBuckets, nodeIds, limit, stage = TYPE_GATE_REJECTION_STAGE} = options,
+          normalizedStage = normalizeRejectionStage(stage);
 
     if (!normalizedStage) return [];
 
-    const filtered = rows.filter(record => {
-        if (!record || typeof record !== 'object')                                             return false;
-        if (record.stage !== normalizedStage)                                                   return false;
-        if (Number.isFinite(sinceMs) && !(Number.isFinite(record.at) && record.at >= sinceMs)) return false;
-        if (Number.isFinite(untilMs) && !(Number.isFinite(record.at) && record.at <= untilMs)) return false;
-        if (labelSet && !(Array.isArray(record.rejectionBucket) && record.rejectionBucket.some(label => labelSet.has(label)))) return false;
-        if (nodeSet  && !nodeSet.has(record.nodeId)) return false;
-        return true;
+    return queryJsonlRecords(records, {
+        arrayIntersects: {rejectionBucket: Array.isArray(rejectionBuckets) ? rejectionBuckets : rejectionLabels},
+        fieldIn        : {nodeId: nodeIds, stage: [normalizedStage]},
+        limit,
+        sinceMs,
+        untilMs
     });
-
-    // Newest-first by `at`; untimed records (-Infinity) sink to the end (Array.sort is stable in V8).
-    filtered.sort((a, b) => (Number.isFinite(b.at) ? b.at : -Infinity) - (Number.isFinite(a.at) ? a.at : -Infinity));
-
-    return Number.isFinite(limit) && limit >= 0 ? filtered.slice(0, limit) : filtered;
 }
