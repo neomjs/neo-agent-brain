@@ -692,6 +692,55 @@ test.describe('Neo.ai.services.github-workflow.PullRequestHistoryService', () =>
         expect(absentBatchSeen).toBe(true)
     });
 
+    test('rejects non-string observation categories without coercing arrays or leaking object conversion errors', async () => {
+        const sources = [{
+                  id          : 'pull:601',
+                  type        : 'pull_request',
+                  number      : 601,
+                  url         : 'https://github.com/neomjs/neo/pull/601',
+                  resolution  : 'merged',
+                  resolvedAt  : '2026-07-06T12:00:00.000Z',
+                  conversation: {
+                      title         : 'Category validation',
+                      body          : 'One valid source.',
+                      author        : {login: 'tobiu'},
+                      comments      : [],
+                      reviews       : [],
+                      reviewComments: [],
+                      contentTrust  : {projected: true, quarantined: 0, signals: []}
+                  }
+              }],
+              window = {
+                  windowStartIso: START_ISO,
+                  windowEndIso  : END_ISO
+              },
+              cases = [
+                  {name: 'single-element array category', category: ['theme']},
+                  {name: 'plain object category',         category: {}},
+                  {name: 'non-coercible object category', category: {toString: null, valueOf: null}}
+              ];
+
+        for (const item of cases) {
+            await expect(synthesizePullRequestHistory({
+                window,
+                sources,
+                generate: async ({prompt}) => {
+                    if (prompt.startsWith('Compose a concise Bird View')) {
+                        return JSON.stringify({sections: [{text: 'Should never finalize.', sourceIds: ['pull:601']}]})
+                    }
+
+                    return JSON.stringify({
+                        observations: [{
+                            category: item.category,
+                            summary : 'Category must be a canonical string.',
+                            sourceId: 'pull:601'
+                        }]
+                    })
+                }
+            }), item.name).rejects.toThrow('PullRequestHistoryService: invalid synthesis observation at index 0')
+        }
+    });
+
     test('a child-exhaustion failure preserves the PR census and returns an explicit degraded gap', async () => {
         const pull = pullRequest({
                   number           : 501,
@@ -801,6 +850,40 @@ test.describe('Neo.ai.services.github-workflow.PullRequestHistoryService', () =>
             expect(corpus.complete).toBe(false)
         } finally {
             await fs.rm(tempRoot, {recursive: true, force: true})
+        }
+    });
+
+    test('omits corpus counts and canonicalSource from coverage.corpus when reading the local corpus throws', async () => {
+        const pull = pullRequest({number: 703, mergedAt: '2026-07-06T12:00:00.000Z'});
+        let inferenceCalls = 0;
+
+        const result = await explore({
+            query     : stableHistoryQuery([pull]),
+            generate  : async () => { inferenceCalls++; throw new Error('inference must be skipped') },
+            scanCorpus: async () => { throw new Error('EACCES: permission denied') }
+        });
+
+        expect(result.coverage.degraded).toBe(true);
+        expect(result.coverage.degradedReason).toBe('local-corpus-read-failed: EACCES: permission denied');
+        expect(result.synthesisAvailable).toBe(false);
+        expect(inferenceCalls).toBe(0);
+        expect(result.coverage.corpus).toEqual({
+            indexBypassed     : true,
+            complete          : false,
+            error             : 'EACCES: permission denied',
+            missingRoots      : [],
+            missingIds        : [],
+            corruptIds        : [],
+            projectionDriftIds: [],
+            legacyUnknownIds  : []
+        });
+
+        for (const omittedField of [
+            'scannedFiles', 'activeFiles', 'archivedFiles',
+            'selectedPresent', 'selectedActive', 'selectedArchived',
+            'duplicateIds', 'divergentIds', 'canonicalSource'
+        ]) {
+            expect(result.coverage.corpus).not.toHaveProperty(omittedField)
         }
     });
 

@@ -30,13 +30,13 @@ const SEARCH_PAGE_SIZE  = 100,
       MAX_SECTION_SOURCE_IDS        = 16,
       MAX_SYNTHESIS_WORDS           = 500,
       MAX_SYNTHESIS_CHARS           = 8_000,
-      OBSERVATION_CATEGORY_BUCKETS  = {
-          theme        : 'themes',
-          decision     : 'decisions',
-          friction     : 'friction',
-          outcome      : 'outcomes',
-          notable_event: 'notableEvents'
-      },
+      OBSERVATION_CATEGORY_BUCKETS  = new Map([
+          ['theme',         'themes'],
+          ['decision',      'decisions'],
+          ['friction',      'friction'],
+          ['outcome',       'outcomes'],
+          ['notable_event', 'notableEvents']
+      ]),
       CHILD_CITATION_SPECS          = [
           {kind: 'comment',        field: 'commentId',       bucket: 'comments'},
           {kind: 'review',         field: 'reviewId',        bucket: 'reviews'},
@@ -644,32 +644,6 @@ async function collectCorpusPaths({root, location, byNumber, stats}) {
 }
 
 /**
- * @summary Creates the baseline local-corpus audit statistics record.
- * @param {Object} [overrides]
- * @returns {Object}
- */
-function createEmptyCorpusStats(overrides = {}) {
-    return {
-        indexBypassed     : true,
-        scannedFiles      : 0,
-        activeFiles       : 0,
-        archivedFiles     : 0,
-        missingRoots      : [],
-        selectedPresent   : 0,
-        selectedActive    : 0,
-        selectedArchived  : 0,
-        missingIds        : [],
-        corruptIds        : [],
-        duplicateIds      : [],
-        divergentIds      : [],
-        projectionDriftIds: [],
-        legacyUnknownIds  : [],
-        canonicalSource   : 'live-github',
-        ...overrides
-    }
-}
-
-/**
  * @summary Audits selected live sources against the active + archived local PR corpus.
  *
  * `_index.json` is deliberately bypassed: it is a regeneratable projection and can carry stale archive paths.
@@ -680,7 +654,23 @@ function createEmptyCorpusStats(overrides = {}) {
  */
 export async function scanPullRequestCorpus({pullsDir, archiveRoot, sources}) {
     const byNumber = new Map(),
-          stats    = createEmptyCorpusStats();
+          stats    = {
+              indexBypassed     : true,
+              scannedFiles      : 0,
+              activeFiles       : 0,
+              archivedFiles     : 0,
+              missingRoots      : [],
+              selectedPresent   : 0,
+              selectedActive    : 0,
+              selectedArchived  : 0,
+              missingIds        : [],
+              corruptIds        : [],
+              duplicateIds      : [],
+              divergentIds      : [],
+              projectionDriftIds: [],
+              legacyUnknownIds  : [],
+              canonicalSource   : 'live-github'
+          };
 
     await Promise.all([
         collectCorpusPaths({root: pullsDir, location: 'active', byNumber, stats}),
@@ -977,7 +967,7 @@ function pickChildCitationFields(item) {
  * @returns {{themes: Object[], decisions: Object[], friction: Object[], outcomes: Object[], notableEvents: Object[]}}
  */
 function createEmptySynthesisDetails() {
-    return Object.fromEntries(Object.values(OBSERVATION_CATEGORY_BUCKETS).map(bucket => [bucket, []]))
+    return Object.fromEntries([...OBSERVATION_CATEGORY_BUCKETS.values()].map(bucket => [bucket, []]))
 }
 
 /**
@@ -1048,7 +1038,7 @@ function validateObservations(observations, catalog) {
     return observations.map((observation, index) => {
         const summary = typeof observation?.summary === 'string' ? observation.summary.trim() : '';
 
-        assertHistory(Object.hasOwn(OBSERVATION_CATEGORY_BUCKETS, observation?.category) &&
+        assertHistory(OBSERVATION_CATEGORY_BUCKETS.has(observation?.category) &&
             summary.length > 0 && summary.length <= MAX_OBSERVATION_SUMMARY_CHARS &&
             typeof observation.sourceId === 'string' && catalog.has(observation.sourceId),
             `invalid synthesis observation at index ${index}`);
@@ -1150,7 +1140,7 @@ function buildSynthesisDetails(observations, catalog) {
     for (const observation of observations) {
         const source = catalog.get(observation.sourceId).source;
 
-        details[OBSERVATION_CATEGORY_BUCKETS[observation.category]].push({
+        details[OBSERVATION_CATEGORY_BUCKETS.get(observation.category)].push({
             summary : observation.summary,
             citation: {sourceId: source.id, prNumber: source.number, url: source.url, ...pickChildCitationFields(observation)}
         })
@@ -1384,7 +1374,16 @@ class PullRequestHistoryService extends Base {
 
                   const auditSources = census.pullRequests.map(({number, updatedAt}) => ({id: `pull:${number}`, number, updatedAt})),
                         corpus       = await scanCorpus({pullsDir, archiveRoot, sources: auditSources})
-                            .catch(error => createEmptyCorpusStats({complete: false, error: errorMessage(error)})),
+                            .catch(error => ({
+                                indexBypassed     : true,
+                                complete          : false,
+                                error             : errorMessage(error),
+                                missingRoots      : [],
+                                missingIds        : [],
+                                corruptIds        : [],
+                                projectionDriftIds: [],
+                                legacyUnknownIds  : []
+                            })),
                         childEvidence   = aggregateChildEvidence(sources, census.pullRequests.length, conversationFailures),
                         degradedReasons = [];
 
