@@ -126,6 +126,28 @@ test.describe('openWorkWakeIntake', () => {
         expect(stored.task).toMatchObject({kind: 'unblocked', episode: args.episode, observedBy: operator, assignee: seat})
     });
 
+    test('a relay review-request observation passes strict schema validation and reaches the plane carrier without requiring requestReviewer on the plane (#2576)', async () => {
+        const
+            args     = {repo: 'acme/app', number: 7, head: HEAD, kind: 'triage-outside', episode: '2026-12-26T01:00:00.000Z', to: seat, requestReviewer: '@neo-dot-dorothy'},
+            first    = await as(operator, () => callTool('admit_open_work_wake', args)),
+            repeated = await as(operator, () => callTool('admit_open_work_wake', args));
+
+        owned.add(first.messageId);
+        expect(repeated.messageId).toBe(first.messageId);
+        await MailboxService.drainPendingMessageGraphProjections({ids: [first.messageId]});
+        const
+            stored  = GraphService.db.nodes.get(first.messageId).properties,
+            fetched = await as(seat, () => MailboxService.getMessage({messageId: first.messageId}));
+
+        expect(stored).toMatchObject({from: SYSTEM_SENDER.id, to: seat, senderPrincipalClass: 'system', priority: 'normal', wakeSuppressed: false});
+        expect(stored.subject).toBe("[open-work:triage-outside] acme/app#7: request @neo-dot-dorothy's review");
+        expect(fetched.body).toContain('Requested reviewer: @neo-dot-dorothy');
+        expect(fetched.body).toContain("Request @neo-dot-dorothy's review on this pull request (for example via manage_pr_reviewers), then you are done.");
+
+        await expect(as(operator, () => callTool('admit_open_work_wake', {...args, kind: 'repair-ci'}))).rejects.toThrow(/requestReviewer belongs to triage-outside and review only/);
+        await expect(as(operator, () => callTool('admit_open_work_wake', {...args, requestReviewer: seat}))).rejects.toThrow(/never the recipient/)
+    });
+
     test('a closeout observation with head: null passes the strict schema and stores naming the parent issue without a Head line (#1919)', async () => {
         const
             args        = {repo: 'acme/app', number: 15, head: null, kind: 'closeout', episode: '2026-11-25T12:00:00.000Z', to: seat},

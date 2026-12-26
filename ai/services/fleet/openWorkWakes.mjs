@@ -41,21 +41,48 @@
  * double-waking.
  *
  * An outside PR that names a model is never handed by the rotation to a seat of a lab it names (operator ruling,
- * 2026-11-14); a seat whose family is unknown stays eligible. When no other seat answers, the whole roster picks, so
- * the PR is never left unrouted; that seat's arrival check sees the lab and hands the approval on.
+ * 2026-11-14); a seat whose family is unknown stays eligible. For routine community reviews (`triage-outside` and
+ * outside `review`), family independence, Fable reservation (`@neo-fable*`), and live seat availability
+ * are hard eligibility gates evaluated before WIP review load and `2x` initial Dorothy weight — when no eligible seat
+ * qualifies, the slot holds `pending` rather than waiving family independence or waking a reserved/unavailable seat.
+ * Non-review rotation actions keep the existing whole-roster fallback.
  */
-import {createHash}                                                                                                                                      from 'node:crypto';
-import {resolveOutsideAuthorContext}                                                                                                                     from '../graph/outsideCommitRepair.mjs';
-import {openWorkFreshness}                                                                                                                               from './openWorkFreshness.mjs';
-import {activeCiRepairClassification, ciRepairEvidenceOf, decidableRow, holderOf, incompleteRow, isEligibleOutsidePullRequest, mergeLineOf, responderOf} from './openWorkHolder.mjs';
-import {isOpenWorkCiIncompleteReads, OPEN_WORK_WAKE_REASONS as REASONS, unblockedEpisodeOf}                                                              from './openWorkWakeMessage.mjs';
-import {OPEN_WORK_QUERY_COSTS}                                                                                                                           from '../github-workflow/queries/openWorkQueries.mjs';
+import {createHash}                                                                                                                                                             from 'node:crypto';
+import {resolveOutsideAuthorContext}                                                                                                                                            from '../graph/outsideCommitRepair.mjs';
+import {projectActiveReviewLoad}                                                                                                                                                from '../memory-core/helpers/reviewLoadProjection.mjs';
+import {openWorkFreshness, STALE_AFTER_MS}                                                                                                                                      from './openWorkFreshness.mjs';
+import {
+    activeCiRepairClassification, ciRepairEvidenceOf, decidableRow, DEFAULT_GITHUB_ROUTED_REVIEW_SEATS,
+    githubSeatFamiliesOf, holderOf, incompleteRow, isEligibleOutsidePullRequest, isReservedRoutineSeat,
+    mergeLineOf, responderOf
+} from './openWorkHolder.mjs';
+import {isOpenWorkCiIncompleteReads, OPEN_WORK_WAKE_REASONS as REASONS, unblockedEpisodeOf} from './openWorkWakeMessage.mjs';
+import {OPEN_WORK_QUERY_COSTS}                                                               from '../github-workflow/queries/openWorkQueries.mjs';
+
+export {DEFAULT_GITHUB_ROUTED_REVIEW_SEATS};
 
 /** @summary How long a holder's delivered wake may stay unanswered before its holder reads silent. */
 export const HOLDER_SILENT_MS = 4 * 60 * 60 * 1000;
 
 /** @summary How long an admitted rotation wake may stay unanswered after delivery before handing off to another seat. */
 export const ROTATION_SILENT_MS = 30 * 60 * 1000;
+
+/** @summary Rolling window over which observed GitHub activity certifies a GitHub-routed seat as active. */
+export const GITHUB_SEAT_ACTIVE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * @summary Initial capacity-allocation weights for eligible routine community reviews. Reducible by
+ * passing an explicit `routineWeights` override map.
+ * @type {Readonly<Object<String, Number>>}
+ */
+export const DEFAULT_ROUTINE_REVIEW_WEIGHTS = Object.freeze({'@neo-dot-dorothy': 2});
+
+/**
+ * @summary Outside-PR rotation kinds governed by capacity-aware eligible routine review selection
+ * (hard family independence, Fable reservation, explicit availability, WIP load-first, then weight).
+ * @type {ReadonlyArray<String>}
+ */
+export const ROUTINE_COMMUNITY_REVIEW_KINDS = Object.freeze(['triage-outside', 'review']);
 
 /**
  * @summary The kinds that only inform their holder: the next step waits on someone else, so there is nothing a
@@ -95,6 +122,230 @@ export function pickRotationSeat(row, kind, roster, routeOf, exclude = []) {
 }
 
 /**
+ * @summary Normalizes a GitHub-routed review seat map into valid `@seat -> {family, login, weight}` entries.
+ * @param {Object|null} [githubRoutedSeats=DEFAULT_GITHUB_ROUTED_REVIEW_SEATS]
+ * @returns {Object<String, {family: String|null, login: String, weight: Number}>}
+ * @private
+ */
+function normalizeGithubRoutedSeats(githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS) {
+    const normalized = {};
+    if (!githubRoutedSeats || typeof githubRoutedSeats !== 'object' || Array.isArray(githubRoutedSeats)) {
+        return normalized
+    }
+
+    for (const [seat, config] of Object.entries(githubRoutedSeats)) {
+        if (typeof seat !== 'string' || !seat.startsWith('@') || seat.length <= 1 ||
+            !config || typeof config !== 'object' || Array.isArray(config)) continue;
+        const
+            login  = (typeof config.login === 'string' && config.login.trim() ? config.login.trim() : seat.slice(1)).toLowerCase(),
+            family = typeof config.family === 'string' && config.family.trim() && config.family.trim().toLowerCase() !== 'unknown'
+                ? config.family.trim() : null,
+            weight = typeof config.weight === 'number' && Number.isFinite(config.weight) ? config.weight : 1;
+
+        normalized[seat] = {family, login, weight}
+    }
+
+    return normalized
+}
+
+/**
+ * @summary Pure GitHub-derived availability for GitHub-routed reviewer seats (such as `@neo-dot-dorothy`),
+ * scanning snapshot rows for non-bot timestamped activity within `[now - activeWindowMs, now]` across
+ * `row.opinions[].at`, `row.turns[].at`, and `row.reviewRecords.events[].at`. Fails closed (`'inactive'`)
+ * when no recent GitHub activity is observed.
+ * @param {Object[]|Object<String, Object>} rows Open-work snapshot rows (array or record map).
+ * @param {Object} [options]
+ * @param {Object|null} [options.githubRoutedSeats=DEFAULT_GITHUB_ROUTED_REVIEW_SEATS]
+ * @param {Date|String|Number} [options.now=Date.now()]
+ * @param {Number} [options.activeWindowMs=GITHUB_SEAT_ACTIVE_WINDOW_MS]
+ * @returns {Object<String, 'active'|'inactive'>}
+ */
+export function deriveGithubSeatAvailability(rows, {
+    githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS,
+    now               = Date.now(),
+    activeWindowMs    = GITHUB_SEAT_ACTIVE_WINDOW_MS
+} = {}) {
+    const
+        seats    = normalizeGithubRoutedSeats(githubRoutedSeats),
+        entries  = Object.entries(seats),
+        result   = Object.fromEntries(entries.map(([seat]) => [seat, 'inactive'])),
+        nowMs    = now instanceof Date ? now.getTime() : typeof now === 'number' ? now : Date.parse(now),
+        windowMs = Number.isFinite(activeWindowMs) && activeWindowMs >= 0 ? activeWindowMs : GITHUB_SEAT_ACTIVE_WINDOW_MS;
+
+    if (!entries.length || !Number.isFinite(nowMs)) return result;
+
+    const
+        floorMs      = nowMs - windowMs,
+        rowList      = Array.isArray(rows) ? rows : rows && typeof rows === 'object' ? Object.values(rows) : [],
+        withinWindow = at => {
+            const ms = at instanceof Date ? at.getTime() : typeof at === 'number' ? at : typeof at === 'string' ? Date.parse(at) : NaN;
+            return Number.isFinite(ms) && ms >= floorMs && ms <= nowMs
+        },
+        matchers     = entries.map(([seat, {login}]) => ({
+            seat,
+            login,
+            ids: new Set([seat.toLowerCase(), `@${login}`, `login:${login}`])
+        })),
+        markIdentity = (id, at) => {
+            if (typeof id !== 'string' || !withinWindow(at)) return;
+            const lower = id.toLowerCase();
+            for (const matcher of matchers) {
+                if (result[matcher.seat] !== 'active' && matcher.ids.has(lower)) result[matcher.seat] = 'active'
+            }
+        },
+        markLogin    = (login, at) => {
+            if (typeof login !== 'string' || !withinWindow(at)) return;
+            const lower = login.toLowerCase();
+            for (const matcher of matchers) {
+                if (result[matcher.seat] !== 'active' && matcher.login === lower) result[matcher.seat] = 'active'
+            }
+        };
+
+    for (const row of rowList) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+
+        if (Array.isArray(row.opinions)) {
+            for (const opinion of row.opinions) {
+                if (opinion && !opinion.bot) markIdentity(opinion.reviewer, opinion.at)
+            }
+        }
+        if (Array.isArray(row.turns)) {
+            for (const turn of row.turns) {
+                if (turn && !turn.bot) markIdentity(turn.by, turn.at)
+            }
+        }
+        if (Array.isArray(row.reviewRecords?.events)) {
+            for (const event of row.reviewRecords.events) {
+                if (!event || typeof event !== 'object') continue;
+                markLogin(event.actor?.login, event.at);
+                if (event.kind === 'reviewed') markLogin(event.reviewer?.login, event.at)
+            }
+        }
+    }
+
+    return result
+}
+
+/**
+ * @summary Pure capacity-aware seat selector for routine community reviews (`triage-outside`,
+ * `review`). Enforces hard eligibility first (excluding `exclude`, `sameLab`, reserved Fable seats,
+ * absent/exhausted/unreachable seats, non-positive weights, and any seat missing or not
+ * `'active'`/`'reachable'` when an explicit `seatPresence` map is supplied), then selects the lowest
+ * live WIP review load within the winning presence tier, then performs deterministic weighted slot
+ * selection over the tied candidates in roster order. Treats GitHub-routed seats' direct plane
+ * `routeOf` as `'unknown'` because their delivery rides a plane-reachable relay carrier. Returns
+ * `{seat: null, reason: 'no-eligible-seat', candidates: []}` rather than waiving family
+ * independence, Fable reservation, or availability.
+ * @param {Object} options
+ * @param {Object} options.row
+ * @param {String} options.kind
+ * @param {String[]} [options.roster=[]]
+ * @param {Function} [options.routeOf]
+ * @param {Iterable<String>} [options.exclude=[]]
+ * @param {Iterable<String>} [options.sameLab=[]]
+ * @param {Iterable<String>|null} [options.reservedSeats=null]
+ * @param {Object<String, Number>|null} [options.exhaustedUntil=null]
+ * @param {Iterable<String>|null} [options.absentSeats=null]
+ * @param {Object<String, String>|null} [options.seatPresence=null]
+ * @param {Map|Object|null} [options.reviewLoad=null]
+ * @param {Object<String, Number>|null} [options.routineWeights=null]
+ * @param {Object|null} [options.githubRoutedSeats=DEFAULT_GITHUB_ROUTED_REVIEW_SEATS]
+ * @param {Number} [options.now=Date.now()]
+ * @returns {{seat: String|null, reason: 'no-eligible-seat'|null, candidates: String[]}}
+ */
+export function selectRoutineReviewSeat({
+    row,
+    kind,
+    roster            = [],
+    routeOf           = () => 'unknown',
+    exclude           = [],
+    sameLab           = [],
+    reservedSeats     = null,
+    exhaustedUntil    = null,
+    absentSeats       = null,
+    seatPresence      = null,
+    reviewLoad        = null,
+    routineWeights    = null,
+    githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS,
+    now               = Date.now()
+} = {}) {
+    const
+        candidatesRoster    = Array.isArray(roster) ? roster : [],
+        githubSeats         = normalizeGithubRoutedSeats(githubRoutedSeats),
+        excludedSet         = new Set(exclude ?? []),
+        sameLabSet          = new Set(sameLab ?? []),
+        absentSet           = absentSeats instanceof Set ? absentSeats : new Set(absentSeats ?? []),
+        hasExplicitPresence = seatPresence !== null && seatPresence !== undefined &&
+            typeof seatPresence === 'object' && !Array.isArray(seatPresence),
+        weightOf            = seat => {
+            const raw = routineWeights && Object.hasOwn(routineWeights, seat)
+                ? routineWeights[seat]
+                : (Object.hasOwn(githubSeats, seat)
+                    ? githubSeats[seat].weight
+                    : (Object.hasOwn(DEFAULT_ROUTINE_REVIEW_WEIGHTS, seat) ? DEFAULT_ROUTINE_REVIEW_WEIGHTS[seat] : 1));
+            return typeof raw === 'number' && Number.isFinite(raw) ? raw : 0
+        },
+        loadOf              = seat => {
+            const raw = reviewLoad instanceof Map
+                ? reviewLoad.get(seat)?.open
+                : (reviewLoad && typeof reviewLoad === 'object' && Object.hasOwn(reviewLoad, seat)
+                    ? (typeof reviewLoad[seat] === 'object' ? reviewLoad[seat]?.open : reviewLoad[seat])
+                    : 0);
+            return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0
+        },
+        seen          = new Set(),
+        activeTier    = [],
+        reachableTier = [],
+        generalTier   = [];
+
+    for (const seat of candidatesRoster) {
+        if (typeof seat !== 'string' || !seat.startsWith('@') || seat.length <= 1 || seen.has(seat)) continue;
+        seen.add(seat);
+        if (excludedSet.has(seat) || sameLabSet.has(seat) || isReservedRoutineSeat(seat, reservedSeats)) continue;
+        if (absentSet.has(seat)) continue;
+        if (exhaustedUntil && Object.hasOwn(exhaustedUntil, seat) && exhaustedUntil[seat] > now) continue;
+        const effectiveRoute = Object.hasOwn(githubSeats, seat) ? 'unknown' : routeOf(seat);
+        if (effectiveRoute === 'unreachable') continue;
+        if (weightOf(seat) <= 0) continue;
+
+        if (hasExplicitPresence) {
+            const tier = Object.hasOwn(seatPresence, seat) ? seatPresence[seat] : 'unknown';
+            if (tier === 'active') activeTier.push(seat);
+            else if (tier === 'reachable') reachableTier.push(seat)
+        } else {
+            generalTier.push(seat)
+        }
+    }
+
+    const tier = hasExplicitPresence
+        ? (activeTier.length ? activeTier : reachableTier)
+        : generalTier;
+
+    if (!tier.length) {
+        return {seat: null, reason: 'no-eligible-seat', candidates: []}
+    }
+
+    const
+        minLoad        = Math.min(...tier.map(loadOf)),
+        tiedCandidates = tier.filter(seat => loadOf(seat) === minLoad),
+        weights        = tiedCandidates.map(weightOf),
+        allInteger     = weights.every(Number.isInteger),
+        slots          = weights.map(weight => allInteger ? weight : Math.max(1, Math.round(weight * 100))),
+        totalSlots     = slots.reduce((sum, count) => sum + count, 0),
+        digest         = createHash('sha256').update(JSON.stringify([row?.repo, row?.number, row?.head, kind])).digest();
+    let pick = digest.readUInt32BE(0) % totalSlots;
+
+    for (let index = 0; index < tiedCandidates.length; index++) {
+        if (pick < slots[index]) {
+            return {seat: tiedCandidates[index], reason: null, candidates: tiedCandidates}
+        }
+        pick -= slots[index]
+    }
+
+    return {seat: tiedCandidates[0], reason: null, candidates: tiedCandidates}
+}
+
+/**
  * @summary A source identity that can bind a wake, without shortening its head.
  * @param {Object} row
  * @returns {Boolean}
@@ -123,14 +374,19 @@ function ciIncompleteReadsOf(row) {
  * @param {String} episode The first observation of the open action, or the terminal observation id.
  * @param {String|null} [holder=null] An escalation's holder, part of its identity: two holders are two tasks.
  * @param {Object|null} [ciRepair=null] Outside repair's current evidence and actionable classification.
+ * @param {String|null} [requestReviewer=null] GitHub-routed reviewer `@identity` requested via relay carrier.
  * @returns {Object}
  * @private
  */
-function wakeOf(row, seat, role, kind, episode, holder = null, ciRepair = null) {
+function wakeOf(row, seat, role, kind, episode, holder = null, ciRepair = null, requestReviewer = null) {
     return {
-        key: JSON.stringify([row.repo, row.number, row.head, seat, kind, episode, ...(holder ? [holder] : [])]),
+        key: JSON.stringify([row.repo, row.number, row.head, seat, kind, episode,
+            ...(holder ? [holder] : []), ...(requestReviewer ? [requestReviewer] : [])]),
         to : seat, pr: row.key, repo: row.repo, number: row.number, head: row.head,
-        role, kind, episode, reason: REASONS[kind], ...(holder ? {holder} : {}), ...(ciRepair ? {ciRepair} : {})
+        role, kind, episode, reason: REASONS[kind],
+        ...(holder ? {holder} : {}),
+        ...(ciRepair ? {ciRepair} : {}),
+        ...(requestReviewer ? {requestReviewer} : {})
     }
 }
 
@@ -163,9 +419,17 @@ function wakeOf(row, seat, role, kind, episode, holder = null, ciRepair = null) 
  *     absence-only handoff.
  * @param {Object<String,String>|null} [options.seatFamilies=null] Native seat to its model family, read with the route
  *     map. Without it no approval of a named outside PR counts, so a round that plans one reads it and plans again.
+ * @param {Map|Object|null} [options.seatReviewLoad=null] Optional A2A review load map merged with snapshot open rows
+ *     via {@link projectActiveReviewLoad} for WIP-first routine review selection.
+ * @param {Object<String, Number>|null} [options.routineWeights=null] Optional per-seat weight overrides for routine
+ *     community reviews (defaults to {@link DEFAULT_ROUTINE_REVIEW_WEIGHTS}).
+ * @param {Iterable<String>|null} [options.reservedSeats=null] Reserved routine seats excluded from automatic routine
+ *     review routing and unstarted self-requests (defaults to `@neo-fable*`).
+ * @param {Object|null} [options.githubRoutedSeats=DEFAULT_GITHUB_ROUTED_REVIEW_SEATS] Optional GitHub-routed reviewer
+ *     seats participating via GitHub activity availability and plane-reachable relay wakes.
  * @returns {{wakes: Object[], ledger: Object|null}} Inputs are never mutated.
  */
-export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown', rotationSeats, exhaustedUntil = null, absentSeats = null, seatPresence = null, quiet = false, deliveries = null, seatFamilies = null}) {
+export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown', rotationSeats, exhaustedUntil = null, absentSeats = null, seatPresence = null, seatReviewLoad = null, routineWeights = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS, quiet = false, deliveries = null, seatFamilies = null}) {
     const
         wakes   = [],
         holding = Object.fromEntries(Object.entries(ledger?.holding ?? {}).map(([key, entry]) =>
@@ -182,25 +446,88 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
     }
 
     const
-        decided = new Set(),
-        current = new Set(),
-        ended   = new Set(),
-        native  = seat => typeof seat === 'string' && seat.startsWith('@') && seat.length > 1,
-        roster  = [...new Set((Array.isArray(rotationSeats) ? rotationSeats : state?.pulses?.at(-1)?.seats ?? [])
+        decided               = new Set(),
+        current               = new Set(),
+        ended                 = new Set(),
+        native                = seat => typeof seat === 'string' && seat.startsWith('@') && seat.length > 1,
+        githubSeats           = normalizeGithubRoutedSeats(githubRoutedSeats),
+        githubSeatIds         = Object.keys(githubSeats),
+        effectiveSeatFamilies = {...githubSeatFamiliesOf(githubSeats), ...(seatFamilies ?? {})},
+        roster                = [...new Set((Array.isArray(rotationSeats) ? rotationSeats : state?.pulses?.at(-1)?.seats ?? [])
             .filter(item => typeof item === 'string' ? native(item) : !item?.benched && native(item?.seat))
             .map(item => typeof item === 'string' ? item : item.seat))],
+        activeGithubRoster    = githubSeatIds.filter(seat => {
+            const weight = routineWeights && Object.hasOwn(routineWeights, seat) ? routineWeights[seat] : githubSeats[seat].weight;
+            return typeof weight === 'number' && Number.isFinite(weight) && weight > 0
+        }),
+        routineRoster         = [...new Set([...roster, ...activeGithubRoster])],
         // A seat waiting for its plan to reset is unreachable for the rotation only; the roster and its offset stay whole
-        rotationRoute = seat => exhaustedUntil && Object.hasOwn(exhaustedUntil, seat) && exhaustedUntil[seat] > now
+        rotationRoute         = seat => exhaustedUntil && Object.hasOwn(exhaustedUntil, seat) && exhaustedUntil[seat] > now
             ? 'unreachable' : routeOf(seat),
-        absent        = new Set(Array.isArray(absentSeats) ? absentSeats : []),
-        hasPresence   = Boolean(seatPresence && typeof seatPresence === 'object' && !Array.isArray(seatPresence) && Object.keys(seatPresence).length > 0),
+        absent                = new Set(Array.isArray(absentSeats) ? absentSeats : []),
+        hasExplicitPresence   = seatPresence !== null && seatPresence !== undefined &&
+            typeof seatPresence === 'object' && !Array.isArray(seatPresence),
+        hasPresence           = hasExplicitPresence && Object.keys(seatPresence).length > 0,
+        githubAvailability    = deriveGithubSeatAvailability(state.snapshot.rows, {githubRoutedSeats: githubSeats, now}),
+        inactiveGithubSeats   = Object.entries(githubAvailability).filter(([, tier]) => tier !== 'active').map(([seat]) => seat),
+        routineSeatPresence   = hasPresence
+            ? Object.assign({...seatPresence}, Object.fromEntries(Object.entries(githubAvailability).map(([seat, tier]) =>
+                [seat, seatPresence[seat] === 'inactive' ? 'inactive' : tier])))
+            : null,
         // An admitted wake the receiver recorded `delivered` at least `thresholdMs` ago
-        silent        = ({messageId}, thresholdMs = HOLDER_SILENT_MS) => {
+        silent                = ({messageId}, thresholdMs = HOLDER_SILENT_MS) => {
             const verdict = deliveries && typeof messageId === 'string' && Object.hasOwn(deliveries, messageId) ? deliveries[messageId] : null;
 
             return verdict?.state === 'delivered' && now - Date.parse(verdict.at) >= thresholdMs
         },
-        rotationSlot  = (row, kind, holder) => JSON.stringify([row.repo, row.number, row.head, 'rotation', kind, ...(holder ? [holder] : [])]);
+        rotationSlot          = (row, kind, holder) => JSON.stringify([row.repo, row.number, row.head, 'rotation', kind, ...(holder ? [holder] : [])]),
+        activeReviewLoad      = projectActiveReviewLoad(Object.values(state.snapshot.rows), {
+            a2aLoad          : seatReviewLoad,
+            seatFamilies     : effectiveSeatFamilies,
+            githubRoutedSeats: githubSeats,
+            now,
+            staleAfterMs     : STALE_AFTER_MS
+        }),
+        matchesSeatReviewer   = (seat, id) => {
+            if (typeof id !== 'string') return false;
+            const lower = id.toLowerCase();
+            if (lower === seat.toLowerCase()) return true;
+            const cfg = githubSeats[seat];
+            return Boolean(cfg && (lower === `@${cfg.login}` || lower === `login:${cfg.login}`))
+        },
+        recordHandedOutLoad   = (seat, row) => {
+            if (!native(seat) || !row) return;
+            const
+                rowRepo  = typeof row.repo === 'string' && row.repo ? row.repo : null,
+                rowKey   = row.key ?? `${rowRepo ?? ''}#${row.number}`,
+                existing = activeReviewLoad.get(seat);
+            if (existing) {
+                if (existing.items.some(item => (item.key ?? `${item.repo ?? ''}#${item.pr}`) === rowKey)) return;
+                existing.open += 1;
+                existing.active += 1;
+                existing.items.push({repo: rowRepo, pr: row.number, key: rowKey, head: row.head, state: 'handed-out'})
+            } else {
+                activeReviewLoad.set(seat, {
+                    open       : 1,
+                    active     : 1,
+                    begun      : 0,
+                    changedHead: 0,
+                    items      : [{repo: rowRepo, pr: row.number, key: rowKey, head: row.head, state: 'handed-out'}]
+                })
+            }
+        };
+
+    for (const entry of Object.values(holding)) {
+        if (entry?.status !== 'admitted' || entry.wake?.role !== 'rotation' ||
+            !ROUTINE_COMMUNITY_REVIEW_KINDS.includes(entry.wake.kind)) continue;
+        const row = state.snapshot.rows[entry.wake.pr];
+        if (!row || row.draft || row.head !== entry.wake.head || openWorkFreshness(row.observedAt, {now}) !== 'ok') continue;
+        const loadedSeat = entry.wake.requestReviewer ?? entry.wake.to;
+        const reviewed   = (Array.isArray(row.reviews) && row.reviews.some(r => r && !r.bot && r.onHead && matchesSeatReviewer(loadedSeat, r.reviewer))) ||
+            (Array.isArray(row.opinions) && row.opinions.some(o => o && !o.bot && o.onHead && matchesSeatReviewer(loadedSeat, o.reviewer)));
+        if (reviewed) continue;
+        recordHandedOutLoad(loadedSeat, row)
+    }
 
     /**
      * Holds one rotation-routed slot: an outside PR's action, an episode-bound rotation reply, or an escalation naming
@@ -241,37 +568,68 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             ciRepair        = outsideRepair ? {evidenceKey: knownKey, kind: classification?.kind === 'mechanical' ? 'mechanical' : 'unclassified',
                 ...(incompleteReads.length ? {incompleteReads} : {})} : null,
             outsideContext  = row?.owner?.kind === 'outside'
-                ? resolveOutsideAuthorContext({disclosedFamilies: row.disclosedFamilies, head: row.head, outsideRepair: row.outsideRepair, seatFamilies})
+                ? resolveOutsideAuthorContext({disclosedFamilies: row.disclosedFamilies, head: row.head, outsideRepair: row.outsideRepair, seatFamilies: effectiveSeatFamilies})
                 : null,
             labs            = outsideContext?.authorFamilies.length ? outsideContext.authorFamilies : null,
             repairSeats     = kind === 'review' && outsideContext ? outsideContext.repairSeats : [],
             // A seat of a lab the PR names (or a content-repairing seat for review) never picks it while another seat answers
             sameLab         = [...new Set([
                 ...repairSeats,
-                ...(labs && seatFamilies ? roster.filter(seat => labs.includes(seatFamilies[seat])) : [])
+                ...(labs ? routineRoster.filter(seat => labs.includes(effectiveSeatFamilies[seat])) : [])
             ])],
             route           = holdBaseline ? () => 'unknown' : rotationRoute,
             active          = holdBaseline ? route : seat => absent.has(seat) || (hasPresence && seatPresence[seat] !== 'active') ? 'unreachable' : rotationRoute(seat),
             present         = holdBaseline ? route : seat => absent.has(seat) || (hasPresence && seatPresence[seat] !== 'active' && seatPresence[seat] !== 'reachable') ? 'unreachable' : rotationRoute(seat),
             keep            = [...(holder ? [holder] : []), ...repairSeats],
             // The seats this slot handed on from: a wake to one again would only repeat its first receipt
-            woken           = prior?.handedFrom ?? [],
+            woken                    = prior?.handedFrom ?? [],
+            isRoutineCommunityReview = row?.owner?.kind === 'outside' && ROUTINE_COMMUNITY_REVIEW_KINDS.includes(kind),
+            pickRelayCarrier         = (skip = woken) => {
+                const base = {
+                    row, kind: `${kind}:relay`, roster, routeOf: rotationRoute,
+                    exclude          : [...(holder ? [holder] : []), ...skip, ...githubSeatIds],
+                    reservedSeats, exhaustedUntil, absentSeats: absent,
+                    seatPresence     : hasPresence ? seatPresence : null,
+                    reviewLoad       : activeReviewLoad,
+                    routineWeights   : {},
+                    githubRoutedSeats: {},
+                    now
+                };
+                return selectRoutineReviewSeat({...base, sameLab}).seat ??
+                    (sameLab.length ? selectRoutineReviewSeat({...base, sameLab: []}).seat : null)
+            },
+            pickRoutineAssignment    = (skip = woken) => {
+                const target = selectRoutineReviewSeat({
+                    row, kind, roster: routineRoster, routeOf: rotationRoute,
+                    exclude          : [...keep, ...skip, ...inactiveGithubSeats],
+                    sameLab, reservedSeats, exhaustedUntil, absentSeats: absent,
+                    seatPresence     : routineSeatPresence,
+                    reviewLoad       : activeReviewLoad,
+                    routineWeights,
+                    githubRoutedSeats: githubSeats,
+                    now
+                }).seat;
+                if (!target) return null;
+                if (!Object.hasOwn(githubSeats, target)) return {to: target, requestReviewer: null};
+                const carrier = pickRelayCarrier(skip);
+                return carrier ? {to: carrier, requestReviewer: target} : null
+            },
             // Prefer non-same-lab active seats, then non-same-lab dark-but-reachable seats (preserving cold wakes
             // ahead of same-lab fallback), then same-lab present seats, then the full roster only when none qualifies
-            pickTier        = (byRoute, skip = woken, excludeLabs = sameLab) =>
+            pickTier                 = (byRoute, skip = woken, excludeLabs = sameLab) =>
                 pickRotationSeat(row, kind, roster, byRoute, [...keep, ...skip, ...excludeLabs]),
-            pickPresent     = (skip = woken) =>
+            pickPresent              = (skip = woken) =>
                 pickTier(active, skip) ??
                 pickTier(present, skip) ??
                 (sameLab.length ? pickTier(active, skip, []) ?? pickTier(present, skip, []) : null),
-            pickFallback    = (skip = woken) =>
+            pickFallback             = (skip = woken) =>
                 pickTier(route, skip) ??
                 (sameLab.length ? pickTier(route, skip, []) : null),
             // A re-pick keeps the slot's failed submissions counted, so a failing escalation stays bounded
-            hold            = (seat, status) => {
+            hold                     = (seat, status, requestReviewer = null) => {
                 const handedFrom = prior?.attempts && prior.wake.to !== seat && !woken.includes(prior.wake.to) ? [...woken, prior.wake.to] : woken;
 
-                return holding[slot] = {wake: wakeOf(row, seat, 'rotation', kind, episode, holder, ciRepair), status,
+                return holding[slot] = {wake: wakeOf(row, seat, 'rotation', kind, episode, holder, ciRepair, requestReviewer), status,
                     ...repairRecord,
                     ...(prior?.attempts ? {attempts: prior.attempts} : {}),
                     ...(handedFrom.length ? {handedFrom} : {})}
@@ -283,13 +641,21 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             // Delivery-certified silence handoff applies only to ownerless rotation; named-holder escalations keep absence-only handoff.
             const
                 handedFrom = [...woken, prior.wake.to],
-                next       = !quiet && prior.messageId && (absent.has(prior.wake.to) || !holder && silent(prior, ROTATION_SILENT_MS))
-                    ? pickPresent(handedFrom) : null;
+                handoff    = !quiet && prior.messageId && (absent.has(prior.wake.to) || !holder && silent(prior, ROTATION_SILENT_MS)),
+                next       = handoff
+                    ? (isRoutineCommunityReview
+                        ? pickRoutineAssignment(handedFrom)
+                        : (() => { const picked = pickPresent(handedFrom); return picked ? {to: picked, requestReviewer: null} : null })())
+                    : null;
 
             if (next) {
                 // A new recipient is a new wake, so its submissions count afresh
-                holding[slot] = {wake: wakeOf(row, next, 'rotation', kind, episode, holder, ciRepair), status: 'admitted', ...repairRecord, handedFrom};
-                wakes.push(holding[slot].wake)
+                holding[slot] = {
+                    wake: wakeOf(row, next.to, 'rotation', kind, episode, holder, ciRepair, next.requestReviewer),
+                    status: 'admitted', ...repairRecord, handedFrom
+                };
+                wakes.push(holding[slot].wake);
+                if (isRoutineCommunityReview) recordHandedOutLoad(next.requestReviewer ?? next.to, row)
             } else if (outsideRepair) holding[slot] = {...prior, ...repairRecord};
             else if (carried) holding[slot] = prior;
             return;
@@ -300,12 +666,18 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             return;
         }
 
-        const seat = pickPresent() ?? pickFallback();
+        const assignment = isRoutineCommunityReview
+            ? (holdBaseline ? null : pickRoutineAssignment())
+            : (() => { const picked = pickPresent() ?? pickFallback(); return picked ? {to: picked, requestReviewer: null} : null })();
 
-        if (seat && !holdBaseline) {
-            wakes.push(hold(seat, 'admitted').wake)
+        if (assignment && !holdBaseline) {
+            wakes.push(hold(assignment.to, 'admitted', assignment.requestReviewer).wake);
+            if (isRoutineCommunityReview) recordHandedOutLoad(assignment.requestReviewer ?? assignment.to, row)
         } else {
-            hold(seat ?? [prior?.wake?.to, ...roster, '@rotation'].find(item => item && item !== holder), holdBaseline ? 'baseline' : 'pending')
+            const placeholder = isRoutineCommunityReview
+                ? (prior?.wake?.to && prior.wake.to !== holder ? prior.wake.to : '@rotation')
+                : (assignment?.to ?? [prior?.wake?.to, ...roster, '@rotation'].find(item => item && item !== holder));
+            hold(placeholder, holdBaseline ? 'baseline' : 'pending')
         }
     };
 
@@ -383,7 +755,7 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
                 triageSlot = rotationSlot(row, 'triage-outside'),
                 triage     = current.has(triageSlot) ? holding[triageSlot] : null;
 
-            if (triage?.status === 'admitted' && native(triage.wake.to)) {
+            if (triage?.status === 'admitted' && native(triage.wake.to) && !triage.wake.requestReviewer) {
                 const coveredEpisode = responder.episode;
 
                 responder = responderOf(row, {held, since: triage.wake.episode});
@@ -421,7 +793,7 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
         for (const seat of ids.filter(native)) holdSeat(row, seat, role, responder.kind, rowBaseline, responder.episode)
     };
 
-    const line = mergeLineOf(Object.values(state.snapshot.rows), {seatFamilies, absentSeats, now});
+    const line = mergeLineOf(Object.values(state.snapshot.rows), {seatFamilies, absentSeats, now, reservedSeats, githubRoutedSeats});
 
     for (const row of Object.values(state.snapshot.rows)) {
         if (!hasIdentity(row)) continue;
@@ -432,7 +804,7 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             continue
         }
 
-        const holder = holderOf(incomplete ? {...row, partial: true} : row, {seatFamilies, line});
+        const holder = holderOf(incomplete ? {...row, partial: true} : row, {seatFamilies, line, reservedSeats, githubRoutedSeats});
 
         if (holder.role === 'unknown') {
             if (baseline) baselines[row.key] = row.head;
