@@ -19,18 +19,17 @@ import {
     buildEmbeddingProbeBlock,
     createEmbeddingProbeTimeoutError
 }                               from '../shared/embeddingProbe.mjs';
-import RequestContextService   from '../../mcp/server/shared/services/RequestContextService.mjs';
+import RequestContextService, {
+    SHARED_USER_ID,
+    hasCoreSwarmParticipant,
+    normalizeUserId
+} from '../../mcp/server/shared/services/RequestContextService.mjs';
 import WakeSubscriptionService from './WakeSubscriptionService.mjs';
 import {
     DELIVERABLE_HARNESS_TARGET,
     PULL_HARNESS_TARGET,
     isServerIssuedSigningKey
 } from '../../daemons/wake/buildReceiverManifest.mjs';
-import {
-    SHARED_USER_ID,
-    hasCoreSwarmParticipant,
-    normalizeUserId
-} from '../../mcp/server/shared/services/RequestContextService.mjs';
 import {buildSqliteHolderDiagnostics}   from './helpers/harnessClassifier.mjs';
 import {readRecentRemRunStates}         from './helpers/remRunStateStore.mjs';
 import {withTimeout}                    from './helpers/withTimeout.mjs';
@@ -140,21 +139,21 @@ export function buildIdentityBlock(stdioIdentityState) {
 
     const {agentIdentityNodeId, source, userId} = stdioIdentityState,
           resolvedSource                        = source || 'unresolved',
-          isEnvPinnedUnbound                    = resolvedSource === 'env-var' && !agentIdentityNodeId,
-          warning                               = isEnvPinnedUnbound
+          warning                               = resolvedSource === 'env-var' && !agentIdentityNodeId
               ? `NEO_AGENT_IDENTITY is pinned to '${userId || 'unknown'}' but resolved to no ` +
                 `AgentIdentity graph node (bound:false). Check for a stale checkout, run ` +
                 `ai/scripts/setup/seedAgentIdentities.mjs, or confirm the identity exists in ` +
                 `ai/graph/identityRoots.mjs.`
               : null;
 
-    return {
-        source: resolvedSource,
-        bound : !!agentIdentityNodeId,
-        nodeId: agentIdentityNodeId || null,
-        warning
-    };
+    return {source: resolvedSource, bound: !!agentIdentityNodeId, nodeId: agentIdentityNodeId || null, warning};
 }
+
+const PROVIDER_SPECS = {
+    openAiCompatible: {section: 'openAiCompatible', embedKey: 'embeddingModel', summaryKey: 'model',     localRe: /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/},
+    ollama          : {section: 'ollama',           embedKey: 'embeddingModel', summaryKey: 'model',     localRe: /^(https?:\/\/)?(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/},
+    gemini          : {section: null,               embedKey: 'embeddingModel', summaryKey: 'modelName', localRe: null}
+};
 
 /**
  * @summary Projects the active embedding-provider configuration into the healthcheck `providers.embedding`
@@ -184,7 +183,25 @@ export function buildIdentityBlock(stdioIdentityState) {
  * @see learn/agentos/SharedDeployment.md
  */
 export function buildEmbeddingProviderBlock(cfg) {
-    return buildSingleEmbeddingProviderBlock(cfg, cfg.embeddingProvider || 'openAiCompatible', 'embeddingProvider');
+    const active     = cfg.embeddingProvider || 'openAiCompatible',
+          dimensions = cfg.vectorDimension,
+          spec       = Object.hasOwn(PROVIDER_SPECS, active) ? PROVIDER_SPECS[active] : null;
+
+    if (!spec) {
+        return {
+            active, host: null, model: null, dimensions,
+            error: `Unrecognized embeddingProvider: '${active}'. Expected 'gemini' | 'openAiCompatible' | 'ollama'.`
+        };
+    }
+
+    const source = spec.section ? cfg[spec.section] : cfg;
+
+    return {
+        active,
+        host : spec.section ? source?.host || null : null,
+        model: source?.[spec.embedKey] || null,
+        dimensions
+    };
 }
 
 /**
@@ -243,49 +260,6 @@ export async function buildEmbeddingWriteCanaryBlock({
 }
 
 /**
- * Projects one embedding provider selector into the common healthcheck sub-block shape.
- * @param {Object} cfg aiConfig-shaped input.
- * @param {String} active The selected provider key.
- * @param {String} configName The aiConfig key name used in scoped error messages.
- * @returns {{active: String, host: String|null, model: String|null, dimensions: Number, error: String|undefined}}
- */
-function buildSingleEmbeddingProviderBlock(cfg, active, configName) {
-    const dimensions = cfg.vectorDimension;
-
-    switch (active) {
-        case 'openAiCompatible':
-            return {
-                active,
-                host : cfg.openAiCompatible?.host || null,
-                model: cfg.openAiCompatible?.embeddingModel || null,
-                dimensions
-            };
-        case 'ollama':
-            return {
-                active,
-                host : cfg.ollama?.host || null,
-                model: cfg.ollama?.embeddingModel || null,
-                dimensions
-            };
-        case 'gemini':
-            return {
-                active,
-                host : null,
-                model: cfg.embeddingModel || null,
-                dimensions
-            };
-        default:
-            return {
-                active,
-                host : null,
-                model: null,
-                dimensions,
-                error: `Unrecognized ${configName}: '${active}'. Expected 'gemini' | 'openAiCompatible' | 'ollama'.`
-            };
-    }
-}
-
-/**
  * @summary Projects the active session-summary provider into the healthcheck `providers.summary`
  *          observability block.
  *
@@ -300,35 +274,16 @@ function buildSingleEmbeddingProviderBlock(cfg, active, configName) {
  * @returns {{active: String, host: String|null, model: String|null, local: Boolean}}
  */
 export function buildSummaryProviderBlock(cfg) {
-    const active = cfg.modelProvider || 'openAiCompatible';
-
-    if (active === 'openAiCompatible') {
-        const host = cfg.openAiCompatible?.host || null;
-
-        return {
-            active,
-            host,
-            model: cfg.openAiCompatible?.model || null,
-            local: !!host && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/.test(host)
-        };
-    }
-
-    if (active === 'ollama') {
-        const host = cfg.ollama?.host || null;
-
-        return {
-            active,
-            host,
-            model: cfg.ollama?.model || null,
-            local: !!host && /^(https?:\/\/)?(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/.test(host)
-        };
-    }
+    const active = cfg.modelProvider || 'openAiCompatible',
+          spec   = Object.hasOwn(PROVIDER_SPECS, active) ? PROVIDER_SPECS[active] : null,
+          source = spec?.section ? cfg[spec.section] : cfg,
+          host   = spec?.section ? source?.host || null : null;
 
     return {
         active,
-        host : null,
-        model: active === 'gemini' ? cfg.modelName || null : null,
-        local: false
+        host,
+        model: spec ? source?.[spec.summaryKey] || null : null,
+        local: !!(host && spec?.localRe?.test(host))
     };
 }
 
@@ -347,55 +302,31 @@ export function buildSummaryProviderBlock(cfg) {
  * @returns {{ready: Boolean, summary: Object, embedding: Object, details: String[]}}
  */
 export function buildProviderPrerequisiteBlock(cfg, env = process.env) {
-    const supportedProviders = ['gemini', 'openAiCompatible', 'ollama'],
-          engine             = cfg.engine,
-          summaryProvider    = cfg.modelProvider || 'openAiCompatible',
-          embeddingProvider  = cfg.embeddingProvider || 'openAiCompatible',
-          checkProvider      = (provider, surface, unavailableDetail) => {
-              if (!supportedProviders.includes(provider)) {
+    const engine            = cfg.engine,
+          summaryProvider   = cfg.modelProvider || 'openAiCompatible',
+          embeddingProvider = cfg.embeddingProvider || 'openAiCompatible',
+          checkProvider     = (provider, surface, unavailableDetail) => {
+              if (!Object.hasOwn(PROVIDER_SPECS, provider)) {
                   return {
                       ready : false,
                       detail: `Unsupported ${surface} provider '${provider}'. Expected 'gemini' | 'openAiCompatible' | 'ollama'.`
                   };
               }
 
-              if (provider === 'gemini' && !env.GEMINI_API_KEY) {
-                  return {
-                      ready : false,
-                      detail: unavailableDetail
-                  };
-              }
-
-              return {
-                  ready : true,
-                  detail: null
-              };
+              return provider === 'gemini' && !env.GEMINI_API_KEY
+                  ? {ready: false, detail: unavailableDetail}
+                  : {ready: true,  detail: null};
           },
-          summary = checkProvider(
-              summaryProvider,
-              'summary',
-              "Summary provider 'gemini' requires GEMINI_API_KEY - summarization features unavailable"
-          ),
-          embedding = (engine === 'chroma' || engine === 'hybrid')
-              ? checkProvider(
-                  embeddingProvider,
-                  'embedding',
-                  "Embedding provider 'gemini' requires GEMINI_API_KEY - semantic memory features unavailable"
-              )
-              : {ready: true, detail: null},
-          details = [summary.detail, embedding.detail].filter(Boolean);
+          summary   = checkProvider(summaryProvider, 'summary', "Summary provider 'gemini' requires GEMINI_API_KEY - summarization features unavailable"),
+          embedding = engine === 'chroma' || engine === 'hybrid'
+              ? checkProvider(embeddingProvider, 'embedding', "Embedding provider 'gemini' requires GEMINI_API_KEY - semantic memory features unavailable")
+              : {ready: true, detail: null};
 
     return {
-        ready  : summary.ready && embedding.ready,
-        summary: {
-            provider: summaryProvider,
-            ready   : summary.ready
-        },
-        embedding: {
-            provider: embeddingProvider,
-            ready   : embedding.ready
-        },
-        details
+        ready    : summary.ready && embedding.ready,
+        summary  : {provider: summaryProvider,   ready: summary.ready},
+        embedding: {provider: embeddingProvider, ready: embedding.ready},
+        details  : [summary.detail, embedding.detail].filter(Boolean)
     };
 }
 
@@ -473,40 +404,22 @@ export function buildProviderPrerequisiteBlock(cfg, env = process.env) {
 export async function buildWakeFeaturesBlock(now = Date.now()) {
     const nowMs = typeof now === 'number' ? now : now.getTime();
 
-    let gateBlock = {
-        gateState    : 'unknown',
-        gateTrippedAt: null,
-        gateTrippedBy: null
-    };
+    let gateBlock     = {gateState: 'unknown', gateTrippedAt: null, gateTrippedBy: null},
+        livenessBlock = {daemonRunning: false, lastPulseAt: null, livenessReason: 'no-pulse-file', secondsSinceLastPulse: null};
 
     try {
         const gate = await readGateState({wakeDaemonDir: aiConfig.wakeDaemon.dataDir});
         if (gate.trippedBy !== 'default-on-missing-file') {
-            gateBlock = {
-                gateState    : gate.state,
-                gateTrippedAt: gate.trippedAt || null,
-                gateTrippedBy: gate.trippedBy || null
-            };
+            gateBlock = {gateState: gate.state, gateTrippedAt: gate.trippedAt || null, gateTrippedBy: gate.trippedBy || null};
         }
-    } catch (e) {
-        // Defensive: surface 'unknown' instead of throwing — preserves the rest of the
-        // healthcheck observability surface even when the gate-state read path fails.
+    } catch {
+        // Defensive: surface 'unknown' instead of throwing so the rest of healthcheck remains observable.
     }
 
-    // The absent-file case: `ENOENT` and nothing more. `false` is a measured answer — the file was
-    // looked for and is not there — but it says nothing about WHY, because no configuration is read
-    // here. Do not restate this as "the lane is disabled".
-    let livenessBlock = {
-        daemonRunning        : false,
-        lastPulseAt          : null,
-        livenessReason       : 'no-pulse-file',
-        secondsSinceLastPulse: null
-    };
-
     try {
-        const stat    = await fs.stat(heartbeatAlivePath());
-        const mtimeMs = stat.mtime.getTime();
-        const ageMs   = Math.max(0, nowMs - mtimeMs);
+        const stat  = await fs.stat(heartbeatAlivePath()),
+              ageMs = Math.max(0, nowMs - stat.mtime.getTime());
+
         livenessBlock = {
             daemonRunning        : ageMs < heartbeatLivenessStaleMs(),
             lastPulseAt          : stat.mtime.toISOString(),
@@ -514,20 +427,9 @@ export async function buildWakeFeaturesBlock(now = Date.now()) {
             secondsSinceLastPulse: Math.floor(ageMs / 1000)
         };
     } catch (e) {
-        // Only ENOENT means the file is absent. Anything else — a permission wall, a path that
-        // belongs to another container's realm — means the question could not be ASKED, and
-        // reporting that as `daemonRunning: false` is the same conflation `gateState` and
-        // `subscription.armed` already refuse: it renders an unobservable value as a measured
-        // negative. Separating "I looked and found nothing" from "I could not look" is the whole
-        // scope of this branch; WHY nothing is there needs a configuration read that does not
-        // happen in this block.
+        // Only ENOENT means the file is absent; anything else is unreadable and must not render as `false`.
         if (e?.code !== 'ENOENT') {
-            livenessBlock = {
-                daemonRunning        : null,
-                lastPulseAt          : null,
-                livenessReason       : 'unreadable',
-                secondsSinceLastPulse: null
-            }
+            livenessBlock = {...livenessBlock, daemonRunning: null, livenessReason: 'unreadable'};
         }
     }
 
@@ -702,6 +604,24 @@ export const BACKUP_UNAVAILABLE_REASON =
     'no backup receipt in deployment state and no mounted backup root; the orchestrator owns backups';
 export const BACKUP_OWNER = 'orchestrator';
 
+const NULL_BACKUP_COUNTS = Object.freeze({
+    lastSuccessful : null,
+    lastCompleted  : null,
+    count          : null,
+    unusableCount  : null,
+    unverifiedCount: null
+});
+
+/**
+ * @summary Builds a fresh `unavailable` backup observability block carrying null counts.
+ * @param {String} [reason=BACKUP_UNAVAILABLE_REASON]
+ * @param {String} [owner=BACKUP_OWNER]
+ * @returns {Object}
+ */
+function unavailableBackupBlock(reason = BACKUP_UNAVAILABLE_REASON, owner = BACKUP_OWNER) {
+    return {observationStatus: 'unavailable', reason, owner, ...NULL_BACKUP_COUNTS};
+}
+
 /**
  * @summary Projects the healthcheck `backup` block from the orchestrator's bridge receipt.
  * Uses the bundle timestamp (`bundleName` stripped of its `'backup-'` prefix) for `lastSuccessful`
@@ -711,11 +631,7 @@ export const BACKUP_OWNER = 'orchestrator';
  * @returns {Object|null}
  */
 export function projectBackupBlockFromReceipt(receipt) {
-    if (!receipt || typeof receipt !== 'object' || !receipt.backup) {
-        return null;
-    }
-
-    const status = receipt.backup.status;
+    const status = receipt && typeof receipt === 'object' ? receipt.backup?.status : null;
     if (status !== 'success' && status !== 'failed') {
         return null;
     }
@@ -724,7 +640,7 @@ export function projectBackupBlockFromReceipt(receipt) {
         succeeded       = status === 'success',
         restorable      = succeeded ? (receipt.integrity?.restorable ?? null) : null,
         bundleTimestamp = typeof receipt.bundleName === 'string'
-            ? (receipt.bundleName.startsWith('backup-') ? receipt.bundleName.slice('backup-'.length) : receipt.bundleName)
+            ? receipt.bundleName.replace(/^backup-/, '')
             : (receipt.bundleCompletedAt ?? null);
 
     return {
@@ -753,21 +669,8 @@ export function resolveComposedBackupBlock(localBackup, bridgeReceipt = null) {
         return localBackup;
     }
 
-    const projected = projectBackupBlockFromReceipt(bridgeReceipt);
-    if (projected) {
-        return projected;
-    }
-
-    return {
-        observationStatus: 'unavailable',
-        reason           : localBackup?.reason ?? BACKUP_UNAVAILABLE_REASON,
-        owner            : localBackup?.owner ?? BACKUP_OWNER,
-        lastSuccessful   : null,
-        lastCompleted    : null,
-        count            : null,
-        unusableCount    : null,
-        unverifiedCount  : null
-    };
+    return projectBackupBlockFromReceipt(bridgeReceipt)
+        || unavailableBackupBlock(localBackup?.reason ?? BACKUP_UNAVAILABLE_REASON, localBackup?.owner ?? BACKUP_OWNER);
 }
 
 /**
@@ -809,65 +712,36 @@ export function resolveComposedBackupBlock(localBackup, bridgeReceipt = null) {
  *     unusableCount: Number|null, unverifiedCount: Number|null, error: String|undefined}>}
  */
 export async function buildBackupStateBlock(backupPath, fs, path) {
-    const
-        baseNullCounts = {
-            lastSuccessful : null,
-            lastCompleted  : null,
-            count          : null,
-            unusableCount  : null,
-            unverifiedCount: null
-        },
-        unavailable = {
-            observationStatus: 'unavailable',
-            reason           : BACKUP_UNAVAILABLE_REASON,
-            owner            : BACKUP_OWNER,
-            ...baseNullCounts
-        },
-        observedEmpty = {
-            ...baseNullCounts,
-            observationStatus: 'observed',
-            count            : 0,
-            unusableCount    : 0,
-            unverifiedCount  : 0
-        };
-
     try {
         if (!await fs.pathExists(backupPath)) {
-            return {...unavailable};
+            return unavailableBackupBlock();
         }
 
-        const entries = await fs.readdir(backupPath, { withFileTypes: true });
-
-        const backupDirs = entries
+        const backupDirs = (await fs.readdir(backupPath, {withFileTypes: true}))
             .filter(e => e.isDirectory() && e.name.startsWith('backup-'))
-            .map(e => e.name);
+            .map(e => e.name)
+            .sort((a, b) => b.localeCompare(a));
 
         if (backupDirs.length === 0) {
-            return {...observedEmpty};
+            return {...NULL_BACKUP_COUNTS, observationStatus: 'observed', count: 0, unusableCount: 0, unverifiedCount: 0};
         }
 
-        backupDirs.sort((a, b) => b.localeCompare(a));
-
-        let
-            lastSuccessful  = null,
+        let lastSuccessful  = null,
             lastCompleted   = null,
             unusableCount   = 0,
             unverifiedCount = 0,
             sawSuccessful   = false,
             sawCompleted    = false;
 
-        // Full scan rather than break-on-first: `unusableCount` is a property of the SERIES, and an
-        // operator reading `lastSuccessful: null` needs to know whether that means "nothing finished"
-        // or "everything finished empty" — opposite diagnoses with opposite remedies.
+        // Full scan rather than break-on-first so `unusableCount` reflects the whole series.
         for (const dir of backupDirs) {
             const metaPath = path.join(backupPath, dir, 'bundle-meta.json');
             if (!await fs.pathExists(metaPath)) continue;
 
             let meta;
-
             try {
                 meta = await fs.readJson(metaPath);
-            } catch (e) {
+            } catch {
                 continue;
             }
 
@@ -878,21 +752,12 @@ export async function buildBackupStateBlock(backupPath, fs, path) {
                 sawCompleted  = true;
             }
 
-            // Same rule as the backup receipt, imported rather than restated — two copies of one
-            // predicate is how the halves of a contract end up disagreeing.
             const restorable = isBundleRestorable(meta.integrity);
-
             if (restorable === false) {
                 unusableCount++;
                 continue;
             }
-
-            // Eligible but never checked. Counted rather than dropped: the receipt records this as
-            // `restorable: null`, and a verdict that reaches one surface and not the other is the
-            // defect this change exists to end.
-            if (restorable === null) {
-                unverifiedCount++;
-            }
+            if (restorable === null) unverifiedCount++;
 
             if (!sawSuccessful) {
                 lastSuccessful = meta.timestamp || null;
@@ -900,20 +765,9 @@ export async function buildBackupStateBlock(backupPath, fs, path) {
             }
         }
 
-        return {
-            observationStatus: 'observed',
-            lastSuccessful,
-            lastCompleted,
-            count            : backupDirs.length,
-            unusableCount,
-            unverifiedCount
-        };
+        return {observationStatus: 'observed', lastSuccessful, lastCompleted, count: backupDirs.length, unusableCount, unverifiedCount};
     } catch (e) {
-        return {
-            ...baseNullCounts,
-            observationStatus: 'unreadable',
-            error            : e.message
-        };
+        return {...NULL_BACKUP_COUNTS, observationStatus: 'unreadable', error: e.message};
     }
 }
 
@@ -943,13 +797,13 @@ export function buildChromaMigrationStats(metadatas, {summaryCollection = false}
         perUserId                 : {}
     };
 
-    (metadatas || []).forEach(metadata => {
+    for (const metadata of metadatas || []) {
         stats.totalRecords++;
 
-        const rawUserId     = metadata?.userId;
-        const missingUserId = rawUserId === undefined || rawUserId === null || rawUserId === '';
-        const userId        = normalizeUserId(rawUserId);
-        const hasCorePeer   = summaryCollection && hasCoreSwarmParticipant(metadata?.participatingAgents);
+        const rawUserId     = metadata?.userId,
+              missingUserId = rawUserId === undefined || rawUserId === null || rawUserId === '',
+              userId        = normalizeUserId(rawUserId),
+              hasCorePeer   = summaryCollection && hasCoreSwarmParticipant(metadata?.participatingAgents);
 
         if (missingUserId) {
             stats.missingUserId++;
@@ -958,23 +812,28 @@ export function buildChromaMigrationStats(metadatas, {summaryCollection = false}
             stats.perUserId[userId] = (stats.perUserId[userId] || 0) + 1;
         }
 
-        if (userId === SHARED_USER_ID) {
-            stats.shared++;
-        }
+        if (userId === SHARED_USER_ID) stats.shared++;
 
         if (hasCorePeer) {
             stats.coreSwarmParticipant++;
-            if (userId !== SHARED_USER_ID) {
-                stats.coreSwarmParticipantHidden++;
-            }
+            if (userId !== SHARED_USER_ID) stats.coreSwarmParticipantHidden++;
         }
 
-        if (missingUserId || (hasCorePeer && userId !== SHARED_USER_ID)) {
-            stats.migrationDebt++;
-        }
-    });
+        if (missingUserId || (hasCorePeer && userId !== SHARED_USER_ID)) stats.migrationDebt++;
+    }
 
     return stats;
+}
+
+/**
+ * @summary Builds an unavailable migration-state envelope with zeroed counts and optional error.
+ * @param {Error} [error]
+ * @returns {{memory: Number, session: Number, total: Number, available: Boolean, error: String|undefined}}
+ */
+function unavailableMigrationState(error) {
+    return error
+        ? {memory: 0, session: 0, total: 0, available: false, error: error.message}
+        : {memory: 0, session: 0, total: 0, available: false};
 }
 
 /**
@@ -991,33 +850,10 @@ export function buildChromaMigrationStats(metadatas, {summaryCollection = false}
  */
 async function resolveRemAxis(label, fn, timeoutMs = aiConfig.healthcheck.remAxisTimeoutMs) {
     try {
-        return {
-            value: await withTimeout(Promise.resolve(fn()), timeoutMs, `REM axis ${label}`),
-            error: null
-        };
+        return {value: await withTimeout(Promise.resolve(fn()), timeoutMs, `REM axis ${label}`), error: null};
     } catch (e) {
         logger.warn(`[HealthService] get_rem_pipeline_state axis ${label} failed:`, e?.message ?? e);
-        return {
-            value: 0,
-            error: e?.message || String(e)
-        };
-    }
-}
-
-/**
- * @summary Runs one REM observability block probe with a typed fallback.
- *
- * @param {String} label Human-readable block label for warning logs
- * @param {Function} fn Probe function returning the block value
- * @param {*} fallback Fallback value when the probe throws
- * @returns {Promise<*>} Block value or fallback on failure
- */
-async function resolveRemBlock(label, fn, fallback) {
-    try {
-        return await fn();
-    } catch (e) {
-        logger.warn(`[HealthService] get_rem_pipeline_state block ${label} failed:`, e?.message ?? e);
-        return fallback;
+        return {value: 0, error: e?.message || String(e)};
     }
 }
 
@@ -1039,83 +875,46 @@ async function resolveRemBlock(label, fn, fallback) {
  * @see Neo.ai.daemons.services.TopologyInferenceEngine#getTopologyConflictCount
  */
 export async function buildRemPipelineState({sessionId, axisTimeoutMs = aiConfig.healthcheck.remAxisTimeoutMs} = {}) {
-    const [
-        {default: GraphService},
-        {default: TopologyInferenceEngine}
-    ] = await Promise.all([
+    const [{default: GraphService}, {default: TopologyInferenceEngine}] = await Promise.all([
         import('./GraphService.mjs'),
         import('../graph/TopologyInferenceEngine.mjs')
     ]);
 
-    const axisEntries = await Promise.all([
-        resolveRemAxis('undigested',        () => ChromaManager.getUndigestedSessionCount(), axisTimeoutMs),
-        resolveRemAxis('digested',          () => ChromaManager.getGraphDigestedCount(), axisTimeoutMs),
-        resolveRemAxis('sessionNodes',      () => GraphService.getSessionNodeCount(), axisTimeoutMs),
-        resolveRemAxis('topologyConflicts', () => TopologyInferenceEngine.getTopologyConflictCount(), axisTimeoutMs)
-    ]);
+    const axes = [
+        ['undigested',        () => ChromaManager.getUndigestedSessionCount()],
+        ['digested',          () => ChromaManager.getGraphDigestedCount()],
+        ['sessionNodes',      () => GraphService.getSessionNodeCount()],
+        ['topologyConflicts', () => TopologyInferenceEngine.getTopologyConflictCount()]
+    ];
+    const results    = await Promise.all(axes.map(([key, fn]) => resolveRemAxis(key, fn, axisTimeoutMs))),
+          axisErrors = {},
+          state      = {};
 
-    const [undigested, digested, sessionNodes, topologyConflicts] = axisEntries.map(entry => entry.value),
-          axisErrors                                              = Object.fromEntries(
-              ['undigested', 'digested', 'sessionNodes', 'topologyConflicts']
-                  .map((key, index) => [key, axisEntries[index].error])
-                  .filter(([, error]) => error)
-          );
+    axes.forEach(([key], index) => {
+        state[key] = results[index].value;
+        if (results[index].error) axisErrors[key] = results[index].error;
+    });
 
-    // Tracked inline (not via resolveRemBlock's silent fallback) so a failed cycle read is marked in
-    // axisErrors below — a fallback [] must never masquerade as a measured empty cycle window downstream.
-    let recentCycles = [], recentCyclesError;
+    // Tracked inline so a failed cycle read is recorded in axisErrors rather than masquerading as an empty window.
+    state.recentCycles = [];
     try {
-        const entries = await readRecentRemRunStates({
-            dir  : aiConfig.remRunStateDir,
-            limit: aiConfig.remRunRecentLimit
-        });
-
-        recentCycles = entries.map(entry => ({
-            runId              : entry.runId,
-            wallClockMs        : entry.wallClockMs,
-            cycleOverflowSignal: entry.cycleOverflowSignal,
-            cycleOverflowRatio : entry.cycleOverflowRatio,
-            outcome            : entry.outcome
+        const entries = await readRecentRemRunStates({dir: aiConfig.remRunStateDir, limit: aiConfig.remRunRecentLimit});
+        state.recentCycles = entries.map(({runId, wallClockMs, cycleOverflowSignal, cycleOverflowRatio, outcome}) => ({
+            runId, wallClockMs, cycleOverflowSignal, cycleOverflowRatio, outcome
         }));
     } catch (e) {
         logger.warn('[HealthService] get_rem_pipeline_state block recentCycles failed:', e?.message ?? e);
-        recentCyclesError = e;
+        axisErrors.recentCycles = e;
     }
 
-    const state = {
-        undigested,
-        digested,
-        sessionNodes,
-        topologyConflicts,
-        recentCycles
-    };
-
-    if (recentCyclesError) {
-        axisErrors.recentCycles = recentCyclesError;
+    if (sessionId) {
+        const entityCount = await resolveRemAxis('perSession.entityCount', () => GraphService.getSessionEntityCount(sessionId), axisTimeoutMs);
+        state.perSession  = {sessionId, entityCount: entityCount.value};
+        if (entityCount.error) axisErrors['perSession.entityCount'] = entityCount.error;
     }
 
     if (Object.keys(axisErrors).length) {
         state.axisErrors = axisErrors;
-    }
-
-    if (sessionId) {
-        const entityCount = await resolveRemAxis(
-            'perSession.entityCount',
-            () => GraphService.getSessionEntityCount(sessionId),
-            axisTimeoutMs
-        );
-
-        state.perSession = {
-            sessionId,
-            entityCount: entityCount.value
-        };
-
-        if (entityCount.error) {
-            state.axisErrors = {
-                ...(state.axisErrors || {}),
-                'perSession.entityCount': entityCount.error
-            };
-        }
     }
 
     return state;
@@ -1143,6 +942,28 @@ export function noteHealthAdvisory(payload, advisory) {
         .filter(detail => detail !== 'All features are operational');
 
     return advisory
+}
+
+/**
+ * @summary Maps a non-available deployment-state snapshot inspection to its refusal state, or `null` when available.
+ * @param {Object|null} inspection
+ * @returns {String|null}
+ */
+function classifySnapshotStatus(inspection) {
+    if (!inspection || inspection.status === 'unavailable') return 'snapshot-unavailable';
+    return inspection.status === 'available' ? null : `snapshot-${inspection.status}`;
+}
+
+/**
+ * @summary Reports whether an ISO timestamp parses finitely and falls within `staleAfterMs` of `now`.
+ * @param {String|undefined} isoTimestamp
+ * @param {Number} now Epoch-ms clock.
+ * @param {Number} staleAfterMs Positive freshness bound in ms.
+ * @returns {Boolean}
+ */
+function isFreshIso(isoTimestamp, now, staleAfterMs) {
+    const parsed = Date.parse(isoTimestamp);
+    return Number.isFinite(parsed) && staleAfterMs > 0 && now - parsed <= staleAfterMs;
 }
 
 /**
@@ -1175,93 +996,52 @@ export function noteHealthAdvisory(payload, advisory) {
  * @returns {Object} The consumed-observation descriptor written onto the payload.
  */
 export function foldServiceMemoryPressure({payload, inspection, now, staleAfterMs}) {
-    const observation = {state: 'not-consumed', atCap: [], incompleteReceipts: []};
+    const observation   = {state: 'not-consumed', atCap: [], incompleteReceipts: []},
+          snapshotState = classifySnapshotStatus(inspection);
 
-    if (!inspection || inspection.status === 'unavailable') {
-        observation.state = 'snapshot-unavailable';
-    } else if (inspection.status !== 'available') {
-        observation.state = `snapshot-${inspection.status}`;
+    if (snapshotState) {
+        observation.state = snapshotState;
+    } else if (!Array.isArray(inspection.snapshot?.services)) {
+        observation.state = 'absent';
     } else {
-        const services = inspection.snapshot?.services;
+        const claimed = inspection.snapshot.services.filter(service =>
+                  service?.memoryPressure?.disposition === 'at-cap' && isFreshIso(service?.observedAt, now, staleAfterMs)),
+              named      = value => typeof value === 'string' && value.trim() !== '',
+              finiteSpan = value => Number.isFinite(value) && value >= 0,
+              complete   = receipt => receipt !== null && typeof receipt === 'object' &&
+                  named(receipt.serviceKey) && named(receipt.scope) &&
+                  Number.isFinite(receipt.minPercent) && Number.isFinite(receipt.threshold) &&
+                  finiteSpan(receipt.observedWindowMs) && finiteSpan(receipt.requiredWindowMs),
+              atCap      = [];
 
-        if (!Array.isArray(services)) {
-            observation.state = 'absent';
-        } else {
-            // Shape-checked per record rather than trusted: this section is additive observability
-            // riding a file, and one malformed entry must not decide the health of the plane. A
-            // record that fails any check is simply not evidence of a ceiling — it is never counted
-            // as one, and never throws the whole fold away either.
-            // A fresh at-cap CLAIM. The claim is not yet authority — see the receipt check below.
-            const claimed = services.filter(service => {
-                const
-                    pressure   = service?.memoryPressure,
-                    observedAt = Date.parse(service?.observedAt);
-
-                return pressure?.disposition === 'at-cap' &&
-                    Number.isFinite(observedAt) && staleAfterMs > 0 && now - observedAt <= staleAfterMs;
-            });
-
-            // The disposition says a ceiling was crossed; the RECEIPT is the evidence for it, and the
-            // detail line below is built entirely from receipt fields. Degrading on a claim whose
-            // receipt is absent or partial publishes "sustained null% of its null limit" — which is
-            // worse than not degrading, because an all-null sentence still reads as a measurement.
-            //
-            // A refused claim is NOT dropped. Producer and consumer disagreeing about the evidence is
-            // itself the operator-visible condition, and a fold that stayed silent about it would
-            // reproduce, one layer up, the exact defect this whole surface exists to close: a fact
-            // computed, published, and consumed by nothing.
-            // The receipt names THREE things — which service, against what cap, and for how
-            // long — so completeness is checked against all three. The earlier version validated only
-            // the fields this file interpolates into its sentence, which made the check circular: a
-            // receipt with its sample window deleted stayed authoritative because the sentence never
-            // printed a window, so nothing here could notice one was missing. A validator derived from
-            // the consumer's own output can only ever confirm the consumer.
-            //
-            // Blank strings are rejected rather than merely typed: `scope: ''` published "sustained
-            // 99.8% of its  limit", which reads as a measurement with a rendering glitch instead of the
-            // unattributed reading it actually is. A negative span is refused on the same domain
-            // discipline the threshold and retention clauses already apply — a duration below zero is
-            // not a short measurement, it is not a measurement.
-            const
-                named      = value => typeof value === 'string' && value.trim() !== '',
-                finiteSpan = value => Number.isFinite(value) && value >= 0,
-                complete   = receipt => receipt !== null && typeof receipt === 'object' &&
-                    named(receipt.serviceKey) &&
-                    named(receipt.scope) &&
-                    Number.isFinite(receipt.minPercent) &&
-                    Number.isFinite(receipt.threshold) &&
-                    finiteSpan(receipt.observedWindowMs) &&
-                    finiteSpan(receipt.requiredWindowMs);
-
-            const atCap = claimed.filter(service => complete(service.memoryPressure?.receipt));
-
-            observation.incompleteReceipts = claimed
-                .filter(service => !complete(service.memoryPressure?.receipt))
-                .map(service => service.serviceKey ?? null);
-
-            if (atCap.length > 0) {
-                observation.state = 'consumed-degraded';
-                observation.atCap = atCap.map(service => ({
-                    // The RECEIPT's key, not the record's: the receipt is what was validated above, so
-                    // the sentence must name the service the evidence names. Reading the outer record
-                    // here let a verified receipt describe one lane while the operator-visible line
-                    // blamed another.
-                    serviceKey: service.memoryPressure?.receipt?.serviceKey ?? null,
-                    scope     : service.memoryPressure?.receipt?.scope ?? null,
-                    minPercent: service.memoryPressure?.receipt?.minPercent ?? null,
-                    threshold : service.memoryPressure?.receipt?.threshold ?? null
-                }));
-
-                noteHealthAdvisory(payload, {axis: 'serviceMemoryPressure', state: observation.state, atCap: observation.atCap});
-                payload.details.push(
-                    `Service memory at ceiling: ${observation.atCap.map(entry =>
-                        `${entry.serviceKey} sustained ${entry.minPercent}% of its ${entry.scope} limit ` +
-                        `(threshold ${entry.threshold}%)`
-                    ).join(', ')}.`
-                );
+        for (const service of claimed) {
+            const receipt = service.memoryPressure?.receipt;
+            if (complete(receipt)) {
+                // Use the validated receipt's own serviceKey so evidence and sentence always name the same lane.
+                atCap.push({
+                    serviceKey: receipt.serviceKey,
+                    scope     : receipt.scope,
+                    minPercent: receipt.minPercent,
+                    threshold : receipt.threshold
+                });
             } else {
-                observation.state = 'consumed-clear';
+                observation.incompleteReceipts.push(service.serviceKey ?? null);
             }
+        }
+
+        if (atCap.length > 0) {
+            observation.state = 'consumed-degraded';
+            observation.atCap = atCap;
+
+            noteHealthAdvisory(payload, {axis: 'serviceMemoryPressure', state: observation.state, atCap});
+            payload.details.push(
+                `Service memory at ceiling: ${atCap.map(entry =>
+                    `${entry.serviceKey} sustained ${entry.minPercent}% of its ${entry.scope} limit ` +
+                    `(threshold ${entry.threshold}%)`
+                ).join(', ')}.`
+            );
+        } else {
+            observation.state = 'consumed-clear';
         }
     }
 
@@ -1299,60 +1079,53 @@ export function foldServiceMemoryPressure({payload, inspection, now, staleAfterM
  * @returns {Object} The consumed-observation descriptor written onto the payload.
  */
 export function foldHeavyMaintenanceStarvation({payload, inspection, now, staleAfterMs}) {
-    const receipt     = inspection?.snapshot?.heavyMaintenanceStarvation ?? null;
-    const observation = {
-        state  : 'not-consumed',
-        posture: typeof receipt?.posture === 'string' ? receipt.posture : null
-    };
+    const receipt       = inspection?.snapshot?.heavyMaintenanceStarvation ?? null,
+          observation   = {state: 'not-consumed', posture: typeof receipt?.posture === 'string' ? receipt.posture : null},
+          snapshotState = classifySnapshotStatus(inspection);
 
-    if (!inspection || inspection.status === 'unavailable') {
-        observation.state = 'snapshot-unavailable';
-    } else if (inspection.status !== 'available') {
-        // 'stale' and schema-'degraded' snapshots carry bytes but no degradation authority.
-        observation.state = `snapshot-${inspection.status}`;
+    if (snapshotState) {
+        observation.state = snapshotState;
     } else if (!receipt || typeof receipt !== 'object') {
         observation.state = 'absent';
+    } else if (!isFreshIso(receipt.checkedAt, now, staleAfterMs)) {
+        observation.state = 'receipt-stale';
+    } else if (receipt.posture === 'degraded') {
+        observation.state       = 'consumed-degraded';
+        observation.breaches    = receipt.breaches ?? [];
+        observation.leaseHolder = receipt.leaseHolder ?? null;
+        observation.holderYield = receipt.holderYield ?? null;
+
+        noteHealthAdvisory(payload, {
+            axis       : 'heavyMaintenanceStarvation',
+            state      : observation.state,
+            breaches   : observation.breaches,
+            leaseHolder: observation.leaseHolder
+        });
+        const holderYield = receipt.holderYield
+            ? `; holder's last cycle: yielded ${receipt.holderYield.leaseYielded ?? 'unknown'}, cause ${receipt.holderYield.observedYieldCause ?? 'none observed'}, at ${receipt.holderYield.cycleAt ?? 'unknown'}`
+            : '';
+
+        payload.details.push(`Heavy-maintenance starvation: ${(receipt.breaches ?? []).map(breach => `${breach.taskName} deferred since ${breach.deferredSince}`).join(', ') || 'degraded receipt'} (lease holder: ${receipt.leaseHolder ?? 'none'}${holderYield})`);
+    } else if (receipt.posture === 'unknown') {
+        observation.state = 'consumed-unknown';
+        noteHealthAdvisory(payload, {axis: 'heavyMaintenanceStarvation', state: observation.state});
+        payload.details.push('Heavy-maintenance starvation: the watchdog could not determine a verdict — starvation state is unknown, not clear.');
     } else {
-        const checkedAtMs = Date.parse(receipt.checkedAt);
-        const fresh       = Number.isFinite(checkedAtMs) && staleAfterMs > 0 && now - checkedAtMs <= staleAfterMs;
-
-        if (!fresh) {
-            observation.state = 'receipt-stale';
-        } else if (receipt.posture === 'degraded') {
-            observation.state       = 'consumed-degraded';
-            observation.breaches    = receipt.breaches ?? [];
-            observation.leaseHolder = receipt.leaseHolder ?? null;
-            // The holder's last-cycle yield facts, when the producer stamps them; `null` under an
-            // older producer, so a consumer never mistakes "not carried" for "not observed".
-            observation.holderYield = receipt.holderYield ?? null;
-
-            noteHealthAdvisory(payload, {
-                axis       : 'heavyMaintenanceStarvation',
-                state      : observation.state,
-                breaches   : observation.breaches,
-                leaseHolder: observation.leaseHolder
-            });
-            const holderYield = receipt.holderYield
-                ? `; holder's last cycle: yielded ${receipt.holderYield.leaseYielded ?? 'unknown'}, cause ${receipt.holderYield.observedYieldCause ?? 'none observed'}, at ${receipt.holderYield.cycleAt ?? 'unknown'}`
-                : '';
-
-            payload.details.push(`Heavy-maintenance starvation: ${(receipt.breaches ?? []).map(breach => `${breach.taskName} deferred since ${breach.deferredSince}`).join(', ') || 'degraded receipt'} (lease holder: ${receipt.leaseHolder ?? 'none'}${holderYield})`);
-        } else if (receipt.posture === 'unknown') {
-            // Inconclusive is its own answer. A fresh `unknown` means the watchdog READ the ledger
-            // and could not decide (unreadable entries, or a watchdog fault) — so it may not
-            // degrade, and it may equally not ride the all-clear line into a green report. Folding
-            // it into `consumed-clear` asserted exactly the claim it cannot support.
-            observation.state = 'consumed-unknown';
-            noteHealthAdvisory(payload, {axis: 'heavyMaintenanceStarvation', state: observation.state});
-            payload.details.push('Heavy-maintenance starvation: the watchdog could not determine a verdict — starvation state is unknown, not clear.');
-        } else {
-            observation.state = 'consumed-clear';
-        }
+        observation.state = 'consumed-clear';
     }
 
     payload.heavyMaintenanceStarvation = observation;
     return observation;
 }
+
+const UNHEALTHY_TRANSITION_LOG = ['warn', '⚠️  [HealthService] System became unhealthy. Tools may fail until dependencies are resolved.'],
+      STATUS_TRANSITION_LOGS   = {
+          'unhealthy->healthy' : ['info', '🎉 [HealthService] System recovered! Memory Core is now fully operational.'],
+          'unhealthy->degraded': ['info', '⚠️  [HealthService] System partially recovered. ChromaDB is running but some features unavailable.'],
+          'degraded->healthy'  : ['info', '✅ [HealthService] System fully recovered! All features now operational.'],
+          'healthy->unhealthy' : UNHEALTHY_TRANSITION_LOG,
+          'degraded->unhealthy': UNHEALTHY_TRANSITION_LOG
+      };
 
 class HealthService extends Base {
     static config = {
@@ -1568,33 +1341,20 @@ class HealthService extends Base {
      */
     async #checkDatabaseConnections(chromaProbeTimeoutMs) {
         try {
-            const engine  = aiConfig.engine;
-            const engines = { chroma: false };
+            const engine  = aiConfig.engine,
+                  engines = {chroma: false};
 
-            // 2. Vector Chroma DB (Hybrid & Standalone Chroma)
             if (engine === 'chroma' || engine === 'hybrid') {
-                await withTimeout(
-                    ChromaManager.ready(),
-                    chromaProbeTimeoutMs,
-                    'ChromaManager.ready health probe'
-                );
-                if (!ChromaManager.connected && !(await withTimeout(
-                    ChromaManager.connect(),
-                    chromaProbeTimeoutMs,
-                    'ChromaManager.connect health probe'
-                ))) {
-                    throw new Error("ChromaDB is not accessible");
+                await withTimeout(ChromaManager.ready(), chromaProbeTimeoutMs, 'ChromaManager.ready health probe');
+                if (!ChromaManager.connected && !(await withTimeout(ChromaManager.connect(), chromaProbeTimeoutMs, 'ChromaManager.connect health probe'))) {
+                    throw new Error('ChromaDB is not accessible');
                 }
                 engines.chroma = true;
             }
 
-            return { running: true, engines };
+            return {running: true, engines};
         } catch (e) {
-            return {
-                running: false,
-                error  : `Database engine not accessible: ${e.message}`,
-                engines: { chroma: false }
-            };
+            return {running: false, error: `Database engine not accessible: ${e.message}`, engines: {chroma: false}};
         }
     }
 
@@ -1609,51 +1369,27 @@ class HealthService extends Base {
      * @private
      */
     async #checkCollections(chromaProbeTimeoutMs) {
-        const result = {
-            memories         : null,
-            summaries        : null,
-            temporalSummaries: null
-        };
+        const result = {memories: null, summaries: null, temporalSummaries: null};
 
         try {
-            result.memories = await this.#checkCollectionCount({
-                collectionType : 'memory',
-                name           : aiConfig.collections.memory,
-                getCollection  : () => StorageRouter.getMemoryCollection(),
-                resolutionLabel: 'memory collection resolution health probe',
-                countLabel     : 'memory collection count health probe',
-                chromaProbeTimeoutMs
-            });
+            for (const [key, collectionType, label, name, getCollection] of [
+                ['memories',          'memory',          'memory',           aiConfig.collections.memory,          () => StorageRouter.getMemoryCollection()],
+                ['summaries',         'summary',         'summary',          aiConfig.collections.session,         () => StorageRouter.getSummaryCollection()],
+                ['temporalSummaries', 'temporalSummary', 'temporal-summary', aiConfig.collections.temporalSummary, () => StorageRouter.getTemporalSummaryCollection()]
+            ]) {
+                result[key] = await this.#checkCollectionCount({
+                    collectionType, name, getCollection, label, chromaProbeTimeoutMs
+                });
+            }
 
-            result.summaries = await this.#checkCollectionCount({
-                collectionType : 'summary',
-                name           : aiConfig.collections.session,
-                getCollection  : () => StorageRouter.getSummaryCollection(),
-                resolutionLabel: 'summary collection resolution health probe',
-                countLabel     : 'summary collection count health probe',
-                chromaProbeTimeoutMs
-            });
-
-            result.temporalSummaries = await this.#checkCollectionCount({
-                collectionType : 'temporalSummary',
-                name           : aiConfig.collections.temporalSummary,
-                getCollection  : () => StorageRouter.getTemporalSummaryCollection(),
-                resolutionLabel: 'temporal-summary collection resolution health probe',
-                countLabel     : 'temporal-summary collection count health probe',
-                chromaProbeTimeoutMs
-            });
-
-            const errors = [result.memories?.error, result.summaries?.error, result.temporalSummaries?.error].filter(Boolean);
+            const errors = Object.values(result).map(entry => entry?.error).filter(Boolean);
             if (errors.length) {
                 result.error = `Failed to access collections: ${errors.join('; ')}`;
             }
 
             return result;
         } catch (e) {
-            return {
-                ...result,
-                error: `Failed to access collections: ${e.message}`
-            };
+            return {...result, error: `Failed to access collections: ${e.message}`};
         }
     }
 
@@ -1664,94 +1400,40 @@ class HealthService extends Base {
      * stale-handle evidence: invalidate that collection cache and retry resolution once.
      *
      * @param {Object} options
-     * @param {'memory'|'summary'} options.collectionType
+     * @param {'memory'|'summary'|'temporalSummary'} options.collectionType
      * @param {String} options.name
      * @param {Function} options.getCollection
-     * @param {String} options.resolutionLabel
-     * @param {String} options.countLabel
+     * @param {String} options.label
      * @param {Number} options.chromaProbeTimeoutMs
      * @returns {Promise<Object>}
      * @private
      */
-    async #checkCollectionCount({
-        collectionType,
-        name,
-        getCollection,
-        resolutionLabel,
-        countLabel,
-        chromaProbeTimeoutMs
-    }) {
-        let collection = await withTimeout(
-            getCollection(),
-            chromaProbeTimeoutMs,
-            resolutionLabel
-        ).catch(error => ({
-            __resolutionError: error
-        }));
-
-        if (collection?.__resolutionError) {
-            return {
-                name,
-                exists: false,
-                count : 0,
-                error : collection.__resolutionError.message
-            }
-        }
-
-        if (!collection) {
-            return {
-                name,
-                exists: false,
-                count : 0
-            }
-        }
-
+    async #checkCollectionCount({collectionType, name, getCollection, label, chromaProbeTimeoutMs}) {
         for (let attempt = 0; attempt < 2; attempt++) {
+            let collection;
+
+            try {
+                collection = await withTimeout(getCollection(), chromaProbeTimeoutMs, `${label} collection resolution health probe`);
+            } catch (error) {
+                return {name, exists: false, count: 0, error: error.message};
+            }
+
+            if (!collection) {
+                return {name, exists: false, count: 0};
+            }
+
             try {
                 return {
                     name,
                     exists: true,
-                    count : await withTimeout(
-                        collection.count(),
-                        chromaProbeTimeoutMs,
-                        countLabel
-                    )
-                }
+                    count : await withTimeout(collection.count(), chromaProbeTimeoutMs, `${label} collection count health probe`)
+                };
             } catch (error) {
                 if (attempt > 0 || !ChromaManager.isCollectionNotFoundError(error)) {
-                    return {
-                        name,
-                        exists: true,
-                        count : 0,
-                        error : error.message
-                    }
+                    return {name, exists: true, count: 0, error: error.message};
                 }
 
                 ChromaManager.invalidateCollectionCache(collectionType);
-                collection = await withTimeout(
-                    getCollection(),
-                    chromaProbeTimeoutMs,
-                    resolutionLabel
-                ).catch(resolveError => ({
-                    __resolutionError: resolveError
-                }));
-
-                if (collection?.__resolutionError) {
-                    return {
-                        name,
-                        exists: false,
-                        count : 0,
-                        error : collection.__resolutionError.message
-                    }
-                }
-
-                if (!collection) {
-                    return {
-                        name,
-                        exists: false,
-                        count : 0
-                    }
-                }
             }
         }
     }
@@ -1771,31 +1453,24 @@ class HealthService extends Base {
      * @returns {Promise<Object|null>} Fresh request snapshot or `null` when a full healthcheck is required.
      * @private
      */
-    async #buildRequestFreshCachedHealth(cachedHealth, now, {
-        chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs
-    } = {}) {
-        if (!cachedHealth) {
-            return null;
-        }
+    async #buildRequestFreshCachedHealth(cachedHealth, now, {chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs} = {}) {
+        if (!cachedHealth) return null;
 
         let collectionsCheck;
-
         try {
             collectionsCheck = await this.#checkCollections(chromaProbeTimeoutMs);
-        } catch (e) {
+        } catch {
             return null;
         }
 
-        if (collectionsCheck?.error ||
-            !collectionsCheck?.memories?.exists ||
-            !collectionsCheck?.summaries?.exists) {
+        if (collectionsCheck?.error || !collectionsCheck?.memories?.exists || !collectionsCheck?.summaries?.exists) {
             return null;
         }
 
-        const database   = cachedHealth.database || {};
-        const connection = database.connection || {};
+        const database   = cachedHealth.database || {},
+              connection = database.connection || {};
 
-        const freshPayload = {
+        return this.#applyEmbeddingWriteCanary({
             ...cachedHealth,
             timestamp       : new Date(now).toISOString(),
             runtimeFreshness: await this.resolveRuntimeFreshness(),
@@ -1803,15 +1478,10 @@ class HealthService extends Base {
                 ...database,
                 connection: {
                     ...connection,
-                    collections: {
-                        memories : {...collectionsCheck.memories},
-                        summaries: {...collectionsCheck.summaries}
-                    }
+                    collections: {memories: {...collectionsCheck.memories}, summaries: {...collectionsCheck.summaries}}
                 }
             }
-        };
-
-        return this.#applyEmbeddingWriteCanary(freshPayload);
+        });
     }
 
     /**
@@ -1836,46 +1506,26 @@ class HealthService extends Base {
      */
     async #checkMigrationState() {
         try {
-            // Dynamic import to avoid circular dependency with GraphService (GraphService
-            // itself imports HealthService indirectly via other service chains).
-            const {default: GraphService} = await import('./GraphService.mjs');
-            const sqliteDb                = GraphService.db?.storage?.db;
+            // Dynamic import to avoid circular dependency with GraphService.
+            const {default: GraphService} = await import('./GraphService.mjs'),
+                  sqliteDb                = GraphService.db?.storage?.db;
 
             if (!sqliteDb) {
-                return {memory: 0, session: 0, total: 0, available: false};
+                return unavailableMigrationState();
             }
 
-            // COALESCE guard: treats both literal NULL and empty-string as "untagged".
-            // json_extract returns NULL for missing keys, which COALESCE('') normalizes,
-            // letting a single `= ''` comparison handle both shapes uniformly.
-            const memoryQuery = sqliteDb.prepare(`
+            // COALESCE treats both literal NULL and empty-string as untagged.
+            const countUntagged = sqliteDb.prepare(`
                 SELECT COUNT(*) AS c FROM Nodes
-                WHERE json_extract(data, '$.label') = 'MEMORY'
+                WHERE json_extract(data, '$.label') = ?
                   AND COALESCE(json_extract(data, '$.properties.userId'), '') = ''
-            `);
-            const sessionQuery = sqliteDb.prepare(`
-                SELECT COUNT(*) AS c FROM Nodes
-                WHERE json_extract(data, '$.label') = 'SESSION'
-                  AND COALESCE(json_extract(data, '$.properties.userId'), '') = ''
-            `);
+            `),
+                  memory  = countUntagged.get('MEMORY').c,
+                  session = countUntagged.get('SESSION').c;
 
-            const memory  = memoryQuery.get().c;
-            const session = sessionQuery.get().c;
-
-            return {
-                memory,
-                session,
-                total    : memory + session,
-                available: true
-            };
+            return {memory, session, total: memory + session, available: true};
         } catch (e) {
-            return {
-                memory   : 0,
-                session  : 0,
-                total    : 0,
-                available: false,
-                error    : e.message
-            };
+            return unavailableMigrationState(e);
         }
     }
 
@@ -1899,16 +1549,17 @@ class HealthService extends Base {
     async #checkChromaMigrationState() {
         try {
             if (!ChromaManager.connected) {
-                return {memory: 0, session: 0, total: 0, available: false};
+                return unavailableMigrationState();
             }
 
-            const memoryCollection  = await StorageRouter.getMemoryCollection();
-            const summaryCollection = await StorageRouter.getSummaryCollection();
-
-            const [memoryStats, sessionStats] = await Promise.all([
-                this.#scanChromaMetadata(memoryCollection),
-                this.#scanChromaMetadata(summaryCollection, {summaryCollection: true})
-            ]);
+            const [memoryCollection, summaryCollection] = await Promise.all([
+                      StorageRouter.getMemoryCollection(),
+                      StorageRouter.getSummaryCollection()
+                  ]),
+                  [memoryStats, sessionStats] = await Promise.all([
+                      this.#scanChromaMetadata(memoryCollection),
+                      this.#scanChromaMetadata(summaryCollection, {summaryCollection: true})
+                  ]);
 
             return {
                 memory   : memoryStats.migrationDebt,
@@ -1926,19 +1577,10 @@ class HealthService extends Base {
                         coreSwarmParticipantHidden: sessionStats.coreSwarmParticipantHidden
                     }
                 },
-                details: {
-                    memory : memoryStats,
-                    session: sessionStats
-                }
+                details: {memory: memoryStats, session: sessionStats}
             };
         } catch (e) {
-            return {
-                memory   : 0,
-                session  : 0,
-                total    : 0,
-                available: false,
-                error    : e.message
-            };
+            return unavailableMigrationState(e);
         }
     }
 
@@ -2024,10 +1666,6 @@ class HealthService extends Base {
 
 
 
-    #checkProviderPrerequisites() {
-        return buildProviderPrerequisiteBlock(aiConfig);
-    }
-
     /**
      * @summary Overlays current canary truth onto a health payload — EVERY return path, no exceptions.
      *
@@ -2046,52 +1684,33 @@ class HealthService extends Base {
      * @private
      */
     #applyEmbeddingWriteCanary(payload) {
-        const canary = this.#getEmbeddingWriteCanary();
+        const canary      = this.#getEmbeddingWriteCanary(),
+              hadCanary   = payload.details?.some(detail => detail.startsWith('Embedding write canary')),
+              baseDetails = () => (payload.details || []).filter(detail => !detail.startsWith('Embedding write canary'));
 
         if (canary.status === 'healthy') {
-            // A live healthy canary strips canary details projected onto an earlier copy of this
-            // payload (e.g. a pending note cached before the flight settled healthy) — on a COPY,
-            // never mutating the stored cache. Identity is preserved when there is nothing to strip.
-            // A slow-but-running loop is REPORTED without degrading. Degrading would flip exactly the
-            // deployments this distinguishes into unhealthy, and the container restarts that follow
-            // are the hazard the cadence leaf already warns about. Silence is not an option either:
-            // an unreported slow loop is how this was mistaken for a dead one.
-            if (canary.slow || payload.details?.some(detail => detail.startsWith('Embedding write canary'))) {
-                const details = (payload.details || [])
-                    .filter(detail => !detail.startsWith('Embedding write canary'));
-
-                if (canary.slow) {
-                    details.push(`Embedding write canary slow: ${canary.slow}`);
-                }
-
-                return {...payload, details};
-            }
-
-            return payload;
+            if (!canary.slow && !hadCanary) return payload;
+            const details = baseDetails();
+            if (canary.slow) details.push(`Embedding write canary slow: ${canary.slow}`);
+            return {...payload, details};
         }
 
-        let details = (payload.details || [])
-            .filter(detail => !detail.startsWith('Embedding write canary'));
-
-        let status = payload.status;
+        let details = baseDetails(),
+            status  = payload.status;
 
         if (canary.status === 'failed' || canary.status === 'terminal' || canary.status === 'stale') {
-            status = status === 'unhealthy' ? 'unhealthy' : 'degraded';
-
+            status  = status === 'unhealthy' ? 'unhealthy' : 'degraded';
             details = details.filter(detail => detail !== 'All features are operational');
-
-            if (canary.status === 'stale') {
-                details.push(`Embedding write canary ${canary.reason}`);
-            } else if (canary.stopReason) {
-                details.push(`Embedding write canary failed: ${canary.error} (${canary.stopReason})`);
-            } else if (canary.nextAttemptAt) {
-                details.push(`Embedding write canary failed: ${canary.error} — backing off ${canary.backoffMs}ms (streak ${canary.failureStreak})`);
-            } else {
-                details.push(`Embedding write canary failed: ${canary.error}`);
-            }
+            details.push(
+                canary.status === 'stale'
+                    ? `Embedding write canary ${canary.reason}`
+                    : canary.stopReason
+                        ? `Embedding write canary failed: ${canary.error} (${canary.stopReason})`
+                        : canary.nextAttemptAt
+                            ? `Embedding write canary failed: ${canary.error} — backing off ${canary.backoffMs}ms (streak ${canary.failureStreak})`
+                            : `Embedding write canary failed: ${canary.error}`
+            );
         } else {
-            // 'pending' / 'unavailable' / 'disabled': appended observability, never a degradation — the
-            // payload's existing details (including 'All features are operational') survive.
             details.push(`Embedding write canary ${canary.status}: ${canary.reason}`);
         }
 
@@ -2114,7 +1733,6 @@ class HealthService extends Base {
      */
     #getEmbeddingWriteCanary() {
         const producer = this.#embeddingWriteCanaryProducer;
-
         if (!producer) {
             return {
                 status: 'unavailable',
@@ -2123,10 +1741,7 @@ class HealthService extends Base {
         }
 
         const snapshot = producer.gate.snapshot();
-
         if (producer.disabled) {
-            // Intentional disablement is its own projection — never the old gate truth decaying
-            // into a stale/failure degradation.
             return {
                 status: 'disabled',
                 reason: 'producer intentionally disabled (cadence <= 0) — scheduling is off until a positive cadence re-arms it'
@@ -2138,25 +1753,6 @@ class HealthService extends Base {
                   age        = producer.clock() - snapshot.cached.checkedAt;
 
             if (age > staleAfter) {
-                // An ACTIVE flight is the loop running, so it cannot also be evidence the loop is
-                // gone — and this guard aged the cache without ever asking. A slow attempt therefore
-                // reported `loop not running` while it was demonstrably running: on a live plane,
-                // attempts of 662-1010s settled SUCCESSFULLY and were labelled dead throughout.
-                //
-                // That is worse than a mislabel. `loop not running` is the signal observers used to
-                // conclude the deployment was dead, so the instrument manufactured the diagnosis it
-                // was consulted for. The slow attempt is still reported — as slowness, which is what
-                // it is — and a loop with NOTHING in flight still reports stale, because a dead loop
-                // is a real condition and this must not become the way to hide it.
-                // BOUNDED by the flight's own age, not by its mere existence. A flight that never
-                // settles would otherwise suppress this guard forever — trading a false `stale` for a
-                // permanent false `healthy`, which is the worse direction: a probe reporting a dead
-                // provider as merely slow is unobservable, where the reverse at least gets
-                // investigated. The attempt's issued budget is the bound it agreed to; past that, its
-                // own deadline failed to fire, and that is a fault in its own right.
-                // Both sides come from the attempt's OWN record: the budget it was issued under and
-                // the start instant on the clock it was issued with. Reading `producer.timeoutMs`
-                // here would judge a live flight against whatever the last re-arm happened to set.
                 const attempt    = producer.activeAttempt,
                       inFlightMs = attempt ? Math.max(0, producer.clock() - attempt.startedAt) : null;
 
@@ -2186,9 +1782,6 @@ class HealthService extends Base {
         }
 
         if (snapshot.cached) {
-            // One failure predicate, mirrored from the gate: ANY non-healthy settled outcome —
-            // whatever status string the attempt body used — projects as a failure with its
-            // retry truth, so inward and outward metadata can never disagree.
             return {
                 status       : snapshot.terminal ? 'terminal' : 'failed',
                 error        : snapshot.cached.result?.error || 'unknown error',
@@ -2199,11 +1792,19 @@ class HealthService extends Base {
             };
         }
 
-        // 'pending' (no settled result yet — first flight in progress or never ticked)
-        return {
-            status: 'pending',
-            reason: snapshot.inFlight ? 'run in flight' : 'no result yet'
-        };
+        return {status: 'pending', reason: snapshot.inFlight ? 'run in flight' : 'no result yet'};
+    }
+
+    /**
+     * @summary Clears a scheduled canary timer handle using its paired `clearSchedule` callback.
+     * @param {Object|null} producer
+     * @private
+     */
+    #clearCanaryTimer(producer) {
+        if (producer?.timer !== null && producer?.timer !== undefined) {
+            producer.clearSchedule(producer.timer);
+            producer.timer = null;
+        }
     }
 
     /**
@@ -2264,49 +1865,26 @@ class HealthService extends Base {
         let producer = this.#embeddingWriteCanaryProducer;
 
         if (!(cadenceMs > 0)) {
-            // Disabled cadence: synchronously disarm AND fence an existing schedule (the epoch
-            // bump makes any queued callback inert), then report disabled. The projection is
-            // explicit: reads report `disabled` (non-degrading), never the old gate truth.
             if (producer) {
                 producer.disabled = true;
-                producer.epoch++;
-                producer.stopped = true;
-
-                if (producer.timer !== null && producer.timer !== undefined) {
-                    producer.clearSchedule(producer.timer);
-                    producer.timer = null;
-                }
+                this.stopEmbeddingWriteCanary();
             }
 
-            return null; // Contract Ledger fallback: a non-positive cadence disables the producer.
+            return null;
         }
 
         // Collaborators are PRESERVED from the previous arm when omitted and REPLACED when
-        // provided — the explicit preserve-vs-refresh re-arm contract. Config-resolved numerics
-        // always re-resolve (config may have changed while stopped); the gate's backoff windows
-        // bind at first gate creation.
+        // provided — the explicit preserve-vs-refresh re-arm contract.
         const schedule   = scheduler     ?? producer?.schedule      ?? ((fn, ms) => setInterval(fn, ms)),
               unschedule = clearSchedule ?? producer?.clearSchedule ?? (handle => clearInterval(handle));
 
-        if (producer?.timer !== null && producer?.timer !== undefined) {
-            // The clearer that PAIRED the old handle clears it — never a different arm's clearer,
-            // and every non-null handle is cleared (a scheduler may legitimately return 0).
-            producer.clearSchedule(producer.timer);
-            producer.timer = null;
-        }
+        this.#clearCanaryTimer(producer);
 
         if (!producer) {
             producer = this.#embeddingWriteCanaryProducer = {
                 epoch: 0,
                 gate : createBoundedRetryGate({
-                    // Delegated through the record so a re-arm can refresh the attempt body
-                    // without replacing the gate (single-flight continuity across restarts).
-                    // Wrapped so the attempt's ISSUED budget and start instant are captured at the
-                    // moment it is issued. `producer.timeoutMs` is mutable — every re-arm overwrites
-                    // it while this gate and any in-flight attempt are deliberately preserved — so
-                    // judging a live flight against the CURRENT config compares it to a deadline it
-                    // was never issued under. A 900s attempt re-armed to 30s would read STUCK at 31s;
-                    // a 30s attempt re-armed to 900s would read healthy past its missed deadline.
+                    // Capture each attempt's issued start instant and timeout budget so re-arms never re-judge a live flight.
                     run: async ctx => {
                         producer.activeAttempt = {startedAt: producer.clock(), timeoutMs: producer.timeoutMs};
 
@@ -2325,23 +1903,16 @@ class HealthService extends Base {
                 schedule,
                 clock        : clock ?? Date.now,
                 keyFor       : keyFor ?? (() => `${aiConfig.embeddingProvider}:${aiConfig.vectorDimension}`),
-                // The default attempt body reads the arm's timeoutMs AT CALL TIME, so a numeric
-                // re-resolve on re-arm flows through the preserved body without replacing it.
-                runCanary: runCanary ?? (() => buildEmbeddingWriteCanaryBlock({timeoutMs: producer.timeoutMs})),
-                stopped  : false,
-                timer    : null,
-                // The in-flight attempt's own basis: `{startedAt, timeoutMs}` as issued. Null between
-                // attempts. Never read from the mutable arm fields — see the `run` wrapper above.
+                runCanary    : runCanary ?? (() => buildEmbeddingWriteCanaryBlock({timeoutMs: producer.timeoutMs})),
+                stopped      : false,
+                timer        : null,
                 activeAttempt: null
             };
         } else {
             if (clock) {
-                // `startedAt` is an absolute instant, meaningful only in the clock that produced it.
-                // A re-arm carrying a fresh source must carry the in-flight attempt's ELAPSED time
-                // across, or the flight's age becomes a comparison between two unrelated timelines.
+                // Rebase any in-flight attempt onto the replacement clock so elapsed age stays continuous.
                 if (producer.activeAttempt) {
                     const elapsedMs = Math.max(0, producer.clock() - producer.activeAttempt.startedAt);
-
                     producer.activeAttempt.startedAt = clock() - elapsedMs;
                 }
 
@@ -2355,23 +1926,16 @@ class HealthService extends Base {
             producer.clearSchedule = unschedule;
         }
 
-        producer.cadenceMs    = cadenceMs;
-        producer.disabled     = false;
-        producer.healthyTtlMs = healthyTtlMs;
-        producer.stopped      = false;
-        producer.timeoutMs    = timeoutMs;
+        Object.assign(producer, {cadenceMs, disabled: false, healthyTtlMs, stopped: false, timeoutMs});
 
         const epoch = ++producer.epoch;
 
         producer.timer = producer.schedule(() => {
-            // Epoch fence: a callback queued before stop()/re-arm stays inert forever — it reads
-            // an epoch that has moved on, never a reset `stopped` flag.
             if (producer.epoch === epoch && !producer.stopped) {
                 producer.gate.tick({key: producer.keyFor()});
             }
         }, cadenceMs);
 
-        // First-truth-fast: one immediate demand; it joins an unresolved flight on re-arm.
         producer.gate.tick({key: producer.keyFor()});
 
         return producer;
@@ -2393,11 +1957,7 @@ class HealthService extends Base {
         if (producer) {
             producer.epoch++;
             producer.stopped = true;
-
-            if (producer.timer !== null && producer.timer !== undefined) {
-                producer.clearSchedule(producer.timer);
-                producer.timer = null;
-            }
+            this.#clearCanaryTimer(producer);
         }
     }
 
@@ -2459,24 +2019,16 @@ class HealthService extends Base {
      * @returns {Promise<object>} A comprehensive health status payload
      * @private
      */
-    async #performHealthCheck({
-        chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs
-    } = {}) {
+    async #performHealthCheck({chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs} = {}) {
         const payload = {
             status          : 'healthy',
-            // The serving verdict above and the maintenance posture below are two answers on purpose:
-            // `status` says whether the server serves, `posture` / `advisories` carry what the operator
-            // should look at while it does (see noteHealthAdvisory).
             posture         : 'clear',
             advisories      : [],
             timestamp       : new Date().toISOString(),
             runtimeFreshness: await this.resolveRuntimeFreshness(),
             database        : {
                 process   : ChromaLifecycleService.getDatabaseStatus(),
-                connection: {
-                    connected  : false,
-                    collections: null
-                }
+                connection: {connected: false, collections: null}
             },
             features : {
                 summarization: false,
@@ -2487,38 +2039,34 @@ class HealthService extends Base {
                 embedding: buildEmbeddingProviderBlock(aiConfig),
                 summary  : buildSummaryProviderBlock(aiConfig)
             },
-            startup : {
-                dependencies: this.getStartupDependencyState()
-            },
-            backup : await buildBackupStateBlock(aiConfig.backupPath, fsExtra, path),
-            details: [],
-            version: process.env.npm_package_version || '1.0.0',
-            // Which release line, not which commit — see the KB surface for the same pairing. Always
-            // emitted, `unknown` when no build wrote a revision, because an omitted field reads as
-            // current to a consumer computing deployment skew.
+            startup         : {dependencies: this.getStartupDependencyState()},
+            backup          : await buildBackupStateBlock(aiConfig.backupPath, fsExtra, path),
+            details         : [],
+            version         : process.env.npm_package_version || '1.0.0',
             deployedRevision: readDeployedRevision(),
             runtimeRevision : await this.resolveRuntimeRevisionSkew(),
             uptime          : process.uptime()
         };
 
+        const degrade = detail => {
+                  if (payload.status === 'healthy') payload.status = 'degraded';
+                  payload.details.push(detail);
+              },
+              failUnhealthy = detail => {
+                  payload.status = 'unhealthy';
+                  payload.details.push(detail);
+                  return this.#applyEmbeddingWriteCanary(payload);
+              };
+
         // Step 1: Check Database connectivity
         const connectionCheck = await this.#checkDatabaseConnections(chromaProbeTimeoutMs);
         payload.database.connection.connected = connectionCheck.running;
-        payload.database.connection.engines = connectionCheck.engines;
+        payload.database.connection.engines   = connectionCheck.engines;
 
         if (!connectionCheck.running) {
-            payload.status = 'unhealthy';
-            payload.details.push(connectionCheck.error);
-
-            // Gated on the connection OUTCOME, not on the caller. `healthcheck()` also serves the MCP
-            // `healthcheck` tool on every invocation, so an ungated probe would dial two sockets per
-            // call forever to answer a question only a failure asks — but an UNHEALTHY tool call does
-            // probe, deliberately, because that is exactly when the answer is wanted. Here the
-            // connection has already failed, so the ~2ms buys the one diagnostic that distinguishes
-            // "Chroma is down" from "Chroma is up on the family you did not dial".
+            // Probe loopback address families only after primary connection failure to diagnose bind-family mismatch without dialing healthy calls.
             payload.database.connection[LOOPBACK_PROBE_HEALTH_KEY] = await this.#observeLoopbackFamilies();
-
-            return this.#applyEmbeddingWriteCanary(payload);
+            return failUnhealthy(connectionCheck.error);
         }
 
         // Step 2: Check collections
@@ -2528,20 +2076,12 @@ class HealthService extends Base {
             summaries: collectionsCheck.summaries
         };
 
-        if (collectionsCheck.error) {
-            payload.status = 'unhealthy';
-            payload.details.push(collectionsCheck.error);
-            return this.#applyEmbeddingWriteCanary(payload);
+        if (collectionsCheck.error || !collectionsCheck.memories?.exists || !collectionsCheck.summaries?.exists) {
+            return failUnhealthy(collectionsCheck.error || 'One or more required collections are missing');
         }
 
-        if (!collectionsCheck.memories?.exists || !collectionsCheck.summaries?.exists) {
-            payload.status = 'unhealthy';
-            payload.details.push('One or more required collections are missing');
-            return this.#applyEmbeddingWriteCanary(payload);
-        }
-
-        // Step 3: Check configured provider prerequisites.
-        const providerPrerequisites = this.#checkProviderPrerequisites();
+        // Step 3: Check configured provider prerequisites, identity, and startup dependencies.
+        const providerPrerequisites = buildProviderPrerequisiteBlock(aiConfig);
         payload.features.summarization = providerPrerequisites.summary.ready;
 
         if (!providerPrerequisites.ready) {
@@ -2550,26 +2090,20 @@ class HealthService extends Base {
         }
 
         if (payload.identity.warning) {
-            if (payload.status === 'healthy') {
-                payload.status = 'degraded';
-            }
-            payload.details.push(`WARN: ${payload.identity.warning}`);
+            degrade(`WARN: ${payload.identity.warning}`);
         }
 
         for (const [name, dependency] of Object.entries(payload.startup.dependencies)) {
-            if (dependency.status === 'ready') continue;
-
-            if (payload.status === 'healthy') {
-                payload.status = 'degraded';
+            if (dependency.status !== 'ready') {
+                degrade(`Startup dependency '${name}' is ${dependency.status}: ${dependency.error || 'see startup.dependencies'}`);
             }
-            payload.details.push(`Startup dependency '${name}' is ${dependency.status}: ${dependency.error || 'see startup.dependencies'}`);
         }
 
-        // If we made it here with no errors, report success
         if (payload.status === 'healthy') {
-            // Unified topology: ChromaDB is orchestrator-owned; Memory Core is always an external client.
-            payload.details.push('Connected to the orchestrator-managed ChromaDB instance');
-            payload.details.push('All features are operational');
+            payload.details.push(
+                'Connected to the orchestrator-managed ChromaDB instance',
+                'All features are operational'
+            );
         }
 
         return this.#applyEmbeddingWriteCanary(payload);
@@ -2613,22 +2147,14 @@ class HealthService extends Base {
      * @param {Number} [options.chromaProbeTimeoutMs=aiConfig.healthcheck.chromaProbeTimeoutMs] Chroma probe timeout budget.
      * @returns {Promise<object>} A health status payload with session information
      */
-    async healthcheck({
-        freshObservability = true,
-        chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs
-    } = {}) {
+    async healthcheck({freshObservability = true, chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs} = {}) {
         try {
             const now = Date.now();
 
-            // Only use cache if the previous result was healthy
-            // Unhealthy/degraded results are never cached to allow immediate recovery
-            if (this.#cachedHealth &&
-                this.#cachedHealth.status === 'healthy' &&
-                this.#lastCheckTime) {
+            // Only healthy results are cached; unhealthy/degraded checks stay fresh for immediate recovery.
+            if (this.#cachedHealth?.status === 'healthy' && this.#lastCheckTime) {
                 const age = now - this.#lastCheckTime;
 
-                // If the cache is still fresh (< 5 minutes old), reuse it while keeping
-                // direct healthcheck observability request-fresh when requested.
                 if (age < this.#cacheDuration) {
                     logger.fileDebug(`[HealthService] Using cached health status (age: ${Math.round(age / 1000)}s)`);
 
@@ -2636,10 +2162,7 @@ class HealthService extends Base {
                         return this.#forCaller(this.#applyEmbeddingWriteCanary(this.#cachedHealth));
                     }
 
-                    const freshCachedHealth = await this.#buildRequestFreshCachedHealth(this.#cachedHealth, now, {
-                        chromaProbeTimeoutMs
-                    });
-
+                    const freshCachedHealth = await this.#buildRequestFreshCachedHealth(this.#cachedHealth, now, {chromaProbeTimeoutMs});
                     if (freshCachedHealth) {
                         return this.#forCaller(freshCachedHealth);
                     }
@@ -2648,41 +2171,23 @@ class HealthService extends Base {
                 }
             }
 
-            // Check for in-flight request (deduplication)
             if (this.#healthCheckPromise) {
                 logger.fileDebug('[HealthService] Joining in-flight health check...');
                 return this.#forCaller(await this.#healthCheckPromise);
             }
 
-            // Cache is stale, was unhealthy, or doesn't exist - perform a fresh check
             logger.fileDebug('[HealthService] Performing fresh health check');
 
-            // Create the promise and store it
-            this.#healthCheckPromise = this.#performHealthCheck({
-                chromaProbeTimeoutMs
-            }).finally(() => {
-                // Always clear the promise when done, success or fail
-                this.#healthCheckPromise = null;
-            });
+            this.#healthCheckPromise = this.#performHealthCheck({chromaProbeTimeoutMs})
+                .finally(() => { this.#healthCheckPromise = null; });
 
-            const health = await this.#healthCheckPromise;
+            const health     = await this.#healthCheckPromise,
+                  transition = this.#previousStatus && STATUS_TRANSITION_LOGS[`${this.#previousStatus}->${health.status}`];
 
-            // Detect and log meaningful state transitions
-            // This helps users understand when their fixes (like starting ChromaDB) succeed
-            if (this.#previousStatus && this.#previousStatus !== health.status) {
-                if (this.#previousStatus === 'unhealthy' && health.status === 'healthy') {
-                    logger.info('🎉 [HealthService] System recovered! Memory Core is now fully operational.');
-                } else if (this.#previousStatus === 'unhealthy' && health.status === 'degraded') {
-                    logger.info('⚠️  [HealthService] System partially recovered. ChromaDB is running but some features unavailable.');
-                } else if (this.#previousStatus === 'degraded' && health.status === 'healthy') {
-                    logger.info('✅ [HealthService] System fully recovered! All features now operational.');
-                } else if ((this.#previousStatus === 'healthy' || this.#previousStatus === 'degraded') && health.status === 'unhealthy') {
-                    logger.warn('⚠️  [HealthService] System became unhealthy. Tools may fail until dependencies are resolved.');
-                }
+            if (transition) {
+                logger[transition[0]](transition[1]);
             }
 
-            // Update the cache with this fresh result
-            // Note: Even unhealthy results are stored, but won't be returned from cache
             this.#cachedHealth   = health;
             this.#lastCheckTime  = now;
             this.#previousStatus = health.status;
