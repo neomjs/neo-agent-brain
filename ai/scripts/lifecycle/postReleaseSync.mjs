@@ -12,7 +12,17 @@
  * and prints this script as the next runbook step. The Engine checkout is a distinct target
  * authority and must be named — the Brain checkout/cwd is never treated as the release:
  *
+ *     # Direct host-loopback Chroma (non-Docker hosts where host Chroma is reachable):
  *     npm run ai:post-release-sync -- --target-repo-root /absolute/path/to/neo
+ *
+ *     # Canonical Docker Agent OS plane (host loopback Chroma unbound; automated container handoff):
+ *     npm run ai:post-release-sync -- --target-repo-root /absolute/path/to/neo --chroma-container neo-local-agent-os-orchestrator-1
+ *
+ *     # Two-step offline handoff (export inside orchestrator/kb-server, verify + zip + upload on host):
+ *     docker exec neo-local-agent-os-orchestrator-1 node /app/ai/scripts/maintenance/uploadKnowledgeBase.mjs --export-only --export-dir /tmp/kb-release-export --tag <version>
+ *     docker cp neo-local-agent-os-orchestrator-1:/tmp/kb-release-export /tmp/kb-release-export
+ *     docker exec neo-local-agent-os-orchestrator-1 rm -rf /tmp/kb-release-export
+ *     npm run ai:post-release-sync -- --target-repo-root /absolute/path/to/neo --from-export /tmp/kb-release-export
  *
  * It writes nothing into the Engine checkout. The Engine carries no content mirror: conversations
  * and release notes publish from `neomjs/github-content-sync`, and the release note stays where it
@@ -37,8 +47,9 @@ import {
     assertAdmissibleStartingState,
     assertOnDevBranch,
     buildReleaseChildEnvironment,
-    resolveReleaseVersion,
-    resolveTargetRepoRoot
+    buildUploadScriptArgs,
+    parsePostReleaseSyncArgs,
+    resolveReleaseVersion
 } from './postReleasePreflight.mjs';
 
 const
@@ -47,16 +58,17 @@ const
 
 /**
  * @summary Runs one Brain-owned Node entrypoint against the explicit target checkout.
- * @param {String} scriptPath Absolute Brain runtime script path.
- * @param {String} errorMessage Message printed when the command fails.
- * @param {String} cwd Explicit Engine target root.
- * @param {Object} [env=process.env] Explicit child process environment.
+ * @param {String}   scriptPath Absolute Brain runtime script path.
+ * @param {String}   errorMessage Message printed when the command fails.
+ * @param {String}   cwd Explicit Engine target root.
+ * @param {Object}   [env=process.env] Explicit child process environment.
+ * @param {String[]} [args=[]] Explicit argv tokens forwarded to the script.
  * @returns {void}
  */
-function runNodeScript(scriptPath, errorMessage, cwd, env = process.env) {
+function runNodeScript(scriptPath, errorMessage, cwd, env = process.env, args = []) {
     try {
-        console.log(`> ${process.execPath} ${scriptPath}`);
-        execFileSync(process.execPath, [scriptPath], {cwd, env, stdio: 'inherit'})
+        console.log(`> ${process.execPath} ${[scriptPath, ...args].join(' ')}`);
+        execFileSync(process.execPath, [scriptPath, ...args], {cwd, env, stdio: 'inherit'})
     } catch (error) {
         console.error(`\n❌ Error: ${errorMessage}`);
         console.error(error.message);
@@ -79,7 +91,7 @@ function runCommandWithOutput(command) {
 }
 
 async function main() {
-    const root = resolveTargetRepoRoot({
+    const {chromaContainer, fromExport, targetRepoRoot: root} = parsePostReleaseSyncArgs({
         argv           : process.argv.slice(2),
         readPackageJson: targetRoot => fs.readJsonSync(path.join(targetRoot, 'package.json')),
         runtimeRoot    : brainRoot
@@ -115,7 +127,8 @@ async function main() {
         path.join(brainRoot, 'ai/scripts/maintenance/uploadKnowledgeBase.mjs'),
         'Failed to upload knowledge base',
         root,
-        buildReleaseChildEnvironment({version})
+        buildReleaseChildEnvironment({version}),
+        buildUploadScriptArgs({chromaContainer, fromExport})
     );
 
     console.log('\n✨ Post-release lifecycle complete! ✨');

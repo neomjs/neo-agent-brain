@@ -40,5 +40,13 @@ test.describe('postReleaseSync — the Brain half of the release writes nothing 
 
         expect(preflightIdx).toBeGreaterThan(-1);
         expect(uploadIdx).toBeGreaterThan(preflightIdx)
+    });
+
+    test('containerized handoff flags forward through execFileSync argv arrays and are documented', () => {
+        expect(source).toContain('parsePostReleaseSyncArgs({');
+        expect(source).toContain('buildUploadScriptArgs({');
+        expect(source).toContain('execFileSync(process.execPath, [scriptPath, ...args]');
+        expect(source).toContain('--chroma-container');
+        expect(source).toContain('--from-export')
     })
 });

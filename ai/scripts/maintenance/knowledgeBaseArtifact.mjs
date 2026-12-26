@@ -1,4 +1,5 @@
 import fs   from 'fs-extra';
+import os   from 'os';
 import path from 'path';
 // `fs-extra`'s `open` resolves to a numeric descriptor; the positional per-row read needs a real
 // `FileHandle`, so the promises API is imported explicitly rather than assumed to be the same thing.
@@ -74,6 +75,51 @@ export const ARTIFACT_VECTORS_FILENAME = 'kb-vectors-fp16.bin';
  * @type {Number}
  */
 export const ARTIFACT_SCHEMA_VERSION = 2;
+
+/**
+ * Structured receipt filename written beside the staged artifact directory during containerized
+ * or offline export handoff. Never placed inside the zipped 3-file release artifact directory so
+ * the public release asset allowlist remains strictly 3 files.
+ * @type {String}
+ */
+export const EXPORT_RECEIPT_FILENAME = 'kb-export-receipt.json';
+
+/**
+ * Subdirectory inside an export handoff root that holds exclusively the 3 public release files
+ * (KB JSONL, metadata JSON, and packed fp16 sidecar).
+ * @type {String}
+ */
+export const EXPORT_ARTIFACT_SUBDIR = 'artifact';
+
+/**
+ * Schema version for the cross-boundary Knowledge Base export receipt.
+ * @type {Number}
+ */
+export const EXPORT_RECEIPT_VERSION = 1;
+
+/**
+ * Strict Docker container name / ID shape: starts with an alphanumeric character (preventing
+ * leading-dash option injection) and contains only `[A-Za-z0-9_.-]` up to 128 characters.
+ * @type {RegExp}
+ */
+export const CONTAINER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+
+/**
+ * @summary Validates a Docker container target name or ID before passing it to `docker` argv.
+ * @param {String} containerName Candidate container name or ID.
+ * @returns {String} The validated container name.
+ * @throws {Error} When absent, non-string, or containing disallowed characters / leading dashes.
+ */
+export function assertValidContainerName(containerName) {
+    if (typeof containerName !== 'string' || !CONTAINER_NAME_PATTERN.test(containerName)) {
+        throw new Error(
+            `Invalid Docker container target ${JSON.stringify(containerName)}: ` +
+            'expected a container name or ID matching /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.'
+        );
+    }
+
+    return containerName;
+}
 
 /**
  * Canonical wire byte order for the packed sidecar. `Float16Array` writes in the **agent's** native
@@ -646,4 +692,470 @@ export async function assertTenantScopedRows({artifactDir, tenantId, fsModule = 
         rows,
         pairs: [...counts].map(([repoSlug, count]) => ({tenantId, repoSlug, count})).sort((a, b) => String(a.repoSlug).localeCompare(String(b.repoSlug)))
     }
+}
+
+/**
+ * @summary Builds a structured cross-boundary export receipt attesting a complete, non-empty,
+ * default-tenant-only v2 Knowledge Base export.
+ *
+ * Refuses to emit a receipt for degraded, empty, or unscoped captures so an incomplete export
+ * cannot cross the container-to-host boundary dressed as valid.
+ *
+ * @param {Object} options
+ * @param {String} options.tagName           Target Engine release version/tag.
+ * @param {String} options.collection        Exported Chroma collection name.
+ * @param {String} options.embeddingProvider Embedding provider recorded in metadata.
+ * @param {Number} options.dimension         Vector dimension recorded in metadata.
+ * @param {Number} options.recordCount       Exact count of rows staged in the JSONL.
+ * @param {Number|null} [options.expectedCount] Pre-pass snapshot count from DatabaseService.
+ * @param {String|null} [options.collectionId=null] Exported Chroma collection UUID when observed.
+ * @param {String} options.vectorDigest      Order-binding digest over JSONL record ids.
+ * @param {String} options.byteOrder         Wire byte order for the packed fp16 sidecar.
+ * @param {{tenantId: String, pairs: Array<{tenantId: String, repoSlug: String|null, count: Number}>}} options.tenantScope
+ * @param {String} options.jsonlFilename     Basename of the single staged KB JSONL file.
+ * @param {String} [options.status='complete'] Completeness status from the export SDK.
+ * @param {String|null} [options.reason=null] Optional degradation reason (must be null when complete).
+ * @param {String} [options.createdAt]       ISO-8601 timestamp.
+ * @returns {Object} Validated structured export receipt.
+ */
+export function buildExportReceipt({
+    tagName,
+    collection,
+    embeddingProvider,
+    dimension,
+    recordCount,
+    expectedCount = recordCount,
+    collectionId  = null,
+    vectorDigest,
+    byteOrder,
+    tenantScope,
+    jsonlFilename,
+    status        = 'complete',
+    reason        = null,
+    createdAt     = new Date().toISOString()
+}) {
+    const receipt = {
+        receiptVersion   : EXPORT_RECEIPT_VERSION,
+        status,
+        reason,
+        nonEmpty         : Number.isInteger(recordCount) && recordCount > 0,
+        defaultTenantOnly: true,
+        collection,
+        tagName,
+        recordCount,
+        expectedCount,
+        collectionId,
+        embeddingProvider,
+        dimension,
+        vectorEncoding   : 'fp16',
+        vectorDigest,
+        byteOrder,
+        scope            : {
+            tenantId: tenantScope?.tenantId,
+            pairs   : Array.isArray(tenantScope?.pairs) ? tenantScope.pairs : []
+        },
+        files            : {
+            jsonl  : jsonlFilename,
+            meta   : ARTIFACT_META_FILENAME,
+            vectors: ARTIFACT_VECTORS_FILENAME
+        },
+        createdAt
+    };
+
+    return assertValidExportReceipt({
+        receipt,
+        expectedTag       : tagName,
+        expectedCollection: collection,
+        expectedTenantId  : tenantScope?.tenantId
+    });
+}
+
+/**
+ * @summary Validates a cross-boundary Knowledge Base export receipt against host expectations.
+ *
+ * Fails closed on degraded/incomplete status, empty captures, missing `defaultTenantOnly: true`,
+ * mismatched release tag/collection/tenant, or malformed file/vector geometry declarations.
+ *
+ * @param {Object} options
+ * @param {Object} options.receipt            Parsed receipt JSON object.
+ * @param {String} options.expectedTag        Host-resolved Engine release tag/version.
+ * @param {String} options.expectedCollection Host-configured KB collection name.
+ * @param {String} options.expectedTenantId   Host-configured default tenant id.
+ * @returns {Object} The validated receipt.
+ * @throws {Error} On any structural, completeness, scope, or version violation.
+ */
+export function assertValidExportReceipt({receipt, expectedTag, expectedCollection, expectedTenantId}) {
+    if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+        throw new Error('Export receipt violation: receipt must be a JSON object.');
+    }
+
+    if (receipt.receiptVersion !== EXPORT_RECEIPT_VERSION) {
+        throw new Error(
+            `Export receipt violation: unsupported receiptVersion ${JSON.stringify(receipt.receiptVersion)} ` +
+            `(expected ${EXPORT_RECEIPT_VERSION}).`
+        );
+    }
+
+    if (receipt.status !== 'complete') {
+        throw new Error(
+            `Export receipt violation: export status is ${JSON.stringify(receipt.status)} ` +
+            `(reason: ${JSON.stringify(receipt.reason ?? null)}); only 'complete' exports may ship.`
+        );
+    }
+
+    if (receipt.nonEmpty !== true) {
+        throw new Error('Export receipt violation: export is not attested as non-empty (`nonEmpty: true` required).');
+    }
+
+    if (receipt.defaultTenantOnly !== true) {
+        throw new Error('Export receipt violation: export must attest `defaultTenantOnly: true`.');
+    }
+
+    if (!Number.isInteger(receipt.recordCount) || receipt.recordCount <= 0) {
+        throw new Error(
+            `Export receipt violation: recordCount must be a positive integer, got ${JSON.stringify(receipt.recordCount)}.`
+        );
+    }
+
+    if (receipt.expectedCount !== undefined && receipt.expectedCount !== null &&
+        (!Number.isInteger(receipt.expectedCount) || receipt.expectedCount !== receipt.recordCount)) {
+        throw new Error(
+            `Export receipt violation: expectedCount (${JSON.stringify(receipt.expectedCount)}) ` +
+            `does not match recordCount (${receipt.recordCount}).`
+        );
+    }
+
+    if (typeof expectedTag !== 'string' || !expectedTag || receipt.tagName !== expectedTag) {
+        throw new Error(
+            `Export receipt violation: receipt tagName ${JSON.stringify(receipt.tagName)} ` +
+            `does not match target release tag ${JSON.stringify(expectedTag)}.`
+        );
+    }
+
+    if (typeof expectedCollection !== 'string' || !expectedCollection || receipt.collection !== expectedCollection) {
+        throw new Error(
+            `Export receipt violation: receipt collection ${JSON.stringify(receipt.collection)} ` +
+            `does not match expected collection ${JSON.stringify(expectedCollection)}.`
+        );
+    }
+
+    if (typeof expectedTenantId !== 'string' || !expectedTenantId) {
+        throw new Error('Export receipt violation: host default tenant id is required to verify scope.');
+    }
+
+    if (!receipt.scope || typeof receipt.scope !== 'object' || receipt.scope.tenantId !== expectedTenantId) {
+        throw new Error(
+            `Export receipt violation: receipt tenant scope ${JSON.stringify(receipt.scope?.tenantId)} ` +
+            `does not match host default tenant ${JSON.stringify(expectedTenantId)}.`
+        );
+    }
+
+    if (!Array.isArray(receipt.scope.pairs) || receipt.scope.pairs.length === 0) {
+        throw new Error('Export receipt violation: receipt scope.pairs must be a non-empty array.');
+    }
+
+    let pairRowTotal = 0;
+
+    for (const pair of receipt.scope.pairs) {
+        if (!pair || typeof pair !== 'object' || pair.tenantId !== expectedTenantId ||
+            !Number.isInteger(pair.count) || pair.count <= 0) {
+            throw new Error(`Export receipt violation: invalid scope pair ${JSON.stringify(pair)}.`);
+        }
+        pairRowTotal += pair.count;
+    }
+
+    if (pairRowTotal !== receipt.recordCount) {
+        throw new Error(
+            `Export receipt violation: scope.pairs row total (${pairRowTotal}) ` +
+            `does not match recordCount (${receipt.recordCount}).`
+        );
+    }
+
+    if (typeof receipt.embeddingProvider !== 'string' || !receipt.embeddingProvider.trim()) {
+        throw new Error('Export receipt violation: embeddingProvider must be a non-empty string.');
+    }
+
+    if (!Number.isInteger(receipt.dimension) || receipt.dimension <= 0) {
+        throw new Error(`Export receipt violation: dimension must be a positive integer, got ${JSON.stringify(receipt.dimension)}.`);
+    }
+
+    if (receipt.vectorEncoding !== 'fp16') {
+        throw new Error(`Export receipt violation: vectorEncoding must be 'fp16', got ${JSON.stringify(receipt.vectorEncoding)}.`);
+    }
+
+    if (typeof receipt.vectorDigest !== 'string' || !receipt.vectorDigest.trim()) {
+        throw new Error('Export receipt violation: vectorDigest is required.');
+    }
+
+    if (receipt.byteOrder !== ARTIFACT_VECTOR_BYTE_ORDER) {
+        throw new Error(
+            `Export receipt violation: byteOrder ${JSON.stringify(receipt.byteOrder)} ` +
+            `does not match '${ARTIFACT_VECTOR_BYTE_ORDER}'.`
+        );
+    }
+
+    const files = receipt.files;
+
+    if (!files || typeof files !== 'object') {
+        throw new Error('Export receipt violation: files manifest is required.');
+    }
+
+    if (typeof files.jsonl !== 'string' ||
+        files.jsonl !== path.basename(files.jsonl) ||
+        files.jsonl.includes('/') ||
+        files.jsonl.includes('\\') ||
+        !files.jsonl.startsWith(KB_BACKUP_FILE_PREFIX) ||
+        !files.jsonl.endsWith('.jsonl')) {
+        throw new Error(`Export receipt violation: invalid jsonl filename ${JSON.stringify(files.jsonl)}.`);
+    }
+
+    if (files.meta !== ARTIFACT_META_FILENAME) {
+        throw new Error(`Export receipt violation: meta filename must be '${ARTIFACT_META_FILENAME}', got ${JSON.stringify(files.meta)}.`);
+    }
+
+    if (files.vectors !== ARTIFACT_VECTORS_FILENAME) {
+        throw new Error(`Export receipt violation: vectors filename must be '${ARTIFACT_VECTORS_FILENAME}', got ${JSON.stringify(files.vectors)}.`);
+    }
+
+    return receipt;
+}
+
+/**
+ * @summary Compares two sorted tenant-scope pair lists for exact repository-slug and count equality.
+ * @param {Array<{tenantId: String, repoSlug: String|null, count: Number}>} actual
+ * @param {Array<{tenantId: String, repoSlug: String|null, count: Number}>} expected
+ * @returns {Boolean}
+ * @private
+ */
+function scopePairsEqual(actual, expected) {
+    if (actual.length !== expected.length) {
+        return false;
+    }
+
+    const normalize = list => [...list].sort((a, b) => String(a.repoSlug).localeCompare(String(b.repoSlug))),
+          left      = normalize(actual),
+          right     = normalize(expected);
+
+    return left.every((pair, index) =>
+        pair.tenantId === right[index].tenantId &&
+        pair.repoSlug === right[index].repoSlug &&
+        pair.count === right[index].count
+    );
+}
+
+/**
+ * @summary Host-side defense-in-depth verification of a containerized or offline export handoff
+ * before flat zipping and GitHub Release upload.
+ *
+ * Enforces five independent guarantees without mutating the 3 release files:
+ * 1. **Envelope & receipt integrity:** `exportDir` contains ONLY `artifact/` and
+ *    `kb-export-receipt.json` (no stray files, SQLite payloads, Memory Core exports, or symlinks),
+ *    and the receipt passes {@link assertValidExportReceipt}.
+ * 2. **Exact 3-file collection scope:** `artifact/` passes {@link assertCollectionScopedArtifact}
+ *    and {@link resolveSingleArtifactJsonl}, holding exclusively the receipt's single KB JSONL,
+ *    `kb-artifact-meta.json`, and `kb-vectors-fp16.bin` as regular files.
+ * 3. **Metadata parity:** `kb-artifact-meta.json` matches the receipt and host release coordinates.
+ * 4. **Independent tenant & row-count check:** {@link assertTenantScopedRows} re-scans every JSONL
+ *    row against the host's independently configured `expectedTenantId` and proves exact row-count
+ *    and per-slug census parity with the export receipt.
+ * 5. **Non-mutating scratch rehydration:** copies the 3 files into an isolated scratch directory
+ *    and runs {@link rehydrateArtifactFromV2} there to prove vector sidecar geometry, order digest,
+ *    and decode integrity while leaving the original 3 files untouched for zipping.
+ *
+ * @param {Object} options
+ * @param {String} options.exportDir          Handoff root containing `artifact/` and `kb-export-receipt.json`.
+ * @param {String} options.expectedTag        Host-resolved Engine release tag/version.
+ * @param {String} options.expectedCollection Host-configured KB collection name.
+ * @param {String} options.expectedTenantId   Host-configured default tenant id.
+ * @param {String} [options.scratchParentDir=os.tmpdir()] Parent directory for the temporary scratch verification copy.
+ * @param {Object} [options.fsModule=fs]      Filesystem seam (tests).
+ * @returns {Promise<{artifactDir: String, jsonlPath: String, metaPath: String, vectorsPath: String, meta: Object, receipt: Object, tenantScope: Object}>}
+ */
+export async function verifyStagedExportHandoff({
+    exportDir,
+    expectedTag,
+    expectedCollection,
+    expectedTenantId,
+    scratchParentDir = os.tmpdir(),
+    fsModule         = fs
+}) {
+    if (typeof exportDir !== 'string' || !exportDir.trim()) {
+        throw new Error('Export handoff violation: exportDir must be a non-empty path.');
+    }
+
+    const resolvedExportDir = path.resolve(exportDir);
+
+    if (!await fsModule.pathExists(resolvedExportDir)) {
+        throw new Error(`Export handoff directory not found: ${resolvedExportDir}`);
+    }
+
+    const rootStat = await fsModule.lstat(resolvedExportDir);
+
+    if (!rootStat.isDirectory()) {
+        throw new Error(`Export handoff violation: '${resolvedExportDir}' must be a regular directory (symlinks are refused).`);
+    }
+
+    const topEntries = await fsModule.readdir(resolvedExportDir),
+          allowedTop = new Set([EXPORT_ARTIFACT_SUBDIR, EXPORT_RECEIPT_FILENAME]),
+          unexpected = topEntries.filter(entry => !allowedTop.has(entry));
+
+    if (unexpected.length > 0) {
+        throw new Error(
+            `Export handoff violation: unexpected entr(ies) in ${resolvedExportDir}: ${unexpected.join(', ')}. ` +
+            `Permitted: '${EXPORT_ARTIFACT_SUBDIR}/' and '${EXPORT_RECEIPT_FILENAME}'.`
+        );
+    }
+
+    const artifactDir = path.join(resolvedExportDir, EXPORT_ARTIFACT_SUBDIR),
+          receiptPath = path.join(resolvedExportDir, EXPORT_RECEIPT_FILENAME);
+
+    if (!await fsModule.pathExists(receiptPath)) {
+        throw new Error(
+            `Export handoff violation: missing '${EXPORT_RECEIPT_FILENAME}' in ${resolvedExportDir}. ` +
+            'Stage exports with `--export-only` so a complete structured export receipt accompanies the artifact.'
+        );
+    }
+
+    if (!await fsModule.pathExists(artifactDir)) {
+        throw new Error(
+            `Export handoff violation: missing '${EXPORT_ARTIFACT_SUBDIR}/' directory in ${resolvedExportDir}.`
+        );
+    }
+
+    const receiptStat  = await fsModule.lstat(receiptPath),
+          artifactStat = await fsModule.lstat(artifactDir);
+
+    if (!receiptStat.isFile()) {
+        throw new Error(`Export handoff violation: '${EXPORT_RECEIPT_FILENAME}' must be a regular file.`);
+    }
+
+    if (!artifactStat.isDirectory()) {
+        throw new Error(`Export handoff violation: '${EXPORT_ARTIFACT_SUBDIR}' must be a regular directory.`);
+    }
+
+    let rawReceipt;
+
+    try {
+        rawReceipt = JSON.parse(await fsModule.readFile(receiptPath, 'utf8'));
+    } catch (error) {
+        throw new Error(`Export receipt violation: cannot parse '${receiptPath}': ${error.message}`);
+    }
+
+    const receipt = assertValidExportReceipt({
+        receipt           : rawReceipt,
+        expectedTag,
+        expectedCollection,
+        expectedTenantId
+    });
+
+    // Collection-scope check first so SQLite / Memory Core leaks surface with their specific diagnostic.
+    const {entries}   = await assertCollectionScopedArtifact({artifactDir, fsModule}),
+          jsonlPath   = await resolveSingleArtifactJsonl({artifactDir, fsModule}),
+          metaPath    = path.join(artifactDir, ARTIFACT_META_FILENAME),
+          vectorsPath = path.join(artifactDir, ARTIFACT_VECTORS_FILENAME);
+
+    if (entries.length !== 3 ||
+        path.basename(jsonlPath) !== receipt.files.jsonl ||
+        !entries.includes(ARTIFACT_META_FILENAME) ||
+        !entries.includes(ARTIFACT_VECTORS_FILENAME)) {
+        throw new Error(
+            `Export handoff violation: '${artifactDir}' must contain exactly 3 files ` +
+            `('${receipt.files.jsonl}', '${ARTIFACT_META_FILENAME}', '${ARTIFACT_VECTORS_FILENAME}'); ` +
+            `found [${entries.sort().join(', ')}].`
+        );
+    }
+
+    for (const entry of entries) {
+        const entryStat = await fsModule.lstat(path.join(artifactDir, entry));
+
+        if (!entryStat.isFile()) {
+            throw new Error(`Export handoff violation: artifact member '${entry}' must be a regular file.`);
+        }
+    }
+
+    let meta;
+
+    try {
+        meta = JSON.parse(await fsModule.readFile(metaPath, 'utf8'));
+    } catch (error) {
+        throw new Error(`Export handoff violation: cannot parse '${ARTIFACT_META_FILENAME}': ${error.message}`);
+    }
+
+    if (meta.artifactVersion !== ARTIFACT_SCHEMA_VERSION) {
+        throw new Error(
+            `Export handoff violation: metadata artifactVersion ${JSON.stringify(meta.artifactVersion)} ` +
+            `does not match ${ARTIFACT_SCHEMA_VERSION}.`
+        );
+    }
+
+    if (meta.collection !== expectedCollection ||
+        meta.neoVersion !== expectedTag ||
+        meta.recordCount !== receipt.recordCount ||
+        meta.dimension !== receipt.dimension ||
+        meta.embeddingProvider !== receipt.embeddingProvider ||
+        meta.vectorEncoding !== 'fp16' ||
+        meta.vectorDigest !== receipt.vectorDigest ||
+        meta.byteOrder !== receipt.byteOrder ||
+        meta.tenantScope?.tenantId !== expectedTenantId) {
+        throw new Error(
+            `Export handoff violation: '${ARTIFACT_META_FILENAME}' disagrees with '${EXPORT_RECEIPT_FILENAME}' ` +
+            'or host release coordinates.'
+        );
+    }
+
+    // Re-verify every row against the host's independently resolved default tenant.
+    const tenantScope = await assertTenantScopedRows({
+        artifactDir,
+        tenantId: expectedTenantId,
+        fsModule
+    });
+
+    if (tenantScope.rows !== receipt.recordCount) {
+        throw new Error(
+            `Export handoff violation: staged JSONL holds ${tenantScope.rows} row(s), ` +
+            `but export receipt attests ${receipt.recordCount}.`
+        );
+    }
+
+    if (!scopePairsEqual(tenantScope.pairs, receipt.scope.pairs)) {
+        throw new Error(
+            'Export handoff violation: staged JSONL tenant/repository census does not match the export receipt scope.'
+        );
+    }
+
+    // Rehydrate a scratch copy to prove vector sidecar length, order digest, and fp16 decode
+    // integrity without mutating the original 3 files that will be packaged into the zip.
+    const scratchDir = path.join(
+        scratchParentDir,
+        `neo-kb-verify-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    );
+
+    await fsModule.ensureDir(scratchDir);
+
+    try {
+        await fsModule.copyFile(jsonlPath, path.join(scratchDir, receipt.files.jsonl));
+        await fsModule.copyFile(metaPath, path.join(scratchDir, ARTIFACT_META_FILENAME));
+        await fsModule.copyFile(vectorsPath, path.join(scratchDir, ARTIFACT_VECTORS_FILENAME));
+
+        const rehydrated = await rehydrateArtifactFromV2({artifactDir: scratchDir, fsModule});
+
+        if (!rehydrated.rehydrated || rehydrated.recordCount !== receipt.recordCount) {
+            throw new Error(
+                `Export handoff violation: scratch rehydration verified ${rehydrated.recordCount} record(s) ` +
+                `(rehydrated=${rehydrated.rehydrated}), expected ${receipt.recordCount}.`
+            );
+        }
+    } finally {
+        await fsModule.remove(scratchDir);
+    }
+
+    return {
+        artifactDir,
+        jsonlPath,
+        metaPath,
+        vectorsPath,
+        meta,
+        receipt,
+        tenantScope
+    };
 }
