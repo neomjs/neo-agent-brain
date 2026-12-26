@@ -26,22 +26,24 @@ import {
     readScreenLocked as readHostScreenLocked
 } from './localWakeAdapters.mjs';
 import {
-    ROTATION_ACTIVATION_LOST,
     ROTATION_APP_CLOSED,
     ROTATION_APP_RETRY_MS,
+    ROTATION_ATTEMPT_TIMED_OUT,
     ROTATION_EXPIRED,
-    ROTATION_FRONT_LOST,
-    ROTATION_MAX_ACTIVATION_LOSSES,
     ROTATION_MAX_AGE_MS,
-    ROTATION_MAX_SYSTEM_EVENTS_DEFERS,
     ROTATION_RETRY_MS,
     ROTATION_SCREEN_LOCKED,
-    ROTATION_SUPERSEDED,
+    ROTATION_TIMEOUT_CONFIRMED_DELIVERED,
     SESSION_ROTATE_EVENT_TYPE,
     SYSTEM_EVENTS_RECYCLED,
-    SYSTEM_EVENTS_UNAVAILABLE,
     WAKE_DIGEST_EVENT_TYPE,
+    evaluateGuiRotationDispatch,
+    evaluateRotationAttemptTimeout,
+    evaluateRotationDeferredOutcome,
+    evaluateRotationGuard,
+    extractHolderSessionId,
     hasReceiptIdentity,
+    isNewSeatSession,
     isRotationExpired,
     isSessionRotation,
     routeAdmits,
@@ -451,7 +453,8 @@ export function createWakeReceiver({
         return next
     };
 
-    const inFlight = new Set();
+    const inFlight      = new Set(),
+          lateRotations = new Map();
 
     // A deferred rotation is asked again within about a second rather than at the next periodic
     // re-drain, so the pause it waits for is the first one, not the first one a minute later. One timer
@@ -667,17 +670,23 @@ export function createWakeReceiver({
                         continue;
                     }
                 }
-                // A GUI rotation waiting on a locked screen or a closed app stays parked while that holds; a native
-                // primary-session rotation uses loopback RPC and needs neither focus nor an unlocked screen.
-                const osascriptRotation = isRot && !newNative;
-                if (osascriptRotation && record.deferReason === ROTATION_SCREEN_LOCKED &&
+                // A GUI rotation waiting on an unsettled timed-out attempt, a locked screen, or a closed app stays
+                // parked while that holds; a native primary-session rotation uses loopback RPC and needs none of them.
+                const osascriptRotation     = isRot && !newNative,
+                      lateEntry             = osascriptRotation ? lateRotations.get(record.recordKey) : undefined,
+                      parkedHolderUnchanged = !(record.attemptTimeoutCount > 0) || readSeatHolder(record.envelope.agentIdentity) === record.seatHolder;
+                if (osascriptRotation && lateEntry?.pending && !isRotationExpired(record, clock()) &&
+                    !isNewSeatSession(record.seatHolder, readSeatHolder(record.envelope.agentIdentity))) {
+                    scheduleRotationRetry(appRetryMs);
+                    continue;
+                }
+                if (osascriptRotation && parkedHolderUnchanged && record.deferReason === ROTATION_SCREEN_LOCKED &&
                     !isRotationExpired(record, clock()) && readScreenLocked() === true) {
                     scheduleRotationRetry();
                     continue;
                 }
-                // Any other reason not to find the app goes on to the adapter, which names it on the record.
-                if (osascriptRotation && record.deferReason === ROTATION_APP_CLOSED && !isRotationExpired(record, clock()) &&
-                    await track('drain', findSeatApp(record)).catch(() => undefined) === null) {
+                if (osascriptRotation && parkedHolderUnchanged && record.deferReason === ROTATION_APP_CLOSED &&
+                    !isRotationExpired(record, clock()) && await track('drain', findSeatApp(record)).catch(() => undefined) === null) {
                     scheduleRotationRetry(appRetryMs);
                     continue;
                 }
@@ -689,12 +698,9 @@ export function createWakeReceiver({
                 });
                 if (!dispatching) continue;
 
-                // Read once per pass for GUI rotations; native rotations never activate a window.
-                const screenLocked = osascriptRotation ? readScreenLocked() : null;
-
-                // A rotation past its deadline is never opened (`rotationDeadline`), except when durable
-                // attempt evidence proves creation was already dispatched for this exact record.
-                if (isRot && isRotationExpired(dispatching, clock()) && !(newNative && await track('drain', hasPrimaryRotationCreatedAttempt(dispatching, state.stateDir)).catch(() => false))) {
+                // Native rotations past their deadline never open unless durable creation evidence exists.
+                if (isRot && newNative && isRotationExpired(dispatching, clock()) &&
+                    !await track('drain', hasPrimaryRotationCreatedAttempt(dispatching, state.stateDir)).catch(() => false)) {
                     await watched.transition(record.recordKey, 'dispatching', 'failed', {
                         outcomeReason     : ROTATION_EXPIRED,
                         dispatchFinishedAt: new Date(clock()).toISOString()
@@ -706,53 +712,32 @@ export function createWakeReceiver({
                     continue;
                 }
 
-                // The holder fence: a GUI rotation records which Claude listener session holds the seat.
                 let rotationGuard, rotationHolder;
 
                 if (osascriptRotation) {
                     const identity = dispatching.envelope.agentIdentity,
-                          holder   = readSeatHolder(identity),
-                          baseline = dispatching.seatHolder === undefined ? holder : dispatching.seatHolder;
+                          pre      = evaluateGuiRotationDispatch({
+                              record      : dispatching,
+                              holder      : readSeatHolder(identity),
+                              now         : clock(),
+                              screenLocked: readScreenLocked(),
+                              latePending : Boolean(lateEntry?.pending),
+                              lateOutcome : lateEntry?.pending === false ? lateEntry.result : null
+                          });
 
-                    if (holder !== baseline) {
-                        await watched.transition(record.recordKey, 'dispatching', 'failed', {
-                            outcomeReason     : ROTATION_SUPERSEDED,
-                            dispatchFinishedAt: new Date(clock()).toISOString()
-                        });
-                        logger.error?.(
-                            `[Wake Receiver] rotation SUPERSEDED ${record.subscriptionId}: another session holds ` +
-                            `${identity} since the first attempt; failed without a keystroke`
-                        );
+                    if (lateEntry && (!lateEntry.pending || pre.action !== 'defer')) lateRotations.delete(record.recordKey);
+                    if (pre.action !== 'dispatch') {
+                        await watched.transition(record.recordKey, 'dispatching', pre.state, pre.patch);
+                        if (pre.logLevel) logger[pre.logLevel]?.(pre.log);
+                        if (pre.action === 'defer') scheduleRotationRetry(pre.retryKind === 'app' ? appRetryMs : rotationRetryMs);
                         continue;
                     }
 
-                    dispatching.seatHolder = baseline ?? null;
-                    rotationGuard          = () => readSeatHolder(identity) !== (baseline ?? null) ? ROTATION_SUPERSEDED : null;
-                    // The script re-checks the same fact before Cmd+N: the baseline's session, or the record's
-                    // absence when the first attempt found none.
+                    dispatching.seatHolder = pre.seatHolder;
+                    rotationGuard          = () => evaluateRotationGuard({baseline: pre.seatHolder, holder: readSeatHolder(identity), postTimeout: pre.postTimeout});
                     rotationHolder         = listenerStateDir
-                        ? {path: path.join(listenerStateDir, `${identity.replace(/^@/, '')}.json`), sessionId: typeof baseline === 'string' ? baseline.split('#')[0] : null}
+                        ? {path: path.join(listenerStateDir, `${identity.replace(/^@/, '')}.json`), sessionId: extractHolderSessionId(pre.seatHolder)}
                         : null;
-                }
-
-                // A locked screen keeps the front from every window, so the rotation waits for the unlock with
-                // its holder's baseline kept, and is asked again within about a second.
-                if (screenLocked === true) {
-                    const holdUntil = dispatching.envelope.payload?.holdUntil;
-
-                    await watched.transition(record.recordKey, 'dispatching', 'pending', {
-                        deferredAt : new Date(clock()).toISOString(),
-                        deferReason: ROTATION_SCREEN_LOCKED,
-                        seatHolder : dispatching.seatHolder
-                    });
-                    if (dispatching.deferReason !== ROTATION_SCREEN_LOCKED) {
-                        logger.warn?.(
-                            `[Wake Receiver] rotation WAITING ${record.subscriptionId}: the screen is locked; it ` +
-                            `types after the unlock${holdUntil ? `, never past ${holdUntil}` : `, inside ${ROTATION_MAX_AGE_MS} ms of its accept`}`
-                        );
-                    }
-                    scheduleRotationRetry();
-                    continue;
                 }
 
                 // The context gate: after the non-idempotency marker, before the adapter runs.
@@ -933,24 +918,42 @@ export function createWakeReceiver({
                         outcome       = 'failed';
                     }
 
-                    // The dialog gate: an adapter that read a pending interactive prompt on
-                    // the target seat DEFERS instead of typing the wake into the operator's dialog.
-                    // Same park-and-reschedule contract as the context gate above, but bounded —
-                    // a dialog is a transient state, so the wake retries on subsequent drains until
-                    // either the seat returns to composer state (deliver, envelope identity intact)
-                    // or the bound exhausts into an OBSERVABLE failure. A defer that can park
-                    // forever is the silent non-delivery failure mode wearing a polite name.
-                    // A rotation's bound is its deadline instead (checked at the top of each pass): it
-                    // defers for a closed app, a person at the keyboard, a dialog or a lost activation, and is
-                    // asked again within seconds until it types, expires, or loses the front too often.
-                    if (outcome === 'deferred') {
-                        const deferCount                   = (dispatching.deferCount || 0) + 1,
-                              rotation                     = isSessionRotation(dispatching.envelope),
-                              retryMs                      = outcomeReason === ROTATION_APP_CLOSED ? appRetryMs : rotationRetryMs,
-                              frontLost                    = (dispatching.frontLostCount || 0) + (outcomeReason === ROTATION_ACTIVATION_LOST ? 1 : 0),
-                              systemEventsUnavailableCount = (dispatching.systemEventsUnavailableCount || 0) + (outcomeReason === SYSTEM_EVENTS_UNAVAILABLE ? 1 : 0);
+                    if (osascriptRotation && (dispatching.attemptTimeoutCount || 0) > 0 && outcome !== 'delivered' &&
+                        isNewSeatSession(dispatching.seatHolder, readSeatHolder(dispatching.envelope.agentIdentity))) {
+                        outcome       = 'delivered';
+                        outcomeReason = ROTATION_TIMEOUT_CONFIRMED_DELIVERED;
+                    }
 
-                        if (!rotation && deferCount > DIALOG_DEFER_BOUND) {
+                    if (osascriptRotation && outcome === 'unknown') {
+                        const decision = evaluateRotationAttemptTimeout({
+                            baseline      : dispatching.seatHolder,
+                            holder        : readSeatHolder(dispatching.envelope.agentIdentity),
+                            expired       : isRotationExpired(dispatching, clock()),
+                            timeoutRetries: dispatching.attemptTimeoutCount || 0
+                        });
+                        outcome       = decision.action === 'defer' ? 'deferred' : decision.action;
+                        outcomeReason = decision.outcomeReason;
+                    }
+
+                    if (outcome === 'deferred' && osascriptRotation) {
+                        const deferred = evaluateRotationDeferredOutcome({
+                            record: dispatching, outcomeReason, now: clock(), rotationRetryMs, appRetryMs
+                        });
+                        await watched.transition(record.recordKey, 'dispatching', deferred.state, {...deferred.patch, ...pendingGatePatch});
+                        if (deferred.state === 'pending' && outcomeReason === ROTATION_ATTEMPT_TIMED_OUT && typeof result?.late?.then === 'function') {
+                            const entry = {pending: true, result: null};
+                            lateRotations.set(record.recordKey, entry);
+                            result.late.then(lateResult => { if (lateRotations.get(record.recordKey) === entry) Object.assign(entry, {pending: false, result: lateResult ?? null}) });
+                        }
+                        logger[deferred.logLevel]?.(deferred.log);
+                        if (deferred.retryMs != null) scheduleRotationRetry(deferred.retryMs);
+                        continue;
+                    }
+
+                    if (outcome === 'deferred') {
+                        const deferCount = (dispatching.deferCount || 0) + 1;
+
+                        if (deferCount > DIALOG_DEFER_BOUND) {
                             await watched.transition(record.recordKey, 'dispatching', 'failed', {
                                 outcomeReason     : `dialog-defer-bound-exhausted:${outcomeReason || 'unknown'}`,
                                 deferCount,
@@ -964,62 +967,21 @@ export function createWakeReceiver({
                             continue;
                         }
 
-                        // Each lost activation took the front from whatever a person had open, so a window that
-                        // cannot keep it fails the rotation rather than being asked until the hold ends.
-                        if (rotation && frontLost >= ROTATION_MAX_ACTIVATION_LOSSES) {
-                            await watched.transition(record.recordKey, 'dispatching', 'failed', {
-                                outcomeReason     : ROTATION_FRONT_LOST,
-                                deferCount,
-                                frontLostCount    : frontLost,
-                                dispatchFinishedAt: new Date(clock()).toISOString()
-                            });
-                            logger.error?.(
-                                `[Wake Receiver] rotation FRONT-LOST ${record.subscriptionId}: the seat's window lost ` +
-                                `the front ${frontLost} times before its prompt was sent; no session started`
-                            );
-                            continue;
-                        }
-
-                        if (rotation && systemEventsUnavailableCount >= ROTATION_MAX_SYSTEM_EVENTS_DEFERS) {
-                            await watched.transition(record.recordKey, 'dispatching', 'failed', {
-                                outcomeReason     : SYSTEM_EVENTS_UNAVAILABLE,
-                                deferCount,
-                                frontLostCount    : frontLost,
-                                systemEventsUnavailableCount,
-                                dispatchFinishedAt: new Date(clock()).toISOString()
-                            });
-                            logger.error?.(
-                                `[Wake Receiver] rotation SYSTEM-EVENTS-UNAVAILABLE ${record.subscriptionId}: ` +
-                                `System Events failed before activation ${systemEventsUnavailableCount} times; ` +
-                                'failed without opening a session'
-                            );
-                            continue;
-                        }
-
                         await watched.transition(record.recordKey, 'dispatching', 'pending', {
                             deferCount,
                             deferredAt : new Date().toISOString(),
                             deferReason: outcomeReason || 'interactive-dialog-pending',
-                            ...(rotation ? {
-                                seatHolder    : dispatching.seatHolder ?? null,
-                                frontLostCount: frontLost,
-                                systemEventsUnavailableCount
-                            } : {}),
                             ...pendingGatePatch
                         });
-                        logger.warn?.(rotation
-                            ? `[Wake Receiver] rotation DEFERRED ${record.subscriptionId} (${outcomeReason}); ` +
-                              `asked again in ${retryMs} ms until it types or its deadline passes ` +
-                              `(defer #${deferCount}, front lost ${frontLost}/${ROTATION_MAX_ACTIVATION_LOSSES})`
-                            : outcomeReason === SYSTEM_EVENTS_RECYCLED
-                                ? `[Wake Receiver] wake DEFERRED ${record.subscriptionId} (${outcomeReason}); ` +
-                                  `System Events was recycled — retrying in ${rotationRetryMs} ms ` +
-                                  `(defer #${deferCount}/${DIALOG_DEFER_BOUND})`
-                                : `[Wake Receiver] dialog gate DEFERRED ${record.subscriptionId}: a pending ` +
-                                  `interactive prompt holds the seat's input path; the wake waits for ` +
-                                  `composer state (defer #${deferCount}/${DIALOG_DEFER_BOUND})`
+                        logger.warn?.(outcomeReason === SYSTEM_EVENTS_RECYCLED
+                            ? `[Wake Receiver] wake DEFERRED ${record.subscriptionId} (${outcomeReason}); ` +
+                              `System Events was recycled — retrying in ${rotationRetryMs} ms ` +
+                              `(defer #${deferCount}/${DIALOG_DEFER_BOUND})`
+                            : `[Wake Receiver] dialog gate DEFERRED ${record.subscriptionId}: a pending ` +
+                              `interactive prompt holds the seat's input path; the wake waits for ` +
+                              `composer state (defer #${deferCount}/${DIALOG_DEFER_BOUND})`
                         );
-                        if (rotation || outcomeReason === SYSTEM_EVENTS_RECYCLED) scheduleRotationRetry(retryMs);
+                        if (outcomeReason === SYSTEM_EVENTS_RECYCLED) scheduleRotationRetry(rotationRetryMs);
                         continue;
                     }
                 } catch (error) {
@@ -1253,7 +1215,8 @@ export function createWakeReceiver({
 
     server.on('close', () => {
         clearInterval(watchdog);
-        clearTimeout(rotationRetry)
+        clearTimeout(rotationRetry);
+        lateRotations.clear()
     });
 
     return {server, drain, prune, setManifest, track};

@@ -22,6 +22,8 @@
  * reads right before Cmd+N. A shorter bound only loses the rotation to a host that stays busy past it. A lost
  * front is asked again too, since no session exists yet ({@link isPreSessionFailure}), but only
  * {@link ROTATION_MAX_ACTIVATION_LOSSES} times: each attempt takes the front from whatever a person has open.
+ * A timed-out attempt stays in view until it returns, settling `delivered` if it landed or a new session id
+ * claimed the seat and otherwise retrying at most {@link ROTATION_MAX_TIMEOUT_RETRIES} time inside the hold.
  * An envelope without a valid hold keeps {@link ROTATION_MAX_AGE_MS}.
  *
  * Pure (no fs, spawn or timers), so Memory Core, the manifest builder, the receiver and its adapters
@@ -174,6 +176,25 @@ export const ROTATION_ABORTED = 'session-rotate-aborted';
 export const ROTATION_SUPERSEDED = 'session-rotate-superseded';
 
 /**
+ * Defer/unknown reason: a GUI rotation attempt outlived `attemptTimeoutMs`.
+ * @type {String}
+ */
+export const ROTATION_ATTEMPT_TIMED_OUT = 'session-rotate-attempt-timed-out';
+
+/**
+ * Delivered reason: a timed-out GUI rotation was confirmed by its late attempt returning delivered
+ * or by observing a concrete new seat session id.
+ * @type {String}
+ */
+export const ROTATION_TIMEOUT_CONFIRMED_DELIVERED = 'session-rotate-timeout-confirmed-delivered';
+
+/**
+ * Maximum post-timeout re-dispatch attempts allowed when the concrete baseline session still holds the seat.
+ * @type {Number}
+ */
+export const ROTATION_MAX_TIMEOUT_RETRIES = 1;
+
+/**
  * Defer reason: a person used the keyboard or pointer within {@link HUMAN_INPUT_QUIET_MS}.
  * @type {String}
  */
@@ -309,6 +330,194 @@ export function seatHolderKey(record) {
 }
 
 /**
+ * @summary Extracts the non-empty session id prefix from a {@link seatHolderKey} (`<sessionId>#<pid>`),
+ * or `null` when missing or malformed.
+ * @param {String|null} [holder=null]
+ * @returns {String|null}
+ */
+export function extractHolderSessionId(holder = null) {
+    if (typeof holder !== 'string' || holder.length === 0) return null;
+    const sep = holder.indexOf('#');
+    const id  = sep >= 0 ? holder.slice(0, sep) : holder;
+
+    return id.length > 0 ? id : null
+}
+
+/**
+ * @summary Whether a live seat holder names a concrete new session id relative to the recorded baseline.
+ * A restarted app that restores the same session id under a different process id is not a new session.
+ * @param {String|null} [baseline=null]
+ * @param {String|null} [holder=null]
+ * @returns {Boolean}
+ */
+export function isNewSeatSession(baseline = null, holder = null) {
+    const holderSession = extractHolderSessionId(holder);
+
+    if (!holderSession) return false;
+    if (baseline == null) return true;
+
+    const baseSession = extractHolderSessionId(baseline);
+
+    return baseSession !== null && holderSession !== baseSession
+}
+
+const isDeliveredOutcome = value => value === 'delivered' || value?.outcome === 'delivered';
+
+/**
+ * @summary Decides what the receiver does when a GUI rotation attempt times out (`unknown`),
+ * from the seat holder observed before and after the attempt and any settled late outcome.
+ * @param {Object} [options]
+ * @param {String|null} [options.baseline=null] Holder recorded before the attempt.
+ * @param {String|null} [options.holder=null] Current holder read after the timeout.
+ * @param {Boolean} [options.expired=false] Whether the rotation deadline has passed.
+ * @param {Number} [options.timeoutRetries=0] Post-timeout retries already consumed.
+ * @param {String|Object|null} [options.lateOutcome=null] Settled late outcome from the timed-out attempt, if known.
+ * @returns {{action: 'delivered'|'defer'|'failed'|'unknown', outcomeReason: String}}
+ */
+export function evaluateRotationAttemptTimeout({baseline = null, holder = null, expired = false, timeoutRetries = 0, lateOutcome = null} = {}) {
+    if (isDeliveredOutcome(lateOutcome) || isNewSeatSession(baseline, holder)) {
+        return {action: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED}
+    }
+    const baseSession   = extractHolderSessionId(baseline),
+          holderSession = extractHolderSessionId(holder);
+
+    if (!baseSession || !holderSession) {
+        return {action: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT}
+    }
+    if (expired) {
+        return {action: 'failed', outcomeReason: ROTATION_EXPIRED}
+    }
+    if (holder !== baseline) {
+        return {action: 'failed', outcomeReason: ROTATION_SUPERSEDED}
+    }
+    return {
+        action       : (timeoutRetries || 0) < ROTATION_MAX_TIMEOUT_RETRIES ? 'defer' : 'unknown',
+        outcomeReason: ROTATION_ATTEMPT_TIMED_OUT
+    }
+}
+
+/**
+ * @summary Evaluates the adapter-boundary holder fence for a GUI rotation right before Cmd+N.
+ * @param {Object} [options]
+ * @param {String|null} [options.baseline=null] Recorded baseline holder.
+ * @param {String|null} [options.holder=null] Live seat holder.
+ * @param {Boolean} [options.postTimeout=false] Whether this dispatch is a post-timeout retry.
+ * @returns {String|null} Veto or confirmation reason, or `null` to proceed.
+ */
+export function evaluateRotationGuard({baseline = null, holder = null, postTimeout = false} = {}) {
+    if (!postTimeout) return holder !== (baseline ?? null) ? ROTATION_SUPERSEDED : null;
+    if (isNewSeatSession(baseline, holder)) return ROTATION_TIMEOUT_CONFIRMED_DELIVERED;
+    if (!extractHolderSessionId(baseline) || !extractHolderSessionId(holder)) return ROTATION_ATTEMPT_TIMED_OUT;
+    return holder !== baseline ? ROTATION_SUPERSEDED : null
+}
+
+/**
+ * @summary Evaluates pre-dispatch GUI rotation guards (late-attempt settlement, post-timeout
+ * confirmation/fail-closed, deadline expiration, holder supersession, and locked-screen deferral).
+ * @param {Object} options
+ * @param {Object} options.record Dispatching receiver record.
+ * @param {String|null} options.holder Current seat holder.
+ * @param {Number} options.now Clock epoch ms.
+ * @param {Boolean|null} options.screenLocked Current host lock state.
+ * @param {Boolean} [options.latePending=false] Whether a prior timed-out attempt is still unsettled.
+ * @param {String|Object|null} [options.lateOutcome=null] Settled outcome of the prior timed-out attempt, if any.
+ * @returns {Object} Either `{action: 'dispatch', seatHolder, postTimeout}` or `{action: 'transition'|'defer', state, patch, logLevel, log, retryKind?}`.
+ */
+export function evaluateGuiRotationDispatch({record, holder, now, screenLocked, latePending = false, lateOutcome = null}) {
+    const postTimeout = (record.attemptTimeoutCount || 0) > 0,
+          baseline    = record.seatHolder === undefined ? holder : record.seatHolder,
+          nowIso      = new Date(now).toISOString(),
+          sub         = record.subscriptionId,
+          end         = (state, patch, logLevel, log, action = 'transition', extra = {}) => ({action, state, patch, logLevel, log, ...extra});
+
+    if (postTimeout) {
+        if (isDeliveredOutcome(lateOutcome) || isNewSeatSession(baseline, holder)) {
+            return end('delivered', {
+                outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED, holdStartedAt: null, lastTranscriptGrowthAt: null,
+                waitStage    : 'delivered', recipientObservedAt: nowIso, dispatchFinishedAt: nowIso
+            }, 'log', `[Wake Receiver] rotation delivered ${sub} (${ROTATION_TIMEOUT_CONFIRMED_DELIVERED})`)
+        }
+        if (latePending && !isRotationExpired(record, now)) {
+            return end('pending', {deferredAt: nowIso, deferReason: ROTATION_ATTEMPT_TIMED_OUT, seatHolder: baseline ?? null},
+                null, null, 'defer', {retryKind: 'app'})
+        }
+        if (!extractHolderSessionId(baseline) || !extractHolderSessionId(holder)) {
+            return end('unknown', {
+                outcomeReason: ROTATION_ATTEMPT_TIMED_OUT, holdStartedAt: null, lastTranscriptGrowthAt: null, dispatchFinishedAt: nowIso
+            }, 'warn', `[Wake Receiver] rotation unknown ${sub} (${ROTATION_ATTEMPT_TIMED_OUT})`)
+        }
+    }
+
+    if (isRotationExpired(record, now)) {
+        return end('failed', {outcomeReason: ROTATION_EXPIRED, dispatchFinishedAt: nowIso}, 'error',
+            `[Wake Receiver] rotation EXPIRED ${sub}: not opened by its hold's end, or ${ROTATION_MAX_AGE_MS} ms after its accept without a hold`)
+    }
+    if (holder !== baseline) {
+        return end('failed', {outcomeReason: ROTATION_SUPERSEDED, dispatchFinishedAt: nowIso}, 'error',
+            `[Wake Receiver] rotation SUPERSEDED ${sub}: another session holds ${record.envelope.agentIdentity} since the first attempt; failed without a keystroke`)
+    }
+
+    const seatHolder = baseline ?? null;
+
+    if (screenLocked === true) {
+        const holdUntil = record.envelope.payload?.holdUntil;
+        return end('pending', {deferredAt: nowIso, deferReason: ROTATION_SCREEN_LOCKED, seatHolder},
+            record.deferReason !== ROTATION_SCREEN_LOCKED ? 'warn' : null,
+            `[Wake Receiver] rotation WAITING ${sub}: the screen is locked; it types after the unlock${holdUntil ? `, never past ${holdUntil}` : `, inside ${ROTATION_MAX_AGE_MS} ms of its accept`}`,
+            'defer')
+    }
+
+    return {action: 'dispatch', seatHolder, postTimeout}
+}
+
+/**
+ * @summary Builds the state transition for a deferred GUI rotation outcome, enforcing activation-loss
+ * and System Events bounds while tracking post-timeout retry counts.
+ * @param {Object} options
+ * @param {Object} options.record Dispatching receiver record.
+ * @param {String} [options.outcomeReason] Defer cause.
+ * @param {Number} options.now Clock epoch ms.
+ * @param {Number} options.rotationRetryMs Standard rotation retry delay.
+ * @param {Number} options.appRetryMs Slower retry delay for closed apps and timed-out attempts.
+ * @returns {{state: 'pending'|'failed', retryMs: Number|null, patch: Object, logLevel: String, log: String}}
+ */
+export function evaluateRotationDeferredOutcome({record, outcomeReason, now, rotationRetryMs, appRetryMs}) {
+    const deferCount                   = (record.deferCount || 0) + 1,
+          frontLost                    = (record.frontLostCount || 0) + (outcomeReason === ROTATION_ACTIVATION_LOST ? 1 : 0),
+          systemEventsUnavailableCount = (record.systemEventsUnavailableCount || 0) + (outcomeReason === SYSTEM_EVENTS_UNAVAILABLE ? 1 : 0),
+          attemptTimeoutCount          = (record.attemptTimeoutCount || 0) + (outcomeReason === ROTATION_ATTEMPT_TIMED_OUT ? 1 : 0),
+          nowIso                       = new Date(now).toISOString(),
+          sub                          = record.subscriptionId;
+
+    if (frontLost >= ROTATION_MAX_ACTIVATION_LOSSES) {
+        return {
+            state: 'failed', retryMs: null, logLevel: 'error',
+            patch: {outcomeReason: ROTATION_FRONT_LOST, deferCount, frontLostCount: frontLost, dispatchFinishedAt: nowIso},
+            log  : `[Wake Receiver] rotation FRONT-LOST ${sub}: the seat's window lost the front ${frontLost} times before its prompt was sent; no session started`
+        }
+    }
+    if (systemEventsUnavailableCount >= ROTATION_MAX_SYSTEM_EVENTS_DEFERS) {
+        return {
+            state: 'failed', retryMs: null, logLevel: 'error',
+            patch: {outcomeReason: SYSTEM_EVENTS_UNAVAILABLE, deferCount, frontLostCount: frontLost, systemEventsUnavailableCount, dispatchFinishedAt: nowIso},
+            log  : `[Wake Receiver] rotation SYSTEM-EVENTS-UNAVAILABLE ${sub}: System Events failed before activation ${systemEventsUnavailableCount} times; failed without opening a session`
+        }
+    }
+
+    const retryMs = (outcomeReason === ROTATION_APP_CLOSED || outcomeReason === ROTATION_ATTEMPT_TIMED_OUT) ? appRetryMs : rotationRetryMs;
+
+    return {
+        state: 'pending', retryMs, logLevel: 'warn',
+        patch: {
+            deferCount, deferredAt: nowIso, deferReason: outcomeReason || 'interactive-dialog-pending',
+            seatHolder: record.seatHolder ?? null, frontLostCount: frontLost, systemEventsUnavailableCount,
+            ...(attemptTimeoutCount > 0 ? {attemptTimeoutCount} : {})
+        },
+        log  : `[Wake Receiver] rotation DEFERRED ${sub} (${outcomeReason}); asked again in ${retryMs} ms until it types or its deadline passes (defer #${deferCount}, front lost ${frontLost}/${ROTATION_MAX_ACTIVATION_LOSSES})`
+    }
+}
+
+/**
  * @summary Whether a failed delivery script failed inside the pre-activation `System Events`
  * resolution block.
  * @param {String} [reason] The adapter's `outcomeReason`: the script's error text.
@@ -346,7 +555,8 @@ export const TERMINAL_ROTATION_STATES = Object.freeze(['completed', 'incomplete'
 /**
  * The receiver record states that end a rotation without typing its prompt: `failed` (a refusal, a script
  * error, or a front lost too often), `skipped` (the seat's address was not resolvable) and `unknown` (the
- * receiver stopped mid-dispatch, or an attempt outlived its timeout and may still have finished).
+ * receiver stopped mid-dispatch, or a timed-out attempt ended without late confirmation, a new session id,
+ * or remaining bounded re-ask).
  * @type {String[]}
  */
 export const RECEIVER_ENDED_STATES = Object.freeze(['failed', 'skipped', 'unknown']);

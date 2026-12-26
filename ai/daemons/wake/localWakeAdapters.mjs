@@ -27,8 +27,11 @@ import {
     ROTATION_ACTIVATION_LOST,
     ROTATION_APP_CLOSED,
     ROTATION_APP_SETTLE_MS,
+    ROTATION_ATTEMPT_TIMED_OUT,
     ROTATION_EXPIRED,
     ROTATION_SCREEN_LOCKED,
+    ROTATION_SUPERSEDED,
+    ROTATION_TIMEOUT_CONFIRMED_DELIVERED,
     SYSTEM_EVENTS_UNAVAILABLE,
     SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION,
     evaluateHumanInput,
@@ -191,9 +194,10 @@ function formatPullRequestStateEcho(summary = {}) {
  *
  * @param {Object} record Durable receiver record (optional pre-built `record.digest` overrides `formatLocalWakeDigest(record.envelope)`).
  * @param {Object} [dependencies] Injectable host effects and optional serialized `beforeDispatch` gate.
- * @returns {Promise<'delivered'|'failed'|'unknown'|{outcome:'failed'|'skipped'|'deferred',outcomeReason:String}>}
- *   A bare outcome string, or `{outcome, outcomeReason}` when a cause was captured. The receiver
- *   accepts either, so the reason channel is additive and no caller needs updating to keep working.
+ * @returns {Promise<'delivered'|'failed'|'unknown'|{outcome:'delivered'|'failed'|'skipped'|'deferred'|'unknown',outcomeReason:String,late?:Promise<*>}>}
+ *   A bare outcome string, or `{outcome, outcomeReason}` when a cause was captured; a timed-out GUI
+ *   rotation also attaches `late` so the receiver can wait for the in-flight attempt to settle before
+ *   asking again. The receiver accepts either shape, so the reason channel is additive.
  *   A skip always names its cause ({@link skipped}).
  */
 export async function dispatchLocalWake(record, dependencies = {}) {
@@ -232,7 +236,11 @@ export async function dispatchLocalWake(record, dependencies = {}) {
     const timeout = new Promise(resolve => {
         timer = setTimeout(() => {
             controller.abort();
-            resolve(abortable ? 'failed' : 'unknown');
+            resolve(abortable ? 'failed' : (rotation ? {
+                outcome      : 'unknown',
+                outcomeReason: ROTATION_ATTEMPT_TIMED_OUT,
+                late         : attempt.catch(() => null)
+            } : 'unknown'));
         }, timeoutMs);
     });
 
@@ -818,6 +826,12 @@ async function deliverOsascript({adapterConfig, digest, effects, meta, record, s
     if (rotation && addressType !== 'pid' && addressType !== 'userDataDir') {
         return {outcome: 'failed', outcomeReason: 'session-rotate-requires-addressed-instance'}
     }
+    if (rotation && !signal?.aborted) {
+        const earlyGuard = effects.rotationGuard?.();
+        if (earlyGuard === ROTATION_TIMEOUT_CONFIRMED_DELIVERED) return {outcome: 'delivered', outcomeReason: earlyGuard};
+        if (earlyGuard === ROTATION_ATTEMPT_TIMED_OUT) return {outcome: 'unknown', outcomeReason: earlyGuard};
+        if (earlyGuard === ROTATION_SUPERSEDED) return {outcome: 'failed', outcomeReason: earlyGuard};
+    }
 
     if (addressType === 'pid' || addressType === 'userDataDir') {
         try {
@@ -870,10 +884,11 @@ async function deliverOsascript({adapterConfig, digest, effects, meta, record, s
         // The fence at the effect, after the last await: an attempt the receiver stopped waiting for, a
         // deadline crossed while the pid, dialog or idle reads ran, or a seat another session claimed since
         // (the receiver's `rotationGuard`) opens no session. The script re-checks both before Cmd+N.
-        const veto = signal?.aborted ? ROTATION_ABORTED
-            : isRotationExpired(record, effects.now()) ? ROTATION_EXPIRED
-            : effects.rotationGuard?.() || null;
-
+        if (signal?.aborted) return {outcome: 'failed', outcomeReason: ROTATION_ABORTED};
+        const guardVeto = effects.rotationGuard?.() || null;
+        if (guardVeto === ROTATION_TIMEOUT_CONFIRMED_DELIVERED) return {outcome: 'delivered', outcomeReason: guardVeto};
+        if (guardVeto === ROTATION_ATTEMPT_TIMED_OUT) return {outcome: 'unknown', outcomeReason: guardVeto};
+        const veto = isRotationExpired(record, effects.now()) ? ROTATION_EXPIRED : guardVeto;
         if (veto) return {outcome: 'failed', outcomeReason: veto}
     }
 
