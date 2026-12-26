@@ -2796,16 +2796,19 @@ class ConfigBase extends ConfigProvider {
                  *   It is a SAFE-POINT budget, never a wall-clock cap, and the distinction is
                  *   contract rather than implementation detail: the reused yield primitive checks
                  *   its predicate only between batches and never before the first one (an explicit
-                 *   forward-progress guarantee against livelock). So effective occupancy is
-                 *   `sliceBudgetMs` PLUS one batch envelope, and a repo admitted with an already
-                 *   exhausted budget still lands one batch. The budget bounds occupancy from
-                 *   above; it can never starve a repo to zero progress.
+                 *   forward-progress guarantee against livelock), and the clock starts with that
+                 *   first check. So the budget measures EMBEDDING: effective occupancy is the
+                 *   preparation of the corpus, one batch, `sliceBudgetMs`, and one batch envelope.
+                 *   The preparation costs the same for one batch as for a hundred, and on a corpus
+                 *   that takes longer to prepare than this budget, charging it left every slice with
+                 *   the one guaranteed batch. The budget can never starve a repo to zero progress.
                  *
-                 *   The default is chosen against that envelope, not for roundness: the provider
-                 *   call ceiling is 300s (`openAiCompatible.batchEmbeddingTimeoutMs`,
-                 *   `ollama.embeddingTimeoutMs`), so a budget at one ceiling gives a worst-case
-                 *   hold of roughly two while a healthy slice — where a batch takes seconds, not
-                 *   its ceiling — lands many batches before yielding. It is deliberately NOT
+                 *   The default is one provider call ceiling, not a round number: 300s
+                 *   (`openAiCompatible.batchEmbeddingTimeoutMs`, `ollama.embeddingTimeoutMs`). When
+                 *   every call takes that long, one runs before the clock starts and one starts just
+                 *   before the budget ends, so a slice embeds for about three ceilings, on top of the
+                 *   preparation, and until the requests still in flight have landed. In a healthy slice
+                 *   a batch takes seconds, and many land before it yields. It is deliberately NOT
                  *   derived from the provider leaf: a formula would couple two independently
                  *   tunable knobs and move the fairness guarantee silently when a provider
                  *   timeout is retuned. REVALIDATION TRIGGER: raising the provider call ceiling,

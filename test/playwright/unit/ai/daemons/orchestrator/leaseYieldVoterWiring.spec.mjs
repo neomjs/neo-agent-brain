@@ -278,17 +278,19 @@ test.describe('#17398 — the outer lease fairness voter, per acquisition path',
         // is behaviour-preserving for them.
         const sliceBudgetMs = 5000;
 
-        for (const elapsed of [0, 4999, 5000, 5001, 100_000]) {
-            const startedMs = 1_000_000,
-                  now       = () => startedMs + elapsed,
-                  raw       = createSliceBudgetPredicate({startedMs, sliceBudgetMs, now}),
-                  resolver  = createYieldCauseResolver([
-                      null,
-                      {cause: YIELD_CAUSE_SLICE, vote: createSliceBudgetPredicate({startedMs, sliceBudgetMs, now})}
-                  ]);
+        let   elapsed  = 0;
+        const now      = () => 1_000_000 + elapsed,
+              raw      = createSliceBudgetPredicate({sliceBudgetMs, now}),
+              resolver = createYieldCauseResolver([
+                  null,
+                  {cause: YIELD_CAUSE_SLICE, vote: createSliceBudgetPredicate({sliceBudgetMs, now})}
+              ]);
 
+        for (elapsed of [0, 4999, 5000, 5001, 100_000]) {
             expect(resolver() !== null, `elapsed ${elapsed}ms must match the raw predicate`).toBe(raw());
         }
+
+        expect(raw(), 'the comparison has seen the budget run out').toBe(true);
     });
 
     // The "consumption is absent" boundary used to live here as a fixture-local resolver plus a
