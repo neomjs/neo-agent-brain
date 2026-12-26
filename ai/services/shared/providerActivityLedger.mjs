@@ -1,5 +1,6 @@
-import crypto              from 'crypto';
-import {AsyncLocalStorage} from 'node:async_hooks';
+import crypto                                                      from 'crypto';
+import {AsyncLocalStorage}                                         from 'node:async_hooks';
+import {recordEmbeddingSubmissions as persistEmbeddingSubmissions} from './embeddingIdentityLedger.mjs';
 
 const providerActivityContext = new AsyncLocalStorage();
 
@@ -435,6 +436,99 @@ export function claimRecorderProducerSlot(recorder, producerKey) {
 
     recorder.producerSlotKey = normalizeProducerKey(producerKey);
     recorder.providerActivityHeartbeat?.setProducerKey(recorder.producerSlotKey);
+}
+
+const RECORDER_PROVIDER_ACTIVITY_MUTATIONS = new Map([
+    ['complete', {fn: completeProviderActivity, label: 'provider completion', publishSuccess: true,  touch: true}],
+    ['refine',   {fn: refineProviderActivity,   label: 'provider-dispatch',   publishSuccess: false, touch: false}],
+    ['start',    {fn: startProviderActivity,    label: 'provider-start',      publishSuccess: false, touch: true}]
+]);
+
+/**
+ * @summary Persists one bounded provider admission boundary for a recorder service.
+ * @param {Object} recorder Recorder instance owning `db`, `producerEpoch`, `providerActivityHeartbeat`, and `providerActivityStatusWriter`.
+ * @param {Object} [entry={}] Provider activity descriptor.
+ * @param {Object} [context] Recorder logging context (`logger`, `logPrefix`).
+ * @returns {String|null} Opaque activity id, or `null` when unavailable or failed.
+ */
+export function beginRecorderProviderActivity(recorder, entry = {}, {logger = null, logPrefix = '[RecorderService]'} = {}) {
+    if (!recorder?.db) {
+        recorder?.providerActivityStatusWriter?.publishFailure(Date.now());
+        return null;
+    }
+
+    try {
+        recorder.ensureProviderActivityHeartbeat();
+        recorder.providerActivityHeartbeat?.touch();
+
+        return beginProviderActivity(recorder.db, {
+            ...entry,
+            producerEpoch: entry.producerEpoch !== undefined ? entry.producerEpoch : recorder.producerEpoch
+        });
+    } catch (error) {
+        recorder.providerActivityStatusWriter?.publishFailure(Date.now());
+        logger?.warn(`${logPrefix} Failed to persist provider admission telemetry:`, error.message);
+        return null;
+    }
+}
+
+/**
+ * @summary Persists a `start`, `refine`, or `complete` lifecycle transition for a recorder service.
+ * @param {Object} recorder Recorder instance owning `db`, `providerActivityHeartbeat`, and `providerActivityStatusWriter`.
+ * @param {'start'|'refine'|'complete'} operation Lifecycle mutation to execute.
+ * @param {String} activityId Opaque activity id.
+ * @param {*} payload Operation-specific argument (`startedAt`, dispatch refinement, or completion outcome).
+ * @param {Object} [context] Recorder logging context (`logger`, `logPrefix`).
+ * @returns {void}
+ */
+export function runRecorderProviderActivityMutation(recorder, operation, activityId, payload, {logger = null, logPrefix = '[RecorderService]'} = {}) {
+    const spec = RECORDER_PROVIDER_ACTIVITY_MUTATIONS.get(operation);
+
+    if (!spec) {
+        throw new TypeError(`providerActivityLedger: unsupported recorder mutation '${operation}'`);
+    }
+    if (!activityId) return;
+    if (!recorder?.db) {
+        recorder?.providerActivityStatusWriter?.publishFailure(Date.now());
+        return;
+    }
+
+    try {
+        spec.fn(recorder.db, activityId, payload);
+
+        if (spec.touch) {
+            recorder.providerActivityHeartbeat?.touch();
+        }
+        if (spec.publishSuccess) {
+            recorder.providerActivityStatusWriter?.publishSuccess(Date.now());
+        }
+    } catch (error) {
+        recorder.providerActivityStatusWriter?.publishFailure(Date.now());
+        logger?.warn(`${logPrefix} Failed to persist ${spec.label} telemetry:`, error.message);
+    }
+}
+
+/**
+ * @summary Persists batch embedding submission identities for a recorder service without publishing failure on absent DB.
+ * @param {Object} recorder Recorder instance owning `db` and `providerActivityStatusWriter`.
+ * @param {Object} [options] Batch identity options (`texts`, `submittedAt`).
+ * @param {Object} [context] Recorder attribution and logging context (`logger`, `logPrefix`, `source`).
+ * @returns {void}
+ */
+export function recordRecorderEmbeddingSubmissions(recorder, {texts = [], submittedAt = Date.now()} = {}, {logger = null, logPrefix = '[RecorderService]', source = 'unknown'} = {}) {
+    if (!recorder?.db) return;
+
+    try {
+        persistEmbeddingSubmissions(recorder.db, {
+            source,
+            submittedAt,
+            texts
+        });
+        recorder.providerActivityStatusWriter?.publishSuccess(Date.now());
+    } catch (error) {
+        recorder.providerActivityStatusWriter?.publishFailure(Date.now());
+        logger?.warn(`${logPrefix} Failed to persist embedding identity telemetry:`, error.message);
+    }
 }
 
 /**
