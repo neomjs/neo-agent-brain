@@ -1507,14 +1507,12 @@ function buildTaggedConceptFilterGroups(values = []) {
  * @param {String[][]} [view.taggedConceptGroups] Groups from `buildTaggedConceptFilterGroups`; each
  *     group must match one of its spellings.
  * @param {Boolean} [view.includeArchived=false] Keep archived rows.
- * @param {Boolean} [view.statusOnOutbox=true] Apply `status` to outbox rows too (a sent direct
- *     message's `readAt` is its recipient's); `countMessages` keeps its documented no-op.
  * @param {Object[]|null} [view.identityNodes=null] Pre-read `AgentIdentity` snapshot to avoid a second roster scan.
  * @returns {{matchesSql: String, params: Object}} `matchesSql` is a `WITH ... matches AS (...)` prefix
  *     whose rows are `(messageId, sentAt, readAt)`; `params` are its named parameters.
  * @private
  */
-export function buildMailboxMatchQuery({box, status, target, fromIdentity = null, threadId = null, taggedConceptGroups = [], since = null, includeArchived = false, statusOnOutbox = true, identityNodes = null}) {
+export function buildMailboxMatchQuery({box, status, target, fromIdentity = null, threadId = null, taggedConceptGroups = [], since = null, includeArchived = false, identityNodes = null}) {
     const
         params = {
             targetVariants: JSON.stringify(getMailboxIdentityStorageVariants(target, {nodes: identityNodes}))
@@ -1555,27 +1553,26 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
     }
 
     const
-        statusClause     = status === 'unread'
+        statusClause  = status === 'unread'
             ? `${receipt('readAt')} IS NULL`
             : status === 'read'
                 ? `${receipt('readAt')} IS NOT NULL`
                 : null,
-        mixedOutboxState = Boolean(statusClause && includeIn && includeOut && !statusOnOutbox),
-        candidateArms    = [];
+        candidateArms = [];
 
     if (includeIn) {
         candidateArms.push(
-            `SELECT e.source AS messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_direct_message WHERE e.type = 'SENT_TO' AND e.target IN ${targetIn}${isUnread}`,
+            `SELECT e.source AS messageId FROM Edges e INDEXED BY idx_edges_direct_message WHERE e.type = 'SENT_TO' AND e.target IN ${targetIn}${isUnread}`,
             unreadOnly
                 ? `SELECT e.source AS messageId FROM Edges e INDEXED BY idx_edges_unread_receipt WHERE e.type = 'DELIVERED_TO' AND json_extract(e.data, '$.properties.readAt') IS NULL AND e.target IN ${targetIn}`
-                : `SELECT messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM target_deliveries`,
-            `SELECT e.source AS messageId${mixedOutboxState ? ', 1 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_legacy_broadcast WHERE ${legacyBroadcastPredicateSql('e', 'e.source', 'de', {indexDeliveryBySource: true})}${isUnread}`
+                : `SELECT messageId FROM target_deliveries`,
+            `SELECT e.source AS messageId FROM Edges e INDEXED BY idx_edges_legacy_broadcast WHERE ${legacyBroadcastPredicateSql('e', 'e.source', 'de', {indexDeliveryBySource: true})}${isUnread}`
         );
     }
 
     if (includeOut) {
         candidateArms.push(
-            `SELECT e.source AS messageId${mixedOutboxState ? ', 0 AS applyStatus' : ''} FROM Edges e INDEXED BY idx_edges_target WHERE e.type = 'SENT_BY' AND e.target IN ${targetIn}`
+            `SELECT e.source AS messageId FROM Edges e INDEXED BY idx_edges_target WHERE e.type = 'SENT_BY' AND e.target IN ${targetIn}`
         );
     }
 
@@ -1589,17 +1586,8 @@ export function buildMailboxMatchQuery({box, status, target, fromIdentity = null
         WHERE e.type = 'DELIVERED_TO' AND e.target IN ${targetIn}
         GROUP BY e.source
     )` : '',
-        candidatesCte = mixedOutboxState
-            ? `candidate_rows AS (\n        ${candidateArms.join('\n        UNION ALL\n        ')}\n    ),\n    candidate_ids AS MATERIALIZED (\n        SELECT messageId, MIN(applyStatus) AS applyStatus FROM candidate_rows GROUP BY messageId\n    )`
-            : `candidate_ids AS MATERIALIZED (\n        ${candidateArms.join('\n        UNION\n        ')}\n    )`,
-        effectiveStatusClause = !statusClause
-            ? null
-            : mixedOutboxState
-                ? `(c.applyStatus = 0 OR ${statusClause})`
-                : (includeOut && !includeIn && !statusOnOutbox)
-                    ? null
-                    : statusClause,
-        whereClauses = [...common, ...(effectiveStatusClause ? [effectiveStatusClause] : [])];
+        candidatesCte = `candidate_ids AS MATERIALIZED (\n        ${candidateArms.join('\n        UNION\n        ')}\n    )`,
+        whereClauses  = [...common, ...(statusClause ? [statusClause] : [])];
 
     return {
         matchesSql: `WITH ${(unreadOnly ? [candidatesCte, deliveriesCte] : [deliveriesCte, candidatesCte]).filter(Boolean).join(',\n    ')},\n    matches AS (
@@ -6641,91 +6629,6 @@ class MailboxService extends Base {
             } catch (error) {
                 logger.error(`[MailboxService] expiry notice ${noticeId} to ${originator} ${accepted ? 'was accepted, but its asks could not record it' : 'failed'}; the next sweep settles ${expired.length} ask(s):`, error)
             }
-        }
-    }
-
-    /**
-     * Returns a scalar count of messages matching the given filter, without
-     * fetching message bodies. Patterned after `MemoryService.buildMailboxDelta` — uses
-     * direct `prepare` + `get` against `Edges` joined with
-     * `Nodes`, returning `{count}` in O(indexed) time regardless of mailbox
-     * depth. Retires the `listMessages({limit: N}).messages.length` proxy
-     * pattern previously used by `getHealthcheckPreview`.
-     *
-     * **Inbox path (3-way UNION):** captures direct DMs (`SENT_TO` me with
-     * `readAt` on the MESSAGE node), per-recipient broadcasts (`DELIVERED_TO`
-     * me with `readAt` on the DELIVERY edge), and legacy broadcasts
-     * (`SENT_TO AGENT:*` with the shared-read fallback when no `DELIVERED_TO`
-     * edges exist). Mirrors `buildMailboxDelta`'s unread-count taxonomy exactly.
-     * Default counts exclude archived inbox messages, matching `listMessages`;
-     * opt in with `includeArchived: true` when a caller needs the persisted archive.
-     *
-     * **Outbox path:** count of `SENT_BY` edges from the caller's identity.
-     * `status` filter is a no-op for outbox — outbox messages have per-recipient
-     * `readAt`, not a unified message-level state; "outbox unread" is semantically
-     * undefined and returns the full outbox count.
-     *
-     * **Cache coherence note:** direct-SQL bypasses the in-memory cache hydration
-     * that `listMessages` performs via `getAdjacentNodes`. Acceptable for caller
-     * use cases that tolerate a single-write staleness window (healthcheck preview,
-     * dashboards). For strict per-write-visibility, use `listMessages` instead.
-     *
-     * **Box-value contract:** only `'inbox'` and `'outbox'` are currently supported.
-     * `'all'` is deferred to a follow-up (would require UNION of inbox + outbox paths).
-     * Any other value (including typos) throws so callers see unsupported enums instead
-     * of silently receiving inbox-shaped results.
-     *
-     * @param {Object} [args]
-     * @param {String} [args.box='inbox'] Which box to count. Supported: `'inbox'` or `'outbox'`. Throws on unsupported values.
-     * @param {String} [args.status='all'] Read-state filter for inbox path
-     *   (`'all'`, `'read'`, `'unread'`). Ignored for outbox.
-     * @param {String} [args.to] Target identity (defaults to caller). Cross-identity
-     *   reads require `CAN_READ_INBOX_OF` permission, mirroring `listMessages`.
-     * @param {String} [args.fromIdentity] Filter inbox messages by sender identity.
-     *   Ignored for outbox (no inverse-of-sender semantic).
-     * @param {Boolean} [args.includeArchived=false] Include archived inbox messages.
-     *   Default excludes MESSAGE-level direct/legacy archives and DELIVERED_TO
-     *   per-recipient broadcast archives, matching `listMessages`.
-     * @returns {Promise<{count: Number}>}
-     */
-    async countMessages({ box = 'inbox', status = 'all', to, fromIdentity, includeArchived = false } = {}) {
-        const me = requireBoundMailboxIdentity('count messages');
-
-        // Reject unsupported `box` values explicitly rather than silently aliasing to the inbox
-        // path. The branch-on-outbox shape would otherwise return partial results for `box='all'`
-        // or typoed inputs. Fail fast so callers see the deferred-vs-implemented boundary.
-        if (box !== 'inbox' && box !== 'outbox') {
-            throw new Error(`Cannot count messages: unsupported box value '${box}'. Supported values: 'inbox', 'outbox' ('all' is deferred to a follow-up).`);
-        }
-
-        const target               = normalizeMailboxIdentityForComparison(to || me),
-            normalizedFromIdentity = normalizeMailboxIdentityForComparison(fromIdentity);
-
-        assertCanReadInbox(me, target);
-
-        const sqlite = GraphService.db?.storage?.db;
-        if (!sqlite) return { count: 0 };
-
-        await ensureBroadcastCohortStamps();
-
-        // One set with `listMessages` (`buildMailboxMatchQuery`), under this method's own contract:
-        // the outbox count is every SENT_BY row (no status, no archive, no sender filter).
-        const {matchesSql, params} = buildMailboxMatchQuery({
-            box,
-            status,
-            target,
-            fromIdentity   : box === 'inbox' ? normalizedFromIdentity : null,
-            includeArchived: box === 'inbox' ? includeArchived : true,
-            statusOnOutbox : false
-        });
-
-        try {
-            const row = sqlite.prepare(`${matchesSql} SELECT COUNT(*) AS count FROM matches`).get(params);
-            return { count: row?.count ?? 0 };
-        } catch (error) {
-            // Pattern from buildMailboxDelta: non-fatal degradation. Returning 0
-            // for healthcheck-class callers is safer than throwing during boot/poll.
-            return { count: 0 };
         }
     }
 }

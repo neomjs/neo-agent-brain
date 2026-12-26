@@ -66,11 +66,7 @@ test.describe('Memory Core graph unavailable guard', () => {
         });
     });
 
-    test('keeps maintenance count paths fail-soft when graph storage is absent', async () => {
-        await RequestContextService.run({agentIdentityNodeId: '@neo-gpt'}, async () => {
-            await expect(MailboxService.countMessages()).resolves.toEqual({count: 0});
-        });
-
+    test('keeps maintenance sweep paths fail-soft when graph storage is absent', async () => {
         await expect(MailboxService.sweepExpiredTasks()).resolves.toEqual({
             success   : true,
             sweptCount: 0
