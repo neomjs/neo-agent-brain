@@ -22,6 +22,7 @@ import os                                      from 'os';
 import {fileURLToPath}                         from 'url';
 import child_process                           from 'child_process';
 import Database                                from 'better-sqlite3';
+import matter                                  from 'gray-matter';
 import {IDENTITIES}                            from '../../../../../../ai/graph/identityRoots.mjs';
 import {findSharedConfigMutations}             from '../../../../../../ai/scripts/lint/check-aiconfig-test-mutation.mjs';
 import {snapshotAiConfig, TestLifecycleHelper} from '../../services/memory-core/util.mjs';
@@ -800,7 +801,7 @@ test.describe('Neo.ai.daemons.services.GoldenPathSynthesizer', () => {
         expect(handoffContent).not.toContain('## 📋 Latest Priority Backlog');
     });
 
-    test('synthesizeGoldenPath renders stale assignment candidates from local issue sync', async () => {
+    test('synthesizeGoldenPath shares local issues between stale assignments and the priority backlog', async () => {
         const originalGetGraphCollection   = StorageRouter.getGraphCollection;
         const originalGetSummaryCollection = StorageRouter.getSummaryCollection;
         const originalEmbedText            = TextEmbeddingService.embedText;
@@ -811,68 +812,46 @@ test.describe('Neo.ai.daemons.services.GoldenPathSynthesizer', () => {
         snapshotAiConfig(aiConfig, {vectorDimension: 2});
 
         fs.mkdirSync(chunkDir, {recursive: true});
-        fs.writeFileSync(path.join(chunkDir, 'issue-9001.md'), [
-            '---',
-            'id: 9001',
-            "title: 'Old assigned issue'",
-            'state: OPEN',
-            'labels:',
-            '  - enhancement',
-            'assignees:',
-            '  - neo-opus-ada',
-            "createdAt: '2026-05-01T00:00:00Z'",
-            "updatedAt: '2026-05-10T00:00:00Z'",
-            "githubUrl: 'https://github.com/neomjs/neo/issues/9001'",
-            'author: neo-opus-ada',
-            '---',
-            '# Old assigned issue',
-            '',
-            '## Timeline',
-            '',
-            '- 2026-05-01T00:00:00Z @tobiu assigned to @neo-opus-ada',
-            '### @neo-opus-ada - 2026-05-10T00:00:00Z',
-            '',
-            'working on this'
-        ].join('\n'));
-        fs.writeFileSync(path.join(chunkDir, 'issue-9002.md'), [
-            '---',
-            'id: 9002',
-            "title: 'Fresh assigned issue'",
-            'state: OPEN',
-            'labels:',
-            '  - enhancement',
-            'assignees:',
-            '  - neo-gpt-euclid',
-            "createdAt: '2026-05-01T00:00:00Z'",
-            "updatedAt: '2026-05-27T00:00:00Z'",
-            "githubUrl: 'https://github.com/neomjs/neo/issues/9002'",
-            'author: neo-gpt-euclid',
-            '---',
-            '# Fresh assigned issue',
-            '',
-            '## Timeline',
-            '',
-            '### @neo-gpt-euclid - 2026-05-27T00:00:00Z',
-            '',
-            'still in progress'
-        ].join('\n'));
-        fs.writeFileSync(path.join(chunkDir, 'issue-9003.md'), [
-            '---',
-            'id: 9003',
-            "title: 'Rejected assigned issue'",
-            'state: OPEN',
-            'labels:',
-            '  - enhancement',
-            '  - needs-re-triage',
-            'assignees:',
-            '  - neo-gpt-euclid',
-            "createdAt: '2026-05-01T00:00:00Z'",
-            "updatedAt: '2026-05-01T00:00:00Z'",
-            "githubUrl: 'https://github.com/neomjs/neo/issues/9003'",
-            'author: neo-gpt-euclid',
-            '---',
-            '# Rejected assigned issue'
-        ].join('\n'));
+        function writeIssue(dir, id, {title = `Issue ${id}`, state = 'OPEN', repo = 'neo', labels = [], author, updatedAt, timeline = []} = {}) {
+            const metadata = {id, title, state, labels, githubUrl: `https://github.com/neomjs/${repo}/issues/${id}`};
+            if (author) Object.assign(metadata, {author, assignees: [author], createdAt: '2026-05-01T00:00:00Z', updatedAt});
+
+            fs.writeFileSync(path.join(dir, `issue-${id}.md`), matter.stringify([`# ${title}`, '', ...timeline].join('\n'), metadata));
+        }
+
+        writeIssue(chunkDir, 9001, {
+            title    : 'Old assigned issue',
+            labels   : ['enhancement'],
+            author   : 'neo-opus-ada',
+            updatedAt: '2026-05-10T00:00:00Z',
+            timeline : [
+                '## Timeline', '',
+                '- 2026-05-01T00:00:00Z @tobiu assigned to @neo-opus-ada',
+                '### @neo-opus-ada - 2026-05-10T00:00:00Z', '', 'working on this'
+            ]
+        });
+        writeIssue(issuesDir, 9002, {
+            title    : 'Fresh assigned issue',
+            labels   : ['enhancement'],
+            author   : 'neo-gpt-euclid',
+            updatedAt: '2026-05-27T00:00:00Z',
+            timeline : ['## Timeline', '', '### @neo-gpt-euclid - 2026-05-27T00:00:00Z', '', 'still in progress']
+        });
+        writeIssue(chunkDir, 9003, {
+            title    : 'Rejected assigned issue',
+            labels   : ['enhancement', 'needs-re-triage'],
+            author   : 'neo-gpt-euclid',
+            updatedAt: '2026-05-01T00:00:00Z'
+        });
+        for (const id of [999, 1000, 1002, 1003]) writeIssue(chunkDir, id);
+        writeIssue(issuesDir, 1002);
+        writeIssue(issuesDir, 9005, {repo: 'other'});
+
+        // A stale open copy cannot revive a closed or re-triage issue in either traversal order.
+        writeIssue(chunkDir, 9004, {state: 'CLOSED'});
+        writeIssue(issuesDir, 9004);
+        writeIssue(chunkDir, 9006);
+        writeIssue(issuesDir, 9006, {labels: ['needs-re-triage']});
 
         StorageRouter.getGraphCollection = async () => ({ query: async () => ({ ids: [['mock-id']], distances: [[0.1]] }) });
         StorageRouter.getSummaryCollection = async () => ({ get: async () => ({ documents: ['mock document'] }) });
@@ -880,6 +859,7 @@ test.describe('Neo.ai.daemons.services.GoldenPathSynthesizer', () => {
         GoldenPathSynthesizer.fetchOpenPRs = async () => [];
 
         try {
+            expect(GraphService.db.nodes.has('issue-9002')).toBe(false);
             await GoldenPathSynthesizer.synthesizeGoldenPath({issuesDir, now});
         } finally {
             GoldenPathSynthesizer.fetchOpenPRs = originalFetchOpenPRs;
@@ -896,7 +876,13 @@ test.describe('Neo.ai.daemons.services.GoldenPathSynthesizer', () => {
         expect(handoffContent).not.toContain('](https://github.com/');
         expect(handoffContent).toContain('assignee @neo-opus-ada');
         expect(handoffContent).toContain('last qualifying activity 2026-05-10T00:00:00.000Z by @neo-opus-ada');
-        expect(handoffContent).not.toContain('Fresh assigned issue');
+        const [earlier, backlog] = handoffContent.split('## 📋 Latest Priority Backlog');
+        expect(earlier).not.toContain('Fresh assigned issue');
+        expect(backlog).toBeTruthy();
+        const section = backlog.split('\n## ')[0];
+        expect(section.match(/issue-\d+/g)).toEqual(['issue-9002', 'issue-9001', 'issue-1003', 'issue-1002', 'issue-1000']);
+        expect(section).toContain('Fresh assigned issue');
+        expect(section).toContain('enhancement');
         expect(handoffContent).not.toContain('Rejected assigned issue');
     });
 
@@ -981,7 +967,7 @@ test.describe('Neo.ai.daemons.services.GoldenPathSynthesizer', () => {
         expect(handoffContent).toContain('**#9401**');
         expect(handoffContent).not.toContain('](https://github.com/');
         expect(handoffContent).toContain('visibility-only, no routing');
-        expect(handoffContent).not.toContain('Fresh unassigned issue');
+        expect(handoffContent.split('## Silent Threads')[1].split('\n## ')[0]).not.toContain('Fresh unassigned issue');
         expect(handoffContent.indexOf('## Stale Assignment Candidates')).toBeLessThan(handoffContent.indexOf('## Silent Threads'));
         expect(handoffContent.indexOf('## Silent Threads')).toBeLessThan(handoffContent.indexOf('## Computed Golden Path'));
     });
@@ -2027,6 +2013,7 @@ test.describe('Neo.ai.daemons.services.GoldenPathSynthesizer', () => {
         expect(handoffContent).toContain('## Current Release / Incident Focus');
         expect(handoffContent).toContain('**#13750**');
         expect(handoffContent).toContain('no computed candidate survived the guard');
+        expect(handoffContent).not.toContain('## 📋 Latest Priority Backlog');
         // no-survivor state surfaces the live focus as the numbered route — never empty
         expect(handoffContent).toMatch(/^\d+\.\s+\*\*issue-\d+\*\*: Current Release \/ Incident Focus/m);
         expect(handoffContent).toContain('Contradictory computed candidates filtered: issue-10074');
