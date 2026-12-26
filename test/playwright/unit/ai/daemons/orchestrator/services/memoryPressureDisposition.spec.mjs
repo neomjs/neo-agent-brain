@@ -4,6 +4,7 @@ import * as core                         from 'neo.mjs/src/core/_export.mjs';
 import {ContainerHealthDiagnosisService} from '../../../../../../../ai/daemons/orchestrator/services/ContainerHealthDiagnosisService.mjs';
 import {
     MEMORY_PRESSURE_UNKNOWN_REASONS,
+    assertMemoryDiagnosisConfigReachable,
     deriveMemoryPressure,
     describeMemoryWindowReachability,
     describeSaturationThresholdDomain,
@@ -308,6 +309,28 @@ test.describe('memoryPressureDisposition (#17121)', () => {
             expect(describeMemoryWindowReachability({
                 windowMs: 1, statsSampleWindow: 1, writeIntervalMs: 30_000
             }).reachable).toBe(false);
+        });
+
+        test('assertMemoryDiagnosisConfigReachable validates both saturation and downscale window reachability (#2172)', () => {
+            const validConfig = {
+                deploymentStateBridge: {statsSampleWindow: 2, writeIntervalMs: 30_000},
+                memorySaturation     : {percent: 90, storePercent: 80, windowMs: 30_000},
+                memoryDownscale      : {lowWatermarkPercent: 40, hysteresisWindowMs: 26 * 60 * 60 * 1000}
+            };
+
+            expect(() => assertMemoryDiagnosisConfigReachable(validConfig)).not.toThrow();
+
+            // Bridge cadence wider than 5-minute working-set bucket width cannot satisfy contiguous coverage.
+            expect(() => assertMemoryDiagnosisConfigReachable({
+                ...validConfig,
+                deploymentStateBridge: {statsSampleWindow: 2, writeIntervalMs: 10 * 60 * 1000}
+            })).toThrow(/memory-downscale configuration is unreachable/);
+
+            // Out-of-domain downscale low-watermark fails loudly at startup.
+            expect(() => assertMemoryDiagnosisConfigReachable({
+                ...validConfig,
+                memoryDownscale: {lowWatermarkPercent: 0, hysteresisWindowMs: 26 * 60 * 60 * 1000}
+            })).toThrow(/memory-downscale configuration is unreachable/);
         });
     });
 });

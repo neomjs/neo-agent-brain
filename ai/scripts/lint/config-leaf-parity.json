@@ -506,7 +506,6 @@
         "orchestrator.recoveryActuator.blockedEngines",
         "orchestrator.recoveryActuator.blockedSupervisedTasks",
         "orchestrator.recoveryActuator.ceilingDownscaleCooldownMs",
-        "orchestrator.recoveryActuator.ceilingUpscaleAfterLowerCooldownMs",
         "orchestrator.recoveryActuator.chronicUnsafeInput",
         "orchestrator.recoveryActuator.chronicUnsafeInput.threshold",
         "orchestrator.recoveryActuator.chronicUnsafeInput.windowMs",

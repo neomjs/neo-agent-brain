@@ -97,6 +97,7 @@ export const CONTAINER_HEALTH_ACTION_ROUTES = Object.freeze({
     }),
     [CONTAINER_HEALTH_ACTION_CLASSES.lowerCeiling]: Object.freeze({
         actuatorAction: 'lower-ceiling',
+        knob          : 'container-memory-ceiling',
         reasonCode    : 'container-health-lower-ceiling'
     }),
     [CONTAINER_HEALTH_ACTION_CLASSES.pruneBuildCache]: Object.freeze({

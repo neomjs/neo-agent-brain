@@ -1,4 +1,5 @@
 import {CONTAINER_HEALTH_FACT_TYPES} from './containerHealthFactTypes.mjs';
+import {describeMemoryDownscaleWindowReachability} from './containerMemoryScaling.mjs';
 
 /**
  * @module ai/daemons/orchestrator/services/memoryPressureDisposition
@@ -254,4 +255,68 @@ export function foldMemoryPressureIntoStatus({status, disposition}) {
     if (disposition === 'at-cap')  return 'degraded';
 
     return status
+}
+
+/**
+ * @summary Validates the orchestrator's memory-saturation and memory-downscale diagnosis config
+ * bounds at startup so an unreachable window or out-of-domain threshold refuses loudly instead of
+ * shipping as a silent dead detector.
+ *
+ * @param {Object} options
+ * @param {Object} options.deploymentStateBridge Resolved `AiConfig.orchestrator.deploymentStateBridge`.
+ * @param {Object} options.memoryDownscale Resolved `AiConfig.orchestrator.memoryDownscale`.
+ * @param {Object} options.memorySaturation Resolved `AiConfig.orchestrator.memorySaturation`.
+ * @returns {void}
+ * @throws {Error} when any threshold or window geometry is out of domain or unspannable.
+ */
+export function assertMemoryDiagnosisConfigReachable({deploymentStateBridge, memoryDownscale, memorySaturation}) {
+    const thresholds = describeSaturationThresholdDomain({
+        percent     : memorySaturation.percent,
+        storePercent: memorySaturation.storePercent
+    });
+
+    if (!thresholds.valid) {
+        throw new Error(
+            `Orchestrator: memory-saturation threshold(s) outside 0 < n <= 100: ` +
+            thresholds.invalid.map(key => `${key}=${memorySaturation[key]}`).join(', ') +
+            '. A threshold of 0 reports every sample set as saturated; above 100 can never be ' +
+            'reached, which disables the detector and is indistinguishable from a healthy plane. ' +
+            'Set NEO_MEMORY_SATURATION_PERCENT / NEO_STORE_MEMORY_SATURATION_PERCENT inside the domain.'
+        )
+    }
+
+    const reachability = describeMemoryWindowReachability({
+        windowMs         : memorySaturation.windowMs,
+        statsSampleWindow: deploymentStateBridge.statsSampleWindow,
+        writeIntervalMs  : deploymentStateBridge.writeIntervalMs
+    });
+
+    if (!reachability.reachable) {
+        throw new Error(
+            `Orchestrator: memory-saturation window ${reachability.windowMs}ms cannot be spanned. ` +
+            `Retaining ${deploymentStateBridge.statsSampleWindow} samples at a ` +
+            `${deploymentStateBridge.writeIntervalMs}ms cadence measures at most ` +
+            `${reachability.maxSpannableMs}ms, so the fact would never be emitted. Lower ` +
+            'NEO_MEMORY_SATURATION_WINDOW_MS or raise NEO_DEPLOYMENT_STATE_BRIDGE_STATS_SAMPLE_WINDOW.'
+        )
+    }
+
+    const downscaleReachability = describeMemoryDownscaleWindowReachability({
+        windowMs           : memoryDownscale.hysteresisWindowMs,
+        lowWatermarkPercent: memoryDownscale.lowWatermarkPercent,
+        writeIntervalMs    : deploymentStateBridge.writeIntervalMs
+    });
+
+    if (!downscaleReachability.reachable) {
+        throw new Error(
+            `Orchestrator: memory-downscale configuration is unreachable (${downscaleReachability.reason}): ` +
+            `lowWatermarkPercent=${downscaleReachability.lowWatermarkPercent}, ` +
+            `hysteresisWindowMs=${downscaleReachability.windowMs}ms, ` +
+            `writeIntervalMs=${downscaleReachability.writeIntervalMs}ms, ` +
+            `bucketMs=${downscaleReachability.bucketMs}ms. ` +
+            'Set NEO_MEMORY_DOWNSCALE_LOW_WATERMARK_PERCENT in (0, 100), ' +
+            'NEO_MEMORY_DOWNSCALE_HYSTERESIS_WINDOW_MS >= bucketMs, and ' +
+            'NEO_DEPLOYMENT_STATE_BRIDGE_WRITE_INTERVAL_MS <= bucketMs.'
+        )
+    }
 }

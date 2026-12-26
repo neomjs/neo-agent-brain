@@ -169,7 +169,7 @@ export class RecoveryActuatorService extends Base {
         recoveryOverrideDir_: null,
         /**
          * Optional explicit path to the durable deployment-prescription JSONL ledger. When `null`,
-         * derives `deployment-prescriptions.jsonl` beneath `recoveryOverrideDir`.
+         * derives `prescriptions.jsonl` beneath `recoveryOverrideDir`.
          * @member {String|null} deploymentPrescriptionLedgerPath_=null
          * @protected
          * @reactive
@@ -1656,9 +1656,8 @@ export class RecoveryActuatorService extends Base {
             serviceKey,
             action,
             now,
-            getAttemptKey              : options => this.getAttemptKey(options),
-            downscaleCooldownMs        : this.cfg.ceilingDownscaleCooldownMs ?? AiConfig.orchestrator.recoveryActuator.ceilingDownscaleCooldownMs,
-            upscaleAfterLowerCooldownMs: this.cfg.ceilingUpscaleAfterLowerCooldownMs ?? AiConfig.orchestrator.recoveryActuator.ceilingUpscaleAfterLowerCooldownMs
+            getAttemptKey      : options => this.getAttemptKey(options),
+            downscaleCooldownMs: this.cfg.ceilingDownscaleCooldownMs
         });
 
         if (directionCooldown.blocked) {

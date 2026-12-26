@@ -187,7 +187,6 @@ const CEIL_LEAF    = 'deploy.chroma.memoryCeilingBytes';
 const LIVE_LEAF    = 'runtime.chroma.liveMemoryLimitBytes';
 
 test.describe('recoveryKnobRegistry — bidirectional container-memory ceilings (#16596, #2172)', () => {
-    const MIB = 1024 ** 2;
 
     test('the automatic policy owns the finite chroma discrete ladder up (2 → 8 → 12 → 16 → refusal) and down (16 → 12 → 8 → refusal)', () => {
         const incident = selectAutomaticKnobTransaction({
@@ -351,71 +350,26 @@ test.describe('recoveryKnobRegistry — bidirectional container-memory ceilings 
         })).toEqual({valid: true, violations: []});
     });
 
-    test('declared Node transient plane services enforce V8 heap + native headroom floors (#469, #2172)', () => {
-        expect(findContainerMemoryCeilingKnob('kb-server')?.knobName).toBe('kb-server-memory-ceiling');
-        expect(findContainerMemoryCeilingKnob('mc-server')?.knobName).toBe('mc-server-memory-ceiling');
+    test('RA-5: bidirectional ceiling registry starts symmetrically with chroma alone; transient services carry no ceiling knob', () => {
+        expect(findContainerMemoryCeilingKnob('chroma')?.knobName).toBe('container-memory-ceiling');
+        expect(findContainerMemoryCeilingKnob('kb-server')).toBeNull();
+        expect(findContainerMemoryCeilingKnob('mc-server')).toBeNull();
         expect(findContainerMemoryCeilingKnob('local-model')).toBeNull();
 
-        // kb-server: non-heap headroom = 316 MiB. With declared heap 768 MiB -> floor 1084 MiB (< 1536 MiB).
-        expect(selectAutomaticKnobTransaction({
-            knob     : 'kb-server-memory-ceiling',
-            direction: 'lower',
-            context  : {
-                'runtime.kb-server.liveMemoryLimitBytes'       : 2 * GIB,
-                'runtime.kb-server.observedPeakWorkingSetBytes': 400 * MIB,
-                'runtime.kb-server.declaredHeapCeilingMb'      : 768
-            }
-        })).toEqual({
-            valid     : true,
-            values    : {'deploy.kbServer.memoryCeilingBytes': 1536 * MIB},
-            violations: []
-        });
-
-        // With declared heap 1280 MiB -> floor 1280 + 316 = 1596 MiB >= 1536 MiB -> refused!
-        const unsafeNodeHeap = selectAutomaticKnobTransaction({
-            knob     : 'kb-server-memory-ceiling',
-            direction: 'lower',
-            context  : {
-                'runtime.kb-server.liveMemoryLimitBytes'       : 2 * GIB,
-                'runtime.kb-server.observedPeakWorkingSetBytes': 300 * MIB,
-                'runtime.kb-server.declaredHeapCeilingMb'      : 1280
-            }
-        });
-        expect(unsafeNodeHeap.valid).toBe(false);
-        expect(unsafeNodeHeap.violations.some(v => v.includes('working-set-safe-bidirectional'))).toBe(true);
-
-        // Missing/unreadable declared heap fails closed for Node services.
         expect(computeCeilingWorkingSetFloorBytes({
-            knob                       : 'mc-server-memory-ceiling',
-            observedPeakWorkingSetBytes: 300 * MIB,
-            declaredHeapCeilingMb      : null
-        })).toMatchObject({valid: false, reason: 'node-heap-ceiling-unreadable'});
-
-        // mc-server: non-heap headroom = 473 MiB. Declared heap 1600 MiB -> 2073 MiB >= 2048 MiB -> refused;
-        // declared heap 768 MiB + peak 600 MiB -> max(900, 1241) = 1241 MiB < 2048 MiB -> admitted.
-        expect(selectAutomaticKnobTransaction({
-            knob     : 'mc-server-memory-ceiling',
-            direction: 'lower',
-            context  : {
-                'runtime.mc-server.liveMemoryLimitBytes'       : 3 * GIB,
-                'runtime.mc-server.observedPeakWorkingSetBytes': 600 * MIB,
-                'runtime.mc-server.declaredHeapCeilingMb'      : 1600
-            }
-        }).valid).toBe(false);
-
-        expect(selectAutomaticKnobTransaction({
-            knob     : 'mc-server-memory-ceiling',
-            direction: 'lower',
-            context  : {
-                'runtime.mc-server.liveMemoryLimitBytes'       : 3 * GIB,
-                'runtime.mc-server.observedPeakWorkingSetBytes': 600 * MIB,
-                'runtime.mc-server.declaredHeapCeilingMb'      : 768
-            }
-        })).toEqual({
-            valid     : true,
-            values    : {'deploy.mcServer.memoryCeilingBytes': 2 * GIB},
-            violations: []
+            knob                       : CEILING_KNOB,
+            observedPeakWorkingSetBytes: 4 * GIB
+        })).toMatchObject({
+            valid               : true,
+            safetyMargin        : 1.5,
+            workingSetFloorBytes: 6 * GIB,
+            effectiveFloorBytes : 6 * GIB
         });
+
+        expect(computeCeilingWorkingSetFloorBytes({
+            knob                       : CEILING_KNOB,
+            observedPeakWorkingSetBytes: NaN
+        })).toMatchObject({valid: false, reason: 'working-set-unreadable'});
     });
 
     test('an unresolved or incoherent live limit REFUSES — including Docker\'s 0-means-unlimited', () => {

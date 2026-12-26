@@ -22,9 +22,9 @@ import {
 import {
     isNodeCommand,
     parseDeclaredHeapCeilingMb,
-    recordServiceWorkingSetBucket,
     selectUndeclaredHeapCeilingServices
-}                                          from './containerMemoryScaling.mjs';
+}                                          from './containerCommandInspection.mjs';
+import {recordServiceWorkingSetBucket}     from './containerMemoryScaling.mjs';
 
 export {isNodeCommand, parseDeclaredHeapCeilingMb, selectUndeclaredHeapCeilingServices};
 import {readSecretCarrier}      from '../../../services/shared/secretCarrier.mjs';

@@ -23,8 +23,7 @@ import {
     knobEnvBindings,
     RECOVERY_KNOBS
 } from '../../services/memory-core/helpers/recoveryKnobRegistry.mjs';
-import {parseDeclaredHeapCeilingMb} from '../../daemons/orchestrator/services/containerMemoryScaling.mjs';
-import {isEntryModule}              from '../../services/shared/isEntryModule.mjs';
+import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
 
 /**
  * @module ai/scripts/maintenance/materializeDeploymentPrescriptions
@@ -588,23 +587,6 @@ export async function resolveDeploymentRuntimeContext(record, {
         [ctxKeys.observedPeakWorkingSet]: Math.max(liveWorkingSetBytes, Number.isFinite(storedPeak) ? storedPeak : 0),
         [ctxKeys.direction]             : 'lower'
     };
-
-    if (ceilingEntry.descriptor.nodeHeadroom) {
-        const
-            cmdOutput = await execFileImpl(
-                'docker',
-                ['inspect', ids[0], '--format', '{{json .Config.Cmd}}'],
-                {encoding: 'utf8'}
-            ),
-            parsedCmd = JSON.parse(cmdOutput.stdout.trim()),
-            heapMb    = parseDeclaredHeapCeilingMb(parsedCmd);
-
-        if (!Number.isFinite(heapMb) || heapMb <= 0) {
-            throw new Error(`runtime-context resolution returned no readable declared V8 heap ceiling for '${ids[0]}'`)
-        }
-
-        nextContext[ctxKeys.declaredHeapMb] = heapMb
-    }
 
     return nextContext
 }

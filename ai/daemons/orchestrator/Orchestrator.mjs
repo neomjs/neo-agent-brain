@@ -12,10 +12,7 @@ import HealthService, {
     createEmbeddingProbeTimeoutError
 }                      from '../../services/memory-core/HealthService.mjs';
 import SQLite          from '../../graph/storage/SQLite.mjs';
-import {
-    describeMemoryWindowReachability,
-    describeSaturationThresholdDomain
-}                                                                                from './services/memoryPressureDisposition.mjs';
+import {assertMemoryDiagnosisConfigReachable} from './services/memoryPressureDisposition.mjs';
 import TenantRepoSyncService                                                                                                         from './services/TenantRepoSyncService.mjs';
 import {getDueTask as summaryGetDueTaskImport}                                                                                       from './scheduling/summary.mjs';
 import {getDueTask as backupGetDueTaskImport}                                                                                        from './scheduling/backup.mjs';
@@ -96,10 +93,7 @@ import {
 } from '../../services/shared/providerActivityLedger.mjs';
 import {inspectProviderActivityStatus} from '../../services/shared/providerActivityStatusStore.mjs';
 import {withHeavyMaintenanceLease}     from './services/heavyMaintenanceLeasePrimitives.mjs';
-import {
-    buildContainerHealthDiagnosisConfig,
-    createOrchestratorDownscaleProbe
-} from './services/containerMemoryScaling.mjs';
+import {createOrchestratorDownscaleProbe} from './services/containerMemoryScaling.mjs';
 
 import {resolveCloudOnlyDefault} from './services/deploymentDurabilityPosture.mjs';
 
@@ -438,46 +432,22 @@ export class Orchestrator extends OrchestratorBase {
         // Resolved at the use site and injected — the service holds no env reader of its own.
         const {deploymentStateBridge, diskPressure, memoryDownscale, memorySaturation, restartChurn} = AiConfig.orchestrator;
 
-        // An unspannable memory window is not a tuning choice — it is a detector that cannot fire on
-        // any scheduling path, and it looks identical from the outside to a service that is never
-        // saturated. Refusing to start is the honest response: the operator gets both numbers and the
-        // two leaves that produce them, instead of a green plane with a dead ceiling watch. This
-        // exact pair shipped once (120000ms against a permanent 30000ms span) and CI was green.
-        const reachability = describeMemoryWindowReachability({
-            windowMs         : memorySaturation.windowMs,
-            statsSampleWindow: deploymentStateBridge.statsSampleWindow,
-            writeIntervalMs  : deploymentStateBridge.writeIntervalMs
-        });
-
-        // Domain before geometry: an impossible threshold makes the window question moot, and the
-        // clearer error is the one naming the leaf that cannot mean anything.
-        const thresholds = describeSaturationThresholdDomain({
-            percent     : memorySaturation.percent,
-            storePercent: memorySaturation.storePercent
-        });
-
-        if (!thresholds.valid) {
-            throw new Error(
-                `Orchestrator: memory-saturation threshold(s) outside 0 < n <= 100: ` +
-                thresholds.invalid.map(key => `${key}=${memorySaturation[key]}`).join(', ') +
-                '. A threshold of 0 reports every sample set as saturated; above 100 can never be ' +
-                'reached, which disables the detector and is indistinguishable from a healthy plane. ' +
-                'Set NEO_MEMORY_SATURATION_PERCENT / NEO_STORE_MEMORY_SATURATION_PERCENT inside the domain.'
-            );
-        }
-
-        if (!reachability.reachable) {
-            throw new Error(
-                `Orchestrator: memory-saturation window ${reachability.windowMs}ms cannot be spanned. ` +
-                `Retaining ${deploymentStateBridge.statsSampleWindow} samples at a ` +
-                `${deploymentStateBridge.writeIntervalMs}ms cadence measures at most ` +
-                `${reachability.maxSpannableMs}ms, so the fact would never be emitted. Lower ` +
-                'NEO_MEMORY_SATURATION_WINDOW_MS or raise NEO_DEPLOYMENT_STATE_BRIDGE_STATS_SAMPLE_WINDOW.'
-            );
-        }
+        // Validate saturation and downscale threshold domains plus window reachability before
+        // constructing the diagnosis service so an unspannable window refuses loudly at startup.
+        assertMemoryDiagnosisConfigReachable({deploymentStateBridge, memoryDownscale, memorySaturation});
 
         return ClassSystemUtil.beforeSetInstance(value, ContainerHealthDiagnosisService, {
-            diagnosisConfig : buildContainerHealthDiagnosisConfig({diskPressure, memoryDownscale, memorySaturation, restartChurn}),
+            diagnosisConfig: {
+                diskPressurePercent          : diskPressure.percent,
+                diskPressureWindowMs         : diskPressure.windowMs,
+                minReclaimableBuildCacheBytes: diskPressure.minReclaimableBuildCacheBytes,
+                memorySaturationPercent      : memorySaturation.percent,
+                memorySaturationWindowMs     : memorySaturation.windowMs,
+                restartChurnSeverity         : restartChurn.severity,
+                restartChurnThreshold        : restartChurn.threshold,
+                restartChurnWindowMs         : restartChurn.windowMs,
+                storeMemorySaturationPercent : memorySaturation.storePercent
+            },
             ollamaHostReader: () => AiConfig.ollama.host
         });
     }

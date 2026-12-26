@@ -26,72 +26,147 @@ import {
  * ceiling scaling (ADR-0025 [not-ticket-ref: decision-record authority] §2.4,
  * ADR-0026 [not-ticket-ref: decision-record authority] §2.8).
  *
- * Centralizes Node command/heap-ceiling parsing, non-reclaimable working-set calculation (excluding
- * `inactive_file`), peak-preserving long-window working-set bucketing, over-provisioning diagnosis,
- * L0 `update-memory-limit` boundary enforcement, persisted raise↔lower cooldown checks, and
- * actuator ceiling execution + prescription ledger persistence.
- */
-
-export const DEPLOYMENT_PRESCRIPTIONS_FILENAME = 'deployment-prescriptions.jsonl';
-
-export const DEFAULT_MEMORY_DOWNSCALE_CONFIG = Object.freeze({
-    lowWatermarkPercent               : 40,
-    hysteresisWindowMs                : 6 * 60 * 60 * 1000,
-    minSamples                        : 2,
-    workingSetBucketMs                : 5 * 60 * 1000,
-    maxWorkingSetBuckets              : 256,
-    ceilingDownscaleCooldownMs        : 6 * 60 * 60 * 1000,
-    ceilingUpscaleAfterLowerCooldownMs: 15 * 60 * 1000
-});
-
-/**
- * @summary Flattens `Config.Cmd` to searchable text, tolerating Docker's array and string forms.
- * @param {String[]|String} cmd
- * @returns {String}
- */
-function commandText(cmd) {
-    return Array.isArray(cmd) ? cmd.join(' ') : typeof cmd === 'string' ? cmd : ''
-}
-
-/**
- * @summary Extracts the agreed `--max-old-space-size=<mb>` declaration from a container command.
+ * Centralizes non-reclaimable working-set calculation (excluding `inactive_file`), peak-preserving
+ * full-day working-set bucketing with dynamic retention sizing, contiguous watched-window
+ * over-provisioning evaluation (zero silent holes), L0 `update-memory-limit` boundary enforcement,
+ * persisted raise→lower downscale cooldown checks (with immediate raise-after-lower), and actuator
+ * ceiling execution + prescription ledger persistence.
  *
- * Returns a positive number when all invocations agree, `'unknown'` when branches diverge, and
- * `null` when no heap ceiling is declared.
+ * All tunable policy thresholds (`memoryDownscale.lowWatermarkPercent`,
+ * `memoryDownscale.hysteresisWindowMs`, `recoveryActuator.ceilingDownscaleCooldownMs`) remain owned
+ * exclusively by `AiConfig` (ADR-0019) and are passed explicitly by callers — this module carries
+ * zero hidden copies of config leaves and fails loudly when required settings are missing.
+ */
+
+/**
+ * Canonical filename shared with `materializeDeploymentPrescriptions.mjs` and `deploy-pipeline.sh`.
+ * @type {String}
+ */
+export const DEPLOYMENT_PRESCRIPTIONS_FILENAME = 'prescriptions.jsonl';
+
+/**
+ * Fixed wall-clock resolution (5 minutes) for peak-preserving working-set buckets. Not a tunable
+ * AiConfig leaf — every bucket summarizes one 5-minute observation slot and contiguous bucket
+ * indices across the hysteresis window prove the window was continuously watched without holes.
+ * @type {Number}
+ */
+export const WORKING_SET_BUCKET_MS = 5 * 60 * 1000;
+
+/**
+ * @summary Derives the retained working-set bucket cap dynamically from the configured hysteresis
+ * window and bucket width so multi-day windows are never truncated by a fixed ring cap.
  *
- * @param {String[]|String} cmd `Config.Cmd`, as Docker returns it.
- * @returns {Number|String|null}
+ * Adds 4 buckets of headroom beyond `Math.ceil(windowMs / bucketMs)` to accommodate boundary
+ * alignment and in-progress slots while keeping memory bounded.
+ *
+ * @param {Number} windowMs Configured downscale hysteresis window in milliseconds.
+ * @param {Number} [bucketMs=WORKING_SET_BUCKET_MS] Bucket width in milliseconds.
+ * @returns {Number} Positive integer bucket retention cap (`>= 2`).
  */
-export function parseDeclaredHeapCeilingMb(cmd) {
-    const
-        text     = commandText(cmd),
-        declared = [...text.matchAll(/--max-old-space-size=(\d+)/g)].map(match => Number(match[1]));
+export function deriveWorkingSetBucketRetentionCap(windowMs, bucketMs = WORKING_SET_BUCKET_MS) {
+    if (!Number.isFinite(windowMs) || windowMs <= 0) {
+        throw new TypeError(`deriveWorkingSetBucketRetentionCap: windowMs must be a positive finite number, received ${JSON.stringify(windowMs)}`)
+    }
+    if (!Number.isFinite(bucketMs) || bucketMs <= 0) {
+        throw new TypeError(`deriveWorkingSetBucketRetentionCap: bucketMs must be a positive finite number, received ${JSON.stringify(bucketMs)}`)
+    }
 
-    if (declared.length === 0)      return null;
-    if (new Set(declared).size > 1) return 'unknown';
-
-    return declared[0]
+    return Math.max(2, Math.ceil(windowMs / bucketMs) + 4)
 }
 
 /**
- * @summary Whether a container's command launches Node.
- * @param {String[]|String} cmd `Config.Cmd`, as Docker returns it.
- * @returns {Boolean}
+ * @summary Reports whether the configured memory-downscale hysteresis window and watermark are
+ * valid and continuously watchable at the configured bridge poll cadence.
+ *
+ * Because contiguous bucket coverage requires at least one observation in every `bucketMs` slot
+ * across `windowMs`, a bridge `writeIntervalMs` wider than `bucketMs` would skip buckets on every
+ * poll and silently disable downscaling. Likewise a `lowWatermarkPercent` outside `(0, 100)` or a
+ * `windowMs < bucketMs` cannot produce a valid watched window.
+ *
+ * @param {Object} options
+ * @param {Number} options.windowMs Configured `orchestrator.memoryDownscale.hysteresisWindowMs`.
+ * @param {Number} options.lowWatermarkPercent Configured `orchestrator.memoryDownscale.lowWatermarkPercent`.
+ * @param {Number} options.writeIntervalMs Configured `orchestrator.deploymentStateBridge.writeIntervalMs`.
+ * @param {Number} [options.bucketMs=WORKING_SET_BUCKET_MS] Working-set bucket width in milliseconds.
+ * @param {Number|null} [options.maxBuckets=null] Optional explicit retention cap to validate; defaults to dynamic cap.
+ * @returns {Object} Reachability verdict `{reachable, reason, windowMs, lowWatermarkPercent, writeIntervalMs, bucketMs, maxBuckets, maxSpannableMs}`.
  */
-export function isNodeCommand(cmd) {
-    return /(^|[\s;&|"'`(])node(\s|$)/.test(commandText(cmd))
-}
+export function describeMemoryDownscaleWindowReachability({
+    windowMs,
+    lowWatermarkPercent,
+    writeIntervalMs,
+    bucketMs = WORKING_SET_BUCKET_MS,
+    maxBuckets = null
+} = {}) {
+    if (!Number.isFinite(lowWatermarkPercent) || lowWatermarkPercent <= 0 || lowWatermarkPercent >= 100) {
+        return {
+            reachable     : false,
+            reason        : 'invalid-low-watermark',
+            windowMs,
+            lowWatermarkPercent,
+            writeIntervalMs,
+            bucketMs,
+            maxBuckets    : 0,
+            maxSpannableMs: 0
+        }
+    }
 
-/**
- * @summary Names the Node services that were started with no declared heap ceiling.
- * @param {Object[]} services Per-service snapshots carrying `summarizeInspect()` output.
- * @returns {String[]} Service keys, in input order.
- */
-export function selectUndeclaredHeapCeilingServices(services) {
-    return (Array.isArray(services) ? services : [])
-        .filter(service => service?.inspect?.nodeCommand === true &&
-                           service?.inspect?.declaredHeapCeilingMb === null)
-        .map(service => service.serviceKey)
+    if (!Number.isFinite(bucketMs) || bucketMs <= 0 || !Number.isFinite(windowMs) || windowMs < bucketMs) {
+        return {
+            reachable     : false,
+            reason        : 'invalid-hysteresis-window',
+            windowMs,
+            lowWatermarkPercent,
+            writeIntervalMs,
+            bucketMs,
+            maxBuckets    : 0,
+            maxSpannableMs: 0
+        }
+    }
+
+    if (!Number.isFinite(writeIntervalMs) || writeIntervalMs <= 0 || writeIntervalMs > bucketMs) {
+        return {
+            reachable     : false,
+            reason        : 'cadence-exceeds-bucket-width',
+            windowMs,
+            lowWatermarkPercent,
+            writeIntervalMs,
+            bucketMs,
+            maxBuckets    : 0,
+            maxSpannableMs: 0
+        }
+    }
+
+    const resolvedMaxBuckets = maxBuckets === null || maxBuckets === undefined
+        ? deriveWorkingSetBucketRetentionCap(windowMs, bucketMs)
+        : maxBuckets;
+
+    if (!Number.isInteger(resolvedMaxBuckets) || resolvedMaxBuckets < 2) {
+        return {
+            reachable     : false,
+            reason        : 'invalid-bucket-retention-cap',
+            windowMs,
+            lowWatermarkPercent,
+            writeIntervalMs,
+            bucketMs,
+            maxBuckets    : resolvedMaxBuckets,
+            maxSpannableMs: 0
+        }
+    }
+
+    const maxSpannableMs = (resolvedMaxBuckets - 1) * bucketMs,
+          reachable      = windowMs <= maxSpannableMs;
+
+    return {
+        reachable,
+        reason    : reachable ? null : 'retention-cap-shorter-than-window',
+        windowMs,
+        lowWatermarkPercent,
+        writeIntervalMs,
+        bucketMs,
+        maxBuckets: resolvedMaxBuckets,
+        maxSpannableMs
+    }
 }
 
 /**
@@ -202,6 +277,8 @@ export function recordServiceWorkingSetBucket(bucketsByService, {serviceKey, sta
  *
  * Resets automatically whenever `containerId` or `memoryLimitBytes` changes so pre-raise or
  * prior-incarnation observations can never satisfy a post-change low-watermark hysteresis window.
+ * Retained bucket count scales dynamically with `windowMs` via
+ * {@link deriveWorkingSetBucketRetentionCap} rather than a fixed bucket ceiling.
  *
  * @param {Object} options
  * @param {Object[]} [options.buckets=[]] Existing retained buckets.
@@ -209,9 +286,9 @@ export function recordServiceWorkingSetBucket(bucketsByService, {serviceKey, sta
  * @param {Number} options.observedAt Epoch milliseconds for this sample.
  * @param {String|null} options.containerId Proved container id shared by inspect/stats.
  * @param {Number|null} options.memoryLimitBytes Proved live cgroup ceiling (`HostConfig.Memory`).
- * @param {Number} [options.windowMs] Hysteresis window length in milliseconds.
- * @param {Number} [options.bucketMs] Bucket width in milliseconds.
- * @param {Number} [options.maxBuckets] Hard ceiling on retained buckets.
+ * @param {Number} options.windowMs Required hysteresis window length in milliseconds (from `AiConfig`).
+ * @param {Number} [options.bucketMs=WORKING_SET_BUCKET_MS] Bucket width in milliseconds.
+ * @param {Number|null} [options.maxBuckets=null] Optional explicit retention cap; defaults to dynamic cap from `windowMs`.
  * @returns {Object[]} Updated bucket array.
  */
 export function recordWorkingSetObservation({
@@ -220,10 +297,25 @@ export function recordWorkingSetObservation({
     observedAt,
     containerId,
     memoryLimitBytes,
-    windowMs = DEFAULT_MEMORY_DOWNSCALE_CONFIG.hysteresisWindowMs,
-    bucketMs = DEFAULT_MEMORY_DOWNSCALE_CONFIG.workingSetBucketMs,
-    maxBuckets = DEFAULT_MEMORY_DOWNSCALE_CONFIG.maxWorkingSetBuckets
+    windowMs,
+    bucketMs = WORKING_SET_BUCKET_MS,
+    maxBuckets = null
 } = {}) {
+    if (!Number.isFinite(windowMs) || windowMs <= 0) {
+        throw new TypeError(`recordWorkingSetObservation: windowMs must be a positive finite number, received ${JSON.stringify(windowMs)}`)
+    }
+    if (!Number.isFinite(bucketMs) || bucketMs <= 0) {
+        throw new TypeError(`recordWorkingSetObservation: bucketMs must be a positive finite number, received ${JSON.stringify(bucketMs)}`)
+    }
+
+    const effectiveMaxBuckets = maxBuckets === null || maxBuckets === undefined
+        ? deriveWorkingSetBucketRetentionCap(windowMs, bucketMs)
+        : maxBuckets;
+
+    if (!Number.isInteger(effectiveMaxBuckets) || effectiveMaxBuckets < 2) {
+        throw new TypeError(`recordWorkingSetObservation: maxBuckets must be an integer >= 2, received ${JSON.stringify(effectiveMaxBuckets)}`)
+    }
+
     const workingSetBytes = calculateWorkingSetBytes(stats);
 
     if (
@@ -241,11 +333,8 @@ export function recordWorkingSetObservation({
     }
 
     const
-        effectiveBucketMs = Number.isFinite(bucketMs) && bucketMs > 0
-            ? bucketMs
-            : DEFAULT_MEMORY_DOWNSCALE_CONFIG.workingSetBucketMs,
-        bucketIndex       = Math.floor(observedAt / effectiveBucketMs),
-        last              = next.at(-1);
+        bucketIndex = Math.floor(observedAt / bucketMs),
+        last        = next.at(-1);
 
     if (last && last.bucketIndex === bucketIndex) {
         next[next.length - 1] = {
@@ -268,30 +357,44 @@ export function recordWorkingSetObservation({
     }
 
     const
-        retentionSpanMs = (Number.isFinite(windowMs) && windowMs > 0
-            ? windowMs
-            : DEFAULT_MEMORY_DOWNSCALE_CONFIG.hysteresisWindowMs) + effectiveBucketMs * 2,
+        retentionSpanMs = windowMs + bucketMs * 2,
         cutoffMs        = observedAt - retentionSpanMs;
 
     return next
         .filter(entry => entry.observedAtMs >= cutoffMs)
-        .slice(-Math.max(2, maxBuckets))
+        .slice(-effectiveMaxBuckets)
 }
 
 /**
- * @summary Evaluates whether a container is sustained over-provisioned and whether a working-set-safe
- * downscale (`lower-ceiling`) is admitted.
+ * @summary Evaluates whether a ceiling-managed container (`chroma`) is sustained over-provisioned
+ * and whether a working-set-safe downscale (`lower-ceiling`) is admitted.
  *
  * Enforces all four conditions of the bidirectional ceiling contract:
  * (a) proved live ceiling strictly above declared band floor;
  * (b) non-reclaimable working set (excluding `inactive_file`) strictly below `lowWatermarkPercent`
- *     across a measured multi-hour hysteresis window with full timestamp coverage on one incarnation
- *     and one unchanged live ceiling;
- * (c) discrete lower step strictly above `observedPeakWorkingSet * safetyMargin` and (for Node
- *     services) strictly above `declaredV8Heap + nativeHeadroom`;
+ *     across the trailing `hysteresisWindowMs` on one proved container incarnation and one unchanged
+ *     live ceiling, with **contiguous `bucketMs` bucket coverage** across every bucket from
+ *     `Math.floor((windowEndMs - hysteresisWindowMs) / bucketMs)` through
+ *     `Math.floor(windowEndMs / bucketMs)` (zero silent holes — sparse endpoints or missing middle
+ *     buckets return `null`);
+ * (c) discrete lower step strictly above `observedPeakWorkingSet * safetyMargin`;
  * (d) zero active or unreadable heavy-maintenance lease or active ingestion/backfill.
  *
+ * Required policy thresholds (`lowWatermarkPercent`, `hysteresisWindowMs`) carry no hidden fallback
+ * defaults and throw `TypeError` when missing or out of domain (ADR-0019).
+ *
  * @param {Object} options
+ * @param {String} options.serviceKey Allowlisted Compose service key.
+ * @param {Object|null} [options.inspect=null] Docker inspect payload.
+ * @param {Object|null} [options.stats=null] Latest Docker stats sample.
+ * @param {Object[]|null} [options.statsSamples=null] Raw stamped Docker stats samples.
+ * @param {Object[]|null} [options.memoryWorkingSetSamples=null] Peak-preserving working-set buckets.
+ * @param {String|null} [options.runtimeContainerId=null] Proved container incarnation id.
+ * @param {Boolean|Object} [options.heavyMaintenanceActive=false] Active heavy-maintenance gate verdict.
+ * @param {Number} options.lowWatermarkPercent Required low-watermark threshold in `(0, 100)`.
+ * @param {Number} options.hysteresisWindowMs Required watched hysteresis window in milliseconds (`> 0`).
+ * @param {Number} [options.bucketMs=WORKING_SET_BUCKET_MS] Bucket width in milliseconds.
+ * @param {Object} [options.serviceClassification] Declared `{serviceClass, declared}` classification.
  * @returns {Object|null} Fact details payload when sustained over-provisioning holds, else `null`.
  */
 export function evaluateMemoryOverprovisioning({
@@ -301,11 +404,30 @@ export function evaluateMemoryOverprovisioning({
     statsSamples = null,
     memoryWorkingSetSamples = null,
     runtimeContainerId = null,
-    declaredHeapCeilingMb = null,
     heavyMaintenanceActive = false,
-    config = {},
+    lowWatermarkPercent,
+    hysteresisWindowMs,
+    bucketMs = WORKING_SET_BUCKET_MS,
     serviceClassification = {serviceClass: 'transient', declared: false}
 } = {}) {
+    if (!Number.isFinite(lowWatermarkPercent) || lowWatermarkPercent <= 0 || lowWatermarkPercent >= 100) {
+        throw new TypeError(
+            `evaluateMemoryOverprovisioning: lowWatermarkPercent must be a finite number in (0, 100), received ${JSON.stringify(lowWatermarkPercent)}`
+        )
+    }
+
+    if (!Number.isFinite(hysteresisWindowMs) || hysteresisWindowMs <= 0) {
+        throw new TypeError(
+            `evaluateMemoryOverprovisioning: hysteresisWindowMs must be a positive finite number, received ${JSON.stringify(hysteresisWindowMs)}`
+        )
+    }
+
+    if (!Number.isFinite(bucketMs) || bucketMs <= 0) {
+        throw new TypeError(
+            `evaluateMemoryOverprovisioning: bucketMs must be a positive finite number, received ${JSON.stringify(bucketMs)}`
+        )
+    }
+
     const ceilingEntry = findContainerMemoryCeilingKnob(serviceKey);
 
     if (!ceilingEntry) return null;
@@ -314,12 +436,9 @@ export function evaluateMemoryOverprovisioning({
         rawSamples = Array.isArray(memoryWorkingSetSamples) && memoryWorkingSetSamples.length > 0
             ? memoryWorkingSetSamples
             : (Array.isArray(statsSamples) ? statsSamples : (stats ? [stats] : [])),
-        samples    = rawSamples.filter(sample => sample && typeof sample === 'object'),
-        minSamples = Number.isInteger(config.minOverprovisioningSamples) && config.minOverprovisioningSamples >= 2
-            ? config.minOverprovisioningSamples
-            : DEFAULT_MEMORY_DOWNSCALE_CONFIG.minSamples;
+        samples    = rawSamples.filter(sample => sample && typeof sample === 'object');
 
-    if (samples.length < minSamples) return null;
+    if (samples.length < 2) return null;
 
     const
         proved         = typeof runtimeContainerId === 'string' &&
@@ -331,22 +450,7 @@ export function evaluateMemoryOverprovisioning({
         return null
     }
 
-    const
-        lowWatermarkPercent = Number.isFinite(config.memoryDownscaleLowWatermarkPercent)
-            ? config.memoryDownscaleLowWatermarkPercent
-            : DEFAULT_MEMORY_DOWNSCALE_CONFIG.lowWatermarkPercent,
-        requiredWindowMs    = Number.isFinite(config.memoryDownscaleHysteresisWindowMs)
-            ? config.memoryDownscaleHysteresisWindowMs
-            : DEFAULT_MEMORY_DOWNSCALE_CONFIG.hysteresisWindowMs;
-
-    if (lowWatermarkPercent <= 0 || lowWatermarkPercent >= 100 || requiredWindowMs <= 0) {
-        return null
-    }
-
-    const
-        workingSets = [],
-        startStamps = [],
-        endStamps   = [];
+    const parsed = [];
 
     for (const sample of samples) {
         const
@@ -358,110 +462,141 @@ export function evaluateMemoryOverprovisioning({
         if (Number.isFinite(sampleLimit) && sampleLimit > 0 && sampleLimit !== liveLimitBytes) {
             return null
         }
-        if (!Number.isFinite(startStamp) || !Number.isFinite(endStamp) || workingSet === null) {
+        if (!Number.isFinite(startStamp) || !Number.isFinite(endStamp) || startStamp > endStamp || workingSet === null) {
             return null
         }
 
-        const ratioPercent = (workingSet / liveLimitBytes) * 100;
+        const
+            startBucket = Math.floor(startStamp / bucketMs),
+            endBucket   = Math.floor(endStamp / bucketMs);
+
+        // One sample/bucket may cover at most one `bucketMs` slot; a synthetic entry spanning
+        // multiple buckets or carrying a mismatched `bucketIndex` cannot fabricate coverage.
+        if (startBucket !== endBucket) {
+            return null
+        }
+        if (sample.bucketIndex !== undefined && (!Number.isInteger(sample.bucketIndex) || sample.bucketIndex !== endBucket)) {
+            return null
+        }
+
+        parsed.push({
+            bucketIndex: endBucket,
+            startStamp,
+            endStamp,
+            workingSet
+        })
+    }
+
+    const
+        windowEndMs         = Math.max(...parsed.map(entry => entry.endStamp)),
+        windowStartMs       = windowEndMs - hysteresisWindowMs,
+        firstRequiredBucket = Math.floor(windowStartMs / bucketMs),
+        lastRequiredBucket  = Math.floor(windowEndMs / bucketMs),
+        windowSamples       = parsed.filter(
+            entry => entry.bucketIndex >= firstRequiredBucket && entry.bucketIndex <= lastRequiredBucket
+        );
+
+    if (windowSamples.length < 2) return null;
+
+    const observedWindowMs = windowEndMs - Math.min(...windowSamples.map(entry => entry.startStamp));
+
+    if (observedWindowMs < hysteresisWindowMs) {
+        return null
+    }
+
+    const coveredBuckets = new Set();
+
+    let observedPeakWorkingSetBytes = 0;
+
+    for (const entry of windowSamples) {
+        const ratioPercent = (entry.workingSet / liveLimitBytes) * 100;
 
         if (!(ratioPercent < lowWatermarkPercent)) {
             return null
         }
 
-        workingSets.push(workingSet);
-        startStamps.push(startStamp);
-        endStamps.push(endStamp)
+        coveredBuckets.add(entry.bucketIndex);
+        if (entry.workingSet > observedPeakWorkingSetBytes) {
+            observedPeakWorkingSetBytes = entry.workingSet
+        }
     }
 
-    const observedWindowMs = Math.max(...endStamps) - Math.min(...startStamps);
-
-    if (observedWindowMs < requiredWindowMs) {
-        return null
+    // Refuse any silent hole: every `bucketMs` slot across `[firstRequiredBucket, lastRequiredBucket]`
+    // must carry at least one verified low-watermark observation.
+    for (let bucket = firstRequiredBucket; bucket <= lastRequiredBucket; bucket++) {
+        if (!coveredBuckets.has(bucket)) {
+            return null
+        }
     }
 
     const
-        observedPeakWorkingSetBytes  = Math.max(...workingSets),
         peakWorkingSetPercent        = Math.round(((observedPeakWorkingSetBytes / liveLimitBytes) * 100) * 100) / 100,
         {knobName, descriptor, leaf} = ceilingEntry,
-        ctxKeys                      = ceilingContextKeysForService(serviceKey);
-
-    let resolvedHeapMb = null;
-
-    if (descriptor.nodeHeadroom) {
-        const candidate = Number.isFinite(declaredHeapCeilingMb) && declaredHeapCeilingMb > 0
-            ? declaredHeapCeilingMb
-            : parseDeclaredHeapCeilingMb(inspect?.Config?.Cmd);
-
-        resolvedHeapMb = Number.isFinite(candidate) && candidate > 0 ? candidate : null
-    }
-
-    const
-        heavyMaintenanceBlocked = heavyMaintenanceActive === true || Boolean(
+        ctxKeys                      = ceilingContextKeysForService(serviceKey),
+        heavyMaintenanceBlocked      = heavyMaintenanceActive === true || Boolean(
             heavyMaintenanceActive &&
             typeof heavyMaintenanceActive === 'object' &&
             (heavyMaintenanceActive.active === true || heavyMaintenanceActive.unreadable === true)
         ),
-        heavyMaintenanceReason  = heavyMaintenanceBlocked
+        heavyMaintenanceReason       = heavyMaintenanceBlocked
             ? (typeof heavyMaintenanceActive?.reason === 'string' && heavyMaintenanceActive.reason.length > 0
                 ? heavyMaintenanceActive.reason
                 : 'heavy-maintenance-active')
             : null,
-        context                 = {
+        context                      = {
             [ctxKeys.liveLimit]             : liveLimitBytes,
             [ctxKeys.observedPeakWorkingSet]: observedPeakWorkingSetBytes,
-            [ctxKeys.direction]             : 'lower',
-            ...(descriptor.nodeHeadroom ? {[ctxKeys.declaredHeapMb]: resolvedHeapMb} : {})
+            [ctxKeys.direction]             : 'lower'
         },
-        floor     = computeCeilingWorkingSetFloorBytes({
-            knob                 : knobName,
-            observedPeakWorkingSetBytes,
-            declaredHeapCeilingMb: resolvedHeapMb
+        floor                        = computeCeilingWorkingSetFloorBytes({
+            knob: knobName,
+            observedPeakWorkingSetBytes
         }),
-        selection = selectAutomaticKnobTransaction({
+        selection                    = selectAutomaticKnobTransaction({
             knob     : knobName,
             context,
             direction: 'lower'
         }),
-        proposedMemoryLimitBytes = selection.values?.[leaf.path] ?? null,
-        downscaleAdmitted        = selection.valid === true && !heavyMaintenanceBlocked,
-        downscaleRefusalReason   = downscaleAdmitted
+        proposedMemoryLimitBytes     = selection.values?.[leaf.path] ?? null,
+        downscaleAdmitted            = selection.valid === true && !heavyMaintenanceBlocked,
+        downscaleRefusalReason       = downscaleAdmitted
             ? null
             : heavyMaintenanceBlocked
                 ? 'heavy-maintenance-active'
                 : (!floor.valid ? floor.reason : 'insufficient-headroom-margin');
 
     return {
-        metric                : 'memory',
-        knob                  : knobName,
-        serviceClass          : serviceClassification.serviceClass,
-        serviceClassDeclared  : serviceClassification.declared,
-        memoryLimitBytes      : liveLimitBytes,
-        ceilingMinBytes       : leaf.min,
-        ceilingMaxBytes       : leaf.max,
+        metric               : 'memory',
+        knob                 : knobName,
+        serviceClass         : serviceClassification.serviceClass,
+        serviceClassDeclared : serviceClassification.declared,
+        memoryLimitBytes     : liveLimitBytes,
+        ceilingMinBytes      : leaf.min,
+        ceilingMaxBytes      : leaf.max,
         proposedMemoryLimitBytes,
         observedPeakWorkingSetBytes,
         peakWorkingSetPercent,
         lowWatermarkPercent,
         observedWindowMs,
-        requiredWindowMs,
-        sampleCount           : samples.length,
-        safetyMargin          : descriptor.safetyMargin,
-        workingSetFloorBytes  : floor.workingSetFloorBytes ?? null,
-        declaredHeapCeilingMb : resolvedHeapMb,
-        nativeHeadroomBytes   : floor.nativeHeadroomBytes ?? 0,
-        nodeHeadroomFloorBytes: floor.nodeHeadroomFloorBytes ?? 0,
-        effectiveFloorBytes   : floor.effectiveFloorBytes ?? null,
+        requiredWindowMs     : hysteresisWindowMs,
+        bucketMs,
+        observedBucketCount  : coveredBuckets.size,
+        requiredBucketCount  : lastRequiredBucket - firstRequiredBucket + 1,
+        sampleCount          : windowSamples.length,
+        safetyMargin         : descriptor.safetyMargin,
+        workingSetFloorBytes : floor.workingSetFloorBytes ?? null,
+        effectiveFloorBytes  : floor.effectiveFloorBytes ?? null,
         heavyMaintenanceBlocked,
         heavyMaintenanceReason,
         downscaleAdmitted,
         downscaleRefusalReason,
-        safetyViolations      : selection.valid ? [] : selection.violations
+        safetyViolations     : selection.valid ? [] : selection.violations
     }
 }
 
 /**
  * @summary Classifies collected `memory-overprovisioned` facts into either `lower-ceiling` or
- * `record` (unsafe margin / unreadable Node heap / active heavy-maintenance lease).
+ * `record` (unsafe margin or active heavy-maintenance lease).
  *
  * @param {Object} options
  * @param {Object[]} options.facts All collected diagnosis facts.
@@ -503,17 +638,23 @@ export function classifyMemoryOverprovisioningFacts({facts, selectEvidenceFacts}
 }
 
 /**
- * @summary Evaluates persisted cross-direction raise↔lower hysteresis in `heal-attempts.json` so
- * container ceilings cannot oscillate across polls or orchestrator restarts.
+ * @summary Evaluates persisted post-raise downscale cooldown in `heal-attempts.json` so a recent
+ * emergency `raise-ceiling` cannot be immediately reversed by `lower-ceiling` across polls or
+ * orchestrator restarts.
+ *
+ * Deliberately one-way: `raise-ceiling` after a `lower-ceiling` is **never** delayed, because
+ * postponing an emergency headroom restoration risks clean-exit / OOM at saturation.
+ *
+ * `downscaleCooldownMs` carries no hidden default and throws `TypeError` when missing or negative
+ * on a `lower-ceiling` evaluation (ADR-0019).
  *
  * @param {Object} options
  * @param {Object} options.attempts Persisted attempt state map.
  * @param {String} options.serviceKey Target service key.
- * @param {String} options.action Candidate action (`'raise-ceiling'` or `'lower-ceiling'`).
+ * @param {String} options.action Candidate action.
  * @param {Number} options.now Epoch milliseconds.
  * @param {Function} options.getAttemptKey Key builder `({serviceKey, action}) => String`.
- * @param {Number} [options.downscaleCooldownMs] Cooldown after an applied raise before lowering.
- * @param {Number} [options.upscaleAfterLowerCooldownMs] Cooldown after an applied lower before raising.
+ * @param {Number} options.downscaleCooldownMs Required cooldown (ms) after an applied raise before lowering.
  * @returns {{blocked: Boolean, backoffUntil: Number|null, reasonCode: String|null}}
  */
 export function evaluateCeilingDirectionCooldown({
@@ -522,34 +663,37 @@ export function evaluateCeilingDirectionCooldown({
     action,
     now,
     getAttemptKey,
-    downscaleCooldownMs = DEFAULT_MEMORY_DOWNSCALE_CONFIG.ceilingDownscaleCooldownMs,
-    upscaleAfterLowerCooldownMs = DEFAULT_MEMORY_DOWNSCALE_CONFIG.ceilingUpscaleAfterLowerCooldownMs
+    downscaleCooldownMs
 } = {}) {
-    if (action !== 'raise-ceiling' && action !== 'lower-ceiling') {
+    // Only `lower-ceiling` waits behind a prior `raise-ceiling`; `raise-ceiling` always proceeds
+    // immediately so headroom restoration is never delayed after a shrink.
+    if (action !== 'lower-ceiling') {
+        return {blocked: false, backoffUntil: null, reasonCode: null}
+    }
+
+    if (!Number.isFinite(downscaleCooldownMs) || downscaleCooldownMs < 0) {
+        throw new TypeError(
+            `evaluateCeilingDirectionCooldown: downscaleCooldownMs must be a finite non-negative number for lower-ceiling, received ${JSON.stringify(downscaleCooldownMs)}`
+        )
+    }
+
+    if (downscaleCooldownMs === 0) {
         return {blocked: false, backoffUntil: null, reasonCode: null}
     }
 
     const
-        oppositeAction = action === 'raise-ceiling' ? 'lower-ceiling' : 'raise-ceiling',
-        cooldownMs     = action === 'lower-ceiling' ? downscaleCooldownMs : upscaleAfterLowerCooldownMs;
-
-    if (!Number.isFinite(cooldownMs) || cooldownMs <= 0) {
-        return {blocked: false, backoffUntil: null, reasonCode: null}
-    }
-
-    const
-        oppositeState = attempts?.[getAttemptKey({serviceKey, action: oppositeAction})],
-        lastMovedAt   = Number.isFinite(oppositeState?.lastActionedAt)
-            ? oppositeState.lastActionedAt
-            : (oppositeState?.lastStatus === 'actioned' && Number.isFinite(oppositeState?.lastAttemptAt)
-                ? oppositeState.lastAttemptAt
+        raiseState  = attempts?.[getAttemptKey({serviceKey, action: 'raise-ceiling'})],
+        lastMovedAt = Number.isFinite(raiseState?.lastActionedAt)
+            ? raiseState.lastActionedAt
+            : (raiseState?.lastStatus === 'actioned' && Number.isFinite(raiseState?.lastAttemptAt)
+                ? raiseState.lastAttemptAt
                 : null);
 
     if (lastMovedAt === null) {
         return {blocked: false, backoffUntil: null, reasonCode: null}
     }
 
-    const backoffUntil = lastMovedAt + cooldownMs;
+    const backoffUntil = lastMovedAt + downscaleCooldownMs;
 
     if (now < backoffUntil) {
         return {
@@ -564,8 +708,8 @@ export function evaluateCeilingDirectionCooldown({
 
 /**
  * @summary Enforces the full L0 `update-memory-limit` contract directly at the Docker-socket
- * boundary: closed registry target, finite band, explicit direction, per-target serialization,
- * optional live-limit CAS, live working-set + Node V8/native headroom floor on lowers, last-boundary
+ * boundary: closed registry target (`chroma`), finite band, explicit direction, per-target
+ * serialization, optional live-limit CAS, live working-set floor on lowers, last-boundary
  * authority/admission rechecks, and `MemorySwap === Memory`.
  *
  * Refusal guarantees zero Docker mutation.
@@ -663,7 +807,7 @@ export async function executeL0MemoryLimitUpdate({
         })
     }
 
-    const {knobName, descriptor, leaf: ceilingLeaf} = ceilingEntry;
+    const {knobName, leaf: ceilingLeaf} = ceilingEntry;
 
     if (!Number.isFinite(ceilingLeaf.min) || !Number.isFinite(ceilingLeaf.max)) {
         throw createError({
@@ -767,36 +911,15 @@ export async function executeL0MemoryLimitUpdate({
                 })
             }
 
-            const effectivePeakWorkingSetBytes = Math.max(
-                liveWorkingSetBytes,
-                Number.isFinite(observedPeakWorkingSetBytes) ? observedPeakWorkingSetBytes : 0
-            );
-
-            let declaredHeapCeilingMb = null;
-
-            if (descriptor.nodeHeadroom) {
-                const parsed = parseDeclaredHeapCeilingMb(inspection.data?.Config?.Cmd);
-
-                if (!Number.isFinite(parsed) || parsed <= 0) {
-                    throw createError({
-                        reason : 'runtime-memory-limit-node-heap-unreadable',
-                        message: `update-memory-limit refuses lowering Node service '${target.serviceKey}': declared V8 --max-old-space-size is unreadable from inspect`,
-                        details: {
-                            ...service.createEffectiveConfigSummary(),
-                            serviceKey: target.serviceKey,
-                            liveLimitBytes
-                        }
-                    })
-                }
-
-                declaredHeapCeilingMb = parsed
-            }
-
-            const floor = computeCeilingWorkingSetFloorBytes({
-                knob                       : knobName,
-                observedPeakWorkingSetBytes: effectivePeakWorkingSetBytes,
-                declaredHeapCeilingMb
-            });
+            const
+                effectivePeakWorkingSetBytes = Math.max(
+                    liveWorkingSetBytes,
+                    Number.isFinite(observedPeakWorkingSetBytes) ? observedPeakWorkingSetBytes : 0
+                ),
+                floor                        = computeCeilingWorkingSetFloorBytes({
+                    knob                       : knobName,
+                    observedPeakWorkingSetBytes: effectivePeakWorkingSetBytes
+                });
 
             if (!floor.valid || memoryLimitBytes <= floor.effectiveFloorBytes) {
                 throw createError({
@@ -813,9 +936,6 @@ export async function executeL0MemoryLimitUpdate({
                         effectivePeakWorkingSetBytes,
                         safetyMargin               : floor.safetyMargin,
                         workingSetFloorBytes       : floor.workingSetFloorBytes,
-                        declaredHeapCeilingMb,
-                        nativeHeadroomBytes        : floor.nativeHeadroomBytes,
-                        nodeHeadroomFloorBytes     : floor.nodeHeadroomFloorBytes,
                         effectiveFloorBytes        : floor.effectiveFloorBytes
                     }
                 })
@@ -824,12 +944,9 @@ export async function executeL0MemoryLimitUpdate({
             workingSetFloor = {
                 liveWorkingSetBytes,
                 effectivePeakWorkingSetBytes,
-                safetyMargin          : floor.safetyMargin,
-                workingSetFloorBytes  : floor.workingSetFloorBytes,
-                declaredHeapCeilingMb,
-                nativeHeadroomBytes   : floor.nativeHeadroomBytes,
-                nodeHeadroomFloorBytes: floor.nodeHeadroomFloorBytes,
-                effectiveFloorBytes   : floor.effectiveFloorBytes
+                safetyMargin        : floor.safetyMargin,
+                workingSetFloorBytes: floor.workingSetFloorBytes,
+                effectiveFloorBytes : floor.effectiveFloorBytes
             }
         }
 
@@ -882,8 +999,13 @@ export async function executeL0MemoryLimitUpdate({
 }
 
 /**
- * @summary Appends a CAS-chained deployment prescription for an applied ceiling move so
- * `materializeDeploymentPrescriptions.mjs` converges on subsequent redeploys without unlogged reversion.
+ * @summary Appends a CAS-chained deployment prescription for an applied ceiling move using the
+ * canonical `deploymentPrescriptionStore` schema consumed by `materializeDeploymentPrescriptions.mjs`.
+ *
+ * Note on container-vs-host boundary: on containerized planes this writes to the orchestrator's
+ * container-owned `deployment-state` volume (`prescriptions.jsonl`), which is deliberately isolated
+ * from the host-held `NEO_HOST_DEPLOYMENT_PRESCRIPTION_ROOT` (`active.env` / `deploy.lock`).
+ * Bridging container-emitted prescriptions to the host materialization root is a separate host step.
  *
  * @param {Object} options
  * @returns {Promise<Object|null>} Appended prescription record, or `null` when authority moved.
@@ -911,8 +1033,8 @@ async function persistAppliedCeilingPrescription({
     }
 
     const
-        existing = await readDeploymentPrescriptions(ledgerPath),
-        active   = [...existing].reverse().find(record =>
+        existing   = await readDeploymentPrescriptions(ledgerPath),
+        active     = [...existing].reverse().find(record =>
             record.knob === knob &&
             record.targetIdentity?.kind === target.kind &&
             record.targetIdentity?.id === target.id
@@ -921,7 +1043,7 @@ async function persistAppliedCeilingPrescription({
             Number.isFinite(now) ? now : Date.now(),
             Number.isFinite(active?.validatedAgainst?.observedAt) ? active.validatedAgainst.observedAt : 0
         ),
-        result = await appendDeploymentPrescription({
+        result     = await appendDeploymentPrescription({
             ledgerPath,
             producerPrincipal: 'recovery-actuator',
             now              : observedAt,
@@ -949,10 +1071,10 @@ async function persistAppliedCeilingPrescription({
 }
 
 /**
- * @summary Executes either `raise-ceiling` or `lower-ceiling` for a declared compose service with
- * NO restart: validates against live runtime state + closed registry, moves the live cgroup ceiling
- * through L0 `update-memory-limit`, and persists both the durable overlay and CAS-chained
- * deployment prescription.
+ * @summary Executes either `raise-ceiling` or `lower-ceiling` for a declared ceiling-managed
+ * compose service (`chroma`) with NO restart: validates against live runtime state + closed
+ * registry, moves the live cgroup ceiling through L0 `update-memory-limit`, and persists both the
+ * durable overlay and CAS-chained `prescriptions.jsonl` record.
  *
  * @param {Object} options
  * @returns {Promise<Object>}
@@ -1031,27 +1153,13 @@ export async function executeBidirectionalCeilingAction({
                 ? observedPeakWorkingSetBytes
                 : (Number.isFinite(diagnosisFactPeak) ? diagnosisFactPeak : 0);
 
-        effectivePeakWorkingSetBytes          = Math.max(liveWorkingSetBytes, callerPeak);
+        effectivePeakWorkingSetBytes            = Math.max(liveWorkingSetBytes, callerPeak);
         context[ctxKeys.observedPeakWorkingSet] = effectivePeakWorkingSetBytes;
         context[ctxKeys.direction]              = 'lower';
 
-        let declaredHeapCeilingMb = null;
-
-        if (descriptor.nodeHeadroom) {
-            const parsed = parseDeclaredHeapCeilingMb(inspection.data?.Config?.Cmd);
-
-            if (!Number.isFinite(parsed) || parsed <= 0) {
-                throw new Error(`Declared V8 heap ceiling for Node service '${target.id}' is unreadable from inspect — refusing to lower ceiling`)
-            }
-
-            declaredHeapCeilingMb        = parsed;
-            context[ctxKeys.declaredHeapMb] = declaredHeapCeilingMb
-        }
-
         effectiveFloorBytes = computeCeilingWorkingSetFloorBytes({
             knob                       : resolvedKnob,
-            observedPeakWorkingSetBytes: effectivePeakWorkingSetBytes,
-            declaredHeapCeilingMb
+            observedPeakWorkingSetBytes: effectivePeakWorkingSetBytes
         }).effectiveFloorBytes
     }
 
@@ -1224,28 +1332,6 @@ export function inspectHeavyMaintenanceDownscaleGate({
     }
 
     return {admitted: true, active: false, unreadable: false, reason: null}
-}
-
-/**
- * @summary Builds the `ContainerHealthDiagnosisService` `diagnosisConfig` payload from the
- * orchestrator's AiConfig leaves.
- * @param {Object} orchestratorConfig Resolved `AiConfig.orchestrator` subtree.
- * @returns {Object}
- */
-export function buildContainerHealthDiagnosisConfig({diskPressure, memoryDownscale, memorySaturation, restartChurn}) {
-    return {
-        diskPressurePercent               : diskPressure.percent,
-        diskPressureWindowMs              : diskPressure.windowMs,
-        minReclaimableBuildCacheBytes     : diskPressure.minReclaimableBuildCacheBytes,
-        memorySaturationPercent           : memorySaturation.percent,
-        memorySaturationWindowMs          : memorySaturation.windowMs,
-        memoryDownscaleLowWatermarkPercent: memoryDownscale.lowWatermarkPercent,
-        memoryDownscaleHysteresisWindowMs : memoryDownscale.hysteresisWindowMs,
-        restartChurnSeverity              : restartChurn.severity,
-        restartChurnThreshold             : restartChurn.threshold,
-        restartChurnWindowMs              : restartChurn.windowMs,
-        storeMemorySaturationPercent      : memorySaturation.storePercent
-    }
 }
 
 /**

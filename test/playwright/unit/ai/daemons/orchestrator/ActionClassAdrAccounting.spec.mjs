@@ -38,8 +38,8 @@ const
         'lower-ceiling': {
             disposition: 'admitted',
             anchor     : 'lower-ceiling',
-            note       : 'Admitted for compose services declaring a container-memory ceiling knob in ' +
-                         'RECOVERY_KNOBS under the working-set-safe bidirectional envelope (§2.4 matrix, §2.8, AC-12).'
+            note       : 'Admitted symmetrically beside raise-ceiling for store-classed chroma ' +
+                         '(container-memory-ceiling in RECOVERY_KNOBS) under the working-set-safe bidirectional envelope (§2.4 matrix, §2.8, AC-12).'
         },
         'prune-build-cache': {
             disposition: 'admitted',
@@ -49,8 +49,7 @@ const
         'raise-ceiling': {
             disposition: 'admitted',
             anchor     : 'raise-ceiling',
-            note       : 'Admitted for compose services declaring a container-memory ceiling knob in ' +
-                         'RECOVERY_KNOBS (§2.4 matrix + §2.8 + AC-12).'
+            note       : 'Admitted for store-classed chroma (container-memory-ceiling in RECOVERY_KNOBS) (§2.4 matrix + §2.8 + AC-12).'
         },
         'record': {
             disposition: 'terminal',

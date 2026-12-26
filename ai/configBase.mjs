@@ -1690,11 +1690,12 @@ class ConfigBase extends ConfigProvider {
                 },
                 /**
                  * Sustained low-watermark over-provisioning thresholds governing safe container memory
-                 * ceiling downscaling.
+                 * ceiling downscaling (starting with `chroma` / `container-memory-ceiling`).
                  *
                  * Downscale requires non-reclaimable working-set memory (excluding `inactive_file`) to
-                 * stay strictly below `lowWatermarkPercent` across `hysteresisWindowMs` (hours, not
-                 * minutes) so normal idle gaps and ingestion pauses never trigger a shrink.
+                 * stay strictly below `lowWatermarkPercent` across `hysteresisWindowMs` (> 24 hours by
+                 * default so diurnal / nightly peaks are always watched) with contiguous 5-minute bucket
+                 * coverage and zero silent holes.
                  * @type {Object}
                  */
                 memoryDownscale: {
@@ -1706,10 +1707,12 @@ class ConfigBase extends ConfigProvider {
                     lowWatermarkPercent: leaf(40, 'NEO_MEMORY_DOWNSCALE_LOW_WATERMARK_PERCENT', 'number'),
                     /**
                      * Minimum measured timestamp window (ms) working-set memory must stay below
-                     * `lowWatermarkPercent` before downscaling may be proposed (default 6 hours).
+                     * `lowWatermarkPercent` with contiguous bucket coverage before downscaling may be
+                     * proposed (default 26 hours — > 24h with a 2h margin so nightly peaks never
+                     * trigger downscale/upscale ping-pong).
                      * @type {Number}
                      */
-                    hysteresisWindowMs : leaf(6 * 60 * 60 * 1000, 'NEO_MEMORY_DOWNSCALE_HYSTERESIS_WINDOW_MS', 'number')
+                    hysteresisWindowMs : leaf(26 * HOUR_MS, 'NEO_MEMORY_DOWNSCALE_HYSTERESIS_WINDOW_MS', 'number')
                 },
                 restartChurn: {
                     /**
@@ -2672,19 +2675,14 @@ class ConfigBase extends ConfigProvider {
                     verifyCooldownMs           : leaf(60 * 1000, 'NEO_RECOVERY_ACTUATOR_VERIFY_COOLDOWN_MS', 'number'),
                     healthyObservationThreshold: leaf(1, 'NEO_RECOVERY_ACTUATOR_HEALTHY_OBSERVATION_THRESHOLD', 'number'),
                     /**
-                     * Persisted cross-direction hysteresis after an applied `raise-ceiling` before
-                     * `lower-ceiling` may run for the same target (default 6 hours). Prevents
-                     * raise↔lower ceiling oscillation across polls and orchestrator restarts.
+                     * Persisted cooldown after an applied `raise-ceiling` before `lower-ceiling` may
+                     * run for the same target (default 6 hours). Prevents raise→lower oscillation across
+                     * polls and orchestrator restarts. The reverse direction (`raise-ceiling` after
+                     * `lower-ceiling`) has deliberately no cooldown so emergency headroom restoration
+                     * is never delayed.
                      * @type {Number}
                      */
-                    ceilingDownscaleCooldownMs        : leaf(6 * 60 * 60 * 1000, 'NEO_RECOVERY_ACTUATOR_CEILING_DOWNSCALE_COOLDOWN_MS', 'number'),
-                    /**
-                     * Persisted cross-direction hysteresis after an applied `lower-ceiling` before
-                     * `raise-ceiling` may run for the same target (default 15 minutes). Dampens
-                     * immediate post-shrink wobble without stranding an emergency upscale for hours.
-                     * @type {Number}
-                     */
-                    ceilingUpscaleAfterLowerCooldownMs: leaf(15 * 60 * 1000, 'NEO_RECOVERY_ACTUATOR_CEILING_UPSCALE_AFTER_LOWER_COOLDOWN_MS', 'number'),
+                    ceilingDownscaleCooldownMs: leaf(6 * HOUR_MS, 'NEO_RECOVERY_ACTUATOR_CEILING_DOWNSCALE_COOLDOWN_MS', 'number'),
                     // Due-only freeze re-probes own a transport deadline distinct from healthcheck cadence.
                     // The orchestrator reads this leaf at the use site; consumers never re-derive it from env.
                     freezeReprobeTimeoutMs     : leaf(30 * 1000, 'NEO_RECOVERY_ACTUATOR_FREEZE_REPROBE_TIMEOUT_MS', 'number'),

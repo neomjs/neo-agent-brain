@@ -26,7 +26,8 @@ import {
     readHealLedger,
     summarizeHealLedger
 } from '../../../../../../../ai/services/memory-core/helpers/healEventLedgerStore.mjs';
-import {FUTILITY_ESCALATIONS} from '../../../../../../../ai/services/memory-core/helpers/healActionDispatch.mjs';
+import {FUTILITY_ESCALATIONS}              from '../../../../../../../ai/services/memory-core/helpers/healActionDispatch.mjs';
+import {materializeDeploymentPrescriptions} from '../../../../../../../ai/scripts/maintenance/materializeDeploymentPrescriptions.mjs';
 
 const DEFAULT_RUNTIME_ACCESS_CONFIG = {
     allowedServices: ['chroma', 'kb-server', 'mc-server', 'local-model']
@@ -1992,24 +1993,33 @@ test.describe('Neo.ai.daemons.services.RecoveryActuatorService', () => {
             expect(await readdir(overrideDir)).toEqual([]);
         });
 
-        test('is admitted for declared ceiling-managed compose services ONLY — the matrix row is mechanical', async () => {
+        test('is admitted for store-classed chroma ONLY — the matrix row is mechanical (RA-5)', async () => {
             const {service, runtimeCalls, readCalls} = createRaiseService();
 
-            // Declared ceiling-managed compose targets: admitted for both raise-ceiling and lower-ceiling.
-            for (const svc of ['chroma', 'kb-server', 'mc-server']) {
+            // Declared ceiling-managed store compose target (`chroma`): admitted symmetrically for both directions.
+            expect(service.isActionAllowedForTarget({
+                action: 'raise-ceiling',
+                target: {kind: 'compose-service', id: 'chroma'}
+            })).toBe(true);
+            expect(service.isActionAllowedForTarget({
+                action: 'lower-ceiling',
+                target: {kind: 'compose-service', id: 'chroma'}
+            })).toBe(true);
+
+            // Transient compose targets (no ceiling knob): refused through the FULL apply path
+            // without ever touching the runtime.
+            for (const svc of ['kb-server', 'mc-server', 'local-model']) {
                 expect(service.isActionAllowedForTarget({
                     action: 'raise-ceiling',
                     target: {kind: 'compose-service', id: svc}
-                }), `${svc}:raise`).toBe(true);
+                }), `${svc}:raise`).toBe(false);
                 expect(service.isActionAllowedForTarget({
                     action: 'lower-ceiling',
                     target: {kind: 'compose-service', id: svc}
-                }), `${svc}:lower`).toBe(true);
+                }), `${svc}:lower`).toBe(false);
             }
 
-            // Undeclared compose target (local-model has no ceiling knob): refused through the FULL
-            // apply path without ever touching the runtime.
-            const rejected = await service.apply('local-model', 'raise-ceiling', {
+            const rejected = await service.apply('mc-server', 'raise-ceiling', {
                 knob      : CEILING_KNOB,
                 knobValues: {[CEIL_LEAF]: 8 * GIB},
                 now       : 100_000
@@ -2510,12 +2520,11 @@ test.describe('Neo.ai.daemons.services.RecoveryActuatorService', () => {
 
             const created = createService({
                 actuatorConfig: {
-                    baseBackoffMs                     : 0,
-                    maxBackoffMs                      : 0,
-                    maxAttemptsPerWindow              : 5,
-                    maxAttemptsWindowMs               : 24 * HOUR_MS,
-                    ceilingDownscaleCooldownMs        : 6 * HOUR_MS,
-                    ceilingUpscaleAfterLowerCooldownMs: 15 * 60 * 1000,
+                    baseBackoffMs             : 0,
+                    maxBackoffMs              : 0,
+                    maxAttemptsPerWindow      : 5,
+                    maxAttemptsWindowMs       : 24 * HOUR_MS,
+                    ceilingDownscaleCooldownMs: 6 * HOUR_MS,
                     ...actuatorConfig
                 },
                 deploymentRuntimeAccessService: {
@@ -2567,7 +2576,7 @@ test.describe('Neo.ai.daemons.services.RecoveryActuatorService', () => {
             return {...created, readCalls, getLimit: () => currentLimit};
         }
 
-        test('lower-ceiling moves live cgroup ceiling with NO restart, persists overlay + CAS-chained prescription', async () => {
+        test('lower-ceiling moves live cgroup ceiling with NO restart, writes canonical prescriptions.jsonl, and materializes NEO_CHROMA_MEMORY_LIMIT (RA-6)', async () => {
             const {service, runtimeCalls} = createBidirectionalService({
                 liveLimitBytes   : 16 * GIB,
                 usageBytes       : 8 * GIB,
@@ -2601,7 +2610,7 @@ test.describe('Neo.ai.daemons.services.RecoveryActuatorService', () => {
             });
             expect(runtimeCalls.some(call => call.operation === 'restart')).toBe(false);
 
-            const ledgerPath = path.join(tmpDir, 'deployment-state', 'deployment-prescriptions.jsonl'),
+            const ledgerPath = path.join(tmpDir, 'deployment-state', 'prescriptions.jsonl'),
                   lines      = (await readFile(ledgerPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
 
             expect(lines).toHaveLength(1);
@@ -2612,9 +2621,26 @@ test.describe('Neo.ai.daemons.services.RecoveryActuatorService', () => {
                 supersedesPrescriptionId: null,
                 values                  : {'deploy.chroma.memoryCeilingBytes': 12 * GIB}
             });
+
+            // End-to-end contract proof (RA-6): passing the actuator-written prescriptions.jsonl into
+            // materializeDeploymentPrescriptions renders NEO_CHROMA_MEMORY_LIMIT cleanly into active.env.
+            const hostRoot       = path.join(tmpDir, 'host-prescriptions'),
+                  envPath        = path.join(hostRoot, 'active.env'),
+                  projectEnvPath = path.join(hostRoot, 'project', '.env'),
+                  materialized   = await materializeDeploymentPrescriptions({
+                      ledgerPath,
+                      envPath,
+                      projectEnvPath,
+                      adoptExistingEnv: true,
+                      resolveContext  : async () => ({'runtime.chroma.liveMemoryLimitBytes': 12 * GIB})
+                  });
+
+            expect(materialized.status).toBe('materialized');
+            expect(materialized.activeCount).toBe(1);
+            expect(await readFile(envPath, 'utf8')).toBe(`NEO_CHROMA_MEMORY_LIMIT=${12 * GIB}\n`);
         });
 
-        test('persisted raise↔lower anti-oscillation cooldown blocks reverse move across restarts and admits after expiry', async () => {
+        test('RA-3: persisted post-raise cooldown blocks lower-after-raise across restarts while raise-after-lower proceeds IMMEDIATELY', async () => {
             const first = createBidirectionalService({
                 liveLimitBytes: 8 * GIB,
                 usageBytes    : 2 * GIB
@@ -2661,27 +2687,17 @@ test.describe('Neo.ai.daemons.services.RecoveryActuatorService', () => {
                 usageBytes    : 2 * GIB
             });
 
-            // 4. Reverse raise attempted 5m later (< 15m ceilingUpscaleAfterLowerCooldownMs) -> deferred across restart!
-            const deferredRaise = await restartedAgain.service.apply('chroma', 'raise-ceiling', {
-                now           : 1_000_000 + 6 * HOUR_MS + 5 * 60 * 1000,
+            // 4. Reverse raise attempted IMMEDIATELY (1 second after lower) -> MUST succeed with zero cooldown!
+            const immediateReRaise = await restartedAgain.service.apply('chroma', 'raise-ceiling', {
+                now           : 1_000_000 + 6 * HOUR_MS + 1_000,
                 targetIdentity: CHROMA
             });
-            expect(deferredRaise).toMatchObject({
-                status    : 'deferred',
-                reasonCode: 'ceiling-direction-cooldown-active'
-            });
-            expect(restartedAgain.runtimeCalls).toHaveLength(0);
-
-            // 5. After 15m reverse cooldown expires -> raise admitted again!
-            const reRaised = await restartedAgain.service.apply('chroma', 'raise-ceiling', {
-                now           : 1_000_000 + 6 * HOUR_MS + 15 * 60 * 1000,
-                targetIdentity: CHROMA
-            });
-            expect(reRaised.status).toBe('actioned');
+            expect(immediateReRaise.status).toBe('actioned');
+            expect(immediateReRaise.ceilingRaise.memoryLimitBytes).toBe(12 * GIB);
             expect(restartedAgain.runtimeCalls).toHaveLength(1);
 
-            // Verify durable CAS prescription chain (seq 1 raise -> seq 2 lower -> seq 3 raise).
-            const ledgerPath = path.join(tmpDir, 'deployment-state', 'deployment-prescriptions.jsonl'),
+            // Verify durable CAS prescription chain (seq 1 raise -> seq 2 lower -> seq 3 immediate raise).
+            const ledgerPath = path.join(tmpDir, 'deployment-state', 'prescriptions.jsonl'),
                   records    = (await readFile(ledgerPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
 
             expect(records.map(r => r.sequence)).toEqual([1, 2, 3]);
@@ -2689,32 +2705,50 @@ test.describe('Neo.ai.daemons.services.RecoveryActuatorService', () => {
             expect(records[2].supersedesPrescriptionId).toBe(records[1].prescriptionId);
         });
 
-        test('lower-ceiling declines uncharged on active heavy-maintenance lease and refuses unsafe Node V8 headroom', async () => {
-            const {service, runtimeCalls} = createBidirectionalService({
-                liveLimitBytes: 2 * GIB,
-                usageBytes    : 300 * MIB,
-                cmd           : ['sh', '-c', 'node --max-old-space-size=1280 "$SERVER_ENTRYPOINT"']
+        test('RA-4 + RA-5: lower-ceiling fails loudly when cooldown setting is absent, declines on active lease, and rejects transient services', async () => {
+            // 1. Missing ceilingDownscaleCooldownMs fails loudly with TypeError (no silent duplicate default).
+            const missingConfig = createBidirectionalService({
+                liveLimitBytes: 16 * GIB,
+                usageBytes    : 2 * GIB,
+                actuatorConfig: {ceilingDownscaleCooldownMs: undefined}
             });
 
-            // 1. Active heavy-maintenance lease declines before inspect/stats/update.
-            const declined = await service.apply('kb-server', 'lower-ceiling', {
+            await expect(missingConfig.service.apply('chroma', 'lower-ceiling', {
+                now           : 100_000,
+                targetIdentity: CHROMA
+            })).rejects.toThrow(TypeError);
+            expect(missingConfig.runtimeCalls).toEqual([]);
+
+            // 2. Active heavy-maintenance lease on chroma declines uncharged before inspect/stats/update.
+            const {service, runtimeCalls} = createBidirectionalService({
+                liveLimitBytes: 16 * GIB,
+                usageBytes    : 2 * GIB
+            });
+
+            const declined = await service.apply('chroma', 'lower-ceiling', {
                 now                  : 100_000,
-                targetIdentity       : {kind: 'compose-service', id: 'kb-server'},
+                targetIdentity       : CHROMA,
                 isEffectStillAdmitted: () => false
             });
             expect(declined).toMatchObject({status: 'declined', reasonCode: 'effect-no-longer-admitted'});
             expect(runtimeCalls).toEqual([]);
 
-            // 2. Lease clear, but declared Node heap 1280 + 316 non-heap = 1596 MiB >= 1536 MiB -> fails closed!
-            const refused = await service.apply('kb-server', 'lower-ceiling', {
-                now                  : 200_000,
-                targetIdentity       : {kind: 'compose-service', id: 'kb-server'},
-                isEffectStillAdmitted: () => true
-            });
-            expect(refused).toMatchObject({status: 'failed', reasonCode: 'executor-failed'});
-            expect(refused.error).toContain('working-set-safe-bidirectional');
+            // 3. Transient services (kb-server, mc-server) admit neither lower-ceiling nor raise-ceiling (RA-5).
+            for (const transientKey of ['kb-server', 'mc-server']) {
+                for (const action of ['lower-ceiling', 'raise-ceiling']) {
+                    const rejected = await service.apply(transientKey, action, {
+                        now           : 200_000,
+                        targetIdentity: {kind: 'compose-service', id: transientKey}
+                    });
+                    expect(rejected, `${transientKey}:${action}`).toMatchObject({
+                        status    : 'rejected',
+                        reasonCode: 'action-not-allowed-for-target'
+                    });
+                }
+            }
+
             expect(runtimeCalls).toEqual([]);
-            await expect(readFile(path.join(tmpDir, 'deployment-state', 'deployment-prescriptions.jsonl'), 'utf8'))
+            await expect(readFile(path.join(tmpDir, 'deployment-state', 'prescriptions.jsonl'), 'utf8'))
                 .rejects.toMatchObject({code: 'ENOENT'});
         });
     });

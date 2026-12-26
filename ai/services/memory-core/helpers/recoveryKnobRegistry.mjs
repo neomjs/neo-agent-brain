@@ -29,26 +29,20 @@
 const MINISUMMARY_MIN_ITEMS_PER_SWEEP = 4;
 
 const
-    MIB                                = 1024 ** 2,
     GIB                                = 1024 ** 3,
     DEFAULT_WORKING_SET_SAFETY_MARGIN  = 1.5,
     CONTAINER_MEMORY_CEILING_MIN_BYTES = 8 * GIB,
-    CONTAINER_MEMORY_CEILING_MAX_BYTES = 16 * GIB,
-    KB_SERVER_CEILING_MIN_BYTES        = 1536 * MIB,
-    KB_SERVER_CEILING_MAX_BYTES        = 4 * GIB,
-    MC_SERVER_CEILING_MIN_BYTES        = 2 * GIB,
-    MC_SERVER_CEILING_MAX_BYTES        = 4 * GIB;
+    CONTAINER_MEMORY_CEILING_MAX_BYTES = 16 * GIB;
 
 /**
  * @summary Builds the runtime context key names for one container-memory ceiling service.
  * @param {String} serviceKey Declared Compose service key.
- * @returns {{liveLimit: String, observedPeakWorkingSet: String, declaredHeapMb: String, direction: String}}
+ * @returns {{liveLimit: String, observedPeakWorkingSet: String, direction: String}}
  */
 export function ceilingContextKeysForService(serviceKey) {
     return {
         liveLimit             : `runtime.${serviceKey}.liveMemoryLimitBytes`,
         observedPeakWorkingSet: `runtime.${serviceKey}.observedPeakWorkingSetBytes`,
-        declaredHeapMb        : `runtime.${serviceKey}.declaredHeapCeilingMb`,
         direction             : `runtime.${serviceKey}.scalingDirection`
     }
 }
@@ -56,26 +50,18 @@ export function ceilingContextKeysForService(serviceKey) {
 /**
  * @summary Computes the minimum safe lower memory ceiling floor for a container-memory ceiling knob.
  *
- * Enforces both:
- * 1. `observedPeakWorkingSetBytes * safetyMargin` over non-reclaimable working-set memory (excluding
- *    `inactive_file`), and
- * 2. for Node services declaring `nodeHeadroom`, `declaredHeapCeilingMb * MiB + totalNonHeapMb * MiB`
- *    so V8 old space plus semi-space overhead, native RSS, and the healthcheck probe never cross the
- *    cgroup limit into a silent kernel SIGKILL.
- *
- * Fails closed when working-set memory is unreadable/negative or when a Node service's declared V8
- * heap ceiling is absent, non-positive, or divergent.
+ * Enforces `observedPeakWorkingSetBytes * safetyMargin` over non-reclaimable working-set memory
+ * (excluding `inactive_file`). Fails closed when the knob is unknown, the safety margin is invalid,
+ * or working-set memory is unreadable/negative.
  *
  * @param {Object} options
  * @param {String} options.knob Registered container-memory ceiling knob name.
  * @param {Number} options.observedPeakWorkingSetBytes Peak non-reclaimable working-set bytes.
- * @param {Number|null} [options.declaredHeapCeilingMb=null] Declared `--max-old-space-size` in MiB.
  * @returns {Object} Structured floor breakdown with `valid` and `effectiveFloorBytes`.
  */
 export function computeCeilingWorkingSetFloorBytes({
     knob,
-    observedPeakWorkingSetBytes,
-    declaredHeapCeilingMb = null
+    observedPeakWorkingSetBytes
 } = {}) {
     if (!isKnownKnob(knob)) {
         return {valid: false, reason: 'unknown-knob', effectiveFloorBytes: null}
@@ -94,38 +80,12 @@ export function computeCeilingWorkingSetFloorBytes({
 
     const workingSetFloorBytes = Math.ceil(observedPeakWorkingSetBytes * safetyMargin);
 
-    let declaredHeapBytes      = 0,
-        nativeHeadroomBytes    = 0,
-        nodeHeadroomFloorBytes = 0;
-
-    if (descriptor.nodeHeadroom) {
-        if (!Number.isFinite(declaredHeapCeilingMb) || declaredHeapCeilingMb <= 0) {
-            return {
-                valid                 : false,
-                reason                : 'node-heap-ceiling-unreadable',
-                safetyMargin,
-                workingSetFloorBytes,
-                declaredHeapBytes     : null,
-                nativeHeadroomBytes   : Math.ceil(descriptor.nodeHeadroom.totalNonHeapMb * MIB),
-                nodeHeadroomFloorBytes: null,
-                effectiveFloorBytes   : null
-            }
-        }
-
-        declaredHeapBytes      = Math.ceil(declaredHeapCeilingMb * MIB);
-        nativeHeadroomBytes    = Math.ceil(descriptor.nodeHeadroom.totalNonHeapMb * MIB);
-        nodeHeadroomFloorBytes = declaredHeapBytes + nativeHeadroomBytes
-    }
-
     return {
         valid              : true,
         reason             : null,
         safetyMargin,
         workingSetFloorBytes,
-        declaredHeapBytes,
-        nativeHeadroomBytes,
-        nodeHeadroomFloorBytes,
-        effectiveFloorBytes: Math.max(workingSetFloorBytes, nodeHeadroomFloorBytes)
+        effectiveFloorBytes: workingSetFloorBytes
     }
 }
 
@@ -141,7 +101,6 @@ export function computeCeilingWorkingSetFloorBytes({
  * @param {String} options.env Environment variable delivered to Docker Compose.
  * @param {Number[]} options.steps Ascending discrete byte steps (`steps[0] === min`, `steps.at(-1) === max`).
  * @param {Number} [options.safetyMargin=1.5] Multiplier applied to observed peak working set on downscale.
- * @param {Object|null} [options.nodeHeadroom=null] Measured non-heap headroom in MiB for Node services.
  * @returns {Object} Frozen knob descriptor.
  */
 function createContainerMemoryCeilingKnob({
@@ -151,26 +110,21 @@ function createContainerMemoryCeilingKnob({
     leafPath,
     env,
     steps,
-    safetyMargin = DEFAULT_WORKING_SET_SAFETY_MARGIN,
-    nodeHeadroom = null
+    safetyMargin = DEFAULT_WORKING_SET_SAFETY_MARGIN
 }) {
     const
         frozenSteps = Object.freeze([...steps]),
         min         = frozenSteps[0],
         max         = frozenSteps.at(-1),
-        ctxKeys     = ceilingContextKeysForService(serviceKey),
-        lowerReq    = nodeHeadroom
-            ? Object.freeze([ctxKeys.liveLimit, ctxKeys.observedPeakWorkingSet, ctxKeys.declaredHeapMb])
-            : Object.freeze([ctxKeys.liveLimit, ctxKeys.observedPeakWorkingSet]);
+        ctxKeys     = ceilingContextKeysForService(serviceKey);
 
     return Object.freeze({
         description,
         serviceKey,
         steps        : frozenSteps,
         safetyMargin,
-        nodeHeadroom : nodeHeadroom ? Object.freeze({...nodeHeadroom}) : null,
         requires     : Object.freeze([ctxKeys.liveLimit]),
-        lowerRequires: lowerReq,
+        lowerRequires: Object.freeze([ctxKeys.liveLimit, ctxKeys.observedPeakWorkingSet]),
         /**
          * @summary Selects the next discrete automatic step in the requested scaling direction.
          *
@@ -235,8 +189,8 @@ function createContainerMemoryCeilingKnob({
                 id    : 'working-set-safe-bidirectional',
                 reason: 'A ceiling move must bind against a finite positive live limit, never be a no-op, ' +
                         'and never lower a container without working-set proof strictly above ' +
-                        'observedPeakWorkingSet * safetyMargin (plus declared V8 heap + native headroom ' +
-                        'for Node services). An unknown, unlimited, or direction-mismatched bound refuses.',
+                        'observedPeakWorkingSet * safetyMargin. An unknown, unlimited, or ' +
+                        'direction-mismatched bound refuses.',
                 holds : (values, context = {}) => {
                     const live      = context[ctxKeys.liveLimit],
                           proposed  = values[leafPath],
@@ -256,8 +210,7 @@ function createContainerMemoryCeilingKnob({
 
                     const floor = computeCeilingWorkingSetFloorBytes({
                         knob                       : knobName,
-                        observedPeakWorkingSetBytes: context[ctxKeys.observedPeakWorkingSet],
-                        declaredHeapCeilingMb      : context[ctxKeys.declaredHeapMb]
+                        observedPeakWorkingSetBytes: context[ctxKeys.observedPeakWorkingSet]
                     });
 
                     if (!floor.valid) return false;
@@ -274,6 +227,11 @@ function createContainerMemoryCeilingKnob({
  * and belongs in a ticket with a reason — which is the point of the set being closed and enumerated in
  * one place rather than inferred from call sites.
  *
+ * Bidirectional container-memory scaling starts symmetrically with `chroma` (`container-memory-ceiling`),
+ * where both `raise-ceiling` and `lower-ceiling` operate over the same store-classed target. Transient
+ * Node plane services (`kb-server`, `mc-server`) are deliberately omitted until symmetric Node upscale
+ * and V8 heap/native headroom scaling are specified in a follow-up.
+ *
  * `leaves` is ORDERED: entries are applied and validated in the sequence given, and `invariants` are
  * expressed over the resolved values by leaf path.
  * @type {Object}
@@ -284,47 +242,13 @@ export const RECOVERY_KNOBS = Object.freeze({
         serviceKey : 'chroma',
         description: 'Bidirectionally scale the Chroma store\'s cgroup memory ceiling within [8, 16] GiB ' +
                      'with no restart. Upscale responds to sustained saturation; downscale requires a ' +
-                     'sustained multi-hour low-watermark working set (excluding inactive_file) strictly ' +
-                     'above observedPeakWorkingSet * 1.5 and zero active heavy maintenance.',
+                     'sustained full-day (>24h) low-watermark working set (excluding inactive_file) with ' +
+                     'contiguous bucket coverage strictly above observedPeakWorkingSet * 1.5 and zero ' +
+                     'active heavy maintenance.',
         leafPath    : 'deploy.chroma.memoryCeilingBytes',
         env         : 'NEO_CHROMA_MEMORY_LIMIT',
         steps       : [CONTAINER_MEMORY_CEILING_MIN_BYTES, 12 * GIB, CONTAINER_MEMORY_CEILING_MAX_BYTES],
-        safetyMargin: DEFAULT_WORKING_SET_SAFETY_MARGIN,
-        nodeHeadroom: null
-    }),
-    'kb-server-memory-ceiling': createContainerMemoryCeilingKnob({
-        knobName   : 'kb-server-memory-ceiling',
-        serviceKey : 'kb-server',
-        description: 'Bidirectionally scale kb-server\'s cgroup memory ceiling within [1536 MiB, 4 GiB] ' +
-                     'with no restart while preserving declared V8 --max-old-space-size plus measured ' +
-                     'non-heap headroom (v8 semi-space + native RSS + healthcheck probe = 316 MiB).',
-        leafPath    : 'deploy.kbServer.memoryCeilingBytes',
-        env         : 'NEO_KB_SERVER_MEMORY_LIMIT',
-        steps       : [KB_SERVER_CEILING_MIN_BYTES, 2 * GIB, 3 * GIB, KB_SERVER_CEILING_MAX_BYTES],
-        safetyMargin: DEFAULT_WORKING_SET_SAFETY_MARGIN,
-        nodeHeadroom: {
-            v8OverheadMb  : 96,
-            nativeMb      : 99,
-            probeMb       : 121,
-            totalNonHeapMb: 316
-        }
-    }),
-    'mc-server-memory-ceiling': createContainerMemoryCeilingKnob({
-        knobName   : 'mc-server-memory-ceiling',
-        serviceKey : 'mc-server',
-        description: 'Bidirectionally scale mc-server\'s cgroup memory ceiling within [2, 4] GiB with no ' +
-                     'restart while preserving declared V8 --max-old-space-size plus measured non-heap ' +
-                     'headroom (v8 semi-space + native RSS + healthcheck probe = 473 MiB).',
-        leafPath    : 'deploy.mcServer.memoryCeilingBytes',
-        env         : 'NEO_MC_SERVER_MEMORY_LIMIT',
-        steps       : [MC_SERVER_CEILING_MIN_BYTES, 3 * GIB, MC_SERVER_CEILING_MAX_BYTES],
-        safetyMargin: DEFAULT_WORKING_SET_SAFETY_MARGIN,
-        nodeHeadroom: {
-            v8OverheadMb  : 96,
-            nativeMb      : 256,
-            probeMb       : 121,
-            totalNonHeapMb: 473
-        }
+        safetyMargin: DEFAULT_WORKING_SET_SAFETY_MARGIN
     }),
     'minisummary-generation-window': Object.freeze({
         description: 'Nested generation timeouts for mini-summary backfill. Widened when generation ' +

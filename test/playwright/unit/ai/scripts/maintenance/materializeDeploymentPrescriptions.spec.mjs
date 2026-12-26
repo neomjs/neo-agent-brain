@@ -145,11 +145,7 @@ test.describe('registry-owned env merge', () => {
 
         const merged = mergePrescribedEnvironment(existing, `${ENV_KEY}=${PRESCRIBED}\n`);
 
-        expect(prescribedEnvironmentKeys()).toEqual(new Set([
-            ENV_KEY,
-            'NEO_KB_SERVER_MEMORY_LIMIT',
-            'NEO_MC_SERVER_MEMORY_LIMIT'
-        ]));
+        expect(prescribedEnvironmentKeys()).toEqual(new Set([ENV_KEY]));
         expect(merged).toBe(
             '# operator comment\r\n' +
             'TOKEN="s==x"\r\n' +
@@ -485,9 +481,8 @@ test.describe('operator append through exact delivery receipt', () => {
             .toBe(baseline)
     });
 
-    test('bidirectional raise → lower prescriptions converge cleanly on redeploy and refuse stale unsafe lowers (#2172)', async () => {
-        const MIB   = 1024 ** 2,
-              GIB   = 1024 ** 3,
+    test('bidirectional raise → lower chroma prescriptions converge cleanly on redeploy and refuse stale unsafe lowers (#2172)', async () => {
+        const GIB   = 1024 ** 3,
               paths = pathsFor('bidirectional');
 
         // 1. Raise chroma 8 -> 12 GiB, then lower chroma 12 -> 8 GiB with working-set proof.
@@ -524,46 +519,18 @@ test.describe('operator append through exact delivery receipt', () => {
         });
         expect(lowered.appended).toBe(true);
 
-        // 2. Also add a Node transient service lower prescription (kb-server 2 GiB -> 1536 MiB).
-        const kbLowered = await appendDeploymentPrescription({
-            ledgerPath  : paths.ledgerPath,
-            prescription: {
-                prescriptionId          : 'P:kb-lower-1',
-                supersedesPrescriptionId: null,
-                knob                    : 'kb-server-memory-ceiling',
-                targetIdentity          : {kind: 'compose-service', id: 'kb-server'},
-                values                  : {'deploy.kbServer.memoryCeilingBytes': 1536 * MIB},
-                validatedAgainst        : {
-                    context: {
-                        'runtime.kb-server.liveMemoryLimitBytes'       : 2 * GIB,
-                        'runtime.kb-server.observedPeakWorkingSetBytes': 400 * MIB,
-                        'runtime.kb-server.declaredHeapCeilingMb'      : 768,
-                        'runtime.kb-server.scalingDirection'           : 'lower'
-                    },
-                    observedAt: 2_500
-                }
-            },
-            now: 2_500
-        });
-        expect(kbLowered.appended).toBe(true);
-
-        // 3. When live containers already converged to lowered ceilings, materialization admits idempotently!
+        // 2. When live chroma already converged to 8 GiB, materialization admits idempotently!
         const converged = await materializeDeploymentPrescriptions({
             ...paths,
             adoptExistingEnv: true,
-            resolveContext  : async record => record.targetIdentity.id === 'chroma'
-                ? {'runtime.chroma.liveMemoryLimitBytes': 8 * GIB}
-                : {'runtime.kb-server.liveMemoryLimitBytes': 1536 * MIB}
+            resolveContext  : async () => ({'runtime.chroma.liveMemoryLimitBytes': 8 * GIB})
         });
 
         expect(converged.status).toBe('materialized');
-        expect(converged.activeCount).toBe(2);
-        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(
-            `NEO_CHROMA_MEMORY_LIMIT=${8 * GIB}\n` +
-            `NEO_KB_SERVER_MEMORY_LIMIT=${1536 * MIB}\n`
-        );
+        expect(converged.activeCount).toBe(1);
+        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(`NEO_CHROMA_MEMORY_LIMIT=${8 * GIB}\n`);
 
-        // 4. If a pending lower prescription has since become unsafe (live working set spiked to 6 GiB -> 9 GiB floor > 8 GiB),
+        // 3. If a pending lower prescription has since become unsafe (live working set spiked to 6 GiB -> 9 GiB floor > 8 GiB),
         // resolveDeploymentRuntimeContext tightens peak to 6 GiB and materialization REFUSES before writing!
         const unsafePaths = pathsFor('bidirectional-unsafe');
         await fs.copy(paths.ledgerPath, unsafePaths.ledgerPath);
@@ -576,13 +543,10 @@ test.describe('operator append through exact delivery receipt', () => {
                 execFileImpl  : async (_cmd, args) => {
                     if (args[0] === 'ps') return {stdout: `${record.targetIdentity.id}-cid\n`};
                     if (args[0] === 'inspect' && args[3] === '{{.HostConfig.Memory}}') {
-                        return {stdout: `${record.targetIdentity.id === 'chroma' ? 12 * GIB : 2 * GIB}\n`};
+                        return {stdout: `${12 * GIB}\n`};
                     }
                     if (args[0] === 'stats') {
-                        return {stdout: record.targetIdentity.id === 'chroma' ? '6GiB / 12GiB\n' : '300MiB / 2GiB\n'};
-                    }
-                    if (args[0] === 'inspect' && args[3] === '{{json .Config.Cmd}}') {
-                        return {stdout: '["sh","-c","node --max-old-space-size=768 \\"$SERVER_ENTRYPOINT\\""]\n'};
+                        return {stdout: '6GiB / 12GiB\n'};
                     }
                     throw new Error(`Unexpected docker args: ${args.join(' ')}`);
                 }

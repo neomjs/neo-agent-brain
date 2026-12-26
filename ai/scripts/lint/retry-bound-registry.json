@@ -182,11 +182,6 @@
             "witness": "`GIB = 1024 ** 3` is byte-unit arithmetic for container memory ceiling band bounds; literal exponent 3 evaluated once at module load, no loop or attempt series.",
             "note": "The registry band itself is the anti-thrash VALUE bound: scaling terminates at the declared min/max by thrown violation, asserted in recoveryKnobRegistry.spec.mjs."
         },
-        "ai/services/memory-core/helpers/recoveryKnobRegistry.mjs#<module>:692ef3dd": {
-            "kind": "not-a-retry",
-            "witness": "`MIB = 1024 ** 2` is byte-unit arithmetic for container memory ceiling step/headroom bounds; literal exponent 2 evaluated once at module load, no loop or attempt series.",
-            "note": "Sibling of 59f7cfa2; static MiB constant for discrete ceiling ladders and Node non-heap headroom."
-        },
         "ai/services/shared/boundedRetryGate.mjs#settleFlight:e1ea3176": {
             "kind": "retry-growth",
             "lifetime": "process-local",

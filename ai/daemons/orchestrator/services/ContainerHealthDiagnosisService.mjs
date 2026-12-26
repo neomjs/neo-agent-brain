@@ -322,9 +322,7 @@ export const DEFAULT_CONTAINER_HEALTH_DIAGNOSIS_CONFIG = Object.freeze({
     // not move a CPU or provider clock. Its default matches the span the shipped sample retention
     // can actually produce — a window nothing can span is a detector that never fires; see
     // `describeMemoryWindowReachability`.
-    memorySaturationWindowMs          : 30000,
-    memoryDownscaleLowWatermarkPercent: 40,
-    memoryDownscaleHysteresisWindowMs : 6 * 60 * 60 * 1000,
+    memorySaturationWindowMs     : 30000,
     // Plane-wide Docker / data-mount disk-pressure thresholds and build-cache hygiene bounds.
     diskPressurePercent          : 90,
     diskPressureWindowMs         : 30000,
@@ -541,7 +539,7 @@ export class ContainerHealthDiagnosisService extends Base {
             ...this.collectRestartChurnFacts({serviceKey, churn, observedAt}),
             ...this.collectLifecycleFacts({serviceKey, inspect, observedAt, logs, nodeCommand, declaredHeapCeilingMb}),
             ...this.collectStatsFacts({serviceKey, stats, statsSamples, observedAt, nodeCommand, inspect, runtimeContainerId}),
-            ...this.collectMemoryOverprovisioningFacts({serviceKey, inspect, stats, statsSamples, memoryWorkingSetSamples, runtimeContainerId, declaredHeapCeilingMb, heavyMaintenanceActive, observedAt}),
+            ...this.collectMemoryOverprovisioningFacts({serviceKey, inspect, stats, statsSamples, memoryWorkingSetSamples, runtimeContainerId, heavyMaintenanceActive, observedAt}),
             ...this.collectEndpointProbeFacts({serviceKey, endpointProbe, observedAt}),
             ...this.collectConfigFacts({serviceKey, configCheck, observedAt}),
             ...this.collectEvalAttributionFacts({serviceKey, ollamaEvalAttribution, observedAt}),
@@ -1166,15 +1164,20 @@ export class ContainerHealthDiagnosisService extends Base {
 
     /**
      * @summary Collects the sustained low-watermark `memory-overprovisioned` fact when a declared
-     * ceiling-managed service sits above its band floor across the configured hysteresis window.
+     * ceiling-managed service (`chroma`) sits above its band floor across the configured hysteresis
+     * window. Reads `AiConfig.orchestrator.memoryDownscale` directly at the use site (ADR-0019)
+     * with no hidden fallback defaults.
      * @param {Object} options
      * @returns {Object[]}
      */
     collectMemoryOverprovisioningFacts(params) {
+        const override = this.diagnosisConfig || {};
+
         return buildMemoryOverprovisioningFacts({
             ...params,
             createFact           : fact => this.createFact(fact),
-            config               : this.configValues,
+            lowWatermarkPercent  : Object.hasOwn(override, 'memoryDownscaleLowWatermarkPercent') ? override.memoryDownscaleLowWatermarkPercent : AiConfig.orchestrator.memoryDownscale.lowWatermarkPercent,
+            hysteresisWindowMs   : Object.hasOwn(override, 'memoryDownscaleHysteresisWindowMs') ? override.memoryDownscaleHysteresisWindowMs : AiConfig.orchestrator.memoryDownscale.hysteresisWindowMs,
             serviceClassification: classifyServiceKey(params.serviceKey)
         });
     }

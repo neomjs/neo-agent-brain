@@ -1470,7 +1470,9 @@ test.describe('Neo.ai.daemons.services.ContainerHealthControllerService', () => 
     });
 
     test.describe('bidirectional lower-ceiling end-to-end controller flow (#2172)', () => {
-        const HOUR_MS = 60 * 60 * 1000;
+        const HOUR_MS   = 60 * 60 * 1000,
+              BUCKET_MS = 5 * 60 * 1000,
+              WINDOW_MS = 26 * HOUR_MS;
 
         test('sustained over-provisioning routes diagnose → controller → actuator → L0 lower-ceiling with NO restart', async () => {
             const runtimeCalls = [],
@@ -1479,8 +1481,9 @@ test.describe('Neo.ai.daemons.services.ContainerHealthControllerService', () => 
             const {controller} = createStack({
                 liveLimitBytes: 16 * GIB,
                 actuatorConfig: {
-                    maxAttemptsPerWindow: 4,
-                    maxAttemptsWindowMs : 24 * HOUR_MS
+                    maxAttemptsPerWindow      : 4,
+                    maxAttemptsWindowMs       : 24 * HOUR_MS,
+                    ceilingDownscaleCooldownMs: 6 * HOUR_MS
                 }
             });
 
@@ -1511,27 +1514,23 @@ test.describe('Neo.ai.daemons.services.ContainerHealthControllerService', () => 
                 }
             };
 
+            const statsSamples = [];
+            for (let ts = OBSERVED_AT - WINDOW_MS; ts <= OBSERVED_AT; ts += BUCKET_MS) {
+                statsSamples.push({
+                    containerId : 'c-chroma',
+                    observedAtMs: ts,
+                    cpu_stats   : {online_cpus: 2, system_cpu_usage: 1_000_000_000, cpu_usage: {total_usage: 10_000_000}},
+                    precpu_stats: {system_cpu_usage: 0, cpu_usage: {total_usage: 0}},
+                    memory_stats: {usage: 6 * GIB, limit: 16 * GIB, stats: {inactive_file: 4 * GIB}}
+                });
+            }
+
             const decision = diagnose({
                 serviceKey        : 'chroma',
                 nodeCommand       : false,
                 runtimeContainerId: 'c-chroma',
                 inspect           : {State: {Status: 'running'}, HostConfig: {Memory: 16 * GIB}},
-                statsSamples      : [
-                    {
-                        containerId : 'c-chroma',
-                        observedAtMs: OBSERVED_AT - 6 * HOUR_MS,
-                        cpu_stats   : {online_cpus: 2, system_cpu_usage: 1_000_000_000, cpu_usage: {total_usage: 10_000_000}},
-                        precpu_stats: {system_cpu_usage: 0, cpu_usage: {total_usage: 0}},
-                        memory_stats: {usage: 6 * GIB, limit: 16 * GIB, stats: {inactive_file: 4 * GIB}}
-                    },
-                    {
-                        containerId : 'c-chroma',
-                        observedAtMs: OBSERVED_AT,
-                        cpu_stats   : {online_cpus: 2, system_cpu_usage: 1_000_000_000, cpu_usage: {total_usage: 10_000_000}},
-                        precpu_stats: {system_cpu_usage: 0, cpu_usage: {total_usage: 0}},
-                        memory_stats: {usage: 6 * GIB, limit: 16 * GIB, stats: {inactive_file: 4 * GIB}}
-                    }
-                ]
+                statsSamples
             });
 
             expect(decision.status).toBe('diagnosed');
@@ -1559,6 +1558,7 @@ test.describe('Neo.ai.daemons.services.ContainerHealthControllerService', () => 
         test('controller carries isEffectStillAdmitted into lower-ceiling so active heavy maintenance declines safely', async () => {
             const {controller, runtimeCalls} = createStack({
                 liveLimitBytes  : 16 * GIB,
+                actuatorConfig  : {ceilingDownscaleCooldownMs: 6 * HOUR_MS},
                 controllerConfig: {isEffectStillAdmitted: () => false}
             });
 

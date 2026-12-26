@@ -1202,80 +1202,34 @@ test.describe('Neo.ai.daemons.services.DeploymentRuntimeAccessService', () => {
             expect(calls.some(call => String(call.path).endsWith('/update'))).toBe(false);
         });
 
-        test('L0 FAILS CLOSED for Node services when lowering violates V8 heap + native headroom or lacks declared heap (#469, #2172)', async () => {
-            const MIB         = 1024 ** 2,
-                  kbContainer = makeContainer({
-                      Id    : 'kb-abc',
-                      Names : ['/neo-kb-server-1'],
-                      Labels: {
-                          'com.docker.compose.service': 'kb-server',
-                          'com.docker.compose.project': 'neo'
-                      }
-                  });
+        test('L0 FAILS CLOSED for undeclared transient services (kb-server, mc-server, local-model) in both directions (RA-5, #2172)', async () => {
+            for (const serviceKey of ['kb-server', 'mc-server', 'local-model']) {
+                for (const direction of ['raise', 'lower']) {
+                    const {service, calls} = createService({
+                        config    : UPDATE_CONFIG,
+                        containers: [makeContainer({
+                            Id    : `${serviceKey}-abc`,
+                            Names : [`/neo-${serviceKey}-1`],
+                            Labels: {
+                                'com.docker.compose.service': serviceKey,
+                                'com.docker.compose.project': 'neo'
+                            }
+                        })],
+                        inspectData: {HostConfig: {Memory: 2 * GIB}},
+                        statsData  : {memory_stats: {usage: 256 * 1024 * 1024, limit: 2 * GIB, stats: {inactive_file: 0}}}
+                    });
 
-            // 1. Declared heap 1280 MiB + 316 MiB non-heap = 1596 MiB >= 1536 MiB proposed -> refused!
-            const highHeap = createService({
-                config     : UPDATE_CONFIG,
-                containers : [kbContainer],
-                inspectData: {
-                    HostConfig: {Memory: 2 * GIB},
-                    Config    : {Cmd: ['sh', '-c', 'node --max-old-space-size=1280 "$SERVER_ENTRYPOINT"']}
-                },
-                statsData  : {memory_stats: {usage: 400 * MIB, limit: 2 * GIB, stats: {inactive_file: 100 * MIB}}}
-            });
+                    const error = await service.applyLifecycle({
+                        serviceKey,
+                        operation       : 'update-memory-limit',
+                        direction,
+                        memoryLimitBytes: direction === 'raise' ? 4 * GIB : 1536 * 1024 * 1024
+                    }).catch(e => e);
 
-            const highHeapError = await highHeap.service.applyLifecycle({
-                serviceKey      : 'kb-server',
-                operation       : 'update-memory-limit',
-                direction       : 'lower',
-                memoryLimitBytes: 1536 * MIB
-            }).catch(e => e);
-
-            expect(highHeapError.reason).toBe('runtime-memory-limit-below-working-set-floor');
-            expect(highHeapError.details.declaredHeapCeilingMb).toBe(1280);
-            expect(highHeap.calls.some(call => String(call.path).endsWith('/update'))).toBe(false);
-
-            // 2. Unreadable/missing --max-old-space-size -> refused fail-closed!
-            const missingHeap = createService({
-                config     : UPDATE_CONFIG,
-                containers : [kbContainer],
-                inspectData: {
-                    HostConfig: {Memory: 2 * GIB},
-                    Config    : {Cmd: ['node', 'server.mjs']}
-                },
-                statsData  : {memory_stats: {usage: 300 * MIB, limit: 2 * GIB, stats: {inactive_file: 0}}}
-            });
-
-            const missingError = await missingHeap.service.applyLifecycle({
-                serviceKey      : 'kb-server',
-                operation       : 'update-memory-limit',
-                direction       : 'lower',
-                memoryLimitBytes: 1536 * MIB
-            }).catch(e => e);
-
-            expect(missingError.reason).toBe('runtime-memory-limit-node-heap-unreadable');
-            expect(missingHeap.calls.some(call => String(call.path).endsWith('/update'))).toBe(false);
-
-            // 3. Safe positive control: 768 MiB heap + 316 MiB non-heap = 1084 MiB < 1536 MiB -> admitted!
-            const safeNode = createService({
-                config     : UPDATE_CONFIG,
-                containers : [kbContainer],
-                inspectData: {
-                    HostConfig: {Memory: 2 * GIB},
-                    Config    : {Cmd: ['sh', '-c', 'node --max-old-space-size=768 "$SERVER_ENTRYPOINT"']}
-                },
-                statsData  : {memory_stats: {usage: 400 * MIB, limit: 2 * GIB, stats: {inactive_file: 100 * MIB}}}
-            });
-
-            const ok = await safeNode.service.applyLifecycle({
-                serviceKey      : 'kb-server',
-                operation       : 'update-memory-limit',
-                direction       : 'lower',
-                memoryLimitBytes: 1536 * MIB
-            });
-
-            expect(ok.ok).toBe(true);
-            expect(ok.data.memoryLimitBytes).toBe(1536 * MIB);
+                    expect(error.reason, `${serviceKey}:${direction}`).toBe('runtime-memory-limit-unsanctioned-target');
+                    expect(calls.some(call => String(call.path).endsWith('/update')), `${serviceKey}:${direction}`).toBe(false);
+                }
+            }
         });
 
         test('L0 serialization + CAS refuses a concurrent stale lower after a raise wins (#2172)', async () => {
