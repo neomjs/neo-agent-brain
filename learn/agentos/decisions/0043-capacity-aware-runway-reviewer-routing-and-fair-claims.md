@@ -123,11 +123,13 @@ be able to enforce Slices A–E from this record alone without consulting `D#247
    - Never force-close or withdraw valid existing claims or PRs merely to push stock under threshold.
 4. **Actual write-entry enforcement vs discipline boundary (no fictional Brain PR writer):**
    - **Shared MCP issue path:** `ai/services/github-workflow/IssueService.mjs` (`IssueService#createIssue`)
-     is the actual Brain mechanical admission consumer (`neomjs/neo-agent-brain#2577`). It returns a
-     typed refusal/deferral with zero partial issue creation across boundary witnesses (`51/25`,
-     `50/26`, `95/39`, projected `50/25` refusing 51st, `49/25` eligible, stale/unknown hold,
-     concurrent edge callers, named exception) while preserving `ai/mcp/server/github-workflow/openapi.yaml`
-     schema parity.
+     is the actual Brain mechanical admission consumer (`neomjs/neo-agent-brain#2577`). The
+     mechanical gate governs `neomjs/neo`, whose load the baseline measured. Another repository gets
+     a row of its own when its own load has been measured, with its own numbers. It returns a typed
+     refusal/deferral with zero partial issue creation across boundary witnesses (`51/25`, `50/26`,
+     `95/39`, projected `50/25` refusing 51st, `49/25` eligible, stale/unknown hold, concurrent edge
+     callers, named exception) while preserving `ai/mcp/server/github-workflow/openapi.yaml` schema
+     parity.
    - **Direct `gh` / browser discipline boundary:** Brain has **no PR-creation writer** (verified by
      Ada's source sweep); peer PR publication uses `gh pr create` or browser UI. Do NOT invent a
      central PR-creation service or global distributed lock (`H3` deferred unless concurrent edge

@@ -1,14 +1,15 @@
-import {createHash}                                                                                                                                                                                                                  from 'node:crypto';
-import aiConfig                                                                                                                                                                                                                      from '../../mcp/server/github-workflow/config.mjs';
-import Base                                                                                                                                                                                                                          from 'neo.mjs/src/core/Base.mjs';
-import GraphqlService                                                                                                                                                                                                                from './GraphqlService.mjs';
-import RepositoryService                                                                                                                                                                                                             from './RepositoryService.mjs';
-import logger                                                                                                                                                                                                                        from '../../mcp/server/github-workflow/logger.mjs';
-import {commentMatches, isSelectorPresent, malformedCommentIdError, omitScopedBody, parseCommentId}                                                                                                                                  from './shared/commentSelector.mjs';
-import {projectConversationTrust}                                                                                                                                                                                                    from './shared/conversationTrust.mjs';
-import {resolveRepositoryTarget}                                                                                                                                                                                                     from './shared/repositoryTarget.mjs';
-import {GET_ISSUE_LABEL_IDS, GET_PULL_REQUEST_LABEL_IDS, GET_ISSUE_PARENT, GET_BLOCKED_BY, GET_ISSUE_ASSIGNEES, GET_ISSUE_CONVERSATION, FETCH_ISSUES_FOR_SYNC, FETCH_ISSUES_LIST, FETCH_ISSUES_LIST_NO_FILTER, buildIssuesListQuery} from './queries/issueQueries.mjs';
-import {GET_PULL_REQUEST_ID}                                                                                                                                                                                                         from './queries/pullRequestQueries.mjs';
+import {createHash}                                                                                                                                                                                                                                       from 'node:crypto';
+import aiConfig                                                                                                                                                                                                                                           from '../../mcp/server/github-workflow/config.mjs';
+import Base                                                                                                                                                                                                                                               from 'neo.mjs/src/core/Base.mjs';
+import GraphqlService                                                                                                                                                                                                                                     from './GraphqlService.mjs';
+import RepositoryService                                                                                                                                                                                                                                  from './RepositoryService.mjs';
+import logger                                                                                                                                                                                                                                             from '../../mcp/server/github-workflow/logger.mjs';
+import {commentMatches, isSelectorPresent, malformedCommentIdError, omitScopedBody, parseCommentId}                                                                                                                                                       from './shared/commentSelector.mjs';
+import {projectConversationTrust}                                                                                                                                                                                                                         from './shared/conversationTrust.mjs';
+import {resolveRepositoryTarget}                                                                                                                                                                                                                          from './shared/repositoryTarget.mjs';
+import {checkRepoIssueStockAdmission, evaluateIssueStockAdmission, resolveIssueStockCeiling, validateAdmissionException}                                                                                                                                      from './shared/issueStockAdmission.mjs';
+import {GET_ISSUE_LABEL_IDS, GET_PULL_REQUEST_LABEL_IDS, GET_ISSUE_PARENT, GET_BLOCKED_BY, GET_ISSUE_ASSIGNEES, GET_ISSUE_CONVERSATION, GET_REPO_OPEN_STOCK, FETCH_ISSUES_FOR_SYNC, FETCH_ISSUES_LIST, FETCH_ISSUES_LIST_NO_FILTER, buildIssuesListQuery} from './queries/issueQueries.mjs';
+import {GET_PULL_REQUEST_ID}                                                                                                                                                                                                                              from './queries/pullRequestQueries.mjs';
 import {
     ADD_LABELS,
     REMOVE_LABELS,
@@ -505,18 +506,21 @@ class IssueService extends Base {
     }
 
     /**
-     * Creates a new GitHub issue using the `gh` CLI, then optionally attaches it to ProjectV2 boards.
+     * Creates a new GitHub issue after checking queue-stock admission for governed repositories,
+     * then optionally attaches it to ProjectV2 boards.
      *
-     * **ProjectV2 membership atomicity:** When `projects` is non-empty, the issue is first created
-     * via the CLI; on success, the issue's GraphQL node ID is fetched and each ProjectV2 attach
-     * is chained via the `addProjectV2ItemById` mutation. Project-attach failures are surfaced
-     * in the return payload as `projectAttachWarnings` but do NOT roll back the issue creation —
-     * the issue exists on GitHub and partial-attach is the failure mode (graceful degradation
-     * rather than orphaned creation rollback).
+     * **Queue-stock admission (governed repositories only):** Resolves the target repository against
+     * `GOVERNED_ISSUE_STOCK_CEILINGS` (initially `neomjs/neo`: `<=50` projected open issues and `<=25`
+     * open pull requests including drafts). Ungoverned repositories skip `admissionException`
+     * validation and `GET_REPO_OPEN_STOCK` completely and proceed directly to the REST `POST` flow.
+     * Governed repositories enforce `validate admissionException -> permission check -> GraphQL
+     * GET_REPO_OPEN_STOCK -> evaluate ceiling -> REST POST`, failing closed on unknown telemetry
+     * unless a valid structured `admissionException` is provided and leaving zero partially-created
+     * issues on refusal.
      *
-     * This is the substrate-correct primitive that replaces the deprecated `release:v*`
-     * label-as-project-proxy pattern. Labels and projects are independent first-class
-     * GitHub primitives; the proxy pattern produces structural drift between them.
+     * **ProjectV2 membership atomicity:** When `projects` is non-empty, ProjectV2 attach chains
+     * after creation via `addProjectV2ItemById`. Partial-attach warnings are surfaced in
+     * `projectAttachWarnings` without rolling back the created issue.
      *
      * @param {object}   options                       The options for creating the issue.
      * @param {string}   options.title                 The title of the issue.
@@ -527,94 +531,86 @@ class IssueService extends Base {
      * @param {Array<{projectNumber: number}>} [options.projects=[]] An array of ProjectV2 memberships
      *     to attach atomically after issue creation. Each entry specifies the org-level project number.
      * @param {String} [options.repo] Optional bare name or owner/name repository target.
+     * @param {Object} [options.admissionException] Optional structured critical exception `{category, reason, owner}` for governed repositories.
+     * @param {Object} [dependencies] Optional test/seam overrides (`ceilings`).
      * @returns {Promise<object>} A promise that resolves to the new issue's data or a structured error.
-     *     On success: `{ issueNumber, url, projectAttachments?: Array<{projectNumber, projectId, itemId}>, projectAttachWarnings?: Array<{projectNumber, error}> }`.
+     *     On success: `{ issueNumber, url, admission?, projectAttachments?: Array<{projectNumber, projectId, itemId}>, projectAttachWarnings?: Array<{projectNumber, error}> }`.
      */
-    async createIssue({title, body='', labels=[], assignees=[], projects=[], repo}) {
+    async createIssue({title, body='', labels=[], assignees=[], projects=[], repo, admissionException}, {ceilings} = {}) {
         const target = resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
 
         if (target.error) return target;
 
         logger.info(`Attempting to create GitHub issue in ${target.fullName}: "${title}"`);
 
+        const ceiling = resolveIssueStockCeiling(target.owner, target.repo, ceilings);
+        let   admission;
+
+        if (ceiling && !validateAdmissionException(admissionException).valid) {
+            const {error, message, code, admission: record} = evaluateIssueStockAdmission({admissionException, repo: target.fullName, ceiling});
+            logger.warn(message);
+            return {error, message, code, admission: record};
+        }
+
         // Permission check is only required if we are trying to assign users.
-        if (assignees && assignees.length > 0) {
+        if (assignees?.length) {
             const permission = await this.getWritePermission(target);
-
             if (permission.error) return permission;
-
             if (!permission.allowed) {
-                const message = [
-                    `Permission denied for ${target.fullName}. Viewer has '${permission.permission}' permission, `,
-                    `but one of [${this.writePermissions.join(', ')}] is required to assign issues.`
-                ].join('');
-
+                const message = `Permission denied for ${target.fullName}. Viewer has '${permission.permission}' permission, but one of [${this.writePermissions.join(', ')}] is required to assign issues.`;
                 logger.warn(message);
-                return {
-                    error: 'Permission Denied',
-                    message,
-                    code : 'FORBIDDEN'
-                };
+                return {error: 'Permission Denied', message, code: 'FORBIDDEN'};
             }
         }
 
-        // Route issue creation through GraphqlService's cached-token, retry-equipped REST path
-        // rather than a fresh per-call `spawn('gh', ['issue','create'])` that re-resolves
-        // gh-auth on every invocation. REST `POST /issues` accepts label names + assignee logins
-        // directly — identical semantics to `gh issue create`, with none of the label/user
-        // node-ID resolution a GraphQL `createIssue` mutation would require. The ProjectV2 attach
-        // below already runs through GraphqlService, so creation is now a single auth path.
-        const payload = {
-            title,
-            body: body || 'No additional details provided.'
-        };
+        if (ceiling) {
+            const evaluation = await checkRepoIssueStockAdmission({
+                queryRepoStock: () => GraphqlService.query(GET_REPO_OPEN_STOCK, {owner: target.owner, repo: target.repo}),
+                repo          : target.fullName,
+                ceiling,
+                admissionException
+            });
 
-        if (labels && labels.length > 0) {
-            payload.labels = labels;
+            if (!evaluation.admitted) {
+                logger.warn(evaluation.message);
+                return {error: evaluation.error, message: evaluation.message, code: evaluation.code, admission: evaluation.admission};
+            }
+
+            admission = evaluation.admission;
         }
 
+        const payload = {title, body: body || 'No additional details provided.'};
+        if (labels?.length) payload.labels = labels;
+
+        let created;
+
         try {
-            if (assignees && assignees.length > 0) {
+            if (assignees?.length) {
                 // `@me` is a gh-CLI alias the create_issue contract advertises (assigns the authenticated
                 // user); the REST issues endpoint expects concrete logins, so normalize it first. Inside
                 // the try so an alias-resolution failure returns the structured error rather than throwing.
                 payload.assignees = await this.#resolveAssigneeAliases(assignees);
             }
 
-            const issue = await GraphqlService.rest('POST', `/repos/${target.owner}/${target.repo}/issues`, payload);
-
-            const issueNumber = issue?.number,
+            const issue       = await GraphqlService.rest('POST', `/repos/${target.owner}/${target.repo}/issues`, payload),
+                  issueNumber = issue?.number,
                   issueUrl    = issue?.html_url;
 
-            if (!issueNumber) {
-                throw new Error('Could not resolve the new issue number from the GitHub REST response.');
-            }
+            if (!issueNumber) throw new Error('Could not resolve the new issue number from the GitHub REST response.');
 
             logger.info(`Successfully created GitHub issue ${target.fullName}#${issueNumber}: ${issueUrl}`);
-
-            const result = { issueNumber, url: issueUrl };
-
-            // ProjectV2 attach (atomic for each project — partial-attach is acceptable failure mode)
-            if (projects && projects.length > 0) {
-                const attachResult = await this.attachIssueToProjects(issueNumber, projects, target);
-                if (attachResult.attachments.length > 0) {
-                    result.projectAttachments = attachResult.attachments;
-                }
-                if (attachResult.warnings.length > 0) {
-                    result.projectAttachWarnings = attachResult.warnings;
-                }
-            }
-
-            return result;
-
+            created = admission ? {issueNumber, url: issueUrl, admission} : {issueNumber, url: issueUrl};
         } catch (error) {
             logger.error(`Error creating GitHub issue in ${target.fullName}:`, error);
-            return {
-                error  : 'GitHub API request failed',
-                message: error.message,
-                code   : 'GITHUB_API_ERROR'
-            };
+            return {error: 'GitHub API request failed', message: error.message, code: 'GITHUB_API_ERROR'};
         }
+
+        if (!projects?.length) return created;
+
+        const attachResult = await this.attachIssueToProjects(created.issueNumber, projects, target);
+        if (attachResult.attachments.length) created.projectAttachments    = attachResult.attachments;
+        if (attachResult.warnings.length)    created.projectAttachWarnings = attachResult.warnings;
+        return created;
     }
 
     /**

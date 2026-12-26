@@ -968,3 +968,27 @@ export const GET_ISSUE_CONVERSATION = `
     }
   }
 `;
+
+/**
+ * Fetches separate open issue and open pull request totals for a repository.
+ *
+ * Unlike GitHub's REST `/issues` endpoint (which mixes pull requests into issue counts), this
+ * lightweight GraphQL query returns strictly separate open issue-only and open pull request
+ * (including draft PR) totals for queue-stock admission checks.
+ *
+ * Variables required:
+ * - $owner: String! - Repository owner
+ * - $repo: String! - Repository name
+ */
+export const GET_REPO_OPEN_STOCK = `
+  query GetRepoOpenStock($owner: String!, $repo: String!) {
+    repository(owner: $owner, name: $repo) {
+      issues(states: OPEN) {
+        totalCount
+      }
+      pullRequests(states: OPEN) {
+        totalCount
+      }
+    }
+  }
+`;

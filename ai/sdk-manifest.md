@@ -79,8 +79,8 @@ This manifest defines the public API for the Neo.mjs AI Infrastructure SDK. Agen
 **Domain:** Repository management, issues, and PRs.
 
 ### GH_IssueService
-- **`async createIssue({ title, body, labels?, assignees? })`**
-  - **Returns:** `{ issueNumber, url }`
+- **`async createIssue({ title, body, labels?, assignees?, projects?, repo?, admissionException? })`**
+  - **Returns:** `{ issueNumber, url, admission?, projectAttachments?, projectAttachWarnings? }` (or typed refusal `{ error, message, code, admission }` when governed-repo queue pressure or unknown stock holds creation; initially `neomjs/neo`)
 - **`async listIssues({ limit, state?, labels?, assignee? })`**
 - **`async createComment({ issue_number, pr_number, body, agent })`**
 - **`async addLabels(issueNumber, labels)`**

@@ -1817,6 +1817,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — createIssue REST
     let IssueService;
     let GraphqlService;
     let RepositoryService;
+    let originalQuery;
     let originalRest;
     let originalGetViewerPermission;
 
@@ -1825,14 +1826,22 @@ test.describe('Neo.ai.services.github-workflow.IssueService — createIssue REST
         RepositoryService = (await import('../../../../../../ai/services/github-workflow/RepositoryService.mjs')).default;
         IssueService      = (await import('../../../../../../ai/services/github-workflow/IssueService.mjs')).default;
 
+        originalQuery               = GraphqlService.query.bind(GraphqlService);
         originalRest                = GraphqlService.rest.bind(GraphqlService);
         originalGetViewerPermission = RepositoryService.getViewerPermission.bind(RepositoryService);
 
-        // Default permission stub — write-eligible for the duration of this describe block.
+        // Default green queue-stock and write-eligible permission stubs for this describe block.
+        GraphqlService.query = async () => ({
+            repository: {
+                issues      : {totalCount: 10},
+                pullRequests: {totalCount: 5}
+            }
+        });
         RepositoryService.getViewerPermission = async () => ({permission: 'WRITE'});
     });
 
     test.afterAll(() => {
+        GraphqlService.query                  = originalQuery;
         GraphqlService.rest                   = originalRest;
         RepositoryService.getViewerPermission = originalGetViewerPermission;
     });
