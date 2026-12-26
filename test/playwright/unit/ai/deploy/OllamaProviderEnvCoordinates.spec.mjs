@@ -52,8 +52,7 @@ const
         'orchestrator': 'ai/daemons/orchestrator/daemon.mjs'
     },
     TES        = 'ai/services/memory-core/TextEmbeddingService.mjs',
-    DISPATCH   = 'ai/services/graph/providerDispatch.mjs',
-    READINESS  = 'ai/services/graph/providerReadinessHelper.mjs';
+    DISPATCH   = 'ai/services/graph/providerDispatch.mjs';
 
 /**
  * @summary Coordinates the deployment must ship, each with the consumer that makes it required.
@@ -131,26 +130,26 @@ const REQUIRED = [{
 }, {
     service : 'orchestrator',
     env     : 'NEO_OLLAMA_HOST',
-    consumer: READINESS,
+    consumer: DISPATCH,
     anchors : ['host : ollamaConfig.host,'],
     why     : 'readiness probes, the ollama serve task and the recovery actuator all address the ' +
               'provider by host from the orchestrator'
 }, {
     service : 'orchestrator',
     env     : 'NEO_OLLAMA_MODEL',
-    consumer: READINESS,
+    consumer: DISPATCH,
     anchors : ['chatModel = ollamaConfig.model,'],
     why     : 'the chat role in the readiness role-set is this model; residency repair reloads it'
 }, {
     service : 'orchestrator',
     env     : 'NEO_OLLAMA_EMBEDDING_MODEL',
-    consumer: READINESS,
+    consumer: DISPATCH,
     anchors : ['embeddingModel = ollamaConfig.embeddingModel,'],
     why     : 'the embedding role in the readiness role-set, and what Dream re-embeds with'
 }, {
     service : 'orchestrator',
     env     : 'NEO_OLLAMA_KEEP_ALIVE',
-    consumer: READINESS,
+    consumer: DISPATCH,
     anchors : ['keepAlive : ollamaConfig.keep_alive,'],
     why     : 'buildOllamaServeEnv renders the resolved keep-alive into OLLAMA_KEEP_ALIVE for the ' +
               'supervised server process'
@@ -163,7 +162,7 @@ const REQUIRED = [{
 }, {
     service : 'orchestrator',
     env     : 'NEO_OLLAMA_REQUIRE_PARALLEL_MODELS',
-    consumer: READINESS,
+    consumer: DISPATCH,
     anchors : ['requireParallelModels: ollamaConfig.requireParallelModels,'],
     why     : 'buildOllamaReadinessConfig reads it and every caller is orchestrator-side: the ' +
               'configured serve task, DreamService, and the residency repair'
@@ -208,7 +207,7 @@ const REQUIRED = [{
 const NOT_REQUIRED = [{
     service: 'kb-server',
     env    : 'NEO_OLLAMA_REQUIRE_PARALLEL_MODELS',
-    why    : 'the only read is buildOllamaReadinessConfig (providerReadinessHelper.mjs) and all ' +
+    why    : 'the only read is buildOllamaReadinessConfig (providerDispatch.mjs) and all ' +
              'three of its callers live under ai/daemons/orchestrator/. The module IS in this ' +
              "service's import graph, but only because TextEmbeddingService dynamic-imports " +
              'fetchLmsLoadedModels from it — a different function that never reads this leaf. ' +
