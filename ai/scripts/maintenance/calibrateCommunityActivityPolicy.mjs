@@ -15,10 +15,10 @@ import SourceRegistryService          from '../../services/memory-core/SourceReg
 import RequestContextService          from '../../mcp/server/shared/services/RequestContextService.mjs';
 import {
     formatCalibrationSummary,
+    hashEvidence,
     parseArgs,
     runPolicyCalibration
-}                                             from './communityActivityPolicyCalibrationCore.mjs';
-import {hashEvidence}  from './communityActivityShadowProbeCore.mjs';
+}                      from './communityActivityPolicyCalibrationCore.mjs';
 import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
 
 const __filename   = fileURLToPath(import.meta.url);

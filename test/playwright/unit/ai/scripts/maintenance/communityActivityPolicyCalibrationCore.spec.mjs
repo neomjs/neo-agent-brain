@@ -20,6 +20,8 @@ import {
     assertCalibrationReport,
     deriveCalibratedPolicy,
     formatCalibrationSummary,
+    hashEvidence,
+    measurement,
     parseArgs,
     runPolicyCalibration
 } from '../../../../../../ai/scripts/maintenance/communityActivityPolicyCalibrationCore.mjs';
@@ -29,6 +31,74 @@ import {
 } from '../../../../../../ai/scripts/maintenance/calibrateCommunityActivityPolicy.mjs';
 
 test.describe('communityActivityPolicyCalibrationCore', () => {
+    test('hashEvidence canonicalizes nested object keys deterministically and omits undefined entries', () => {
+        const first  = hashEvidence({b: 2, a: [{y: 1, x: 2}, undefined], c: {z: true, m: 'ok'}, omitted: undefined});
+        const second = hashEvidence({c: {m: 'ok', z: true}, a: [{x: 2, y: 1}, undefined], b: 2});
+        const third  = hashEvidence({c: {m: 'changed', z: true}, a: [{x: 2, y: 1}, undefined], b: 2});
+
+        expect(first).toMatch(/^[0-9a-f]{64}$/);
+        expect(first).toBe(second);
+        expect(first).not.toBe(third);
+    });
+
+    test('measurement preserves numeric/unknown envelope shape, provenance, and status guards', () => {
+        expect(measurement('measured', 42, 'count')).toEqual({
+            denominator: null,
+            numerator  : null,
+            reasonCode : null,
+            status     : 'measured',
+            unit       : 'count',
+            value      : 42
+        });
+        expect(measurement('lower-bound', 0.25, 'ratio', {
+            denominator: 4,
+            numerator  : 1,
+            reasonCode : 'window-bounded'
+        })).toEqual({
+            denominator: 4,
+            numerator  : 1,
+            reasonCode : 'window-bounded',
+            status     : 'lower-bound',
+            unit       : 'ratio',
+            value      : 0.25
+        });
+        expect(measurement('fixture', 0, 'bytes', {
+            denominator: 1,
+            numerator  : 0,
+            reasonCode : 'empty-fixture'
+        })).toEqual({
+            denominator: 1,
+            numerator  : 0,
+            reasonCode : 'empty-fixture',
+            status     : 'fixture',
+            unit       : 'bytes',
+            value      : 0
+        });
+        expect(measurement('unknown', null, 'ratio', {reasonCode: 'not-observed'})).toEqual({
+            denominator: null,
+            numerator  : null,
+            reasonCode : 'not-observed',
+            status     : 'unknown',
+            unit       : 'ratio',
+            value      : null
+        });
+        expect(measurement('not-applicable', null, 'milliseconds', {reasonCode: 'disabled'})).toEqual({
+            denominator: null,
+            numerator  : null,
+            reasonCode : 'disabled',
+            status     : 'not-applicable',
+            unit       : 'milliseconds',
+            value      : null
+        });
+
+        expect(() => measurement('unknown', 0, 'ratio', {reasonCode: 'bad'})).toThrow(/requires value=null and a reasonCode/);
+        expect(() => measurement('unknown', null, 'ratio')).toThrow(/requires value=null and a reasonCode/);
+        expect(() => measurement('not-applicable', null, 'count')).toThrow(/requires value=null and a reasonCode/);
+        expect(() => measurement('measured', -1, 'count')).toThrow(/requires a finite non-negative value/);
+        expect(() => measurement('measured', null, 'count')).toThrow(/requires a finite non-negative value/);
+        expect(() => measurement('fixture', Number.NaN, 'bytes')).toThrow(/requires a finite non-negative value/);
+    });
+
     test('parseArgs enforces repeatable multi-run calibration and supports --help', () => {
         expect(parseArgs(['--help']).helpText).toContain('calibrateCommunityActivityPolicy');
         expect(parseArgs([])).toEqual({runs: 2});
