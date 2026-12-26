@@ -1,3 +1,5 @@
+import {readFile} from 'node:fs/promises';
+import AiConfig   from '../../../config.mjs';
 import {
     RUN_HEALTHCHECK_PROBE_DISPOSITION,
     runHealthcheck
@@ -5,8 +7,8 @@ import {
 
 /**
  * @module ai/daemons/orchestrator/services/deploymentDirectProbe
- * @summary Direct endpoint-probe disposition, failure classification, and `identity-publication`
- * readiness projection shared by `DeploymentStateBridgeService`.
+ * @summary Shared direct endpoint-probe execution, bearer-token reading, disposition resolution,
+ * and failure classification for `Orchestrator` and `DeploymentStateBridgeService`.
  */
 
 /**
@@ -102,4 +104,68 @@ export function classifyDirectProbeOutcome(error, {
             ...ackEnvelope
         }
         : null;
+}
+
+/**
+ * @summary Reads a trimmed bearer token from a secret file without disclosing its value.
+ * @param {Object} [options={}]
+ * @param {String|null} [options.filePath] Secret file path; empty or null skips reading.
+ * @param {String} [options.logPrefix='[DirectProbe]'] Log-line prefix for failure warnings.
+ * @param {String} [options.targetLabel='direct probe'] Target label appended to failure warnings.
+ * @param {Boolean} [options.requireNonEmpty=false] Warn when the file exists but trims to empty.
+ * @param {Function|null} [options.writeLog] Optional `(level, message) => void` log sink.
+ * @returns {Promise<String|null>} Trimmed bearer token, or `null` when unset or unusable.
+ */
+export async function readBridgeBearerToken({
+    filePath, logPrefix = '[DirectProbe]', targetLabel = 'direct probe', requireNonEmpty = false, writeLog
+} = {}) {
+    if (!filePath) return null;
+
+    try {
+        const token = (await readFile(filePath, 'utf8')).trim();
+        if (!token && requireNonEmpty) throw new Error('bearer-token file contains no credential');
+        return token || null;
+    } catch (error) {
+        writeLog?.('WARN', `${logPrefix} bearer-token file '${filePath}' unusable for ${targetLabel}: ${error.message}`);
+        return null;
+    }
+}
+
+/**
+ * @summary Resolves a service's declared direct-probe URL, loads its bearer token, and runs the healthcheck probe.
+ * @param {Object} [options={}]
+ * @param {String} options.serviceKey Compose service key matched against declared probe URL hostnames.
+ * @param {String} options.clientName MCP client name forwarded to the probe.
+ * @param {String} [options.identity=options.clientName] Caller identity forwarded to the probe.
+ * @param {String} [options.logPrefix='[DirectProbe]'] Log-line prefix for bearer-token warnings.
+ * @param {String} [options.targetLabel=options.serviceKey] Target label for bearer-token warnings.
+ * @param {Boolean} [options.requireNonEmpty=false] Forwarded to {@link readBridgeBearerToken}.
+ * @param {Function} [options.probeFn=runHealthcheck] Healthcheck probe seam.
+ * @param {Object} [options.probeOptions={}] Additional probe flags merged into the probe invocation.
+ * @param {Function|null} [options.writeLog] Optional `(level, message) => void` log sink.
+ * @returns {Promise<{probed: Boolean, result: *}>} `{probed: false, result: null}` when no URL matches `serviceKey`.
+ */
+export async function runDirectBridgeProbe({
+    serviceKey, clientName, identity = clientName, logPrefix = '[DirectProbe]',
+    targetLabel = serviceKey, requireNonEmpty = false, probeFn = runHealthcheck, probeOptions = {}, writeLog
+} = {}) {
+    const bridgeConfig = AiConfig.orchestrator.deploymentStateBridge,
+          urls         = Array.isArray(bridgeConfig.directProbeUrls) ? bridgeConfig.directProbeUrls : [],
+          url          = urls.find(candidate => URL.parse(candidate)?.hostname === serviceKey);
+
+    if (!url) return {probed: false, result: null};
+
+    const bearerToken = await readBridgeBearerToken({
+        filePath: bridgeConfig.bearerTokenFile, logPrefix, targetLabel, requireNonEmpty, writeLog
+    });
+
+    return {
+        probed: true,
+        result: await probeFn({
+            url, clientName, identity, bearerToken,
+            expectedStatus: bridgeConfig.directProbeExpectedStatus,
+            timeoutMs     : bridgeConfig.directProbeTimeoutMs,
+            ...probeOptions
+        })
+    };
 }

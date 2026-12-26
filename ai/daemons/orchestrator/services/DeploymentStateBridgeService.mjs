@@ -28,7 +28,8 @@ import {
 import {writeFileAtomicSync} from '../../../services/shared/atomicFileWrite.mjs';
 import {
     classifyDirectProbeOutcome,
-    resolveBridgeProbeDisposition
+    resolveBridgeProbeDisposition,
+    runDirectBridgeProbe
 } from './deploymentDirectProbe.mjs';
 
 export {classifyDirectProbeOutcome};
@@ -569,50 +570,25 @@ export class DeploymentStateBridgeService extends Base {
         serviceKey,
         acknowledgeIntervention = this.acknowledgeDirectProbeIntervention
     }) {
-        const bridgeConfig = AiConfig.orchestrator.deploymentStateBridge,
-              // The URL's hostname IS the compose service key, so the declared list is self-describing
-              // and cannot drift out of step with a parallel key list.
-              url          = copyArray(bridgeConfig.directProbeUrls).find(candidate => {
-                  try {
-                      return new URL(candidate).hostname === serviceKey
-                  } catch {
-                      return false
-                  }
-              });
-
-        if (!url) {
-            return null;
-        }
-
-        const probe       = this.directProbeFn || runHealthcheck,
-              disposition = resolveBridgeProbeDisposition(null, probe, RUN_HEALTHCHECK_PROBE_DISPOSITION);
-
-        // The probe targets reject unauthenticated healthchecks. A configured-but-unreadable
-        // token file is a loud, NAMED warn — evidence that cannot authenticate must not render
-        // identically to a transport failure downstream, and the file's contents never reach the log.
-        let bearerToken = null;
-        if (bridgeConfig.bearerTokenFile) {
-            try {
-                bearerToken = (await fs.readFile(bridgeConfig.bearerTokenFile, 'utf8')).trim();
-                if (!bearerToken) throw new Error('bearer-token file contains no credential');
-            } catch (error) {
-                this.writeLog?.('WARN', `[DeploymentStateBridge] bearer-token file '${bridgeConfig.bearerTokenFile}' unusable for ${serviceKey}: ${error.message}`);
-            }
-        }
+        const probe                 = this.directProbeFn || runHealthcheck,
+              disposition           = resolveBridgeProbeDisposition(null, probe, RUN_HEALTHCHECK_PROBE_DISPOSITION),
+              isMemoryCore          = serviceKey === 'mc-server',
+              reportRuntimeRevision = isMemoryCore || serviceKey === 'kb-server';
 
         try {
-            const isMemoryCore          = serviceKey === 'mc-server',
-                  reportRuntimeRevision = isMemoryCore || serviceKey === 'kb-server',
-                  probeResult           = await probe({
-                      url,
-                      clientName       : 'neo-orchestrator-direct-probe',
-                      expectedStatus   : bridgeConfig.directProbeExpectedStatus,
-                      identity         : 'neo-orchestrator-direct-probe',
-                      timeoutMs        : bridgeConfig.directProbeTimeoutMs,
-                      bearerToken,
-                      reportServedPlane: isMemoryCore,
-                      reportRuntimeRevision
-                  });
+            const {probed, result: probeResult} = await runDirectBridgeProbe({
+                serviceKey,
+                clientName     : 'neo-orchestrator-direct-probe',
+                logPrefix      : '[DeploymentStateBridge]',
+                requireNonEmpty: true,
+                probeFn        : probe,
+                probeOptions   : {reportServedPlane: isMemoryCore, reportRuntimeRevision},
+                writeLog       : (level, message) => this.writeLog?.(level, message)
+            });
+
+            if (!probed) {
+                return null;
+            }
 
             return {
                 ok     : true,

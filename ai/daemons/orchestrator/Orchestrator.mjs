@@ -1,6 +1,5 @@
 // Class bootstrap belongs to `daemon.mjs`; this consumed class relies on global Neo.
 import fs              from 'fs-extra';
-import net             from 'net';
 import path            from 'path';
 import ClassSystemUtil from 'neo.mjs/src/util/ClassSystem.mjs';
 import AiConfig        from '../../config.mjs';
@@ -8,51 +7,51 @@ import OrchestratorBase, {
     pruneOldDailyLogs,
     rotateLogFileIfNewDay
 } from './OrchestratorBase.mjs';
-import HealthService, {
-    createEmbeddingProbeTimeoutError
-}                      from '../../services/memory-core/HealthService.mjs';
-import SQLite          from '../../graph/storage/SQLite.mjs';
+import HealthService from '../../services/memory-core/HealthService.mjs';
+import SQLite        from '../../graph/storage/SQLite.mjs';
 import {
     describeMemoryWindowReachability,
     describeSaturationThresholdDomain
 }                                                                                from './services/memoryPressureDisposition.mjs';
-import TenantRepoSyncService                                                      from './services/TenantRepoSyncService.mjs';
-import {getDueTask as summaryGetDueTaskImport}                                    from './scheduling/summary.mjs';
-import {getDueTask as backupGetDueTaskImport}                                     from './scheduling/backup.mjs';
-import {getDueTask as graphLogCompactionGetDueTaskImport}                         from './scheduling/graphLogCompaction.mjs';
-import {getDueTask as goldenPathGetDueTaskImport}                                 from './scheduling/goldenPath.mjs';
-import {getDueTask as dreamGetDueTaskImport}                                      from './scheduling/dream.mjs';
-import {getDueTask as embedDrainLivenessWatchdogGetDueTaskImport}                 from './scheduling/embedDrainLivenessWatchdog.mjs';
-import {getDueTask as datedItemsOverdueGetDueTaskImport}                          from './scheduling/datedItemsOverdue.mjs';
-import {runSessionRotation}                                                       from './scheduling/sessionRotation.mjs';
-import kbConfig                                                                   from '../../mcp/server/knowledge-base/config.mjs';
-import memoryCoreConfig                                                           from '../../mcp/server/memory-core/config.mjs';
-import {resolveVectorGenerationElectionDir}                                       from '../../services/shared/vector/generationElectionStore.mjs';
-import MailboxService                                                             from '../../services/memory-core/MailboxService.mjs';
-import WakeSubscriptionService                                                    from '../../services/memory-core/WakeSubscriptionService.mjs';
-import WebhookDeliveryService                                                     from '../../services/memory-core/WebhookDeliveryService.mjs';
-import {readWakeRecord}                                                           from '../../services/memory-core/wakeDeliveryReader.mjs';
-import OperatorPresenceService                                                    from '../../services/memory-core/OperatorPresenceService.mjs';
-import RequestContextService                                                      from '../../mcp/server/shared/services/RequestContextService.mjs';
-import {normalizeAgentIdentityNodeId}                                             from '../../graph/normalizeAgentIdentityNodeId.mjs';
-import DeploymentRuntimeAccessService                                             from './services/DeploymentRuntimeAccessService.mjs';
-import DeploymentStateBridgeService                                               from './services/DeploymentStateBridgeService.mjs';
-import RecoveryActuatorService                                                    from './services/RecoveryActuatorService.mjs';
-import ContainerHealthControllerService                                           from './services/ContainerHealthControllerService.mjs';
-import ContainerHealthDiagnosisService                                            from './services/ContainerHealthDiagnosisService.mjs';
-import DiskPressureDefectService, {reconcileSnapshotDefects}                      from './services/DiskPressureDefectService.mjs';
-import {buildBootIdentitySource}                                                  from './services/buildBootIdentitySource.mjs';
-import {recordBootIdentityFact}                                                   from './services/recordBootIdentityFact.mjs';
-import DataIntegrityDiagnosisService                                              from './services/DataIntegrityDiagnosisService.mjs';
-import DataRecoveryActuatorService                                                from './services/DataRecoveryActuatorService.mjs';
-import {auditChromaVectorCoverage}                                                from '../../scripts/maintenance/checkChromaIntegrity.mjs';
-import {createReEmbedMissingHeal, createReEmbedMissingHealOperation}              from '../../services/memory-core/helpers/reEmbedMissingHeal.mjs';
-import {appendHealEvent, healEventsToRecentRuns, queryHealLedger, readHealLedger} from '../../services/memory-core/helpers/healEventLedgerStore.mjs';
-import {validateHealLedgerRetention, HEAL_LEDGER_DIR_NAME}                        from '../../services/memory-core/helpers/healEventLedgerStore.mjs';
-import {detectChronicUnsafeInput}                                                 from '../../services/memory-core/helpers/healActionDispatch.mjs';
-import {quarantineCollection, storeFenceTargets, unquarantineCollection}          from '../../services/memory-core/helpers/quarantineStore.mjs';
-import {createFreezeHealOperation, createStoreFenceOperations, runFreezeReprobe}  from '../../services/memory-core/helpers/freezeReprobeRunner.mjs';
-import {createThrottleShedHealOperation}                                          from '../../services/memory-core/helpers/throttleShedHeal.mjs';
+import TenantRepoSyncService                                                     from './services/TenantRepoSyncService.mjs';
+import {getDueTask as summaryGetDueTaskImport}                                   from './scheduling/summary.mjs';
+import {getDueTask as backupGetDueTaskImport}                                    from './scheduling/backup.mjs';
+import {getDueTask as graphLogCompactionGetDueTaskImport}                        from './scheduling/graphLogCompaction.mjs';
+import {getDueTask as goldenPathGetDueTaskImport}                                from './scheduling/goldenPath.mjs';
+import {getDueTask as dreamGetDueTaskImport}                                     from './scheduling/dream.mjs';
+import {getDueTask as embedDrainLivenessWatchdogGetDueTaskImport}                from './scheduling/embedDrainLivenessWatchdog.mjs';
+import {getDueTask as datedItemsOverdueGetDueTaskImport}                         from './scheduling/datedItemsOverdue.mjs';
+import {runSessionRotation}                                                      from './scheduling/sessionRotation.mjs';
+import kbConfig                                                                  from '../../mcp/server/knowledge-base/config.mjs';
+import memoryCoreConfig                                                          from '../../mcp/server/memory-core/config.mjs';
+import {resolveVectorGenerationElectionDir}                                      from '../../services/shared/vector/generationElectionStore.mjs';
+import MailboxService                                                            from '../../services/memory-core/MailboxService.mjs';
+import WakeSubscriptionService                                                   from '../../services/memory-core/WakeSubscriptionService.mjs';
+import WebhookDeliveryService                                                    from '../../services/memory-core/WebhookDeliveryService.mjs';
+import {readWakeRecord}                                                          from '../../services/memory-core/wakeDeliveryReader.mjs';
+import OperatorPresenceService                                                   from '../../services/memory-core/OperatorPresenceService.mjs';
+import RequestContextService                                                     from '../../mcp/server/shared/services/RequestContextService.mjs';
+import {normalizeAgentIdentityNodeId}                                            from '../../graph/normalizeAgentIdentityNodeId.mjs';
+import DeploymentRuntimeAccessService                                            from './services/DeploymentRuntimeAccessService.mjs';
+import DeploymentStateBridgeService                                              from './services/DeploymentStateBridgeService.mjs';
+import RecoveryActuatorService                                                   from './services/RecoveryActuatorService.mjs';
+import ContainerHealthControllerService                                          from './services/ContainerHealthControllerService.mjs';
+import ContainerHealthDiagnosisService                                           from './services/ContainerHealthDiagnosisService.mjs';
+import DiskPressureDefectService, {reconcileSnapshotDefects}                     from './services/DiskPressureDefectService.mjs';
+import {buildBootIdentitySource}                                                 from './services/buildBootIdentitySource.mjs';
+import {recordBootIdentityFact}                                                  from './services/recordBootIdentityFact.mjs';
+import DataIntegrityDiagnosisService                                             from './services/DataIntegrityDiagnosisService.mjs';
+import DataRecoveryActuatorService                                               from './services/DataRecoveryActuatorService.mjs';
+import {auditChromaVectorCoverage}                                               from '../../scripts/maintenance/checkChromaIntegrity.mjs';
+import {createReEmbedMissingHeal, createReEmbedMissingHealOperation}             from '../../services/memory-core/helpers/reEmbedMissingHeal.mjs';
+import {detectChronicUnsafeInput}                                                from '../../services/memory-core/helpers/healActionDispatch.mjs';
+import {quarantineCollection, storeFenceTargets, unquarantineCollection}         from '../../services/memory-core/helpers/quarantineStore.mjs';
+import {createFreezeHealOperation, createStoreFenceOperations, runFreezeReprobe} from '../../services/memory-core/helpers/freezeReprobeRunner.mjs';
+import {createThrottleShedHealOperation}                                         from '../../services/memory-core/helpers/throttleShedHeal.mjs';
+import {
+    appendHealEvent, HEAL_LEDGER_DIR_NAME, healEventsToRecentRuns,
+    queryHealLedger, readHealLedger, validateHealLedgerRetention
+} from '../../services/memory-core/helpers/healEventLedgerStore.mjs';
 import {
     createDefragHealOperation,
     measureChromaDiskHeadroom,
@@ -97,6 +96,9 @@ import {
 } from '../../services/shared/providerActivityLedger.mjs';
 import {inspectProviderActivityStatus} from '../../services/shared/providerActivityStatusStore.mjs';
 import {withHeavyMaintenanceLease}     from './services/heavyMaintenanceLeasePrimitives.mjs';
+import {runDirectBridgeProbe}          from './services/deploymentDirectProbe.mjs';
+import {probeTcpPort}                  from './taskDefinitions.mjs';
+import {buildEmbeddingProbeBlock}      from '../../services/shared/embeddingProbe.mjs';
 
 import {resolveCloudOnlyDefault} from './services/deploymentDurabilityPosture.mjs';
 
@@ -259,74 +261,63 @@ export class Orchestrator extends OrchestratorBase {
     /** @summary The session-rotation lane's logged wait reason per receipt, kept across passes. */
     rotationWaitsLogged           = new Map()
 
-    deploymentRuntimeAccessWriteLog  = (level, msg) => this.writeLog(level, msg)
-    deploymentStateBridgeWriteLog    = (level, msg) => this.writeLog(level, msg)
-    containerHealthControllerWriteLog = (level, msg) => this.writeLog(level, msg)
+    serviceWriteLog = (level, msg) => this.writeLog?.(level, msg)
 
     /**
-     * @summary Broadcasts a high-priority swarm/operator stall alarm over A2A and nudges the harness owner.
+     * @summary Formats and broadcasts a high-priority watchdog stall alarm over A2A and nudges the harness owner.
      *
      * Each transport leg is independently guarded so a failure in one never suppresses the other.
-     * `wakeSuppressed: false` is REQUIRED on the `AGENT:*` broadcast: fan-out is quiet by default, so
-     * omitting it would leave a pipeline-wide stall alarm mute until natural seat intake.
+     * `wakeSuppressed: false` is REQUIRED on the `AGENT:*` broadcast so stall alarms wake seats immediately.
      *
      * @param {Object} options
      * @param {String} options.label Watchdog label used in failure logs.
      * @param {String} options.subject Alarm subject line.
-     * @param {String} options.body Durable alarm body.
+     * @param {String} options.summary Opening paragraph describing the stalled pipeline.
+     * @param {String[]} options.details Watchdog-specific metric bullets (without leading `- `).
+     * @param {Number} options.thresholdMs Stall threshold that tripped.
+     * @param {Number|null} options.stalledSince Epoch ms the stall was first observed.
+     * @param {String} options.guidance Closing diagnostic guidance paragraph.
      * @returns {Promise<void>}
      */
-    async dispatchStallAlarm({label, subject, body}) {
-        const sender = process.env.NEO_AGENT_IDENTITY
-            ? normalizeAgentIdentityNodeId(process.env.NEO_AGENT_IDENTITY)
-            : '@system';
+    async dispatchWatchdogStallAlarm({label, subject, summary, details, thresholdMs, stalledSince, guidance}) {
+        const stalledSinceIso = Number.isFinite(stalledSince) ? new Date(stalledSince).toISOString() : 'unknown',
+              bullets         = [...details, `stall threshold: ${thresholdMs}ms`, `stalled since: ${stalledSinceIso}`],
+              body            = `${summary}\n\n${bullets.map(line => `- ${line}`).join('\n')}\n\n${guidance}`,
+              sender          = process.env.NEO_AGENT_IDENTITY
+                  ? normalizeAgentIdentityNodeId(process.env.NEO_AGENT_IDENTITY) : '@system',
+              targetIdentity  = this.swarmHeartbeatIdentity,
+              runGuarded      = (leg, fn) => Promise.resolve().then(fn).catch(e =>
+                  this.writeLog('ERROR', `[Orchestrator] ${label} stall-alarm ${leg} failed: ${e.message}`));
 
-        try {
-            await RequestContextService.run({agentIdentityNodeId: sender}, () =>
-                MailboxService.addMessage({to: 'AGENT:*', subject, body, priority: 'high', wakeSuppressed: false})
-            );
-        } catch (e) {
-            this.writeLog('ERROR', `[Orchestrator] ${label} stall-alarm A2A broadcast failed: ${e.message}`);
-        }
+        await runGuarded('A2A broadcast', () => RequestContextService.run({agentIdentityNodeId: sender}, () =>
+            MailboxService.addMessage({to: 'AGENT:*', subject, body, priority: 'high', wakeSuppressed: false})));
 
-        const targetIdentity = this.swarmHeartbeatIdentity;
         if (targetIdentity) {
-            try {
-                await WakeSubscriptionService.emitHeartbeatPulse({targetIdentity: normalizeAgentIdentityNodeId(targetIdentity)});
-            } catch (e) {
-                this.writeLog('ERROR', `[Orchestrator] ${label} stall-alarm wake pulse failed: ${e.message}`);
-            }
+            await runGuarded('wake pulse', () =>
+                WakeSubscriptionService.emitHeartbeatPulse({targetIdentity: normalizeAgentIdentityNodeId(targetIdentity)}));
         }
     }
 
     /**
      * @summary One-shot active alarm dispatcher for the embed-drain liveness watchdog.
-     *
-     * The watchdog's PASSIVE leg is its `recordTaskOutcome` health record (every check); this is the
-     * ACTIVE leg, fired once on stall-onset by the scheduling pipeline. Bound arrow field so it can be
-     * passed as `services.embedDrainLivenessAlarmDispatcher`.
-     *
-     * @param {Object} payload
+     * @param {Object} [payload={}]
      * @param {Number} payload.ageMs Age of the oldest un-embedded WAL record.
      * @param {Number} payload.pendingCount Pending (un-embedded) record count.
      * @param {Number} payload.thresholdMs Stall threshold that tripped.
      * @param {Number|null} payload.stalledSince Epoch ms the stall was first observed.
      * @returns {Promise<void>}
      */
-    embedDrainLivenessAlarmDispatcher = async ({ageMs, pendingCount, thresholdMs, stalledSince} = {}) => {
-        const stalledSinceIso = Number.isFinite(stalledSince) ? new Date(stalledSince).toISOString() : 'unknown';
-        const ageHours        = (ageMs / (60 * 60 * 1000)).toFixed(1);
-        const subject         = `[embed-drain-stall] oldest un-embedded WAL record is ${ageHours}h old`;
-        const body            =
-            `The embed-drain liveness watchdog detected a STALLED embed pipeline.\n\n` +
-            `- oldest un-embedded WAL record age: ${ageMs}ms (~${ageHours}h)\n` +
-            `- pending (un-embedded) record count: ${pendingCount}\n` +
-            `- stall threshold: ${thresholdMs}ms\n` +
-            `- stalled since: ${stalledSinceIso}\n\n` +
-            `The embed drain has stopped reconciling the WAL (process-alive != draining). Semantic recall ` +
-            `degrades while the backlog grows. Investigate the embed daemon / drain lock on the drainer clone.`;
-
-        await this.dispatchStallAlarm({label: 'embed-drain', subject, body});
+    embedDrainLivenessAlarmDispatcher = ({ageMs, pendingCount, thresholdMs, stalledSince} = {}) => {
+        const ageHours = (ageMs / 3_600_000).toFixed(1);
+        return this.dispatchWatchdogStallAlarm({
+            label   : 'embed-drain',
+            subject : `[embed-drain-stall] oldest un-embedded WAL record is ${ageHours}h old`,
+            summary : 'The embed-drain liveness watchdog detected a STALLED embed pipeline.',
+            details : [`oldest un-embedded WAL record age: ${ageMs}ms (~${ageHours}h)`, `pending (un-embedded) record count: ${pendingCount}`],
+            guidance: 'The embed drain has stopped reconciling the WAL (process-alive != draining). Semantic recall degrades while the backlog grows. Investigate the embed daemon / drain lock on the drainer clone.',
+            thresholdMs,
+            stalledSince
+        });
     }
 
     /**
@@ -353,11 +344,7 @@ export class Orchestrator extends OrchestratorBase {
 
     /**
      * @summary One-shot active alarm dispatcher for the REM consolidation-liveness watchdog.
-     *
-     * Mirrors {@link #embedDrainLivenessAlarmDispatcher}: dispatches a durable swarm/operator A2A alarm
-     * carrying the consolidation-stall payload, then best-effort nudges the harness owner.
-     *
-     * @param {Object} payload
+     * @param {Object} [payload={}]
      * @param {Boolean} payload.hasCycle Whether a successful REM cycle has ever been observed.
      * @param {String|null} payload.lastCompletedAt ISO timestamp of the last successful REM cycle.
      * @param {Number} payload.stalenessMs Age since the last successful REM cycle.
@@ -366,23 +353,19 @@ export class Orchestrator extends OrchestratorBase {
      * @param {Number|null} payload.stalledSince Epoch ms the stall was first observed.
      * @returns {Promise<void>}
      */
-    remConsolidationLivenessAlarmDispatcher = async ({hasCycle, lastCompletedAt, stalenessMs, undigestedCount, thresholdMs, stalledSince} = {}) => {
-        const stalledSinceIso = Number.isFinite(stalledSince) ? new Date(stalledSince).toISOString() : 'unknown';
-        const staleHours      = (Number(stalenessMs || 0) / (60 * 60 * 1000)).toFixed(1);
-        const subject         = hasCycle
-            ? `[rem-consolidation-stall] last REM cycle is ${staleHours}h stale`
-            : `[rem-consolidation-stall] no REM cycle recorded with ${undigestedCount} undigested sessions`;
-        const body            =
-            `The REM consolidation-liveness watchdog detected a STALLED graph-digestion pipeline.\n\n` +
-            `- last successful REM cycle: ${lastCompletedAt || 'none recorded'}\n` +
-            `- age since last successful cycle: ${stalenessMs}ms (~${staleHours}h)\n` +
-            `- undigested session count: ${undigestedCount}\n` +
-            `- stall threshold: ${thresholdMs}ms\n` +
-            `- stalled since: ${stalledSinceIso}\n\n` +
-            `Golden Path can keep producing a fresh forecast while the graph stops absorbing sessions. ` +
-            `Investigate the dream / REM consolidation lane on the host that owns local graph digestion.`;
-
-        await this.dispatchStallAlarm({label: 'REM consolidation', subject, body});
+    remConsolidationLivenessAlarmDispatcher = ({hasCycle, lastCompletedAt, stalenessMs, undigestedCount, thresholdMs, stalledSince} = {}) => {
+        const staleHours = (Number(stalenessMs || 0) / 3_600_000).toFixed(1);
+        return this.dispatchWatchdogStallAlarm({
+            label   : 'REM consolidation',
+            summary : 'The REM consolidation-liveness watchdog detected a STALLED graph-digestion pipeline.',
+            details : [`last successful REM cycle: ${lastCompletedAt || 'none recorded'}`, `age since last successful cycle: ${stalenessMs}ms (~${staleHours}h)`, `undigested session count: ${undigestedCount}`],
+            guidance: 'Golden Path can keep producing a fresh forecast while the graph stops absorbing sessions. Investigate the dream / REM consolidation lane on the host that owns local graph digestion.',
+            subject : hasCycle
+                ? `[rem-consolidation-stall] last REM cycle is ${staleHours}h stale`
+                : `[rem-consolidation-stall] no REM cycle recorded with ${undigestedCount} undigested sessions`,
+            thresholdMs,
+            stalledSince
+        });
     }
 
     /**
@@ -441,7 +424,7 @@ export class Orchestrator extends OrchestratorBase {
     beforeSetDeploymentRuntimeAccessService(value) {
         return ClassSystemUtil.beforeSetInstance(value, DeploymentRuntimeAccessService, {
             runtimeAccessConfig: AiConfig.orchestrator.deploymentRuntimeAccess,
-            writeLog           : this.deploymentRuntimeAccessWriteLog
+            writeLog           : this.serviceWriteLog
         });
     }
 
@@ -623,7 +606,7 @@ export class Orchestrator extends OrchestratorBase {
             },
             healLedgerDir      : this.getHealLedgerDir(),
             healLedgerRetention: this.getHealLedgerRetention(),
-            writeLog           : this.containerHealthControllerWriteLog
+            writeLog           : this.serviceWriteLog
         });
     }
 
@@ -671,7 +654,7 @@ export class Orchestrator extends OrchestratorBase {
             providerActivityWindowMs   : memoryCoreConfig.toolTelemetry.aggregateWindowMs,
             providerActivityLimit      : memoryCoreConfig.toolTelemetry.aggregateLimit,
             healLedgerDir              : this.getHealLedgerDir(),
-            writeLog                   : this.deploymentStateBridgeWriteLog
+            writeLog                   : this.serviceWriteLog
         });
     }
 
@@ -715,7 +698,7 @@ export class Orchestrator extends OrchestratorBase {
             // the path previously only read. Degradation in this method is explicit by contract —
             // an escaped throw would propagate through `isOllamaResidualRestartStillAdmitted` as an
             // unstructured error instead of an unavailable state that can never mean idle.
-            this.deploymentStateBridgeWriteLog?.('ERROR', `provider-activity projection read failed: ${error?.message || error}`);
+            this.serviceWriteLog('ERROR', `provider-activity projection read failed: ${error?.message || error}`);
             return unavailable('provider-activity-read-failed');
         }
 
@@ -963,34 +946,14 @@ export class Orchestrator extends OrchestratorBase {
                         acquisition => task({lease: acquisition.lease}),
                         {owner: 'defrag-heal', reason: 'kb-store-bloat-defrag', kbWriteExclusive: true}
                     ),
-                    probeKbWriteGate: async () => {
-                        const bridgeConfig = AiConfig.orchestrator.deploymentStateBridge;
-                        const url          = bridgeConfig.directProbeUrls.find(candidate => URL.parse(candidate)?.hostname === 'kb-server');
-
-                        if (!url) return null;
-
-                        let bearerToken = null;
-                        if (bridgeConfig.bearerTokenFile) {
-                            try {
-                                bearerToken = (await fs.readFile(bridgeConfig.bearerTokenFile, 'utf8')).trim() || null;
-                            } catch (error) {
-                                this.writeLog?.('WARN', `[Orchestrator] bearer-token file '${bridgeConfig.bearerTokenFile}' unusable for kb-server drain probe: ${error.message}`);
-                            }
-                        }
-
-                        const {runHealthcheck} = await import('../../scripts/diagnostics/mcpHealthcheck.mjs');
-                        const probeResult      = await runHealthcheck({
-                            url,
-                            clientName     : 'neo-defrag-heal-drain-probe',
-                            identity       : 'neo-defrag-heal-drain-probe',
-                            expectedStatus : bridgeConfig.directProbeExpectedStatus,
-                            timeoutMs      : bridgeConfig.directProbeTimeoutMs,
-                            bearerToken,
-                            reportWriteGate: true
-                        });
-
-                        return probeResult.writeGate ?? null;
-                    },
+                    probeKbWriteGate: async () => (await runDirectBridgeProbe({
+                        serviceKey  : 'kb-server',
+                        clientName  : 'neo-defrag-heal-drain-probe',
+                        logPrefix   : '[Orchestrator]',
+                        targetLabel : 'kb-server drain probe',
+                        probeOptions: {reportWriteGate: true},
+                        writeLog    : this.serviceWriteLog
+                    })).result?.writeGate ?? null,
                     writeBackupBundle: async () => {
                         await KB_LifecycleService.ready();
                         const {runBackup} = await import('../../scripts/maintenance/backup.mjs');
@@ -1094,39 +1057,17 @@ export class Orchestrator extends OrchestratorBase {
      * @returns {Promise<{embedderHealthy: Boolean, dimensionConsistent: Boolean}>}
      */
     async probeFrozenCollectionHealth(collectionName, options = {}) {
-        const
-            embedTexts     = options.embedTexts || ((texts, provider, embedOptions) => TextEmbeddingService.embedTexts(texts, provider, embedOptions)),
-            operationLabel = 'Orchestrator freeze re-probe',
-            timeoutMs      = options.timeoutMs ?? AiConfig.orchestrator.recoveryActuator.freezeReprobeTimeoutMs;
+        const embedTexts = options.embedTexts || ((texts, provider, embedOptions) => TextEmbeddingService.embedTexts(texts, provider, embedOptions)),
+              probe      = await buildEmbeddingProbeBlock({
+                  cfg           : AiConfig,
+                  embedText     : async (text, provider, {signal, operationLabel}) => (await embedTexts([text], provider, {signal, operationLabel}))?.[0],
+                  input         : '__freeze-reprobe-health-canary__',
+                  operationLabel: 'Orchestrator freeze re-probe',
+                  timeoutMs     : options.timeoutMs ?? AiConfig.orchestrator.recoveryActuator.freezeReprobeTimeoutMs
+              }),
+              ok         = probe.status === 'healthy';
 
-        let timeoutId;
-
-        try {
-            const controller    = new AbortController(),
-                  timeoutError  = createEmbeddingProbeTimeoutError(operationLabel, timeoutMs),
-                  deadline      = new Promise((_, reject) => {
-                      timeoutId = setTimeout(() => {
-                          reject(timeoutError);
-                          controller.abort(timeoutError);
-                      }, timeoutMs);
-                  });
-
-            const [vector] = await Promise.race([
-                      embedTexts(
-                          ['__freeze-reprobe-health-canary__'],
-                          AiConfig.embeddingProvider,
-                          {signal: controller.signal, operationLabel}
-                      ),
-                      deadline
-                  ]),
-                  ok       = Array.isArray(vector) && vector.length === AiConfig.vectorDimension;
-
-            return {embedderHealthy: ok, dimensionConsistent: ok};
-        } catch (error) {
-            return {embedderHealthy: false, dimensionConsistent: false}; // inconclusive → stay frozen (fail closed)
-        } finally {
-            clearTimeout(timeoutId);
-        }
+        return {embedderHealthy: ok, dimensionConsistent: ok};
     }
 
     /**
@@ -1649,14 +1590,7 @@ export class Orchestrator extends OrchestratorBase {
 
     /** @summary Resolves true when Chroma's TCP port accepts a connection. */
     probeChromaReady({timeoutMs = 2000} = {}) {
-        return new Promise(resolve => {
-            const socket = net.connect({host: 'localhost', port: AiConfig.engines.chroma.port});
-            const finish = result => { socket.destroy(); resolve(result); };
-            socket.setTimeout(timeoutMs);
-            socket.once('connect', () => finish(true));
-            socket.once('timeout', () => finish(false));
-            socket.once('error',   () => finish(false));
-        });
+        return probeTcpPort({host: 'localhost', port: AiConfig.engines.chroma.port, timeoutMs});
     }
 
     /**
