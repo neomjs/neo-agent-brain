@@ -79,6 +79,65 @@ import {
 export {SOURCE_EVENTS_HANDLED_REASON, WAKE_SETTLE_EVENT_TYPE};
 
 const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
+const CLEAR_HOLD             = Object.freeze({holdStartedAt: null, lastTranscriptGrowthAt: null});
+
+/**
+ * @summary Returns whether a value is a non-empty string.
+ * @param {*} value
+ * @returns {Boolean}
+ */
+const isNonEmptyString = value => typeof value === 'string' && value.length > 0;
+
+/**
+ * @summary Returns whether a value is a strictly positive safe integer.
+ * @param {*} value
+ * @returns {Boolean}
+ */
+const isPositiveInt = value => Number.isInteger(value) && value > 0;
+
+/**
+ * @summary Returns whether a receiver route targets the native `primary-session` adapter.
+ * @param {Object|null|undefined} route
+ * @returns {Boolean}
+ */
+const isPrimarySessionRoute = route => route?.harnessTargetMetadata?.adapter === 'primary-session';
+
+/**
+ * @summary Derives a seat's private `primary-sessions/<seat>.json` state file path.
+ * @param {String} stateDir
+ * @param {String} seat Mailbox identity (`@<name>`).
+ * @returns {String}
+ */
+const primarySessionStatePath = (stateDir, seat) => path.join(stateDir, 'primary-sessions', `${seat.slice(1)}.json`);
+
+/**
+ * @summary Projects the signing-key-free public subset of a manifest route for durable records.
+ * @param {Object} route
+ * @returns {{agentIdentity:String,harnessTargetMetadata:Object,adapterConfig:Object}}
+ */
+const toPublicRoute = ({agentIdentity, harnessTargetMetadata, adapterConfig}) => ({agentIdentity, harnessTargetMetadata, adapterConfig});
+
+/**
+ * @summary Resolves a seat's wake-listener holder state file path when `listenerStateDir` is configured.
+ * @param {String|null} listenerStateDir
+ * @param {String} identity
+ * @returns {String|null}
+ */
+const seatListenerPath = (listenerStateDir, identity) => listenerStateDir && typeof identity === 'string'
+    ? path.join(listenerStateDir, `${identity.replace(/^@/, '')}.json`)
+    : null;
+
+/**
+ * @summary Starts an unref'd interval timer so background housekeeping never pins process exit.
+ * @param {Function} fn
+ * @param {Number} ms
+ * @returns {NodeJS.Timeout}
+ */
+function startUnrefInterval(fn, ms) {
+    const timer = setInterval(fn, ms);
+    timer.unref?.();
+    return timer;
+}
 
 /**
  * @summary Collects receiver record keys currently bound in a seat's ordinary or urgent primary-session slots.
@@ -99,17 +158,9 @@ async function readProtectedPrimaryRecordKeys(statePath) {
 
     for (const slot of [sessionState?.inflight, sessionState?.urgentInflight]) {
         if (!slot || typeof slot !== 'object') continue;
-
-        if (typeof slot.recordKey === 'string' && slot.recordKey.length > 0) {
-            protectedKeys.add(slot.recordKey)
-        }
-
-        if (Array.isArray(slot.members)) {
-            for (const member of slot.members) {
-                if (typeof member?.recordKey === 'string' && member.recordKey.length > 0) {
-                    protectedKeys.add(member.recordKey)
-                }
-            }
+        if (isNonEmptyString(slot.recordKey)) protectedKeys.add(slot.recordKey);
+        for (const member of Array.isArray(slot.members) ? slot.members : []) {
+            if (isNonEmptyString(member?.recordKey)) protectedKeys.add(member.recordKey);
         }
     }
 
@@ -247,117 +298,71 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs, log
         throw new Error('Wake receiver manifest requires schemaVersion=1 and a routes object');
     }
 
+    const assertRoute = (subscriptionId, guards) => {
+        for (const [invalid, detail] of guards) {
+            if (invalid) throw new Error(`Wake receiver route '${subscriptionId}' ${detail}`);
+        }
+    };
+
     for (const [subscriptionId, route] of Object.entries(manifest.routes)) {
-        if (!subscriptionId.startsWith('WAKE_SUB:')) {
-            throw new Error(`Wake receiver route '${subscriptionId}' requires a WAKE_SUB subscription id`);
-        }
-        if (typeof route?.signingKey !== 'string' || route.signingKey.length < 32) {
-            throw new Error(`Wake receiver route '${subscriptionId}' requires a signingKey`);
-        }
-        if (typeof route?.agentIdentity !== 'string' || route.agentIdentity.length === 0) {
-            throw new Error(`Wake receiver route '${subscriptionId}' requires an agentIdentity`);
-        }
-        if (!route.harnessTargetMetadata || typeof route.harnessTargetMetadata !== 'object') {
-            throw new Error(`Wake receiver route '${subscriptionId}' requires harnessTargetMetadata`);
-        }
+        const skipRoute = (label, reason) => {
+            delete manifest.routes[subscriptionId];
+            logger?.warn?.(`[Wake Receiver] ${label} '${subscriptionId}' (${route.agentIdentity}): ${reason}`);
+        };
+
+        assertRoute(subscriptionId, [
+            [!subscriptionId.startsWith('WAKE_SUB:'), 'requires a WAKE_SUB subscription id'],
+            [typeof route?.signingKey !== 'string' || route.signingKey.length < 32, 'requires a signingKey'],
+            [!isNonEmptyString(route?.agentIdentity), 'requires an agentIdentity'],
+            [!route?.harnessTargetMetadata || typeof route.harnessTargetMetadata !== 'object', 'requires harnessTargetMetadata']
+        ]);
+
         const metadata = route.harnessTargetMetadata;
         const adapter  = metadata.adapter;
 
-        if (typeof adapter !== 'string' || adapter.length === 0) {
-            delete manifest.routes[subscriptionId];
-            logger?.warn?.(`[Wake Receiver] skipping route '${subscriptionId}' (${route.agentIdentity}): harnessTargetMetadata.adapter is missing`);
+        if (!isNonEmptyString(adapter)) {
+            skipRoute('skipping route', 'harnessTargetMetadata.adapter is missing');
             continue;
         }
-        if (!PRODUCTION_ADAPTERS.has(adapter)) {
-            throw new Error(`Wake receiver route '${subscriptionId}' has unsupported production adapter '${adapter}'`);
-        }
-        if (route.admits !== undefined && ![WAKE_DIGEST_EVENT_TYPE, SESSION_ROTATE_EVENT_TYPE].includes(route.admits)) {
-            throw new Error(`Wake receiver route '${subscriptionId}' admits unsupported envelope type '${route.admits}'`);
-        }
-        if (adapter === 'osascript') {
-            const admits = routeAdmits(route);
-            if (admits !== SESSION_ROTATE_EVENT_TYPE && metadata.appName !== 'OpenCode') {
-                delete manifest.routes[subscriptionId];
-                logger?.warn?.(
-                    `[Wake Receiver] skipping retired route '${subscriptionId}' (${route.agentIdentity}): ` +
-                    `cannot use osascript for ${admits} on app '${metadata.appName}'`
-                );
-                continue;
-            }
-            if (admits === SESSION_ROTATE_EVENT_TYPE && metadata.appName !== 'Claude') {
-                throw new Error(
-                    `Wake receiver route '${subscriptionId}' cannot use osascript for ${admits} on app '${metadata.appName}'`
-                );
-            }
-        }
-        if (
-            !Number.isFinite(route.adapterConfig?.attemptTimeoutMs) ||
-            route.adapterConfig.attemptTimeoutMs <= 0 ||
-            route.adapterConfig.attemptTimeoutMs > 300_000
-        ) {
-            throw new Error(`Wake receiver route '${subscriptionId}' requires positive adapterConfig.attemptTimeoutMs`);
-        }
-        if (route.adapterConfig?.contextGate !== undefined) {
-            const gate = route.adapterConfig.contextGate;
 
-            if (
-                !Number.isInteger(gate?.maxContextTokens)  || gate.maxContextTokens <= 0 ||
-                !Number.isInteger(gate?.warnContextTokens) || gate.warnContextTokens <= 0 ||
-                gate.warnContextTokens > gate.maxContextTokens
-            ) {
-                throw new Error(
-                    `Wake receiver route '${subscriptionId}' has an invalid adapterConfig.contextGate ` +
-                    `(requires positive integers with warnContextTokens <= maxContextTokens)`
-                );
-            }
-            if (gate.activeWithinMs !== undefined && (!Number.isInteger(gate.activeWithinMs) || gate.activeWithinMs <= 0)) {
-                throw new Error(
-                    `Wake receiver route '${subscriptionId}' has an invalid adapterConfig.contextGate.activeWithinMs ` +
-                    `(requires a positive integer when present)`
-                );
-            }
-        }
-        if (adapter === 'codex-app-server' && (
-            metadata.appName !== 'Codex' ||
-            typeof route.adapterConfig.codexBinary !== 'string' ||
-            route.adapterConfig.codexBinary.length === 0
-        )) {
-            throw new Error(`Wake receiver route '${subscriptionId}' requires Codex app metadata and adapterConfig.codexBinary`);
-        }
-        if (adapter === 'primary-session' && !isValidPrimarySessionRoute(route, metadata)) {
-            throw new Error(`Wake receiver route '${subscriptionId}' has invalid primary-session admission`);
-        }
-        if (adapter === 'tmux' && metadata.addressType !== 'webhookUrl') {
-            const tmuxSession = metadata.addressType === 'tmuxSession'
-                ? metadata.instanceAddress
-                : metadata.tmuxSession;
-            if (typeof tmuxSession !== 'string' || tmuxSession.length === 0) {
-                throw new Error(`Wake receiver route '${subscriptionId}' requires an explicit tmux session`);
-            }
-        }
-        if (metadata.addressType === 'webhookUrl') {
-            let webhookUrl;
+        assertRoute(subscriptionId, [
+            [!PRODUCTION_ADAPTERS.has(adapter), `has unsupported production adapter '${adapter}'`],
+            [route.admits !== undefined && ![WAKE_DIGEST_EVENT_TYPE, SESSION_ROTATE_EVENT_TYPE].includes(route.admits), `admits unsupported envelope type '${route.admits}'`]
+        ]);
 
-            try {
-                webhookUrl = new URL(metadata.instanceAddress);
-            } catch {
-                throw new Error(`Wake receiver route '${subscriptionId}' requires a valid webhookUrl instanceAddress`);
-            }
-            if (!LOOPBACK_HOSTS.has(webhookUrl.hostname)) {
-                throw new Error(`Wake receiver route '${subscriptionId}' webhookUrl must stay loopback-only`);
-            }
+        const admits = routeAdmits(route);
+        if (adapter === 'osascript' && admits !== SESSION_ROTATE_EVENT_TYPE && metadata.appName !== 'OpenCode') {
+            skipRoute('skipping retired route', `cannot use osascript for ${admits} on app '${metadata.appName}'`);
+            continue;
         }
+
+        const timeoutMs = route.adapterConfig?.attemptTimeoutMs;
+        const gate      = route.adapterConfig?.contextGate;
+        const isWebhook = metadata.addressType === 'webhookUrl';
+        const tmuxName  = metadata.addressType === 'tmuxSession' ? metadata.instanceAddress : metadata.tmuxSession;
+        const webhook   = isWebhook ? URL.parse(metadata.instanceAddress) : null;
         // A rotation opens a fresh session for one seat: either on an instance-addressed Claude osascript
         // route or on a host-admitted Antigravity primary-session route validated above.
-        if (route.admits === SESSION_ROTATE_EVENT_TYPE && !(
-            adapter === 'primary-session' || (
-                adapter === 'osascript' &&
-                ['userDataDir', 'pid'].includes(metadata.addressType) &&
-                typeof metadata.instanceAddress === 'string' && metadata.instanceAddress.length > 0
-            )
-        )) {
-            throw new Error(`Wake receiver route '${subscriptionId}' admits ${SESSION_ROTATE_EVENT_TYPE} only on an instance-addressed osascript or antigravity primary-session route`);
-        }
+        const validRotateRoute = adapter === 'primary-session' ||
+            (adapter === 'osascript' && ['userDataDir', 'pid'].includes(metadata.addressType) && isNonEmptyString(metadata.instanceAddress));
+
+        assertRoute(subscriptionId, [
+            [adapter === 'osascript' && admits === SESSION_ROTATE_EVENT_TYPE && metadata.appName !== 'Claude',
+                `cannot use osascript for ${admits} on app '${metadata.appName}'`],
+            [!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 300_000, 'requires positive adapterConfig.attemptTimeoutMs'],
+            [gate !== undefined && (!isPositiveInt(gate?.maxContextTokens) || !isPositiveInt(gate?.warnContextTokens) || gate.warnContextTokens > gate.maxContextTokens),
+                'has an invalid adapterConfig.contextGate (requires positive integers with warnContextTokens <= maxContextTokens)'],
+            [gate?.activeWithinMs !== undefined && !isPositiveInt(gate.activeWithinMs),
+                'has an invalid adapterConfig.contextGate.activeWithinMs (requires a positive integer when present)'],
+            [adapter === 'codex-app-server' && (metadata.appName !== 'Codex' || !isNonEmptyString(route.adapterConfig?.codexBinary)),
+                'requires Codex app metadata and adapterConfig.codexBinary'],
+            [adapter === 'primary-session' && !isValidPrimarySessionRoute(route, metadata), 'has invalid primary-session admission'],
+            [adapter === 'tmux' && !isWebhook && !isNonEmptyString(tmuxName), 'requires an explicit tmux session'],
+            [isWebhook && !webhook, 'requires a valid webhookUrl instanceAddress'],
+            [isWebhook && webhook && !LOOPBACK_HOSTS.has(webhook.hostname), 'webhookUrl must stay loopback-only'],
+            [route.admits === SESSION_ROTATE_EVENT_TYPE && !validRotateRoute,
+                `admits ${SESSION_ROTATE_EVENT_TYPE} only on an instance-addressed osascript or antigravity primary-session route`]
+        ]);
     }
 
     return manifest;
@@ -472,10 +477,11 @@ export function createWakeReceiver({
     // The session that holds a Claude seat ({@link seatHolderKey}), read synchronously so the adapter can
     // ask again right before its fresh-session keystroke; `null` when the record is missing or unreadable.
     const readSeatHolder = identity => {
-        if (!listenerStateDir || typeof identity !== 'string') return null;
+        const filePath = seatListenerPath(listenerStateDir, identity);
+        if (!filePath) return null;
 
         try {
-            return seatHolderKey(JSON.parse(readFileSync(path.join(listenerStateDir, `${identity.replace(/^@/, '')}.json`), 'utf8')))
+            return seatHolderKey(JSON.parse(readFileSync(filePath, 'utf8')))
         } catch {
             return null
         }
@@ -499,7 +505,7 @@ export function createWakeReceiver({
 
     // Reports the first step that outlives its bound, once. A stuck step leaves nothing to catch, and
     // its owner is the supervisor: the production `onStuck` exits so the LaunchAgent restarts a fresh process.
-    const watchdog = setInterval(() => {
+    const watchdog = startUnrefInterval(() => {
         const now = Date.now();
 
         for (const {step, boundMs, subscriptionId, movedAt} of inFlight) {
@@ -512,13 +518,90 @@ export function createWakeReceiver({
         }
     }, watchdogIntervalMs);
 
-    watchdog.unref?.();
-
     // Every state call below runs under the watchdog.
     const watched = {
         accept    : options   => track('accept', state.accept(options)).then(accepted => (onAccepted?.(), accepted)),
         list      : filter    => track('drain', moved => state.list(filter, {moved})),
         transition: (...args) => track('drain', state.transition(...args))
+    };
+
+    const nowIso     = () => new Date(clock()).toISOString();
+    const trackDrain = (work, fallback = null) => track('drain', work).catch(() => fallback);
+
+    /**
+     * @summary Transitions a record into a finished outcome while clearing active hold markers.
+     * @param {String} recordKey
+     * @param {String} from
+     * @param {String} to
+     * @param {Object} [patch={}]
+     * @param {String} [finishedAt=nowIso()]
+     * @returns {Promise<Object|null>}
+     */
+    const finishRecord = (recordKey, from, to, patch = {}, finishedAt = nowIso()) =>
+        watched.transition(recordKey, from, to, {...CLEAR_HOLD, ...patch, dispatchFinishedAt: finishedAt});
+
+    /**
+     * @summary Returns a record to `pending` with a named deferral reason and cleared hold markers.
+     * @param {String} recordKey
+     * @param {String} from
+     * @param {String} deferReason
+     * @param {Object} [extra={}]
+     * @returns {Promise<Object|null>}
+     */
+    const parkPending = (recordKey, from, deferReason, extra = {}) =>
+        watched.transition(recordKey, from, 'pending', {...CLEAR_HOLD, deferReason, ...extra});
+
+    /**
+     * @summary Builds the delivery metadata patch shared by receipt projection and direct dispatch delivery.
+     * @param {Object} record
+     * @param {String} finishedAt
+     * @param {Boolean} isNative
+     * @param {Object|null} [source=null]
+     * @returns {Object}
+     */
+    const buildDeliveredPatch = (record, finishedAt, isNative, source = null) => ({
+        waitStage          : 'delivered',
+        recipientObservedAt: source?.recipientObservedAt || finishedAt,
+        ...(source?.acknowledged === false ? {acknowledged: false} : {}),
+        ...(source?.bindingState ? {bindingState: source.bindingState} : {}),
+        ...(isNative ? {hostStagedAt: record.hostStagedAt || finishedAt, namedDependency: null, blockedByWake: null} : {})
+    });
+
+    /**
+     * @summary Fails an expired rotation unless durable creation evidence proves it already opened.
+     * @param {Object} rec
+     * @param {String} fromState
+     * @param {Boolean} [logExpiry=false]
+     * @returns {Promise<Boolean>}
+     */
+    const failIfNativeRotationExpired = async (rec, fromState, logExpiry = false) => {
+        if (!isRotationExpired(rec, clock()) || await trackDrain(hasPrimaryRotationCreatedAttempt(rec, state.stateDir), false)) {
+            return false;
+        }
+
+        await watched.transition(rec.recordKey, fromState, 'failed', {outcomeReason: ROTATION_EXPIRED, dispatchFinishedAt: nowIso()});
+        if (logExpiry) {
+            logger.error?.(
+                `[Wake Receiver] rotation EXPIRED ${rec.subscriptionId}: not opened by its hold's end, or ` +
+                `${ROTATION_MAX_AGE_MS} ms after its accept without a hold`
+            );
+        }
+        return true;
+    };
+
+    /**
+     * @summary Returns the retry delay when a GUI rotation remains parked, or `null` when ready to dispatch.
+     * @param {Object} record
+     * @param {Object|undefined} lateEntry
+     * @returns {Promise<Number|null>}
+     */
+    const getParkedRotationRetryMs = async (record, lateEntry) => {
+        if (isRotationExpired(record, clock())) return null;
+        if (lateEntry?.pending && !isNewSeatSession(record.seatHolder, readSeatHolder(record.envelope.agentIdentity))) return appRetryMs;
+        if (record.attemptTimeoutCount > 0 && readSeatHolder(record.envelope.agentIdentity) !== record.seatHolder) return null;
+        if (record.deferReason === ROTATION_SCREEN_LOCKED && readScreenLocked() === true) return rotationRetryMs;
+        if (record.deferReason === ROTATION_APP_CLOSED && await trackDrain(findSeatApp(record), undefined) === null) return appRetryMs;
+        return null;
     };
 
     /**
@@ -557,10 +640,8 @@ export function createWakeReceiver({
                       }
                       const cacheKey = `${seat}:${isOrdinary ? 'normal' : 'urgent'}`;
                       if (!stagedCandidatesBySeat.has(cacheKey)) {
-                          const spoolPath = isOrdinary
-                              ? primaryWakeSpoolPath(state.stateDir, seat)
-                              : urgentPrimaryWakeSpoolPath(state.stateDir, seat);
-                          const pointer = await track('drain', readSpoolPointer(spoolPath)).catch(() => null);
+                          const spoolPath = (isOrdinary ? primaryWakeSpoolPath : urgentPrimaryWakeSpoolPath)(state.stateDir, seat);
+                          const pointer   = await trackDrain(readSpoolPointer(spoolPath));
                           stagedCandidatesBySeat.set(cacheKey, {
                               pointer,
                               candidates: new Set(Array.isArray(pointer?.candidates) ? pointer.candidates : [])
@@ -576,8 +657,8 @@ export function createWakeReceiver({
                           return false;
                       }
                       if (!sessionStateBySeat.has(seat)) {
-                          const statePath = path.join(state.stateDir, 'primary-sessions', `${seat.slice(1)}.json`);
-                          sessionStateBySeat.set(seat, await track('drain', readPrimarySessionWake({statePath})).catch(() => null));
+                          const statePath = primarySessionStatePath(state.stateDir, seat);
+                          sessionStateBySeat.set(seat, await trackDrain(readPrimarySessionWake({statePath})));
                       }
                       const sessionState  = sessionStateBySeat.get(seat),
                             activeAttempt = isOrdinary ? sessionState?.inflight : sessionState?.urgentInflight;
@@ -592,23 +673,14 @@ export function createWakeReceiver({
             // non-prefix overflow batches release their spool slot before remaining records stage.
             const remaining = [];
             for (const record of pending) {
-                const oldNative = record.route?.harnessTargetMetadata?.adapter === 'primary-session',
-                      receipt   = oldNative && await track('drain',readPrimaryWakeBatchReceipt(record,state.stateDir,batchReceipts)).catch(() => null);
+                const receipt = isPrimarySessionRoute(record.route) &&
+                    await trackDrain(readPrimaryWakeBatchReceipt(record, state.stateDir, batchReceipts));
                 if (receipt) {
-                    const finishedAt = new Date(clock()).toISOString();
-                    await watched.transition(record.recordKey,'pending','delivered',{
-                        expectedRecipient     : receipt.recipient,
-                        recipientObservedAt   : receipt.recipientObservedAt || finishedAt,
-                        waitStage             : 'delivered',
-                        hostStagedAt          : record.hostStagedAt || finishedAt,
-                        namedDependency       : null,
-                        blockedByWake         : null,
-                        holdStartedAt         : null,
-                        lastTranscriptGrowthAt: null,
-                        dispatchFinishedAt    : finishedAt,
-                        ...(receipt.acknowledged === false ? {acknowledged:false} : {}),
-                        ...(receipt.bindingState ? {bindingState:receipt.bindingState} : {})
-                    });
+                    const finishedAt = nowIso();
+                    await finishRecord(record.recordKey, 'pending', 'delivered', {
+                        expectedRecipient: receipt.recipient,
+                        ...buildDeliveredPatch(record, finishedAt, true, receipt)
+                    }, finishedAt);
                 } else {
                     remaining.push(record);
                 }
@@ -627,8 +699,8 @@ export function createWakeReceiver({
                 const current    = activeManifest.routes[record.subscriptionId],
                       oldMeta    = record.route?.harnessTargetMetadata,
                       curMeta    = current?.harnessTargetMetadata,
-                      oldNative  = oldMeta?.adapter === 'primary-session',
-                      newNative  = curMeta?.adapter === 'primary-session',
+                      oldNative  = isPrimarySessionRoute(record.route),
+                      newNative  = isPrimarySessionRoute(current),
                       isRot      = isSessionRotation(record.envelope),
                       retiredGui = isRetiredGuiWake(oldMeta, isRot) || isRetiredGuiWake(curMeta, isRot);
                 if (oldNative || newNative || retiredGui) {
@@ -636,24 +708,12 @@ export function createWakeReceiver({
                         current.agentIdentity !== record.envelope?.agentIdentity ||
                         record.envelope?.subscriptionId !== record.subscriptionId ||
                         record.envelope?.eventType !== routeAdmits(current) || !newNative) {
-                        if (isRot && isRotationExpired(record, clock()) && !await track('drain', hasPrimaryRotationCreatedAttempt(record, state.stateDir)).catch(() => false)) {
-                            await watched.transition(record.recordKey, 'pending', 'failed', {
-                                outcomeReason: ROTATION_EXPIRED, dispatchFinishedAt: new Date(clock()).toISOString()
-                            });
-                            continue;
-                        }
+                        if (isRot && await failIfNativeRotationExpired(record, 'pending')) continue;
                         if (!oldNative && retiredGui && (oldMeta?.appName === 'Claude' || curMeta?.appName === 'Claude')) {
-                            await watched.transition(record.recordKey, 'pending', 'skipped', {
-                                outcomeReason         : 'osascript-wake-retired:Claude',
-                                holdStartedAt         : null,
-                                lastTranscriptGrowthAt: null,
-                                dispatchFinishedAt    : new Date(clock()).toISOString()
-                            });
+                            await finishRecord(record.recordKey, 'pending', 'skipped', {outcomeReason: 'osascript-wake-retired:Claude'});
                             continue;
                         }
-                        await watched.transition(record.recordKey, 'pending', 'pending', {
-                            deferReason: 'primary-session-route-unavailable', holdStartedAt: null, lastTranscriptGrowthAt: null
-                        });
+                        await parkPending(record.recordKey, 'pending', 'primary-session-route-unavailable');
                         continue;
                     }
                 }
@@ -661,9 +721,7 @@ export function createWakeReceiver({
                     const seat       = current.agentIdentity,
                           isOrdinary = record.deferReason === 'earlier native wake outstanding',
                           isUrgent   = record.deferReason === 'earlier urgent native wake outstanding',
-                          blockerKey = isOrdinary
-                              ? normalBlockerBySeat.get(seat)
-                              : urgentBlockerBySeat.get(seat);
+                          blockerKey = (isOrdinary ? normalBlockerBySeat : urgentBlockerBySeat).get(seat);
 
                     if (blockerKey && record.blockedByWake === blockerKey &&
                         !((isOrdinary || isUrgent) && await shouldReevaluateContendedWaiter(seat, current, record, isOrdinary))) {
@@ -672,45 +730,22 @@ export function createWakeReceiver({
                 }
                 // A GUI rotation waiting on an unsettled timed-out attempt, a locked screen, or a closed app stays
                 // parked while that holds; a native primary-session rotation uses loopback RPC and needs none of them.
-                const osascriptRotation     = isRot && !newNative,
-                      lateEntry             = osascriptRotation ? lateRotations.get(record.recordKey) : undefined,
-                      parkedHolderUnchanged = !(record.attemptTimeoutCount > 0) || readSeatHolder(record.envelope.agentIdentity) === record.seatHolder;
-                if (osascriptRotation && lateEntry?.pending && !isRotationExpired(record, clock()) &&
-                    !isNewSeatSession(record.seatHolder, readSeatHolder(record.envelope.agentIdentity))) {
-                    scheduleRotationRetry(appRetryMs);
-                    continue;
-                }
-                if (osascriptRotation && parkedHolderUnchanged && record.deferReason === ROTATION_SCREEN_LOCKED &&
-                    !isRotationExpired(record, clock()) && readScreenLocked() === true) {
-                    scheduleRotationRetry();
-                    continue;
-                }
-                if (osascriptRotation && parkedHolderUnchanged && record.deferReason === ROTATION_APP_CLOSED &&
-                    !isRotationExpired(record, clock()) && await track('drain', findSeatApp(record)).catch(() => undefined) === null) {
-                    scheduleRotationRetry(appRetryMs);
+                const osascriptRotation = isRot && !newNative,
+                      lateEntry         = osascriptRotation ? lateRotations.get(record.recordKey) : undefined,
+                      parkedRetryMs     = osascriptRotation ? await getParkedRotationRetryMs(record, lateEntry) : null;
+                if (parkedRetryMs !== null) {
+                    scheduleRotationRetry(parkedRetryMs);
                     continue;
                 }
 
                 const dispatching = await watched.transition(record.recordKey, 'pending', 'dispatching', {
                     dispatchStartedAt: new Date().toISOString(),
-                    ...(newNative ? {route: {agentIdentity: current.agentIdentity, harnessTargetMetadata: current.harnessTargetMetadata,
-                        adapterConfig: current.adapterConfig}} : {})
+                    ...(newNative ? {route: toPublicRoute(current)} : {})
                 });
                 if (!dispatching) continue;
 
                 // Native rotations past their deadline never open unless durable creation evidence exists.
-                if (isRot && newNative && isRotationExpired(dispatching, clock()) &&
-                    !await track('drain', hasPrimaryRotationCreatedAttempt(dispatching, state.stateDir)).catch(() => false)) {
-                    await watched.transition(record.recordKey, 'dispatching', 'failed', {
-                        outcomeReason     : ROTATION_EXPIRED,
-                        dispatchFinishedAt: new Date(clock()).toISOString()
-                    });
-                    logger.error?.(
-                        `[Wake Receiver] rotation EXPIRED ${record.subscriptionId}: not opened by its hold's end, or ` +
-                        `${ROTATION_MAX_AGE_MS} ms after its accept without a hold`
-                    );
-                    continue;
-                }
+                if (isRot && newNative && await failIfNativeRotationExpired(dispatching, 'dispatching', true)) continue;
 
                 let rotationGuard, rotationHolder;
 
@@ -733,10 +768,11 @@ export function createWakeReceiver({
                         continue;
                     }
 
+                    const holderPath = seatListenerPath(listenerStateDir, identity);
                     dispatching.seatHolder = pre.seatHolder;
                     rotationGuard          = () => evaluateRotationGuard({baseline: pre.seatHolder, holder: readSeatHolder(identity), postTimeout: pre.postTimeout});
-                    rotationHolder         = listenerStateDir
-                        ? {path: path.join(listenerStateDir, `${identity.replace(/^@/, '')}.json`), sessionId: extractHolderSessionId(pre.seatHolder)}
+                    rotationHolder         = holderPath
+                        ? {path: holderPath, sessionId: extractHolderSessionId(pre.seatHolder)}
                         : null;
                 }
 
@@ -749,7 +785,7 @@ export function createWakeReceiver({
                 let   contextGateWarned = Boolean(dispatching.contextGateWarned);
 
                 if (gateConfig && contextProbe && !isSessionRotation(dispatching.envelope)) {
-                    const probe = await track('drain', contextProbe(dispatching)).catch(() => null);
+                    const probe = await trackDrain(contextProbe(dispatching));
                     const gate  = evaluateContextGate({
                         probe,
                         maxContextTokens : gateConfig.maxContextTokens,
@@ -757,6 +793,7 @@ export function createWakeReceiver({
                         activeWithinMs   : gateConfig.activeWithinMs,
                         idleOnly         : isIdleOnlyEnvelope(dispatching.envelope)
                     });
+                    const gateProbePatch = {lastGateOutcome: gate.gateOutcome, probedContextTokens: gate.contextTokens};
 
                     // The active-session skip: an idle-only wake exists to end an idle stretch, and a
                     // probe that shows the session working says there is none to end. Terminal, not
@@ -764,14 +801,10 @@ export function createWakeReceiver({
                     // already moved; the detector raises a fresh one when the next stretch comes. A
                     // wake carrying any content (a message, a GitHub notification pulse) never skips.
                     if (gate.action === 'skip') {
-                        await watched.transition(record.recordKey, 'dispatching', 'skipped', {
-                            outcomeReason         : `context-gate:${gate.gateOutcome}`,
-                            lastGateOutcome       : gate.gateOutcome,
-                            probedContextTokens   : gate.contextTokens,
-                            holdStartedAt         : null,
-                            lastTranscriptGrowthAt: null,
-                            dispatchFinishedAt    : new Date().toISOString()
-                        });
+                        await finishRecord(record.recordKey, 'dispatching', 'skipped', {
+                            outcomeReason: `context-gate:${gate.gateOutcome}`,
+                            ...gateProbePatch
+                        }, new Date().toISOString());
                         logger.log?.(
                             `[Wake Receiver] context gate SKIPPED ${record.subscriptionId}: idle-only wake, ` +
                             `session active ${gate.activeAgoMs} ms ago (within ${gateConfig.activeWithinMs} ms); no idle stretch to end`
@@ -782,14 +815,10 @@ export function createWakeReceiver({
                     if (gate.action === 'defer') {
                         const deferCount = (dispatching.deferCount || 0) + 1;
 
-                        await watched.transition(record.recordKey, 'dispatching', 'pending', {
+                        await parkPending(record.recordKey, 'dispatching', `context-gate:${gate.contextTokens}>${gateConfig.maxContextTokens}`, {
                             deferCount,
-                            deferredAt            : new Date().toISOString(),
-                            deferReason           : `context-gate:${gate.contextTokens}>${gateConfig.maxContextTokens}`,
-                            lastGateOutcome       : gate.gateOutcome,
-                            probedContextTokens   : gate.contextTokens,
-                            holdStartedAt         : null,
-                            lastTranscriptGrowthAt: null
+                            deferredAt: new Date().toISOString(),
+                            ...gateProbePatch
                         });
                         logger.warn?.(
                             `[Wake Receiver] context gate DEFERRED ${record.subscriptionId}: session at ` +
@@ -805,26 +834,13 @@ export function createWakeReceiver({
                     // byte-identical to the signed, accepted payload; absent probe data (the
                     // fail-open 'unknown' arm) adds no field — no line, no noise.
                     if (gate.gateOutcome === 'within' || gate.gateOutcome === 'warn') {
-                        dispatching.envelope = {
-                            ...dispatching.envelope,
-                            payload: {
-                                ...dispatching.envelope?.payload,
-                                sessionContext: {
-                                    contextTokens   : gate.contextTokens,
-                                    maxContextTokens: gateConfig.maxContextTokens
-                                }
-                            }
-                        };
+                        const sessionContext = {contextTokens: gate.contextTokens, maxContextTokens: gateConfig.maxContextTokens};
+                        dispatching.envelope = {...dispatching.envelope, payload: {...dispatching.envelope?.payload, sessionContext}};
                     }
 
-                    if (gate.gateOutcome === 'unknown') {
-                        if (!contextGateWarned) {
-                            logger.warn?.(
-                                `[Wake Receiver] context gate could not probe ${record.subscriptionId}; ` +
-                                `delivering fail-open (never silently withheld)`
-                            );
-                            contextGateWarned = true;
-                        }
+                    if (gate.gateOutcome === 'unknown' && !contextGateWarned) {
+                        logger.warn?.(`[Wake Receiver] context gate could not probe ${record.subscriptionId}; delivering fail-open (never silently withheld)`);
+                        contextGateWarned = true;
                     } else if (gate.gateOutcome === 'warn') {
                         logger.warn?.(
                             `[Wake Receiver] context gate warns ${record.subscriptionId}: session at ` +
@@ -834,20 +850,15 @@ export function createWakeReceiver({
                 }
 
                 const pendingGatePatch = contextGateWarned ? {contextGateWarned: true} : {};
-                let   outcome          = 'failed';
-                let outcomeReason;
-                let expectedRecipient;
-                let nativeRecipientObservedAt = null, nativeUnacknowledged = false, nativeBindingState = null;
+                let   outcome          = 'failed',
+                      outcomeReason,
+                      expectedRecipient,
+                      nativeReceipt    = null;
 
                 // A manifest can change while context probing awaited. Do not let a captured GUI
                 // snapshot type after that route has been cut over to native delivery.
                 if (activeManifest.routes[record.subscriptionId] !== current) {
-                    await watched.transition(record.recordKey, 'dispatching', 'pending', {
-                        deferReason           : 'route-changed-before-dispatch',
-                        holdStartedAt         : null,
-                        lastTranscriptGrowthAt: null,
-                        ...pendingGatePatch
-                    });
+                    await parkPending(record.recordKey, 'dispatching', 'route-changed-before-dispatch', pendingGatePatch);
                     continue;
                 }
 
@@ -856,7 +867,7 @@ export function createWakeReceiver({
                     // The reason channel lets a terminal failure name its cause without throwing —
                     // throwing would change the retry semantics, and the cause belongs on the record
                     // regardless of how the adapter chose to end.
-                    const native         = dispatching.route?.harnessTargetMetadata?.adapter === 'primary-session',
+                    const native         = isPrimarySessionRoute(dispatching.route),
                           nativeRotation = native && isSessionRotation(dispatching.envelope);
                     // the adapters write their lines through the receiver's logger, so each one carries its time
                     const result = await track('dispatch', native ? dispatchPrimary(dispatching, {state, stateDir: state.stateDir, manifestPath, now: clock}) : dispatch(dispatching, {log: logger, stateDir: state.stateDir, ...(rotationGuard ? {rotationGuard, rotationHolder} : {})}),
@@ -873,19 +884,18 @@ export function createWakeReceiver({
                     const nativeRotationTerminal = nativeRotation && (outcome === 'failed' || (outcome === 'unknown' && result?.terminal === true));
 
                     if (native && !nativeRotationTerminal && ['pending', 'unknown'].includes(outcome)) {
-                        const attemptIso   = new Date(clock()).toISOString(),
+                        const attemptIso   = nowIso(),
                               deferReason  = String(result?.reason || 'primary-session-unresolved'),
                               spoolBlocked = SPOOL_CONTENTION_REASONS.includes(deferReason),
-                              seat         = dispatching.route.agentIdentity,
-                              urgentRecord = isUrgentWakeRecord(dispatching);
+                              seat         = dispatching.route.agentIdentity;
 
                         if (!spoolBlocked && !nativeRotation) {
-                            if (urgentRecord && !urgentBlockerBySeat.has(seat)) urgentBlockerBySeat.set(seat, record.recordKey);
-                            else if (!urgentRecord && !normalBlockerBySeat.has(seat)) normalBlockerBySeat.set(seat, record.recordKey);
+                            const blockers = isUrgentWakeRecord(dispatching) ? urgentBlockerBySeat : normalBlockerBySeat;
+                            if (!blockers.has(seat)) blockers.set(seat, record.recordKey);
                         }
 
                         const blockedByWake = spoolBlocked && !nativeRotation
-                            ? (deferReason === 'earlier native wake outstanding' ? normalBlockerBySeat.get(seat) : urgentBlockerBySeat.get(seat)) || null
+                            ? (deferReason === 'earlier native wake outstanding' ? normalBlockerBySeat : urgentBlockerBySeat).get(seat) || null
                             : null;
                         const {patch, unresponsiveWarning} = buildNativePendingTransition({
                             record: dispatching, result, outcome, attemptIso, blockedByWake, expectedRecipient, pendingGatePatch
@@ -896,22 +906,19 @@ export function createWakeReceiver({
                         continue;
                     }
 
-                    if (native && !nativeRotationTerminal && (outcome !== 'delivered' || !hasPrimaryWakeRecipient(result?.recipient, {seat:dispatching.route.agentIdentity, recordKey:dispatching.recordKey}))) {
-                        await watched.transition(record.recordKey, 'dispatching', 'pending', {
-                            deferReason: 'primary-session-invalid-outcome', holdStartedAt: null, lastTranscriptGrowthAt: null, ...pendingGatePatch
-                        });
+                    if (native && !nativeRotationTerminal && (outcome !== 'delivered' || !hasPrimaryWakeRecipient(result?.recipient, {seat: dispatching.route.agentIdentity, recordKey: dispatching.recordKey}))) {
+                        await parkPending(record.recordKey, 'dispatching', 'primary-session-invalid-outcome', pendingGatePatch);
                         if (nativeRotation) scheduleRotationRetry();
                         continue;
                     }
-                    if (native && typeof result?.recipientObservedAt === 'string') {
-                        nativeRecipientObservedAt = result.recipientObservedAt
+                    if (native) {
+                        nativeReceipt = {
+                            recipientObservedAt: typeof result?.recipientObservedAt === 'string' ? result.recipientObservedAt : null,
+                            acknowledged       : result?.acknowledged,
+                            bindingState       : nativeRotation && ['bound', 'deferred'].includes(result?.bindingState) ? result.bindingState : null
+                        };
                     }
-                    nativeUnacknowledged = native && result?.acknowledged === false;
-                    nativeBindingState   = nativeRotation && (result?.bindingState === 'bound' || result?.bindingState === 'deferred') ? result.bindingState : null;
-
-                    if (result && typeof result === 'object' && result.outcomeReason) {
-                        outcomeReason = String(result.outcomeReason);
-                    }
+                    if (result?.outcomeReason) outcomeReason = String(result.outcomeReason);
 
                     if (!['delivered', 'skipped', 'failed', 'unknown', 'deferred'].includes(outcome)) {
                         outcomeReason = `invalid-adapter-outcome:${String(outcome)}`;
@@ -986,27 +993,17 @@ export function createWakeReceiver({
                     }
                 } catch (error) {
                     outcomeReason = error?.code || error?.name || 'adapter-error';
-                    outcome       = dispatching.route?.harnessTargetMetadata?.adapter === 'primary-session' ? 'pending' : 'failed';
+                    outcome       = isPrimarySessionRoute(dispatching.route) ? 'pending' : 'failed';
                     logger.error?.(`[Wake Receiver] adapter failed for ${record.subscriptionId}: ${outcomeReason}`);
                 }
 
-                const finishedIso = new Date(clock()).toISOString(),
-                      isNative    = dispatching.route?.harnessTargetMetadata?.adapter === 'primary-session';
-                await watched.transition(record.recordKey, 'dispatching', outcome, {
+                const finishedAt = nowIso();
+                await finishRecord(record.recordKey, 'dispatching', outcome, {
                     ...(outcomeReason ? {outcomeReason} : {}),
                     ...(expectedRecipient ? {expectedRecipient} : {}),
                     ...(outcome === 'pending' ? pendingGatePatch : {}),
-                    holdStartedAt         : null,
-                    lastTranscriptGrowthAt: null,
-                    ...(outcome === 'delivered' ? {
-                        waitStage          : 'delivered',
-                        recipientObservedAt: nativeRecipientObservedAt || finishedIso,
-                        ...(nativeUnacknowledged ? {acknowledged: false} : {}),
-                        ...(nativeBindingState ? {bindingState: nativeBindingState} : {}),
-                        ...(isNative ? {hostStagedAt: dispatching.hostStagedAt || finishedIso, namedDependency: null, blockedByWake: null} : {})
-                    } : {}),
-                    dispatchFinishedAt: finishedIso
-                });
+                    ...(outcome === 'delivered' ? buildDeliveredPatch(dispatching, finishedAt, isPrimarySessionRoute(dispatching.route), nativeReceipt) : {})
+                }, finishedAt);
 
                 // A rotation decides whether a seat goes dark, so its end is one line beside its record.
                 if (isSessionRotation(dispatching.envelope)) {
@@ -1079,27 +1076,20 @@ export function createWakeReceiver({
 
         if (candidates.length === 0) return 0;
 
-        const needsPrimaryFence = route.harnessTargetMetadata?.adapter === 'primary-session' ||
-            candidates.some(record => record.route?.harnessTargetMetadata?.adapter === 'primary-session');
+        const needsPrimaryFence = isPrimarySessionRoute(route) ||
+            candidates.some(record => isPrimarySessionRoute(record.route));
 
         const applyTransitions = async protectedKeys => {
             let skippedCount = 0;
 
             for (const candidate of candidates) {
                 if (protectedKeys?.has(candidate.recordKey)) continue;
-
-                const finishedIso = new Date(clock()).toISOString();
-                const updated     = await watched.transition(candidate.recordKey, 'pending', 'skipped', {
-                    outcomeReason         : SOURCE_EVENTS_HANDLED_REASON,
-                    holdStartedAt         : null,
-                    lastTranscriptGrowthAt: null,
-                    dispatchFinishedAt    : finishedIso
-                });
-
-                if (updated) skippedCount++
+                if (await finishRecord(candidate.recordKey, 'pending', 'skipped', {outcomeReason: SOURCE_EVENTS_HANDLED_REASON})) {
+                    skippedCount++;
+                }
             }
 
-            return skippedCount
+            return skippedCount;
         };
 
         if (!needsPrimaryFence) {
@@ -1109,7 +1099,7 @@ export function createWakeReceiver({
         const seat = route.agentIdentity;
         if (!/^@[a-z0-9][a-z0-9-]*$/.test(seat || '')) return 0;
 
-        const statePath = path.join(state.stateDir, 'primary-sessions', `${seat.slice(1)}.json`);
+        const statePath = primarySessionStatePath(state.stateDir, seat);
         await fs.mkdir(path.dirname(statePath), {recursive: true, mode: 0o700});
 
         return withOutboxLock(statePath, async () => {
@@ -1146,35 +1136,29 @@ export function createWakeReceiver({
                 return writeJson(response, 400, {error: 'invalid-json'});
             }
 
-            if (request.url === '/wake/settle') {
-                if (envelope?.eventId !== eventId ||
-                    envelope?.subscriptionId !== subscriptionId ||
-                    envelope?.agentIdentity !== route.agentIdentity ||
-                    envelope?.eventType !== WAKE_SETTLE_EVENT_TYPE ||
-                    routeAdmits(route) !== WAKE_DIGEST_EVENT_TYPE ||
-                    envelope?.schemaVersion !== '1.0' ||
-                    schemaVersion !== envelope.schemaVersion ||
-                    !Array.isArray(envelope?.payload?.settledSourceEventIds)
-                ) {
-                    return writeJson(response, 409, {error: 'signed-route-mismatch'});
-                }
+            const isSettle = request.url === '/wake/settle';
 
+            if (envelope?.eventId !== eventId ||
+                envelope?.subscriptionId !== subscriptionId ||
+                envelope?.agentIdentity !== route.agentIdentity ||
+                envelope?.schemaVersion !== '1.0' ||
+                schemaVersion !== envelope.schemaVersion ||
+                (isSettle
+                    ? envelope.eventType !== WAKE_SETTLE_EVENT_TYPE ||
+                      routeAdmits(route) !== WAKE_DIGEST_EVENT_TYPE ||
+                      !Array.isArray(envelope.payload?.settledSourceEventIds)
+                    : envelope.eventType !== routeAdmits(route))
+            ) {
+                return writeJson(response, 409, {error: 'signed-route-mismatch'});
+            }
+
+            if (isSettle) {
                 const settledSet   = new Set(envelope.payload.settledSourceEventIds.filter(isSettleableSourceEventId));
                 const skippedCount = await settleSubscriptionRecords({subscriptionId, route, settledSet});
 
                 writeJson(response, 200, {status: 'settled', skippedCount});
                 if (skippedCount > 0) void drain();
                 return;
-            }
-
-            if (envelope?.eventId !== eventId ||
-                envelope?.subscriptionId !== subscriptionId ||
-                envelope?.agentIdentity !== route.agentIdentity ||
-                envelope?.eventType !== routeAdmits(route) ||
-                envelope?.schemaVersion !== '1.0' ||
-                schemaVersion !== envelope.schemaVersion
-            ) {
-                return writeJson(response, 409, {error: 'signed-route-mismatch'});
             }
             // A rotation's identity is its receipt. Records are keyed by event id, so an id chosen
             // apart from the receipt would let one handover open two sessions.
@@ -1185,18 +1169,13 @@ export function createWakeReceiver({
             const sourceEventIds = Array.isArray(envelope?.payload?.sourceEventIds)
                 ? envelope.payload.sourceEventIds
                 : [];
-            const publicRoute = {
-                agentIdentity        : route.agentIdentity,
-                harnessTargetMetadata: route.harnessTargetMetadata,
-                adapterConfig        : route.adapterConfig
-            };
             const acceptNowMs = clock();
             const accepted    = await watched.accept({
                 subscriptionId,
                 eventId,
                 sourceEventIds,
                 envelope,
-                route     : publicRoute,
+                route     : toPublicRoute(route),
                 acceptedAt: new Date(acceptNowMs).toISOString(),
                 metadata  : deriveAcceptMetadata(envelope, acceptNowMs)
             });
@@ -1403,18 +1382,12 @@ export async function startWakeReceiver({
         logger.warn?.(`[Wake Receiver] manifest watch unavailable, relying on the periodic sweep: ${error.message}`);
     }
 
-    const reconcileTimer = setInterval(() => { void reloadIfChanged() }, reconcileIntervalMs);
-
-    reconcileTimer.unref?.();
-
-    // The context gate's flush clock — see DRAIN_RETRY_INTERVAL_MS.
-    const drainTimer = setInterval(() => { void drain() }, drainIntervalMs);
-
-    drainTimer.unref?.();
-
-    const pruneTimer = setInterval(() => { void prune() }, pruneIntervalMs);
-
-    pruneTimer.unref?.();
+    // Reconcile sweep, context-gate flush clock (DRAIN_RETRY_INTERVAL_MS), and terminal-record pruning.
+    const timers = [
+        startUnrefInterval(() => { void reloadIfChanged() }, reconcileIntervalMs),
+        startUnrefInterval(() => { void drain() },           drainIntervalMs),
+        startUnrefInterval(() => { void prune() },           pruneIntervalMs)
+    ];
 
     /**
      * @summary Releases only the filesystem watcher, leaving the periodic sweep running.
@@ -1437,9 +1410,7 @@ export async function startWakeReceiver({
      */
     const stopWatchingManifest = () => {
         stopManifestWatcher();
-        clearInterval(reconcileTimer);
-        clearInterval(drainTimer);
-        clearInterval(pruneTimer);
+        timers.forEach(clearInterval);
 
         return reloadChain
     };
