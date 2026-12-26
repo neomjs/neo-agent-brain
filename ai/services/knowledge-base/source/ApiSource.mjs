@@ -108,14 +108,11 @@ class ApiSource extends Base {
      */
     async extractFromRepository({context, options = {}, writeStream, createHashFn} = {}) {
         const
-            reader       = context?.repositoryReader,
+            reader       = this.requireRepositoryReader(context, 'ApiSource'),
             resolver     = context?.hierarchyResolver,
             semanticType = typeof options.type === 'string' ? options.type.trim() : '',
             pathScoped   = options.hierarchyScope === 'source-path';
 
-        if (!reader || typeof reader.readText !== 'function') {
-            throw new TypeError('ApiSource repository extraction requires context.repositoryReader')
-        }
         if (
             !context?.hierarchy
             && (!resolver || typeof resolver.resolve !== 'function' || !resolver.id || !resolver.version)
@@ -130,21 +127,18 @@ class ApiSource extends Base {
         }
 
         const
-            assignments = [...(context?.territory?.assignments || [])]
-                .sort((left, right) => left.entry.sourcePath === right.entry.sourcePath
-                    ? 0
-                    : left.entry.sourcePath < right.entry.sourcePath ? -1 : 1),
-            hierarchy = context.hierarchy || await resolver.resolve({
+            assignments = this.sortTerritoryAssignments(context),
+            hierarchy   = context.hierarchy || await resolver.resolve({
                 tenantId        : context.tenantId,
                 repoSlug        : context.repoSlug,
                 revision        : context.revision,
                 repositoryReader: reader,
                 territory       : context.territory
             }),
-            coverage = {},
+            coverage           = {},
             yieldedSourcePaths = [],
             skippedSourcePaths = [],
-            chunksToWrite = [];
+            chunksToWrite      = [];
 
         if (!hierarchy || typeof hierarchy !== 'object' || Array.isArray(hierarchy)) {
             throw new TypeError('ApiSource hierarchyResolver.resolve() must return a hierarchy map')
@@ -152,22 +146,10 @@ class ApiSource extends Base {
 
         for (const assignment of assignments) {
             const sourcePath = assignment.entry.sourcePath;
+            if (!sourcePath.endsWith('.mjs')) continue;
 
-            if (!sourcePath.endsWith('.mjs')) {
-                continue
-            }
-
-            let content;
-
-            try {
-                content = await reader.readText(sourcePath);
-            } catch (error) {
-                if (error.code === 'KB_REVISION_READER_BINARY_BLOB') {
-                    skippedSourcePaths.push({sourcePath, reason: 'binary'});
-                    continue
-                }
-                throw error
-            }
+            const {content, skipped} = await this.readRepositoryText(reader, sourcePath, skippedSourcePaths);
+            if (skipped) continue;
 
             let fileHierarchy = hierarchy;
 
@@ -217,11 +199,7 @@ class ApiSource extends Base {
         // disposable build stream before checking; profile execution may become durable through the
         // tenant lane, so a hierarchy regression cannot leak a partial route.
         this.assertAndReportCoverage(coverage);
-        const count = this.writeChunks({
-            chunks: chunksToWrite,
-            createHashFn,
-            writeStream
-        });
+        const count = this.writeChunks({chunks: chunksToWrite, createHashFn, writeStream});
 
         return {
             count,
@@ -255,24 +233,6 @@ class ApiSource extends Base {
     }
 
     /**
-     * @summary Hashes and writes parsed chunks in their parser-provided order.
-     * @param {Object} options
-     * @returns {Number}
-     * @protected
-     */
-    writeChunks({chunks, createHashFn, writeStream}) {
-        let count = 0;
-
-        chunks.forEach(chunk => {
-            chunk.hash = createHashFn(chunk);
-            writeStream.write(JSON.stringify(chunk) + '\n');
-            count++;
-        });
-
-        return count;
-    }
-
-    /**
      * Recursively scans a directory and indexes .mjs files.
      * @param {Object}   writeStream           The stream to write chunks to.
      * @param {Function} createHashFn          Function to create content hash.
@@ -283,24 +243,13 @@ class ApiSource extends Base {
      * @private
      */
     async indexRawDirectory(writeStream, createHashFn, relativePath, defaultType, hierarchy, coverage) {
-        let   count    = 0;
-        const fullPath = path.resolve(aiConfig.neoRootDir, relativePath);
-
-        if (!await fs.pathExists(fullPath)) return 0;
-
-        const entries = await fs.readdir(fullPath, {withFileTypes: true});
-        entries.sort((a, b) => a.name.localeCompare(b.name));
-
-        for (const entry of entries) {
-            const entryName         = entry.name;
-            const entryPath         = path.join(fullPath, entryName);
-            const relativeEntryPath = path.join(relativePath, entryName);
-
-            if (entry.isDirectory()) {
-                if (entryName === 'node_modules') continue; // Safety check
-                count += await this.indexRawDirectory(writeStream, createHashFn, relativeEntryPath, defaultType, hierarchy, coverage);
-            } else if (entry.isFile() && entryName.endsWith('.mjs')) {
-                const content = await fs.readFile(entryPath, 'utf-8');
+        return await this.walkRawDirectory({
+            directoryPath: path.resolve(aiConfig.neoRootDir, relativePath),
+            relativePath,
+            // Safety check: never descend into nested node_modules directories.
+            shouldVisit: ({entry}) => entry.isDirectory() ? entry.name !== 'node_modules' : entry.name.endsWith('.mjs'),
+            onFile     : async ({absolutePath, relativeEntryPath}) => {
+                const content = await fs.readFile(absolutePath, 'utf-8');
 
                 // Emit the neoRootDir-relative path as chunk metadata.source so the distributed
                 // Chroma zip shipped with each neo release stays portable across recipients'
@@ -308,10 +257,9 @@ class ApiSource extends Base {
                 // Absolute paths would hard-code the local FS layout into the distributed zip.
                 const chunks = SourceParser.parse(content, relativeEntryPath, defaultType, hierarchy, coverage);
 
-                count += this.writeChunks({chunks, createHashFn, writeStream});
+                return this.writeChunks({chunks, createHashFn, writeStream})
             }
-        }
-        return count;
+        })
     }
 }
 

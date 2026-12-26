@@ -30,12 +30,9 @@ class ParserSource extends Base {
      */
     async extractFromRepository({context, options = {}, writeStream} = {}) {
         const
-            reader   = context?.repositoryReader,
+            reader   = this.requireRepositoryReader(context, 'ParserSource'),
             resolver = context?.parserResolver;
 
-        if (!reader || typeof reader.readText !== 'function') {
-            throw new TypeError('ParserSource repository extraction requires context.repositoryReader')
-        }
         if (!resolver || typeof resolver.resolve !== 'function') {
             throw new TypeError('ParserSource repository extraction requires context.parserResolver')
         }
@@ -54,28 +51,17 @@ class ParserSource extends Base {
         }
 
         const
-            assignments = [...(context?.territory?.assignments || [])]
-                .sort((left, right) => left.entry.sourcePath === right.entry.sourcePath
-                    ? 0
-                    : left.entry.sourcePath < right.entry.sourcePath ? -1 : 1),
+            assignments        = this.sortTerritoryAssignments(context),
             skippedSourcePaths = [],
             yieldedSourcePaths = [],
             chunksToWrite      = [];
 
         for (const assignment of assignments) {
-            const sourcePath = assignment.entry.sourcePath;
-            let content;
+            const
+                sourcePath         = assignment.entry.sourcePath,
+                {content, skipped} = await this.readRepositoryText(reader, sourcePath, skippedSourcePaths);
 
-            try {
-                content = await reader.readText(sourcePath)
-            } catch (error) {
-                if (error.code === 'KB_REVISION_READER_BINARY_BLOB') {
-                    skippedSourcePaths.push({sourcePath, reason: 'binary'});
-                    continue
-                }
-
-                throw error
-            }
+            if (skipped) continue;
 
             const file = {
                 content,
@@ -116,13 +102,9 @@ class ParserSource extends Base {
             chunksToWrite.push(...chunks)
         }
 
-        chunksToWrite.forEach(chunk => writeStream.write(JSON.stringify(chunk) + '\n'));
+        const count = this.writeChunks({chunks: chunksToWrite, writeStream});
 
-        return {
-            count: chunksToWrite.length,
-            yieldedSourcePaths,
-            skippedSourcePaths
-        }
+        return {count, yieldedSourcePaths, skippedSourcePaths}
     }
 }
 

@@ -106,43 +106,22 @@ class SkillSource extends Base {
      * @returns {Promise<{count: Number, yieldedSourcePaths: String[], skippedSourcePaths: Object[]}>}
      */
     async extractFromRepository({context, writeStream, createHashFn} = {}) {
-        const reader = context?.repositoryReader;
-
-        if (!reader || typeof reader.readText !== 'function') {
-            throw new TypeError('SkillSource repository extraction requires context.repositoryReader')
-        }
-
         const
+            reader             = this.requireRepositoryReader(context, 'SkillSource'),
             documents          = [],
             skippedSourcePaths = [];
 
-        for (const assignment of [...(context?.territory?.assignments || [])]
-            .sort((left, right) => left.entry.sourcePath === right.entry.sourcePath
-                ? 0
-                : left.entry.sourcePath < right.entry.sourcePath ? -1 : 1)) {
-            if (!assignment.entry.sourcePath.endsWith('.md')) {
-                continue
-            }
+        for (const assignment of this.sortTerritoryAssignments(context)) {
+            const sourcePath = assignment.entry.sourcePath;
+            if (!sourcePath.endsWith('.md')) continue;
 
-            let content;
-
-            try {
-                content = await reader.readText(assignment.entry.sourcePath);
-            } catch (error) {
-                if (error.code === 'KB_REVISION_READER_BINARY_BLOB') {
-                    skippedSourcePaths.push({
-                        sourcePath: assignment.entry.sourcePath,
-                        reason    : 'binary'
-                    });
-                    continue
-                }
-                throw error
-            }
+            const {content, skipped} = await this.readRepositoryText(reader, sourcePath, skippedSourcePaths);
+            if (skipped) continue;
 
             documents.push({
                 content,
                 root             : assignment.root,
-                sourcePath       : assignment.entry.sourcePath,
+                sourcePath,
                 skillRelativePath: assignment.relativePath
             });
         }
@@ -166,12 +145,10 @@ class SkillSource extends Base {
      */
     createChunksFromDocuments({documents = [], createHashFn}) {
         const
-            ordered = [...documents].sort((left, right) => left.sourcePath === right.sourcePath
-                ? 0
-                : left.sourcePath < right.sourcePath ? -1 : 1),
+            ordered                   = [...documents].sort((left, right) => this.compareSourcePaths(left.sourcePath, right.sourcePath)),
             triggerTargetPathsBySkill = this.collectTriggerTargetPathsFromDocuments(ordered),
-            chunks = [],
-            yieldedSourcePaths = new Set();
+            chunks                    = [],
+            yieldedSourcePaths        = new Set();
 
         for (const {content, root = '.', sourcePath, skillRelativePath} of ordered) {
             const
@@ -237,15 +214,6 @@ class SkillSource extends Base {
             chunks,
             yieldedSourcePaths: [...yieldedSourcePaths].sort()
         };
-    }
-
-    /**
-     * @summary Writes parsed chunks in deterministic order.
-     * @param {Object} options
-     * @protected
-     */
-    writeChunks({chunks, writeStream}) {
-        chunks.forEach(chunk => writeStream.write(JSON.stringify(chunk) + '\n'));
     }
 
     /**

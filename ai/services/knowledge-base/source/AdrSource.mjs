@@ -903,18 +903,10 @@ class AdrSource extends Base {
      * @returns {Promise<{count: Number, admissionAvailable: Boolean, code?: String, yieldedSourcePaths: String[], skippedSourcePaths: Object[], redirects: Object[], admittedDecisions: Object[], refusedSourcePaths: Object[], reconciliation: Object}>}
      */
     async extractFromRepository({context, options, writeStream, createHashFn} = {}) {
-        const reader = context?.repositoryReader;
-
-        if (!reader || typeof reader.readText !== 'function') {
-            throw new TypeError('AdrSource repository extraction requires context.repositoryReader');
-        }
-
         const
+            reader        = this.requireRepositoryReader(context, 'AdrSource'),
             evidenceState = this.rehydrateCatalogFromEvidence({...(options || {}), ...(context || {})}),
-            assignments   = [...(context?.territory?.assignments || [])]
-                .sort((left, right) => left.entry.sourcePath === right.entry.sourcePath
-                    ? 0
-                    : left.entry.sourcePath < right.entry.sourcePath ? -1 : 1),
+            assignments   = this.sortTerritoryAssignments(context),
             specRepo      = this.resolveRepositoryIdentity(context),
             rawEntries    = [],
             preSkipped    = [];
@@ -929,17 +921,8 @@ class AdrSource extends Base {
                 continue;
             }
 
-            let rawContent;
-
-            try {
-                rawContent = await reader.readText(sourcePath);
-            } catch (error) {
-                if (error.code === 'KB_REVISION_READER_BINARY_BLOB') {
-                    preSkipped.push({sourcePath, reason: 'binary'});
-                    continue;
-                }
-                throw error;
-            }
+            const {content: rawContent, skipped} = await this.readRepositoryText(reader, sourcePath, preSkipped);
+            if (skipped) continue;
 
             rawEntries.push({
                 sourcePath,
@@ -962,9 +945,7 @@ class AdrSource extends Base {
         });
 
         const skippedSourcePaths = [...processed.skippedSourcePaths, ...preSkipped]
-            .sort((left, right) => left.sourcePath === right.sourcePath
-                ? 0
-                : left.sourcePath < right.sourcePath ? -1 : 1);
+            .sort((left, right) => this.compareSourcePaths(left.sourcePath, right.sourcePath));
 
         return {
             count             : processed.count,
