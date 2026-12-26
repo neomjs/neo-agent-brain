@@ -16,9 +16,9 @@
  * preset is checked against arrives as `configSourcePath`, from the entrypoint.
  */
 
-import path                                                                                 from 'node:path';
-import {composeCredentialEffects, credentialEnvEntries, presetEnvRefusals, secretFileNames} from './credentialStep.mjs';
-import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                            from './firstRunRecipe.mjs';
+import path                                                                                                  from 'node:path';
+import {composeCredentialEffects, credentialEnvEntries, presetEnvRefusals, profileAuthMode, secretFileNames} from './credentialStep.mjs';
+import {RECIPE_STEPS, STEP_KINDS, STEP_STATUSES}                                                             from './firstRunRecipe.mjs';
 import {
     EFFECT_IDS, applyEffect, effectInputKey, readForgeStatus, renderEnvFile, settleReceipt
 } from './hostEffects.mjs';
@@ -100,6 +100,7 @@ export function consentedInputs({record, layout, target, supported = true}) {
         tenantFamilyRosterDir = layout.tenantFamilyRosterDir ?? (layout.stateRoot ? path.join(layout.stateRoot, 'tenant-family-roster') : null),
         secretSources         = {
             planeCredential: record ? findConsent(record, 'plane-credential')?.answer ?? null : null,
+            fleetPlaneToken: record ? findConsent(record, 'fleet-plane-token')?.answer ?? null : null,
             providerKey    : needsProviderKey ? (record ? findConsent(record, 'provider-key')?.answer ?? null : null) : null
         },
         carrier               = {
@@ -151,7 +152,7 @@ export function consentedInputs({record, layout, target, supported = true}) {
  * @summary The credential step and the effects after it. The preset's env set is refused BEFORE any write
  * when the profile would not honour it (`presetEnvRefusals` over the config source and the Compose files);
  * the credentials are read from the operator's consented files and composed into secret files (the
- * admission token, a minted Fleet plane bearer, a hosted preset's provider key) and `_FILE` env values, so
+ * admission token, the operator-supplied Fleet plane credential, a hosted preset's provider key) and `_FILE` env values, so
  * the carrier and the record carry paths, never a value. The effects then run in
  * {@link EFFECT_ORDER}: one observed `ok` is skipped, and one `reconcile-required` or not accepted halts the
  * run — an unsettled effect is never replayed, nothing is performed on top of it, and the halt is reported
@@ -209,10 +210,11 @@ export async function performEffects({record, recordPath, host, layout, target, 
         stepOf  = id => activeEvaluation.steps.find(step => step.id === id),
         // due: an effect this call would run — its row is not ok, or it is `verify` under the consent to write it again
         due     = effectId => (!selected || selected.has(effectId)) && (stepOf(effectId)?.status !== STEP_STATUSES.ok || (effectId === EFFECT_IDS.verify && newAttempt)),
-        chosen  = consent('preset'),
-        preset  = presets.find(row => row.id === chosen),
-        patPath = consent('plane-credential'),
-        keyPath = consent('provider-key');
+        chosen       = consent('preset'),
+        preset       = presets.find(row => row.id === chosen),
+        patPath      = consent('plane-credential'),
+        fleetPatPath = consent('fleet-plane-token'),
+        keyPath      = consent('provider-key');
 
     if (!preset || !patPath) {
         const waiting = EFFECT_ORDER.find(due), missing = chosen ? 'plane-credential' : 'preset';
@@ -251,11 +253,13 @@ export async function performEffects({record, recordPath, host, layout, target, 
         return record;
     }
 
-    const refusals = presetEnvRefusals({
-        preset,
-        configSource: await host.fsModule.readFile(configSourcePath, 'utf8'),
-        composeTexts: await Promise.all(layout.composeFiles.map(file => host.fsModule.readFile(path.join(layout.composeDir, file), 'utf8')))
-    });
+    const
+        composeTexts = await Promise.all(layout.composeFiles.map(file => host.fsModule.readFile(path.join(layout.composeDir, file), 'utf8'))),
+        refusals     = presetEnvRefusals({
+            preset,
+            configSource: await host.fsModule.readFile(configSourcePath, 'utf8'),
+            composeTexts
+        });
 
     if (refusals.length > 0) {
         report(`preset '${preset.id}' refused before any write:\n  ${refusals.join('\n  ')}`);
@@ -265,9 +269,11 @@ export async function performEffects({record, recordPath, host, layout, target, 
 
     const credentials = composeCredentialEffects({
         preset,
-        pat        : await host.fsModule.readFile(patPath, 'utf8'),
-        providerKey: keyPath ? await host.fsModule.readFile(keyPath, 'utf8') : '',
-        secretsDir : layout.secretsDir
+        pat            : await host.fsModule.readFile(patPath, 'utf8'),
+        fleetPlaneToken: fleetPatPath ? await host.fsModule.readFile(fleetPatPath, 'utf8') : '',
+        providerKey    : keyPath ? await host.fsModule.readFile(keyPath, 'utf8') : '',
+        secretsDir     : layout.secretsDir,
+        authMode       : preset?.env?.NEO_AUTH_MODE || profileAuthMode(composeTexts) || 'github-pat'
     });
 
     if (credentials.refusals.length > 0) {

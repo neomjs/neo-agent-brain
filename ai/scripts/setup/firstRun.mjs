@@ -90,7 +90,7 @@ const
     // Brain (/app), behind the ingress the profile publishes on the loopback
     PROFILE_TARGET  = Object.freeze({planeId: CANONICAL_PLANE_ID, dataRoot: resolvePlaneDataRoot({rootDir: '/app'}), endpoint: 'http://127.0.0.1:3102'}),
     USAGE           = `usage: node ai/scripts/setup/firstRun.mjs [--json] [--setup-root <dir>] [--state-root <dir>] [--home-dir <dir>] [--run-id <uuid>]
-       [--plane-id <id>] [--data-root <path>] [--endpoint <url>] [--preset <id>] [--provider-key <file>] [--desktop-wake enabled|declined]
+       [--plane-id <id>] [--data-root <path>] [--endpoint <url>] [--preset <id>] [--fleet-plane-token <file>] [--provider-key <file>] [--desktop-wake enabled|declined]
        [--fake-host <file>] [--new-attempt] [--help]
 
   Evaluates the first-run recipe live, asks the pending questions, performs the effects, re-evaluates.
@@ -112,33 +112,35 @@ export function parseArgs(argv, env = process.env) {
         homeDir   = env.HOME ? path.resolve(env.HOME) : os.homedir(),
         stateRoot = env.NEO_HOST_STATE_ROOT || path.join(homeDir, '.neo-ai'),
         options   = {
-            json       : false,
-            help       : false,
+            json           : false,
+            help           : false,
             homeDir,
             stateRoot,
-            setupRoot  : env.NEO_HOST_SETUP_RECORD_ROOT || path.join(stateRoot, 'setup'),
-            runId      : null,
-            planeId    : null,
-            dataRoot   : null,
-            endpoint   : PROFILE_TARGET.endpoint,
-            preset     : null,
-            providerKey: null,
-            desktopWake: null,
-            fakeHost   : null,
-            newAttempt : false
+            setupRoot      : env.NEO_HOST_SETUP_RECORD_ROOT || path.join(stateRoot, 'setup'),
+            runId          : null,
+            planeId        : null,
+            dataRoot       : null,
+            endpoint       : PROFILE_TARGET.endpoint,
+            preset         : null,
+            fleetPlaneToken: null,
+            providerKey    : null,
+            desktopWake    : null,
+            fakeHost       : null,
+            newAttempt     : false
         },
         valued    = {
-            '--setup-root'  : 'setupRoot',
-            '--state-root'  : 'stateRoot',
-            '--home-dir'    : 'homeDir',
-            '--run-id'      : 'runId',
-            '--plane-id'    : 'planeId',
-            '--data-root'   : 'dataRoot',
-            '--endpoint'    : 'endpoint',
-            '--preset'      : 'preset',
-            '--provider-key': 'providerKey',
-            '--desktop-wake': 'desktopWake',
-            '--fake-host'   : 'fakeHost'
+            '--setup-root'       : 'setupRoot',
+            '--state-root'       : 'stateRoot',
+            '--home-dir'         : 'homeDir',
+            '--run-id'           : 'runId',
+            '--plane-id'         : 'planeId',
+            '--data-root'        : 'dataRoot',
+            '--endpoint'         : 'endpoint',
+            '--preset'           : 'preset',
+            '--fleet-plane-token': 'fleetPlaneToken',
+            '--provider-key'     : 'providerKey',
+            '--desktop-wake'     : 'desktopWake',
+            '--fake-host'        : 'fakeHost'
         };
 
     for (let index = 0; index < argv.length; index++) {
@@ -1021,6 +1023,19 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         observers = io.observers ?? productionObservers({layout, host});
     }
 
+    const desiredFleetPlaneToken  = options.fleetPlaneToken ?? fake?.consentOverride?.['fleet-plane-token'] ?? null;
+    let   admittedFleetPlaneToken = null;
+
+    if (desiredFleetPlaneToken !== null) {
+        const admitted = await admitCredentialReference({answer: desiredFleetPlaneToken, fsModule: host.fsModule});
+
+        if (!admitted.ok) {
+            throw new Error(`fleet-plane-token: ${admitted.reason}`);
+        }
+
+        admittedFleetPlaneToken = admitted.path;
+    }
+
     const desiredProviderKey  = options.providerKey ?? fake?.consentOverride?.['provider-key'] ?? null;
     let   admittedProviderKey = null;
 
@@ -1068,6 +1083,10 @@ export async function main(argv = process.argv.slice(2), io = {}) {
         record = (await recordConsent({stepId: 'preset', answer: desiredPreset, record, recordPath, host})).record;
     }
 
+    if (admittedFleetPlaneToken !== null && findConsent(record, 'fleet-plane-token')?.answer !== admittedFleetPlaneToken) {
+        record = (await recordConsent({stepId: 'fleet-plane-token', answer: admittedFleetPlaneToken, record, recordPath, host})).record;
+    }
+
     if (admittedProviderKey !== null && findConsent(record, 'provider-key')?.answer !== admittedProviderKey) {
         record = (await recordConsent({stepId: 'provider-key', answer: admittedProviderKey, record, recordPath, host})).record;
     }
@@ -1089,6 +1108,25 @@ export async function main(argv = process.argv.slice(2), io = {}) {
     let evaluation;
 
     record     = await answerQuestions({evaluate, answers, record, recordPath, host, io: {input: stdin, output: stdout}, interactive, stderr});
+
+    if (!findConsent(record, 'fleet-plane-token')) {
+        let fleetAnswer = answers['fleet-plane-token'] ?? null;
+
+        if (fleetAnswer === null && interactive && findConsent(record, 'preset') && findConsent(record, 'plane-credential')) {
+            fleetAnswer = await ask('fleet plane credential file path (an existing file holding the Fleet GitHub PAT matching NEO_AGENT_IDENTITY): ', {input: stdin, output: stdout});
+        }
+
+        if (fleetAnswer) {
+            const admitted = await admitCredentialReference({answer: fleetAnswer, fsModule: host.fsModule});
+
+            if (!admitted.ok) {
+                stderr.write(`fleet-plane-token: ${admitted.reason}\n`);
+            } else {
+                record = (await recordConsent({stepId: 'fleet-plane-token', answer: admitted.path, record, recordPath, host})).record;
+            }
+        }
+    }
+
     evaluation = await evaluate();
     record     = await settlePending({record, recordPath, host, evaluation});
     // performing reads the settled state: a settled effect is skipped as ok, an unsettled one halts the run

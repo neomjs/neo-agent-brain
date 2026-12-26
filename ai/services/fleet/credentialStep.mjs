@@ -7,15 +7,15 @@
  *
  * Custody is by reference: the plane credential (the operator's PAT) becomes the admission token file
  * the profile mounts as `mcp-auth-token` (bootstrap PAT and healthcheck token, one class), the Fleet's
- * own plane bearer is a distinct mint the step generates (the credential-class ledger forbids one
- * secret serving both classes), and a hosted preset's provider key becomes the `gemini-api-key` secret
+ * own plane bearer (`fleet-plane-token`) must be supplied explicitly by the operator — no `AuthService`
+ * mode accepts a locally minted hex secret, and `github-pat` mode rejects any non-PAT with HTTP 401 —
+ * and a hosted preset's provider key becomes the `gemini-api-key` secret
  * read through the `GEMINI_API_KEY_FILE` leaf (chat and embeddings) and the
  * `NEO_OPENAI_COMPATIBLE_API_KEY_FILE` leaf (graph generation, through Gemini's OpenAI-compatible
  * endpoint). No value crosses the env set, the record or a log — the env set carries paths, and the
  * host-effect receipts carry digests and paths.
  */
 
-import {randomBytes}                                                                       from 'node:crypto';
 import path                                                                                from 'node:path';
 import {declaredEnvBindings, profileInputs, unconsumedPresetEnvKeys, unknownPresetEnvKeys} from './placementPresets.mjs';
 
@@ -37,15 +37,29 @@ export const SECRET_MOUNTS = Object.freeze({
     geminiApiKey: '/run/secrets/gemini-api-key'
 });
 
-const text = value => typeof value === 'string' ? value.trim() : '';
+const
+    COMPOSE_AUTH_MODE = /^\s*(?:-\s*)?NEO_AUTH_MODE\s*[:=]\s*(?:\$\{NEO_AUTH_MODE:-([^}]+)\}|["']?([a-z0-9-]+)["']?)(?:\s+#.*)?\s*$/,
+    text              = value => typeof value === 'string' ? value.trim() : '';
 
 /**
- * @summary A fresh Fleet plane bearer: 32 random bytes, hex. A distinct mint, never derived from the PAT.
- * @param {Function} [random=randomBytes]
- * @returns {String}
+ * @summary The effective `NEO_AUTH_MODE` a profile's Compose files declare in order (last assignment wins).
+ * @param {String[]} composeTexts The profile's Compose files, in order.
+ * @returns {String|null} The declared auth mode, or `null` when none is declared.
  */
-export function mintFleetPlaneToken(random = randomBytes) {
-    return random(32).toString('hex');
+export function profileAuthMode(composeTexts) {
+    let mode = null;
+
+    for (const content of composeTexts ?? []) {
+        for (const line of String(content ?? '').split('\n')) {
+            const match = COMPOSE_AUTH_MODE.exec(line);
+
+            if (match) {
+                mode = (match[1] ?? match[2]).trim();
+            }
+        }
+    }
+
+    return mode;
 }
 
 /**
@@ -107,17 +121,22 @@ export function credentialEnvEntries({preset, secretsDir}) {
 
 /**
  * @summary Composes the credential effects for a consented preset. Pure: nothing is read or written.
+ * Refuses before composing any file when `fleetPlaneToken` is absent — no `AuthService` mode accepts
+ * a locally minted hex secret (in `github-pat` mode `mc-server` validates every bearer against
+ * GitHub `/user` and answers HTTP 401).
  * @param {Object} options
- * @param {Object} options.preset            The consented preset (`requires` decides whether a provider key is needed).
- * @param {String} options.pat               The plane credential's value (read by the caller from the operator's file).
- * @param {String} [options.providerKey]     The provider key's value (hosted presets).
- * @param {String} options.secretsDir        The host state root's secrets directory (absolute).
- * @param {String} [options.fleetPlaneToken] A minted bearer; minted here when absent.
- * @param {Function} [options.random]        Injected for the mint.
+ * @param {Object} options.preset                  The consented preset (`requires` decides whether a provider key is needed).
+ * @param {String} options.pat                     The plane credential's value (read by the caller from the operator's file).
+ * @param {String} [options.fleetPlaneToken='']    The Fleet service's plane credential (e.g. a GitHub PAT matching `NEO_AGENT_IDENTITY`).
+ * @param {String} [options.providerKey='']        The provider key's value (hosted presets).
+ * @param {String} options.secretsDir              The host state root's secrets directory (absolute).
+ * @param {String} [options.authMode='github-pat'] The plane's effective `NEO_AUTH_MODE`.
  * @returns {{secretFiles: Object[], envEntries: Object, refusals: String[]}} `secretFiles` `[{path, content, role}]`; `envEntries` the `_FILE` values; `refusals` non-empty when an input is missing.
  */
-export function composeCredentialEffects({preset, pat, providerKey = '', secretsDir, fleetPlaneToken = null, random = randomBytes}) {
-    const refusals = [];
+export function composeCredentialEffects({preset, pat, fleetPlaneToken = '', providerKey = '', secretsDir, authMode = 'github-pat'}) {
+    const
+        refusals = [],
+        mode     = text(authMode) || 'github-pat';
 
     if (typeof secretsDir !== 'string' || !path.isAbsolute(secretsDir)) {
         refusals.push('secretsDir must be an absolute path');
@@ -125,6 +144,14 @@ export function composeCredentialEffects({preset, pat, providerKey = '', secrets
 
     if (!text(pat)) {
         refusals.push('the plane credential (PAT) is empty');
+    }
+
+    if (!text(fleetPlaneToken)) {
+        refusals.push(
+            mode === 'github-pat'
+                ? "the Fleet plane GitHub PAT (fleetPlaneToken) is missing: in 'github-pat' mode mc-server validates every bearer against GitHub /user and returns HTTP 401 for any minted token; supply a GitHub PAT matching fleet-server's NEO_AGENT_IDENTITY (--fleet-plane-token <file>)"
+                : `the Fleet plane credential (fleetPlaneToken) is missing: '${mode}' mode does not accept a locally minted shared secret (mc-server rejects it with HTTP 401); supply an explicit Fleet plane credential (--fleet-plane-token <file>)`
+        );
     }
 
     const needsProviderKey = requiresProviderKey(preset);
@@ -146,7 +173,7 @@ export function composeCredentialEffects({preset, pat, providerKey = '', secrets
         fleetTokenPath = path.join(secretsDir, SECRET_FILES.fleetPlaneToken),
         secretFiles    = [
             {path: admissionPath, content: text(pat), role: 'admissionToken'},
-            {path: fleetTokenPath, content: text(fleetPlaneToken) || mintFleetPlaneToken(random), role: 'fleetPlaneToken'}
+            {path: fleetTokenPath, content: text(fleetPlaneToken), role: 'fleetPlaneToken'}
         ],
         envEntries     = credentialEnvEntries({preset, secretsDir});
 

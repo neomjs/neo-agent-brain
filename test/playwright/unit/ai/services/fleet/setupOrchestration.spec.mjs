@@ -36,6 +36,7 @@ const
     RUN_ID           = '0f1e2d3c-4b5a-4968-8777-6655443322aa',
     NOW              = Date.UTC(2026, 9, 2, 15, 0, 0),
     PAT              = 'ghp_FAKEPAT0123456789abcdefghijklmnopqrstuv',
+    FLEET_PAT        = 'ghp_FAKEFLEETPAT0123456789abcdefghijklmno',
     FORGE_CLI        = 'ai/scripts/fleet/forgeConnections.mjs',
     target           = {planeId: 'plane-a', dataRoot: '/srv/plane-a', endpoint: 'http://127.0.0.1:3102'};
 
@@ -76,18 +77,19 @@ const forgeCommands = calls => calls.filter(call => call.args.includes(FORGE_CLI
  * @param {Function} [options.forge] Answers the plane's forge-connection CLI; a throw is a command that printed nothing.
  * @returns {Promise<Object>} `{root, stateRoot, recordPath, patPath, calls, reads, host, layout, record}`
  */
-async function consentedRun({preset = 'local-small', forge = scriptedForge(), desktopWake = 'declined'} = {}) {
+async function consentedRun({preset = 'local-small', forge = scriptedForge(), desktopWake = 'declined', fleetPlaneToken = true} = {}) {
     const
-        root       = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'setup-orchestration-'))),
-        stateRoot  = path.join(root, 'state'),
-        homeDir    = path.join(root, 'home'),
-        recordPath = setupRecordPath(path.join(stateRoot, 'setup'), RUN_ID),
-        patPath    = path.join(root, 'operator', 'plane-pat'),
-        calls      = [],
-        reads      = [],
-        launchd    = {loaded: false, running: false, plistPath: null, program: null, workingDirectory: null, arguments: null, defaultEnvironment: null, environment: null},
-        fsModule   = {...fs, readFile: (file, ...rest) => { reads.push(String(file)); return fs.readFile(file, ...rest) }},
-        host       = createHost({
+        root         = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'setup-orchestration-'))),
+        stateRoot    = path.join(root, 'state'),
+        homeDir      = path.join(root, 'home'),
+        recordPath   = setupRecordPath(path.join(stateRoot, 'setup'), RUN_ID),
+        patPath      = path.join(root, 'operator', 'plane-pat'),
+        fleetPatPath = path.join(root, 'operator', 'fleet-plane-pat'),
+        calls        = [],
+        reads        = [],
+        launchd      = {loaded: false, running: false, plistPath: null, program: null, workingDirectory: null, arguments: null, defaultEnvironment: null, environment: null},
+        fsModule     = {...fs, readFile: (file, ...rest) => { reads.push(String(file)); return fs.readFile(file, ...rest) }},
+        host         = createHost({
             fsModule,
             platform            : () => 'darwin',
             uid                 : () => typeof process.getuid === 'function' ? process.getuid() : 501,
@@ -186,17 +188,23 @@ async function consentedRun({preset = 'local-small', forge = scriptedForge(), de
 
     await fs.mkdir(path.dirname(patPath), {recursive: true});
     await fs.writeFile(patPath, `${PAT}\n`, {mode: 0o600});
+    await fs.writeFile(fleetPatPath, `${FLEET_PAT}\n`, {mode: 0o600});
 
     let record = createSetupRecord({runId: RUN_ID, target, recipeVersion: RECIPE_VERSION, now: () => NOW});
 
     await persistSetupRecord(recordPath, record, host);
     record = (await recordConsent({stepId: 'preset', answer: preset, record, recordPath, host})).record;
     record = (await recordConsent({stepId: 'plane-credential', answer: patPath, record, recordPath, host})).record;
+    if (fleetPlaneToken !== null) {
+        const answer = typeof fleetPlaneToken === 'string' ? fleetPlaneToken : fleetPatPath;
+
+        record = (await recordConsent({stepId: 'fleet-plane-token', answer, record, recordPath, host})).record;
+    }
     if (desktopWake !== null) {
         record = (await recordConsent({stepId: 'desktop-wake', answer: desktopWake, record, recordPath, host})).record;
     }
 
-    return {root, stateRoot, homeDir, recordPath, patPath, calls, reads, host, layout, record, launchd};
+    return {root, stateRoot, homeDir, recordPath, patPath, fleetPatPath, calls, reads, host, layout, record, launchd};
 }
 
 /**
@@ -277,6 +285,8 @@ test.describe('setupOrchestration', () => {
         expect(envContent).toContain('NEO_PLANE_ID=plane-a\n');
         expect(envContent).toContain(`NEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${disabledRecord}\n`);
         expect(envContent).toContain(`NEO_TENANT_FAMILY_ROSTER_HOST_DIR=${rosterDir}\n`);
+        expect(await fs.readFile(path.join(run.layout.secretsDir, 'mcp-auth-token'), 'utf8')).toBe(PAT);
+        expect(await fs.readFile(path.join(run.layout.secretsDir, 'fleet-plane-token'), 'utf8')).toBe(FLEET_PAT);
         expect((await fs.stat(disabledRecord)).mode & 0o777).toBe(0o700);
         expect((await fs.stat(rosterDir)).mode & 0o777).toBe(0o700);
     });
@@ -383,13 +393,15 @@ test.describe('setupOrchestration', () => {
         expect(run.calls).toEqual([])
     });
 
-    test('AC-3: a refusal reaches report and writes nothing — the preset\'s env set, then the credentials', async () => {
+    test('AC-3: a refusal reaches report and writes nothing — the preset\'s env set, missing provider key, and missing Fleet PAT in github-pat mode', async () => {
         const
-            run           = await consentedRun(),
-            emptyConfig   = path.join(run.root, 'configBase.mjs'),
-            presetRefused = await (async () => { await fs.writeFile(emptyConfig, ''); return perform(run, {evaluation: await evaluate(run.record), configSourcePath: emptyConfig}) })(),
-            hosted        = await consentedRun({preset: 'hosted'}),
-            keyRefused    = await perform(hosted, {evaluation: await evaluate(hosted.record)});
+            run             = await consentedRun(),
+            emptyConfig     = path.join(run.root, 'configBase.mjs'),
+            presetRefused   = await (async () => { await fs.writeFile(emptyConfig, ''); return perform(run, {evaluation: await evaluate(run.record), configSourcePath: emptyConfig}) })(),
+            hosted          = await consentedRun({preset: 'hosted'}),
+            keyRefused      = await perform(hosted, {evaluation: await evaluate(hosted.record)}),
+            noFleetPat      = await consentedRun({fleetPlaneToken: null}),
+            fleetPatRefused = await perform(noFleetPat, {evaluation: await evaluate(noFleetPat.record)});
 
         expect(presetRefused.record).toBe(run.record);
         expect(presetRefused.reports).toHaveLength(1);
@@ -398,7 +410,15 @@ test.describe('setupOrchestration', () => {
         expect(keyRefused.record).toBe(hosted.record);
         expect(keyRefused.reports).toEqual(["credentials refused before any write:\n  the 'hosted' preset requires a provider key and none was given"]);
 
-        for (const {layout, calls} of [run, hosted]) {
+        expect(fleetPatRefused.record).toBe(noFleetPat.record);
+        expect(fleetPatRefused.reports).toHaveLength(1);
+        expect(fleetPatRefused.reports[0]).toMatch(/^credentials refused before any write:/);
+        expect(fleetPatRefused.reports[0]).toContain('fleetPlaneToken');
+        expect(fleetPatRefused.reports[0]).toContain('github-pat');
+        expect(fleetPatRefused.reports[0]).toContain('401');
+        expect(fleetPatRefused.reports[0]).toContain('NEO_AGENT_IDENTITY');
+
+        for (const {layout, calls} of [run, hosted, noFleetPat]) {
             expect(await exists(layout.envFile)).toBe(false);
             expect(await exists(layout.secretsDir)).toBe(false);
             expect(calls).toEqual([])
@@ -522,7 +542,7 @@ test.describe('setupOrchestration', () => {
 
         const outside = run.reads.filter(file => !file.startsWith(run.stateRoot + path.sep) && !file.startsWith(run.layout.composeDir + path.sep));
 
-        expect([...new Set(outside)].sort()).toEqual([configSourcePath, run.patPath].sort());
+        expect([...new Set(outside)].sort()).toEqual([configSourcePath, run.patPath, run.fleetPatPath].sort());
 
         // nothing derived from config or from the module's own location
         const source = await fs.readFile(MODULE_SOURCE, 'utf8');
@@ -978,16 +998,18 @@ test.describe('setupOrchestration', () => {
 
     test('moving provider-key or plane-credential consent to another file turns write-secrets pending without reading secret values during evaluation, and the next run writes the new file', async () => {
         const
-            run          = await consentedRun({preset: 'hosted'}),
-            keyPathA     = path.join(run.root, 'operator', 'provider-key-a'),
-            keyPathB     = path.join(run.root, 'operator', 'provider-key-b'),
-            patPathB     = path.join(run.root, 'operator', 'plane-pat-b'),
-            KEY_A        = 'fixture-provider-key-alpha',
-            KEY_B        = 'fixture-provider-key-bravo',
-            PAT_B        = 'ghp_FAKEPAT_BRAVO_0123456789abcdefghijklm',
-            composeCalls = () => run.calls.filter(call => call.command === 'docker' && call.args[0] === 'compose' && call.args.includes('up')),
-            mountedDir   = () => path.join(run.stateRoot, 'wake-receiver-disabled', 'records'),
-            evaluateHost = record => evaluateRecipe({
+            run           = await consentedRun({preset: 'hosted'}),
+            keyPathA      = path.join(run.root, 'operator', 'provider-key-a'),
+            keyPathB      = path.join(run.root, 'operator', 'provider-key-b'),
+            patPathB      = path.join(run.root, 'operator', 'plane-pat-b'),
+            fleetPatPathB = path.join(run.root, 'operator', 'fleet-plane-pat-b'),
+            KEY_A         = 'fixture-provider-key-alpha',
+            KEY_B         = 'fixture-provider-key-bravo',
+            PAT_B         = 'ghp_FAKEPAT_BRAVO_0123456789abcdefghijklm',
+            FLEET_PAT_B   = 'ghp_FAKEFLEET_BRAVO_0123456789abcdefghijk',
+            composeCalls  = () => run.calls.filter(call => call.command === 'docker' && call.args[0] === 'compose' && call.args.includes('up')),
+            mountedDir    = () => path.join(run.stateRoot, 'wake-receiver-disabled', 'records'),
+            evaluateHost  = record => evaluateRecipe({
                 target,
                 record,
                 presets,
@@ -1034,6 +1056,7 @@ test.describe('setupOrchestration', () => {
         await fs.writeFile(keyPathA, `${KEY_A}\n`, {mode: 0o600});
         await fs.writeFile(keyPathB, `${KEY_B}\n`, {mode: 0o600});
         await fs.writeFile(patPathB, `${PAT_B}\n`, {mode: 0o600});
+        await fs.writeFile(fleetPatPathB, `${FLEET_PAT_B}\n`, {mode: 0o600});
 
         let record = await consent(run.record, 'provider-key', keyPathA);
 
@@ -1085,6 +1108,27 @@ test.describe('setupOrchestration', () => {
         ({record} = await perform(run, {record, evaluation: afterPatMove, createPlaneClient: null}));
 
         expect(await fs.readFile(path.join(run.layout.secretsDir, 'mcp-auth-token'), 'utf8')).toBe(PAT_B);
+        expect(row(await evaluateHost(record), 'write-secrets').status).toBe('ok');
+
+        // move fleet-plane-token consent to fleetPatPathB; write-secrets turns pending without reading the file during evaluation, and next run writes FLEET_PAT_B
+        record     = await consent(record, 'fleet-plane-token', fleetPatPathB);
+        run.reads.length = 0;
+
+        await productionObservers({layout: run.layout, host: run.host}).secretFiles(target, {record});
+        expect(run.reads).toEqual([]);
+
+        const afterFleetMove = await evaluateHost(record);
+
+        expect(row(afterFleetMove, 'write-secrets')).toMatchObject({
+            status: 'pending',
+            reason: 'accepted for an earlier input: the consents now render another secret set'
+        });
+        expect(row(afterFleetMove, 'write-env').status).toBe('ok');
+        expect(row(afterFleetMove, 'compose-up').status).toBe('ok');
+
+        ({record} = await perform(run, {record, evaluation: afterFleetMove, createPlaneClient: null}));
+
+        expect(await fs.readFile(path.join(run.layout.secretsDir, 'fleet-plane-token'), 'utf8')).toBe(FLEET_PAT_B);
         expect(row(await evaluateHost(record), 'write-secrets').status).toBe('ok');
     });
 

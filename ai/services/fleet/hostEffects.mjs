@@ -488,11 +488,12 @@ export const hostEffectHandlers = Object.freeze({
             files  : (input?.files ?? []).map(file => file?.path).sort(),
             sources: {
                 planeCredential: input?.sources?.planeCredential ?? null,
+                fleetPlaneToken: input?.sources?.fleetPlaneToken ?? null,
                 providerKey    : input?.sources?.providerKey ?? null
             }
         }),
         /**
-         * @param {Object} input `{files: [{path, content}], sources?: {planeCredential: String|null, providerKey: String|null}}`
+         * @param {Object} input `{files: [{path, content}], sources?: {planeCredential: String|null, fleetPlaneToken: String|null, providerKey: String|null}}`
          * @param {Object} host
          * @returns {Promise<{digest: String, references: String[]}>}
          */

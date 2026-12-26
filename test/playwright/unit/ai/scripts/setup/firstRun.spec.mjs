@@ -32,20 +32,23 @@ const
     brainRoot     = path.resolve(here, '../../../../../..'),
     script        = path.join(brainRoot, 'ai/scripts/setup/firstRun.mjs'),
     PAT           = 'ghp_FAKEPAT0123456789abcdefghijklmnopqrstuv',
+    FLEET_PAT     = 'ghp_FAKEFLEETPAT0123456789abcdefghijklmno',
     RUN_ID        = '0f1e2d3c-4b5a-4968-8777-6655443322aa';
 
 async function scratch() {
     const
-        root      = await fs.mkdtemp(path.join(os.tmpdir(), 'first-run-cli-')),
-        homeDir   = path.join(root, 'home'),
-        setupRoot = path.join(root, 'state', 'setup'),
-        patPath   = path.join(root, 'operator', 'plane-pat');
+        root         = await fs.mkdtemp(path.join(os.tmpdir(), 'first-run-cli-')),
+        homeDir      = path.join(root, 'home'),
+        setupRoot    = path.join(root, 'state', 'setup'),
+        patPath      = path.join(root, 'operator', 'plane-pat'),
+        fleetPatPath = path.join(root, 'operator', 'fleet-plane-pat');
 
     await fs.mkdir(homeDir, {recursive: true, mode: 0o700});
     await fs.mkdir(path.dirname(patPath), {recursive: true});
     await fs.writeFile(patPath, `${PAT}\n`, {mode: 0o600});
+    await fs.writeFile(fleetPatPath, `${FLEET_PAT}\n`, {mode: 0o600});
 
-    return {root, homeDir, setupRoot, patPath, stateRoot: path.join(root, 'state')};
+    return {root, homeDir, setupRoot, patPath, fleetPatPath, stateRoot: path.join(root, 'state')};
 }
 
 /**
@@ -53,7 +56,7 @@ async function scratch() {
  * the served plane, the provider round trip, the first persistence); the carrier, the secret files and the
  * compose project are read from the temp layout and the recording runner by the CLI's own fake-host seam.
  */
-function greenFake({patPath, planeId = 'plane-a', dataRoot = '/srv/plane-a', servedPlane = {id: planeId, dataRoot}, done = {queryAnswered: true, persisted: true}, answers = true}) {
+function greenFake({patPath, fleetPatPath = null, planeId = 'plane-a', dataRoot = '/srv/plane-a', servedPlane = {id: planeId, dataRoot}, done = {queryAnswered: true, persisted: true}, answers = true}) {
     return {
         observers: {
             placement      : {host: {complete: true, availableBytes: 64 * 1073741824, pressure: 'ok'}, guest: null, observed: {}, runningPlane: null},
@@ -64,7 +67,7 @@ function greenFake({patPath, planeId = 'plane-a', dataRoot = '/srv/plane-a', ser
             verification: {present: true, digest: null, problem: null},
             done
         },
-        answers: answers ? {preset: 'local-small', 'plane-credential': patPath, 'desktop-wake': 'enabled'} : {}
+        answers: answers ? {preset: 'local-small', 'plane-credential': patPath, ...(fleetPatPath ? {'fleet-plane-token': fleetPatPath} : {}), 'desktop-wake': 'enabled'} : {}
     };
 }
 
@@ -95,9 +98,9 @@ async function runCli({setupRoot, stateRoot, homeDir = path.join(path.dirname(st
 test.describe('firstRun CLI', () => {
     test('AC-5: a cold run on a fake host answers the questions, performs the effects, lists every step with status and reason, and exits 0 on a green terminal step', async () => {
         const
-            {homeDir, setupRoot, stateRoot, patPath} = await scratch(),
-            result                                   = await runCli({homeDir, setupRoot, stateRoot, fake: greenFake({patPath})}),
-            output                                   = JSON.parse(result.stdout);
+            {homeDir, setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            result                                                 = await runCli({homeDir, setupRoot, stateRoot, fake: greenFake({patPath, fleetPatPath})}),
+            output                                                 = JSON.parse(result.stdout);
 
         expect(result.code, result.stderr).toBe(0);
         expect(output.runId).toBe(RUN_ID);
@@ -120,15 +123,17 @@ test.describe('firstRun CLI', () => {
             layout     = hostLayout({stateRoot, homeDir});
 
         expect(recordText).not.toContain(PAT);
-        expect(record.consents.map(consent => consent.stepId).sort()).toEqual(['desktop-wake', 'plane-credential', 'preset']);
+        expect(recordText).not.toContain(FLEET_PAT);
+        expect(record.consents.map(consent => consent.stepId).sort()).toEqual(['desktop-wake', 'fleet-plane-token', 'plane-credential', 'preset']);
         expect(record.receipts.map(receipt => [receipt.effectId, receipt.outcome])).toEqual([['write-secrets', 'accepted'], ['write-env', 'accepted'], ['compose-up', 'accepted'], ['start-wake-receiver', 'accepted']]);
         expect((await fs.stat(path.join(setupRoot, `${RUN_ID}.json`))).mode & 0o777).toBe(0o600);
         expect(output.steps.find(step => step.id === 'provider-key')).toMatchObject({status: 'ok', reason: "not needed: the 'local-small' preset requires no providerKey"});
 
         const env = await fs.readFile(layout.envFile, 'utf8');
 
-        // the carrier holds paths, never a value: the admission token, the minted Fleet bearer, and the 0700 wake records dir
+        // the carrier holds paths, never a value: the admission token, the supplied Fleet bearer, and the 0700 wake records dir
         expect(env).not.toContain(PAT);
+        expect(env).not.toContain(FLEET_PAT);
         expect(env).toContain(`NEO_MCP_AUTH_TOKEN_FILE=${layout.secretsDir}/mcp-auth-token\n`);
         expect(env).toContain(`NEO_FLEET_PLANE_TOKEN_FILE=${layout.secretsDir}/fleet-plane-token\n`);
         expect(env).toContain(`NEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${path.join(layout.wakeStateDir, 'records')}\n`);
@@ -147,10 +152,11 @@ test.describe('firstRun CLI', () => {
         expect(env).toContain('NEO_MODEL_PROVIDER=openAiCompatible\n');
         expect(env).toContain('NEO_LOCAL_AGENT_OS_EMBEDDING_MODEL=text-embedding-qwen3-embedding-0.6b\n');
         expect((await fs.stat(layout.envFile)).mode & 0o777).toBe(0o600);
-        // the PAT is the admission token; the Fleet bearer is a distinct mint; both owner-only
+        // the admission PAT and the supplied Fleet PAT are written unchanged, both owner-only
         expect(await fs.readFile(path.join(layout.secretsDir, 'mcp-auth-token'), 'utf8')).toBe(PAT);
-        expect(await fs.readFile(path.join(layout.secretsDir, 'fleet-plane-token'), 'utf8')).toMatch(/^[0-9a-f]{64}$/);
+        expect(await fs.readFile(path.join(layout.secretsDir, 'fleet-plane-token'), 'utf8')).toBe(FLEET_PAT);
         expect((await fs.stat(path.join(layout.secretsDir, 'mcp-auth-token'))).mode & 0o777).toBe(0o600);
+        expect((await fs.stat(path.join(layout.secretsDir, 'fleet-plane-token'))).mode & 0o777).toBe(0o600);
         await expect(fs.access(path.join(layout.secretsDir, 'gemini-api-key'))).rejects.toThrow();
 
         // the compose invocation went through the recording runner, in the checkout's deploy folder
@@ -160,7 +166,7 @@ test.describe('firstRun CLI', () => {
 
         // a resumed run discovers the receiver cleanly, bootstraps zero extra listeners, and exits 0
         const
-            resumed        = await runCli({setupRoot, stateRoot, fake: greenFake({patPath})}),
+            resumed        = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, fleetPatPath})}),
             launchdHistory = JSON.parse(await fs.readFile(path.join(setupRoot, 'fake-launchd.json'), 'utf8')).calls;
 
         expect(resumed.code).toBe(0);
@@ -172,8 +178,8 @@ test.describe('firstRun CLI', () => {
 
     test('the exit code reflects the terminal step: a failed terminal observation exits 1; unanswered questions without a TTY exit 2 and never prompt', async () => {
         const
-            {setupRoot, stateRoot, patPath} = await scratch(),
-            failed                          = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, done: {queryAnswered: true, persisted: false, reason: 'nothing persisted yet'}})});
+            {setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            failed                                        = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, fleetPatPath, done: {queryAnswered: true, persisted: false, reason: 'nothing persisted yet'}})});
 
         expect(failed.code).toBe(1);
         expect(JSON.parse(failed.stdout).steps.find(step => step.id === 'done')).toMatchObject({status: 'failed', reason: 'nothing persisted yet'});
@@ -194,10 +200,10 @@ test.describe('firstRun CLI', () => {
 
     test('a wrong plane answering fails the served-plane step and exits 1; a record bound to another target is retired into history', async () => {
         const
-            {setupRoot, stateRoot, patPath} = await scratch(),
-            first                           = await runCli({setupRoot, stateRoot, fake: greenFake({patPath})}),
-            wrong                           = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, planeId: 'plane-b'})}),
-            output                          = JSON.parse(wrong.stdout);
+            {setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            first                                         = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, fleetPatPath})}),
+            wrong                                         = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, fleetPatPath, planeId: 'plane-b'})}),
+            output                                        = JSON.parse(wrong.stdout);
 
         expect(first.code).toBe(0);
         expect(wrong.code).toBe(1);
@@ -205,7 +211,7 @@ test.describe('firstRun CLI', () => {
         expect(output.steps.find(step => step.id === 'served-plane').reason).toMatch(/a different plane is answering/);
 
         const
-            rebound = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, planeId: 'plane-c', dataRoot: '/srv/plane-c'}), extra: ['--plane-id', 'plane-c', '--data-root', '/srv/plane-c']}),
+            rebound = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, fleetPatPath, planeId: 'plane-c', dataRoot: '/srv/plane-c'}), extra: ['--plane-id', 'plane-c', '--data-root', '/srv/plane-c']}),
             record  = JSON.parse(await fs.readFile(path.join(setupRoot, `${RUN_ID}.json`), 'utf8'));
 
         expect(rebound.stderr).toMatch(/target-mismatch; prior consents and receipts retired into history/);
@@ -216,12 +222,12 @@ test.describe('firstRun CLI', () => {
 
     test('a resume that names only the identity keeps the record\'s bound root: a different served root still fails, a matching one resumes, and the explicit mismatch control stands', async () => {
         const
-            {setupRoot, stateRoot, patPath} = await scratch(),
-            first                           = await runCli({setupRoot, stateRoot, fake: greenFake({patPath})}),
+            {setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            first                                         = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, fleetPatPath})}),
             // the same run without --data-root while the plane answers with the identity over another root
-            idOnly   = await runCli({setupRoot, stateRoot, dataRoot: null, fake: greenFake({patPath, servedPlane: {id: 'plane-a', dataRoot: '/srv/plane-b'}})}),
-            idOnlyOk = await runCli({setupRoot, stateRoot, dataRoot: null, fake: greenFake({patPath})}),
-            explicit = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, servedPlane: {id: 'plane-a', dataRoot: '/srv/plane-b'}})});
+            idOnly   = await runCli({setupRoot, stateRoot, dataRoot: null, fake: greenFake({patPath, fleetPatPath, servedPlane: {id: 'plane-a', dataRoot: '/srv/plane-b'}})}),
+            idOnlyOk = await runCli({setupRoot, stateRoot, dataRoot: null, fake: greenFake({patPath, fleetPatPath})}),
+            explicit = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, fleetPatPath, servedPlane: {id: 'plane-a', dataRoot: '/srv/plane-b'}})});
 
         expect(first.code).toBe(0);
         expect(idOnly.code).toBe(1);
@@ -237,11 +243,11 @@ test.describe('firstRun CLI', () => {
 
     test('a pasted token given as the credential answer is refused before the consent write and never appears in the record, stdout or stderr; a directory, a relative or a missing path are refused by their own rule; the real file is admitted', async () => {
         const
-            {root, setupRoot, stateRoot, patPath} = await scratch(),
-            PASTED                                = 'FAKE_PASTED_PAT_DO_NOT_STORE_20261002',
-            fake                                  = greenFake({patPath, servedPlane: {throw: 'connection refused'}, done: {throw: 'no plane to ask'}}),
-            pasted                                = await runCli({setupRoot, stateRoot, fake: {...fake, answers: {preset: 'local-small', 'plane-credential': PASTED}}}),
-            recordText                            = await fs.readFile(path.join(setupRoot, `${RUN_ID}.json`), 'utf8');
+            {root, setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            PASTED                                              = 'FAKE_PASTED_PAT_DO_NOT_STORE_20261002',
+            fake                                                = greenFake({patPath, fleetPatPath, servedPlane: {throw: 'connection refused'}, done: {throw: 'no plane to ask'}}),
+            pasted                                              = await runCli({setupRoot, stateRoot, fake: {...fake, answers: {preset: 'local-small', 'plane-credential': PASTED}}}),
+            recordText                                          = await fs.readFile(path.join(setupRoot, `${RUN_ID}.json`), 'utf8');
 
         expect(pasted.code).toBe(2);
         expect(pasted.stderr).toContain('plane-credential: not the absolute path of a file; the value was not recorded');
@@ -256,7 +262,7 @@ test.describe('firstRun CLI', () => {
             dir      = await runCli({setupRoot, stateRoot, fake: {...fake, answers: {'plane-credential': path.dirname(patPath)}}}),
             relative = await runCli({setupRoot, stateRoot, fake: {...fake, answers: {'plane-credential': 'operator/plane-pat'}}}),
             missing  = await runCli({setupRoot, stateRoot, fake: {...fake, answers: {'plane-credential': path.join(root, 'missing')}}}),
-            admitted = await runCli({setupRoot, stateRoot, fake: greenFake({patPath})});
+            admitted = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, fleetPatPath})});
 
         expect(dir.stderr).toContain('plane-credential: the path is not a regular file; the value was not recorded');
         expect(relative.stderr).toContain('plane-credential: not the absolute path of a file; the value was not recorded');
@@ -267,11 +273,11 @@ test.describe('firstRun CLI', () => {
 
     test('a pending receipt left on disk resumes through the CLI as reconcile-required with JSON output and no replay: the plane\'s own effect stays so under a wrong plane and the halt is reported, a matching observation settles it; a host-file effect settles by its own observation with no plane answering (ADR 0041 §3, the renderer\'s half)', async () => {
         const
-            {setupRoot, stateRoot, patPath} = await scratch(),
-            recordPath                      = path.join(setupRoot, `${RUN_ID}.json`),
-            callsPath                       = path.join(setupRoot, 'fake-run.json'),
-            first                           = await runCli({setupRoot, stateRoot, fake: greenFake({patPath})}),
-            receiptOf                       = async effectId => JSON.parse(await fs.readFile(recordPath, 'utf8')).receipts.find(receipt => receipt.effectId === effectId),
+            {setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            recordPath                                    = path.join(setupRoot, `${RUN_ID}.json`),
+            callsPath                                     = path.join(setupRoot, 'fake-run.json'),
+            first                                         = await runCli({setupRoot, stateRoot, fake: greenFake({patPath, fleetPatPath})}),
+            receiptOf                                     = async effectId => JSON.parse(await fs.readFile(recordPath, 'utf8')).receipts.find(receipt => receipt.effectId === effectId),
             // what a crash between the handler and its receipt leaves on disk: the effect's receipt still pending
             park       = async effectId => {
                 const record = JSON.parse(await fs.readFile(recordPath, 'utf8'));
@@ -322,15 +328,15 @@ test.describe('firstRun CLI', () => {
 
     test('an interrupted hosted secret write that left one of its three files stays unsettled and names the missing files; the complete set settles it', async () => {
         const
-            {root, homeDir, setupRoot, stateRoot, patPath} = await scratch(),
-            keyPath                                        = path.join(root, 'operator', 'gemini-key'),
-            recordPath                                     = path.join(setupRoot, `${RUN_ID}.json`),
-            layout                                         = hostLayout({stateRoot, homeDir}),
-            fake                                           = greenFake({patPath}),
-            hosted                                         = servedPlane => ({...fake, observers: {...fake.observers, servedPlane, validation: {provider: {ok: true, model: 'gemini-3.8-flash'}, embedding: {ok: true, dimension: 3072}}}, answers: {preset: 'hosted', 'plane-credential': patPath, 'provider-key': keyPath, 'desktop-wake': 'enabled'}}),
-            cold                                           = {throw: 'connect ECONNREFUSED 127.0.0.1:3102'},
-            secrets                                        = async () => (await fs.readdir(layout.secretsDir)).sort(),
-            stepOf                                         = run => JSON.parse(run.stdout).steps.find(step => step.id === 'write-secrets');
+            {root, homeDir, setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            keyPath                                                      = path.join(root, 'operator', 'gemini-key'),
+            recordPath                                                   = path.join(setupRoot, `${RUN_ID}.json`),
+            layout                                                       = hostLayout({stateRoot, homeDir}),
+            fake                                                         = greenFake({patPath, fleetPatPath}),
+            hosted                                                       = servedPlane => ({...fake, observers: {...fake.observers, servedPlane, validation: {provider: {ok: true, model: 'gemini-3.8-flash'}, embedding: {ok: true, dimension: 3072}}}, answers: {preset: 'hosted', 'plane-credential': patPath, 'fleet-plane-token': fleetPatPath, 'provider-key': keyPath, 'desktop-wake': 'enabled'}}),
+            cold                                                         = {throw: 'connect ECONNREFUSED 127.0.0.1:3102'},
+            secrets                                                      = async () => (await fs.readdir(layout.secretsDir)).sort(),
+            stepOf                                                       = run => JSON.parse(run.stdout).steps.find(step => step.id === 'write-secrets');
 
         await fs.writeFile(keyPath, 'AIzaSENTINELPROVIDERKEY0123456789abcdefgh\n', {mode: 0o600});
 
@@ -415,17 +421,17 @@ test.describe('firstRun CLI', () => {
         expect(await fs.access(path.join(setupRoot, 'fake-run.json')).then(() => true, () => false), 'no command ran').toBe(false)
     });
 
-    test('AC-2 end to end: a hosted preset writes the provider key as an owner-only secret and points the leaf at the mount; the key is in no record, carrier or log', async () => {
+    test('AC-2 end to end: a hosted preset writes the provider key and supplied Fleet PAT as owner-only secrets and points the leaves at the mounts; no secret appears in record, carrier or logs', async () => {
         const
-            {root, homeDir, setupRoot, stateRoot, patPath} = await scratch(),
-            KEY                                            = 'AIzaSENTINELPROVIDERKEY0123456789abcdefgh',
-            keyPath                                        = path.join(root, 'operator', 'gemini-key');
+            {root, homeDir, setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            KEY                                                          = 'AIzaSENTINELPROVIDERKEY0123456789abcdefgh',
+            keyPath                                                      = path.join(root, 'operator', 'gemini-key');
 
         await fs.writeFile(keyPath, `${KEY}\n`, {mode: 0o600});
 
         const
-            fake   = greenFake({patPath}),
-            hosted = await runCli({homeDir, setupRoot, stateRoot, fake: {...fake, observers: {...fake.observers, validation: {provider: {ok: true, model: 'gemini-3.8-flash'}, embedding: {ok: true, dimension: 3072}}}, answers: {preset: 'hosted', 'plane-credential': patPath, 'provider-key': keyPath, 'desktop-wake': 'enabled'}}}),
+            fake   = greenFake({patPath, fleetPatPath}),
+            hosted = await runCli({homeDir, setupRoot, stateRoot, fake: {...fake, observers: {...fake.observers, validation: {provider: {ok: true, model: 'gemini-3.8-flash'}, embedding: {ok: true, dimension: 3072}}}, answers: {preset: 'hosted', 'plane-credential': patPath, 'fleet-plane-token': fleetPatPath, 'provider-key': keyPath, 'desktop-wake': 'enabled'}}}),
             output = JSON.parse(hosted.stdout),
             layout = hostLayout({stateRoot, homeDir}),
             env    = await fs.readFile(layout.envFile, 'utf8');
@@ -438,6 +444,8 @@ test.describe('firstRun CLI', () => {
         expect(env).toContain('NEO_VECTOR_DIMENSION=3072\n');
         expect(env).not.toContain(KEY);
         expect(env).not.toContain(PAT);
+        expect(env).not.toContain(FLEET_PAT);
+        expect(await fs.readFile(path.join(layout.secretsDir, 'fleet-plane-token'), 'utf8')).toBe(FLEET_PAT);
         expect(await fs.readFile(path.join(layout.secretsDir, 'gemini-api-key'), 'utf8')).toBe(KEY);
         expect((await fs.stat(path.join(layout.secretsDir, 'gemini-api-key'))).mode & 0o777).toBe(0o600);
 
@@ -446,41 +454,114 @@ test.describe('firstRun CLI', () => {
 
             expect(text, file).not.toContain(KEY);
             expect(text, file).not.toContain(PAT);
+            expect(text, file).not.toContain(FLEET_PAT);
         }
         expect(hosted.stdout).not.toContain(KEY);
+        expect(hosted.stdout).not.toContain(FLEET_PAT);
         expect(hosted.stderr).not.toContain(KEY);
+        expect(hosted.stderr).not.toContain(FLEET_PAT);
     });
 
-    test('AC-3: a preset the profile would not honour is refused before any file is written', async () => {
+    test('AC-1 & AC-3: missing provider key or missing Fleet PAT in github-pat mode refuses before writing any file', async () => {
         // a hosted answer without a provider key on a host where nothing serves yet: the credential step
         // refuses, no secret and no carrier appear, the run stays pending
         const
-            {homeDir, setupRoot, stateRoot, patPath} = await scratch(),
-            fake                                     = greenFake({patPath, servedPlane: {throw: 'connection refused'}, done: {throw: 'no plane to ask'}}),
-            result                                   = await runCli({homeDir, setupRoot, stateRoot, fake: {...fake, observers: {...fake.observers, validation: {throw: 'no plane to ask'}}, answers: {preset: 'hosted', 'plane-credential': patPath, 'desktop-wake': 'enabled'}}}),
-            layout                                   = hostLayout({stateRoot, homeDir});
+            {homeDir, setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            fake                                                   = greenFake({patPath, fleetPatPath, servedPlane: {throw: 'connection refused'}, done: {throw: 'no plane to ask'}}),
+            result                                                 = await runCli({homeDir, setupRoot, stateRoot, fake: {...fake, observers: {...fake.observers, validation: {throw: 'no plane to ask'}}, answers: {preset: 'hosted', 'plane-credential': patPath, 'fleet-plane-token': fleetPatPath, 'desktop-wake': 'enabled'}}}),
+            layout                                                 = hostLayout({stateRoot, homeDir});
 
         expect(result.code).toBe(2);
         expect(result.stderr).toMatch(/credentials refused before any write:\n\s+the 'hosted' preset requires a provider key and none was given/);
         await expect(fs.access(layout.envFile)).rejects.toThrow();
         await expect(fs.access(layout.secretsDir)).rejects.toThrow();
         expect(JSON.parse(result.stdout).steps.find(step => step.id === 'provider-key')).toMatchObject({status: 'pending', reason: 'unanswered'});
+
+        // github-pat setup without a Fleet PAT refuses before writing ANY credential, carrier or docker command
+        const
+            noFleetRun    = await scratch(),
+            noFleetLayout = hostLayout({stateRoot: noFleetRun.stateRoot, homeDir: noFleetRun.homeDir}),
+            noFleetFake   = greenFake({patPath: noFleetRun.patPath, servedPlane: {throw: 'connection refused'}, done: {throw: 'no plane to ask'}}),
+            noFleetRes    = await runCli({
+                homeDir  : noFleetRun.homeDir,
+                setupRoot: noFleetRun.setupRoot,
+                stateRoot: noFleetRun.stateRoot,
+                fake     : {...noFleetFake, observers: {...noFleetFake.observers, validation: {throw: 'no plane to ask'}}}
+            });
+
+        expect(noFleetRes.code).toBe(2);
+        expect(noFleetRes.stderr).toMatch(/credentials refused before any write:/);
+        expect(noFleetRes.stderr).toContain('fleetPlaneToken');
+        expect(noFleetRes.stderr).toContain('github-pat');
+        expect(noFleetRes.stderr).toContain('401');
+        expect(noFleetRes.stderr).toContain('NEO_AGENT_IDENTITY');
+        await expect(fs.access(noFleetLayout.secretsDir)).rejects.toThrow();
+        await expect(fs.access(noFleetLayout.envFile)).rejects.toThrow();
+        await expect(fs.access(path.join(noFleetRun.setupRoot, 'fake-run.json'))).rejects.toThrow();
+    });
+
+    test('AC-2 CLI flag: --fleet-plane-token supplies the Fleet PAT file unchanged, updates on rotation, and refuses a pasted raw token', async () => {
+        const
+            {root, homeDir, setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            layout                                                       = hostLayout({stateRoot, homeDir}),
+            fleetPatPathB                                                = path.join(root, 'operator', 'fleet-plane-pat-b'),
+            FLEET_PAT_B                                                  = 'ghp_FAKEFLEET_ROTATED_0123456789abcdefghi';
+
+        await fs.writeFile(fleetPatPathB, `${FLEET_PAT_B}\n`, {mode: 0o600});
+
+        const cold = await runCli({
+            homeDir,
+            setupRoot,
+            stateRoot,
+            extra: ['--fleet-plane-token', fleetPatPath],
+            fake : greenFake({patPath})
+        });
+
+        expect(cold.code, cold.stderr).toBe(0);
+        expect(await fs.readFile(path.join(layout.secretsDir, 'fleet-plane-token'), 'utf8')).toBe(FLEET_PAT);
+        expect((await fs.stat(path.join(layout.secretsDir, 'fleet-plane-token'))).mode & 0o777).toBe(0o600);
+        expect(cold.stdout).not.toContain(FLEET_PAT);
+        expect(cold.stderr).not.toContain(FLEET_PAT);
+
+        const rotated = await runCli({
+            homeDir,
+            setupRoot,
+            stateRoot,
+            extra: ['--fleet-plane-token', fleetPatPathB],
+            fake : greenFake({patPath, answers: false})
+        });
+
+        expect(rotated.code, rotated.stderr).toBe(0);
+        expect(await fs.readFile(path.join(layout.secretsDir, 'fleet-plane-token'), 'utf8')).toBe(FLEET_PAT_B);
+
+        const pasted = await runCli({
+            homeDir,
+            setupRoot,
+            stateRoot,
+            extra: ['--fleet-plane-token', 'PASTED_FLEET_PAT_NOT_A_PATH'],
+            fake : greenFake({patPath, answers: false})
+        });
+
+        expect(pasted.code).toBe(1);
+        expect(pasted.stderr).toContain('fleet-plane-token: not the absolute path of a file; the value was not recorded');
+        expect(pasted.stderr).not.toContain('PASTED_FLEET_PAT_NOT_A_PATH');
+        expect(await fs.readFile(path.join(layout.secretsDir, 'fleet-plane-token'), 'utf8')).toBe(FLEET_PAT_B);
     });
 
     test('a fake host\'s provider-key answer for a local preset is never recorded: the question is decided after the preset consent (review round 1, RA-2)', async () => {
         const
-            {root, setupRoot, stateRoot, patPath} = await scratch(),
-            keyPath                               = path.join(root, 'operator', 'gemini-key');
+            {root, setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            keyPath                                             = path.join(root, 'operator', 'gemini-key');
 
         await fs.writeFile(keyPath, 'AIzaFAKEKEY\n', {mode: 0o600});
 
         const
-            fake   = greenFake({patPath}),
-            local  = await runCli({setupRoot, stateRoot, fake: {...fake, answers: {preset: 'local-small', 'plane-credential': patPath, 'provider-key': keyPath, 'desktop-wake': 'enabled'}}}),
+            fake   = greenFake({patPath, fleetPatPath}),
+            local  = await runCli({setupRoot, stateRoot, fake: {...fake, answers: {preset: 'local-small', 'plane-credential': patPath, 'fleet-plane-token': fleetPatPath, 'provider-key': keyPath, 'desktop-wake': 'enabled'}}}),
             record = JSON.parse(await fs.readFile(path.join(setupRoot, `${RUN_ID}.json`), 'utf8'));
 
         expect(local.code, local.stderr).toBe(0);
-        expect(record.consents.map(consent => consent.stepId)).toEqual(['preset', 'plane-credential', 'desktop-wake']);
+        expect(record.consents.map(consent => consent.stepId)).toEqual(['preset', 'plane-credential', 'desktop-wake', 'fleet-plane-token']);
         expect(JSON.parse(local.stdout).steps.find(step => step.id === 'provider-key')).toMatchObject({status: 'ok', reason: "not needed: the 'local-small' preset requires no providerKey", answer: null});
     });
 
@@ -498,6 +579,8 @@ test.describe('firstRun CLI', () => {
             .toBe(path.join(os.homedir(), 'Library', 'LaunchAgents', WAKE_RECEIVER_PLIST_NAME));
         expect(() => parseArgs(['--bogus'], {})).toThrow(/unknown flag '--bogus'/);
         expect(() => parseArgs(['--plane-id'], {})).toThrow(/needs a value/);
+        expect(() => parseArgs(['--fleet-plane-token'], {})).toThrow(/needs a value/);
+        expect(parseArgs(['--fleet-plane-token', '/x/fleet-pat'], {}).fleetPlaneToken).toBe('/x/fleet-pat');
         expect(hostLayout({stateRoot: '/srv/state'}).envFile).toBe('/srv/state/config/local-agent-os.env');
 
         const {observers, answers} = fakeHostObservers({observers: {done: {throw: 'kb unreachable'}, servedPlane: {id: 'p'}}, answers: {preset: 'hosted'}});
@@ -714,12 +797,12 @@ test.describe('firstRun CLI', () => {
 
     test('a cold run that names no plane binds the profile\'s target and gets past write-env; the flags still override it', async () => {
         const
-            {homeDir, setupRoot, stateRoot, patPath} = await scratch(),
-            profile                                  = hostLayout({stateRoot, homeDir}).target,
-            cold                                     = await runCli({homeDir, setupRoot, stateRoot, named: false, fake: greenFake({patPath, planeId: profile.planeId, dataRoot: profile.dataRoot})}),
-            output                                   = JSON.parse(cold.stdout),
-            record                                   = JSON.parse(await fs.readFile(path.join(setupRoot, `${RUN_ID}.json`), 'utf8')),
-            env                                      = await fs.readFile(hostLayout({stateRoot, homeDir}).envFile, 'utf8');
+            {homeDir, setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            profile                                                = hostLayout({stateRoot, homeDir}).target,
+            cold                                                   = await runCli({homeDir, setupRoot, stateRoot, named: false, fake: greenFake({patPath, fleetPatPath, planeId: profile.planeId, dataRoot: profile.dataRoot})}),
+            output                                                 = JSON.parse(cold.stdout),
+            record                                                 = JSON.parse(await fs.readFile(path.join(setupRoot, `${RUN_ID}.json`), 'utf8')),
+            env                                                    = await fs.readFile(hostLayout({stateRoot, homeDir}).envFile, 'utf8');
 
         expect(output.target).toEqual(profile);
         expect(record.target).toEqual(profile);
@@ -733,7 +816,7 @@ test.describe('firstRun CLI', () => {
         // the same host with the flags: the named plane, nothing of the profile's
         const other = await scratch();
 
-        expect(JSON.parse((await runCli({setupRoot: other.setupRoot, stateRoot: other.stateRoot, fake: greenFake({patPath: other.patPath})})).stdout).target)
+        expect(JSON.parse((await runCli({setupRoot: other.setupRoot, stateRoot: other.stateRoot, fake: greenFake({patPath: other.patPath, fleetPatPath: other.fleetPatPath})})).stdout).target)
             .toEqual({planeId: 'plane-a', dataRoot: '/srv/plane-a', endpoint: 'http://127.0.0.1:3102'});
     });
 
@@ -744,7 +827,7 @@ test.describe('firstRun CLI', () => {
                 homeDir  : declinedRun.homeDir,
                 setupRoot: declinedRun.setupRoot,
                 stateRoot: declinedRun.stateRoot,
-                fake     : {...greenFake({patPath: declinedRun.patPath}), answers: {preset: 'local-small', 'plane-credential': declinedRun.patPath, 'desktop-wake': 'declined'}}
+                fake     : {...greenFake({patPath: declinedRun.patPath, fleetPatPath: declinedRun.fleetPatPath}), answers: {preset: 'local-small', 'plane-credential': declinedRun.patPath, 'fleet-plane-token': declinedRun.fleetPatPath, 'desktop-wake': 'declined'}}
             }),
             declinedOut    = JSON.parse(declined.stdout),
             declinedLayout = hostLayout({stateRoot: declinedRun.stateRoot, homeDir: declinedRun.homeDir});
@@ -763,7 +846,7 @@ test.describe('firstRun CLI', () => {
                 homeDir  : linuxRun.homeDir,
                 setupRoot: linuxRun.setupRoot,
                 stateRoot: linuxRun.stateRoot,
-                fake     : {...greenFake({patPath: linuxRun.patPath, answers: false}), platform: 'linux', answers: {preset: 'local-small', 'plane-credential': linuxRun.patPath}}
+                fake     : {...greenFake({patPath: linuxRun.patPath, fleetPatPath: linuxRun.fleetPatPath, answers: false}), platform: 'linux', answers: {preset: 'local-small', 'plane-credential': linuxRun.patPath, 'fleet-plane-token': linuxRun.fleetPatPath}}
             }),
             linuxOut    = JSON.parse(linux.stdout),
             linuxLayout = hostLayout({stateRoot: linuxRun.stateRoot, homeDir: linuxRun.homeDir});
@@ -799,19 +882,19 @@ test.describe('firstRun CLI', () => {
 
     test('consent changes (decline -> enable, enable -> decline, unchanged resume) validate and rebind the running Compose stack, while incomplete wake evidence blocks exit 0', async () => {
         const
-            {homeDir, setupRoot, stateRoot, patPath} = await scratch(),
-            layout                                   = hostLayout({stateRoot, homeDir}),
-            callsPath                                = path.join(setupRoot, 'fake-run.json'),
-            launchdPath                              = path.join(setupRoot, 'fake-launchd.json'),
-            enabledRecords                           = path.join(layout.wakeStateDir, 'records'),
-            disabledRecords                          = path.join(layout.receiverlessWakeStateDir, 'records');
+            {homeDir, setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            layout                                                 = hostLayout({stateRoot, homeDir}),
+            callsPath                                              = path.join(setupRoot, 'fake-run.json'),
+            launchdPath                                            = path.join(setupRoot, 'fake-launchd.json'),
+            enabledRecords                                         = path.join(layout.wakeStateDir, 'records'),
+            disabledRecords                                        = path.join(layout.receiverlessWakeStateDir, 'records');
 
         // 1. Start declined -> disabled bind, 1 compose call, 0 bootstraps
         const declined = await runCli({
             homeDir,
             setupRoot,
             stateRoot,
-            fake: {...greenFake({patPath}), answers: {preset: 'local-small', 'plane-credential': patPath, 'desktop-wake': 'declined'}}
+            fake: {...greenFake({patPath, fleetPatPath}), answers: {preset: 'local-small', 'plane-credential': patPath, 'fleet-plane-token': fleetPatPath, 'desktop-wake': 'declined'}}
         });
 
         expect(declined.code, declined.stderr).toBe(0);
@@ -884,19 +967,21 @@ test.describe('firstRun CLI', () => {
 
     test('CLI recovers interrupted install, waits through 250ms delayed readiness, restarts stopped receiver, upgrades runtime generation, preserves queued records, and places LaunchAgent under user HOME independently of --state-root', async () => {
         const
-            root        = await fs.mkdtemp(path.join(os.tmpdir(), 'first-run-recovery-')),
-            userHome    = path.join(root, 'user-home'),
-            external    = path.join(root, 'external-volume', 'data', 'fleet'),
-            setupRoot   = path.join(external, 'setup'),
-            patPath     = path.join(root, 'operator', 'plane-pat'),
-            layout      = hostLayout({stateRoot: external, homeDir: userHome}),
-            queuedFile  = path.join(layout.wakeStateDir, 'records', 'queued-wake-1.json'),
-            launchdPath = path.join(setupRoot, 'fake-launchd.json');
+            root         = await fs.mkdtemp(path.join(os.tmpdir(), 'first-run-recovery-')),
+            userHome     = path.join(root, 'user-home'),
+            external     = path.join(root, 'external-volume', 'data', 'fleet'),
+            setupRoot    = path.join(external, 'setup'),
+            patPath      = path.join(root, 'operator', 'plane-pat'),
+            fleetPatPath = path.join(root, 'operator', 'fleet-plane-pat'),
+            layout       = hostLayout({stateRoot: external, homeDir: userHome}),
+            queuedFile   = path.join(layout.wakeStateDir, 'records', 'queued-wake-1.json'),
+            launchdPath  = path.join(setupRoot, 'fake-launchd.json');
 
         try {
             await fs.mkdir(userHome, {recursive: true, mode: 0o700});
             await fs.mkdir(path.dirname(patPath), {recursive: true});
             await fs.writeFile(patPath, `${PAT}\n`, {mode: 0o600});
+            await fs.writeFile(fleetPatPath, `${FLEET_PAT}\n`, {mode: 0o600});
             await fs.mkdir(path.dirname(queuedFile), {recursive: true, mode: 0o700});
             await fs.writeFile(queuedFile, '{"id":"queued-wake-1"}\n', {mode: 0o600});
 
@@ -906,7 +991,7 @@ test.describe('firstRun CLI', () => {
                 setupRoot,
                 stateRoot: external,
                 fake     : {
-                    ...greenFake({patPath}),
+                    ...greenFake({patPath, fleetPatPath}),
                     launchd: {interruptBeforeBootstrap: true}
                 }
             });
@@ -1007,13 +1092,13 @@ test.describe('firstRun CLI', () => {
 
     test('live Compose mount drift with absent or pending receipts blocks premature finish, and pre-custody interrupted start-wake-receiver recovers only on a clean host', async () => {
         const
-            {homeDir, setupRoot, stateRoot, patPath} = await scratch(),
-            layout                                   = hostLayout({stateRoot, homeDir}),
-            disabledRecords                          = path.join(layout.receiverlessWakeStateDir, 'records'),
-            enabledRecords                           = path.join(layout.wakeStateDir, 'records'),
-            recordPath                               = path.join(setupRoot, `${RUN_ID}.json`),
-            callsPath                                = path.join(setupRoot, 'fake-run.json'),
-            composePath                              = path.join(setupRoot, 'fake-compose.json');
+            {homeDir, setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            layout                                                 = hostLayout({stateRoot, homeDir}),
+            disabledRecords                                        = path.join(layout.receiverlessWakeStateDir, 'records'),
+            enabledRecords                                         = path.join(layout.wakeStateDir, 'records'),
+            recordPath                                             = path.join(setupRoot, `${RUN_ID}.json`),
+            callsPath                                              = path.join(setupRoot, 'fake-run.json'),
+            composePath                                            = path.join(setupRoot, 'fake-compose.json');
 
         try {
             // A. Direct production Docker inspection observer (`docker ps` + `docker inspect` mounts)
@@ -1087,7 +1172,7 @@ test.describe('firstRun CLI', () => {
                 homeDir,
                 setupRoot,
                 stateRoot,
-                fake: {...greenFake({patPath}), answers: {preset: 'local-small', 'plane-credential': patPath, 'desktop-wake': 'declined'}}
+                fake: {...greenFake({patPath, fleetPatPath}), answers: {preset: 'local-small', 'plane-credential': patPath, 'fleet-plane-token': fleetPatPath, 'desktop-wake': 'declined'}}
             });
 
             expect(initialDeclined.code, initialDeclined.stderr).toBe(0);
@@ -1171,8 +1256,8 @@ test.describe('firstRun CLI', () => {
                         setupRoot: freshRecovery.setupRoot,
                         stateRoot: freshRecovery.stateRoot,
                         fake     : {
-                            ...greenFake({patPath: freshRecovery.patPath}),
-                            answers: {preset: 'local-small', 'plane-credential': freshRecovery.patPath, 'desktop-wake': 'declined'}
+                            ...greenFake({patPath: freshRecovery.patPath, fleetPatPath: freshRecovery.fleetPatPath}),
+                            answers: {preset: 'local-small', 'plane-credential': freshRecovery.patPath, 'fleet-plane-token': freshRecovery.fleetPatPath, 'desktop-wake': 'declined'}
                         }
                     });
 
@@ -1241,11 +1326,11 @@ test.describe('firstRun CLI', () => {
 
     test('CLI --preset and --provider-key re-apply changed consents over an accepted run while keeping untouched secret files intact and archiving replaced receipts', async () => {
         const
-            {root, homeDir, setupRoot, stateRoot, patPath} = await scratch(),
-            layout                                         = hostLayout({stateRoot, homeDir}),
-            recordPath                                     = path.join(setupRoot, `${RUN_ID}.json`),
-            callsPath                                      = path.join(setupRoot, 'fake-run.json'),
-            keyPath                                        = path.join(root, 'operator', 'gemini-key');
+            {root, homeDir, setupRoot, stateRoot, patPath, fleetPatPath} = await scratch(),
+            layout                                                       = hostLayout({stateRoot, homeDir}),
+            recordPath                                                   = path.join(setupRoot, `${RUN_ID}.json`),
+            callsPath                                                    = path.join(setupRoot, 'fake-run.json'),
+            keyPath                                                      = path.join(root, 'operator', 'gemini-key');
 
         try {
             await fs.writeFile(keyPath, 'fixture-gemini-provider-key-value\n', {mode: 0o600});
@@ -1255,7 +1340,7 @@ test.describe('firstRun CLI', () => {
                 homeDir,
                 setupRoot,
                 stateRoot,
-                fake: {...greenFake({patPath}), answers: {preset: 'local-small', 'plane-credential': patPath, 'desktop-wake': 'declined'}}
+                fake: {...greenFake({patPath, fleetPatPath}), answers: {preset: 'local-small', 'plane-credential': patPath, 'fleet-plane-token': fleetPatPath, 'desktop-wake': 'declined'}}
             });
 
             expect(first.code, first.stderr).toBe(0);
