@@ -63,10 +63,22 @@ const DEFAULT_DEPLOY_TARGETS       = Object.freeze(['cloud-deploy']);
 const DEFAULT_ENGINE_TARGETS       = Object.freeze(['docker-engine']);
 const COMPOSE_RESTART_ACTIONS      = Object.freeze(['reconfigure', 'restart']);
 const DIRECT_LEDGER_STATUSES       = Object.freeze(['actioned', 'recorded', 'failed']);
+const RESULT_DETAIL_KEYS           = Object.freeze(['runtimeAccess', 'supervisor', 'recorded', 'providerResidency', 'ceilingRaise', 'buildCachePrune']);
 const RUNTIME_REFUSAL_REASON_CODES = Object.freeze(Object.assign(Object.create(null), {
     'runtime-authority-lost'            : 'authority-lost',
     'runtime-effect-not-admitted'       : 'effect-no-longer-admitted',
     'runtime-target-incarnation-changed': 'target-incarnation-changed'
+}));
+const TARGET_KIND_POLICY = Object.freeze(Object.assign(Object.create(null), {
+    'supervised-task': Object.freeze({rung: 'rung-1', actions: Object.freeze(['restart', 'warm-provider'])}),
+    'compose-service': Object.freeze({rung: 'rung-2', actions: Object.freeze(['reconfigure', 'restart', 'warm-provider'])}),
+    engine           : Object.freeze({rung: 'rung-2', actions: Object.freeze(['prune-build-cache'])}),
+    'deploy-target'  : Object.freeze({rung: 'rung-3', actions: Object.freeze(['redeploy'])})
+}));
+const RECOVERY_CLASS_BY_ACTION = Object.freeze(Object.assign(Object.create(null), {
+    'warm-provider'    : 'provider-role-residency',
+    'raise-ceiling'    : 'exhaustion',
+    'prune-build-cache': 'exhaustion'
 }));
 
 /**
@@ -85,11 +97,7 @@ function isAuthorityLost(isAuthorityHeld) {
  * @returns {Error}
  */
 function createReasonedError(message, reason) {
-    const error = new Error(message);
-
-    error.reason = reason;
-
-    return error;
+    return Object.assign(new Error(message), {reason});
 }
 
 /**
@@ -99,6 +107,57 @@ function createReasonedError(message, reason) {
  */
 function createTargetIdentity(target) {
     return createRecoveryTargetIdentity({kind: target.kind, id: target.id});
+}
+
+/**
+ * @summary Builds a synthetic `recovery-actuator` diagnosis event for direct or rejected calls.
+ * @param {Object} options
+ * @param {String} options.serviceKey Target service key used to mint the synthetic diagnosis id.
+ * @param {String} options.action Recovery action name.
+ * @param {Number} options.now Observation epoch milliseconds.
+ * @param {String} options.recoveryClass Recovery class label.
+ * @param {Object} options.targetIdentity Typed target identity.
+ * @param {Object} [options.details] Extra diagnosis details merged after `action`.
+ * @returns {Object} Validated recovery diagnosis event.
+ */
+function createSyntheticDiagnosisEvent({serviceKey, action, now, recoveryClass, targetIdentity, details}) {
+    return createRecoveryDiagnosisEvent({
+        diagnosisId  : `recovery-actuator:${serviceKey}:${action || 'unknown'}:${now}`,
+        recoveryClass,
+        confidence   : 1,
+        targetIdentity,
+        evidenceFacts: [],
+        observedAt   : now,
+        source       : 'recovery-actuator',
+        details      : {action, ...details}
+    });
+}
+
+/**
+ * @summary Maps an executor failure to its closed recovery-run reason code.
+ * @param {Error} error Thrown executor error.
+ * @param {Boolean} preparedButNotDispatched Whether a pre-dispatch interlock was written before refusal.
+ * @returns {String} Machine-readable reason code.
+ */
+function classifyExecutorErrorReason(error, preparedButNotDispatched) {
+    if (preparedButNotDispatched) return 'restart-effect-not-dispatched';
+    if (error?.reason === 'runtime-effect-partially-applied') return 'effect-no-longer-admitted-after-partial';
+    if (error?.reason === 'runtime-effect-disposition-uncertain') {
+        return error?.restartObservationBaseline
+            ? 'restart-effect-disposition-uncertain'
+            : 'effect-no-longer-admitted-after-uncertain-attempt';
+    }
+    return 'executor-failed';
+}
+
+/**
+ * @summary Projects optional executor result fields onto an outcome object, normalizing absent keys to `null`.
+ * @param {Object} source Executor result object.
+ * @param {ReadonlyArray<String>} keys Keys to project.
+ * @returns {Object} Object mapping every key to `source[key] || null`.
+ */
+function projectNullableFields(source, keys) {
+    return Object.fromEntries(keys.map(key => [key, source[key] || null]));
 }
 
 /**
@@ -157,29 +216,16 @@ export function normalizeRecoveryActuatorTargets(entries, kind) {
     for (const entry of entries) {
         if (typeof entry === 'string') {
             const id = entry.trim();
-            if (id) {
-                targets.push({kind, serviceKey: id, id});
-            }
+            if (id) targets.push({kind, serviceKey: id, id});
             continue;
         }
 
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-            continue;
-        }
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
 
         const id         = String(entry.id || entry.taskName || entry.composeService || entry.deployTarget || entry.engine || '').trim(),
               serviceKey = String(entry.serviceKey || id).trim();
 
-        if (!serviceKey || !id) {
-            continue;
-        }
-
-        targets.push({
-            ...entry,
-            kind,
-            serviceKey,
-            id
-        });
+        if (serviceKey && id) targets.push({...entry, kind, serviceKey, id});
     }
 
     return targets;
@@ -192,11 +238,9 @@ export function normalizeRecoveryActuatorTargets(entries, kind) {
  * @returns {Boolean}
  */
 export function isRecoveryActuatorTargetBlocked(target, blockedTargets) {
-    return blockedTargets.some(blocked => (
-        blocked.serviceKey === target.serviceKey ||
-        blocked.serviceKey === target.id ||
-        blocked.id         === target.serviceKey ||
-        blocked.id         === target.id
+    return blockedTargets.some(({serviceKey, id}) => (
+        serviceKey === target.serviceKey || serviceKey === target.id ||
+        id         === target.serviceKey || id         === target.id
     ));
 }
 
@@ -278,16 +322,6 @@ export class RecoveryActuatorService extends Base {
         return this.actuatorConfig || AiConfig.orchestrator.recoveryActuator;
     }
 
-    /** @summary Resolves the persisted anti-thrash attempt state path. */
-    get healAttemptsPath() {
-        return this.cfg.healAttemptsPath;
-    }
-
-    /** @summary Resolves the durable recovery-run ledger directory. */
-    get recoveryRunStateDir() {
-        return this.cfg.recoveryRunStateDir;
-    }
-
     /**
      * @summary Resolves the durable heal-event ledger directory — the shared record sink for the
      * lifecycle (this actuator) and data worlds of the immune system.
@@ -321,64 +355,29 @@ export class RecoveryActuatorService extends Base {
         );
     }
 
-    /** @summary Resolves the configured compose-service recovery blocklist. */
-    get blockedComposeServices() {
-        return normalizeRecoveryActuatorTargets(this.cfg.blockedComposeServices, 'compose-service');
-    }
+    /**
+     * @summary Normalizes candidate recovery targets for one kind and filters out operator-blocked entries.
+     * @param {Array<String|Object>} entries Raw target entries.
+     * @param {String} kind Recovery target kind.
+     * @param {Array<String|Object>} blocked Operator opt-out entries for `kind`.
+     * @returns {Object[]} Unblocked normalized target descriptors.
+     * @protected
+     */
+    resolveTargets(entries, kind, blocked) {
+        const blockedTargets = normalizeRecoveryActuatorTargets(blocked, kind);
 
-    /** @summary Resolves the configured supervised-task recovery blocklist. */
-    get blockedSupervisedTasks() {
-        return normalizeRecoveryActuatorTargets(this.cfg.blockedSupervisedTasks, 'supervised-task');
-    }
-
-    /** @summary Resolves the configured deploy-target recovery blocklist. */
-    get blockedDeployTargets() {
-        return normalizeRecoveryActuatorTargets(this.cfg.blockedDeployTargets, 'deploy-target');
-    }
-
-    /** @summary Resolves the configured engine recovery blocklist. */
-    get blockedEngines() {
-        return normalizeRecoveryActuatorTargets(this.cfg.blockedEngines || [], 'engine');
-    }
-
-    /** @summary Resolves all currently-known supervised-task recovery targets except blocked ones. */
-    get supervisedTaskTargets() {
-        const taskNames = Object.keys(this.processSupervisorService?.taskDefinitions || {});
-
-        return taskNames
-            .map(taskName => ({
-                kind      : 'supervised-task',
-                serviceKey: taskName,
-                id        : taskName,
-                taskName
-            }))
-            .filter(target => !isRecoveryActuatorTargetBlocked(target, this.blockedSupervisedTasks));
-    }
-
-    /** @summary Resolves all runtime-access compose-service recovery targets except blocked ones. */
-    get composeServiceTargets() {
-        const runtimeAccessConfig = this.deploymentRuntimeAccessService
-            ? this.deploymentRuntimeAccessService.runtimeAccessConfig
-            : AiConfig.orchestrator.deploymentRuntimeAccess;
-
-        return normalizeRecoveryActuatorTargets(runtimeAccessConfig.allowedServices, 'compose-service')
-            .filter(target => !isRecoveryActuatorTargetBlocked(target, this.blockedComposeServices));
-    }
-
-    /** @summary Resolves all built-in deploy-target recovery targets except blocked ones. */
-    get deployTargets() {
-        return normalizeRecoveryActuatorTargets(DEFAULT_DEPLOY_TARGETS, 'deploy-target')
-            .filter(target => !isRecoveryActuatorTargetBlocked(target, this.blockedDeployTargets));
-    }
-
-    /** @summary Resolves all built-in engine recovery targets except blocked ones. */
-    get engineTargets() {
-        return normalizeRecoveryActuatorTargets(DEFAULT_ENGINE_TARGETS, 'engine')
-            .filter(target => !isRecoveryActuatorTargetBlocked(target, this.blockedEngines));
+        return normalizeRecoveryActuatorTargets(entries, kind)
+            .filter(target => !isRecoveryActuatorTargetBlocked(target, blockedTargets));
     }
 
     /**
      * @summary Applies one bounded recovery action if the target registry and anti-thrash envelope admit it.
+     *
+     * `isAuthorityHeld` is an optional `() => Boolean` live-authority oracle revalidated INSIDE this method
+     * immediately before any privileged effect (omitting it preserves legacy behaviour). `knob` and
+     * `knobValues` serve `reconfigure` and `raise-ceiling`: a controller names a KNOB, never a config leaf,
+     * so the transaction boundary belongs to the closed set (`raise-ceiling` may omit values to invoke the
+     * knob's registry-owned automatic policy; `reconfigure` remains caller-authored).
      *
      * @param {String} serviceKey Stable recovery target key.
      * @param {String} action reconfigure | restart | redeploy | warm-provider | raise-ceiling | prune-build-cache.
@@ -388,29 +387,18 @@ export class RecoveryActuatorService extends Base {
      * @param {String|null} [options.recoveryRunId=null] Optional stable recovery run id.
      * @param {Number} [options.now=Date.now()] Epoch milliseconds.
      * @param {String|null} [options.reason=null] Operator/controller reason.
+     * @param {Function|null} [options.isAuthorityHeld=null] Live authority oracle.
      * @param {Function|null} [options.isEffectStillAdmitted=null] Last-boundary effect predicate.
      * @param {String|null} [options.expectedContainerId=null] Diagnosed container incarnation.
+     * @param {Object[]|null} [options.diagnosedWrongResidents=null] Diagnosed wrong-resident provider entries.
+     * @param {String|null} [options.knob=null] Closed-registry knob identifier.
+     * @param {Object|null} [options.knobValues=null] Caller-authored knob leaf values.
      * @returns {Promise<Object>} Action outcome descriptor.
      */
     async apply(serviceKey, action, {
-        diagnosisEvent = null,
-        targetIdentity = null,
-        recoveryRunId = null,
-        now = Date.now(),
-        reason = null,
-        // Current-authority oracle, `() => Boolean`, revalidated INSIDE this method immediately before
-        // the privileged effect. Optional so existing callers are unchanged; a caller that omits it
-        // keeps today's behaviour exactly.
-        isAuthorityHeld = null,
-        isEffectStillAdmitted = null,
-        expectedContainerId = null,
-        diagnosedWrongResidents = null,
-        // `reconfigure` and `raise-ceiling` consume these. A controller names a KNOB, never a config
-        // leaf — the transaction boundary belongs to the closed set, so a caller cannot compose an
-        // arbitrary group of leaves and have it applied as one. `raise-ceiling` may omit values to
-        // invoke the knob's registry-owned automatic policy; `reconfigure` remains caller-authored.
-        knob = null,
-        knobValues = null
+        diagnosisEvent = null, targetIdentity = null, recoveryRunId = null, now = Date.now(), reason = null,
+        isAuthorityHeld = null, isEffectStillAdmitted = null, expectedContainerId = null,
+        diagnosedWrongResidents = null, knob = null, knobValues = null
     } = {}) {
         if (typeof serviceKey !== 'string' || serviceKey.length === 0) {
             throw new TypeError('RecoveryActuatorService.apply: serviceKey is required');
@@ -421,40 +409,26 @@ export class RecoveryActuatorService extends Base {
         // `finishAction`, which appends to the successor's recovery-run ledger. None of them lands an
         // effect, so none has the post-effect audit rationale that justifies the provenance-marked
         // write further down. A displaced holder must reach none of them.
-        if (isAuthorityLost(isAuthorityHeld)) {
-            return declineOutcome('authority-lost', {serviceKey, action});
-        }
-        if (!DEFAULT_ACTIONS.includes(action)) {
-            return this.rejectAction({serviceKey, action, now, reasonCode: 'unsupported-action', targetIdentity});
-        }
-        if (this.cfg.enabled !== true) {
-            return this.rejectAction({serviceKey, action, now, reasonCode: 'actuator-disabled', targetIdentity});
-        }
+        if (isAuthorityLost(isAuthorityHeld)) return declineOutcome('authority-lost', {serviceKey, action});
+
+        const reject = (reasonCode, extra) => this.rejectAction({serviceKey, action, now, reasonCode, ...extra});
+
+        if (!DEFAULT_ACTIONS.includes(action)) return reject('unsupported-action', {targetIdentity});
+        if (this.cfg.enabled !== true)         return reject('actuator-disabled', {targetIdentity});
 
         const target = this.resolveTarget({serviceKey, action, targetIdentity});
 
-        if (!target) {
-            return this.rejectAction({serviceKey, action, now, reasonCode: 'target-not-recoverable', targetIdentity});
-        }
+        if (!target)                                         return reject('target-not-recoverable', {targetIdentity});
+        if (!this.isActionAllowedForTarget({action, target})) return reject('action-not-allowed-for-target', {target});
 
-        if (!this.isActionAllowedForTarget({action, target})) {
-            return this.rejectAction({serviceKey, action, now, reasonCode: 'action-not-allowed-for-target', target});
-        }
-
-        const composeRestartAction = target.kind === 'compose-service' &&
-            COMPOSE_RESTART_ACTIONS.includes(action);
+        const composeRestartAction = target.kind === 'compose-service' && COMPOSE_RESTART_ACTIONS.includes(action);
 
         if (composeRestartAction) {
             const pendingRestart = await this.readPendingRestartRun({serviceKey, target});
 
             if (pendingRestart) {
                 return this.reconcileUncertainRestart({
-                    pending: pendingRestart,
-                    serviceKey,
-                    action : pendingRestart.details?.action || action,
-                    target,
-                    now,
-                    isAuthorityHeld
+                    pending: pendingRestart, serviceKey, action: pendingRestart.details?.action || action, target, now, isAuthorityHeld
                 });
             }
         }
@@ -475,9 +449,8 @@ export class RecoveryActuatorService extends Base {
             return declineOutcome('futility-frozen', {serviceKey, action, target, frozen: futilityGate.entry});
         }
 
-        const attempts = await this.readHealAttempts();
-
-        const gate = this.evaluateEnvelope({attempts, serviceKey, action, now});
+        const attempts = await this.readHealAttempts(),
+              gate     = this.evaluateEnvelope({attempts, serviceKey, action, now});
 
         // REVALIDATED HERE, after the awaited preparation above and before ANY write — not by the
         // caller before `apply` was entered. `readHealAttempts` is I/O, so a caller that checked
@@ -491,48 +464,55 @@ export class RecoveryActuatorService extends Base {
         //
         // `evaluateEnvelope` is synchronous, so this remains the last point before the privileged
         // effect on the admitted path as well: one check, both paths, no await after it.
-        if (isAuthorityLost(isAuthorityHeld)) {
-            return declineOutcome('authority-lost', {serviceKey, action, target});
-        }
+        if (isAuthorityLost(isAuthorityHeld)) return declineOutcome('authority-lost', {serviceKey, action, target});
+
+        const startedAt = now,
+              finish    = extra => this.finishAction({
+                  action, serviceKey, target, startedAt, recoveryRunId, isAuthorityHeld, ...extra
+              });
 
         if (!gate.admitted) {
-            return this.finishAction({
-                action,
+            return finish({
                 attempt       : gate.attempt,
                 backoffUntil  : gate.backoffUntil || null,
                 diagnosisEvent: this.resolveDiagnosisEvent({diagnosisEvent, action, target, now}),
                 outcome       : {status: gate.status, reasonCode: gate.reasonCode},
-                recoveryRunId,
-                serviceKey,
-                startedAt     : now,
-                target,
-                taskStatus    : gate.status === 'recorded' ? 'failed' : 'skipped',
-                isAuthorityHeld
+                taskStatus    : gate.status === 'recorded' ? 'failed' : 'skipped'
             });
         }
 
-        const startedAt              = now,
-              diagnosis              = this.resolveDiagnosisEvent({diagnosisEvent, action, target, now: startedAt}),
-              resolvedWrongResidents = this.extractDiagnosedWrongResidents({diagnosis, diagnosedWrongResidents}),
-              nextAttempt            = gate.attempt + 1,
-              runId                  = this.getRecoveryRunId({recoveryRunId, serviceKey, action, startedAt});
+        const diagnosis               = this.resolveDiagnosisEvent({diagnosisEvent, action, target, now: startedAt}),
+              resolvedWrongResidents  = this.extractDiagnosedWrongResidents({diagnosis, diagnosedWrongResidents}),
+              nextAttempt             = gate.attempt + 1,
+              runId                   = this.getRecoveryRunId({recoveryRunId, serviceKey, action, startedAt}),
+              finishAttempt           = extra => finish({attempt: nextAttempt, diagnosisEvent: diagnosis, recoveryRunId: runId, ...extra}),
+              buildUncertainReobserve = (requestedAt, cooldownMs) => this.buildReobserveRequest({
+                  recoveryRunId : runId,
+                  diagnosisEvent: diagnosis,
+                  requestedAt,
+                  cooldownMs,
+                  reason        : 'effect-disposition-uncertain'
+              }),
+              recordAttempt           = (updatedAt, backoffUntil, extra) => this.persistAndWriteAttempt({
+                  attempts,
+                  serviceKey,
+                  action,
+                  attempt: nextAttempt,
+                  backoffUntil,
+                  now    : updatedAt,
+                  isAuthorityHeld,
+                  ...extra
+              });
 
         let restartDispatchMarker = null;
 
         const onBeforeRestartDispatch = composeRestartAction &&
             this.deploymentRuntimeAccessService?.supportsRestartDispatchInterlock === true
             ? async ({baseline, clientTimeoutMs, restartTimeoutSeconds}) => {
-                  const requestedAt      = Date.now(),
-                        nextBackoffAt    = this.computeBackoffUntil({attempt: nextAttempt, now: requestedAt}),
-                        reobserveRequest = this.buildReobserveRequest({
-                            recoveryRunId : runId,
-                            diagnosisEvent: diagnosis,
-                            requestedAt,
-                            // A successor must not judge an in-flight Docker call before the
-                            // observer's own response window has elapsed.
-                            cooldownMs: Math.max(this.getVerifyCooldownMs(), clientTimeoutMs),
-                            reason    : 'effect-disposition-uncertain'
-                        }),
+                  const requestedAt = Date.now(),
+                        // A successor must not judge an in-flight Docker call before the
+                        // observer's own response window has elapsed.
+                        reobserveRequest = buildUncertainReobserve(requestedAt, Math.max(this.cfg.verifyCooldownMs, clientTimeoutMs)),
                         restartReobserve = this.buildRestartReobserveContext({
                             diagnosisEvent: diagnosis,
                             baseline,
@@ -548,7 +528,7 @@ export class RecoveryActuatorService extends Base {
                             startedAt,
                             updatedAt     : requestedAt,
                             completedAt   : null,
-                            backoffUntil  : nextBackoffAt,
+                            backoffUntil  : this.computeBackoffUntil({attempt: nextAttempt, now: requestedAt}),
                             reobserveRequest,
                             details       : buildOutcome({
                                 status           : 'pending',
@@ -566,12 +546,8 @@ export class RecoveryActuatorService extends Base {
                   // This is the durable interlock, not post-hoc audit. It lands before the POST and
                   // is read by every successor. If authority moves while it is being written, the
                   // store refuses and the runtime never dispatches.
-                  await this.appendRecoveryRunEntry(entry, {
-                      isAuthorityHeld,
-                      preserveOnAuthorityLoss: false
-                  });
-
-                  restartDispatchMarker = {reobserveRequest, restartReobserve}
+                  await this.appendRecoveryRunEntry(entry, {isAuthorityHeld, preserveOnAuthorityLoss: false});
+                  restartDispatchMarker = {reobserveRequest, restartReobserve};
               }
             : null;
 
@@ -621,12 +597,7 @@ export class RecoveryActuatorService extends Base {
                   uncertainRestart           = composeRestartAction &&
                       error?.effectDisposition === 'uncertain' && error?.restartObservationBaseline,
                   reobserveRequest           = uncertainRestart
-                      ? restartDispatchMarker?.reobserveRequest || this.buildReobserveRequest({
-                            recoveryRunId : runId,
-                            diagnosisEvent: diagnosis,
-                            requestedAt   : updatedAt,
-                            reason        : 'effect-disposition-uncertain'
-                        })
+                      ? restartDispatchMarker?.reobserveRequest || buildUncertainReobserve(updatedAt)
                       : undefined;
 
             // The append-only audit below is written in BOTH cases; the mutable shared state is not.
@@ -634,68 +605,38 @@ export class RecoveryActuatorService extends Base {
             // — that is the same reasoning the pre-effect refusal uses — but the record of a
             // possibly-landed effect belongs to the ledger regardless of who holds the lease now.
             if (!authorityLostAfterDispatch && !preparedButNotDispatched) {
-                await this.persistAndWriteAttempt({
-                    attempts,
-                    serviceKey,
-                    action,
-                    attempt     : nextAttempt,
-                    backoffUntil: nextBackoffAt,
-                    now         : updatedAt,
-                    status      : 'failed',
-                    isAuthorityHeld
-                });
+                await recordAttempt(updatedAt, nextBackoffAt, {status: 'failed'});
             }
 
-            return this.finishAction({
-                action,
-                attempt       : nextAttempt,
-                backoffUntil  : nextBackoffAt,
-                diagnosisEvent: diagnosis,
-                outcome       : {
+            return finishAttempt({
+                backoffUntil               : nextBackoffAt,
+                updatedAt,
+                taskStatus                 : preparedButNotDispatched ? 'skipped' : 'failed',
+                reobserveRequest,
+                settlesPreDispatchInterlock: preparedButNotDispatched,
+                outcome                    : {
                     status    : preparedButNotDispatched ? 'declined' : 'failed',
-                    reasonCode: preparedButNotDispatched
-                        ? 'restart-effect-not-dispatched'
-                        : error?.reason === 'runtime-effect-partially-applied'
-                        ? 'effect-no-longer-admitted-after-partial'
-                        : error?.reason === 'runtime-effect-disposition-uncertain'
-                            ? (error?.restartObservationBaseline
-                                ? 'restart-effect-disposition-uncertain'
-                                : 'effect-no-longer-admitted-after-uncertain-attempt')
-                            : 'executor-failed',
+                    reasonCode: classifyExecutorErrorReason(error, preparedButNotDispatched),
                     error     : error.message,
                     // `not-applied` is a claim; `uncertain` is the absence of one. A reader that
                     // cannot tell them apart will assume the effect did not happen, which is the
                     // assumption that makes a duplicate restart look safe.
-                    effectDisposition         : preparedButNotDispatched
+                    effectDisposition: preparedButNotDispatched
                         ? 'not-applied'
                         : error?.effectDisposition || (authorityLostAfterDispatch ? 'uncertain' : 'not-applied'),
-                    ...(error?.restartObservationBaseline
-                        ? {
-                            restartObservationBaseline: error.restartObservationBaseline,
-                            restartDispatch           : {
-                                requestedAt: restartDispatchMarker?.reobserveRequest?.requestedAt ?? null
-                            },
-                            restartReobserve          : this.buildRestartReobserveContext({
-                                diagnosisEvent       : diagnosis,
-                                baseline             : error.restartObservationBaseline,
-                                restartTimeoutSeconds: restartDispatchMarker?.restartReobserve?.restartTimeoutSeconds ?? null,
-                                clientTimeoutMs      : restartDispatchMarker?.restartReobserve?.clientTimeoutMs ?? null
-                            })
-                        }
-                        : {}),
+                    ...(error?.restartObservationBaseline ? {
+                        restartObservationBaseline: error.restartObservationBaseline,
+                        restartDispatch           : {requestedAt: restartDispatchMarker?.reobserveRequest?.requestedAt ?? null},
+                        restartReobserve          : this.buildRestartReobserveContext({
+                            ...restartDispatchMarker?.restartReobserve,
+                            diagnosisEvent: diagnosis,
+                            baseline      : error.restartObservationBaseline
+                        })
+                    } : {}),
                     ...(uncertainRestart ? {retentionClass: ACTIVE_RECOVERY_RUN_RETENTION_CLASS} : {}),
                     ...(error?.providerResidency ? {providerResidency: error.providerResidency} : {}),
                     authorityLostAfterDispatch
-                },
-                recoveryRunId              : runId,
-                serviceKey,
-                startedAt,
-                target,
-                taskStatus                 : preparedButNotDispatched ? 'skipped' : 'failed',
-                updatedAt,
-                isAuthorityHeld,
-                reobserveRequest,
-                settlesPreDispatchInterlock: preparedButNotDispatched
+                }
             });
         }
 
@@ -714,48 +655,26 @@ export class RecoveryActuatorService extends Base {
         // anti-thrash state is successor-owned and fenced; the append-only action audit survives a
         // takeover with explicit provenance because the effect genuinely landed.
         if (heldAfterEffect) {
-            await this.persistAndWriteAttempt({
-                attempts,
-                serviceKey,
-                action,
-                attempt            : nextAttempt,
-                backoffUntil       : nextBackoffAt,
-                now                : updatedAt,
+            await recordAttempt(updatedAt, nextBackoffAt, {
                 status             : finalStatus,
                 alarmOnly          : pruneFreedNothing,
-                alarmOnlyReasonCode: pruneFreedNothing ? 'prune-freed-nothing' : null,
-                isAuthorityHeld
+                alarmOnlyReasonCode: pruneFreedNothing ? 'prune-freed-nothing' : null
             });
         } else {
             this.writeLog?.('WARN', `[RecoveryActuator] Authority moved during the ${serviceKey} ${action}; not writing the successor's heal-attempt state.`);
         }
 
-        return this.finishAction({
-            action,
-            attempt       : nextAttempt,
-            backoffUntil  : nextBackoffAt,
-            diagnosisEvent: diagnosis,
-            outcome       : {
-                status           : finalStatus,
+        return finishAttempt({
+            backoffUntil: nextBackoffAt,
+            updatedAt,
+            taskStatus  : pruneFreedNothing ? 'failed' : 'completed',
+            outcome     : {
+                status: finalStatus,
                 ...(pruneFreedNothing ? {reasonCode: 'prune-freed-nothing', alarmOnly: true} : {}),
                 ...(heldAfterEffect ? {} : {authorityLostAfterEffect: true}),
-                ...(restartDispatchMarker
-                    ? {restartDispatch: {requestedAt: restartDispatchMarker.reobserveRequest.requestedAt}}
-                    : {}),
-                runtimeAccess    : result.runtimeAccess || null,
-                supervisor       : result.supervisor || null,
-                recorded         : result.recorded || null,
-                providerResidency: result.providerResidency || null,
-                ceilingRaise     : result.ceilingRaise || null,
-                buildCachePrune  : result.buildCachePrune || null
-            },
-            recoveryRunId: runId,
-            serviceKey,
-            startedAt,
-            target,
-            taskStatus   : pruneFreedNothing ? 'failed' : 'completed',
-            updatedAt,
-            isAuthorityHeld
+                ...(restartDispatchMarker ? {restartDispatch: {requestedAt: restartDispatchMarker.reobserveRequest.requestedAt}} : {}),
+                ...projectNullableFields(result, RESULT_DETAIL_KEYS)
+            }
         });
     }
 
@@ -777,12 +696,7 @@ export class RecoveryActuatorService extends Base {
      * durable stores so each can sample adjacent to its own append.
      * @returns {Promise<Object>} Record outcome descriptor.
      */
-    async recordDiagnosis(diagnosisEvent, {
-        recoveryRunId = null,
-        now = Date.now(),
-        reason = null,
-        isAuthorityHeld = null
-    } = {}) {
+    async recordDiagnosis(diagnosisEvent, {recoveryRunId = null, now = Date.now(), reason = null, isAuthorityHeld = null} = {}) {
         // The heal-event ledger and the recovery-run ledger are SHARED durable state, and that is what
         // makes this a fence rather than bookkeeping. An earlier revision left this terminal open on
         // the argument that losing the record would erase the evidence an instance stopped acting.
@@ -790,9 +704,7 @@ export class RecoveryActuatorService extends Base {
         // controller-owned success terminal, indistinguishable from ordinary operation, so a displaced
         // holder was not leaving evidence of stopping — it was writing into the successor's ledger as
         // though it were still the authority.
-        if (isAuthorityLost(isAuthorityHeld)) {
-            return declineOutcome('authority-lost');
-        }
+        if (isAuthorityLost(isAuthorityHeld)) return declineOutcome('authority-lost');
 
         let diagnosis;
 
@@ -803,19 +715,11 @@ export class RecoveryActuatorService extends Base {
         }
 
         if (diagnosis.details?.actionClass !== 'record') {
-            return buildOutcome({
-                status        : 'rejected',
-                reasonCode    : 'diagnosis-not-recordable',
-                targetIdentity: diagnosis.targetIdentity
-            });
+            return buildOutcome({status: 'rejected', reasonCode: 'diagnosis-not-recordable', targetIdentity: diagnosis.targetIdentity});
         }
 
         const serviceKey = diagnosis.targetIdentity.id,
-              target     = {
-                  kind: diagnosis.targetIdentity.kind,
-                  serviceKey,
-                  id  : serviceKey
-              },
+              target     = {kind: diagnosis.targetIdentity.kind, serviceKey, id: serviceKey},
               reasonCode = diagnosis.details.reasonCode || reason || 'diagnosis-record';
 
         // THE SAME FUTILITY GATE THE ACTUATED TERMINAL PASSES — and this is the half that matters most.
@@ -852,6 +756,10 @@ export class RecoveryActuatorService extends Base {
             }
         }, {now, isAuthorityHeld});
 
+        // The SECOND append of this method. The entry check above is separated from it by an
+        // awaited `appendHealEvent`, so it cannot bind this one; `finishAction` re-samples and
+        // the store stamps `heldAtWrite`. A record-only terminal dispatched nothing, so it
+        // refuses rather than being preserved.
         return this.finishAction({
             action        : 'record',
             diagnosisEvent: diagnosis,
@@ -862,10 +770,6 @@ export class RecoveryActuatorService extends Base {
             target,
             taskStatus    : 'failed',
             updatedAt     : Date.now(),
-            // The SECOND append of this method. The entry check above is separated from it by an
-            // awaited `appendHealEvent`, so it cannot bind this one; `finishAction` re-samples and
-            // the store stamps `heldAtWrite`. A record-only terminal dispatched nothing, so it
-            // refuses rather than being preserved.
             isAuthorityHeld
         });
     }
@@ -896,17 +800,19 @@ export class RecoveryActuatorService extends Base {
      * @returns {Object|null}
      */
     resolveTarget({serviceKey, targetIdentity}) {
-        const candidates = [
-            ...this.composeServiceTargets,
-            ...this.supervisedTaskTargets,
-            ...this.deployTargets,
-            ...this.engineTargets
-        ].filter(target => target.serviceKey === serviceKey || target.id === serviceKey);
+        const runtimeAccessConfig = this.deploymentRuntimeAccessService
+                  ? this.deploymentRuntimeAccessService.runtimeAccessConfig
+                  : AiConfig.orchestrator.deploymentRuntimeAccess,
+              taskEntries         = Object.keys(this.processSupervisorService?.taskDefinitions || {}).map(taskName => ({taskName})),
+              candidates          = [
+                  ...this.resolveTargets(runtimeAccessConfig.allowedServices, 'compose-service', this.cfg.blockedComposeServices),
+                  ...this.resolveTargets(taskEntries, 'supervised-task', this.cfg.blockedSupervisedTasks),
+                  ...this.resolveTargets(DEFAULT_DEPLOY_TARGETS, 'deploy-target', this.cfg.blockedDeployTargets),
+                  ...this.resolveTargets(DEFAULT_ENGINE_TARGETS, 'engine', this.cfg.blockedEngines || [])
+              ].filter(target => target.serviceKey === serviceKey || target.id === serviceKey);
 
         if (targetIdentity) {
-            return candidates.find(target => (
-                target.kind === targetIdentity.kind && target.id === targetIdentity.id
-            )) || null;
+            return candidates.find(target => target.kind === targetIdentity.kind && target.id === targetIdentity.id) || null;
         }
 
         return candidates.length === 1 ? candidates[0] : null;
@@ -921,33 +827,18 @@ export class RecoveryActuatorService extends Base {
         // `reconfigure` is compose-service only: it lands a durable overlay on a mount the target reads
         // at boot, and a supervised in-process child has no such mount to read from. Admitting it there
         // would write a file nothing consults and report success over it.
-        if (target.kind === 'compose-service') {
-            // `raise-ceiling` is additionally STORE-classed only. The action's premise — the corpus is
-            // the workload, nothing sheds, a restart is the harm — is a property of store-backed
-            // services, and the classification is DECLARED (SERVICE_CLASS_BY_KEY), so the admission
-            // matrix can enforce its own row mechanically. A transient service under memory pressure
-            // has arrival rate to shed; widening its ceiling would spend host memory to mask the
-            // signal the correct heal responds to.
-            if (action === 'raise-ceiling') {
-                return isStoreBackedService(target.id);
-            }
-
-            return action === 'reconfigure' || action === 'restart' || action === 'warm-provider';
+        //
+        // `raise-ceiling` is additionally STORE-classed only. The action's premise — the corpus is
+        // the workload, nothing sheds, a restart is the harm — is a property of store-backed
+        // services, and the classification is DECLARED (SERVICE_CLASS_BY_KEY), so the admission
+        // matrix can enforce its own row mechanically. A transient service under memory pressure
+        // has arrival rate to shed; widening its ceiling would spend host memory to mask the
+        // signal the correct heal responds to.
+        if (target.kind === 'compose-service' && action === 'raise-ceiling') {
+            return isStoreBackedService(target.id);
         }
 
-        if (target.kind === 'supervised-task') {
-            return action === 'restart' || action === 'warm-provider';
-        }
-
-        if (target.kind === 'deploy-target') {
-            return action === 'redeploy';
-        }
-
-        if (target.kind === 'engine') {
-            return action === 'prune-build-cache';
-        }
-
-        return false;
+        return Boolean(TARGET_KIND_POLICY[target.kind]?.actions.includes(action));
     }
 
     /**
@@ -977,14 +868,46 @@ export class RecoveryActuatorService extends Base {
         // check in `executeTargetAction` is no longer the last point we own before this container is
         // actually restarted — and `restartComposeService` already re-asserts after it resolves the
         // container, which is the boundary that matters.
-        const restart = await this.restartComposeService({
-            target,
-            reason,
-            isAuthorityHeld,
-            onBeforeRestartDispatch
-        });
+        const restart = await this.restartComposeService({target, reason, isAuthorityHeld, onBeforeRestartDispatch});
 
-        return {...restart, knob, overridePath}
+        return {...restart, knob, overridePath};
+    }
+
+    /**
+     * @summary Invokes the L0 deployment-runtime lifecycle-write envelope with a standardized target payload.
+     * @param {Object} options
+     * @param {Object} options.target Resolved target descriptor.
+     * @param {String} options.operation Lifecycle write operation (`restart`, `update-memory-limit`, `prune-build-cache`).
+     * @param {String|null} [options.reason=null] Optional recovery reason.
+     * @param {Object} [options.extra] Additional operation-specific payload fields.
+     * @returns {Promise<Object>} Runtime access result.
+     * @protected
+     */
+    async applyRuntimeLifecycle({target, operation, reason = null, ...extra}) {
+        if (!this.deploymentRuntimeAccessService?.applyLifecycle) {
+            throw new Error('Deployment runtime access service is unavailable');
+        }
+
+        return this.deploymentRuntimeAccessService.applyLifecycle({
+            serviceKey: target.id,
+            operation,
+            reason    : reason || `recovery-actuator:${target.serviceKey}`,
+            ...extra
+        });
+    }
+
+    /**
+     * @summary Reads a fresh L0 runtime container inspection for one target.
+     * @param {Object} target Resolved target descriptor.
+     * @returns {Promise<Object>} Runtime inspection result.
+     * @protected
+     */
+    async inspectRuntimeTarget(target) {
+        if (!this.deploymentRuntimeAccessService?.readObserve) {
+            throw new Error('Deployment runtime access service is unavailable');
+        }
+
+        return this.deploymentRuntimeAccessService.readObserve({serviceKey: target.id, operation: 'inspect'});
     }
 
     /**
@@ -1059,17 +982,13 @@ export class RecoveryActuatorService extends Base {
             throw new Error(`Knob '${knob}' addresses service '${declaredService ?? 'none'}', not '${target.id}' — a ceiling intent cannot be re-aimed`);
         }
 
-        if (!this.deploymentRuntimeAccessService?.readObserve) {
-            throw new Error('Deployment runtime access service is unavailable');
-        }
-
         const leafPaths = knobLeafPaths(knob);
 
         if (leafPaths.length !== 1) {
             throw new Error(`Knob '${knob}' declares ${leafPaths.length} leaves; a ceiling knob carries exactly one`);
         }
 
-        const inspection     = await this.deploymentRuntimeAccessService.readObserve({serviceKey: target.id, operation: 'inspect'}),
+        const inspection     = await this.inspectRuntimeTarget(target),
               liveLimitBytes = Number(inspection.data?.HostConfig?.Memory),
               context        = {[`runtime.${target.id}.liveMemoryLimitBytes`]: liveLimitBytes};
 
@@ -1095,23 +1014,13 @@ export class RecoveryActuatorService extends Base {
             selectedKnobValues = selection.values;
         }
 
-        const overridePath = await this.applyKnobOverride({
-            context,
-            knob,
-            values: selectedKnobValues,
-            isAuthorityHeld
-        });
-
-        // The oracle travels into the live mutation as well: `writeKnobOverride` above is awaited, so
-        // this is a second yield point. `applyLifecycle` re-checks after it resolves the container —
-        // the last boundary Neo owns before the cgroup actually moves.
-        const memoryLimitBytes = selectedKnobValues[leafPaths[0]],
-              update           = await this.deploymentRuntimeAccessService.applyLifecycle({
-                  serviceKey: target.id,
-                  operation : 'update-memory-limit',
-                  memoryLimitBytes,
-                  reason    : reason || `recovery-actuator:${target.serviceKey}`,
-                  isAuthorityHeld
+        const overridePath = await this.applyKnobOverride({context, knob, values: selectedKnobValues, isAuthorityHeld}),
+              // The oracle travels into the live mutation as well: `writeKnobOverride` above is awaited, so
+              // this is a second yield point. `applyLifecycle` re-checks after it resolves the container —
+              // the last boundary Neo owns before the cgroup actually moves.
+              memoryLimitBytes = selectedKnobValues[leafPaths[0]],
+              update           = await this.applyRuntimeLifecycle({
+                  target, operation: 'update-memory-limit', reason, memoryLimitBytes, isAuthorityHeld
               });
 
         // DELIBERATELY no restartComposeService here. The omission is the contract, asserted by a
@@ -1121,11 +1030,8 @@ export class RecoveryActuatorService extends Base {
             runtimeAccess: update.proof || null,
             knob,
             overridePath,
-            ceilingRaise : {
-                previousLimitBytes: liveLimitBytes,
-                memoryLimitBytes
-            }
-        }
+            ceilingRaise : {previousLimitBytes: liveLimitBytes, memoryLimitBytes}
+        };
     }
 
     /**
@@ -1166,51 +1072,14 @@ export class RecoveryActuatorService extends Base {
         // re-assert at their own last point; see `reconfigureComposeService` / `raiseComposeServiceCeiling`.
         this.assertAuthorityHeld({isAuthorityHeld, action, target});
 
-        if (action === 'warm-provider') {
-            return this.warmProviderResidency({
-                target,
-                reason,
-                isAuthorityHeld,
-                ...(typeof isEffectStillAdmitted === 'function' ? {isEffectStillAdmitted} : {}),
-                ...(Array.isArray(diagnosedWrongResidents) && diagnosedWrongResidents.length > 0
-                    ? {diagnosedWrongResidents}
-                    : {})
-            });
-        }
-
-        if (action === 'reconfigure') {
-            return this.reconfigureComposeService({
-                knob,
-                knobValues,
-                reason,
-                target,
-                isAuthorityHeld,
-                onBeforeRestartDispatch
-            });
-        }
-
-        if (action === 'raise-ceiling') {
-            return this.raiseComposeServiceCeiling({knob, knobValues, reason, target, isAuthorityHeld});
-        }
-
-        if (action === 'prune-build-cache') {
-            return this.pruneEngineBuildCache({target, reason, isAuthorityHeld});
-        }
-
+        if (action === 'warm-provider')     return this.warmProviderResidency({target, reason, isAuthorityHeld, isEffectStillAdmitted, diagnosedWrongResidents});
+        if (action === 'reconfigure')       return this.reconfigureComposeService({knob, knobValues, reason, target, isAuthorityHeld, onBeforeRestartDispatch});
+        if (action === 'raise-ceiling')     return this.raiseComposeServiceCeiling({knob, knobValues, reason, target, isAuthorityHeld});
+        if (action === 'prune-build-cache') return this.pruneEngineBuildCache({target, reason, isAuthorityHeld});
         if (target.kind === 'compose-service') {
-            return this.restartComposeService({
-                target,
-                reason,
-                isAuthorityHeld,
-                isEffectStillAdmitted,
-                expectedContainerId,
-                onBeforeRestartDispatch
-            });
+            return this.restartComposeService({target, reason, isAuthorityHeld, isEffectStillAdmitted, expectedContainerId, onBeforeRestartDispatch});
         }
-
-        if (target.kind === 'supervised-task') {
-            return this.restartSupervisedTask({target, reason});
-        }
+        if (target.kind === 'supervised-task') return this.restartSupervisedTask({target, reason});
 
         return this.recordDeployTarget({target, action, reason, isAuthorityHeld});
     }
@@ -1233,31 +1102,23 @@ export class RecoveryActuatorService extends Base {
     async pruneEngineBuildCache({target, reason = null, isAuthorityHeld = null}) {
         this.assertAuthorityHeld({isAuthorityHeld, action: 'prune-build-cache', target});
 
-        if (!this.deploymentRuntimeAccessService?.applyLifecycle) {
-            throw new Error('Deployment runtime access service is unavailable');
-        }
-
-        const result = await this.deploymentRuntimeAccessService.applyLifecycle({
-            serviceKey      : target.id,
-            operation       : 'prune-build-cache',
-            keepStorageBytes: AiConfig.orchestrator.diskPressure.buildCacheWarmFloorBytes,
-            reason          : reason || `recovery-actuator:${target.serviceKey}`,
-            ...(typeof isAuthorityHeld === 'function' ? {isAuthorityHeld} : {})
-        });
-
-        const
-            data                = result.data || {},
-            spaceReclaimedBytes = Number(data.spaceReclaimedBytes ?? 0),
-            freeBytesBefore     = Number(data.statfsBefore?.freeBytes),
-            freeBytesAfter      = Number(data.statfsAfter?.freeBytes),
-            freeBytesIncreased  = Number.isFinite(freeBytesBefore) && Number.isFinite(freeBytesAfter) &&
-                freeBytesAfter > freeBytesBefore,
-            freedNothing        = !(spaceReclaimedBytes > 0) && !freeBytesIncreased;
+        const result = await this.applyRuntimeLifecycle({
+                  target,
+                  operation       : 'prune-build-cache',
+                  reason,
+                  keepStorageBytes: AiConfig.orchestrator.diskPressure.buildCacheWarmFloorBytes,
+                  ...(typeof isAuthorityHeld === 'function' ? {isAuthorityHeld} : {})
+              }),
+              data                = result.data || {},
+              spaceReclaimedBytes = Number(data.spaceReclaimedBytes ?? 0),
+              freeBytesBefore     = Number(data.statfsBefore?.freeBytes),
+              freeBytesAfter      = Number(data.statfsAfter?.freeBytes),
+              freeBytesIncreased  = Number.isFinite(freeBytesBefore) && Number.isFinite(freeBytesAfter) && freeBytesAfter > freeBytesBefore;
 
         return {
             runtimeAccess  : result.proof || null,
             buildCachePrune: data,
-            freedNothing
+            freedNothing   : !(spaceReclaimedBytes > 0) && !freeBytesIncreased
         };
     }
 
@@ -1271,10 +1132,7 @@ export class RecoveryActuatorService extends Base {
             throw new Error('Process supervisor service is unavailable');
         }
 
-        this.processSupervisorService.killTask(
-            target.id,
-            reason || `recovery-actuator:${target.serviceKey}`
-        );
+        this.processSupervisorService.killTask(target.id, reason || `recovery-actuator:${target.serviceKey}`);
 
         return {
             supervisor: {
@@ -1292,14 +1150,10 @@ export class RecoveryActuatorService extends Base {
      * @returns {Promise<Object>}
      */
     async restartComposeService({target, reason, isAuthorityHeld = null, isEffectStillAdmitted = null, expectedContainerId = null, onBeforeRestartDispatch = null}) {
-        if (!this.deploymentRuntimeAccessService?.applyLifecycle) {
-            throw new Error('Deployment runtime access service is unavailable');
-        }
-
-        const result = await this.deploymentRuntimeAccessService.applyLifecycle({
-            serviceKey: target.id,
-            operation : 'restart',
-            reason    : reason || `recovery-actuator:${target.serviceKey}`,
+        const result = await this.applyRuntimeLifecycle({
+            target,
+            operation: 'restart',
+            reason,
             // Carried to the LAST point we own — after target resolution, before the mutation. Spread
             // conditionally so a caller without an oracle sends a byte-identical request to before,
             // which keeps the specs' strict argument assertions meaningful rather than forcing them
@@ -1310,9 +1164,7 @@ export class RecoveryActuatorService extends Base {
             ...(typeof onBeforeRestartDispatch === 'function' ? {onBeforeRestartDispatch} : {})
         });
 
-        return {
-            runtimeAccess: result.proof || null
-        };
+        return {runtimeAccess: result.proof || null};
     }
 
     /**
@@ -1391,12 +1243,7 @@ export class RecoveryActuatorService extends Base {
             reason      : reason || 'config-drift-redeploy-required'
         };
 
-        await this.appendHealLedgerEvent({
-            type      : action,
-            collection: target.id,
-            status    : 'recorded',
-            detail    : recorded
-        }, {isAuthorityHeld});
+        await this.appendHealLedgerEvent({type: action, collection: target.id, status: 'recorded', detail: recorded}, {isAuthorityHeld});
 
         this.writeLog?.('INFO', `[RecoveryActuator] Redeploy required for ${target.id}; recorded to the heal-event ledger (no operator to page).`);
 
@@ -1417,28 +1264,24 @@ export class RecoveryActuatorService extends Base {
      * @returns {Promise<Object|null>} Pending latest run state, or null.
      */
     async readPendingRestartRun({serviceKey, target}) {
-        const entries = await readActiveRecoveryRunStates({
-                  dir           : this.recoveryRunStateDir,
-                  retentionClass: ACTIVE_RECOVERY_RUN_RETENTION_CLASS
-              }),
+        const entries = await readActiveRecoveryRunStates({dir: this.cfg.recoveryRunStateDir, retentionClass: ACTIVE_RECOVERY_RUN_RETENTION_CLASS}),
               latest  = entries
-                  .filter(entry => (
+                  .filter(entry =>
                       entry?.details?.serviceKey === serviceKey &&
                       COMPOSE_RESTART_ACTIONS.includes(entry?.details?.action) &&
                       entry?.targetIdentity?.kind === target.kind &&
                       entry?.targetIdentity?.id === target.id
-                  ))
+                  )
                   .sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0))[0] || null;
 
         if (!latest) return null;
 
-        const dispatchPending = latest.status === 'pending' &&
-                  latest.details?.reasonCode === 'restart-dispatch-pending',
+        const dispatchPending = latest.status === 'pending' && latest.details?.reasonCode === 'restart-dispatch-pending',
               effectUncertain = latest.status === 'reobserve-requested' &&
                   latest.reobserveRequest?.reason === 'effect-disposition-uncertain' &&
                   latest.details?.reasonCode === 'restart-effect-disposition-uncertain';
 
-        return dispatchPending || effectUncertain ? latest : null
+        return dispatchPending || effectUncertain ? latest : null;
     }
 
     /**
@@ -1456,10 +1299,8 @@ export class RecoveryActuatorService extends Base {
         const context                 = pending.details?.restartReobserve || {},
               request                 = pending.reobserveRequest,
               persistedRequestedAt    = pending.details?.restartDispatch?.requestedAt,
-              legacyMarkerRequestedAt = Number.isFinite(context.restartTimeoutSeconds) &&
-                  Number.isFinite(context.clientTimeoutMs)
-                  ? request?.requestedAt
-                  : null,
+              legacyMarkerRequestedAt = Number.isFinite(context.restartTimeoutSeconds) && Number.isFinite(context.clientTimeoutMs)
+                  ? request?.requestedAt : null,
               restartDispatch         = {
                   requestedAt: Number.isFinite(persistedRequestedAt)
                       ? persistedRequestedAt
@@ -1479,28 +1320,18 @@ export class RecoveryActuatorService extends Base {
                   ...extra
               });
 
-        if (!request || !context.diagnosisEvent || !context.baseline) {
-            return defer('restart-effect-reobserve-unreadable');
-        }
-
-        if (now < request.earliestObservationAt) {
-            return defer('restart-effect-reobserve-pending');
-        }
+        if (!request || !context.diagnosisEvent || !context.baseline) return defer('restart-effect-reobserve-unreadable');
+        if (now < request.earliestObservationAt)                      return defer('restart-effect-reobserve-pending');
 
         let observation;
 
         try {
-            observation = await this.deploymentRuntimeAccessService.readObserve({
-                serviceKey: target.id,
-                operation : 'inspect'
-            });
+            observation = await this.inspectRuntimeTarget(target);
         } catch (error) {
             return defer('restart-effect-reobserve-unreadable', {error: error.message});
         }
 
-        if (isAuthorityLost(isAuthorityHeld)) {
-            return declineOutcome('authority-lost', {serviceKey, action, targetIdentity});
-        }
+        if (isAuthorityLost(isAuthorityHeld)) return declineOutcome('authority-lost', {serviceKey, action, targetIdentity});
 
         const baseline            = context.baseline,
               observedContainerId = observation.proof?.target?.containerId || observation.data?.Id || null,
@@ -1512,9 +1343,7 @@ export class RecoveryActuatorService extends Base {
                   runtimeAccess: observation.proof || null
               };
 
-        if (!observedContainerId) {
-            return defer('restart-effect-reobserve-unreadable', {reobservation});
-        }
+        if (!observedContainerId) return defer('restart-effect-reobserve-unreadable', {reobservation});
 
         const superseded = observedContainerId !== baseline.containerId;
 
@@ -1525,40 +1354,36 @@ export class RecoveryActuatorService extends Base {
             if (!Number.isFinite(baselineMs) || !Number.isFinite(observedMs) || observedMs < baselineMs) {
                 return defer('restart-effect-reobserve-unreadable', {reobservation});
             }
-
-            if (observedMs === baselineMs) {
-                return defer('restart-effect-not-yet-observed', {reobservation});
-            }
+            if (observedMs === baselineMs) return defer('restart-effect-not-yet-observed', {reobservation});
         }
 
         // Append FIRST and do not clear a second mutable marker: this terminal row supersedes the
         // pending row atomically within the run's JSONL. An append failure leaves the pending row as
         // latest, so the next cadence re-observes instead of redispatching.
+        //
+        // `reobserveRequest: null`: this observation settles the dispatch question. Health recovery
+        // remains the next controller observation; emitting another dispatch-settlement request
+        // would recreate the write-only loop this method closes.
         return this.finishAction({
             action,
-            attempt       : pending.attempt,
-            backoffUntil  : pending.backoffUntil || null,
-            diagnosisEvent: context.diagnosisEvent,
-            outcome       : {
-                status    : superseded ? 'recorded' : 'actioned',
-                reasonCode: superseded
-                    ? 'restart-effect-superseded-by-incarnation-change'
-                    : 'restart-effect-observed-applied',
+            attempt         : pending.attempt,
+            backoffUntil    : pending.backoffUntil || null,
+            diagnosisEvent  : context.diagnosisEvent,
+            recoveryRunId   : pending.recoveryRunId,
+            serviceKey,
+            startedAt       : pending.startedAt,
+            target,
+            taskStatus      : superseded ? 'skipped' : 'completed',
+            updatedAt       : now,
+            isAuthorityHeld,
+            reobserveRequest: null,
+            outcome         : {
+                status           : superseded ? 'recorded' : 'actioned',
+                reasonCode       : superseded ? 'restart-effect-superseded-by-incarnation-change' : 'restart-effect-observed-applied',
                 effectDisposition: superseded ? 'uncertain' : 'applied',
                 restartDispatch,
                 reobservation
-            },
-            recoveryRunId: pending.recoveryRunId,
-            serviceKey,
-            startedAt    : pending.startedAt,
-            target,
-            taskStatus   : superseded ? 'skipped' : 'completed',
-            updatedAt    : now,
-            isAuthorityHeld,
-            // This observation settles the dispatch question. Health recovery remains the next
-            // controller observation; emitting another dispatch-settlement request would recreate
-            // the write-only loop this method closes.
-            reobserveRequest: null
+            }
         });
     }
 
@@ -1569,11 +1394,7 @@ export class RecoveryActuatorService extends Base {
      * @returns {Promise<String>} Written ledger path.
      */
     async appendRecoveryRunEntry(entry, options = {}) {
-        return appendRecoveryRunState(entry, {
-            dir           : this.recoveryRunStateDir,
-            retentionLimit: this.cfg.recoveryRunRetentionLimit,
-            ...options
-        })
+        return appendRecoveryRunState(entry, {dir: this.cfg.recoveryRunStateDir, retentionLimit: this.cfg.recoveryRunRetentionLimit, ...options});
     }
 
     /**
@@ -1582,11 +1403,9 @@ export class RecoveryActuatorService extends Base {
      */
     async readHealAttempts() {
         try {
-            return await fs.readJson(this.healAttemptsPath);
+            return await fs.readJson(this.cfg.healAttemptsPath);
         } catch (error) {
-            if (error?.code === 'ENOENT') {
-                return {};
-            }
+            if (error?.code === 'ENOENT') return {};
             throw error;
         }
     }
@@ -1605,14 +1424,13 @@ export class RecoveryActuatorService extends Base {
      * @returns {Promise<void>}
      */
     async writeHealAttempts(attempts, {isAuthorityHeld = null, fileSystem = fs} = {}) {
-        const targetPath = this.healAttemptsPath,
-              tempPath   = `${targetPath}.${randomUUID()}.tmp`;
-
-        const assertHeld = () => {
-            if (isAuthorityLost(isAuthorityHeld)) {
-                throw createReasonedError('Authority moved before the heal-attempt state commit; refusing.', 'runtime-authority-lost');
-            }
-        };
+        const targetPath = this.cfg.healAttemptsPath,
+              tempPath   = `${targetPath}.${randomUUID()}.tmp`,
+              assertHeld = () => {
+                  if (isAuthorityLost(isAuthorityHeld)) {
+                      throw createReasonedError('Authority moved before the heal-attempt state commit; refusing.', 'runtime-authority-lost');
+                  }
+              };
 
         assertHeld();
         await fileSystem.ensureDir(path.dirname(targetPath));
@@ -1623,7 +1441,7 @@ export class RecoveryActuatorService extends Base {
             assertHeld();
             await fileSystem.rename(tempPath, targetPath); // atomic-write-ok: assertHeld() fences the commit rename
         } finally {
-            await fileSystem.remove(tempPath).catch(() => {})
+            await fileSystem.remove(tempPath).catch(() => {});
         }
     }
 
@@ -1637,32 +1455,18 @@ export class RecoveryActuatorService extends Base {
               state = this.getCurrentAttemptState({attempts, key, now});
 
         if (state.backoffUntil && now < state.backoffUntil) {
-            return {
-                admitted    : false,
-                attempt     : state.attemptCount,
-                backoffUntil: state.backoffUntil,
-                reasonCode  : 'backoff-active',
-                status      : 'deferred'
-            };
+            return {admitted: false, attempt: state.attemptCount, backoffUntil: state.backoffUntil, reasonCode: 'backoff-active', status: 'deferred'};
         }
 
-        if (state.alarmOnly === true || state.attemptCount >= this.getMaxAttemptsPerWindow()) {
+        if (state.alarmOnly === true || state.attemptCount >= this.cfg.maxAttemptsPerWindow) {
             state.alarmOnly = true;
-            attempts[key] = state;
-            return {
-                admitted  : false,
-                attempt   : state.attemptCount,
-                reasonCode: state.alarmOnlyReasonCode || 'attempt-cap-reached',
-                status    : 'recorded'
-            };
+            attempts[key]   = state;
+            return {admitted: false, attempt: state.attemptCount, reasonCode: state.alarmOnlyReasonCode || 'attempt-cap-reached', status: 'recorded'};
         }
 
         attempts[key] = state;
 
-        return {
-            admitted: true,
-            attempt : state.attemptCount
-        };
+        return {admitted: true, attempt: state.attemptCount};
     }
 
     /**
@@ -1671,16 +1475,10 @@ export class RecoveryActuatorService extends Base {
      * @returns {Object}
      */
     getCurrentAttemptState({attempts, key, now}) {
-        const existing = attempts[key],
-              windowMs = this.getAttemptWindowMs();
+        const existing = attempts[key];
 
-        if (!existing || !Number.isFinite(existing.windowStartedAt) || now - existing.windowStartedAt >= windowMs) {
-            return {
-                windowStartedAt: now,
-                attemptCount   : 0,
-                backoffUntil   : null,
-                alarmOnly      : false
-            };
+        if (!existing || !Number.isFinite(existing.windowStartedAt) || now - existing.windowStartedAt >= this.cfg.maxAttemptsWindowMs) {
+            return {windowStartedAt: now, attemptCount: 0, backoffUntil: null, alarmOnly: false};
         }
 
         return existing;
@@ -1805,13 +1603,8 @@ export class RecoveryActuatorService extends Base {
     async admitPastFutilityFreeze({serviceKey, now, isAuthorityHeld = null}) {
         const entry = await this.findFrozenTargetEntry({serviceKey, now});
 
-        if (!entry) {
-            return {admitted: true, thawed: false, entry: null};
-        }
-
-        if (!entry.thawEligible) {
-            return {admitted: false, thawed: false, entry};
-        }
+        if (!entry)              return {admitted: true, thawed: false, entry: null};
+        if (!entry.thawEligible) return {admitted: false, thawed: false, entry};
 
         // The declared condition is met, so the freeze is lifted before this attempt proceeds. Ledgering the
         // transition is what makes the thaw real: `foldFutilityFreezeState` clears a target on `unfreeze` and on
@@ -1840,9 +1633,7 @@ export class RecoveryActuatorService extends Base {
     async thawFutilityFreeze({serviceKey, now = Date.now(), isAuthorityHeld = null}) {
         const entry = await this.findFrozenTargetEntry({serviceKey, now});
 
-        if (!entry) {
-            return null;
-        }
+        if (!entry) return null;
 
         await this.recordUnfreezeTransition({serviceKey, entry, now, operatorThaw: true, isAuthorityHeld});
 
@@ -1872,24 +1663,16 @@ export class RecoveryActuatorService extends Base {
         // refusing there arrives as a THROW — and this runs after `finishAction` has already recorded the outcome,
         // so letting it propagate would destroy a correctly-recorded dispatched-effect audit over a bookkeeping
         // refusal. Declining up front is the same verdict without the wreckage.
-        if (isAuthorityLost(isAuthorityHeld)) {
-            return null;
-        }
+        if (isAuthorityLost(isAuthorityHeld)) return null;
 
-        const entries  = await readRecentRecoveryRunStates({dir: this.recoveryRunStateDir, limit: this.cfg.recoveryRunRetentionLimit}),
+        const entries  = await readRecentRecoveryRunStates({dir: this.cfg.recoveryRunStateDir, limit: this.cfg.recoveryRunRetentionLimit}),
               verdicts = this.projectRunEntriesToVerdicts(entries).filter(verdict => verdict.target === serviceKey),
               decision = decideFutilityFreeze({verdicts, bounds: this.futilityBounds, now});
-
-        if (!decision.freeze) {
-            return decision;
-        }
 
         // Already frozen ⇒ nothing to publish. The decider is stateless and keeps returning `freeze` for as long as
         // the run stays identical, so without this check every cadence would append another freeze row for a target
         // already contained — the ledger flood this mechanism exists to end, in a new costume.
-        if (await this.findFrozenTargetEntry({serviceKey, now})) {
-            return decision;
-        }
+        if (!decision.freeze || await this.findFrozenTargetEntry({serviceKey, now})) return decision;
 
         await this.appendFreezeTransition({
             type  : 'freeze',
@@ -1969,7 +1752,7 @@ export class RecoveryActuatorService extends Base {
             lastAttemptAt: now,
             lastStatus   : status,
             backoffUntil,
-            alarmOnly    : Boolean(alarmOnly) || attempt >= this.getMaxAttemptsPerWindow(),
+            alarmOnly    : Boolean(alarmOnly) || attempt >= this.cfg.maxAttemptsPerWindow,
             ...(alarmOnlyReasonCode ? {alarmOnlyReasonCode} : {})
         };
     }
@@ -1993,18 +1776,18 @@ export class RecoveryActuatorService extends Base {
      * @param {String} options.recoveryRunId Stable recovery run id.
      * @param {Object} options.diagnosisEvent Structured diagnosis event.
      * @param {Number} options.requestedAt Epoch milliseconds.
-     * @param {Number} [options.cooldownMs=this.getVerifyCooldownMs()] Re-observe cooldown in milliseconds.
+     * @param {Number} [options.cooldownMs=this.cfg.verifyCooldownMs] Re-observe cooldown in milliseconds.
      * @param {String} [options.reason] Optional re-observe reason.
      * @returns {Object} Recovery re-observe request.
      * @protected
      */
-    buildReobserveRequest({recoveryRunId, diagnosisEvent, requestedAt, cooldownMs = this.getVerifyCooldownMs(), reason}) {
+    buildReobserveRequest({recoveryRunId, diagnosisEvent, requestedAt, cooldownMs = this.cfg.verifyCooldownMs, reason}) {
         return createRecoveryReobserveRequest({
             recoveryRunId,
             diagnosisEvent,
             requestedAt,
             cooldownMs,
-            healthyObservationThreshold: this.getHealthyObservationThreshold(),
+            healthyObservationThreshold: this.cfg.healthyObservationThreshold,
             ...(reason !== undefined ? {reason} : {})
         });
     }
@@ -2038,20 +1821,9 @@ export class RecoveryActuatorService extends Base {
      * @returns {Promise<Object>}
      */
     async finishAction({
-        action,
-        attempt = 1,
-        backoffUntil = null,
-        diagnosisEvent,
-        outcome: rawOutcome,
-        recoveryRunId = null,
-        serviceKey,
-        startedAt,
-        target,
-        taskStatus,
-        updatedAt = startedAt,
-        isAuthorityHeld = null,
-        reobserveRequest: requestedReobserve = undefined,
-        settlesPreDispatchInterlock = false
+        action, attempt = 1, backoffUntil = null, diagnosisEvent, outcome: rawOutcome, recoveryRunId = null,
+        serviceKey, startedAt, target, taskStatus, updatedAt = startedAt, isAuthorityHeld = null,
+        reobserveRequest: requestedReobserve = undefined, settlesPreDispatchInterlock = false
     }) {
         const outcome = buildOutcome({serviceKey, action, target, ...rawOutcome});
 
@@ -2067,16 +1839,15 @@ export class RecoveryActuatorService extends Base {
         const heldAtAppend = typeof isAuthorityHeld === 'function' ? isAuthorityHeld() === true : null,
               finalOutcome = heldAtAppend === false
                   ? {...outcome, heldAtAppend, authorityLostBeforeRecord: true}
-                  : (heldAtAppend === null ? outcome : {...outcome, heldAtAppend});
-
-        const runId            = this.getRecoveryRunId({recoveryRunId, serviceKey, action, startedAt}),
+                  : (heldAtAppend === null ? outcome : {...outcome, heldAtAppend}),
+              runId            = this.getRecoveryRunId({recoveryRunId, serviceKey, action, startedAt}),
               reobserveRequest = requestedReobserve === undefined
                   ? (outcome.status === 'actioned'
                       ? this.buildReobserveRequest({recoveryRunId: runId, diagnosisEvent, requestedAt: updatedAt})
                       : null)
                   : requestedReobserve,
-              ledgerStatus = this.getLedgerStatus({outcome, reobserveRequest}),
-              entry = createRecoveryRunStateEntry({
+              ledgerStatus     = this.getLedgerStatus({outcome, reobserveRequest}),
+              entry            = createRecoveryRunStateEntry({
                   recoveryRunId: runId,
                   diagnosisEvent,
                   rung         : this.getRungForTarget(target),
@@ -2107,16 +1878,10 @@ export class RecoveryActuatorService extends Base {
             // the terminal settlement of a pre-POST interlock already written by this run: refusing
             // that append would leave `pending` authoritative forever. It is stamped as displaced,
             // claims `not-applied`, and can only remove permission to infer that a POST occurred.
-            preserveOnAuthorityLoss: settlesPreDispatchInterlock ||
-                ['actioned', 'failed'].includes(finalOutcome.status)
+            preserveOnAuthorityLoss: settlesPreDispatchInterlock || ['actioned', 'failed'].includes(finalOutcome.status)
         });
 
-        this.recordTaskOutcome(serviceKey, taskStatus, {
-            ...outcome,
-            recoveryRunId: runId,
-            backoffUntil,
-            ledgerStatus
-        });
+        this.recordTaskOutcome(serviceKey, taskStatus, {...outcome, recoveryRunId: runId, backoffUntil, ledgerStatus});
 
         // FUTILITY EVALUATION, here because this method is the ONE point every terminal converges on: each of
         // `apply`'s paths and `recordDiagnosis` alike. Evaluating here is what finally reaches the record-only routes,
@@ -2137,12 +1902,7 @@ export class RecoveryActuatorService extends Base {
             this.writeLog?.('WARN', `[RecoveryActuator] Futility evaluation for ${serviceKey} failed; the outcome record stands: ${error.message}`);
         }
 
-        return {
-            ...outcome,
-            recoveryRunId: runId,
-            backoffUntil,
-            reobserveRequest
-        };
+        return {...outcome, recoveryRunId: runId, backoffUntil, reobserveRequest};
     }
 
     /**
@@ -2152,15 +1912,13 @@ export class RecoveryActuatorService extends Base {
      */
     async rejectAction({serviceKey, action, now, reasonCode, target = null, targetIdentity = null}) {
         const fallbackTarget = target || {kind: targetIdentity?.kind || 'compose-service', id: targetIdentity?.id || serviceKey},
-              diagnosisEvent = createRecoveryDiagnosisEvent({
-                  diagnosisId   : `recovery-actuator:${serviceKey}:${action || 'unknown'}:${now}`,
+              diagnosisEvent = createSyntheticDiagnosisEvent({
+                  serviceKey,
+                  action,
+                  now,
                   recoveryClass : target?.kind === 'deploy-target' ? 'config-drift' : 'ambiguous',
-                  confidence    : 1,
                   targetIdentity: targetIdentity || createTargetIdentity(fallbackTarget),
-                  evidenceFacts : [],
-                  observedAt    : now,
-                  source        : 'recovery-actuator',
-                  details       : {action, reasonCode}
+                  details       : {reasonCode}
               });
 
         return this.finishAction({
@@ -2199,19 +1957,14 @@ export class RecoveryActuatorService extends Base {
      * @returns {Object}
      */
     resolveDiagnosisEvent({diagnosisEvent, action, target, now}) {
-        if (diagnosisEvent) {
-            return createRecoveryDiagnosisEvent(diagnosisEvent);
-        }
+        if (diagnosisEvent) return createRecoveryDiagnosisEvent(diagnosisEvent);
 
-        return createRecoveryDiagnosisEvent({
-            diagnosisId   : `recovery-actuator:${target.serviceKey}:${action}:${now}`,
+        return createSyntheticDiagnosisEvent({
+            serviceKey    : target.serviceKey,
+            action,
+            now,
             recoveryClass : this.getRecoveryClassForAction({action, target}),
-            confidence    : 1,
-            targetIdentity: createTargetIdentity(target),
-            evidenceFacts : [],
-            observedAt    : now,
-            source        : 'recovery-actuator',
-            details       : {action}
+            targetIdentity: createTargetIdentity(target)
         });
     }
 
@@ -2235,15 +1988,13 @@ export class RecoveryActuatorService extends Base {
             .filter(fact =>
                 fact?.type === 'provider-residency' &&
                 fact?.details?.reasonCode === 'wrong-resident' &&
-                typeof fact.details.configuredModel === 'string' &&
-                fact.details.configuredModel.length > 0 &&
-                typeof fact.details.observedModel === 'string' &&
-                fact.details.observedModel.length > 0
+                typeof fact.details.configuredModel === 'string' && fact.details.configuredModel.length > 0 &&
+                typeof fact.details.observedModel   === 'string' && fact.details.observedModel.length   > 0
             )
-            .map(fact => ({
-                configuredModel: fact.details.configuredModel,
-                observedModel  : fact.details.observedModel,
-                ...(typeof fact.details.source === 'string' ? {source: fact.details.source} : {})
+            .map(({details: {configuredModel, observedModel, source}}) => ({
+                configuredModel,
+                observedModel,
+                ...(typeof source === 'string' ? {source} : {})
             }));
     }
 
@@ -2253,41 +2004,15 @@ export class RecoveryActuatorService extends Base {
      * @returns {String}
      */
     getRecoveryClassForAction({action, target}) {
-        if (action === 'warm-provider') {
-            return 'provider-role-residency';
-        }
-        if (action === 'raise-ceiling' || action === 'prune-build-cache') {
-            // The class the diagnosis layer emits for a store at its ceiling or an engine under disk
-            // pressure; synthesizing `crash` here would record a restart-shaped story for an action
-            // whose point is not restarting.
-            return 'exhaustion';
-        }
-        return target.kind === 'deploy-target' ? 'config-drift' : 'crash';
+        // `raise-ceiling` and `prune-build-cache` resolve to `exhaustion` — the class the diagnosis
+        // layer emits for a store at its ceiling or an engine under disk pressure; synthesizing
+        // `crash` here would record a restart-shaped story for an action whose point is not restarting.
+        return RECOVERY_CLASS_BY_ACTION[action] || (target.kind === 'deploy-target' ? 'config-drift' : 'crash');
     }
 
     /** @summary Builds the durable anti-thrash key for one service/action pair. */
     getAttemptKey({serviceKey, action}) {
         return `${serviceKey}:${action}`;
-    }
-
-    /** @summary Resolves the rolling attempt-window size. */
-    getAttemptWindowMs() {
-        return this.cfg.maxAttemptsWindowMs;
-    }
-
-    /** @summary Resolves the maximum admitted attempts within one rolling window. */
-    getMaxAttemptsPerWindow() {
-        return this.cfg.maxAttemptsPerWindow;
-    }
-
-    /** @summary Resolves the cooldown before the controller should re-observe after action. */
-    getVerifyCooldownMs() {
-        return this.cfg.verifyCooldownMs;
-    }
-
-    /** @summary Resolves the required healthy-observation count for verify-loop completion. */
-    getHealthyObservationThreshold() {
-        return this.cfg.healthyObservationThreshold;
     }
 
     /**
@@ -2296,11 +2021,7 @@ export class RecoveryActuatorService extends Base {
      * @returns {String}
      */
     getRungForTarget(target) {
-        if (target?.kind === 'supervised-task') return 'rung-1';
-        if (target?.kind === 'compose-service' || target?.kind === 'engine') return 'rung-2';
-        if (target?.kind === 'deploy-target') return 'rung-3';
-
-        return 'rung-0';
+        return TARGET_KIND_POLICY[target?.kind]?.rung || 'rung-0';
     }
 
     /**
