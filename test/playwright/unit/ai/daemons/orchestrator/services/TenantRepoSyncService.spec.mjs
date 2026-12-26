@@ -8966,6 +8966,7 @@ test.describe('TenantRepoSyncService (#11790)', () => {
                     const rotating = payload.repoSlug === 'org/rotating';
 
                     if (rotating) {
+                        controls.shouldYield(); // the first vote starts the clock
                         await new Promise(resolve => setTimeout(resolve, 5))
                     }
 
@@ -9071,6 +9072,7 @@ test.describe('TenantRepoSyncService (#11790)', () => {
                     let   yielded = false;
 
                     if (head) {
+                        controls.shouldYield(); // the first vote starts the clock
                         await new Promise(resolve => setTimeout(resolve, 5));
                         yielded = controls.shouldYield();
                         signalSliceObserved()
