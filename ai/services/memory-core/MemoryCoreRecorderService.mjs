@@ -9,26 +9,30 @@ import {buildArgsShape}            from './helpers/toolArgsShape.mjs';
 import {createEventLoopBlockProbe} from './helpers/eventLoopBlockProbe.mjs';
 import {
     ensureEmbeddingIdentitySchema,
-    getEmbeddingIdentityWindow,
-    recordEmbeddingSubmissions as persistEmbeddingSubmissions
+    getEmbeddingIdentityWindow
 }                            from '../shared/embeddingIdentityLedger.mjs';
 import {
     attachRecorderProviderActivityHeartbeat,
-    beginProviderActivity,
+    beginRecorderProviderActivity,
     claimRecorderProducerSlot,
-    completeProviderActivity,
     detachRecorderProviderActivityHeartbeat,
     ensureProviderActivitySchema,
     getProviderActivityMetrics,
     PROVIDER_ACTIVITY_BUSY_TIMEOUT_MS,
     PROVIDER_ACTIVITY_PRODUCER_TTL_MS,
-    refineProviderActivity,
-    startProviderActivity
+    recordRecorderEmbeddingSubmissions,
+    runRecorderProviderActivityMutation
 }                            from '../shared/providerActivityLedger.mjs';
 import {
     createProviderActivityStatusWriter,
     inspectProviderActivityStatus
 }                            from '../shared/providerActivityStatusStore.mjs';
+
+const PROVIDER_ACTIVITY_RECORDER_CONTEXT = Object.freeze({
+    logger,
+    logPrefix: '[MemoryCoreRecorderService]',
+    source   : 'memory-core'
+});
 
 /**
  * @summary Reads a stored args shape back, or `null` for a row written before the column existed.
@@ -654,24 +658,7 @@ class MemoryCoreRecorderService extends Base {
      */
     beginProviderActivity(entry = {}) {
         if (!config.toolTelemetry.enabled) return null;
-        if (!this.db) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            return null;
-        }
-
-        try {
-            this.ensureProviderActivityHeartbeat();
-            this.providerActivityHeartbeat?.touch();
-
-            return beginProviderActivity(this.db, {
-                ...entry,
-                producerEpoch: entry.producerEpoch !== undefined ? entry.producerEpoch : this.producerEpoch
-            });
-        } catch (error) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            logger.warn('[MemoryCoreRecorderService] Failed to persist provider admission telemetry:', error.message);
-            return null;
-        }
+        return beginRecorderProviderActivity(this, entry, PROVIDER_ACTIVITY_RECORDER_CONTEXT);
     }
 
     /**
@@ -681,19 +668,8 @@ class MemoryCoreRecorderService extends Base {
      * @returns {void}
      */
     startProviderActivity(activityId, startedAt) {
-        if (!config.toolTelemetry.enabled || !activityId) return;
-        if (!this.db) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            return;
-        }
-
-        try {
-            startProviderActivity(this.db, activityId, startedAt);
-            this.providerActivityHeartbeat?.touch();
-        } catch (error) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            logger.warn('[MemoryCoreRecorderService] Failed to persist provider-start telemetry:', error.message);
-        }
+        if (!config.toolTelemetry.enabled) return;
+        runRecorderProviderActivityMutation(this, 'start', activityId, startedAt, PROVIDER_ACTIVITY_RECORDER_CONTEXT);
     }
 
     /**
@@ -703,18 +679,8 @@ class MemoryCoreRecorderService extends Base {
      * @returns {void}
      */
     refineProviderActivity(activityId, activity) {
-        if (!config.toolTelemetry.enabled || !activityId) return;
-        if (!this.db) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            return;
-        }
-
-        try {
-            refineProviderActivity(this.db, activityId, activity);
-        } catch (error) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            logger.warn('[MemoryCoreRecorderService] Failed to persist provider-dispatch telemetry:', error.message);
-        }
+        if (!config.toolTelemetry.enabled) return;
+        runRecorderProviderActivityMutation(this, 'refine', activityId, activity, PROVIDER_ACTIVITY_RECORDER_CONTEXT);
     }
 
     /**
@@ -724,20 +690,8 @@ class MemoryCoreRecorderService extends Base {
      * @returns {void}
      */
     completeProviderActivity(activityId, outcome = {}) {
-        if (!config.toolTelemetry.enabled || !activityId) return;
-        if (!this.db) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            return;
-        }
-
-        try {
-            completeProviderActivity(this.db, activityId, outcome);
-            this.providerActivityHeartbeat?.touch();
-            this.providerActivityStatusWriter?.publishSuccess(Date.now());
-        } catch (error) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            logger.warn('[MemoryCoreRecorderService] Failed to persist provider completion telemetry:', error.message);
-        }
+        if (!config.toolTelemetry.enabled) return;
+        runRecorderProviderActivityMutation(this, 'complete', activityId, outcome, PROVIDER_ACTIVITY_RECORDER_CONTEXT);
     }
 
     /**
@@ -751,19 +705,8 @@ class MemoryCoreRecorderService extends Base {
      * @returns {void}
      */
     recordEmbeddingSubmissions({texts = [], submittedAt = Date.now()} = {}) {
-        if (!config.toolTelemetry.enabled || !this.db) return;
-
-        try {
-            persistEmbeddingSubmissions(this.db, {
-                source: 'memory-core',
-                submittedAt,
-                texts
-            });
-            this.providerActivityStatusWriter?.publishSuccess(Date.now());
-        } catch (error) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            logger.warn('[MemoryCoreRecorderService] Failed to persist embedding identity telemetry:', error.message);
-        }
+        if (!config.toolTelemetry.enabled) return;
+        recordRecorderEmbeddingSubmissions(this, {texts, submittedAt}, PROVIDER_ACTIVITY_RECORDER_CONTEXT);
     }
 
     /**

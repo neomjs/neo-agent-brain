@@ -5,22 +5,24 @@ import Base           from 'neo.mjs/src/core/Base.mjs';
 import ConceptService from '../ConceptService.mjs';
 import config         from '../../mcp/server/knowledge-base/config.mjs';
 import logger         from '../../mcp/server/knowledge-base/logger.mjs';
-import {
-    ensureEmbeddingIdentitySchema,
-    recordEmbeddingSubmissions as persistEmbeddingSubmissions
-}                     from '../shared/embeddingIdentityLedger.mjs';
+import {ensureEmbeddingIdentitySchema}      from '../shared/embeddingIdentityLedger.mjs';
 import {
     attachRecorderProviderActivityHeartbeat,
-    beginProviderActivity,
+    beginRecorderProviderActivity,
     claimRecorderProducerSlot,
-    completeProviderActivity,
     detachRecorderProviderActivityHeartbeat,
     ensureProviderActivitySchema,
     PROVIDER_ACTIVITY_BUSY_TIMEOUT_MS,
-    refineProviderActivity,
-    startProviderActivity
-}                     from '../shared/providerActivityLedger.mjs';
+    recordRecorderEmbeddingSubmissions,
+    runRecorderProviderActivityMutation
+}                                           from '../shared/providerActivityLedger.mjs';
 import {createProviderActivityStatusWriter} from '../shared/providerActivityStatusStore.mjs';
+
+const PROVIDER_ACTIVITY_RECORDER_CONTEXT = Object.freeze({
+    logger,
+    logPrefix: '[KBRecorderService]',
+    source   : 'knowledge-base'
+});
 
 /**
  * @summary Captures Knowledge Base query telemetry and materializes Agent FAQ demand clusters.
@@ -413,24 +415,7 @@ class KBRecorderService extends Base {
      * @returns {String|null}
      */
     beginProviderActivity(entry = {}) {
-        if (!this.db) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            return null;
-        }
-
-        try {
-            this.ensureProviderActivityHeartbeat();
-            this.providerActivityHeartbeat?.touch();
-
-            return beginProviderActivity(this.db, {
-                ...entry,
-                producerEpoch: entry.producerEpoch !== undefined ? entry.producerEpoch : this.producerEpoch
-            });
-        } catch (error) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            logger.warn('[KBRecorderService] Failed to persist provider admission telemetry:', error.message);
-            return null;
-        }
+        return beginRecorderProviderActivity(this, entry, PROVIDER_ACTIVITY_RECORDER_CONTEXT);
     }
 
     /**
@@ -440,19 +425,7 @@ class KBRecorderService extends Base {
      * @returns {void}
      */
     startProviderActivity(activityId, startedAt) {
-        if (!activityId) return;
-        if (!this.db) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            return;
-        }
-
-        try {
-            startProviderActivity(this.db, activityId, startedAt);
-            this.providerActivityHeartbeat?.touch();
-        } catch (error) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            logger.warn('[KBRecorderService] Failed to persist provider-start telemetry:', error.message);
-        }
+        runRecorderProviderActivityMutation(this, 'start', activityId, startedAt, PROVIDER_ACTIVITY_RECORDER_CONTEXT);
     }
 
     /**
@@ -462,18 +435,7 @@ class KBRecorderService extends Base {
      * @returns {void}
      */
     refineProviderActivity(activityId, activity) {
-        if (!activityId) return;
-        if (!this.db) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            return;
-        }
-
-        try {
-            refineProviderActivity(this.db, activityId, activity);
-        } catch (error) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            logger.warn('[KBRecorderService] Failed to persist provider-dispatch telemetry:', error.message);
-        }
+        runRecorderProviderActivityMutation(this, 'refine', activityId, activity, PROVIDER_ACTIVITY_RECORDER_CONTEXT);
     }
 
     /**
@@ -483,20 +445,7 @@ class KBRecorderService extends Base {
      * @returns {void}
      */
     completeProviderActivity(activityId, outcome = {}) {
-        if (!activityId) return;
-        if (!this.db) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            return;
-        }
-
-        try {
-            completeProviderActivity(this.db, activityId, outcome);
-            this.providerActivityHeartbeat?.touch();
-            this.providerActivityStatusWriter?.publishSuccess(Date.now());
-        } catch (error) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            logger.warn('[KBRecorderService] Failed to persist provider completion telemetry:', error.message);
-        }
+        runRecorderProviderActivityMutation(this, 'complete', activityId, outcome, PROVIDER_ACTIVITY_RECORDER_CONTEXT);
     }
 
     /**
@@ -510,19 +459,7 @@ class KBRecorderService extends Base {
      * @returns {void}
      */
     recordEmbeddingSubmissions({texts = [], submittedAt = Date.now()} = {}) {
-        if (!this.db) return;
-
-        try {
-            persistEmbeddingSubmissions(this.db, {
-                source: 'knowledge-base',
-                submittedAt,
-                texts
-            });
-            this.providerActivityStatusWriter?.publishSuccess(Date.now());
-        } catch (error) {
-            this.providerActivityStatusWriter?.publishFailure(Date.now());
-            logger.warn('[KBRecorderService] Failed to persist embedding identity telemetry:', error.message);
-        }
+        recordRecorderEmbeddingSubmissions(this, {texts, submittedAt}, PROVIDER_ACTIVITY_RECORDER_CONTEXT);
     }
 
     /**
