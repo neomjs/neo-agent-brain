@@ -1484,7 +1484,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
 
     post:
-      summary: Open a GitHub issue under queue-stock ceilings (<=50 issues, <=25 PRs); use when filing a scoped ticket.
+      summary: Open a new GitHub issue (with queue-stock admission on governed repos); use when filing a scoped ticket.
       operationId: create_issue
       x-neo-tool-tier: write
       x-pass-as-object: true
@@ -1493,7 +1493,7 @@ paths:
       description: |
         Creates a new GitHub issue. **MANDATORY** pre-step: read `.agents/skills/ticket-create/SKILL.md` for duplicate sweeps, body structure, labels, and chaining.
 
-        **Queue-stock admission:** Checks separate live open issues (refuses projected >50) and open PRs including drafts (refuses >25) per repo, failing closed when telemetry is unavailable (`QUEUE_PRESSURE_DEFERRED` / `QUEUE_STOCK_UNKNOWN`). Pass structured `admissionException` (`category`, `reason`, `owner`) only for narrow critical items. Enforces shared MCP `create_issue` only (not direct `gh` CLI or browser UI writes).
+        **Queue-stock admission (governed repos only, initially `neomjs/neo`):** Checks separate live open issues (refuses projected >50) and open PRs including drafts (refuses >25), failing closed on unavailable telemetry (`QUEUE_PRESSURE_DEFERRED` / `QUEUE_STOCK_UNKNOWN`). Ungoverned repositories bypass this check directly. Pass structured `admissionException` (`category`, `reason`, `owner`) only for narrow critical items on governed repos. Enforces shared MCP `create_issue` only (not direct `gh` CLI or browser UI writes).
 
         **ProjectV2 membership:** Use `projects` to attach the issue to org-level ProjectV2 boards atomically instead of deprecated `release:v*` proxy labels.
       tags: [Issues]
@@ -1547,7 +1547,7 @@ paths:
                     - category
                     - reason
                     - owner
-                  description: Structured critical exception admitting issue creation under red or unknown stock; never a boolean bypass.
+                  description: Structured critical exception admitting issue creation under red or unknown stock on governed repositories (such as `neomjs/neo`); never a boolean bypass.
                   properties:
                     category:
                       type: string
@@ -2840,12 +2840,8 @@ components:
 
     IssueStockAdmission:
       type: object
-      description: Typed per-repository queue-stock admission evaluation for shared MCP issue creation.
+      description: Typed queue-stock admission evaluation returned for governed repositories (such as neomjs/neo).
       properties:
-        schemaVersion:
-          type: string
-          enum: [issue-stock-admission.v1]
-          description: Admission schema discriminator.
         status:
           type: string
           enum: [admitted, admitted-exception, deferred, held-unknown, rejected-invalid-exception]
@@ -2878,16 +2874,6 @@ components:
           type: string
           format: date-time
           description: ISO-8601 evaluation timestamp.
-        thresholds:
-          type: object
-          description: Active open issue and open pull request ceilings.
-          properties:
-            maxOpenIssues:
-              type: integer
-              description: Maximum admitted projected open issues.
-            maxOpenPullRequests:
-              type: integer
-              description: Maximum admitted open pull requests including drafts.
         stock:
           type: object
           description: Observed separate open issue and open pull request stock.
@@ -2925,10 +2911,6 @@ components:
             owner:
               type: string
               description: Trimmed accountable owner handle or login.
-        enforcementBoundary:
-          type: string
-          enum: [shared-mcp-create-issue-only]
-          description: Honest enforcement scope naming shared MCP create_issue only.
 
     CreateIssueResponse:
       type: object

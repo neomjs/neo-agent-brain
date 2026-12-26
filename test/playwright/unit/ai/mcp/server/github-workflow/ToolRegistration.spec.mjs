@@ -125,8 +125,22 @@ test.describe('GitHub Workflow MCP Server Tool Registration', () => {
 
         expect(doc.components.schemas.CreateIssueResponse.properties.admission.$ref)
             .toBe('#/components/schemas/IssueStockAdmission');
-        expect(doc.components.schemas.IssueStockAdmission.properties.enforcementBoundary.enum)
-            .toEqual(['shared-mcp-create-issue-only']);
+        expect(op.description).toContain('neomjs/neo');
+        expect(exSchema.description).toContain('neomjs/neo');
+
+        const admissionProps = doc.components.schemas.IssueStockAdmission.properties;
+        expect(Object.keys(admissionProps).sort()).toEqual([
+            'blockedBy',
+            'exception',
+            'observedAt',
+            'reasonCode',
+            'repo',
+            'status',
+            'stock'
+        ]);
+        expect(admissionProps.schemaVersion).toBeUndefined();
+        expect(admissionProps.thresholds).toBeUndefined();
+        expect(admissionProps.enforcementBoundary).toBeUndefined();
 
         const {listTools, callTool} = await import('../../../../../../../ai/mcp/server/github-workflow/toolService.mjs');
         const listedTool            = listTools().tools.find(tool => tool.name === 'create_issue');

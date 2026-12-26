@@ -7,7 +7,7 @@ import logger                                                                   
 import {commentMatches, isSelectorPresent, malformedCommentIdError, omitScopedBody, parseCommentId}                                                                                                                                                       from './shared/commentSelector.mjs';
 import {projectConversationTrust}                                                                                                                                                                                                                         from './shared/conversationTrust.mjs';
 import {resolveRepositoryTarget}                                                                                                                                                                                                                          from './shared/repositoryTarget.mjs';
-import {executeAdmittedIssueCreation}                                                                                                                                                                                                                     from './shared/issueStockAdmission.mjs';
+import {checkRepoIssueStockAdmission, evaluateIssueStockAdmission, resolveIssueStockCeiling, validateAdmissionException}                                                                                                                                      from './shared/issueStockAdmission.mjs';
 import {GET_ISSUE_LABEL_IDS, GET_PULL_REQUEST_LABEL_IDS, GET_ISSUE_PARENT, GET_BLOCKED_BY, GET_ISSUE_ASSIGNEES, GET_ISSUE_CONVERSATION, GET_REPO_OPEN_STOCK, FETCH_ISSUES_FOR_SYNC, FETCH_ISSUES_LIST, FETCH_ISSUES_LIST_NO_FILTER, buildIssuesListQuery} from './queries/issueQueries.mjs';
 import {GET_PULL_REQUEST_ID}                                                                                                                                                                                                                              from './queries/pullRequestQueries.mjs';
 import {
@@ -506,14 +506,17 @@ class IssueService extends Base {
     }
 
     /**
-     * Creates a new GitHub issue after passing per-repository projected queue-stock admission,
+     * Creates a new GitHub issue after checking queue-stock admission for governed repositories,
      * then optionally attaches it to ProjectV2 boards.
      *
-     * **Queue-stock admission:** Serializes `[fresh separate open issue/PR count read -> evaluate
-     * -> REST POST]` per repository in-process. Refuses discretionary creation when projected open
-     * issues would exceed 50 or open pull requests (including drafts) exceed 25, or when live stock
-     * telemetry is unavailable, unless a valid structured `admissionException` is provided. Leaves
-     * zero partially-created issues on refusal.
+     * **Queue-stock admission (governed repositories only):** Resolves the target repository against
+     * `GOVERNED_ISSUE_STOCK_CEILINGS` (initially `neomjs/neo`: `<=50` projected open issues and `<=25`
+     * open pull requests including drafts). Ungoverned repositories skip `admissionException`
+     * validation and `GET_REPO_OPEN_STOCK` completely and proceed directly to the REST `POST` flow.
+     * Governed repositories enforce `validate admissionException -> permission check -> GraphQL
+     * GET_REPO_OPEN_STOCK -> evaluate ceiling -> REST POST`, failing closed on unknown telemetry
+     * unless a valid structured `admissionException` is provided and leaving zero partially-created
+     * issues on refusal.
      *
      * **ProjectV2 membership atomicity:** When `projects` is non-empty, ProjectV2 attach chains
      * after creation via `addProjectV2ItemById`. Partial-attach warnings are surfaced in
@@ -528,54 +531,81 @@ class IssueService extends Base {
      * @param {Array<{projectNumber: number}>} [options.projects=[]] An array of ProjectV2 memberships
      *     to attach atomically after issue creation. Each entry specifies the org-level project number.
      * @param {String} [options.repo] Optional bare name or owner/name repository target.
-     * @param {Object} [options.admissionException] Optional structured critical exception `{category, reason, owner}`.
+     * @param {Object} [options.admissionException] Optional structured critical exception `{category, reason, owner}` for governed repositories.
+     * @param {Object} [dependencies] Optional test/seam overrides (`ceilings`).
      * @returns {Promise<object>} A promise that resolves to the new issue's data or a structured error.
-     *     On success: `{ issueNumber, url, admission, projectAttachments?: Array<{projectNumber, projectId, itemId}>, projectAttachWarnings?: Array<{projectNumber, error}> }`.
+     *     On success: `{ issueNumber, url, admission?, projectAttachments?: Array<{projectNumber, projectId, itemId}>, projectAttachWarnings?: Array<{projectNumber, error}> }`.
      */
-    async createIssue({title, body='', labels=[], assignees=[], projects=[], repo, admissionException}) {
+    async createIssue({title, body='', labels=[], assignees=[], projects=[], repo, admissionException}, {ceilings} = {}) {
         const target = resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
 
         if (target.error) return target;
 
         logger.info(`Attempting to create GitHub issue in ${target.fullName}: "${title}"`);
 
-        const created = await executeAdmittedIssueCreation({
-            repo      : target.fullName,
-            admissionException,
-            onRefused : refusal => logger.warn(refusal.message),
-            beforeLock: async () => {
-                if (!assignees?.length) return null;
-                const permission = await this.getWritePermission(target);
-                if (permission.error) return permission;
-                if (permission.allowed) return null;
+        const ceiling = resolveIssueStockCeiling(target.owner, target.repo, ceilings);
+        let   admission;
+
+        if (ceiling && !validateAdmissionException(admissionException).valid) {
+            const {error, message, code, admission: record} = evaluateIssueStockAdmission({admissionException, repo: target.fullName, ceiling});
+            logger.warn(message);
+            return {error, message, code, admission: record};
+        }
+
+        // Permission check is only required if we are trying to assign users.
+        if (assignees?.length) {
+            const permission = await this.getWritePermission(target);
+            if (permission.error) return permission;
+            if (!permission.allowed) {
                 const message = `Permission denied for ${target.fullName}. Viewer has '${permission.permission}' permission, but one of [${this.writePermissions.join(', ')}] is required to assign issues.`;
                 logger.warn(message);
                 return {error: 'Permission Denied', message, code: 'FORBIDDEN'};
-            },
-            queryRepoStock: () => GraphqlService.query(GET_REPO_OPEN_STOCK, {owner: target.owner, repo: target.repo}),
-            createIssueFn : async admission => {
-                const payload = {title, body: body || 'No additional details provided.'};
-                if (labels?.length) payload.labels = labels;
-
-                try {
-                    if (assignees?.length) payload.assignees = await this.#resolveAssigneeAliases(assignees);
-
-                    const issue       = await GraphqlService.rest('POST', `/repos/${target.owner}/${target.repo}/issues`, payload),
-                          issueNumber = issue?.number,
-                          issueUrl    = issue?.html_url;
-
-                    if (!issueNumber) throw new Error('Could not resolve the new issue number from the GitHub REST response.');
-
-                    logger.info(`Successfully created GitHub issue ${target.fullName}#${issueNumber}: ${issueUrl}`);
-                    return {issueNumber, url: issueUrl, admission};
-                } catch (error) {
-                    logger.error(`Error creating GitHub issue in ${target.fullName}:`, error);
-                    return {error: 'GitHub API request failed', message: error.message, code: 'GITHUB_API_ERROR'};
-                }
             }
-        });
+        }
 
-        if (created.error || !projects?.length) return created;
+        if (ceiling) {
+            const evaluation = await checkRepoIssueStockAdmission({
+                queryRepoStock: () => GraphqlService.query(GET_REPO_OPEN_STOCK, {owner: target.owner, repo: target.repo}),
+                repo          : target.fullName,
+                ceiling,
+                admissionException
+            });
+
+            if (!evaluation.admitted) {
+                logger.warn(evaluation.message);
+                return {error: evaluation.error, message: evaluation.message, code: evaluation.code, admission: evaluation.admission};
+            }
+
+            admission = evaluation.admission;
+        }
+
+        const payload = {title, body: body || 'No additional details provided.'};
+        if (labels?.length) payload.labels = labels;
+
+        let created;
+
+        try {
+            if (assignees?.length) {
+                // `@me` is a gh-CLI alias the create_issue contract advertises (assigns the authenticated
+                // user); the REST issues endpoint expects concrete logins, so normalize it first. Inside
+                // the try so an alias-resolution failure returns the structured error rather than throwing.
+                payload.assignees = await this.#resolveAssigneeAliases(assignees);
+            }
+
+            const issue       = await GraphqlService.rest('POST', `/repos/${target.owner}/${target.repo}/issues`, payload),
+                  issueNumber = issue?.number,
+                  issueUrl    = issue?.html_url;
+
+            if (!issueNumber) throw new Error('Could not resolve the new issue number from the GitHub REST response.');
+
+            logger.info(`Successfully created GitHub issue ${target.fullName}#${issueNumber}: ${issueUrl}`);
+            created = admission ? {issueNumber, url: issueUrl, admission} : {issueNumber, url: issueUrl};
+        } catch (error) {
+            logger.error(`Error creating GitHub issue in ${target.fullName}:`, error);
+            return {error: 'GitHub API request failed', message: error.message, code: 'GITHUB_API_ERROR'};
+        }
+
+        if (!projects?.length) return created;
 
         const attachResult = await this.attachIssueToProjects(created.issueNumber, projects, target);
         if (attachResult.attachments.length) created.projectAttachments    = attachResult.attachments;

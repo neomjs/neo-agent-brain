@@ -20,14 +20,10 @@ import Neo             from 'neo.mjs/src/Neo.mjs';
 import * as core       from 'neo.mjs/src/core/_export.mjs';
 import {
     ADMISSION_EXCEPTION_CATEGORIES,
-    ENFORCEMENT_BOUNDARY,
-    ISSUE_STOCK_ADMISSION_SCHEMA_VERSION,
-    MAX_OPEN_ISSUES,
-    MAX_OPEN_PRS,
+    GOVERNED_ISSUE_STOCK_CEILINGS,
     evaluateIssueStockAdmission,
-    resetRepoIssueAdmissionLocks,
-    validateAdmissionException,
-    withRepoIssueAdmissionLock
+    resolveIssueStockCeiling,
+    validateAdmissionException
 } from '../../../../../../ai/services/github-workflow/shared/issueStockAdmission.mjs';
 import {GET_REPO_OPEN_STOCK}                  from '../../../../../../ai/services/github-workflow/queries/issueQueries.mjs';
 import {buildOutputZodSchema, buildZodSchema} from '../../../../../../ai/mcp/validation/openApiValidator.mjs';
@@ -37,39 +33,37 @@ const
     __dirname  = path.dirname(__filename),
     repoRoot   = path.resolve(__dirname, '../../../../../..');
 
-/**
- * @summary Creates a manually controllable deferred promise for deterministic concurrency replays.
- * @returns {{promise: Promise<*>, resolve: Function, reject: Function}}
- */
-function createDeferred() {
-    let resolve, reject;
-    const promise = new Promise((res, rej) => {
-        resolve = res;
-        reject  = rej
-    });
-
-    return {promise, resolve, reject}
-}
-
-test.describe('issueStockAdmission — pure policy and serializer unit contract', () => {
-    test.afterEach(() => {
-        resetRepoIssueAdmissionLocks()
-    });
-
-    test('exports canonical thresholds, schema discriminator, exception categories, and honest boundary', () => {
-        expect(MAX_OPEN_ISSUES).toBe(50);
-        expect(MAX_OPEN_PRS).toBe(25);
-        expect(ISSUE_STOCK_ADMISSION_SCHEMA_VERSION).toBe('issue-stock-admission.v1');
+test.describe('issueStockAdmission — pure governed-repo policy unit contract', () => {
+    test('exports frozen governed ceiling table and exception categories with case-insensitive resolution', () => {
+        expect(Object.isFrozen(GOVERNED_ISSUE_STOCK_CEILINGS)).toBe(true);
+        expect(Object.isFrozen(GOVERNED_ISSUE_STOCK_CEILINGS['neomjs/neo'])).toBe(true);
+        expect(GOVERNED_ISSUE_STOCK_CEILINGS).toEqual({
+            'neomjs/neo': {maxOpenIssues: 50, maxOpenPullRequests: 25}
+        });
         expect(ADMISSION_EXCEPTION_CATEGORIES).toEqual([
             'urgent-release-blocker',
             'capacity-repair',
             'outside-defect-report',
             'existing-correction'
         ]);
-        expect(ENFORCEMENT_BOUNDARY).toBe('shared-mcp-create-issue-only');
+
+        expect(resolveIssueStockCeiling('neomjs', 'neo')).toEqual({maxOpenIssues: 50, maxOpenPullRequests: 25});
+        expect(resolveIssueStockCeiling('NeoMJS', 'NEO')).toEqual({maxOpenIssues: 50, maxOpenPullRequests: 25});
+        expect(resolveIssueStockCeiling('neomjs', 'devindex')).toBeNull();
+        expect(resolveIssueStockCeiling('neomjs', 'neo-agent-brain')).toBeNull();
+        expect(resolveIssueStockCeiling('external-org', 'app')).toBeNull();
+        expect(resolveIssueStockCeiling('', 'neo')).toBeNull();
+        expect(resolveIssueStockCeiling('neomjs', null)).toBeNull();
+
+        const customCeilings = Object.freeze({
+            'Acme/Widget': Object.freeze({maxOpenIssues: 10, maxOpenPullRequests: 4})
+        });
+
+        expect(resolveIssueStockCeiling('acme', 'widget', customCeilings)).toEqual({maxOpenIssues: 10, maxOpenPullRequests: 4});
+        expect(resolveIssueStockCeiling('neomjs', 'neo', customCeilings)).toBeNull()
     });
 
-    test('evaluates exact projected issue and PR boundaries (49/25, 50/25, 51/25, 49/26, 50/26, 95/39)', () => {
+    test('evaluates exact projected issue and PR boundaries (49/25, 50/25, 51/25, 49/26, 50/26, 95/39) and custom ceilings', () => {
         const observedAt = '2026-12-26T04:30:00.000Z';
 
         const greenEdge = evaluateIssueStockAdmission({
@@ -82,21 +76,21 @@ test.describe('issueStockAdmission — pure policy and serializer unit contract'
         expect(greenEdge).toEqual({
             admitted : true,
             admission: {
-                schemaVersion: ISSUE_STOCK_ADMISSION_SCHEMA_VERSION,
-                status       : 'admitted',
-                reasonCode   : 'stock-within-limits',
-                repo         : 'neomjs/neo',
+                status    : 'admitted',
+                reasonCode: 'stock-within-limits',
+                repo      : 'neomjs/neo',
                 observedAt,
-                thresholds   : {maxOpenIssues: 50, maxOpenPullRequests: 25},
-                stock        : {
+                stock     : {
                     openIssues         : 49,
                     openPullRequests   : 25,
                     projectedOpenIssues: 50,
                     state              : 'green'
-                },
-                enforcementBoundary: ENFORCEMENT_BOUNDARY
+                }
             }
         });
+        expect('schemaVersion' in greenEdge.admission).toBe(false);
+        expect('thresholds' in greenEdge.admission).toBe(false);
+        expect('enforcementBoundary' in greenEdge.admission).toBe(false);
 
         const zeroStock = evaluateIssueStockAdmission({
             openIssues      : 0,
@@ -137,23 +131,43 @@ test.describe('issueStockAdmission — pure policy and serializer unit contract'
             expect(verdict.message).toContain(String(witness.openPullRequests));
             expect(verdict.message).toContain('50');
             expect(verdict.message).toContain('25');
-            expect(verdict.message).toContain('direct gh CLI and browser UI writes are not enforced');
+            expect(verdict.message).toContain('Direct gh CLI and browser UI writes are not enforced');
             expect(verdict.admission).toEqual({
-                schemaVersion: ISSUE_STOCK_ADMISSION_SCHEMA_VERSION,
-                status       : 'deferred',
-                reasonCode   : witness.expectedReason,
-                repo         : 'neomjs/neo',
+                status    : 'deferred',
+                reasonCode: witness.expectedReason,
+                repo      : 'neomjs/neo',
                 observedAt,
-                thresholds   : {maxOpenIssues: 50, maxOpenPullRequests: 25},
-                stock        : {
+                stock     : {
                     openIssues         : witness.openIssues,
                     openPullRequests   : witness.openPullRequests,
                     projectedOpenIssues: witness.projected,
                     state              : 'red'
-                },
-                enforcementBoundary: ENFORCEMENT_BOUNDARY
+                }
             })
         }
+
+        const customCeiling = {maxOpenIssues: 10, maxOpenPullRequests: 4};
+
+        expect(evaluateIssueStockAdmission({
+            openIssues      : 9,
+            openPullRequests: 4,
+            repo            : 'acme/widget',
+            ceiling         : customCeiling,
+            observedAt
+        }).admitted).toBe(true);
+
+        const customDeferred = evaluateIssueStockAdmission({
+            openIssues      : 10,
+            openPullRequests: 4,
+            repo            : 'acme/widget',
+            ceiling         : customCeiling,
+            observedAt
+        });
+
+        expect(customDeferred.admitted).toBe(false);
+        expect(customDeferred.admission.reasonCode).toBe('projected-issues-ceiling-exceeded');
+        expect(customDeferred.message).toContain('ceiling 10');
+        expect(customDeferred.message).toContain('ceiling 4')
     });
 
     test('fails closed on unknown, incomplete, negative, non-integer, or errored stock telemetry', () => {
@@ -188,8 +202,7 @@ test.describe('issueStockAdmission — pure policy and serializer unit contract'
                 projectedOpenIssues: null,
                 state              : 'unknown'
             });
-            expect(verdict.admission.stock.error.length).toBeGreaterThan(0);
-            expect(verdict.admission.enforcementBoundary).toBe(ENFORCEMENT_BOUNDARY)
+            expect(verdict.admission.stock.error.length).toBeGreaterThan(0)
         }
     });
 
@@ -224,12 +237,11 @@ test.describe('issueStockAdmission — pure policy and serializer unit contract'
 
             expect(redAdmitted.admitted).toBe(true);
             expect(redAdmitted.admission).toMatchObject({
-                status             : 'admitted-exception',
-                reasonCode         : 'named-exception',
-                blockedBy          : 'issues-and-prs-ceiling-exceeded',
-                stock              : {openIssues: 95, openPullRequests: 39, projectedOpenIssues: 96, state: 'red'},
-                exception          : {category, reason: 'blocks release cut', owner: 'neo-gemini-maryam'},
-                enforcementBoundary: ENFORCEMENT_BOUNDARY
+                status    : 'admitted-exception',
+                reasonCode: 'named-exception',
+                blockedBy : 'issues-and-prs-ceiling-exceeded',
+                stock     : {openIssues: 95, openPullRequests: 39, projectedOpenIssues: 96, state: 'red'},
+                exception : {category, reason: 'blocks release cut', owner: 'neo-gemini-maryam'}
             });
 
             const unknownAdmitted = evaluateIssueStockAdmission({
@@ -241,11 +253,10 @@ test.describe('issueStockAdmission — pure policy and serializer unit contract'
 
             expect(unknownAdmitted.admitted).toBe(true);
             expect(unknownAdmitted.admission).toMatchObject({
-                status             : 'admitted-exception',
-                reasonCode         : 'named-exception',
-                stock              : {openIssues: null, openPullRequests: null, projectedOpenIssues: null, state: 'unknown', error: 'GraphQL 502'},
-                exception          : {category, reason: 'urgent recovery', owner: 'tobiu'},
-                enforcementBoundary: ENFORCEMENT_BOUNDARY
+                status    : 'admitted-exception',
+                reasonCode: 'named-exception',
+                stock     : {openIssues: null, openPullRequests: null, projectedOpenIssues: null, state: 'unknown', error: 'GraphQL 502'},
+                exception : {category, reason: 'urgent recovery', owner: 'tobiu'}
             })
         }
 
@@ -279,44 +290,12 @@ test.describe('issueStockAdmission — pure policy and serializer unit contract'
             expect(verdict.admitted).toBe(false);
             expect(verdict.error).toBe('Invalid Admission Exception');
             expect(verdict.code).toBe('INVALID_ADMISSION_EXCEPTION');
-            expect(verdict.admission.status).toBe('rejected-invalid-exception');
-            expect(verdict.admission.enforcementBoundary).toBe(ENFORCEMENT_BOUNDARY)
+            expect(verdict.admission.status).toBe('rejected-invalid-exception')
         }
-    });
-
-    test('withRepoIssueAdmissionLock serializes same repo case-insensitively, isolates repos, and releases on errors', async () => {
-        const events = [];
-        const gate   = createDeferred();
-
-        const first = withRepoIssueAdmissionLock('Neomjs/Neo', async () => {
-            events.push('neo-1-start');
-            await gate.promise;
-            events.push('neo-1-end');
-            throw new Error('boom')
-        });
-
-        const second = withRepoIssueAdmissionLock('neomjs/neo', async () => {
-            events.push('neo-2-start');
-            return 'second-ok'
-        });
-
-        const otherRepo = withRepoIssueAdmissionLock('neomjs/devindex', async () => {
-            events.push('devindex-done');
-            return 'devindex-ok'
-        });
-
-        expect(await otherRepo).toBe('devindex-ok');
-        expect(events).toEqual(['neo-1-start', 'devindex-done']);
-
-        gate.resolve();
-
-        await expect(first).rejects.toThrow('boom');
-        expect(await second).toBe('second-ok');
-        expect(events).toEqual(['neo-1-start', 'devindex-done', 'neo-1-end', 'neo-2-start'])
     });
 });
 
-test.describe('IssueService.createIssue — live entry-point queue-stock admission replays', () => {
+test.describe('IssueService.createIssue — governed vs ungoverned queue-stock admission replays', () => {
     let IssueService;
     let GraphqlService;
     let RepositoryService;
@@ -337,11 +316,43 @@ test.describe('IssueService.createIssue — live entry-point queue-stock admissi
     test.afterEach(() => {
         GraphqlService.query                  = originalQuery;
         GraphqlService.rest                   = originalRest;
-        RepositoryService.getViewerPermission = originalGetViewerPermission;
-        resetRepoIssueAdmissionLocks()
+        RepositoryService.getViewerPermission = originalGetViewerPermission
     });
 
-    test('queries GET_REPO_OPEN_STOCK separately (never REST /issues) and admits at 49/25', async () => {
+    test('ungoverned repositories skip admissionException validation and GET_REPO_OPEN_STOCK completely', async () => {
+        const restCalls = [];
+        let   queries   = 0;
+
+        GraphqlService.query = async () => {
+            queries++;
+            throw new Error('GET_REPO_OPEN_STOCK must not run for ungoverned repositories')
+        };
+        GraphqlService.rest = async (method, urlPath, payload) => {
+            restCalls.push({method, urlPath, payload});
+            return {number: 77, html_url: `https://github.com${urlPath.replace('/repos', '')}/77`}
+        };
+
+        for (const repo of ['devindex', 'neo-agent-brain', 'external-org/my-app']) {
+            const result = await IssueService.createIssue({
+                repo,
+                title             : `Ungoverned ${repo}`,
+                admissionException: true
+            });
+
+            expect(result.error, repo).toBeUndefined();
+            expect(result.issueNumber, repo).toBe(77);
+            expect(result.admission, repo).toBeUndefined()
+        }
+
+        expect(queries).toBe(0);
+        expect(restCalls.map(call => call.urlPath)).toEqual([
+            '/repos/neomjs/devindex/issues',
+            '/repos/neomjs/neo-agent-brain/issues',
+            '/repos/external-org/my-app/issues'
+        ])
+    });
+
+    test('governed neomjs/neo queries GET_REPO_OPEN_STOCK separately and admits at 49/25', async () => {
         const queries   = [];
         const restCalls = [];
 
@@ -356,11 +367,11 @@ test.describe('IssueService.createIssue — live entry-point queue-stock admissi
         };
         GraphqlService.rest = async (method, urlPath, payload) => {
             restCalls.push({method, urlPath, payload});
-            return {number: 25001, html_url: 'https://github.com/neomjs/devindex/issues/25001'}
+            return {number: 25001, html_url: 'https://github.com/neomjs/neo/issues/25001'}
         };
 
         const result = await IssueService.createIssue({
-            repo : 'devindex',
+            repo : 'neomjs/neo',
             title: 'Eligible at exact boundary'
         });
 
@@ -368,29 +379,103 @@ test.describe('IssueService.createIssue — live entry-point queue-stock admissi
         expect(queries[0].query).toBe(GET_REPO_OPEN_STOCK);
         expect(queries[0].query).toContain('issues(states: OPEN)');
         expect(queries[0].query).toContain('pullRequests(states: OPEN)');
-        expect(queries[0].variables).toEqual({owner: 'neomjs', repo: 'devindex'});
+        expect(queries[0].variables).toEqual({owner: 'neomjs', repo: 'neo'});
 
         expect(restCalls).toHaveLength(1);
         expect(restCalls[0].method).toBe('POST');
-        expect(restCalls[0].urlPath).toBe('/repos/neomjs/devindex/issues');
+        expect(restCalls[0].urlPath).toBe('/repos/neomjs/neo/issues');
 
         expect(result).toMatchObject({
             issueNumber: 25001,
-            url        : 'https://github.com/neomjs/devindex/issues/25001',
+            url        : 'https://github.com/neomjs/neo/issues/25001',
             admission  : {
-                schemaVersion: ISSUE_STOCK_ADMISSION_SCHEMA_VERSION,
-                status       : 'admitted',
-                reasonCode   : 'stock-within-limits',
-                repo         : 'neomjs/devindex',
-                stock        : {
+                status    : 'admitted',
+                reasonCode: 'stock-within-limits',
+                repo      : 'neomjs/neo',
+                stock     : {
                     openIssues         : 49,
                     openPullRequests   : 25,
                     projectedOpenIssues: 50,
                     state              : 'green'
-                },
-                enforcementBoundary: ENFORCEMENT_BOUNDARY
+                }
             }
-        })
+        });
+        expect(result.admission.schemaVersion).toBeUndefined();
+        expect(result.admission.thresholds).toBeUndefined();
+        expect(result.admission.enforcementBoundary).toBeUndefined()
+    });
+
+    test('custom ceilings enforce exact check order: admissionException -> permission -> GET_REPO_OPEN_STOCK -> evaluate -> REST POST', async () => {
+        const ceilings = {'acme/widget': {maxOpenIssues: 3, maxOpenPullRequests: 2}};
+        const steps    = [];
+
+        RepositoryService.getViewerPermission = async () => {
+            steps.push('permission');
+            return {permission: 'READ'}
+        };
+        GraphqlService.query = async () => {
+            steps.push('stock');
+            return {repository: {issues: {totalCount: 2}, pullRequests: {totalCount: 2}}}
+        };
+        GraphqlService.rest = async () => {
+            steps.push('post');
+            return {number: 12, html_url: 'https://github.com/acme/widget/issues/12'}
+        };
+
+        // 1. Invalid admissionException fails before permission or stock query.
+        const badEx = await IssueService.createIssue({
+            repo              : 'acme/widget',
+            title             : 'Bad exception first',
+            assignees         : ['alice'],
+            admissionException: true
+        }, {ceilings});
+
+        expect(badEx.code).toBe('INVALID_ADMISSION_EXCEPTION');
+        expect(steps).toEqual([]);
+
+        // 2. Permission failure stops before GraphQL stock query.
+        const forbidden = await IssueService.createIssue({
+            repo     : 'acme/widget',
+            title    : 'No write perm',
+            assignees: ['alice']
+        }, {ceilings});
+
+        expect(forbidden.code).toBe('FORBIDDEN');
+        expect(steps).toEqual(['permission']);
+
+        // 3. With WRITE permission, stock query runs before REST POST under custom ceiling.
+        steps.length                          = 0;
+        RepositoryService.getViewerPermission = async () => {
+            steps.push('permission');
+            return {permission: 'WRITE'}
+        };
+
+        const admitted = await IssueService.createIssue({
+            repo     : 'acme/widget',
+            title    : 'Admitted at custom boundary 2/2',
+            assignees: ['alice']
+        }, {ceilings});
+
+        expect(admitted.issueNumber).toBe(12);
+        expect(admitted.admission.status).toBe('admitted');
+        expect(steps).toEqual(['permission', 'stock', 'post']);
+
+        // 4. Custom ceiling defers at 3/2 (projected 4 > 3) with zero REST POST.
+        steps.length         = 0;
+        GraphqlService.query = async () => {
+            steps.push('stock');
+            return {repository: {issues: {totalCount: 3}, pullRequests: {totalCount: 2}}}
+        };
+
+        const deferred = await IssueService.createIssue({
+            repo     : 'acme/widget',
+            title    : 'Deferred at custom boundary 3/2',
+            assignees: ['alice']
+        }, {ceilings});
+
+        expect(deferred.code).toBe('QUEUE_PRESSURE_DEFERRED');
+        expect(deferred.admission.reasonCode).toBe('projected-issues-ceiling-exceeded');
+        expect(steps).toEqual(['permission', 'stock'])
     });
 
     test('refuses all red boundary witnesses (51/25, 50/26, 95/39, 50/25, 49/26 incl. drafts) with zero REST POST or project attach', async () => {
@@ -442,8 +527,7 @@ test.describe('IssueService.createIssue — live entry-point queue-stock admissi
                     openPullRequests   : witness.openPullRequests,
                     projectedOpenIssues: witness.openIssues + 1,
                     state              : 'red'
-                },
-                enforcementBoundary: ENFORCEMENT_BOUNDARY
+                }
             });
             expect(restCalls).toBe(0);
             expect(otherQueries).toBe(0)
@@ -476,7 +560,6 @@ test.describe('IssueService.createIssue — live entry-point queue-stock admissi
             expect(result.code).toBe('QUEUE_STOCK_UNKNOWN');
             expect(result.admission.status).toBe('held-unknown');
             expect(result.admission.stock.state).toBe('unknown');
-            expect(result.admission.enforcementBoundary).toBe(ENFORCEMENT_BOUNDARY);
             expect(restCalls).toBe(0)
         }
     });
@@ -549,119 +632,12 @@ test.describe('IssueService.createIssue — live entry-point queue-stock admissi
             });
 
             expect(refused.error).toBe('Invalid Admission Exception');
-            expect(refused.code).toBe('INVALID_ADMISSION_EXCEPTION');
-            expect(refused.admission.enforcementBoundary).toBe(ENFORCEMENT_BOUNDARY)
+            expect(refused.code).toBe('INVALID_ADMISSION_EXCEPTION')
         }
 
         expect(queryCalls).toBe(0);
         expect(restCalls).toBe(0);
         expect(permissionCalls).toBe(0)
-    });
-
-    test('concurrent IssueService.createIssue callers at 49/25 serialize so only the first succeeds and zero overshoot occurs', async () => {
-        let   openIssues    = 49;
-        let   postCount     = 0;
-        const firstReadGate = createDeferred();
-
-        GraphqlService.query = async (query, variables) => {
-            expect(query).toBe(GET_REPO_OPEN_STOCK);
-            expect(variables).toEqual({owner: 'neomjs', repo: 'neo'});
-
-            const snapshot = openIssues;
-
-            if (snapshot === 49) {
-                await firstReadGate.promise
-            }
-
-            return {
-                repository: {
-                    issues      : {totalCount: snapshot},
-                    pullRequests: {totalCount: 25}
-                }
-            }
-        };
-        GraphqlService.rest = async (method, urlPath, payload) => {
-            expect(method).toBe('POST');
-            expect(urlPath).toBe('/repos/neomjs/neo/issues');
-            postCount++;
-            openIssues++;
-            return {
-                number  : 25200 + postCount,
-                html_url: `https://github.com/neomjs/neo/issues/${25200 + postCount}`,
-                title   : payload.title
-            }
-        };
-
-        const firstCall  = IssueService.createIssue({repo: 'neomjs/neo', title: 'Concurrent first'});
-        const secondCall = IssueService.createIssue({repo: 'neomjs/neo', title: 'Concurrent second'});
-
-        firstReadGate.resolve();
-
-        const [firstResult, secondResult] = await Promise.all([firstCall, secondCall]);
-
-        expect(postCount).toBe(1);
-        expect(openIssues).toBe(50);
-
-        expect(firstResult.issueNumber).toBe(25201);
-        expect(firstResult.admission).toMatchObject({
-            status: 'admitted',
-            stock : {openIssues: 49, openPullRequests: 25, projectedOpenIssues: 50, state: 'green'}
-        });
-
-        expect(secondResult.code).toBe('QUEUE_PRESSURE_DEFERRED');
-        expect(secondResult.issueNumber).toBeUndefined();
-        expect(secondResult.admission).toMatchObject({
-            status    : 'deferred',
-            reasonCode: 'projected-issues-ceiling-exceeded',
-            stock     : {openIssues: 50, openPullRequests: 25, projectedOpenIssues: 51, state: 'red'}
-        })
-    });
-
-    test('releases the repository lock after a REST failure and does not block independent repositories', async () => {
-        let   neoOpenIssues = 49;
-        let   neoAttempts   = 0;
-        const neoGate       = createDeferred();
-
-        GraphqlService.query = async (query, variables) => {
-            if (variables.repo === 'neo' && neoAttempts === 0) {
-                await neoGate.promise
-            }
-
-            return {
-                repository: {
-                    issues      : {totalCount: variables.repo === 'neo' ? neoOpenIssues : 10},
-                    pullRequests: {totalCount: 10}
-                }
-            }
-        };
-        GraphqlService.rest = async (method, urlPath) => {
-            if (urlPath === '/repos/neomjs/neo/issues') {
-                neoAttempts++;
-                if (neoAttempts === 1) {
-                    throw new Error('GitHub 500 transient error')
-                }
-                neoOpenIssues++;
-                return {number: 25301, html_url: 'https://github.com/neomjs/neo/issues/25301'}
-            }
-
-            return {number: 99, html_url: 'https://github.com/neomjs/devindex/issues/99'}
-        };
-
-        const neoFailCall  = IssueService.createIssue({repo: 'neomjs/neo',      title: 'Neo fails on POST'});
-        const neoFollowUp  = IssueService.createIssue({repo: 'neomjs/neo',      title: 'Neo succeeds after lock release'});
-        const devindexCall = IssueService.createIssue({repo: 'neomjs/devindex', title: 'Independent repo'});
-
-        // Independent repository completes while neomjs/neo is still holding its lock.
-        const devindexResult = await devindexCall;
-        expect(devindexResult.issueNumber).toBe(99);
-
-        neoGate.resolve();
-
-        const [failedResult, followUpResult] = await Promise.all([neoFailCall, neoFollowUp]);
-
-        expect(failedResult.code).toBe('GITHUB_API_ERROR');
-        expect(followUpResult.issueNumber).toBe(25301);
-        expect(neoOpenIssues).toBe(50)
     });
 
     test('observes drain and restore cleanly across exact issue and PR boundaries', async () => {
@@ -707,7 +683,7 @@ test.describe('IssueService.createIssue — live entry-point queue-stock admissi
         expect(postCount).toBe(2)
     });
 
-    test('OpenAPI Zod input/output schemas enforce structured admissionException and admit admission receipts', () => {
+    test('OpenAPI Zod input/output schemas enforce structured admissionException and admit governed/ungoverned responses', () => {
         const doc       = yaml.load(fs.readFileSync(path.join(repoRoot, 'ai/mcp/server/github-workflow/openapi.yaml'), 'utf8'));
         const op        = doc.paths['/issues'].post;
         const inputZod  = buildZodSchema(doc, op);
@@ -737,6 +713,11 @@ test.describe('IssueService.createIssue — live entry-point queue-stock admissi
             title             : 'Extra key',
             admissionException: {category: 'capacity-repair', reason: 'x', owner: 'y', force: true}
         }).success).toBe(false);
+
+        expect(() => outputZod.parse({
+            issueNumber: 77,
+            url        : 'https://github.com/neomjs/devindex/issues/77'
+        })).not.toThrow();
 
         const sampleAdmission = evaluateIssueStockAdmission({
             openIssues      : 49,
