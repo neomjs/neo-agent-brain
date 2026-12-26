@@ -1,48 +1,39 @@
-import {
-    GoogleGenerativeAI,
-    GoogleGenerativeAIAbortError
-}                           from '@google/generative-ai';
-import aiConfig from '../../mcp/server/memory-core/config.mjs';
-import Base     from 'neo.mjs/src/core/Base.mjs';
-import {
-    resolveCompletedPrefix,
-    resolveDispatchPlan,
-    resolveEmbeddingTaskBudget
-}                           from './helpers/embeddingDispatchPlan.mjs';
-import logger         from '../../mcp/server/memory-core/logger.mjs';
-import OllamaProvider from '../../provider/Ollama.mjs';
-import {
-    isEmbeddingContextBelowSafeBand
-}                           from '../../embeddingSafeBand.mjs';
-import {
-    withLmsEmbeddingInputSuffix
-}                           from '../shared/vector/lmsEmbeddingInputSuffix.mjs';
-import {
-    createProviderActivityLifecycle,
-    observeUnqueuedProviderActivity
-}                           from '../shared/providerActivityLedger.mjs';
-import EmbeddingAdmission        from './helpers/EmbeddingAdmission.mjs';
-import MemoryCoreRecorderService from './MemoryCoreRecorderService.mjs';
-import {readSecretCarrier}       from '../shared/secretCarrier.mjs';
-import {refuseZeroVectors}       from './helpers/refuseZeroVectors.mjs';
+import {GoogleGenerativeAI, GoogleGenerativeAIAbortError} from '@google/generative-ai';
+import aiConfig                                           from '../../mcp/server/memory-core/config.mjs';
+import Base                                               from 'neo.mjs/src/core/Base.mjs';
+import {resolveCompletedPrefix, resolveDispatchPlan, resolveEmbeddingTaskBudget}
+                                                                          from './helpers/embeddingDispatchPlan.mjs';
+import logger                                                             from '../../mcp/server/memory-core/logger.mjs';
+import OllamaProvider                                                     from '../../provider/Ollama.mjs';
+import {isEmbeddingContextBelowSafeBand}                                  from '../../embeddingSafeBand.mjs';
+import {withLmsEmbeddingInputSuffix}                                      from '../shared/vector/lmsEmbeddingInputSuffix.mjs';
+import {createProviderActivityLifecycle, observeUnqueuedProviderActivity} from '../shared/providerActivityLedger.mjs';
+import EmbeddingAdmission                                                 from './helpers/EmbeddingAdmission.mjs';
+import MemoryCoreRecorderService                                          from './MemoryCoreRecorderService.mjs';
+import {readSecretCarrier}                                                from '../shared/secretCarrier.mjs';
+import {refuseZeroVectors}                                                from './helpers/refuseZeroVectors.mjs';
 import {
     OPENAI_COMPATIBLE_REQUEST_TIMEOUT_CODE,
     PROVIDER_TIMEOUT_CODE,
     isProviderTimeoutCode
-}                           from '../../provider/createTimeoutError.mjs';
+}                                                                         from '../../provider/createTimeoutError.mjs';
 import {
     assertServedModel,
     hostedModelAliasesAllowed,
     isModelMismatchCode
-}                           from '../../provider/createStreamFailureError.mjs';
-import {
-    bytesToTokens,
-    emitConsumerFriction
-}                           from './helpers/consumerFrictionHelper.mjs';
+}                                                                         from '../../provider/createStreamFailureError.mjs';
+import {bytesToTokens, emitConsumerFriction}                              from './helpers/consumerFrictionHelper.mjs';
 
 const DEFAULT_OPENAI_COMPATIBLE_REQUEST_TIMEOUT_MS = 60 * 60 * 1000;
 const OPENAI_COMPATIBLE_CONTENTION_HTTP_ERROR_RE   = /openAiCompatible embedding error HTTP (408|429|503|504):/;
 const EMBEDDING_OPERATION_LABEL_MAX_LENGTH         = 120;
+const ABORT_REASON_CODES                           = [
+    'ABORT_ERR',
+    'EMBEDDING_PROBE_TIMEOUT',
+    OPENAI_COMPATIBLE_REQUEST_TIMEOUT_CODE,
+    PROVIDER_TIMEOUT_CODE
+];
+const ABORT_REASON_NAMES = ['AbortError', 'Error', 'GoogleGenerativeAIAbortError'];
 
 /**
  * @summary Source-owned code for an embedding request whose configured model is not resident.
@@ -187,48 +178,31 @@ function toOrderedEmbeddings(data, expectedCount) {
 }
 
 /**
- * @summary Builds the typed abandonment error for a batch stopped at a lease yield-point.
+ * @summary Extracts the densely-indexed carried prefix and attaches its metadata to an error atomically.
  *
- * Carries the embeddings it already obtained. A yield that dropped them would waste completed
- * provider work AND persist nothing, so an acquisition that repeatedly yields at the same chunk
- * would re-embed the same prefix forever — the caller needs the partial to make the checkpoint a
- * durable unit rather than merely a reached one.
- * **Takes the measured prefix; does not re-derive it.** This previously computed
- * `completedChunkCount * chunkSize`, justified by "a yield lands on a chunk boundary, so every
- * completed chunk is full-width". That justification is false — the final span is short whenever the
- * input count is not a multiple of the width — while the conclusion happened to hold for a different
- * reason the comment never stated: the dispatch loop only consults the yield predicate while spans
- * remain UNDISPATCHED, and dispatch is in span order, so a yielded prefix structurally excludes the
- * final span. No reachable input reddened the product, and none can.
+ * Single producer for BOTH failure-path work conservation and cooperative lease-yield abandonment.
+ * Positional ordering is validated via {@link toOrderedEmbeddings} BEFORE any metadata property is
+ * written, so an unprovable prefix throws cleanly without leaving a partial count on the error.
  *
- * It is passed in anyway, because a leaf whose correctness depends on a caller-side ordering invariant
- * it cannot see is one refactor away from being wrong silently: reorder dispatch, or consult the
- * predicate once more after the last admission, and this returns a count one width too large — at
- * which point `toOrderedEmbeddings` throws from inside the yield constructor and the abandonment loses
- * its `EMBEDDING_BATCH_YIELDED_CODE`, downgrading a resumable checkpoint to a hard failure. The
- * failure path one branch up already passed the measured count, so the two also disagreed about the
- * same prefix — the divergence the single-producer rule above exists to prevent.
- *
+ * @param {Error} error Failure or yield error to decorate.
  * @param {Object} options
- * @param {Number} options.completedChunkCount Provider chunks that completed before the yield.
+ * @param {{chunkCount: Number, droppedChunkCount: Number, textCount: Number}} options.carried Measured prefix summary.
  * @param {Number} options.totalChunkCount Provider chunks the batch would otherwise have issued.
- * @param {Number} options.completedTextCount Inputs covered by that prefix, measured by the caller.
- * @param {Object[]} options.data Accumulated `{index, embedding}` entries for the completed chunks.
+ * @param {Object[]} options.data Accumulated `{index, embedding}` entries for the batch.
  * @returns {Error}
  */
-function createEmbeddingBatchYieldError({completedChunkCount, totalChunkCount, completedTextCount, data}) {
-    // Still an independent expectation rather than a restatement of what came back: the count is
-    // measured from the spans that were SENT and completed, never from `data.length`.
-    const embeddings = toOrderedEmbeddings(data, completedTextCount),
-          error      = new Error(`openAiCompatible batch embedding yielded the heavy-maintenance lease after ${completedChunkCount}/${totalChunkCount} provider chunk(s), ${completedTextCount} embedding(s) carried`);
+function attachCarriedEmbeddings(error, {carried, totalChunkCount, data}) {
+    const embeddings = toOrderedEmbeddings(
+        data.filter(entry => entry.index < carried.textCount),
+        carried.textCount
+    );
 
     return Object.assign(error, {
-        code: EMBEDDING_BATCH_YIELDED_CODE,
-        completedChunkCount,
+        completedChunkCount: carried.chunkCount,
         totalChunkCount,
-        completedTextCount,
+        completedTextCount : carried.textCount,
         embeddings
-    })
+    });
 }
 
 /**
@@ -328,16 +302,13 @@ function recordEmbeddingSubmissions(recorder, texts) {
  * @returns {Error}
  */
 function getEmbeddingAbortError(signal, operationLabel) {
-    if (signal?.reason instanceof Error) {
-        return signal.reason;
-    }
+    if (signal?.reason instanceof Error) return signal.reason;
 
-    const error = new Error(`${operationLabel} aborted`);
-    error.name           = 'AbortError';
-    error.code           = 'ABORT_ERR';
-    error.operationLabel = operationLabel;
-
-    return error;
+    return Object.assign(new Error(`${operationLabel} aborted`), {
+        name: 'AbortError',
+        code: 'ABORT_ERR',
+        operationLabel
+    });
 }
 
 /**
@@ -356,6 +327,76 @@ function isCallerAbortError(error, signal) {
 }
 
 /**
+ * @summary Normalizes an adapter/transport error into the caller's abort error when upstream aborted.
+ * @param {Error} error Observed adapter or transport error.
+ * @param {AbortSignal|undefined} signal Caller cancellation signal.
+ * @param {String} operationLabel Bounded operation label.
+ * @returns {Error}
+ */
+function normalizeAbortError(error, signal, operationLabel) {
+    return isCallerAbortError(error, signal) ? getEmbeddingAbortError(signal, operationLabel) : error;
+}
+
+/**
+ * @summary Settles one provider-activity lifecycle row with the current timestamp.
+ * @param {Object} lifecycle Activity lifecycle handle from `createProviderActivityLifecycle`.
+ * @param {Boolean} success Whether the provider call succeeded.
+ * @param {String} [failureStage] Optional ledger failure stage (`'queue'`).
+ * @returns {void}
+ */
+function settleLifecycle(lifecycle, success, failureStage) {
+    lifecycle.onSettled(failureStage ? {completedAt: Date.now(), failureStage, success} : {completedAt: Date.now(), success});
+}
+
+/**
+ * @summary Classifies OpenAI-compatible model-load/residency error shapes (`'A'`, `'B'`, `'C'`), or `null`.
+ * @param {String} [message=''] Error message from the HTTP transport.
+ * @returns {'A'|'B'|'C'|null}
+ */
+function classifyModelLoadErrorShape(message = '') {
+    if (message.includes('HTTP 400')) {
+        if (message.includes('Model was unloaded')) return 'A';
+        if (message.includes('Failed to load model') && message.includes('Operation canceled')) return 'B';
+    }
+
+    return message.includes('HTTP 404') ? 'C' : null;
+}
+
+/**
+ * @summary Estimates the largest text input in an embedding request.
+ *
+ * Providers truncate each input string independently, so batch safety uses the
+ * largest member rather than the aggregate byte length of the whole batch envelope.
+ * @param {String|String[]} inputData The text or array of texts to embed.
+ * @returns {{inputBytes: Number, inputTokensEstimate: Number}}
+ */
+function getEmbeddingInputEstimate(inputData) {
+    const texts      = Array.isArray(inputData) ? inputData : [inputData];
+    let   inputBytes = 0;
+
+    for (const text of texts) {
+        inputBytes = Math.max(inputBytes, Buffer.byteLength(typeof text === 'string' ? text : '', 'utf8'));
+    }
+
+    return {inputBytes, inputTokensEstimate: bytesToTokens(inputBytes)};
+}
+
+/**
+ * @summary Computes the admission shape one queued OpenAI-compatible post presents to the gate.
+ *
+ * `Array.isArray` is load-bearing, NOT defensive: a scalar `inputData` is a string whose `.length`
+ * is character count rather than input count. Only an array's length is a task count.
+ * @param {Object} task Queued post.
+ * @returns {{weight: Number, priority: String}}
+ */
+function getOpenAiCompatibleAdmissionShape(task) {
+    return {
+        weight  : Array.isArray(task?.inputData) ? EmbeddingAdmission.normaliseWeight(task.inputData.length) : 1,
+        priority: task?.priority
+    };
+}
+
+/**
  * @summary Fails synchronously before an aborted embedding phase can start more local work.
  * @param {AbortSignal|undefined} signal Upstream cancellation signal.
  * @param {String} operationLabel Bounded operation label.
@@ -363,37 +404,42 @@ function isCallerAbortError(error, signal) {
  * @returns {void}
  */
 function throwIfEmbeddingAborted(signal, operationLabel, operation) {
-    if (signal?.aborted) {
-        const error = getEmbeddingAbortError(signal, operationLabel);
+    if (!signal?.aborted) return;
 
-        if (operation) {
-            operation.callerAbortError = error;
-        }
+    const error = getEmbeddingAbortError(signal, operationLabel);
 
-        throw error;
-    }
+    if (operation) operation.callerAbortError = error;
+    throw error;
 }
 
 /**
- * @summary Builds a single-settlement wrapper that runs cleanup once before resolving or rejecting.
+ * @summary Builds a single-settlement wrapper with optional cleanup and abort-signal wiring.
  * @param {Function} resolve Promise resolve callback.
  * @param {Function} reject Promise reject callback.
- * @param {Function} [cleanup] Optional cleanup hook invoked once on first settlement.
- * @returns {{isSettled: Function, resolve: Function, reject: Function}}
+ * @param {Object} [options]
+ * @param {Function} [options.cleanup] Optional cleanup hook invoked once on first settlement.
+ * @param {AbortSignal} [options.signal] Optional cancellation signal to listen on.
+ * @param {Function} [options.onAbort] Abort callback bound with `{once: true}` and detached on settlement.
+ * @returns {{detachAbort: Function, isSettled: Function, resolve: Function, reject: Function}}
  */
-function createSingleSettler(resolve, reject, cleanup) {
+function createSingleSettler(resolve, reject, {cleanup, signal, onAbort} = {}) {
     let settled = false;
 
-    const settle = (fn, value) => {
-        if (settled) return false;
+    const detachAbort = () => signal && onAbort && signal.removeEventListener('abort', onAbort),
+          settle      = (fn, value) => {
+              if (settled) return false;
 
-        settled = true;
-        cleanup?.();
-        fn(value);
-        return true;
-    };
+              settled = true;
+              detachAbort();
+              cleanup?.();
+              fn(value);
+              return true;
+          };
+
+    if (signal && onAbort) signal.addEventListener('abort', onAbort, {once: true});
 
     return {
+        detachAbort,
         isSettled: () => settled,
         resolve  : value => settle(resolve, value),
         reject   : error => settle(reject, error)
@@ -418,28 +464,21 @@ function createSingleSettler(resolve, reject, cleanup) {
  * @returns {Promise<*>}
  */
 function settleCallerWhileProviderContinues({providerPromise, signal, operationLabel, operation, providerOutcome}) {
-    if (!signal) {
-        return providerPromise;
-    }
+    if (!signal) return providerPromise;
 
     return new Promise((resolve, reject) => {
         // Provider settlement callbacks registered before this abort are already queued.
         // Giving them one microtask preserves a provider error that causally won first,
         // while a genuinely pending provider still loses promptly to caller cancellation.
         const onAbort = () => queueMicrotask(() => {
-                  // The activity wrapper adds an async hop. If the raw provider already settled,
-                  // let its observed wrapper outcome win instead of relabeling it as caller abort.
                   if (settler.isSettled() || providerOutcome.state !== 'pending') return;
 
-                  const error = getEmbeddingAbortError(signal, operationLabel);
-
-                  operation.callerAbortError = error;
+                  operation.callerAbortError = getEmbeddingAbortError(signal, operationLabel);
                   operation.phase            = 'caller-aborted-provider-pending';
-                  settler.reject(error);
+                  settler.reject(operation.callerAbortError);
               }),
-              settler = createSingleSettler(resolve, reject, () => signal.removeEventListener('abort', onAbort));
+              settler = createSingleSettler(resolve, reject, {signal, onAbort});
 
-        signal.addEventListener('abort', onAbort, {once: true});
         providerPromise.then(settler.resolve, settler.reject);
         if (signal.aborted) onAbort();
     });
@@ -459,12 +498,8 @@ function waitForAbortableDelay(delayMs, signal, operationLabel) {
         let timer;
 
         const onAbort = () => settler.reject(getEmbeddingAbortError(signal, operationLabel)),
-              settler = createSingleSettler(resolve, reject, () => {
-                  clearTimeout(timer);
-                  signal?.removeEventListener('abort', onAbort);
-              });
+              settler = createSingleSettler(resolve, reject, {signal, onAbort, cleanup: () => clearTimeout(timer)});
 
-        signal?.addEventListener('abort', onAbort, {once: true});
         timer = setTimeout(() => settler.resolve(), Math.max(0, delayMs || 0));
         if (signal?.aborted) onAbort();
     });
@@ -476,18 +511,9 @@ function waitForAbortableDelay(delayMs, signal, operationLabel) {
  * @returns {String}
  */
 function describeEmbeddingAbortReason(error) {
-    if ([
-        'ABORT_ERR',
-        'EMBEDDING_PROBE_TIMEOUT',
-        OPENAI_COMPATIBLE_REQUEST_TIMEOUT_CODE,
-        'PROVIDER_TIMEOUT'
-    ].includes(error?.code)) {
-        return error.code;
-    }
+    if (ABORT_REASON_CODES.includes(error?.code)) return error.code;
 
-    return ['AbortError', 'Error', 'GoogleGenerativeAIAbortError'].includes(error?.name)
-        ? error.name
-        : 'Error';
+    return ABORT_REASON_NAMES.includes(error?.name) ? error.name : 'Error';
 }
 
 /**
@@ -537,8 +563,7 @@ export function shouldInitializeGeminiEmbeddingClient(cfg = aiConfig) {
  * @returns {Boolean}
  */
 export function isOpenAiCompatibleContentionTimeoutError(error) {
-    const message = error?.message || '',
-          code    = error?.code    || '';
+    const code = error?.code || '';
 
     // Deliberately NOT `isProviderTimeoutCode`: this predicate answers "should the interactive
     // single-embed retry", which is a superset on one axis (the HTTP contention message) and a
@@ -548,7 +573,7 @@ export function isOpenAiCompatibleContentionTimeoutError(error) {
     return code === OPENAI_COMPATIBLE_REQUEST_TIMEOUT_CODE ||
         code === 'ETIMEDOUT' ||
         code === 'ESOCKETTIMEDOUT' ||
-        OPENAI_COMPATIBLE_CONTENTION_HTTP_ERROR_RE.test(message);
+        OPENAI_COMPATIBLE_CONTENTION_HTTP_ERROR_RE.test(error?.message || '');
 }
 
 /**
@@ -581,9 +606,7 @@ export function isOpenAiCompatibleContentionTimeoutError(error) {
  * @returns {Boolean} `true` when the error was a typed provider timeout (whether or not a hook ran).
  */
 export function notifyProviderTimeout({error, onProviderTimeout, providerLabel}) {
-    if (!isProviderTimeoutCode(error?.code)) {
-        return false;
-    }
+    if (!isProviderTimeoutCode(error?.code)) return false;
 
     try {
         onProviderTimeout?.(error);
@@ -591,9 +614,7 @@ export function notifyProviderTimeout({error, onProviderTimeout, providerLabel})
         // The hook is an advisory circuit signal, never a replacement for the source provider error.
         // Preserve the timing-out repository's timeout identity even when a caller supplied a broken
         // hook, and keep the log bounded to structural error identity — never hook or prompt content.
-        logger.warn(`[TextEmbeddingService] ${providerLabel} provider-timeout hook failed.`, {
-            errorName: hookError?.name || 'Error'
-        });
+        logger.warn(`[TextEmbeddingService] ${providerLabel} provider-timeout hook failed.`, {errorName: hookError?.name || 'Error'});
     }
 
     return true;
@@ -733,20 +754,27 @@ class TextEmbeddingService extends Base {
      */
     #enqueueOpenAiCompatiblePost(inputData, options, priority) {
         const {operation, operationLabel, providerActivity, providerActivityRecorder, signal} = options;
-
-        const lifecycle = createProviderActivityLifecycle({
-                  recorder: providerActivityRecorder,
-                  activity: {...providerActivity, model: 'unknown', priority}
-              }),
-              enqueuedAt = Date.now();
+        const lifecycle                                                                       = createProviderActivityLifecycle({
+            recorder: providerActivityRecorder,
+            activity: {...providerActivity, model: 'unknown', priority}
+        });
 
         options.providerActivityLifecycle = lifecycle;
         throwIfEmbeddingAborted(signal, operationLabel);
-        lifecycle.onEnqueued({enqueuedAt});
+        lifecycle.onEnqueued({enqueuedAt: Date.now()});
 
         return new Promise((resolve, reject) => {
-            const cleanup = () => signal?.removeEventListener('abort', task.onAbort),
-                  settler = createSingleSettler(resolve, reject, cleanup),
+            const onAbort = () => {
+                      if (task.dispatched || settler.isSettled()) return;
+
+                      const taskIndex = this.#openAiCompatiblePostQueue.indexOf(task);
+
+                      if (taskIndex !== -1) this.#openAiCompatiblePostQueue.splice(taskIndex, 1);
+
+                      settleLifecycle(lifecycle, false, 'queue');
+                      settler.reject(getEmbeddingAbortError(signal, operationLabel));
+                  },
+                  settler = createSingleSettler(resolve, reject, {signal, onAbort}),
                   task    = {
                       dispatched            : false,
                       inputData,
@@ -754,29 +782,16 @@ class TextEmbeddingService extends Base {
                       options,
                       priority,
                       lifecycle,
-                      enqueuedAt,
                       resolve               : settler.resolve,
                       reject                : settler.reject,
                       markDispatched        : () => {
                           task.dispatched = true;
-                          cleanup();
-                      },
-                      onAbort               : () => {
-                          if (task.dispatched || settler.isSettled()) return;
-
-                          const taskIndex = this.#openAiCompatiblePostQueue.indexOf(task);
-
-                          if (taskIndex !== -1) this.#openAiCompatiblePostQueue.splice(taskIndex, 1);
-
-                          task.lifecycle.onSettled({completedAt: Date.now(), failureStage: 'queue', success: false});
-                          task.reject(getEmbeddingAbortError(signal, operationLabel));
+                          settler.detachAbort();
                       }
                   };
 
-            signal?.addEventListener('abort', task.onAbort, {once: true});
-
             if (signal?.aborted) {
-                task.onAbort();
+                onAbort();
                 return;
             }
 
@@ -808,55 +823,24 @@ class TextEmbeddingService extends Base {
         // Admission lives HERE, and the placement is the fix rather than a detail.
         // `resolveDispatchPlan` reserves headroom per `embedTexts` call, which is sound for one caller
         // and silently false for two: each satisfies its own reservation and they jointly overshoot the
-        // budget the reservation exists to protect. An earlier revision of this comment asserted the
-        // opposite — "it can never be the binding constraint … the dispatch loop keeps ITS OWN offered
-        // tasks" — and "its own" was the defect. Measured: two callers at width 3 offered six tasks
-        // against a budget of four.
+        // budget the reservation exists to protect.
         //
         // A worker cannot enforce it by declining after being spawned. An async function that returns
         // before its first `await` runs synchronously to its `finally`, so the worker count is already
         // back down when control reaches this loop — which respawns it, and the pair spins without
-        // bound. That shape reads from outside as a hang; it is measured here as the reason admission
-        // must decide BEFORE a worker exists.
+        // bound. Admission must decide BEFORE a worker exists.
         const maxTasks = resolveEmbeddingTaskBudget(aiConfig.localModels.embedding.parallel);
 
         while (this.#openAiCompatiblePostQueueWorkers < maxTasks && this.#openAiCompatiblePostQueue.length > 0) {
             const {index} = this.#peekNextOpenAiCompatiblePostQueueIndex();
 
-            if (index === -1) break;
-
             // A slot withheld here returns the moment a settling worker re-drains.
-            if (!this.#openAiAdmission.canAdmit(this.#openAiCompatibleAdmissionShape(this.#openAiCompatiblePostQueue[index]))) {
-                break
+            if (index === -1 || !this.#openAiAdmission.canAdmit(getOpenAiCompatibleAdmissionShape(this.#openAiCompatiblePostQueue[index]))) {
+                break;
             }
 
             this.#openAiCompatiblePostQueueWorkers++;
-            this.#runOpenAiCompatiblePostQueueWorker()
-        }
-    }
-
-    /**
-     * @summary The admission shape one queued post presents to the gate.
-     *
-     * One multi-input POST is one provider task PER INPUT, so weight is the input count rather than
-     * one-post-one-slot. Both the batch ceiling and the idle bypass now live in the gate, which is
-     * what makes the native and queued paths share a single admission rule instead of two that agreed
-     * only by coincidence.
-     *
-     * `Array.isArray` is load-bearing, NOT defensive. `inputData` is a plain string for a scalar
-     * embed, and a string has a `.length` — so reading it unconditionally charges the caller one
-     * admission unit per CHARACTER. A 400-character scalar would weigh 400 against a budget of 4 and
-     * take the entire lane. Only an array's length is an input count; every other shape is one task.
-     * @param {Object} task Queued post.
-     * @returns {{weight: Number, priority: String}}
-     * @private
-     */
-    #openAiCompatibleAdmissionShape(task) {
-        return {
-            weight  : Array.isArray(task?.inputData)
-                ? EmbeddingAdmission.normaliseWeight(task.inputData.length)
-                : 1,
-            priority: task?.priority
+            this.#runOpenAiCompatiblePostQueueWorker();
         }
     }
 
@@ -872,56 +856,46 @@ class TextEmbeddingService extends Base {
 
                 if (taskIndex === -1) break;
 
-                const shape  = this.#openAiCompatibleAdmissionShape(this.#openAiCompatiblePostQueue[taskIndex]),
+                const shape  = getOpenAiCompatibleAdmissionShape(this.#openAiCompatiblePostQueue[taskIndex]),
                       weight = shape.weight;
 
                 // The drain admitted this worker once. A worker looping to a SECOND task re-checks,
-                // because capacity may have been taken since. Exiting is safe and cannot spin: this
-                // worker has already awaited, so its count is live when the drain next runs.
-                //
-                // `canAdmit` rather than `tryAcquire` because this is a genuine check-then-act: the
-                // post stays QUEUED when the answer is no, so taking the weight here and handing it
-                // back would be a slot this worker briefly owned on behalf of a task it never ran.
-                if (!this.#openAiAdmission.canAdmit(shape)) {
-                    break
-                }
+                // because capacity may have been taken since. `canAdmit` rather than `tryAcquire`
+                // because the post stays QUEUED when the answer is no.
+                if (!this.#openAiAdmission.canAdmit(shape)) break;
 
                 // Apply fairness bypass only when actually dispatching, so admission peeks remain side-effect-free.
-                if (bypassedBatchIndex !== -1) {
-                    this.#openAiCompatiblePostQueue[bypassedBatchIndex].interactiveBypassCount++
-                }
+                if (bypassedBatchIndex !== -1) this.#openAiCompatiblePostQueue[bypassedBatchIndex].interactiveBypassCount++;
 
                 const task = this.#openAiCompatiblePostQueue.splice(taskIndex, 1)[0];
 
                 task.markDispatched();
                 this.#openAiAdmission.admit({weight});
+                task.lifecycle.onStarted({startedAt: Date.now()});
 
-                const startedAt = Date.now();
-
-                task.lifecycle.onStarted({startedAt});
+                let result, err, ok = false;
 
                 try {
-                    const result = await this.#postOpenAiCompatible(task.inputData, task.options);
+                    result = await this.#postOpenAiCompatible(task.inputData, task.options);
+                    ok     = true;
+                } catch (error) {
+                    err = error;
+                }
 
-                    this.#openAiAdmission.release({weight});
-                    task.lifecycle.onSettled({completedAt: Date.now(), success: true});
+                this.#openAiAdmission.release({weight});
+                settleLifecycle(task.lifecycle, ok);
+
+                if (ok) {
                     task.resolve(result);
-                } catch (err) {
-                    this.#openAiAdmission.release({weight});
-                    task.lifecycle.onSettled({completedAt: Date.now(), success: false});
-
-                    // The queue task — not each transport attempt — owns final failure, so by the
-                    // time this catch runs `#postOpenAiCompatible` has already exhausted its
-                    // contention/unload retries. This is therefore the FINAL logical timeout, and it
-                    // is the last point before `while` selects another task and dispatches into the
-                    // provider that just failed. Notify before `reject` so the caller's circuit is
-                    // open before any continuation of theirs can observe the rejection.
+                } else {
+                    // The queue task owns final failure after `#postOpenAiCompatible` exhausts retries.
+                    // Notify before `reject` so the caller's circuit opens before any continuation or
+                    // subsequent queue selection dispatches into the provider that just failed.
                     notifyProviderTimeout({
                         error            : err,
                         onProviderTimeout: task.options?.onProviderTimeout,
                         providerLabel    : 'OpenAI-compatible'
                     });
-
                     task.reject(err);
                 }
             }
@@ -929,15 +903,9 @@ class TextEmbeddingService extends Base {
             this.#openAiCompatiblePostQueueWorkers--;
 
             // Wake capacity once, on retirement, rather than after every settle. This worker's own
-            // loop already re-checks admission and picks up freed capacity itself, so a per-settle
-            // drain only ever spawned EXTRA workers — and doing that on every completed task kept
-            // creating async work during container teardown, which surfaced as a native
-            // `RemoveEnvironmentCleanupHook` assertion in the parity stack rather than as anything
-            // visible from the unit suite. Retirement is the only moment another worker is genuinely
-            // needed, and by then this one has awaited, so the count is live and cannot spin.
-            if (this.#openAiCompatiblePostQueue.length > 0) {
-                this.#drainOpenAiCompatiblePostQueue()
-            }
+            // loop already re-checks admission and picks up freed capacity itself, so retirement is
+            // the only moment another worker is genuinely needed.
+            if (this.#openAiCompatiblePostQueue.length > 0) this.#drainOpenAiCompatiblePostQueue();
         }
     }
 
@@ -949,143 +917,22 @@ class TextEmbeddingService extends Base {
      * The counter advances on selections rather than elapsed time, keeping the fairness guarantee
      * deterministic and local to the queue that owns admission.
      *
-     * @returns {Number}
+     * @returns {{index: Number, bypassedBatchIndex: Number}}
      * @private
      */
     #peekNextOpenAiCompatiblePostQueueIndex() {
-        let firstBatchIndex       = -1,
-            firstInteractiveIndex = -1;
-
-        for (let index = 0; index < this.#openAiCompatiblePostQueue.length; index++) {
-            const item = this.#openAiCompatiblePostQueue[index];
-
-            if (item.priority === 'batch' && firstBatchIndex === -1) {
-                firstBatchIndex = index;
-            } else if (item.priority === 'interactive' && firstInteractiveIndex === -1) {
-                firstInteractiveIndex = index;
-            }
-        }
+        const firstBatchIndex       = this.#openAiCompatiblePostQueue.findIndex(item => item.priority === 'batch'),
+              firstInteractiveIndex = this.#openAiCompatiblePostQueue.findIndex(item => item.priority === 'interactive');
 
         if (firstBatchIndex === -1 || firstInteractiveIndex === -1) {
             return {index: firstInteractiveIndex === -1 ? firstBatchIndex : firstInteractiveIndex, bypassedBatchIndex: -1};
         }
 
-        const oldestBatch = this.#openAiCompatiblePostQueue[firstBatchIndex];
-
-        if (oldestBatch.interactiveBypassCount > 0) {
-            return {index: firstBatchIndex, bypassedBatchIndex: -1};
-        }
-
-        // The bypass is a CONSEQUENCE of dispatching the interactive item, so it is reported here and
-        // applied by {@link #runOpenAiCompatiblePostQueueWorker} only when that dispatch actually happens.
-        // Previously the increment lived here, which made selection a state change: any caller that
-        // looked at what WOULD be selected — admission control needs exactly that, to weigh it —
-        // silently consumed a batch item's one bypass without dispatching anything.
-        return {index: firstInteractiveIndex, bypassedBatchIndex: firstBatchIndex};
-    }
-
-    /**
-     * @summary Reads currently resident LM Studio models for embedding-context enforcement.
-     *
-     * Runtime uses the canonical readiness helper. The optional plain test seam avoids spawning
-     * the LM Studio CLI from unit tests while preserving the same normalized model shape.
-     *
-     * @param {Number} timeoutMs LM Studio CLI timeout.
-     * @param {AbortSignal|undefined} signal Upstream cancellation signal exposed to the test seam.
-     * @param {String} operationLabel Bounded operation label.
-     * @returns {Promise<Object[]>}
-     * @private
-     */
-    async #getOpenAiCompatibleLoadedModels(timeoutMs, signal, operationLabel) {
-        if (this.openAiCompatibleLoadedModelsProbe) {
-            return this.openAiCompatibleLoadedModelsProbe({timeoutMs, signal});
-        }
-
-        const helper = await import('../graph/providerReadinessHelper.mjs');
-        throwIfEmbeddingAborted(signal, operationLabel);
-
-        if (this.#shouldAssertOpenAiCompatibleEmbeddingContext()) {
-            return helper.fetchLmsLoadedModels({timeoutMs, signal});
-        }
-
-        // Provider-shaped fallback: `GET /v1/models`, which every OpenAI-compatible server answers.
-        // Ids only — no `contextLength`, which is precisely why the context assertion stays behind
-        // the LM Studio gate. Normalised to the same row shape so the identity comparison below is
-        // one code path rather than two.
-        const ids = await helper.fetchOpenAiCompatibleModelIds({
-            host: aiConfig.openAiCompatible.host,
-            timeoutMs
-        });
-
-        // `null` means UNANSWERABLE; `[]` means answered-and-empty. Only this source can be
-        // unanswerable-while-succeeding: `/v1/models` is conventional rather than guaranteed, so a
-        // proxy or minimal runtime can return 200 carrying nothing enumerable, and zero rows cannot
-        // distinguish "serves no models" from "does not answer this question".
-        //
-        // The distinction is scoped to this source deliberately. An empty `lms ps` is a real
-        // negative on a surface we own, and an injected test probe returning `[]` is an explicit
-        // statement that nothing is resident — collapsing all three would silently retire the
-        // not-resident preflight everywhere.
-        return ids.length > 0 ? ids.map(id => ({id})) : null;
-    }
-
-    /**
-     * @summary Estimates the largest text input in an embedding request.
-     *
-     * Providers truncate each input string independently, so batch safety uses the
-     * largest member rather than the aggregate byte length of the whole batch envelope.
-     * @param {String|String[]} inputData The text or array of texts to embed.
-     * @returns {{inputBytes: Number, inputTokensEstimate: Number}}
-     * @private
-     */
-    #getEmbeddingInputEstimate(inputData) {
-        const texts = Array.isArray(inputData) ? inputData : [inputData];
-
-        let inputBytes = 0;
-
-        for (const text of texts) {
-            inputBytes = Math.max(inputBytes, Buffer.byteLength(typeof text === 'string' ? text : '', 'utf8'));
-        }
-
-        return {
-            inputBytes,
-            inputTokensEstimate: bytesToTokens(inputBytes)
-        };
-    }
-
-    /**
-     * @summary Whether the served model IDENTITY can be verified on this endpoint. Provider-shaped.
-     *
-     * Distinct from {@link #isLmStudioEmbeddingLane}, and the split is the whole point. Two different
-     * assertions used to share one vendor gate:
-     *
-     * - **Identity** — is the configured model the one actually being served? Answerable on ANY
-     *   OpenAI-compatible endpoint via `GET /v1/models`.
-     * - **Context** — is the loaded context window large enough? Answerable only from `lms ps`,
-     *   because `/v1/models` reports no context length.
-     *
-     * Gating both behind the LM Studio port meant identity verification existed for the developer
-     * laptop and not for the deployment — the inverse of where it is needed. A production plane then
-     * served `Qwen3-Embedding-8B-Q4_K_M` while configured for `qwen3-embedding-0.6b` across two
-     * deploys, every container healthy, the only symptom slow embeddings read as a performance
-     * problem.
-     *
-     * Widening the SHARED gate instead of splitting it would have been worse than the gap: the
-     * context assertion would then fire on llama.cpp, where `contextLength` is structurally unknown,
-     * and refuse every embed with a spurious unknown-context error.
-     *
-     * @returns {Boolean}
-     * @private
-     */
-    #shouldAssertOpenAiCompatibleEmbeddingIdentity() {
-        if (this.openAiCompatibleLoadedModelsProbe) {
-            return true;
-        }
-        if (Neo.config.unitTestMode) {
-            return false;
-        }
-
-        return Boolean(aiConfig.openAiCompatible.host && aiConfig.openAiCompatible.embeddingModel);
+        // The bypass is reported here and applied by {@link #runOpenAiCompatiblePostQueueWorker} only
+        // when dispatch actually happens, keeping admission peeks side-effect-free.
+        return this.#openAiCompatiblePostQueue[firstBatchIndex].interactiveBypassCount > 0
+            ? {index: firstBatchIndex, bypassedBatchIndex: -1}
+            : {index: firstInteractiveIndex, bypassedBatchIndex: firstBatchIndex};
     }
 
     /**
@@ -1099,40 +946,25 @@ class TextEmbeddingService extends Base {
      * @private
      */
     #shouldAssertOpenAiCompatibleEmbeddingContext() {
-        // The probe seam deliberately does NOT answer this one. It means "use this instead of the
-        // real fetch", not "you are LM Studio" — and while both assertions shared a gate the two
-        // readings were indistinguishable. Now that context enforcement is lane-specific, letting an
-        // injected probe imply the LMS lane would demand a `contextLength` from every seam that
-        // supplies only ids, and refuse the embed for a context nobody ever claimed to observe.
-        if (Neo.config.unitTestMode) {
-            return false;
-        }
+        // The probe seam deliberately does NOT answer this one. Context enforcement is lane-specific:
+        // letting an injected probe imply the LMS lane would demand `contextLength` from seams that
+        // supply only ids.
+        if (Neo.config.unitTestMode || aiConfig.orchestrator.lms.enabled !== true) return false;
 
-        if (aiConfig.orchestrator.lms.enabled !== true) {
-            return false;
-        }
-
-        const
-            host    = aiConfig.openAiCompatible.host,
-            lmsPort = aiConfig.orchestrator.lms.port;
-
-        let endpointUrl;
+        const host = aiConfig.openAiCompatible.host;
 
         try {
-            endpointUrl = new URL(host);
+            return new URL(host).port === aiConfig.orchestrator.lms.port;
         } catch (error) {
             throw new TypeError(`TextEmbeddingService: openAiCompatible.host must be a valid URL for embedding context enforcement, got '${host}': ${error.message}`);
         }
-
-        return endpointUrl.port === lmsPort;
     }
 
     /**
-     * @summary Reads and validates the active LM Studio embedding model metadata.
+     * @summary Reads and validates the active OpenAI-compatible / LM Studio embedding model metadata.
      *
-     * LM Studio can answer `/v1/embeddings` while the embedding model is resident at a smaller
-     * loaded context than Neo's `localModels.embedding.contextLimitTokens` leaf. Fetching the
-     * resident row also exposes LMS model metadata used for request-boundary token handling.
+     * Verifies served model identity across OpenAI-compatible endpoints (`GET /v1/models` or test seam),
+     * and enforces loaded context metadata on the orchestrator-owned LM Studio lane (`lms ps`).
      *
      * @param {AbortSignal|undefined} signal Upstream cancellation signal.
      * @param {String} operationLabel Bounded operation label.
@@ -1144,7 +976,11 @@ class TextEmbeddingService extends Base {
         operation.phase = 'preflight';
         throwIfEmbeddingAborted(signal, operationLabel);
 
-        if (!this.#shouldAssertOpenAiCompatibleEmbeddingIdentity()) {
+        // Identity verification runs on every OpenAI-compatible endpoint with host + model outside
+        // unitTestMode (or whenever a test installs `openAiCompatibleLoadedModelsProbe`).
+        if (!this.openAiCompatibleLoadedModelsProbe && (
+            Neo.config.unitTestMode || !aiConfig.openAiCompatible.host || !aiConfig.openAiCompatible.embeddingModel
+        )) {
             return null;
         }
 
@@ -1159,87 +995,60 @@ class TextEmbeddingService extends Base {
             throw new TypeError('TextEmbeddingService: openAiCompatible.embeddingModel is required for embedding context enforcement');
         }
 
+        const assertContext   = this.#shouldAssertOpenAiCompatibleEmbeddingContext(),
+              readinessHelper = await import('../graph/providerReadinessHelper.mjs');
+
+        throwIfEmbeddingAborted(signal, operationLabel);
+
         let loadedModels;
 
         try {
-            loadedModels = await this.#getOpenAiCompatibleLoadedModels(timeoutMs, signal, operationLabel);
-        } catch (error) {
-            if (isCallerAbortError(error, signal)) {
-                throw getEmbeddingAbortError(signal, operationLabel);
-            }
+            if (this.openAiCompatibleLoadedModelsProbe) {
+                loadedModels = await this.openAiCompatibleLoadedModelsProbe({timeoutMs, signal});
+            } else if (assertContext) {
+                loadedModels = await readinessHelper.fetchLmsLoadedModels({timeoutMs, signal});
+            } else {
+                // `null` means UNANSWERABLE (proxy/minimal runtime returned 200 with no enumerable ids);
+                // `[]` means answered-and-empty (`lms ps` or injected test probe).
+                const ids = await readinessHelper.fetchOpenAiCompatibleModelIds({host: aiConfig.openAiCompatible.host, timeoutMs});
 
-            // The LM Studio lane keeps refusing: `lms ps` is orchestrator-owned, so a probe failure
-            // there means the lane we manage is not answering, and proceeding would embed blind
-            // against a provider we are supposed to control.
-            if (this.#shouldAssertOpenAiCompatibleEmbeddingContext()) {
+                loadedModels = ids.length > 0 ? ids.map(id => ({id})) : null;
+            }
+        } catch (error) {
+            if (isCallerAbortError(error, signal)) throw getEmbeddingAbortError(signal, operationLabel);
+
+            // The LM Studio lane refuses when its orchestrator-owned `lms ps` probe fails; other
+            // OpenAI-compatible endpoints degrade to unknown rather than turning an observability gap
+            // into an outage.
+            if (assertContext) {
                 throw new Error(`TextEmbeddingService: unable to verify LM Studio embedding context for '${model}': ${error.message}`);
             }
 
-            // Every other OpenAI-compatible endpoint degrades to UNKNOWN instead. `/v1/models` is
-            // conventional, not guaranteed — vLLM, a CI fixture server or a proxy may not serve it,
-            // and a transient 503 must not take embedding down. An identity check that cannot run is
-            // an unanswered question, never a confirmed match, and never grounds for refusing work
-            // that was previously allowed: turning an observability gap into an outage is a worse
-            // failure than the gap.
-            //
-            // A probe that DOES answer and disagrees still throws — that path is below, and it is
-            // the one this ticket exists for.
             return null;
         }
 
         throwIfEmbeddingAborted(signal, operationLabel);
+        if (loadedModels === null) return null;
 
-        // `null` is the UNANSWERABLE signal from the provider-shaped probe (see its return site).
-        // Distinct from `[]`, which is a real "nothing is resident" from a source that can say so.
-        // An identity check that cannot run is an unanswered question, never a confirmed match.
-        if (loadedModels === null) {
-            return null;
-        }
-
-        // Implicit-tag tolerant, because this compare is NOT LM Studio-only any more: the identity
-        // gate now reaches every OpenAI-compatible endpoint, and the lane's default host is
-        // byte-identical to `ollama.host`. Ollama reports an untagged pull as `name:latest` and
-        // `/v1/models` returns ids verbatim, so an exact compare refuses a model that is loaded and
-        // serving, and it is the shipped default rather than an exotic host. The rule stays directional: a
-        // requirement that names a tag still gets an exact compare.
-        const {satisfiesRequiredModelIdOnOpenAiCompatibleLane} = await import('../graph/providerReadinessHelper.mjs');
-
-        throwIfEmbeddingAborted(signal, operationLabel);
-
-        const loadedModel = loadedModels.find(item => satisfiesRequiredModelIdOnOpenAiCompatibleLane(model, item.id));
+        const loadedModel = loadedModels.find(item => readinessHelper.satisfiesRequiredModelIdOnOpenAiCompatibleLane(model, item.id));
 
         if (!loadedModel) {
-            // The lane, not the vendor: this path serves LM Studio only when the context gate is on,
-            // and naming LM Studio to an operator running Ollama is the "confident wrong instruction"
-            // this ticket's own config JSDoc argues against.
-            const lane        = this.#shouldAssertOpenAiCompatibleEmbeddingContext() ? 'LM Studio' : 'OpenAI-compatible',
+            const lane        = assertContext ? 'LM Studio' : 'OpenAI-compatible',
                   observedIds = loadedModels.map(item => item.id).filter(Boolean).slice(0, 5).join(', ') || 'none',
                   error       = markErrorCode(
                       new Error(`TextEmbeddingService: ${lane} embedding model '${model}' is not resident under its configured identifier; observed=${observedIds}`),
                       EMBEDDING_MODEL_NOT_RESIDENT_CODE
                   );
 
-            // The preflight rejection is the OTHER origin of "not resident", and it carries the same
-            // disposition field so a consumer never has to infer the cause from which throw site it
-            // came out of. Absent here, only the post-request path would be classified and this one
-            // would read as unclassified rather than as the configuration fault it plainly is.
             error.residencyDisposition = EMBEDDING_RESIDENCY_NEVER_RESIDENT;
-
-            throw error
+            throw error;
         }
-        // Context enforcement is LM-Studio-only BY EVIDENCE, not by preference: `lms ps` reports the
-        // loaded context window and `GET /v1/models` does not. On any other OpenAI-compatible lane
-        // the number is structurally unknown, so demanding it here would refuse every embed with a
-        // spurious unknown-context error — turning an observability fix into an outage. Identity has
-        // already been asserted above and is the half that catches a wrong model.
-        if (this.#shouldAssertOpenAiCompatibleEmbeddingContext() && !Neo.isNumber(loadedModel.contextLength)) {
+
+        if (assertContext && !Neo.isNumber(loadedModel.contextLength)) {
             throw new Error(`TextEmbeddingService: LM Studio embedding model '${model}' has unknown loaded context; configured>=${configuredContextLength}`);
         }
 
-        // Record that residency was OBSERVED here, so a later 404 can be told apart from one raised by
-        // a model that was never loaded. This preflight runs once per embedTexts call while the batch
-        // below issues one request per chunk — the check is a point observation, not an invariant over
-        // the requests it licenses, and a co-resident chat model can evict this one inside that window.
+        // Record observed residency so a later 404 mid-batch distinguishes eviction from never-resident.
         operation.residentAtPreflight = true;
 
         return {configuredContextLength, loadedModel, model};
@@ -1253,80 +1062,46 @@ class TextEmbeddingService extends Base {
      * @private
      */
     #assertOpenAiCompatibleEmbeddingContext(inputData, runtime) {
-        if (!runtime) {
-            return;
-        }
-
-        // An unknown loaded context is UNKNOWN, and enforcement declines rather than guesses. Only
-        // `lms ps` reports a context window; a provider-shaped `/v1/models` row carries an id and
-        // nothing else, so this runs on rows where the number was never observable.
-        //
-        // Stated explicitly rather than left to fall through: every comparison below happens to be
-        // false against `undefined`, so the correct behaviour is currently an accident of JS
-        // coercion. One change to `isEmbeddingContextBelowSafeBand`'s handling of a non-number and
-        // this silently starts refusing every embed on llama.cpp — a spurious outage produced by a
-        // helper that never knew it had become load-bearing.
-        if (!Neo.isNumber(runtime.loadedModel?.contextLength)) {
-            return;
-        }
+        // Explicit numeric guard: `/v1/models` rows carry ids without `contextLength`, so enforcement
+        // declines rather than relying on JS coercion against `undefined`.
+        if (!Neo.isNumber(runtime?.loadedModel?.contextLength)) return;
 
         const
             {configuredContextLength, loadedModel, model} = runtime,
             safeProcessingLimitTokens                     = aiConfig.localModels.embedding.safeProcessingLimitTokens,
-            estimate                                      = this.#getEmbeddingInputEstimate(inputData);
+            estimate                                      = getEmbeddingInputEstimate(inputData),
+            contextInsufficient                           = loadedModel.contextLength < configuredContextLength
+                || isEmbeddingContextBelowSafeBand(loadedModel.contextLength, safeProcessingLimitTokens),
+            inputExceedsContext                           = estimate.inputTokensEstimate > loadedModel.contextLength;
 
-        const belowConfiguredContext = loadedModel.contextLength < configuredContextLength,
-              belowSafeBand          = isEmbeddingContextBelowSafeBand(loadedModel.contextLength, safeProcessingLimitTokens),
-              contextInsufficient    = belowConfiguredContext || belowSafeBand,
-              inputExceedsContext    = estimate.inputTokensEstimate > loadedModel.contextLength;
+        if (!contextInsufficient && !inputExceedsContext) return;
 
-        if (contextInsufficient || inputExceedsContext) {
-            if (!contextInsufficient && inputExceedsContext) {
-                this.#emitEmbeddingFriction({
-                    provider                 : 'openAiCompatible',
-                    model,
-                    symptom                  : 'context-overflow',
-                    emissionPoint            : 'pre-invocation',
-                    suggestionKind           : 'split-document',
-                    estimate,
-                    contextLimitTokens       : configuredContextLength,
-                    safeProcessingLimitTokens: loadedModel.contextLength,
-                    note                     : 'OpenAI-compatible embedding request would exceed the observed loaded LM Studio embedding context.'
-                });
-            }
-
-            logger.warn('[TextEmbeddingService] Refusing OpenAI-compatible embedding after LM Studio context verification failed.', {
+        if (!contextInsufficient) {
+            this.#emitEmbeddingFriction({
+                provider                 : 'openAiCompatible',
                 model,
-                loadedContextLength: loadedModel.contextLength,
-                configuredContextLength,
-                safeProcessingLimitTokens,
-                inputTokensEstimate: estimate.inputTokensEstimate
+                symptom                  : 'context-overflow',
+                emissionPoint            : 'pre-invocation',
+                suggestionKind           : 'split-document',
+                estimate,
+                contextLimitTokens       : configuredContextLength,
+                safeProcessingLimitTokens: loadedModel.contextLength,
+                note                     : 'OpenAI-compatible embedding request would exceed the observed loaded LM Studio embedding context.'
             });
-
-            const error = new Error(`TextEmbeddingService: LM Studio embedding context too small for '${model}' (loaded=${loadedModel.contextLength}, configured>=${configuredContextLength}, safeProcessingLimitTokens=${safeProcessingLimitTokens}, inputEstimate=${estimate.inputTokensEstimate})`);
-
-            throw markErrorCode(error, contextInsufficient ? EMBEDDING_CONTEXT_INSUFFICIENT_CODE : EMBEDDING_INPUT_TRUNCATED_CODE)
         }
-    }
 
-    /**
-     * @summary Prepares OpenAI-compatible embedding input at the provider request boundary.
-     * @param {String|String[]} inputData The caller's original text input.
-     * @param {AbortSignal|undefined} signal Upstream cancellation signal.
-     * @param {String} operationLabel Bounded operation label.
-     * @param {Object} operation Mutable local-phase observability record.
-     * @returns {Promise<String|String[]>}
-     * @private
-     */
-    async #prepareOpenAiCompatibleEmbeddingInput(inputData, signal, operationLabel, operation) {
-        const
-            runtime          = await this.#getOpenAiCompatibleEmbeddingRuntime(signal, operationLabel, operation),
-            requestInputData = runtime ? withLmsEmbeddingInputSuffix(inputData, runtime.loadedModel, {log: logger}) : inputData;
+        logger.warn('[TextEmbeddingService] Refusing OpenAI-compatible embedding after LM Studio context verification failed.', {
+            model,
+            loadedContextLength: loadedModel.contextLength,
+            configuredContextLength,
+            safeProcessingLimitTokens,
+            inputTokensEstimate: estimate.inputTokensEstimate
+        });
 
-        throwIfEmbeddingAborted(signal, operationLabel);
-        this.#assertOpenAiCompatibleEmbeddingContext(requestInputData, runtime);
-
-        return requestInputData;
+        throw markErrorCode(
+            new Error(`TextEmbeddingService: LM Studio embedding context too small for '${model}' (loaded=${loadedModel.contextLength}, configured>=${configuredContextLength}, safeProcessingLimitTokens=${safeProcessingLimitTokens}, inputEstimate=${estimate.inputTokensEstimate})`),
+            contextInsufficient ? EMBEDDING_CONTEXT_INSUFFICIENT_CODE : EMBEDDING_INPUT_TRUNCATED_CODE
+        );
     }
 
     /**
@@ -1364,121 +1139,100 @@ class TextEmbeddingService extends Base {
             unloadRetryDelayMs     = 500,
             contentionRetryDelayMs = 1000
         } = aiConfig.openAiCompatible;
-        // Read as an explicit member expression rather than destructured off the config block: a
-        // destructuring read binds a bare `host` that never reads as `openAiCompatible.host`, so it
-        // slips past a grep for the leaf.
-        const host           = aiConfig.openAiCompatible.host;
-        const embeddingModel = aiConfig.openAiCompatible.embeddingModel;
+        // Read as explicit member expressions so leaf greps see `openAiCompatible.host` and `embeddingModel`.
+        const host           = aiConfig.openAiCompatible.host,
+              embeddingModel = aiConfig.openAiCompatible.embeddingModel;
 
         try {
             operation.phase = 'transport-setup';
             throwIfEmbeddingAborted(signal, operationLabel);
 
-            const parsedUrl  = new URL(`${host}/v1/embeddings`);
-            const httpModule = parsedUrl.protocol === 'https:' ? await import('https') : await import('http');
+            const parsedUrl  = new URL(`${host}/v1/embeddings`),
+                  httpModule = parsedUrl.protocol === 'https:' ? await import('https') : await import('http');
 
             throwIfEmbeddingAborted(signal, operationLabel);
 
-            let req, abortHandler, settler;
-            const responsePromise = new Promise((res, rej) => {
-                settler = createSingleSettler(res, rej, () => signal?.removeEventListener('abort', abortHandler));
-            });
+            const reqHeaders = {'Content-Type': 'application/json'};
 
-            const reqHeaders = { 'Content-Type': 'application/json' };
-            if (apiKey) {
-                reqHeaders.Authorization = `Bearer ${apiKey}`;
-            }
+            if (apiKey) reqHeaders.Authorization = `Bearer ${apiKey}`;
 
             operation.phase = 'in-flight';
-            req = httpModule.request(parsedUrl, {
-                method : 'POST',
-                headers: reqHeaders,
-                timeout: requestTimeoutMs
-            }, (res) => {
-                let body = '';
-                res.on('data', chunk => body += chunk);
-                res.on('end', () => {
-                    if (res.statusCode < 200 || res.statusCode >= 300) {
-                        // Append the resolved endpoint + model so a wrong host:port (the :11434 Ollama
-                        // default vs :1234 LM Studio) or a non-resident model is diagnosable from the error
-                        // alone — not a bare "resource could not be found". The `HTTP <status>:` prefix MUST
-                        // stay verbatim: OPENAI_COMPATIBLE_CONTENTION_HTTP_ERROR_RE classifies on it.
-                        const httpError = new Error(`openAiCompatible embedding error HTTP ${res.statusCode}: ${body} [endpoint=${parsedUrl.href}, model='${embeddingModel}']`);
 
-                        if (isStructuredEmbeddingContextOverflow(res.statusCode, body)) {
-                            markErrorCode(httpError, EMBEDDING_INPUT_TRUNCATED_CODE)
-                        }
+            return await new Promise((resolve, reject) => {
+                let req;
 
-                        settler.reject(httpError);
-                    } else {
-                        let result;
-                        try {
-                            result = JSON.parse(body);
-                        } catch (e) {
-                            settler.reject(new Error(`Failed to parse openAiCompatible response: ${e.message}`));
-                            return;
-                        }
+                const destroyRequest = err => {
+                          settler.reject(err);
+                          if (req && !req.destroyed) req.destroy(err);
+                      },
+                      // Neo owns the single `'abort'` listener and single request destroy so settlement
+                      // detaches synchronously without waiting for Node's socket-close teardown.
+                      onAbort        = () => destroyRequest(getEmbeddingAbortError(signal, operationLabel)),
+                      onStreamError  = err => settler.reject(normalizeAbortError(err, signal, operationLabel)),
+                      settler        = createSingleSettler(resolve, reject, {signal, onAbort});
 
-                        try {
-                            assertServedModel({
-                                payload       : result,
-                                provider      : 'openAiCompatible',
-                                lane          : 'embedding',
-                                requested     : embeddingModel,
-                                host,
-                                modelName     : embeddingModel,
-                                allowDateAlias: hostedModelAliasesAllowed(host),
-                                log           : (...args) => logger.warn(...args)
-                            });
-                        } catch (e) {
-                            settler.reject(e);
-                            return;
-                        }
+                try {
+                    req = httpModule.request(parsedUrl, {method: 'POST', headers: reqHeaders, timeout: requestTimeoutMs}, res => {
+                        let body = '';
 
-                        settler.resolve(result);
-                    }
-                });
-                res.on('error', error => settler.reject(isCallerAbortError(error, signal) ? getEmbeddingAbortError(signal, operationLabel) : error));
-            });
+                        res.on('data', chunk => body += chunk);
+                        res.on('end', () => {
+                            if (res.statusCode < 200 || res.statusCode >= 300) {
+                                // `HTTP <status>:` prefix MUST stay verbatim for OPENAI_COMPATIBLE_CONTENTION_HTTP_ERROR_RE.
+                                const httpError = new Error(`openAiCompatible embedding error HTTP ${res.statusCode}: ${body} [endpoint=${parsedUrl.href}, model='${embeddingModel}']`);
 
-            abortHandler = () => {
-                const error = getEmbeddingAbortError(signal, operationLabel);
+                                return settler.reject(isStructuredEmbeddingContextOverflow(res.statusCode, body)
+                                    ? markErrorCode(httpError, EMBEDDING_INPUT_TRUNCATED_CODE)
+                                    : httpError);
+                            }
 
-                // Neo owns the single `'abort'` listener and single request destroy so `cleanup()`
-                // removes the listener synchronously on every settlement path without waiting for
-                // Node's internal `http.request({signal})` socket-close teardown.
-                settler.reject(error);
-                if (!req.destroyed) {
-                    req.destroy(error);
+                            try {
+                                let result;
+
+                                try {
+                                    result = JSON.parse(body);
+                                } catch (e) {
+                                    throw new Error(`Failed to parse openAiCompatible response: ${e.message}`);
+                                }
+
+                                assertServedModel({
+                                    payload       : result,
+                                    provider      : 'openAiCompatible',
+                                    lane          : 'embedding',
+                                    requested     : embeddingModel,
+                                    host,
+                                    modelName     : embeddingModel,
+                                    allowDateAlias: hostedModelAliasesAllowed(host),
+                                    log           : (...args) => logger.warn(...args)
+                                });
+                                settler.resolve(result);
+                            } catch (e) {
+                                settler.reject(e);
+                            }
+                        });
+                        res.on('error', onStreamError);
+                    });
+                } catch (err) {
+                    settler.reject(err);
+                    return;
                 }
-            };
-            signal?.addEventListener('abort', abortHandler, {once: true});
 
-            req.on('error', err => settler.reject(isCallerAbortError(err, signal) ? getEmbeddingAbortError(signal, operationLabel) : err));
-            req.on('timeout', () => {
-                const err = markErrorCode(
+                req.on('error', onStreamError);
+                req.on('timeout', () => destroyRequest(markErrorCode(
                     new Error(`openAiCompatible request timed out after ${describeOpenAiCompatibleTimeout(requestTimeoutMs)}`),
                     OPENAI_COMPATIBLE_REQUEST_TIMEOUT_CODE
-                );
-                settler.reject(err);
-                if (!req.destroyed) {
-                    req.destroy(err);
+                )));
+
+                if (signal?.aborted) {
+                    onAbort();
+                } else {
+                    providerActivityLifecycle?.onDispatch({model: embeddingModel});
+                    req.write(JSON.stringify({model: embeddingModel, input: inputData}));
+                    req.end();
                 }
             });
-
-            if (signal?.aborted) {
-                abortHandler();
-            } else {
-                providerActivityLifecycle?.onDispatch({model: embeddingModel});
-                req.write(JSON.stringify({model: embeddingModel, input: inputData}));
-                req.end();
-            }
-
-            return await responsePromise;
         } catch (err) {
-            if (isCallerAbortError(err, signal)) {
-                throw getEmbeddingAbortError(signal, operationLabel);
-            }
+            if (isCallerAbortError(err, signal)) throw getEmbeddingAbortError(signal, operationLabel);
 
             if (isModelMismatchCode(err?.code)) {
                 this.#emitEmbeddingFriction({
@@ -1491,38 +1245,15 @@ class TextEmbeddingService extends Base {
                 });
             }
 
-            // Shape C (HTTP 404): the model is not resident at the provider (sustained eviction / never
-            // loaded). A 404 on /v1/embeddings means model-not-found, so it gets
-            // the same bounded model-load-wait retry; it stays fail-loud on a permanent 404 (retries exhaust).
-            const isModelLoadError = (err.message.includes('HTTP 400') && (
-                err.message.includes('Model was unloaded') ||              // Shape A — JIT-unload-then-queued-request
-                (err.message.includes('Failed to load model') &&            // Shape B — JIT-warm-load-canceled
-                 err.message.includes('Operation canceled'))
-            )) || err.message.includes('HTTP 404');                         // Shape C — model not resident
+            const modelLoadShape = classifyModelLoadErrorShape(err.message);
 
-            if (isModelLoadError) {
+            if (modelLoadShape) {
                 markErrorCode(err, EMBEDDING_MODEL_NOT_RESIDENT_CODE);
 
-                // ADDITIVE, deliberately. `code` keeps its spelling because two downstream readers own
-                // it — `embeddingProbe`'s `model-not-resident` and the KB's durable
-                // `KB_VECTOR_EMBED_MODEL_NOT_RESIDENT` — and re-coding here would drop an evicted
-                // failure out of both classifications rather than refining it.
-                //
-                // The disposition rides alongside: residency observed at preflight and gone by the time
-                // retries exhausted means the model existed and something took its slot, which is a
-                // capacity question. Never observed resident stays a configuration fault. Only the
-                // exhausted case is marked — a Shape-C with retries left may still succeed.
-                // Strictly `true`, never merely truthy. The preflight is SKIPPED entirely for an
-                // openAiCompatible endpoint that is not LM Studio (`#getOpenAiCompatibleEmbeddingRuntime`
-                // returns before recording anything), so the flag is then `undefined` — an absence of
-                // observation, not an observation of absence. A ternary read it as `never-resident`
-                // and minted a positive configuration-fault claim from a check that never ran, which
-                // is the hidden default this ticket's own Avoided Traps forbids.
-                //
-                // `never-resident` is therefore minted ONLY where it is observed: the preflight
-                // rejection above. Unobserved leaves the field absent, and absent is readable.
+                // Strictly `true` (observed at preflight), never merely truthy: an unrun preflight
+                // leaves `residencyDisposition` absent rather than fabricating `never-resident`.
                 if (!(unloadRetriesLeft > 0) && operation.residentAtPreflight === true) {
-                    err.residencyDisposition = EMBEDDING_RESIDENCY_EVICTED_MID_BATCH
+                    err.residencyDisposition = EMBEDDING_RESIDENCY_EVICTED_MID_BATCH;
                 }
             }
 
@@ -1533,12 +1264,10 @@ class TextEmbeddingService extends Base {
                 return this.#postOpenAiCompatible(inputData, {...options, ...nextRetries});
             };
 
-            if (unloadRetriesLeft > 0 && isModelLoadError) {
-                const shape = err.message.includes('Model was unloaded') ? 'A' : err.message.includes('HTTP 404') ? 'C' : 'B';
-
+            if (unloadRetriesLeft > 0 && modelLoadShape) {
                 return retryAfter(
                     unloadRetryDelayMs,
-                    `embedding-provider model-load failure detected (Shape ${shape}), retrying (remaining retries: ${unloadRetriesLeft})`,
+                    `embedding-provider model-load failure detected (Shape ${modelLoadShape}), retrying (remaining retries: ${unloadRetriesLeft})`,
                     {unloadRetriesLeft: unloadRetriesLeft - 1}
                 );
             }
@@ -1563,6 +1292,7 @@ class TextEmbeddingService extends Base {
                     warnLabel: 'embedding timeout'
                 });
             }
+
             logger.error(`[TextEmbeddingService] Failed to generate embedding from openAiCompatible:`, err.message);
             throw err;
         }
@@ -1591,7 +1321,7 @@ class TextEmbeddingService extends Base {
         symptom,
         note,
         inputData,
-        estimate       = this.#getEmbeddingInputEstimate(inputData),
+        estimate       = getEmbeddingInputEstimate(inputData),
         emissionPoint  = 'post-invocation-failure',
         suggestionKind = 'unknown',
         contextLimitTokens,
@@ -1705,26 +1435,14 @@ class TextEmbeddingService extends Base {
                     signal,
                     label  : operationLabel,
                     onPhase: phase => { operation.phase = phase }
-                })
+                });
             }
         } catch (error) {
-            // Causal abort identity is stamped HERE because the gate is provider-neutral and holds no
-            // observability record of its own. Guarded rather than unconditional: `tryAcquire` also
-            // throws on a cap it cannot honour, and labelling a configuration defect as a caller abort
-            // would hide it behind the one explanation nobody investigates.
-            if (isCallerAbortError(error, signal)) {
-                operation.callerAbortError = error;
-            }
+            // Causal abort identity is stamped HERE because the gate is provider-neutral. Guarded
+            // so a configuration defect from `tryAcquire` is never mislabeled as a caller abort.
+            if (isCallerAbortError(error, signal)) operation.callerAbortError = error;
 
-            // `queue`, NOT an invented `admission`. The shared ledger admits only
-            // `provider | queue | unknown` and normalizes anything else to `unknown` — so a bespoke
-            // stage does not fail, it silently degrades to the least informative value. The
-            // openAiCompatible queued-abort at :649 already uses `queue`; one vocabulary, not two.
-            //
-            // A caller abandoned WHILE WAITING never reached the provider, so the row must settle
-            // here. Without this the abort leaves an opened row with no completion — an in-flight
-            // figure that only grows, which is a worse instrument than none.
-            lifecycle.onSettled({completedAt: Date.now(), failureStage: 'queue', success: false});
+            settleLifecycle(lifecycle, false, 'queue');
             throw error;
         }
 
@@ -1735,16 +1453,12 @@ class TextEmbeddingService extends Base {
             operation.phase = 'in-flight';
             throwIfEmbeddingAborted(signal, operationLabel, operation);
         } catch (error) {
-            // Already-aborted callers must return the slot they just took, or an abort storm walks
-            // the cap down to zero and stalls the path.
             this.#ollamaAdmission.release();
-            lifecycle.onSettled({completedAt: Date.now(), failureStage: 'queue', success: false});
+            settleLifecycle(lifecycle, false, 'queue');
             throw error;
         }
 
-        if (identityTexts !== null) {
-            recordEmbeddingSubmissions(providerActivityRecorder, identityTexts);
-        }
+        if (identityTexts !== null) recordEmbeddingSubmissions(providerActivityRecorder, identityTexts);
 
         const recordProviderFailure = error => {
             providerOutcome.state = 'rejected';
@@ -1759,8 +1473,6 @@ class TextEmbeddingService extends Base {
                 });
             }
         };
-        // Same task shape `observeUnqueuedProviderActivity` ran, settled against the lifecycle opened
-        // above so the row carries the admission wait it actually incurred.
         const providerPromise = (async () => {
             try {
                 const rawProviderPromise = Promise.resolve(provider.embed(inputData, {
@@ -1774,35 +1486,21 @@ class TextEmbeddingService extends Base {
 
                 const result = await rawProviderPromise;
 
-                lifecycle.onSettled({completedAt: Date.now(), success: true});
-                return result
+                settleLifecycle(lifecycle, true);
+                return result;
             } catch (error) {
                 if (providerOutcome.state === 'pending') recordProviderFailure(error);
-                lifecycle.onSettled({completedAt: Date.now(), success: false});
-                throw error
+                settleLifecycle(lifecycle, false);
+                throw error;
             }
         })();
 
-        // Release when the PROVIDER settles, NOT when the caller does. This path deliberately lets a
-        // caller settle on abort while its provider request keeps running — so releasing on caller
-        // completion would free a slot whose request is still in flight, and an abort storm would put
-        // N concurrent requests through a cap of 1. Both handlers attached, so this derived promise
-        // cannot reject unhandled.
+        // Release when the PROVIDER settles, NOT when the caller does. Notify caller circuit BEFORE
+        // releasing the slot so never-dispatched waiters are removed before admission advances.
         providerPromise.then(
             () => this.#ollamaAdmission.release(),
             error => {
                 try {
-                    // Open a caller-owned sweep circuit BEFORE releasing the provider slot. Abort
-                    // listeners synchronously remove never-dispatched waiters from the admission
-                    // queue; releasing first would let the next repository acquire the slot behind
-                    // work whose provider-side settlement is not known to imply compute idleness.
-                    //
-                    // The same helper runs at the OpenAI-compatible queue's final rejection, so both
-                    // lanes share one ordering guarantee. Note this fires on the full typed-timeout
-                    // set rather than `PROVIDER_TIMEOUT` alone:
-                    // a native request that dies at the socket layer (`ETIMEDOUT`/`ESOCKETTIMEDOUT`)
-                    // was previously invisible to the circuit here, which is the same defect in the
-                    // native path that this ticket fixes in the queued one.
                     notifyProviderTimeout({error, onProviderTimeout, providerLabel: 'Native Ollama'});
                 } finally {
                     this.#ollamaAdmission.release();
@@ -1810,15 +1508,8 @@ class TextEmbeddingService extends Base {
             }
         );
 
-        return settleCallerWhileProviderContinues({
-            providerPromise,
-            signal,
-            operationLabel,
-            operation,
-            providerOutcome
-        });
+        return settleCallerWhileProviderContinues({providerPromise, signal, operationLabel, operation, providerOutcome});
     }
-
 
     /**
      * @summary Embeds a text array through OpenAI-compatible chunked batch requests.
@@ -1858,24 +1549,13 @@ class TextEmbeddingService extends Base {
             batchEmbeddingYieldMs   = 0
         } = aiConfig.openAiCompatible;
 
-        // The provider's capacity unit is a TASK, not a request: one multi-input POST expands to one
-        // task per input, so offered work is `concurrency × width`. Width and concurrency are still
-        // separate contracts — width bounds what one failure or yield costs, concurrency bounds
-        // throughput — but they are jointly constrained by the same budget, which is why one function
-        // resolves both. The predecessor computed a width alone and could not express the constraint;
-        // it also fell through unclamped at `parallel <= 1`, the shipped default, where a configured
-        // width of 5 offered five tasks against one declared slot.
-        const taskBudget = resolveEmbeddingTaskBudget(aiConfig.localModels.embedding.parallel),
-              plan       = resolveDispatchPlan({
+        const {spans, concurrency: maxInFlight} = resolveDispatchPlan({
                   textCount   : texts.length,
                   requestWidth: batchEmbeddingChunkSize,
-                  taskBudget
+                  taskBudget  : resolveEmbeddingTaskBudget(aiConfig.localModels.embedding.parallel)
               }),
-              {spans, concurrency: maxInFlight} = plan,
               requestTimeoutMs = assertPositiveNumber(batchEmbeddingTimeoutMs, 'openAiCompatible.batchEmbeddingTimeoutMs'),
               totalChunkCount  = spans.length,
-              // Parallel to `spans`. A COUNT of completions cannot locate them once they arrive out of
-              // order, and locating them is the entire carry problem — see `resolveCompletedPrefix`.
               completedFlags   = new Array(totalChunkCount).fill(false),
               inFlight         = new Set(),
               data             = [];
@@ -1886,8 +1566,7 @@ class TextEmbeddingService extends Base {
 
         /**
          * Issues one span and registers its settlement. Rejections are captured rather than thrown so
-         * the pool can drain: abandoning in-flight requests would discard provider work that has
-         * already been paid for, which is the same waste the carry exists to prevent.
+         * the pool can drain paid-for in-flight work before reporting failure.
          * @param {Number} spanIndex
          * @returns {Promise}
          */
@@ -1907,55 +1586,30 @@ class TextEmbeddingService extends Base {
                 providerActivity,
                 providerActivityRecorder
             }, 'batch').then(result => {
-                refuseZeroVectors((result.data || []).map(item => item.embedding), 'openAiCompatible');
+                const items = result.data || [];
 
-                data.push(...(result.data || []).map(item => ({
-                    ...item,
-                    index: span.offset + item.index
-                })));
-
-                completedFlags[spanIndex] = true
+                refuseZeroVectors(items.map(item => item.embedding), 'openAiCompatible');
+                data.push(...items.map(item => ({...item, index: span.offset + item.index})));
+                completedFlags[spanIndex] = true;
             }).catch(err => {
-                // Producer attribution for the FAILED request. A provider timeout names the whole
-                // multi-input POST, so the consumer's undeliverable classification must know which
-                // input span was in flight — assigning the failure to the first batch member when the
-                // request held five is how an innocent neighbour inherits a monster's strikes. Under
-                // concurrency this is why the span travels with the error rather than being re-derived
-                // from a loop variable that has already moved on.
+                // Producer attribution for the failed request; first error wins under concurrency.
                 err.failedTextOffset = span.offset;
                 err.failedTextCount  = span.count;
-
-                // FIRST error wins. A later failure describes a request issued after the lane was
-                // already failing, and reporting it would name a span the caller did not stop on.
-                firstError ??= err
-            }).finally(() => {
-                inFlight.delete(settled)
-            });
+                firstError ??= err;
+            }).finally(() => inFlight.delete(settled));
 
             inFlight.add(settled);
-
-            return settled
+            return settled;
         };
 
         while (nextSpanIndex < totalChunkCount && !firstError && !yielded) {
             throwIfEmbeddingAborted(signal, operationLabel);
 
-            // Cooperative heavy-maintenance-lease yield-point: between ADMISSIONS, and never before at
-            // least one span has landed — the same forward-progress guarantee `VectorService.embedChunks`
-            // makes between its own batches, so at least one span always lands per acquisition and the
-            // pair cannot livelock.
-            //
-            // The consultation has to happen HERE and not one frame up, because the interval between two
-            // consultations up there is `maxRetries * ceil(batchSize / chunkSize) * (1 + unloadRetryCount)
-            // * batchEmbeddingTimeoutMs` — 16h40m at stock leaves, against a 30-minute `maxActiveHoldMs`.
-            // A cooperative bound whose checkpoint interval exceeds the bound is not a bound.
-            //
-            // Keyed on the CARRYABLE prefix rather than on any completion: a span that landed after a
-            // hole is not durable, so treating it as forward progress would let an acquisition yield
-            // having banked nothing and re-embed the same span forever.
+            // Cooperative heavy-maintenance-lease yield-point: between admissions, and only after at
+            // least one carryable prefix span has landed (forward-progress guarantee).
             if (resolveCompletedPrefix({spans, completedFlags}).chunkCount > 0 && shouldYield?.()) {
                 yielded = true;
-                break
+                break;
             }
 
             while (inFlight.size < maxInFlight && nextSpanIndex < totalChunkCount && !firstError) {
@@ -1964,80 +1618,46 @@ class TextEmbeddingService extends Base {
 
                 if (batchEmbeddingYieldMs > 0 && nextSpanIndex < totalChunkCount) {
                     operation.phase = 'batch-yield';
-                    await waitForAbortableDelay(batchEmbeddingYieldMs, signal, operationLabel)
+                    await waitForAbortableDelay(batchEmbeddingYieldMs, signal, operationLabel);
                 }
             }
 
-            if (inFlight.size > 0) {
-                await Promise.race([...inFlight])
-            }
+            if (inFlight.size > 0) await Promise.race([...inFlight]);
         }
 
-        // Drain before reporting anything. An outstanding request may still complete and extend the
-        // carryable prefix, and its work is already paid for.
-        while (inFlight.size > 0) {
-            await Promise.race([...inFlight])
-        }
+        // Drain outstanding requests so already-paid provider work can extend the carryable prefix.
+        while (inFlight.size > 0) await Promise.race([...inFlight]);
 
         const carried = resolveCompletedPrefix({spans, completedFlags});
 
-        // Completed-but-unbindable work is REPORTED, never dropped in silence: the consumer binds by
-        // position and the ordering guard refuses a sparse carry, so a span landing after a hole cannot
-        // be handed over — and a lane quietly re-purchasing it on every retry is the failure this leaf
-        // is about. The count rides the thrown envelope AND the operation record, because an internal
-        // field no consumer reads is not a report.
-        //
-        // A zero is an assertion that nothing was lost, so it is set unconditionally rather than only
-        // when non-zero: an absent field cannot distinguish "no loss" from "never measured".
         operation.droppedCompletedChunkCount = carried.droppedChunkCount;
 
-        // PRECEDENCE: a provider failure or caller abort outranks a cooperative yield vote observed
-        // earlier in the same batch. The yield is a decision to stop politely; a failure is the reason
-        // the batch cannot continue at all, and reporting the polite version would hand the caller a
-        // resumable checkpoint for a lane that is actually broken. Evaluated after the drain, so a
-        // failure surfacing while in-flight requests settled still wins.
+        // Provider failure / caller abort outranks an earlier cooperative yield vote.
         if (firstError) {
-            // Work conservation on the FAILURE path. The ORIGINAL error is decorated rather than
-            // replaced: its `code` is what the caller's timeout/circuit classification reads.
             firstError.droppedCompletedChunkCount = carried.droppedChunkCount;
 
             if (carried.chunkCount > 0) {
                 try {
-                    // Bind BEFORE assigning anything. The guard throws on an unprovable prefix, and a
-                    // field-by-field decoration would already have written `completedTextCount` by then
-                    // — handing the consumer a count with no vectors, which it slices onto ids anyway.
-                    const embeddings = toOrderedEmbeddings(
-                        data.filter(entry => entry.index < carried.textCount),
-                        carried.textCount
-                    );
-
-                    firstError.completedChunkCount = carried.chunkCount;
-                    firstError.totalChunkCount     = totalChunkCount;
-                    firstError.completedTextCount  = carried.textCount;
-                    firstError.embeddings          = embeddings
+                    attachCarriedEmbeddings(firstError, {carried, totalChunkCount, data});
                 } catch {
                     // Positional binding could not be proven; the failure travels uncarried.
                 }
             }
 
-            throw firstError
+            throw firstError;
         }
 
         if (yielded) {
             operation.phase = 'lease-yield';
 
-            const yieldError = createEmbeddingBatchYieldError({
-                completedChunkCount: carried.chunkCount,
-                totalChunkCount,
-                completedTextCount : carried.textCount,
-                data               : data.filter(entry => entry.index < carried.textCount)
-            });
+            const yieldError = markErrorCode(
+                new Error(`openAiCompatible batch embedding yielded the heavy-maintenance lease after ${carried.chunkCount}/${totalChunkCount} provider chunk(s), ${carried.textCount} embedding(s) carried`),
+                EMBEDDING_BATCH_YIELDED_CODE
+            );
 
             yieldError.droppedCompletedChunkCount = carried.droppedChunkCount;
-
-            throw yieldError
+            throw attachCarriedEmbeddings(yieldError, {carried, totalChunkCount, data});
         }
-
 
         return toOrderedEmbeddings(data, texts.length);
     }
@@ -2055,12 +1675,8 @@ class TextEmbeddingService extends Base {
      * @private
      */
     async #embedGemini({input, isBatch, operation, providerActivity, providerActivityRecorder, signal}) {
-        if (!readGeminiApiKey()) {
-            throw new Error('Semantic search unavailable: no Gemini key is set (geminiApiKey or geminiApiKeyFile).');
-        }
-        if (!this.embeddingModel) {
-            throw new Error('Google Generative AI Client not initialized properly.');
-        }
+        if (!readGeminiApiKey()) throw new Error('Semantic search unavailable: no Gemini key is set (geminiApiKey or geminiApiKeyFile).');
+        if (!this.embeddingModel) throw new Error('Google Generative AI Client not initialized properly.');
 
         operation.phase = 'in-flight';
         const callOptions = signal ? {signal} : undefined;
@@ -2105,19 +1721,19 @@ class TextEmbeddingService extends Base {
         if (!explicitProvider) throw new Error(`TextEmbeddingService.${methodName} requires an explicit provider argument`);
 
         const defaultOperationLabel = explicitProvider === 'ollama'
-                  ? `TextEmbeddingService.${methodName} native Ollama embedding`
-                  : `TextEmbeddingService.${methodName} ${explicitProvider} embedding`,
-              {
-                  deadlineMs,
-                  operationLabel,
-                  operationStage,
-                  onProviderTimeout,
-                  providerActivityRecorder,
-                  service,
-                  shouldYield,
-                  signal
-              }                     = normalizeEmbeddingOptions(options, defaultOperationLabel),
-              providerActivity      = {
+            ? `TextEmbeddingService.${methodName} native Ollama embedding`
+            : `TextEmbeddingService.${methodName} ${explicitProvider} embedding`;
+        const {
+            deadlineMs,
+            operationLabel,
+            operationStage,
+            onProviderTimeout,
+            providerActivityRecorder,
+            service,
+            shouldYield,
+            signal
+        } = normalizeEmbeddingOptions(options, defaultOperationLabel);
+        const providerActivity = {
                   model   : getEmbeddingModel(explicitProvider),
                   operationStage,
                   priority,
@@ -2125,13 +1741,17 @@ class TextEmbeddingService extends Base {
                   role    : 'embedding',
                   service
               },
-              operation             = {operationLabel, phase: 'entry', startedAt: Date.now()};
+              operation        = {operationLabel, phase: 'entry', startedAt: Date.now()};
 
         try {
             throwIfEmbeddingAborted(signal, operationLabel, operation);
 
             if (explicitProvider === 'openAiCompatible') {
-                const requestInput = await this.#prepareOpenAiCompatibleEmbeddingInput(input, signal, operationLabel, operation);
+                const runtime      = await this.#getOpenAiCompatibleEmbeddingRuntime(signal, operationLabel, operation),
+                      requestInput = runtime ? withLmsEmbeddingInputSuffix(input, runtime.loadedModel, {log: logger}) : input;
+
+                throwIfEmbeddingAborted(signal, operationLabel);
+                this.#assertOpenAiCompatibleEmbeddingContext(requestInput, runtime);
 
                 if (isBatch) {
                     return this.#embedOpenAiCompatibleBatch(requestInput, {
@@ -2158,13 +1778,9 @@ class TextEmbeddingService extends Base {
                     isBatch ? input : null
                 );
 
-                if (!isBatch) {
-                    return refuseZeroVectors([result.embeddings?.[0]], explicitProvider)[0];
-                }
+                if (!isBatch) return refuseZeroVectors([result.embeddings?.[0]], explicitProvider)[0];
 
-                // Length is the ONLY thing binding a native-ollama vector to its input: the response
-                // is a parallel array with no per-item index, so a short response cannot define its
-                // own correctness. This is the openAiCompatible density guard's twin.
+                // Length is the ONLY thing binding a native-ollama vector to its input (no per-item index).
                 const ollamaEmbeddings = result.embeddings;
 
                 if (!Array.isArray(ollamaEmbeddings) || ollamaEmbeddings.length !== input.length) {
@@ -2181,15 +1797,11 @@ class TextEmbeddingService extends Base {
             // Unknown provider names fail loudly rather than silently fall back to Gemini.
             throw new Error(`TextEmbeddingService: unsupported embedding provider '${explicitProvider}'. Expected one of: 'gemini', 'openAiCompatible', 'ollama'.`);
         } catch (error) {
-            const isCallerAbort = explicitProvider === 'ollama'
-                ? error === operation.callerAbortError
-                : isCallerAbortError(error, signal);
+            const abortError = explicitProvider === 'ollama'
+                ? (error === operation.callerAbortError ? operation.callerAbortError : null)
+                : (isCallerAbortError(error, signal) ? getEmbeddingAbortError(signal, operationLabel) : null);
 
-            if (isCallerAbort) {
-                const abortError = explicitProvider === 'ollama'
-                    ? operation.callerAbortError
-                    : getEmbeddingAbortError(signal, operationLabel);
-
+            if (abortError) {
                 logEmbeddingAbort({provider: explicitProvider, operation, error: abortError});
                 throw abortError;
             }
