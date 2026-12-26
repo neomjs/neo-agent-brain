@@ -7,18 +7,22 @@
  * judgement: the approval names the commit, every changed path was read, and what could not be read refuses.
  */
 
-import {mergeHoldToken} from './mergeHoldTokens.mjs';
+import {isDeepStrictEqual} from 'node:util';
+import {mergeHoldToken}    from './mergeHoldTokens.mjs';
 
 /**
- * Paths that change how the team works or who may merge. They wait for the operator, whoever approved them. The last one
- * covers this module and its siblings, so nobody widens the rule by the rule itself.
+ * Paths that change how the team works or who may merge. They wait for the operator, whoever approved them. The last three
+ * are what this verdict is made of: its modules, the service that reads for it, the query, the reader of stops, strict
+ * readiness, and whose approval counts for which family. So nobody widens the rule by the rule itself.
  */
 const GOVERNED_PATHS = [
     /(^|\/)(AGENTS|AGENTS_ATLAS|CLAUDE|GEMINI)\.md$/,
     /^\.agents\//,
     /^\.claude\/settings[^/]*\.json$/,
     /^\.codex\/rules\//,
-    /^ai\/services\/github-workflow\/shared\/approver[^/]*\.mjs$/
+    /^ai\/services\/github-workflow\/(PullRequestService|outsideRepairEvidence|queries\/pullRequestQueries|shared\/(approver[^/]*|mergeHoldTokens))\.mjs$/,
+    /^ai\/services\/graph\/(tenantFamilyRoster|disclosedModelFamilies|outsideCommitRepair)\.mjs$/,
+    /^ai\/scripts\/lifecycle\/validateMergeReady\.mjs$/
 ];
 
 /** Repositories that hold nothing but such rules. */
@@ -27,12 +31,17 @@ const GOVERNED_REPOSITORIES = ['neomjs/neo-agent-skills'];
 /** GitHub answers at most 3,000 changed files, 100 on a page. */
 const FILES_PER_PAGE = 100, MAX_FILE_PAGES = 30;
 
+/** Names the first three. */
+const shorten = names => `${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}`;
+
 /**
  * @summary Keeps what the verdict needs of a pull request's GraphQL node and no text of it, so that two reads compare equal.
  * @param {Object} pullRequest The node of `GET_MERGE_READINESS`.
- * @returns {{defaultBranch: String|null, changedFiles: Number|null, forcePushedAt: String|null|undefined, stops: Object[], withoutChecks: Boolean}}
+ * @returns {{defaultBranch: String|null, changedFiles: Number|null, forcePushedAt: String|null|undefined, stops: Object[], talkRead: Boolean,
+ *     withoutChecks: Boolean}}
  *     `forcePushedAt` is `null` when the branch was never rewritten and `undefined` when that was not read. `stops` are those
- *     in the pull request's own text and in its reviews, `{login, place, token}`.
+ *     in the pull request's own text and in its reviews, `{login, place, token}`. `talkRead` says that every comment and
+ *     review came with its text.
  */
 export function readApproverFacts(pullRequest) {
     const commit      = pullRequest.commits?.nodes?.[0]?.commit,
@@ -46,12 +55,14 @@ export function readApproverFacts(pullRequest) {
             {...pullRequest, place: 'the description'},
             ...(pullRequest.reviews?.nodes ?? []).map(review => ({...review, place: 'a review'}))
         ].map(({author, body, place}) => ({login: author?.login ?? null, place, token: mergeHoldToken(body ?? '')})).filter(({token}) => token),
-        withoutChecks: commit?.statusCheckRollup === null && commit.checkSuites?.totalCount === 0
+        talkRead     : [pullRequest.comments, pullRequest.reviews].every(connection => connection?.nodes?.every(node => typeof node?.body === 'string')),
+        withoutChecks: Boolean(commit?.oid) && commit.oid === pullRequest.headRefOid && commit.statusCheckRollup === null && commit.checkSuites?.totalCount === 0
     }
 }
 
 /**
- * @summary Reads every path a pull request changes, a renamed file under both names.
+ * @summary Reads every path a pull request changes, a renamed file under both names. A row that comes twice hides one that
+ * is missing, so the names are counted and not the rows.
  * @param {Function} rest `(method, path)` of the captured operation.
  * @param {String} path The pull request's REST path.
  * @param {Number|null} expected How many files GitHub counts.
@@ -72,7 +83,10 @@ async function readChangedPaths(rest, path, expected) {
         return null
     }
 
-    return files.length === expected && files.every(file => typeof file?.filename === 'string')
+    const complete = [files.length, new Set(files.map(file => file?.filename)).size].every(count => count === expected) &&
+        files.every(file => typeof file?.filename === 'string' && (file.status !== 'renamed' || typeof file.previous_filename === 'string'));
+
+    return complete
         ? files.flatMap(file => file.previous_filename ? [file.filename, file.previous_filename] : [file.filename])
         : null
 }
@@ -111,11 +125,11 @@ function findApproval({approverFacts: {forcePushedAt}, approvals, headRefOid: he
  * @param {Object} snapshot The normalized readiness snapshot.
  * @returns {Object[]} Reasons.
  */
-function findStops({approvals, approverFacts, holdComments: {available, truncated, nodes}}) {
+function findStops({approvals, approverFacts, holdComments: {truncated, nodes}}) {
     const reasons = [...approverFacts.stops, ...nodes.map(({login, token}) => ({login, place: 'a comment', token}))]
-        .map(({login, place, token}) => ({code: 'STOP', message: `${login} holds it with [${token.toUpperCase()}] in ${place}. Whoever wrote it takes it out there.`}));
+        .map(({login, place, token}) => ({code: 'STOP', message: `${login ?? 'A deleted account'} holds it with [${token.toUpperCase()}] in ${place}. Its writer or the operator takes it out there.`}));
 
-    if (!available || truncated || !approvals.available || approvals.hasPreviousPage) {
+    if (!approverFacts.talkRead || truncated || !approvals.available || approvals.hasPreviousPage) {
         reasons.push({code: 'TALK_INCOMPLETE', message: 'Not every comment and review was read, so a stop may be missing.'})
     }
 
@@ -130,16 +144,22 @@ function findStops({approvals, approverFacts, holdComments: {available, truncate
  * @param {Object|undefined} args.familyVerdict The family verdict with its `headApprovals`.
  * @param {Boolean} args.ready Whether strict readiness holds. If not, its own `blockers` say why.
  * @param {Function} args.rest `(method, path)` of the captured operation. The changed files are read only when nothing else refuses.
+ * @param {Function} args.readSnapshot Reads the snapshot once more. The count of the files comes from `snapshot`, and pages that
+ *     were read one after another belong to it only if nothing moved meanwhile.
  * @returns {Promise<{allowed: Boolean, head: String, review: Object|null, reasons: Object[]}>} `review` is the approval that
  *     counts, `{login, family, submittedAt, commit}`: that seat may merge, bound to `head`. Each reason is `{code, message}`.
  */
-export async function resolveApproverMerge({repo, snapshot, familyVerdict, ready, rest}) {
-    const {approverFacts: {changedFiles, defaultBranch}, baseRefName, headRefOid: head, number} = snapshot,
+export async function resolveApproverMerge({repo, snapshot, familyVerdict, ready, rest, readSnapshot}) {
+    const {approverFacts: {changedFiles, defaultBranch}, baseRefName, checks, headRefOid: head, number} = snapshot,
           {review, reason} = findApproval(snapshot, familyVerdict?.headApprovals ?? []),
-          reasons          = [...(reason ? [reason] : []), ...findStops(snapshot)];
+          reasons          = [...(reason ? [reason] : []), ...findStops(snapshot)],
+          running          = checks.nodes.filter(({state}) => state === 'pending').map(({name}) => name);
 
     if (!ready) {
         reasons.unshift({code: 'NOT_READY', message: 'Strict readiness does not hold, see `blockers`.'})
+    } else if (running.length) {
+        // Strict readiness waits for the required checks only. What the others will say is not known yet.
+        reasons.push({code: 'CHECKS_RUNNING', message: `Still running: ${shorten(running)}.`})
     }
     if (!defaultBranch || baseRefName !== defaultBranch) {
         reasons.push({code: 'BASE_NOT_DEFAULT', message: `The target is '${baseRefName}', the default branch is '${defaultBranch ?? 'unread'}'.`})
@@ -152,7 +172,9 @@ export async function resolveApproverMerge({repo, snapshot, familyVerdict, ready
         if (!paths) {
             reasons.push({code: 'PATHS_INCOMPLETE', message: `Not every one of the ${changedFiles ?? 'uncounted'} changed files was read.`})
         } else if (governed.length) {
-            reasons.push({code: 'GOVERNED_PATH', message: `Waits for the operator: ${governed.slice(0, 3).join(', ')}${governed.length > 3 ? ` and ${governed.length - 3} more` : ''}.`})
+            reasons.push({code: 'GOVERNED_PATH', message: `Waits for the operator: ${shorten(governed)}.`})
+        } else if (!isDeepStrictEqual(await readSnapshot().catch(() => null), snapshot)) {
+            reasons.push({code: 'CHANGED_DURING_READ', message: 'The pull request or its target moved while the files were read. Ask again.'})
         }
     }
 

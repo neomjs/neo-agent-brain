@@ -112,7 +112,8 @@ export function mergeHoldToken(body = '') {
  * @summary Reduces a comment connection to the comments that carry a hold: who, when and which, never their text.
  *
  * A snapshot that is compared across two reads must not move with a peer's unrelated comment. So a hold that appears
- * or goes moves the answer, and ordinary talk doesn't.
+ * or goes moves the answer, and ordinary talk doesn't. `login` is `null` when the account no longer exists: the hold is
+ * still there to read, and each reader of this list says for itself whether it needs a name.
  * @param {Object|undefined} connection A GraphQL `comments` connection.
  * @returns {{available: Boolean, truncated: Boolean, nodes: Object[]}} Each node is `{login, createdAt, commentId, token}`.
  */
@@ -127,7 +128,7 @@ export function readMergeHoldComments(connection) {
                 commentId: node?.databaseId ?? null,
                 token    : mergeHoldToken(node?.body ?? '')
             }))
-            .filter(node => node.token && node.login && node.createdAt)
+            .filter(node => node.token)
     }
 }
 

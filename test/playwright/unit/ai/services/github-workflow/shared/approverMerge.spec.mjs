@@ -1,3 +1,5 @@
+import fs                                        from 'node:fs';
+import path                                      from 'node:path';
 import {expect, test}                            from '@playwright/test';
 import {readApproverFacts, resolveApproverMerge} from '../../../../../../../ai/services/github-workflow/shared/approverMerge.mjs';
 import {readMergeHoldComments}                   from '../../../../../../../ai/services/github-workflow/shared/mergeHoldTokens.mjs';
@@ -11,31 +13,34 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
     /** A pull request that an approver may merge: approved on its head at 10:00 by a seat of another family, one plain file. */
     const verdict = async ({
         repo = 'neomjs/neo', files = ['src/a.mjs'], changedFiles, onHead = [{login: 'reviewer', family: 'gpt', submittedAt: at('10:00')}],
-        approvals = [{oid: HEAD}], comments = [], truncated = false, reviewsRead = {available: true, hasPreviousPage: false}, ready = true, rest, node = {}, base = 'dev'
+        approvals = [{oid: HEAD}], comments = [], truncated = false, reviewsRead = {available: true, hasPreviousPage: false}, ready = true, rest, node = {}, base = 'dev', checks = [{name: 'unit', state: 'success'}], readSnapshot
     } = {}) => {
-        const rows = files.map(file => typeof file === 'string' ? {filename: file} : file), paths = [];
+        const rows = files.map(file => typeof file === 'string' ? {filename: file, status: 'modified'} : file), paths = [],
+            talk = comments && {pageInfo: {hasPreviousPage: truncated}, nodes: comments.map(comment => comment && {author: comment[0] && {login: comment[0]}, body: comment[1], createdAt: at('10:30')})},
+            snapshot = {
+                number       : 7, baseRefName: base, baseRefOid: OLD, headRefOid: HEAD, approvals: {...reviewsRead, nodes: approvals}, checks: {nodes: checks},
+                holdComments : readMergeHoldComments(talk),
+                approverFacts: readApproverFacts({
+                    author: {login: 'author'}, body: 'Resolves #1', changedFiles: changedFiles ?? files.length, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []},
+                    comments: talk, reviews: {nodes: []}, ...node
+                })
+            };
+        let again = 0;
 
-        return {
-            paths,
-            ...await resolveApproverMerge({
-                repo, ready,
+        const answer = await resolveApproverMerge({
+                repo, ready, snapshot,
                 familyVerdict: {headApprovals: onHead},
-                rest         : rest ?? (async (method, path) => { paths.push(`${method} ${path}`); return rows.slice(100 * (new URL(path, 'https://x').searchParams.get('page') - 1)).slice(0, 100) }),
-                snapshot     : {
-                    number       : 7, baseRefName: base, headRefOid: HEAD, approvals: {...reviewsRead, nodes: approvals},
-                    holdComments : readMergeHoldComments(comments && {pageInfo: {hasPreviousPage: truncated}, nodes: comments.map(([login, body]) => ({author: {login}, body, createdAt: at('10:30')}))}),
-                    approverFacts: readApproverFacts({
-                        author: {login: 'author'}, body: 'Resolves #1', changedFiles: changedFiles ?? files.length, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []}, ...node
-                    })
-                }
-            })
-        }
+                readSnapshot : async () => { again++; return readSnapshot ? readSnapshot(structuredClone(snapshot)) : structuredClone(snapshot) },
+                rest         : rest ?? (async (method, path) => { paths.push(`${method} ${path}`); return rows.slice(100 * (new URL(path, 'https://x').searchParams.get('page') - 1)).slice(0, 100) })
+            });
+
+        return {...answer, paths, again}
     };
     const codes = ({reasons}) => reasons.map(({code}) => code);
 
     test('lets the seat merge that approved this commit, and names the approval', async () => {
         expect(await verdict()).toEqual({
-            allowed: true, head: HEAD, reasons: [], paths: ['GET /repos/neomjs/neo/pulls/7/files?per_page=100&page=1'],
+            allowed: true, head: HEAD, reasons: [], again: 1, paths: ['GET /repos/neomjs/neo/pulls/7/files?per_page=100&page=1'],
             review : {login: 'reviewer', family: 'gpt', submittedAt: at('10:00'), commit: HEAD}
         })
     });
@@ -63,7 +68,7 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
         for (const login of ['author', 'peer', 'reviewer']) {
             const {allowed, reasons} = await verdict({comments: [[login, '[MERGE_HOLD] wait']]});
             expect(allowed).toBe(false);
-            expect(reasons).toEqual([{code: 'STOP', message: `${login} holds it with [MERGE_HOLD] in a comment. Whoever wrote it takes it out there.`}])
+            expect(reasons).toEqual([{code: 'STOP', message: `${login} holds it with [MERGE_HOLD] in a comment. Its writer or the operator takes it out there.`}])
         }
         const written = await verdict({node: {body: 'Resolves #1\n\n[MERGE_HOLD] not before the release'}});
         expect(written.reasons[0].message).toContain('author holds it with [MERGE_HOLD] in the description');
@@ -71,7 +76,12 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
         const review = await verdict({node: {reviews: {nodes: [{author: {login: 'reviewer'}, state: 'APPROVED', body: 'Good.\n\n[MERGE_HOLD] until the film is out'}]}}});
         expect(review.reasons[0].message).toContain('reviewer holds it with [MERGE_HOLD] in a review');
         expect((await verdict({comments: [['peer', 'Nothing speaks for a [MERGE_HOLD] here']]})).allowed).toBe(true);
-        for (const unread of [{truncated: true}, {comments: null}, {reviewsRead: {available: false}}, {reviewsRead: {available: true, hasPreviousPage: true}}]) {
+        // An account that is gone can't lift its stop any more. The stop doesn't go with it.
+        const orphan = await verdict({comments: [[null, '[MERGE_HOLD] wait']]});
+        expect(orphan.reasons).toEqual([{code: 'STOP', message: 'A deleted account holds it with [MERGE_HOLD] in a comment. Its writer or the operator takes it out there.'}]);
+        expect((await verdict({comments: [[null, 'thank you']]})).allowed).toBe(true);
+        for (const unread of [{truncated: true}, {comments: null}, {comments: [null]}, {comments: [['peer']]}, {node: {reviews: {nodes: [{author: {login: 'peer'}}]}}}, {node: {reviews: undefined}},
+            {reviewsRead: {available: false}}, {reviewsRead: {available: true, hasPreviousPage: true}}]) {
             expect(codes(await verdict(unread)), JSON.stringify(unread)).toEqual(['TALK_INCOMPLETE'])
         }
     });
@@ -107,8 +117,47 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
         expect(codes(await verdict({files: [...many(250), 'AGENTS.md']}))).toEqual(['GOVERNED_PATH']);
         expect(codes(await verdict({changedFiles: 2}))).toEqual(['PATHS_INCOMPLETE']);
         expect(codes(await verdict({files: [{}]}))).toEqual(['PATHS_INCOMPLETE']);
+        expect(codes(await verdict({files: [null]}))).toEqual(['PATHS_INCOMPLETE']);
+        // Two rows as expected, but the same file twice: the other one was never seen.
+        expect(codes(await verdict({files: ['src/a.mjs', 'src/a.mjs']}))).toEqual(['PATHS_INCOMPLETE']);
+        expect(codes(await verdict({files: ['src/a.mjs', 'src/a.mjs', 'src/b.mjs'], changedFiles: 2}))).toEqual(['PATHS_INCOMPLETE']);
+        expect(codes(await verdict({files: [{filename: 'docs/new.md', status: 'renamed'}]}))).toEqual(['PATHS_INCOMPLETE']);
+        expect((await verdict({files: [{filename: 'docs/new.md', status: 'renamed', previous_filename: 'docs/old.md'}]})).allowed).toBe(true);
         expect(codes(await verdict({rest: async () => { throw new Error('HTTP 502') }}))).toEqual(['PATHS_INCOMPLETE']);
         expect(codes(await verdict({rest: async () => ({message: 'Not Found'})}))).toEqual(['PATHS_INCOMPLETE'])
+    });
+
+    test('the files belong to the commit and the target that were read, or nothing is allowed', async () => {
+        const moved = [{baseRefOid: 'c'.repeat(40)}, {headRefOid: 'c'.repeat(40)}, {holdComments: {available: true, truncated: false, nodes: [{login: 'peer', token: 'merge_hold'}]}}];
+
+        for (const change of moved) {
+            expect(codes(await verdict({readSnapshot: snapshot => ({...snapshot, ...change})})), JSON.stringify(change)).toEqual(['CHANGED_DURING_READ'])
+        }
+        expect(codes(await verdict({readSnapshot: () => { throw new Error('HTTP 502') }}))).toEqual(['CHANGED_DURING_READ']);
+        // It is asked last, and only when nothing else refuses.
+        expect((await verdict({files: ['AGENTS.md']})).again).toBe(0);
+        expect((await verdict({ready: false})).again).toBe(0)
+    });
+
+    test('the files that form this verdict wait for the operator themselves', async () => {
+        const root     = new URL('../../../../../../../', import.meta.url),
+              service  = 'ai/services/github-workflow/PullRequestService.mjs',
+              imports  = file => [...fs.readFileSync(new URL(file, root), 'utf8').matchAll(/^import\s+([^;]*?)\s+from\s+'(\.[^']+)';/gm)]
+                  .map(([, names, from]) => ({names: names.split(/[\s{},]+/), file: path.posix.join(path.posix.dirname(file), from)}))
+                  .filter(({file}) => !/(^|\/)(config|logger)\.mjs$/.test(file)),
+              deciders = new Set();
+
+        // Where the service takes each part of the answer from, and what those modules take from others in turn.
+        for (const name of ['resolveApproverMerge', 'resolveMergeHold', 'validateMergeReady', 'createTenantFamilyResolver', 'resolveMergeReadinessCrossFamilyVerdict', 'GET_MERGE_READINESS']) {
+            deciders.add(imports(service).find(({names}) => names.includes(name)).file)
+        }
+        for (const file of deciders) imports(file).forEach(({file}) => deciders.add(file));
+
+        expect(deciders.size).toBeGreaterThan(7);
+        for (const file of [service, ...deciders]) {
+            expect(codes(await verdict({files: [file]})), file).toEqual(['GOVERNED_PATH'])
+        }
+        expect((await verdict({files: ['ai/services/github-workflow/IssueService.mjs', 'ai/services/github-workflow/shared/contentPath.mjs', 'ai/graph/identityRoots.mjs']})).allowed).toBe(true)
     });
 
     test('refuses another target than the default branch, and a pull request that is not ready', async () => {
@@ -120,13 +169,28 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
         expect(blocked.paths).toEqual([])
     });
 
-    test('tells a commit that starts no check from one whose checks were not read', () => {
-        const facts = commit => readApproverFacts({body: '', commits: {nodes: [{commit}]}}).withoutChecks;
+    test('waits for every check that still runs, required or not', async () => {
+        const run = (name, state) => ({name, state}), late = [run('unit', 'success'), run('e2e', 'pending'), run('e2e-grid', 'pending')];
 
-        expect(facts({statusCheckRollup: null, checkSuites: {totalCount: 0}})).toBe(true);
-        expect(facts({statusCheckRollup: null, checkSuites: {totalCount: 1}})).toBe(false);
-        expect(facts({statusCheckRollup: null})).toBe(false);
-        expect(facts({checkSuites: {totalCount: 0}})).toBe(false);
+        expect((await verdict({checks: late})).reasons).toEqual([{code: 'CHECKS_RUNNING', message: 'Still running: e2e, e2e-grid.'}]);
+        expect((await verdict({checks: [...late, run('lint', 'pending'), run('docs', 'pending')]})).reasons[0].message).toBe('Still running: e2e, e2e-grid, lint and 1 more.');
+        // Whatever is through and not red is no reason to wait. A red one stops strict readiness.
+        expect((await verdict({checks: [run('unit', 'success'), run('automerge', 'skipped'), run('info', 'not-applicable')]})).allowed).toBe(true);
+        expect((await verdict({checks: []})).allowed).toBe(true);
+        expect(codes(await verdict({ready: false, checks: late}))).toEqual(['NOT_READY'])
+    });
+
+    test('tells a commit that starts no check from one whose checks were not read', () => {
+        const facts = commit => readApproverFacts({body: '', headRefOid: HEAD, commits: {nodes: [{commit}]}}).withoutChecks;
+
+        expect(facts({oid: HEAD, statusCheckRollup: null, checkSuites: {totalCount: 0}})).toBe(true);
+        expect(facts({oid: HEAD, statusCheckRollup: null, checkSuites: {totalCount: 1}})).toBe(false);
+        expect(facts({oid: HEAD, statusCheckRollup: null})).toBe(false);
+        expect(facts({oid: HEAD, checkSuites: {totalCount: 0}})).toBe(false);
+        // Nothing says so for the head when the answer is about another commit, or about none.
+        expect(facts({oid: OLD, statusCheckRollup: null, checkSuites: {totalCount: 0}})).toBe(false);
+        expect(facts({statusCheckRollup: null, checkSuites: {totalCount: 0}})).toBe(false);
+        expect(readApproverFacts({body: '', commits: {nodes: [{commit: {statusCheckRollup: null, checkSuites: {totalCount: 0}}}]}}).withoutChecks).toBe(false);
         expect(facts(undefined)).toBe(false)
     })
 });

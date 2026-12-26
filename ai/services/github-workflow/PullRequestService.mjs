@@ -1151,14 +1151,17 @@ async function buildMergeReadinessProjection({
             };
         }
     };
+    const readSnapshot = async () => {
+        const data = await query(GET_MERGE_READINESS, variables);
+        return normalizeMergeReadinessSnapshot(data?.repository?.pullRequest, data?.viewer);
+    };
     const snapshots = [];
     const ruleSets  = [];
     let   rulesPath;
 
     for (const call of [1, 2]) {
         const snapRead = await readStep('github-graphql:pull-request-readiness', call, async () => {
-            const data = await query(GET_MERGE_READINESS, variables);
-            const snap = normalizeMergeReadinessSnapshot(data?.repository?.pullRequest, data?.viewer);
+            const snap = await readSnapshot();
 
             if (call === 1) {
                 if (!requireIdentity) principals.githubLogin = snap.viewer.login;
@@ -1337,7 +1340,7 @@ async function buildMergeReadinessProjection({
             }))
         ],
         approverMerge        : await resolveApproverMerge({
-            repo: observationCore.repo, snapshot, familyVerdict: crossFamilyVerdict, ready: sourceMergeReady, rest
+            repo: observationCore.repo, snapshot, familyVerdict: crossFamilyVerdict, ready: sourceMergeReady, rest, readSnapshot
         }),
         advisories: predicate.advisories.map(message => ({code: 'APPROVAL_ANCHOR_STALE', message})),
         audit     : [
