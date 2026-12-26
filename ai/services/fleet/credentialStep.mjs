@@ -98,7 +98,7 @@ export function credentialEnvEntries({preset, secretsDir}) {
 }
 
 /**
- * @summary Composes the credential effects for a consented preset without minting a Fleet plane token.
+ * @summary Composes the credential effects for a consented preset.
  * Pure: nothing is read or written.
  * @param {Object} options
  * @param {Object} options.preset        The consented preset (`requires` decides whether a provider key is needed).

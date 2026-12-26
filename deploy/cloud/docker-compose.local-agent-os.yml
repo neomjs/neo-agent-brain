@@ -181,7 +181,8 @@ services:
       # ingress to ensure/rotate the relay wake subscription. The internal-hosts declaration
       # NAMES the plain-HTTP hop this deployment vouches for (an unnamed internal host stays
       # refused by the shared endpoint policy); bearer and identity are operator-supplied at
-      # compose time — absent, the push lane boots honestly unarmed and says so.
+      # compose time. While the lane is declared, a missing bearer refuses the boot, and a
+      # missing identity leaves the lane unarmed.
       NEO_FLEET_PLANE_BASE: http://ingress:8080
       NEO_FLEET_PLANE_INTERNAL_HOSTS: ingress
       # The service credential is a DEDICATED class-3 mint with secret-file custody — never the

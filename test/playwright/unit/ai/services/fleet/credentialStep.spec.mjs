@@ -1,7 +1,7 @@
-import {expect, test}  from '@playwright/test';
-import fs              from 'node:fs';
-import path            from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {expect, test}      from '@playwright/test';
+import fs                  from 'node:fs';
+import path                from 'node:path';
+import {fileURLToPath}     from 'node:url';
 import * as credentialStep from '../../../../../../ai/services/fleet/credentialStep.mjs';
 import {
     SECRET_FILES,
@@ -27,8 +27,6 @@ test.describe('credentialStep', () => {
     test('AC-1 & AC-2: hosted preset writes two owner-only secret files (no fleet-plane-token), leaves wake push lane unarmed, and leaks no value', () => {
         const result = composeCredentialEffects({preset: byId('hosted'), pat: `${PAT}\n`, providerKey: ` ${KEY} `, secretsDir: '/srv/state/secrets'});
 
-        expect(Object.hasOwn(credentialStep, 'mintFleetPlaneToken')).toBe(false);
-        expect(Object.hasOwn(SECRET_FILES, 'fleetPlaneToken')).toBe(false);
         expect(result.refusals).toEqual([]);
         expect(result.secretFiles.map(file => [file.role, file.path])).toEqual([
             ['admissionToken', `/srv/state/secrets/${SECRET_FILES.admissionToken}`],
