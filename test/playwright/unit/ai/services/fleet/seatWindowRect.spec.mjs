@@ -9,9 +9,16 @@ import {
     PRIVILEGE_VIOLATION_REFUSAL_REASON,
     SEAT_WINDOW_FILE,
     assistiveAccessRefusal,
+    convertNsScreenRectToTopLeft,
     isAssistiveAccessError,
     isWindowRect,
     isWindowRefusal,
+    listHostDisplays,
+    listHostDisplaysArgs,
+    matchDisplayForRect,
+    normalizeDisplayId,
+    normalizeWindowTarget,
+    parseHostDisplays,
     parseWindowRect,
     placeDevToolsWindowRect,
     placeSeatWindow,
@@ -22,7 +29,8 @@ import {
     sameWindowRect,
     waitForSeatWindowRect,
     windowRefusalRemedy,
-    writeSeatWindowRecord
+    writeSeatWindowRecord,
+    writeSeatWindowTarget
 } from '../../../../../../ai/services/fleet/seatWindowRect.mjs';
 
 const
@@ -413,5 +421,248 @@ test.describe('seatWindowRect — a GUI seat\'s window rectangle across stop and
 
         fs.writeFileSync(path.join(home, 'file-as-dir'), '');
         expect(writeSeatWindowRecord({instanceHome: path.join(home, 'file-as-dir', 'deeper'), agentId: 'seat', harnessType: 'antigravity', rect: RECT})).toMatch(/ENOTDIR|not a directory|EEXIST/i);
+    });
+
+    test('NSScreen bottom-left Y-up to CoreGraphics top-left Y-down conversion works across primary and above/below/left/right secondary displays (#2614)', async () => {
+        // Primary display 2056x1329 (25px menu bar top, 75px dock left)
+        const primaryHeight = 1329;
+        expect(convertNsScreenRectToTopLeft({x: 0, y: 0, width: 2056, height: 1329}, primaryHeight))
+            .toEqual({x: 0, y: 0, width: 2056, height: 1329});
+        expect(convertNsScreenRectToTopLeft({x: 75, y: 0, width: 1981, height: 1304}, primaryHeight))
+            .toEqual({x: 75, y: 25, width: 1981, height: 1304});
+
+        // External display RIGHT of primary (3840x2160, top-aligned at yTop = 0 -> Cocoa y = 1329 - 2160 = -831)
+        expect(convertNsScreenRectToTopLeft({x: 2056, y: -831, width: 3840, height: 2160}, primaryHeight))
+            .toEqual({x: 2056, y: 0, width: 3840, height: 2160});
+        // External RIGHT workArea (25px menu bar -> Cocoa visibleFrame height 2135 at y = -831)
+        expect(convertNsScreenRectToTopLeft({x: 2056, y: -831, width: 3840, height: 2135}, primaryHeight))
+            .toEqual({x: 2056, y: 25, width: 3840, height: 2135});
+
+        // External display ABOVE primary (2560x1440 -> Cocoa y = 1329 -> yTop = 1329 - (1329 + 1440) = -1440)
+        expect(convertNsScreenRectToTopLeft({x: 0, y: 1329, width: 2560, height: 1440}, primaryHeight))
+            .toEqual({x: 0, y: -1440, width: 2560, height: 1440});
+        expect(convertNsScreenRectToTopLeft({x: 0, y: 1329, width: 2560, height: 1415}, primaryHeight))
+            .toEqual({x: 0, y: -1415, width: 2560, height: 1415});
+
+        // External display BELOW primary (1920x1080 -> Cocoa y = -1080 -> yTop = 1329 - (-1080 + 1080) = 1329)
+        expect(convertNsScreenRectToTopLeft({x: 0, y: -1080, width: 1920, height: 1080}, primaryHeight))
+            .toEqual({x: 0, y: 1329, width: 1920, height: 1080});
+
+        // External display LEFT of primary, bottom-aligned (2560x1440 -> Cocoa x = -2560, y = 0 -> yTop = 1329 - 1440 = -111)
+        expect(convertNsScreenRectToTopLeft({x: -2560, y: 0, width: 2560, height: 1440}, primaryHeight))
+            .toEqual({x: -2560, y: -111, width: 2560, height: 1440});
+
+        // JXA argv uses AppKit NSScreen + CGMainDisplayID with zero System Events / TCC calls
+        const args = listHostDisplaysArgs().join('\n');
+        expect(args).toContain('AppKit');
+        expect(args).toContain('NSScreen');
+        expect(args).toContain('CGMainDisplayID');
+        expect(args).not.toContain('System Events');
+
+        const rawCocoaPayload = JSON.stringify({
+            coordinateSpace: 'nsscreen',
+            primaryHeight,
+            displays       : [
+                {
+                    displayId   : 1,
+                    name        : 'Built-in Retina Display',
+                    isPrimary   : true,
+                    frame       : {x: 0, y: 0, width: 2056, height: 1329},
+                    visibleFrame: {x: 75, y: 0, width: 1981, height: 1304}
+                },
+                {
+                    displayId   : 69734406,
+                    name        : 'Studio Display',
+                    isPrimary   : false,
+                    frame       : {x: 2056, y: -831, width: 3840, height: 2160},
+                    visibleFrame: {x: 2056, y: -831, width: 3840, height: 2135}
+                },
+                {
+                    displayId   : 3,
+                    name        : 'Overhead Monitor',
+                    isPrimary   : false,
+                    frame       : {x: 0, y: 1329, width: 2560, height: 1440},
+                    visibleFrame: {x: 0, y: 1329, width: 2560, height: 1415}
+                }
+            ]
+        });
+
+        let jxaCalls = 0;
+        const result = await listHostDisplays({
+            platform: 'darwin',
+            runJxa  : async () => { jxaCalls += 1; return rawCocoaPayload }
+        });
+
+        expect(jxaCalls).toBe(1);
+        expect(result).toEqual({
+            supported: true,
+            displays : [
+                {
+                    displayId: '1',
+                    name     : 'Built-in Retina Display',
+                    isPrimary: true,
+                    bounds   : {x: 0, y: 0, width: 2056, height: 1329},
+                    workArea : {x: 75, y: 25, width: 1981, height: 1304}
+                },
+                {
+                    displayId: '69734406',
+                    name     : 'Studio Display',
+                    isPrimary: false,
+                    bounds   : {x: 2056, y: 0, width: 3840, height: 2160},
+                    workArea : {x: 2056, y: 25, width: 3840, height: 2135}
+                },
+                {
+                    displayId: '3',
+                    name     : 'Overhead Monitor',
+                    isPrimary: false,
+                    bounds   : {x: 0, y: -1440, width: 2560, height: 1440},
+                    workArea : {x: 0, y: -1415, width: 2560, height: 1415}
+                }
+            ]
+        });
+
+        // Non-darwin returns honest unsupported without invoking runJxa
+        let linuxCalled = false;
+        expect(await listHostDisplays({
+            platform: 'linux',
+            runJxa  : async () => { linuxCalled = true; return rawCocoaPayload }
+        })).toEqual({supported: false, reason: 'unsupported-platform', displays: []});
+        expect(linuxCalled).toBe(false);
+
+        // JXA failure or invalid JSON returns honest degraded state and strips private paths
+        const failed = await listHostDisplays({
+            platform: 'darwin',
+            runJxa  : async () => { throw new Error('osascript failed at /Users/secret/private/script.js') }
+        });
+        expect(failed).toMatchObject({supported: true, degraded: true, displays: []});
+        expect(failed.reason).not.toContain('/Users/secret');
+
+        expect(await listHostDisplays({
+            platform: 'darwin',
+            runJxa  : async () => '{corrupt'
+        })).toEqual({supported: true, degraded: true, reason: 'invalid-display-payload', displays: []});
+
+        // matchDisplayForRect chooses largest intersection area (and null when off-screen)
+        expect(matchDisplayForRect({x: 2100, y: 40, width: 900, height: 1000}, result.displays)?.displayId).toBe('69734406');
+        expect(matchDisplayForRect({x: 1900, y: 40, width: 1000, height: 800}, result.displays)?.displayId).toBe('69734406');
+        expect(matchDisplayForRect({x: 100, y: -1200, width: 800, height: 600}, result.displays)?.displayId).toBe('3');
+        expect(matchDisplayForRect({x: 9000, y: 9000, width: 400, height: 400}, result.displays)).toBeNull();
+        expect(parseHostDisplays('[]')).toEqual([])
+    });
+
+    test('v1 window record carries optional target backward-compatibly: Stop capture preserves target, clearing target preserves lastCaptured (#2614)', () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-window-target-'));
+        const file = path.join(home, SEAT_WINDOW_FILE);
+
+        try {
+            // 1. Existing v1 file without target reloads with target: null
+            fs.writeFileSync(file, JSON.stringify({
+                version    : 1,
+                agentId    : 'maryam',
+                harnessType: 'antigravity',
+                rect       : OTHER,
+                capturedAt : '2026-12-26T08:00:00.000Z'
+            }), {mode: 0o600});
+
+            expect(readSeatWindowRecord(home)).toEqual({
+                version    : 1,
+                agentId    : 'maryam',
+                harnessType: 'antigravity',
+                rect       : OTHER,
+                capturedAt : '2026-12-26T08:00:00.000Z',
+                target     : null
+            });
+
+            // 2. Setting target validates inputs, preserves existing rect/capturedAt, writes mode 0600
+            expect(writeSeatWindowTarget({instanceHome: home, agentId: 'maryam', harnessType: 'antigravity', target: {displayId: '2', rect: {x: 0, y: 0, width: 0, height: 500}}}).error)
+                .toMatch(/positive width, height/);
+            expect(writeSeatWindowTarget({instanceHome: home, agentId: 'maryam', harnessType: 'antigravity', target: {displayId: '', rect: RECT}}).error)
+                .toMatch(/displayId/);
+            expect(writeSeatWindowTarget({instanceHome: home, agentId: 'maryam', harnessType: 'antigravity', target: {displayId: '2', rect: RECT, extra: true}}).error)
+                .toMatch(/unsupported/);
+            expect(normalizeDisplayId(69734406)).toEqual({valid: true, displayId: '69734406'});
+            expect(normalizeWindowTarget({displayId: 2, rect: {x: -1920, y: -100, width: 960, height: 540}}, {setAt: '2026-12-26T09:00:00.000Z'})).toEqual({
+                valid : true,
+                reason: null,
+                target: {displayId: '2', rect: {x: -1920, y: -100, width: 960, height: 540}, setAt: '2026-12-26T09:00:00.000Z'}
+            });
+
+            const setRes = writeSeatWindowTarget({
+                instanceHome: home,
+                agentId     : 'maryam',
+                harnessType : 'antigravity',
+                target      : {displayId: '69734406', rect: RECT},
+                setAt       : '2026-12-26T09:00:00.000Z'
+            });
+            expect(setRes).toEqual({
+                error : null,
+                target: {displayId: '69734406', rect: RECT, setAt: '2026-12-26T09:00:00.000Z'}
+            });
+            expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+            expect(readSeatWindowRecord(home)).toEqual({
+                version    : 1,
+                agentId    : 'maryam',
+                harnessType: 'antigravity',
+                rect       : OTHER,
+                capturedAt : '2026-12-26T08:00:00.000Z',
+                target     : {displayId: '69734406', rect: RECT, setAt: '2026-12-26T09:00:00.000Z'}
+            });
+
+            // 3. Stop capture updates rect/capturedAt while keeping target untouched
+            const manualMove = {x: 120, y: 80, width: 1000, height: 700};
+            expect(writeSeatWindowRecord({
+                instanceHome: home,
+                agentId     : 'maryam',
+                harnessType : 'antigravity',
+                rect        : manualMove,
+                capturedAt  : '2026-12-26T09:30:00.000Z'
+            })).toBeNull();
+
+            expect(readSeatWindowRecord(home)).toEqual({
+                version    : 1,
+                agentId    : 'maryam',
+                harnessType: 'antigravity',
+                rect       : manualMove,
+                capturedAt : '2026-12-26T09:30:00.000Z',
+                target     : {displayId: '69734406', rect: RECT, setAt: '2026-12-26T09:00:00.000Z'}
+            });
+
+            // 4. Clearing target removes target without erasing lastCaptured
+            expect(writeSeatWindowTarget({instanceHome: home, agentId: 'maryam', harnessType: 'antigravity', target: null}))
+                .toEqual({error: null, target: null});
+            const clearedDisk = JSON.parse(fs.readFileSync(file, 'utf8'));
+            expect(Object.hasOwn(clearedDisk, 'target')).toBe(false);
+            expect(readSeatWindowRecord(home)).toEqual({
+                version    : 1,
+                agentId    : 'maryam',
+                harnessType: 'antigravity',
+                rect       : manualMove,
+                capturedAt : '2026-12-26T09:30:00.000Z',
+                target     : null
+            });
+
+            // 5. Target-only seat (never stopped yet) creates instanceHome dir and removes file cleanly when cleared
+            const freshHome = path.join(home, 'brand-new-seat', 'harness', 'codex-desktop');
+            expect(writeSeatWindowTarget({
+                instanceHome: freshHome,
+                agentId     : 'brand-new-seat',
+                harnessType : 'codex-desktop',
+                target      : {displayId: '1', rect: RECT},
+                setAt       : '2026-12-26T09:45:00.000Z'
+            })).toEqual({error: null, target: {displayId: '1', rect: RECT, setAt: '2026-12-26T09:45:00.000Z'}});
+            expect(readSeatWindowRecord(freshHome)).toEqual({
+                version    : 1,
+                agentId    : 'brand-new-seat',
+                harnessType: 'codex-desktop',
+                rect       : null,
+                capturedAt : null,
+                target     : {displayId: '1', rect: RECT, setAt: '2026-12-26T09:45:00.000Z'}
+            });
+            expect(writeSeatWindowTarget({instanceHome: freshHome, agentId: 'brand-new-seat', harnessType: 'codex-desktop', target: null}))
+                .toEqual({error: null, target: null});
+            expect(fs.existsSync(path.join(freshHome, SEAT_WINDOW_FILE))).toBe(false)
+        } finally {
+            fs.rmSync(home, {recursive: true, force: true})
+        }
     });
 });

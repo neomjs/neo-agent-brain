@@ -867,6 +867,44 @@ test.describe('Neo.ai.services.fleet.FleetManager — fleetRuntimeStatus (roster
         expect(Object.hasOwn(ada, 'windowPlacement')).toBe(false)
     });
 
+    test('a GUI seat\'s windowTarget rides its runtime row when present (even while stopped) and window-target verbs delegate cleanly (#2614)', async () => {
+        const
+            registryStub = {listAgents: () => [{id: 'maryam'}, {id: 'ada'}]},
+            windowTarget = {displayId: '69734406', rect: {x: 2056, y: 25, width: 960, height: 1067}, setAt: '2026-12-26T09:00:00.000Z'},
+            calls        = [];
+
+        FleetManager.lifecycleService = {
+            getRegistry          : () => registryStub,
+            harnessSettingsFor   : () => null,
+            status               : id => id === 'maryam'
+                ? {id, state: 'stopped', running: false, pid: null, startedAt: null, exitCode: null, windowTarget}
+                : {id, state: 'stopped', running: false, pid: null, startedAt: null, exitCode: null, windowTarget: null},
+            listHostDisplays     : async () => { calls.push(['listHostDisplays']); return {supported: true, displays: []} },
+            getSeatWindowState   : async p => { calls.push(['getSeatWindowState', p]); return {agentId: p.agentId, supported: true, displays: [], target: windowTarget, lastCaptured: null, windowPlacement: null} },
+            setSeatWindowTarget  : async p => { calls.push(['setSeatWindowTarget', p]); return {status: 'accepted', target: windowTarget} },
+            adoptSeatWindowTarget: async p => { calls.push(['adoptSeatWindowTarget', p]); return {status: 'adopted', target: windowTarget} },
+            applySeatWindowTarget: async p => { calls.push(['applySeatWindowTarget', p]); return {state: 'applied', source: 'target', rect: windowTarget.rect, target: windowTarget} }
+        };
+
+        const [maryam, ada] = FleetManager.fleetRuntimeStatus();
+
+        expect(maryam.windowTarget).toEqual(windowTarget);
+        expect(Object.hasOwn(ada, 'windowTarget')).toBe(false);
+
+        expect(await FleetManager.listHostDisplays()).toEqual({supported: true, displays: []});
+        expect(await FleetManager.getSeatWindowState({agentId: 'maryam'})).toMatchObject({agentId: 'maryam', target: windowTarget});
+        expect(await FleetManager.setSeatWindowTarget({agentId: 'maryam', target: {displayId: '69734406', rect: windowTarget.rect}})).toEqual({status: 'accepted', target: windowTarget});
+        expect(await FleetManager.adoptSeatWindowTarget({agentId: 'maryam'})).toEqual({status: 'adopted', target: windowTarget});
+        expect(await FleetManager.applySeatWindowTarget({agentId: 'maryam'})).toMatchObject({state: 'applied', source: 'target'});
+        expect(calls).toEqual([
+            ['listHostDisplays'],
+            ['getSeatWindowState', {agentId: 'maryam'}],
+            ['setSeatWindowTarget', {agentId: 'maryam', target: {displayId: '69734406', rect: windowTarget.rect}}],
+            ['adoptSeatWindowTarget', {agentId: 'maryam'}],
+            ['applySeatWindowTarget', {agentId: 'maryam'}]
+        ])
+    });
+
     test('why a seat exited without a Stop rides its runtime row when present', () => {
         const
             registryStub = {listAgents: () => [{id: 'alice'}, {id: 'bob'}]},

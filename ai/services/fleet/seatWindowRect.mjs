@@ -8,20 +8,32 @@ import {verifyAntigravityProfileListener} from './probeAntigravityRuntime.mjs';
 
 /**
  * @module ai/services/fleet/seatWindowRect
- * @summary A managed GUI seat's window rectangle, kept by the Fleet across stop and start. Two of the
- * three GUI harness families do not persist their own main window where the Fleet's stop lets them
- * (Codex Desktop writes its bounds only at a quit the SIGTERM→SIGKILL stop never completes; Antigravity
- * writes none), so the lifecycle captures the rectangle by pid before it signals a stop and puts it back
- * once the next start has a window. Window bounds are read without macOS TCC via CoreGraphics
- * (`CGWindowListCopyWindowInfo(1 | 16, 0)`, which lists on-screen layer-0 windows only so a minimized or
- * other-Space seat reads as `""` at Stop and preserves its previous recorded frame). For Antigravity seats,
- * after `verifyAntigravityProfileListener` proves the profile-local `DevToolsActivePort` endpoint belongs
- * to the seat's Start process (`{pid, startedAt}`), a fixed integer-only `window.moveTo`/`window.resizeTo`
+ * @summary A managed GUI seat's window rectangle and explicit window target, kept by the Fleet across
+ * stop, start, and live apply. Two of the three GUI harness families do not persist their own main
+ * window where the Fleet's stop lets them (Codex Desktop writes its bounds only at a quit the
+ * SIGTERM→SIGKILL stop never completes; Antigravity writes none), so the lifecycle captures the
+ * rectangle by pid before it signals a stop and puts it back once the next start has a window.
+ *
+ * Host display enumeration (`listHostDisplays`) queries AppKit `NSScreen` and `CGMainDisplayID` via
+ * JXA without touching System Events or Accessibility/Screen Recording TCC, converting AppKit's
+ * bottom-left Y-up screen coordinates into CoreGraphics/CDP top-left Y-down screen coordinates
+ * (`yTop = primaryHeight - (frame.origin.y + frame.size.height)`).
+ *
+ * Window bounds are read without macOS TCC via CoreGraphics (`CGWindowListCopyWindowInfo(1 | 16, 0)`,
+ * which lists on-screen layer-0 windows only so a minimized or other-Space seat reads as `""` at Stop
+ * and preserves its previous recorded frame). For Antigravity seats, after
+ * `verifyAntigravityProfileListener` proves the profile-local `DevToolsActivePort` endpoint belongs to
+ * the seat's Start process (`{pid, startedAt}`), a fixed integer-only `window.moveTo`/`window.resizeTo`
  * expression runs in the seat's own renderer with `windowManagement` granted to that page origin for the
- * browser session, and no vendor state file is written. Non-Antigravity harnesses and failed CDP placements
- * fall back to `System Events`; when macOS TCC or System Events denies fallback access (`-25211`, `-1743`,
- * `-10004`), `readSeatWindowRect`, `placeSeatWindow`, and `waitForSeatWindowRect` return `{refused: true, reason}`
- * immediately without polling. Every host effect is injectable for hermetic unit specs.
+ * browser session, and no vendor state file is written. Non-Antigravity harnesses and failed CDP
+ * placements fall back to `System Events`; when macOS TCC or System Events denies fallback access
+ * (`-25211`, `-1743`, `-10004`), `readSeatWindowRect`, `placeSeatWindow`, and `waitForSeatWindowRect`
+ * return `{refused: true, reason}` immediately without polling.
+ *
+ * `.neo-fleet-window.json` (`version: 1`, mode `0600`, atomic write + fsync) carries optional explicit
+ * `target: {displayId, rect, setAt}` alongside `rect` / `capturedAt`: Stop capture updates `rect` /
+ * `capturedAt` while preserving `target` intact, and setting/clearing `target` preserves `rect` /
+ * `capturedAt`. Every host effect is injectable for hermetic unit specs.
  */
 
 /** @summary The Fleet-owned record beside the seat lease in the harness home. */
@@ -43,8 +55,283 @@ const
     ASSISTIVE_ACCESS_RE    = /not allowed assistive access|\(-25211\)/i,
     AUTOMATION_ACCESS_RE   = /not authorized to send apple events|\(-1743\)/i,
     PRIVILEGE_VIOLATION_RE = /\(-10004\)/,
+    DISPLAY_ID_MAX_LENGTH  = 128,
+    DISPLAY_ID_CONTROL_RE  = /[\u0000-\u001F\u007F]/,
+    TARGET_ALLOWED_KEYS    = new Set(['displayId', 'rect', 'setAt']),
     RECT_KEYS              = ['x', 'y', 'width', 'height'],
     execFileAsync          = promisify(execFile);
+
+/**
+ * @summary Normalizes an optional display identifier into a trimmed non-empty string or `null`,
+ * rejecting malformed identifiers (empty strings, non-positive numbers, control chars, objects).
+ * @param {*} value
+ * @returns {{valid: Boolean, displayId: String|null}}
+ */
+export function normalizeDisplayId(value) {
+    if (value === undefined || value === null) return {valid: true, displayId: null};
+
+    if (typeof value === 'number') {
+        return Number.isInteger(value) && value > 0
+            ? {valid: true, displayId: String(value)}
+            : {valid: false, displayId: null}
+    }
+
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        return trimmed.length > 0 && trimmed.length <= DISPLAY_ID_MAX_LENGTH && !DISPLAY_ID_CONTROL_RE.test(trimmed)
+            ? {valid: true, displayId: trimmed}
+            : {valid: false, displayId: null}
+    }
+
+    return {valid: false, displayId: null}
+}
+
+/**
+ * @summary Converts an AppKit `NSScreen` bottom-left Y-up rectangle into CoreGraphics / CDP top-left
+ * Y-down screen coordinates using the primary display's height:
+ * `yTop = primaryHeight - (cocoaRect.y + cocoaRect.height)`.
+ * Works uniformly for the primary display and for secondary displays placed above, below, left, or
+ * right of the primary display.
+ * @param {Object} cocoaRect `{x, y, width, height}` in `NSScreen` coordinates.
+ * @param {Number} primaryHeight Height of the primary `NSScreen` (`screens[0].frame.size.height`).
+ * @returns {Object|null} Rounded top-left `{x, y, width, height}`, or `null` if invalid.
+ */
+export function convertNsScreenRectToTopLeft(cocoaRect, primaryHeight) {
+    if (!isWindowRect(cocoaRect) || !Number.isFinite(primaryHeight) || primaryHeight <= 0) return null;
+
+    const converted = {
+        x     : Math.round(cocoaRect.x),
+        y     : Math.round(primaryHeight - (cocoaRect.y + cocoaRect.height)),
+        width : Math.round(cocoaRect.width),
+        height: Math.round(cocoaRect.height)
+    };
+
+    return isWindowRect(converted) ? converted : null
+}
+
+/**
+ * @summary The `osascript` JXA argv that enumerates live macOS displays and work areas via AppKit
+ * `NSScreen` and `CoreGraphics` `CGMainDisplayID`, requiring zero Accessibility or Screen Recording TCC.
+ * Emits raw `NSScreen` bottom-left coordinates so {@link parseHostDisplays} performs deterministic
+ * top-left conversion in Node.
+ * @returns {String[]}
+ */
+export function listHostDisplaysArgs() {
+    return [
+        '-l', 'JavaScript',
+        '-e', 'ObjC.import("AppKit"); ObjC.import("CoreGraphics");',
+        '-e', 'const screens = $.NSScreen.screens, count = Number(screens.count), mainId = Number($.CGMainDisplayID());',
+        '-e', 'const displays = []; for (let i = 0; i < count; i++) { const s = screens.objectAtIndex(i), f = s.frame, v = s.visibleFrame, num = s.deviceDescription.objectForKey($("NSScreenNumber")); const id = num ? Number(num.unsignedIntValue) : 0; const name = s.localizedName ? ObjC.unwrap(s.localizedName) : ""; displays.push({displayId: id, name, isPrimary: id === mainId || (i === 0 && !mainId), frame: {x: f.origin.x, y: f.origin.y, width: f.size.width, height: f.size.height}, visibleFrame: {x: v.origin.x, y: v.origin.y, width: v.size.width, height: v.size.height}}); }',
+        '-e', 'const primary = displays.find(d => d.isPrimary) || displays[0];',
+        '-e', 'JSON.stringify({coordinateSpace: "nsscreen", primaryHeight: primary ? primary.frame.height : 0, displays});'
+    ]
+}
+
+/**
+ * @summary Parses and normalizes host display enumeration output (either raw `NSScreen` bottom-left
+ * payload from {@link listHostDisplaysArgs} or already top-left `{bounds, workArea}` entries).
+ * @param {String|Object|Array} output JXA stdout string, `{stdout}`, or pre-parsed payload.
+ * @returns {Object[]|null} Normalized `[{displayId, name, isPrimary, bounds, workArea}]`, or `null` on invalid payload.
+ */
+export function parseHostDisplays(output) {
+    let parsed = output;
+
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.stdout === 'string') {
+        parsed = parsed.stdout
+    }
+
+    if (typeof parsed === 'string') {
+        const trimmed = parsed.trim();
+        if (!trimmed) return null;
+        try { parsed = JSON.parse(trimmed) } catch { return null }
+    }
+
+    const
+        rawList         = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' && Array.isArray(parsed.displays) ? parsed.displays : null),
+        coordinateSpace = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.coordinateSpace : null;
+
+    if (!rawList) return null;
+    if (rawList.length === 0) return [];
+
+    const
+        usesCocoa     = coordinateSpace === 'nsscreen' || rawList.some(item => item && typeof item === 'object' && item.frame && !item.bounds),
+        primaryEntry  = rawList.find(item => item?.isPrimary) || rawList[0],
+        primaryHeight = Number.isFinite(parsed?.primaryHeight) && parsed.primaryHeight > 0
+            ? parsed.primaryHeight
+            : (primaryEntry?.frame?.height ?? 0);
+
+    if (usesCocoa && (!Number.isFinite(primaryHeight) || primaryHeight <= 0)) return null;
+
+    const normalized = [];
+
+    for (let index = 0; index < rawList.length; index++) {
+        const entry = rawList[index];
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+
+        const idCheck = normalizeDisplayId(entry.displayId);
+        if (!idCheck.valid || !idCheck.displayId) return null;
+
+        const
+            bounds   = usesCocoa ? convertNsScreenRectToTopLeft(entry.frame, primaryHeight) : (isWindowRect(entry.bounds) ? roundRect(entry.bounds) : null),
+            rawWork  = usesCocoa ? (entry.visibleFrame ?? entry.frame) : (entry.workArea ?? entry.bounds),
+            workArea = usesCocoa ? convertNsScreenRectToTopLeft(rawWork, primaryHeight) : (isWindowRect(rawWork) ? roundRect(rawWork) : null);
+
+        if (!bounds || !workArea) return null;
+
+        const rawName = typeof entry.name === 'string' ? entry.name.trim() : '';
+
+        normalized.push({
+            displayId: idCheck.displayId,
+            name     : rawName || `Display ${idCheck.displayId}`,
+            isPrimary: Boolean(entry.isPrimary),
+            bounds,
+            workArea
+        })
+    }
+
+    return normalized
+}
+
+/**
+ * @summary Enumerates live host displays and usable work areas in top-left CoreGraphics coordinates.
+ * Uses AppKit `NSScreen` + `CGMainDisplayID` via JXA on macOS (zero TCC), answers honest
+ * `{supported: false, reason: 'unsupported-platform', displays: []}` on non-darwin, and honest
+ * `{supported: true, degraded: true, reason, displays: []}` if JXA execution or parsing fails.
+ * @param {Object} [options]
+ * @param {String} [options.platform=process.platform]
+ * @param {Function} [options.runJxa] Optional injectable `(args, {timeoutMs}) => Promise<String|Object>` runner.
+ * @param {Function} [options.execFileFn] Optional injectable `(file, args, options) => Promise<{stdout}>`.
+ * @param {Number} [options.timeoutMs=3000]
+ * @returns {Promise<{supported: Boolean, degraded?: Boolean, reason?: String, displays: Object[]}>}
+ */
+export async function listHostDisplays({
+    platform   = process.platform,
+    runJxa     = null,
+    execFileFn = execFileAsync,
+    timeoutMs  = 3000
+} = {}) {
+    if (platform !== 'darwin') {
+        return {supported: false, reason: 'unsupported-platform', displays: []}
+    }
+
+    try {
+        const
+            args     = listHostDisplaysArgs(),
+            raw      = typeof runJxa === 'function'
+                ? await runJxa(args, {timeoutMs})
+                : (await execFileFn('osascript', args, {timeout: timeoutMs}))?.stdout,
+            displays = parseHostDisplays(raw);
+
+        if (!displays) {
+            return {supported: true, degraded: true, reason: 'invalid-display-payload', displays: []}
+        }
+
+        return {supported: true, displays}
+    } catch (error) {
+        const
+            refusal = assistiveAccessRefusal(error),
+            reason  = refusal?.reason ?? sanitizeHostError(error) ?? 'display-enumeration-failed';
+
+        return {supported: true, degraded: true, reason, displays: []}
+    }
+}
+
+/**
+ * @summary Picks the host display whose `bounds` has the largest positive intersection area with
+ * `rect` (breaking exact ties by center-point containment, then `isPrimary`). Returns `null` when
+ * `rect` does not intersect any display.
+ * @param {Object} rect `{x, y, width, height}` in top-left screen coordinates.
+ * @param {Object[]} displays Normalized host displays from {@link listHostDisplays}.
+ * @returns {Object|null} The matched display object, or `null`.
+ */
+export function matchDisplayForRect(rect, displays) {
+    if (!isWindowRect(rect) || !Array.isArray(displays) || displays.length === 0) return null;
+
+    const
+        cx = rect.x + rect.width  / 2,
+        cy = rect.y + rect.height / 2;
+
+    let best       = null,
+        bestArea   = 0,
+        bestCenter = false;
+
+    for (const display of displays) {
+        const b = display?.bounds;
+        if (!isWindowRect(b)) continue;
+
+        const
+            overlapX = Math.max(0, Math.min(rect.x + rect.width,  b.x + b.width)  - Math.max(rect.x, b.x)),
+            overlapY = Math.max(0, Math.min(rect.y + rect.height, b.y + b.height) - Math.max(rect.y, b.y)),
+            area     = overlapX * overlapY;
+
+        if (area <= 0) continue;
+
+        const containsCenter = cx >= b.x && cx <= b.x + b.width && cy >= b.y && cy <= b.y + b.height;
+
+        if (area > bestArea ||
+            (area === bestArea && containsCenter && !bestCenter) ||
+            (area === bestArea && containsCenter === bestCenter && display.isPrimary && !best?.isPrimary)) {
+            best       = display;
+            bestArea   = area;
+            bestCenter = containsCenter
+        }
+    }
+
+    return best
+}
+
+/**
+ * @summary Validates and normalizes an explicit window target input (`{displayId?, rect, setAt?}`).
+ * @param {*} input
+ * @param {Object} [options]
+ * @param {String} [options.setAt] ISO timestamp applied when absent or when `preserveSetAt` is false.
+ * @param {Boolean} [options.preserveSetAt=false] Whether to keep a valid `input.setAt` verbatim.
+ * @returns {{valid: Boolean, target: Object|null, reason: String|null}}
+ */
+export function normalizeWindowTarget(input, {setAt = new Date().toISOString(), preserveSetAt = false} = {}) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        return {valid: false, target: null, reason: 'window target must be an object or null'}
+    }
+
+    for (const key of Object.keys(input)) {
+        if (!TARGET_ALLOWED_KEYS.has(key)) {
+            return {valid: false, target: null, reason: `unsupported window target field '${key}'`}
+        }
+    }
+
+    if (!input.rect || typeof input.rect !== 'object' || Array.isArray(input.rect)) {
+        return {valid: false, target: null, reason: 'window target rect must be an object with finite x, y, width, height'}
+    }
+
+    const rectKeys = Object.keys(input.rect);
+    if (rectKeys.some(key => !RECT_KEYS.includes(key)) || !isWindowRect(input.rect)) {
+        return {valid: false, target: null, reason: 'window target rect must have finite x, y and positive width, height'}
+    }
+
+    const rounded = roundRect(input.rect);
+    if (!isWindowRect(rounded)) {
+        return {valid: false, target: null, reason: 'window target rect must round to positive integer width and height'}
+    }
+
+    const idCheck = normalizeDisplayId(input.displayId);
+    if (!idCheck.valid) {
+        return {valid: false, target: null, reason: 'window target displayId must be a non-empty string, positive integer, or null'}
+    }
+
+    const resolvedSetAt = preserveSetAt && typeof input.setAt === 'string' && !Number.isNaN(Date.parse(input.setAt))
+        ? input.setAt
+        : setAt;
+
+    return {
+        valid : true,
+        reason: null,
+        target: {
+            displayId: idCheck.displayId,
+            rect     : rounded,
+            setAt    : resolvedSetAt
+        }
+    }
+}
 
 /**
  * @summary Whether a value is a usable window rectangle: four finite numbers and a positive size.
@@ -380,22 +667,41 @@ export function seatWindowRecordPath(instanceHome) {
 }
 
 /**
- * @summary Reads the seat's window record. `null` when it is absent or not a valid record; never throws.
+ * @summary Reads the seat's window record. `null` when it is absent or carries neither a valid
+ * captured `rect` nor a valid explicit `target`; never throws. Backward-compatible with existing
+ * `v1` files without `target` (`target: null`).
  * @param {String} instanceHome
- * @returns {Object|null} `{version, agentId, harnessType, rect, capturedAt}`.
+ * @returns {Object|null} `{version, agentId, harnessType, rect, capturedAt, target}`.
  */
 export function readSeatWindowRecord(instanceHome) {
     try {
         const parsed = JSON.parse(fs.readFileSync(seatWindowRecordPath(instanceHome), 'utf8'));
 
-        return parsed?.version === SEAT_WINDOW_RECORD_VERSION && isWindowRect(parsed.rect) ? parsed : null
+        if (parsed?.version !== SEAT_WINDOW_RECORD_VERSION) return null;
+
+        const
+            hasRect      = isWindowRect(parsed.rect) && isWindowRect(roundRect(parsed.rect)),
+            targetCheck  = parsed.target != null ? normalizeWindowTarget(parsed.target, {setAt: null, preserveSetAt: true}) : null,
+            target       = targetCheck?.valid ? targetCheck.target : null;
+
+        if (!hasRect && !target) return null;
+
+        return {
+            version    : SEAT_WINDOW_RECORD_VERSION,
+            agentId    : typeof parsed.agentId === 'string' ? parsed.agentId : null,
+            harnessType: typeof parsed.harnessType === 'string' ? parsed.harnessType : null,
+            rect       : hasRect ? roundRect(parsed.rect) : null,
+            capturedAt : hasRect && typeof parsed.capturedAt === 'string' ? parsed.capturedAt : null,
+            target
+        }
     } catch {
         return null
     }
 }
 
 /**
- * @summary Writes the seat's window record atomically (mode 0600, fsynced), replacing any previous one.
+ * @summary Writes the seat's captured window rectangle atomically (mode 0600, fsynced), updating
+ * `rect` / `capturedAt` while preserving any explicit `target` already persisted on disk.
  * @param {Object} options
  * @param {String} options.instanceHome
  * @param {String} options.agentId
@@ -408,18 +714,95 @@ export function writeSeatWindowRecord({instanceHome, agentId, harnessType, rect,
     if (!isWindowRect(rect)) return 'the rectangle is not usable';
 
     try {
-        writeFileAtomicSync(seatWindowRecordPath(instanceHome), JSON.stringify({
+        const existing = readSeatWindowRecord(instanceHome);
+        const payload  = {
             version: SEAT_WINDOW_RECORD_VERSION,
             agentId,
             harnessType,
             rect   : roundRect(rect),
-            capturedAt
-        }, null, 4), {mode: 0o600, fsync: true});
+            capturedAt,
+            ...(existing?.target ? {target: existing.target} : {})
+        };
+
+        writeFileAtomicSync(seatWindowRecordPath(instanceHome), JSON.stringify(payload, null, 4), {mode: 0o600, fsync: true});
 
         return null
     } catch (error) {
         return error?.message ?? String(error)
     }
+}
+
+/**
+ * @summary Persists or clears the seat's explicit window target atomically (mode 0600, fsynced)
+ * in `.neo-fleet-window.json` while preserving any previously captured `rect` / `capturedAt`.
+ * Passing `target: null` clears `target` cleanly without erasing `rect` / `capturedAt` (removing
+ * the file only when neither `target` nor `rect` remains).
+ * @param {Object} options
+ * @param {String} options.instanceHome
+ * @param {String} options.agentId
+ * @param {String} options.harnessType
+ * @param {Object|null} options.target `{displayId?, rect}` or `null` to clear.
+ * @param {String} [options.setAt] ISO time; defaults to now.
+ * @returns {{error: String|null, target: Object|null}}
+ */
+export function writeSeatWindowTarget({instanceHome, agentId, harnessType, target, setAt = new Date().toISOString()}) {
+    const filePath = seatWindowRecordPath(instanceHome),
+          existing = readSeatWindowRecord(instanceHome);
+
+    if (target === null) {
+        try {
+            if (existing?.rect) {
+                writeFileAtomicSync(filePath, JSON.stringify({
+                    version    : SEAT_WINDOW_RECORD_VERSION,
+                    agentId    : agentId ?? existing.agentId ?? null,
+                    harnessType: harnessType ?? existing.harnessType ?? null,
+                    rect       : existing.rect,
+                    capturedAt : existing.capturedAt ?? null
+                }, null, 4), {mode: 0o600, fsync: true})
+            } else {
+                fs.rmSync(filePath, {force: true})
+            }
+
+            return {error: null, target: null}
+        } catch (error) {
+            return {error: error?.message ?? String(error), target: null}
+        }
+    }
+
+    const check = normalizeWindowTarget(target, {setAt, preserveSetAt: false});
+
+    if (!check.valid) {
+        return {error: check.reason, target: null}
+    }
+
+    try {
+        fs.mkdirSync(instanceHome, {recursive: true, mode: 0o700});
+
+        const payload = {
+            version    : SEAT_WINDOW_RECORD_VERSION,
+            agentId    : agentId ?? existing?.agentId ?? null,
+            harnessType: harnessType ?? existing?.harnessType ?? null,
+            ...(existing?.rect ? {rect: existing.rect, capturedAt: existing.capturedAt ?? null} : {}),
+            target     : check.target
+        };
+
+        writeFileAtomicSync(filePath, JSON.stringify(payload, null, 4), {mode: 0o600, fsync: true});
+
+        return {error: null, target: check.target}
+    } catch (error) {
+        return {error: error?.message ?? String(error), target: null}
+    }
+}
+
+/**
+ * @param {Error} error
+ * @returns {String|null} Bounded single-line reason stripped of absolute filesystem paths.
+ * @private
+ */
+function sanitizeHostError(error) {
+    const raw = String(error?.code || error?.message || '').trim().replace(/\s+/g, ' ');
+    if (!raw) return null;
+    return raw.replace(/(?:\/[\w.@+-]+){2,}/g, '[path]').slice(0, 200)
 }
 
 /**

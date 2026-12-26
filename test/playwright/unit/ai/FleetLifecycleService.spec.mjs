@@ -226,6 +226,7 @@ function testSeams({spawnStub, registry} = {}) {
         // Window seams: no spec queries or moves a host window unless it opts in.
         windowRectReadFn      : async () => null,
         windowRectPlaceFn     : async () => null,
+        hostDisplaysReadFn    : async () => ({supported: true, displays: []}),
         windowPlatform        : process.platform,
         windowRestoreTimeoutMs: 20000,
         windowRestorePollMs   : 500,
@@ -4819,6 +4820,317 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
                     "[FleetLifecycleService] seat 'seat' window restore refused: osascript privilege violation querying System Events (-10004)."
                 );
                 await FleetLifecycleService.stop('seat');
+            } finally {
+                console.warn = origWarn
+            }
+        });
+
+        test('two-row 8-seat external-display layout preserves strict wrong-seat PID and file isolation (#2614)', async () => {
+            const
+                externalDisplay = {
+                    displayId: '69734406',
+                    name     : 'Studio Display',
+                    isPrimary: false,
+                    bounds   : {x: 2056, y: 0, width: 3840, height: 2160},
+                    workArea : {x: 2056, y: 25, width: 3840, height: 2135}
+                },
+                primaryDisplay  = {
+                    displayId: '1',
+                    name     : 'Built-in Retina Display',
+                    isPrimary: true,
+                    bounds   : {x: 0, y: 0, width: 2056, height: 1329},
+                    workArea : {x: 75, y: 25, width: 1981, height: 1304}
+                },
+                root            = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-seat-grid-')),
+                seatIds         = Array.from({length: 8}, (_, index) => `seat-${index}`),
+                agents          = Object.fromEntries(seatIds.map(id => [id, curatedAgent(id, 'antigravity')])),
+                creds           = Object.fromEntries(seatIds.map(id => [id, FIXTURE_PAT])),
+                spawn           = install({agents, creds}),
+                cellWidth       = Math.floor(externalDisplay.workArea.width / 4),
+                cellHeight      = Math.floor(externalDisplay.workArea.height / 2),
+                targetsBySeat   = new Map(),
+                boundsByPid     = new Map(),
+                placeLog        = [],
+                readLog         = [];
+
+            FleetLifecycleService.instanceRoot           = root;
+            FleetLifecycleService.harnessBinaryPaths     = {antigravity: process.execPath};
+            FleetLifecycleService.registry.listAgents    = () => seatIds.map(id => ({id}));
+            FleetLifecycleService.windowPlatform         = 'darwin';
+            FleetLifecycleService.windowRestorePollMs    = 1;
+            FleetLifecycleService.windowRestoreTimeoutMs = 200;
+            FleetLifecycleService.hostDisplaysReadFn     = async () => ({supported: true, displays: [primaryDisplay, externalDisplay]});
+            FleetLifecycleService.windowRectReadFn       = async pid => { readLog.push(pid); return boundsByPid.get(pid) ?? {...OTHER} };
+            FleetLifecycleService.windowRectPlaceFn      = async (pid, rect) => {
+                placeLog.push([pid, {...rect}]);
+                boundsByPid.set(pid, {...rect});
+                return {...rect}
+            };
+
+            // Assign 2 rows x 4 cols on the external display while all 8 seats are stopped
+            for (let index = 0; index < seatIds.length; index++) {
+                const
+                    agentId = seatIds[index],
+                    row     = Math.floor(index / 4),
+                    col     = index % 4,
+                    rect    = {
+                        x     : externalDisplay.workArea.x + col * cellWidth,
+                        y     : externalDisplay.workArea.y + row * cellHeight,
+                        width : cellWidth,
+                        height: cellHeight
+                    };
+
+                targetsBySeat.set(agentId, rect);
+                const saved = await FleetLifecycleService.setSeatWindowTarget({agentId, target: {displayId: externalDisplay.displayId, rect}});
+                expect(saved).toMatchObject({
+                    status   : 'accepted',
+                    agentId,
+                    supported: true,
+                    target   : {displayId: externalDisplay.displayId, rect}
+                });
+                expect(FleetLifecycleService.status(agentId).windowTarget).toMatchObject({displayId: externalDisplay.displayId, rect})
+            }
+
+            // Start all 8 seats and verify every PID receives strictly its own cell
+            const pidBySeat = new Map();
+            for (const agentId of seatIds) {
+                const status = FleetLifecycleService.start(agentId);
+                pidBySeat.set(agentId, status.pid);
+                const placement = await FleetLifecycleService.processes.get(agentId).windowRestore;
+                expect(placement).toMatchObject({
+                    state    : 'applied',
+                    source   : 'target',
+                    displayId: externalDisplay.displayId,
+                    rect     : targetsBySeat.get(agentId)
+                })
+            }
+
+            // Wrong-seat isolation on Apply: drag seat-0 away, apply seat-0 -> ONLY seat-0's PID is touched
+            placeLog.length = 0;
+            readLog.length  = 0;
+            const seat0Pid  = pidBySeat.get('seat-0');
+            boundsByPid.set(seat0Pid, {x: 100, y: 100, width: 800, height: 600});
+
+            const applied = await FleetLifecycleService.applySeatWindowTarget({agentId: 'seat-0'});
+            expect(applied).toMatchObject({
+                state    : 'applied',
+                source   : 'target',
+                displayId: externalDisplay.displayId,
+                rect     : targetsBySeat.get('seat-0')
+            });
+            expect(placeLog).toEqual([[seat0Pid, targetsBySeat.get('seat-0')]]);
+            expect(JSON.stringify(applied)).not.toContain(String(seat0Pid));
+            expect(JSON.stringify(applied)).not.toContain(FleetLifecycleService.instanceRoot);
+
+            // Wrong-seat isolation on Adopt: move seat-3 to primary display and adopt -> ONLY seat-3 updates
+            readLog.length = 0;
+            const seat3Pid     = pidBySeat.get('seat-3'),
+                  adoptedRect  = {x: 100, y: 40, width: 900, height: 800};
+            boundsByPid.set(seat3Pid, adoptedRect);
+
+            const adopted = await FleetLifecycleService.adoptSeatWindowTarget({agentId: 'seat-3'});
+            expect(adopted).toMatchObject({
+                status: 'adopted',
+                agentId: 'seat-3',
+                target: {displayId: '1', rect: adoptedRect}
+            });
+            expect(readLog).toEqual([seat3Pid]);
+
+            // Sibling seats keep their original external-display targets untouched
+            for (const siblingId of seatIds.filter(id => id !== 'seat-3')) {
+                const siblingState = await FleetLifecycleService.getSeatWindowState({agentId: siblingId});
+                expect(siblingState.target).toMatchObject({displayId: externalDisplay.displayId, rect: targetsBySeat.get(siblingId)})
+            }
+
+            for (const agentId of seatIds) {
+                await FleetLifecycleService.stop(agentId)
+            }
+            expect(spawn.calls).toHaveLength(8)
+        });
+
+        test('Stop/Start preserves explicit target across manual moves and falls back to lastCaptured once target is cleared (#2614)', async () => {
+            const
+                {home}         = installSeat('antigravity'),
+                display        = {displayId: '2', name: 'External', isPrimary: false, bounds: {x: 2056, y: 0, width: 2560, height: 1440}, workArea: {x: 2056, y: 25, width: 2560, height: 1415}},
+                targetRect     = {x: 2056, y: 25, width: 1280, height: 700},
+                manualMoveRect = {x: 300, y: 120, width: 1100, height: 760};
+
+            FleetLifecycleService.windowPlatform         = 'darwin';
+            FleetLifecycleService.windowRestorePollMs    = 1;
+            FleetLifecycleService.windowRestoreTimeoutMs = 200;
+            FleetLifecycleService.hostDisplaysReadFn     = async () => ({supported: true, displays: [display]});
+
+            await FleetLifecycleService.setSeatWindowTarget({agentId: 'seat', target: {displayId: '2', rect: targetRect}});
+
+            // 1. Start restores explicit target
+            let currentRect = {...OTHER};
+            FleetLifecycleService.windowRectReadFn  = async () => ({...currentRect});
+            FleetLifecycleService.windowRectPlaceFn = async (_pid, rect) => { currentRect = {...rect}; return {...rect} };
+
+            FleetLifecycleService.start('seat');
+            expect(await FleetLifecycleService.processes.get('seat').windowRestore).toMatchObject({
+                state    : 'applied',
+                source   : 'target',
+                displayId: '2',
+                rect     : targetRect
+            });
+
+            // 2. Operator manually drags window -> Stop updates lastCaptured WITHOUT overwriting target
+            currentRect = {...manualMoveRect};
+            await FleetLifecycleService.stop('seat');
+
+            const afterStop = await FleetLifecycleService.getSeatWindowState({agentId: 'seat'});
+            expect(afterStop.target).toMatchObject({displayId: '2', rect: targetRect});
+            expect(afterStop.lastCaptured).toMatchObject({rect: manualMoveRect});
+            expect(Date.parse(afterStop.lastCaptured.capturedAt)).not.toBeNaN();
+
+            // 3. Next Start still restores explicit target (NOT manualMoveRect)
+            currentRect = {...OTHER};
+            FleetLifecycleService.start('seat');
+            expect(await FleetLifecycleService.processes.get('seat').windowRestore).toMatchObject({
+                state    : 'applied',
+                source   : 'target',
+                displayId: '2',
+                rect     : targetRect
+            });
+            await FleetLifecycleService.stop('seat');
+
+            // 4. Re-capture manualMoveRect then clear target -> Start falls back to lastCaptured (manualMoveRect)
+            FleetLifecycleService.start('seat');
+            await FleetLifecycleService.processes.get('seat').windowRestore;
+            currentRect = {...manualMoveRect};
+            await FleetLifecycleService.stop('seat');
+
+            const cleared = await FleetLifecycleService.setSeatWindowTarget({agentId: 'seat', target: null});
+            expect(cleared).toMatchObject({status: 'accepted', target: null, lastCaptured: {rect: manualMoveRect}});
+
+            currentRect = {...OTHER};
+            FleetLifecycleService.start('seat');
+            expect(await FleetLifecycleService.processes.get('seat').windowRestore).toMatchObject({
+                state    : 'restored',
+                source   : 'last-captured',
+                requested: manualMoveRect,
+                observed : manualMoveRect,
+                rect     : manualMoveRect
+            });
+            await FleetLifecycleService.stop('seat');
+            expect(fs.existsSync(path.join(home, WINDOW_FILE))).toBe(true)
+        });
+
+        test('missing display, non-darwin/degraded displays, adopt failures, and TCC denial refuse honestly while retaining target (#2614)', async () => {
+            const
+                {home}         = installSeat('antigravity'),
+                primaryDisplay = {displayId: '1', name: 'Built-in', isPrimary: true, bounds: {x: 0, y: 0, width: 2056, height: 1329}, workArea: {x: 75, y: 25, width: 1981, height: 1304}},
+                targetRect     = {x: 2056, y: 25, width: 960, height: 1050},
+                file           = path.join(home, WINDOW_FILE);
+
+            FleetLifecycleService.windowPlatform         = 'darwin';
+            FleetLifecycleService.windowRestorePollMs    = 1;
+            FleetLifecycleService.windowRestoreTimeoutMs = 200;
+            FleetLifecycleService.hostDisplaysReadFn     = async () => ({supported: true, displays: [primaryDisplay]});
+
+            await FleetLifecycleService.setSeatWindowTarget({agentId: 'seat', target: {displayId: '69734406', rect: targetRect}});
+            const targetDiskBefore = fs.readFileSync(file, 'utf8');
+
+            // 1. Disconnected target display on Start: refused display-missing, zero place calls, target retained
+            const placeLog = [];
+            FleetLifecycleService.windowRectReadFn  = async () => ({...OTHER});
+            FleetLifecycleService.windowRectPlaceFn = async (pid, rect) => { placeLog.push([pid, rect]); return {...rect} };
+
+            FleetLifecycleService.start('seat');
+            const startMissing = await FleetLifecycleService.processes.get('seat').windowRestore;
+            expect(startMissing).toMatchObject({
+                state    : 'refused',
+                source   : 'target',
+                reason   : 'display-missing',
+                displayId: '69734406',
+                rect     : null
+            });
+            expect(placeLog).toEqual([]);
+            expect(fs.readFileSync(file, 'utf8')).toBe(targetDiskBefore);
+
+            // 2. Disconnected target display on explicit Apply: refused display-missing, zero place calls, target retained
+            const applyMissing = await FleetLifecycleService.applySeatWindowTarget({agentId: 'seat'});
+            expect(applyMissing).toMatchObject({
+                state    : 'refused',
+                source   : 'target',
+                reason   : 'display-missing',
+                displayId: '69734406',
+                target   : {displayId: '69734406', rect: targetRect},
+                rect     : null
+            });
+            expect(placeLog).toEqual([]);
+            expect(fs.readFileSync(file, 'utf8')).toBe(targetDiskBefore);
+
+            // 3. Degraded display enumeration on Apply returns honest unavailable while retaining target
+            FleetLifecycleService.hostDisplaysReadFn = async () => ({supported: true, degraded: true, reason: 'jxa-failed', displays: []});
+            expect(await FleetLifecycleService.applySeatWindowTarget({agentId: 'seat'})).toMatchObject({
+                state    : 'unavailable',
+                source   : 'target',
+                reason   : 'jxa-failed',
+                displayId: '69734406',
+                target   : {displayId: '69734406', rect: targetRect}
+            });
+            expect(placeLog).toEqual([]);
+
+            // 4. TCC denial during Apply returns honest refused (zero silent success) and retains target
+            FleetLifecycleService.hostDisplaysReadFn = async () => ({
+                supported: true,
+                displays : [primaryDisplay, {displayId: '69734406', name: 'Studio Display', isPrimary: false, bounds: {x: 2056, y: 0, width: 3840, height: 2160}, workArea: {x: 2056, y: 25, width: 3840, height: 2135}}]
+            });
+            FleetLifecycleService.windowRectPlaceFn = async () => ({refused: true, reason: 'osascript is not allowed assistive access (-25211)'});
+            const origWarn = console.warn;
+            console.warn   = () => {};
+            try {
+                const tccApply = await FleetLifecycleService.applySeatWindowTarget({agentId: 'seat'});
+                expect(tccApply).toMatchObject({
+                    state    : 'refused',
+                    source   : 'target',
+                    reason   : 'osascript is not allowed assistive access (-25211)',
+                    displayId: '69734406',
+                    target   : {displayId: '69734406', rect: targetRect},
+                    rect     : null
+                });
+
+                // 5. Adopt failures (unreadable window, TCC denial, stopped seat) never clobber prior target
+                FleetLifecycleService.windowRectReadFn = async () => null;
+                expect(await FleetLifecycleService.adoptSeatWindowTarget({agentId: 'seat'})).toMatchObject({
+                    status: 'refused',
+                    reason: 'window-not-found',
+                    target: {displayId: '69734406', rect: targetRect}
+                });
+
+                FleetLifecycleService.windowRectReadFn = async () => ({refused: true, reason: 'osascript is not allowed assistive access (-25211)'});
+                expect(await FleetLifecycleService.adoptSeatWindowTarget({agentId: 'seat'})).toMatchObject({
+                    status: 'refused',
+                    reason: 'osascript is not allowed assistive access (-25211)',
+                    target: {displayId: '69734406', rect: targetRect}
+                });
+
+                await FleetLifecycleService.stop('seat');
+                expect(await FleetLifecycleService.adoptSeatWindowTarget({agentId: 'seat'})).toMatchObject({
+                    status: 'refused',
+                    reason: 'seat-not-running',
+                    target: {displayId: '69734406', rect: targetRect}
+                });
+                expect(await FleetLifecycleService.applySeatWindowTarget({agentId: 'seat'})).toMatchObject({
+                    state : 'refused',
+                    reason: 'seat-not-running',
+                    target: {displayId: '69734406', rect: targetRect}
+                });
+                expect(fs.readFileSync(file, 'utf8')).toBe(targetDiskBefore);
+
+                // 6. Non-darwin returns honest unavailable while retaining target
+                FleetLifecycleService.windowPlatform    = 'linux';
+                FleetLifecycleService.windowRectReadFn  = null;
+                FleetLifecycleService.windowRectPlaceFn = null;
+                expect(await FleetLifecycleService.applySeatWindowTarget({agentId: 'seat'})).toMatchObject({
+                    state    : 'unavailable',
+                    reason   : 'unsupported-platform',
+                    displayId: '69734406',
+                    target   : {displayId: '69734406', rect: targetRect}
+                });
+                expect(fs.readFileSync(file, 'utf8')).toBe(targetDiskBefore)
             } finally {
                 console.warn = origWarn
             }

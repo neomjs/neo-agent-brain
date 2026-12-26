@@ -6,8 +6,9 @@ import {armFleetSeatWake}        from './armFleetSeatWake.mjs';
 import {ensureAgentRepos}        from './ensureAgentRepo.mjs';
 import {deriveAgentInstanceHome} from './deriveAgentInstanceHome.mjs';
 import {isOnInstance}            from './provisionAgentRepo.mjs';
-import {REPO_FORGES, assertNoCheckoutCollision, assertRepoSlug, deriveAgentRepoPath,
+import {assertNoCheckoutCollision, assertRepoSlug, deriveAgentRepoPath,
         deriveManagedCheckout}                                                       from './deriveAgentRepoPath.mjs';
+import {assertOnSeatForge, repoCoordinates, seatRepoEntry}                           from './seatRepoCoordinates.mjs';
 import {DEPENDENCY_RECEIPT, readDependencyReceipt} from './installAgentRepoDependencies.mjs';
 import {inspectAgentRepo}                          from './inspectAgentRepo.mjs';
 import {inspectRepoRemoval, removeAgentRepo}       from './removeAgentRepo.mjs';
@@ -141,106 +142,6 @@ function buildCredentialReplacementReceipt({
         carrier           : 'deferred-until-start',
         session,
         nextStep          : incomplete ? 'replace-seat-credential' : (forge === 'replaced' ? 'start-agent' : 'fix-and-retry')
-    }
-}
-
-/**
- * @summary The one rule for a repository a seat clones: a slug that passes the checkout path's own rule
- * ({@link assertRepoSlug}), and a remote naming that repo — https, ssh or the SCP-like
- * `git@host:owner/repo`, with no embedded credentials and never a local source. A GitHub slug is exactly
- * `<owner>/<repo>` and, without a clone URL, is the GitHub URL of the slug. A GitLab slug may name nested
- * groups and must name its clone URL, because without a seat its host cannot be derived (a seat-aware verb
- * derives it first, {@link seatRepoEntry}); the entry records `forge: 'gitlab'`, while GitHub stays
- * unrecorded. A refusal names the rule, never the refused value: a
- * caller's string may be a URL with a credential in it, and an error message travels to logs and panes.
- * @param {Object} coordinates
- * @param {String} [coordinates.repoSlug] `owner/repo`, or `group/…/project` on GitLab.
- * @param {String} [coordinates.cloneUrl] A remote naming that repo.
- * @param {String} [coordinates.forge='github'] One of {@link REPO_FORGES}.
- * @param {String} caller For the error message.
- * @returns {{repoSlug: String, cloneUrl: String, forge?: String}}
- * @throws {Error} On an unknown forge, a malformed slug, a GitLab entry without a clone URL, a clone URL
- * that is not a plain string (a query, fragment or whitespace included), or one that is not a remote naming
- * the slug's repo.
- * @private
- */
-function repoCoordinates({repoSlug, cloneUrl, forge = 'github'}, caller) {
-    if (!REPO_FORGES.includes(forge)) {
-        throw new Error(`${caller}: forge must be one of ${REPO_FORGES.join(', ')}.`)
-    }
-
-    let segments;
-
-    try {
-        segments = assertRepoSlug(repoSlug, caller)
-    } catch {
-        throw new Error(`${caller}: repoSlug must be '<owner>/<repo>' in lowercase seat segments (a GitLab slug may name nested groups), never a reserved owner.`)
-    }
-
-    if (forge === 'github' && segments.length !== 2) {
-        throw new Error(`${caller}: repoSlug must be exactly '<owner>/<repo>' on GitHub.`)
-    }
-
-    if (forge !== 'github' && cloneUrl == null) {
-        throw new Error(`${caller}: a ${forge} repository needs its clone URL, because its host cannot be derived.`)
-    }
-
-    // The matcher below reads text, not a parsed URL: a query or fragment before the path would let a remote
-    // that names another path pass it, and a non-string would be coerced into one.
-    if (cloneUrl != null && (typeof cloneUrl !== 'string' || /[?#\s]/.test(cloneUrl))) {
-        throw new Error(`${caller}: the clone URL must be a plain remote string, with no query, fragment or whitespace.`)
-    }
-
-    const
-        escaped = repoSlug.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&'),
-        remote  = new RegExp(`^(?:https://[^/@\\s]+/|ssh://(?:[\\w.-]+@)?[^/@\\s:]+(?::\\d+)?/|[\\w.-]+@[\\w.-]+:)${escaped}(?:\\.git)?$`, 'i'),
-        repo    = {repoSlug, cloneUrl: cloneUrl ?? `https://github.com/${repoSlug}.git`, ...(forge === 'github' ? {} : {forge})};
-
-    if (!remote.test(repo.cloneUrl)) {
-        throw new Error(`${caller}: the clone URL must be an https, ssh or SCP-like remote naming ${repoSlug}, with no credentials and no local source.`)
-    }
-
-    return repo
-}
-
-/**
- * @summary A seat-aware verb's entry before {@link repoCoordinates}: one that names no clone URL takes the
- * seat's forge, and on a GitLab seat its clone URL is the slug on the seat's own instance (`forgeHost`).
- * An entry naming its clone URL, and every entry of a GitHub seat, passes unchanged.
- * @param {Object}      entry `{repoSlug, cloneUrl?, forge?}`.
- * @param {Object|null} seat  The seat's public definition.
- * @returns {Object} the entry {@link repoCoordinates} reads.
- * @private
- */
-function seatRepoEntry(entry, seat) {
-    const forge = entry.forge ?? seat?.forge;
-
-    return entry.cloneUrl == null && forge === 'gitlab' && seat?.forge === 'gitlab' && typeof entry.repoSlug === 'string'
-        ? {...entry, forge, cloneUrl: `${seat.forgeHost}/${entry.repoSlug}.git`}
-        : entry
-}
-
-/**
- * @summary Refuse a working repository off the seat's forge. A seat's PAT is bound to one host (its
- * `forgeHost` on GitLab, github.com otherwise), so a working repository elsewhere could neither clone with
- * it nor reach the seat's workflow server. The reason is worded for the operator, who reads it in Accounts.
- * @param {{repoSlug: String, cloneUrl: String, forge?: String}} repo Coordinates {@link repoCoordinates} accepted.
- * @param {Object|null} seat The seat's public definition; none means there is nothing to set.
- * @param {String} caller For the error message.
- * @throws {Error}
- * @private
- */
-function assertOnSeatForge(repo, seat, caller) {
-    if (!seat) return;
-
-    const forge = seat.forge ?? 'github';
-
-    if ((repo.forge ?? 'github') !== forge) {
-        throw new Error(`${caller}: this seat works on ${forge === 'gitlab' ? 'its GitLab instance' : 'GitHub'}, so its working repository must live there too.`)
-    }
-
-    if (forge === 'gitlab' && !isOnInstance(repo.cloneUrl, new URL(seat.forgeHost))) {
-        throw new Error(`${caller}: this seat's working repository must live on its GitLab instance, ${seat.forgeHost}.`)
     }
 }
 
@@ -1060,7 +961,7 @@ class FleetManager extends Base {
 
             if (status.cleanupUnresolved) row.cleanupUnresolved = true;
             for (const key of ['failureReason', 'repos', 'dependencies', 'sessionFolder', 'windowPlacement',
-                'exitReason', 'gitIdentity', 'seatModel', 'launchAdmission', 'runtimeGeneration']) {
+                'windowTarget', 'exitReason', 'gitIdentity', 'seatModel', 'launchAdmission', 'runtimeGeneration']) {
                 if (status[key] != null) row[key] = status[key]
             }
             projectSeatHarness(row, agent, status);
@@ -1136,6 +1037,64 @@ class FleetManager extends Base {
      */
     skipAgentDependencies(agentId) {
         return this.getLifecycleService().skipDependencies(agentId);
+    }
+
+    /**
+     * @summary Serializes a per-seat window operation through {@link withSeatHome} when `params.agentId`
+     * names a seat, or invokes `fn` directly so invalid params reach the lifecycle validator.
+     * @param {Object} params
+     * @param {Function} fn
+     * @returns {Promise<Object>}
+     * @private
+     */
+    withSeatWindowHome(params, fn) {
+        const agentId = typeof params?.agentId === 'string' ? params.agentId.trim() : '';
+
+        return agentId ? this.withSeatHome(agentId, fn) : fn();
+    }
+
+    /**
+     * @summary Enumerates live host displays and usable work areas via the lifecycle window seam.
+     * @returns {Promise<Object>}
+     */
+    listHostDisplays() {
+        return this.getLifecycleService().listHostDisplays();
+    }
+
+    /**
+     * @summary Reads a GUI seat's display catalog, explicit target, last captured rect, and placement.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    getSeatWindowState(params) {
+        return this.getLifecycleService().getSeatWindowState(params);
+    }
+
+    /**
+     * @summary Persists or clears a GUI seat's explicit window target, serialized per seat home.
+     * @param {Object} params `{agentId, target}`.
+     * @returns {Promise<Object>}
+     */
+    setSeatWindowTarget(params) {
+        return this.withSeatWindowHome(params, () => this.getLifecycleService().setSeatWindowTarget(params));
+    }
+
+    /**
+     * @summary Adopts a running GUI seat's current native bounds and matched display as its target.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    adoptSeatWindowTarget(params) {
+        return this.withSeatWindowHome(params, () => this.getLifecycleService().adoptSeatWindowTarget(params));
+    }
+
+    /**
+     * @summary Applies a GUI seat's saved target to its exact running PID/window with display validation.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    applySeatWindowTarget(params) {
+        return this.withSeatWindowHome(params, () => this.getLifecycleService().applySeatWindowTarget(params));
     }
 
     /**

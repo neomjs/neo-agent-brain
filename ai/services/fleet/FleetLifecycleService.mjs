@@ -49,18 +49,17 @@ import {createResidentMcpInputOwner, createBridgeTokenOwner, restoreLaunchCreden
 import {recoverLaunchProfileGrants, spawnEnvForLaunchAdmission}                            from './launchProfileCustody.mjs';
 import {LAUNCH_ADMISSION_PROTOCOL, LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR}            from './mcpLaunchAdmission.mjs';
 import {probeAntigravityRuntime}                                                           from './probeAntigravityRuntime.mjs';
+import {listHostDisplays, placeSeatWindow, readSeatWindowRect} from './seatWindowRect.mjs';
 import {
-    assistiveAccessRefusal,
-    isWindowRect,
-    isWindowRefusal,
-    placeSeatWindow,
-    readSeatWindowRecord,
-    readSeatWindowRect,
-    sameWindowRect,
-    waitForSeatWindowRect,
-    windowRefusalRemedy,
-    writeSeatWindowRecord
-} from './seatWindowRect.mjs';
+    adoptSeatWindowTargetForFleet,
+    applySeatWindowTargetForFleet,
+    captureSeatWindowForRecord,
+    getSeatWindowStateForFleet,
+    listHostDisplaysForFleet,
+    readSeatWindowTargetForAgent,
+    restoreSeatWindowForRecord,
+    setSeatWindowTargetForFleet
+} from './seatWindowTarget.mjs';
 
 // Reserve the Neural Link policy slot against credential collisions and launch-metadata overrides.
 // Fleet does not impose a projection; explicitly restricted NL servers own their own ceiling.
@@ -683,6 +682,14 @@ class FleetLifecycleService extends Base {
      * @member {Function|null} windowRectPlaceFn=null
      */
     windowRectPlaceFn = null
+
+    /**
+     * Enumerates live host displays and work areas: `() => Promise<{supported, displays, degraded?, reason?}>`.
+     * Defaults (via {@link getHostDisplaysReadFn}) to zero-TCC AppKit `NSScreen` enumeration on macOS;
+     * injectable so unit specs never query host displays.
+     * @member {Function|null} hostDisplaysReadFn=null
+     */
+    hostDisplaysReadFn = null
 
     /**
      * The platform the window adapter is chosen for. Plain-field test seam; defaults to this process's.
@@ -1824,7 +1831,7 @@ class FleetLifecycleService extends Base {
         this.adoptLeasedSeats();
 
         const record = this.processes.get(id);
-        if (!record) return {id, state: 'stopped', running: false, adopted: false, pid: null, startedAt: null, uptimeMs: null, exitCode: null, exitedAt: null, stderrBytes: 0, authRequired: null, instanceHome: null, authHome: null, launchCommand: null, authCommand: null, binaryVersion: null, failureReason: null, cleanupUnresolved: false, wakeRoute: null, rotationRoute: null, windowPlacement: null, repos: null, dependencies: this.dependenciesOf(id), sessionFolder: null, exitReason: null, gitIdentity: this.gitIdentityOf(id), seatModel: this.seatModelOf(id), launchAdmission: this.launchAdmissionOf(id, null), harnessGeneration: null};
+        if (!record) return {id, state: 'stopped', running: false, adopted: false, pid: null, startedAt: null, uptimeMs: null, exitCode: null, exitedAt: null, stderrBytes: 0, authRequired: null, instanceHome: null, authHome: null, launchCommand: null, authCommand: null, binaryVersion: null, failureReason: null, cleanupUnresolved: false, wakeRoute: null, rotationRoute: null, windowPlacement: null, windowTarget: this.windowTargetOf(id), repos: null, dependencies: this.dependenciesOf(id), sessionFolder: null, exitReason: null, gitIdentity: this.gitIdentityOf(id), seatModel: this.seatModelOf(id), launchAdmission: this.launchAdmissionOf(id, null), harnessGeneration: null};
 
         this.refreshAdoptedSeat(record);
 
@@ -1878,7 +1885,8 @@ class FleetLifecycleService extends Base {
             launchAdmission  : this.launchAdmissionOf(id, record),
             runtimeGeneration: this.runtimeGenerationOf(record),
             harnessGeneration: record.state === 'running' && record.harnessGeneration ? {...record.harnessGeneration} : null,
-            windowPlacement  : record.windowPlacement ? structuredClone(record.windowPlacement) : null
+            windowPlacement  : record.windowPlacement ? structuredClone(record.windowPlacement) : null,
+            windowTarget     : this.windowTargetOf(id, record)
         };
     }
 
@@ -2931,6 +2939,11 @@ class FleetLifecycleService extends Base {
         return this.windowRectPlaceFn || (this.windowPlatform === 'darwin' ? (pid, rect, options) => placeSeatWindow(pid, rect, options) : null);
     }
 
+    /** @returns {Function} the host display enumerator behind target validation and adoption. @private */
+    getHostDisplaysReadFn() {
+        return this.hostDisplaysReadFn || (() => listHostDisplays({platform: this.windowPlatform}));
+    }
+
     /**
      * @summary Whether the Fleet keeps this seat's window rectangle: a GUI family launched into its own
      * harness home — the lease's seat set, read from the record so an adopted seat qualifies too.
@@ -2943,126 +2956,78 @@ class FleetLifecycleService extends Base {
     }
 
     /**
-     * @summary Logs a single structured warning when a seat window capture or restore is refused by macOS,
-     * attaching a System Settings remedy only when the refusal class names its grant (`-25211` Accessibility,
-     * `-1743` Automation of System Events).
-     * @param {String} seatId
-     * @param {'capture'|'restore'} action
-     * @param {{reason: String}} refusal
-     * @private
+     * @summary Reads the persisted explicit window target for `id` (even while stopped), or `null`.
+     * @param {String} id
+     * @param {Object|null} [record=null]
+     * @returns {Object|null}
      */
-    warnWindowRefusal(seatId, action, refusal) {
-        const remedy = windowRefusalRemedy(refusal?.reason);
-
-        console.warn(`[FleetLifecycleService] seat '${seatId}' window ${action} refused: ${refusal?.reason}${remedy ? ` (${remedy})` : ''}.`)
+    windowTargetOf(id, record = null) {
+        return readSeatWindowTargetForAgent(this, id, record);
     }
 
     /**
-     * @summary Records a GUI seat's window rectangle before the seat is signalled, so the next start can
-     * put the window back. A failed or empty read, a macOS Accessibility / AppleEvents refusal (`-25211`,
-     * `-1743`, `-10004`), or a minimised or missing window keeps the previous `.neo-fleet-window.json`
-     * record intact on disk.
+     * @summary Enumerates live host displays and usable work areas without triggering macOS TCC.
+     * @returns {Promise<Object>}
+     */
+    listHostDisplays() {
+        return listHostDisplaysForFleet(this);
+    }
+
+    /**
+     * @summary Reads a GUI seat's display catalog, persisted target, last captured rect, and placement.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    getSeatWindowState(params) {
+        return getSeatWindowStateForFleet(this, params);
+    }
+
+    /**
+     * @summary Sets or clears a GUI seat's explicit window target without erasing `lastCaptured`.
+     * @param {Object} params `{agentId, target}`.
+     * @returns {Promise<Object>}
+     */
+    setSeatWindowTarget(params) {
+        return setSeatWindowTargetForFleet(this, params);
+    }
+
+    /**
+     * @summary Adopts the running seat's current native window bounds and display as its explicit target.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    adoptSeatWindowTarget(params) {
+        return adoptSeatWindowTargetForFleet(this, params);
+    }
+
+    /**
+     * @summary Applies a GUI seat's saved explicit target to its exact running PID/window with display validation.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    applySeatWindowTarget(params) {
+        return applySeatWindowTargetForFleet(this, params);
+    }
+
+    /**
+     * @summary Records a GUI seat's window rectangle before Stop signals it, preserving any explicit `target`.
      * @param {Object} record Lifecycle record about to be stopped.
-     * @returns {Promise<Object|null>} The recorded rectangle, or `null` when nothing was recorded.
+     * @returns {Promise<Object|null>}
      * @private
      */
-    async captureSeatWindow(record) {
-        if (!this.keepsWindowRect(record) || record.pid == null) return null;
-
-        const read = this.getWindowRectReadFn();
-
-        if (!read) return null;
-
-        let rect = null;
-
-        try { rect = await read(record.pid) } catch (error) { rect = assistiveAccessRefusal(error) }
-
-        if (isWindowRefusal(rect)) {
-            record.windowCapture = {state: 'refused', reason: rect.reason};
-            this.warnWindowRefusal(record.id, 'capture', rect);
-            return null
-        }
-
-        if (!isWindowRect(rect)) return null;
-
-        const failure = writeSeatWindowRecord({instanceHome: record.instanceHome, agentId: record.id, harnessType: record.harnessType, rect});
-
-        record.windowCapture = failure ? {state: 'failed', reason: failure} : {state: 'recorded', rect: {...rect}};
-
-        return failure ? null : rect
+    captureSeatWindow(record) {
+        return captureSeatWindowForRecord(this, record);
     }
 
     /**
-     * @summary Puts a started GUI seat's window back where its record says, once the seat has a window:
-     * nothing when the harness restored it itself (`kept`), one placement with a read-back otherwise
-     * (`restored`), and a named reason when macOS denies Accessibility / AppleEvents (`-25211`, `-1743`,
-     * `-10004`), the frame did not take, or no window appeared (`refused`). The disposition lives on
-     * `windowPlacement` and is projected by {@link status}.
+     * @summary Restores a started GUI seat's window to its explicit `target` (display-validated) or its
+     * last captured rectangle once the window appears.
      * @param {Object} record Lifecycle record of a seat this server just started.
-     * @returns {Promise<Object>} `{state, requested, observed, reason, at}`.
+     * @returns {Promise<Object>}
      * @private
      */
-    async restoreSeatWindow(record) {
-        const placement = record.windowPlacement = {state: 'none', requested: null, observed: null, reason: null, at: null};
-
-        if (!this.keepsWindowRect(record) || record.pid == null) return placement;
-
-        const read = this.getWindowRectReadFn(), place = this.getWindowRectPlaceFn();
-
-        if (!read || !place) return Object.assign(placement, {state: 'unsupported', reason: `no window adapter on ${this.windowPlatform}`});
-
-        const saved = readSeatWindowRecord(record.instanceHome);
-
-        if (!saved) return placement;
-
-        Object.assign(placement, {state: 'pending', requested: {...saved.rect}});
-
-        try {
-            const observed = await waitForSeatWindowRect(record.pid, {readFn: read, timeoutMs: this.windowRestoreTimeoutMs, pollMs: this.windowRestorePollMs});
-
-            if (this.processes.get(record.id) !== record || record.state !== 'running') {
-                return Object.assign(placement, {state: 'refused', reason: 'the seat stopped before its window appeared', at: new Date().toISOString()})
-            }
-
-            if (isWindowRefusal(observed)) {
-                this.warnWindowRefusal(record.id, 'restore', observed);
-                return Object.assign(placement, {state: 'refused', reason: observed.reason, at: new Date().toISOString()})
-            }
-
-            if (!observed) return Object.assign(placement, {state: 'refused', reason: `no window appeared within ${this.windowRestoreTimeoutMs} ms`, at: new Date().toISOString()});
-
-            placement.observed = {...observed};
-
-            if (sameWindowRect(observed, saved.rect)) return Object.assign(placement, {state: 'kept', at: new Date().toISOString()});
-
-            const after = await place(record.pid, saved.rect, {
-                instanceHome   : record.instanceHome,
-                harnessType    : record.harnessType,
-                expectedProcess: {pid: record.pid, startedAt: record.pidStartedAt}
-            });
-
-            placement.at = new Date().toISOString();
-
-            if (isWindowRefusal(after)) {
-                this.warnWindowRefusal(record.id, 'restore', after);
-                return Object.assign(placement, {state: 'refused', reason: after.reason})
-            }
-
-            if (isWindowRect(after)) placement.observed = {...after};
-
-            return Object.assign(placement, isWindowRect(after) && sameWindowRect(after, saved.rect)
-                ? {state: 'restored'}
-                : {state: 'refused', reason: isWindowRect(after) ? 'the window did not take the recorded frame (a display missing, or the frame clamped)' : 'the window could not be placed or read back'})
-        } catch (error) {
-            const refusal = assistiveAccessRefusal(error);
-
-            if (refusal) {
-                this.warnWindowRefusal(record.id, 'restore', refusal);
-                return Object.assign(placement, {state: 'refused', reason: refusal.reason, at: new Date().toISOString()})
-            }
-
-            return Object.assign(placement, {state: 'refused', reason: error?.message ?? String(error), at: new Date().toISOString()})
-        }
+    restoreSeatWindow(record) {
+        return restoreSeatWindowForRecord(this, record);
     }
 
     /**
