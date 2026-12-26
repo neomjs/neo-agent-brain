@@ -392,7 +392,6 @@ ${fragments}
  * @param {Boolean} [options.verifyCreatedAt=false]
  * @param {Boolean} [options.isolateNodeErrors=false]
  * @param {Function} [options.projectValue]
- * @param {Number} [options.batchSize=GRAPHQL_NODE_BATCH_SIZE]
  * @returns {Promise<Object[]>} One ordered settled outcome per input entity.
  */
 export async function fetchVerifiedEntityNodes({
@@ -400,17 +399,17 @@ export async function fetchVerifiedEntityNodes({
     batchInvalidError, mutatedErrorPrefix, missingIdError = null,
     getNodeId = entity => entity?.nodeId ?? entity?.id,
     verifyCreatedAt = false, isolateNodeErrors = false,
-    projectValue = (entity, node) => node, batchSize = GRAPHQL_NODE_BATCH_SIZE
+    projectValue = (entity, node) => node
 }) {
     const outcomes = new Array(entities.length),
           reject   = (entries, reason) => entries.forEach(({index}) => {
               outcomes[index] = {status: 'rejected', reason}
           });
 
-    for (let offset = 0; offset < entities.length; offset += batchSize) {
+    for (let offset = 0; offset < entities.length; offset += GRAPHQL_NODE_BATCH_SIZE) {
         const valid = [];
 
-        for (let i = 0; i < batchSize && offset + i < entities.length; i++) {
+        for (let i = 0; i < GRAPHQL_NODE_BATCH_SIZE && offset + i < entities.length; i++) {
             const index  = offset + i,
                   entity = entities[index],
                   nodeId = getNodeId(entity);
@@ -429,7 +428,7 @@ export async function fetchVerifiedEntityNodes({
         let nodes;
 
         try {
-            nodes = (await query(document, {ids: valid.map(entry => entry.nodeId), ...extraVariables}))?.nodes
+            nodes = (await query(document, {...extraVariables, ids: valid.map(entry => entry.nodeId)}))?.nodes
         } catch (error) {
             reject(valid, errorMessage(error));
             continue

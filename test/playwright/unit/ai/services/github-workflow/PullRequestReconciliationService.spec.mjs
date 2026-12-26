@@ -9,6 +9,7 @@ import {test, expect}                        from '@playwright/test';
 import Neo                                   from 'neo.mjs/src/Neo.mjs';
 import * as core                             from 'neo.mjs/src/core/_export.mjs';
 import PullRequestReconciliationService      from '../../../../../../ai/services/github-workflow/PullRequestReconciliationService.mjs';
+import {fetchVerifiedEntityNodes}            from '../../../../../../ai/services/github-workflow/community/reconciliationPrimitives.mjs';
 import {canonicalBatchDigest, validateBatch} from '../../../../../../ai/services/memory-core/communityBatchContract.mjs';
 
 /**
@@ -536,5 +537,43 @@ test.describe('PullRequestReconciliationService.reconcile', () => {
         })).rejects.toThrow('PULL_REQUEST_RECONCILIATION_SOURCE_NOT_ACTIVE');
 
         expect(graphqlService.calls).toHaveLength(0)
+    });
+
+    test('fetchVerifiedEntityNodes keeps the 100-node stride internal and ignores stray batchSize or extraVariables.ids', async () => {
+        const entities = Array.from({length: 203}, (_, idx) => ({
+            id       : `E_${idx}`,
+            nodeId   : `N_${idx}`,
+            updatedAt: '2026-07-01T15:00:00Z'
+        }));
+        const strayIds = Array.from({length: 101}, (_, idx) => `STRAY_${idx}`);
+
+        for (const strayBatchSize of [0, 101, -5]) {
+            const batches = [];
+            const outcomes = await fetchVerifiedEntityNodes({
+                entities,
+                document          : 'query TestNodes($ids: [ID!]!, $extra: String) { nodes(ids: $ids) { id } }',
+                extraVariables    : {extra: 'kept', ids: strayIds},
+                allowedTypenames  : new Set(['PullRequest']),
+                batchInvalidError : 'INVALID_BATCH',
+                mutatedErrorPrefix: 'MUTATED',
+                batchSize         : strayBatchSize,
+                query             : async (_doc, vars) => {
+                    expect(vars.extra).toBe('kept');
+                    batches.push([...vars.ids]);
+                    return {
+                        nodes: vars.ids.map(id => ({
+                            id,
+                            __typename: 'PullRequest',
+                            updatedAt : '2026-07-01T15:00:00Z'
+                        }))
+                    }
+                }
+            });
+
+            expect(batches.map(b => b.length)).toEqual([100, 100, 3]);
+            expect(batches.flat()).toEqual(entities.map(e => e.nodeId));
+            expect(outcomes).toHaveLength(203);
+            expect(outcomes.every((o, idx) => o.status === 'fulfilled' && o.value.id === `N_${idx}`)).toBe(true)
+        }
     })
 });
