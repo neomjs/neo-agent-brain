@@ -50,6 +50,12 @@ import {
     reusableWakeSubscriptionStatusSql
 } from './wakeSubscriptionStatusPolicy.mjs';
 
+const
+    MANAGE_ACTIONS                      = ['bootstrap', 'fleet-identities', 'subscribe', 'unsubscribe', 'update', 'list', 'poll-digest', 'resync', 'resume', 'rotate-key'],
+    PUSH_HARNESS_TARGETS                = ['mcp-notifications', 'a2a-webhook'],
+    SUBSCRIPTION_UPDATED_AT_ORDER_SQL   = `COALESCE(json_extract(data, '$.properties.updatedAt'), json_extract(data, '$.properties.createdAt'), '')`,
+    SUBSCRIPTION_ACTIVE_FIRST_ORDER_SQL = `CASE WHEN ${activeWakeSubscriptionStatusSql()} THEN 0 ELSE 1 END ASC, ${SUBSCRIPTION_UPDATED_AT_ORDER_SQL} DESC`;
+
 /**
  * @summary Renders a millisecond window as the coarsest unit that divides it evenly, for the
  * `who_is_online` summary line.
@@ -355,46 +361,23 @@ class WakeSubscriptionService extends Base {
                 // manifest and then never dispatches through it — a live route that reads armed everywhere
                 // and delivers nothing, which is worse than either consistent answer.
                 const activeSubs = Array.from(this.subscriptionCache.values())
-                    .filter(sub => ['mcp-notifications', 'a2a-webhook'].includes(sub.harnessTarget) && isActiveWakeSubscriptionStatus(sub.status));
+                    .filter(sub => this._isPushRoute(sub) && isActiveWakeSubscriptionStatus(sub.status));
 
-                const snapshotMaxLogId = typeof storage.getLatestLogId === 'function'
-                    ? storage.getLatestLogId()
-                    : null;
-                const evaluatedEntities = new Set();
+                const snapshotMaxLogId  = this._getLatestLogId(storage),
+                      evaluatedEntities = new Set();
                 let hasMore;
                 do {
-                    const delta = storage.getDeltaLog(this.liveCursor, {
-                        limit  : this.pumpBatchSize,
-                        untilId: snapshotMaxLogId
-                    });
-                    const typedEvents = delta.events || [];
-                    const pageMatches = [];
+                    const delta       = storage.getDeltaLog(this.liveCursor, {limit: this.pumpBatchSize, untilId: snapshotMaxLogId}),
+                          pageMatches = [];
 
                     for (const sub of activeSubs) {
-                        for (const edgeRef of delta.invalidEdges) {
-                            const entityKey = `edge:${edgeRef.id}`;
-                            if (evaluatedEntities.has(entityKey)) continue;
-
-                            const logId   = edgeRef.logId || delta.entityLogIds?.get(edgeRef.id) || delta.lastLogId;
-                            const matched = this._evaluateEdgeAgainstSubscription(edgeRef, sub, logId);
-                            if (matched) pageMatches.push({sub, matched});
-                        }
-                        for (const nodeId of delta.invalidNodes) {
-                            const entityKey = `node:${nodeId}`;
-                            if (evaluatedEntities.has(entityKey)) continue;
-
-                            const logId   = delta.entityLogIds?.get(nodeId) || delta.lastLogId;
-                            const matched = this._evaluateNodeAgainstSubscription(nodeId, sub, logId);
-                            if (matched) pageMatches.push({sub, matched});
-                        }
-                        for (const trace of typedEvents) {
-                            const matched = this._evaluateTypedEventAgainstSubscription(trace, sub);
-                            if (matched) pageMatches.push({sub, matched});
+                        for (const matched of this._collectDeltaPageMatches(delta, sub, evaluatedEntities)) {
+                            pageMatches.push({sub, matched});
                         }
                     }
 
                     for (const edgeRef of delta.invalidEdges) evaluatedEntities.add(`edge:${edgeRef.id}`);
-                    for (const nodeId of delta.invalidNodes) evaluatedEntities.add(`node:${nodeId}`);
+                    for (const nodeId  of delta.invalidNodes) evaluatedEntities.add(`node:${nodeId}`);
 
                     // Evaluate the full page before dispatching any match. An evaluator failure
                     // therefore leaves the page both cursor-replayable and delivery-replayable,
@@ -411,7 +394,7 @@ class WakeSubscriptionService extends Base {
                     if (hasMore) await this._yieldPumpTurn();
                 } while (hasMore);
 
-                if (typeof storage.getLatestLogId === 'function' && storage.getLatestLogId() > this.liveCursor) {
+                if ((this._getLatestLogId(storage) ?? -Infinity) > this.liveCursor) {
                     this._pumpRequested = true;
                 }
 
@@ -444,6 +427,16 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
+     * @summary Returns true when a subscription or property bag targets a live push channel (Shape A/B).
+     * @param {Object|null|undefined} route Subscription entry or node properties.
+     * @returns {Boolean}
+     * @protected
+     */
+    _isPushRoute(route) {
+        return PUSH_HARNESS_TARGETS.includes(route?.harnessTarget);
+    }
+
+    /**
      * @summary Warms Shape A/B routes from durable SQLite before the live GraphLog cursor advances.
      *
      * A Memory Core restart begins with an empty graph/cache even though wake subscriptions remain
@@ -454,37 +447,20 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _warmPushSubscriptions() {
-        const db = GraphService.db;
-        if (!db) return;
+        const durableRows = this._queryDurableSubscriptions({hydrate: false});
 
-        const pushTargets = ['mcp-notifications', 'a2a-webhook'];
-        const sqlite      = db.storage?.db;
-
-        if (sqlite) {
+        if (durableRows) {
             const durableIds = new Set();
-            const rows       = sqlite.prepare(`
-                SELECT id, data FROM Nodes
-                WHERE json_extract(data, '$.label') = 'WAKE_SUBSCRIPTION'
-            `).all();
 
-            for (const row of rows) {
-                const parsed = this._parseDurableSubscriptionRow(row);
-                if (!parsed) continue;
-
-                const {id, node} = parsed;
-                const cached     = this.subscriptionCache.get(id);
-                const isPush     = pushTargets.includes(node.properties?.harnessTarget);
-                const wasPush    = pushTargets.includes(cached?.harnessTarget);
-
+            for (const {id, node} of durableRows) {
                 durableIds.add(id);
-
-                if (isPush || wasPush) {
+                if (this._isPushRoute(node.properties) || this._isPushRoute(this.subscriptionCache.get(id))) {
                     this._hydrateSubscriptionFromDurableNode(id, node);
                 }
             }
 
             for (const [id, cached] of this.subscriptionCache) {
-                if (pushTargets.includes(cached?.harnessTarget) && !durableIds.has(id)) {
+                if (this._isPushRoute(cached) && !durableIds.has(id)) {
                     this.subscriptionCache.delete(id);
                 }
             }
@@ -492,19 +468,12 @@ class WakeSubscriptionService extends Base {
             return;
         }
 
-        for (const node of db.nodes.items) {
-            if (node.label !== 'WAKE_SUBSCRIPTION') continue;
-            const props   = node.properties || {};
-            const cached  = this.subscriptionCache.get(node.id);
-            const isPush  = pushTargets.includes(props.harnessTarget);
-            const wasPush = pushTargets.includes(cached?.harnessTarget);
-
-            // Refresh active routes and invalidate a cached push route when webhook delivery
-            // degraded or an operator changed/retired it since the previous pump.
-            if (isPush || wasPush) {
-                this.subscriptionCache.set(node.id, {id: node.id, ...props});
-            }
-        }
+        // Refresh active routes and invalidate a cached push route when webhook delivery
+        // degraded or an operator changed/retired it since the previous pump.
+        this._scanMemorySubscriptions({
+            cache    : true,
+            predicate: entry => this._isPushRoute(entry) || this._isPushRoute(this.subscriptionCache.get(entry.id))
+        });
     }
 
     /**
@@ -520,22 +489,93 @@ class WakeSubscriptionService extends Base {
         GraphService.requireDb('WakeSubscriptionService.manage');
 
         const {action, ...rest} = opts;
-        switch (action) {
-            case 'bootstrap'       : return this.bootstrap  (rest);
-            case 'fleet-identities': return this.fleetIdentities();
-            case 'subscribe'       : return this.subscribe  (rest);
-            case 'unsubscribe'     : return this.unsubscribe(rest);
-            case 'update'          : return this.update     (rest);
-            case 'list'            : return this.list       (rest);
-            case 'poll-digest'     : return this.pollDigest (rest);
-            case 'resync'          : return this.resync     (rest);
-            case 'resume'          : return this.resume     (rest);
-            case 'rotate-key'      : return this.rotateKey  (rest);
-            default:
-                throw new Error(
-                    `Invalid action '${action}'. Must be one of: bootstrap, fleet-identities, subscribe, unsubscribe, update, list, poll-digest, resync, resume, rotate-key.`
-                );
+        if (!MANAGE_ACTIONS.includes(action)) {
+            throw new Error(`Invalid action '${action}'. Must be one of: ${MANAGE_ACTIONS.join(', ')}.`);
         }
+
+        const method = action.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        return this[method](rest);
+    }
+
+    /**
+     * @summary Returns the bound caller identity or throws the standard unbound-identity error.
+     * @param {String} action Human-readable action description for the error message.
+     * @returns {String} Bound AgentIdentity node id.
+     * @protected
+     */
+    _requireBoundIdentity(action) {
+        const identity = RequestContextService.getAgentIdentityNodeId();
+        if (!identity) throw RequestContextService.unboundIdentityError(action);
+        return identity;
+    }
+
+    /**
+     * @summary Resolves the bound caller and verifies ownership of a target wake subscription.
+     * @param {String} subscriptionId Target `WAKE_SUB:<uuid>` identifier.
+     * @param {String} action Human-readable action description for unbound-identity errors.
+     * @returns {{caller: String, subscription: Object}}
+     * @protected
+     */
+    _requireOwnedSubscription(subscriptionId, action) {
+        const caller = this._requireBoundIdentity(action);
+        if (!subscriptionId) throw new Error("Missing 'subscriptionId' parameter.");
+
+        const subscription = this._loadSubscription(subscriptionId);
+        if (!subscription) throw new Error(`Subscription not found: ${subscriptionId}`);
+        if (subscription.agentIdentity !== caller) {
+            throw new Error(`Permission denied: subscription ${subscriptionId} is owned by ${subscription.agentIdentity}, not ${caller}.`);
+        }
+
+        return {caller, subscription};
+    }
+
+    /**
+     * @summary Throws a standardized invalid-enum error when `value` is outside `allowed`.
+     * @param {String} label Field name shown in the error message.
+     * @param {*} value Candidate value.
+     * @param {String[]} allowed Permitted values.
+     * @protected
+     */
+    _assertValidEnum(label, value, allowed) {
+        if (!allowed.includes(value)) {
+            throw new Error(`Invalid ${label} '${value}'. Must be one of: ${allowed.join(', ')}`);
+        }
+    }
+
+    /**
+     * @summary Enforces the `primary-session` adapter trigger allowlist (`SENT_TO_ME` or `SESSION_ROTATE`).
+     * @param {String} trigger Subscription trigger.
+     * @param {Object} [metadata] Channel-specific metadata.
+     * @protected
+     */
+    _assertPrimarySessionTrigger(trigger, metadata) {
+        if (metadata?.adapter === 'primary-session' && trigger !== 'SENT_TO_ME' && trigger !== SESSION_ROTATE_TRIGGER) {
+            throw new Error('primary-session admits only SENT_TO_ME or SESSION_ROTATE triggers');
+        }
+    }
+
+    /**
+     * @summary Persists a `WAKE_SUBSCRIPTION` node and synchronizes cache and degraded markers.
+     * @param {String} subscriptionId Target subscription node id.
+     * @param {Object} entry Subscription properties (an optional `id` key is stripped before upsert).
+     * @param {Object} [opts]
+     * @param {Boolean} [opts.cache=true] When true, writes `{id, ...properties}` to `subscriptionCache`; when false, evicts it.
+     * @param {Boolean} [opts.clearDegraded=false] When true, clears process-local degraded state in `WebhookDeliveryService`.
+     * @returns {Object} Persisted cache entry (`{id, ...properties}`).
+     * @protected
+     */
+    _persistSubscription(subscriptionId, entry, {cache = true, clearDegraded = false} = {}) {
+        const properties = {...entry};
+        delete properties.id;
+
+        GraphService.upsertNode({id: subscriptionId, type: 'WAKE_SUBSCRIPTION', properties});
+        if (clearDegraded) WebhookDeliveryService.clearDegraded(subscriptionId);
+
+        const persisted = {id: subscriptionId, ...properties};
+        if (cache) this.subscriptionCache.set(subscriptionId, persisted);
+        else       this.subscriptionCache.delete(subscriptionId);
+
+        return persisted;
     }
 
     /**
@@ -556,8 +596,7 @@ class WakeSubscriptionService extends Base {
      * @returns {Promise<Object>} {subscriptionId, harnessTarget, status: 'existing'|'created'}
      */
     async bootstrap({overrideMetadata, presence = {}, bootId = this.bootId, pid = process.pid, now = new Date()} = {}) {
-        const owner = RequestContextService.getAgentIdentityNodeId();
-        if (!owner) throw RequestContextService.unboundIdentityError('bootstrap subscription');
+        const owner = this._requireBoundIdentity('bootstrap subscription');
 
         // Cross-session duplicate-accumulation defense.
         //
@@ -590,40 +629,30 @@ class WakeSubscriptionService extends Base {
         // and reported success. Deriving from the same constant the builder enforces is what makes
         // the two agree. A template's legitimate content is policy (`trigger`, `filters`) plus GUI
         // dispatch hints; never the transport.
-        const harnessTarget = DELIVERABLE_HARNESS_TARGET;
+        const routeRequest = {
+            trigger              : template.trigger,
+            filters              : template.filters || {},
+            harnessTarget        : DELIVERABLE_HARNESS_TARGET,
+            harnessTargetMetadata: mergedMetadata
+        };
 
         // Bootstrap and public subscribe must share the same durable route-idempotency contract.
-        const existing = this._findActiveSubscriptionByRoute({
-            owner,
-            trigger              : template.trigger,
-            filters              : template.filters || {},
-            harnessTarget,
-            harnessTargetMetadata: mergedMetadata
-        });
+        const existing = this._findActiveSubscriptionByRoute({owner, ...routeRequest});
+        let outcome;
 
         if (existing) {
-            const refreshed = this._refreshExistingSubscriptionRoute(existing, {
-                filters              : template.filters || {},
-                harnessTargetMetadata: mergedMetadata
-            });
-
-            this.upsertHarnessPresence({owner, subscriptionId: refreshed.id, metadata: mergedMetadata, presence, bootId, pid, now});
-
-            return {subscriptionId: refreshed.id, harnessTarget: refreshed.harnessTarget, status: 'existing'};
+            const refreshed = this._refreshExistingSubscriptionRoute(existing, routeRequest);
+            outcome         = {subscriptionId: refreshed.id, harnessTarget: refreshed.harnessTarget, status: 'existing'};
+        } else {
+            // Create new subscription from template. `subscribe()` mints the signing key on this
+            // target's branch — the step the template can never perform for itself.
+            const result = await this.subscribe(routeRequest);
+            outcome      = {...result, status: result.status === 'existing' ? 'existing' : 'created'};
         }
 
-        // Create new subscription from template. `subscribe()` mints the signing key on this
-        // target's branch — the step the template can never perform for itself.
-        const result = await this.subscribe({
-            trigger              : template.trigger,
-            filters              : template.filters || {},
-            harnessTarget,
-            harnessTargetMetadata: mergedMetadata
-        });
+        this.upsertHarnessPresence({owner, subscriptionId: outcome.subscriptionId, metadata: mergedMetadata, presence, bootId, pid, now});
 
-        this.upsertHarnessPresence({owner, subscriptionId: result.subscriptionId, metadata: mergedMetadata, presence, bootId, pid, now});
-
-        return {...result, status: result.status === 'existing' ? 'existing' : 'created'};
+        return outcome;
     }
 
     /**
@@ -724,13 +753,8 @@ class WakeSubscriptionService extends Base {
         let retired = 0;
 
         for (const row of rows) {
-            let node;
-            try {
-                node = JSON.parse(row.data);
-            } catch (error) {
-                logger.warn(`[WakeSubscription] Failed to parse HarnessPresence row ${row.id}: ${error.message}`);
-                continue;
-            }
+            const node = this._parseJsonRow(row.data, `Failed to parse HarnessPresence row ${row.id}`);
+            if (!node) continue;
 
             const props        = node.properties || {};
             const bootMismatch = props.bootId && props.bootId !== bootId;
@@ -833,17 +857,7 @@ class WakeSubscriptionService extends Base {
      */
     async whoIsOnline({family, verbose = false, now = new Date()} = {}) {
         const nowMs          = this._coerceDate(now).getTime(),
-              familyResolver = createTenantFamilyResolver({
-                  source    : this._readFamilySource(),
-                  observedAt: nowMs
-              });
-
-        if (family && familyResolver.sourceState !== 'available') {
-            throw Object.assign(
-                new Error(`Cannot filter who_is_online by family '${family}': admitted family source is unavailable (${familyResolver.code}).`),
-                {code: familyResolver.code}
-            );
-        }
+              familyResolver = this._resolveFamilyResolver(family, nowMs);
 
         const validationByLogin               = new Map(),
               generatedAt                     = new Date(nowMs).toISOString(),
@@ -894,9 +908,9 @@ class WakeSubscriptionService extends Base {
                 agents: projected.map((row, index) => ({
                     ...row,
                     ...identityLoginFieldsOf(nodes[index]),
-                    trustTier  : trustTierOf(nodes[index]),
-                    axes       : unobservedComposedAxes(),
-                    seats      : hostSeatsForIdentity(seatsAxes, row.identity),
+                    trustTier: trustTierOf(nodes[index]),
+                    axes     : unobservedComposedAxes(),
+                    seats    : hostSeatsForIdentity(seatsAxes, row.identity),
                     // an unreadable trail serves honest absence (null), never a fabricated zero —
                     // the load envelope above carries the degraded reason
                     reviewLoad: reviewTrail.available
@@ -1112,6 +1126,31 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
+     * @summary Returns a coherent tenant-family resolver and fails closed when a `family` filter
+     * is requested while the admitted family source is unavailable.
+     * @param {String} [family] Optional model-family filter.
+     * @param {Number} [observedAt=Date.now()] Observation timestamp in epoch ms.
+     * @param {Object|null} [familyResolver=null] Optional prebuilt resolver to reuse.
+     * @returns {Object} Coherent {@link createTenantFamilyResolver} instance.
+     * @protected
+     */
+    _resolveFamilyResolver(family, observedAt = Date.now(), familyResolver = null) {
+        const resolver = familyResolver ?? createTenantFamilyResolver({
+            source: this._readFamilySource(),
+            observedAt
+        });
+
+        if (family && resolver.sourceState !== 'available') {
+            throw Object.assign(
+                new Error(`Cannot filter who_is_online by family '${family}': admitted family source is unavailable (${resolver.code}).`),
+                {code: resolver.code}
+            );
+        }
+
+        return resolver;
+    }
+
+    /**
      * @summary Reads live member `AgentIdentity` nodes for the liveness projection (authoritative,
      * runtime-mutable `participationStatus`), optionally filtered by current model family from the
      * tenant family roster. Uses the same `json_extract($.label)` SQLite pattern as the presence reads
@@ -1123,19 +1162,8 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _listAgentIdentityNodes(family, familyResolver = null) {
-        const resolver = familyResolver ?? createTenantFamilyResolver({
-            source    : this._readFamilySource(),
-            observedAt: Date.now()
-        });
-
-        if (family && resolver.sourceState !== 'available') {
-            throw Object.assign(
-                new Error(`Cannot filter who_is_online by family '${family}': admitted family source is unavailable (${resolver.code}).`),
-                {code: resolver.code}
-            );
-        }
-
-        const sqlite = GraphService.db?.storage?.db;
+        const resolver = this._resolveFamilyResolver(family, Date.now(), familyResolver),
+              sqlite   = GraphService.db?.storage?.db;
         if (!sqlite) return [];
 
         const rows = sqlite.prepare(`
@@ -1145,15 +1173,8 @@ class WakeSubscriptionService extends Base {
         const nodes = [];
 
         for (const row of rows) {
-            let node;
-            try {
-                node = JSON.parse(row.data);
-            } catch (error) {
-                logger.warn(`[WakeSubscription] who_is_online: skipped unparseable AgentIdentity row: ${error.message}`);
-                continue;
-            }
-
-            if (!isMemberIdentityNode(node)) continue;
+            const node = this._parseJsonRow(row.data, 'who_is_online: skipped unparseable AgentIdentity row');
+            if (!node || !isMemberIdentityNode(node)) continue;
 
             if (family) {
                 const classification = resolver.classifyIdentity(node.id);
@@ -1357,16 +1378,8 @@ class WakeSubscriptionService extends Base {
         const sqlite = GraphService.db?.storage?.db;
         if (!sqlite) return null;
 
-        const row = sqlite.prepare('SELECT data FROM Nodes WHERE id = ? LIMIT 1').get(owner);
-        if (!row?.data) return null;
-
-        let durableNode;
-        try {
-            durableNode = JSON.parse(row.data);
-        } catch (error) {
-            logger.warn(`[WakeSubscription] Failed to parse durable AgentIdentity row for ${owner}: ${error.message}`);
-            return null;
-        }
+        const row         = sqlite.prepare('SELECT data FROM Nodes WHERE id = ? LIMIT 1').get(owner),
+              durableNode = this._parseJsonRow(row?.data, `Failed to parse durable AgentIdentity row for ${owner}`);
 
         const durableTemplate = durableNode?.properties?.subscriptionTemplate;
         if (!durableTemplate) return null;
@@ -1389,19 +1402,7 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     hydrateIdentityCacheFromDurableNode(owner, durableNode) {
-        const cachedNode = GraphService.db?.nodes?.get(owner);
-
-        if (cachedNode) {
-            cachedNode.label      = durableNode.label || cachedNode.label;
-            cachedNode.properties = {
-                ...(cachedNode.properties || {}),
-                ...(durableNode.properties || {})
-            };
-
-            return;
-        }
-
-        GraphService.db?.nodes?.add(durableNode);
+        this._mergeNodeIntoGraphCache(owner, durableNode);
     }
 
     /**
@@ -1431,21 +1432,13 @@ class WakeSubscriptionService extends Base {
      * @returns {Promise<Object>} {subscriptionId, harnessTarget, signingKey?}
      */
     async subscribe({trigger, filters = {}, harnessTarget, harnessTargetMetadata = {}} = {}) {
-        const owner = RequestContextService.getAgentIdentityNodeId();
-        if (!owner) throw RequestContextService.unboundIdentityError('create subscription');
+        const owner = this._requireBoundIdentity('create subscription');
 
-        if (!this.validTriggers.includes(trigger)) {
-            throw new Error(`Invalid trigger '${trigger}'. Must be one of: ${this.validTriggers.join(', ')}`);
-        }
-        if (!this.validHarnessTargets.includes(harnessTarget)) {
-            throw new Error(`Invalid harnessTarget '${harnessTarget}'. Must be one of: ${this.validHarnessTargets.join(', ')}`);
-        }
+        this._assertValidEnum('trigger', trigger, this.validTriggers);
+        this._assertValidEnum('harnessTarget', harnessTarget, this.validHarnessTargets);
 
         const finalMetadata = this._retireWebCoordinatesForPullBridge({...harnessTargetMetadata});
-
-        if (finalMetadata.adapter === 'primary-session' && trigger !== 'SENT_TO_ME' && trigger !== SESSION_ROTATE_TRIGGER) {
-            throw new Error('primary-session admits only SENT_TO_ME or SESSION_ROTATE triggers');
-        }
+        this._assertPrimarySessionTrigger(trigger, finalMetadata);
 
         if (harnessTarget === 'a2a-webhook' && !finalMetadata.url) {
             throw new Error("Shape B (a2a-webhook) requires harnessTargetMetadata.url.");
@@ -1471,11 +1464,11 @@ class WakeSubscriptionService extends Base {
         const now            = new Date().toISOString();
 
         // Shape B requires an HMAC signing key for webhook authenticity.
-            // Per ADR 0002 [not-ticket-ref: decision-record authority] §6.2.3 the server generates and returns it once at subscribe-time.
+        // Per ADR 0002 [not-ticket-ref: decision-record authority] §6.2.3 the server generates and returns it once at subscribe-time.
         // it is stored in the node's harnessTargetMetadata for subsequent verification.
         let signingKey;
         if (harnessTarget === 'a2a-webhook') {
-            signingKey              = crypto.randomBytes(32).toString('hex');
+            signingKey               = crypto.randomBytes(32).toString('hex');
             finalMetadata.signingKey = signingKey;
         }
 
@@ -1492,17 +1485,10 @@ class WakeSubscriptionService extends Base {
             status               : 'active'
         };
 
-        GraphService.upsertNode({
-            id  : subscriptionId,
-            type: 'WAKE_SUBSCRIPTION',
-            properties
-        });
+        this._persistSubscription(subscriptionId, properties);
 
         // SUBSCRIBES_TO edge: AgentIdentity --SUBSCRIBES_TO--> WAKE_SUBSCRIPTION
         GraphService.linkNodes(owner, subscriptionId, 'SUBSCRIBES_TO', 1.0);
-
-        const cacheEntry = {id: subscriptionId, ...properties};
-        this.subscriptionCache.set(subscriptionId, cacheEntry);
 
         logger.info(`[WakeSubscription] subscribed ${subscriptionId} for ${owner} (trigger=${trigger}, harness=${harnessTarget})`);
 
@@ -1519,15 +1505,7 @@ class WakeSubscriptionService extends Base {
      * @returns {Promise<Object>} {subscriptionId, status: 'removed'}
      */
     async unsubscribe({subscriptionId} = {}) {
-        const caller = RequestContextService.getAgentIdentityNodeId();
-        if (!caller) throw RequestContextService.unboundIdentityError('unsubscribe');
-        if (!subscriptionId) throw new Error("Missing 'subscriptionId' parameter.");
-
-        const subscription = this._loadSubscription(subscriptionId);
-        if (!subscription) throw new Error(`Subscription not found: ${subscriptionId}`);
-        if (subscription.agentIdentity !== caller) {
-            throw new Error(`Permission denied: subscription ${subscriptionId} is owned by ${subscription.agentIdentity}, not ${caller}.`);
-        }
+        const {caller} = this._requireOwnedSubscription(subscriptionId, 'unsubscribe');
 
         const db            = GraphService.db;
         const edgesToRemove = [];
@@ -1575,17 +1553,8 @@ class WakeSubscriptionService extends Base {
      * @returns {Promise<Object>} `{subscriptionId, status: 'active', wasDegraded}`
      */
     async resume({subscriptionId} = {}) {
-        const caller = RequestContextService.getAgentIdentityNodeId();
-        if (!caller) throw RequestContextService.unboundIdentityError('resume');
-        if (!subscriptionId) throw new Error("Missing 'subscriptionId' parameter.");
-
-        const subscription = this._loadSubscription(subscriptionId);
-        if (!subscription) throw new Error(`Subscription not found: ${subscriptionId}`);
-        if (subscription.agentIdentity !== caller) {
-            throw new Error(`Permission denied: subscription ${subscriptionId} is owned by ${subscription.agentIdentity}, not ${caller}.`);
-        }
-
-        const wasDegraded = subscription.status === 'degraded';
+        const {caller, subscription} = this._requireOwnedSubscription(subscriptionId, 'resume'),
+              wasDegraded            = subscription.status === 'degraded';
 
         // Durable half. `upsertNode` merges onto the stored properties, so this moves `status` only.
         GraphService.upsertNode({id: subscriptionId, properties: {status: 'active'}});
@@ -1629,18 +1598,9 @@ class WakeSubscriptionService extends Base {
      * @returns {Promise<Object>} `{subscriptionId, signingKey, status: 'rotated', hadKey}`
      */
     async rotateKey({subscriptionId} = {}) {
-        const caller = RequestContextService.getAgentIdentityNodeId();
-        if (!caller) throw RequestContextService.unboundIdentityError('rotate signing key');
-        if (!subscriptionId) throw new Error("Missing 'subscriptionId' parameter.");
-
-        const subscription = this._loadSubscription(subscriptionId);
-        if (!subscription) throw new Error(`Subscription not found: ${subscriptionId}`);
-
         // Owner-scoped, and this is the security boundary rather than a convenience: re-issuing a key
         // for another seat's route hands the caller the ability to sign that seat's wakes.
-        if (subscription.agentIdentity !== caller) {
-            throw new Error(`Permission denied: subscription ${subscriptionId} is owned by ${subscription.agentIdentity}, not ${caller}.`);
-        }
+        const {caller, subscription} = this._requireOwnedSubscription(subscriptionId, 'rotate signing key');
 
         if (subscription.harnessTarget !== 'a2a-webhook') {
             throw new Error(
@@ -1682,40 +1642,21 @@ class WakeSubscriptionService extends Base {
      * @returns {Promise<Object>} {subscriptionId, currentState}
      */
     async update({subscriptionId, filters, harnessTarget, harnessTargetMetadata} = {}) {
-        const caller = RequestContextService.getAgentIdentityNodeId();
-        if (!caller) throw RequestContextService.unboundIdentityError('update subscription');
-        if (!subscriptionId) throw new Error("Missing 'subscriptionId' parameter.");
+        const {subscription} = this._requireOwnedSubscription(subscriptionId, 'update subscription');
 
-        const subscription = this._loadSubscription(subscriptionId);
-        if (!subscription) throw new Error(`Subscription not found: ${subscriptionId}`);
-        if (subscription.agentIdentity !== caller) {
-            throw new Error(`Permission denied: subscription ${subscriptionId} is owned by ${subscription.agentIdentity}, not ${caller}.`);
-        }
-
-        if (harnessTarget !== undefined && !this.validHarnessTargets.includes(harnessTarget)) {
-            throw new Error(`Invalid harnessTarget '${harnessTarget}'. Must be one of: ${this.validHarnessTargets.join(', ')}`);
-        }
+        if (harnessTarget !== undefined) this._assertValidEnum('harnessTarget', harnessTarget, this.validHarnessTargets);
 
         const updated = {...subscription};
         if (filters               !== undefined) updated.filters               = filters;
         if (harnessTarget         !== undefined) updated.harnessTarget         = harnessTarget;
         if (harnessTargetMetadata !== undefined) updated.harnessTargetMetadata = this._retireWebCoordinatesForPullBridge({...subscription.harnessTargetMetadata, ...harnessTargetMetadata});
-        if (updated.harnessTargetMetadata?.adapter === 'primary-session' && updated.trigger !== 'SENT_TO_ME' && updated.trigger !== SESSION_ROTATE_TRIGGER) {
-            throw new Error('primary-session admits only SENT_TO_ME or SESSION_ROTATE triggers');
-        }
+        this._assertPrimarySessionTrigger(updated.trigger, updated.harnessTargetMetadata);
         this.validateHarnessTargetMetadata(updated.harnessTarget, updated.harnessTargetMetadata || {});
         updated.updatedAt = new Date().toISOString();
 
-        const {id, ...properties} = updated;
-        GraphService.upsertNode({
-            id  : subscriptionId,
-            type: 'WAKE_SUBSCRIPTION',
-            properties
-        });
+        const currentState = this._persistSubscription(subscriptionId, updated);
 
-        this.subscriptionCache.set(subscriptionId, updated);
-
-        return {subscriptionId, currentState: updated};
+        return {subscriptionId, currentState};
     }
 
     /**
@@ -1757,9 +1698,7 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     validateHarnessTargetMetadata(harnessTarget, metadata = {}) {
-        if (metadata.adapter !== undefined && !this.validAdapters.includes(metadata.adapter)) {
-            throw new Error(`Invalid adapter '${metadata.adapter}'. Must be one of: ${this.validAdapters.join(', ')}`);
-        }
+        if (metadata.adapter !== undefined) this._assertValidEnum('adapter', metadata.adapter, this.validAdapters);
         if (metadata.adapter === 'primary-session' && (harnessTarget !== 'a2a-webhook' ||
             Object.keys(metadata).some(key => !['adapter', 'url', 'signingKey', 'coalesceWindow'].includes(key)))) {
             throw new Error('primary-session requires a2a-webhook and carries no host coordinates');
@@ -1770,15 +1709,12 @@ class WakeSubscriptionService extends Base {
         if (harnessTarget === 'bridge-daemon' && !['opencode-server', 'kimi-server', 'kimi-pull-bridge'].includes(metadata.adapter) && !metadata.appName) {
             throw new Error('Shape C (bridge-daemon) requires harnessTargetMetadata.appName.');
         }
-        if (metadata.envelopePath !== undefined && typeof metadata.envelopePath !== 'string') {
-            throw new Error('harnessTargetMetadata.envelopePath must be a string when provided.');
+        for (const field of ['envelopePath', 'outboxPath']) {
+            if (metadata[field] !== undefined && typeof metadata[field] !== 'string') {
+                throw new Error(`harnessTargetMetadata.${field} must be a string when provided.`);
+            }
         }
-        if (metadata.outboxPath !== undefined && typeof metadata.outboxPath !== 'string') {
-            throw new Error('harnessTargetMetadata.outboxPath must be a string when provided.');
-        }
-        if (metadata.appName && !this.validAppNames.includes(metadata.appName)) {
-            throw new Error(`Invalid appName '${metadata.appName}'. Must be one of: ${this.validAppNames.join(', ')}`);
-        }
+        if (metadata.appName) this._assertValidEnum('appName', metadata.appName, this.validAppNames);
         // Instance-addressed routes — explicit addressType/instanceAddress, or the legacy
         // userDataDir field — must RESOLVE to a complete, non-empty address. Mirror
         // _resolvePresenceAddress (the same resolver the wake daemon dispatches through) so a legacy
@@ -1787,15 +1723,9 @@ class WakeSubscriptionService extends Base {
         // silent-miss hazard — worse than no route at all.
         if (metadata.instanceAddress || metadata.addressType || metadata.userDataDir) {
             const {instanceAddress, addressType} = this._resolvePresenceAddress(metadata);
-            if (!addressType) {
-                throw new Error('Shape C instance addressing requires harnessTargetMetadata.addressType (or a legacy userDataDir).');
-            }
-            if (!this.validAddressTypes.includes(addressType)) {
-                throw new Error(`Invalid addressType '${addressType}'. Must be one of: ${this.validAddressTypes.join(', ')}`);
-            }
-            if (!instanceAddress) {
-                throw new Error(`Shape C addressType '${addressType}' requires a non-empty instance address (harnessTargetMetadata.instanceAddress, or a non-empty userDataDir for the userDataDir type).`);
-            }
+            if (!addressType) throw new Error('Shape C instance addressing requires harnessTargetMetadata.addressType (or a legacy userDataDir).');
+            this._assertValidEnum('addressType', addressType, this.validAddressTypes);
+            if (!instanceAddress) throw new Error(`Shape C addressType '${addressType}' requires a non-empty instance address (harnessTargetMetadata.instanceAddress, or a non-empty userDataDir for the userDataDir type).`);
         }
     }
 
@@ -1808,31 +1738,22 @@ class WakeSubscriptionService extends Base {
      * @returns {Promise<Object>} {subscriptions: [...]}
      */
     async list({subscriptionId} = {}) {
-        const caller = RequestContextService.getAgentIdentityNodeId();
-        if (!caller) throw RequestContextService.unboundIdentityError('list subscriptions');
+        const caller = this._requireBoundIdentity('list subscriptions');
 
         if (subscriptionId) {
             const subscription = this._loadSubscription(subscriptionId);
-            if (!subscription)                           return {subscriptions: []};
-            if (subscription.agentIdentity !== caller)   return {subscriptions: []};
+            if (!subscription || subscription.agentIdentity !== caller) return {subscriptions: []};
             return {subscriptions: this._withRouteDelivery([subscription])};
         }
 
-        const durableSubscriptions = this._listDurableSubscriptionsForOwner(caller);
-        if (durableSubscriptions) return {subscriptions: this._withRouteDelivery(durableSubscriptions)};
-
         // Fallback for test environments without raw SQLite storage. The cache may be partial
         // (lazy-loaded); walk the in-memory graph when no durable scan is available.
-        const subscriptions = [];
-        const db            = GraphService.db;
-        for (const node of db.nodes.items) {
-            if (node.label !== 'WAKE_SUBSCRIPTION') continue;
-            const props = node.properties || {};
-            if (props.agentIdentity !== caller)     continue;
-            const entry = {id: node.id, ...props};
-            this.subscriptionCache.set(node.id, entry);
-            subscriptions.push(entry);
+        let subscriptions = this._listDurableSubscriptionsForOwner(caller);
+        if (!subscriptions) {
+            GraphService.requireDb('WakeSubscriptionService.list');
+            subscriptions = this._scanMemorySubscriptions({owner: caller, cache: true});
         }
+
         return {subscriptions: this._withRouteDelivery(subscriptions)};
     }
 
@@ -1906,8 +1827,7 @@ class WakeSubscriptionService extends Base {
      *     rotation}`, `rotation` being the decision on the seat's newest sunset receipt or null.
      */
     async fleetIdentities() {
-        const caller = RequestContextService.getAgentIdentityNodeId();
-        if (!caller) throw RequestContextService.unboundIdentityError('list fleet wake identities');
+        this._requireBoundIdentity('list fleet wake identities');
 
         const observations = await readActiveWakeSubscriptionObservations({graphService: GraphService});
 
@@ -1977,17 +1897,8 @@ class WakeSubscriptionService extends Base {
      * @returns {Promise<Object>} {subscriptionId, events: [...], lastLogId, eventsReplayed}
      */
     async resync({subscriptionId, sinceLogId = 0} = {}) {
-        const caller = RequestContextService.getAgentIdentityNodeId();
-        if (!caller) throw RequestContextService.unboundIdentityError('resync');
-        if (!subscriptionId) throw new Error("Missing 'subscriptionId' parameter.");
-
-        const subscription = this._loadSubscription(subscriptionId);
-        if (!subscription) throw new Error(`Subscription not found: ${subscriptionId}`);
-        if (subscription.agentIdentity !== caller) {
-            throw new Error(`Permission denied: subscription ${subscriptionId} is owned by ${subscription.agentIdentity}, not ${caller}.`);
-        }
-
-        const {events, lastLogId} = this._collectSubscriptionEvents(subscription, sinceLogId);
+        const {subscription}      = this._requireOwnedSubscription(subscriptionId, 'resync'),
+              {events, lastLogId} = this._collectSubscriptionEvents(subscription, sinceLogId);
 
         return {
             subscriptionId,
@@ -2039,15 +1950,39 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
+     * @summary Reads the latest committed GraphLog id from storage when supported.
+     * @param {Object} [storage=GraphService.db?.storage] Graph storage handle.
+     * @returns {Number|null}
+     * @protected
+     */
+    _getLatestLogId(storage = GraphService.db?.storage) {
+        return typeof storage?.getLatestLogId === 'function' ? storage.getLatestLogId() : null;
+    }
+
+    /**
      * @summary The current GraphLog head, used as the watermark a no-walk poll reports.
      * @returns {Number} The highest committed log id, or 0 when no log is reachable.
      * @protected
      */
     _getSnapshotHead() {
-        const storage = GraphService.db?.storage;
-        const head    = typeof storage?.getLatestLogId === 'function' ? storage.getLatestLogId() : null;
-
+        const head = this._getLatestLogId();
         return Number.isFinite(head) ? head : 0;
+    }
+
+    /**
+     * @summary Non-fatally stamps observational telemetry properties onto a subscription node and its cache entry.
+     * @param {Object} subscription Cached WAKE_SUBSCRIPTION entry.
+     * @param {Object} properties Telemetry fields to merge.
+     * @param {String} label Field label used in the warning log on failure.
+     * @protected
+     */
+    _stampSubscriptionTelemetry(subscription, properties, label) {
+        try {
+            GraphService.upsertNode({id: subscription.id, properties});
+            Object.assign(subscription, properties);
+        } catch (error) {
+            logger.warn(`[WakeSubscription] ${label} stamp failed for ${subscription.id}: ${error?.message ?? error}`);
+        }
     }
 
     /**
@@ -2072,29 +2007,14 @@ class WakeSubscriptionService extends Base {
      * `{subscriptionId, pending, digest, digestPriority, watermark, eventsReplayed}`
      */
     async pollDigest({subscriptionId, sinceLogId = 0} = {}) {
-        const caller = RequestContextService.getAgentIdentityNodeId();
-        if (!caller) throw RequestContextService.unboundIdentityError('poll-digest');
-        if (!subscriptionId) throw new Error("Missing 'subscriptionId' parameter.");
-
-        const subscription = this._loadSubscription(subscriptionId);
-        if (!subscription) throw new Error(`Subscription not found: ${subscriptionId}`);
-        if (subscription.agentIdentity !== caller) {
-            throw new Error(`Permission denied: subscription ${subscriptionId} is owned by ${subscription.agentIdentity}, not ${caller}.`);
-        }
+        const {caller, subscription} = this._requireOwnedSubscription(subscriptionId, 'poll-digest');
 
         // Observational telemetry, never a cursor: an AUTHENTICATED poll stamps `lastPollAt` on
         // the subscription row so pull-route health can derive recency ("healthy, polls
         // elsewhere" vs "nobody ever polls") — while the watermark stays client-held by
         // contract, so the plane remains cursor-stateless. Non-fatal by design: a failed stamp
         // must never cost the caller its digest.
-        try {
-            const lastPollAt = new Date().toISOString();
-
-            GraphService.upsertNode({id: subscriptionId, properties: {lastPollAt}});
-            subscription.lastPollAt = lastPollAt;
-        } catch (error) {
-            logger.warn(`[WakeSubscription] lastPollAt stamp failed for ${subscriptionId}: ${error?.message ?? error}`);
-        }
+        this._stampSubscriptionTelemetry(subscription, {lastPollAt: new Date().toISOString()}, 'lastPollAt');
 
         // A seat whose sunset handover waits for its fresh session gets no wakes in the session that
         // ended. The watermark stays where the caller holds it, so the fresh session, which inherits
@@ -2148,20 +2068,12 @@ class WakeSubscriptionService extends Base {
 
             // The refractories' inputs, stamped as `lastPollAt` is: observations, never cursors, non-fatal.
             // As on a push route, only a digest that carried an urgent event starts the urgent refractory.
-            try {
-                const
-                    now        = Date.now(),
-                    properties = {lastDigestAt: new Date(now).toISOString()};
+            const now          = Date.now(),
+                  lastDigestAt = new Date(now).toISOString(),
+                  properties   = {lastDigestAt};
 
-                if (events.some(event => isUrgentWakeEvent(event, now))) {
-                    properties.lastUrgentDigestAt = properties.lastDigestAt
-                }
-
-                GraphService.upsertNode({id: subscriptionId, properties});
-                Object.assign(subscription, properties);
-            } catch (error) {
-                logger.warn(`[WakeSubscription] lastDigestAt stamp failed for ${subscriptionId}: ${error?.message ?? error}`);
-            }
+            if (events.some(event => isUrgentWakeEvent(event, now))) properties.lastUrgentDigestAt = lastDigestAt;
+            this._stampSubscriptionTelemetry(subscription, properties, 'lastDigestAt');
         }
 
         // the caller's own open work rides a digest that its events made; it is state, so it makes none itself
@@ -2289,20 +2201,15 @@ class WakeSubscriptionService extends Base {
         // call. It is deliberately not a window — nothing is dropped, and no `boundedFrom` is reported.
         // `match()` reconciles each candidate against current read state as it goes, so replaying from a
         // stale watermark is semantically correct; only the cost of doing it in one call was wrong.
-        const snapshotMaxLogId = typeof storage.getLatestLogId === 'function'
-            ? storage.getLatestLogId()
-            : null;
-        const head = Number.isFinite(snapshotMaxLogId) ? snapshotMaxLogId : Number.MAX_SAFE_INTEGER;
+        const snapshotMaxLogId = this._getLatestLogId(storage),
+              head             = Number.isFinite(snapshotMaxLogId) ? snapshotMaxLogId : Number.MAX_SAFE_INTEGER;
 
-        let cursor    = sinceLogId;
-        let lastLogId = sinceLogId;
-        let pages     = 0;
+        let cursor    = sinceLogId,
+            lastLogId = sinceLogId,
+            pages     = 0;
 
         while (pages < this.pollDigestMaxPages && cursor < head) {
-            const delta = storage.getDeltaLog(cursor, {
-                limit  : this.pumpBatchSize,
-                untilId: snapshotMaxLogId
-            });
+            const delta = storage.getDeltaLog(cursor, {limit: this.pumpBatchSize, untilId: snapshotMaxLogId});
             pages++;
 
             if (Number.isFinite(delta.lastLogId)) lastLogId = delta.lastLogId;
@@ -2310,20 +2217,7 @@ class WakeSubscriptionService extends Base {
             // Trigger evaluation walks the delta entities. SENT_TO_ME / PERMISSION_GRANTED examine
             // edges; generic nodes remain cache invalidation only. TASK_STATE_CHANGED consumes the
             // immutable typed-event rows returned separately by getDeltaLog().
-            for (const edgeRef of delta.invalidEdges) {
-                const logId   = edgeRef.logId || delta.entityLogIds?.get(edgeRef.id) || delta.lastLogId;
-                const matched = this._evaluateEdgeAgainstSubscription(edgeRef, subscription, logId);
-                if (matched) events.push(matched);
-            }
-            for (const nodeId of delta.invalidNodes) {
-                const logId   = delta.entityLogIds?.get(nodeId) || delta.lastLogId;
-                const matched = this._evaluateNodeAgainstSubscription(nodeId, subscription, logId);
-                if (matched) events.push(matched);
-            }
-            for (const trace of delta.events || []) {
-                const matched = this._evaluateTypedEventAgainstSubscription(trace, subscription);
-                if (matched) events.push(matched);
-            }
+            events.push(...this._collectDeltaPageMatches(delta, subscription));
 
             // Pulses are read for THIS page's range, inside the loop. Reading them once over the whole
             // range was the second unbounded read, and bounding that single read with
@@ -2336,12 +2230,40 @@ class WakeSubscriptionService extends Base {
 
             // `hasMore` is the storage layer's own "this page was full" signal. The progress guard is
             // independent of it: a cursor that cannot advance would otherwise spin on the same rows.
-            if (!delta.hasMore) break;
-            if (!(delta.lastLogId > cursor)) break;
+            if (!delta.hasMore || !(delta.lastLogId > cursor)) break;
             cursor = delta.lastLogId;
         }
 
         return {events, lastLogId}
+    }
+
+    /**
+     * @summary Evaluates one GraphLog delta page's edges, nodes, and typed events against one subscription.
+     * @param {Object} delta Page returned by `storage.getDeltaLog(...)`.
+     * @param {Object} subscription Cached WAKE_SUBSCRIPTION entry.
+     * @param {Set<String>|null} [evaluatedEntities=null] Optional cross-page deduplication set used by `pump()`.
+     * @returns {Object[]} Matched wake-event envelopes for this page.
+     * @protected
+     */
+    _collectDeltaPageMatches(delta, subscription, evaluatedEntities = null) {
+        const matches = [];
+
+        for (const edgeRef of delta.invalidEdges) {
+            if (evaluatedEntities?.has(`edge:${edgeRef.id}`)) continue;
+            const matched = this._evaluateEdgeAgainstSubscription(edgeRef, subscription, edgeRef.logId || delta.entityLogIds?.get(edgeRef.id) || delta.lastLogId);
+            if (matched) matches.push(matched);
+        }
+        for (const nodeId of delta.invalidNodes) {
+            if (evaluatedEntities?.has(`node:${nodeId}`)) continue;
+            const matched = this._evaluateNodeAgainstSubscription(nodeId, subscription, delta.entityLogIds?.get(nodeId) || delta.lastLogId);
+            if (matched) matches.push(matched);
+        }
+        for (const trace of delta.events || []) {
+            const matched = this._evaluateTypedEventAgainstSubscription(trace, subscription);
+            if (matched) matches.push(matched);
+        }
+
+        return matches;
     }
 
     /**
@@ -2648,37 +2570,21 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _reconcileDuplicateSubscriptions(owner) {
-        const sqlite = GraphService.db?.storage?.db;
-        if (!sqlite) return 0;
+        const parsed = this._queryDurableSubscriptions({
+            where  : [`json_extract(data, '$.properties.agentIdentity') = ?`, reusableWakeSubscriptionStatusSql()],
+            params : [owner],
+            orderBy: SUBSCRIPTION_ACTIVE_FIRST_ORDER_SQL,
+            hydrate: false
+        });
 
-        const rows = sqlite.prepare(`
-            SELECT id, data FROM Nodes
-            WHERE json_extract(data, '$.label') = 'WAKE_SUBSCRIPTION'
-              AND json_extract(data, '$.properties.agentIdentity') = ?
-              AND ${reusableWakeSubscriptionStatusSql()}
-            ORDER BY CASE WHEN ${activeWakeSubscriptionStatusSql()} THEN 0 ELSE 1 END ASC,
-                     COALESCE(
-                         json_extract(data, '$.properties.updatedAt'),
-                         json_extract(data, '$.properties.createdAt'),
-                         ''
-                     ) DESC
-        `).all(owner);
-
-        if (rows.length <= 1) return 0;
-
-        // Parse durable rows into route-key-comparable cache entries.
-        const subscriptions = rows
-            .map(row => this._parseDurableSubscriptionRow(row))
-            .filter(Boolean)
-            .map(({id, node}) => ({id, ...(node.properties || {})}));
-
-        if (subscriptions.length <= 1) return 0;
+        if (!parsed || parsed.length <= 1) return 0;
 
         // Group by canonical route key (preserves active-first, newest-first order within each group
         // via Map insertion order because SQL already ordered by status and updatedAt/createdAt DESC).
         const byRouteKey = new Map();
-        for (const subscription of subscriptions) {
-            const key = this._buildSubscriptionRouteKey(subscription);
+        for (const {id, node} of parsed) {
+            const subscription = {id, ...(node.properties || {})},
+                  key          = this._buildSubscriptionRouteKey(subscription);
             if (!byRouteKey.has(key)) byRouteKey.set(key, []);
             byRouteKey.get(key).push(subscription);
         }
@@ -2715,21 +2621,10 @@ class WakeSubscriptionService extends Base {
         const subscription = this._loadSubscription(subscriptionId);
         if (!subscription) return false;
 
-        const updatedProperties = {
-            ...subscription,
-            status   : 'retired',
-            retiredAt: new Date().toISOString()
-        };
-        delete updatedProperties.id; // upsertNode expects properties separately from id
-
-        GraphService.upsertNode({
-            id        : subscriptionId,
-            type      : 'WAKE_SUBSCRIPTION',
-            properties: updatedProperties
+        this._persistSubscription(subscriptionId, {...subscription, status: 'retired', retiredAt: new Date().toISOString()}, {
+            cache        : false,
+            clearDegraded: true
         });
-
-        WebhookDeliveryService.clearDegraded(subscriptionId);
-        this.subscriptionCache.delete(subscriptionId);
         return true;
     }
 
@@ -2746,30 +2641,18 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _getCandidateSubscriptions(owner, trigger, harnessTarget) {
-        const sqlite = GraphService.db?.storage?.db;
-        if (sqlite) {
-            const rows = sqlite.prepare(`
-                SELECT id, data FROM Nodes
-                WHERE json_extract(data, '$.label') = 'WAKE_SUBSCRIPTION'
-                  AND json_extract(data, '$.properties.agentIdentity') = ?
-                  AND json_extract(data, '$.properties.trigger') = ?
-                  AND json_extract(data, '$.properties.harnessTarget') = ?
-                  AND ${reusableWakeSubscriptionStatusSql()}
-                ORDER BY CASE WHEN ${activeWakeSubscriptionStatusSql()} THEN 0 ELSE 1 END ASC,
-                         COALESCE(
-                             json_extract(data, '$.properties.updatedAt'),
-                             json_extract(data, '$.properties.createdAt'),
-                             ''
-                         ) DESC
-            `).all(owner, trigger, harnessTarget);
+        const durable = this._queryDurableSubscriptions({
+            where  : [
+                `json_extract(data, '$.properties.agentIdentity') = ?`,
+                `json_extract(data, '$.properties.trigger') = ?`,
+                `json_extract(data, '$.properties.harnessTarget') = ?`,
+                reusableWakeSubscriptionStatusSql()
+            ],
+            params : [owner, trigger, harnessTarget],
+            orderBy: SUBSCRIPTION_ACTIVE_FIRST_ORDER_SQL
+        });
 
-            return rows
-                .map(row => this._parseDurableSubscriptionRow(row))
-                .filter(Boolean)
-                .map(({id, node}) => this._hydrateSubscriptionFromDurableNode(id, node));
-        }
-
-        return this._getCandidateSubscriptionsFromMemory(owner, sub => sub.trigger === trigger && sub.harnessTarget === harnessTarget);
+        return durable ?? this._getCandidateSubscriptionsFromMemory(owner, sub => sub.trigger === trigger && sub.harnessTarget === harnessTarget);
     }
 
     /**
@@ -2782,29 +2665,18 @@ class WakeSubscriptionService extends Base {
     _getActiveWebhookWakeSubscriptions(owner) {
         if (typeof owner !== 'string' || !owner) return [];
 
-        const sqlite = GraphService.db?.storage?.db;
-        if (sqlite) {
-            const rows = sqlite.prepare(`
-                SELECT id, data FROM Nodes
-                WHERE json_extract(data, '$.label') = 'WAKE_SUBSCRIPTION'
-                  AND json_extract(data, '$.properties.agentIdentity') = ?
-                  AND json_extract(data, '$.properties.harnessTarget') = 'a2a-webhook'
-                  AND COALESCE(json_extract(data, '$.properties.trigger'), '') != ?
-                  AND ${activeWakeSubscriptionStatusSql()}
-                ORDER BY COALESCE(
-                    json_extract(data, '$.properties.updatedAt'),
-                    json_extract(data, '$.properties.createdAt'),
-                    ''
-                ) DESC
-            `).all(owner, SESSION_ROTATE_TRIGGER);
+        const durable = this._queryDurableSubscriptions({
+            where  : [
+                `json_extract(data, '$.properties.agentIdentity') = ?`,
+                `json_extract(data, '$.properties.harnessTarget') = 'a2a-webhook'`,
+                `COALESCE(json_extract(data, '$.properties.trigger'), '') != ?`,
+                activeWakeSubscriptionStatusSql()
+            ],
+            params : [owner, SESSION_ROTATE_TRIGGER],
+            orderBy: `${SUBSCRIPTION_UPDATED_AT_ORDER_SQL} DESC`
+        });
 
-            return rows
-                .map(row => this._parseDurableSubscriptionRow(row))
-                .filter(Boolean)
-                .map(({id, node}) => this._hydrateSubscriptionFromDurableNode(id, node));
-        }
-
-        return this._getCandidateSubscriptionsFromMemory(
+        return durable ?? this._getCandidateSubscriptionsFromMemory(
             owner,
             sub => isActiveWakeSubscriptionStatus(sub.status) &&
                 sub.harnessTarget === 'a2a-webhook' &&
@@ -2985,6 +2857,53 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
+     * @summary Queries durable `WAKE_SUBSCRIPTION` rows from SQLite, parsing and optionally hydrating them.
+     * @param {Object} [opts]
+     * @param {String[]} [opts.where=[]] Additional SQL WHERE predicates combined with `AND`.
+     * @param {Array} [opts.params=[]] Positional SQL bind parameters.
+     * @param {String} [opts.orderBy=''] Optional SQL ORDER BY clause (without `ORDER BY`).
+     * @param {Boolean} [opts.hydrate=true] When true, hydrates each row into graph/subscription caches.
+     * @returns {Object[]|null} Hydrated entries (or raw `{id, node}` rows when `hydrate: false`), or `null` when SQLite is unavailable.
+     * @protected
+     */
+    _queryDurableSubscriptions({where = [], params = [], orderBy = '', hydrate = true} = {}) {
+        const sqlite = GraphService.db?.storage?.db;
+        if (!sqlite) return null;
+
+        const predicates = [`json_extract(data, '$.label') = 'WAKE_SUBSCRIPTION'`, ...where].join(' AND '),
+              sql        = `SELECT id, data FROM Nodes WHERE ${predicates}${orderBy ? ` ORDER BY ${orderBy}` : ''}`,
+              parsed     = sqlite.prepare(sql).all(...params).map(row => this._parseDurableSubscriptionRow(row)).filter(Boolean);
+
+        return hydrate ? parsed.map(({id, node}) => this._hydrateSubscriptionFromDurableNode(id, node)) : parsed;
+    }
+
+    /**
+     * @summary Scans in-memory graph nodes for `WAKE_SUBSCRIPTION` entries.
+     * @param {Object} [opts]
+     * @param {String|null} [opts.owner=null] Optional owner identity filter.
+     * @param {Function|null} [opts.predicate=null] Optional entry filter predicate.
+     * @param {Boolean} [opts.cache=false] When true, populates `subscriptionCache` for each matched entry.
+     * @returns {Object[]} Matched subscription entries (`{id, ...properties}`).
+     * @protected
+     */
+    _scanMemorySubscriptions({owner = null, predicate = null, cache = false} = {}) {
+        const results = [],
+              db      = GraphService.db;
+        if (!db) return results;
+
+        for (const node of db.nodes.items) {
+            if (node.label !== 'WAKE_SUBSCRIPTION') continue;
+            const entry = {id: node.id, ...(node.properties || {})};
+            if (owner && entry.agentIdentity !== owner) continue;
+            if (predicate && !predicate(entry)) continue;
+            if (cache) this.subscriptionCache.set(node.id, entry);
+            results.push(entry);
+        }
+
+        return results;
+    }
+
+    /**
      * @summary In-memory subscription scan fallback for unit-test harnesses where the
      * graph storage substrate is replaced. Pulls reusable (`active` and `degraded`) nodes from
      * `GraphService.db.nodes` and applies the caller-supplied predicate on the WAKE_SUBSCRIPTION's
@@ -2996,27 +2915,12 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _getCandidateSubscriptionsFromMemory(owner, predicate) {
-        const candidates = [];
-        const db         = GraphService.db;
-        if (!db) return candidates;
-
-        for (const node of db.nodes.items) {
-            if (node.label !== 'WAKE_SUBSCRIPTION')       continue;
-            const props = node.properties || {};
-            if (props.agentIdentity !== owner)            continue;
-            if (!isReusableWakeSubscriptionStatus(props.status)) continue;
-            const entry = {id: node.id, ...props};
-            if (!predicate(entry))                        continue;
-            candidates.push(entry);
-        }
-
-        return candidates.sort((a, b) => {
-            const aActive = isActiveWakeSubscriptionStatus(a.status) ? 0 : 1;
-            const bActive = isActiveWakeSubscriptionStatus(b.status) ? 0 : 1;
-            if (aActive !== bActive) return aActive - bActive;
-            const aTime = a.updatedAt || a.createdAt || '';
-            const bTime = b.updatedAt || b.createdAt || '';
-            return bTime.localeCompare(aTime);
+        return this._scanMemorySubscriptions({
+            owner,
+            predicate: entry => isReusableWakeSubscriptionStatus(entry.status) && predicate(entry)
+        }).sort((a, b) => {
+            const activeDiff = (isActiveWakeSubscriptionStatus(a.status) ? 0 : 1) - (isActiveWakeSubscriptionStatus(b.status) ? 0 : 1);
+            return activeDiff || (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '');
         });
     }
 
@@ -3032,24 +2936,11 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _listDurableSubscriptionsForOwner(owner) {
-        const sqlite = GraphService.db?.storage?.db;
-        if (!sqlite) return null;
-
-        const rows = sqlite.prepare(`
-            SELECT id, data FROM Nodes
-            WHERE json_extract(data, '$.label') = 'WAKE_SUBSCRIPTION'
-              AND json_extract(data, '$.properties.agentIdentity') = ?
-            ORDER BY COALESCE(
-                json_extract(data, '$.properties.updatedAt'),
-                json_extract(data, '$.properties.createdAt'),
-                ''
-            ) ASC
-        `).all(owner);
-
-        return rows
-            .map(row => this._parseDurableSubscriptionRow(row))
-            .filter(Boolean)
-            .map(({id, node}) => this._hydrateSubscriptionFromDurableNode(id, node));
+        return this._queryDurableSubscriptions({
+            where  : [`json_extract(data, '$.properties.agentIdentity') = ?`],
+            params : [owner],
+            orderBy: `${SUBSCRIPTION_UPDATED_AT_ORDER_SQL} ASC`
+        });
     }
 
     /**
@@ -3069,6 +2960,23 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
+     * @summary Safely parses a SQLite JSON `data` column, logging a warning and returning `null` on failure.
+     * @param {String|null|undefined} data Raw JSON string from SQLite.
+     * @param {String} context Warning context prefix logged if JSON parsing fails.
+     * @returns {Object|null}
+     * @protected
+     */
+    _parseJsonRow(data, context) {
+        if (!data) return null;
+        try {
+            return JSON.parse(data);
+        } catch (error) {
+            logger.warn(`[WakeSubscription] ${context}: ${error.message}`);
+            return null;
+        }
+    }
+
+    /**
      * @summary Parses a SQLite Nodes row that should contain a WAKE_SUBSCRIPTION graph node.
      *
      * Malformed historical rows are ignored rather than breaking `list` for the caller. The warning
@@ -3079,15 +2987,40 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _parseDurableSubscriptionRow(row) {
-        if (!row?.data) return null;
+        const node = this._parseJsonRow(row?.data, `Failed to parse durable subscription row ${row?.id}`);
+        if (node?.label !== 'WAKE_SUBSCRIPTION') return null;
+        return {id: row.id || node.id, node: {...node, id: node.id || row.id}};
+    }
 
+    /**
+     * @summary Merges a durable SQLite node payload into the in-memory graph cache without
+     * overwriting richer cached properties.
+     * @param {String} id Node identifier.
+     * @param {Object} durableNode Parsed SQLite `Nodes.data` payload.
+     * @param {Object} [opts]
+     * @param {String|null} [opts.defaultLabel=null] Fallback label when adding an uncached node.
+     * @param {Boolean} [opts.disableAutoSave=false] Temporarily disables `db.autoSave` while adding.
+     * @protected
+     */
+    _mergeNodeIntoGraphCache(id, durableNode, {defaultLabel = null, disableAutoSave = false} = {}) {
+        const db         = GraphService.db,
+              properties = durableNode.properties || {},
+              cachedNode = db?.nodes?.get(id);
+
+        if (cachedNode) {
+            cachedNode.label      = durableNode.label || cachedNode.label;
+            cachedNode.properties = {...(cachedNode.properties || {}), ...properties};
+            return;
+        }
+
+        const nodeToAdd   = defaultLabel ? {...durableNode, id, label: durableNode.label || defaultLabel, properties} : durableNode,
+              wasAutoSave = db?.autoSave;
+
+        if (disableAutoSave && db) db.autoSave = false;
         try {
-            const node = JSON.parse(row.data);
-            if (node?.label !== 'WAKE_SUBSCRIPTION') return null;
-            return {id: row.id || node.id, node: {...node, id: node.id || row.id}};
-        } catch (error) {
-            logger.warn(`[WakeSubscription] Failed to parse durable subscription row ${row.id}: ${error.message}`);
-            return null;
+            db?.nodes?.add(nodeToAdd);
+        } finally {
+            if (disableAutoSave && db) db.autoSave = wasAutoSave;
         }
     }
 
@@ -3104,31 +3037,10 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _hydrateSubscriptionFromDurableNode(subscriptionId, node) {
-        const id         = subscriptionId || node.id;
-        const properties = node.properties || {};
-        const db         = GraphService.db;
-        const cachedNode = db?.nodes?.get(id);
+        const id         = subscriptionId || node.id,
+              properties = node.properties || {};
 
-        if (cachedNode) {
-            cachedNode.label      = node.label || cachedNode.label;
-            cachedNode.properties = {
-                ...(cachedNode.properties || {}),
-                ...properties
-            };
-        } else {
-            const wasAutoSave = db?.autoSave;
-            if (db) db.autoSave = false;
-            try {
-                db?.nodes?.add({
-                    ...node,
-                    id,
-                    label: node.label || 'WAKE_SUBSCRIPTION',
-                    properties
-                });
-            } finally {
-                if (db) db.autoSave = wasAutoSave;
-            }
-        }
+        this._mergeNodeIntoGraphCache(id, node, {defaultLabel: 'WAKE_SUBSCRIPTION', disableAutoSave: true});
 
         const entry = {id, ...properties};
         this.subscriptionCache.set(id, entry);
@@ -3175,17 +3087,7 @@ class WakeSubscriptionService extends Base {
 
         this.validateHarnessTargetMetadata(refreshed.harnessTarget, refreshed.harnessTargetMetadata || {});
 
-        const {id, ...properties} = refreshed;
-        GraphService.upsertNode({
-            id,
-            type: 'WAKE_SUBSCRIPTION',
-            properties
-        });
-
-        WebhookDeliveryService.clearDegraded(id);
-        this.subscriptionCache.set(id, refreshed);
-
-        return refreshed;
+        return this._persistSubscription(refreshed.id, refreshed, {clearDegraded: true});
     }
 
     /**
