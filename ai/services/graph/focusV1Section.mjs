@@ -1,17 +1,14 @@
 import {Buffer}             from 'node:buffer';
 import {execFile}           from 'node:child_process';
 import fs                   from 'node:fs';
-import path                 from 'node:path';
 import {promisify}          from 'node:util';
 import {validateMergeReady} from '../../scripts/lifecycle/validateMergeReady.mjs';
 import {
     mergeHoldToken,
     resolveMergeHold
 } from '../github-workflow/shared/mergeHoldTokens.mjs';
-import {
-    formatGoldenPathCapturedAt
-} from './goldenPathTimestamp.mjs';
-import {writeFileAtomicSync} from '../shared/atomicFileWrite.mjs';
+import {formatGoldenPathCapturedAt} from './goldenPathTimestamp.mjs';
+import {writeFileAtomicSync}        from '../shared/atomicFileWrite.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -101,14 +98,7 @@ export const FOCUS_V1_OUTBOUND_MAX_ROWS = 4;
  * @type {ReadonlyArray<String>}
  */
 export const FOCUS_V1_DOCK_VIEW_KEYS = Object.freeze([
-    'fleet',
-    'stream',
-    'memories',
-    'operator',
-    'tasks',
-    'catchUp',
-    'goldenPath',
-    'detail'
+    'fleet', 'stream', 'memories', 'operator', 'tasks', 'catchUp', 'goldenPath', 'detail'
 ]);
 
 /**
@@ -116,22 +106,14 @@ export const FOCUS_V1_DOCK_VIEW_KEYS = Object.freeze([
  * @type {ReadonlyArray<String>}
  */
 export const FOCUS_V1_ROUTE_VIEW_KEYS = Object.freeze([
-    'home',
-    'observatory',
-    'system',
-    'accounts',
-    'setup',
-    'chat'
+    'home', 'observatory', 'system', 'accounts', 'setup', 'chat'
 ]);
 
 /**
  * Complete ordered catalog of Fleet Manager v1 view keys (`8` dock panes + `6` route views).
  * @type {ReadonlyArray<String>}
  */
-export const FOCUS_V1_VIEW_KEYS = Object.freeze([
-    ...FOCUS_V1_DOCK_VIEW_KEYS,
-    ...FOCUS_V1_ROUTE_VIEW_KEYS
-]);
+export const FOCUS_V1_VIEW_KEYS = Object.freeze([...FOCUS_V1_DOCK_VIEW_KEYS, ...FOCUS_V1_ROUTE_VIEW_KEYS]);
 
 /**
  * Plane-neutral default reason emitted when a Focus (v1) block has neither a host-edge reader nor
@@ -156,24 +138,32 @@ export const CLOUD_PLANE_HOST_EDGE_ABSENT_REASON =
 export const PRIVATE_LEDGER_ABSENT_REASON =
     'no public-flagged reach or outbound ledger rows supplied';
 
-/**
- * Private goal/target property names that must never survive into a public Focus (v1) projection
- * even if a caller attaches them to a row.
- * @type {ReadonlyArray<String>}
- */
-const FORBIDDEN_PRIVATE_FIELDS = Object.freeze([
-    'goal',
-    'goals',
-    'target',
-    'targets',
-    'privateTarget',
-    'weeklyTarget',
-    'revenue',
-    'price',
-    'pricing',
-    'client',
-    'clientName',
-    'customer'
+const INSTITUTION_REPO         = 'neomjs/neo-agent-institution';
+const DEFAULT_REACH_SOURCE_URL = 'https://github.com/neomjs/neo/graphs/traffic';
+const DEFAULT_REACH_QUERY      = 'gh api repos/neomjs/neo/traffic/views';
+
+const KNOWN_ROW_STATE_PHRASES = Object.freeze([
+    'passed with gaps', 'passed', 'ready', 'failed', 'unknown', 'partial', 'blocked', 'in-progress', 'pending'
+]);
+
+const PUBLIC_NUMBER_FIELDS = Object.freeze(['value', 'delta', 'count', 'repliesWaiting']);
+const PUBLIC_STRING_FIELDS = Object.freeze([
+    'lastPostAt', 'lastInteractionAt', 'lastPublishDate', 'cadence',
+    'windowSemantics', 'claimClass', 'falsifyingQuery', 'asOf', 'sourceUrl'
+]);
+
+const GREEN_CHECK_STATES = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+const FAIL_CHECK_STATES  = new Set(['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'ERROR', 'STARTUP_FAILURE']);
+
+const FOCUS_V1_COMPACTION_STEPS = Object.freeze([
+    {v1CharCap: 220, viewCharCap: 140, includeNewerSource: true,  opPrCap: 3, compactMeta: false,     compactOutbound: false,     includeModules: true},
+    {v1CharCap: 165, viewCharCap: 105, includeNewerSource: true,  opPrCap: 2, compactMeta: false,     compactOutbound: false,     includeModules: true},
+    {v1CharCap: 130, viewCharCap: 80,  includeNewerSource: false, opPrCap: 2, compactMeta: false,     compactOutbound: false,     includeModules: true},
+    {v1CharCap: 105, viewCharCap: 60,  includeNewerSource: false, opPrCap: 1, compactMeta: true,      compactOutbound: true,      includeModules: false},
+    {v1CharCap: 85,  viewCharCap: 45,  includeNewerSource: false, opPrCap: 0, compactMeta: true,      compactOutbound: true,      includeModules: false},
+    {v1CharCap: 68,  viewCharCap: 36,  includeNewerSource: false, opPrCap: 0, compactMeta: 'minimal', compactOutbound: true,      includeModules: false},
+    {v1CharCap: 54,  viewCharCap: 28,  includeNewerSource: false, opPrCap: 0, compactMeta: 'minimal', compactOutbound: 'minimal', includeModules: false},
+    {v1CharCap: 46,  viewCharCap: 22,  includeNewerSource: false, opPrCap: 0, compactMeta: 'minimal', compactOutbound: 'minimal', includeModules: false}
 ]);
 
 /**
@@ -199,7 +189,7 @@ export class FocusSourceUnavailable extends Error {
  * @returns {Function} Async reader function that refuses with `FocusSourceUnavailable`.
  */
 export function makeRefusingFocusV1Reader(reason = CLOUD_PLANE_HOST_EDGE_ABSENT_REASON) {
-    if (typeof reason !== 'string' || reason.trim().length === 0) {
+    if (typeof reason !== 'string' || !reason.trim()) {
         throw new TypeError('makeRefusingFocusV1Reader: a non-empty `reason` string is required');
     }
 
@@ -231,17 +221,25 @@ function sanitizeReaderReason(error) {
         .slice(0, 160);
 }
 
-const KNOWN_ROW_STATE_PHRASES = Object.freeze([
-    'passed with gaps',
-    'passed',
-    'ready',
-    'failed',
-    'unknown',
-    'partial',
-    'blocked',
-    'in-progress',
-    'pending'
-]);
+/**
+ * @summary Normalizes one `·`-delimited `Row state:` segment for phrase matching.
+ * @param {String} segment Raw segment text.
+ * @returns {String}
+ */
+const cleanRowStateSegment = segment => segment
+    .replace(/^[`*\s]+|[`*\s]+$/g, '')
+    .split(/\s+(?:—|--)\s+/)[0]
+    .trim()
+    .toLowerCase();
+
+/**
+ * @summary Reports whether a normalized `Row state:` segment starts with a given state phrase.
+ * @param {String} cleaned Normalized segment.
+ * @param {String} phrase Candidate state word/phrase.
+ * @returns {Boolean}
+ */
+const matchesStatePhrase = (cleaned, phrase) =>
+    cleaned === phrase || new RegExp(`^${phrase}(?:[,:;]|\\s|$)`, 'i').test(cleaned);
 
 /**
  * @summary Extracts the steward state token from a `Row state:` body after `plan:` truncation,
@@ -254,27 +252,17 @@ function extractRowStateWord(withoutPlan) {
     const segments = withoutPlan.split(/\s*·\s*/);
 
     for (const rawSeg of segments) {
-        const cleaned = rawSeg
-            .replace(/^[`*\s]+|[`*\s]+$/g, '')
-            .split(/\s+(?:—|--)\s+/)[0]
-            .trim()
-            .toLowerCase();
-
+        const cleaned = cleanRowStateSegment(rawSeg);
         if (!cleaned) continue;
 
-        for (const phrase of KNOWN_ROW_STATE_PHRASES) {
-            if (cleaned === phrase || new RegExp(`^${phrase}(?:[,:;]|\\s|$)`, 'i').test(cleaned)) {
-                return phrase;
-            }
-        }
+        const matched = KNOWN_ROW_STATE_PHRASES.find(phrase => matchesStatePhrase(cleaned, phrase));
+        if (matched) return matched;
     }
 
     const firstSeg = segments[0]?.replace(/^[`*\s]+|[`*\s]+$/g, '').trim() || '';
     if (!/^row\s+\d+\b/i.test(firstSeg)) {
         const wordMatch = /^`?([a-zA-Z0-9_-]+)`?/.exec(firstSeg);
-        if (wordMatch) {
-            return wordMatch[1].toLowerCase();
-        }
+        if (wordMatch) return wordMatch[1].toLowerCase();
     }
 
     return 'unknown';
@@ -291,30 +279,19 @@ function extractRowStateWord(withoutPlan) {
  * @returns {{found: Boolean, rawLine: (String|null), stateWord: String}}
  */
 export function parseRowStateLine(text) {
-    if (typeof text !== 'string' || text.trim().length === 0) {
-        return {found: false, rawLine: null, stateWord: 'unknown'};
-    }
-
-    const match = /(?:^|\n)\s*(?:\*\*Row state:\*\*|Row state:)\s*([^\r\n]+)/i.exec(text);
-
-    if (!match) {
-        return {found: false, rawLine: null, stateWord: 'unknown'};
-    }
-
-    const withoutPlan = match[1]
-        .replace(/\s*(?:·|—|-|,|;)?\s*\bplan:\s*.*$/i, '')
-        .trim();
+    const match = typeof text === 'string' && text.trim()
+        ? /(?:^|\n)\s*(?:\*\*Row state:\*\*|Row state:)\s*([^\r\n]+)/i.exec(text)
+        : null;
+    const withoutPlan = match?.[1].replace(/\s*(?:·|—|-|,|;)?\s*\bplan:\s*.*$/i, '').trim();
 
     if (!withoutPlan) {
         return {found: false, rawLine: null, stateWord: 'unknown'};
     }
 
-    const stateWord = extractRowStateWord(withoutPlan);
-
     return {
-        found  : true,
-        rawLine: `Row state: ${withoutPlan}`,
-        stateWord
+        found    : true,
+        rawLine  : `Row state: ${withoutPlan}`,
+        stateWord: extractRowStateWord(withoutPlan)
     };
 }
 
@@ -330,62 +307,34 @@ export function summarizeV1Rows(rows = [], expectedRows = 5) {
     const normalizedRows = [];
 
     for (let i = 0; i < Math.max(expectedRows, inputRows.length); i++) {
-        const entry     = inputRows[i] ?? {row: i + 1};
-        const rowNumber = entry.row ?? (i + 1);
-        const epicRef   = entry.epic != null ? String(entry.epic).replace(/^#?/, '#') : null;
-        const parsed    = entry.rawLine || entry.body
+        const entry        = inputRows[i] ?? {row: i + 1};
+        const rowNumber    = entry.row ?? (i + 1);
+        const epicRef      = entry.epic != null ? String(entry.epic).replace(/^#?/, '#') : null;
+        const fallbackWord = typeof entry.stateWord === 'string' ? entry.stateWord.toLowerCase() : 'unknown';
+        const parsed       = entry.rawLine || entry.body
             ? parseRowStateLine(entry.rawLine ?? entry.body)
             : {
-                found  : typeof entry.stateWord === 'string' && entry.stateWord.toLowerCase() !== 'unknown',
-                rawLine: typeof entry.stateWord === 'string' && entry.stateWord.toLowerCase() !== 'unknown'
-                    ? `Row state: ${entry.stateWord}`
-                    : null,
-                stateWord: typeof entry.stateWord === 'string' ? entry.stateWord.toLowerCase() : 'unknown'
+                found    : fallbackWord !== 'unknown',
+                rawLine  : fallbackWord !== 'unknown' ? `Row state: ${entry.stateWord}` : null,
+                stateWord: fallbackWord
             };
-
         const stateWord = parsed.found ? parsed.stateWord : 'unknown';
         const rawLine   = parsed.found
             ? parsed.rawLine
             : `unknown (${entry.reason || (epicRef ? `no Row state line on ${epicRef}` : 'no Row state line')})`;
 
-        normalizedRows.push({
-            row : rowNumber,
-            epic: epicRef,
-            rawLine,
-            stateWord
-        });
+        normalizedRows.push({row: rowNumber, epic: epicRef, rawLine, stateWord});
     }
 
-    let   passed  = 0;
-    let   ready   = 0;
-    let   failed  = 0;
-    let   unknown = 0;
+    const counts  = {passed: 0, ready: 0, failed: 0, unknown: 0};
     const missing = [];
 
     for (const row of normalizedRows) {
-        if (row.stateWord === 'passed') {
-            passed++;
-        } else {
-            if (row.stateWord === 'ready') {
-                ready++;
-            } else if (row.stateWord === 'failed') {
-                failed++;
-            } else if (row.stateWord === 'unknown') {
-                unknown++;
-            }
-            missing.push(`r${row.row}:${row.stateWord}`);
-        }
+        if (Object.hasOwn(counts, row.stateWord)) counts[row.stateWord]++;
+        if (row.stateWord !== 'passed') missing.push(`r${row.row}:${row.stateWord}`);
     }
 
-    return {
-        total  : normalizedRows.length,
-        passed,
-        ready,
-        failed,
-        unknown,
-        missing,
-        normalizedRows
-    };
+    return {total: normalizedRows.length, ...counts, missing, normalizedRows};
 }
 
 /**
@@ -427,9 +376,9 @@ function normalizeBuildClass(buildClass) {
  * @returns {{swept: Number, needingLove: Number, unassessed: String[], byKey: Object<String, Object>}}
  */
 export function evaluateViewReceipts(receipts = [], {viewKeys = FOCUS_V1_VIEW_KEYS} = {}) {
-    const list     = Array.isArray(receipts) ? receipts : [];
-    const grouped  = new Map();
-    const allKeys  = [...new Set([...viewKeys, ...list.map(r => r?.viewKey || r?.key).filter(Boolean)])];
+    const list    = Array.isArray(receipts) ? receipts : [];
+    const grouped = new Map();
+    const allKeys = [...new Set([...viewKeys, ...list.map(r => r?.viewKey || r?.key).filter(Boolean)])];
 
     list.forEach((receipt, index) => {
         const key = receipt?.viewKey || receipt?.key;
@@ -440,10 +389,7 @@ export function evaluateViewReceipts(receipts = [], {viewKeys = FOCUS_V1_VIEW_KE
         const parsedTime    = Date.parse(receipt.observedAt ?? receipt.asOf ?? '');
         const orderKey      = Number.isFinite(parsedTime) ? parsedTime : index;
 
-        if (!grouped.has(normalizedKey)) {
-            grouped.set(normalizedKey, []);
-        }
-
+        if (!grouped.has(normalizedKey)) grouped.set(normalizedKey, []);
         grouped.get(normalizedKey).push({
             viewKey         : normalizedKey,
             needsLove       : String(receipt.needsLove ?? 'unknown').trim(),
@@ -459,56 +405,37 @@ export function evaluateViewReceipts(receipts = [], {viewKeys = FOCUS_V1_VIEW_KE
         });
     });
 
-    const byKey      = {};
-    const unassessed = [];
-    let   swept      = 0;
+    const byKey       = {};
+    const unassessed  = [];
+    let   swept       = 0;
     let   needingLove = 0;
 
     for (const key of allKeys) {
         const entries = grouped.get(key) || [];
-
         if (entries.length === 0) {
             unassessed.push(key);
             byKey[key] = {status: 'unassessed', governing: null, newerSourceLine: null};
             continue;
         }
 
-        const sorted = [...entries].sort((a, b) => a.orderKey !== b.orderKey ? a.orderKey - b.orderKey : a.index - b.index);
-        const installedEntries = sorted.filter(e => e.buildClass === 'installed');
-        const sourceEntries    = sorted.filter(e => e.buildClass !== 'installed');
-
-        const governing = installedEntries.length > 0
-            ? installedEntries[installedEntries.length - 1]
-            : sourceEntries[sourceEntries.length - 1];
-
-        let newerSourceLine = null;
-        if (installedEntries.length > 0 && sourceEntries.length > 0) {
-            const latestSource = sourceEntries[sourceEntries.length - 1];
-            if (latestSource.orderKey > governing.orderKey ||
-                (latestSource.orderKey === governing.orderKey && latestSource.index > governing.index)) {
-                newerSourceLine = latestSource;
-            }
-        }
+        entries.sort((a, b) => a.orderKey !== b.orderKey ? a.orderKey - b.orderKey : a.index - b.index);
+        const installedEntries = entries.filter(e => e.buildClass === 'installed');
+        const sourceEntries    = entries.filter(e => e.buildClass !== 'installed');
+        const governing        = (installedEntries.length > 0 ? installedEntries : sourceEntries).at(-1);
+        const latestSource     = installedEntries.length > 0 ? sourceEntries.at(-1) : null;
+        const newerSourceLine  = latestSource && (
+            latestSource.orderKey > governing.orderKey ||
+            (latestSource.orderKey === governing.orderKey && latestSource.index > governing.index)
+        ) ? latestSource : null;
 
         swept++;
         const clean = isCleanNeedsLove(governing.needsLove);
-        if (!clean) {
-            needingLove++;
-        }
+        if (!clean) needingLove++;
 
-        byKey[key] = {
-            status: clean ? 'clean' : 'needs-love',
-            governing,
-            newerSourceLine
-        };
+        byKey[key] = {status: clean ? 'clean' : 'needs-love', governing, newerSourceLine};
     }
 
-    return {
-        swept,
-        needingLove,
-        unassessed,
-        byKey
-    };
+    return {swept, needingLove, unassessed, byKey};
 }
 
 /**
@@ -520,8 +447,8 @@ export function evaluateViewReceipts(receipts = [], {viewKeys = FOCUS_V1_VIEW_KE
  *    are admitted.
  * 2. Any `BUSINESS_GOAL` node (`type === 'BUSINESS_GOAL'` or `id` starting with `'business-goal-'`)
  *    is unconditionally excluded (mechanism & metric categories public; goals & targets private).
- * 3. Any forbidden private field (`goal`, `target`, `revenue`, `client`, `price`, etc.) is stripped
- *    from the projected record, and any text value containing a private marker is omitted.
+ * 3. Only allowlisted public scalar fields are copied; private fields (`goal`, `target`, `revenue`,
+ *    `client`, `price`, etc.) are never projected.
  * 4. When `allowlist` is provided (array or comma-separated string), metric rows with a `category` /
  *    `metricName` outside the allowlist are excluded.
  *
@@ -534,11 +461,7 @@ export function projectPublicBusinessRows(rows = [], {allowlist} = {}) {
     if (!Array.isArray(rows)) return [];
 
     const allowedSet = allowlist != null
-        ? new Set(
-            (Array.isArray(allowlist) ? allowlist : String(allowlist).split(','))
-                .map(item => String(item).trim())
-                .filter(Boolean)
-        )
+        ? new Set((Array.isArray(allowlist) ? allowlist : String(allowlist).split(',')).map(item => String(item).trim()).filter(Boolean))
         : null;
 
     const projected = [];
@@ -551,80 +474,91 @@ export function projectPublicBusinessRows(rows = [], {allowlist} = {}) {
         const nodeId     = String(raw.id ?? props.id ?? '');
         const publicFlag = 'publicFlag' in raw ? raw.publicFlag : props.publicFlag;
 
-        if (nodeType === 'BUSINESS_GOAL' || nodeId.startsWith('business-goal-')) {
-            continue;
-        }
-
-        if (publicFlag !== true || props.publicFlag === false) {
+        if (nodeType === 'BUSINESS_GOAL' || nodeId.startsWith('business-goal-') || publicFlag !== true || props.publicFlag === false) {
             continue;
         }
 
         const category = String(props.metricName ?? props.category ?? props.channel ?? '').trim();
-        if (!category) continue;
+        if (!category || (allowedSet && allowedSet.size > 0 && !allowedSet.has(category))) continue;
 
-        if (allowedSet && allowedSet.size > 0 && !allowedSet.has(category)) {
-            continue;
-        }
+        const cleanRow = {category, publicFlag: true};
 
-        const cleanRow = {
-            category,
-            publicFlag: true
-        };
-
-        if (typeof props.value === 'number' && Number.isFinite(props.value)) {
-            cleanRow.value = props.value;
+        for (const key of PUBLIC_NUMBER_FIELDS) {
+            if (typeof props[key] === 'number' && Number.isFinite(props[key])) cleanRow[key] = props[key];
         }
-        if (typeof props.delta === 'number' && Number.isFinite(props.delta)) {
-            cleanRow.delta = props.delta;
-        }
-        if (typeof props.count === 'number' && Number.isFinite(props.count)) {
-            cleanRow.count = props.count;
-        }
-        if (typeof props.repliesWaiting === 'number' && Number.isFinite(props.repliesWaiting)) {
-            cleanRow.repliesWaiting = props.repliesWaiting;
-        }
-        if (typeof props.overdue === 'boolean') {
-            cleanRow.overdue = props.overdue;
-        }
-        if (typeof props.lastPostAt === 'string' && props.lastPostAt.trim()) {
-            cleanRow.lastPostAt = props.lastPostAt.trim();
-        }
-        if (typeof props.lastInteractionAt === 'string' && props.lastInteractionAt.trim()) {
-            cleanRow.lastInteractionAt = props.lastInteractionAt.trim();
-        }
-        if (typeof props.lastPublishDate === 'string' && props.lastPublishDate.trim()) {
-            cleanRow.lastPublishDate = props.lastPublishDate.trim();
-        }
-        if (typeof props.cadence === 'string' && props.cadence.trim()) {
-            cleanRow.cadence = props.cadence.trim();
-        }
-        if (typeof props.windowSemantics === 'string' && props.windowSemantics.trim()) {
-            cleanRow.windowSemantics = props.windowSemantics.trim();
-        }
-        if (typeof props.claimClass === 'string' && props.claimClass.trim()) {
-            cleanRow.claimClass = props.claimClass.trim();
-        }
-        if (typeof props.falsifyingQuery === 'string' && props.falsifyingQuery.trim()) {
-            cleanRow.falsifyingQuery = props.falsifyingQuery.trim();
-        }
-        if (typeof props.asOf === 'string' && props.asOf.trim()) {
-            cleanRow.asOf = props.asOf.trim();
-        }
-        if (typeof props.sourceUrl === 'string' && props.sourceUrl.trim()) {
-            cleanRow.sourceUrl = props.sourceUrl.trim();
+        if (typeof props.overdue === 'boolean') cleanRow.overdue = props.overdue;
+        for (const key of PUBLIC_STRING_FIELDS) {
+            if (typeof props[key] === 'string' && props[key].trim()) cleanRow[key] = props[key].trim();
         }
         if (typeof props.channel === 'string' && props.channel.trim() && props.channel.trim() !== category) {
             cleanRow.channel = props.channel.trim();
-        }
-
-        for (const forbidden of FORBIDDEN_PRIVATE_FIELDS) {
-            delete cleanRow[forbidden];
         }
 
         projected.push(cleanRow);
     }
 
     return projected;
+}
+
+/**
+ * @summary Projects public rows from a reach block's `publicRows` or `ledgerRows` array.
+ * @param {Object} [source] Reach block descriptor.
+ * @param {String|String[]} [allowlist] Explicit category allowlist overriding `source.allowlist`.
+ * @returns {Object[]}
+ */
+function extractPublicRows(source, allowlist) {
+    const rawRows = Array.isArray(source?.publicRows)
+        ? source.publicRows
+        : Array.isArray(source?.ledgerRows)
+            ? source.ledgerRows
+            : [];
+
+    return projectPublicBusinessRows(rawRows, {allowlist: allowlist ?? source?.allowlist});
+}
+
+/**
+ * @summary Reads and validates a schema-versioned JSON file, distinguishing empty/missing paths
+ * (`absent`) from unreadable, invalid-JSON, or schema-mismatched payloads (`unknown`).
+ * @param {String} filePath File path to read.
+ * @param {Object} options
+ * @param {String} options.label Label interpolated into parse/schema error messages.
+ * @param {String} options.expectedSchema Expected schema version string.
+ * @param {Function} [options.getSchema] Extracts the declared schema identifier from parsed JSON.
+ * @param {Function} [options.validate] Additional structural predicate on parsed JSON.
+ * @returns {{status: ('absent'|'ok'|'unknown'), data: (Object|null), reason: (String|null)}}
+ */
+function readJsonSchemaFile(filePath, {
+    label,
+    expectedSchema,
+    getSchema = obj => obj.schemaVersion,
+    validate  = () => true
+}) {
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+        return {status: 'absent', data: null, reason: null};
+    }
+
+    let rawText;
+    try {
+        rawText = fs.readFileSync(filePath, 'utf8');
+    } catch (error) {
+        return error?.code === 'ENOENT'
+            ? {status: 'absent', data: null, reason: null}
+            : {status: 'unknown', data: null, reason: sanitizeReaderReason(error)};
+    }
+
+    let parsed;
+    try {
+        parsed = JSON.parse(rawText);
+    } catch (error) {
+        return {status: 'unknown', data: null, reason: `invalid ${label} JSON (${sanitizeReaderReason(error)})`};
+    }
+
+    const declaredSchema = parsed && typeof parsed === 'object' ? getSchema(parsed) : null;
+    if (!parsed || typeof parsed !== 'object' || declaredSchema !== expectedSchema || !validate(parsed)) {
+        return {status: 'unknown', data: null, reason: `unsupported ${label} schema: ${declaredSchema ? String(declaredSchema) : 'missing'}`};
+    }
+
+    return {status: 'ok', data: parsed, reason: null};
 }
 
 /**
@@ -642,56 +576,43 @@ export function projectPublicBusinessRows(rows = [], {allowlist} = {}) {
  * @returns {{status: ('absent'|'ok'|'unknown'), rows: Object[], updatedAt: (String|null), reason: (String|null)}}
  */
 export function readOutboundLedgerFile(sourcePath = '') {
-    if (typeof sourcePath !== 'string' || !sourcePath.trim()) {
-        return {status: 'absent', rows: [], updatedAt: null, reason: null};
-    }
+    const file = readJsonSchemaFile(sourcePath, {
+        label         : 'outbound ledger',
+        expectedSchema: OUTBOUND_LEDGER_SCHEMA,
+        getSchema     : obj => obj.schema ?? obj.schemaVersion,
+        validate      : obj => Array.isArray(obj.rows)
+    });
 
-    let rawText;
-    try {
-        rawText = fs.readFileSync(sourcePath, 'utf8');
-    } catch (error) {
-        if (error?.code === 'ENOENT') {
-            return {status: 'absent', rows: [], updatedAt: null, reason: null};
-        }
-        return {
-            status   : 'unknown',
-            rows     : [],
-            updatedAt: null,
-            reason   : sanitizeReaderReason(error)
-        };
-    }
-
-    let parsed;
-    try {
-        parsed = JSON.parse(rawText);
-    } catch (error) {
-        return {
-            status   : 'unknown',
-            rows     : [],
-            updatedAt: null,
-            reason   : `invalid outbound ledger JSON (${sanitizeReaderReason(error)})`
-        };
-    }
-
-    const declaredSchema = parsed && typeof parsed === 'object'
-        ? (parsed.schema ?? parsed.schemaVersion)
-        : null;
-
-    if (!parsed || typeof parsed !== 'object' || declaredSchema !== OUTBOUND_LEDGER_SCHEMA || !Array.isArray(parsed.rows)) {
-        const foundSchema = declaredSchema ? String(declaredSchema) : 'missing';
-        return {
-            status   : 'unknown',
-            rows     : [],
-            updatedAt: null,
-            reason   : `unsupported outbound ledger schema: ${foundSchema}`
-        };
+    if (file.status !== 'ok') {
+        return {status: file.status, rows: [], updatedAt: null, reason: file.reason};
     }
 
     return {
         status   : 'ok',
-        rows     : parsed.rows,
-        updatedAt: typeof parsed.updatedAt === 'string' && parsed.updatedAt.trim() ? parsed.updatedAt.trim() : null,
+        rows     : file.data.rows,
+        updatedAt: typeof file.data.updatedAt === 'string' && file.data.updatedAt.trim() ? file.data.updatedAt.trim() : null,
         reason   : null
+    };
+}
+
+/**
+ * @summary Reads and projects public business rows from an optional `outbound-ledger.v1` file path.
+ * @param {String} outboundLedgerPath Optional ledger file path.
+ * @param {String|String[]} [allowlist] Optional category allowlist.
+ * @returns {{publicRows: Object[], outboundReason: (String|null)}}
+ */
+function resolveOutboundLedger(outboundLedgerPath, allowlist) {
+    const fileLedger = readOutboundLedgerFile(outboundLedgerPath);
+
+    if (fileLedger.status === 'ok') {
+        return {publicRows: projectPublicBusinessRows(fileLedger.rows, {allowlist}), outboundReason: null};
+    }
+
+    return {
+        publicRows    : [],
+        outboundReason: fileLedger.status === 'unknown' && fileLedger.reason
+            ? sanitizeReaderReason(fileLedger.reason)
+            : null
     };
 }
 
@@ -702,13 +623,13 @@ export function readOutboundLedgerFile(sourcePath = '') {
  * @returns {String} Formatted bullet line.
  */
 export function formatOperatorCandidateLine(candidate = {}) {
-    const number     = candidate.number != null ? `#${String(candidate.number).replace(/^#/, '')}` : '#unknown';
-    const repoPrefix = candidate.repo ? `${candidate.repo}` : '';
-    const refLabel   = repoPrefix ? `${repoPrefix}${number}` : number;
-    const link       = candidate.url ? `[${refLabel}](${candidate.url})` : refLabel;
-    const projection = candidate.projection ?? {};
-    const rawVerdict = projection.verdict;
-    const verdict    = rawVerdict === 'unavailable'
+    const number         = candidate.number != null ? `#${String(candidate.number).replace(/^#/, '')}` : '#unknown';
+    const refLabel       = `${candidate.repo || ''}${number}`;
+    const link           = candidate.url ? `[${refLabel}](${candidate.url})` : refLabel;
+    const projection     = candidate.projection ?? {};
+    const rawVerdict     = projection.verdict;
+    const extractBlocker = item => typeof item === 'string' ? item : (item?.code || item?.message);
+    const verdict        = rawVerdict === 'unavailable'
         ? 'unavailable'
         : rawVerdict === 'ready' || rawVerdict === 'merge-ready-observed' || projection.ready === true || projection.predicate?.strictMergeReady === true
             ? 'ready'
@@ -722,22 +643,14 @@ export function formatOperatorCandidateLine(candidate = {}) {
     } else if (verdict === 'not_ready') {
         const blockerList = Array.isArray(projection.reasons) && projection.reasons.length > 0
             ? projection.reasons
-            : Array.isArray(projection.blockers) && projection.blockers.length > 0
-                ? projection.blockers.map(item => typeof item === 'string' ? item : (item?.code || item?.message)).filter(Boolean)
-                : [];
-        const reasons = blockerList.length > 0
-            ? blockerList.join(', ')
-            : (projection.reason || 'checks or review requirements');
-        statusLabel = `\`approved · not ready: ${reasons}\``;
+            : (Array.isArray(projection.blockers) ? projection.blockers.map(extractBlocker).filter(Boolean) : []);
+        statusLabel = `\`approved · not ready: ${blockerList.join(', ') || projection.reason || 'checks or review requirements'}\``;
     } else {
-        const blocker      = projection.blockers?.[0];
-        const missingInput = projection.missingInput || projection.reason ||
-            (typeof blocker === 'string' ? blocker : blocker?.code || blocker?.message) || 'merge-readiness projection unavailable';
+        const missingInput = projection.missingInput || projection.reason || extractBlocker(projection.blockers?.[0]) || 'merge-readiness projection unavailable';
         statusLabel = `\`approved · readiness unverified: ${missingInput}\``;
     }
 
     const approvedPart = candidate.approvedAt ? ` · approved ${candidate.approvedAt}` : '';
-
     return `- ${link}${approvedPart} · ${statusLabel}`;
 }
 
@@ -748,23 +661,15 @@ export function formatOperatorCandidateLine(candidate = {}) {
  * @returns {Promise<String>} Trimmed stdout string.
  */
 export async function defaultExecGh(args = []) {
-    const candidates = ['gh', '/opt/homebrew/bin/gh', '/usr/local/bin/gh'];
-    let   lastError  = null;
+    let lastError = null;
 
-    for (const bin of candidates) {
+    for (const bin of ['gh', '/opt/homebrew/bin/gh', '/usr/local/bin/gh']) {
         try {
-            const {stdout} = await execFileAsync(bin, args, {
-                encoding : 'utf8',
-                maxBuffer: 10 * 1024 * 1024,
-                timeout  : 20_000
-            });
+            const {stdout} = await execFileAsync(bin, args, {encoding: 'utf8', maxBuffer: 10 * 1024 * 1024, timeout: 20_000});
             return String(stdout ?? '').trim();
         } catch (error) {
             lastError = error;
-            if (error?.code === 'ENOENT') {
-                continue;
-            }
-            throw error;
+            if (error?.code !== 'ENOENT') throw error;
         }
     }
 
@@ -778,46 +683,45 @@ export async function defaultExecGh(args = []) {
  * @returns {Array<{row: Number, repo: String, number: Number, epic: String}>}
  */
 export function parseRoadmapV1RowEpics(roadmapMarkdown = '') {
-    if (typeof roadmapMarkdown !== 'string' || roadmapMarkdown.trim().length === 0) {
-        return [];
-    }
+    if (typeof roadmapMarkdown !== 'string' || !roadmapMarkdown.trim()) return [];
 
-    const rows  = [];
-    const lines = roadmapMarkdown.split(/\r?\n/);
+    const rows = [];
 
-    for (const line of lines) {
+    for (const line of roadmapMarkdown.split(/\r?\n/)) {
         const tableMatch = /^\|\s*(\d+)\s*\|(.*)\|\s*$/.exec(line.trim());
         if (!tableMatch) continue;
 
-        const rowNum   = Number(tableMatch[1]);
-        const columns  = tableMatch[2].split('|').map(col => col.trim());
-        const stateCol = columns[columns.length - 1] || '';
-
+        const stateCol = tableMatch[2].split('|').map(col => col.trim()).at(-1) || '';
         const urlMatch = /https:\/\/github\.com\/([^/\s)]+\/[^/\s)]+)\/issues\/(\d+)/i.exec(stateCol)
             || /https:\/\/github\.com\/([^/\s)]+\/[^/\s)]+)\/issues\/(\d+)/i.exec(line);
-        const hashMatch = /#(\d+)/.exec(stateCol);
+        const hashMatch = !urlMatch ? /#(\d+)/.exec(stateCol) : null;
+        if (!urlMatch && !hashMatch) continue;
 
-        if (urlMatch) {
-            const repo   = urlMatch[1];
-            const number = Number(urlMatch[2]);
-            rows.push({
-                row : rowNum,
-                repo,
-                number,
-                epic: repo === 'neomjs/neo-agent-institution' ? `#${number}` : `${repo}#${number}`
-            });
-        } else if (hashMatch) {
-            const number = Number(hashMatch[1]);
-            rows.push({
-                row : rowNum,
-                repo: 'neomjs/neo-agent-institution',
-                number,
-                epic: `#${number}`
-            });
-        }
+        const repo   = urlMatch ? urlMatch[1] : INSTITUTION_REPO;
+        const number = Number(urlMatch ? urlMatch[2] : hashMatch[1]);
+        rows.push({
+            row : Number(tableMatch[1]),
+            repo,
+            number,
+            epic: repo === INSTITUTION_REPO ? `#${number}` : `${repo}#${number}`
+        });
     }
 
     return rows.sort((a, b) => a.row - b.row);
+}
+
+/**
+ * @summary Extracts and clamps a Markdown table field value (`| field | value |`) from a comment body.
+ * @param {String} body Comment Markdown body.
+ * @param {RegExp} pattern Table row regex capturing the value cell.
+ * @param {String} fallback Default value when the row is absent.
+ * @param {Number} maxLen Maximum length of the extracted label.
+ * @param {Function} [onEmpty] Fallback builder when splitting the raw value yields an empty prefix.
+ * @returns {String}
+ */
+function extractBindingTableField(body, pattern, fallback, maxLen, onEmpty = () => fallback) {
+    const raw = pattern.exec(body)?.[1].trim().replace(/^`+|`+$/g, '').trim() ?? fallback;
+    return raw.split(/[.;—]/)[0].trim().slice(0, maxLen) || onEmpty(raw);
 }
 
 /**
@@ -835,42 +739,20 @@ export function parseViewsReceiptComments(comments = []) {
         const body = typeof comment?.body === 'string' ? comment.body : '';
         if (!body) continue;
 
-        const buildMatch   = /\|\s*build\s*\|\s*([^|\r\n]+)\|/i.exec(body);
-        const profileMatch = /\|\s*profile(?:\s*\/\s*(?:data|scope))?\s*\|\s*([^|\r\n]+)\|/i.exec(body);
-
-        const rawBuild = buildMatch
-            ? buildMatch[1].trim().replace(/^`+|`+$/g, '').trim()
-            : 'installed';
-        const buildLabel = rawBuild.split(/[.;—]/)[0].trim().slice(0, 36) || normalizeBuildClass(rawBuild);
-
-        const rawProfile = profileMatch
-            ? profileMatch[1].trim().replace(/^`+|`+$/g, '').trim()
-            : 'default';
-        const profileLabel = rawProfile.split(/[.;—]/)[0].trim().slice(0, 32) || 'default';
-
+        const buildClass = extractBindingTableField(body, /\|\s*build\s*\|\s*([^|\r\n]+)\|/i, 'installed', 36, normalizeBuildClass);
+        const profile    = extractBindingTableField(body, /\|\s*profile(?:\s*\/\s*(?:data|scope))?\s*\|\s*([^|\r\n]+)\|/i, 'default', 32);
         const observedAt = comment.createdAt || comment.updatedAt || 'unknown';
-        const login      = comment.author?.login ? String(comment.author.login).replace(/^@/, '') : null;
-        const seat       = login ? `@${login}` : null;
+        const seat       = comment.author?.login ? `@${String(comment.author.login).replace(/^@/, '')}` : null;
         const sourceUrl  = comment.url || null;
-
-        const pattern = /(?:^|\n)\s*`?view:\s*`?([a-zA-Z0-9_-]+)`?\s*·\s*needs love:\s*([^\r\n`]+)`?/gi;
+        const pattern    = /(?:^|\n)\s*`?view:\s*`?([a-zA-Z0-9_-]+)`?\s*·\s*needs love:\s*([^\r\n`]+)`?/gi;
         let   match;
 
         while ((match = pattern.exec(body)) !== null) {
             const viewKey   = match[1].trim();
             const needsLove = match[2].trim();
-
-            if (!viewKey || !needsLove) continue;
-
-            receipts.push({
-                viewKey,
-                needsLove,
-                buildClass: buildLabel,
-                profile   : profileLabel,
-                observedAt,
-                seat,
-                sourceUrl
-            });
+            if (viewKey && needsLove) {
+                receipts.push({viewKey, needsLove, buildClass, profile, observedAt, seat, sourceUrl});
+            }
         }
     }
 
@@ -889,26 +771,17 @@ export function evaluateCandidateMergeReadiness(pr = {}) {
     }
 
     const projection = pr.projection && typeof pr.projection === 'object' ? pr.projection : null;
-
-    if (projection?.verdict === 'unavailable') {
-        return pr.projection;
-    }
+    if (projection?.verdict === 'unavailable') return pr.projection;
 
     const rollup = Array.isArray(pr.statusCheckRollup) ? pr.statusCheckRollup : null;
-
     if (!projection && (
-        !rollup ||
-        typeof pr.state !== 'string' ||
-        typeof pr.mergeStateStatus !== 'string' ||
-        !Array.isArray(pr.reviewRequests) ||
-        !Array.isArray(pr.reviews) ||
-        !Array.isArray(pr.comments)
+        !rollup || typeof pr.state !== 'string' || typeof pr.mergeStateStatus !== 'string' ||
+        !Array.isArray(pr.reviewRequests) || !Array.isArray(pr.reviews) || !Array.isArray(pr.comments)
     )) {
         return {verdict: 'unavailable', missingInput: 'merge-readiness fields incomplete'};
     }
 
     const crossFamilyVerdict = pr.familyVerdict;
-
     if (crossFamilyVerdict?.sourceState !== 'available' || crossFamilyVerdict.qualified === false ||
         ![true, false, null].includes(crossFamilyVerdict.crossFamily)) {
         return {verdict: 'unavailable', missingInput: crossFamilyVerdict?.code || 'family-verdict-unavailable'};
@@ -916,39 +789,17 @@ export function evaluateCandidateMergeReadiness(pr = {}) {
 
     if (projection) return projection;
 
-    const checksGreen = rollup.length > 0 && rollup.every(item => {
-        const state = String(item?.conclusion || item?.state || '').toUpperCase();
-        return state === 'SUCCESS' || state === 'NEUTRAL' || state === 'SKIPPED';
-    });
-
+    const rollupState         = item => String(item?.conclusion || item?.state || '').toUpperCase();
+    const checksGreen         = rollup.length > 0 && rollup.every(item => GREEN_CHECK_STATES.has(rollupState(item)));
     const nonRequiredFailures = rollup
-        .filter(item => {
-            const state = String(item?.conclusion || item?.state || '').toUpperCase();
-            return ['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'ERROR', 'STARTUP_FAILURE'].includes(state);
-        })
+        .filter(item => FAIL_CHECK_STATES.has(rollupState(item)))
         .map(item => String(item?.name || item?.context || 'check'));
-
-    const reviewRequests     = pr.reviewRequests.map(req => req?.login || req?.name).filter(Boolean);
-    const classifiedComments = pr.comments.map(comment => ({
-        login    : comment?.author?.login,
-        createdAt: comment?.createdAt,
-        token    : mergeHoldToken(comment?.body || ''),
-        commentId: comment?.id
-    }));
-    const normalizedReviews = pr.reviews.map(review => ({
-        login      : review?.author?.login,
-        submittedAt: review?.submittedAt,
-        state      : review?.state
-    }));
-    const holdVerdict   = resolveMergeHold({
-        comments : classifiedComments,
-        reviews  : normalizedReviews,
+    const holdVerdict         = resolveMergeHold({
+        comments : pr.comments.map(c => ({login: c?.author?.login, createdAt: c?.createdAt, token: mergeHoldToken(c?.body || ''), commentId: c?.id})),
+        reviews  : pr.reviews.map(r => ({login: r?.author?.login, submittedAt: r?.submittedAt, state: r?.state})),
         truncated: false
     });
-    const approvals     = pr.reviews.filter(review => review?.state === 'APPROVED');
-    const lastApproval  = approvals.length > 0 ? approvals[approvals.length - 1] : null;
-    const approvedAtOid = lastApproval?.commit?.oid;
-    const approvedAt    = lastApproval?.submittedAt || pr.updatedAt || null;
+    const lastApproval        = pr.reviews.filter(review => review?.state === 'APPROVED').at(-1) ?? null;
 
     const predicate = validateMergeReady({
         state           : pr.state,
@@ -956,19 +807,19 @@ export function evaluateCandidateMergeReadiness(pr = {}) {
         reviewDecision  : pr.reviewDecision,
         checksGreen,
         mergeStateStatus: pr.mergeStateStatus,
-        reviewRequests,
+        reviewRequests  : pr.reviewRequests.map(req => req?.login || req?.name).filter(Boolean),
         crossFamilyVerdict,
         holdVerdict,
-        approvedAtOid,
+        approvedAtOid   : lastApproval?.commit?.oid,
         headRefOid      : pr.headRefOid,
         nonRequiredFailures
     });
 
     return {
-        verdict: predicate.strictMergeReady ? 'ready' : 'not_ready',
-        ready  : predicate.strictMergeReady,
-        reasons: predicate.blockers,
-        approvedAt
+        verdict   : predicate.strictMergeReady ? 'ready' : 'not_ready',
+        ready     : predicate.strictMergeReady,
+        reasons   : predicate.blockers,
+        approvedAt: lastApproval?.submittedAt || pr.updatedAt || null
     };
 }
 
@@ -983,81 +834,37 @@ export function evaluateCandidateMergeReadiness(pr = {}) {
  * @param {Function} [options.readReviewReadiness] Source-owned qualified readiness acquisition for {repo, prNumber}.
  * @returns {{readV1Rows: Function, readViewsReceipts: Function, readReachTraffic: Function, readOperatorWord: Function}}
  */
-export function createDefaultFocusV1HostEdgeReaders({
-    execGh                 = defaultExecGh,
-    readReviewReadiness
-} = {}) {
+export function createDefaultFocusV1HostEdgeReaders({execGh = defaultExecGh, readReviewReadiness} = {}) {
     const readV1Rows = async () => {
-        const rawRoadmap = await execGh([
-            'api',
-            'repos/neomjs/neo-agent-institution/contents/ROADMAP.md',
-            '--jq',
-            '.content'
-        ]);
-
-        const trimmed = String(rawRoadmap ?? '').trim();
-        const markdown = trimmed.startsWith('#') || trimmed.includes('| # |')
+        const rawRoadmap = await execGh(['api', `repos/${INSTITUTION_REPO}/contents/ROADMAP.md`, '--jq', '.content']);
+        const trimmed    = String(rawRoadmap ?? '').trim();
+        const markdown   = trimmed.startsWith('#') || trimmed.includes('| # |')
             ? trimmed
             : Buffer.from(trimmed.replace(/\s+/g, ''), 'base64').toString('utf8');
+        const epicSpecs  = parseRoadmapV1RowEpics(markdown);
 
-        const epicSpecs = parseRoadmapV1RowEpics(markdown);
         if (epicSpecs.length === 0) {
-            return {
-                status: 'unknown',
-                reason: 'no v1 row epics parsed from neomjs/neo-agent-institution/ROADMAP.md'
-            };
+            return {status: 'unknown', reason: `no v1 row epics parsed from ${INSTITUTION_REPO}/ROADMAP.md`};
         }
 
         const rows = await Promise.all(epicSpecs.map(async spec => {
             try {
-                const rawIssue = await execGh([
-                    'issue',
-                    'view',
-                    String(spec.number),
-                    '--repo',
-                    spec.repo,
-                    '--json',
-                    'number,body,updatedAt,url'
-                ]);
-                const issue = JSON.parse(rawIssue);
-                return {
-                    row : spec.row,
-                    epic: spec.epic,
-                    body: issue?.body || ''
-                };
+                const issue = JSON.parse(await execGh(['issue', 'view', String(spec.number), '--repo', spec.repo, '--json', 'number,body,updatedAt,url']));
+                return {row: spec.row, epic: spec.epic, body: issue?.body || ''};
             } catch (error) {
-                return {
-                    row   : spec.row,
-                    epic  : spec.epic,
-                    reason: sanitizeReaderReason(error)
-                };
+                return {row: spec.row, epic: spec.epic, reason: sanitizeReaderReason(error)};
             }
         }));
 
-        return {
-            candidate: 'host-edge',
-            sourceUrl: 'https://github.com/neomjs/neo-agent-institution/blob/dev/ROADMAP.md',
-            rows
-        };
+        return {candidate: 'host-edge', sourceUrl: `https://github.com/${INSTITUTION_REPO}/blob/dev/ROADMAP.md`, rows};
     };
 
     const readViewsReceipts = async () => {
-        const rawIssue = await execGh([
-            'issue',
-            'view',
-            '505',
-            '--repo',
-            'neomjs/neo-agent-institution',
-            '--json',
-            'number,comments,url,updatedAt'
-        ]);
-        const issue    = JSON.parse(rawIssue);
-        const receipts = parseViewsReceiptComments(issue?.comments || []);
-
+        const issue = JSON.parse(await execGh(['issue', 'view', '505', '--repo', INSTITUTION_REPO, '--json', 'number,comments,url,updatedAt']));
         return {
             candidate: 'host-edge',
-            sourceUrl: issue?.url || 'https://github.com/neomjs/neo-agent-institution/issues/505',
-            receipts
+            sourceUrl: issue?.url || `https://github.com/${INSTITUTION_REPO}/issues/505`,
+            receipts : parseViewsReceiptComments(issue?.comments || [])
         };
     };
 
@@ -1071,68 +878,36 @@ export function createDefaultFocusV1HostEdgeReaders({
             throw trafficResult.reason || repoResult.reason || new Error('GitHub reach query failed');
         }
 
-        const trafficJson = trafficResult.status === 'fulfilled' && trafficResult.value
-            ? JSON.parse(trafficResult.value)
-            : null;
-        const repoJson    = repoResult.status === 'fulfilled' && repoResult.value
-            ? JSON.parse(repoResult.value)
-            : null;
+        const parseFulfilled = res => res.status === 'fulfilled' && res.value ? JSON.parse(res.value) : null;
+        const trafficJson    = parseFulfilled(trafficResult);
+        const repoJson       = parseFulfilled(repoResult);
 
         return {
             candidate      : 'host-edge',
-            sourceUrl      : 'https://github.com/neomjs/neo/graphs/traffic',
-            falsifyingQuery: 'gh api repos/neomjs/neo/traffic/views',
-            traffic        : trafficJson
-                ? {views: trafficJson.count, uniques: trafficJson.uniques}
-                : null,
-            stars: repoJson?.stargazers_count ?? null,
-            forks: repoJson?.forks_count ?? null
+            sourceUrl      : DEFAULT_REACH_SOURCE_URL,
+            falsifyingQuery: DEFAULT_REACH_QUERY,
+            traffic        : trafficJson ? {views: trafficJson.count, uniques: trafficJson.uniques} : null,
+            stars          : repoJson?.stargazers_count ?? null,
+            forks          : repoJson?.forks_count ?? null
         };
     };
 
     const readOperatorWord = async () => {
-        const rawSearch = await execGh([
-            'search',
-            'prs',
-            '--owner',
-            'neomjs',
-            '--state',
-            'open',
-            '--review',
-            'approved',
-            '--json',
-            'number,repository,url,updatedAt'
-        ]);
+        const rawSearch  = await execGh(['search', 'prs', '--owner', 'neomjs', '--state', 'open', '--review', 'approved', '--json', 'number,repository,url,updatedAt']);
         const items      = JSON.parse(rawSearch || '[]');
         const list       = Array.isArray(items) ? items.slice(0, 5) : [];
         const candidates = await Promise.all(list.map(async item => {
-            const repoName = item?.repository?.nameWithOwner
+            const repo = item?.repository?.nameWithOwner
                 || (item?.repository?.name ? `neomjs/${item.repository.name}` : 'neomjs/neo');
-            const prNumber = item?.number;
+            const base = {repo, number: item?.number, url: item?.url || null};
 
             try {
                 const projection = typeof readReviewReadiness === 'function'
-                    ? await readReviewReadiness({repo: repoName, prNumber})
+                    ? await readReviewReadiness({repo, prNumber: item?.number})
                     : {verdict: 'unavailable', missingInput: 'family-source-unconfigured'};
-
-                return {
-                    repo      : repoName,
-                    number    : prNumber,
-                    url       : item?.url || null,
-                    approvedAt: projection?.approvedAt || item?.updatedAt || null,
-                    projection
-                };
+                return {...base, approvedAt: projection?.approvedAt || item?.updatedAt || null, projection};
             } catch (error) {
-                return {
-                    repo      : repoName,
-                    number    : prNumber,
-                    url       : item?.url || null,
-                    approvedAt: item?.updatedAt || null,
-                    projection: {
-                        verdict     : 'unavailable',
-                        missingInput: sanitizeReaderReason(error)
-                    }
-                };
+                return {...base, approvedAt: item?.updatedAt || null, projection: {verdict: 'unavailable', missingInput: sanitizeReaderReason(error)}};
             }
         }));
 
@@ -1144,11 +919,61 @@ export function createDefaultFocusV1HostEdgeReaders({
         };
     };
 
+    return {readV1Rows, readViewsReceipts, readReachTraffic, readOperatorWord};
+}
+
+/**
+ * @summary Normalizes a single Focus (v1) block from either a live host-edge reader or an admitted
+ * `focus-v1-projection.v1` file, preserving `status: 'unknown'` and sanitized reasons.
+ * @param {Object} block Raw block object.
+ * @param {String} fallbackReason Fallback reason when absent or unknown.
+ * @param {Object} [options]
+ * @param {Boolean} [options.markUnavailable=false] Include `unavailable: true` on non-object blocks.
+ * @returns {Object}
+ */
+function normalizeProjectedBlock(block, fallbackReason, {markUnavailable = false} = {}) {
+    if (!block || typeof block !== 'object' || Array.isArray(block)) {
+        return markUnavailable
+            ? {status: 'unknown', unavailable: true, reason: sanitizeReaderReason(fallbackReason)}
+            : {status: 'unknown', reason: fallbackReason};
+    }
+
+    if (block.status === 'unknown') {
+        return {...block, status: 'unknown', reason: sanitizeReaderReason(block.reason || fallbackReason)};
+    }
+
+    return {...block, status: 'ok'};
+}
+
+/**
+ * @summary Assembles a normalized `reach` block with default GitHub traffic metadata, optional
+ * `unavailable` marker, optional `outboundReason`, and projected `publicRows`.
+ * @param {Object} options
+ * @returns {Object}
+ */
+function buildReachBlock({
+    source          = {},
+    hasTraffic      = false,
+    reason          = null,
+    asOf,
+    candidate       = 'host-edge',
+    publicRows      = [],
+    outboundReason  = null,
+    markUnavailable = false
+}) {
     return {
-        readV1Rows,
-        readViewsReceipts,
-        readReachTraffic,
-        readOperatorWord
+        status         : hasTraffic || publicRows.length > 0 ? 'ok' : 'unknown',
+        ...(markUnavailable ? {unavailable: publicRows.length === 0} : {}),
+        reason         : hasTraffic ? null : reason,
+        asOf           : source.asOf || asOf,
+        candidate      : source.candidate || candidate,
+        sourceUrl      : source.sourceUrl || DEFAULT_REACH_SOURCE_URL,
+        falsifyingQuery: source.falsifyingQuery || DEFAULT_REACH_QUERY,
+        traffic        : hasTraffic ? source.traffic ?? null : null,
+        stars          : hasTraffic ? source.stars ?? null : null,
+        forks          : hasTraffic ? source.forks ?? null : null,
+        ...(outboundReason ? {outboundReason} : {}),
+        publicRows
     };
 }
 
@@ -1182,97 +1007,58 @@ export function createFocusV1HostEdgeReader({
     readReachTraffic,
     readOperatorWord,
     readPrivateLedger,
-    outboundLedgerPath = '',
+    outboundLedgerPath    = '',
     useDefaultHostReaders = false,
     execGh,
     readReviewReadiness,
-    absentReason = FOCUS_V1_READER_ABSENT_REASON
+    absentReason          = FOCUS_V1_READER_ABSENT_REASON
 } = {}) {
     const defaultReaders = (useDefaultHostReaders || typeof execGh === 'function')
         ? createDefaultFocusV1HostEdgeReaders({execGh, readReviewReadiness})
         : null;
 
-    const resolvedReadV1Rows        = readV1Rows        ?? defaultReaders?.readV1Rows;
-    const resolvedReadViewsReceipts = readViewsReceipts ?? defaultReaders?.readViewsReceipts;
-    const resolvedReadReachTraffic  = readReachTraffic  ?? defaultReaders?.readReachTraffic;
-    const resolvedReadOperatorWord  = readOperatorWord  ?? defaultReaders?.readOperatorWord;
-    const resolvedReadPrivateLedger = typeof readPrivateLedger === 'function'
-        ? readPrivateLedger
-        : (typeof outboundLedgerPath === 'string' && outboundLedgerPath.trim()
-            ? async () => {
-                const fileLedger = readOutboundLedgerFile(outboundLedgerPath);
-                if (fileLedger.status === 'unknown') {
-                    return {status: 'unknown', rows: [], reason: fileLedger.reason};
-                }
-                if (fileLedger.status === 'absent') {
-                    return {status: 'unknown', rows: [], reason: PRIVATE_LEDGER_ABSENT_REASON};
-                }
-                return {status: 'ok', rows: fileLedger.rows, updatedAt: fileLedger.updatedAt};
-            }
-            : null);
-
     const runBlockReader = async (fn, fallbackReason) => {
-        if (typeof fn !== 'function') {
-            return {status: 'unknown', reason: fallbackReason};
-        }
-
+        if (typeof fn !== 'function') return {status: 'unknown', reason: fallbackReason};
         try {
-            const result = await fn();
-            if (!result || typeof result !== 'object') {
-                return {status: 'unknown', reason: fallbackReason};
-            }
-            if (result.status === 'unknown') {
-                return {
-                    ...result,
-                    status: 'unknown',
-                    reason: sanitizeReaderReason(result.reason || fallbackReason)
-                };
-            }
-            return {status: 'ok', ...result};
+            return normalizeProjectedBlock(await fn(), fallbackReason);
         } catch (error) {
-            return {
-                status     : 'unknown',
-                unavailable: Boolean(error?.unavailable),
-                reason     : sanitizeReaderReason(error)
-            };
+            return {status: 'unknown', unavailable: Boolean(error?.unavailable), reason: sanitizeReaderReason(error)};
         }
     };
 
     const readFocusV1Inputs = async ({now = new Date(), allowlist} = {}) => {
         const asOf                                            = formatGoldenPathCapturedAt(now);
         const [v1, views, reachTraffic, operatorWord, ledger] = await Promise.all([
-            runBlockReader(resolvedReadV1Rows, absentReason),
-            runBlockReader(resolvedReadViewsReceipts, absentReason),
-            runBlockReader(resolvedReadReachTraffic, absentReason),
-            runBlockReader(resolvedReadOperatorWord, absentReason),
-            runBlockReader(resolvedReadPrivateLedger, PRIVATE_LEDGER_ABSENT_REASON)
+            runBlockReader(readV1Rows        ?? defaultReaders?.readV1Rows, absentReason),
+            runBlockReader(readViewsReceipts ?? defaultReaders?.readViewsReceipts, absentReason),
+            runBlockReader(readReachTraffic  ?? defaultReaders?.readReachTraffic, absentReason),
+            runBlockReader(readOperatorWord  ?? defaultReaders?.readOperatorWord, absentReason),
+            typeof readPrivateLedger === 'function'
+                ? runBlockReader(readPrivateLedger, PRIVATE_LEDGER_ABSENT_REASON)
+                : null
         ]);
 
-        const rawLedgerRows  = Array.isArray(ledger.rows) ? ledger.rows : [];
-        const publicRows     = projectPublicBusinessRows(rawLedgerRows, {allowlist});
-        const outboundReason = ledger.status === 'unknown' && ledger.reason && ledger.reason !== PRIVATE_LEDGER_ABSENT_REASON
-            ? sanitizeReaderReason(ledger.reason)
-            : null;
+        const {publicRows, outboundReason} = ledger
+            ? {
+                publicRows    : projectPublicBusinessRows(Array.isArray(ledger.rows) ? ledger.rows : [], {allowlist}),
+                outboundReason: ledger.status === 'unknown' && ledger.reason && ledger.reason !== PRIVATE_LEDGER_ABSENT_REASON
+                    ? sanitizeReaderReason(ledger.reason)
+                    : null
+            }
+            : resolveOutboundLedger(outboundLedgerPath, allowlist);
 
         return {
             capturedAt: asOf,
             v1,
             views,
-            reach     : {
-                status: reachTraffic.status === 'ok' || publicRows.length > 0 ? 'ok' : 'unknown',
-                reason: reachTraffic.status === 'ok'
-                    ? null
-                    : (reachTraffic.reason || absentReason),
-                asOf           : reachTraffic.asOf || asOf,
-                candidate      : reachTraffic.candidate || 'host-edge',
-                sourceUrl      : reachTraffic.sourceUrl || 'https://github.com/neomjs/neo/graphs/traffic',
-                falsifyingQuery: reachTraffic.falsifyingQuery || 'gh api repos/neomjs/neo/traffic/views',
-                traffic        : reachTraffic.status === 'ok' ? reachTraffic.traffic ?? null : null,
-                stars          : reachTraffic.status === 'ok' ? reachTraffic.stars ?? null : null,
-                forks          : reachTraffic.status === 'ok' ? reachTraffic.forks ?? null : null,
-                ...(outboundReason ? {outboundReason} : {}),
-                publicRows
-            },
+            reach     : buildReachBlock({
+                source    : reachTraffic,
+                hasTraffic: reachTraffic.status === 'ok',
+                reason    : reachTraffic.reason || absentReason,
+                asOf,
+                publicRows,
+                outboundReason
+            }),
             operatorWord
         };
     };
@@ -1297,21 +1083,12 @@ export async function collectFocusV1Projection({
     allowlist,
     ...readerOptions
 } = {}) {
-    const reader = createFocusV1HostEdgeReader({
+    const {capturedAt, v1, views, reach, operatorWord} = await createFocusV1HostEdgeReader({
         useDefaultHostReaders: true,
         ...readerOptions
-    });
-    const inputs = await reader.readFocusV1Inputs({now, allowlist});
+    }).readFocusV1Inputs({now, allowlist});
 
-    return {
-        schemaVersion: FOCUS_V1_PROJECTION_SCHEMA,
-        capturedAt   : inputs.capturedAt,
-        candidate,
-        v1           : inputs.v1,
-        views        : inputs.views,
-        reach        : inputs.reach,
-        operatorWord : inputs.operatorWord
-    };
+    return {schemaVersion: FOCUS_V1_PROJECTION_SCHEMA, capturedAt, candidate, v1, views, reach, operatorWord};
 }
 
 /**
@@ -1330,10 +1107,8 @@ export function writeFocusV1Projection({projectionPath, projection} = {}) {
         throw new Error(`writeFocusV1Projection requires a ${FOCUS_V1_PROJECTION_SCHEMA} payload`);
     }
 
-    const resolvedPath = writeFileAtomicSync(projectionPath, `${JSON.stringify(projection, null, 2)}\n`, {mode: 0o644});
-
     return {
-        projectionPath: resolvedPath,
+        projectionPath: writeFileAtomicSync(projectionPath, `${JSON.stringify(projection, null, 2)}\n`, {mode: 0o644}),
         projection
     };
 }
@@ -1346,38 +1121,7 @@ export function writeFocusV1Projection({projectionPath, projection} = {}) {
  * @returns {Promise<{projectionPath: String, projection: Object}>}
  */
 export async function collectAndWriteFocusV1Projection({projectionPath, ...options} = {}) {
-    const projection = await collectFocusV1Projection(options);
-    return writeFocusV1Projection({projectionPath, projection});
-}
-
-/**
- * @summary Normalizes a single projected block from an admitted `focus-v1-projection.v1` file,
- * preserving per-block `status: 'unknown'` and `reason` when an upstream host-edge block failed.
- * @param {Object} block Raw block from the parsed projection file.
- * @param {String} fallbackReason Fallback reason when the block is absent or unknown.
- * @returns {Object}
- */
-function normalizeProjectedBlock(block, fallbackReason) {
-    if (!block || typeof block !== 'object' || Array.isArray(block)) {
-        return {
-            status     : 'unknown',
-            unavailable: true,
-            reason     : sanitizeReaderReason(fallbackReason)
-        };
-    }
-
-    if (block.status === 'unknown') {
-        return {
-            ...block,
-            status: 'unknown',
-            reason: sanitizeReaderReason(block.reason || fallbackReason)
-        };
-    }
-
-    return {
-        ...block,
-        status: 'ok'
-    };
+    return writeFocusV1Projection({projectionPath, projection: await collectFocusV1Projection(options)});
 }
 
 /**
@@ -1398,145 +1142,66 @@ function normalizeProjectedBlock(block, fallbackReason) {
 export function createFocusV1ProjectionReader({
     projectionPath,
     outboundLedgerPath = '',
-    absentReason = FOCUS_V1_READER_ABSENT_REASON
+    absentReason       = FOCUS_V1_READER_ABSENT_REASON
 } = {}) {
-    const resolveFallbackOutboundLedger = allowlist => {
-        if (typeof outboundLedgerPath !== 'string' || !outboundLedgerPath.trim()) {
-            return {publicRows: [], outboundReason: null};
-        }
-        const fileLedger = readOutboundLedgerFile(outboundLedgerPath);
-        if (fileLedger.status === 'ok') {
-            return {
-                publicRows    : projectPublicBusinessRows(fileLedger.rows, {allowlist}),
-                outboundReason: null
-            };
-        }
-        if (fileLedger.status === 'unknown' && fileLedger.reason) {
-            return {
-                publicRows    : [],
-                outboundReason: sanitizeReaderReason(fileLedger.reason)
-            };
-        }
-        return {publicRows: [], outboundReason: null};
-    };
-
     const buildUnavailableInputs = (asOf, reason, allowlist) => {
-        const cleanReason                      = sanitizeReaderReason(reason || absentReason);
-        const {publicRows, outboundReason}     = resolveFallbackOutboundLedger(allowlist);
+        const cleanReason                  = sanitizeReaderReason(reason || absentReason);
+        const {publicRows, outboundReason} = resolveOutboundLedger(outboundLedgerPath, allowlist);
+        const unavailableBlock             = () => ({status: 'unknown', unavailable: true, reason: cleanReason});
+
         return {
-            capturedAt: asOf,
-            v1        : {status: 'unknown', unavailable: true, reason: cleanReason},
-            views     : {status: 'unknown', unavailable: true, reason: cleanReason},
-            reach     : {
-                status         : publicRows.length > 0 ? 'ok' : 'unknown',
-                unavailable    : publicRows.length === 0,
-                reason         : cleanReason,
-                asOf,
-                candidate      : 'host-edge',
-                sourceUrl      : 'https://github.com/neomjs/neo/graphs/traffic',
-                falsifyingQuery: 'gh api repos/neomjs/neo/traffic/views',
-                traffic        : null,
-                stars          : null,
-                forks          : null,
-                ...(outboundReason ? {outboundReason} : {}),
-                publicRows
-            },
-            operatorWord: {status: 'unknown', unavailable: true, reason: cleanReason}
+            capturedAt  : asOf,
+            v1          : unavailableBlock(),
+            views       : unavailableBlock(),
+            reach       : buildReachBlock({reason: cleanReason, asOf, publicRows, outboundReason, markUnavailable: true}),
+            operatorWord: unavailableBlock()
         };
     };
 
     const readFocusV1Inputs = async ({now = new Date(), allowlist} = {}) => {
         const fallbackAsOf = formatGoldenPathCapturedAt(now);
+        const file         = readJsonSchemaFile(projectionPath, {
+            label         : 'Focus (v1) projection',
+            expectedSchema: FOCUS_V1_PROJECTION_SCHEMA
+        });
 
-        if (typeof projectionPath !== 'string' || !projectionPath.trim()) {
-            return buildUnavailableInputs(fallbackAsOf, absentReason, allowlist);
+        if (file.status !== 'ok') {
+            return buildUnavailableInputs(fallbackAsOf, file.status === 'absent' ? absentReason : file.reason, allowlist);
         }
 
-        let rawText;
-        try {
-            rawText = fs.readFileSync(projectionPath, 'utf8');
-        } catch (error) {
-            if (error?.code === 'ENOENT') {
-                return buildUnavailableInputs(fallbackAsOf, absentReason, allowlist);
-            }
-            return buildUnavailableInputs(fallbackAsOf, sanitizeReaderReason(error), allowlist);
-        }
-
-        let parsed;
-        try {
-            parsed = JSON.parse(rawText);
-        } catch (error) {
-            return buildUnavailableInputs(
-                fallbackAsOf,
-                `invalid Focus (v1) projection JSON (${sanitizeReaderReason(error)})`,
-                allowlist
-            );
-        }
-
-        if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== FOCUS_V1_PROJECTION_SCHEMA) {
-            const foundSchema = parsed && typeof parsed === 'object' && parsed.schemaVersion
-                ? String(parsed.schemaVersion)
-                : 'missing';
-            return buildUnavailableInputs(
-                fallbackAsOf,
-                `unsupported Focus (v1) projection schema: ${foundSchema}`,
-                allowlist
-            );
-        }
-
-        const capturedAt      = typeof parsed.capturedAt === 'string' && parsed.capturedAt.trim()
+        const parsed     = file.data;
+        const capturedAt = typeof parsed.capturedAt === 'string' && parsed.capturedAt.trim()
             ? formatGoldenPathCapturedAt(parsed.capturedAt)
             : fallbackAsOf;
-        const v1              = normalizeProjectedBlock(parsed.v1, absentReason);
-        const views           = normalizeProjectedBlock(parsed.views, absentReason);
-        const operatorWord    = normalizeProjectedBlock(parsed.operatorWord, absentReason);
-        const rawReach        = parsed.reach && typeof parsed.reach === 'object' ? parsed.reach : {};
-        const effectiveAllow  = allowlist ?? rawReach.allowlist;
-        let   publicRows      = projectPublicBusinessRows(
-            Array.isArray(rawReach.publicRows)
-                ? rawReach.publicRows
-                : Array.isArray(rawReach.ledgerRows)
-                    ? rawReach.ledgerRows
-                    : [],
-            {allowlist: effectiveAllow}
-        );
-        let   outboundReason  = rawReach.outboundReason
-            ? sanitizeReaderReason(rawReach.outboundReason)
-            : null;
+        const rawReach       = parsed.reach && typeof parsed.reach === 'object' ? parsed.reach : {};
+        const effectiveAllow = allowlist ?? rawReach.allowlist;
+        let   publicRows     = extractPublicRows(rawReach, effectiveAllow);
+        let   outboundReason = rawReach.outboundReason ? sanitizeReaderReason(rawReach.outboundReason) : null;
 
         if (publicRows.length === 0) {
-            const fallbackLedger = resolveFallbackOutboundLedger(effectiveAllow);
-            if (fallbackLedger.publicRows.length > 0) {
-                publicRows = fallbackLedger.publicRows;
-            }
-            if (!outboundReason && fallbackLedger.outboundReason) {
-                outboundReason = fallbackLedger.outboundReason;
-            }
+            const fallbackLedger = resolveOutboundLedger(outboundLedgerPath, effectiveAllow);
+            if (fallbackLedger.publicRows.length > 0) publicRows = fallbackLedger.publicRows;
+            if (!outboundReason && fallbackLedger.outboundReason) outboundReason = fallbackLedger.outboundReason;
         }
 
-        const hasTraffic   = rawReach.status !== 'unknown' && (
+        const hasTraffic = rawReach.status !== 'unknown' && (
             rawReach.traffic != null || rawReach.stars != null || rawReach.forks != null
         );
-        const reachStatus  = hasTraffic || publicRows.length > 0 ? 'ok' : 'unknown';
 
         return {
             capturedAt,
-            v1,
-            views,
-            reach: {
-                status         : reachStatus,
-                reason         : hasTraffic ? null : sanitizeReaderReason(rawReach.reason || absentReason),
-                asOf           : rawReach.asOf || capturedAt,
-                candidate      : rawReach.candidate || parsed.candidate || 'host-edge',
-                sourceUrl      : rawReach.sourceUrl || 'https://github.com/neomjs/neo/graphs/traffic',
-                falsifyingQuery: rawReach.falsifyingQuery || 'gh api repos/neomjs/neo/traffic/views',
-                traffic        : hasTraffic ? rawReach.traffic ?? null : null,
-                stars          : hasTraffic ? rawReach.stars ?? null : null,
-                forks          : hasTraffic ? rawReach.forks ?? null : null,
-                ...(outboundReason ? {outboundReason} : {}),
-                publicRows
-            },
-            operatorWord
+            v1   : normalizeProjectedBlock(parsed.v1, absentReason, {markUnavailable: true}),
+            views: normalizeProjectedBlock(parsed.views, absentReason, {markUnavailable: true}),
+            reach: buildReachBlock({
+                source   : rawReach,
+                hasTraffic,
+                reason   : sanitizeReaderReason(rawReach.reason || absentReason),
+                asOf     : capturedAt,
+                candidate: parsed.candidate || 'host-edge',
+                publicRows,
+                outboundReason
+            }),
+            operatorWord: normalizeProjectedBlock(parsed.operatorWord, absentReason, {markUnavailable: true})
         };
     };
 
@@ -1551,13 +1216,8 @@ export function createFocusV1ProjectionReader({
  */
 function truncateText(text, maxChars) {
     const str = String(text ?? '').trim();
-    if (!Number.isFinite(maxChars) || str.length <= maxChars) {
-        return str;
-    }
-    if (maxChars <= 1) {
-        return '…';
-    }
-    return `${str.slice(0, maxChars - 1).trimEnd()}…`;
+    if (!Number.isFinite(maxChars) || str.length <= maxChars) return str;
+    return maxChars <= 1 ? '…' : `${str.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
 /**
@@ -1571,49 +1231,52 @@ function truncateText(text, maxChars) {
  */
 function compactRowStateLine(rawLine, stateWord, maxChars) {
     const str = String(rawLine ?? '').trim();
-    if (!Number.isFinite(maxChars) || str.length <= maxChars) {
-        return str;
-    }
+    if (!Number.isFinite(maxChars) || str.length <= maxChars) return str;
+    if (!/^Row state:\s*/i.test(str)) return truncateText(str, maxChars);
 
-    if (!/^Row state:\s*/i.test(str)) {
-        return truncateText(str, maxChars);
-    }
-
-    const body     = str.replace(/^Row state:\s*/i, '').trim();
-    const segments = body.split(/\s*·\s*/);
-    const stateIdx = segments.findIndex(seg => {
-        const cleaned = seg
-            .replace(/^[`*\s]+|[`*\s]+$/g, '')
-            .split(/\s+(?:—|--)\s+/)[0]
-            .trim()
-            .toLowerCase();
-        return cleaned === stateWord || new RegExp(`^${stateWord}(?:[,:;]|\\s|$)`, 'i').test(cleaned);
-    });
+    const segments = str.replace(/^Row state:\s*/i, '').trim().split(/\s*·\s*/);
+    const stateIdx = segments.findIndex(seg => matchesStatePhrase(cleanRowStateSegment(seg), stateWord));
 
     if (stateIdx > 0) {
-        const stateSeg      = segments[stateIdx].trim();
-        const afterText     = segments.slice(stateIdx + 1).join(' · ').trim();
-        const beforeParts   = segments.slice(0, stateIdx);
+        const stateSeg    = segments[stateIdx].trim();
+        const afterText   = segments.slice(stateIdx + 1).join(' · ').trim();
+        const beforeParts = segments.slice(0, stateIdx);
         // Drop redundant leading `row N` segment during compaction since `- row N (#epic):` already precedes `Row state:`
-        const stewardParts  = beforeParts.length > 1 && /^row\s+\d+$/i.test(beforeParts[0].trim())
+        const stewardParts = beforeParts.length > 1 && /^row\s+\d+$/i.test(beforeParts[0].trim())
             ? beforeParts.slice(1)
             : beforeParts;
         const stewardRaw    = stewardParts.join(' · ').trim();
         const stewardBudget = Math.max(0, Math.floor((maxChars - 14 - stateSeg.length) * 0.45));
         const stewardShort  = stewardBudget >= 6 ? truncateText(stewardRaw, stewardBudget) : '';
-        const prefix        = stewardShort
-            ? `Row state: ${stewardShort} · ${stateSeg}`
-            : `Row state: ${stateSeg}`;
+        const prefix        = stewardShort ? `Row state: ${stewardShort} · ${stateSeg}` : `Row state: ${stateSeg}`;
 
         if (!afterText || prefix.length + 3 >= maxChars) {
             return prefix.length <= maxChars ? prefix : truncateText(`Row state: ${stateSeg}`, maxChars);
         }
 
-        const remaining = maxChars - prefix.length - 3;
-        return `${prefix} · ${truncateText(afterText, remaining)}`;
+        return `${prefix} · ${truncateText(afterText, maxChars - prefix.length - 3)}`;
     }
 
     return truncateText(str, maxChars);
+}
+
+/**
+ * @summary Formats a signed numeric delta with explicit leading `+` for non-negative values.
+ * @param {Number} value Numeric delta.
+ * @returns {String}
+ */
+const formatSignedDelta = value => `${value >= 0 ? '+' : ''}${value}`;
+
+/**
+ * @summary Formats a scalar or `{count, delta}` reach metric (`stars` / `forks`).
+ * @param {String} label Metric label.
+ * @param {Number|Object} metric Raw number or `{count, delta}` object.
+ * @returns {String}
+ */
+function formatCountMetric(label, metric) {
+    const count = typeof metric === 'object' ? metric.count : metric;
+    const delta = typeof metric === 'object' && metric.delta != null ? ` (${formatSignedDelta(metric.delta)})` : '';
+    return `${label}: ${count}${delta}`;
 }
 
 /**
@@ -1644,28 +1307,20 @@ export function renderFocusV1Section({
     maxBytes   = FOCUS_V1_MAX_BYTES
 } = {}) {
     const defaultAsOf = formatGoldenPathCapturedAt(capturedAt);
+    const blockHeader = (title, block, defaultSource, fallbackCandidate = candidate) => [
+        `### ${title}`,
+        `as of ${block?.asOf || defaultAsOf} · candidate: ${block?.candidate || fallbackCandidate} · source: ${block?.sourceUrl || defaultSource}`
+    ];
 
-    // --- 1. Evaluate Block 1: v1 rows ---
-    const v1Available = v1 && v1.status !== 'unknown' && Array.isArray(v1.rows) && v1.rows.length > 0;
-    const v1Summary   = v1Available
+    const v1Summary = v1 && v1.status !== 'unknown' && Array.isArray(v1.rows) && v1.rows.length > 0
         ? summarizeV1Rows(v1.rows)
         : null;
-    const v1Reason    = sanitizeReaderReason(v1?.reason || FOCUS_V1_READER_ABSENT_REASON);
-    const v1AsOf      = v1?.asOf || defaultAsOf;
-    const v1Candidate = v1?.candidate || candidate;
-    const v1Source    = v1?.sourceUrl || 'neomjs/neo-agent-institution/ROADMAP.md';
-
-    // --- 2. Evaluate Block 2: views ---
-    const viewsAvailable = views && views.status !== 'unknown' && Array.isArray(views.receipts);
-    const viewsEval      = viewsAvailable
+    const v1Reason  = sanitizeReaderReason(v1?.reason || FOCUS_V1_READER_ABSENT_REASON);
+    const viewsEval = views && views.status !== 'unknown' && Array.isArray(views.receipts)
         ? evaluateViewReceipts(views.receipts, {viewKeys: views.viewKeys || FOCUS_V1_VIEW_KEYS})
         : null;
-    const viewsReason    = sanitizeReaderReason(views?.reason || FOCUS_V1_READER_ABSENT_REASON);
-    const viewsAsOf      = views?.asOf || defaultAsOf;
-    const viewsCandidate = views?.candidate || views?.profile || candidate;
-    const viewsSource    = views?.sourceUrl || 'neomjs/neo-agent-institution#505';
+    const viewsReason = sanitizeReaderReason(views?.reason || FOCUS_V1_READER_ABSENT_REASON);
 
-    // --- 3. Two opening answer lines (`overview-read.md` §2) ---
     const v1AnswerLine = v1Summary
         ? `v1: ${v1Summary.passed} of ${v1Summary.total} rows passed · ready ${v1Summary.ready} · unknown ${v1Summary.unknown} · failed ${v1Summary.failed} · missing: ${v1Summary.missing.length > 0 ? v1Summary.missing.join(', ') : 'none'}`
         : `v1: 0 of 5 rows passed · ready 0 · unknown 5 · failed 0 · missing: all (${v1Reason})`;
@@ -1676,20 +1331,14 @@ export function renderFocusV1Section({
             ? `views: swept 0 · needing love 0 · unassessed: ${viewsEval.unassessed.join(', ')} (no receipt on #505)`
             : `views: swept 0 · needing love unknown · unassessed: ${FOCUS_V1_VIEW_KEYS.join(', ')} (${viewsReason})`;
 
-    // --- 4. Render Block 1: ### v1 ---
     const buildV1Lines = (rowCharCap = Infinity, includeModules = true) => {
-        const lines = [
-            `### v1`,
-            `as of ${v1AsOf} · candidate: ${v1Candidate} · source: ${v1Source}`
-        ];
+        const lines = blockHeader('v1', v1, `${INSTITUTION_REPO}/ROADMAP.md`);
 
         if (v1Summary) {
             for (const row of v1Summary.normalizedRows) {
-                const epicPart = row.epic ? ` (${row.epic})` : '';
-                const lineText = compactRowStateLine(row.rawLine, row.stateWord, rowCharCap);
-                lines.push(`- row ${row.row}${epicPart}: ${lineText}`);
+                lines.push(`- row ${row.row}${row.epic ? ` (${row.epic})` : ''}: ${compactRowStateLine(row.rawLine, row.stateWord, rowCharCap)}`);
             }
-            if (includeModules && Array.isArray(v1.moduleLines) && v1.moduleLines.length > 0) {
+            if (includeModules && Array.isArray(v1.moduleLines)) {
                 for (const modLine of v1.moduleLines.slice(0, 3)) {
                     lines.push(`- module: ${truncateText(String(modLine).trim(), rowCharCap)}`);
                 }
@@ -1701,150 +1350,123 @@ export function renderFocusV1Section({
         return lines;
     };
 
-    // --- 5. Render Block 2: ### views ---
     const buildViewsLines = ({viewCharCap = Infinity, includeNewerSource = true, compactMeta = false, viewCountCap = Infinity} = {}) => {
-        const lines = [
-            `### views`,
-            `as of ${viewsAsOf} · candidate: ${viewsCandidate} · source: ${viewsSource}`
-        ];
+        const lines = blockHeader('views', views, `${INSTITUTION_REPO}#505`, views?.profile || candidate);
 
-        if (viewsEval) {
-            if (views.receipts.length === 0) {
-                lines.push(`- views: none yet (no receipt on #505) · unassessed: ${viewsEval.unassessed.join(', ')}`);
-            } else {
-                let renderedNeedsLoveCount = 0;
-                for (const [key, entry] of Object.entries(viewsEval.byKey)) {
-                    if (!entry.governing || entry.status !== 'needs-love') continue;
-                    if (renderedNeedsLoveCount >= viewCountCap) break;
-                    renderedNeedsLoveCount++;
-                    const gov        = entry.governing;
-                    const needsText  = truncateText(gov.needsLove, viewCharCap);
-                    const seatPart   = gov.seat ? ` · ${gov.seat}` : '';
-                    const leavesPart = gov.openDesignLeaves.length > 0 ? ` · leaves: ${gov.openDesignLeaves.join(',')}` : '';
-                    const metaText   = compactMeta === 'minimal'
-                        ? `${gov.buildClass} · ${String(gov.observedAt).slice(0, 10)}`
-                        : compactMeta
-                            ? `${truncateText(gov.buildLabel, 24)} · ${String(gov.observedAt).slice(0, 10)}${seatPart}`
-                            : `${gov.buildLabel} · ${gov.profile} · ${gov.observedAt}${seatPart}${leavesPart}`;
-                    lines.push(`- \`${key}\`: needs love: ${needsText} (${metaText})`);
-                    if (includeNewerSource && entry.newerSourceLine) {
-                        const src = entry.newerSourceLine;
-                        lines.push(`  - ↳ source ${src.observedAt} · needs love: ${truncateText(src.needsLove, viewCharCap)} (does not resolve installed line)`);
-                    }
-                }
-                if (renderedNeedsLoveCount === 0) {
-                    lines.push(`- needing love: none observed (${viewsEval.swept} swept)`);
-                }
-            }
-        } else {
+        if (!viewsEval) {
             lines.push(`- status: unknown (${viewsReason})`);
+            return lines;
+        }
+        if (views.receipts.length === 0) {
+            lines.push(`- views: none yet (no receipt on #505) · unassessed: ${viewsEval.unassessed.join(', ')}`);
+            return lines;
+        }
+
+        let renderedNeedsLoveCount = 0;
+        for (const [key, entry] of Object.entries(viewsEval.byKey)) {
+            if (!entry.governing || entry.status !== 'needs-love') continue;
+            if (renderedNeedsLoveCount >= viewCountCap) break;
+            renderedNeedsLoveCount++;
+
+            const gov        = entry.governing;
+            const seatPart   = gov.seat ? ` · ${gov.seat}` : '';
+            const leavesPart = gov.openDesignLeaves.length > 0 ? ` · leaves: ${gov.openDesignLeaves.join(',')}` : '';
+            const metaText   = compactMeta === 'minimal'
+                ? `${gov.buildClass} · ${String(gov.observedAt).slice(0, 10)}`
+                : compactMeta
+                    ? `${truncateText(gov.buildLabel, 24)} · ${String(gov.observedAt).slice(0, 10)}${seatPart}`
+                    : `${gov.buildLabel} · ${gov.profile} · ${gov.observedAt}${seatPart}${leavesPart}`;
+
+            lines.push(`- \`${key}\`: needs love: ${truncateText(gov.needsLove, viewCharCap)} (${metaText})`);
+            if (includeNewerSource && entry.newerSourceLine) {
+                const src = entry.newerSourceLine;
+                lines.push(`  - ↳ source ${src.observedAt} · needs love: ${truncateText(src.needsLove, viewCharCap)} (does not resolve installed line)`);
+            }
+        }
+        if (renderedNeedsLoveCount === 0) {
+            lines.push(`- needing love: none observed (${viewsEval.swept} swept)`);
         }
 
         return lines;
     };
 
-    // --- 6. Render Block 3: ### reach and outbound ---
-    const reachAsOf      = reach?.asOf || defaultAsOf;
-    const reachCandidate = reach?.candidate || candidate;
-    const reachSource    = reach?.sourceUrl || 'neomjs/neo/graphs/traffic';
-    const reachQuery     = reach?.falsifyingQuery || 'gh api repos/neomjs/neo/traffic/views';
-    const publicRows     = Array.isArray(reach?.publicRows)
-        ? projectPublicBusinessRows(reach.publicRows, {allowlist: reach?.allowlist})
-        : Array.isArray(reach?.ledgerRows)
-            ? projectPublicBusinessRows(reach.ledgerRows, {allowlist: reach?.allowlist})
-            : [];
-    const hasTrafficData  = reach && reach.status !== 'unknown' && (reach.traffic || reach.stars != null || reach.forks != null);
+    const reachQuery     = reach?.falsifyingQuery || DEFAULT_REACH_QUERY;
+    const publicRows     = extractPublicRows(reach);
+    const hasTrafficData = reach && reach.status !== 'unknown' && (reach.traffic || reach.stars != null || reach.forks != null);
+
     const buildReachLines = (compactOutbound = false) => {
-        const lines = [
-            `### reach and outbound`,
-            `as of ${reachAsOf} · candidate: ${reachCandidate} · source: ${reachSource}`
-        ];
+        const lines     = blockHeader('reach and outbound', reach, 'neomjs/neo/graphs/traffic');
+        const queryPart = compactOutbound === 'minimal' ? '' : ` · falsifyingQuery: \`${reachQuery}\``;
 
         if (hasTrafficData) {
             const parts = [];
             if (reach.traffic && typeof reach.traffic === 'object') {
                 const viewsCount = reach.traffic.views ?? reach.traffic.count ?? 'unknown';
                 const uniques    = reach.traffic.uniques ?? 'unknown';
-                const deltaViews = reach.traffic.delta != null ? ` (${reach.traffic.delta >= 0 ? '+' : ''}${reach.traffic.delta})` : '';
+                const deltaViews = reach.traffic.delta != null ? ` (${formatSignedDelta(reach.traffic.delta)})` : '';
                 parts.push(`traffic 14d: ${viewsCount} views${deltaViews}, ${uniques} uniques`);
             }
-            if (reach.stars != null) {
-                const starCount = typeof reach.stars === 'object' ? reach.stars.count : reach.stars;
-                const starDelta = typeof reach.stars === 'object' && reach.stars.delta != null
-                    ? ` (${reach.stars.delta >= 0 ? '+' : ''}${reach.stars.delta})`
-                    : '';
-                parts.push(`stars: ${starCount}${starDelta}`);
-            }
-            if (reach.forks != null) {
-                const forkCount = typeof reach.forks === 'object' ? reach.forks.count : reach.forks;
-                const forkDelta = typeof reach.forks === 'object' && reach.forks.delta != null
-                    ? ` (${reach.forks.delta >= 0 ? '+' : ''}${reach.forks.delta})`
-                    : '';
-                parts.push(`forks: ${forkCount}${forkDelta}`);
-            }
-            const queryPart = compactOutbound === 'minimal' ? '' : ` · falsifyingQuery: \`${reachQuery}\``;
+            if (reach.stars != null) parts.push(formatCountMetric('stars', reach.stars));
+            if (reach.forks != null) parts.push(formatCountMetric('forks', reach.forks));
             lines.push(`- ${parts.join(' · ')}${queryPart}`);
         } else {
-            const reachReason = sanitizeReaderReason(reach?.reason || FOCUS_V1_READER_ABSENT_REASON);
-            const queryPart   = compactOutbound === 'minimal' ? '' : ` · falsifyingQuery: \`${reachQuery}\``;
-            lines.push(`- github reach: unknown (${reachReason})${queryPart}`);
+            lines.push(`- github reach: unknown (${sanitizeReaderReason(reach?.reason || FOCUS_V1_READER_ABSENT_REASON)})${queryPart}`);
         }
 
         if (publicRows.length > 0) {
             for (const row of publicRows.slice(0, FOCUS_V1_OUTBOUND_MAX_ROWS)) {
-                const details = [];
-                if (compactOutbound !== 'minimal' && row.channel) details.push(`channel: ${row.channel}`);
-                if (row.value !== undefined) details.push(`value: ${row.value}`);
-                if (row.delta !== undefined) details.push(`delta: ${row.delta >= 0 ? '+' : ''}${row.delta}`);
-                if (row.count !== undefined) details.push(`count: ${row.count}`);
-                if (row.lastPostAt)          details.push(`last post: ${row.lastPostAt}`);
-                if (!compactOutbound && row.lastInteractionAt) details.push(`last interaction: ${row.lastInteractionAt}`);
-                if (row.repliesWaiting !== undefined) {
-                    details.push(compactOutbound === 'minimal' ? `replies: ${row.repliesWaiting}` : `replies waiting: ${row.repliesWaiting}`);
-                }
-                if (row.overdue !== undefined)                 details.push(`overdue: ${row.overdue ? 'yes' : 'no'}`);
-                if (row.lastPublishDate)                       details.push(`last publish: ${row.lastPublishDate}`);
-                if (compactOutbound !== 'minimal' && row.cadence) details.push(`cadence: ${row.cadence}`);
-                if (!compactOutbound && row.falsifyingQuery)   details.push(`falsifyingQuery: \`${row.falsifyingQuery}\``);
+                const details = [
+                    compactOutbound !== 'minimal' && row.channel && `channel: ${row.channel}`,
+                    row.value !== undefined                      && `value: ${row.value}`,
+                    row.delta !== undefined                      && `delta: ${formatSignedDelta(row.delta)}`,
+                    row.count !== undefined                      && `count: ${row.count}`,
+                    row.lastPostAt                               && `last post: ${row.lastPostAt}`,
+                    !compactOutbound && row.lastInteractionAt    && `last interaction: ${row.lastInteractionAt}`,
+                    row.repliesWaiting !== undefined             && `${compactOutbound === 'minimal' ? 'replies' : 'replies waiting'}: ${row.repliesWaiting}`,
+                    row.overdue !== undefined                    && `overdue: ${row.overdue ? 'yes' : 'no'}`,
+                    row.lastPublishDate                          && `last publish: ${row.lastPublishDate}`,
+                    compactOutbound !== 'minimal' && row.cadence && `cadence: ${row.cadence}`,
+                    !compactOutbound && row.falsifyingQuery      && `falsifyingQuery: \`${row.falsifyingQuery}\``
+                ].filter(Boolean);
                 lines.push(`- outbound \`${row.category}\`: ${details.join(' · ')}`);
             }
         } else {
-            const outboundReason = sanitizeReaderReason(reach?.outboundReason || PRIVATE_LEDGER_ABSENT_REASON);
-            lines.push(`- outbound ledger: unknown (${outboundReason})`);
+            lines.push(`- outbound ledger: unknown (${sanitizeReaderReason(reach?.outboundReason || PRIVATE_LEDGER_ABSENT_REASON)})`);
         }
 
         return lines;
     };
 
-    // --- 7. Render Block 4: ### what waits for the operator's word ---
-    const opAsOf       = operatorWord?.asOf || defaultAsOf;
-    const opCandidate  = operatorWord?.candidate || candidate;
-    const opSource     = operatorWord?.sourceUrl || 'org:neomjs is:open is:pr review:approved';
-    const opQuery      = operatorWord?.falsifyingQuery || 'gh search prs --owner neomjs --state open --review approved';
-    const opAvailable  = operatorWord && operatorWord.status !== 'unknown' && Array.isArray(operatorWord.candidates);
-    const buildOpLines = (prCap = 5, compactOp = false) => {
-        const lines = [
-            `### what waits for the operator's word`,
-            `as of ${opAsOf} · candidate: ${opCandidate} · source: ${opSource}`
-        ];
+    const opQuery     = operatorWord?.falsifyingQuery || 'gh search prs --owner neomjs --state open --review approved';
+    const opAvailable = operatorWord && operatorWord.status !== 'unknown' && Array.isArray(operatorWord.candidates);
 
+    const buildOpLines = (prCap = 5, compactOp = false) => {
+        const lines     = blockHeader("what waits for the operator's word", operatorWord, 'org:neomjs is:open is:pr review:approved');
         const queryPart = compactOp === 'minimal' ? '' : ` · falsifyingQuery: \`${opQuery}\``;
+
         if (opAvailable) {
-            const candidates = operatorWord.candidates;
-            lines.push(`- approved open PRs (${candidates.length})${queryPart}`);
-            for (const item of candidates.slice(0, prCap)) {
+            lines.push(`- approved open PRs (${operatorWord.candidates.length})${queryPart}`);
+            for (const item of operatorWord.candidates.slice(0, prCap)) {
                 lines.push(formatOperatorCandidateLine(item));
             }
         } else {
-            const opReason = sanitizeReaderReason(operatorWord?.reason || FOCUS_V1_READER_ABSENT_REASON);
-            lines.push(`- status: unknown (${opReason})${queryPart}`);
+            lines.push(`- status: unknown (${sanitizeReaderReason(operatorWord?.reason || FOCUS_V1_READER_ABSENT_REASON)})${queryPart}`);
         }
-        lines.push(`- decisions outside pull requests: not covered by this read`);
+        lines.push('- decisions outside pull requests: not covered by this read');
 
         return lines;
     };
 
-    const assemble = (v1BlockLines, viewsBlockLines, reachBlockLines, opBlockLines) => [
+    const renderWithStep = ({
+        v1CharCap          = Infinity,
+        viewCharCap        = Infinity,
+        includeNewerSource = true,
+        opPrCap            = 5,
+        compactMeta        = false,
+        compactOutbound    = false,
+        includeModules     = true,
+        viewCountCap       = Infinity
+    } = {}) => [
         FOCUS_V1_HEADING,
         '',
         `<!-- ${FOCUS_V1_MARKER} · captured: ${defaultAsOf} -->`,
@@ -1852,63 +1474,40 @@ export function renderFocusV1Section({
         v1AnswerLine,
         viewsAnswerLine,
         '',
-        ...v1BlockLines,
+        ...buildV1Lines(v1CharCap, includeModules),
         '',
-        ...viewsBlockLines,
+        ...buildViewsLines({viewCharCap, includeNewerSource, compactMeta, viewCountCap}),
         '',
-        ...reachBlockLines,
+        ...buildReachLines(compactOutbound),
         '',
-        ...opBlockLines,
+        ...buildOpLines(opPrCap, compactOutbound),
         ''
     ].join('\n') + '\n';
 
-    let rendered = assemble(buildV1Lines(), buildViewsLines(), buildReachLines(), buildOpLines());
+    let rendered = renderWithStep();
 
     // Enforce the <= 2,000-byte ceiling by compacting verbose v1 Row state prose and per-view
     // needs-love prose BEFORE dropping any needing-love view key, so all 5 v1 rows and all
     // needing-love views remain visible within the 2,000-byte budget.
     if (Buffer.byteLength(rendered, 'utf8') > maxBytes) {
-        const compactionSteps = [
-            {v1CharCap: 220, viewCharCap: 140, includeNewerSource: true,  opPrCap: 3, compactMeta: false,     compactOutbound: false,     includeModules: true},
-            {v1CharCap: 165, viewCharCap: 105, includeNewerSource: true,  opPrCap: 2, compactMeta: false,     compactOutbound: false,     includeModules: true},
-            {v1CharCap: 130, viewCharCap: 80,  includeNewerSource: false, opPrCap: 2, compactMeta: false,     compactOutbound: false,     includeModules: true},
-            {v1CharCap: 105, viewCharCap: 60,  includeNewerSource: false, opPrCap: 1, compactMeta: true,      compactOutbound: true,      includeModules: false},
-            {v1CharCap: 85,  viewCharCap: 45,  includeNewerSource: false, opPrCap: 0, compactMeta: true,      compactOutbound: true,      includeModules: false},
-            {v1CharCap: 68,  viewCharCap: 36,  includeNewerSource: false, opPrCap: 0, compactMeta: 'minimal', compactOutbound: true,      includeModules: false},
-            {v1CharCap: 54,  viewCharCap: 28,  includeNewerSource: false, opPrCap: 0, compactMeta: 'minimal', compactOutbound: 'minimal', includeModules: false},
-            {v1CharCap: 46,  viewCharCap: 22,  includeNewerSource: false, opPrCap: 0, compactMeta: 'minimal', compactOutbound: 'minimal', includeModules: false}
-        ];
-
-        for (const step of compactionSteps) {
-            rendered = assemble(
-                buildV1Lines(step.v1CharCap, step.includeModules),
-                buildViewsLines({
-                    viewCharCap       : step.viewCharCap,
-                    includeNewerSource: step.includeNewerSource,
-                    compactMeta       : step.compactMeta
-                }),
-                buildReachLines(step.compactOutbound),
-                buildOpLines(step.opPrCap, step.compactOutbound)
-            );
-            if (Buffer.byteLength(rendered, 'utf8') <= maxBytes) {
-                break;
-            }
+        for (const step of FOCUS_V1_COMPACTION_STEPS) {
+            rendered = renderWithStep(step);
+            if (Buffer.byteLength(rendered, 'utf8') <= maxBytes) break;
         }
 
-        let viewCountCap = viewsEval ? viewsEval.needingLove - 1 : 0;
-        while (Buffer.byteLength(rendered, 'utf8') > maxBytes && viewCountCap >= 1) {
-            rendered = assemble(
-                buildV1Lines(52, false),
-                buildViewsLines({
-                    viewCharCap       : 26,
-                    includeNewerSource: false,
-                    compactMeta       : 'minimal',
-                    viewCountCap
-                }),
-                buildReachLines('minimal'),
-                buildOpLines(0, 'minimal')
-            );
-            viewCountCap--;
+        for (let viewCountCap = viewsEval ? viewsEval.needingLove - 1 : 0;
+            Buffer.byteLength(rendered, 'utf8') > maxBytes && viewCountCap >= 1;
+            viewCountCap--) {
+            rendered = renderWithStep({
+                v1CharCap         : 52,
+                viewCharCap       : 26,
+                includeNewerSource: false,
+                opPrCap           : 0,
+                compactMeta       : 'minimal',
+                compactOutbound   : 'minimal',
+                includeModules    : false,
+                viewCountCap
+            });
         }
     }
 
