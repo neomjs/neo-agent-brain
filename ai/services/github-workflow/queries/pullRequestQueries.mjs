@@ -414,6 +414,7 @@ export const GET_MERGE_READINESS = buildPullRequestQuery('GetMergeReadiness', ''
   ${buildBoundedLastConnection('reviews', `
     state
     submittedAt
+    body
     ${AUTHOR_USER_SELECTION}
     commit {
       oid
@@ -422,7 +423,6 @@ export const GET_MERGE_READINESS = buildPullRequestQuery('GetMergeReadiness', ''
   ${buildBoundedLastConnection('comments', `
     databaseId
     createdAt
-    lastEditedAt
     authorAssociation
     ${AUTHOR_USER_SELECTION}
     body

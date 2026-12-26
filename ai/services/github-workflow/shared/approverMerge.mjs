@@ -30,8 +30,9 @@ const FILES_PER_PAGE = 100, MAX_FILE_PAGES = 30;
 /**
  * @summary Keeps what the verdict needs of a pull request's GraphQL node and no text of it, so that two reads compare equal.
  * @param {Object} pullRequest The node of `GET_MERGE_READINESS`.
- * @returns {{defaultBranch: String|null, changedFiles: Number|null, forcePushedAt: String|null|undefined, bodyStop: String|null, withoutChecks: Boolean}}
- *     `forcePushedAt` is `null` when the branch was never rewritten and `undefined` when that was not read.
+ * @returns {{defaultBranch: String|null, changedFiles: Number|null, forcePushedAt: String|null|undefined, stops: Object[], withoutChecks: Boolean}}
+ *     `forcePushedAt` is `null` when the branch was never rewritten and `undefined` when that was not read. `stops` are those
+ *     in the pull request's own text and in its reviews, `{login, place, token}`.
  */
 export function readApproverFacts(pullRequest) {
     const commit      = pullRequest.commits?.nodes?.[0]?.commit,
@@ -41,7 +42,10 @@ export function readApproverFacts(pullRequest) {
         defaultBranch: pullRequest.baseRepository?.defaultBranchRef?.name ?? null,
         changedFiles : pullRequest.changedFiles ?? null,
         forcePushedAt: Array.isArray(forcePushes) ? forcePushes.at(-1)?.createdAt ?? null : undefined,
-        bodyStop     : mergeHoldToken(pullRequest.body),
+        stops        : [
+            {...pullRequest, place: 'the description'},
+            ...(pullRequest.reviews?.nodes ?? []).map(review => ({...review, place: 'a review'}))
+        ].map(({author, body, place}) => ({login: author?.login ?? null, place, token: mergeHoldToken(body ?? '')})).filter(({token}) => token),
         withoutChecks: commit?.statusCheckRollup === null && commit.checkSuites?.totalCount === 0
     }
 }
@@ -98,20 +102,21 @@ function findApproval({approverFacts: {forcePushedAt}, approvals, headRefOid: he
 }
 
 /**
- * @summary Every stop that stands. It needs no standing of its writer: who writes one, the author included, wants somebody to look first.
+ * @summary Every stop that stands, in the description, in a comment or in a review.
+ *
+ * It needs no standing of its writer: who writes one, the author included, wants somebody to look first. And no review lifts
+ * it. An approval merges at once here, so "stop, then approve" would merge what its own reviewer wanted to hold. A stop ends
+ * when its writer, or the operator, takes the token out of that text. Whoever can write in the repository could do it as well;
+ * GitHub shows who edited or deleted a comment, this reader doesn't ask.
  * @param {Object} snapshot The normalized readiness snapshot.
  * @returns {Object[]} Reasons.
  */
-function findStops({approverFacts: {bodyStop}, holdComments: {available, truncated, nodes}, reviewSubmissions}) {
-    const reasons = nodes
-        .filter(({login, writtenAt}) => writtenAt >= (reviewSubmissions.findLast(review => review.login === login)?.submittedAt ?? ''))
-        .map(({login, token, writtenAt}) => ({code: 'STOP_IN_COMMENT', message: `${login} wrote [${token.toUpperCase()}] at ${writtenAt}.`}));
+function findStops({approvals, approverFacts, holdComments: {available, truncated, nodes}}) {
+    const reasons = [...approverFacts.stops, ...nodes.map(({login, token}) => ({login, place: 'a comment', token}))]
+        .map(({login, place, token}) => ({code: 'STOP', message: `${login} holds it with [${token.toUpperCase()}] in ${place}. Whoever wrote it takes it out there.`}));
 
-    if (bodyStop) {
-        reasons.push({code: 'STOP_IN_BODY', message: `The pull request's body carries [${bodyStop.toUpperCase()}].`})
-    }
-    if (!available || truncated) {
-        reasons.push({code: 'COMMENTS_INCOMPLETE', message: 'Not every comment was read, so a stop may be missing.'})
+    if (!available || truncated || !approvals.available || approvals.hasPreviousPage) {
+        reasons.push({code: 'TALK_INCOMPLETE', message: 'Not every comment and review was read, so a stop may be missing.'})
     }
 
     return reasons

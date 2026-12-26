@@ -114,8 +114,7 @@ export function mergeHoldToken(body = '') {
  * A snapshot that is compared across two reads must not move with a peer's unrelated comment. So a hold that appears
  * or goes moves the answer, and ordinary talk doesn't.
  * @param {Object|undefined} connection A GraphQL `comments` connection.
- * @returns {{available: Boolean, truncated: Boolean, nodes: Object[]}} Each node is `{login, createdAt, writtenAt, commentId, token}`;
- *     `writtenAt` is the last edit, else the creation, because a comment can be edited into a hold.
+ * @returns {{available: Boolean, truncated: Boolean, nodes: Object[]}} Each node is `{login, createdAt, commentId, token}`.
  */
 export function readMergeHoldComments(connection) {
     return {
@@ -125,7 +124,6 @@ export function readMergeHoldComments(connection) {
             .map(node => ({
                 login    : node?.author?.login ?? null,
                 createdAt: node?.createdAt ?? null,
-                writtenAt: node?.lastEditedAt ?? node?.createdAt ?? null,
                 commentId: node?.databaseId ?? null,
                 token    : mergeHoldToken(node?.body ?? '')
             }))

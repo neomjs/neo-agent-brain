@@ -11,7 +11,7 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
     /** A pull request that an approver may merge: approved on its head at 10:00 by a seat of another family, one plain file. */
     const verdict = async ({
         repo = 'neomjs/neo', files = ['src/a.mjs'], changedFiles, onHead = [{login: 'reviewer', family: 'gpt', submittedAt: at('10:00')}],
-        approvals = [{oid: HEAD}], comments = [], truncated = false, reviews = [{login: 'reviewer', submittedAt: at('10:00')}], ready = true, rest, node = {}, base = 'dev'
+        approvals = [{oid: HEAD}], comments = [], truncated = false, reviewsRead = {available: true, hasPreviousPage: false}, ready = true, rest, node = {}, base = 'dev'
     } = {}) => {
         const rows = files.map(file => typeof file === 'string' ? {filename: file} : file), paths = [];
 
@@ -22,10 +22,10 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
                 familyVerdict: {headApprovals: onHead},
                 rest         : rest ?? (async (method, path) => { paths.push(`${method} ${path}`); return rows.slice(100 * (new URL(path, 'https://x').searchParams.get('page') - 1)).slice(0, 100) }),
                 snapshot     : {
-                    number       : 7, baseRefName: base, headRefOid: HEAD, approvals: {nodes: approvals}, reviewSubmissions: reviews,
-                    holdComments : readMergeHoldComments(comments && {pageInfo: {hasPreviousPage: truncated}, nodes: comments.map(([login, body, createdAt, lastEditedAt]) => ({author: {login}, body, createdAt, lastEditedAt}))}),
+                    number       : 7, baseRefName: base, headRefOid: HEAD, approvals: {...reviewsRead, nodes: approvals},
+                    holdComments : readMergeHoldComments(comments && {pageInfo: {hasPreviousPage: truncated}, nodes: comments.map(([login, body]) => ({author: {login}, body, createdAt: at('10:30')}))}),
                     approverFacts: readApproverFacts({
-                        body: 'Resolves #1', changedFiles: changedFiles ?? files.length, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []}, ...node
+                        author: {login: 'author'}, body: 'Resolves #1', changedFiles: changedFiles ?? files.length, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []}, ...node
                     })
                 }
             })
@@ -59,19 +59,33 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
         expect(codes(await verdict({node: {timelineItems: undefined}}))).toEqual(['FORCE_PUSHES_UNREAD'])
     });
 
-    test('a stop holds, whoever wrote it, until it is taken back', async () => {
+    test('a stop holds, whoever wrote it and wherever', async () => {
         for (const login of ['author', 'peer', 'reviewer']) {
-            expect(codes(await verdict({comments: [[login, '[MERGE_HOLD] wait', at('10:30')]]})), login).toEqual(['STOP_IN_COMMENT'])
+            const {allowed, reasons} = await verdict({comments: [[login, '[MERGE_HOLD] wait']]});
+            expect(allowed).toBe(false);
+            expect(reasons).toEqual([{code: 'STOP', message: `${login} holds it with [MERGE_HOLD] in a comment. Whoever wrote it takes it out there.`}])
         }
-        expect(codes(await verdict({node: {body: 'Resolves #1\n\n[MERGE_HOLD] not before the release'}}))).toEqual(['STOP_IN_BODY']);
-        // Taken back: the token is gone, or the same seat has reviewed since.
-        expect((await verdict({comments: [['peer', 'go on', at('10:30')]]})).allowed).toBe(true);
-        expect((await verdict({comments: [['reviewer', '[MERGE_HOLD]', at('09:30')]]})).allowed).toBe(true);
-        // Somebody else's review takes nothing back, and an old comment can be edited into a stop.
-        expect(codes(await verdict({comments: [['peer', '[MERGE_HOLD]', at('09:30')]]}))).toEqual(['STOP_IN_COMMENT']);
-        expect(codes(await verdict({comments: [['reviewer', '[MERGE_HOLD]', at('09:30'), at('10:30')]]}))).toEqual(['STOP_IN_COMMENT']);
-        expect(codes(await verdict({truncated: true}))).toEqual(['COMMENTS_INCOMPLETE']);
-        expect(codes(await verdict({comments: null}))).toEqual(['COMMENTS_INCOMPLETE'])
+        const written = await verdict({node: {body: 'Resolves #1\n\n[MERGE_HOLD] not before the release'}});
+        expect(written.reasons[0].message).toContain('author holds it with [MERGE_HOLD] in the description');
+        // Approved, but please wait: one text says both, so no moment lies between them.
+        const review = await verdict({node: {reviews: {nodes: [{author: {login: 'reviewer'}, state: 'APPROVED', body: 'Good.\n\n[MERGE_HOLD] until the film is out'}]}}});
+        expect(review.reasons[0].message).toContain('reviewer holds it with [MERGE_HOLD] in a review');
+        expect((await verdict({comments: [['peer', 'Nothing speaks for a [MERGE_HOLD] here']]})).allowed).toBe(true);
+        for (const unread of [{truncated: true}, {comments: null}, {reviewsRead: {available: false}}, {reviewsRead: {available: true, hasPreviousPage: true}}]) {
+            expect(codes(await verdict(unread)), JSON.stringify(unread)).toEqual(['TALK_INCOMPLETE'])
+        }
+    });
+
+    test('no review lifts a stop, only its text does', async () => {
+        const first = {login: 'reviewer', family: 'gpt', submittedAt: at('10:40')}, second = {login: 'second', family: 'gemini', submittedAt: at('10:50')},
+            stop    = ['reviewer', '[MERGE_HOLD] one question left'], other = ['peer', '[MERGE_HOLD] mine too'];
+
+        // A reviewer stops and then approves, then a second one approves: it stays open.
+        expect(codes(await verdict({comments: [stop], onHead: [first]}))).toEqual(['STOP']);
+        expect(codes(await verdict({comments: [stop], onHead: [first, second]}))).toEqual(['STOP']);
+        // The first takes the token out. Somebody else's stop stands on.
+        expect(codes(await verdict({comments: [['reviewer', 'answered, thank you'], other], onHead: [first, second]}))).toEqual(['STOP']);
+        expect((await verdict({comments: [['reviewer', 'answered, thank you']], onHead: [first, second]})).allowed).toBe(true)
     });
 
     test('what governs the team waits for the operator, under both names of a rename', async () => {

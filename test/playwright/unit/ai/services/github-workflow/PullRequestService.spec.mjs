@@ -1288,8 +1288,12 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
         expect(split.codes).toEqual(['APPROVAL_SAME_FAMILY']);
         expect(split.review).toBe(null);
         expect((await ask({}, {timelineItems: {nodes: [{createdAt: '2026-07-29T08:00:00.000Z'}]}})).codes).toEqual(['APPROVAL_BEFORE_FORCE_PUSH']);
-        expect((await ask({body: 'Resolves #1\n\n[MERGE_HOLD]'})).codes).toEqual(['STOP_IN_BODY']);
-        expect((await ask({comments: [{author: {login: 'neo-opus-vega'}, createdAt: '2026-07-29T09:00:00.000Z', body: '[MERGE_HOLD] not yet'}]})).codes).toEqual(['STOP_IN_COMMENT']);
+        expect((await ask({body: 'Resolves #1\n\n[MERGE_HOLD]'})).codes).toEqual(['STOP']);
+        expect((await ask({comments: [{author: {login: 'neo-opus-vega'}, createdAt: '2026-07-29T09:00:00.000Z', body: '[MERGE_HOLD] not yet'}]})).codes).toEqual(['STOP']);
+        expect((await ask({reviews: [{...approval('neo-gpt-emmy'), body: 'Good.\n\n[MERGE_HOLD] until Monday'}]})).codes).toEqual(['STOP']);
+        // Stop, then approve: strict readiness takes the approval as the answer, this verdict doesn't.
+        const held = await ask({comments: [{author: {login: 'neo-gpt-emmy'}, createdAt: '2026-07-29T06:00:00.000Z', body: '[MERGE_HOLD]'}]});
+        expect(held.codes).toEqual(['STOP']);
         expect((await ask({}, {changedFiles: 2})).codes).toEqual(['PATHS_INCOMPLETE']);
         expect((await ask({baseRefName: 'main'})).codes).toEqual(['BASE_NOT_DEFAULT']);
         // What is not ready asks for no files.
