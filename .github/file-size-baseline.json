@@ -7,7 +7,7 @@
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1464,
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
     "ai/services/fleet/FleetLifecycleService.mjs": 1995,
-    "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 2198,
+    "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 2200,
     "ai/services/github-workflow/PullRequestHistoryService.mjs": 1157,
     "ai/services/github-workflow/PullRequestService.mjs": 2487,
     "ai/services/graph/providerReadinessHelper.mjs": 2253,

@@ -3407,8 +3407,10 @@ async function convergeTextArtifact({filePath, desiredContent, ownedProjection, 
 
     let existing = await readTrustedText({filePath, trustedRoot, fileSystem, label: ownedLabel});
     if (existing === null) {
+        await fileSystem.mkdir(path.dirname(filePath), {recursive: true});
+        await assertNoSymlinkSegments({rootPath: trustedRoot, targetPath: filePath, fileSystem, label: ownedLabel});
         try {
-            await writeManagedFile({filePath, content: desiredContent, isNew: true, trustedRoot, label: ownedLabel, fileSystem});
+            await fileSystem.writeFile(filePath, desiredContent, {encoding: 'utf8', flag: 'wx', mode: 0o600});
             await recordWrite(desiredContent);
             return artifactRecord(filePath, WORKSPACE_ARTIFACT_STATES.CREATED, ownedLabel);
         } catch (writeError) {
