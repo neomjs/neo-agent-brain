@@ -18,7 +18,7 @@ import {toBareIdentity}                                                         
 import {AUTH_FAILURES, LISTENER_STATE_RELATIVE}                                           from '../../scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
 import {deriveHarnessLaunchSpec, guiProfileDir, resolveRemoteMcpCapabilityProbe}          from './deriveHarnessLaunchSpec.mjs';
 import {readSeatSettings}                                                                 from './readSeatSettings.mjs';
-import {deriveNodeRuntimeEnv, NODE_RUNTIME_ENV}                                           from './deriveNodeRuntimeEnv.mjs';
+import {NODE_RUNTIME_ENV}                                                                 from './deriveNodeRuntimeEnv.mjs';
 import FleetRegistryService                                                               from './FleetRegistryService.mjs';
 import {readSeatEnvOperatorKeys, SEAT_ENV_NOT_REGULAR}                                    from './seatEnvFile.mjs';
 import {prepareSeatSessionFolderStart, readSeatSelectedFolder, readSeatSessionFolder}     from './seatSessionFolder.mjs';
@@ -74,7 +74,124 @@ const TOOL_PROJECTION_MODE_ENV_VAR = 'NEO_NL_TOOL_PROJECTION_MODE';
 // (fail-OPEN).
 const AGENT_IDENTITY_ENV_VAR = 'NEO_AGENT_IDENTITY';
 
+const AGENT_IDENTITY_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$/;
+const ENV_KEY_PATTERN        = /^[A-Z][A-Z0-9_]*$/;
+
 const REMOTE_MCP_SERVER_KEYS = new Set(['memory-core', 'knowledge-base']);
+
+/** @summary True when `value` is a non-null, non-array object. */
+const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+/** @summary Strips leading `@` and whitespace from a forge username string, or returns `''`. */
+const normalizeAgentIdentity = value => typeof value === 'string' ? value.trim().replace(/^@/, '') : '';
+
+/** @summary Shallow-copies an entry stored in a per-seat Map, or returns `null` when absent. */
+const cloneMapEntry = (map, id) => {
+    const entry = map.get(id);
+    return entry ? {...entry} : null
+};
+
+/** @summary Extracts the `--user-data-dir=` profile argument from a launch argv, if present. */
+const profileArgOf = args => args.find(arg => arg.startsWith('--user-data-dir=')) ?? null;
+
+/** @summary Resolves a curated seat's auth home from its launch spec and auth-marker table. */
+const authHomeOf = (harnessType, launch, instanceHome) => launch.authHome ?? (HARNESS_AUTH_MARKERS[harnessType] ? instanceHome : null);
+
+/** @summary True when `items` maps 1:1 onto `expectedKeys` with no missing or duplicate entries. */
+function hasExactKeys(items, byKey, expectedKeys) {
+    return items.length === expectedKeys.length && byKey.size === expectedKeys.length && expectedKeys.every(key => byKey.has(key))
+}
+
+/** @summary True when a read runtime still matches the pinned descriptor and supported launch protocol. */
+function matchesRuntimePin(runtime, pin) {
+    return Boolean(runtime) && isDeepStrictEqual(runtimeGenerationPin(runtime), pin) &&
+        runtime.compatibility?.launchProtocol === LAUNCH_ADMISSION_PROTOCOL
+}
+
+/** @summary Default fields shared by supervised, adopted, failed, and unavailable seat process records. */
+const BASE_PROCESS_RECORD = Object.freeze({
+    child             : null, adopted           : false, cwd              : null, pid               : null, pidStartedAt      : null,
+    startedAt         : null, exitCode          : null,  signal           : null, exitedAt          : null, stderrBytes       : 0,
+    harnessType       : null, instanceHome      : null,  authHome         : null, authCommand       : null, electronProfile   : null,
+    crashpadExecutable: null, launchCommand     : null,  binaryVersion    : null, failureReason     : null, cleanupUnresolved : false,
+    finalizePromise   : null, wakeRoute         : null,  admissionGeneration: null, runtimeGeneration: null, harnessGeneration: null,
+    stopRequested     : false, exitReason       : null
+});
+
+/** @summary Projects a tracked wake or rotation route into its non-secret status shape. */
+function projectRoute(route, includeOpenCode = false) {
+    if (!route) return null;
+    const keys   = [...(includeOpenCode ? ['port', 'sessionId', 'projectId', 'directory', 'envelopePath'] : []), 'adapter', 'addressType', 'instanceAddress', 'subscriptionId'],
+          result = {state: route.state, reason: route.reason};
+    for (const key of keys) result[key] = route[key] ?? null;
+    return result
+}
+
+/** @summary Copies allowlisted ambient environment keys from `source`, optionally seeded with `extra`. */
+function pickAmbientEnv(source = process.env, extra = null) {
+    const env = extra ? {...extra} : {};
+    for (const key of AMBIENT_ENV_ALLOWLIST) if (typeof source[key] === 'string') env[key] = source[key];
+    return env
+}
+
+/** @summary Aborts every un-aborted controller on `channel` (`'stop'` or `'skip'`) for seat `id`, returning how many transitioned. */
+function abortPendingStarts(pendingStarts, id, channel, reason) {
+    let count = 0;
+    for (const attempt of pendingStarts.get(id)?.values() ?? []) {
+        const controller = attempt[channel];
+        if (!controller.signal.aborted) {
+            reason === undefined ? controller.abort() : controller.abort(reason);
+            count++
+        }
+    }
+    return count
+}
+
+/** @summary Stops the OpenCode bootstrap timer, removes its wake envelope, and degrades `record.wakeRoute`. */
+function teardownOpenCodeWakeRoute(record, reason, {appendCleanupFailure = false} = {}) {
+    clearTimeout(record.openCodeBootstrapTimer);
+    record.openCodeBootstrapTimer = null;
+    if (!record.wakeRoute) return;
+
+    let finalReason = typeof reason === 'function' ? reason(record.wakeRoute) : reason;
+    try { fs.rmSync(record.wakeRoute.envelopePath, {force: true}) } catch {
+        if (appendCleanupFailure) finalReason += '; stale envelope cleanup failed';
+    }
+    Object.assign(record.wakeRoute, {state: 'degraded', reason: finalReason, port: null, sessionId: null, projectId: null});
+}
+
+/**
+ * @summary Executes one bounded, secret-free auxiliary subprocess through an injectable `execFile` seam,
+ * accepting either Node's callback style or a Promise-returning test stub.
+ * @param {Function} execFn
+ * @param {String} command
+ * @param {String[]} args
+ * @param {Object} [options={}]
+ * @returns {Promise<String>} Combined stdout/stderr.
+ */
+function execBounded(execFn, command, args, {cwd, extraEnv, maxBuffer} = {}) {
+    const execOptions = {timeout: 5000, env: pickAmbientEnv(process.env, extraEnv), ...(cwd !== undefined && {cwd}), ...(maxBuffer !== undefined && {maxBuffer})};
+
+    return new Promise((resolve, reject) => {
+        let   settled = false;
+        const done    = (error, stdout = '', stderr = '') => {
+            if (settled) return;
+            settled = true;
+            error ? reject(error) : resolve(`${stdout}${stderr}`)
+        };
+
+        try {
+            const pending = execFn(command, args, execOptions, done);
+            if (pending?.then) {
+                pending.then(result => typeof result === 'string' || Buffer.isBuffer(result)
+                    ? done(null, result)
+                    : done(null, result?.stdout, result?.stderr), done)
+            }
+        } catch (error) {
+            done(error)
+        }
+    })
+}
 
 // The slots a GitLab seat's spawn fills (its PAT, its instance, its project), reserved like the PAT slot.
 const GITLAB_SEAT_ENV = MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS['gitlab-workflow'].seatEnv;
@@ -119,7 +236,7 @@ function parseCodexMcpList(output) {
 
     const rows = JSON.parse(source.slice(start, end + 1));
 
-    if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== 'object' || Array.isArray(row))) {
+    if (!Array.isArray(rows) || rows.some(row => !isPlainObject(row))) {
         throw new TypeError('Codex MCP list JSON must be an array of objects.')
     }
 
@@ -221,6 +338,9 @@ const HARNESS_AUTH_MARKERS = {
 // its liveness (see "Seat survival" in the class summary). The catalog says which types run as an app.
 const SURVIVING_HARNESS_TYPES = new Set(listHarnessTypes().filter(entry => entry.runsAs === 'app').map(entry => entry.type));
 
+/** @summary True when `agent` is a curated (non-raw-launch) Antigravity seat. */
+const isCuratedAntigravity = agent => agent?.harnessType === 'antigravity' && !agent.metadata?.launch && SURVIVING_HARNESS_TYPES.has(agent.harnessType);
+
 /**
  * @summary Whether a Start's launch admission owns the seat's Bridge token. A packaged Start whose admission plan
  * enables `neural-link` gets a renewing owner ({@link FleetLifecycleService#launchAdmissionOwners}): every launch
@@ -250,15 +370,16 @@ const CODEX_CLEANUP_CALLERS = ['cleanupCodexDesktopCrashpad', 'inspectCodexDeskt
 const UNSUPERVISED_EXIT = 'the seat exited while no Fleet server supervised it';
 
 /**
- * @summary The words a status may carry about a caught failure: a named caller's refusal without its
- * `<caller>: ` prefix, else the system error code. Anything else is `null` and the Fleet log keeps the
- * cause, because a message can embed a path or a value no roster row may show.
+ * @summary Formats a safe operator-facing failure message from a caught error: a named caller's refusal
+ * without its `<caller>: ` prefix, else the system error code, else a log pointer. Details that cannot be
+ * surfaced on a roster row stay in the Fleet log.
+ * @param {String} prefix Operator-facing failure prefix.
  * @param {Error} error
  * @param {String} subject What failed, as the Fleet log line names it.
  * @param {String[]} [callers=[]] Callers whose refusals are worded for the operator.
- * @returns {String|null}
+ * @returns {String}
  */
-function failureWords(error, subject, callers = []) {
+function failureMessage(prefix, error, subject, callers = []) {
     const
         message = String(error?.message ?? ''),
         caller  = callers.find(name => message.startsWith(`${name}: `)),
@@ -267,7 +388,7 @@ function failureWords(error, subject, callers = []) {
     // what the words leave out (the whole message, or a refusal's own cause) stays in the Fleet log
     if (!words || error.cause) console.error(`[fleet] ${subject}:`, error);
 
-    return words
+    return words ? `${prefix}: ${words}` : `${prefix}; the Fleet log names the cause`
 }
 
 /**
@@ -566,9 +687,8 @@ class FleetLifecycleService extends Base {
     spawnFn = null
 
     /**
-     * Auxiliary-subprocess implementation for the version probe. Defaults (via
-     * {@link getExecFileFn}) to `child_process.execFile`; inject a recorder in tests to assert the
-     * probe's env boundary without executing a binary.
+     * Auxiliary-subprocess implementation for the version probe. Defaults to `child_process.execFile`;
+     * inject a recorder in tests to assert the probe's env boundary without executing a binary.
      * @member {Function|null} execFileFn=null
      */
     execFileFn = null
@@ -800,16 +920,7 @@ class FleetLifecycleService extends Base {
      * count them again.
      */
     skipDependencies(id) {
-        let skippedStarts = 0;
-
-        for (const {skip} of this.pendingStarts.get(id)?.values() ?? []) {
-            if (!skip.signal.aborted) {
-                skip.abort();
-                skippedStarts++
-            }
-        }
-
-        return {id, skippedStarts}
+        return {id, skippedStarts: abortPendingStarts(this.pendingStarts, id, 'skip')}
     }
 
     /**
@@ -906,12 +1017,13 @@ class FleetLifecycleService extends Base {
         if (this.installedRuntime?.verify && !this.installedRuntime.verified) {
             throw new Error('Fleet Start refused: running runtime generation is not verified.');
         }
-        if (this.getLaunchAdmission().continuityPhase !== 'ready') throw new Error('Fleet Start refused: launch continuity is not ready.');
+        const launchAdmission = this.getLaunchAdmission();
+        if (launchAdmission.continuityPhase !== 'ready') throw new Error('Fleet Start refused: launch continuity is not ready.');
         if (this.isRunning(id)) {
             if (bindAntigravityProject) throw new Error('FleetLifecycleService.start: Antigravity project binding requires a new Start.');
             return this.status(id)
         }
-        if (this.getLaunchAdmission().journalFailed) throw new Error('Fleet Start refused: runtime custody is frozen.');
+        if (launchAdmission.journalFailed) throw new Error('Fleet Start refused: runtime custody is frozen.');
 
         if (this.installedRuntime && !opts.runtimeGeneration) {
             throw new Error('Fleet Start refused: a packaged Start requires its prepared runtime.');
@@ -920,7 +1032,7 @@ class FleetLifecycleService extends Base {
         if (opts.runtimeGeneration && opts.runtimeGeneration !== this.installedRuntime?.generation) {
             throw new Error('FleetLifecycleService.start: prepared runtime does not match this Fleet boot.')
         }
-        if (opts.runtimeGeneration && !this.getLaunchAdmission().journal) {
+        if (opts.runtimeGeneration && !launchAdmission.journal) {
             throw new Error('Fleet Start refused: packaged runtime custody is not attached.');
         }
         if (opts.runtimeGeneration) {
@@ -941,25 +1053,18 @@ class FleetLifecycleService extends Base {
         }
 
         if (priorRecord?.cleanupUnresolved) {
+            const throwUnresolved = () => {
+                const detail = priorRecord.failureReason ? ` (${priorRecord.failureReason})` : '';
+                throw new Error(`FleetLifecycleService.start: refusing to spawn agent '${id}' while Codex Desktop helper ownership is unresolved after a lifecycle failure${detail}.`);
+            };
+
             if (!priorRecord.child && priorRecord.electronProfile) {
                 priorRecord.crashpadExecutable ??= this.probeCrashpadExecutable(priorRecord.launchCommand);
             }
-
-            if (priorRecord.child || !priorRecord.electronProfile || !priorRecord.crashpadExecutable) {
-                const detail = priorRecord.failureReason ? ` (${priorRecord.failureReason})` : '';
-                throw new Error(`FleetLifecycleService.start: refusing to spawn agent '${id}' while Codex Desktop helper ownership is unresolved after a lifecycle failure${detail}.`);
-            }
+            if (priorRecord.child || !priorRecord.electronProfile || !priorRecord.crashpadExecutable) throwUnresolved();
 
             priorRecord.finalizePromise = null;
-
-            return this.finalizeCodexDesktopHelpers(priorRecord).then(() => {
-                if (priorRecord.cleanupUnresolved) {
-                    const detail = priorRecord.failureReason ? ` (${priorRecord.failureReason})` : '';
-                    throw new Error(`FleetLifecycleService.start: refusing to spawn agent '${id}' while Codex Desktop helper ownership is unresolved after a lifecycle failure${detail}.`);
-                }
-
-                return this.start(id, opts);
-            });
+            return this.finalizeCodexDesktopHelpers(priorRecord).then(() => priorRecord.cleanupUnresolved ? throwUnresolved() : this.start(id, opts));
         }
 
         // The RAW definition read (Brain-internal): the public getAgent projection deliberately
@@ -988,10 +1093,9 @@ class FleetLifecycleService extends Base {
             const
                 signal     = opts.startSignal,
                 generation = opts.launchAdmission?.generation,
-                admission  = this.getLaunchAdmission().statusOf?.(id);
+                admission  = launchAdmission.statusOf?.(id);
 
-            if (agent.harnessType !== 'antigravity' || agent.metadata?.launch ||
-                !SURVIVING_HARNESS_TYPES.has(agent.harnessType)) {
+            if (!isCuratedAntigravity(agent)) {
                 throw new Error('FleetLifecycleService.start: project binding is only available to curated Antigravity seats.')
             }
             if (!signal || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function' ||
@@ -1004,11 +1108,9 @@ class FleetLifecycleService extends Base {
             }
         }
 
-        const agentIdentity = typeof agent.githubUsername === 'string'
-            ? agent.githubUsername.trim().replace(/^@/, '')
-            : '';
+        const agentIdentity = normalizeAgentIdentity(agent.githubUsername);
 
-        if (!/^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$/.test(agentIdentity)) {
+        if (!AGENT_IDENTITY_PATTERN.test(agentIdentity)) {
             throw new Error(`FleetLifecycleService.start: agent '${id}' has no valid githubUsername identity.`)
         }
 
@@ -1096,7 +1198,7 @@ class FleetLifecycleService extends Base {
                 ? opts.resolvedResidentMcpEnv : this.resolveResidentMcpEnvironment(agent);
             for (const values of Object.values(resident)) {
                 for (const [key, value] of Object.entries(values)) {
-                    if (!/^[A-Z][A-Z0-9_]*$/.test(key) || envKeys.includes(key) ||
+                    if (!ENV_KEY_PATTERN.test(key) || envKeys.includes(key) ||
                         ['GH_TOKEN', 'GITHUB_TOKEN'].includes(key) || typeof value !== 'string') {
                         throw new Error('FleetLifecycleService.start: invalid or reserved resident MCP environment slot.')
                     }
@@ -1136,7 +1238,7 @@ class FleetLifecycleService extends Base {
             }
 
             try {
-                codexDesktopCapability = this.getCodexDesktopCapabilityProbe()({binaryPath: resolvedCommand});
+                codexDesktopCapability = (this.codexDesktopCapabilityProbeFn || probeCodexDesktopCapabilities)({binaryPath: resolvedCommand});
             } catch {
                 codexDesktopCapability = {available: false, reason: 'installed-bundle capability probe failed'};
             }
@@ -1231,11 +1333,11 @@ class FleetLifecycleService extends Base {
         // (app-bundle) seat is the exception: its own group and no pipe, so it outlives this server.
         const
             survivesFleetExit = Boolean(launch.instanceHome) && SURVIVING_HARNESS_TYPES.has(agent.harnessType),
-            spawnOptions      = survivesFleetExit
-                ? {detached: true, stdio: 'ignore', env: spawnEnvForLaunchAdmission(env, opts.launchAdmission, this.bridgeTokenEnvVar)}
-                : {stdio: ['pipe', curatedOpenCode ? 'pipe' : 'ignore', 'pipe'], env: spawnEnvForLaunchAdmission(env, opts.launchAdmission, this.bridgeTokenEnvVar)};
-
-        if (cwd != null) spawnOptions.cwd = cwd;
+            spawnOptions      = {
+                ...(survivesFleetExit ? {detached: true, stdio: 'ignore'} : {stdio: ['pipe', curatedOpenCode ? 'pipe' : 'ignore', 'pipe']}),
+                env: spawnEnvForLaunchAdmission(env, opts.launchAdmission, this.bridgeTokenEnvVar),
+                ...(cwd != null && {cwd})
+            };
 
         let openCodeWakeRoute = null;
 
@@ -1277,54 +1379,41 @@ class FleetLifecycleService extends Base {
             child = spawn(resolvedCommand, args, spawnOptions);
         } catch (error) {
             // the record names why, as every other `failed` record does: a cockpit prints `failureReason`, never `error`
-            const words = failureWords(error, `the seat process of agent '${id}' could not be spawned`);
-
-            this.processes.set(id, {id, cwd: cwd ?? null, state: 'failed', pid: null, startedAt: null, exitCode: null, exitedAt: new Date().toISOString(), error: error.message,
-                failureReason: words ? `the seat process could not be spawned: ${words}` : 'the seat process could not be spawned; the Fleet log names the cause'});
+            this.processes.set(id, {
+                ...BASE_PROCESS_RECORD, id, cwd: cwd ?? null, state: 'failed', exitedAt: new Date().toISOString(),
+                error        : error.message,
+                failureReason: failureMessage('the seat process could not be spawned', error, `the seat process of agent '${id}' could not be spawned`)
+            });
             throw error;
         }
 
         const record = {
+            ...BASE_PROCESS_RECORD,
             id, child,
-            bindingIncarnation: agent.bindingIncarnation ?? null,
-            bridgeAuthority   : opts.runtimeGeneration ? structuredClone(bridgeToken.authority) : null,
-            cwd               : cwd ?? null,
-            pid               : child.pid ?? null,
-            state             : 'running',
-            startedAt         : new Date().toISOString(),
-            exitCode          : null,
-            signal            : null,
-            exitedAt          : null,
-            stderrBytes       : 0,
+            bindingIncarnation      : agent.bindingIncarnation ?? null,
+            bridgeAuthority         : opts.runtimeGeneration ? structuredClone(bridgeToken.authority) : null,
+            cwd                     : cwd ?? null,
+            pid                     : child.pid ?? null,
+            state                   : 'running',
+            startedAt               : new Date().toISOString(),
             // Curated-launch observability: the family + isolated home let `status` compute the live
             // per-home `authRequired` heuristic; null for raw-launch agents (unknown layout).
             harnessType             : launch.instanceHome ? agent.harnessType : null,
             instanceHome            : launch.instanceHome ?? null,
-            authHome                : launch.authHome ?? (HARNESS_AUTH_MARKERS[agent.harnessType] ? launch.instanceHome : null),
+            authHome                : authHomeOf(agent.harnessType, launch, launch.instanceHome),
             authCommand,
             electronProfile         : launch.electronProfile ?? null,
             crashpadExecutable      : codexDesktopCapability?.crashpadExecutable ?? null,
             launchCommand           : launch.instanceHome ? resolvedCommand : null,
-            binaryVersion           : null,
-            failureReason           : null,
-            cleanupUnresolved       : false,
-            finalizePromise         : null,
             wakeRoute               : openCodeWakeRoute,
             openCodeBootstrapStarted: false,
             openCodeBootstrapTimer  : null,
-            // Seat survival: set by writeSeatLease for a leased seat; a later server's adopted record
-            // carries `adopted: true` instead of a child handle.
-            adopted     : false,
-            pidStartedAt: null,
             // what proves later that the leased pid still runs this seat ({@link probeSeat})
-            launchInterpreter  : survivesFleetExit ? readShebangLine(resolvedCommand) : null,
-            profileArg         : survivesFleetExit ? args.find(arg => arg.startsWith('--user-data-dir=')) ?? null : null,
-            admissionGeneration: null,
-            runtimeGeneration  : opts.runtimeGeneration ?? null,
+            launchInterpreter       : survivesFleetExit ? readShebangLine(resolvedCommand) : null,
+            profileArg              : survivesFleetExit ? profileArgOf(args) : null,
+            runtimeGeneration       : opts.runtimeGeneration ?? null,
             // the admitted vendor build this Start launched; a running seat keeps it until its next Start
-            harnessGeneration: opts.remoteMcpCapability?.harnessGeneration ?? null,
-            stopRequested    : false,
-            exitReason       : null
+            harnessGeneration       : opts.remoteMcpCapability?.harnessGeneration ?? null
         };
         this.processes.set(id, record);
 
@@ -1344,7 +1433,7 @@ class FleetLifecycleService extends Base {
 
         if (versionProbeArgs) {
             try {
-                this.getExecFileFn()(resolvedCommand, versionProbeArgs, {timeout: 3000, env}, (error, stdout) => {
+                (this.execFileFn || execFile)(resolvedCommand, versionProbeArgs, {timeout: 3000, env}, (error, stdout) => {
                     if (!error && stdout) record.binaryVersion = String(stdout).trim().split('\n')[0].slice(0, 80);
                 });
             } catch (ignored) {}
@@ -1359,16 +1448,7 @@ class FleetLifecycleService extends Base {
 
         child.on?.('exit', (code, signal) => this.finalizeExitedProcess(record, {code, signal}));
         child.on?.('error', error => {
-            if (record.wakeRoute) {
-                clearTimeout(record.openCodeBootstrapTimer);
-                record.openCodeBootstrapTimer = null;
-                try { fs.rmSync(record.wakeRoute.envelopePath, {force: true}); } catch {}
-                record.wakeRoute.state     = 'degraded';
-                record.wakeRoute.reason    = 'OpenCode process failed; wake route unavailable';
-                record.wakeRoute.port      = null;
-                record.wakeRoute.sessionId = null;
-                record.wakeRoute.projectId = null;
-            }
+            teardownOpenCodeWakeRoute(record, 'OpenCode process failed; wake route unavailable');
             record.state         = 'failed';
             record.error         = error.message;
             record.failureReason = 'tracked harness process emitted an error';
@@ -1389,7 +1469,7 @@ class FleetLifecycleService extends Base {
         });
 
         if (opts.startSignal?.aborted) {
-            opts.launchAdmission && this.getLaunchAdmission().revoke(id, LAUNCH_ADMISSION_REASONS.STOP_REQUESTED, {generation: opts.launchAdmission.generation});
+            opts.launchAdmission && launchAdmission.revoke(id, LAUNCH_ADMISSION_REASONS.STOP_REQUESTED, {generation: opts.launchAdmission.generation});
             void this.stop(id, {cancelPending: false});
             return this.canceledStart(id)
         }
@@ -1405,7 +1485,7 @@ class FleetLifecycleService extends Base {
 
             if (leaseFailure) {
                 record.failureReason = `the seat could not be leased (${leaseFailure}), so it was stopped`;
-                opts.launchAdmission && this.getLaunchAdmission().revoke(id, LAUNCH_ADMISSION_REASONS.LEASE_FAILED, {generation: opts.launchAdmission.generation});
+                opts.launchAdmission && launchAdmission.revoke(id, LAUNCH_ADMISSION_REASONS.LEASE_FAILED, {generation: opts.launchAdmission.generation});
                 void this.stop(id, {cancelPending: false});
                 throw new Error(`FleetLifecycleService.start: ${record.failureReason} — agent '${id}'.`)
             }
@@ -1423,7 +1503,7 @@ class FleetLifecycleService extends Base {
                 record.runtimeStart = createSeatRuntimeRecord({record, identity: agentIdentity,
                     plan   : opts.runtimePlan, env, owners: slots,
                     profile: opts.launchAdmission?.profile ?? null, leaseRequired: survivesFleetExit});
-                this.getLaunchAdmission().persistAdmission();
+                launchAdmission.persistAdmission();
             }
 
             // Activation follows durable Start publication and any trusted project-binding callback.
@@ -1501,14 +1581,7 @@ class FleetLifecycleService extends Base {
             launchAdmission = opts.launchAdmission,
             generation      = launchAdmission.generation,
             signal          = opts.startSignal,
-            descriptor      = Object.freeze({
-                id,
-                pid         : record.pid,
-                pidStartedAt: record.pidStartedAt,
-                instanceHome: record.instanceHome,
-                cwd         : record.cwd,
-                signal
-            });
+            descriptor      = Object.freeze({id, pid: record.pid, pidStartedAt: record.pidStartedAt, instanceHome: record.instanceHome, cwd: record.cwd, signal});
         let failureReason = null, failureCause = null;
 
         try {
@@ -1522,47 +1595,39 @@ class FleetLifecycleService extends Base {
                         instanceHome: record.instanceHome, workspaceRoot: record.cwd, binding: record.runtimeStart.profile});
                 }
 
+                const live = !signal.aborted && this.processes.get(id) === record && record.pid === descriptor.pid &&
+                    record.pidStartedAt === descriptor.pidStartedAt ? this.probeSeat(record) : null;
+
                 if (signal.aborted) {
                     failureReason = LAUNCH_ADMISSION_REASONS.STOP_REQUESTED
-                } else if (this.processes.get(id) !== record || record.pid !== descriptor.pid ||
-                    record.pidStartedAt !== descriptor.pidStartedAt) {
+                } else if (live === 'gone') {
+                    failureReason = LAUNCH_ADMISSION_REASONS.PROCESS_EXITED
+                } else if (live !== 'live' || record.state !== 'running') {
                     failureReason = LAUNCH_ADMISSION_REASONS.START_FAILED
                 } else {
-                    const live = this.probeSeat(record);
+                    const reservation = this.getLaunchAdmission().statusOf(id);
 
-                    if (live !== 'live') {
-                        failureReason = live === 'gone' ? LAUNCH_ADMISSION_REASONS.PROCESS_EXITED : LAUNCH_ADMISSION_REASONS.START_FAILED
-                    } else if (record.state !== 'running') {
-                        failureReason = LAUNCH_ADMISSION_REASONS.START_FAILED
+                    if (reservation?.state !== 'reserved' || reservation.generation !== generation) {
+                        failureReason = LAUNCH_ADMISSION_REASONS.PLAN_CHANGED
                     } else {
-                        const reservation = this.getLaunchAdmission().statusOf(id);
-
-                        if (reservation?.state !== 'reserved' || reservation.generation !== generation) {
-                            failureReason = LAUNCH_ADMISSION_REASONS.PLAN_CHANGED
-                        } else {
-                            await this.activateLaunchAdmission({id, agent, record, env, launchAdmission});
-                            await this.markHarnessGenerationProven(opts.remoteMcpCapability?.harnessGeneration);
-                            return this.status(id)
-                        }
+                        await this.activateLaunchAdmission({id, agent, record, env, launchAdmission});
+                        await this.markHarnessGenerationProven(opts.remoteMcpCapability?.harnessGeneration);
+                        return this.status(id)
                     }
                 }
             }
         } catch (error) {
-            failureCause = error;
+            failureCause  = error;
             failureReason = signal.aborted ? LAUNCH_ADMISSION_REASONS.STOP_REQUESTED : LAUNCH_ADMISSION_REASONS.START_FAILED
         }
 
         failureReason ??= LAUNCH_ADMISSION_REASONS.START_FAILED;
-        let revokeFailed = false;
-
-        try {
-            this.getLaunchAdmission().revoke(id, failureReason, {generation})
-        } catch (error) {
-            failureCause ??= error;
-            revokeFailed = true
-        }
-
         let stopResult = null, cleanupUnresolved = false, cleanupFailed = false;
+
+        const recordCleanupError = error => { failureCause ??= error; cleanupFailed = true; return null };
+        const tryCleanup         = async fn => { try { return await fn() } catch (error) { return recordCleanupError(error) } };
+
+        try { this.getLaunchAdmission().revoke(id, failureReason, {generation}) } catch (error) { recordCleanupError(error) }
 
         if (this.processes.get(id) === record && record.state !== 'stopped') {
             const ownership = this.probeSeat(record);
@@ -1570,31 +1635,17 @@ class FleetLifecycleService extends Base {
             if (ownership === 'gone') {
                 // `gone` includes a PID now owned by a process born later. Finalize our record and
                 // lease without delivering a signal to that unrelated process.
-                try {
-                    await this.finalizeExitedProcess(record, {code: null, signal: null})
-                } catch (error) {
-                    failureCause ??= error;
-                    cleanupFailed = true
-                }
+                await tryCleanup(() => this.finalizeExitedProcess(record, {code: null, signal: null}))
             } else if (ownership === 'unknown') {
                 // An answering but unidentifiable PID is not safe to signal or call stopped. Hold
                 // this exact record so a later Start cannot replace it while ownership is unclear.
                 this.holdUnidentifiedSeat(record);
                 cleanupUnresolved = true
             } else {
-                try {
-                    stopResult = await this.stop(id, {cancelPending: false})
-                } catch (error) {
-                    failureCause ??= error;
-                    cleanupFailed = true;
-                    // The refusal below is intentionally bounded; the raw cleanup error is not a UI/status value.
-                }
+                stopResult = await tryCleanup(() => this.stop(id, {cancelPending: false}))
             }
         } else if (record.finalizePromise) {
-            try { await record.finalizePromise } catch (error) {
-                failureCause ??= error
-                cleanupFailed = true
-            }
+            await tryCleanup(() => record.finalizePromise)
         }
 
         if (record.ownershipUnresolved) {
@@ -1607,41 +1658,34 @@ class FleetLifecycleService extends Base {
             if (originalSeat === 'live') failureCause ??= new Error('the original Antigravity process is still live after its lifecycle record changed')
         }
 
-        cleanupUnresolved ||= revokeFailed || cleanupFailed;
+        cleanupUnresolved ||= cleanupFailed;
+
+        const harnessGeneration = opts.remoteMcpCapability?.harnessGeneration;
 
         if (!signal.aborted) {
             // the Start answers the cockpit with a fixed refusal, so this line is the only record of which step refused
-            const
-                generation = opts.remoteMcpCapability?.harnessGeneration,
-                code       = typeof failureCause?.code === 'string' && /^[\w-]{1,64}$/.test(failureCause.code) ? failureCause.code : failureReason;
+            const code = typeof failureCause?.code === 'string' && /^[\w-]{1,64}$/.test(failureCause.code) ? failureCause.code : failureReason;
 
             console.warn(`[FleetLifecycleService] seat '${id}' Antigravity binding refused (${code})` +
-                (generation ? ` on generation ${generation.shortVersion} (${String(generation.generationId).slice(0, 12)})` : '') +
+                (harnessGeneration ? ` on generation ${harnessGeneration.shortVersion} (${String(harnessGeneration.generationId).slice(0, 12)})` : '') +
                 (cleanupUnresolved ? '; its cleanup is unresolved.' : '; the seat was stopped.'))
         }
 
-        if (cleanupUnresolved) {
-            const error = new Error(`FleetLifecycleService.start: Antigravity project binding failed; cleanup for agent '${id}' is unresolved.`,
-                failureCause ? {cause: failureCause} : undefined);
-            error.code = 'ANTIGRAVITY_BINDING_FAILED';
-            throw error
-        }
+        const bindingError = (message, extra = null) => Object.assign(
+            new Error(`FleetLifecycleService.start: Antigravity project binding failed; ${message}`,
+                failureCause ? {cause: failureCause} : undefined),
+            {code: 'ANTIGRAVITY_BINDING_FAILED'},
+            extra
+        );
 
+        if (cleanupUnresolved) throw bindingError(`cleanup for agent '${id}' is unresolved.`);
         if (signal.aborted) return this.canceledStart(id);
 
-        const
-            error             = new Error('FleetLifecycleService.start: Antigravity project binding failed; the seat was stopped before admission activation.',
-                failureCause ? {cause: failureCause} : undefined),
-            harnessGeneration = opts.remoteMcpCapability?.harnessGeneration;
-
-        error.code = 'ANTIGRAVITY_BINDING_FAILED';
-
         // only the binding's own refusal can count against the build; a later step's failure says nothing about it
-        if (failureCause instanceof AntigravityProjectBindingRefusal && harnessGeneration) {
-            error.harnessBindingRefusal = {family: harnessGeneration.family, generationId: harnessGeneration.generationId, code: failureCause.code}
-        }
-
-        throw error
+        throw bindingError('the seat was stopped before admission activation.',
+            failureCause instanceof AntigravityProjectBindingRefusal && harnessGeneration
+                ? {harnessBindingRefusal: {family: harnessGeneration.family, generationId: harnessGeneration.generationId, code: failureCause.code}}
+                : null)
     }
 
     /**
@@ -1656,14 +1700,7 @@ class FleetLifecycleService extends Base {
      * `canceledStarts` counts newly canceled attempts; a repeated Stop does not count them again.
      */
     stop(id, {cancelPending = true} = {}) {
-        let canceledStarts = 0;
-
-        for (const {stop: controller} of cancelPending ? this.pendingStarts.get(id)?.values() ?? [] : []) {
-            if (!controller.signal.aborted) {
-                controller.abort(LAUNCH_ADMISSION_REASONS.STOP_REQUESTED);
-                canceledStarts++
-            }
-        }
+        const canceledStarts = cancelPending ? abortPendingStarts(this.pendingStarts, id, 'stop', LAUNCH_ADMISSION_REASONS.STOP_REQUESTED) : 0;
 
         this.adoptLeasedSeats();
 
@@ -1684,24 +1721,13 @@ class FleetLifecycleService extends Base {
             record.crashpadExecutable ??= this.probeCrashpadExecutable(record.launchCommand)
         }
 
-        if (record?.state === 'stopping' && record.finalizePromise) {
-            return record.finalizePromise.then(() => ({
-                success          : record.state === 'stopped',
-                id,
-                state            : record.state,
-                cleanupUnresolved: Boolean(record.cleanupUnresolved)
-            }));
-        }
+        const stopResult = () => ({success: record.state === 'stopped', id, state: record.state, cleanupUnresolved: Boolean(record.cleanupUnresolved)});
+
+        if (record?.state === 'stopping' && record.finalizePromise) return record.finalizePromise.then(stopResult);
 
         if (record?.cleanupUnresolved && !record.child && record.electronProfile && record.crashpadExecutable) {
             record.finalizePromise = null;
-
-            return this.finalizeCodexDesktopHelpers(record).then(() => ({
-                success          : record.state === 'stopped',
-                id,
-                state            : record.state,
-                cleanupUnresolved: Boolean(record.cleanupUnresolved)
-            }));
+            return this.finalizeCodexDesktopHelpers(record).then(stopResult);
         }
 
         if (record?.adopted && !record.child && record.state === 'running') {
@@ -1730,8 +1756,7 @@ class FleetLifecycleService extends Base {
                 // Crashpad helpers re-parent to PID 1 on current builds, so stop does not resolve
                 // until the exact-profile finalizer proves zero residuals (or fails closed).
                 await record.finalizePromise;
-
-                resolve({success: record.state === 'stopped', id, state: record.state, cleanupUnresolved: Boolean(record.cleanupUnresolved)});
+                resolve(stopResult());
             };
 
             const timer = setTimeout(() => {
@@ -1823,22 +1848,28 @@ class FleetLifecycleService extends Base {
     status(id) {
         this.adoptLeasedSeats();
 
-        const record = this.processes.get(id);
-        if (!record) return {id, state: 'stopped', running: false, adopted: false, pid: null, startedAt: null, uptimeMs: null, exitCode: null, exitedAt: null, stderrBytes: 0, authRequired: null, instanceHome: null, authHome: null, launchCommand: null, authCommand: null, binaryVersion: null, failureReason: null, cleanupUnresolved: false, wakeRoute: null, rotationRoute: null, windowPlacement: null, repos: null, dependencies: this.dependenciesOf(id), sessionFolder: null, exitReason: null, gitIdentity: this.gitIdentityOf(id), seatModel: this.seatModelOf(id), launchAdmission: this.launchAdmissionOf(id, null), harnessGeneration: null};
+        const record = this.processes.get(id),
+              shared = {
+                  dependencies: this.attemptDependencies.get(id)?.rows.map(row => ({...row})) ?? null,
+                  gitIdentity : cloneMapEntry(this.gitIdentities, id),
+                  seatModel   : cloneMapEntry(this.seatModels, id)
+              };
+
+        if (!record) return {id, state: 'stopped', running: false, adopted: false, pid: null, startedAt: null, uptimeMs: null, exitCode: null, exitedAt: null, stderrBytes: 0, authRequired: null, instanceHome: null, authHome: null, launchCommand: null, authCommand: null, binaryVersion: null, failureReason: null, cleanupUnresolved: false, wakeRoute: null, rotationRoute: null, windowPlacement: null, repos: null, sessionFolder: null, exitReason: null, harnessGeneration: null, ...shared, launchAdmission: this.launchAdmissionOf(id, null)};
 
         this.refreshAdoptedSeat(record);
 
         return {
             id,
-            state      : record.state,
-            running    : record.state === 'running',
-            adopted    : Boolean(record.adopted),
-            pid        : record.pid,
-            startedAt  : record.startedAt,
-            uptimeMs   : record.state === 'running' && record.startedAt ? Date.now() - Date.parse(record.startedAt) : null,
-            exitCode   : record.exitCode,
-            exitedAt   : record.exitedAt,
-            stderrBytes: record.stderrBytes ?? 0,
+            state            : record.state,
+            running          : record.state === 'running',
+            adopted          : Boolean(record.adopted),
+            pid              : record.pid,
+            startedAt        : record.startedAt,
+            uptimeMs         : record.state === 'running' && record.startedAt ? Date.now() - Date.parse(record.startedAt) : null,
+            exitCode         : record.exitCode,
+            exitedAt         : record.exitedAt,
+            stderrBytes      : record.stderrBytes ?? 0,
             // A recorded auth failure outranks the marker, which proves a credential exists, not that it works.
             authRequired     : this.authRequiredFromListener(record.runtimeStart?.identity) || this.authRequiredForHome(record.harnessType, record.authHome),
             instanceHome     : record.instanceHome ?? null,
@@ -1848,33 +1879,12 @@ class FleetLifecycleService extends Base {
             binaryVersion    : record.binaryVersion ?? null,
             failureReason    : record.failureReason ?? null,
             cleanupUnresolved: Boolean(record.cleanupUnresolved || record.cleanupObservationUnknown || record.ownershipUnresolved),
-            wakeRoute        : record.wakeRoute ? {
-                state          : record.wakeRoute.state,
-                reason         : record.wakeRoute.reason,
-                port           : record.wakeRoute.port ?? null,
-                sessionId      : record.wakeRoute.sessionId ?? null,
-                projectId      : record.wakeRoute.projectId ?? null,
-                directory      : record.wakeRoute.directory ?? null,
-                envelopePath   : record.wakeRoute.envelopePath ?? null,
-                adapter        : record.wakeRoute.adapter ?? null,
-                addressType    : record.wakeRoute.addressType ?? null,
-                instanceAddress: record.wakeRoute.instanceAddress ?? null,
-                subscriptionId : record.wakeRoute.subscriptionId ?? null
-            } : null,
-            rotationRoute    : record.rotationRoute ? {
-                state          : record.rotationRoute.state,
-                reason         : record.rotationRoute.reason,
-                adapter        : record.rotationRoute.adapter ?? null,
-                addressType    : record.rotationRoute.addressType ?? null,
-                instanceAddress: record.rotationRoute.instanceAddress ?? null,
-                subscriptionId : record.rotationRoute.subscriptionId ?? null
-            } : null,
+            wakeRoute        : projectRoute(record.wakeRoute, true),
+            rotationRoute    : projectRoute(record.rotationRoute),
             repos            : record.repos ? record.repos.map(repo => ({...repo})) : null,
-            dependencies     : this.dependenciesOf(id),
             sessionFolder    : this.sessionFolderFor(record),
             exitReason       : this.exitReasonFor(record),
-            gitIdentity      : this.gitIdentityOf(id),
-            seatModel        : this.seatModelOf(id),
+            ...shared,
             launchAdmission  : this.launchAdmissionOf(id, record),
             runtimeGeneration: this.runtimeGenerationOf(record),
             harnessGeneration: record.state === 'running' && record.harnessGeneration ? {...record.harnessGeneration} : null,
@@ -1915,18 +1925,6 @@ class FleetLifecycleService extends Base {
         return admission.holds(id) || (running && record.harnessType === 'claude-desktop')
             ? admission.statusOf(id, {running})
             : null
-    }
-
-    /**
-     * @summary The status projection of what a seat's last provisioned start found of its declared model.
-     * @param {String} id
-     * @returns {Object|null} `{state, model, reasoningEffort, reason}`, or `null` before a start read a catalog.
-     * @private
-     */
-    seatModelOf(id) {
-        const recorded = this.seatModels.get(id);
-
-        return recorded ? {...recorded} : null
     }
 
     /**
@@ -1971,18 +1969,6 @@ class FleetLifecycleService extends Base {
             exitedAt   : record.exitedAt,
             ...(this.claudeMainLogPath ? {logPath: this.claudeMainLogPath} : {})
         })
-    }
-
-    /**
-     * @summary The status projection of a seat's recorded Git identity: its state, source, name and email.
-     * @param {String} id
-     * @returns {Object|null} `{state, source?, name?, email?}`, or `null` before the seat's first provisioned start.
-     * @private
-     */
-    gitIdentityOf(id) {
-        const recorded = this.gitIdentities.get(id);
-
-        return recorded ? {...recorded} : null
     }
 
     /**
@@ -2042,16 +2028,6 @@ class FleetLifecycleService extends Base {
 
         this.attemptDependencies.set(id, {signal, rows: this.outcomeRows(rows)});
         return true
-    }
-
-    /**
-     * @summary A seat's dependency rows for {@link status}: its latest attempt's, `null` before one.
-     * @param {String} id
-     * @returns {Object[]|null}
-     * @private
-     */
-    dependenciesOf(id) {
-        return this.attemptDependencies.get(id)?.rows.map(row => ({...row})) ?? null
     }
 
     /**
@@ -2271,9 +2247,10 @@ class FleetLifecycleService extends Base {
                     this.adoptLeasedSeat(agent)
                 } catch (error) {
                     // One unreadable seat home must not take every agent's lifecycle reads down with it.
-                    const words = failureWords(error, `the seat lease of agent '${id}' could not be read`);
-
-                    this.processes.set(id, {id, child: null, adopted: false, state: 'failed', cleanupObservationUnknown: true, pid: null, startedAt: null, exitCode: null, exitedAt: null, stderrBytes: 0, failureReason: words ? `the seat lease could not be read: ${words}` : 'the seat lease could not be read; the Fleet log names the cause'})
+                    this.processes.set(id, {
+                        ...BASE_PROCESS_RECORD, id, state: 'failed', cleanupObservationUnknown: true,
+                        failureReason: failureMessage('the seat lease could not be read', error, `the seat lease of agent '${id}' could not be read`)
+                    })
                 }
             }
         }
@@ -2291,7 +2268,7 @@ class FleetLifecycleService extends Base {
             {harnessType} = agent,
             instanceHome  = deriveAgentInstanceHome({instanceRoot: this.getInstanceRoot(), agentId: agent.id, harnessType}),
             leasePath     = path.join(instanceHome, SEAT_LEASE_FILE),
-            record        = {id: agent.id, child: null, adopted: false, pid: null, startedAt: null, exitCode: null, signal: null, exitedAt: null, stderrBytes: 0, harnessType, instanceHome, stopRequested: false, exitReason: null};
+            record        = {...BASE_PROCESS_RECORD, id: agent.id, harnessType, instanceHome};
         let launch = null, lease, leaseSource;
 
         try {
@@ -2335,7 +2312,7 @@ class FleetLifecycleService extends Base {
             pid              : lease.pid,
             pidStartedAt     : lease.pidStartedAt,
             launchInterpreter: readShebangLine(record.launchCommand),
-            profileArg       : launch.args.find(arg => arg.startsWith('--user-data-dir=')) ?? null
+            profileArg       : profileArgOf(launch.args)
         });
 
         const seat = this.probeSeat(record);
@@ -2351,16 +2328,11 @@ class FleetLifecycleService extends Base {
         this.processes.set(agent.id, Object.assign(record, {
             adopted           : true,
             state             : 'running',
-            authHome          : launch.authHome ?? (HARNESS_AUTH_MARKERS[harnessType] ? instanceHome : null),
+            authHome          : authHomeOf(harnessType, launch, instanceHome),
             authCommand       : harnessType === 'codex-desktop' ? this.resolveExecutable(pinned ? pinned.binaryPath : this.getHarnessBinaryPath('codex'), process.env.PATH, record.cwd) : null,
             harnessGeneration : pinned ? pinned.harnessGeneration : null,
             electronProfile   : launch.electronProfile ?? null,
-            crashpadExecutable: harnessType === 'codex-desktop' ? this.probeCrashpadExecutable(record.launchCommand) : null,
-            binaryVersion     : null,
-            failureReason     : null,
-            cleanupUnresolved : false,
-            finalizePromise   : null,
-            wakeRoute         : null
+            crashpadExecutable: harnessType === 'codex-desktop' ? this.probeCrashpadExecutable(record.launchCommand) : null
         }));
 
         if (seat === 'unknown') this.holdUnidentifiedSeat(record)
@@ -2376,7 +2348,7 @@ class FleetLifecycleService extends Base {
      */
     probeCrashpadExecutable(binaryPath) {
         try {
-            const capability = binaryPath && this.getCodexDesktopCapabilityProbe()({binaryPath});
+            const capability = binaryPath && (this.codexDesktopCapabilityProbeFn || probeCodexDesktopCapabilities)({binaryPath});
 
             return capability?.available && path.isAbsolute(capability.crashpadExecutable || '') ? capability.crashpadExecutable : null
         } catch {
@@ -2414,9 +2386,7 @@ class FleetLifecycleService extends Base {
             record.pidStartedAt = pidStartedAt;
             return null
         } catch (error) {
-            const words = failureWords(error, `the lease of agent '${record.id}' could not be written`);
-
-            return words ? `its lease could not be written: ${words}` : 'its lease could not be written; the Fleet log names the cause'
+            return failureMessage('its lease could not be written', error, `the lease of agent '${record.id}' could not be written`)
         }
     }
 
@@ -2667,9 +2637,11 @@ class FleetLifecycleService extends Base {
             const start  = saved.start;
             let   record = this.processes.get(start.agentId);
             if (!record) {
-                record = {id: start.agentId, child: null, adopted: false, pid: start.pid, startedAt: start.startedAt,
-                    state              : 'failed', harnessType: start.harnessType, instanceHome: start.instanceHome,
-                    ownershipUnresolved: true, failureReason: 'the original runtime seat could not be re-adopted'};
+                record = {
+                    ...BASE_PROCESS_RECORD, id: start.agentId, pid: start.pid, startedAt: start.startedAt, state: 'failed',
+                    harnessType: start.harnessType, instanceHome: start.instanceHome,
+                    ownershipUnresolved: true, failureReason: 'the original runtime seat could not be re-adopted'
+                };
                 this.processes.set(start.agentId, record);
             }
             Object.assign(record, {runtimeStart: structuredClone(start), runtimeGeneration: {...start.runtime},
@@ -2702,8 +2674,7 @@ class FleetLifecycleService extends Base {
             }
             try {
                 const runtime = await verified.get(key);
-                record.runtimeUnresolved = !runtime || !isDeepStrictEqual(runtimeGenerationPin(runtime), start.runtime) ||
-                    runtime.compatibility?.launchProtocol !== LAUNCH_ADMISSION_PROTOCOL ||
+                record.runtimeUnresolved = !matchesRuntimePin(runtime, start.runtime) ||
                     this.processes.get(start.agentId) !== record || !this.matchesRuntimeStart(record, start) || this.probeSeat(record) !== 'live';
             } catch {}
             return !record.runtimeUnresolved;
@@ -2808,8 +2779,7 @@ class FleetLifecycleService extends Base {
         const key = JSON.stringify(start.runtime);
         if (!verified.has(key)) verified.set(key, Promise.resolve().then(() => verifyRuntime({directory: start.runtime.directory})));
         const runtime = await verified.get(key);
-        if (!runtime || !isDeepStrictEqual(runtimeGenerationPin(runtime), start.runtime) ||
-            runtime.compatibility?.launchProtocol !== LAUNCH_ADMISSION_PROTOCOL) throw new Error(`runtime pin changed: ${record.id}`);
+        if (!matchesRuntimePin(runtime, start.runtime)) throw new Error(`runtime pin changed: ${record.id}`);
         if (!start.admissionGeneration) return {unprovedServers};
         const saved = admission.admissionSnapshot().generations.find(row => row.id === start.admissionGeneration);
         if (saved?.state === 'revoked' || saved?.state === 'stale') return {unprovedServers};
@@ -2904,7 +2874,7 @@ class FleetLifecycleService extends Base {
                     launch        = deriveHarnessLaunchSpec({harnessType, instanceHome, binaryPath}),
                     launchCommand = this.resolveExecutable(launch.command, process.env.PATH);
 
-                return {launchCommand, launchInterpreter: readShebangLine(launchCommand), profileArg: launch.args.find(arg => arg.startsWith('--user-data-dir=')) ?? null}
+                return {launchCommand, launchInterpreter: readShebangLine(launchCommand), profileArg: profileArgOf(launch.args)}
             }),
             commands      = (this.processListFn || listProcessCommands)();
 
@@ -3075,27 +3045,17 @@ class FleetLifecycleService extends Base {
      */
     publishUnavailable({id, launch, resolvedCommand, authCommand = null, cwd = null, reason}) {
         this.processes.set(id, {
+            ...BASE_PROCESS_RECORD,
             id,
-            child             : null,
-            cwd               : cwd ?? null,
-            pid               : null,
-            state             : 'unavailable',
-            startedAt         : null,
-            exitCode          : null,
-            signal            : null,
-            exitedAt          : new Date().toISOString(),
-            stderrBytes       : 0,
-            harnessType       : null,
-            instanceHome      : launch.instanceHome ?? null,
-            authHome          : launch.authHome ?? null,
+            cwd            : cwd ?? null,
+            state          : 'unavailable',
+            exitedAt       : new Date().toISOString(),
+            instanceHome   : launch.instanceHome ?? null,
+            authHome       : launch.authHome ?? null,
             authCommand,
-            electronProfile   : launch.electronProfile ?? null,
-            crashpadExecutable: null,
-            launchCommand     : resolvedCommand ?? null,
-            binaryVersion     : null,
-            failureReason     : String(reason),
-            cleanupUnresolved : false,
-            finalizePromise   : null
+            electronProfile: launch.electronProfile ?? null,
+            launchCommand  : resolvedCommand ?? null,
+            failureReason  : String(reason)
         });
     }
 
@@ -3112,25 +3072,9 @@ class FleetLifecycleService extends Base {
     finalizeExitedProcess(record, {code, signal}) {
         if (record.finalizePromise) return record.finalizePromise;
 
-        clearTimeout(record.openCodeBootstrapTimer);
-        record.openCodeBootstrapTimer = null;
-        if (record.wakeRoute) {
-            let reason = record.wakeRoute.state === 'starting'
-                ? 'OpenCode server exited before the wake route became ready'
-                : 'OpenCode server exited; wake route unavailable';
-
-            try {
-                fs.rmSync(record.wakeRoute.envelopePath, {force: true});
-            } catch {
-                reason += '; stale envelope cleanup failed';
-            }
-
-            record.wakeRoute.state     = 'degraded';
-            record.wakeRoute.reason    = reason;
-            record.wakeRoute.port      = null;
-            record.wakeRoute.sessionId = null;
-            record.wakeRoute.projectId = null;
-        }
+        teardownOpenCodeWakeRoute(record, route => route.state === 'starting'
+            ? 'OpenCode server exited before the wake route became ready'
+            : 'OpenCode server exited; wake route unavailable', {appendCleanupFailure: true});
 
         record.exitCode = code;
         record.signal   = signal;
@@ -3174,7 +3118,7 @@ class FleetLifecycleService extends Base {
     finalizeCodexDesktopHelpers(record) {
         record.state           = 'stopping';
         record.finalizePromise = Promise.resolve()
-            .then(() => this.getCodexDesktopCleanup()({
+            .then(() => (this.codexDesktopCleanupFn || cleanupCodexDesktopCrashpad)({
                 electronProfile   : record.electronProfile,
                 crashpadExecutable: record.crashpadExecutable
             }))
@@ -3185,30 +3129,13 @@ class FleetLifecycleService extends Base {
                 record.cleanupUnresolved = false;
             })
             .catch(error => {
-                const words = failureWords(error, `the Codex Desktop helper cleanup of agent '${record.id}' failed`, CODEX_CLEANUP_CALLERS);
-
                 record.state             = 'failed';
                 record.exitReason        = null;
-                record.failureReason     = words ? `Codex Desktop helper cleanup failed: ${words}` : 'Codex Desktop helper cleanup failed; the Fleet log names the cause';
+                record.failureReason     = failureMessage('Codex Desktop helper cleanup failed', error, `the Codex Desktop helper cleanup of agent '${record.id}' failed`, CODEX_CLEANUP_CALLERS);
                 record.cleanupUnresolved = true;
             }).then(() => { this.persistRuntimeState(record) });
 
         return record.finalizePromise;
-    }
-
-    /** @returns {Function} installed-bundle capability probe. @private */
-    getCodexDesktopCapabilityProbe() {
-        return this.codexDesktopCapabilityProbeFn || probeCodexDesktopCapabilities;
-    }
-
-    /** @returns {Function} installed Antigravity fingerprint probe. @private */
-    getAntigravityRuntimeProbeFn() {
-        return this.antigravityRuntimeProbeFn || probeAntigravityRuntime;
-    }
-
-    /** @returns {Function} exact-profile post-exit cleanup. @private */
-    getCodexDesktopCleanup() {
-        return this.codexDesktopCleanupFn || cleanupCodexDesktopCrashpad;
     }
 
     /**
@@ -3281,7 +3208,7 @@ class FleetLifecycleService extends Base {
         }
 
         const env = launch.env ?? {};
-        if (typeof env !== 'object' || Array.isArray(env)) {
+        if (!isPlainObject(env)) {
             throw new Error(`FleetLifecycleService: agent '${agent.id}' has an invalid metadata.launch.env — expected a plain Object of string values.`);
         }
         for (const [key, value] of Object.entries(env)) {
@@ -3396,12 +3323,9 @@ class FleetLifecycleService extends Base {
 
             url.searchParams.set('directory', route.directory);
 
-            const response = await this.getFetchFn()(url, {
-                method : 'POST',
-                headers: {
-                    'content-type' : 'application/json',
-                    'authorization': authorization
-                },
+            const response = await (this.fetchFn || globalThis.fetch)(url, {
+                method  : 'POST',
+                headers : {'content-type': 'application/json', authorization},
                 body    : '{}',
                 redirect: 'error',
                 signal  : AbortSignal.timeout(5000)
@@ -3414,7 +3338,7 @@ class FleetLifecycleService extends Base {
             stage = 'session response validation';
 
             const raw     = await response.json(),
-                  session = raw?.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : raw;
+                  session = isPlainObject(raw?.data) ? raw.data : raw;
             if (!session?.id || typeof session.id !== 'string' || !session?.projectID || typeof session.projectID !== 'string' ||
                 (session.directory ?? session.location?.directory) !== route.directory || session.parentID != null
             ) {
@@ -3426,32 +3350,21 @@ class FleetLifecycleService extends Base {
 
             stage = 'wake-envelope hook';
 
-            const args = [
-                route.hookPath,
-                '--data-home', record.instanceHome,
-                '--port', String(port),
-                '--session-id', session.id,
-                '--project-id', session.projectID,
-                '--directory', route.directory
-            ];
+            const args = [route.hookPath, '--data-home', record.instanceHome, '--port', String(port),
+                '--session-id', session.id, '--project-id', session.projectID, '--directory', route.directory];
             // The generated hook needs only benign process-runtime vars, the seat identity it stamps
             // into the envelope (it refuses to run without one), and its own server credential pair.
             // Repository/MCP/Bridge credentials belong to the harness child and must not fan out here.
-            const hookEnv = {};
-
-            for (const key of AMBIENT_ENV_ALLOWLIST) {
-                if (env[key] !== undefined) hookEnv[key] = env[key];
-            }
-            if (process.versions?.electron) {
-                hookEnv.ELECTRON_RUN_AS_NODE = '1';
-            }
-            hookEnv[AGENT_IDENTITY_ENV_VAR]  = env[AGENT_IDENTITY_ENV_VAR];
-            hookEnv.OPENCODE_SERVER_USERNAME = env.OPENCODE_SERVER_USERNAME;
-            hookEnv.OPENCODE_SERVER_PASSWORD = env.OPENCODE_SERVER_PASSWORD;
+            const hookEnv = pickAmbientEnv(env, {
+                ...(process.versions?.electron ? {ELECTRON_RUN_AS_NODE: '1'} : {}),
+                [AGENT_IDENTITY_ENV_VAR] : env[AGENT_IDENTITY_ENV_VAR],
+                OPENCODE_SERVER_USERNAME : env.OPENCODE_SERVER_USERNAME,
+                OPENCODE_SERVER_PASSWORD : env.OPENCODE_SERVER_PASSWORD
+            });
 
             await new Promise((resolve, reject) => {
                 try {
-                    this.getOpenCodeHookExecFileFn()(
+                    (this.openCodeHookExecFileFn || execFile)(
                         process.execPath,
                         args,
                         {cwd: route.directory, env: hookEnv, timeout: 5000},
@@ -3467,17 +3380,9 @@ class FleetLifecycleService extends Base {
                 fs.rmSync(route.envelopePath, {force: true});
                 return;
             }
-            this.verifyOpenCodeWakeEnvelope(record, {
-                port,
-                sessionId: session.id,
-                projectId: session.projectID,
-                env
-            });
+            this.verifyOpenCodeWakeEnvelope(record, {port, sessionId: session.id, projectId: session.projectID, env});
 
-            route.state     = 'ready';
-            route.reason    = null;
-            route.sessionId = session.id;
-            route.projectId = session.projectID;
+            Object.assign(route, {state: 'ready', reason: null, sessionId: session.id, projectId: session.projectID});
             record.failureReason = null;
         } catch (error) {
             console.warn(`[FleetLifecycleService] OpenCode wake bootstrap failed for '${record.id}' during ${stage}: ${error?.message ?? String(error)}`);
@@ -3504,15 +3409,10 @@ class FleetLifecycleService extends Base {
             envelope = JSON.parse(fs.readFileSync(record.wakeRoute.envelopePath, 'utf8')),
             mode     = fs.statSync(record.wakeRoute.envelopePath).mode & 0o777;
 
-        if (envelope.hostname !== '127.0.0.1' ||
-            envelope.port !== port ||
-            envelope.sessionId !== sessionId ||
-            envelope.projectId !== projectId ||
-            envelope.directory !== record.wakeRoute.directory ||
-            envelope.username !== env.OPENCODE_SERVER_USERNAME ||
-            envelope.password !== env.OPENCODE_SERVER_PASSWORD ||
-            mode !== 0o600
-        ) {
+        if (envelope.hostname !== '127.0.0.1' || envelope.port !== port || envelope.sessionId !== sessionId ||
+            envelope.projectId !== projectId || envelope.directory !== record.wakeRoute.directory ||
+            envelope.username !== env.OPENCODE_SERVER_USERNAME || envelope.password !== env.OPENCODE_SERVER_PASSWORD ||
+            mode !== 0o600) {
             throw new Error('generated OpenCode wake envelope did not preserve the owner tuple');
         }
     }
@@ -3606,7 +3506,7 @@ class FleetLifecycleService extends Base {
             'github-workflow': githubWorkflowConfig, 'gitlab-workflow': gitlabWorkflowConfig
         }[key];
         const values = this.residentMcpEnvSource ? this.residentMcpEnvSource(key) : config.exportEnv({envNames, includePlaneMembers: true});
-        if (!values || typeof values !== 'object' || Array.isArray(values) || !path.isAbsolute(values.NEO_PLANE_DATA_ROOT || '')) {
+        if (!isPlainObject(values) || !path.isAbsolute(values.NEO_PLANE_DATA_ROOT || '')) {
             throw new Error(`FleetLifecycleService: '${key}' has no placed resident MCP environment.`);
         }
         return {env: {...values}, binding: {version: 1, kind: 'resident-config', server: key,
@@ -4036,8 +3936,7 @@ class FleetLifecycleService extends Base {
      * @returns {Promise<Object>} `{capability, processEnvironment, registryDirectory}` with no credentials.
      */
     async resolveAntigravityStartContext(agent, retry = null, {trialGenerationId = null} = {}) {
-        if (agent?.harnessType !== 'antigravity' || agent.metadata?.launch ||
-            !SURVIVING_HARNESS_TYPES.has(agent.harnessType)) {
+        if (!isCuratedAntigravity(agent)) {
             throw new Error(`FleetLifecycleService.resolveAntigravityStartContext: agent '${agent?.id || 'unknown'}' is not a curated Antigravity seat.`)
         }
 
@@ -4067,7 +3966,7 @@ class FleetLifecycleService extends Base {
             throw new Error(`FleetLifecycleService.resolveAntigravityStartContext: configured Antigravity binary '${configuredBinary || 'unavailable'}' is unavailable.`)
         }
 
-        const nativeRuntime = await this.getAntigravityRuntimeProbeFn()({selectedBinaryPath:launchBinaryPath});
+        const nativeRuntime = await (this.antigravityRuntimeProbeFn || probeAntigravityRuntime)({selectedBinaryPath: launchBinaryPath});
 
         if (!nativeRuntime?.available) {
             throw new Error(`FleetLifecycleService.resolveAntigravityStartContext: selected Antigravity runtime is unsupported (${nativeRuntime?.reason || 'runtime-unproven'}).`)
@@ -4095,16 +3994,8 @@ class FleetLifecycleService extends Base {
      * @returns {Object} A fresh copy of only the benign parent environment allowlist.
      */
     snapshotAmbientProcessEnvironment() {
-        const environment = {};
-
-        for (const key of AMBIENT_ENV_ALLOWLIST) {
-            if (typeof process.env[key] === 'string') environment[key] = process.env[key];
-        }
-
-        if (typeof environment.PATH === 'string') {
-            environment.PATH = normalizeAmbientPath(environment.PATH)
-        }
-
+        const environment = pickAmbientEnv(process.env);
+        if (typeof environment.PATH === 'string') environment.PATH = normalizeAmbientPath(environment.PATH);
         return environment
     }
 
@@ -4116,7 +4007,7 @@ class FleetLifecycleService extends Base {
      * @private
      */
     validateResolvedProcessEnvironment(environment) {
-        if (!environment || typeof environment !== 'object' || Array.isArray(environment)) {
+        if (!isPlainObject(environment)) {
             throw new Error('FleetLifecycleService.start: resolvedProcessEnvironment must be an object of allowlisted string values.')
         }
 
@@ -4151,67 +4042,39 @@ class FleetLifecycleService extends Base {
      *     the launcher contract instead of the plain Node runtime env.
      * @returns {Promise<Object>} Redacted installed-adapter inspection receipt.
      */
-    async inspectPreparedRemoteMcpAdapter({
-        agent,
-        binaryPath,
-        repoPath,
-        instanceHome,
-        mcpMatrix,
-        mcpTarget,
-        mcpPlan,
-        launched = []
-    } = {}) {
+    async inspectPreparedRemoteMcpAdapter({agent, binaryPath, repoPath, instanceHome, mcpMatrix, mcpTarget, mcpPlan, launched = []} = {}) {
         const
             harnessType   = agent?.harnessType,
-            agentIdentity = typeof agent?.githubUsername === 'string'
-                ? agent.githubUsername.trim().replace(/^@/, '')
-                : '';
+            agentIdentity = normalizeAgentIdentity(agent?.githubUsername);
 
         if (!['codex', 'codex-desktop'].includes(harnessType)) {
             return {harnessType, inspected: false, serverNames: []}
         }
 
-        if (!path.isAbsolute(binaryPath || '') ||
-            !path.isAbsolute(repoPath || '') ||
-            !path.isAbsolute(instanceHome || '') ||
-            !mcpMatrix ||
-            typeof mcpMatrix !== 'object' ||
-            !mcpTarget ||
-            mcpTarget.kind !== 'tenant' ||
-            !mcpTarget.resources ||
-            !Array.isArray(mcpPlan) ||
-            !/^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$/.test(agentIdentity)) {
+        if (![binaryPath, repoPath, instanceHome].every(entry => path.isAbsolute(entry || '')) ||
+            !mcpMatrix || typeof mcpMatrix !== 'object' ||
+            mcpTarget?.kind !== 'tenant' || !mcpTarget.resources ||
+            !Array.isArray(mcpPlan) || !AGENT_IDENTITY_PATTERN.test(agentIdentity)) {
             throw new Error(`FleetLifecycleService.inspectPreparedRemoteMcpAdapter: malformed prepared Codex inspection input for agent '${agent?.id || 'unknown'}'.`)
         }
 
-        const codexHome = harnessType === 'codex-desktop'
-            ? path.join(instanceHome, 'codex-home')
-            : instanceHome;
+        const codexHome = harnessType === 'codex-desktop' ? path.join(instanceHome, 'codex-home') : instanceHome;
         let rows;
 
         try {
-            const output = await this.execForPreparedCodexInspection(binaryPath, {
-                cwd: repoPath,
-                codexHome
-            });
-
-            rows = parseCodexMcpList(output)
+            rows = parseCodexMcpList(await this.execForPreparedCodexInspection(binaryPath, {cwd: repoPath, codexHome}))
         } catch {
             throw new Error(`FleetLifecycleService.inspectPreparedRemoteMcpAdapter: installed '${harnessType}' could not consume the generated MCP projection for agent '${agent.id}'.`)
         }
 
         const
-            expectedNames = MCP_SERVERS.map(({key}) => `neo-mjs-${key}`),
+            expectedKeys  = MCP_SERVERS.map(({key}) => key),
+            expectedNames = expectedKeys.map(key => `neo-mjs-${key}`),
             neoRows       = rows.filter(row => typeof row?.name === 'string' && row.name.startsWith('neo-mjs-')),
             byName        = new Map(neoRows.map(row => [row.name, row])),
             planByKey     = new Map(mcpPlan.map(server => [server?.key, server]));
 
-        if (neoRows.length !== expectedNames.length ||
-            byName.size !== expectedNames.length ||
-            expectedNames.some(name => !byName.has(name)) ||
-            mcpPlan.length !== MCP_SERVERS.length ||
-            planByKey.size !== MCP_SERVERS.length ||
-            MCP_SERVERS.some(({key}) => !planByKey.has(key)) ||
+        if (!hasExactKeys(neoRows, byName, expectedNames) || !hasExactKeys(mcpPlan, planByKey, expectedKeys) ||
             new Set(mcpPlan.map(server => server?.sourceRoot)).size !== 1) {
             throw new Error(`FleetLifecycleService.inspectPreparedRemoteMcpAdapter: installed '${harnessType}' did not expose the exact Fleet MCP server set for agent '${agent.id}'.`)
         }
@@ -4224,39 +4087,26 @@ class FleetLifecycleService extends Base {
                 transport = row.transport || {},
                 enabled   = mcpMatrix[key] === true;
 
-            if (planRow?.name !== name ||
-                planRow.enabled !== enabled ||
-                row.enabled !== enabled ||
-                !path.isAbsolute(planRow.command || '') ||
-                !path.isAbsolute(planRow.sourceRoot || '') ||
-                !Array.isArray(planRow.args) ||
-                !planRow.args.every(value => typeof value === 'string') ||
-                !Array.isArray(planRow.runtimeEnv) ||
-                !planRow.runtimeEnv.every(value => /^[A-Z][A-Z0-9_]*$/.test(value)) ||
+            if (planRow?.name !== name || planRow.enabled !== enabled || row.enabled !== enabled ||
+                !path.isAbsolute(planRow.command || '') || !path.isAbsolute(planRow.sourceRoot || '') ||
+                !Array.isArray(planRow.args) || !planRow.args.every(value => typeof value === 'string') ||
+                !Array.isArray(planRow.runtimeEnv) || !planRow.runtimeEnv.every(value => ENV_KEY_PATTERN.test(value)) ||
                 (planRow.environment && !isDeepStrictEqual(planRow.environment, NODE_RUNTIME_ENV))) {
                 throw new Error(`FleetLifecycleService.inspectPreparedRemoteMcpAdapter: prepared plan did not preserve the exact generated descriptor for '${name}'.`)
             }
 
             if (REMOTE_MCP_SERVER_KEYS.has(key)) {
-                const
-                    resource         = mcpTarget.resources[key],
-                    staticHeaders    = transport.http_headers,
-                    envHeaderAliases = transport.env_http_headers;
+                const resource = mcpTarget.resources[key];
 
-                if (transport.type !== 'streamable_http' ||
-                    transport.url !== resource?.url ||
+                if (transport.type !== 'streamable_http' || transport.url !== resource?.url ||
                     transport.bearer_token_env_var !== REMOTE_MCP_CREDENTIAL_ENV_VAR ||
-                    planRow.target !== 'tenant' ||
-                    planRow.transport !== 'streamable-http' ||
-                    planRow.url !== resource?.url ||
-                    planRow.credentialEnvVar !== REMOTE_MCP_CREDENTIAL_ENV_VAR ||
-                    (staticHeaders && Object.keys(staticHeaders).length > 0) ||
-                    (envHeaderAliases && Object.keys(envHeaderAliases).length > 0)) {
+                    planRow.target !== 'tenant' || planRow.transport !== 'streamable-http' ||
+                    planRow.url !== resource?.url || planRow.credentialEnvVar !== REMOTE_MCP_CREDENTIAL_ENV_VAR ||
+                    Object.keys(transport.http_headers || {}).length > 0 ||
+                    Object.keys(transport.env_http_headers || {}).length > 0) {
                     throw new Error(`FleetLifecycleService.inspectPreparedRemoteMcpAdapter: installed '${harnessType}' reported a non-canonical remote projection for '${name}'.`)
                 }
-            } else if (transport.type !== 'stdio' ||
-                planRow.target !== 'resident' ||
-                planRow.transport !== 'stdio' ||
+            } else if (transport.type !== 'stdio' || planRow.target !== 'resident' || planRow.transport !== 'stdio' ||
                 (launched.includes(key)
                     ? !isLaunchedRow(transport, planRow, agentIdentity)
                     : planRow.environment && !isDeepStrictEqual(transport.env, NODE_RUNTIME_ENV))) {
@@ -4264,11 +4114,7 @@ class FleetLifecycleService extends Base {
             }
         }
 
-        return {
-            harnessType,
-            inspected  : true,
-            serverNames: expectedNames
-        }
+        return {harnessType, inspected: true, serverNames: expectedNames}
     }
 
     /**
@@ -4280,36 +4126,7 @@ class FleetLifecycleService extends Base {
      * @protected
      */
     execForCapability(command, args) {
-        const env = {};
-
-        for (const key of AMBIENT_ENV_ALLOWLIST) {
-            if (process.env[key] !== undefined) env[key] = process.env[key];
-        }
-
-        return new Promise((resolve, reject) => {
-            let   settled = false;
-            const done    = (error, stdout='', stderr='') => {
-                if (settled) return;
-                settled = true;
-                error ? reject(error) : resolve(`${stdout}${stderr}`)
-            };
-
-            try {
-                const pending = this.getExecFileFn()(command, args, {timeout: 5000, env}, done);
-
-                if (pending?.then) {
-                    pending.then(result => {
-                        if (typeof result === 'string' || Buffer.isBuffer(result)) {
-                            done(null, result)
-                        } else {
-                            done(null, result?.stdout, result?.stderr)
-                        }
-                    }, done)
-                }
-            } catch (error) {
-                done(error)
-            }
-        })
+        return execBounded(this.execFileFn || execFile, command, args)
     }
 
     /**
@@ -4324,41 +4141,7 @@ class FleetLifecycleService extends Base {
      * @protected
      */
     execForPreparedCodexInspection(command, {cwd, codexHome}) {
-        const env = {CODEX_HOME: codexHome};
-
-        for (const key of AMBIENT_ENV_ALLOWLIST) {
-            if (process.env[key] !== undefined) env[key] = process.env[key];
-        }
-
-        return new Promise((resolve, reject) => {
-            let   settled = false;
-            const done    = (error, stdout='', stderr='') => {
-                if (settled) return;
-                settled = true;
-                error ? reject(error) : resolve(`${stdout}${stderr}`)
-            };
-
-            try {
-                const pending = this.getExecFileFn()(command, ['mcp', 'list', '--json'], {
-                    cwd,
-                    env,
-                    timeout  : 5000,
-                    maxBuffer: 1024 * 1024
-                }, done);
-
-                if (pending?.then) {
-                    pending.then(result => {
-                        if (typeof result === 'string' || Buffer.isBuffer(result)) {
-                            done(null, result)
-                        } else {
-                            done(null, result?.stdout, result?.stderr)
-                        }
-                    }, done)
-                }
-            } catch (error) {
-                done(error)
-            }
-        })
+        return execBounded(this.execFileFn || execFile, command, ['mcp', 'list', '--json'], {cwd, extraEnv: {CODEX_HOME: codexHome}, maxBuffer: 1024 * 1024})
     }
 
     /**
@@ -4375,31 +4158,6 @@ class FleetLifecycleService extends Base {
      */
     getSpawnFn() {
         return this.spawnFn || spawn;
-    }
-
-    /**
-     * @returns {Function} the version-probe implementation (injected stub or `child_process.execFile`).
-     * @private
-     */
-    getExecFileFn() {
-        return this.execFileFn || execFile;
-    }
-
-
-    /**
-     * @returns {Function} the OpenCode session-creation fetch implementation.
-     * @private
-     */
-    getFetchFn() {
-        return this.fetchFn || globalThis.fetch;
-    }
-
-    /**
-     * @returns {Function} the generated OpenCode hook subprocess implementation.
-     * @private
-     */
-    getOpenCodeHookExecFileFn() {
-        return this.openCodeHookExecFileFn || execFile;
     }
 
     /**
