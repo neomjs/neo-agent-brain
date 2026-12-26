@@ -15,6 +15,7 @@ import {
     repairMemoryCoreCollectionViaResumableShadow,
     repairMemoryCoreCollectionsViaFullEnumeration,
     runDefragChromaDBCli,
+    validateLoadedCollection,
     writeDefragState
 } from '../../../../../../ai/scripts/maintenance/defragChromaDB.mjs';
 import AiConfig                     from '../../../../../../ai/mcp/server/memory-core/config.template.mjs';
@@ -677,10 +678,66 @@ test.describe('promoteLoadedShadowCollection — retained-parking lifecycle (#14
               };
 
         return {
-            client, deletedCollections, shadow, sourceIds, states,
+            client, deletedCollections, live, shadow, sourceIds, states,
             writeStateFn: async ({state}) => { states.push(state) }
         }
     }
+
+    test('rolls back parked live collection on shadow promotion failure while preserving resumable shadow', async () => {
+        const harness = makePromoteHarness();
+
+        harness.shadow.modify = async () => {
+            throw new Error('forced shadow promotion failure')
+        };
+
+        await expect(promoteLoadedShadowCollection({
+            client          : harness.client,
+            collectionName  : 'mc-memory',
+            shadowCollection: harness.shadow,
+            shadowName      : 'mc-memory-shadow',
+            sourceIds       : harness.sourceIds,
+            embeddingFunction,
+            statePath       : '/state',
+            timestamp       : 123,
+            uuidFactory     : () => 'uuid-1',
+            writeStateFn    : harness.writeStateFn,
+            warn            : () => {}
+        })).rejects.toThrow('forced shadow promotion failure');
+
+        expect(harness.live.name).toBe('mc-memory');
+        expect(harness.shadow.name).toBe('mc-memory-shadow');
+        expect(harness.deletedCollections).toEqual([]);
+        expect(harness.states.map(state => state.phase)).toEqual([
+            'memory-core-repair-shadow-loaded',
+            'live-parked',
+            'live-rollback-complete'
+        ]);
+    });
+
+    test('validateLoadedCollection delegates count and sample readability checks', async () => {
+        const collection = {
+            async count() { return 2 },
+            async get({ids}) { return {ids} }
+        };
+
+        await expect(validateLoadedCollection({
+            collection,
+            data          : {ids: ['a', 'b']},
+            collectionName: 'mc-memory'
+        })).resolves.toEqual({count: 2});
+
+        await expect(validateLoadedCollection({
+            collection    : {async count() { return 1 }, async get() { return {ids: ['a']} }},
+            data          : {ids: ['a', 'b']},
+            collectionName: 'mc-memory'
+        })).rejects.toThrow("Collection 'mc-memory' validation failed: expected 2 rows, found 1.");
+
+        await expect(validateLoadedCollection({
+            collection    : {async count() { return 2 }, async get() { return {ids: []} }},
+            data          : {ids: ['a', 'b']},
+            collectionName: 'mc-memory'
+        })).rejects.toThrow("Collection 'mc-memory' validation failed: sample id 'a' was not readable.");
+    });
 
     test('deleteParking:false retains the parked source and records parking-retained', async () => {
         const harness = makePromoteHarness();
