@@ -18,7 +18,6 @@
     "ai/services/graph/focusV1Section.mjs": 1365,
     "ai/services/graph/GoldenPathSynthesizer.mjs": 1248,
     "ai/services/graph/providerReadinessHelper.mjs": 2485,
-    "ai/services/knowledge-base/helpers/sourceTreeIndex.mjs": 1054,
     "ai/services/knowledge-base/IngestionService.mjs": 1975,
     "ai/services/knowledge-base/VectorService.mjs": 1548,
     "ai/services/memory-core/GraphService.mjs": 1392,

@@ -6,9 +6,105 @@ import {inspectSourceModule}      from './inspectSourceModule.mjs';
 
 export const CODE_INDEX_EXTRACTOR_VERSION = '1.0.0';
 
-const GIT_SHA_PATTERN     = /^[0-9a-f]{40}$/iu;
-const IGNORED_DIRECTORIES = new Set(['.git', 'node_modules']);
-const INDEX_INTERNALS     = new WeakMap();
+const EMPTY_GIT_PROVENANCE = Object.freeze({repoRoot: null, commit: null, origin: null});
+const GIT_SHA_PATTERN      = /^[0-9a-f]{40}$/iu;
+const IGNORED_DIRECTORIES  = new Set(['.git', 'node_modules']);
+const INDEX_INTERNALS      = new WeakMap();
+
+/**
+ * @summary Compares two strings in deterministic code-unit order.
+ * @param {String} left
+ * @param {String} right
+ * @returns {Number}
+ */
+function compareStrings(left, right) {
+    return left < right ? -1 : left > right ? 1 : 0
+}
+
+/**
+ * @summary Compares two indexed records by `sourcePath` then ascending `line`.
+ * @param {{sourcePath: String, line: Number}} left
+ * @param {{sourcePath: String, line: Number}} right
+ * @returns {Number}
+ */
+function compareByLocation(left, right) {
+    return left.sourcePath === right.sourcePath
+        ? left.line - right.line
+        : compareStrings(left.sourcePath, right.sourcePath)
+}
+
+/**
+ * @summary Appends `value` to an array bucket stored under `key` in `map`.
+ * @param {Map} map
+ * @param {String} key
+ * @param {*} value
+ */
+function pushBucket(map, key, value) {
+    let bucket = map.get(key);
+
+    if (!bucket) {
+        bucket = [];
+        map.set(key, bucket);
+    }
+
+    bucket.push(value);
+}
+
+/**
+ * @summary Appends one frozen unresolved-target record with canonical field defaults.
+ * @param {Array<Object>} unresolved
+ * @param {Object} entry
+ */
+function pushUnresolved(unresolved, {
+    kind,
+    sourcePath,
+    line       = 1,
+    className  = null,
+    methodName = null,
+    receiver   = null,
+    callee     = null,
+    ...rest
+}) {
+    unresolved.push(Object.freeze({
+        kind,
+        sourcePath,
+        line,
+        className,
+        methodName,
+        receiver,
+        callee,
+        ...rest
+    }));
+}
+
+/**
+ * @summary Creates a frozen not-found response with ranked candidate suggestions.
+ * @param {*} query
+ * @param {String[]} candidates
+ * @param {Object|null} [extra=null]
+ * @returns {Object}
+ */
+function createNotFound(query, candidates, extra = null) {
+    return Object.freeze({
+        found     : false,
+        query,
+        ...extra,
+        candidates: Object.freeze(candidates)
+    })
+}
+
+/**
+ * @summary Freezes internal, outbound, and inbound edge buckets for a folder scene.
+ * @param {{internal: Array, outbound: Array, inbound: Array}} buckets
+ * @returns {Object}
+ */
+function freezeEdgeBuckets(buckets) {
+    return Object.freeze({
+        internal: Object.freeze(buckets.internal),
+        outbound: Object.freeze(buckets.outbound),
+        inbound : Object.freeze(buckets.inbound)
+    })
+}
 
 /**
  * @summary Converts platform path separators to POSIX forward slashes.
@@ -87,7 +183,7 @@ function readGitProvenance(startDir, {runGit = execFileSync} = {}) {
     const topLevel = runGitQuery(startDir, ['rev-parse', '--show-toplevel'], runGit);
 
     if (!topLevel) {
-        return {repoRoot: null, commit: null, origin: null}
+        return EMPTY_GIT_PROVENANCE
     }
 
     let physicalTop;
@@ -97,7 +193,7 @@ function readGitProvenance(startDir, {runGit = execFileSync} = {}) {
         physicalTop   = fs.realpathSync(topLevel);
         physicalStart = fs.realpathSync(startDir);
     } catch {
-        return {repoRoot: null, commit: null, origin: null}
+        return EMPTY_GIT_PROVENANCE
     }
 
     const relative = path.relative(physicalTop, physicalStart);
@@ -108,7 +204,7 @@ function readGitProvenance(startDir, {runGit = execFileSync} = {}) {
         || path.isAbsolute(relative)
         || relative.split(path.sep).includes('node_modules')
     ) {
-        return {repoRoot: null, commit: null, origin: null}
+        return EMPTY_GIT_PROVENANCE
     }
 
     const repoRoot = relative === ''
@@ -149,7 +245,7 @@ function collectMjsFiles(absRoot, baseDir) {
     }
 
     visit(absRoot);
-    collected.sort((left, right) => left.sourcePath < right.sourcePath ? -1 : left.sourcePath > right.sourcePath ? 1 : 0);
+    collected.sort((left, right) => compareStrings(left.sourcePath, right.sourcePath));
 
     return collected
 }
@@ -196,15 +292,11 @@ export function indexSourceTree({rootDir} = {}) {
     try {
         stat = fs.statSync(absRoot);
     } catch {
-        throw createIndexError('CODE_INDEX_ROOT_NOT_FOUND', `Code index root directory not found: ${rootDir}`, {
-            rootDir: absRoot
-        })
+        throw createIndexError('CODE_INDEX_ROOT_NOT_FOUND', `Code index root directory not found: ${rootDir}`, {rootDir: absRoot})
     }
 
     if (!stat.isDirectory()) {
-        throw createIndexError('CODE_INDEX_ROOT_NOT_FOUND', `Code index root is not a directory: ${rootDir}`, {
-            rootDir: absRoot
-        })
+        throw createIndexError('CODE_INDEX_ROOT_NOT_FOUND', `Code index root is not a directory: ${rootDir}`, {rootDir: absRoot})
     }
 
     const startedAt = performance.now();
@@ -229,35 +321,27 @@ export function indexSourceTree({rootDir} = {}) {
         });
 
         if (inspected.parseFailed) {
-            unresolved.push(Object.freeze({
+            pushUnresolved(unresolved, {
                 kind      : 'parse',
                 sourcePath: file.sourcePath,
-                line      : 1,
-                className : null,
-                methodName: null,
-                receiver  : null,
-                callee    : null,
                 target    : file.sourcePath,
                 reason    : 'parse-failed',
                 message   : inspected.message
-            }));
+            });
             continue
         }
 
         for (const item of inspected.unindexedClasses || []) {
-            unresolved.push(Object.freeze({
+            pushUnresolved(unresolved, {
                 kind         : 'class',
                 sourcePath   : file.sourcePath,
                 line         : item.line,
                 className    : item.name,
-                methodName   : null,
-                receiver     : null,
-                callee       : null,
                 declaresSuper: item.declaresSuper,
                 target       : item.name || '<anonymous class>',
                 expression   : item.expression,
                 reason       : item.reason
-            }));
+            });
         }
 
         if (!inspected.className) {
@@ -267,17 +351,13 @@ export function indexSourceTree({rootDir} = {}) {
         descriptorsByPath.set(file.sourcePath, inspected);
 
         if (rawClassesByName.has(inspected.className)) {
-            unresolved.push(Object.freeze({
+            pushUnresolved(unresolved, {
                 kind      : 'class',
                 sourcePath: file.sourcePath,
-                line      : 1,
                 className : inspected.className,
-                methodName: null,
-                receiver  : null,
-                callee    : null,
                 target    : inspected.className,
                 reason    : 'duplicate-class-name'
-            }));
+            });
             continue
         }
 
@@ -300,17 +380,13 @@ export function indexSourceTree({rootDir} = {}) {
             if (superClassResolved) {
                 resolvedSuperCount++;
             } else {
-                unresolved.push(Object.freeze({
-                    kind      : 'extends',
+                pushUnresolved(unresolved, {
+                    kind  : 'extends',
                     sourcePath,
-                    line      : 1,
                     className,
-                    methodName: null,
-                    receiver  : null,
-                    callee    : null,
-                    target    : superClass || '(anonymous)',
-                    reason    : superClass ? 'superclass-not-in-tree' : 'superclass-unresolved'
-                }));
+                    target: superClass || '(anonymous)',
+                    reason: superClass ? 'superclass-not-in-tree' : 'superclass-unresolved'
+                });
             }
         }
 
@@ -331,17 +407,14 @@ export function indexSourceTree({rootDir} = {}) {
                     resolvedMixins.push(mixinName);
                 }
             } else {
-                unresolved.push(Object.freeze({
-                    kind      : 'mixin',
+                pushUnresolved(unresolved, {
+                    kind  : 'mixin',
                     sourcePath,
-                    line      : mixinRef.line || 1,
+                    line  : mixinRef.line || 1,
                     className,
-                    methodName: null,
-                    receiver  : null,
-                    callee    : null,
-                    target    : mixinName || mixinRef.value || mixinRef.name || '(unknown)',
-                    reason    : 'mixin-not-in-tree'
-                }));
+                    target: mixinName || mixinRef.value || mixinRef.name || '(unknown)',
+                    reason: 'mixin-not-in-tree'
+                });
             }
         }
 
@@ -456,16 +529,12 @@ export function indexSourceTree({rootDir} = {}) {
 
     const effectiveConfigsByClass = new Map();
     const lookupChainByClass      = new Map();
-    const superChainByClass       = new Map();
 
-    for (const [className, entry] of classEntries.entries()) {
+    for (const className of classEntries.keys()) {
         const lookupChain = getLookupChain(className);
-        const superChain  = getSuperLookupChain(entry);
+        const configMap   = new Map();
 
         lookupChainByClass.set(className, Object.freeze(lookupChain.map(item => item.className)));
-        superChainByClass.set(className, Object.freeze(superChain.map(item => item.className)));
-
-        const configMap = new Map();
 
         for (let idx = lookupChain.length - 1; idx >= 0; idx--) {
             const owner = lookupChain[idx];
@@ -474,13 +543,9 @@ export function indexSourceTree({rootDir} = {}) {
                 const prev = configMap.get(cfg.name);
 
                 configMap.set(cfg.name, {
-                    name         : cfg.name,
                     reactive     : Boolean(prev?.reactive || cfg.reactive),
                     reactiveOwner: prev?.reactiveOwner ?? (cfg.reactive ? owner.className : null),
-                    reactiveLine : prev?.reactiveLine ?? (cfg.reactive ? cfg.line : null),
-                    declaredOn   : owner.className,
-                    declaredKey  : cfg.declaredKey,
-                    line         : cfg.line
+                    reactiveLine : prev?.reactiveLine ?? (cfg.reactive ? cfg.line : null)
                 });
             }
         }
@@ -514,7 +579,13 @@ export function indexSourceTree({rootDir} = {}) {
         const finalizedMethods  = [];
 
         for (const rawMethod of entry.rawMethods) {
-            const methodKey     = `${entry.className}#${rawMethod.name}`;
+            const methodKey           = `${entry.className}#${rawMethod.name}`;
+            const addMethodUnresolved = fields => pushUnresolved(unresolved, {
+                sourcePath: entry.sourcePath,
+                className : entry.className,
+                methodName: rawMethod.name,
+                ...fields
+            });
             const ancestorOwner = overrideChain.find(candidate => candidate.rawMethods.some(
                 candidateMethod => candidateMethod.name === rawMethod.name
                     && candidateMethod.static === rawMethod.static
@@ -529,12 +600,7 @@ export function indexSourceTree({rootDir} = {}) {
             );
 
             if (overridesFrom) {
-                let bucket = overridesByBase.get(overridesFrom);
-                if (!bucket) {
-                    bucket = [];
-                    overridesByBase.set(overridesFrom, bucket);
-                }
-                bucket.push(Object.freeze({
+                pushBucket(overridesByBase, overridesFrom, Object.freeze({
                     className : entry.className,
                     methodName: rawMethod.name,
                     sourcePath: entry.sourcePath,
@@ -547,64 +613,39 @@ export function indexSourceTree({rootDir} = {}) {
 
             if (rawMethod.hook) {
                 totalHookMethods++;
-                const cfgInfo = effectiveConfigs.get(rawMethod.hook.configName);
+                const {kind, configName} = rawMethod.hook;
+                const cfgInfo            = effectiveConfigs.get(configName);
 
                 if (cfgInfo?.reactive) {
+                    const {reactiveOwner: configOwner, reactiveLine: configLine} = cfgInfo;
+
                     boundHookMethods++;
-                    finalizedHook = Object.freeze({
-                        kind       : rawMethod.hook.kind,
-                        configName : rawMethod.hook.configName,
-                        configOwner: cfgInfo.reactiveOwner,
-                        configLine : cfgInfo.reactiveLine,
-                        bound      : true
-                    });
+                    finalizedHook = Object.freeze({kind, configName, configOwner, configLine, bound: true});
 
                     const hookRow = Object.freeze({
-                        className  : entry.className,
-                        sourcePath : entry.sourcePath,
-                        methodName : rawMethod.name,
-                        line       : rawMethod.line,
-                        hookKind   : rawMethod.hook.kind,
-                        configName : rawMethod.hook.configName,
-                        configOwner: cfgInfo.reactiveOwner,
-                        configLine : cfgInfo.reactiveLine,
-                        bound      : true
+                        className : entry.className,
+                        sourcePath: entry.sourcePath,
+                        methodName: rawMethod.name,
+                        line      : rawMethod.line,
+                        hookKind  : kind,
+                        configName,
+                        configOwner,
+                        configLine,
+                        bound     : true
                     });
 
                     hooks.push(hookRow);
                     hooksByMethodKey.set(methodKey, hookRow);
-
-                    let cfgHooks = hooksByConfigName.get(rawMethod.hook.configName);
-                    if (!cfgHooks) {
-                        cfgHooks = [];
-                        hooksByConfigName.set(rawMethod.hook.configName, cfgHooks);
-                    }
-                    cfgHooks.push(Object.freeze({
-                        hookKind  : rawMethod.hook.kind,
+                    pushBucket(hooksByConfigName, configName, Object.freeze({
+                        hookKind  : kind,
                         methodName: rawMethod.name,
                         line      : rawMethod.line
                     }));
                 } else {
                     const reason = cfgInfo ? 'config-not-reactive' : 'no-matching-config';
 
-                    finalizedHook = Object.freeze({
-                        kind      : rawMethod.hook.kind,
-                        configName: rawMethod.hook.configName,
-                        bound     : false,
-                        reason
-                    });
-
-                    unresolved.push(Object.freeze({
-                        kind      : 'hook',
-                        sourcePath: entry.sourcePath,
-                        line      : rawMethod.line,
-                        className : entry.className,
-                        methodName: rawMethod.name,
-                        receiver  : null,
-                        callee    : null,
-                        target    : rawMethod.hook.configName,
-                        reason
-                    }));
+                    finalizedHook = Object.freeze({kind, configName, bound: false, reason});
+                    addMethodUnresolved({kind: 'hook', line: rawMethod.line, target: configName, reason});
                 }
             }
 
@@ -612,17 +653,14 @@ export function indexSourceTree({rootDir} = {}) {
 
             for (const call of rawMethod.calls) {
                 if (call.computed) {
-                    unresolved.push(Object.freeze({
-                        kind      : 'call',
-                        sourcePath: entry.sourcePath,
-                        line      : call.line,
-                        className : entry.className,
-                        methodName: rawMethod.name,
-                        receiver  : call.receiver,
-                        callee    : call.callee,
-                        target    : call.expression,
-                        reason    : 'computed-member'
-                    }));
+                    addMethodUnresolved({
+                        kind    : 'call',
+                        line    : call.line,
+                        receiver: call.receiver,
+                        callee  : call.callee,
+                        target  : call.expression,
+                        reason  : 'computed-member'
+                    });
                     continue
                 }
 
@@ -661,13 +699,7 @@ export function indexSourceTree({rootDir} = {}) {
                     });
 
                     calls.push(callRow);
-
-                    let targetBucket = callsByTarget.get(targetKey);
-                    if (!targetBucket) {
-                        targetBucket = [];
-                        callsByTarget.set(targetKey, targetBucket);
-                    }
-                    targetBucket.push(callRow);
+                    pushBucket(callsByTarget, targetKey, callRow);
                 } else {
                     const reason = (call.receiver === 'super' && entry.declaresSuper && !entry.superClassResolved)
                         ? 'superclass-not-in-tree'
@@ -675,35 +707,28 @@ export function indexSourceTree({rootDir} = {}) {
                             ? 'config-callback'
                             : 'method-not-on-chain';
 
-                    unresolved.push(Object.freeze({
-                        kind      : 'call',
-                        sourcePath: entry.sourcePath,
-                        line      : call.line,
-                        className : entry.className,
-                        methodName: rawMethod.name,
-                        receiver  : call.receiver,
-                        callee    : call.callee,
-                        target    : `${call.receiver}.${call.callee}`,
+                    addMethodUnresolved({
+                        kind    : 'call',
+                        line    : call.line,
+                        receiver: call.receiver,
+                        callee  : call.callee,
+                        target  : `${call.receiver}.${call.callee}`,
                         reason
-                    }));
+                    });
                 }
             }
 
             for (const write of rawMethod.configWrites) {
                 if (write.receiver === 'external') {
-                    unresolved.push(Object.freeze({
+                    addMethodUnresolved({
                         kind      : 'write',
-                        sourcePath: entry.sourcePath,
                         line      : write.line,
-                        className : entry.className,
-                        methodName: rawMethod.name,
                         receiver  : 'external',
-                        callee    : null,
                         configName: write.name,
                         target    : write.name,
                         expression: write.expression,
                         reason    : 'receiver-class-unresolved'
-                    }));
+                    });
                     continue
                 }
 
@@ -725,7 +750,7 @@ export function indexSourceTree({rootDir} = {}) {
                 }));
             }
 
-            finalizedMethods.push(Object.freeze({
+            const finalizedMethod = Object.freeze({
                 name    : rawMethod.name,
                 kind    : rawMethod.kind,
                 static  : rawMethod.static,
@@ -736,21 +761,13 @@ export function indexSourceTree({rootDir} = {}) {
                 overridesFrom,
                 callsSuper,
                 hook    : finalizedHook
-            }));
+            });
 
+            finalizedMethods.push(finalizedMethod);
             allMethods.push(Object.freeze({
                 className : entry.className,
                 sourcePath: entry.sourcePath,
-                name      : rawMethod.name,
-                kind      : rawMethod.kind,
-                static    : rawMethod.static,
-                computed  : rawMethod.computed,
-                line      : rawMethod.line,
-                endLine   : rawMethod.endLine,
-                overrides,
-                overridesFrom,
-                callsSuper,
-                hook      : finalizedHook
+                ...finalizedMethod
             }));
         }
 
@@ -785,8 +802,9 @@ export function indexSourceTree({rootDir} = {}) {
             }));
         }
 
-        const spineNames = getExtendsSpine(entry.className).map(item => item.className);
-        const tailEntry  = getExtendsSpine(entry.className).at(-1);
+        const spine      = getExtendsSpine(entry.className);
+        const spineNames = spine.map(item => item.className);
+        const tailEntry  = spine.at(-1);
         if (tailEntry?.declaresSuper && !tailEntry.superClassResolved && tailEntry.superClass) {
             spineNames.push(tailEntry.superClass);
         }
@@ -851,7 +869,6 @@ export function indexSourceTree({rootDir} = {}) {
         hooksByMethodKey,
         overridesByBase,
         lookupChainByClass,
-        superChainByClass,
         effectiveConfigsByClass
     });
 
@@ -925,12 +942,10 @@ function canChainWriteReachHook(writerClass, targetClass, methodName, internals,
     const visited = new Set();
 
     while (current) {
-        const visitKey = `${current.className}#${methodName}`;
-
-        if (visited.has(visitKey)) {
+        if (visited.has(current.className)) {
             return false
         }
-        visited.add(visitKey);
+        visited.add(current.className);
 
         if (current.className === targetClass) {
             return true
@@ -940,7 +955,8 @@ function canChainWriteReachHook(writerClass, targetClass, methodName, internals,
             return false
         }
 
-        const superLookup = internals.superChainByClass.get(current.className);
+        const owner       = classes[current.className];
+        const superLookup = owner?.superClassResolved ? internals.lookupChainByClass.get(owner.superClass) : null;
         current = superLookup ? findNearestChainMethod(superLookup, methodName, classes) : null;
     }
 
@@ -956,19 +972,15 @@ function canChainWriteReachHook(writerClass, targetClass, methodName, internals,
 export function readClassCard(index, className) {
     getIndexInternals(index);
 
-    const allNames = Object.keys(index.classes).sort();
-    const card     = index.classes[className];
+    const card = index.classes[className];
 
     if (!card) {
         const unindexed = index.unresolved.filter(
             row => row.kind === 'class' && row.className === className
         );
 
-        return Object.freeze({
-            found     : false,
-            query     : className,
-            unindexed : Object.freeze(unindexed),
-            candidates: Object.freeze(findCandidates(className, allNames))
+        return createNotFound(className, findCandidates(className, Object.keys(index.classes).sort()), {
+            unindexed: Object.freeze(unindexed)
         })
     }
 
@@ -997,37 +1009,21 @@ export function readClassCard(index, className) {
  * @returns {Object}
  */
 export function readMethodCallers(index, methodTarget) {
-    const internals        = getIndexInternals(index);
-    const hashIndex        = String(methodTarget || '').indexOf('#');
-    const allMethodTargets = [];
-
-    for (const cls of Object.values(index.classes)) {
-        for (const method of cls.methods) {
-            if (!method.computed) {
-                allMethodTargets.push(`${cls.className}#${method.name}`);
-            }
-        }
-    }
-    allMethodTargets.sort();
-
-    if (hashIndex <= 0 || hashIndex === methodTarget.length - 1) {
-        return Object.freeze({
-            found     : false,
-            query     : methodTarget,
-            candidates: Object.freeze(findCandidates(methodTarget, allMethodTargets))
-        })
-    }
-
-    const className  = methodTarget.slice(0, hashIndex);
-    const methodName = methodTarget.slice(hashIndex + 1);
-    const cls        = index.classes[className];
+    const internals  = getIndexInternals(index);
+    const targetText = String(methodTarget || '');
+    const hashIndex  = targetText.indexOf('#');
+    const validShape = hashIndex > 0 && hashIndex < targetText.length - 1;
+    const className  = validShape ? targetText.slice(0, hashIndex) : '';
+    const methodName = validShape ? targetText.slice(hashIndex + 1) : '';
+    const cls        = validShape ? index.classes[className] : null;
 
     if (!cls) {
-        return Object.freeze({
-            found     : false,
-            query     : methodTarget,
-            candidates: Object.freeze(findCandidates(methodTarget, allMethodTargets))
-        })
+        const allMethodTargets = index.methods
+            .filter(item => !item.computed)
+            .map(item => `${item.className}#${item.name}`)
+            .sort();
+
+        return createNotFound(methodTarget, findCandidates(methodTarget, allMethodTargets))
     }
 
     const method = cls.methods.find(item => !item.computed && item.name === methodName);
@@ -1038,62 +1034,47 @@ export function readMethodCallers(index, methodTarget) {
             .map(item => `${cls.className}#${item.name}`)
             .sort();
 
-        return Object.freeze({
-            found     : false,
-            query     : methodTarget,
-            candidates: Object.freeze(findCandidates(methodName, sameClassSymbols))
-        })
+        return createNotFound(methodTarget, findCandidates(methodName, sameClassSymbols))
     }
 
-    const targetKey   = `${className}#${methodName}`;
-    const directCalls = [...(internals.callsByTarget.get(targetKey) || [])]
-        .sort((a, b) => a.sourcePath === b.sourcePath ? a.line - b.line : a.sourcePath < b.sourcePath ? -1 : 1);
-    const overrides = [...(internals.overridesByBase.get(targetKey) || [])]
-        .sort((a, b) => a.sourcePath === b.sourcePath ? a.line - b.line : a.sourcePath < b.sourcePath ? -1 : 1);
-
+    const targetKey          = `${className}#${methodName}`;
+    const directCalls        = [...(internals.callsByTarget.get(targetKey) || [])].sort(compareByLocation);
+    const overrides          = [...(internals.overridesByBase.get(targetKey) || [])].sort(compareByLocation);
     const boundHook          = internals.hooksByMethodKey.get(targetKey) || null;
     const possibleDispatches = [];
 
     if (boundHook) {
         for (const write of index.configWrites) {
-            if (write.receiver === 'external' || write.configName !== boundHook.configName) {
-                continue
+            if (
+                write.receiver !== 'external'
+                && write.configName === boundHook.configName
+                && internals.effectiveConfigsByClass.get(write.writerClass)?.get(boundHook.configName)?.reactive
+                && canChainWriteReachHook(write.writerClass, className, methodName, internals, index.classes)
+            ) {
+                possibleDispatches.push(Object.freeze({
+                    kind        : 'possible dispatch',
+                    label       : 'possible dispatch',
+                    sourcePath  : write.sourcePath,
+                    line        : write.line,
+                    column      : write.column,
+                    writerClass : write.writerClass,
+                    writerMethod: write.writerMethod,
+                    receiver    : write.receiver,
+                    configName  : write.configName,
+                    writeKind   : write.writeKind,
+                    expression  : write.expression
+                }));
             }
-
-            const writerConfigs = internals.effectiveConfigsByClass.get(write.writerClass);
-            if (!writerConfigs?.get(boundHook.configName)?.reactive) {
-                continue
-            }
-
-            if (!canChainWriteReachHook(write.writerClass, className, methodName, internals, index.classes)) {
-                continue
-            }
-
-            possibleDispatches.push(Object.freeze({
-                kind        : 'possible dispatch',
-                label       : 'possible dispatch',
-                sourcePath  : write.sourcePath,
-                line        : write.line,
-                column      : write.column,
-                writerClass : write.writerClass,
-                writerMethod: write.writerMethod,
-                receiver    : write.receiver,
-                configName  : write.configName,
-                writeKind   : write.writeKind,
-                expression  : write.expression
-            }));
         }
 
-        possibleDispatches.sort(
-            (a, b) => a.sourcePath === b.sourcePath ? a.line - b.line : a.sourcePath < b.sourcePath ? -1 : 1
-        );
+        possibleDispatches.sort(compareByLocation);
     }
 
     const hookConfigName   = method.hook?.configName || null;
     const methodUnresolved = index.unresolved
         .filter(row => (row.kind === 'hook' && row.className === className && row.methodName === methodName)
             || (hookConfigName !== null && row.kind === 'write' && row.configName === hookConfigName))
-        .sort((a, b) => a.sourcePath === b.sourcePath ? a.line - b.line : a.sourcePath < b.sourcePath ? -1 : 1);
+        .sort(compareByLocation);
 
     return Object.freeze({
         found             : true,
@@ -1122,22 +1103,9 @@ export function readFolderScene(index, folderQuery) {
     const cleaned = toPosixPath(String(folderQuery || '').trim())
         .replace(/^\.\//u, '')
         .replace(/\/+$/u, '');
-
-    const allClasses = Object.values(index.classes);
-    const folderSet  = new Set();
-
-    for (const cls of allClasses) {
-        let dir = pathPosix.dirname(cls.sourcePath);
-        while (dir && dir !== '.') {
-            folderSet.add(dir);
-            if (index.rootPrefix && dir.startsWith(`${index.rootPrefix}/`)) {
-                folderSet.add(dir.slice(index.rootPrefix.length + 1));
-            }
-            dir = pathPosix.dirname(dir);
-        }
-    }
-
+    const allClasses        = Object.values(index.classes);
     const candidatePrefixes = [];
+
     if (!cleaned || cleaned === '.') {
         candidatePrefixes.push(index.rootPrefix || '');
     } else {
@@ -1163,32 +1131,33 @@ export function readFolderScene(index, folderQuery) {
     }
 
     if (!matchedFolder) {
-        return Object.freeze({
-            found     : false,
-            query     : folderQuery,
-            candidates: Object.freeze(findCandidates(cleaned, [...folderSet].sort()))
-        })
+        const folderSet = new Set();
+
+        for (const cls of allClasses) {
+            let dir = pathPosix.dirname(cls.sourcePath);
+            while (dir && dir !== '.') {
+                folderSet.add(dir);
+                if (index.rootPrefix && dir.startsWith(`${index.rootPrefix}/`)) {
+                    folderSet.add(dir.slice(index.rootPrefix.length + 1));
+                }
+                dir = pathPosix.dirname(dir);
+            }
+        }
+
+        return createNotFound(folderQuery, findCandidates(cleaned, [...folderSet].sort()))
     }
 
-    scopedClasses.sort((a, b) => a.sourcePath < b.sourcePath ? -1 : a.sourcePath > b.sourcePath ? 1 : 0);
+    scopedClasses.sort((a, b) => compareStrings(a.sourcePath, b.sourcePath));
     const inScopeNames = new Set(scopedClasses.map(cls => cls.className));
-
-    const inheritanceInternal = [];
-    const inheritanceOutbound = [];
-    const inheritanceInbound  = [];
-    const mixinInternal       = [];
-    const mixinOutbound       = [];
-    const mixinInbound        = [];
+    const inheritance  = {internal: [], outbound: [], inbound: []};
+    const mixins       = {internal: [], outbound: [], inbound: []};
 
     for (const cls of scopedClasses) {
         if (cls.declaresSuper && cls.superClass) {
             if (inScopeNames.has(cls.superClass)) {
-                inheritanceInternal.push(Object.freeze({
-                    from: cls.className,
-                    to  : cls.superClass
-                }));
+                inheritance.internal.push(Object.freeze({from: cls.className, to: cls.superClass}));
             } else {
-                inheritanceOutbound.push(Object.freeze({
+                inheritance.outbound.push(Object.freeze({
                     from      : cls.className,
                     to        : cls.superClass,
                     resolved  : cls.superClassResolved,
@@ -1199,12 +1168,9 @@ export function readFolderScene(index, folderQuery) {
 
         for (const mixinName of cls.mixins) {
             if (inScopeNames.has(mixinName)) {
-                mixinInternal.push(Object.freeze({
-                    from : cls.className,
-                    mixin: mixinName
-                }));
+                mixins.internal.push(Object.freeze({from: cls.className, mixin: mixinName}));
             } else {
-                mixinOutbound.push(Object.freeze({
+                mixins.outbound.push(Object.freeze({
                     from      : cls.className,
                     mixin     : mixinName,
                     targetPath: index.classes[mixinName]?.sourcePath || null
@@ -1219,7 +1185,7 @@ export function readFolderScene(index, folderQuery) {
         }
 
         if (cls.superClass && inScopeNames.has(cls.superClass)) {
-            inheritanceInbound.push(Object.freeze({
+            inheritance.inbound.push(Object.freeze({
                 from      : cls.className,
                 sourcePath: cls.sourcePath,
                 to        : cls.superClass
@@ -1228,7 +1194,7 @@ export function readFolderScene(index, folderQuery) {
 
         for (const mixinName of cls.mixins) {
             if (inScopeNames.has(mixinName)) {
-                mixinInbound.push(Object.freeze({
+                mixins.inbound.push(Object.freeze({
                     from      : cls.className,
                     sourcePath: cls.sourcePath,
                     mixin     : mixinName
@@ -1237,40 +1203,28 @@ export function readFolderScene(index, folderQuery) {
         }
     }
 
-    const externalCallsMap = new Map();
+    const externalCallsByTarget = new Map();
 
     for (const call of index.calls) {
-        if (!inScopeNames.has(call.targetClass) || inScopeNames.has(call.callerClass)) {
-            continue
+        if (inScopeNames.has(call.targetClass) && !inScopeNames.has(call.callerClass)) {
+            pushBucket(externalCallsByTarget, call.targetKey, call);
         }
-
-        let group = externalCallsMap.get(call.targetKey);
-        if (!group) {
-            group = {
-                target      : call.targetKey,
-                targetClass : call.targetClass,
-                targetMethod: call.targetMethod,
-                callers     : []
-            };
-            externalCallsMap.set(call.targetKey, group);
-        }
-        group.callers.push(Object.freeze({
-            sourcePath  : call.sourcePath,
-            line        : call.line,
-            callerClass : call.callerClass,
-            callerMethod: call.callerMethod,
-            receiver    : call.receiver
-        }));
     }
 
-    const externalCalls = [...externalCallsMap.values()]
-        .sort((a, b) => a.target < b.target ? -1 : a.target > b.target ? 1 : 0)
-        .map(group => Object.freeze({
-            target      : group.target,
-            targetClass : group.targetClass,
-            targetMethod: group.targetMethod,
-            callCount   : group.callers.length,
-            callers     : Object.freeze(group.callers)
+    const externalCalls = [...externalCallsByTarget.entries()]
+        .sort(([a], [b]) => compareStrings(a, b))
+        .map(([target, groupCalls]) => Object.freeze({
+            target,
+            targetClass : groupCalls[0].targetClass,
+            targetMethod: groupCalls[0].targetMethod,
+            callCount   : groupCalls.length,
+            callers     : Object.freeze(groupCalls.map(call => Object.freeze({
+                sourcePath  : call.sourcePath,
+                line        : call.line,
+                callerClass : call.callerClass,
+                callerMethod: call.callerMethod,
+                receiver    : call.receiver
+            })))
         }));
 
     const sceneUnresolved = index.unresolved.filter(
@@ -1290,16 +1244,8 @@ export function readFolderScene(index, folderQuery) {
             configCount: cls.configs.length,
             methodCount: cls.methods.length
         }))),
-        inheritance: Object.freeze({
-            internal: Object.freeze(inheritanceInternal),
-            outbound: Object.freeze(inheritanceOutbound),
-            inbound : Object.freeze(inheritanceInbound)
-        }),
-        mixins: Object.freeze({
-            internal: Object.freeze(mixinInternal),
-            outbound: Object.freeze(mixinOutbound),
-            inbound : Object.freeze(mixinInbound)
-        }),
+        inheritance  : freezeEdgeBuckets(inheritance),
+        mixins       : freezeEdgeBuckets(mixins),
         externalCalls: Object.freeze(externalCalls),
         unresolved   : Object.freeze(sceneUnresolved)
     })
