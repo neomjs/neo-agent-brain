@@ -178,7 +178,7 @@ export function createGitLabGraphqlQuery({forgeHost, token, fetchImpl = globalTh
         if (!response.ok || payload?.errors?.length || !payload?.data) {
             const
                 detailText = payload?.errors?.[0]?.message
-                    ?? firstNonEmpty(payload?.message, payload?.error_description, response.statusText)
+                    ?? firstNonEmpty(payload?.message, payload?.error_description, response.ok ? null : response.statusText)
                     ?? 'no data',
                 rawMessage = `GitLab GraphQL answered ${response.status}: ${detailText}`,
                 message    = redactReadFailure(rawMessage) ?? `GitLab GraphQL answered ${response.status}`,
