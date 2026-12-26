@@ -173,9 +173,10 @@ services:
       NEO_PUBLIC_URL: http://127.0.0.1:3102/fleet
       # The dialable self-address of this service's signed wake receiver (`<base>/wake`) —
       # service DNS, reachable from the Memory Core container by construction, never via the
-      # ingress. Declared explicitly because a guessed self-address would aim signed wake POSTs
-      # at a stranger; empty (the default) keeps the push lane honestly unarmed.
-      NEO_FLEET_WAKE_SELF_BASE: http://fleet-server:8083
+      # ingress. Uses `-` (not `:-`) so an explicitly empty `NEO_FLEET_WAKE_SELF_BASE=` (e.g.
+      # from one-PAT setup) boots honestly unarmed, while an unset variable on a hand-kept armed
+      # plane with a real token keeps `http://fleet-server:8083`.
+      NEO_FLEET_WAKE_SELF_BASE: ${NEO_FLEET_WAKE_SELF_BASE-http://fleet-server:8083}
       # The wake arming path: this service dials its own plane's MC over the compose-internal
       # ingress to ensure/rotate the relay wake subscription. The internal-hosts declaration
       # NAMES the plain-HTTP hop this deployment vouches for (an unnamed internal host stays

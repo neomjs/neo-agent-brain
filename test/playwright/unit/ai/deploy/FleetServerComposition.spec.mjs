@@ -1,9 +1,12 @@
-import {test, expect}     from '@playwright/test';
+import {test, expect}        from '@playwright/test';
 import {execFileSync, spawnSync} from 'node:child_process';
-import fs                 from 'node:fs';
-import path               from 'node:path';
-import process            from 'node:process';
-import {load as yamlLoad} from 'js-yaml';
+import fs                    from 'node:fs';
+import os                    from 'node:os';
+import path                  from 'node:path';
+import process               from 'node:process';
+import {load as yamlLoad}    from 'js-yaml';
+import {credentialEnvEntries} from '../../../../../ai/services/fleet/credentialStep.mjs';
+import {renderEnvFile}        from '../../../../../ai/services/fleet/hostEffects.mjs';
 
 const
     repoRoot      = path.resolve(process.cwd()),
@@ -15,7 +18,8 @@ const
     cloudCaddy    = fs.readFileSync(path.join(deployDir, 'Caddyfile'), 'utf8'),
     localCaddy    = fs.readFileSync(path.join(deployDir, 'ingress-local/Caddyfile'), 'utf8'),
     compose       = yamlLoad(baseSource),
-    fleet         = compose.services['fleet-server'];
+    fleet         = compose.services['fleet-server'],
+    hasDockerCompose = () => spawnSync('docker', ['compose', 'version'], {stdio: 'ignore'}).status === 0;
 
 test.describe('optional Fleet server composition', () => {
     test('the base fleet profile owns one entrypoint, root, volume, secret, and authenticated healthcheck', () => {
@@ -111,18 +115,7 @@ test.describe('optional Fleet server composition', () => {
     });
 
     test('local MCP receivers admit only the Compose Host names their callers use', () => {
-        let composeAvailable = true;
-
-        try {
-            execFileSync('docker', ['compose', 'version'], {stdio: 'ignore'})
-        } catch {
-            composeAvailable = false
-        }
-
-        if (!composeAvailable) {
-            test.skip(true, 'docker compose CLI unavailable');
-            return
-        }
+        test.skip(!hasDockerCompose(), 'docker compose CLI unavailable');
 
         const rendered = JSON.parse(execFileSync('docker', [
             'compose',
@@ -152,19 +145,42 @@ test.describe('optional Fleet server composition', () => {
         expect([kbHosts, mcHosts]).not.toContain('*')
     });
 
-    test('Compose profile membership excludes Fleet headlessly and includes it only when selected', () => {
-        let composeAvailable = true;
+    test('local overlay honors empty wake self-base from one-PAT setup and preserves defaults when omitted', () => {
+        test.skip(!hasDockerCompose(), 'docker compose CLI unavailable');
+
+        const
+            tmpDir    = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-compose-wake-')),
+            homeDir   = process.env.HOME || os.homedir(),
+            onePatEnv = path.join(tmpDir, 'one-pat.env'),
+            armedEnv  = path.join(tmpDir, 'armed.env'),
+            render    = envFile => JSON.parse(execFileSync('docker', [
+                'compose', '--env-file', envFile, '-f', basePath, '-f', overlayPath,
+                '--profile', 'cloud', '--profile', 'fleet', 'config', '--format', 'json'
+            ], {cwd: repoRoot, encoding: 'utf8', env: {PATH: process.env.PATH, HOME: homeDir}}));
 
         try {
-            execFileSync('docker', ['compose', 'version'], {stdio: 'ignore'})
-        } catch {
-            composeAvailable = false
-        }
+            fs.writeFileSync(onePatEnv, renderEnvFile({
+                ...credentialEnvEntries({preset: null, secretsDir: tmpDir}),
+                NEO_WAKE_RECEIVER_RECORDS_HOST_DIR: '/dev/null'
+            }));
+            fs.writeFileSync(armedEnv, renderEnvFile({
+                NEO_MCP_AUTH_TOKEN_FILE           : '/dev/null',
+                NEO_WAKE_RECEIVER_RECORDS_HOST_DIR: '/dev/null'
+            }));
 
-        if (!composeAvailable) {
-            test.skip(true, 'docker compose CLI unavailable');
-            return
+            const onePat = render(onePatEnv), armed = render(armedEnv);
+
+            expect(onePat.services['fleet-server'].environment.NEO_FLEET_WAKE_SELF_BASE).toBe('');
+            expect(onePat.secrets['fleet-plane-token'].file).toBe('/dev/null');
+            expect(armed.services['fleet-server'].environment.NEO_FLEET_WAKE_SELF_BASE).toBe('http://fleet-server:8083');
+            expect(armed.secrets['fleet-plane-token'].file).toBe(path.resolve(homeDir, '.neo-ai/secrets/fleet-plane-token'))
+        } finally {
+            fs.rmSync(tmpDir, {recursive: true, force: true})
         }
+    });
+
+    test('Compose profile membership excludes Fleet headlessly and includes it only when selected', () => {
+        test.skip(!hasDockerCompose(), 'docker compose CLI unavailable');
 
         const render = profiles => execFileSync('docker', [
             'compose',

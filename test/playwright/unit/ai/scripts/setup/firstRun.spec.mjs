@@ -127,10 +127,11 @@ test.describe('firstRun CLI', () => {
 
         const env = await fs.readFile(layout.envFile, 'utf8');
 
-        // the carrier holds paths, never a value: the admission token, the minted Fleet bearer, and the 0700 wake records dir
+        // the carrier holds paths, never a value: the admission token, unarmed wake push lane, and the 0700 wake records dir
         expect(env).not.toContain(PAT);
         expect(env).toContain(`NEO_MCP_AUTH_TOKEN_FILE=${layout.secretsDir}/mcp-auth-token\n`);
-        expect(env).toContain(`NEO_FLEET_PLANE_TOKEN_FILE=${layout.secretsDir}/fleet-plane-token\n`);
+        expect(env).toContain('NEO_FLEET_PLANE_TOKEN_FILE=/dev/null\n');
+        expect(env).toContain('NEO_FLEET_WAKE_SELF_BASE=\n');
         expect(env).toContain(`NEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${path.join(layout.wakeStateDir, 'records')}\n`);
         expect(env).toContain(`NEO_TENANT_FAMILY_ROSTER_HOST_DIR=${layout.tenantFamilyRosterDir}\n`);
         expect((await fs.stat(path.join(layout.wakeStateDir, 'records'))).mode & 0o777).toBe(0o700);
@@ -147,9 +148,9 @@ test.describe('firstRun CLI', () => {
         expect(env).toContain('NEO_MODEL_PROVIDER=openAiCompatible\n');
         expect(env).toContain('NEO_LOCAL_AGENT_OS_EMBEDDING_MODEL=text-embedding-qwen3-embedding-0.6b\n');
         expect((await fs.stat(layout.envFile)).mode & 0o777).toBe(0o600);
-        // the PAT is the admission token; the Fleet bearer is a distinct mint; both owner-only
+        // the PAT is the admission token, owner-only; no synthetic fleet-plane-token is written
         expect(await fs.readFile(path.join(layout.secretsDir, 'mcp-auth-token'), 'utf8')).toBe(PAT);
-        expect(await fs.readFile(path.join(layout.secretsDir, 'fleet-plane-token'), 'utf8')).toMatch(/^[0-9a-f]{64}$/);
+        await expect(fs.access(path.join(layout.secretsDir, 'fleet-plane-token'))).rejects.toThrow();
         expect((await fs.stat(path.join(layout.secretsDir, 'mcp-auth-token'))).mode & 0o777).toBe(0o600);
         await expect(fs.access(path.join(layout.secretsDir, 'gemini-api-key'))).rejects.toThrow();
 
@@ -320,7 +321,7 @@ test.describe('firstRun CLI', () => {
         expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(1);
     });
 
-    test('an interrupted hosted secret write that left one of its three files stays unsettled and names the missing files; the complete set settles it', async () => {
+    test('an interrupted hosted secret write that left one of its two files stays unsettled and names the missing file; the complete set settles it', async () => {
         const
             {root, homeDir, setupRoot, stateRoot, patPath} = await scratch(),
             keyPath                                        = path.join(root, 'operator', 'gemini-key'),
@@ -335,12 +336,12 @@ test.describe('firstRun CLI', () => {
         await fs.writeFile(keyPath, 'AIzaSENTINELPROVIDERKEY0123456789abcdefgh\n', {mode: 0o600});
 
         expect((await runCli({setupRoot, stateRoot, fake: hosted(fake.observers.servedPlane)})).code).toBe(0);
-        expect(await secrets()).toEqual(['fleet-plane-token', 'gemini-api-key', 'mcp-auth-token']);
+        expect(await secrets()).toEqual(['gemini-api-key', 'mcp-auth-token']);
 
-        // what an interruption after the first of three atomic file writes leaves: one file, the receipt still pending
+        // what an interruption after the first of two atomic file writes leaves: one file, the receipt still pending
         const
             record = JSON.parse(await fs.readFile(recordPath, 'utf8')),
-            held   = await Promise.all(['fleet-plane-token', 'gemini-api-key'].map(async name => [name, await fs.readFile(path.join(layout.secretsDir, name), 'utf8')]));
+            held   = [['gemini-api-key', await fs.readFile(path.join(layout.secretsDir, 'gemini-api-key'), 'utf8')]];
 
         record.receipts = record.receipts.map(receipt => receipt.effectId === 'write-secrets'
             ? {effectId: 'write-secrets', outcome: 'pending', inputDigest: receipt.inputDigest, ...(receipt.inputKey ? {inputKey: receipt.inputKey} : {}), startedAt: receipt.acceptedAt}
@@ -352,7 +353,7 @@ test.describe('firstRun CLI', () => {
 
         expect(partial.code).toBe(1);
         expect(stepOf(partial)).toMatchObject({status: 'reconcile-required', receipt: 'reconcile-required'});
-        expect(partial.stderr).toContain(`'write-secrets' was interrupted and is not settled, so nothing runs past it: missing under ${layout.secretsDir}: fleet-plane-token, gemini-api-key`);
+        expect(partial.stderr).toContain(`'write-secrets' was interrupted and is not settled, so nothing runs past it: missing under ${layout.secretsDir}: gemini-api-key`);
         expect(await secrets(), 'nothing ran over the partial set').toEqual(['mcp-auth-token']);
 
         // the complete set is the positive control: the same receipt settles by observation
@@ -380,11 +381,6 @@ test.describe('firstRun CLI', () => {
 
         await fs.mkdir(layout.secretsDir, {recursive: true});
         await write('mcp-auth-token');
-
-        expect(await observe('hosted')).toEqual({present: false, reason: `missing under ${layout.secretsDir}: fleet-plane-token, gemini-api-key`, inputKey: hostedKey});
-        expect(await observe('local-small')).toEqual({present: false, reason: `missing under ${layout.secretsDir}: fleet-plane-token`, inputKey: localKey});
-
-        await write('fleet-plane-token');
 
         // a local preset's set is complete; the hosted one still lacks its provider key; without a consent the base set is read
         expect(await observe('local-small')).toEqual({present: true, digest: null, problem: null, inputKey: localKey});
@@ -1024,7 +1020,7 @@ test.describe('firstRun CLI', () => {
             await fs.mkdir(layout.tenantFamilyRosterDir, {recursive: true, mode: 0o700});
             await fs.writeFile(
                 layout.envFile,
-                `NEO_MCP_AUTH_TOKEN_FILE=${layout.secretsDir}/mcp-auth-token\nNEO_FLEET_PLANE_TOKEN_FILE=${layout.secretsDir}/fleet-plane-token\nNEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${enabledRecords}\nNEO_TENANT_FAMILY_ROSTER_HOST_DIR=${layout.tenantFamilyRosterDir}\n`,
+                `NEO_MCP_AUTH_TOKEN_FILE=${layout.secretsDir}/mcp-auth-token\nNEO_FLEET_PLANE_TOKEN_FILE=/dev/null\nNEO_FLEET_WAKE_SELF_BASE=\nNEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${enabledRecords}\nNEO_TENANT_FAMILY_ROSTER_HOST_DIR=${layout.tenantFamilyRosterDir}\n`,
                 {mode: 0o600}
             );
 
@@ -1260,9 +1256,9 @@ test.describe('firstRun CLI', () => {
 
             expect(first.code, first.stderr).toBe(0);
 
-            const fleetTokenBefore = await fs.readFile(path.join(layout.secretsDir, 'fleet-plane-token'), 'utf8');
+            expect((await fs.readdir(layout.secretsDir)).sort()).toEqual(['mcp-auth-token']);
 
-            // 2. Change preset to local-full via --preset: rewrites carrier (4096 dim), restarts Compose, keeps fleet-plane-token untouched
+            // 2. Change preset to local-full via --preset: rewrites carrier (4096 dim), restarts Compose, leaves secrets untouched
             const localFull = await runCli({
                 homeDir,
                 setupRoot,
@@ -1279,7 +1275,7 @@ test.describe('firstRun CLI', () => {
 
             expect(localFull.code, localFull.stderr).toBe(0);
             expect(await fs.readFile(layout.envFile, 'utf8')).toContain('NEO_VECTOR_DIMENSION=4096\n');
-            expect(await fs.readFile(path.join(layout.secretsDir, 'fleet-plane-token'), 'utf8')).toBe(fleetTokenBefore);
+            expect((await fs.readdir(layout.secretsDir)).sort()).toEqual(['mcp-auth-token']);
             expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(2);
 
             // 3. Switch to hosted via --preset hosted --provider-key <file>: writes gemini-api-key, rewrites carrier, restarts Compose
@@ -1300,7 +1296,7 @@ test.describe('firstRun CLI', () => {
             expect(hosted.code, hosted.stderr).toBe(0);
             expect(await fs.readFile(layout.envFile, 'utf8')).toContain('NEO_VECTOR_DIMENSION=3072\n');
             expect(await fs.readFile(layout.envFile, 'utf8')).toContain(`NEO_GEMINI_API_KEY_FILE=${layout.secretsDir}/gemini-api-key\n`);
-            expect((await fs.readdir(layout.secretsDir)).sort()).toEqual(['fleet-plane-token', 'gemini-api-key', 'mcp-auth-token']);
+            expect((await fs.readdir(layout.secretsDir)).sort()).toEqual(['gemini-api-key', 'mcp-auth-token']);
             expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(3);
 
             const savedRecord = JSON.parse(await fs.readFile(recordPath, 'utf8'));

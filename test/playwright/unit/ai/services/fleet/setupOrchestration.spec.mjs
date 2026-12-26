@@ -441,13 +441,13 @@ test.describe('setupOrchestration', () => {
     test('a host-file effect whose result the host shows only in part stays unsettled, and the halt repeats the observation\'s own reason', async () => {
         const
             run       = await consentedRun(),
-            partial   = {[EFFECT_IDS.writeSecrets]: {present: false, reason: 'missing under /srv/state/secrets: fleet-plane-token'}},
+            partial   = {[EFFECT_IDS.writeSecrets]: {present: false, reason: 'missing under /srv/state/secrets: gemini-api-key'}},
             parked    = await interrupted(run, EFFECT_IDS.writeSecrets),
             unsettled = await settlePending({record: parked, recordPath: run.recordPath, host: run.host, evaluation: await evaluate(parked, partial, COLD)}),
             halted    = await perform(run, {record: unsettled, evaluation: await evaluate(unsettled, partial, COLD)});
 
         expect(findReceipt(unsettled, EFFECT_IDS.writeSecrets).outcome).toBe(RECEIPT_OUTCOMES.reconcileRequired);
-        expect(halted.reports).toEqual(['\'write-secrets\' was interrupted and is not settled, so nothing runs past it: missing under /srv/state/secrets: fleet-plane-token']);
+        expect(halted.reports).toEqual(['\'write-secrets\' was interrupted and is not settled, so nothing runs past it: missing under /srv/state/secrets: gemini-api-key']);
         expect(await exists(run.layout.secretsDir), 'nothing was written').toBe(false);
         expect(run.calls).toEqual([])
     });
@@ -808,7 +808,7 @@ test.describe('setupOrchestration', () => {
 
         expect(hostedCarrier).not.toBe(initialCarrier);
         expect(hostedCarrier).toContain(`NEO_GEMINI_API_KEY_FILE=${path.join(run.layout.secretsDir, 'gemini-api-key')}\n`);
-        expect((await fs.readdir(run.layout.secretsDir)).sort()).toEqual(['fleet-plane-token', 'gemini-api-key', 'mcp-auth-token']);
+        expect((await fs.readdir(run.layout.secretsDir)).sort()).toEqual(['gemini-api-key', 'mcp-auth-token']);
         expect(composeCalls()).toHaveLength(2);
         expect(statuses(afterRetry, ['write-secrets', 'write-env', 'compose-up', 'register-forge'])).toEqual({
             'write-secrets' : 'ok',
@@ -908,12 +908,13 @@ test.describe('setupOrchestration', () => {
         expect(row(changed, 'compose-up')).toMatchObject({status: 'pending', reason: expect.stringContaining('restarts the plane')});
         expect(row(changed, 'done')).toMatchObject({status: 'pending', reason: expect.stringContaining('write-env was accepted for an earlier input')});
 
-        const fleetTokenBefore = await fs.readFile(path.join(run.layout.secretsDir, 'fleet-plane-token'), 'utf8');
+        expect((await fs.readdir(run.layout.secretsDir)).sort()).toEqual(['mcp-auth-token']);
 
         // Re-compose pass (without inline evaluate callback): write-env & compose-up re-run, secrets stay untouched
         record = await pass(record);
 
-        expect(await fs.readFile(path.join(run.layout.secretsDir, 'fleet-plane-token'), 'utf8')).toBe(fleetTokenBefore);
+        expect((await fs.readdir(run.layout.secretsDir)).sort()).toEqual(['mcp-auth-token']);
+        expect(await fs.readFile(path.join(run.layout.secretsDir, 'mcp-auth-token'), 'utf8')).toBe(PAT);
         expect(composeCalls()).toHaveLength(2);
         expect(planes).toHaveLength(1);
 
@@ -946,7 +947,7 @@ test.describe('setupOrchestration', () => {
         expect(await pass(record)).toBe(record);
         expect(planes).toHaveLength(2);
 
-        // write-env and compose-up have inputKey === inputDigest; write-secrets does not (its inputDigest covers minted content).
+        // write-env and compose-up have inputKey === inputDigest; write-secrets does not (its inputDigest covers secret content).
         expect(findReceipt(record, EFFECT_IDS.writeEnv).inputKey).toBe(findReceipt(record, EFFECT_IDS.writeEnv).inputDigest);
         expect(findReceipt(record, EFFECT_IDS.composeUp).inputKey).toBe(findReceipt(record, EFFECT_IDS.composeUp).inputDigest);
         expect(findReceipt(record, EFFECT_IDS.writeSecrets).inputKey).not.toBe(findReceipt(record, EFFECT_IDS.writeSecrets).inputDigest);

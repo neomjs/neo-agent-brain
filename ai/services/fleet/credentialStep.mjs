@@ -6,16 +6,15 @@
  * preset's env set names a key the profile does not read or a leaf `configBase` does not declare.
  *
  * Custody is by reference: the plane credential (the operator's PAT) becomes the admission token file
- * the profile mounts as `mcp-auth-token` (bootstrap PAT and healthcheck token, one class), the Fleet's
- * own plane bearer is a distinct mint the step generates (the credential-class ledger forbids one
- * secret serving both classes), and a hosted preset's provider key becomes the `gemini-api-key` secret
- * read through the `GEMINI_API_KEY_FILE` leaf (chat and embeddings) and the
+ * the profile mounts as `mcp-auth-token` (bootstrap PAT and healthcheck token, one class), the Fleet
+ * wake push lane stays honestly unarmed on one-PAT setups (`NEO_FLEET_PLANE_TOKEN_FILE=/dev/null` and
+ * empty `NEO_FLEET_WAKE_SELF_BASE=`), and a hosted preset's provider key becomes the `gemini-api-key`
+ * secret read through the `GEMINI_API_KEY_FILE` leaf (chat and embeddings) and the
  * `NEO_OPENAI_COMPATIBLE_API_KEY_FILE` leaf (graph generation, through Gemini's OpenAI-compatible
  * endpoint). No value crosses the env set, the record or a log — the env set carries paths, and the
  * host-effect receipts carry digests and paths.
  */
 
-import {randomBytes}                                                                       from 'node:crypto';
 import path                                                                                from 'node:path';
 import {declaredEnvBindings, profileInputs, unconsumedPresetEnvKeys, unknownPresetEnvKeys} from './placementPresets.mjs';
 
@@ -24,9 +23,8 @@ import {declaredEnvBindings, profileInputs, unconsumedPresetEnvKeys, unknownPres
  * @type {Object}
  */
 export const SECRET_FILES = Object.freeze({
-    admissionToken : 'mcp-auth-token',
-    fleetPlaneToken: 'fleet-plane-token',
-    geminiApiKey   : 'gemini-api-key'
+    admissionToken: 'mcp-auth-token',
+    geminiApiKey  : 'gemini-api-key'
 });
 
 /**
@@ -38,15 +36,6 @@ export const SECRET_MOUNTS = Object.freeze({
 });
 
 const text = value => typeof value === 'string' ? value.trim() : '';
-
-/**
- * @summary A fresh Fleet plane bearer: 32 random bytes, hex. A distinct mint, never derived from the PAT.
- * @param {Function} [random=randomBytes]
- * @returns {String}
- */
-export function mintFleetPlaneToken(random = randomBytes) {
-    return random(32).toString('hex');
-}
 
 /**
  * @summary Refuses a preset whose env set the profile would not honour — before any file is written.
@@ -72,18 +61,20 @@ const requiresProviderKey = preset => Array.isArray(preset?.requires) && preset.
 
 /**
  * @summary The secret files a preset's `write-secrets` effect leaves under the secrets directory, in
- * the order it writes them: the admission token and the Fleet plane bearer always, the provider key
- * when the preset requires one. One list for the composer that writes the set and the observer that
- * looks for it, so "the secret files exist" means the whole set and never any one file.
+ * the order it writes them: the admission token always, and the provider key when the preset requires
+ * one. One list for the composer that writes the set and the observer that looks for it, so "the
+ * secret files exist" means the whole set and never any one file.
  * @param {Object|null} preset The consented preset; `null` names the files every plane needs.
  * @returns {String[]} File names.
  */
 export function secretFileNames(preset) {
-    return [SECRET_FILES.admissionToken, SECRET_FILES.fleetPlaneToken, ...(requiresProviderKey(preset) ? [SECRET_FILES.geminiApiKey] : [])];
+    return [SECRET_FILES.admissionToken, ...(requiresProviderKey(preset) ? [SECRET_FILES.geminiApiKey] : [])];
 }
 
 /**
- * @summary Composes the secret-file env entries for a preset without reading credential values.
+ * @summary Composes the credential env entries for a preset without reading credential values: the
+ * admission token path, `/dev/null` plus empty `NEO_FLEET_WAKE_SELF_BASE` so one-PAT setups boot
+ * with the wake push lane honestly unarmed, and the hosted provider key mounts when required.
  * @param {Object} options
  * @param {Object|null} options.preset
  * @param {String}      options.secretsDir
@@ -92,7 +83,8 @@ export function secretFileNames(preset) {
 export function credentialEnvEntries({preset, secretsDir}) {
     const entries = {
         NEO_MCP_AUTH_TOKEN_FILE   : path.join(secretsDir, SECRET_FILES.admissionToken),
-        NEO_FLEET_PLANE_TOKEN_FILE: path.join(secretsDir, SECRET_FILES.fleetPlaneToken)
+        NEO_FLEET_PLANE_TOKEN_FILE: '/dev/null',
+        NEO_FLEET_WAKE_SELF_BASE  : ''
     };
 
     if (requiresProviderKey(preset)) {
@@ -106,17 +98,16 @@ export function credentialEnvEntries({preset, secretsDir}) {
 }
 
 /**
- * @summary Composes the credential effects for a consented preset. Pure: nothing is read or written.
+ * @summary Composes the credential effects for a consented preset without minting a Fleet plane token.
+ * Pure: nothing is read or written.
  * @param {Object} options
- * @param {Object} options.preset            The consented preset (`requires` decides whether a provider key is needed).
- * @param {String} options.pat               The plane credential's value (read by the caller from the operator's file).
- * @param {String} [options.providerKey]     The provider key's value (hosted presets).
- * @param {String} options.secretsDir        The host state root's secrets directory (absolute).
- * @param {String} [options.fleetPlaneToken] A minted bearer; minted here when absent.
- * @param {Function} [options.random]        Injected for the mint.
- * @returns {{secretFiles: Object[], envEntries: Object, refusals: String[]}} `secretFiles` `[{path, content, role}]`; `envEntries` the `_FILE` values; `refusals` non-empty when an input is missing.
+ * @param {Object} options.preset        The consented preset (`requires` decides whether a provider key is needed).
+ * @param {String} options.pat           The plane credential's value (read by the caller from the operator's file).
+ * @param {String} [options.providerKey] The provider key's value (hosted presets).
+ * @param {String} options.secretsDir    The host state root's secrets directory (absolute).
+ * @returns {{secretFiles: Object[], envEntries: Object, refusals: String[]}} `secretFiles` `[{path, content, role}]`; `envEntries` the `_FILE` and wake-lane values; `refusals` non-empty when an input is missing.
  */
-export function composeCredentialEffects({preset, pat, providerKey = '', secretsDir, fleetPlaneToken = null, random = randomBytes}) {
+export function composeCredentialEffects({preset, pat, providerKey = '', secretsDir}) {
     const refusals = [];
 
     if (typeof secretsDir !== 'string' || !path.isAbsolute(secretsDir)) {
@@ -142,13 +133,8 @@ export function composeCredentialEffects({preset, pat, providerKey = '', secrets
     }
 
     const
-        admissionPath  = path.join(secretsDir, SECRET_FILES.admissionToken),
-        fleetTokenPath = path.join(secretsDir, SECRET_FILES.fleetPlaneToken),
-        secretFiles    = [
-            {path: admissionPath, content: text(pat), role: 'admissionToken'},
-            {path: fleetTokenPath, content: text(fleetPlaneToken) || mintFleetPlaneToken(random), role: 'fleetPlaneToken'}
-        ],
-        envEntries     = credentialEnvEntries({preset, secretsDir});
+        secretFiles = [{path: path.join(secretsDir, SECRET_FILES.admissionToken), content: text(pat), role: 'admissionToken'}],
+        envEntries  = credentialEnvEntries({preset, secretsDir});
 
     if (needsProviderKey) {
         secretFiles.push({path: path.join(secretsDir, SECRET_FILES.geminiApiKey), content: text(providerKey), role: 'geminiApiKey'});

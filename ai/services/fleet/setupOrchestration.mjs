@@ -151,7 +151,7 @@ export function consentedInputs({record, layout, target, supported = true}) {
  * @summary The credential step and the effects after it. The preset's env set is refused BEFORE any write
  * when the profile would not honour it (`presetEnvRefusals` over the config source and the Compose files);
  * the credentials are read from the operator's consented files and composed into secret files (the
- * admission token, a minted Fleet plane bearer, a hosted preset's provider key) and `_FILE` env values, so
+ * admission token and, for hosted presets, the provider key) and env values, so
  * the carrier and the record carry paths, never a value. The effects then run in
  * {@link EFFECT_ORDER}: one observed `ok` is skipped, and one `reconcile-required` or not accepted halts the
  * run — an unsettled effect is never replayed, nothing is performed on top of it, and the halt is reported
