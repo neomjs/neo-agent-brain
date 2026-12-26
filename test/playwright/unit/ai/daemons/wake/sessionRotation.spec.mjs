@@ -30,7 +30,6 @@ import {
     evaluateRotationGuard,
     extractHolderSessionId,
     hasReceiptIdentity,
-    isHumanInputDefer,
     isNewSeatSession,
     isPreSessionFailure,
     isRotationExpired,
@@ -140,10 +139,7 @@ test.describe('ai/daemons/wake/sessionRotation — the contract', () => {
     test('a rotation types at a 15 s pause, longer than its own typing, and an unreadable clock defers', () => {
         expect(evaluateHumanInput(15_000)).toEqual({action: 'type'});
         expect(evaluateHumanInput(14_999)).toEqual({action: 'defer', reason: HUMAN_INPUT_ACTIVE});
-        expect(evaluateHumanInput(null)).toEqual({action: 'defer', reason: HUMAN_INPUT_UNKNOWN});
-        expect(isHumanInputDefer(HUMAN_INPUT_ACTIVE)).toBe(true);
-        expect(isHumanInputDefer(HUMAN_INPUT_UNKNOWN)).toBe(true);
-        expect(isHumanInputDefer('interactive-dialog-pending')).toBe(false)
+        expect(evaluateHumanInput(null)).toEqual({action: 'defer', reason: HUMAN_INPUT_UNKNOWN})
     });
 
     test('a rotation is on time for a minute after its accept, and an unreadable accept time is late', () => {
@@ -604,39 +600,30 @@ test.describe('ai/daemons/wake/sessionRotation — the osascript step', () => {
         }
     });
 
-    test('the idle clock is read last: after the pid lookup and the dialog probe, before the first keystroke', async () => {
+    test('the idle clock is read last: after the pid lookup, before the first keystroke', async () => {
         const order  = [];
         const result = await dispatchLocalWake(rotationRecord(), quietEffects({
             resolveGuiInstancePid: async () => { order.push('pid'); return 4242 },
             readHumanIdleMs      : () => { order.push('idle'); return HUMAN_INPUT_QUIET_MS },
-            spawnAsync           : async (command, args) => {
-                order.push(args.some(arg => String(arg).includes('keystroke "v"')) ? 'type' : 'probe');
-                return ''
-            }
+            spawnAsync           : async () => { order.push('type'); return '' }
         }));
 
         expect(result).toBe('delivered');
-        expect(order).toEqual(['pid', 'probe', 'idle', 'type'])
+        expect(order).toEqual(['pid', 'idle', 'type'])
     });
 
-    for (const stage of ['pid lookup', 'dialog probe']) {
-        test(`activity that resumes during the ${stage} defers the rotation`, async () => {
-            const calls  = [];
-            let   busy   = false;
-            const result = await dispatchLocalWake(rotationRecord(), quietEffects({
-                resolveGuiInstancePid: async () => { if (stage === 'pid lookup') busy = true; return 4242 },
-                readHumanIdleMs      : () => busy ? 0 : HUMAN_INPUT_QUIET_MS,
-                spawnAsync           : async (command, args) => {
-                    calls.push({command, args});
-                    if (stage === 'dialog probe') busy = true;
-                    return ''
-                }
-            }));
+    test('activity that resumes during the pid lookup defers the rotation before any osascript runs', async () => {
+        let   busy   = false,
+              starts = 0;
+        const result = await dispatchLocalWake(rotationRecord(), quietEffects({
+            resolveGuiInstancePid: async () => { busy = true; return 4242 },
+            readHumanIdleMs      : () => busy ? 0 : HUMAN_INPUT_QUIET_MS,
+            spawnAsync           : async () => { starts++; return '' }
+        }));
 
-            expect(result).toEqual({outcome: 'deferred', outcomeReason: HUMAN_INPUT_ACTIVE});
-            expect(typedPaste(calls)).toHaveLength(0)
-        });
-    }
+        expect(result).toEqual({outcome: 'deferred', outcomeReason: HUMAN_INPUT_ACTIVE});
+        expect(starts).toBe(0)
+    });
 
     test('an unreadable idle clock defers rather than guesses', async () => {
         const result = await dispatchLocalWake(rotationRecord(), quietEffects({readHumanIdleMs: () => null}));
@@ -864,7 +851,7 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
     test('a person at the keyboard defers the rotation, and it is asked again within a second, not at the next re-drain', async () => {
         const quick = rotationReceiver([{outcome: 'deferred', outcomeReason: HUMAN_INPUT_ACTIVE}], {rotationRetryMs: 20});
 
-        // Accepted directly, as the dialog-gate arms do: an HTTP accept starts a drain of its own.
+        // Accepted directly: an HTTP accept starts a drain of its own.
         await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:r1', envelope: rotationEnvelope()});
         await quick.drain();
 
@@ -1412,7 +1399,7 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
             await fs.writeFile(listenerFile, JSON.stringify({owner: {sessionId: 'old-session', session: {pid: 7}}}));
             const route = {
                 ...manifest.routes['WAKE_SUB:rotate'],
-                adapterConfig: {attemptTimeoutMs: 80, dialogProbe: false}
+                adapterConfig: {attemptTimeoutMs: 80}
             };
             const quick = rotationReceiver([], {
                 appRetryMs: 60_000,
@@ -1491,13 +1478,13 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
         }
     });
 
-    for (const [label, firstProbeMs, typingMs] of [['as it happened', 612, 128], ['the first attempt comes back right after its limit', 305, 219]]) {
+    for (const [label, firstLookupMs, typingMs] of [['as it happened', 612, 128], ['the first attempt comes back right after its limit', 305, 219]]) {
         test(`#2621: a second attempt gets its full time limit: ${label}`, async () => {
             const listenerStateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-rotation-timeout-queue-')),
                   listenerFile     = path.join(listenerStateDir, 'neo-opus-ada.json'),
                   wait             = ms => new Promise(resolve => setTimeout(resolve, ms)),
                   route            = {...manifest.routes['WAKE_SUB:rotate'], adapterConfig: {attemptTimeoutMs: 300}};
-            let   probes = 0, typed = 0;
+            let   lookups = 0, typed = 0;
 
             try {
                 await fs.writeFile(listenerFile, JSON.stringify({owner: {sessionId: 'old-session', session: {pid: 7}}}));
@@ -1507,11 +1494,8 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
                     manifest  : {schemaVersion: 1, routes: {'WAKE_SUB:rotate': route}},
                     dispatch  : (record, deps) => dispatchLocalWake(record, quietEffects({
                         ...deps,
-                        spawnAsync: async (command, args) => {
-                            if (args.some(arg => String(arg).includes('interactiveDialogProbe'))) {
-                                await wait(++probes === 1 ? firstProbeMs : 3);
-                                throw new Error('could not probe')
-                            }
+                        resolveGuiInstancePid: async () => { await wait(++lookups === 1 ? firstLookupMs : 3); return 4242 },
+                        spawnAsync           : async () => {
                             typed++;
                             await wait(typingMs);
                             await fs.writeFile(listenerFile, JSON.stringify({owner: {sessionId: 'new-session', session: {pid: 8}}}));
@@ -1534,7 +1518,7 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
         const listenerStateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-rotation-timeout-noclaim-')),
               listenerFile     = path.join(listenerStateDir, 'neo-opus-ada.json'),
               wait             = ms => new Promise(resolve => setTimeout(resolve, ms)),
-              route            = {...manifest.routes['WAKE_SUB:rotate'], adapterConfig: {attemptTimeoutMs: 150, dialogProbe: false}};
+              route            = {...manifest.routes['WAKE_SUB:rotate'], adapterConfig: {attemptTimeoutMs: 150}};
         let   typed = 0;
 
         try {

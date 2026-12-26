@@ -588,12 +588,12 @@ test.describe('ai/daemons/wake/receiver', () => {
               logger = createReceiverLogger({target, now: () => Date.parse('2026-11-16T03:00:00.000Z'), pid: 42});
 
         logger.log('[Wake Receiver] listening');
-        logger.warn('[Wake Receiver] dialog gate could not probe %s; delivering fail-open', 'WAKE_SUB:x');
+        logger.warn('[Wake Receiver] wake DEFERRED %s', 'WAKE_SUB:x');
         logger.error('[Wake Receiver] fatal:', 'boom');
 
         expect(lines).toEqual([
             '[2026-11-16T03:00:00.000Z] [PID:42] [INFO] [Wake Receiver] listening',
-            '[2026-11-16T03:00:00.000Z] [PID:42] [WARN] [Wake Receiver] dialog gate could not probe WAKE_SUB:x; delivering fail-open',
+            '[2026-11-16T03:00:00.000Z] [PID:42] [WARN] [Wake Receiver] wake DEFERRED WAKE_SUB:x',
             '[2026-11-16T03:00:00.000Z] [PID:42] [ERROR] [Wake Receiver] fatal: boom'
         ]);
     });
