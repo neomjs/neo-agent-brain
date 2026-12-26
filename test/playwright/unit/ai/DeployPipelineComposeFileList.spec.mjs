@@ -39,6 +39,8 @@ const execFileAsync = promisify(execFile),
  * @param {Boolean} [config.failIfGitCalled]  Install a recording `git` stub that fails if the pipeline
  * reaches revision resolution. Used only for missing-composition cases, which must stop first.
  * @param {Boolean} [config.failMaterialize]  Fail the prescription materializer before Docker.
+ * @param {Boolean} [config.failActivationAuthorize] Fail the pre-mutation activation gate before Docker.
+ * @param {Boolean} [config.failActivationVerifyPost] Fail post-mutation container-config verification before delivery receipt.
  * @param {Boolean} [config.failDockerUp]     Fail the health-gated `docker compose up` call.
  * @param {Boolean} [config.holdDeployLock]   Present an existing atomic deploy claim.
  * @param {String}  [config.deploymentRunId]  UUID returned by the recording Node runtime.
@@ -50,6 +52,8 @@ async function runPipeline({
     omitComposeFile,
     failIfGitCalled,
     failMaterialize,
+    failActivationAuthorize,
+    failActivationVerifyPost,
     failDockerUp,
     holdDeployLock,
     deploymentRunId,
@@ -87,6 +91,8 @@ async function runPipeline({
         'printf \'node %s\\n\' "$*" >> "$CALL_LOG"\n' +
         'if [[ "$*" == *"randomUUID"* ]]; then printf \'%s\' "$STUB_DEPLOYMENT_RUN_ID"; exit 0; fi\n' +
         'if [ "${FAIL_MATERIALIZE:-0}" = "1" ] && [[ " $* " == *"materializeDeploymentPrescriptions.mjs materialize "* ]]; then exit 91; fi\n' +
+        'if [ "${FAIL_ACTIVATION_AUTHORIZE:-0}" = "1" ] && [[ " $* " == *"activationGate.mjs authorize "* ]]; then exit 93; fi\n' +
+        'if [ "${FAIL_ACTIVATION_VERIFY_POST:-0}" = "1" ] && [[ " $* " == *"activationGate.mjs verify-post "* ]]; then exit 94; fi\n' +
         'exit 0\n'
     );
     await fs.chmod(nodeStubPath, 0o755);
@@ -112,6 +118,8 @@ async function runPipeline({
         CALL_LOG                             : logPath,
         FAIL_DOCKER_UP                       : failDockerUp ? '1' : '0',
         FAIL_MATERIALIZE                     : failMaterialize ? '1' : '0',
+        FAIL_ACTIVATION_AUTHORIZE            : failActivationAuthorize ? '1' : '0',
+        FAIL_ACTIVATION_VERIFY_POST          : failActivationVerifyPost ? '1' : '0',
         STUB_DEPLOYMENT_RUN_ID               : runId,
         NEO_REPO_URL                         : repoRoot,
         NEO_REF                              : selector,
@@ -137,11 +145,13 @@ async function runPipeline({
           dockerCalls          = calls.filter(line => line.startsWith('docker ')),
           gitCalls             = calls.filter(line => line.startsWith('git ')),
           firstUp              = dockerCalls.find(line => line.includes(' up ')) || '',
-          preflightCallIndex   = calls.findIndex(line => line.startsWith('node ') && line.includes('redeployPreflight')),
-          materializeCallIndex = calls.findIndex(line => line.startsWith('node ') && line.includes('materializeDeploymentPrescriptions.mjs materialize ')),
-          firstDockerIndex     = calls.findIndex(line => line.startsWith('docker ')),
-          receiptCallIndex     = calls.findIndex(line => line.startsWith('node ') && line.includes('materializeDeploymentPrescriptions.mjs receipt ')),
-          deployLockExists     = await fs.pathExists(path.join(prescriptionRoot, 'deploy.lock'));
+          preflightCallIndex         = calls.findIndex(line => line.startsWith('node ') && line.includes('redeployPreflight')),
+          materializeCallIndex       = calls.findIndex(line => line.startsWith('node ') && line.includes('materializeDeploymentPrescriptions.mjs materialize ')),
+          activationAuthorizeIndex   = calls.findIndex(line => line.startsWith('node ') && line.includes('activationGate.mjs authorize ')),
+          firstDockerIndex           = calls.findIndex(line => line.startsWith('docker ')),
+          activationVerifyPostIndex  = calls.findIndex(line => line.startsWith('node ') && line.includes('activationGate.mjs verify-post ')),
+          receiptCallIndex           = calls.findIndex(line => line.startsWith('node ') && line.includes('materializeDeploymentPrescriptions.mjs receipt ')),
+          deployLockExists           = await fs.pathExists(path.join(prescriptionRoot, 'deploy.lock'));
 
     await fs.remove(workDir);
 
@@ -158,7 +168,9 @@ async function runPipeline({
         deploymentRunId: runId,
         preflightCallIndex,
         materializeCallIndex,
+        activationAuthorizeIndex,
         firstDockerIndex,
+        activationVerifyPostIndex,
         receiptCallIndex,
         deployLockExists
     }
@@ -261,11 +273,15 @@ test.describe('deploy-pipeline.sh — ordered Compose-file set', () => {
 
         expect(result.preflightCallIndex).toBeGreaterThan(-1);
         expect(result.materializeCallIndex).toBeGreaterThan(-1);
+        expect(result.activationAuthorizeIndex).toBeGreaterThan(-1);
         expect(result.firstDockerIndex).toBeGreaterThan(-1);
+        expect(result.activationVerifyPostIndex).toBeGreaterThan(-1);
         expect(result.receiptCallIndex).toBeGreaterThan(-1);
         expect(result.preflightCallIndex).toBeLessThan(result.materializeCallIndex);
-        expect(result.materializeCallIndex).toBeLessThan(result.firstDockerIndex);
-        expect(result.firstDockerIndex).toBeLessThan(result.receiptCallIndex);
+        expect(result.materializeCallIndex).toBeLessThan(result.activationAuthorizeIndex);
+        expect(result.activationAuthorizeIndex).toBeLessThan(result.firstDockerIndex);
+        expect(result.firstDockerIndex).toBeLessThan(result.activationVerifyPostIndex);
+        expect(result.activationVerifyPostIndex).toBeLessThan(result.receiptCallIndex);
         expect(result.deployLockExists).toBe(false);
 
         const materializeCall = result.calls[result.materializeCallIndex],
@@ -343,6 +359,32 @@ test.describe('deploy-pipeline.sh — ordered Compose-file set', () => {
         expect(result.deployLockExists).toBe(false);
         expect(result.dockerCalls).toHaveLength(1);
         expect(result.dockerCalls[0]).toContain(' up ')
+    });
+
+    test('an activation-gate authorization refusal stops before every Docker lifecycle call', async () => {
+        const result = await runPipeline({
+            composeFileValue       : '/tmp/a.yml:/tmp/b.yml',
+            failActivationAuthorize: true
+        });
+
+        expect(result.code).toBe(93);
+        expect(result.activationAuthorizeIndex).toBeGreaterThan(result.materializeCallIndex);
+        expect(result.dockerCalls).toEqual([]);
+        expect(result.activationVerifyPostIndex).toBe(-1);
+        expect(result.receiptCallIndex).toBe(-1);
+        expect(result.deployLockExists).toBe(false)
+    });
+
+    test('a post-activation container-config drift refusal blocks delivery receipt emission', async () => {
+        const result = await runPipeline({
+            composeFileValue        : '/tmp/a.yml:/tmp/b.yml',
+            failActivationVerifyPost: true
+        });
+
+        expect(result.code).toBe(94);
+        expect(result.activationVerifyPostIndex).toBeGreaterThan(result.firstDockerIndex);
+        expect(result.receiptCallIndex).toBe(-1);
+        expect(result.deployLockExists).toBe(false)
     });
 
     test('the health gate and project pinning are unchanged, and `down` is never issued', async () => {

@@ -9,7 +9,12 @@ import * as core       from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
 import AiConfig        from '../../config.mjs';
 
+import {buildActivationReceipt}         from '../../services/shared/activationReceipt.mjs';
 import {verifyLatestBackupRestorable} from './restore.mjs';
+import {
+    observeTargetConfigDigest,
+    writeDurableActivationReceipt
+} from './activationGate.mjs';
 import {isEntryModule}                from '../../services/shared/isEntryModule.mjs';
 import {
     observePrimaryStoreVolume,
@@ -250,20 +255,30 @@ export async function writeInitializationMarker({backupRoot, decision, fsModule 
  * @param {String} [options.backupRoot] Bundle root. Defaults to the resolved leaf.
  * @param {String} [options.composeProject] Compose project used for the exact volume-label lookup.
  * @param {Boolean} [options.initializeRequested=false] Explicit initialization declaration.
+ * @param {String|null} [options.activationReceiptPath=null] Optional path to persist a durable pre-mutation activation receipt.
+ * @param {String|null} [options.stageReceiptId=null] Selected stage receipt identity bound into the activation receipt.
+ * @param {String|null} [options.targetConfigDigest=null] Pre-computed container-config digest override; otherwise observed via `docker inspect`.
+ * @param {String|null} [options.observedAt=null] Explicit ISO-8601 observation instant; defaults to current UTC time.
  * @param {Object} [options.logger=console] Log sink.
  * @param {Function} [options.probeFn=verifyLatestBackupRestorable] Probe seam.
  * @param {Function} [options.primaryVolumeProbeFn=observePrimaryStoreVolume] Docker observer seam.
+ * @param {Function} [options.observeTargetConfigDigestFn=observeTargetConfigDigest] Container-config digest observer seam.
  * @param {Object} [options.fsModule=fs] Filesystem seam.
  * @returns {Promise<Object>}
  */
 export async function runRedeployPreflight({
     backupRoot,
     composeProject,
-    initializeRequested  = false,
-    logger               = console,
-    probeFn              = verifyLatestBackupRestorable,
-    primaryVolumeProbeFn = observePrimaryStoreVolume,
-    fsModule             = fs
+    initializeRequested         = false,
+    activationReceiptPath       = null,
+    stageReceiptId              = null,
+    targetConfigDigest          = null,
+    observedAt                  = null,
+    logger                      = console,
+    probeFn                     = verifyLatestBackupRestorable,
+    primaryVolumeProbeFn        = observePrimaryStoreVolume,
+    observeTargetConfigDigestFn = observeTargetConfigDigest,
+    fsModule                    = fs
 } = {}) {
     const resolvedRoot  = backupRoot ?? AiConfig.backupPath,
           markerPresent = await readInitializationMarker({backupRoot: resolvedRoot, fsModule}),
@@ -285,8 +300,34 @@ export async function runRedeployPreflight({
         await writeInitializationMarker({backupRoot: resolvedRoot, decision: outcome.decision, fsModule});
     }
 
+    let activationReceipt = null;
+
+    if (activationReceiptPath && outcome.proceed && !initializeRequested) {
+        if (typeof stageReceiptId !== 'string' || stageReceiptId.trim().length === 0) {
+            throw new Error('--stage-receipt-id is required when emitting a durable activation receipt')
+        }
+
+        const resolvedObservedAt         = observedAt ?? new Date().toISOString(),
+              resolvedTargetConfigDigest = targetConfigDigest
+                  ?? (await observeTargetConfigDigestFn({composeProject})).digest;
+
+        activationReceipt = await writeDurableActivationReceipt({
+            receipt: buildActivationReceipt({
+                bundleRoot        : verdict.bundleRoot ?? null,
+                composeProject    : composeProject ?? null,
+                observedAt        : resolvedObservedAt,
+                stageReceiptId,
+                targetConfigDigest: resolvedTargetConfigDigest,
+                verdictCode       : verdict.code
+            }),
+            receiptPath: activationReceiptPath
+        })
+    }
+
     return {
         ...outcome,
+        activationReceipt,
+        activationReceiptPath  : activationReceipt ? activationReceiptPath : null,
         backupRoot             : resolvedRoot,
         bundleRoot             : verdict.bundleRoot ?? null,
         composeProject         : composeProject ?? null,
@@ -326,11 +367,20 @@ function readCliOption(argv, option) {
  * @returns {Promise<void>}
  */
 async function main() {
-    const args                = process.argv.slice(2),
-          initializeRequested = args.includes('--initialize'),
-          asJson              = args.includes('--json'),
-          composeProject      = readCliOption(args, '--compose-project'),
-          result              = await runRedeployPreflight({composeProject, initializeRequested});
+    const args                  = process.argv.slice(2),
+          initializeRequested   = args.includes('--initialize'),
+          asJson                = args.includes('--json'),
+          composeProject        = readCliOption(args, '--compose-project'),
+          activationReceiptPath = readCliOption(args, '--activation-receipt'),
+          stageReceiptId        = readCliOption(args, '--stage-receipt-id'),
+          targetConfigDigest    = readCliOption(args, '--target-config-digest'),
+          result                = await runRedeployPreflight({
+              activationReceiptPath,
+              composeProject,
+              initializeRequested,
+              stageReceiptId,
+              targetConfigDigest
+          });
 
     if (asJson) {
         console.log(JSON.stringify(result, null, 2));
