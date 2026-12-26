@@ -1,7 +1,5 @@
-import fs                                  from 'fs/promises';
-import path                                from 'path';
-import {UNKNOWN_PLANE_ID, isOpaquePlaneId} from '../../../planeConfig.mjs';
-import {withAppendLock}                    from './walAppendLock.mjs';
+import path                 from 'path';
+import * as walSegmentStore from './walSegmentStore.mjs';
 
 /**
  * @summary Durable JSONL write-ahead store for `add_memory` payloads.
@@ -34,7 +32,35 @@ import {withAppendLock}                    from './walAppendLock.mjs';
  * @module ai/services/memory-core/helpers/memoryWalStore
  */
 
-const SEGMENT_RE = /^wal-(\d{4}-\d{2}-\d{2})\.jsonl$/;
+const SEGMENT_RE                = /^wal-(\d{4}-\d{2}-\d{2})\.jsonl$/,
+      reconciledWalSegmentCache = new Map(),
+      MEMORY_WAL_STORE          = {
+          cache             : reconciledWalSegmentCache,
+          cacheScopes       : ['embed', 'graph'],
+          getRecordsFileName: getWalRecordsFileName,
+          segmentPatterns   : [SEGMENT_RE]
+      };
+
+/**
+ * @summary Names the `memoryWal` config leaves missing from a config slice (`getMissingMemoryWalLeaves`)
+ * and derives UTC-day segment keys (`getWalSegmentKey`).
+ *
+ * The stale-overlay guard: gitignored `config.mjs` files are MATERIALIZED copies of
+ * `config.template.mjs` (reconciled via `ai/scripts/setup/initServerConfigs.mjs
+ * --migrate-config`), so a deployment whose overlay predates the `memoryWal` block — or this
+ * block's daemon leaves — resolves them as `undefined` at runtime. Consumers
+ * (`MemoryService.addMemory`, `ai/daemons/embed/daemon.mjs`) call this BEFORE touching the
+ * leaves and fail loud with the remediation, naming exactly what is missing. Deliberately no
+ * hidden fallbacks: fabricating a default `dir` here would silently split the WAL across two
+ * directories — the config provider owns defaults, via the template.
+ *
+ * Pure function over a plain slice — unit-testable without reading or mutating the shared
+ * AiConfig singleton (the B4 shared-singleton write ban).
+ *
+ * Date-keyed segments rotate naturally without any cross-process coordination, and their names
+ * sort lexicographically === chronologically, which `readPendingWalRecords` relies on.
+ */
+export {getMissingWalLeaves as getMissingMemoryWalLeaves, getWalSegmentKey} from './walSegmentStore.mjs';
 
 /**
  * @summary Classifies the observable embed-drain backlog using the shared stall threshold.
@@ -110,44 +136,6 @@ export function computeOldestPendingAgeMs(records, now = Date.now()) {
 }
 
 /**
- * @summary Names the `memoryWal` config leaves missing from a config slice.
- *
- * The stale-overlay guard: gitignored `config.mjs` files are MATERIALIZED copies of
- * `config.template.mjs` (reconciled via `ai/scripts/setup/initServerConfigs.mjs
- * --migrate-config`), so a deployment whose overlay predates the `memoryWal` block — or this
- * block's daemon leaves — resolves them as `undefined` at runtime. Consumers
- * (`MemoryService.addMemory`, `ai/daemons/embed/daemon.mjs`) call this BEFORE touching the
- * leaves and fail loud with the remediation, naming exactly what is missing. Deliberately no
- * hidden fallbacks: fabricating a default `dir` here would silently split the WAL across two
- * directories — the config provider owns defaults, via the template.
- *
- * Pure function over a plain slice — unit-testable without reading or mutating the shared
- * AiConfig singleton (the B4 shared-singleton write ban).
- *
- * @param {Object|undefined} memoryWal The resolved `memoryWal` config slice (may be absent entirely).
- * @param {String[]} requiredLeaves Leaf names the calling consumer is about to read.
- * @returns {String[]} Missing leaf names; empty array when the slice satisfies the consumer.
- */
-export function getMissingMemoryWalLeaves(memoryWal, requiredLeaves) {
-    if (!memoryWal) return [...requiredLeaves];
-
-    return requiredLeaves.filter(leaf => memoryWal[leaf] === undefined || memoryWal[leaf] === null);
-}
-
-/**
- * @summary Derives the UTC-day segment key for a write timestamp.
- *
- * Date-keyed segments rotate naturally without any cross-process coordination, and their names
- * sort lexicographically === chronologically, which `readPendingWalRecords` relies on.
- *
- * @param {Date|Number} [now=new Date()] Clock source (epoch ms or Date).
- * @returns {String} `YYYY-MM-DD` UTC day key.
- */
-export function getWalSegmentKey(now = new Date()) {
-    return new Date(now).toISOString().slice(0, 10);
-}
-
-/**
  * @summary Builds the records file name for a segment key.
  * @param {String} segmentKey `YYYY-MM-DD` day key.
  * @returns {String} JSONL records file name.
@@ -191,31 +179,8 @@ export function getWalGraphMarkersFileName(segmentKey) {
  *     fs/clock/liveness/sleep). Omit for the default per-append serialization.
  * @returns {Promise<{filePath: String, segmentKey: String}>}
  */
-export async function appendWalMemory(record, {dir, planeId, now, lockOptions} = {}) {
-    if (!dir) {
-        throw new TypeError('appendWalMemory: dir is required');
-    }
-    if (typeof record?.id !== 'string' || record.id.length === 0) {
-        throw new TypeError('appendWalMemory: record.id is required');
-    }
-    if (!isOpaquePlaneId(planeId)) {
-        throw new TypeError('appendWalMemory: planeId must be an opaque resolved plane identity');
-    }
-
-    await fs.mkdir(dir, {recursive: true});
-
-    const segmentKey = getWalSegmentKey(now ?? record.timestamp ?? new Date());
-    const filePath   = path.join(dir, getWalRecordsFileName(segmentKey));
-    // Server provenance is LAST so a caller-owned record.planeId can never spoof the accepting plane.
-    const line = `${JSON.stringify({...record, segmentKey, planeId})}\n`;
-
-    // Serialize cross-process writers so a SHARED WAL dir cannot interleave multi-KB records; on a
-    // bounded acquire-timeout it falls through and writes UNLOCKED, so the never-fail turn-save
-    // (§critical_gates Gate 5) is never blocked by a contended/hung lock.
-    await withAppendLock(filePath, () => fs.appendFile(filePath, line, 'utf8'), lockOptions);
-    deleteReconciledWalSegmentCacheEntries(dir, segmentKey);
-
-    return {filePath, segmentKey};
+export function appendWalMemory(record, options) {
+    return walSegmentStore.appendWalSegmentRecord('appendWalMemory', record, options, MEMORY_WAL_STORE);
 }
 
 /**
@@ -230,22 +195,12 @@ export async function appendWalMemory(record, {dir, planeId, now, lockOptions} =
  * @param {String} options.dir Directory for WAL segment files.
  * @returns {Promise<String>} Written markers file path.
  */
-export async function appendWalEmbedMarker({id, segmentKey, embeddedAt}, {dir} = {}) {
-    if (!dir) {
-        throw new TypeError('appendWalEmbedMarker: dir is required');
-    }
-    if (typeof id !== 'string' || id.length === 0 || typeof segmentKey !== 'string' || segmentKey.length === 0) {
-        throw new TypeError('appendWalEmbedMarker: id and segmentKey are required');
-    }
-
-    await fs.mkdir(dir, {recursive: true});
-
-    const filePath = path.join(dir, getWalMarkersFileName(segmentKey));
-
-    await fs.appendFile(filePath, `${JSON.stringify({id, embeddedAt: embeddedAt ?? Date.now()})}\n`, 'utf8');
-    deleteReconciledWalSegmentCacheEntries(dir, segmentKey);
-
-    return filePath;
+export function appendWalEmbedMarker({id, segmentKey, embeddedAt}, {dir} = {}) {
+    return walSegmentStore.appendWalMarkerEntry('appendWalEmbedMarker', {dir, id, segmentKey}, {
+        ...MEMORY_WAL_STORE,
+        buildMarker: () => ({id, embeddedAt: embeddedAt ?? Date.now()}),
+        getFileName: getWalMarkersFileName
+    });
 }
 
 /**
@@ -263,87 +218,12 @@ export async function appendWalEmbedMarker({id, segmentKey, embeddedAt}, {dir} =
  * @param {String} options.dir Directory for WAL segment files.
  * @returns {Promise<String>} Written markers file path.
  */
-export async function appendWalGraphProjectionMarker({id, segmentKey, projectedAt}, {dir} = {}) {
-    if (!dir) {
-        throw new TypeError('appendWalGraphProjectionMarker: dir is required');
-    }
-    if (typeof id !== 'string' || id.length === 0 || typeof segmentKey !== 'string' || segmentKey.length === 0) {
-        throw new TypeError('appendWalGraphProjectionMarker: id and segmentKey are required');
-    }
-
-    await fs.mkdir(dir, {recursive: true});
-
-    const filePath = path.join(dir, getWalGraphMarkersFileName(segmentKey));
-
-    await fs.appendFile(filePath, `${JSON.stringify({id, projectedAt: projectedAt ?? Date.now()})}\n`, 'utf8');
-    deleteReconciledWalSegmentCacheEntries(dir, segmentKey);
-
-    return filePath;
-}
-
-/**
- * @summary Parses one JSONL file into entries, skipping corrupt lines.
- *
- * Corruption tolerance is load-bearing: a torn final line (crash mid-append) must cost exactly
- * that line, never the read path — the WAL backs both the embed drain and the recency-recall
- * content fallback.
- *
- * @param {String} filePath JSONL file path.
- * @returns {Promise<Object[]>} Parsed entries; `[]` when the file does not exist.
- */
-async function readJsonlEntries(filePath) {
-    let text;
-    try {
-        text = await fs.readFile(filePath, 'utf8');
-    } catch (e) {
-        if (e?.code === 'ENOENT') return [];
-        throw e;
-    }
-
-    const entries = [];
-
-    for (const line of text.split('\n')) {
-        if (!line.trim()) continue;
-        try {
-            entries.push(JSON.parse(line));
-        } catch (e) {
-            // Torn/corrupt line: skip — the WAL read path must never throw on partial appends.
-        }
-    }
-
-    return entries;
-}
-
-/**
- * @summary Surfaces absent or invalid historical provenance as the explicit read-side `unknown` sentinel.
- *
- * No durable row is rewritten. Current valid provenance is preserved byte-for-byte in the returned object;
- * only rows whose writer cannot be attributed receive the sentinel in memory.
- * @param {Object} record Parsed WAL record.
- * @returns {Object} Record with a usable `planeId` or `unknown`.
- */
-function surfaceWalPlaneProvenance(record) {
-    return isOpaquePlaneId(record?.planeId) ? record : {...record, planeId: UNKNOWN_PLANE_ID}
-}
-
-/**
- * @summary Lists segment keys present in the WAL directory, newest first.
- * @param {String} dir Directory for WAL segment files.
- * @returns {Promise<String[]>} Sorted segment keys (lexicographic desc === chronological desc).
- */
-async function listWalSegmentKeys(dir) {
-    let names;
-    try {
-        names = await fs.readdir(dir);
-    } catch (e) {
-        if (e?.code === 'ENOENT') return [];
-        throw e;
-    }
-
-    return names
-        .map(name => name.match(SEGMENT_RE)?.[1])
-        .filter(Boolean)
-        .sort((a, b) => b.localeCompare(a));
+export function appendWalGraphProjectionMarker({id, segmentKey, projectedAt}, {dir} = {}) {
+    return walSegmentStore.appendWalMarkerEntry('appendWalGraphProjectionMarker', {dir, id, segmentKey}, {
+        ...MEMORY_WAL_STORE,
+        buildMarker: () => ({id, projectedAt: projectedAt ?? Date.now()}),
+        getFileName: getWalGraphMarkersFileName
+    });
 }
 
 /**
@@ -369,25 +249,7 @@ export async function readWalMarkedIds({dir, segmentKey, markerType = 'embed'} =
 
     const markerFileName = markerType === 'graph' ? getWalGraphMarkersFileName : getWalMarkersFileName;
 
-    return new Set(
-        (await readJsonlEntries(path.join(dir, markerFileName(segmentKey))))
-            .map(entry => entry.id)
-            .filter(Boolean)
-    )
-}
-
-const reconciledWalSegmentCache = new Map();
-
-/**
- * @summary Builds a cache key for a reconciled WAL segment's stat signature.
- * @param {String} dir Directory for WAL segment files.
- * @param {String} markerType Reconciliation marker stream (`'embed'` or `'graph'`).
- * @param {String} segmentKey UTC-day segment key.
- * @returns {String}
- * @private
- */
-function getReconciledWalSegmentCacheKey(dir, markerType, segmentKey) {
-    return `${path.resolve(dir)}\u0000${markerType}\u0000${segmentKey}`;
+    return walSegmentStore.readWalMarkedIdsFromFile(path.join(dir, markerFileName(segmentKey)));
 }
 
 /**
@@ -397,52 +259,7 @@ function getReconciledWalSegmentCacheKey(dir, markerType, segmentKey) {
  * @returns {void}
  */
 export function deleteReconciledWalSegmentCacheEntries(dir, segmentKey) {
-    if (!dir || !segmentKey) return;
-    const resolvedDir = path.resolve(dir);
-    reconciledWalSegmentCache.delete(`${resolvedDir}\u0000embed\u0000${segmentKey}`);
-    reconciledWalSegmentCache.delete(`${resolvedDir}\u0000graph\u0000${segmentKey}`);
-}
-
-/**
- * @summary Reads a change-sensitive metadata signature for a single WAL file.
- * @param {String} filePath File path to stat.
- * @returns {Promise<String|null>} Signature string, `'missing'` on `ENOENT`, or `null` when non-regular/unstatable.
- * @private
- */
-async function getWalFileStatSignature(filePath) {
-    try {
-        const stat = await fs.stat(filePath);
-        if (!stat.isFile()) return null;
-        return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-    } catch (error) {
-        if (error?.code === 'ENOENT') {
-            return 'missing';
-        }
-        return null;
-    }
-}
-
-/**
- * @summary Computes the composite stat signature of a segment's records file and marker file.
- * @param {String} dir Directory for WAL segment files.
- * @param {String} segmentKey UTC-day segment key.
- * @param {String} markerType Reconciliation marker stream (`'embed'` or `'graph'`).
- * @returns {Promise<String|null>}
- * @private
- */
-async function getWalSegmentStatSignature(dir, segmentKey, markerType) {
-    const recordsPath = path.join(dir, getWalRecordsFileName(segmentKey));
-    const markerFile  = markerType === 'graph'
-        ? getWalGraphMarkersFileName(segmentKey)
-        : getWalMarkersFileName(segmentKey);
-    const markersPath              = path.join(dir, markerFile);
-    const [recordsSig, markersSig] = await Promise.all([
-        getWalFileStatSignature(recordsPath),
-        getWalFileStatSignature(markersPath)
-    ]);
-
-    if (!recordsSig || !markersSig) return null;
-    return `${recordsSig}|${markersSig}`;
+    walSegmentStore.deleteReconciledWalCacheEntries(reconciledWalSegmentCache, dir, segmentKey, MEMORY_WAL_STORE.cacheScopes);
 }
 
 /**
@@ -457,6 +274,9 @@ async function getWalSegmentStatSignature(dir, segmentKey, markerType) {
  * by their records + marker file stat signature so steady-state 250 ms drain polls skip re-reading
  * and `JSON.parse`-ing historical JSONL files unless a file changes on disk.
  *
+ * Uses the same marker-file reader (`readWalMarkedIdsFromFile`) that `readWalMarkedIds` uses for
+ * per-write disclosure, so "pending" here and "reconciled" there can never disagree about one record.
+ *
  * @param {Object} options
  * @param {String} options.dir Directory for WAL segment files.
  * @param {String[]} [options.ids] When given, only records with these ids are returned.
@@ -465,62 +285,13 @@ async function getWalSegmentStatSignature(dir, segmentKey, markerType) {
  *   graph-marker reads only treat versioned graph-projection records as pending work.
  * @returns {Promise<Object[]>} Pending records (each carries its `segmentKey`), newest segment first.
  */
-export async function readPendingWalRecords({dir, ids, limit, markerType = 'embed'} = {}) {
-    if (!dir) return [];
-
-    const idFilter = Array.isArray(ids) ? new Set(ids) : null;
-    const bounded  = Number.isFinite(limit) && limit > 0 ? limit : Infinity;
-    const pending  = [];
-
-    for (const segmentKey of await listWalSegmentKeys(dir)) {
-        if (pending.length >= bounded) break;
-
-        const cacheKey      = !idFilter ? getReconciledWalSegmentCacheKey(dir, markerType, segmentKey) : null;
-        const statSignature = cacheKey ? await getWalSegmentStatSignature(dir, segmentKey, markerType) : null;
-
-        if (cacheKey && statSignature && reconciledWalSegmentCache.get(cacheKey) === statSignature) {
-            continue;
-        }
-
-        const records = (await readJsonlEntries(path.join(dir, getWalRecordsFileName(segmentKey))))
-            .map(surfaceWalPlaneProvenance);
-        if (records.length === 0) {
-            if (cacheKey && statSignature) {
-                reconciledWalSegmentCache.set(cacheKey, statSignature);
-            }
-            continue;
-        }
-
-        // Same marker read the per-write disclosure uses, so "pending" here and "reconciled" there
-        // can never disagree about one record.
-        const markedIds           = await readWalMarkedIds({dir, segmentKey, markerType});
-        let   segmentPendingCount = 0;
-        let   truncatedByLimit    = false;
-
-        for (const record of records) {
-            if (!record?.id || markedIds.has(record.id)) continue;
-            if (markerType === 'graph' && record.graphProjectionVersion !== 1) continue;
-
-            segmentPendingCount++;
-
-            if (idFilter && !idFilter.has(record.id)) continue;
-            if (pending.length >= bounded) {
-                truncatedByLimit = true;
-                break;
-            }
-            pending.push(record);
-        }
-
-        if (cacheKey && statSignature && !truncatedByLimit) {
-            if (segmentPendingCount === 0) {
-                reconciledWalSegmentCache.set(cacheKey, statSignature);
-            } else {
-                reconciledWalSegmentCache.delete(cacheKey);
-            }
-        }
-    }
-
-    return pending;
+export function readPendingWalRecords({dir, ids, limit, markerType = 'embed'} = {}) {
+    return walSegmentStore.readPendingWalSegmentRecords({dir, ids, limit}, {
+        ...MEMORY_WAL_STORE,
+        cacheScope        : markerType,
+        getMarkersFileName: markerType === 'graph' ? getWalGraphMarkersFileName : getWalMarkersFileName,
+        isPendingRecord   : markerType === 'graph' ? record => record.graphProjectionVersion === 1 : null
+    });
 }
 
 /**
@@ -539,50 +310,13 @@ export async function readPendingWalRecords({dir, ids, limit, markerType = 'embe
  * @param {String} [options.activeSegmentKey] Segment key currently being written; always retained.
  * @returns {Promise<Number>} Count of removed segments.
  */
-export async function pruneReconciledWalSegments({dir, retentionLimit, activeSegmentKey} = {}) {
-    if (!dir || !Number.isFinite(retentionLimit) || retentionLimit <= 0) {
-        return 0;
-    }
-
-    const segmentKeys = (await listWalSegmentKeys(dir))
-        .filter(segmentKey => segmentKey !== activeSegmentKey);
-
-    if (segmentKeys.length <= retentionLimit) {
-        return 0;
-    }
-
-    const reconciled = [];
-
-    for (const segmentKey of segmentKeys) {
-        const records = await readJsonlEntries(path.join(dir, getWalRecordsFileName(segmentKey)));
-        const marked  = new Set(
-            (await readJsonlEntries(path.join(dir, getWalMarkersFileName(segmentKey)))).map(entry => entry.id)
-        );
-        const graphMarked = new Set(
-            (await readJsonlEntries(path.join(dir, getWalGraphMarkersFileName(segmentKey)))).map(entry => entry.id)
-        );
-
-        if (records.every(record =>
-            record?.id &&
+export function pruneReconciledWalSegments(options) {
+    return walSegmentStore.pruneReconciledWalSegmentsBase(options, {
+        ...MEMORY_WAL_STORE,
+        getMarkerFileNames: segmentKey => [getWalMarkersFileName(segmentKey), getWalGraphMarkersFileName(segmentKey)],
+        isRecordReconciled: (record, [marked, graphMarked]) =>
+            Boolean(record?.id) &&
             marked.has(record.id) &&
             (record.graphProjectionVersion !== 1 || graphMarked.has(record.id))
-        )) {
-            reconciled.push(segmentKey);
-        }
-    }
-
-    // listWalSegmentKeys returns newest-first; everything beyond the bound is oldest.
-    const toRemove = reconciled.slice(retentionLimit);
-
-    await Promise.all(toRemove.flatMap(segmentKey => [
-        fs.rm(path.join(dir, getWalRecordsFileName(segmentKey)), {force: true}),
-        fs.rm(path.join(dir, getWalMarkersFileName(segmentKey)), {force: true}),
-        fs.rm(path.join(dir, getWalGraphMarkersFileName(segmentKey)), {force: true})
-    ]));
-
-    for (const segmentKey of toRemove) {
-        deleteReconciledWalSegmentCacheEntries(dir, segmentKey);
-    }
-
-    return toRemove.length;
+    });
 }
