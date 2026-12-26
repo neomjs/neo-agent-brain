@@ -37,7 +37,6 @@ import {
 import GraphqlService                     from './GraphqlService.mjs';
 import aiConfig                           from '../../mcp/server/github-workflow/config.mjs';
 import logger                             from '../../mcp/server/github-workflow/logger.mjs';
-import RepositoryService                  from './RepositoryService.mjs';
 import {validateMergeReady}               from '../../scripts/lifecycle/validateMergeReady.mjs';
 import {mergeHoldToken, resolveMergeHold} from './shared/mergeHoldTokens.mjs';
 import {
@@ -46,21 +45,6 @@ import {
     parseBoundSelfIdKey,
     readTenantFamilyRosterSource
 } from '../graph/tenantFamilyRoster.mjs';
-
-/**
- * @summary Reads the Option D family source from an injected seam or configured tenant roster path.
- * @param {Function|undefined} reader Optional injected family source reader.
- * @param {Object} viewer Authenticated forge viewer.
- * @returns {Promise<Object>} Qualified `{state: 'available', roster}` or bounded unavailability.
- * @private
- */
-async function readOptionalFamilySource(reader, viewer) {
-    try {
-        return typeof reader === 'function' ? await reader(viewer) : readTenantFamilyRosterSource({aiConfig});
-    } catch {
-        return {state: 'unavailable', code: 'family-source-unavailable'};
-    }
-}
 import {
     buildFamilyReviewSummaryPr,
     extractOutsideSnapshotEvidence,
@@ -90,8 +74,8 @@ import {
     verifyArchitectureDebtRoutes,
     verifyUpdatePrReviewDebt
 } from './shared/prReviewArchitectureDebt.mjs';
-import {resolveRepositoryTarget}  from './shared/repositoryTarget.mjs';
-import nullIfNotFound             from './shared/nullIfNotFound.mjs';
+import {resolveRepositoryTarget} from './shared/repositoryTarget.mjs';
+import nullIfNotFound            from './shared/nullIfNotFound.mjs';
 
 const execAsync                        = promisify(exec);
 const execFileAsync                    = promisify(execFile);
@@ -114,6 +98,161 @@ const MERGE_READINESS_RULES_MAX_PAGES        = 10;
 const MAX_BELIEVED_OPEN                      = 100;
 const REVIEW_ADMISSION_MERGEABILITY_ATTEMPTS = 4;
 const REVIEW_ADMISSION_MERGEABILITY_DELAY_MS = 250;
+const PR_REVIEW_SKILL_PATH                   = '.agents/skills/pr-review/SKILL.md';
+const KNOWN_REVIEW_STATES                    = ['PENDING', 'COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
+const REQUIRED_STATE_PRIORITY                = ['failing', 'pending', 'skipped', 'not-applicable', 'success'];
+
+/**
+ * @summary Stable canonical ordering comparator based on deterministic serialization.
+ * @param {*} a First value.
+ * @param {*} b Second value.
+ * @returns {Number}
+ */
+function compareStable(a, b) {
+    return stableStringify(a).localeCompare(stableStringify(b));
+}
+
+/**
+ * @summary Builds a structured service error envelope with optional extra fields.
+ * @param {String} code    Machine-readable error code.
+ * @param {String} error   Short error title.
+ * @param {String} message Actionable diagnostic message.
+ * @param {Object} [extra] Optional extra payload fields.
+ * @returns {Object}
+ */
+function failEnvelope(code, error, message, extra) {
+    return extra ? {error, message, code, ...extra} : {error, message, code};
+}
+
+/**
+ * @summary Builds a structured Bad Request error envelope.
+ * @param {String} message Diagnostic message.
+ * @param {String} [code='INVALID_ARGUMENTS'] Machine-readable error code.
+ * @param {Object} [extra] Optional extra payload fields.
+ * @returns {Object}
+ */
+function badRequest(message, code = 'INVALID_ARGUMENTS', extra) {
+    return failEnvelope(code, 'Bad Request', message, extra);
+}
+
+/**
+ * @summary Builds a structured Not Found error envelope.
+ * @param {String} message Diagnostic message.
+ * @param {String} code    Machine-readable error code.
+ * @returns {Object}
+ */
+function notFound(message, code) {
+    return failEnvelope(code, 'Not Found', message);
+}
+
+/**
+ * @summary Builds a structured GraphQL API failure envelope.
+ * @param {String} message Error message.
+ * @param {String} [code='GRAPHQL_API_ERROR'] Machine-readable error code.
+ * @returns {Object}
+ */
+function graphqlError(message, code = 'GRAPHQL_API_ERROR') {
+    return failEnvelope(code, 'GraphQL API request failed', message);
+}
+
+/**
+ * @summary Builds a structured PR review template validation failure envelope.
+ * @param {String|String[]} message Message string or lines joined with newlines.
+ * @param {Object}          [extra] Optional extra payload fields.
+ * @returns {Object}
+ */
+function templateFailure(message, extra) {
+    return failEnvelope(
+        'PR_REVIEW_TEMPLATE_VALIDATION_FAILED',
+        'PR Review Template Validation Failed',
+        Array.isArray(message) ? message.join('\n') : message,
+        extra
+    );
+}
+
+/**
+ * @summary Resolves an optional repository target against the live AiConfig default owner/repo.
+ * @param {String} [repo] Optional bare name or `owner/name` repository target.
+ * @returns {Object} Resolved repository target or structured error.
+ */
+function resolveTarget(repo) {
+    return resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
+}
+
+/**
+ * @summary Reads the tenant family source and builds a temporal family resolver for one operation.
+ * @param {Object}             options
+ * @param {Function|undefined} options.readFamilySource Optional injected family source reader.
+ * @param {Object}             options.viewer           Authenticated forge viewer.
+ * @param {String}             options.providerBaseUrl  Captured forge provider base URL.
+ * @param {String}             options.observedAt       ISO timestamp for temporal resolution.
+ * @returns {Promise<Object>} Qualified temporal family resolver.
+ */
+async function createOperationFamilyResolver({readFamilySource, viewer, providerBaseUrl, observedAt}) {
+    let source;
+
+    try {
+        source = typeof readFamilySource === 'function'
+            ? await readFamilySource(viewer)
+            : readTenantFamilyRosterSource({aiConfig});
+    } catch {
+        source = {state: 'unavailable', code: 'family-source-unavailable'};
+    }
+
+    return createTenantFamilyResolver({source, providerBaseUrl, observedAt});
+}
+
+/**
+ * @summary Fetches PR identity, review history, and home-repo activation issue via `GET_PULL_REQUEST_ID`.
+ * @param {Object}   options
+ * @param {Function} options.query                 GraphQL query function.
+ * @param {Number}   options.activationIssueNumber Review-budget activation issue number.
+ * @param {Object}   options.target                Resolved repository target.
+ * @param {Number}   options.prNumber              Pull request number.
+ * @returns {Promise<{idData: Object|null, activationIssue: Object|undefined, pullRequest: Object|undefined}>}
+ */
+async function fetchPullRequestId({query, activationIssueNumber, target, prNumber}) {
+    const idData = await query(GET_PULL_REQUEST_ID, {
+        activationIssueNumber,
+        homeOwner: aiConfig.owner,
+        homeRepo : aiConfig.repo,
+        owner    : target.owner,
+        repo     : target.repo,
+        prNumber
+    }).catch(nullIfNotFound);
+
+    // `repository` fallback keeps injected legacy fixtures readable while production
+    // queries split home-policy activation from selected-target PR history.
+    return {
+        idData,
+        activationIssue: idData?.homeRepository?.activationIssue ?? idData?.repository?.activationIssue,
+        pullRequest    : idData?.targetRepository?.pullRequest   ?? idData?.repository?.pullRequest
+    };
+}
+
+/**
+ * @summary Builds a structured refusal envelope for live mergeability admission gates.
+ * @param {Object}  options
+ * @param {String}  options.code                    `'PR_MERGE_CONFLICT'` or `'PR_MERGEABILITY_UNAVAILABLE'`.
+ * @param {String}  options.message                 Actionable refusal message.
+ * @param {Number}  options.pr_number               Pull request number.
+ * @param {Object}  [options.coordinate]            Last observed `{headSha, baseSha}` coordinate.
+ * @param {Number}  options.attempts                Observed source-read attempt count.
+ * @param {Boolean} [options.omitMissingShas=false] Omit `headSha`/`baseSha` keys when absent.
+ * @returns {Object}
+ */
+function buildMergeabilityRefusal({code, message, pr_number, coordinate, attempts, omitMissingShas = false}) {
+    const error   = code === 'PR_MERGE_CONFLICT' ? 'Pull request has merge conflicts' : 'Pull request mergeability unavailable';
+    const headSha = coordinate?.headSha;
+    const baseSha = coordinate?.baseSha;
+
+    return failEnvelope(code, error, message, {
+        pr_number,
+        ...(!omitMissingShas || headSha ? {headSha} : {}),
+        ...(!omitMissingShas || baseSha ? {baseSha} : {}),
+        mergeabilityAttempts: attempts
+    });
+}
 
 function stableStringify(value) {
     if (Array.isArray(value)) {
@@ -295,8 +434,7 @@ function normalizePullRequestListItem(pullRequest) {
     const
         reviewConnection = pullRequest.reviewRequests,
         reviewers        = Array.isArray(reviewConnection?.nodes)
-            ? reviewConnection.nodes.map(normalizeRequestedReviewer)
-                .sort((a, b) => stableStringify(a).localeCompare(stableStringify(b)))
+            ? reviewConnection.nodes.map(normalizeRequestedReviewer).sort(compareStable)
             : null,
         reviewSourceReady = Array.isArray(reviewers) &&
             typeof reviewConnection?.pageInfo?.hasNextPage === 'boolean' &&
@@ -325,25 +463,11 @@ function normalizePullRequestListItem(pullRequest) {
  * @returns {String|null} A validation message, or null when the coordinate is valid or absent.
  */
 function getBelievedOpenValidationMessage(believedOpen) {
-    if (believedOpen === undefined) {
-        return null;
-    }
-
-    if (!Array.isArray(believedOpen)) {
-        return 'believedOpen must be an array when provided.'
-    }
-
-    if (believedOpen.length > MAX_BELIEVED_OPEN) {
-        return `believedOpen accepts at most ${MAX_BELIEVED_OPEN} pull-request numbers.`
-    }
-
-    if (!believedOpen.every(number => Number.isInteger(number) && number > 0)) {
-        return 'believedOpen entries must be positive integers.'
-    }
-
-    if (new Set(believedOpen).size !== believedOpen.length) {
-        return 'believedOpen entries must be unique.'
-    }
+    if (believedOpen === undefined) return null;
+    if (!Array.isArray(believedOpen)) return 'believedOpen must be an array when provided.';
+    if (believedOpen.length > MAX_BELIEVED_OPEN) return `believedOpen accepts at most ${MAX_BELIEVED_OPEN} pull-request numbers.`;
+    if (!believedOpen.every(number => Number.isInteger(number) && number > 0)) return 'believedOpen entries must be positive integers.';
+    if (new Set(believedOpen).size !== believedOpen.length) return 'believedOpen entries must be unique.';
 
     return null;
 }
@@ -425,23 +549,32 @@ function projectBelievedOpen(repository, lookups, errors=[]) {
 }
 
 function classifyEmittedContext(node) {
+    const base = {
+        kind         : 'unknown',
+        name         : null,
+        integrationId: null,
+        integration  : null,
+        status       : null,
+        conclusion   : null,
+        state        : 'not-applicable',
+        url          : null,
+        workflow     : null
+    };
+
     if (node?.__typename === 'CheckRun' && node.name) {
         const workflowRun = node.checkSuite?.workflowRun;
-        let state;
-
-        if (node.status !== 'COMPLETED') {
-            state = 'pending';
-        } else if (node.conclusion === 'SUCCESS') {
-            state = 'success';
-        } else if (node.conclusion === 'SKIPPED') {
-            state = 'skipped';
-        } else if (node.conclusion === 'NEUTRAL' || node.conclusion == null) {
-            state = 'not-applicable';
-        } else {
-            state = 'failing';
-        }
+        const state       = node.status !== 'COMPLETED'
+            ? 'pending'
+            : node.conclusion === 'SUCCESS'
+                ? 'success'
+                : node.conclusion === 'SKIPPED'
+                    ? 'skipped'
+                    : (node.conclusion === 'NEUTRAL' || node.conclusion == null)
+                        ? 'not-applicable'
+                        : 'failing';
 
         return {
+            ...base,
             kind         : 'check-run',
             name         : node.name,
             integrationId: node.checkSuite?.app?.databaseId ?? null,
@@ -470,30 +603,10 @@ function classifyEmittedContext(node) {
                     ? 'failing'
                     : 'not-applicable';
 
-        return {
-            kind         : 'status-context',
-            name         : node.context,
-            integrationId: null,
-            integration  : null,
-            status       : node.state,
-            conclusion   : null,
-            state,
-            url          : node.targetUrl ?? null,
-            workflow     : null
-        };
+        return {...base, kind: 'status-context', name: node.context, status: node.state, state, url: node.targetUrl ?? null};
     }
 
-    return {
-        kind         : 'unknown',
-        name         : null,
-        integrationId: null,
-        integration  : null,
-        status       : null,
-        conclusion   : null,
-        state        : 'not-applicable',
-        url          : null,
-        workflow     : null
-    };
+    return base;
 }
 
 /**
@@ -512,34 +625,17 @@ function classifyEmittedContext(node) {
  * @returns {{contexts: Object[], readable: Boolean}} Selected contexts and selection readability.
  */
 function selectLatestWorkflowContexts(contexts) {
-    const latestByWorkflow = new Map();
-    let   readable         = true;
-
-    const compareCoordinates = (left, right) => {
-        for (const field of ['runNumber', 'runAttempt']) {
-            const delta = left[field] - right[field];
-
-            if (delta) {
-                return delta;
-            }
-        }
-
-        return 0;
-    };
+    const latestByWorkflow     = new Map(),
+          isGithubActionsCheck = ctx => ctx.kind === 'check-run' && ctx.integration === 'github-actions',
+          compareCoordinates   = (left, right) => (left.runNumber - right.runNumber) || (left.runAttempt - right.runAttempt);
+    let readable = true;
 
     for (const context of contexts) {
+        if (!isGithubActionsCheck(context)) continue;
+
         const workflow = context.workflow;
 
-        if (context.kind !== 'check-run' || context.integration !== 'github-actions') {
-            continue;
-        }
-
-        if (
-            !Number.isInteger(workflow?.id) ||
-            !Number.isInteger(workflow.runId) ||
-            !Number.isInteger(workflow.runNumber) ||
-            !Number.isInteger(workflow.runAttempt)
-        ) {
+        if (![workflow?.id, workflow?.runId, workflow?.runNumber, workflow?.runAttempt].every(Number.isInteger)) {
             readable = false;
             continue;
         }
@@ -557,13 +653,7 @@ function selectLatestWorkflowContexts(contexts) {
     const selected = contexts.filter(context => {
         const workflow = context.workflow;
 
-        if (context.kind !== 'check-run' || context.integration !== 'github-actions') {
-            return true;
-        }
-
-        if (!Number.isInteger(workflow?.id)) {
-            return true;
-        }
+        if (!isGithubActionsCheck(context) || !Number.isInteger(workflow?.id)) return true;
 
         const latest = latestByWorkflow.get(workflow.id);
 
@@ -584,8 +674,7 @@ function normalizeMergeReadinessSnapshot(pullRequest, viewer) {
     }
 
     const reviewConnection = pullRequest.reviewRequests;
-    const reviewers        = (reviewConnection?.nodes || []).map(normalizeRequestedReviewer)
-        .sort((a, b) => stableStringify(a).localeCompare(stableStringify(b)));
+    const reviewers        = (reviewConnection?.nodes || []).map(normalizeRequestedReviewer).sort(compareStable);
     // Only APPROVED reviews are carried, and the narrowing is deliberate rather than incidental.
     // This collection exists to answer "which commit earned the approval", and it also enters the
     // double-read drift comparison — so keeping COMMENTED/PENDING reviews would fail observations
@@ -610,8 +699,7 @@ function normalizeMergeReadinessSnapshot(pullRequest, viewer) {
     const contextConnection = rollup?.contexts;
     const rawContexts       = Array.isArray(contextConnection?.nodes) ? contextConnection.nodes : [];
     const selection         = selectLatestWorkflowContexts(rawContexts.map(classifyEmittedContext));
-    const emittedContexts   = selection.contexts
-        .sort((a, b) => stableStringify(a).localeCompare(stableStringify(b)));
+    const emittedContexts   = selection.contexts.sort(compareStable);
 
     return {
         number          : pullRequest.number,
@@ -670,8 +758,7 @@ function normalizeMergeReadinessSnapshot(pullRequest, viewer) {
         },
         approvals       : {
             available      : Boolean(reviewsConnection && Array.isArray(reviewsConnection.nodes) &&
-                reviewsConnection.nodes.every(node => node &&
-                    ['PENDING', 'COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(node.state))),
+                reviewsConnection.nodes.every(node => node && KNOWN_REVIEW_STATES.includes(node.state))),
             hasPreviousPage: Boolean(reviewsConnection?.pageInfo?.hasPreviousPage),
             nodes          : approvals
         },
@@ -723,7 +810,7 @@ function parseRequiredContexts(rules) {
     return [...new Map(contexts.map(item => [
         `${item.context}\u0000${item.integrationId ?? ''}`,
         item
-    ])).values()].sort((a, b) => stableStringify(a).localeCompare(stableStringify(b)));
+    ])).values()].sort(compareStable);
 }
 
 /**
@@ -744,10 +831,7 @@ async function readCompleteBranchRules(rest, rulesPath) {
     const rules = [];
 
     for (let page = 1; page <= MERGE_READINESS_RULES_MAX_PAGES; page++) {
-        const pageRules = await rest(
-            'GET',
-            `${rulesPath}?per_page=${MERGE_READINESS_RULES_PAGE_SIZE}&page=${page}`
-        );
+        const pageRules = await rest('GET', `${rulesPath}?per_page=${MERGE_READINESS_RULES_PAGE_SIZE}&page=${page}`);
 
         if (!Array.isArray(pageRules)) {
             throw createCodedError('REQUIRED_SET_UNREADABLE', 'Branch-rules response is not an array.');
@@ -767,26 +851,20 @@ async function readCompleteBranchRules(rest, rulesPath) {
 }
 
 function compareRequiredAndEmittedContexts(requiredContexts, emittedContexts) {
+    const matchesRequired = (emitted, required) =>
+        emitted.name === required.context &&
+        (required.integrationId === null || emitted.integrationId === required.integrationId);
+
     const requiredStates = requiredContexts.map(required => {
-        const matches = emittedContexts.filter(emitted =>
-            emitted.name === required.context &&
-            (required.integrationId === null || emitted.integrationId === required.integrationId)
-        );
-
-        if (!matches.length) {
-            return {...required, state: 'absent-required', emissions: []};
-        }
-
-        const priority = ['failing', 'pending', 'skipped', 'not-applicable', 'success'];
-        const state    = priority.find(candidate => matches.some(item => item.state === candidate));
+        const matches = emittedContexts.filter(emitted => matchesRequired(emitted, required));
+        const state   = matches.length
+            ? REQUIRED_STATE_PRIORITY.find(candidate => matches.some(item => item.state === candidate))
+            : 'absent-required';
 
         return {...required, state, emissions: matches};
     });
     const emittedOnly = emittedContexts.filter(emitted =>
-        !requiredContexts.some(required =>
-            emitted.name === required.context &&
-            (required.integrationId === null || emitted.integrationId === required.integrationId)
-        )
+        !requiredContexts.some(required => matchesRequired(emitted, required))
     );
 
     return {requiredStates, emittedOnly};
@@ -814,17 +892,7 @@ function normalizeBoundPrincipals(identityAssertion) {
     };
 }
 
-function createMergeReadinessFailure({
-    owner,
-    repo,
-    prNumber,
-    observedAt,
-    principals,
-    code,
-    message,
-    audit = [],
-    source = {}
-}) {
+function createMergeReadinessFailure({owner, repo, prNumber, observedAt, principals, code, message, audit = [], source = {}}) {
     return deepFreeze({
         schemaVersion: MERGE_READINESS_SCHEMA_VERSION,
         projection   : MERGE_READINESS_PROJECTION,
@@ -858,8 +926,12 @@ async function readCompetingPullRequests({owner, repo, prNumber, closeTargets, q
     }
 
     const
-        byNumber = new Map(),
-        audit    = [];
+        byNumber  = new Map(),
+        audit     = [],
+        pushAudit = (issue, outcome, extra) => {
+            if (outcome === 'failed') failed = true;
+            audit.push({source: 'github-graphql:competing-pull-requests', issue, outcome, ...extra});
+        };
     let failed = false;
 
     for (const issueNumber of closeTargets) {
@@ -869,13 +941,7 @@ async function readCompetingPullRequests({owner, repo, prNumber, closeTargets, q
                 connection = data?.repository?.issue?.closedByPullRequestsReferences;
 
             if (!connection || !Array.isArray(connection.nodes) || connection.pageInfo?.hasNextPage !== false) {
-                failed = true;
-                audit.push({
-                    source : 'github-graphql:competing-pull-requests',
-                    issue  : issueNumber,
-                    outcome: 'failed',
-                    reason : connection?.pageInfo?.hasNextPage === true ? 'truncated' : 'unreadable'
-                });
+                pushAudit(issueNumber, 'failed', {reason: connection?.pageInfo?.hasNextPage === true ? 'truncated' : 'unreadable'});
                 continue;
             }
 
@@ -907,28 +973,12 @@ async function readCompetingPullRequests({owner, repo, prNumber, closeTargets, q
             }
 
             if (malformed) {
-                failed = true;
-                audit.push({
-                    source : 'github-graphql:competing-pull-requests',
-                    issue  : issueNumber,
-                    outcome: 'failed',
-                    reason : 'malformed'
-                });
+                pushAudit(issueNumber, 'failed', {reason: 'malformed'});
             } else {
-                audit.push({
-                    source : 'github-graphql:competing-pull-requests',
-                    issue  : issueNumber,
-                    outcome: 'read'
-                });
+                pushAudit(issueNumber, 'read');
             }
         } catch (error) {
-            failed = true;
-            audit.push({
-                source : 'github-graphql:competing-pull-requests',
-                issue  : issueNumber,
-                outcome: 'failed',
-                message: error.message
-            });
+            pushAudit(issueNumber, 'failed', {message: error.message});
         }
     }
 
@@ -1015,15 +1065,7 @@ async function buildMergeReadinessProjection({
     const observedAt    = (observedValue instanceof Date ? observedValue : new Date(observedValue)).toISOString();
     const principals    = normalizeBoundPrincipals(identityAssertion);
     const audit         = [];
-    const fail          = options => createMergeReadinessFailure({
-        owner,
-        repo,
-        prNumber,
-        observedAt,
-        principals,
-        audit,
-        ...options
-    });
+    const fail          = options => createMergeReadinessFailure({owner, repo, prNumber, observedAt, principals, audit, ...options});
 
     if (requireIdentity && (!identityAssertion?.ok || !principals.agentIdentity || !principals.githubLogin)) {
         return fail({
@@ -1041,100 +1083,77 @@ async function buildMergeReadinessProjection({
         return fail({code: error.code || 'GITHUB_SOURCE_UNBOUND', message: error.message});
     }
 
-    const variables = {owner, repo, prNumber};
-    let firstSnapshot;
-
-    try {
-        const data = await query(GET_MERGE_READINESS, variables);
-        firstSnapshot = normalizeMergeReadinessSnapshot(data?.repository?.pullRequest, data?.viewer);
-        if (!requireIdentity) principals.githubLogin = firstSnapshot.viewer.login;
-        if (!reviewViewerMatches(firstSnapshot.viewer, principals)) {
-            return fail({code: 'GITHUB_VIEWER_MISMATCH', message: 'The captured forge viewer does not match the bound tool identity.'});
+    const variables      = {owner, repo, prNumber};
+    const snapshotSource = s => ({base: s.baseRefName, head: s.headRefOid});
+    const readStep       = async (sourceName, call, reader, {code, useErrorCode = false, fallbackSource}) => {
+        try {
+            const value = await reader();
+            if (value?.__fail) return {failure: value.__fail};
+            audit.push({source: sourceName, call, outcome: 'read'});
+            return {value};
+        } catch (error) {
+            return {
+                failure: fail({
+                    code   : useErrorCode ? (error.code || code) : code,
+                    message: error.message,
+                    audit  : [...audit, {source: sourceName, call, outcome: 'failed'}],
+                    ...(fallbackSource ? {source: fallbackSource} : {})
+                })
+            };
         }
-        audit.push({source: 'github-graphql:pull-request-readiness', call: 1, outcome: 'read'});
-    } catch (error) {
-        return fail({
-            code   : error.code || 'PR_SOURCE_UNREADABLE',
-            message: error.message,
-            audit  : [...audit, {source: 'github-graphql:pull-request-readiness', call: 1, outcome: 'failed'}]
-        });
-    }
-
-    const rulesPath = `/repos/${owner}/${repo}/rules/branches/${encodeURIComponent(firstSnapshot.baseRefName)}`;
-    let firstRequiredContexts;
-
-    try {
-        firstRequiredContexts = parseRequiredContexts(await readCompleteBranchRules(rest, rulesPath));
-        audit.push({source: `github-rest:${rulesPath}`, call: 1, outcome: 'read'});
-    } catch (error) {
-        return fail({
-            code   : 'REQUIRED_SET_UNREADABLE',
-            message: error.message,
-            audit  : [...audit, {source: `github-rest:${rulesPath}`, call: 1, outcome: 'failed'}],
-            source : {base: firstSnapshot.baseRefName, head: firstSnapshot.headRefOid}
-        });
-    }
-
-    let finalSnapshot;
-
-    try {
+    };
+    const readSnapshot = (call, fallbackSource) => readStep('github-graphql:pull-request-readiness', call, async () => {
         const data = await query(GET_MERGE_READINESS, variables);
-        finalSnapshot = normalizeMergeReadinessSnapshot(data?.repository?.pullRequest, data?.viewer);
-        audit.push({source: 'github-graphql:pull-request-readiness', call: 2, outcome: 'read'});
-    } catch (error) {
-        return fail({
-            code   : error.code || 'PR_SOURCE_UNREADABLE',
-            message: error.message,
-            audit  : [...audit, {source: 'github-graphql:pull-request-readiness', call: 2, outcome: 'failed'}],
-            source : {base: firstSnapshot.baseRefName, head: firstSnapshot.headRefOid}
-        });
-    }
+        const snap = normalizeMergeReadinessSnapshot(data?.repository?.pullRequest, data?.viewer);
 
-    let finalRequiredContexts;
+        if (call === 1) {
+            if (!requireIdentity) principals.githubLogin = snap.viewer.login;
+            if (!reviewViewerMatches(snap.viewer, principals)) {
+                return {__fail: fail({code: 'GITHUB_VIEWER_MISMATCH', message: 'The captured forge viewer does not match the bound tool identity.'})};
+            }
+        }
 
-    try {
-        finalRequiredContexts = parseRequiredContexts(await readCompleteBranchRules(rest, rulesPath));
-        audit.push({source: `github-rest:${rulesPath}`, call: 2, outcome: 'read'});
-    } catch (error) {
-        return fail({
-            code   : 'REQUIRED_SET_UNREADABLE',
-            message: error.message,
-            audit  : [...audit, {source: `github-rest:${rulesPath}`, call: 2, outcome: 'failed'}],
-            source : {base: finalSnapshot.baseRefName, head: finalSnapshot.headRefOid}
-        });
-    }
+        return snap;
+    }, {code: 'PR_SOURCE_UNREADABLE', useErrorCode: true, fallbackSource});
+
+    const firstRead = await readSnapshot(1);
+    if (firstRead.failure) return firstRead.failure;
+    const firstSnapshot = firstRead.value;
+
+    const rulesPath    = `/repos/${owner}/${repo}/rules/branches/${encodeURIComponent(firstSnapshot.baseRefName)}`;
+    const readRequired = (call, snap) => readStep(
+        `github-rest:${rulesPath}`,
+        call,
+        async () => parseRequiredContexts(await readCompleteBranchRules(rest, rulesPath)),
+        {code: 'REQUIRED_SET_UNREADABLE', fallbackSource: snapshotSource(snap)}
+    );
+
+    const firstRules = await readRequired(1, firstSnapshot);
+    if (firstRules.failure) return firstRules.failure;
+
+    const finalRead = await readSnapshot(2, snapshotSource(firstSnapshot));
+    if (finalRead.failure) return finalRead.failure;
+    const finalSnapshot = finalRead.value;
+
+    const finalRules = await readRequired(2, finalSnapshot);
+    if (finalRules.failure) return finalRules.failure;
 
     if (
         stableStringify(firstSnapshot) !== stableStringify(finalSnapshot) ||
-        stableStringify(firstRequiredContexts) !== stableStringify(finalRequiredContexts)
+        stableStringify(firstRules.value) !== stableStringify(finalRules.value)
     ) {
+        const summarize = s => ({...snapshotSource(s), state: s.state});
+
         return fail({
             code   : 'SOURCE_CHANGED_DURING_READ',
             message: 'Pull-request readiness state or its effective required-context set changed during the observation.',
-            source : {
-                initial: {
-                    base : firstSnapshot.baseRefName,
-                    head : firstSnapshot.headRefOid,
-                    state: firstSnapshot.state
-                },
-                final: {
-                    base : finalSnapshot.baseRefName,
-                    head : finalSnapshot.headRefOid,
-                    state: finalSnapshot.state
-                }
-            }
+            source : {initial: summarize(firstSnapshot), final: summarize(finalSnapshot)}
         });
     }
 
-    const snapshot         = finalSnapshot;
-    const requiredContexts = finalRequiredContexts;
-    const competing        = await readCompetingPullRequests({
-        owner,
-        repo,
-        prNumber,
-        closeTargets: snapshot.closeTargets,
-        query
-    });
+    const snapshot          = finalSnapshot;
+    const requiredContexts  = finalRules.value;
+    const competing         = await readCompetingPullRequests({owner, repo, prNumber, closeTargets: snapshot.closeTargets, query});
     const comparison        = compareRequiredAndEmittedContexts(requiredContexts, snapshot.checks.nodes);
     const reviewSourceReady = snapshot.reviewRequests.available &&
         !snapshot.reviewRequests.hasNextPage &&
@@ -1147,21 +1166,13 @@ async function buildMergeReadinessProjection({
         snapshot.checks.selectionReadable &&
         snapshot.checks.nodes.every(item => item.kind !== 'unknown') &&
         snapshot.checks.commitOid === snapshot.headRefOid;
-    const checksGreen = checkSourceReady &&
-        comparison.requiredStates.every(item => item.state === 'success');
-    const selectedChecksGreen = checkSourceReady &&
-        snapshot.checks.nodes.every(item => item.state === 'success');
-    const checksVerdict = checkSourceReady
-        ? selectedChecksGreen ? 'green' : 'not-green'
-        : 'unknown';
+    const checksGreen         = checkSourceReady && comparison.requiredStates.every(item => item.state === 'success');
+    const selectedChecksGreen = checkSourceReady && snapshot.checks.nodes.every(item => item.state === 'success');
+    const checksVerdict       = checkSourceReady ? (selectedChecksGreen ? 'green' : 'not-green') : 'unknown';
     const nonRequiredFailures = checkSourceReady
-        ? comparison.emittedOnly
-            .filter(item => item.state === 'failing')
-            .map(getEmittedContextLabel)
+        ? comparison.emittedOnly.filter(item => item.state === 'failing').map(getEmittedContextLabel)
         : undefined;
-    const reviewRequests = reviewSourceReady
-        ? snapshot.reviewRequests.nodes.map(item => item.login)
-        : undefined;
+    const reviewRequests = reviewSourceReady ? snapshot.reviewRequests.nodes.map(item => item.login) : undefined;
     const sourceBlockers = [];
 
     if (!reviewSourceReady) {
@@ -1190,17 +1201,13 @@ async function buildMergeReadinessProjection({
     // "fresh". That inverts the fail-closed rule every other field here follows, and it has to:
     // the other fields certify readiness, so an un-queried one must block; this one certifies
     // nothing, and a caller that never asks for it is not making a weaker claim.
-    const approvedAtOid = snapshot.approvals.available
-        ? snapshot.approvals.nodes.at(-1)?.oid
-        : undefined;
+    const approvedAtOid = snapshot.approvals.available ? snapshot.approvals.nodes.at(-1)?.oid : undefined;
     // One operator-owned tenant-roster observation supplies every actor and historical interval in this decision.
-    const familySource   = await readOptionalFamilySource(readFamilySource, snapshot.viewer);
-    const familyResolver = createTenantFamilyResolver({source: familySource,
-        providerBaseUrl: source.providerBaseUrl, observedAt});
-    const crossFamilyVerdict = await resolveMergeReadinessCrossFamilyVerdict({
-        familyResolver, snapshot, owner, repo, rest
+    const familyResolver = await createOperationFamilyResolver({
+        readFamilySource, viewer: snapshot.viewer, providerBaseUrl: source.providerBaseUrl, observedAt
     });
-    const familyUnavailable = crossFamilyVerdict?.sourceState !== 'available' || crossFamilyVerdict?.qualified === false;
+    const crossFamilyVerdict = await resolveMergeReadinessCrossFamilyVerdict({familyResolver, snapshot, owner, repo, rest});
+    const familyUnavailable  = crossFamilyVerdict?.sourceState !== 'available' || crossFamilyVerdict?.qualified === false;
     if (familyUnavailable) {
         sourceBlockers.push({code: crossFamilyVerdict?.code || 'family-evidence-unavailable',
             message: 'Family evidence could not be qualified; reconcile the named source or historical classification before certifying readiness.'});
@@ -1210,11 +1217,7 @@ async function buildMergeReadinessProjection({
     // "the comments were not fetched" and "nobody is holding" are different facts, and only the
     // first should read as unresolved.
     const holdVerdict = snapshot.holdComments.available
-        ? resolveMergeHold({
-            comments : snapshot.holdComments.nodes,
-            reviews  : snapshot.reviewSubmissions,
-            truncated: snapshot.holdComments.truncated
-        })
+        ? resolveMergeHold({comments: snapshot.holdComments.nodes, reviews: snapshot.reviewSubmissions, truncated: snapshot.holdComments.truncated})
         : undefined;
 
     const predicate = validateMergeReady({
@@ -1232,21 +1235,14 @@ async function buildMergeReadinessProjection({
     });
     const sourceMergeReady    = predicate.strictMergeReady && sourceBlockers.length === 0;
     const certifiedMergeReady = sourceMergeReady && identityBindingComplete;
-    const certification       = !requireIdentity
-        ? {outcome: 'read-only-observation', code: null, missingPrincipals: [], affects: ['b-prime-certification']}
-        : identityBindingComplete
-        ? {
-            outcome          : sourceMergeReady ? 'issued' : 'withheld-artifact-not-ready',
-            code             : null,
-            missingPrincipals: [],
-            affects          : ['b-prime-certification']
-        }
-        : {
-            outcome          : 'unbound-certification-withheld',
-            code             : 'IDENTITY_BINDING_MISSING',
-            missingPrincipals: ['memoryCoreIdentity'],
-            affects          : ['b-prime-certification']
-        };
+    const certification       = {
+        affects: ['b-prime-certification'],
+        ...(!requireIdentity
+            ? {outcome: 'read-only-observation', code: null, missingPrincipals: []}
+            : identityBindingComplete
+                ? {outcome: sourceMergeReady ? 'issued' : 'withheld-artifact-not-ready', code: null, missingPrincipals: []}
+                : {outcome: 'unbound-certification-withheld', code: 'IDENTITY_BINDING_MISSING', missingPrincipals: ['memoryCoreIdentity']})
+    };
     // GitHub gives a formal review's commit, but not the commit whose CHECKS the reviewer observed.
     // Reporting the first beside an explicit "not observable" for the second prevents a re-anchored
     // verdict from posing as re-verified evidence.
@@ -1391,6 +1387,7 @@ function reviewDatabaseId(review) {
  */
 const SUBMISSION_STATE_OF_REVIEW = Object.freeze({CHANGES_REQUESTED: 'REQUEST_CHANGES', COMMENTED: 'COMMENT'});
 const REVIEW_STATE_OF_SUBMISSION = Object.freeze({APPROVED: 'APPROVED', REQUEST_CHANGES: 'CHANGES_REQUESTED', COMMENT: 'COMMENTED'});
+const SUBMISSION_EVENT_OF_STATE  = Object.freeze({APPROVED: 'APPROVE', REQUEST_CHANGES: 'REQUEST_CHANGES', COMMENT: 'COMMENT'});
 
 /**
  * @summary Validates an ordinary Round 2 against the round it claims to disposition.
@@ -1546,18 +1543,14 @@ function getRound2DispositionRelationFailure({body, reviews, state}) {
  * @returns {Object}
  */
 function round2RelationFailure(lines) {
-    return {
-        error  : 'PR Review Template Validation Failed',
-        message: [
-            'Round 2 is a disposition over the prior round, and this body does not match it.',
-            '',
-            `**Required action**: read \`${REVIEW_TEMPLATES['round-2']}\`,`,
-            'then quote each prior Required Action verbatim, in order, with its disposition.',
-            '',
-            ...lines
-        ].join('\n'),
-        code: 'PR_REVIEW_TEMPLATE_VALIDATION_FAILED'
-    }
+    return templateFailure([
+        'Round 2 is a disposition over the prior round, and this body does not match it.',
+        '',
+        `**Required action**: read \`${REVIEW_TEMPLATES['round-2']}\`,`,
+        'then quote each prior Required Action verbatim, in order, with its disposition.',
+        '',
+        ...lines
+    ]);
 }
 
 /**
@@ -1591,15 +1584,11 @@ function getRound2StateCoherenceFailure(body) {
  * @returns {Object}
  */
 function round2StateCoherenceFailure(lines) {
-    return {
-        error  : 'PR Review Template Validation Failed',
-        message: [
-            'This Round 2 contradicts itself: its declared Status and its disposition table disagree.',
-            '',
-            ...lines
-        ].join('\n'),
-        code: 'PR_REVIEW_TEMPLATE_VALIDATION_FAILED'
-    }
+    return templateFailure([
+        'This Round 2 contradicts itself: its declared Status and its disposition table disagree.',
+        '',
+        ...lines
+    ]);
 }
 
 /**
@@ -1614,11 +1603,7 @@ function round2StateCoherenceFailure(lines) {
 function getRound2UnroutedDefectFailure(body, state='APPROVED') {
     const unrouted = state === 'APPROVED' && ROUND_2_H1.test(body) && round2DeclaredStatus(body) === 'approved' && unroutedDefect(body);
 
-    return unrouted ? {
-        error  : 'PR Review Template Validation Failed',
-        message: `This approving Round 2 is refused: ${unrouted}.\n\n${REMEDIES.NAMED_DEFECT_UNROUTED}`,
-        code   : 'PR_REVIEW_TEMPLATE_VALIDATION_FAILED'
-    } : null
+    return unrouted ? templateFailure(`This approving Round 2 is refused: ${unrouted}.\n\n${REMEDIES.NAMED_DEFECT_UNROUTED}`) : null;
 }
 
 /**
@@ -1681,6 +1666,16 @@ function normalizeQuoteForComparison(text) {
 }
 
 /**
+ * @summary Selects candidate Round-2 Markdown table lines containing a known disposition verb.
+ * @param {String} body Review body markdown.
+ * @returns {String[]}
+ */
+function getRound2TableLines(body) {
+    return String(body || '').split('\n')
+        .filter(line => line.trim().startsWith('|') && ROUND_2_VERBS.some(verb => line.includes(verb)));
+}
+
+/**
  * @summary Returns disposition cells that CARRY a verdict verb but are not one, so cannot be read.
  *
  * The extractor matches a cell that IS a verb. `**ADDRESSED** — and answered better than the action
@@ -1692,8 +1687,7 @@ function normalizeQuoteForComparison(text) {
  * @returns {String[]} The offending cell texts, in document order.
  */
 function extractUnreadableDispositionCells(body) {
-    return String(body || '').split('\n')
-        .filter(line => line.trim().startsWith('|') && ROUND_2_VERBS.some(verb => line.includes(verb)))
+    return getRound2TableLines(body)
         .map(line => {
             const cells = line.split('|').slice(1, -1).map(cell => cell.trim());
 
@@ -1716,18 +1710,14 @@ function extractUnreadableDispositionCells(body) {
  * @returns {Object}
  */
 function round2CellParseFailure(cells) {
-    return {
-        error  : 'PR Review Template Validation Failed',
-        message: [
-            'A disposition cell could not be read, so this round cannot be matched against the prior one.',
-            '',
-            ...cells.map(cell => `- \`${cell}\` carries a verdict but is not one.`),
-            '',
-            'The Disposition cell must be exactly `ADDRESSED`, `DEFENDED` or `STILL_OPEN` — no bold, no',
-            'trailing prose. Anything you want to say about the disposition goes in the Evidence column.'
-        ].join('\n'),
-        code: 'PR_REVIEW_TEMPLATE_VALIDATION_FAILED'
-    }
+    return templateFailure([
+        'A disposition cell could not be read, so this round cannot be matched against the prior one.',
+        '',
+        ...cells.map(cell => `- \`${cell}\` carries a verdict but is not one.`),
+        '',
+        'The Disposition cell must be exactly `ADDRESSED`, `DEFENDED` or `STILL_OPEN` — no bold, no',
+        'trailing prose. Anything you want to say about the disposition goes in the Evidence column.'
+    ]);
 }
 
 /**
@@ -1775,8 +1765,7 @@ const ROUND_2_ROW_LABEL_PATTERN = /^(?:§|#)?[ \t]*(?:RA[ _-]?)?\d+[a-z]?\.?$/i;
  * @private
  */
 function extractDispositionRows(body) {
-    return String(body || '').split('\n')
-        .filter(line => line.trim().startsWith('|') && ROUND_2_VERBS.some(verb => line.includes(verb)))
+    return getRound2TableLines(body)
         .map(line => {
             const cells = splitTableRow(line),
                   index = cells.findIndex(cell => ROUND_2_VERBS.includes(cell));
@@ -1793,8 +1782,6 @@ function extractDispositionRows(body) {
         })
         .filter(Boolean)
 }
-
-const MARKDOWN_HEADING_PATTERN = /^[ \t]{0,3}#{1,6}[ \t]/;
 
 /**
  * @summary Matches an owning-issue citation on a follow-up action line.
@@ -1814,15 +1801,6 @@ const ACTION_PACKET_OWNER_PATTERN = /(?:^|[\s([<])#(\d+)\b|\/issues\/(\d+)\b/;
  * @type {RegExp}
  */
 const ACTION_PACKET_NON_OWNER_PATTERN = /\b(?:line|lines|col|column|row|page|step|item|note|comment|pr|commit|run|job|attempt|para|paragraph)[ \t]*#\d+/i;
-
-/**
- * @summary Returns whether a review body carries a concrete Neo Memory Core origin-session UUID.
- * @param {String} body The candidate PR review body.
- * @returns {Boolean} Whether the origin-session field is present and UUID-shaped.
- */
-function hasValidPrReviewOriginSession(body) {
-    return ORIGIN_SESSION.test(body);
-}
 
 /**
  * @summary Returns missing documented Micro-Delta anchors.
@@ -1919,22 +1897,18 @@ function getRound2PrReviewTemplateValidationFailure(body) {
 
     if (defects.length === 0) return null;
 
-    return {
-        error  : 'PR Review Template Validation Failed',
-        message: [
-            'Review body selects the Round-2 disposition format but does not satisfy it.',
-            '',
-            `**Required action**: read \`${REVIEW_TEMPLATES['round-2']}\` before retrying.`,
-            '',
-            'Round 2 is a disposition over the Round-1 required actions, quoted verbatim — an anchor block,',
-            'the disposition table, and a verdict. If this round needs a premise snapshot or an audit rerun,',
-            'it is not an ordinary Round 2: it is a validated Drop+Supersede or a guarded repair-minted',
-            're-entry, and both use the follow-up template.',
-            '',
-            ...defects.map(defect => `- This body ${defect}.`)
-        ].join('\n'),
-        code: 'PR_REVIEW_TEMPLATE_VALIDATION_FAILED'
-    }
+    return templateFailure([
+        'Review body selects the Round-2 disposition format but does not satisfy it.',
+        '',
+        `**Required action**: read \`${REVIEW_TEMPLATES['round-2']}\` before retrying.`,
+        '',
+        'Round 2 is a disposition over the Round-1 required actions, quoted verbatim — an anchor block,',
+        'the disposition table, and a verdict. If this round needs a premise snapshot or an audit rerun,',
+        'it is not an ordinary Round 2: it is a validated Drop+Supersede or a guarded repair-minted',
+        're-entry, and both use the follow-up template.',
+        '',
+        ...defects.map(defect => `- This body ${defect}.`)
+    ]);
 }
 
 /**
@@ -1950,14 +1924,13 @@ function getMicroDeltaPrReviewTemplateValidationFailure(body) {
         return null;
     }
 
-    const skillPath      = '.agents/skills/pr-review/SKILL.md';
     const circuitPath    = '.agents/skills/pr-review/audits/review-cost-circuit-breaker.md';
     const microDeltaPath = REVIEW_TEMPLATES['micro-delta'];
 
-    const message = [
+    return templateFailure([
         `Review body attempts the Micro-Delta Review format but does not match the documented circuit-breaker structure.`,
         ``,
-        `**Required action**: read \`${skillPath}\`, \`${circuitPath}\`, and \`${microDeltaPath}\` BEFORE retrying.`,
+        `**Required action**: read \`${PR_REVIEW_SKILL_PATH}\`, \`${circuitPath}\`, and \`${microDeltaPath}\` BEFORE retrying.`,
         ``,
         `Micro-Delta reviews are only valid after semantic review is complete, with only`,
         `mechanical-hygiene or metadata-drift remaining. If a semantic or contract delta exists, use the`,
@@ -1967,17 +1940,12 @@ function getMicroDeltaPrReviewTemplateValidationFailure(body) {
             ? `Origin-session note: provide the reviewer's Neo Memory Core session UUID, not a harness, task, or transcript identifier.\n`
             : ``,
         `Diagnostic hint: at least one required Micro-Delta state-vector or verdict anchor from \`${microDeltaPath}\` is missing or invalid.`
-    ].join('\n');
-
-    return {
-        error              : 'PR Review Template Validation Failed',
-        message,
-        code               : 'PR_REVIEW_TEMPLATE_VALIDATION_FAILED',
+    ], {
         missing_micro_delta: missingMicroDelta,
-        skill              : skillPath,
+        skill              : PR_REVIEW_SKILL_PATH,
         circuitBreaker     : circuitPath,
         template           : microDeltaPath
-    };
+    });
 }
 
 /**
@@ -1997,7 +1965,7 @@ function getCanonicalPrReviewTemplateValidationFailure(body, {includeTemplateDia
     const missingPremiseSnapshot  = PREMISE_ANCHORS
         .filter(anchor => !body.includes(anchor.token))
         .map(anchor => anchor.label);
-    const missingOriginSession = hasValidPrReviewOriginSession(body)
+    const missingOriginSession = ORIGIN_SESSION.test(body)
         ? []
         : ['Origin Session ID: Neo Memory Core UUID'];
     const policyMisses = shape === 'canonical'
@@ -2024,12 +1992,10 @@ function getCanonicalPrReviewTemplateValidationFailure(body, {includeTemplateDia
     const diagnosticAnchor = missingVisible[0] ?? missingPremiseSnapshot[0] ?? missingOriginSession[0] ??
         (missingTemplateSkeleton.length === 0 && missingInvisible.length === 0 ? policyMisses[0] ?? null : null);
 
-    const skillPath = '.agents/skills/pr-review/SKILL.md';
-
-    const message = [
+    return templateFailure([
         `Review body does not match the pr-review template structure.`,
         ``,
-        `**Required action**: read \`${skillPath}\` BEFORE retrying. The skill points at:`,
+        `**Required action**: read \`${PR_REVIEW_SKILL_PATH}\` BEFORE retrying. The skill points at:`,
         `  - Cycle 1 (full template): \`${REVIEW_TEMPLATES.canonical}\``,
         `  - Cycle N (follow-up template): \`${REVIEW_TEMPLATES['follow-up']}\``,
         ``,
@@ -2045,27 +2011,17 @@ function getCanonicalPrReviewTemplateValidationFailure(body, {includeTemplateDia
         diagnosticAnchor
             ? `\nDiagnostic hint: at least one recognized anchor like \`${diagnosticAnchor}\` is missing.`
             : `\nDiagnostic hint: visible metric tags appear present but the structural template anchors do not.`
-    ].join('\n');
-
-    const failure = {
-        error: 'PR Review Template Validation Failed',
-        message,
-        code : 'PR_REVIEW_TEMPLATE_VALIDATION_FAILED',
+    ], {
         // `missing_visible` lists the named-in-message visible misses. Invisible misses
         // are intentionally NOT enumerated in the response body — even programmatic
         // callers should be nudged toward the skill rather than the anchor list.
         missing_visible         : missingVisible,
         missing_origin_session  : missingOriginSession,
         missing_premise_snapshot: missingPremiseSnapshot,
-        skill                   : skillPath,
-        template                : REVIEW_TEMPLATES.canonical
-    };
-
-    if (includeTemplateDiagnostics) {
-        failure.missing_template_skeleton = missingTemplateSkeleton;
-    }
-
-    return failure;
+        skill                   : PR_REVIEW_SKILL_PATH,
+        template                : REVIEW_TEMPLATES.canonical,
+        ...(includeTemplateDiagnostics ? {missing_template_skeleton: missingTemplateSkeleton} : {})
+    });
 }
 
 /**
@@ -2104,9 +2060,7 @@ function getMicroReviewTemplateValidationFailure(body) {
         return null;
     }
 
-    const skillPath = '.agents/skills/pr-review/SKILL.md';
-
-    const message = [
+    return templateFailure([
         `Review body attempts the Micro-Review format but does not match its minimal shape.`,
         ``,
         `The Micro-Review (Cycle-1, blast-scaled per pr-review-guide §6.4) is for a MECHANICAL PR with`,
@@ -2116,15 +2070,10 @@ function getMicroReviewTemplateValidationFailure(body) {
         `**Glance:** (the premise + correctness check), and the canonical \`- **Origin Session ID:** <uuid>\``,
         `line. A concept-bearing PR — touches an ADR / new abstraction / consumed contract / security /`,
         `migration — uses the full template instead, regardless of size. Template: ${REVIEW_TEMPLATES.micro}`
-    ].join('\n');
-
-    return {
-        error               : 'PR Review Template Validation Failed',
-        message,
-        code                : 'PR_REVIEW_TEMPLATE_VALIDATION_FAILED',
+    ], {
         missing_micro_review: missing,
-        skill               : skillPath
-    };
+        skill               : PR_REVIEW_SKILL_PATH
+    });
 }
 
 /**
@@ -2200,14 +2149,16 @@ function getDropSupersedeValidationFailure(body) {
 
     if (!classification.intent || classification.valid) return null;
 
-    return {
-        error                 : 'Drop+Supersede Contract Validation Failed',
-        message               : 'A Drop+Supersede verdict must carry the disposition, source-coordinate falsifiers, salvage map, successor landing pad, and successor map citation defined by pr-review §9.',
-        code                  : 'DROP_SUPERSEDE_CONTRACT_VALIDATION_FAILED',
-        missing_drop_supersede: classification.missing,
-        skill                 : '.agents/skills/pr-review/SKILL.md',
-        template              : REVIEW_TEMPLATES[isMicroDelta(body) ? 'micro-delta' : 'follow-up']
-    }
+    return failEnvelope(
+        'DROP_SUPERSEDE_CONTRACT_VALIDATION_FAILED',
+        'Drop+Supersede Contract Validation Failed',
+        'A Drop+Supersede verdict must carry the disposition, source-coordinate falsifiers, salvage map, successor landing pad, and successor map citation defined by pr-review §9.',
+        {
+            missing_drop_supersede: classification.missing,
+            skill                 : PR_REVIEW_SKILL_PATH,
+            template              : REVIEW_TEMPLATES[isMicroDelta(body) ? 'micro-delta' : 'follow-up']
+        }
+    );
 }
 
 /**
@@ -2234,12 +2185,6 @@ function getPrReviewTemplateValidationFailure(body, options) {
 
 function isPlainObject(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-function getReviewSubmittedMs(review) {
-    const time = Date.parse(review?.submittedAt || '');
-
-    return Number.isFinite(time) ? time : 0
 }
 
 function isAcknowledgedRequestChangesDisposition(value, headRefOid) {
@@ -2272,11 +2217,12 @@ function getOutstandingRequestChanges(pullRequest) {
 
     if (!Array.isArray(reviews) || !headRefOid) return null;
 
-    const latestByReviewer = new Map();
+    const latestByReviewer = new Map(),
+          submittedMs      = review => Date.parse(review?.submittedAt || '') || 0;
 
     [...reviews]
         .filter(review => review?.author?.login && review?.commit?.oid === headRefOid)
-        .sort((a, b) => getReviewSubmittedMs(a) - getReviewSubmittedMs(b))
+        .sort((a, b) => submittedMs(a) - submittedMs(b))
         .forEach(review => {
             if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) {
                 latestByReviewer.set(review.author.login, review)
@@ -2310,11 +2256,11 @@ function getPrReviewStateValidationFailure({acknowledgedRequestChanges, pr_numbe
           reviews    = pullRequest?.reviews?.nodes;
 
     if (!headRefOid || !Array.isArray(reviews)) {
-        return {
-            error  : 'PR Review State Validation Failed',
-            message: `Cannot validate live review state for PR #${pr_number}; GitHub did not return headRefOid + review nodes. Refusing to submit APPROVED review.`,
-            code   : 'PR_REVIEW_STATE_VALIDATION_FAILED'
-        }
+        return failEnvelope(
+            'PR_REVIEW_STATE_VALIDATION_FAILED',
+            'PR Review State Validation Failed',
+            `Cannot validate live review state for PR #${pr_number}; GitHub did not return headRefOid + review nodes. Refusing to submit APPROVED review.`
+        );
     }
 
     const outstanding = getOutstandingRequestChanges(pullRequest);
@@ -2337,20 +2283,18 @@ function getPrReviewStateValidationFailure({acknowledgedRequestChanges, pr_numbe
         .map(({reviewer, submittedAt, url}) => `@${reviewer}${submittedAt ? ` at ${submittedAt}` : ''}${url ? ` (${url})` : ''}`)
         .join(', ');
 
-    return {
-        error  : 'PR Review State Validation Failed',
-        message: [
+    return failEnvelope(
+        'PR_REVIEW_STATE_VALIDATION_FAILED',
+        'PR Review State Validation Failed',
+        [
             `Cannot create APPROVED review on PR #${pr_number} while current head ${headRefOid} has outstanding CHANGES_REQUESTED review(s): ${reviewerList}.`,
             `Before retrying, follow pr-review §9.1 Reviewer-Yield: either address the request-changes at the current head or provide superior empirical evidence.`,
             `Pass acknowledgedRequestChanges as an object mapping each RC reviewer login to '${ACKNOWLEDGED_RC_ADDRESSED_PREFIX}${headRefOid.slice(0, 12)}' or '${ACKNOWLEDGED_RC_EVIDENCE_PREFIX} <specific evidence>'.`,
             missing.length ? `Missing acknowledgment(s): ${missing.map(reviewer => `@${reviewer}`).join(', ')}.` : null,
             invalid.length ? `Invalid acknowledgment disposition(s): ${invalid.map(reviewer => `@${reviewer}`).join(', ')}.` : null
         ].filter(Boolean).join(' '),
-        code                     : 'PR_REVIEW_STATE_VALIDATION_FAILED',
-        headRefOid,
-        reviewDecision           : pullRequest.reviewDecision,
-        outstandingRequestChanges: outstanding
-    }
+        {headRefOid, reviewDecision: pullRequest.reviewDecision, outstandingRequestChanges: outstanding}
+    );
 }
 
 /**
@@ -2389,9 +2333,10 @@ function getCommentActionPacketFailure({body, subject}) {
 
     if (demanded.length === 0) return null;
 
-    return {
-        error  : 'PR Review Action Packet Validation Failed',
-        message: [
+    return failEnvelope(
+        'PR_REVIEW_ACTION_PACKET_REFUSED',
+        'PR Review Action Packet Validation Failed',
+        [
             `This COMMENT on ${subject} raises ${demanded.length} new required-action item(s).`,
             'A COMMENT carries a disposition over EXISTING actions; it does not open a new packet, in any budget state —',
             'otherwise the ordinary round stays avoidable by never choosing the REQUEST_CHANGES state.',
@@ -2399,9 +2344,8 @@ function getCommentActionPacketFailure({body, subject}) {
             'disposition (STILL_OPEN preserves the original review\'s authority), APPROVE when merge-safe, or one',
             'validated Drop+Supersede. A fresh finding after the round is spent is accepted risk, or a ticket you own.'
         ].join(' '),
-        code               : 'PR_REVIEW_ACTION_PACKET_REFUSED',
-        demandedActionItems: demanded.length
-    }
+        {demandedActionItems: demanded.length}
+    );
 }
 
 /**
@@ -2452,9 +2396,10 @@ function getApproveFollowUpOwnershipFailure({body, closeTargets = [], subject}) 
 
     if (unowned.length === 0) return null;
 
-    return {
-        error  : 'PR Review Follow-Up Ownership Validation Failed',
-        message: [
+    return failEnvelope(
+        'PR_REVIEW_FOLLOW_UP_OWNERSHIP_FAILED',
+        'PR Review Follow-Up Ownership Validation Failed',
+        [
             `This APPROVE on ${subject} carries ${unowned.length} required-action item(s) that name no INDEPENDENT owning issue.`,
             'Plain APPROVE is the default merge-safe terminal outcome. If the work is genuinely required it belongs to a',
             'ticket someone owns, and the item must cite that ticket as its own reference (`#N` or an issue URL) — a',
@@ -2462,9 +2407,8 @@ function getApproveFollowUpOwnershipFailure({body, closeTargets = [], subject}) 
             'to call finished. If it is not worth an independent ticket it is accepted risk, and does not belong in an',
             'approval\'s action list at all.'
         ].join(' '),
-        code                : 'PR_REVIEW_FOLLOW_UP_OWNERSHIP_FAILED',
-        unownedFollowUpItems: unowned.length
-    }
+        {unownedFollowUpItems: unowned.length}
+    );
 }
 
 /**
@@ -2516,9 +2460,10 @@ function getFollowUpOwnerResolutionFailure({numbers, states, subject}) {
 
     if (missing.length === 0 && closed.length === 0) return null;
 
-    return {
-        error  : 'PR Review Follow-Up Ownership Validation Failed',
-        message: [
+    return failEnvelope(
+        'PR_REVIEW_FOLLOW_UP_OWNERSHIP_FAILED',
+        'PR Review Follow-Up Ownership Validation Failed',
+        [
             `This APPROVE on ${subject} cites follow-up owners that do not accept work:`,
             missing.length ? `no such issue — ${missing.map(number => `#${number}`).join(', ')}.` : '',
             closed.length  ? `already closed — ${closed.map(number => `#${number}`).join(', ')}.` : '',
@@ -2526,9 +2471,8 @@ function getFollowUpOwnerResolutionFailure({numbers, states, subject}) {
             'recorded at the last moment anyone looks. File the follow-up, cite the open issue, or drop the item and',
             'accept the risk.'
         ].filter(Boolean).join(' '),
-        code                    : 'PR_REVIEW_FOLLOW_UP_OWNERSHIP_FAILED',
-        unresolvedFollowUpOwners: [...missing, ...closed]
-    }
+        {unresolvedFollowUpOwners: [...missing, ...closed]}
+    );
 }
 
 /**
@@ -2541,17 +2485,14 @@ function collectPrCloseTargets(body) {
 }
 
 function getReviewBudgetFailure(pr_number, message, audit = {}) {
-    return {
-        error: 'PR Review Budget Validation Failed',
-        message,
-        code : 'PR_REVIEW_BUDGET_VALIDATION_FAILED',
+    return failEnvelope('PR_REVIEW_BUDGET_VALIDATION_FAILED', 'PR Review Budget Validation Failed', message, {
         // `COMMENT` is qualified rather than listed bare. @neo-kimi-phoebe's reading was that the
         // overflow valve lived in this very message: it named the channel that skipped the budget, so
         // the refusal doubled as directions to the way around itself.
         permittedNextStates: ['APPROVED', 'COMMENT carrying the disposition over the existing actions', 'validated Drop+Supersede'],
         reviewBudget       : audit,
         pr_number
-    }
+    });
 }
 
 /**
@@ -2584,12 +2525,13 @@ function parseRepairMintedReceipt(reason, priorHeads = [], currentHead = '') {
 
     for (const match of reason.matchAll(pattern)) fields[match[1]] = match[2].trim();
 
-    const missing = ['old-head', 'new-head', 'prior-fact', 'repair-coordinate'].filter(key => !fields[key]);
+    const missing = ['old-head', 'new-head', 'prior-fact', 'repair-coordinate'].filter(key => !fields[key]),
+          fail    = failure => ({valid: false, missing, fields, failure});
 
-    if (missing.length) return {valid: false, missing, fields, failure: null};
+    if (missing.length) return fail(null);
 
     if (fields['old-head'] === fields['new-head']) {
-        return {valid: false, missing, fields, failure: 'old-head and new-head are identical, so the receipt describes no repair between them.'}
+        return fail('old-head and new-head are identical, so the receipt describes no repair between them.');
     }
 
     // The falsifiable clause. Everything above checks the sentence against itself; this checks it
@@ -2605,30 +2547,15 @@ function parseRepairMintedReceipt(reason, priorHeads = [], currentHead = '') {
     // simply stopped running — reversing the guard exactly where evidence is unavailable, which is
     // where a false receipt is most likely and least detectable.
     if (priorHeads.length === 0) {
-        return {
-            valid  : false,
-            missing,
-            fields,
-            failure: 'No prior review head is recorded for this family, so the receipt\'s old-head cannot be corroborated. Refusing rather than accepting an uncheckable causal claim.'
-        }
+        return fail('No prior review head is recorded for this family, so the receipt\'s old-head cannot be corroborated. Refusing rather than accepting an uncheckable causal claim.');
     }
 
     if (!priorHeads.includes(fields['old-head'])) {
-        return {
-            valid  : false,
-            missing,
-            fields,
-            failure: `old-head ${fields['old-head']} matches no head THIS family submitted a prior review against (${priorHeads.join(', ')}).`
-        }
+        return fail(`old-head ${fields['old-head']} matches no head THIS family submitted a prior review against (${priorHeads.join(', ')}).`);
     }
 
     if (currentHead && fields['new-head'] !== currentHead) {
-        return {
-            valid  : false,
-            missing,
-            fields,
-            failure: `new-head ${fields['new-head']} is not the head under review (${currentHead}); a repair-minted re-entry is bound to the repaired head.`
-        }
+        return fail(`new-head ${fields['new-head']} is not the head under review (${currentHead}); a repair-minted re-entry is bound to the repaired head.`);
     }
 
     return {valid: true, missing: [], fields, failure: null}
@@ -2649,22 +2576,29 @@ function normalizeReviewBudgetOverrideReason(value) {
 }
 
 /**
+ * @summary Appends a machine-greppable review-budget audit block to a review body.
+ * @param {String}            body    Validated review body.
+ * @param {String}            marker  Canonical budget marker line.
+ * @param {Array<[String,*]>} entries Key-value audit pairs formatted as `- key: value`.
+ * @returns {String}
+ */
+function appendReviewBudgetAuditBlock(body, marker, entries) {
+    return [body.trimEnd(), '', '---', marker, ...entries.map(([key, value]) => `- ${key}: ${value}`)].join('\n');
+}
+
+/**
  * @summary Appends the durable review-budget override audit record to the submitted review body.
  * @param {String} body Validated review body.
  * @param {Object} audit Review-budget audit payload.
  * @returns {String} Review body with a machine-greppable audit block.
  */
 function appendReviewBudgetOverrideAudit(body, audit) {
-    return [
-        body.trimEnd(),
-        '',
-        '---',
-        BUDGET_OVERRIDE,
-        `- reason: ${audit.overrideReason}`,
-        `- submitted-request-changes: ${audit.submittedRequestChanges}`,
-        `- ordinary-limit: ${audit.ordinaryLimit}`,
-        `- activated-at: ${audit.activatedAt}`
-    ].join('\n')
+    return appendReviewBudgetAuditBlock(body, BUDGET_OVERRIDE, [
+        ['reason', audit.overrideReason],
+        ['submitted-request-changes', audit.submittedRequestChanges],
+        ['ordinary-limit', audit.ordinaryLimit],
+        ['activated-at', audit.activatedAt]
+    ]);
 }
 
 /**
@@ -2674,17 +2608,13 @@ function appendReviewBudgetOverrideAudit(body, audit) {
  * @returns {String} Review body with a marker that survives later GitHub dismissal.
  */
 function appendReviewBudgetManagedAudit(body, audit) {
-    return [
-        body.trimEnd(),
-        '',
-        '---',
-        BUDGET_MANAGED,
-        `- outcome: ${audit.outcome}`,
-        `- ordinary-limit: ${audit.ordinaryLimit}`,
-        `- activation-issue: ${audit.activationIssueNumber}`,
-        `- activation-pr: ${audit.activationPullRequestNumber}`,
-        `- activated-at: ${audit.activatedAt}`
-    ].join('\n')
+    return appendReviewBudgetAuditBlock(body, BUDGET_MANAGED, [
+        ['outcome', audit.outcome],
+        ['ordinary-limit', audit.ordinaryLimit],
+        ['activation-issue', audit.activationIssueNumber],
+        ['activation-pr', audit.activationPullRequestNumber],
+        ['activated-at', audit.activatedAt]
+    ]);
 }
 
 /**
@@ -2816,12 +2746,12 @@ function getReviewBudgetCreateAuditValidationFailure(body) {
 
     if (reservedReviewBudgetProvenance.length === 0) return null;
 
-    return {
-        error  : 'PR Review Budget Audit Validation Failed',
-        message: 'A review CREATE body cannot supply service-owned review-budget provenance. Remove the reserved marker or audit fields; manage_pr_review appends the canonical receipt when applicable.',
-        code   : 'PR_REVIEW_BUDGET_AUDIT_RESERVED',
-        reservedReviewBudgetProvenance
-    }
+    return failEnvelope(
+        'PR_REVIEW_BUDGET_AUDIT_RESERVED',
+        'PR Review Budget Audit Validation Failed',
+        'A review CREATE body cannot supply service-owned review-budget provenance. Remove the reserved marker or audit fields; manage_pr_review appends the canonical receipt when applicable.',
+        {reservedReviewBudgetProvenance}
+    );
 }
 
 /**
@@ -2865,18 +2795,12 @@ function resolveReviewBudgetActivation({
     activationIssueNumber,
     pr_number
 }) {
-    const audit      = {activationBaseRefName, activationIssueNumber};
-    const references = activationIssue?.closedByPullRequestsReferences;
+    const audit      = {activationBaseRefName, activationIssueNumber},
+          references = activationIssue?.closedByPullRequestsReferences,
+          fail       = message => ({activationPullRequest: null, failure: getReviewBudgetFailure(pr_number, message, audit)});
 
     if (!activationIssue?.id) {
-        return {
-            activationPullRequest: null,
-            failure              : getReviewBudgetFailure(
-                pr_number,
-                `Cannot resolve review-budget activation issue #${activationIssueNumber}; refusing REQUEST_CHANGES.`,
-                audit
-            )
-        }
+        return fail(`Cannot resolve review-budget activation issue #${activationIssueNumber}; refusing REQUEST_CHANGES.`);
     }
 
     const resolved = resolveActivation({
@@ -2885,14 +2809,7 @@ function resolveReviewBudgetActivation({
     });
 
     if (resolved.code) {
-        return {
-            activationPullRequest: null,
-            failure              : getReviewBudgetFailure(
-                pr_number,
-                `Cannot prove the complete closing-PR history for review-budget activation issue #${activationIssueNumber}; refusing REQUEST_CHANGES.`,
-                audit
-            )
-        }
+        return fail(`Cannot prove the complete closing-PR history for review-budget activation issue #${activationIssueNumber}; refusing REQUEST_CHANGES.`);
     }
 
     return {activationPullRequest: resolved.pullRequest, failure: null}
@@ -2942,57 +2859,34 @@ function validatePrReviewBudget({
         createdAt: pullRequest?.createdAt,
         ordinaryLimit
     };
+    const refuse                 = (message, failureAudit = baseAudit) => ({failure: getReviewBudgetFailure(pr_number, message, failureAudit), body, audit: null});
+    const allowWithOverrideCheck = (outcomeAudit, overrideMessage, {appendManaged = true, failureAudit = outcomeAudit} = {}) => ({
+        failure: override.provided ? getReviewBudgetFailure(pr_number, overrideMessage, failureAudit) : null,
+        body   : appendManaged ? appendReviewBudgetManagedAudit(body, outcomeAudit) : body,
+        audit  : outcomeAudit
+    });
 
     if (!Number.isFinite(activatedMs) || !Number.isInteger(ordinaryLimit) || ordinaryLimit < 1) {
-        return {
-            failure: getReviewBudgetFailure(
-                pr_number,
-                'The managed review budget is misconfigured; refusing REQUEST_CHANGES rather than silently disabling the gate.',
-                baseAudit
-            ),
-            body,
-            audit: null
-        }
+        return refuse('The managed review budget is misconfigured; refusing REQUEST_CHANGES rather than silently disabling the gate.');
     }
 
     if (!Number.isFinite(createdMs)) {
-        return {
-            failure: getReviewBudgetFailure(
-                pr_number,
-                `Cannot determine the review-budget cohort for PR #${pr_number}; createdAt is missing or invalid.`,
-                baseAudit
-            ),
-            body,
-            audit: null
-        }
+        return refuse(`Cannot determine the review-budget cohort for PR #${pr_number}; createdAt is missing or invalid.`);
     }
 
     if (createdMs <= activatedMs) {
-        const audit = {...baseAudit, applicable: false, outcome: 'grandfathered'};
-
-        return {
-            failure: override.provided
-                ? getReviewBudgetFailure(pr_number, 'reviewBudgetOverrideReason is only valid when a post-cutover PR has exhausted its ordinary RC budget.', audit)
-                : null,
-            body,
-            audit
-        }
+        return allowWithOverrideCheck(
+            {...baseAudit, applicable: false, outcome: 'grandfathered'},
+            'reviewBudgetOverrideReason is only valid when a post-cutover PR has exhausted its ordinary RC budget.',
+            {appendManaged: false}
+        );
     }
 
     const reviews = pullRequest?.reviews;
 
     if (!Array.isArray(reviews?.nodes) || reviews?.pageInfo?.hasPreviousPage !== false ||
-        !reviews.nodes.every(review => review && typeof review.body === 'string' &&
-            ['PENDING', 'COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state))) {
-        return {
-            failure: getReviewBudgetFailure(
-                pr_number,
-                `Cannot prove the complete submitted-review history for PR #${pr_number}; refusing REQUEST_CHANGES.`,
-                {...baseAudit, applicable: true}
-            ),
-            body,
-            audit: null
-        }
+        !reviews.nodes.every(review => review && typeof review.body === 'string' && KNOWN_REVIEW_STATES.includes(review.state))) {
+        return refuse(`Cannot prove the complete submitted-review history for PR #${pr_number}; refusing REQUEST_CHANGES.`, {...baseAudit, applicable: true});
     }
 
     const priorRequestChanges = reviews.nodes.filter(isSubmittedRequestChangesReview);
@@ -3026,64 +2920,35 @@ function validatePrReviewBudget({
             ? `The maintainer family source is unavailable (${audit.familySource.code}). Cannot check the review budget for REQUEST_CHANGES.`
             : `The submitting reviewer (${reviewerFamily.login || 'no resolvable login'}) is not a classifiable maintainer family, so this REQUEST_CHANGES cannot be charged to a review budget. Refusing rather than granting an unbounded round.`;
 
-        return {
-            failure: getReviewBudgetFailure(pr_number, message, audit),
-            body,
-            audit  : null
-        }
+        return refuse(message, audit);
     }
 
     if (grouped.unclassified.length > 0) {
-        return {
-            failure: getReviewBudgetFailure(pr_number,
-                'Prior submitted reviews have unresolved historical families. Reconcile the named source or an authorized historical correction; missing history cannot grant another round.', audit),
-            body,
-            audit: null
-        };
+        return refuse('Prior submitted reviews have unresolved historical families. Reconcile the named source or an authorized historical correction; missing history cannot grant another round.', audit);
     }
 
     if (override.provided && !override.valid) {
-        return {
-            failure: getReviewBudgetFailure(pr_number, 'reviewBudgetOverrideReason must be a non-empty single line.', audit),
-            body,
-            audit  : null
-        }
+        return refuse('reviewBudgetOverrideReason must be a non-empty single line.', audit);
     }
 
     if (priorTerminal.length > 0) {
-        return {
-            failure: getReviewBudgetFailure(
-                pr_number,
-                `PR #${pr_number} already has a validated terminal Drop+Supersede review; another REQUEST_CHANGES review would reopen a terminal lane.`,
-                audit
-            ),
-            body,
-            audit: null
-        }
+        return refuse(`PR #${pr_number} already has a validated terminal Drop+Supersede review; another REQUEST_CHANGES review would reopen a terminal lane.`, audit);
     }
 
     if (incomingTerminal.valid) {
-        const terminalAudit = {...audit, outcome: 'terminal-drop-supersede'};
-
-        return {
-            failure: override.provided
-                ? getReviewBudgetFailure(pr_number, 'A first validated terminal Drop+Supersede is already the budget exception; an override is unnecessary.', audit)
-                : null,
-            body : appendReviewBudgetManagedAudit(body, terminalAudit),
-            audit: terminalAudit
-        }
+        return allowWithOverrideCheck(
+            {...audit, outcome: 'terminal-drop-supersede'},
+            'A first validated terminal Drop+Supersede is already the budget exception; an override is unnecessary.',
+            {failureAudit: audit}
+        );
     }
 
     if (familyPrior < ordinaryLimit) {
-        const withinBudgetAudit = {...audit, outcome: 'within-budget'};
-
-        return {
-            failure: override.provided
-                ? getReviewBudgetFailure(pr_number, 'reviewBudgetOverrideReason is only valid after the ordinary RC budget is exhausted.', audit)
-                : null,
-            body : appendReviewBudgetManagedAudit(body, withinBudgetAudit),
-            audit: withinBudgetAudit
-        }
+        return allowWithOverrideCheck(
+            {...audit, outcome: 'within-budget'},
+            'reviewBudgetOverrideReason is only valid after the ordinary RC budget is exhausted.',
+            {failureAudit: audit}
+        );
     }
 
     if (override.valid) {
@@ -3091,83 +2956,44 @@ function validatePrReviewBudget({
         // spent the exception too — otherwise the exception becomes the budget, reachable indefinitely
         // by writing a well-formed receipt each time. Prior re-entries are countable because the
         // override audit is appended durably to the review body it authorized.
-        const priorReEntries = priorRequestChanges.filter(review =>
-            (review?.body || '').includes(BUDGET_OVERRIDE) &&
+        const currentFamilyPriorReviews = priorRequestChanges.filter(review =>
             familyResolver.classifyReviewer(review).family === reviewerFamily.family
         );
+        const priorReEntries = currentFamilyPriorReviews.filter(review => (review?.body || '').includes(BUDGET_OVERRIDE));
 
         if (priorReEntries.length > 0) {
-            return {
-                failure: getReviewBudgetFailure(
-                    pr_number,
-                    `The ${reviewerFamily.family} family has already used its one repair-minted re-entry on PR #${pr_number}. A second is refused: post the terminal disposition, APPROVE when merge-safe, or one validated Drop+Supersede.`,
-                    {...audit, priorRepairMintedReEntries: priorReEntries.length}
-                ),
-                body,
-                audit: null
-            }
+            return refuse(
+                `The ${reviewerFamily.family} family has already used its one repair-minted re-entry on PR #${pr_number}. A second is refused: post the terminal disposition, APPROVE when merge-safe, or one validated Drop+Supersede.`,
+                {...audit, priorRepairMintedReEntries: priorReEntries.length}
+            );
         }
 
         // Only THIS family's prior review heads. The exception is granted to a family on the strength
         // of what that family reviewed, so corroboration drawn from another family's history would
         // let a reviewer borrow a causal claim they never made.
-        const currentFamilyPriorHeads = priorRequestChanges
-            .filter(review => familyResolver.classifyReviewer(review).family === reviewerFamily.family)
-            .map(review => review?.commit?.oid)
-            .filter(Boolean);
-
-        const receipt = parseRepairMintedReceipt(
-            override.reason,
-            currentFamilyPriorHeads,
-            pullRequest?.headRefOid || ''
-        );
+        const currentFamilyPriorHeads = currentFamilyPriorReviews.map(review => review?.commit?.oid).filter(Boolean);
+        const receipt                 = parseRepairMintedReceipt(override.reason, currentFamilyPriorHeads, pullRequest?.headRefOid || '');
 
         if (!receipt.valid) {
-            return {
-                failure: getReviewBudgetFailure(
-                    pr_number,
-                    receipt.failure || `A repair-minted re-entry must name old-head, new-head, prior-fact, and repair-coordinate; missing: ${receipt.missing.join(', ')}. An ordinary later discovery does not qualify — the defect must not have existed, or not have been discoverable, at the head Round 1 reviewed.`,
-                    {...audit, repairMintedReceipt: receipt.fields}
-                ),
-                body,
-                audit: null
-            }
+            return refuse(
+                receipt.failure || `A repair-minted re-entry must name old-head, new-head, prior-fact, and repair-coordinate; missing: ${receipt.missing.join(', ')}. An ordinary later discovery does not qualify — the defect must not have existed, or not have been discoverable, at the head Round 1 reviewed.`,
+                {...audit, repairMintedReceipt: receipt.fields}
+            );
         }
 
-        const overrideAudit = {
-            ...audit,
-            outcome            : 'disclosed-override',
-            overrideReason     : override.reason,
-            repairMintedReceipt: receipt.fields
-        };
+        const overrideAudit = {...audit, outcome: 'disclosed-override', overrideReason: override.reason, repairMintedReceipt: receipt.fields};
 
         return {
             failure: null,
-            body   : appendReviewBudgetManagedAudit(
-                appendReviewBudgetOverrideAudit(body, overrideAudit),
-                overrideAudit
-            ),
+            body   : appendReviewBudgetManagedAudit(appendReviewBudgetOverrideAudit(body, overrideAudit), overrideAudit),
             audit  : overrideAudit
         }
     }
 
-    return {
-        failure: getReviewBudgetFailure(
-            pr_number,
-            `The ${reviewerFamily.family} family has already spent its ${familyPrior}-of-${ordinaryLimit} ordinary CHANGES_REQUESTED round on PR #${pr_number}. Post the terminal disposition over the existing actions, APPROVED when merge-safe, or one validated Drop+Supersede. Another family's independent round is unaffected by this refusal.`,
-            audit
-        ),
-        body,
-        audit: null
-    }
-}
-
-function normalizeCheckoutOptions(options) {
-    if (typeof options === 'number') {
-        return {pr_number: options};
-    }
-
-    return options || {};
+    return refuse(
+        `The ${reviewerFamily.family} family has already spent its ${familyPrior}-of-${ordinaryLimit} ordinary CHANGES_REQUESTED round on PR #${pr_number}. Post the terminal disposition over the existing actions, APPROVED when merge-safe, or one validated Drop+Supersede. Another family's independent round is unaffected by this refusal.`,
+        audit
+    );
 }
 
 /**
@@ -3190,29 +3016,19 @@ function buildCheckoutPullRequest({
     log = logger
 } = {}) {
     return async function checkoutPullRequest(options) {
-        const {pr_number, repoPath} = normalizeCheckoutOptions(options);
+        const {pr_number, repoPath} = typeof options === 'number' ? {pr_number: options} : (options || {});
         const prNumber              = Number(pr_number);
 
         if (!Number.isInteger(prNumber) || prNumber <= 0) {
-            return {
-                error  : 'Bad Request',
-                message: "Missing or invalid required argument: 'pr_number' must be a positive integer.",
-                code   : 'INVALID_ARGUMENTS'
-            };
+            return badRequest("Missing or invalid required argument: 'pr_number' must be a positive integer.");
         }
 
         const serverRepoPath = path.resolve(projectRoot);
 
         if (!repoPath) {
-            return {
-                error  : 'Unsafe checkout refused',
-                message: [
-                    '`checkout_pull_request` cannot infer the caller workspace over shared MCP transport. ',
-                    'Pass `repoPath` equal to the caller workspace git root, or run `gh pr checkout` manually in that workspace.'
-                ].join(''),
-                code    : 'CALLER_WORKSPACE_REQUIRED',
-                repoPath: serverRepoPath
-            };
+            return failEnvelope('CALLER_WORKSPACE_REQUIRED', 'Unsafe checkout refused',
+                '`checkout_pull_request` cannot infer the caller workspace over shared MCP transport. Pass `repoPath` equal to the caller workspace git root, or run `gh pr checkout` manually in that workspace.',
+                {repoPath: serverRepoPath});
         }
 
         const normalizedRepoPath = path.resolve(repoPath);
@@ -3223,51 +3039,34 @@ function buildCheckoutPullRequest({
             gitTopLevel = path.resolve(stdout.trim());
         } catch (error) {
             log.error(`Error resolving git top-level for checkout_pull_request repoPath '${normalizedRepoPath}':`, error);
-            return {
-                error   : 'Invalid repoPath',
-                message : `repoPath '${normalizedRepoPath}' is not a readable git worktree root.`,
-                code    : 'INVALID_REPO_PATH',
-                repoPath: normalizedRepoPath,
-                details : error.stderr || error.message
-            };
+            return failEnvelope('INVALID_REPO_PATH', 'Invalid repoPath',
+                `repoPath '${normalizedRepoPath}' is not a readable git worktree root.`,
+                {repoPath: normalizedRepoPath, details: error.stderr || error.message});
         }
 
         if (gitTopLevel !== normalizedRepoPath) {
-            return {
-                error  : 'Unsafe checkout refused',
-                message: [
-                    `repoPath '${normalizedRepoPath}' resolves to git top-level '${gitTopLevel}'. `,
-                    'Pass the git top-level explicitly so the checkout target is unambiguous.'
-                ].join(''),
-                code    : 'REPO_PATH_NOT_GIT_ROOT',
-                repoPath: normalizedRepoPath,
-                gitTopLevel
-            };
+            return failEnvelope('REPO_PATH_NOT_GIT_ROOT', 'Unsafe checkout refused',
+                `repoPath '${normalizedRepoPath}' resolves to git top-level '${gitTopLevel}'. Pass the git top-level explicitly so the checkout target is unambiguous.`,
+                {repoPath: normalizedRepoPath, gitTopLevel});
         }
 
         try {
             const {stdout}      = await execFileFn('gh', ['pr', 'checkout', String(prNumber)], {cwd: gitTopLevel});
             const branchResult  = await execFileFn('git', ['branch', '--show-current'], {cwd: gitTopLevel});
             const headShaResult = await execFileFn('git', ['rev-parse', 'HEAD'], {cwd: gitTopLevel});
-            const branch        = branchResult.stdout.trim();
-            const headSha       = headShaResult.stdout.trim();
 
             return {
                 message : `Successfully checked out PR #${prNumber}`,
                 details : stdout.trim(),
                 repoPath: gitTopLevel,
-                branch,
-                headSha
+                branch  : branchResult.stdout.trim(),
+                headSha : headShaResult.stdout.trim()
             };
         } catch (error) {
             log.error(`Error checking out PR #${prNumber}:`, error);
-            return {
-                error   : 'GitHub CLI command failed',
-                message : `gh pr checkout ${prNumber} failed with exit code ${error.code}`,
-                code    : 'GH_CLI_ERROR',
-                repoPath: gitTopLevel,
-                details : error.stderr || error.message
-            };
+            return failEnvelope('GH_CLI_ERROR', 'GitHub CLI command failed',
+                `gh pr checkout ${prNumber} failed with exit code ${error.code}`,
+                {repoPath: gitTopLevel, details: error.stderr || error.message});
         }
     };
 }
@@ -3328,7 +3127,7 @@ class PullRequestService extends Base {
      * @returns {Promise<Object>} Read-only observation; this path never issues a B-prime marker.
      */
     async observeReviewReadiness({repo, prNumber}, dependencies = {}) {
-        const target = resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
+        const target = resolveTarget(repo);
         if (target.error) return {verdict: 'unavailable', blockers: [{code: target.code, message: target.message}]};
         return buildMergeReadinessProjection({prNumber, owner: target.owner, repo: target.repo,
             ...dependencies, identityAssertion: null, requireIdentity: false});
@@ -3341,7 +3140,7 @@ class PullRequestService extends Base {
      * @returns {Promise<Object[]>} Original provider rows carrying qualified family verdicts or named unavailability.
      */
     async listFamilyReviewSummaries({repo, limit = 30}, dependencies = {}) {
-        const target = resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
+        const target = resolveTarget(repo);
         if (target.error) throw createCodedError(target.code, target.message);
         const operation = await acquireReviewOperation(dependencies);
         const data      = await operation.query(FETCH_FAMILY_REVIEW_SUMMARIES, {owner: target.owner, repo: target.repo, limit});
@@ -3349,9 +3148,10 @@ class PullRequestService extends Base {
         if (viewer.__typename !== 'User' || !viewer.databaseId || !viewer.login || !Array.isArray(rows)) {
             throw createCodedError('GITHUB_SOURCE_UNBOUND', 'The captured open-PR acquisition is incomplete.');
         }
-        const familySource = await readOptionalFamilySource(dependencies.readFamilySource, viewer);
-        const observedAt   = new Date(dependencies.now ? dependencies.now() : Date.now()).toISOString();
-        const resolver     = createTenantFamilyResolver({source: familySource, providerBaseUrl: operation.source.providerBaseUrl, observedAt});
+        const observedAt = new Date(dependencies.now ? dependencies.now() : Date.now()).toISOString();
+        const resolver   = await createOperationFamilyResolver({
+            readFamilySource: dependencies.readFamilySource, viewer, providerBaseUrl: operation.source.providerBaseUrl, observedAt
+        });
         return Promise.all(rows.map(async row => {
             if (!row || typeof row.body !== 'string' || !Array.isArray(row.reviews?.nodes)) {
                 throw createCodedError('GITHUB_SOURCE_UNBOUND', 'An open-PR review connection is incomplete.');
@@ -3448,33 +3248,21 @@ class PullRequestService extends Base {
             ? {pr_number: options}
             : (options || {});
 
-        const target = resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
+        const target = resolveTarget(repo);
 
         if (target.error) return target;
 
         if (!pr_number) {
-            return {
-                error  : 'Bad Request',
-                message: "Missing required argument: 'pr_number' is required.",
-                code   : 'MISSING_ARGUMENTS'
-            };
+            return badRequest("Missing required argument: 'pr_number' is required.", 'MISSING_ARGUMENTS');
         }
 
         if (!['conversation', MERGE_READINESS_PROJECTION].includes(projection)) {
-            return {
-                error  : 'Bad Request',
-                message: `Unsupported projection '${projection}'.`,
-                code   : 'INVALID_PROJECTION'
-            };
+            return badRequest(`Unsupported projection '${projection}'.`, 'INVALID_PROJECTION');
         }
 
         if (projection === MERGE_READINESS_PROJECTION) {
             if (comment_id || since_comment_id || last_n) {
-                return {
-                    error  : 'Bad Request',
-                    message: 'Comment selectors cannot be combined with the merge-readiness projection.',
-                    code   : 'INCOMPATIBLE_SELECTORS'
-                };
+                return badRequest('Comment selectors cannot be combined with the merge-readiness projection.', 'INCOMPATIBLE_SELECTORS');
             }
 
             const readiness = await buildMergeReadinessProjection({
@@ -3515,28 +3303,25 @@ class PullRequestService extends Base {
             // Selector precedence: comment_id > since_comment_id > last_n > full.
             let filtered;
 
-            if (isSelectorPresent(comment_id)) {
+            if (isSelectorPresent(comment_id) || isSelectorPresent(since_comment_id)) {
                 // Malformed → error, never an empty list. The two spellings a peer actually holds —
                 // a URL anchor and a bare number — used to filter every comment away silently.
-                const selector = parseCommentId(comment_id);
+                const isSingle = isSelectorPresent(comment_id),
+                      name     = isSingle ? 'comment_id' : 'since_comment_id',
+                      rawId    = isSingle ? comment_id : since_comment_id,
+                      selector = parseCommentId(rawId);
 
-                if (!selector) {
-                    return malformedCommentIdError('comment_id', comment_id);
+                if (!selector) return malformedCommentIdError(name, rawId);
+
+                if (isSingle) {
+                    filtered = allComments.filter(comment => commentMatches(comment, selector));
+                } else {
+                    const anchorIdx = allComments.findIndex(comment => commentMatches(comment, selector));
+                    // Well-formed but absent → empty result set. The ambiguity the old comment described
+                    // ("nothing after" vs "invalid id") is now resolved one level up: invalid errors, so
+                    // reaching here means the id was a real shape that this thread does not carry.
+                    filtered = anchorIdx === -1 ? [] : allComments.slice(anchorIdx + 1);
                 }
-
-                filtered = allComments.filter(comment => commentMatches(comment, selector));
-            } else if (isSelectorPresent(since_comment_id)) {
-                const selector = parseCommentId(since_comment_id);
-
-                if (!selector) {
-                    return malformedCommentIdError('since_comment_id', since_comment_id);
-                }
-
-                const anchorIdx = allComments.findIndex(comment => commentMatches(comment, selector));
-                // Well-formed but absent → empty result set. The ambiguity the old comment described
-                // ("nothing after" vs "invalid id") is now resolved one level up: invalid errors, so
-                // reaching here means the id was a real shape that this thread does not carry.
-                filtered = anchorIdx === -1 ? [] : allComments.slice(anchorIdx + 1);
             } else if (typeof last_n === 'number' && last_n > 0) {
                 filtered = allComments.slice(-last_n);
             } else {
@@ -3551,11 +3336,7 @@ class PullRequestService extends Base {
             });
         } catch (error) {
             logger.error(`Error getting conversation for ${target.fullName} PR #${pr_number} via GraphQL:`, error);
-            return {
-                error  : 'GraphQL API request failed',
-                message: error.message,
-                code   : 'GRAPHQL_API_ERROR'
-            };
+            return graphqlError(error.message);
         }
     }
 
@@ -3571,90 +3352,55 @@ class PullRequestService extends Base {
      */
     async getPullRequestDiff(options) {
         const { pr_number, file, sha, files_only, repo } = options || {},
-              target                                     = resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
+              target                                     = resolveTarget(repo);
 
         if (target.error) return target;
 
         const prNumber = parseInt(pr_number, 10);
 
         if (isNaN(prNumber)) {
-            return {
-                error  : 'Bad Request',
-                message: "Missing or invalid required argument: 'pr_number'.",
-                code   : 'INVALID_ARGUMENTS'
-            };
+            return badRequest("Missing or invalid required argument: 'pr_number'.");
         }
+
+        const run      = (cmd, args) => execFileAsync(cmd, args, {cwd: aiConfig.projectRoot}),
+              viewJson = async field => JSON.parse((await run('gh', ['pr', 'view', String(prNumber), '--repo', target.fullName, '--json', field])).stdout),
+              fileList = file ? file.split(',').map(f => f.trim()) : null;
 
         try {
             if (files_only) {
-                const {stdout} = await execFileAsync('gh', ['pr', 'view', String(prNumber), '--repo', target.fullName, '--json', 'files'], {cwd: aiConfig.projectRoot});
-                const parsed   = JSON.parse(stdout);
-                return { files: parsed.files || [] };
+                return { files: (await viewJson('files')).files || [] };
             }
 
             let diffStdout = '';
 
             if (sha) {
-                if (!file) {
-                    return {
-                        error  : 'Bad Request',
-                        message: "The 'sha' parameter requires the 'file' parameter to be provided.",
-                        code   : 'INVALID_ARGUMENTS'
-                    };
-                }
+                if (!file) return badRequest("The 'sha' parameter requires the 'file' parameter to be provided.");
+                if (!/^[0-9a-f]{4,40}$/i.test(sha)) return badRequest("The 'sha' parameter must be a valid git object hash (4-40 hex characters).");
 
-                if (!/^[0-9a-f]{4,40}$/i.test(sha)) {
-                    return {
-                        error  : 'Bad Request',
-                        message: "The 'sha' parameter must be a valid git object hash (4-40 hex characters).",
-                        code   : 'INVALID_ARGUMENTS'
-                    };
-                }
-
-                const {stdout: baseStdout} = await execFileAsync('gh', ['pr', 'view', String(prNumber), '--repo', target.fullName, '--json', 'baseRefOid'], {cwd: aiConfig.projectRoot});
-                const baseRefOid           = JSON.parse(baseStdout).baseRefOid;
-
-                const filePaths  = file.split(',').map(f => f.trim()),
-                      homeTarget = resolveRepositoryTarget(undefined, {owner: aiConfig.owner, repo: aiConfig.repo});
-                const {stdout} = target.fullName === homeTarget.fullName
-                    ? await execFileAsync('git', ['diff', `${baseRefOid}...${sha}`, '--', ...filePaths], {cwd: aiConfig.projectRoot})
-                    : await execFileAsync('gh', [
-                        'api',
-                        `repos/${target.owner}/${target.repo}/compare/${baseRefOid}...${sha}`,
-                        '-H',
-                        'Accept: application/vnd.github.v3.diff'
-                    ], {cwd: aiConfig.projectRoot});
+                const {baseRefOid} = await viewJson('baseRefOid');
+                const {stdout}     = target.fullName === resolveTarget().fullName
+                    ? await run('git', ['diff', `${baseRefOid}...${sha}`, '--', ...fileList])
+                    : await run('gh', ['api', `repos/${target.owner}/${target.repo}/compare/${baseRefOid}...${sha}`, '-H', 'Accept: application/vnd.github.v3.diff']);
                 diffStdout = stdout;
             } else {
-                const {stdout} = await execFileAsync('gh', ['pr', 'diff', String(prNumber), '--repo', target.fullName], {cwd: aiConfig.projectRoot});
+                const {stdout} = await run('gh', ['pr', 'diff', String(prNumber), '--repo', target.fullName]);
                 diffStdout = stdout;
             }
 
-            if (file) {
-                if (sha) {
-                    return { result: diffStdout };
-                }
-
-                const fileList    = file.split(',').map(f => f.trim());
-                const lines       = diffStdout.split('\n');
+            if (fileList && !sha) {
                 const resultLines = [];
                 let   capturing   = false;
 
-                for (let i = 0; i < lines.length; i++) {
-                    const line = lines[i];
+                for (const line of diffStdout.split('\n')) {
                     if (line.startsWith('diff --git ')) {
                         const parts = line.split(' b/');
-                        if (parts.length >= 2) {
-                            const aPath = parts[0].replace('diff --git a/', '');
-                            const bPath = parts.slice(1).join(' b/');
-                            if (fileList.includes(bPath) || fileList.includes(aPath)) {
-                                capturing = true;
-                                resultLines.push(line);
-                                continue;
-                            }
-                        }
-                        capturing = false;
-                    } else if (capturing) {
+                        capturing = parts.length >= 2 && (
+                            fileList.includes(parts.slice(1).join(' b/')) ||
+                            fileList.includes(parts[0].replace('diff --git a/', ''))
+                        );
+                    }
+
+                    if (capturing) {
                         resultLines.push(line);
                     }
                 }
@@ -3663,25 +3409,14 @@ class PullRequestService extends Base {
             }
 
             return { result: diffStdout };
-
         } catch (error) {
             logger.error(`Error getting diff for ${target.fullName} PR #${prNumber}:`, error);
 
             if (error.stderr && (error.stderr.includes('bad object') || error.stderr.includes('unknown revision') || error.stderr.includes('Invalid symmetric difference expression'))) {
-                return {
-                    error  : 'SHA not found',
-                    message: `The provided SHA could not be found in the repository: ${error.message}`,
-                    code   : 'SHA_NOT_FOUND',
-                    details: error.stderr
-                };
+                return failEnvelope('SHA_NOT_FOUND', 'SHA not found', `The provided SHA could not be found in the repository: ${error.message}`, {details: error.stderr});
             }
 
-            return {
-                error  : 'GitHub CLI command failed',
-                message: `Failed to retrieve diff for PR #${prNumber}: ${error.message}`,
-                code   : 'GH_CLI_ERROR',
-                details: error.stderr || error.message
-            };
+            return failEnvelope('GH_CLI_ERROR', 'GitHub CLI command failed', `Failed to retrieve diff for PR #${prNumber}: ${error.message}`, {details: error.stderr || error.message});
         }
     }
 
@@ -3700,27 +3435,17 @@ class PullRequestService extends Base {
         state = aiConfig.pullRequest.defaults.state,
         repo
     } = {}) {
-
-        const target = resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
+        const target = resolveTarget(repo);
 
         if (target.error) return target;
 
         const validationMessage = getBelievedOpenValidationMessage(believedOpen);
 
         if (validationMessage) {
-            return {
-                error  : 'Invalid believedOpen input',
-                message: validationMessage,
-                code   : 'INVALID_BELIEVED_OPEN'
-            }
+            return failEnvelope('INVALID_BELIEVED_OPEN', 'Invalid believedOpen input', validationMessage);
         }
 
-        const variables = {
-            owner : target.owner,
-            repo  : target.repo,
-            limit,
-            states: state.toUpperCase()
-        };
+        const variables = {owner: target.owner, repo: target.repo, limit, states: state.toUpperCase()};
 
         try {
             const beliefPlan = believedOpen === undefined
@@ -3730,16 +3455,11 @@ class PullRequestService extends Base {
                 ? await GraphqlService.query(beliefPlan.query, variables, {strict: false})
                 : await GraphqlService.query(FETCH_PULL_REQUESTS, variables);
             const partialEnvelope = beliefPlan && response && Object.hasOwn(response, 'data'),
-                  data            = partialEnvelope
-                ? response.data
-                : response,
-                  errors = partialEnvelope ? response.errors : [];
+                  data            = partialEnvelope ? response.data : response,
+                  errors          = partialEnvelope ? response.errors : [];
             const pullRequests = data.repository.pullRequests.nodes.map(normalizePullRequestListItem);
 
-            const result = {
-                count: pullRequests.length,
-                pullRequests
-            };
+            const result = {count: pullRequests.length, pullRequests};
 
             if (beliefPlan) {
                 result.checkedAt = new Date().toISOString();
@@ -3749,11 +3469,7 @@ class PullRequestService extends Base {
             return result;
         } catch (error) {
             logger.error(`Error fetching pull requests from ${target.fullName} via GraphQL:`, error);
-            return {
-                error  : 'GraphQL API request failed',
-                message: error.message,
-                code   : 'GRAPHQL_API_ERROR'
-            };
+            return graphqlError(error.message);
         }
     }
 
@@ -3774,83 +3490,45 @@ class PullRequestService extends Base {
      *                                   failure with `valid: false` and read-only diagnostics.
      */
     validatePrReviewBody({body, pr_number, repo} = {}) {
-        const target = resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
+        const invalid = failure => ({valid: false, ...failure}),
+              target  = resolveTarget(repo);
 
-        if (target.error) {
-            return {
-                valid: false,
-                ...target
-            };
-        }
+        if (target.error) return invalid(target);
 
         if (!body) {
-            return {
-                valid  : false,
-                error  : 'Bad Request',
-                message: "Missing required argument: 'body' is required.",
-                code   : 'MISSING_ARGUMENTS'
-            };
+            return invalid(badRequest("Missing required argument: 'body' is required.", 'MISSING_ARGUMENTS'));
         }
 
         const debtScan = scanArchitectureDebtRoutes({body, repository: target.fullName});
+        if (debtScan.failure) return invalid(debtScan.failure);
 
-        if (debtScan.failure) {
-            return {
-                valid: false,
-                ...debtScan.failure
-            };
-        }
-
-        const templateValidationFailure = getPrReviewTemplateValidationFailure(body, {
-            includeTemplateDiagnostics: true
-        });
-
-        if (templateValidationFailure) {
-            return {
-                valid: false,
-                ...templateValidationFailure
-            };
-        }
+        const templateValidationFailure = getPrReviewTemplateValidationFailure(body, {includeTemplateDiagnostics: true});
+        if (templateValidationFailure) return invalid(templateValidationFailure);
 
         // Structure is not coherence. A Round 2 can carry every canonical heading and still declare a
         // Status its own disposition table refuses, which the submit gate then rejects on a comparison
         // the dry-run was never given the inputs for. This closes the half of that divergence that is
         // decidable from the body, so the two surfaces disagree on strictly less.
         const round2BodyFailure = getRound2StateCoherenceFailure(body) || getRound2UnroutedDefectFailure(body);
-
-        if (round2BodyFailure) {
-            return {
-                valid: false,
-                ...round2BodyFailure
-            };
-        }
+        if (round2BodyFailure) return invalid(round2BodyFailure);
 
         // The asset the body selected: misreporting the applied contract is worse than reporting none.
         const success = {
-            valid   : true,
-            message : debtScan.numbers.length > 0
+            valid  : true,
+            message: debtScan.numbers.length > 0
                 ? 'Review body matches the pr-review template structure and architecture-debt route syntax; live issue and closing-reference verification runs on manage_pr_review.'
                 : 'Review body matches the pr-review template structure.',
-            skill   : '.agents/skills/pr-review/SKILL.md',
+            skill   : PR_REVIEW_SKILL_PATH,
             template: REVIEW_TEMPLATES[reviewShape(body)]
         };
 
-        if (pr_number === undefined || pr_number === null) {
-            return success;
-        }
+        if (pr_number === undefined || pr_number === null) return success;
 
         if (!Number.isInteger(pr_number) || pr_number < 1) {
-            return {
-                valid  : false,
-                error  : 'Bad Request',
-                message: "Invalid argument: 'pr_number' must be a positive integer.",
-                code   : 'INVALID_ARGUMENTS'
-            };
+            return invalid(badRequest("Invalid argument: 'pr_number' must be a positive integer."));
         }
 
-        if (!ROUND_2_H1.test(body)) {
-            return success;
-        }
+        if (!ROUND_2_H1.test(body)) return success;
 
         return this.#validateRound2PrReviewCarry({body, pr_number, success, target});
     }
@@ -3865,51 +3543,28 @@ class PullRequestService extends Base {
      * @returns {Promise<Object>}
      */
     async #validateRound2PrReviewCarry({body, pr_number, success, target}) {
-        const declared = round2DeclaredStatus(String(body)),
+        const invalid  = failure => ({valid: false, ...failure}),
+              declared = round2DeclaredStatus(String(body)),
               state    = declared === 'comment' ? 'COMMENT' : 'APPROVED';
 
         try {
-            const idData = await GraphqlService.query(GET_PULL_REQUEST_ID, {
-                      activationIssueNumber: this.reviewBudgetActivationIssueNumber,
-                      homeOwner            : aiConfig.owner,
-                      homeRepo             : aiConfig.repo,
-                      owner                : target.owner,
-                      repo                 : target.repo,
-                      prNumber             : pr_number
-                  }).catch(nullIfNotFound),
-                  pullRequest = idData?.targetRepository?.pullRequest ?? idData?.repository?.pullRequest;
-
-            if (!pullRequest?.id) {
-                return {
-                    valid  : false,
-                    error  : 'Not Found',
-                    message: `Pull request #${pr_number} not found or returned no id.`,
-                    code   : 'PR_NOT_FOUND'
-                };
-            }
-
-            const relationFailure = getRound2DispositionRelationFailure({
-                body,
-                reviews: pullRequest.reviews?.nodes,
-                state
+            const {pullRequest} = await fetchPullRequestId({
+                query                : GraphqlService.query.bind(GraphqlService),
+                activationIssueNumber: this.reviewBudgetActivationIssueNumber,
+                target,
+                prNumber             : pr_number
             });
 
-            if (relationFailure) {
-                return {
-                    valid: false,
-                    ...relationFailure
-                };
+            if (!pullRequest?.id) {
+                return invalid(notFound(`Pull request #${pr_number} not found or returned no id.`, 'PR_NOT_FOUND'));
             }
 
-            return success;
+            const relationFailure = getRound2DispositionRelationFailure({body, reviews: pullRequest.reviews?.nodes, state});
+
+            return relationFailure ? invalid(relationFailure) : success;
         } catch (error) {
             logger.error(`Error validating PR review on ${target.fullName} PR #${pr_number}:`, error);
-            return {
-                valid  : false,
-                error  : 'GraphQL API request failed',
-                message: error.message,
-                code   : 'GRAPHQL_API_ERROR'
-            };
+            return invalid(graphqlError(error.message));
         }
     }
 
@@ -3962,120 +3617,62 @@ class PullRequestService extends Base {
         reviewBudgetOverrideReason,
         repo
     }, dependencies = {}) {
-        const target = resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
+        const target = resolveTarget(repo);
 
         if (target.error) return target;
 
         if (!['create', 'update'].includes(action)) {
-            return {
-                error  : 'Bad Request',
-                message: "Invalid action. Must be 'create' or 'update'.",
-                code   : 'INVALID_ARGUMENTS'
-            };
+            return badRequest("Invalid action. Must be 'create' or 'update'.");
         }
 
         if (!body) {
-            return {
-                error  : 'Bad Request',
-                message: "Missing required argument: 'body' is required.",
-                code   : 'MISSING_ARGUMENTS'
-            };
+            return badRequest("Missing required argument: 'body' is required.", 'MISSING_ARGUMENTS');
         }
 
         const preflightReviewState = action === 'create' ? REVIEW_STATE_OF_SUBMISSION[state] : 'CHANGES_REQUESTED';
         const preflightDebtScan    = preflightManagePrReviewDebt({action, body, reviewState: preflightReviewState, target});
-
-        if (preflightDebtScan.failure) {
-            return preflightDebtScan.failure;
-        }
+        if (preflightDebtScan.failure) return preflightDebtScan.failure;
 
         const templateValidationFailure = getPrReviewTemplateValidationFailure(body, {reviewState: preflightReviewState});
-
-        if (templateValidationFailure) {
-            return templateValidationFailure;
-        }
+        if (templateValidationFailure) return templateValidationFailure;
 
         // Every check decidable from the body alone runs here too, so the dry-run is optional.
         const round2BodyFailure = getRound2StateCoherenceFailure(body) || getRound2UnroutedDefectFailure(body, state);
-
-        if (round2BodyFailure) {
-            return round2BodyFailure;
-        }
+        if (round2BodyFailure) return round2BodyFailure;
 
         if (action === 'create') {
             if (typeof pr_number !== 'number') {
-                return {
-                    error  : 'Bad Request',
-                    message: "Missing required argument for 'create': 'pr_number' (number).",
-                    code   : 'MISSING_ARGUMENTS'
-                };
+                return badRequest("Missing required argument for 'create': 'pr_number' (number).", 'MISSING_ARGUMENTS');
             }
 
-            const stateToEvent = {
-                APPROVED       : 'APPROVE',
-                REQUEST_CHANGES: 'REQUEST_CHANGES',
-                COMMENT        : 'COMMENT'
-            };
-
-            const event = stateToEvent[state];
+            const event = SUBMISSION_EVENT_OF_STATE[state];
 
             if (!event) {
-                return {
-                    error  : 'Bad Request',
-                    message: `Invalid state '${state}'. Must be one of: ${Object.keys(stateToEvent).join(', ')}.`,
-                    code   : 'INVALID_ARGUMENTS'
-                };
+                return badRequest(`Invalid state '${state}'. Must be one of: ${Object.keys(SUBMISSION_EVENT_OF_STATE).join(', ')}.`);
             }
 
             const reviewBudgetAuditValidationFailure = getReviewBudgetCreateAuditValidationFailure(body);
-
-            if (reviewBudgetAuditValidationFailure) {
-                return reviewBudgetAuditValidationFailure
-            }
+            if (reviewBudgetAuditValidationFailure) return reviewBudgetAuditValidationFailure;
 
             if (COMMENTED_CLOSURE.test(body) && event !== 'COMMENT') {
-                return {
-                    error  : 'PR Review Closure State Validation Failed',
-                    message: 'COMMENTED CLOSURE must be submitted with state COMMENT so the RC2 packet cannot create another ordinary Request Changes review.',
-                    code   : 'PR_REVIEW_CLOSURE_STATE_VALIDATION_FAILED'
-                }
+                return failEnvelope('PR_REVIEW_CLOSURE_STATE_VALIDATION_FAILED', 'PR Review Closure State Validation Failed',
+                    'COMMENTED CLOSURE must be submitted with state COMMENT so the RC2 packet cannot create another ordinary Request Changes review.');
             }
 
-            const dropSupersede = classifyDropSupersedeReview(body);
-
-            if (dropSupersede.intent && event !== 'REQUEST_CHANGES') {
-                return {
-                    error  : 'Drop+Supersede State Validation Failed',
-                    message: 'A terminal Drop+Supersede verdict must use state REQUEST_CHANGES; COMMENT and APPROVED cannot carry the one terminal RC exception.',
-                    code   : 'DROP_SUPERSEDE_STATE_VALIDATION_FAILED'
-                }
+            if (classifyDropSupersedeReview(body).intent && event !== 'REQUEST_CHANGES') {
+                return failEnvelope('DROP_SUPERSEDE_STATE_VALIDATION_FAILED', 'Drop+Supersede State Validation Failed',
+                    'A terminal Drop+Supersede verdict must use state REQUEST_CHANGES; COMMENT and APPROVED cannot carry the one terminal RC exception.');
             }
 
             try {
-                const operation = await acquireReviewOperation(dependencies);
-                const idData    = await operation.query(GET_PULL_REQUEST_ID, {
-                    activationIssueNumber: this.reviewBudgetActivationIssueNumber,
-                    homeOwner            : aiConfig.owner,
-                    homeRepo             : aiConfig.repo,
-                    owner                : target.owner,
-                    repo                 : target.repo,
-                    prNumber             : pr_number
-                }).catch(nullIfNotFound);
-                // `repository` fallback keeps injected legacy fixtures readable while production
-                // queries split home-policy activation from selected-target PR history.
-                const activationIssue = idData?.homeRepository?.activationIssue ?? idData?.repository?.activationIssue;
-                const pullRequest     = idData?.targetRepository?.pullRequest   ?? idData?.repository?.pullRequest;
-                const pullRequestId   = pullRequest?.id;
-                if (!pullRequestId) {
-                    return {
-                        error  : 'Not Found',
-                        message: `Pull request #${pr_number} not found or returned no id.`,
-                        code   : 'PR_NOT_FOUND'
-                    };
-                }
+                const operation                              = await acquireReviewOperation(dependencies);
+                const {idData, activationIssue, pullRequest} = await fetchPullRequestId({
+                    query: operation.query, activationIssueNumber: this.reviewBudgetActivationIssueNumber, target, prNumber: pr_number
+                });
+                const pullRequestId = pullRequest?.id;
+                if (!pullRequestId) return notFound(`Pull request #${pr_number} not found or returned no id.`, 'PR_NOT_FOUND');
 
                 const viewer = normalizeFamilyActor(idData?.viewer);
-
                 if (viewer.__typename !== 'User' || viewer.databaseId === null || !viewer.login) {
                     throw createCodedError('GITHUB_VIEWER_UNBOUND', 'The captured acquisition did not return an immutable User viewer.');
                 }
@@ -4085,16 +3682,8 @@ class PullRequestService extends Base {
                 let submissionBody = body;
 
                 if (event === 'APPROVE') {
-                    if (plainWordsMissing({
-                        body,
-                        pullRequest: {authorAssociation: pullRequest.authorAssociation, authorType: pullRequest.author?.__typename},
-                        state      : 'APPROVED'
-                    })) {
-                        return {
-                            error  : 'Bad Request',
-                            message: REMEDIES.PLAIN_WORDS_MISSING,
-                            code   : 'PLAIN_WORDS_MISSING'
-                        }
+                    if (plainWordsMissing({body, pullRequest: {authorAssociation: pullRequest.authorAssociation, authorType: pullRequest.author?.__typename}, state: 'APPROVED'})) {
+                        return badRequest(REMEDIES.PLAIN_WORDS_MISSING, 'PLAIN_WORDS_MISSING');
                     }
 
                     const followUpOwnershipFailure = getApproveFollowUpOwnershipFailure({
@@ -4104,10 +3693,7 @@ class PullRequestService extends Base {
                         closeTargets: collectPrCloseTargets(pullRequest?.body),
                         subject     : `PR #${pr_number}`
                     });
-
-                    if (followUpOwnershipFailure) {
-                        return followUpOwnershipFailure
-                    }
+                    if (followUpOwnershipFailure) return followUpOwnershipFailure;
 
                     // Only reached when the approval CARRIES follow-up items — a plain APPROVE never
                     // gets here, so the default terminal outcome performs no extra request at all.
@@ -4117,13 +3703,8 @@ class PullRequestService extends Base {
                         let states = null;
 
                         try {
-                            const resolved = await operation.query(buildIssueStatesQuery(ownerNumbers), {
-                                owner: target.owner,
-                                repo : target.repo
-                            });
-
-                            states = Object.fromEntries(ownerNumbers.map(number =>
-                                [number, resolved?.repository?.[`issue${number}`]?.state ?? null]));
+                            const resolved = await operation.query(buildIssueStatesQuery(ownerNumbers), {owner: target.owner, repo: target.repo});
+                            states = Object.fromEntries(ownerNumbers.map(number => [number, resolved?.repository?.[`issue${number}`]?.state ?? null]));
                         } catch (error) {
                             // Unreadable answer ⇒ no refusal. See the helper's note: this gate sits on
                             // the merge-safe terminal, so a GitHub hiccup must not block the path the
@@ -4131,35 +3712,18 @@ class PullRequestService extends Base {
                             logger.warn(`Follow-up owner resolution failed for ${target.fullName} PR #${pr_number}; admitting: ${error.message}`)
                         }
 
-                        const ownerResolutionFailure = states && getFollowUpOwnerResolutionFailure({
-                            numbers: ownerNumbers,
-                            states,
-                            subject: `PR #${pr_number}`
-                        });
-
-                        if (ownerResolutionFailure) {
-                            return ownerResolutionFailure
-                        }
+                        const ownerResolutionFailure = states && getFollowUpOwnerResolutionFailure({numbers: ownerNumbers, states, subject: `PR #${pr_number}`});
+                        if (ownerResolutionFailure) return ownerResolutionFailure;
                     }
 
-                    const stateValidationFailure = getPrReviewStateValidationFailure({
-                        acknowledgedRequestChanges,
-                        pr_number,
-                        pullRequest
-                    });
-
-                    if (stateValidationFailure) {
-                        return stateValidationFailure
-                    }
+                    const stateValidationFailure = getPrReviewStateValidationFailure({acknowledgedRequestChanges, pr_number, pullRequest});
+                    if (stateValidationFailure) return stateValidationFailure;
                 } else if (event === 'COMMENT') {
                     // Stateless by construction. The earlier version resolved activation and the
                     // family's spent rounds here, which meant a family that never chose the
                     // REQUEST_CHANGES enum was never "post-budget" and could demand indefinitely.
                     const actionPacketFailure = getCommentActionPacketFailure({body, subject: `PR #${pr_number}`});
-
-                    if (actionPacketFailure) {
-                        return actionPacketFailure
-                    }
+                    if (actionPacketFailure) return actionPacketFailure;
                 } else if (event === 'REQUEST_CHANGES') {
                     const activationResolution = resolveReviewBudgetActivation({
                         activationBaseRefName: this.reviewBudgetActivationBaseRefName,
@@ -4167,7 +3731,6 @@ class PullRequestService extends Base {
                         activationIssueNumber: this.reviewBudgetActivationIssueNumber,
                         pr_number
                     });
-
                     if (activationResolution.failure) return activationResolution.failure;
 
                     const activationPullRequest = activationResolution.activationPullRequest;
@@ -4182,18 +3745,14 @@ class PullRequestService extends Base {
                         }
 
                         reviewBudgetAudit = {
-                            activatedAt                : null,
-                            activationIssueNumber      : this.reviewBudgetActivationIssueNumber,
-                            activationPullRequestNumber: null,
-                            applicable                 : false,
-                            outcome                    : 'pre-activation'
+                            activatedAt                : null, activationIssueNumber: this.reviewBudgetActivationIssueNumber,
+                            activationPullRequestNumber: null, applicable: false, outcome: 'pre-activation'
                         }
                     } else {
-                        const observedValue  = dependencies.now ? dependencies.now() : new Date();
-                        const observedAt     = new Date(observedValue).toISOString();
-                        const familySource   = await readOptionalFamilySource(dependencies.readFamilySource, viewer);
-                        const familyResolver = createTenantFamilyResolver({source: familySource,
-                            providerBaseUrl: operation.source.providerBaseUrl, observedAt});
+                        const observedAt     = new Date(dependencies.now ? dependencies.now() : new Date()).toISOString();
+                        const familyResolver = await createOperationFamilyResolver({
+                            readFamilySource: dependencies.readFamilySource, viewer, providerBaseUrl: operation.source.providerBaseUrl, observedAt
+                        });
                         const budgetValidation = validatePrReviewBudget({
                             activatedAt                : activationPullRequest.mergedAt,
                             activationIssueNumber      : this.reviewBudgetActivationIssueNumber,
@@ -4207,10 +3766,7 @@ class PullRequestService extends Base {
                             familyResolver,
                             observedAt
                         });
-
-                        if (budgetValidation.failure) {
-                            return budgetValidation.failure
-                        }
+                        if (budgetValidation.failure) return budgetValidation.failure;
 
                         reviewBudgetAudit = budgetValidation.audit;
                         submissionBody    = budgetValidation.body
@@ -4225,30 +3781,16 @@ class PullRequestService extends Base {
                 // one state its own rule excludes. @neo-gpt caught that one round after catching the
                 // defect it was fixing.
                 if (ROUND_2_H1.test(body)) {
-                    const relationFailure = getRound2DispositionRelationFailure({
-                        body,
-                        reviews: pullRequest?.reviews?.nodes,
-                        state
-                    });
-
-                    if (relationFailure) {
-                        return relationFailure;
-                    }
+                    const relationFailure = getRound2DispositionRelationFailure({body, reviews: pullRequest?.reviews?.nodes, state});
+                    if (relationFailure) return relationFailure;
                 }
 
                 if (preflightDebtScan.numbers.length > 0) {
                     const debtFailure = await verifyArchitectureDebtRoutes({
-                        numbers   : preflightDebtScan.numbers,
-                        owner     : target.owner,
-                        prNumber  : pr_number,
-                        query     : operation.query,
-                        repo      : target.repo,
-                        repository: target.fullName
+                        numbers: preflightDebtScan.numbers, owner: target.owner, prNumber: pr_number,
+                        query  : operation.query, repo: target.repo, repository: target.fullName
                     });
-
-                    if (debtFailure) {
-                        return debtFailure;
-                    }
+                    if (debtFailure) return debtFailure;
                 }
 
                 let verifiedCommitOid;
@@ -4265,10 +3807,7 @@ class PullRequestService extends Base {
                                 const response = await operation.rest('GET', `/repos/${target.fullName}/pulls/${pr_number}`),
                                       parsed   = parseReviewAdmissionMergeability(response);
 
-                                if (parsed) {
-                                    lastObservation = parsed;
-                                }
-
+                                if (parsed) lastObservation = parsed;
                                 return parsed;
                             },
                             waitFn  : dependencies.waitFn ?? waitForReviewAdmissionMergeability,
@@ -4276,79 +3815,60 @@ class PullRequestService extends Base {
                         });
                     } catch (mergeabilityError) {
                         logger.warn(`Approval mergeability read failed on ${target.fullName} PR #${pr_number}: ${mergeabilityError.message}`);
-                        return {
-                            error  : 'Pull request mergeability unavailable',
-                            message: `Cannot submit APPROVED review on PR #${pr_number}: live GitHub pull-request read failed after ${Math.max(1, observedReads)} source read(s) (${mergeabilityError.message}; separate pre-submit source read, reviewer requests unchanged). Retry after GitHub REST mergeability is reachable.`,
-                            code   : 'PR_MERGEABILITY_UNAVAILABLE',
+                        return buildMergeabilityRefusal({
+                            code           : 'PR_MERGEABILITY_UNAVAILABLE',
+                            message        : `Cannot submit APPROVED review on PR #${pr_number}: live GitHub pull-request read failed after ${Math.max(1, observedReads)} source read(s) (${mergeabilityError.message}; separate pre-submit source read, reviewer requests unchanged). Retry after GitHub REST mergeability is reachable.`,
                             pr_number,
-                            ...(lastObservation ? {
-                                headSha: lastObservation.headSha,
-                                baseSha: lastObservation.baseSha
-                            } : {}),
-                            mergeabilityAttempts: Math.max(1, observedReads)
-                        };
+                            coordinate     : lastObservation,
+                            attempts       : Math.max(1, observedReads),
+                            omitMissingShas: true
+                        });
                     }
 
                     const coordinate = admission.observation || lastObservation || {};
 
                     if (coordinate.headSha && coordinate.headSha !== pullRequest.headRefOid) {
                         logger.warn(`Approval mergeability head mismatch on ${target.fullName} PR #${pr_number}: reviewed ${pullRequest.headRefOid}, observed ${coordinate.headSha}`);
-                        return {
-                            error               : 'Pull request mergeability unavailable',
-                            message             : `Cannot submit APPROVED review on PR #${pr_number}: live GitHub pull-request read observed head ${coordinate.headSha} on base ${coordinate.baseSha}, which differs from reviewed head ${pullRequest.headRefOid} (separate pre-submit source read; reviewer requests unchanged). Re-read the pull request before approving.`,
-                            code                : 'PR_MERGEABILITY_UNAVAILABLE',
+                        return buildMergeabilityRefusal({
+                            code    : 'PR_MERGEABILITY_UNAVAILABLE',
+                            message : `Cannot submit APPROVED review on PR #${pr_number}: live GitHub pull-request read observed head ${coordinate.headSha} on base ${coordinate.baseSha}, which differs from reviewed head ${pullRequest.headRefOid} (separate pre-submit source read; reviewer requests unchanged). Re-read the pull request before approving.`,
                             pr_number,
-                            headSha             : coordinate.headSha,
-                            baseSha             : coordinate.baseSha,
-                            mergeabilityAttempts: admission.attempts
-                        };
+                            coordinate,
+                            attempts: admission.attempts
+                        });
                     }
 
                     if (admission.kind === 'conflicting') {
                         logger.warn(`Refusing APPROVED review on conflicting ${target.fullName} PR #${pr_number}`);
-                        return {
-                            error               : 'Pull request has merge conflicts',
-                            message             : `Cannot submit APPROVED review on PR #${pr_number}: live GitHub pull-request read observed head ${coordinate.headSha} conflicting with current base ${coordinate.baseSha} (separate pre-submit source read; reviewer requests and public check history are unchanged). Rebase or resolve conflicts, then re-run current-head CI before approving.`,
-                            code                : 'PR_MERGE_CONFLICT',
+                        return buildMergeabilityRefusal({
+                            code    : 'PR_MERGE_CONFLICT',
+                            message : `Cannot submit APPROVED review on PR #${pr_number}: live GitHub pull-request read observed head ${coordinate.headSha} conflicting with current base ${coordinate.baseSha} (separate pre-submit source read; reviewer requests and public check history are unchanged). Rebase or resolve conflicts, then re-run current-head CI before approving.`,
                             pr_number,
-                            headSha             : coordinate.headSha,
-                            baseSha             : coordinate.baseSha,
-                            mergeabilityAttempts: admission.attempts
-                        };
+                            coordinate,
+                            attempts: admission.attempts
+                        });
                     }
 
                     if (admission.kind !== 'mergeable') {
                         logger.warn(`Approval mergeability unavailable on ${target.fullName} PR #${pr_number}: ${admission.reason}`);
-                        return {
-                            error  : 'Pull request mergeability unavailable',
-                            message: `Cannot submit APPROVED review on PR #${pr_number}: live GitHub pull-request read did not produce a usable mergeability verdict after ${admission.attempts} source read(s) (${admission.reason}; separate pre-submit source read, reviewer requests unchanged, and unavailable is not evidence of either a conflict or a clean head). Retry after GitHub finishes computing the test merge.`,
-                            code   : 'PR_MERGEABILITY_UNAVAILABLE',
+                        return buildMergeabilityRefusal({
+                            code           : 'PR_MERGEABILITY_UNAVAILABLE',
+                            message        : `Cannot submit APPROVED review on PR #${pr_number}: live GitHub pull-request read did not produce a usable mergeability verdict after ${admission.attempts} source read(s) (${admission.reason}; separate pre-submit source read, reviewer requests unchanged, and unavailable is not evidence of either a conflict or a clean head). Retry after GitHub finishes computing the test merge.`,
                             pr_number,
-                            ...(coordinate.headSha ? {headSha: coordinate.headSha} : {}),
-                            ...(coordinate.baseSha ? {baseSha: coordinate.baseSha} : {}),
-                            mergeabilityAttempts: admission.attempts
-                        };
+                            coordinate,
+                            attempts       : admission.attempts,
+                            omitMissingShas: true
+                        });
                     }
 
                     verifiedCommitOid = coordinate.headSha;
                 }
 
                 const reviewData = await operation.query(ADD_PULL_REQUEST_REVIEW, {
-                    pullRequestId,
-                    body: submissionBody,
-                    event,
-                    ...(verifiedCommitOid ? {commitOID: verifiedCommitOid} : {})
+                    pullRequestId, body: submissionBody, event, ...(verifiedCommitOid ? {commitOID: verifiedCommitOid} : {})
                 });
-
                 const review = reviewData?.addPullRequestReview?.pullRequestReview;
-
-                if (!review) {
-                    return {
-                        error  : 'GraphQL API request failed',
-                        message: 'addPullRequestReview returned no pullRequestReview node.',
-                        code   : 'GRAPHQL_API_ERROR'
-                    };
-                }
+                if (!review) return graphqlError('addPullRequestReview returned no pullRequestReview node.');
 
                 // The submitted body is not the body the caller handed us: a machine-owned tail was
                 // appended. `update` requires that tail back byte-identical, so a caller who later
@@ -4372,21 +3892,13 @@ class PullRequestService extends Base {
                 };
             } catch (error) {
                 logger.error(`Error creating PR review on ${target.fullName} PR #${pr_number}:`, error);
-                return {
-                    error  : 'GraphQL API request failed',
-                    message: error.message,
-                    code   : error.code || 'GRAPHQL_API_ERROR'
-                };
+                return graphqlError(error.message, error.code || 'GRAPHQL_API_ERROR');
             }
         }
 
         // action === 'update'
         if (!review_id) {
-            return {
-                error  : 'Bad Request',
-                message: "Missing required argument for 'update': 'review_id' (the GraphQL node ID of the existing review).",
-                code   : 'MISSING_ARGUMENTS'
-            };
+            return badRequest("Missing required argument for 'update': 'review_id' (the GraphQL node ID of the existing review).", 'MISSING_ARGUMENTS');
         }
 
         try {
@@ -4394,78 +3906,56 @@ class PullRequestService extends Base {
             const currentReview = currentData?.node;
 
             if (!currentReview?.id) {
-                return {
-                    error  : 'Not Found',
-                    message: `Pull request review ${review_id} not found or returned no review node.`,
-                    code   : 'PR_REVIEW_NOT_FOUND'
-                }
+                return notFound(`Pull request review ${review_id} not found or returned no review node.`, 'PR_REVIEW_NOT_FOUND');
             }
 
             const actualRepo = currentReview.pullRequest?.repository?.nameWithOwner;
 
             if (target.explicit && (!actualRepo || actualRepo.toLowerCase() !== target.fullName.toLowerCase())) {
-                return {
-                    error  : 'Repository Target Mismatch',
-                    message: actualRepo
+                return failEnvelope(
+                    'REPOSITORY_TARGET_MISMATCH',
+                    'Repository Target Mismatch',
+                    actualRepo
                         ? `Pull request review ${review_id} belongs to ${actualRepo}, not selected repository ${target.fullName}; no update was sent.`
                         : `Pull request review ${review_id} carried no repository identity, so selected repository ${target.fullName} could not be verified; no update was sent.`,
-                    code        : 'REPOSITORY_TARGET_MISMATCH',
-                    actualRepo  : actualRepo || null,
-                    selectedRepo: target.fullName
-                }
+                    {actualRepo: actualRepo || null, selectedRepo: target.fullName}
+                );
             }
 
-            const currentBody   = currentReview.body || '';
-            const currentAudit  = getReviewBudgetAuditSnapshot(currentBody);
-            const incomingAudit = getReviewBudgetAuditSnapshot(body);
-            const markerChanges = [];
+            const currentBody     = currentReview.body || '';
+            const currentAudit    = getReviewBudgetAuditSnapshot(currentBody);
+            const incomingAudit   = getReviewBudgetAuditSnapshot(body);
+            const hasMarkerChange = (a, b) => a !== b || a > 1 || b > 1;
+            const markerChanges   = [
+                ...(hasMarkerChange(currentAudit.managedCount, incomingAudit.managedCount) ? [BUDGET_MANAGED] : []),
+                ...(hasMarkerChange(currentAudit.overrideCount, incomingAudit.overrideCount) ? [BUDGET_OVERRIDE] : []),
+                ...(!currentAudit.structureValid || !incomingAudit.structureValid ? ['machine-owned-tail-structure'] : [])
+            ];
 
-            if (currentAudit.managedCount !== incomingAudit.managedCount ||
-                currentAudit.managedCount > 1 || incomingAudit.managedCount > 1) {
-                markerChanges.push(BUDGET_MANAGED)
-            }
-
-            if (currentAudit.overrideCount !== incomingAudit.overrideCount ||
-                currentAudit.overrideCount > 1 || incomingAudit.overrideCount > 1) {
-                markerChanges.push(BUDGET_OVERRIDE)
-            }
-
-            if (!currentAudit.structureValid || !incomingAudit.structureValid) {
-                markerChanges.push('machine-owned-tail-structure')
-            }
-
-            const currentTerminal   = classifyDropSupersedeReview(currentBody).intent;
-            const incomingTerminal  = classifyDropSupersedeReview(body).intent;
+            const terminalChanged   = classifyDropSupersedeReview(currentBody).intent !== classifyDropSupersedeReview(body).intent;
             const auditFieldChanges = [
                 ...(currentAudit.tail === incomingAudit.tail ? [] : ['machine-owned-tail']),
                 ...currentAudit.auditFieldsOutsideTail.map(label => `current-outside-tail:${label}`),
                 ...incomingAudit.auditFieldsOutsideTail.map(label => `incoming-outside-tail:${label}`)
             ];
 
-            if (markerChanges.length > 0 || currentTerminal !== incomingTerminal || auditFieldChanges.length > 0) {
-                return {
-                    error  : 'PR Review Budget Audit Validation Failed',
-                    message: buildReviewBudgetAuditRefusal({
-                        currentAudit,
-                        incomingAudit,
+            if (markerChanges.length > 0 || terminalChanged || auditFieldChanges.length > 0) {
+                return failEnvelope(
+                    'PR_REVIEW_BUDGET_AUDIT_IMMUTABLE',
+                    'PR Review Budget Audit Validation Failed',
+                    buildReviewBudgetAuditRefusal({currentAudit, incomingAudit, markerChanges, auditFieldChanges, terminalChanged}),
+                    {
+                        // The exact bytes to restore, so the remedy does not require reconstructing them.
+                        ...(currentAudit.tail ? {requiredTail: currentAudit.tail} : {}),
                         markerChanges,
                         auditFieldChanges,
-                        terminalChanged: currentTerminal !== incomingTerminal
-                    }),
-                    code                         : 'PR_REVIEW_BUDGET_AUDIT_IMMUTABLE',
-                    // The exact bytes to restore, so the remedy does not require reconstructing them.
-                    ...(currentAudit.tail ? {requiredTail: currentAudit.tail} : {}),
-                    markerChanges,
-                    auditFieldChanges,
-                    terminalClassificationChanged: currentTerminal !== incomingTerminal
-                }
+                        terminalClassificationChanged: terminalChanged
+                    }
+                );
             }
 
             const updateTemplateFailure = getPrReviewTemplateValidationFailure(body, {reviewState: currentReview.state});
-
-            if (updateTemplateFailure) {
-                return updateTemplateFailure;
-            }
+            if (updateTemplateFailure) return updateTemplateFailure;
 
             // The same two demand guards the create path runs. Editing a submitted review is a second
             // way to raise a packet, and until this ran here the create-side guards could be walked
@@ -4478,20 +3968,16 @@ class PullRequestService extends Base {
             //
             // `CHANGES_REQUESTED` is deliberately absent: a demand packet is what that state is FOR,
             // and its ordinary round was charged when the review was created.
-            let updateDemandFailure = null;
-
-            if (currentReview.state === 'APPROVED') {
+            const updateDemandFailure = currentReview.state === 'APPROVED'
                 // Close targets need the PR body, which this path does not fetch. An approval edit is
                 // therefore held to the coordinate-and-form half of the rule; the create path, which
                 // has the projection, is where the close-target arm is enforced.
-                updateDemandFailure = getApproveFollowUpOwnershipFailure({body, subject: `review ${review_id}`})
-            } else if (currentReview.state === 'COMMENTED') {
-                updateDemandFailure = getCommentActionPacketFailure({body, subject: `review ${review_id}`})
-            }
+                ? getApproveFollowUpOwnershipFailure({body, subject: `review ${review_id}`})
+                : currentReview.state === 'COMMENTED'
+                    ? getCommentActionPacketFailure({body, subject: `review ${review_id}`})
+                    : null;
 
-            if (updateDemandFailure) {
-                return updateDemandFailure
-            }
+            if (updateDemandFailure) return updateDemandFailure;
 
             // The Round-2 relation, as on create; the edited review is no candidate, it would cite itself
             if (ROUND_2_H1.test(body)) {
@@ -4500,10 +3986,7 @@ class PullRequestService extends Base {
                     reviews: (currentReview.pullRequest?.reviews?.nodes || []).filter(review => review?.id !== currentReview.id),
                     state  : SUBMISSION_STATE_OF_REVIEW[currentReview.state] ?? currentReview.state
                 });
-
-                if (relationFailure) {
-                    return relationFailure
-                }
+                if (relationFailure) return relationFailure;
             }
 
             const updateDebtFailure = await verifyUpdatePrReviewDebt({
@@ -4513,24 +3996,13 @@ class PullRequestService extends Base {
                 query: GraphqlService.query.bind(GraphqlService),
                 target
             });
+            if (updateDebtFailure) return updateDebtFailure;
 
-            if (updateDebtFailure) {
-                return updateDebtFailure;
-            }
-
-            const updateData = await GraphqlService.query(UPDATE_PULL_REQUEST_REVIEW, {
-                pullRequestReviewId: review_id,
-                body
-            });
-
-            const review = updateData?.updatePullRequestReview?.pullRequestReview;
+            const updateData = await GraphqlService.query(UPDATE_PULL_REQUEST_REVIEW, {pullRequestReviewId: review_id, body});
+            const review     = updateData?.updatePullRequestReview?.pullRequestReview;
 
             if (!review) {
-                return {
-                    error  : 'GraphQL API request failed',
-                    message: 'updatePullRequestReview returned no pullRequestReview node.',
-                    code   : 'GRAPHQL_API_ERROR'
-                };
+                return graphqlError('updatePullRequestReview returned no pullRequestReview node.');
             }
 
             return {
@@ -4542,11 +4014,7 @@ class PullRequestService extends Base {
             };
         } catch (error) {
             logger.error(`Error updating PR review ${review_id} for selected repository ${target.fullName}:`, error);
-            return {
-                error  : 'GraphQL API request failed',
-                message: error.message,
-                code   : 'GRAPHQL_API_ERROR'
-            };
+            return graphqlError(error.message);
         }
     }
 
@@ -4604,28 +4072,21 @@ class PullRequestService extends Base {
             mergeabilityAttempts = REVIEW_ADMISSION_MERGEABILITY_ATTEMPTS
         } = {}
     ) {
-        const target = resolveRepositoryTarget(repo, {owner: aiConfig.owner, repo: aiConfig.repo});
+        const target = resolveTarget(repo);
 
         if (target.error) return target;
 
         if (!['add', 'remove'].includes(action)) {
-            return {
-                error  : 'Bad Request',
-                message: "Invalid action. Must be 'add' or 'remove'.",
-                code   : 'INVALID_ARGUMENTS'
-            };
+            return badRequest("Invalid action. Must be 'add' or 'remove'.");
         }
 
         // Logins/slugs may arrive with a leading `@`; the REST body wants bare values.
-        const reviewerList     = (reviewers || []).map(r => r.replace(/^@/, ''));
-        const teamReviewerList = (team_reviewers || []).map(t => t.replace(/^@/, ''));
+        const stripAt      = list => (list || []).map(v => v.replace(/^@/, ''));
+        const reviewerList = stripAt(reviewers),
+              teamReviewerList = stripAt(team_reviewers);
 
         if (reviewerList.length === 0 && teamReviewerList.length === 0) {
-            return {
-                error  : 'Bad Request',
-                message: "At least one entry in 'reviewers' or 'team_reviewers' is required.",
-                code   : 'MISSING_ARGUMENTS'
-            };
+            return badRequest("At least one entry in 'reviewers' or 'team_reviewers' is required.", 'MISSING_ARGUMENTS');
         }
 
         try {
@@ -4633,7 +4094,6 @@ class PullRequestService extends Base {
                 const admission = await readReviewAdmissionMergeability({
                     readObservation: async () => {
                         const {stdout} = await execFn(`gh api repos/${target.fullName}/pulls/${pr_number}`, {cwd: aiConfig.projectRoot}) || {};
-
                         return parseReviewAdmissionMergeability(stdout);
                     },
                     waitFn,
@@ -4643,28 +4103,24 @@ class PullRequestService extends Base {
 
                 if (admission.kind === 'conflicting') {
                     logger.warn(`Refusing reviewer assignment on conflicting ${target.fullName} PR #${pr_number}`);
-                    return {
-                        error               : 'Pull request has merge conflicts',
-                        message             : `Cannot request reviewers on PR #${pr_number}: GitHub reports the live head cannot be merged with the current base. Rebase or resolve conflicts, then re-run current-head CI and reviewer admission.`,
-                        code                : 'PR_MERGE_CONFLICT',
+                    return buildMergeabilityRefusal({
+                        code    : 'PR_MERGE_CONFLICT',
+                        message : `Cannot request reviewers on PR #${pr_number}: GitHub reports the live head cannot be merged with the current base. Rebase or resolve conflicts, then re-run current-head CI and reviewer admission.`,
                         pr_number,
-                        headSha             : coordinate.headSha,
-                        baseSha             : coordinate.baseSha,
-                        mergeabilityAttempts: admission.attempts
-                    };
+                        coordinate,
+                        attempts: admission.attempts
+                    });
                 }
 
                 if (admission.kind !== 'mergeable') {
                     logger.warn(`Reviewer admission mergeability unavailable on ${target.fullName} PR #${pr_number}: ${admission.reason}`);
-                    return {
-                        error               : 'Pull request mergeability unavailable',
-                        message             : `Cannot request reviewers on PR #${pr_number}: GitHub did not produce a usable mergeability verdict after ${admission.attempts} source read(s) (${admission.reason}). Retry after GitHub finishes computing the test merge; unavailable is not evidence of either a conflict or a clean head.`,
-                        code                : 'PR_MERGEABILITY_UNAVAILABLE',
+                    return buildMergeabilityRefusal({
+                        code    : 'PR_MERGEABILITY_UNAVAILABLE',
+                        message : `Cannot request reviewers on PR #${pr_number}: GitHub did not produce a usable mergeability verdict after ${admission.attempts} source read(s) (${admission.reason}). Retry after GitHub finishes computing the test merge; unavailable is not evidence of either a conflict or a clean head.`,
                         pr_number,
-                        headSha             : coordinate.headSha,
-                        baseSha             : coordinate.baseSha,
-                        mergeabilityAttempts: admission.attempts
-                    };
+                        coordinate,
+                        attempts: admission.attempts
+                    });
                 }
             }
 
@@ -4674,13 +4130,10 @@ class PullRequestService extends Base {
             // fails for every agent on that credential class. REST needs only `repo`. Request body:
             // `reviewers[]` (user logins) + `team_reviewers[]` (bare team slugs — REST takes the slug, not
             // the `owner/slug` form `gh pr edit` requires).
-            const method        = action === 'add' ? 'POST' : 'DELETE';
-            const reviewerFlags = reviewerList.map(r => `-f 'reviewers[]=${r}'`).join(' ');
-            const teamFlags     = teamReviewerList.map(t => `-f 'team_reviewers[]=${t}'`).join(' ');
-            const allFlags      = [reviewerFlags, teamFlags].filter(Boolean).join(' ');
-            const allTargets    = [...reviewerList, ...teamReviewerList];
-
-            const command = `gh api repos/${target.owner}/${target.repo}/pulls/${pr_number}/requested_reviewers -X ${method} ${allFlags}`;
+            const method     = action === 'add' ? 'POST' : 'DELETE';
+            const allFlags   = [...reviewerList.map(r => `-f 'reviewers[]=${r}'`), ...teamReviewerList.map(t => `-f 'team_reviewers[]=${t}'`)].join(' ');
+            const allTargets = [...reviewerList, ...teamReviewerList];
+            const command    = `gh api repos/${target.owner}/${target.repo}/pulls/${pr_number}/requested_reviewers -X ${method} ${allFlags}`;
             logger.info(`Attempting to ${action} reviewers on ${target.fullName} PR #${pr_number} via REST: ${allTargets.join(', ')}`);
 
             const {stdout} = await execFn(command, {cwd: aiConfig.projectRoot}) || {};
@@ -4697,19 +4150,19 @@ class PullRequestService extends Base {
 
             if (!seated) {
                 logger.error(`Unverifiable requested_reviewers response on ${target.fullName} PR #${pr_number}`);
-                return {
-                    error  : 'Reviewer state unverifiable',
-                    message: `Cannot confirm reviewer state on PR #${pr_number}: the requested_reviewers response did not carry the expected 'requested_reviewers'/'requested_teams' arrays, so whether ${allTargets.join(', ')} ${action === 'add' ? 'was seated' : 'was removed'} is unknown. Re-read the PR before trusting any reviewer assumption.`,
-                    code   : 'REVIEWER_STATE_UNVERIFIABLE',
-                    pr_number
-                };
+                return failEnvelope('REVIEWER_STATE_UNVERIFIABLE', 'Reviewer state unverifiable',
+                    `Cannot confirm reviewer state on PR #${pr_number}: the requested_reviewers response did not carry the expected 'requested_reviewers'/'requested_teams' arrays, so whether ${allTargets.join(', ')} ${action === 'add' ? 'was seated' : 'was removed'} is unknown. Re-read the PR before trusting any reviewer assumption.`,
+                    {pr_number});
             }
 
             // `add` demands presence, `remove` demands absence — the same read-back, inverted.
-            const wanted        = action === 'add';
-            const unseatedUsers = reviewerList    .filter(login => seated.users.has(login.toLowerCase()) !== wanted);
-            const unseatedTeams = teamReviewerList.filter(slug  => seated.teams.has(slug .toLowerCase()) !== wanted);
-            const unseated      = [...unseatedUsers, ...unseatedTeams];
+            const wanted   = action === 'add';
+            const unseated = [
+                ...reviewerList    .filter(login => seated.users.has(login.toLowerCase()) !== wanted),
+                ...teamReviewerList.filter(slug  => seated.teams.has(slug .toLowerCase()) !== wanted)
+            ];
+            // Derived from GitHub's response, not from the caller's arguments — that is the whole point.
+            const verified = {verifiedReviewers: [...seated.users], verifiedTeamReviewers: [...seated.teams]};
 
             if (unseated.length > 0) {
                 // The two actions fail into OPPOSITE observed states, so they cannot share one envelope.
@@ -4717,55 +4170,35 @@ class PullRequestService extends Base {
                 // "reviewer not seated" and pointing them at the roster describes the inverse of what
                 // GitHub just returned, and sends them to look for a nonexistent login when the login
                 // demonstrably exists and holds the seat. Each action names its own postcondition.
-                const failure = wanted
-                    ? {
-                        error  : 'Reviewer not seated',
-                        code   : 'REVIEWER_NOT_SEATED',
-                        message: `${unseated.join(', ')} were not seated as reviewers on PR #${pr_number}. ` +
-                            `GitHub returned a successful mutation response, but the returned reviewer state ` +
-                            `does not include them — the usual cause is a login that does not exist or is not ` +
-                            `a collaborator. Verify the login against the roster in ai/graph/identityRoots.mjs.`
-                    }
-                    : {
-                        error  : 'Reviewer still requested',
-                        code   : 'REVIEWER_STILL_REQUESTED',
-                        message: `${unseated.join(', ')} remain requested reviewers on PR #${pr_number}: the ` +
-                            `removal was not applied. GitHub returned a successful mutation response, but the ` +
-                            `returned reviewer state still lists them, so the seat is NOT free. Re-read the ` +
-                            `PR's reviewer state before assigning it to anyone else.`
-                    };
+                const code    = wanted ? 'REVIEWER_NOT_SEATED' : 'REVIEWER_STILL_REQUESTED';
+                const error   = wanted ? 'Reviewer not seated' : 'Reviewer still requested';
+                const message = wanted
+                    ? `${unseated.join(', ')} were not seated as reviewers on PR #${pr_number}. GitHub returned a successful mutation response, but the returned reviewer state does not include them — the usual cause is a login that does not exist or is not a collaborator. Verify the login against the roster in ai/graph/identityRoots.mjs.`
+                    : `${unseated.join(', ')} remain requested reviewers on PR #${pr_number}: the removal was not applied. GitHub returned a successful mutation response, but the returned reviewer state still lists them, so the seat is NOT free. Re-read the PR's reviewer state before assigning it to anyone else.`;
 
-                logger.error(`${failure.code} on ${target.fullName} PR #${pr_number}: ${unseated.join(', ')}`);
+                logger.error(`${code} on ${target.fullName} PR #${pr_number}: ${unseated.join(', ')}`);
 
-                return {
-                    ...failure,
+                return failEnvelope(code, error, message, {
                     pr_number,
                     // Targets whose requested change was not applied: absent after `add`, present after
                     // `remove`. The name reads add-shaped; the meaning is action-relative, and `code` is
                     // the field that says which direction failed.
                     unseated,
                     // Same meaning as on the success path: who GitHub reports as seated right now.
-                    verifiedReviewers    : [...seated.users],
-                    verifiedTeamReviewers: [...seated.teams]
-                };
+                    ...verified
+                });
             }
 
-            const verb = action === 'add' ? 'requested' : 'removed';
             return {
-                message              : `Successfully ${verb} reviewers on PR #${pr_number}: ${allTargets.join(', ')} (verified against the returned reviewer state)`,
+                message: `Successfully ${action === 'add' ? 'requested' : 'removed'} reviewers on PR #${pr_number}: ${allTargets.join(', ')} (verified against the returned reviewer state)`,
                 pr_number,
-                // Derived from GitHub's response, not from the caller's arguments — that is the whole point.
-                verifiedReviewers    : [...seated.users],
-                verifiedTeamReviewers: [...seated.teams]
+                ...verified
             };
         } catch (error) {
             logger.error(`Error managing reviewers on ${target.fullName} PR #${pr_number}:`, error);
-            return {
-                error  : 'GitHub API request failed',
-                message: `Failed to ${action} reviewers on PR #${pr_number}: ${error.message} (the reviewer-admission and requested_reviewers REST reads need only the repo scope)`,
-                code   : 'GH_API_ERROR',
-                details: error.stderr || error.message
-            };
+            return failEnvelope('GH_API_ERROR', 'GitHub API request failed',
+                `Failed to ${action} reviewers on PR #${pr_number}: ${error.message} (the reviewer-admission and requested_reviewers REST reads need only the repo scope)`,
+                {details: error.stderr || error.message});
         }
     }
 }
