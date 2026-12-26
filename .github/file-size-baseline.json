@@ -14,7 +14,7 @@
     "ai/services/knowledge-base/IngestionService.mjs": 1975,
     "ai/services/knowledge-base/VectorService.mjs": 1410,
     "ai/services/memory-core/GraphService.mjs": 1232,
-    "ai/services/memory-core/HealthService.mjs": 1438,
+    "ai/services/memory-core/HealthService.mjs": 1109,
     "ai/services/memory-core/MailboxService.mjs": 4570,
     "ai/services/memory-core/MemoryService.mjs": 1673,
     "ai/services/memory-core/TextEmbeddingService.mjs": 1120,
