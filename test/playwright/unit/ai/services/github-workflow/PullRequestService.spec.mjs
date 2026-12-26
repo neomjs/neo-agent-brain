@@ -1295,6 +1295,8 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
         const orphan = body => ask({comments: [{author: null, createdAt: '2026-07-29T09:00:00.000Z', body}]});
         expect(await orphan('[MERGE_HOLD] not yet')).toMatchObject({codes: ['STOP'], strict: 'merge-ready-observed'});
         expect((await orphan('Thank you!')).allowed).toBe(true);
+        // Written as seats write it. The narrow reading of strict readiness passes over it.
+        expect(await ask({comments: [{author: {login: 'neo-gpt-emmy'}, createdAt: '2026-07-29T09:00:00.000Z', body: '**[MERGE_HOLD]** not yet'}]})).toMatchObject({codes: ['STOP'], strict: 'merge-ready-observed'});
         // Stop, then approve: strict readiness takes the approval as the answer, this verdict doesn't.
         const held = await ask({comments: [{author: {login: 'neo-gpt-emmy'}, createdAt: '2026-07-29T06:00:00.000Z', body: '[MERGE_HOLD]'}]});
         expect(held.codes).toEqual(['STOP']);

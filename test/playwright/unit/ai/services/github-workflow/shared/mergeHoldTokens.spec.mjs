@@ -1,5 +1,5 @@
-import {test, expect}                                            from '@playwright/test';
-import {mergeHoldToken, readMergeHoldComments, resolveMergeHold} from '../../../../../../../ai/services/github-workflow/shared/mergeHoldTokens.mjs';
+import {test, expect}                                    from '@playwright/test';
+import {findMergeHold, mergeHoldToken, resolveMergeHold} from '../../../../../../../ai/services/github-workflow/shared/mergeHoldTokens.mjs';
 
 /**
  * Pure arms for the reviewer-hold reader.
@@ -23,16 +23,6 @@ test.describe('mergeHoldTokens', () => {
             // The whole point: otherwise any drive-by comment blocks any PR. An earlier cut
             // returned `true` here, reading "no review yet" as "nothing has cleared it".
             expect(resolveMergeHold({comments: [hold('drive-by', T1)], reviews: []}).held).toBe(false);
-        });
-
-        test('a hold whose account is gone is still read, and gives no standing here', () => {
-            const {nodes} = readMergeHoldComments({nodes: [
-                {author: null, createdAt: T1, databaseId: 5, body: '[MERGE_HOLD] wait'},
-                {author: null, createdAt: T1, databaseId: 6, body: 'thank you'}
-            ]});
-
-            expect(nodes).toEqual([{login: null, createdAt: T1, commentId: 5, token: 'merge_hold'}]);
-            expect(resolveMergeHold({comments: nodes, reviews: [rev('peer-a', T0)]}).held).toBe(false);
         });
 
         test('a commenter who reviewed but never APPROVED is not a holder', () => {
@@ -159,6 +149,39 @@ test.describe('mergeHoldTokens', () => {
         test('an issuance opening a later block still counts', () => {
             // Non-vacuity for the block rule: it must not reduce to "only the first line can hold".
             expect(mergeHoldToken('Some context first.\n\n[MERGE_HOLD] and here is the reason')).toBe('merge_hold');
+        });
+    });
+
+    test.describe('the wider reading, for a step that merges without another look', () => {
+        const hold = (...texts) => texts.forEach(text => expect(findMergeHold(text), text).toBe('merge_hold')),
+              none = (...texts) => texts.forEach(text => expect(findMergeHold(text), text).toBe(null));
+
+        test('reads the holds that seats have really written', () => {
+            // Real texts, all of them meant. The narrow reading misses every one.
+            const real = ['## 🔴 [MERGE_HOLD] Self-reported: this fix TRADES one worker error for another.', '**[MERGE_HOLD]** — author\'s hold, despite the approval.',
+                '**[MERGE_HOLD] Lifetime, raised by the operator.** I approved this twice.', '## Merge hold: the exit-wait scaffolding is gone'];
+
+            hold(...real, '[MERGE_HOLD]', '## `[MERGE_HOLD]`');
+            real.forEach(text => expect(mergeHoldToken(text), text).toBe(null))
+        });
+
+        test('needs no paragraph of its own, no exact spelling and no plain line', () => {
+            hold('Approved.\n[MERGE_HOLD] until Monday', '## Status\n[MERGE_HOLD] wait', '---\n[merge hold] wait', '- [MERGE-HOLD] wait', '- [ ] [MERGE_HOLD] wait', '1. [MERGE_HOLD] wait', '🛑 [MERGE_HOLD]', '[lane-update] [MERGE_HOLD]');
+            expect(findMergeHold('**[RE_REVIEW_HOLD]** new head')).toBe('re_review_hold');
+            expect(findMergeHold('[RE-REVIEW HOLD]')).toBe('re_review_hold')
+        });
+
+        test('a mention, an example, a table and what is struck out hold nothing', () => {
+            none('The `[MERGE_HOLD]` stands until a record exists.', 'This review clears my `[MERGE_HOLD]`.', 'No reason to hold this merge.', '```\n[MERGE_HOLD]\n```', '    [MERGE_HOLD]',
+                '| `[MERGE_HOLD]` | Wait even if already approved. |', '~~[MERGE_HOLD]~~ answered', '[MERGE_HOLD lifted] approved again at the head', '', undefined)
+        });
+
+        test('a quoted hold is somebody else\'s word, but not in a description', () => {
+            // The second one has stood in a description.
+            for (const text of ['> [MERGE_HOLD] one question left\n\nAnswered, thank you.', '> **Merge Hold (film pin):** Do **not** merge this yet.']) {
+                expect(findMergeHold(text), text).toBe(null);
+                expect(findMergeHold(text, {quotes: true}), text).toBe('merge_hold')
+            }
         });
     });
 });
