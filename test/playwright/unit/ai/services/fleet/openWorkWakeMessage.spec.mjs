@@ -343,12 +343,12 @@ test.describe('openWorkWakeMessage — the composed wake (#1536, #1607, #1609)',
             .toBe('open-work:' + JSON.stringify(['acme/app', 7, HEAD, SEAT, 'route-review', INSTANT]))
     });
 
-    test('a silent holder\'s escalation says the wake arrived and the action is still open, and names that holder (#1651)', () => {
+    test('a silent holder\'s escalation says it was asked and the action is still open, and names that holder (#1651, #2593)', () => {
         const silent = composeOpenWorkWake(validateOpenWorkObservation(stranded({kind: 'holder-silent'})).observation);
 
-        expect(silent.subject).toBe("[open-work:holder-silent] acme/app#7: observed the seat holding this pull request's next action has not acted on its delivered wake");
+        expect(silent.subject).toBe("[open-work:holder-silent] acme/app#7: observed the seat holding this pull request's next action was asked and has not acted");
         expect(silent.body).toContain(`Holder: ${HOLDER}\nEpisode: ${INSTANT}\n`);
-        expect(silent.body).toContain("The holder's wake arrived hours ago: reach the holder another way, or take the action yourself.");
+        expect(silent.body).toContain("The holder was asked hours ago: reach the holder another way, or take the action yourself.");
         expect(silent.task.id).toBe('open-work:' + JSON.stringify(['acme/app', 7, HEAD, SEAT, 'holder-silent', INSTANT, HOLDER]))
     });
 
@@ -417,7 +417,8 @@ test.describe('openWorkWakeMessage — the composed wake (#1536, #1607, #1609)',
             expect(relay.body).toContain(`Requested reviewer: ${DOROTHY}`);
             expect(relay.body).toContain(`Request ${DOROTHY}'s review on this pull request (for example via manage_pr_reviewers), then you are done.`);
             expect(relay.task.id).toBe('open-work:' + JSON.stringify(['acme/app', 7, HEAD, SEAT, kind, INSTANT, DOROTHY]));
-            expect(relay.task.id).not.toBe(direct.task.id)
+            expect(relay.task.id).not.toBe(direct.task.id);
+            expect(relay.body, 'the carrier only asks (#2593)').not.toContain('your review')
         }
     })
 });

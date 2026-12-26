@@ -30,6 +30,7 @@
  * action, but no seat is that author. A `holder-unreachable` slot is a holder wake that would be sent if the holder's
  * route were not `unreachable`. A `holder-silent` slot is an admitted holder wake the receiver recorded `delivered`,
  * whose action is still open {@link HOLDER_SILENT_MS} later: silence is certified from a delivery, never an attempt.
+ * A GitHub-routed reviewer gets no wake, so there GitHub's own record of the request certifies it.
  * Each wakes one rotation seat per head, and that seat is never the holder it escalates. A notice kind (an approved head
  * waiting on its close target's blocker) asks nothing a rotation seat could take over, so it never escalates.
  *
@@ -495,6 +496,14 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             const cfg = githubSeats[seat];
             return Boolean(cfg && (lower === `@${cfg.login}` || lower === `login:${cfg.login}`))
         },
+        // When GitHub last recorded a review request to the seat; NaN while no such record is readable
+        askedAt               = (row, seat) => {
+            const times = (row.reviewRecords?.events ?? [])
+                .filter(event => event?.kind === 'requested' && event.reviewer?.login?.toLowerCase() === githubSeats[seat].login)
+                .map(event => Date.parse(event.at));
+
+            return times.length ? Math.max(...times) : NaN
+        },
         recordHandedOutLoad   = (seat, row) => {
             if (!native(seat) || !row) return;
             const
@@ -731,6 +740,7 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
                 [slot, rotationSlot(row, 'holder-silent', wake.to), rotationSlot(row, 'holder-unreachable', wake.to)].forEach(key => current.add(key))
             }
         }
+        githubSeatIds.forEach(seat => current.add(rotationSlot(row, 'holder-silent', seat)))
     };
 
     /**
@@ -844,7 +854,13 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
                 holder.role === 'author' && row.owner?.kind === 'seat'
                 ? holder.ids.filter(native) : [];
 
-            for (const seat of seats) holdSeat(row, seat, holder.role, holder.kind, rowBaseline)
+            for (const seat of seats) holdSeat(row, seat, holder.role, holder.kind, rowBaseline);
+            // A GitHub-routed reviewer gets no wake whose silence could be read: the age of its request stands in for it
+            for (const seat of holder.role === 'reviewer' && !rowBaseline ? githubSeatIds : []) {
+                if (holder.ids.some(id => matchesSeatReviewer(seat, id)) && now - askedAt(row, seat) >= HOLDER_SILENT_MS) {
+                    rotate(row, 'holder-silent', seat)
+                }
+            }
         } else if (holder.role === 'none' && (row.ci === 'pending' || !['CONFLICTING', 'MERGEABLE'].includes(row.mergeable) ||
             // a head without CI is settled by `mergeState`, which GitHub recomputes on its own
             row.ci === null && row.mergeState === 'UNKNOWN')) {
