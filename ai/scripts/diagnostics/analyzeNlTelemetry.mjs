@@ -20,10 +20,6 @@ const __dirname  = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../../../');
 import aiConfig from '../../mcp/server/memory-core/config.mjs';
 
-// The Memory Core config leaf owns the NEO_MEMORY_DB_PATH env override.
-const DB_PATH    = aiConfig.storagePaths.graph;
-const RLAIF_PATH = aiConfig.datasets.rlaif.trajectories;
-
 const sessionId = process.argv[2];
 const save      = process.argv.includes('--save');
 
@@ -33,11 +29,11 @@ if (!sessionId) {
 }
 
 try {
-    if (!fs.existsSync(DB_PATH)) {
-        throw new Error(`Memory Core database not found at ${DB_PATH}. Run the agent OS to initialize.`);
+    if (!fs.existsSync(aiConfig.storagePaths.graph)) {
+        throw new Error(`Memory Core database not found at ${aiConfig.storagePaths.graph}. Run the agent OS to initialize.`);
     }
 
-    const db = new Database(DB_PATH, { readonly: true });
+    const db = new Database(aiConfig.storagePaths.graph, { readonly: true });
 
     // Fetch all memories
     const rows = db.prepare('SELECT metadata FROM neo_agent_memory_data').all();
@@ -116,17 +112,17 @@ try {
 
     if (save) {
         // Ensure directory exists
-        const rlaifDir = path.dirname(RLAIF_PATH);
+        const rlaifDir = path.dirname(aiConfig.datasets.rlaif.trajectories);
         if (!fs.existsSync(rlaifDir)) {
             fs.mkdirSync(rlaifDir, { recursive: true });
         }
 
         let saveCount = 0;
         for (const data of outputTrajectories) {
-            fs.appendFileSync(RLAIF_PATH, JSON.stringify(data) + '\n');
+            fs.appendFileSync(aiConfig.datasets.rlaif.trajectories, JSON.stringify(data) + '\n');
             saveCount++;
         }
-        console.log(`Successfully appended ${saveCount} trajectories to ${RLAIF_PATH}`);
+        console.log(`Successfully appended ${saveCount} trajectories to ${aiConfig.datasets.rlaif.trajectories}`);
     } else {
         console.log('\n--- Preview of Trajectory [0] ---');
         console.log(JSON.stringify(outputTrajectories[0], null, 2));
