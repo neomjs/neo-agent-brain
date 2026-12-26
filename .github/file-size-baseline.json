@@ -20,7 +20,7 @@
     "ai/services/graph/providerReadinessHelper.mjs": 2900,
     "ai/services/knowledge-base/helpers/sourceTreeIndex.mjs": 1054,
     "ai/services/knowledge-base/IngestionService.mjs": 1975,
-    "ai/services/knowledge-base/VectorService.mjs": 1407,
+    "ai/services/knowledge-base/VectorService.mjs": 1410,
     "ai/services/memory-core/GraphService.mjs": 1392,
     "ai/services/memory-core/HealthService.mjs": 1438,
     "ai/services/memory-core/MailboxService.mjs": 4570,

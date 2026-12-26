@@ -1515,8 +1515,11 @@ class VectorService extends Base {
                     if (embeddings === null) {
                         await this.writeGate.assertOpen('embed-batch');
                     }
-                    embeddings ??= await embedKbTexts(textsToEmbed, {
-                        operationLabel: 'knowledge base tenant ingestion embedding',
+                    embeddings ??= await TextEmbeddingService.embedTexts(textsToEmbed, mcConfig.embeddingProvider, {
+                        operationLabel          : 'knowledge base tenant ingestion embedding',
+                        operationStage          : 'kb-tenant-ingestion-embedding',
+                        providerActivityRecorder: KBRecorderService,
+                        service                 : 'knowledge-base',
                         shouldYield,
                         signal,
                         onProviderTimeout
