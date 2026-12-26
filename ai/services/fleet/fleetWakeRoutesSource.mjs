@@ -1,6 +1,6 @@
 import {createSeatArmingReader}                    from './seatArmingReader.mjs';
 import {PRESENCE_STATES, presenceIdentityForAgent} from './fleetPresenceStateAdapter.mjs';
-import {redactCredentials}                         from './redactCredentials.mjs'
+import * as ReadModel                              from './fleetReadModelPrimitives.mjs';
 
 /**
  * @module ai/services/fleet/fleetWakeRoutesSource
@@ -95,12 +95,8 @@ export function createFleetWakeRoutesSource({
     wakeIdentityFor = presenceIdentityForAgent,
     now = () => new Date()
 } = {}) {
-    if (typeof listAgents !== 'function') {
-        throw new TypeError('createFleetWakeRoutesSource requires a listAgents collaborator')
-    }
-    if (typeof resolveViewerIdentity !== 'function') {
-        throw new TypeError('createFleetWakeRoutesSource requires a resolveViewerIdentity collaborator')
-    }
+    ReadModel.assertFunctions([listAgents], 'createFleetWakeRoutesSource requires a listAgents collaborator');
+    ReadModel.assertFunctions([resolveViewerIdentity], 'createFleetWakeRoutesSource requires a resolveViewerIdentity collaborator');
 
     resolveSeatArming = resolveSeatArming ?? (wakeReceiverManifestPath
         ? createSeatArmingReader({manifestPath: wakeReceiverManifestPath})
@@ -132,17 +128,31 @@ export function createFleetWakeRoutesSource({
         // source-level degrade, never an empty fleet: "we cannot see the registry" must stay
         // distinguishable from "the registry is empty".
         return {
-            capability: {
+            capability: ReadModel.createCapabilityEnvelope({
                 source    : WAKE_ROUTES_SOURCE_LABEL,
                 state     : 'degraded',
                 confidence: 'none',
-                capturedAt: toIsoString(now()),
-                reason    : (agents instanceof Error ? redactReason(agents) : 'fleet roster answer unreadable') || 'fleet roster unreadable'
-            },
+                capturedAt: ReadModel.toIsoString(now()),
+                reason    : (agents instanceof Error ? ReadModel.redactReason(agents) : 'fleet roster answer unreadable') || 'fleet roster unreadable'
+            }),
             viewer,
             count: 0,
             seats: []
         }
+    }
+
+    function mapSeats(agents, projectSeat) {
+        const seats = [];
+
+        for (const agent of agents) {
+            if (!agent?.id) continue;
+
+            const identity = wakeIdentityFor(agent);
+
+            seats.push({agentId: agent.id, agentIdentity: identity, ...projectSeat(agent, identity)})
+        }
+
+        return seats
     }
 
     /**
@@ -167,26 +177,14 @@ export function createFleetWakeRoutesSource({
             return unreadableRosterResponse(agents, viewer)
         }
 
-        const seats = []
-
-        for (const agent of agents) {
-            if (!agent?.id) continue
-
-            const
-                identity   = wakeIdentityFor(agent),
-                subscribed = subscription.rowFor(identity)
-
-            seats.push({
-                agentId      : agent.id,
-                agentIdentity: identity,
-                subscription : subscribed,
-                armed        : explainUnarmed(withPullArming(arming.rowFor(identity), subscription.pullRouteFor(identity)), readFleetArming, agent.id),
-                delivery     : {state: delivery.state, reason: delivery.reason},
-                lastFailure  : failures.rowFor(identity),
-                presence     : presence.rowFor(identity),
-                rotation     : subscription.rotationFor(identity)
-            })
-        }
+        const seats = mapSeats(agents, (agent, identity) => ({
+            subscription: subscription.rowFor(identity),
+            armed       : explainUnarmed(withPullArming(arming.rowFor(identity), subscription.pullRouteFor(identity)), readFleetArming, agent.id),
+            delivery    : {state: delivery.state, reason: delivery.reason},
+            lastFailure : failures.rowFor(identity),
+            presence    : presence.rowFor(identity),
+            rotation    : subscription.rotationFor(identity)
+        }));
 
         // Axis availability decides the envelope over EVERY declared axis, because a decomposed
         // diagnostic envelope must certify the conjunction of all its constituents: `wired/observed`
@@ -201,11 +199,11 @@ export function createFleetWakeRoutesSource({
             anyTruth = axisOk.some(Boolean)
 
         return {
-            capability: {
+            capability: ReadModel.createCapabilityEnvelope({
                 source    : WAKE_ROUTES_SOURCE_LABEL,
                 state     : fullyOk ? 'wired' : 'degraded',
                 confidence: fullyOk ? 'observed' : (anyTruth ? 'partial' : 'none'),
-                capturedAt: toIsoString(now()),
+                capturedAt: ReadModel.toIsoString(now()),
                 reason    : fullyOk ? null : [
                     subscription.ok ? null : `subscription axis: ${subscription.reason}`,
                     arming.ok       ? null : `arming axis: ${arming.reason}`,
@@ -213,7 +211,7 @@ export function createFleetWakeRoutesSource({
                     failures.ok     ? null : `failure axis: ${failures.reason}`,
                     presence.ok     ? null : `presence axis: ${presence.reason}`
                 ].filter(Boolean).join('; ') || null
-            },
+            }),
             viewer,
             count: seats.length,
             seats
@@ -239,28 +237,16 @@ export function createFleetWakeRoutesSource({
             return unreadableRosterResponse(agents, viewer)
         }
 
-        const seats = [];
-
-        for (const agent of agents) {
-            if (!agent?.id) continue
-
-            const identity = wakeIdentityFor(agent);
-
-            seats.push({
-                agentId      : agent.id,
-                agentIdentity: identity,
-                rotation     : subscription.rotationFor(identity)
-            })
-        }
+        const seats = mapSeats(agents, (_agent, identity) => ({rotation: subscription.rotationFor(identity)}));
 
         return {
-            capability: {
+            capability: ReadModel.createCapabilityEnvelope({
                 source    : WAKE_ROUTES_SOURCE_LABEL,
                 state     : subscription.ok ? 'wired' : 'degraded',
                 confidence: subscription.ok ? 'observed' : 'none',
-                capturedAt: toIsoString(now()),
+                capturedAt: ReadModel.toIsoString(now()),
                 reason    : subscription.ok ? null : `subscription axis: ${subscription.reason}`
-            },
+            }),
             viewer,
             count: seats.length,
             seats
@@ -307,9 +293,9 @@ async function readSubscriptionAxis(listActiveSubscriptionObservations) {
             }
 
             observations.set(observation.identity, {
-                lastPollAt: stampOf(observation.lastPollAt),
+                lastPollAt: ReadModel.toNonEmptyString(observation.lastPollAt),
                 pullRoute : observation.pullRoute !== null && typeof observation.pullRoute === 'object'
-                    ? {lastPollAt: stampOf(observation.pullRoute.lastPollAt)}
+                    ? {lastPollAt: ReadModel.toNonEmptyString(observation.pullRoute.lastPollAt)}
                     : null,
                 rotation  : observation.rotation
             })
@@ -325,8 +311,12 @@ async function readSubscriptionAxis(listActiveSubscriptionObservations) {
                 : {state: 'none', reason: null}
         }
     } catch (error) {
-        return unreadable(redactReason(error) || 'subscription scan failed')
+        return unreadable(ReadModel.redactReason(error) || 'subscription scan failed')
     }
+}
+
+function unknownRowAxis(reason, rowExtra = {}, rowState = 'unknown') {
+    return {ok: false, reason, rowFor: () => ({state: rowState, ...rowExtra, reason})}
 }
 
 /**
@@ -349,31 +339,11 @@ async function readSubscriptionAxis(listActiveSubscriptionObservations) {
  * @private
  */
 async function readArmingAxis(resolveSeatArming) {
-    if (typeof resolveSeatArming !== 'function') {
-        return {ok: false, reason: ARMED_UNOBSERVED.reason, rowFor: () => ({...ARMED_UNOBSERVED})}
-    }
+    if (typeof resolveSeatArming !== 'function') return unknownRowAxis(ARMED_UNOBSERVED.reason, {}, ARMED_UNOBSERVED.state);
 
-    let answer
+    const answer = await ReadModel.resolveObservedMapAxis(resolveSeatArming, {label: 'seat arming'});
 
-    try {
-        answer = await resolveSeatArming()
-    } catch (error) {
-        const reason = redactReason(error) || 'seat arming read failed'
-
-        return {ok: false, reason, rowFor: () => ({state: 'unknown', reason})}
-    }
-
-    if ((answer?.state !== 'observed' && answer?.state !== 'unknown') || !(answer?.byIdentity instanceof Map)) {
-        const reason = 'seat arming resolver returned an out-of-contract value'
-
-        return {ok: false, reason, rowFor: () => ({state: 'unknown', reason})}
-    }
-
-    if (answer.state === 'unknown') {
-        const reason = redactReason(answer.reason) || 'seat arming resolver answered unknown'
-
-        return {ok: false, reason, rowFor: () => ({state: 'unknown', reason})}
-    }
+    if (answer.state !== 'observed') return unknownRowAxis(answer.reason);
 
     return {
         ok    : true,
@@ -435,7 +405,7 @@ function explainUnarmed(row, readFleetArming, agentId) {
         return row
     }
 
-    return route?.state === 'unarmed' && route.reason ? {...row, reason: redactReason(route.reason)} : row
+    return route?.state === 'unarmed' && route.reason ? {...row, reason: ReadModel.redactReason(route.reason)} : row
 }
 
 /**
@@ -456,18 +426,18 @@ async function readDeliveryAxis(resolveDeliveryLiveness) {
     try {
         answer = await resolveDeliveryLiveness()
     } catch (error) {
-        return {ok: false, state: 'unknown', reason: redactReason(error) || 'delivery liveness read failed'}
+        return {ok: false, state: 'unknown', reason: ReadModel.redactReason(error) || 'delivery liveness read failed'}
     }
 
     const alive = answer?.alive
 
     if (alive === true)  return {ok: true, state: 'alive', reason: null}
-    if (alive === false) return {ok: true, state: 'down', reason: redactReason(answer.reason)}
+    if (alive === false) return {ok: true, state: 'down', reason: ReadModel.redactReason(answer.reason)}
 
     return {
         ok    : false,
         state : 'unknown',
-        reason: redactReason(answer?.reason) || (alive === 'unknown'
+        reason: ReadModel.redactReason(answer?.reason) || (alive === 'unknown'
             ? 'delivery liveness resolver answered unknown'
             : 'delivery liveness resolver returned an out-of-contract value')
     }
@@ -482,31 +452,13 @@ async function readDeliveryAxis(resolveDeliveryLiveness) {
  * @private
  */
 async function readFailuresAxis(resolveTerminalDeliveryFailures) {
-    const degraded = reason => ({
-        ok    : false,
-        reason,
-        rowFor: () => ({state: 'unknown', reason, receipt: null})
-    })
-
     if (typeof resolveTerminalDeliveryFailures !== 'function') {
-        return degraded('terminal delivery read path unavailable')
+        return unknownRowAxis('terminal delivery read path unavailable', {receipt: null})
     }
 
-    let answer
+    const answer = await ReadModel.resolveObservedMapAxis(resolveTerminalDeliveryFailures, {label: 'terminal delivery'});
 
-    try {
-        answer = await resolveTerminalDeliveryFailures()
-    } catch (error) {
-        return degraded(redactReason(error) || 'terminal delivery read failed')
-    }
-
-    if ((answer?.state !== 'observed' && answer?.state !== 'unknown') || !(answer?.byIdentity instanceof Map)) {
-        return degraded('terminal delivery resolver returned an out-of-contract value')
-    }
-
-    if (answer.state === 'unknown') {
-        return degraded(redactReason(answer.reason) || 'terminal delivery resolver answered unknown')
-    }
+    if (answer.state !== 'observed') return unknownRowAxis(answer.reason, {receipt: null});
 
     return {
         ok    : true,
@@ -534,9 +486,7 @@ async function readFailuresAxis(resolveTerminalDeliveryFailures) {
  */
 async function readPresenceAxis(readPresence) {
     if (typeof readPresence !== 'function') {
-        const reason = 'presence read path unavailable'
-
-        return {ok: false, reason, rowFor: () => ({state: 'unobserved', lastSeenAt: null, reason})}
+        return unknownRowAxis('presence read path unavailable', {lastSeenAt: null}, 'unobserved')
     }
 
     let payload
@@ -544,15 +494,11 @@ async function readPresenceAxis(readPresence) {
     try {
         payload = await readPresence()
     } catch (error) {
-        const reason = redactReason(error) || 'presence read failed'
-
-        return {ok: false, reason, rowFor: () => ({state: 'unknown', lastSeenAt: null, reason})}
+        return unknownRowAxis(ReadModel.redactReason(error) || 'presence read failed', {lastSeenAt: null})
     }
 
     if (!Array.isArray(payload?.agents)) {
-        const reason = 'presence answer unreadable'
-
-        return {ok: false, reason, rowFor: () => ({state: 'unknown', lastSeenAt: null, reason})}
+        return unknownRowAxis('presence answer unreadable', {lastSeenAt: null})
     }
 
     const byIdentity = new Map()
@@ -563,7 +509,7 @@ async function readPresenceAxis(readPresence) {
         byIdentity.set(row.identity, {
             state     : row.state,
             lastSeenAt: row.signals?.activityRecency?.lastActivityAt ?? null,
-            reason    : typeof row.reason === 'string' ? redactReason(row.reason) : null
+            reason    : typeof row.reason === 'string' ? ReadModel.redactReason(row.reason) : null
         })
     }
 
@@ -577,9 +523,7 @@ async function readPresenceAxis(readPresence) {
 
 function safeViewer(resolveViewerIdentity) {
     try {
-        const viewer = resolveViewerIdentity()
-
-        return typeof viewer === 'string' && viewer.length > 0 ? viewer : null
+        return ReadModel.toNonEmptyString(resolveViewerIdentity())
     } catch {
         return null
     }
@@ -604,31 +548,13 @@ function rotationRow(rotation) {
 
     return {
         state         : rotation.state,
-        reason        : stampOf(rotation.reason),
-        receiptId     : stampOf(rotation.receiptId),
-        decidedAt     : stampOf(rotation.decidedAt),
-        oldSessionId  : stampOf(rotation.oldSessionId),
-        newSessionId  : stampOf(rotation.newSessionId),
-        nextEligibleAt: stampOf(rotation.nextEligibleAt)
+        reason        : ReadModel.toNonEmptyString(rotation.reason),
+        receiptId     : ReadModel.toNonEmptyString(rotation.receiptId),
+        decidedAt     : ReadModel.toNonEmptyString(rotation.decidedAt),
+        oldSessionId  : ReadModel.toNonEmptyString(rotation.oldSessionId),
+        newSessionId  : ReadModel.toNonEmptyString(rotation.newSessionId),
+        nextEligibleAt: ReadModel.toNonEmptyString(rotation.nextEligibleAt)
     }
-}
-
-function stampOf(value) {
-    return typeof value === 'string' && value !== '' ? value : null
-}
-
-function redactReason(value) {
-    if (value == null) return null
-
-    const text = String(value?.message || value || '').replace(/\s+/g, ' ').trim().slice(0, 240)
-
-    return text ? redactCredentials(text) : null
-}
-
-function toIsoString(value) {
-    const date = value instanceof Date ? value : new Date(value)
-
-    return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString()
 }
 
 export default createFleetWakeRoutesSource;

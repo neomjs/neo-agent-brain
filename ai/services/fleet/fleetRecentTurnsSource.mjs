@@ -1,4 +1,4 @@
-import {redactReadFailure} from './redactReadFailure.mjs';
+import * as ReadModel from './fleetReadModelPrimitives.mjs';
 
 /**
  * @module ai/services/fleet/fleetRecentTurnsSource
@@ -13,47 +13,6 @@ import {redactReadFailure} from './redactReadFailure.mjs';
  * some failures as payloads rather than throws — an error payload, a page marked with its own
  * scope refusal — and each keeps its own reason before any rows are accepted.
  */
-
-const
-    IDENTITY      = /^@[A-Za-z0-9][A-Za-z0-9._-]*$/,
-    MAX_LIMIT     = 50,
-    DEFAULT_LIMIT = 20;
-
-/**
- * @summary Coerce one supported time value to finite epoch milliseconds.
- * @param {Date|String|Number} value
- * @param {String} name
- * @returns {Number}
- * @private
- */
-function toMs(value, name) {
-    const ms = value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Date.parse(value);
-
-    if (!Number.isFinite(ms)) {
-        throw new TypeError(`fleet recent turns: ${name} must be a finite timestamp`)
-    }
-
-    return ms
-}
-
-/**
- * @summary Validate the page size. Absent resolves to the default; anything outside the closed
- * integer range is rejected rather than clamped.
- * @param {Number|undefined} limit
- * @returns {Number}
- * @private
- */
-function validateLimit(limit) {
-    if (limit === undefined) {
-        return DEFAULT_LIMIT
-    }
-
-    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
-        throw new TypeError(`fleet recent turns: limit must be an integer between 1 and ${MAX_LIMIT}`)
-    }
-
-    return limit
-}
 
 /**
  * @summary Validate the paging cursor: the operation's own `nextCursor`, handed back to read the
@@ -98,20 +57,12 @@ export function createFleetRecentTurnsSource({
     resolveViewerIdentity,
     now = () => new Date()
 } = {}) {
-    if (typeof queryRecentTurns !== 'function' || typeof resolveViewerIdentity !== 'function' ||
-        typeof now !== 'function') {
-        throw new TypeError('createFleetRecentTurnsSource: queryRecentTurns, resolveViewerIdentity, and now are required')
-    }
+    ReadModel.assertFunctions(
+        [queryRecentTurns, resolveViewerIdentity, now],
+        'createFleetRecentTurnsSource: queryRecentTurns, resolveViewerIdentity, and now are required'
+    );
 
-    const resolveViewer = async () => {
-        const viewer = await resolveViewerIdentity();
-
-        if (typeof viewer !== 'string' || !IDENTITY.test(viewer)) {
-            throw new Error('fleet recent turns: authenticated ingress did not bind a canonical viewer identity')
-        }
-
-        return viewer
-    };
+    const resolveViewer = ReadModel.createCanonicalViewerResolver(resolveViewerIdentity, 'fleet recent turns');
 
     return {
         /**
@@ -135,32 +86,26 @@ export function createFleetRecentTurnsSource({
                 viewer = await resolveViewer(),
                 target = params?.agentIdentity;
 
-            if (typeof target !== 'string' || !IDENTITY.test(target)) {
+            if (typeof target !== 'string' || !ReadModel.CANONICAL_IDENTITY.test(target)) {
                 throw new TypeError('fleet recent turns: agentIdentity must be a canonical @identity')
             }
 
             const
-                limit       = validateLimit(params?.limit),
+                limit       = ReadModel.validateLimit(params?.limit, 'fleet recent turns'),
                 before      = validateBefore(params?.before),
-                capturedAt  = new Date(toMs(now(), 'now')).toISOString(),
+                capturedAt  = new Date(ReadModel.toMs(now(), 'now', 'fleet recent turns')).toISOString(),
                 shared      = {viewer, target, page: {limit, before}},
-                unavailable = (reason, detail) => ({
-                    capability   : {state: 'unavailable', reason, capturedAt, ...(detail ? {detail} : {})},
-                    ...shared,
-                    turns        : [],
-                    count        : 0,
-                    nextCursor   : null,
-                    memorySharing: null
-                }),
+                empty       = {...shared, turns: [], count: 0, nextCursor: null, memorySharing: null},
+                unavailable = reason => ({capability: {state: 'unavailable', reason, capturedAt}, ...empty}),
                 // one fact, two consumers: the envelope carries it to the operator surface, the
                 // warn is the fleet child's own server-side copy
-                failed      = failure => {
-                    const detail = redactReadFailure(failure);
-
-                    console.warn(`[fleet] recent turns read failed (${target}): ${detail ?? 'no legible error'}`);
-
-                    return unavailable('recent-turns-read-failed', detail)
-                };
+                failed      = failure => ReadModel.logAndFormatReadFailure({
+                    error    : failure,
+                    logPrefix: `recent turns read failed (${target})`,
+                    reason   : 'recent-turns-read-failed',
+                    capturedAt,
+                    extra    : empty
+                });
 
             let result;
 
@@ -187,11 +132,14 @@ export function createFleetRecentTurnsSource({
 
             // a page the operation marks with its own scope refusal says nothing about the seat
             if (typeof result.scope === 'string' && result.scope) {
-                const detail = redactReadFailure(result.scope);
-
-                console.warn(`[fleet] recent turns read refused (${target}): ${detail ?? 'no legible reason'}`);
-
-                return unavailable('recent-turns-scope-refused', detail)
+                return ReadModel.logAndFormatReadFailure({
+                    error         : result.scope,
+                    logPrefix     : `recent turns read refused (${target})`,
+                    fallbackDetail: 'no legible reason',
+                    reason        : 'recent-turns-scope-refused',
+                    capturedAt,
+                    extra         : empty
+                })
             }
 
             if (!Array.isArray(result.turns)) {

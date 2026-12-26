@@ -1,4 +1,5 @@
 import FleetControlBridge                 from './FleetControlBridge.mjs';
+import {wireFleetBridgeSource}            from './fleetReadModelPrimitives.mjs';
 import {createFleetSessionMemoriesSource} from './fleetSessionMemoriesSource.mjs';
 
 /**
@@ -18,24 +19,14 @@ import {createFleetSessionMemoriesSource} from './fleetSessionMemoriesSource.mjs
  * @param {Function} [options.createSource=createFleetSessionMemoriesSource]
  * @returns {Object|null}
  */
-export function wireFleetSessionMemoriesSource({
-    getSessionMemories,
-    resolveViewerIdentity,
-    now,
-    bridge       = FleetControlBridge,
-    createSource = createFleetSessionMemoriesSource
-} = {}) {
-    if (typeof getSessionMemories !== 'function' || typeof resolveViewerIdentity !== 'function') {
-        return null
-    }
-
-    bridge.sessionMemoriesSource = createSource({
-        getSessionMemories,
-        resolveViewerIdentity,
-        ...(now ? {now} : {})
-    });
-
-    return bridge.sessionMemoriesSource
+export function wireFleetSessionMemoriesSource(options = {}) {
+    return wireFleetBridgeSource(options, {
+        bridge      : FleetControlBridge,
+        createSource: createFleetSessionMemoriesSource,
+        slot        : 'sessionMemoriesSource',
+        required    : ['getSessionMemories', 'resolveViewerIdentity'],
+        passthrough : ['now']
+    })
 }
 
 export default wireFleetSessionMemoriesSource;

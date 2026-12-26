@@ -1,5 +1,6 @@
 import FleetControlBridge            from './FleetControlBridge.mjs';
 import {createFleetGraphSceneSource} from './fleetGraphSceneSource.mjs';
+import {wireFleetBridgeSource}       from './fleetReadModelPrimitives.mjs';
 
 /**
  * @module ai/services/fleet/wireFleetGraphSceneSource
@@ -23,26 +24,14 @@ import {createFleetGraphSceneSource} from './fleetGraphSceneSource.mjs';
  * @param {Function} [options.createSource=createFleetGraphSceneSource]
  * @returns {Object|null}
  */
-export function wireFleetGraphSceneSource({
-    getComputedRoute,
-    getGraphScene,
-    now,
-    origin,
-    bridge       = FleetControlBridge,
-    createSource = createFleetGraphSceneSource
-} = {}) {
-    if (typeof getComputedRoute !== 'function' || typeof getGraphScene !== 'function') {
-        return null
-    }
-
-    bridge.graphSceneSource = createSource({
-        getComputedRoute,
-        getGraphScene,
-        ...(now    ? {now}    : {}),
-        ...(origin ? {origin} : {})
-    });
-
-    return bridge.graphSceneSource
+export function wireFleetGraphSceneSource(options = {}) {
+    return wireFleetBridgeSource(options, {
+        bridge      : FleetControlBridge,
+        createSource: createFleetGraphSceneSource,
+        slot        : 'graphSceneSource',
+        required    : ['getComputedRoute', 'getGraphScene'],
+        passthrough : ['now', 'origin']
+    })
 }
 
 export default wireFleetGraphSceneSource;

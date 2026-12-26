@@ -36,7 +36,7 @@
  * never re-computes liveness with windows of its own.
  */
 
-import {redactCredentials} from './redactCredentials.mjs'
+import * as ReadModel from './fleetReadModelPrimitives.mjs';
 
 /**
  * The closed presence band vocabulary — the plane's shipped `who_is_online` embryo. This adapter
@@ -108,7 +108,7 @@ export function beaconFreshAtBound({turnPresence, boundAt = null} = {}) {
         return booleanFallback
     }
 
-    const expiresAt = toTime(turnPresence.expiresAt)
+    const expiresAt = ReadModel.toTime(turnPresence.expiresAt)
 
     // the expired-observation veto precedes EVERY other signal — including the boolean
     // fallback for degraded horizon tiers: a row whose freshUntil is absent or malformed
@@ -118,7 +118,7 @@ export function beaconFreshAtBound({turnPresence, boundAt = null} = {}) {
         return false
     }
 
-    const freshUntil = toTime(turnPresence.freshUntil)
+    const freshUntil = ReadModel.toTime(turnPresence.freshUntil)
 
     if (freshUntil === null) {
         return booleanFallback
@@ -180,8 +180,8 @@ export function participationOf(row) {
           status  = signals.participationStatus ?? row?.participationStatus;
 
     return {
-        status: typeof status === 'string' && status ? status : null,
-        reason: typeof signals.statusReason === 'string' ? redactReason(signals.statusReason) : null,
+        status: ReadModel.toNonEmptyString(status),
+        reason: typeof signals.statusReason === 'string' ? ReadModel.redactReason(signals.statusReason) : null,
         since : typeof signals.participationSince === 'string' ? signals.participationSince : null
     }
 }
@@ -260,7 +260,7 @@ export async function readFleetPresenceSnapshot({
     // ONE resolved bound: the same instant the envelope declares as `capturedAt` is the
     // instant every beacon horizon is evaluated against — bound and declaration can never
     // drift apart by clock skew or a second `new Date()`
-    let capturedAtIso       = toIsoString(explicitBound ? capturedAt : new Date()),
+    let capturedAtIso       = ReadModel.toIsoString(explicitBound ? capturedAt : new Date()),
         capturedAtMs        = new Date(capturedAtIso).getTime(),
         byIdentity          = null,
         participationById   = null,
@@ -327,14 +327,14 @@ export async function readFleetPresenceSnapshot({
                         beacon,
                         beaconFresh    : beacon === 'fresh',
                         lastSeenAt     : row.signals?.activityRecency?.lastActivityAt ?? null,
-                        reason         : typeof row.reason === 'string' ? redactReason(row.reason) : null,
+                        reason         : typeof row.reason === 'string' ? ReadModel.redactReason(row.reason) : null,
                         validationState: row.validationState === 'stale-validated' ? row.validationState : null,
                         since          : row.validationState === 'stale-validated' && Number.isFinite(row.since) ? row.since : null
                     })
                 }
             }
         } catch (error) {
-            readReason = redactReason(error) || 'presence read failed';
+            readReason = ReadModel.redactReason(error) || 'presence read failed';
 
             if (PRESENCE_CAPABILITY_REASON_CODES.includes(error?.planeBlockerCode)) {
                 readReasonCode = error.planeBlockerCode
@@ -342,7 +342,7 @@ export async function readFleetPresenceSnapshot({
         }
     }
 
-    for (const agent of asArray(agents)) {
+    for (const agent of ReadModel.asArray(agents)) {
         const agentId = agent?.id
 
         if (!agentId) continue
@@ -418,14 +418,14 @@ export async function readFleetPresenceSnapshot({
     const producerAnswered = Boolean(byIdentity)
 
     return {
-        capability: {
+        capability: ReadModel.createCapabilityEnvelope({
             source    : PRESENCE_SOURCE_LABEL,
             state     : producerAnswered ? 'wired' : 'degraded',
             confidence: producerAnswered ? 'observed' : 'none',
             capturedAt: capturedAtIso,
             reason    : producerAnswered ? null : readReason,
-            ...(readReasonCode ? {reasonCode: readReasonCode} : {})
-        },
+            extra     : readReasonCode ? {reasonCode: readReasonCode} : null
+        }),
         states,
         operatorPresence
     }
@@ -457,7 +457,7 @@ export function sleepOf(row = null, asleepMap = null, identity = null) {
                 wakeAt,
                 wakeEarly: typeof record.wakeEarly === 'boolean' ? record.wakeEarly : (wakeAt === 'operator' ? false : null),
                 since    : typeof record.since === 'string' && record.since.trim() ? record.since.trim() : null,
-                reason   : typeof record.reason === 'string' ? redactReason(record.reason) : null,
+                reason   : typeof record.reason === 'string' ? ReadModel.redactReason(record.reason) : null,
                 source   : SLEEP_SOURCES.includes(record.source) ? record.source : null
             }
         }
@@ -537,30 +537,4 @@ export function operatorPresenceOf(payload) {
  */
 export function presenceIdentityForAgent(agent) {
     return `@${String(agent.githubUsername ?? agent.id).replace(/^@+/, '')}`
-}
-
-function asArray(value) {
-    return Array.isArray(value) ? value : []
-}
-
-function toTime(value) {
-    if (value == null) return null
-
-    const time = new Date(value).getTime()
-
-    return Number.isNaN(time) ? null : time
-}
-
-function redactReason(value) {
-    if (value == null) return null
-
-    const text = String(value?.message || value || '').replace(/\s+/g, ' ').trim().slice(0, 240)
-
-    return text ? redactCredentials(text) : null
-}
-
-function toIsoString(value) {
-    const date = value instanceof Date ? value : new Date(value)
-
-    return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString()
 }

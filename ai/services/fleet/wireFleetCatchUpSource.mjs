@@ -1,5 +1,6 @@
 import FleetControlBridge         from './FleetControlBridge.mjs';
 import {createFleetCatchUpSource} from './fleetCatchUpSource.mjs';
+import {wireFleetBridgeSource}    from './fleetReadModelPrimitives.mjs';
 
 /**
  * @module ai/services/fleet/wireFleetCatchUpSource
@@ -19,27 +20,14 @@ import {createFleetCatchUpSource} from './fleetCatchUpSource.mjs';
  * @param {Function} [options.createSource=createFleetCatchUpSource]
  * @returns {Object|null}
  */
-export function wireFleetCatchUpSource({
-    exploreMemoryHistory,
-    explorePullRequestHistory,
-    resolveViewerIdentity,
-    now,
-    bridge       = FleetControlBridge,
-    createSource = createFleetCatchUpSource
-} = {}) {
-    if (typeof exploreMemoryHistory !== 'function' || typeof explorePullRequestHistory !== 'function' ||
-        typeof resolveViewerIdentity !== 'function') {
-        return null
-    }
-
-    bridge.historySource = createSource({
-        exploreMemoryHistory,
-        explorePullRequestHistory,
-        resolveViewerIdentity,
-        ...(now ? {now} : {})
-    });
-
-    return bridge.historySource
+export function wireFleetCatchUpSource(options = {}) {
+    return wireFleetBridgeSource(options, {
+        bridge      : FleetControlBridge,
+        createSource: createFleetCatchUpSource,
+        slot        : 'historySource',
+        required    : ['exploreMemoryHistory', 'explorePullRequestHistory', 'resolveViewerIdentity'],
+        passthrough : ['now']
+    })
 }
 
 export default wireFleetCatchUpSource;

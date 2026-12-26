@@ -19,21 +19,7 @@
  * presented as "nothing to do".
  */
 
-import {redactReadFailure} from './redactReadFailure.mjs';
-
-/**
- * @summary Coerce one ISO or epoch value to finite epoch milliseconds, or `null`.
- * @param {*} value
- * @returns {Number|null}
- * @private
- */
-function toMsOrNull(value) {
-    if (value === null || value === undefined || value === '') return null;
-
-    const ms = typeof value === 'number' ? value : Date.parse(value);
-
-    return Number.isFinite(ms) ? ms : null
-}
+import {assertFunctions, logAndFormatReadFailure, toMs, toMsOrNull, toNonEmptyString} from './fleetReadModelPrimitives.mjs';
 
 /**
  * @summary Project one validated sidecar to the wire shape: the producer's status words and
@@ -90,8 +76,8 @@ export function reduceComputedRouteAnswer(payload, nowMs) {
 
     return {
         state : 'degraded',
-        reason: typeof payload?.reason === 'string' && payload.reason ? payload.reason : 'route-answer-malformed',
-        ...(typeof detail === 'string' && detail ? {detail: detail.slice(0, 240)} : {}),
+        reason: toNonEmptyString(payload?.reason) ?? 'route-answer-malformed',
+        ...(toNonEmptyString(detail) ? {detail: detail.slice(0, 240)} : {}),
         route : null,
         admission
     }
@@ -220,23 +206,19 @@ export function projectFocusHandoff(payload) {
  * @returns {{readGoldenPath: Function}}
  */
 export function createFleetGoldenPathSource({getComputedRoute, getRemPipelineState, getSandmanHandoff, now = () => Date.now()} = {}) {
-    if (typeof getComputedRoute !== 'function') {
-        throw new TypeError('fleet golden path: getComputedRoute must be a function')
-    }
-
-    if (typeof getRemPipelineState !== 'function') {
-        throw new TypeError('fleet golden path: getRemPipelineState must be a function')
-    }
+    assertFunctions([getComputedRoute], 'fleet golden path: getComputedRoute must be a function');
+    assertFunctions([getRemPipelineState], 'fleet golden path: getRemPipelineState must be a function');
 
     const readRouteAxis = async nowMs => {
         try {
             return reduceComputedRouteAnswer(await getComputedRoute({}), nowMs)
         } catch (error) {
-            const detail = redactReadFailure(error);
-
-            console.warn(`[fleet] golden path route read failed: ${detail ?? 'no legible error'}`);
-
-            return {state: 'unavailable', reason: 'route-read-failed', ...(detail ? {detail} : {}), route: null, admission: null}
+            return logAndFormatReadFailure({
+                error,
+                logPrefix: 'golden path route read failed',
+                reason   : 'route-read-failed',
+                extra    : {route: null, admission: null}
+            })
         }
     };
 
@@ -254,42 +236,25 @@ export function createFleetGoldenPathSource({getComputedRoute, getRemPipelineSta
                 }
             }
         } catch (error) {
-            const detail = redactReadFailure(error);
-
-            console.warn(`[fleet] golden path rem read failed: ${detail ?? 'no legible error'}`);
-
-            return {state: 'unavailable', reason: 'rem-read-failed', ...(detail ? {detail} : {}), counts: null}
+            return logAndFormatReadFailure({
+                error,
+                logPrefix: 'golden path rem read failed',
+                reason   : 'rem-read-failed',
+                extra    : {counts: null}
+            })
         }
     };
 
     const readHandoffAxes = async () => {
-        if (typeof getSandmanHandoff !== 'function') {
-            const unwired = {reason: 'handoff-source-unwired'};
+        const projectBoth = payload => ({handoff: projectSandmanHandoff(payload), focus: projectFocusHandoff(payload)});
 
-            return {
-                handoff: projectSandmanHandoff(unwired),
-                focus  : projectFocusHandoff(unwired)
-            }
-        }
+        if (typeof getSandmanHandoff !== 'function') return projectBoth({reason: 'handoff-source-unwired'});
 
         try {
-            const payload = await getSandmanHandoff({sections: 'all'});
-
-            return {
-                handoff: projectSandmanHandoff(payload),
-                focus  : projectFocusHandoff(payload)
-            }
+            return projectBoth(await getSandmanHandoff({sections: 'all'}))
         } catch (error) {
-            const
-                detail = redactReadFailure(error),
-                failed = {reason: 'handoff-read-failed'};
-
-            console.warn(`[fleet] golden path handoff read failed: ${detail ?? 'no legible error'}`);
-
-            return {
-                handoff: projectSandmanHandoff(failed),
-                focus  : projectFocusHandoff(failed)
-            }
+            logAndFormatReadFailure({error, logPrefix: 'golden path handoff read failed'});
+            return projectBoth({reason: 'handoff-read-failed'})
         }
     };
 
@@ -307,16 +272,13 @@ export function createFleetGoldenPathSource({getComputedRoute, getRemPipelineSta
          * @returns {Promise<Object>}
          */
         async readGoldenPath(params = {}) {
-            const nowMs = toMsOrNull(now());
-
-            if (nowMs === null) {
-                throw new TypeError('fleet golden path: now must be a finite timestamp')
-            }
-
             const
-                capturedAt                         = new Date(nowMs).toISOString(),
-                [routeAxis, rem, {handoff, focus}] = await Promise.all([readRouteAxis(nowMs), readRemAxis(), readHandoffAxes()]),
-                admission                          = routeAxis.admission;
+                nowMs                                 = toMs(now(), 'now', 'fleet golden path'),
+                capturedAt                            = new Date(nowMs).toISOString(),
+                [routeAxis, rem, {handoff, focus}]    = await Promise.all([readRouteAxis(nowMs), readRemAxis(), readHandoffAxes()]),
+                admission                             = routeAxis.admission,
+                {state: handoffState, ...handoffBody} = handoff,
+                {state: focusState,   ...focusBody}   = focus;
 
             return {
                 capability: {
@@ -327,30 +289,16 @@ export function createFleetGoldenPathSource({getComputedRoute, getRemPipelineSta
                 admission,
                 route  : routeAxis.route,
                 rem    : rem.counts,
-                handoff: {
-                    markdown    : handoff.markdown,
-                    mtimeMs     : handoff.mtimeMs,
-                    ageMs       : handoff.ageMs,
-                    staleAfterMs: handoff.staleAfterMs,
-                    stale       : handoff.stale,
-                    reason      : handoff.reason
-                },
-                focus: {
-                    markdown    : focus.markdown,
-                    mtimeMs     : focus.mtimeMs,
-                    ageMs       : focus.ageMs,
-                    staleAfterMs: focus.staleAfterMs,
-                    stale       : focus.stale,
-                    reason      : focus.reason
-                },
+                handoff: handoffBody,
+                focus  : focusBody,
                 sources: {
                     route    : {state: routeAxis.state, reason: routeAxis.reason, ...(routeAxis.detail ? {detail: routeAxis.detail} : {})},
                     admission: admission
                         ? {state: admission.admitted ? 'current' : 'withheld', reason: admission.reasonCode ?? null}
                         : {state: 'unavailable', reason: routeAxis.reason},
                     rem    : {state: rem.state, reason: rem.reason, ...(rem.detail ? {detail: rem.detail} : {})},
-                    handoff: {state: handoff.state, reason: handoff.reason},
-                    focus  : {state: focus.state, reason: focus.reason}
+                    handoff: {state: handoffState, reason: handoff.reason},
+                    focus  : {state: focusState,   reason: focus.reason}
                 }
             }
         }
