@@ -2322,8 +2322,27 @@ class IngestionService extends Base {
         return await this.projectTenantConfig({
             tenantId: resolvedTenant,
             source  : bootstrap ? 'yaml' : 'default',
-            config  : bootstrap || aiConfig
+            config  : bootstrap || this.readDefaultTenantConfig()
         });
+    }
+
+    /**
+     * @summary Builds the Tier-3 default tenant configuration snapshot from inline `aiConfig` leaves.
+     * @param {Array} [tenantRepos=aiConfig.tenantRepos] Effective tenant repository list.
+     * @returns {Object}
+     * @protected
+     */
+    readDefaultTenantConfig(tenantRepos = aiConfig.tenantRepos) {
+        return {
+            useDefaultSources: aiConfig.useDefaultSources,
+            rawRepoSource    : aiConfig.rawRepoSource,
+            useDefaultParsers: aiConfig.useDefaultParsers,
+            customSources    : aiConfig.customSources,
+            customParsers    : aiConfig.customParsers,
+            customExtractors : aiConfig.customExtractors,
+            sourcePaths      : aiConfig.sourcePaths,
+            tenantRepos
+        };
     }
 
     /**
@@ -2450,16 +2469,7 @@ class IngestionService extends Base {
                       ? ['graph', graphRecord.properties]
                       : yamlEntry
                           ? ['yaml', yamlEntry]
-                          : ['aiConfig', {
-                              useDefaultSources: aiConfig.useDefaultSources,
-                              rawRepoSource    : aiConfig.rawRepoSource,
-                              useDefaultParsers: aiConfig.useDefaultParsers,
-                              customSources    : aiConfig.customSources,
-                              customParsers    : aiConfig.customParsers,
-                              customExtractors : aiConfig.customExtractors,
-                              sourcePaths      : aiConfig.sourcePaths,
-                              tenantRepos      : defaultRepos.filter(entry => canonicalTenantId(entry.tenantId) === tenantId)
-                          }];
+                          : ['aiConfig', this.readDefaultTenantConfig(defaultRepos.filter(entry => canonicalTenantId(entry.tenantId) === tenantId))];
 
             const projected = await this.projectTenantConfig({
                 tenantId,
