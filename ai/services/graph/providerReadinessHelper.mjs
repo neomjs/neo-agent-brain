@@ -566,6 +566,11 @@ function isRuntimeAdmissionError(error, {includeAuthority = true} = {}) {
  * Keeps required-available, extra, and missing derived from the same predicate so a payload can
  * never contradict itself (e.g. reporting an Ollama `:latest` alias as both extra and missing).
  *
+ * THE production seam (`probeProviderParallelModelCapacity` feeds `DeploymentStateBridgeService`,
+ * whose residency verdict licenses `warmProvider`): comparing exact ids here — while provider
+ * helpers canonicalise — would leave the actuator driven by a permanent false negative with green
+ * helper tests over it.
+ *
  * @param {Object} options
  * @param {String[]} options.requiredModels Unique configured model ids.
  * @param {String[]} options.availableModelIds Unique observed model ids.
@@ -1162,7 +1167,7 @@ export async function checkOpenAiCompatibleEmbeddingServing({
         return readyResult({observedContextLength: Number(loadedModel.contextLength)});
     }
 
-    const headers = {'content-type': 'application/json', ...(apiKey ? {authorization: `Bearer ${apiKey}`} : {})};
+    const headers      = {'content-type': 'application/json', ...(apiKey ? {authorization: `Bearer ${apiKey}`} : {})};
     const requestInput = withLmsEmbeddingInputSuffix(input, loadedModel);
 
     const runProbe = async () => {
@@ -1373,15 +1378,22 @@ export async function warmOllamaRoleModel({
 
                 let raw = null;
 
-                try {
-                    if (typeof response.text === 'function') {
-                        const text = await response.text();
-                        if (text.trim()) raw = JSON.parse(text);
-                    } else if (typeof response.json === 'function') {
-                        raw = await response.json();
+                if (typeof response.text === 'function') {
+                    const text = await response.text();
+
+                    if (text.trim()) {
+                        try {
+                            raw = JSON.parse(text);
+                        } catch {
+                            raw = null;
+                        }
                     }
-                } catch {
-                    raw = null;
+                } else if (typeof response.json === 'function') {
+                    try {
+                        raw = await response.json();
+                    } catch {
+                        raw = null;
+                    }
                 }
 
                 return {
@@ -2950,7 +2962,7 @@ export async function ensureOllamaModelsReady({
     // ONE predicate behind every derived verdict — required-available, extra, missing, and context.
     // A model-identity rule applied at only some of them produces a payload that contradicts itself:
     // a resident `x:latest` reported as EXTRA while `x` is reported as MISSING, in the same result.
-    const summarizeResidency  = available => summarizeModelResidency({
+    const summarizeResidency = available => summarizeModelResidency({
         requiredModels,
         availableModelIds: toIds(available),
         provider         : 'ollama',
@@ -2993,11 +3005,11 @@ export async function ensureOllamaModelsReady({
         pending.length
             ? formatPendingWarning(pending)
             : (formatContextWarning(contextItems) || createParallelModelCapacityWarning({
-                provider             : 'ollama',
-                model                : roles.find(role => role.role === 'chat')?.model,
-                embeddingModel       : roles.find(role => role.role === 'embedding')?.model,
+                provider       : 'ollama',
+                model          : roles.find(role => role.role === 'chat')?.model,
+                embeddingModel : roles.find(role => role.role === 'embedding')?.model,
                 requiredModels,
-                availableModels      : toIds(available),
+                availableModels: toIds(available),
                 ...residency,
                 requireParallelModels: residency.requiredResidentModels
             }));
@@ -3014,38 +3026,39 @@ export async function ensureOllamaModelsReady({
           pendingModels      = [],
           attemptedModels    = [],
           evalSamples        = [],
-          getEvalAttribution = () => evalSamples.length ? buildOllamaEvalAttribution(evalSamples) : null,
-          buildOllamaResult  = ({
-              ready = false,
-              available = [],
-              residency = summarizeResidency(available),
-              insufficientContextModels = [],
-              pending = pendingModels,
-              warning = null,
-              attempt = attempts,
-              error,
-              includeObservedDetails = true
-          }) => ({
-              ready,
-              degraded                 : !ready,
-              provider                 : 'ollama',
-              host,
-              warmedModels,
-              attemptedModels,
-              failedModels,
-              pendingModels            : pending,
-              ...residency,
-              insufficientContextModels,
-              requiredModels,
-              availableModels          : toIds(available),
-              ...(includeObservedDetails ? {loadedContexts: Object.fromEntries(available.map(item => [item.id, item.contextLength]))} : {}),
-              requireParallelModels,
-              ...(error ? {error} : {}),
-              warning,
-              ...(includeObservedDetails ? {ollamaEvalAttribution: getEvalAttribution()} : {}),
-              attempts                 : attempt,
-              elapsedMs                : Date.now() - startedAt
-          });
+          getEvalAttribution = () => evalSamples.length ? buildOllamaEvalAttribution(evalSamples) : null;
+
+    const buildOllamaResult = ({
+        ready                     = false,
+        available                 = [],
+        residency                 = summarizeResidency(available),
+        insufficientContextModels = [],
+        pending                   = pendingModels,
+        warning                   = null,
+        attempt                   = attempts,
+        error,
+        includeObservedDetails    = true
+    }) => ({
+        ready,
+        degraded     : !ready,
+        provider     : 'ollama',
+        host,
+        warmedModels,
+        attemptedModels,
+        failedModels,
+        pendingModels: pending,
+        ...residency,
+        insufficientContextModels,
+        requiredModels,
+        availableModels: toIds(available),
+        ...(includeObservedDetails ? {loadedContexts: Object.fromEntries(available.map(item => [item.id, item.contextLength]))} : {}),
+        requireParallelModels,
+        ...(error ? {error} : {}),
+        warning,
+        ...(includeObservedDetails ? {ollamaEvalAttribution: getEvalAttribution()} : {}),
+        attempts : attempt,
+        elapsedMs: Date.now() - startedAt
+    });
 
     let availableModels, initialProbeAttempt;
 
@@ -3511,10 +3524,7 @@ export async function probeProviderParallelModelCapacity({
             ...buildDiscoveryFreshnessOptions(modelDiscoveryFreshness, modelDiscoveryCacheTtlMs)
         });
     const uniqueAvailable = [...new Set(availableModels)];
-    // THE production seam: this result feeds `DeploymentStateBridgeService`, whose residency verdict
-    // licenses `warmProvider`. Comparing exactly here — while the helpers below canonicalise — would
-    // leave the actuator driven by the very false negative this fixes, with green helper tests over it.
-    const residency = summarizeModelResidency({
+    const residency       = summarizeModelResidency({
         requiredModels,
         availableModelIds: uniqueAvailable,
         provider         : target.provider,
@@ -3534,11 +3544,11 @@ export async function probeProviderParallelModelCapacity({
         ...residency,
         ...disposition,
         warning        : ready ? null : createParallelModelCapacityWarning({
-            provider             : target.provider,
-            model                : target.model,
-            embeddingModel       : target.embeddingModel,
+            provider       : target.provider,
+            model          : target.model,
+            embeddingModel : target.embeddingModel,
             requiredModels,
-            availableModels      : uniqueAvailable,
+            availableModels: uniqueAvailable,
             ...residency,
             requireParallelModels: residency.requiredResidentModels
         })
