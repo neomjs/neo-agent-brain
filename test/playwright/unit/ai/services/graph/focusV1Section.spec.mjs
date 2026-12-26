@@ -1158,4 +1158,75 @@ test.describe('focusV1Section — Sandman handoff ## Focus (v1) producer contrac
             fs.rmSync(tmpDir, {recursive: true, force: true});
         }
     });
+
+    test('host-edge reader preserves explicit non-ok status and array shape separately from file projection normalization', async () => {
+        const now = new Date(CAPTURED_AT);
+
+        // 1. Partial host reach reader stays unknown with stars: null through rendered output
+        const partialHost   = createFocusV1HostEdgeReader({
+            readReachTraffic: async () => ({status: 'partial', stars: 2})
+        });
+        const partialInputs = await partialHost.readFocusV1Inputs({now});
+        const partialRender = renderFocusV1Section(partialInputs);
+        expect(partialInputs.reach.status).toBe('unknown');
+        expect(partialInputs.reach.reason).toBe(FOCUS_V1_READER_ABSENT_REASON);
+        expect(partialInputs.reach.stars).toBeNull();
+        expect(partialRender).not.toContain('stars: 2');
+        expect(partialRender).toContain(`github reach: unknown (${FOCUS_V1_READER_ABSENT_REASON})`);
+
+        // 2. Absent status defaults to ok and renders stars
+        const absentStatusHost   = createFocusV1HostEdgeReader({
+            readReachTraffic: async () => ({stars: 7})
+        });
+        const absentStatusInputs = await absentStatusHost.readFocusV1Inputs({now});
+        const absentStatusRender = renderFocusV1Section(absentStatusInputs);
+        expect(absentStatusInputs.reach.status).toBe('ok');
+        expect(absentStatusInputs.reach.stars).toBe(7);
+        expect(absentStatusRender).toContain('stars: 7');
+
+        // 3. Explicit unknown status preserves sanitized reason and suppresses stars
+        const unknownHost   = createFocusV1HostEdgeReader({
+            readReachTraffic: async () => ({status: 'unknown', reason: 'rate limited', stars: 9})
+        });
+        const unknownInputs = await unknownHost.readFocusV1Inputs({now});
+        const unknownRender = renderFocusV1Section(unknownInputs);
+        expect(unknownInputs.reach.status).toBe('unknown');
+        expect(unknownInputs.reach.reason).toBe('rate limited');
+        expect(unknownInputs.reach.stars).toBeNull();
+        expect(unknownRender).not.toContain('stars: 9');
+        expect(unknownRender).toContain('github reach: unknown (rate limited)');
+
+        // 4. Array host result keeps host-reader object acceptance, while file projection marks array blocks unavailable
+        const arrayHost   = createFocusV1HostEdgeReader({
+            readV1Rows: async () => []
+        });
+        const arrayInputs = await arrayHost.readFocusV1Inputs({now});
+        expect(arrayInputs.v1.status).toBe('ok');
+        expect(arrayInputs.v1.unavailable).toBeUndefined();
+
+        const tmpDir         = fs.mkdtempSync(path.join(os.tmpdir(), 'focus-v1-proj-shape-'));
+        const projectionPath = path.join(tmpDir, 'focus-v1-projection.json');
+        try {
+            fs.writeFileSync(projectionPath, JSON.stringify({
+                schemaVersion: FOCUS_V1_PROJECTION_SCHEMA,
+                capturedAt   : CAPTURED_AT,
+                v1           : [],
+                views        : {status: 'partial', receipts: []},
+                reach        : {status: 'ok', stars: 3},
+                operatorWord : {status: 'unknown', reason: 'offline'}
+            }), 'utf8');
+
+            const fileInputs = await createFocusV1ProjectionReader({projectionPath}).readFocusV1Inputs({now});
+            expect(fileInputs.v1).toEqual({
+                status     : 'unknown',
+                unavailable: true,
+                reason     : FOCUS_V1_READER_ABSENT_REASON
+            });
+            expect(fileInputs.views.status).toBe('ok');
+            expect(fileInputs.operatorWord.status).toBe('unknown');
+            expect(fileInputs.operatorWord.reason).toBe('offline');
+        } finally {
+            fs.rmSync(tmpDir, {recursive: true, force: true});
+        }
+    });
 });

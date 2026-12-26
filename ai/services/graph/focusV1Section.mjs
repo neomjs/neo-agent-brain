@@ -923,19 +923,15 @@ export function createDefaultFocusV1HostEdgeReaders({execGh = defaultExecGh, rea
 }
 
 /**
- * @summary Normalizes a single Focus (v1) block from either a live host-edge reader or an admitted
- * `focus-v1-projection.v1` file, preserving `status: 'unknown'` and sanitized reasons.
- * @param {Object} block Raw block object.
+ * @summary Normalizes a single Focus (v1) block from an admitted `focus-v1-projection.v1` file,
+ * preserving per-block `status: 'unknown'` and sanitized reasons.
+ * @param {Object} block Raw block from the parsed projection file.
  * @param {String} fallbackReason Fallback reason when absent or unknown.
- * @param {Object} [options]
- * @param {Boolean} [options.markUnavailable=false] Include `unavailable: true` on non-object blocks.
  * @returns {Object}
  */
-function normalizeProjectedBlock(block, fallbackReason, {markUnavailable = false} = {}) {
+function normalizeProjectedBlock(block, fallbackReason) {
     if (!block || typeof block !== 'object' || Array.isArray(block)) {
-        return markUnavailable
-            ? {status: 'unknown', unavailable: true, reason: sanitizeReaderReason(fallbackReason)}
-            : {status: 'unknown', reason: fallbackReason};
+        return {status: 'unknown', unavailable: true, reason: sanitizeReaderReason(fallbackReason)};
     }
 
     if (block.status === 'unknown') {
@@ -1020,7 +1016,14 @@ export function createFocusV1HostEdgeReader({
     const runBlockReader = async (fn, fallbackReason) => {
         if (typeof fn !== 'function') return {status: 'unknown', reason: fallbackReason};
         try {
-            return normalizeProjectedBlock(await fn(), fallbackReason);
+            const result = await fn();
+            if (!result || typeof result !== 'object') {
+                return {status: 'unknown', reason: fallbackReason};
+            }
+            if (result.status === 'unknown') {
+                return {...result, status: 'unknown', reason: sanitizeReaderReason(result.reason || fallbackReason)};
+            }
+            return {status: 'ok', ...result};
         } catch (error) {
             return {status: 'unknown', unavailable: Boolean(error?.unavailable), reason: sanitizeReaderReason(error)};
         }
@@ -1190,8 +1193,8 @@ export function createFocusV1ProjectionReader({
 
         return {
             capturedAt,
-            v1   : normalizeProjectedBlock(parsed.v1, absentReason, {markUnavailable: true}),
-            views: normalizeProjectedBlock(parsed.views, absentReason, {markUnavailable: true}),
+            v1   : normalizeProjectedBlock(parsed.v1, absentReason),
+            views: normalizeProjectedBlock(parsed.views, absentReason),
             reach: buildReachBlock({
                 source   : rawReach,
                 hasTraffic,
@@ -1201,7 +1204,7 @@ export function createFocusV1ProjectionReader({
                 publicRows,
                 outboundReason
             }),
-            operatorWord: normalizeProjectedBlock(parsed.operatorWord, absentReason, {markUnavailable: true})
+            operatorWord: normalizeProjectedBlock(parsed.operatorWord, absentReason)
         };
     };
 
