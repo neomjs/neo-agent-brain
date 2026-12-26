@@ -249,12 +249,14 @@ export function buildOrchestratorSchedulingOptions({orchestrator, config, now, r
  * @returns {{candidates: Object[], errors: Object[], winner: Object|null}}
  */
 export function runSchedulingPipeline({registry, context, services, runtime}) {
+    const backpressure = services.maintenanceBackpressureService;
+
     // The bootstrap rank's coverage snapshot outlives its TTL whenever the lane is not evaluated: a
     // running slice, and the polls after it yields. Warmed on every poll of a profile that owns
     // the lane (it is in this registry) and enables it — the boot prewarm's own boundary — so a host
     // edge or a disabled lane never reaches the resolver.
     if (context.enables?.tenantRepoSync && registry.some(descriptor => descriptor?.taskName === 'tenant-repo-sync')) {
-        services.maintenanceBackpressureService.warmConfiguredTenantRepoLabels?.();
+        backpressure.warmConfiguredTenantRepoLabels?.();
     }
 
     const {candidates, errors} = collectDueCandidates({registry, context});
@@ -264,14 +266,14 @@ export function runSchedulingPipeline({registry, context, services, runtime}) {
     const runningTaskNames  = getRunningTaskNames(context.state);
     const runningHeavyTasks = getRunningHeavyTaskNames({
         runningTaskNames,
-        maintenanceBackpressureService: services.maintenanceBackpressureService
+        maintenanceBackpressureService: backpressure
     });
 
     recordPickerDeferrals({
         candidates,
         runningTaskNames,
         runningHeavyTasks,
-        maintenanceBackpressureService: services.maintenanceBackpressureService
+        maintenanceBackpressureService: backpressure
     });
 
     const winner = pickNextCandidate({
@@ -279,40 +281,36 @@ export function runSchedulingPipeline({registry, context, services, runtime}) {
         runningTasks : runningTaskNames,
         policyContext: {
             runningHeavyTasks,
-            isHeavyMaintenanceConflict: services.maintenanceBackpressureService.isHeavyMaintenanceConflict?.bind(
-                services.maintenanceBackpressureService
-            ),
-            now              : context.now,
-            taskMeta         : buildTaskStalenessMeta({candidates, state: context.state, intervals: context.intervals}),
-            priorityZeroTasks: PRIORITY_ZERO_TASKS,
+            isHeavyMaintenanceConflict: backpressure.isHeavyMaintenanceConflict?.bind(backpressure),
+            now                       : context.now,
+            taskMeta                  : buildTaskStalenessMeta({candidates, state: context.state, intervals: context.intervals}),
+            priorityZeroTasks         : PRIORITY_ZERO_TASKS,
             // Selection-time bootstrap rank. Bound here rather than left to lease admission because
             // this pipeline dispatches exactly one candidate per poll: an admission-side yield makes
             // the winner abstain without promoting the starved task, so the bootstrap lane would
             // never be dispatched at all. Optional-chained so a service build without the predicate
             // degrades to staleness ordering.
-            isBootstrapCriticalTask: services.maintenanceBackpressureService.isBootstrapCriticalTask?.bind(
-                services.maintenanceBackpressureService
-            ),
+            isBootstrapCriticalTask   : backpressure.isBootstrapCriticalTask?.bind(backpressure),
             // Selection-time fairness: the same reasoning as the bootstrap rank. The admission
             // gate's yield to a starving waiter only makes the winner abstain, so the waiter is
             // promoted here, where dispatch is decided.
-            findStarvingWaiter: services.maintenanceBackpressureService.findStarvingWaiterToPromote?.bind(
-                services.maintenanceBackpressureService
-            )
+            findStarvingWaiter        : backpressure.findStarvingWaiterToPromote?.bind(backpressure)
         }
     });
 
+    const dispatchCandidate = candidate => executeCandidate({
+        candidate,
+        activeHeavyTask: {
+            name: backpressure.getActiveHeavyMaintenanceTask({
+                candidateTaskName: candidate.taskName
+            })
+        },
+        services,
+        runtime
+    });
+
     if (winner) {
-        executeCandidate({
-            candidate      : winner,
-            activeHeavyTask: {
-                name: services.maintenanceBackpressureService.getActiveHeavyMaintenanceTask({
-                    candidateTaskName: winner.taskName
-                })
-            },
-            services,
-            runtime
-        });
+        dispatchCandidate(winner);
     }
 
     // Health-check lanes are read-only, lease-free, and self-cadenced (their own getDueTask gates
@@ -331,16 +329,7 @@ export function runSchedulingPipeline({registry, context, services, runtime}) {
         if (winner && candidate.taskName === winner.taskName) continue;
         if (runningSet.has(candidate.taskName)) continue;
 
-        executeCandidate({
-            candidate,
-            activeHeavyTask: {
-                name: services.maintenanceBackpressureService.getActiveHeavyMaintenanceTask({
-                    candidateTaskName: candidate.taskName
-                })
-            },
-            services,
-            runtime
-        });
+        dispatchCandidate(candidate);
     }
 
     return {candidates, errors, winner};
@@ -453,133 +442,172 @@ function findBlockingHeavyTask({candidate, runningHeavyTasks, maintenanceBackpre
     return null;
 }
 
+const OUTCOME_ALREADY_RECORDED = Symbol('outcome-already-recorded');
+
+const EXECUTION_KIND_DISPATCH = Object.freeze({
+    'supervised-child-process': executeSupervisedCandidate,
+    'service-runner'          : executeServiceRunnerCandidate,
+    'in-process-async'        : executeInProcessCandidate,
+    'health-check'            : executeHealthCheckCandidate
+});
+
+const SERVICE_RUNNERS = Object.freeze({
+    'primary-dev-sync': ({baseArgs, services, runtime}) => services.primaryRepoSyncService.runTask({
+        ...baseArgs,
+        devSyncRootsConfig: runtime.primaryDevSyncRootsConfig,
+        kbSyncAuthorized  : runtime.kbSyncEnabled === true
+    }),
+    // `taskOptions` is the fourth argument `acquireLeaseAndExecute` passes, and until now this
+    // runner dropped it — which is why the scheduler's own acquisition could not be yielded
+    // against even though it is the same outer lease the CLI takes. The sweep is long enough to
+    // outlive the hold bound, so it is exactly the shape that needs to ask.
+    'tenant-repo-sync': ({baseArgs, taskOptions, services, runtime}) => services.tenantRepoSyncService.runTask({
+        ...baseArgs,
+        globalCadenceMs: runtime.tenantRepoSyncGlobalCadenceMs,
+        jitterRatio    : runtime.tenantRepoSyncJitterRatio,
+        leaseYieldVoter: taskOptions?.leaseYieldVoter ?? null
+    }),
+    'community-reconciliation': ({baseArgs, services}) => services.communityReconciliationService.runTask(baseArgs)
+});
+
+const IN_PROCESS_RUNNERS = Object.freeze({
+    dream                    : {run: runDreamTask, tracked: false},
+    'message-concept-harvest': {
+        run          : ({services}) => services.conceptDiscoveryService.runMessageConceptHarvest(),
+        formatOutcome: outcome => ({
+            candidatesAdded  : outcome.candidatesAdded,
+            messagesProcessed: outcome.messagesProcessed,
+            messagesMarked   : outcome.messagesMarked,
+            termsConsidered  : outcome.termsConsidered
+        })
+    },
+    'golden-path': {
+        run: ({services, runtime}) => services.goldenPathSynthesizer.synthesizeGoldenPath({
+            repoEnrichmentEnabled: runtime.goldenPathRepoEnrichmentEnabled,
+            readFamilySource     : services.readFamilySource
+        }),
+        formatOutcome : formatGoldenPathOutcome,
+        persistToState: true,
+        gate          : 'golden-path'
+    },
+    'swarm-heartbeat': {
+        run          : ({services}) => services.swarmHeartbeatService.pulse(),
+        formatOutcome: () => undefined,
+        gate         : 'direct'
+    },
+    'dated-items-overdue': {
+        run: ({taskName, services, runtime}) => runDatedItemsOverdue({
+            sourcePath : runtime.datedItemsSourcePath,
+            state      : services.taskStateService.getTaskState(taskName),
+            sendMessage: services.datedItemsOverdueSendMessage,
+            db         : runtime.db,
+            writeLog   : runtime.writeLog
+        }),
+        formatOutcome: outcome => ({
+            date       : outcome.today,
+            status     : outcome.status,
+            sentCount  : outcome.sentCount,
+            failedCount: outcome.failedCount
+        }),
+        persistToState: true,
+        gate          : 'direct'
+    },
+    'task-expiry-sweep': {
+        run           : ({services}) => services.sweepExpiredTasks(),
+        formatOutcome : formatTaskExpirySweepOutcome,
+        persistToState: true,
+        gate          : 'direct'
+    },
+    'session-rotation': {
+        run           : ({services}) => services.rotateSunsetSessions(),
+        persistToState: true,
+        gate          : 'direct'
+    }
+});
+
+const HEALTH_CHECK_RUNNERS = Object.freeze({
+    'embed-drain-liveness-watchdog'        : {run: runEmbedDrainLivenessWatchdogTask},
+    'rem-consolidation-liveness-watchdog'  : {run: runRemConsolidationLivenessWatchdogTask},
+    'heavy-maintenance-starvation-watchdog': {
+        errorDetails       : {posture: 'unknown'},
+        errorLogDisposition: 'verdict recorded as unknown',
+        // Degrade to "unknown", never to silence and never to a false red: the persisted verdict says
+        // the instrument failed (a broken watchdog is not a degraded plane).
+        onErrorState(state, error) {
+            state.starvation = {
+                posture  : 'unknown',
+                checkedAt: new Date().toISOString(),
+                error    : error.message
+            };
+        },
+        run: runHeavyMaintenanceStarvationWatchdogTask
+    },
+    'data-integrity-sweep': {
+        errorPhase: 'data-integrity-sweep-error',
+        run       : runDataIntegritySweepTask
+    }
+});
+
 /**
  * @param {Object} options
  * @returns {*}
  */
-export function executeCandidate({candidate, activeHeavyTask, services, runtime}) {
-    const dispatch = {
-        'supervised-child-process': executeSupervisedCandidate,
-        'service-runner'          : executeServiceRunnerCandidate,
-        'in-process-async'        : executeInProcessCandidate,
-        'health-check'            : executeHealthCheckCandidate
-    };
+export function executeCandidate(options) {
+    const execute = resolveCandidateRunner(
+        EXECUTION_KIND_DISPATCH,
+        options.candidate.descriptor.executionKind,
+        'executionKind',
+        options
+    );
 
-    const execute = dispatch[candidate.descriptor.executionKind];
+    if (!execute) return false;
 
-    if (!execute) {
-        recordUnsupportedCandidate({
-            candidate,
-            error        : `Unsupported executionKind: ${candidate.descriptor.executionKind}`,
-            healthService: services.healthService,
-            writeLog     : runtime.writeLog
-        });
-        return false;
-    }
-
-    return runAsDaemon(() => execute({candidate, activeHeavyTask, services, runtime}));
+    return runAsDaemon(() => execute(options));
 }
 
 function executeSupervisedCandidate({candidate, activeHeavyTask, services}) {
-    const {taskName, trigger} = candidate;
     return executeWithMaintenance({
-        taskName,
-        reason                        : trigger.reason,
-        onSuccess                     : trigger.onSuccess,
-        executeFn                     : services.processSupervisorService.runTask.bind(services.processSupervisorService),
+        candidate,
+        executeFn: services.processSupervisorService.runTask.bind(services.processSupervisorService),
         activeHeavyTask,
-        maintenanceBackpressureService: services.maintenanceBackpressureService
+        services
     });
 }
 
-function executeServiceRunnerCandidate({candidate, activeHeavyTask, services, runtime}) {
-    const runners = {
-        'primary-dev-sync': (taskName, reason) => services.primaryRepoSyncService.runTask({
-            taskName,
-            reason,
-            taskStateService  : services.taskStateService,
-            healthService     : services.healthService,
-            writeLog          : runtime.writeLog,
-            devSyncRootsConfig: runtime.primaryDevSyncRootsConfig,
-            kbSyncAuthorized  : runtime.kbSyncEnabled === true
-        }),
-        // `taskOptions` is the fourth argument `acquireLeaseAndExecute` passes, and until now this
-        // runner dropped it — which is why the scheduler's own acquisition could not be yielded
-        // against even though it is the same outer lease the CLI takes. The sweep is long enough to
-        // outlive the hold bound, so it is exactly the shape that needs to ask.
-        'tenant-repo-sync': (taskName, reason, onSuccess, taskOptions) => services.tenantRepoSyncService.runTask({
-            taskName,
-            reason,
-            taskStateService: services.taskStateService,
-            healthService   : services.healthService,
-            writeLog        : runtime.writeLog,
-            globalCadenceMs : runtime.tenantRepoSyncGlobalCadenceMs,
-            jitterRatio     : runtime.tenantRepoSyncJitterRatio,
-            leaseYieldVoter : taskOptions?.leaseYieldVoter ?? null
-        }),
-        'community-reconciliation': (taskName, reason) => services.communityReconciliationService.runTask({
+function executeServiceRunnerCandidate(options) {
+    const runner = resolveCandidateRunner(SERVICE_RUNNERS, options.candidate.taskName, 'service-runner task', options);
+
+    if (!runner) return false;
+
+    const {candidate, activeHeavyTask, services, runtime} = options;
+    const executeFn = (taskName, reason, onSuccess, taskOptions) => runner({
+        baseArgs: {
             taskName,
             reason,
             taskStateService: services.taskStateService,
             healthService   : services.healthService,
             writeLog        : runtime.writeLog
-        })
-    };
-
-    const executeFn = runners[candidate.taskName];
-    if (!executeFn) {
-        recordUnsupportedCandidate({
-            candidate,
-            error        : `Unsupported service-runner task: ${candidate.taskName}`,
-            healthService: services.healthService,
-            writeLog     : runtime.writeLog
-        });
-        return false;
-    }
-
-    return executeWithMaintenance({
-        taskName                      : candidate.taskName,
-        reason                        : candidate.trigger.reason,
-        onSuccess                     : candidate.trigger.onSuccess,
-        executeFn,
-        activeHeavyTask,
-        maintenanceBackpressureService: services.maintenanceBackpressureService
+        },
+        taskOptions,
+        services,
+        runtime
     });
+
+    return executeWithMaintenance({candidate, executeFn, activeHeavyTask, services});
 }
 
-function executeInProcessCandidate({candidate, activeHeavyTask, services, runtime}) {
-    const runners = {
-        dream                    : (taskName, reason) => runDreamTask({taskName, reason, services, runtime}),
-        'message-concept-harvest': (taskName, reason) => runMessageConceptHarvestTask({taskName, reason, services}),
-        'golden-path'            : (taskName, reason) => runGoldenPathTask({
-            taskName,
-            reason,
-            services,
-            repoEnrichmentEnabled: runtime.goldenPathRepoEnrichmentEnabled
-        }),
-        'swarm-heartbeat'    : (taskName, reason) => runSwarmHeartbeatTask({taskName, reason, services}),
-        'dated-items-overdue': (taskName, reason) => runDatedItemsOverdueTask({taskName, reason, services, runtime}),
-        'task-expiry-sweep'  : (taskName, reason) => runCountingLaneTask({taskName, reason, services, run: async () => {
-            const {sweptCount} = await services.sweepExpiredTasks();
+function executeInProcessCandidate(options) {
+    const entry = resolveCandidateRunner(IN_PROCESS_RUNNERS, options.candidate.taskName, 'in-process task', options);
 
-            sweptCount > 0 && runtime.writeLog('INFO', `[Orchestrator] task-expiry-sweep: ${sweptCount} Task(s) transitioned to Expired`);
-            return {sweptCount}
-        }}),
-        'session-rotation': (taskName, reason) => runCountingLaneTask({taskName, reason, services, run: services.rotateSunsetSessions})
+    if (!entry) return false;
+
+    const {candidate, activeHeavyTask, services, runtime} = options;
+    const executeFn = (taskName, reason) => {
+        const invocation = {taskName, reason, services, runtime};
+        return entry.tracked === false ? entry.run(invocation) : runTrackedTask(invocation, entry);
     };
 
-    const executeFn = runners[candidate.taskName];
-    if (!executeFn) {
-        recordUnsupportedCandidate({
-            candidate,
-            error        : `Unsupported in-process task: ${candidate.taskName}`,
-            healthService: services.healthService,
-            writeLog     : runtime.writeLog
-        });
-        return false;
-    }
-
-    if (candidate.taskName === 'golden-path') {
+    if (entry.gate === 'golden-path') {
         return services.maintenanceBackpressureService.executeWithGoldenPathDependencyGate({
             taskName: candidate.taskName,
             executeFn,
@@ -588,36 +616,112 @@ function executeInProcessCandidate({candidate, activeHeavyTask, services, runtim
         });
     }
 
-    if (['swarm-heartbeat', 'dated-items-overdue', 'task-expiry-sweep', 'session-rotation'].includes(candidate.taskName)) {
+    if (entry.gate === 'direct') {
         return executeFn(candidate.taskName, candidate.trigger.reason);
     }
 
-    return executeWithMaintenance({
-        taskName                      : candidate.taskName,
-        reason                        : candidate.trigger.reason,
-        onSuccess                     : candidate.trigger.onSuccess,
+    return executeWithMaintenance({candidate, executeFn, activeHeavyTask, services});
+}
+
+function executeWithMaintenance({candidate, executeFn, activeHeavyTask, services}) {
+    return services.maintenanceBackpressureService.acquireLeaseAndExecute({
+        taskName : candidate.taskName,
         executeFn,
-        activeHeavyTask,
-        maintenanceBackpressureService: services.maintenanceBackpressureService
+        reason   : candidate.trigger.reason,
+        onSuccess: candidate.trigger.onSuccess,
+        activeHeavyTask
     });
 }
 
-function executeWithMaintenance({
-    taskName,
-    reason,
-    onSuccess,
-    executeFn,
-    activeHeavyTask,
-    maintenanceBackpressureService
-}) {
-    return maintenanceBackpressureService.acquireLeaseAndExecute({
-        taskName, executeFn, reason, onSuccess, activeHeavyTask
+/**
+ * @summary Marks a task started in task state and emits its running health outcome.
+ * @param {Object} options
+ * @param {String} options.taskName
+ * @param {String} options.reason
+ * @param {Object} options.services
+ * @returns {void}
+ */
+function markTaskStarted({taskName, reason, services}) {
+    services.taskStateService.markStarted(taskName, reason);
+    services.healthService?.recordTaskOutcome?.(taskName, 'running', {
+        reason,
+        startedAt: new Date().toISOString()
     });
+}
+
+/**
+ * @summary Persists failure reason/state, marks the task failed, and records its failed health outcome.
+ * @param {Object} options
+ * @param {String} options.taskName
+ * @param {Object} options.services
+ * @param {String|undefined} options.lastReason
+ * @param {Object} options.details
+ * @param {Function} [options.onState] Optional task-state mutation invoked before `markFailed`.
+ * @returns {void}
+ */
+function recordTaskFailure({taskName, services, lastReason, details, onState}) {
+    const state = services.taskStateService.getTaskState(taskName);
+
+    if (state) {
+        state.lastReason = lastReason;
+        onState?.(state);
+    }
+
+    services.taskStateService.markFailed(taskName, 1);
+    services.healthService?.recordTaskOutcome?.(taskName, 'failed', details);
+}
+
+/**
+ * @summary Runs an in-process tracked task with uniform start, completion, and catch-failure bookkeeping.
+ * A failed pass is recorded on the lane and never reaches other lanes; returning `OUTCOME_ALREADY_RECORDED`
+ * from `formatOutcome` skips default completion recording for lanes that record a structured failure outcome.
+ * @param {Object} invocation `{taskName, reason, services, runtime}` passed to `run` and `formatOutcome`.
+ * @param {Object} descriptor
+ * @param {Function} descriptor.run Lane starter returning the raw task promise (single await boundary).
+ * @param {Function} [descriptor.formatOutcome] Synchronous `(outcome, invocation) => Object|Symbol` mapper.
+ * @param {Boolean} [descriptor.persistToState=false] When true, passes `{completedAt, ...details}` to `markCompleted`.
+ * @returns {Promise<void>}
+ */
+async function runTrackedTask(invocation, {run, formatOutcome, persistToState = false}) {
+    const {taskName, reason, services} = invocation;
+
+    markTaskStarted({taskName, reason, services});
+
+    try {
+        const outcome = await run(invocation);
+        const details = formatOutcome ? formatOutcome(outcome, invocation) : outcome;
+
+        if (details === OUTCOME_ALREADY_RECORDED) return;
+
+        const completedAt = new Date().toISOString();
+
+        if (persistToState) {
+            services.taskStateService.markCompleted(taskName, {completedAt, ...details});
+        } else {
+            services.taskStateService.markCompleted(taskName);
+        }
+
+        services.healthService?.recordTaskOutcome?.(taskName, 'completed', {
+            reason,
+            completedAt,
+            ...details
+        });
+    } catch (e) {
+        recordTaskFailure({
+            taskName,
+            services,
+            lastReason: e.message,
+            details   : {
+                reason,
+                error   : e.message,
+                failedAt: new Date().toISOString()
+            }
+        });
+    }
 }
 
 async function runDreamTask({taskName, reason, services, runtime}) {
-    services.taskStateService.markStarted(taskName, reason);
-    services.healthService?.recordTaskOutcome?.(taskName, 'running', { reason, startedAt: new Date().toISOString() });
+    markTaskStarted({taskName, reason, services});
 
     const outcome = await services.remDigestion.executeRemCycle({
         reason,
@@ -675,196 +779,72 @@ async function runDreamTask({taskName, reason, services, runtime}) {
             });
             break;
         }
-        case 'failed': {
-            const state = services.taskStateService.getTaskState(taskName);
-            if (state) {
-                state.lastReason = outcome.diagnostic?.reason || outcome.error?.message;
-            }
-            services.taskStateService.markFailed(taskName, 1);
-            services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
-                ...recordPayload,
-                failedAt    : outcome.completedAt,
-                failurePhase: outcome.diagnostic ? 'provider-readiness' : 'in-pipeline',
-                diagnostic  : outcome.diagnostic,
-                error       : outcome.error?.message
+        case 'failed':
+            recordTaskFailure({
+                taskName,
+                services,
+                lastReason: outcome.diagnostic?.reason || outcome.error?.message,
+                details   : {
+                    ...recordPayload,
+                    failedAt    : outcome.completedAt,
+                    failurePhase: outcome.diagnostic ? 'provider-readiness' : 'in-pipeline',
+                    diagnostic  : outcome.diagnostic,
+                    error       : outcome.error?.message
+                }
             });
             break;
-        }
     }
 }
 
-async function runMessageConceptHarvestTask({taskName, reason, services}) {
-    services.taskStateService.markStarted(taskName, reason);
-    services.healthService?.recordTaskOutcome?.(taskName, 'running', { reason, startedAt: new Date().toISOString() });
+/**
+ * @summary Maps a Golden Path synthesizer outcome to completion details, or records a failed outcome
+ * when synthesis failed or did not report `wroteHandoff === true`.
+ * @param {Object} outcome
+ * @param {Object} invocation
+ * @param {String} invocation.taskName
+ * @param {String} invocation.reason
+ * @param {Object} invocation.services
+ * @returns {Object|Symbol}
+ */
+function formatGoldenPathOutcome(outcome, {taskName, reason, services}) {
+    if (outcome?.status === 'failed' || outcome?.wroteHandoff !== true) {
+        const writeProofMissing = outcome?.wroteHandoff !== true,
+              reasonCode        = writeProofMissing ? 'golden-path-handoff-write-unverified' : outcome.reasonCode,
+              error             = writeProofMissing ? 'Golden Path synthesizer did not report wroteHandoff=true.' : outcome.error;
 
-    try {
-        const outcome = await services.conceptDiscoveryService.runMessageConceptHarvest();
-        services.taskStateService.markCompleted(taskName);
-        services.healthService?.recordTaskOutcome?.(taskName, 'completed', {
-            reason,
-            completedAt      : new Date().toISOString(),
-            candidatesAdded  : outcome.candidatesAdded,
-            messagesProcessed: outcome.messagesProcessed,
-            messagesMarked   : outcome.messagesMarked,
-            termsConsidered  : outcome.termsConsidered
-        });
-    } catch (e) {
-        const state = services.taskStateService.getTaskState(taskName);
-        if (state) state.lastReason = e.message;
-        services.taskStateService.markFailed(taskName, 1);
-        services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
-            reason,
-            error   : e.message,
-            failedAt: new Date().toISOString()
-        });
-    }
-}
-
-async function runGoldenPathTask({taskName, reason, services, repoEnrichmentEnabled}) {
-    services.taskStateService.markStarted(taskName, reason);
-    services.healthService?.recordTaskOutcome?.(taskName, 'running', { reason, startedAt: new Date().toISOString() });
-    try {
-        const outcome = await services.goldenPathSynthesizer.synthesizeGoldenPath({
-            repoEnrichmentEnabled,
-            readFamilySource: services.readFamilySource
-        });
-
-        if (outcome?.status === 'failed' || outcome?.wroteHandoff !== true) {
-            const writeProofMissing = outcome?.wroteHandoff !== true,
-                  reasonCode        = writeProofMissing ? 'golden-path-handoff-write-unverified' : outcome.reasonCode,
-                  error             = writeProofMissing ? 'Golden Path synthesizer did not report wroteHandoff=true.' : outcome.error;
-            const state = services.taskStateService.getTaskState(taskName);
-            if (state) state.lastReason = reasonCode || error || 'golden-path-failed';
-            services.taskStateService.markFailed(taskName, 1);
-            services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
+        recordTaskFailure({
+            taskName,
+            services,
+            lastReason: reasonCode || error || 'golden-path-failed',
+            details   : {
                 reason,
                 reasonCode,
                 error,
                 failedAt    : new Date().toISOString(),
                 wroteHandoff: outcome?.wroteHandoff === true
-            });
-            return;
-        }
-
-        const completedAt = new Date().toISOString();
-        services.taskStateService.markCompleted(taskName, {
-            completedAt,
-            prunedGuideEdges: outcome.prunedGuideEdges,
-            selectedTopNodes: outcome.selectedTopNodes,
-            wroteHandoff    : true
+            }
         });
-        services.healthService?.recordTaskOutcome?.(taskName, 'completed', {
-            reason,
-            completedAt,
-            prunedGuideEdges: outcome.prunedGuideEdges,
-            selectedTopNodes: outcome.selectedTopNodes,
-            wroteHandoff    : true
-        });
-    } catch (e) {
-        const state = services.taskStateService.getTaskState(taskName);
-        if (state) state.lastReason = e.message;
-        services.taskStateService.markFailed(taskName, 1);
-        services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
-            reason,
-            error   : e.message,
-            failedAt: new Date().toISOString()
-        });
+        return OUTCOME_ALREADY_RECORDED;
     }
-}
 
-async function runSwarmHeartbeatTask({taskName, reason, services}) {
-    services.taskStateService.markStarted(taskName, reason);
-    services.healthService?.recordTaskOutcome?.(taskName, 'running', { reason, startedAt: new Date().toISOString() });
-    try {
-        await services.swarmHeartbeatService.pulse();
-        services.taskStateService.markCompleted(taskName);
-        services.healthService?.recordTaskOutcome?.(taskName, 'completed', {
-            reason,
-            completedAt: new Date().toISOString()
-        });
-    } catch (e) {
-        const state = services.taskStateService.getTaskState(taskName);
-        if (state) state.lastReason = e.message;
-        services.taskStateService.markFailed(taskName, 1);
-        services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
-            reason,
-            error   : e.message,
-            failedAt: new Date().toISOString()
-        });
-    }
-}
-
-async function runDatedItemsOverdueTask({taskName, reason, services, runtime}) {
-    services.taskStateService.markStarted(taskName, reason);
-    services.healthService?.recordTaskOutcome?.(taskName, 'running', {reason, startedAt: new Date().toISOString()});
-    try {
-        const taskState = services.taskStateService.getTaskState(taskName),
-              outcome   = await runDatedItemsOverdue({
-                  sourcePath : runtime.datedItemsSourcePath,
-                  state      : taskState,
-                  sendMessage: services.datedItemsOverdueSendMessage,
-                  db         : runtime.db,
-                  writeLog   : runtime.writeLog
-              });
-
-        const completedAt = new Date().toISOString();
-        services.taskStateService.markCompleted(taskName, {
-            completedAt,
-            date       : outcome.today,
-            status     : outcome.status,
-            sentCount  : outcome.sentCount,
-            failedCount: outcome.failedCount
-        });
-        services.healthService?.recordTaskOutcome?.(taskName, 'completed', {
-            reason,
-            completedAt,
-            date       : outcome.today,
-            status     : outcome.status,
-            sentCount  : outcome.sentCount,
-            failedCount: outcome.failedCount
-        });
-    } catch (e) {
-        const state = services.taskStateService.getTaskState(taskName);
-        if (state) state.lastReason = e.message;
-        services.taskStateService.markFailed(taskName, 1);
-        services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
-            reason,
-            error   : e.message,
-            failedAt: new Date().toISOString()
-        });
-    }
+    return {
+        prunedGuideEdges: outcome.prunedGuideEdges,
+        selectedTopNodes: outcome.selectedTopNodes,
+        wroteHandoff    : true
+    };
 }
 
 /**
- * @summary Runs one pass of a graph lane whose service answers with its own counts, and records them.
- * A failed pass is recorded on the lane and never reaches the other lanes; the next run picks up
- * whatever is due by then.
- * @param {Object} options
- * @param {String} options.taskName
- * @param {String} options.reason
- * @param {Object} options.services Needs `taskStateService` and `healthService`.
- * @param {Function} options.run `() => Promise<Object>`: the pass, answering the counts to record.
- * @returns {Promise<void>}
+ * @summary Logs any expired-task transitions and extracts the swept count for `task-expiry-sweep`.
+ * @param {Object} outcome
+ * @param {Number} outcome.sweptCount
+ * @param {Object} invocation
+ * @param {Object} invocation.runtime
+ * @returns {{sweptCount: Number}}
  */
-async function runCountingLaneTask({taskName, reason, services, run}) {
-    services.taskStateService.markStarted(taskName, reason);
-    services.healthService?.recordTaskOutcome?.(taskName, 'running', {reason, startedAt: new Date().toISOString()});
-    try {
-        const counts      = await run(),
-              completedAt = new Date().toISOString();
-
-        services.taskStateService.markCompleted(taskName, {completedAt, ...counts});
-        services.healthService?.recordTaskOutcome?.(taskName, 'completed', {reason, completedAt, ...counts});
-    } catch (e) {
-        const state = services.taskStateService.getTaskState(taskName);
-        if (state) state.lastReason = e.message;
-        services.taskStateService.markFailed(taskName, 1);
-        services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
-            reason,
-            error   : e.message,
-            failedAt: new Date().toISOString()
-        });
-    }
+function formatTaskExpirySweepOutcome({sweptCount}, {runtime}) {
+    sweptCount > 0 && runtime.writeLog('INFO', `[Orchestrator] task-expiry-sweep: ${sweptCount} Task(s) transitioned to Expired`);
+    return {sweptCount};
 }
 
 /**
@@ -878,30 +858,73 @@ async function runCountingLaneTask({taskName, reason, services, run}) {
  * @param {Object} options
  * @returns {*}
  */
-function executeHealthCheckCandidate({candidate, services, runtime}) {
-    const runners = {
-        'embed-drain-liveness-watchdog': (taskName, reason) =>
-            runEmbedDrainLivenessWatchdogTask({taskName, reason, services, runtime}),
-        'rem-consolidation-liveness-watchdog': (taskName, reason) =>
-            runRemConsolidationLivenessWatchdogTask({taskName, reason, services, runtime}),
-        'heavy-maintenance-starvation-watchdog': (taskName, reason) =>
-            runHeavyMaintenanceStarvationWatchdogTask({taskName, reason, services, runtime}),
-        'data-integrity-sweep': (taskName, reason) =>
-            runDataIntegritySweepTask({taskName, reason, services, runtime})
-    };
+function executeHealthCheckCandidate(options) {
+    const entry = resolveCandidateRunner(HEALTH_CHECK_RUNNERS, options.candidate.taskName, 'health-check task', options);
 
-    const executeFn = runners[candidate.taskName];
-    if (!executeFn) {
-        recordUnsupportedCandidate({
-            candidate,
-            error        : `Unsupported health-check task: ${candidate.taskName}`,
-            healthService: services.healthService,
-            writeLog     : runtime.writeLog
-        });
-        return false;
+    if (!entry) return false;
+
+    const {candidate, services, runtime} = options;
+
+    return runFailSoftHealthCheck({
+        taskName: candidate.taskName,
+        reason  : candidate.trigger.reason,
+        services,
+        runtime
+    }, entry);
+}
+
+/**
+ * @summary Wraps a read-only health-check or sweep in the never-fail lifecycle shell: marks started,
+ * executes `run()`, marks completed, and degrades any thrown fault into recorded failure + swallowed
+ * bookkeeping errors so a broken monitor never disrupts the scheduling loop.
+ * @param {Object} invocation `{taskName, reason, services, runtime}` passed to `run`.
+ * @param {Object} descriptor
+ * @param {Function} descriptor.run Sync or async check body.
+ * @param {String} [descriptor.errorPhase='watchdog-error'] Phase stamp recorded on the failed outcome.
+ * @param {Object} [descriptor.errorDetails] Additional fields merged into the failed outcome details.
+ * @param {String} [descriptor.errorLogDisposition='degraded to no-alarm'] Parenthetical disposition logged on failure.
+ * @param {Function} [descriptor.onErrorState] Optional `(state, error) => void` hook run before `markFailed`.
+ * @returns {Promise<void>}
+ */
+async function runFailSoftHealthCheck(invocation, {
+    run,
+    errorPhase          = 'watchdog-error',
+    errorDetails,
+    errorLogDisposition = 'degraded to no-alarm',
+    onErrorState
+}) {
+    const {taskName, reason, services, runtime} = invocation;
+
+    try {
+        markTaskStarted({taskName, reason, services});
+
+        const result = run(invocation);
+        if (typeof result?.then === 'function') await result;
+
+        services.taskStateService.markCompleted(taskName);
+    } catch (e) {
+        // Degrade to "no alarm" / "unknown": record the fault and clear running state, never rethrow.
+        // The bookkeeping itself is guarded so even a failing health/state collaborator cannot turn a
+        // watchdog fault into an unhandled rejection that breaks the scheduling loop.
+        try {
+            recordTaskFailure({
+                taskName,
+                services,
+                lastReason: e.message,
+                onState   : onErrorState ? state => onErrorState(state, e) : undefined,
+                details   : {
+                    reason,
+                    phase   : errorPhase,
+                    ...errorDetails,
+                    error   : e.message,
+                    failedAt: new Date().toISOString()
+                }
+            });
+            runtime.writeLog?.('ERROR', `[Orchestrator] ${taskName} check failed (${errorLogDisposition}): ${e.message}`);
+        } catch {
+            // Last-resort swallow: the never-fail guarantee dominates all observability.
+        }
     }
-
-    return executeFn(candidate.taskName, candidate.trigger.reason);
 }
 
 /**
@@ -925,126 +948,93 @@ function executeHealthCheckCandidate({candidate, services, runtime}) {
  *   `maintenanceBackpressureService` for the lease-path resolution via its canonical
  *   `resolveHeavyMaintenanceLeasePath()`).
  * @param {Object} options.runtime Runtime policy values (`heavyMaintenanceStarvationDegradeAfterMs`, `writeLog`).
- * @returns {Promise<void>}
+ * @returns {void}
  */
-async function runHeavyMaintenanceStarvationWatchdogTask({taskName, reason, services, runtime}) {
-    try {
-        services.taskStateService.markStarted(taskName, reason);
-        services.healthService?.recordTaskOutcome?.(taskName, 'running', {reason, startedAt: new Date().toISOString()});
+function runHeavyMaintenanceStarvationWatchdogTask({taskName, reason, services, runtime}) {
+    const now       = Date.now();
+    const leasePath = services.maintenanceBackpressureService.resolveHeavyMaintenanceLeasePath();
 
-        const now       = Date.now();
-        const leasePath = services.maintenanceBackpressureService.resolveHeavyMaintenanceLeasePath();
+    // Freshness authority is the ADMISSION one: WAITER_ENTRY_STALE_AFTER_MS (10min heartbeat
+    // bound), never the lease holder's 6h TTL — health must expire a dead waiter on the same
+    // clock admission does, or a corpse the fairness gate already ignores holds health red for
+    // hours while no starvation exists.
+    const ledgerReading = listActiveWaitersSync({
+        leasePath,
+        staleAfterMs: WAITER_ENTRY_STALE_AFTER_MS,
+        now
+    });
 
-        // Freshness authority is the ADMISSION one: WAITER_ENTRY_STALE_AFTER_MS (10min heartbeat
-        // bound), never the lease holder's 6h TTL — health must expire a dead waiter on the same
-        // clock admission does, or a corpse the fairness gate already ignores holds health red for
-        // hours while no starvation exists.
-        const ledgerReading = listActiveWaitersSync({
-            leasePath,
-            staleAfterMs: WAITER_ENTRY_STALE_AFTER_MS,
-            now
-        });
+    const inspection  = inspectHeavyMaintenanceLeaseSync({leasePath, now});
+    const leaseHolder = inspection.active ? (inspection.lease?.owner ?? null) : null;
+    // The holder's own account of its last cycle — did it yield, and to what cause. Read from the
+    // durable task state the holder task writes, so the receipt can say WHY the lease keeps
+    // changing hands (or does not), not only who holds it now.
+    const holderYield = describeHolderYield({
+        leaseHolder,
+        readTaskState: name => services.taskStateService.getTaskState(name)
+    });
 
-        const inspection  = inspectHeavyMaintenanceLeaseSync({leasePath, now});
-        const leaseHolder = inspection.active ? (inspection.lease?.owner ?? null) : null;
-        // The holder's own account of its last cycle — did it yield, and to what cause. Read from the
-        // durable task state the holder task writes, so the receipt can say WHY the lease keeps
-        // changing hands (or does not), not only who holds it now.
-        const holderYield = describeHolderYield({
-            leaseHolder,
-            readTaskState: name => services.taskStateService.getTaskState(name)
-        });
+    const evaluation = evaluateWaiterStarvation({
+        ledgerReading,
+        now,
+        degradeAfterMs: runtime.heavyMaintenanceStarvationDegradeAfterMs,
+        leaseHolder,
+        // The holder-side discriminator is computed here for the maintenance block; the breach
+        // needs it too, or the two halves of "why is nothing running" sit on different objects.
+        leaseStatus   : inspection.status
+    });
 
-        const evaluation = evaluateWaiterStarvation({
-            ledgerReading,
-            now,
-            degradeAfterMs: runtime.heavyMaintenanceStarvationDegradeAfterMs,
-            leaseHolder,
-            // The holder-side discriminator is computed here for the maintenance block; the breach
-            // needs it too, or the two halves of "why is nothing running" sit on different objects.
-            leaseStatus   : inspection.status
-        });
+    if (evaluation.unreadableCount > 0) {
+        runtime.writeLog?.('WARN', `[Orchestrator] heavy-maintenance-starvation-watchdog: skipped ${evaluation.unreadableCount} unreadable waiter entr${evaluation.unreadableCount === 1 ? 'y' : 'ies'} (fail-open to the readable set).`);
+    }
 
-        if (evaluation.unreadableCount > 0) {
-            runtime.writeLog?.('WARN', `[Orchestrator] heavy-maintenance-starvation-watchdog: skipped ${evaluation.unreadableCount} unreadable waiter entr${evaluation.unreadableCount === 1 ? 'y' : 'ies'} (fail-open to the readable set).`);
-        }
+    const verdict = {
+        posture        : evaluation.posture,
+        checkedAt      : new Date(now).toISOString(),
+        degradeAfterMs : evaluation.degradeAfterMs,
+        waiterCount    : evaluation.waiterCount,
+        unreadableCount: evaluation.unreadableCount,
+        leaseHolder    : evaluation.leaseHolder,
+        // `leaseHolder` alone cannot diagnose a starvation, because it is null for FOUR different
+        // readings: `missing` (no lease file), `stale` (a holder died or expired without
+        // releasing), `unreadable`, and `malformed`. Three of those mean a lease file exists in a
+        // bad state, and `stale` in particular is the one that explains waiters queued behind
+        // nobody — but the discriminator was computed on the line above and thrown away.
+        //
+        // Measured 2026-08-28: `posture: degraded`, `leaseHolder: null`, two waiters starved 75
+        // and 114 minutes past the bound. Unactionable as reported; one of four named conditions
+        // once this field travels with it.
+        leaseStatus: inspection.status,
+        holderYield,
+        breaches   : evaluation.breaches
+    };
 
-        const verdict = {
-            posture        : evaluation.posture,
-            checkedAt      : new Date(now).toISOString(),
-            degradeAfterMs : evaluation.degradeAfterMs,
-            waiterCount    : evaluation.waiterCount,
-            unreadableCount: evaluation.unreadableCount,
-            leaseHolder    : evaluation.leaseHolder,
-            // `leaseHolder` alone cannot diagnose a starvation, because it is null for FOUR different
-            // readings: `missing` (no lease file), `stale` (a holder died or expired without
-            // releasing), `unreadable`, and `malformed`. Three of those mean a lease file exists in a
-            // bad state, and `stale` in particular is the one that explains waiters queued behind
-            // nobody — but the discriminator was computed on the line above and thrown away.
-            //
-            // Measured 2026-08-28: `posture: degraded`, `leaseHolder: null`, two waiters starved 75
-            // and 114 minutes past the bound. Unactionable as reported; one of four named conditions
-            // once this field travels with it.
-            leaseStatus: inspection.status,
-            holderYield,
-            breaches   : evaluation.breaches
-        };
+    // Persist the verdict on the lane's durable task-state envelope BEFORE the terminal mark
+    // (whose writeState carries it to disk). This is the CONSUMED channel: the deployment-state
+    // bridge projects `state.starvation` into the snapshot that `inspect_deployment` /
+    // `get_deployment_state_snapshot` serve — the in-memory health record below is per-process
+    // telemetry and nothing reads it across the plane.
+    const state = services.taskStateService.getTaskState(taskName);
+    if (state) state.starvation = verdict;
 
-        // Persist the verdict on the lane's durable task-state envelope BEFORE the terminal mark
-        // (whose writeState carries it to disk). This is the CONSUMED channel: the deployment-state
-        // bridge projects `state.starvation` into the snapshot that `inspect_deployment` /
-        // `get_deployment_state_snapshot` serve — the in-memory health record below is per-process
-        // telemetry and nothing reads it across the plane.
-        const state = services.taskStateService.getTaskState(taskName);
-        if (state) state.starvation = verdict;
+    const details = {reason, ...verdict};
 
-        const details = {reason, ...verdict};
+    if (evaluation.posture === 'degraded') {
+        services.healthService?.recordTaskOutcome?.(taskName, 'failed', details);
+        // Reports the cause each waiter REPORTS, and says `unreported` plainly when it has none.
+        // Three reason classes can register a waiter, and this reading cannot isolate one of them
+        // from the others — so the line states what was observed and leaves the diagnosis to its
+        // reader. A log that names a mechanism it cannot distinguish is read as a finding, and
+        // sends whoever acts on it after the wrong one.
+        const causes = evaluation.breaches.map(breach => `${breach.taskName} (deferred since ${breach.deferredSince}, cause ${breach.reasonCode ?? 'unreported'}${breach.blockingTaskName ? ` behind ${breach.blockingTaskName}` : ''})`);
 
-        if (evaluation.posture === 'degraded') {
-            services.healthService?.recordTaskOutcome?.(taskName, 'failed', details);
-            // Reports the cause each waiter REPORTS, and says `unreported` plainly when it has none.
-            // Three reason classes can register a waiter, and this reading cannot isolate one of them
-            // from the others — so the line states what was observed and leaves the diagnosis to its
-            // reader. A log that names a mechanism it cannot distinguish is read as a finding, and
-            // sends whoever acts on it after the wrong one.
-            const causes = evaluation.breaches.map(breach => `${breach.taskName} (deferred since ${breach.deferredSince}, cause ${breach.reasonCode ?? 'unreported'}${breach.blockingTaskName ? ` behind ${breach.blockingTaskName}` : ''})`);
-
-            runtime.writeLog?.('WARN', `[Orchestrator] heavy-maintenance-starvation-watchdog: ${evaluation.breaches.length} waiter(s) starved past ${evaluation.degradeAfterMs}ms; lease holder ${evaluation.leaseHolder ?? 'none'} (status ${evaluation.leaseStatus ?? 'unknown'}): ${causes.join(', ')}. Each waiter's own reason code is the discriminator; the holder alone does not identify why any of them is waiting.`);
-        } else if (evaluation.posture === 'unknown') {
-            // Inconclusive is neither green nor red: recorded as skipped (the check ran, the answer
-            // could not be asserted), and the posture — not the outcome word — is what consumers read.
-            services.healthService?.recordTaskOutcome?.(taskName, 'skipped', details);
-        } else {
-            services.healthService?.recordTaskOutcome?.(taskName, 'completed', details);
-        }
-
-        services.taskStateService.markCompleted(taskName);
-    } catch (e) {
-        // Degrade to "unknown", never to silence and never to a false red: the persisted verdict says
-        // the instrument failed (a broken watchdog is not a degraded plane), and the same never-fail
-        // guarantee as the sibling watchdogs holds — record and swallow, never rethrow.
-        try {
-            const state = services.taskStateService.getTaskState(taskName);
-            if (state) {
-                state.lastReason = e.message;
-                state.starvation = {
-                    posture  : 'unknown',
-                    checkedAt: new Date().toISOString(),
-                    error    : e.message
-                };
-            }
-            services.taskStateService.markFailed(taskName, 1);
-            services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
-                reason,
-                phase   : 'watchdog-error',
-                posture : 'unknown',
-                error   : e.message,
-                failedAt: new Date().toISOString()
-            });
-            runtime.writeLog?.('ERROR', `[Orchestrator] heavy-maintenance-starvation-watchdog check failed (verdict recorded as unknown): ${e.message}`);
-        } catch {
-            // Last-resort swallow: the never-fail guarantee dominates all observability.
-        }
+        runtime.writeLog?.('WARN', `[Orchestrator] heavy-maintenance-starvation-watchdog: ${evaluation.breaches.length} waiter(s) starved past ${evaluation.degradeAfterMs}ms; lease holder ${evaluation.leaseHolder ?? 'none'} (status ${evaluation.leaseStatus ?? 'unknown'}): ${causes.join(', ')}. Each waiter's own reason code is the discriminator; the holder alone does not identify why any of them is waiting.`);
+    } else if (evaluation.posture === 'unknown') {
+        // Inconclusive is neither green nor red: recorded as skipped (the check ran, the answer
+        // could not be asserted), and the posture — not the outcome word — is what consumers read.
+        services.healthService?.recordTaskOutcome?.(taskName, 'skipped', details);
+    } else {
+        services.healthService?.recordTaskOutcome?.(taskName, 'completed', details);
     }
 }
 
@@ -1074,73 +1064,44 @@ async function runHeavyMaintenanceStarvationWatchdogTask({taskName, reason, serv
  * @returns {Promise<void>}
  */
 async function runEmbedDrainLivenessWatchdogTask({taskName, reason, services, runtime}) {
-    try {
-        services.taskStateService.markStarted(taskName, reason);
-        services.healthService?.recordTaskOutcome?.(taskName, 'running', {reason, startedAt: new Date().toISOString()});
+    const now                                          = Date.now();
+    const {oldestAgeMs, pendingCount, oldestTimestamp} = await getEmbedDrainPendingAge({
+        walDir: runtime.embedDrainLivenessWatchdogWalDir,
+        now
+    });
 
-        const now                                          = Date.now();
-        const {oldestAgeMs, pendingCount, oldestTimestamp} = await getEmbedDrainPendingAge({
-            walDir: runtime.embedDrainLivenessWatchdogWalDir,
-            now
+    const state       = services.taskStateService.getTaskState(taskName);
+    const alarmState  = state?.embedDrainAlarm ?? null;
+    const thresholdMs = runtime.embedDrainLivenessWatchdogThresholdMs;
+
+    const {stalled, shouldAlarm, nextAlarmState} = evaluateStallAlarm({
+        oldestAgeMs, pendingCount, thresholdMs, alarmState
+    });
+
+    // Stamp the stall-onset timestamp (the clock-free evaluator leaves it null on the latching
+    // transition); preserve it across subsequent latched checks.
+    const stalledSince = resolveStallOnset({stalled, shouldAlarm, alarmState, now});
+    if (state) state.embedDrainAlarm = {alarmed: nextAlarmState.alarmed, stalledSince};
+
+    const details = {reason, ageMs: oldestAgeMs, pendingCount, thresholdMs, checkedAt: new Date(now).toISOString()};
+
+    if (stalled) {
+        services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
+            ...details,
+            stalledSince   : toIsoOrNull(stalledSince),
+            oldestTimestamp: toIsoOrNull(oldestTimestamp)
         });
 
-        const state       = services.taskStateService.getTaskState(taskName);
-        const alarmState  = state?.embedDrainAlarm ?? null;
-        const thresholdMs = runtime.embedDrainLivenessWatchdogThresholdMs;
-
-        const {stalled, shouldAlarm, nextAlarmState} = evaluateStallAlarm({
-            oldestAgeMs, pendingCount, thresholdMs, alarmState
-        });
-
-        // Stamp the stall-onset timestamp (the clock-free evaluator leaves it null on the latching
-        // transition); preserve it across subsequent latched checks.
-        const stalledSince = stalled
-            ? (shouldAlarm ? now : (alarmState?.stalledSince ?? now))
-            : null;
-        if (state) state.embedDrainAlarm = {alarmed: nextAlarmState.alarmed, stalledSince};
-
-        const details = {reason, ageMs: oldestAgeMs, pendingCount, thresholdMs, checkedAt: new Date(now).toISOString()};
-
-        if (stalled) {
-            services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
-                ...details,
-                stalledSince   : stalledSince === null ? null : new Date(stalledSince).toISOString(),
-                oldestTimestamp: oldestTimestamp === null ? null : new Date(oldestTimestamp).toISOString()
+        if (shouldAlarm && runtime.embedDrainLivenessWatchdogAlarmEnabled) {
+            await dispatchStallAlarm({
+                dispatcher: services.embedDrainLivenessAlarmDispatcher,
+                label     : 'embed-drain',
+                writeLog  : runtime.writeLog,
+                payload   : {ageMs: oldestAgeMs, pendingCount, thresholdMs, stalledSince}
             });
-
-            if (shouldAlarm && runtime.embedDrainLivenessWatchdogAlarmEnabled) {
-                await dispatchEmbedDrainStallAlarm({
-                    dispatcher: services.embedDrainLivenessAlarmDispatcher,
-                    ageMs     : oldestAgeMs,
-                    pendingCount,
-                    thresholdMs,
-                    stalledSince,
-                    writeLog  : runtime.writeLog
-                });
-            }
-        } else {
-            services.healthService?.recordTaskOutcome?.(taskName, 'completed', details);
         }
-
-        services.taskStateService.markCompleted(taskName);
-    } catch (e) {
-        // Degrade to "no alarm": record the fault and clear running state, never rethrow. The
-        // bookkeeping itself is guarded so even a failing health/state collaborator cannot turn a
-        // watchdog fault into an unhandled rejection that breaks the scheduling loop.
-        try {
-            const state = services.taskStateService.getTaskState(taskName);
-            if (state) state.lastReason = e.message;
-            services.taskStateService.markFailed(taskName, 1);
-            services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
-                reason,
-                phase   : 'watchdog-error',
-                error   : e.message,
-                failedAt: new Date().toISOString()
-            });
-            runtime.writeLog?.('ERROR', `[Orchestrator] embed-drain-liveness-watchdog check failed (degraded to no-alarm): ${e.message}`);
-        } catch {
-            // Last-resort swallow: the never-fail guarantee dominates all observability.
-        }
+    } else {
+        services.healthService?.recordTaskOutcome?.(taskName, 'completed', details);
     }
 }
 
@@ -1168,154 +1129,132 @@ async function runEmbedDrainLivenessWatchdogTask({taskName, reason, services, ru
  * @returns {Promise<void>}
  */
 async function runRemConsolidationLivenessWatchdogTask({taskName, reason, services, runtime}) {
+    const now                                                 = Date.now();
+    const {hasCycle, readFault, lastCompletedAt, stalenessMs} = await getRemCycleStaleness({
+        remRunStateDir: runtime.remConsolidationWatchdogRunStateDir,
+        now
+    });
+
+    // Backlog guard (the load-bearing axis this watchdog is scoped around): a stale/absent cycle only alarms when there is
+    // undigested work to consolidate. Read it read-only via the dream service's existing scan; a
+    // backlog-read fault folds into `readFault` so it fails soft to no alarm (never a false stall).
+    let undigestedCount  = 0;
+    let backlogReadFault = false;
     try {
-        services.taskStateService.markStarted(taskName, reason);
-        services.healthService?.recordTaskOutcome?.(taskName, 'running', {reason, startedAt: new Date().toISOString()});
+        const undigested = await services.remDigestion?.findUndigestedSessions?.();
+        undigestedCount  = Array.isArray(undigested) ? undigested.length : 0;
+    } catch {
+        backlogReadFault = true;
+    }
 
-        const now                                                 = Date.now();
-        const {hasCycle, readFault, lastCompletedAt, stalenessMs} = await getRemCycleStaleness({
-            remRunStateDir: runtime.remConsolidationWatchdogRunStateDir,
-            now
+    // Persist the backlog count to the DREAM lane's state so its starvation-breaker (dream.mjs getDueTask)
+    // can read it without a second scan — the watchdog already paid for this read. Fail-open: skip on a
+    // backlog-read fault (the count stays 0/stale and the breaker holds rather than firing on noise).
+    if (!backlogReadFault) {
+        const dreamTaskState = services.taskStateService.getTaskState('dream');
+        if (dreamTaskState) dreamTaskState.undigestedCount = undigestedCount;
+    }
+
+    const state       = services.taskStateService.getTaskState(taskName);
+    const alarmState  = state?.remConsolidationAlarm ?? null;
+    const thresholdMs = runtime.remConsolidationWatchdogThresholdMs;
+
+    const {stalled, shouldAlarm, drainObserved, recoveryStarted, effectiveStalenessMs, nextAlarmState} = evaluateConsolidationStallAlarm({
+        hasCycle,
+        readFault      : readFault || backlogReadFault,
+        stalenessMs,
+        undigestedCount,
+        thresholdMs,
+        // Down-time exclusion: host-off / orchestrator-stopped intervals are time no cycle could
+        // have run, so the stall clock is capped by this process's uptime (the evaluator defaults
+        // to legacy wall-clock behavior for callers that do not pass it). The runtime override
+        // exists so fixtures can pin the process-age dimension instead of depending on ambient
+        // test-worker uptime.
+        uptimeMs       : runtime.remConsolidationWatchdogUptimeMs ?? Math.round(process.uptime() * 1000),
+        alarmState
+    });
+
+    // Stamp the stall-onset timestamp (the clock-free evaluator leaves it null on the latching
+    // transition); preserve it across subsequent latched checks.
+    const stalledSince = resolveStallOnset({stalled, shouldAlarm, alarmState, now});
+    // Persist the FULL recovery state: dropping recoveryBaseline would re-open the phase on the
+    // next check (repeat note, undrainable comparison).
+    if (state) state.remConsolidationAlarm = {alarmed: nextAlarmState.alarmed, stalledSince, recoveryBaseline: nextAlarmState.recoveryBaseline};
+
+    const details = {
+        reason,
+        hasCycle,
+        undigestedCount,
+        stalenessMs,
+        thresholdMs,
+        lastCompletedAt: toIsoOrNull(lastCompletedAt),
+        checkedAt      : new Date(now).toISOString()
+    };
+
+    if (stalled) {
+        // Advisory boot-identity classification: when a stall fires, distinguish a restart-lost
+        // scheduler (this process booted after the last recorded cycle) from an as-yet-unexplained
+        // gap, so the alarm carries its likely disposition rather than triggering a forensic hunt.
+        // Advisory only — it never changes WHETHER the stall alarms, only its recorded reason.
+        // A recent maintenance-deferral of the REM producer ('dream') explains the gap as a
+        // designed deferral, not a restart-lost scheduler: read its reason from the shared
+        // HealthService task-outcome surface, recency-bounded to the staleness window so a stale
+        // prior deferral can't mask a genuine gap. Advisory only — a present reason re-labels the
+        // disposition, never whether the stall alarms.
+        const dreamOutcome = services.healthService?.getTaskOutcome?.('dream');
+        // A recent `dream` skip re-labels the stall as a DESIGNED deferral ONLY when it is a
+        // RECOGNIZED maintenance-backpressure deferral carrying a recency-bounded deferral-specific
+        // `deferredAt` — so a generic / unrecognized skip can never mask a genuine gap.
+        const deferralDetails = dreamOutcome?.status === 'skipped' ? dreamOutcome.details : null;
+        const deferredAtMs    = Date.parse(deferralDetails?.deferredAt);
+        const deferralReason  = (
+            deferralDetails &&
+            RECOGNIZED_DEFERRAL_REASON_CODES.includes(deferralDetails.reasonCode) &&
+            Number.isFinite(deferredAtMs) &&
+            (now - deferredAtMs) <= thresholdMs
+        ) ? (deferralDetails.reason ?? deferralDetails.reasonCode) : null;
+
+        const bootFreshness = classifyBootFreshness({
+            bootAt     : now - Math.round(process.uptime() * 1000),
+            lastCycleAt: lastCompletedAt,
+            now,
+            deferralReason
+        }, {designedCadenceMs: thresholdMs, marginMs: 0});
+
+        services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
+            ...details,
+            stalledSince       : toIsoOrNull(stalledSince),
+            bootFreshness      : bootFreshness.classification,
+            bootFreshnessReason: bootFreshness.reason
         });
 
-        // Backlog guard (the load-bearing axis this watchdog is scoped around): a stale/absent cycle only alarms when there is
-        // undigested work to consolidate. Read it read-only via the dream service's existing scan; a
-        // backlog-read fault folds into `readFault` so it fails soft to no alarm (never a false stall).
-        let undigestedCount  = 0;
-        let backlogReadFault = false;
-        try {
-            const undigested = await services.remDigestion?.findUndigestedSessions?.();
-            undigestedCount  = Array.isArray(undigested) ? undigested.length : 0;
-        } catch {
-            backlogReadFault = true;
-        }
-
-        // Persist the backlog count to the DREAM lane's state so its starvation-breaker (dream.mjs getDueTask)
-        // can read it without a second scan — the watchdog already paid for this read. Fail-open: skip on a
-        // backlog-read fault (the count stays 0/stale and the breaker holds rather than firing on noise).
-        if (!backlogReadFault) {
-            const dreamTaskState = services.taskStateService.getTaskState('dream');
-            if (dreamTaskState) dreamTaskState.undigestedCount = undigestedCount;
-        }
-
-        const state       = services.taskStateService.getTaskState(taskName);
-        const alarmState  = state?.remConsolidationAlarm ?? null;
-        const thresholdMs = runtime.remConsolidationWatchdogThresholdMs;
-
-        const {stalled, shouldAlarm, downTimeSuppressed, drainObserved, recoveryStarted, effectiveStalenessMs, nextAlarmState} = evaluateConsolidationStallAlarm({
-            hasCycle,
-            readFault      : readFault || backlogReadFault,
-            stalenessMs,
-            undigestedCount,
-            thresholdMs,
-            // Down-time exclusion: host-off / orchestrator-stopped intervals are time no cycle could
-            // have run, so the stall clock is capped by this process's uptime (the evaluator defaults
-            // to legacy wall-clock behavior for callers that do not pass it). The runtime override
-            // exists so fixtures can pin the process-age dimension instead of depending on ambient
-            // test-worker uptime.
-            uptimeMs       : runtime.remConsolidationWatchdogUptimeMs ?? Math.round(process.uptime() * 1000),
-            alarmState
-        });
-
-        // Stamp the stall-onset timestamp (the clock-free evaluator leaves it null on the latching
-        // transition); preserve it across subsequent latched checks.
-        const stalledSince = stalled
-            ? (shouldAlarm ? now : (alarmState?.stalledSince ?? now))
-            : null;
-        // Persist the FULL recovery state: dropping recoveryBaseline would re-open the phase on the
-        // next check (repeat note, undrainable comparison).
-        if (state) state.remConsolidationAlarm = {alarmed: nextAlarmState.alarmed, stalledSince, recoveryBaseline: nextAlarmState.recoveryBaseline};
-
-        const details = {
-            reason,
-            hasCycle,
-            undigestedCount,
-            stalenessMs,
-            thresholdMs,
-            lastCompletedAt: lastCompletedAt === null ? null : new Date(lastCompletedAt).toISOString(),
-            checkedAt      : new Date(now).toISOString()
-        };
-
-        if (stalled) {
-            // Advisory boot-identity classification: when a stall fires, distinguish a restart-lost
-            // scheduler (this process booted after the last recorded cycle) from an as-yet-unexplained
-            // gap, so the alarm carries its likely disposition rather than triggering a forensic hunt.
-            // Advisory only — it never changes WHETHER the stall alarms, only its recorded reason.
-            // A recent maintenance-deferral of the REM producer ('dream') explains the gap as a
-            // designed deferral, not a restart-lost scheduler: read its reason from the shared
-            // HealthService task-outcome surface, recency-bounded to the staleness window so a stale
-            // prior deferral can't mask a genuine gap. Advisory only — a present reason re-labels the
-            // disposition, never whether the stall alarms.
-            const dreamOutcome = services.healthService?.getTaskOutcome?.('dream');
-            // A recent `dream` skip re-labels the stall as a DESIGNED deferral ONLY when it is a
-            // RECOGNIZED maintenance-backpressure deferral carrying a recency-bounded deferral-specific
-            // `deferredAt` — so a generic / unrecognized skip can never mask a genuine gap.
-            const deferralDetails = dreamOutcome?.status === 'skipped' ? dreamOutcome.details : null;
-            const deferredAtMs    = Date.parse(deferralDetails?.deferredAt);
-            const deferralReason  = (
-                deferralDetails &&
-                RECOGNIZED_DEFERRAL_REASON_CODES.includes(deferralDetails.reasonCode) &&
-                Number.isFinite(deferredAtMs) &&
-                (now - deferredAtMs) <= thresholdMs
-            ) ? (deferralDetails.reason ?? deferralDetails.reasonCode) : null;
-
-            const bootFreshness = classifyBootFreshness({
-                bootAt     : now - Math.round(process.uptime() * 1000),
-                lastCycleAt: lastCompletedAt,
-                now,
-                deferralReason
-            }, {designedCadenceMs: thresholdMs, marginMs: 0});
-
-            services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
-                ...details,
-                stalledSince       : stalledSince === null ? null : new Date(stalledSince).toISOString(),
-                bootFreshness      : bootFreshness.classification,
-                bootFreshnessReason: bootFreshness.reason
-            });
-
-            if (shouldAlarm) {
-                runtime.writeLog?.('WARN', `[Orchestrator] rem-consolidation-liveness-watchdog: REM consolidation STALLED (hasCycle=${hasCycle}, stalenessMs=${stalenessMs}, thresholdMs=${thresholdMs}, bootFreshness=${bootFreshness.classification}) — the dream stopped laying trails; the graph is rotting while the forecast looks fresh.`);
-                if (runtime.remConsolidationWatchdogAlarmEnabled) {
-                    await dispatchRemConsolidationStallAlarm({
-                        dispatcher     : services.remConsolidationLivenessAlarmDispatcher,
+        if (shouldAlarm) {
+            runtime.writeLog?.('WARN', `[Orchestrator] rem-consolidation-liveness-watchdog: REM consolidation STALLED (hasCycle=${hasCycle}, stalenessMs=${stalenessMs}, thresholdMs=${thresholdMs}, bootFreshness=${bootFreshness.classification}) — the dream stopped laying trails; the graph is rotting while the forecast looks fresh.`);
+            if (runtime.remConsolidationWatchdogAlarmEnabled) {
+                await dispatchStallAlarm({
+                    dispatcher: services.remConsolidationLivenessAlarmDispatcher,
+                    label     : 'REM consolidation',
+                    writeLog  : runtime.writeLog,
+                    payload   : {
                         hasCycle,
                         lastCompletedAt: details.lastCompletedAt,
                         stalenessMs,
                         undigestedCount,
                         thresholdMs,
-                        stalledSince,
-                        writeLog       : runtime.writeLog
-                    });
-                }
-            }
-        } else {
-            services.healthService?.recordTaskOutcome?.(taskName, 'completed', {...details, drainObserved, recoveryBaseline: nextAlarmState.recoveryBaseline});
-
-            if (recoveryStarted) {
-                // Digest-resume note (INFO, never the swarm alarm): the cycle gap spans host-offline
-                // time, so the stall clock resumed from boot instead of alerting. Emitted exactly
-                // once at recovery-phase onset; the phase completes only when a later check observes
-                // a strictly decreased backlog (evaluator recoveryBaseline).
-                runtime.writeLog?.('INFO', `[Orchestrator] rem-consolidation-liveness-watchdog: digest-resume — cycle gap of ${stalenessMs}ms spans host-offline time (uptime ${effectiveStalenessMs}ms); recovery phase opened, watching for backlog drain (undigested: ${undigestedCount}).`);
+                        stalledSince
+                    }
+                });
             }
         }
+    } else {
+        services.healthService?.recordTaskOutcome?.(taskName, 'completed', {...details, drainObserved, recoveryBaseline: nextAlarmState.recoveryBaseline});
 
-        services.taskStateService.markCompleted(taskName);
-    } catch (e) {
-        // Degrade to "no alarm": record the fault and clear running state, never rethrow.
-        try {
-            const state = services.taskStateService.getTaskState(taskName);
-            if (state) state.lastReason = e.message;
-            services.taskStateService.markFailed(taskName, 1);
-            services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
-                reason,
-                phase   : 'watchdog-error',
-                error   : e.message,
-                failedAt: new Date().toISOString()
-            });
-            runtime.writeLog?.('ERROR', `[Orchestrator] rem-consolidation-liveness-watchdog check failed (degraded to no-alarm): ${e.message}`);
-        } catch {
-            // Last-resort swallow: the never-fail guarantee dominates all observability.
+        if (recoveryStarted) {
+            // Digest-resume note (INFO, never the swarm alarm): the cycle gap spans host-offline
+            // time, so the stall clock resumed from boot instead of alerting. Emitted exactly
+            // once at recovery-phase onset; the phase completes only when a later check observes
+            // a strictly decreased backlog (evaluator recoveryBaseline).
+            runtime.writeLog?.('INFO', `[Orchestrator] rem-consolidation-liveness-watchdog: digest-resume — cycle gap of ${stalenessMs}ms spans host-offline time (uptime ${effectiveStalenessMs}ms); recovery phase opened, watching for backlog drain (undigested: ${undigestedCount}).`);
         }
     }
 }
@@ -1339,92 +1278,92 @@ async function runRemConsolidationLivenessWatchdogTask({taskName, reason, servic
  * @returns {Promise<void>}
  */
 async function runDataIntegritySweepTask({taskName, reason, services, runtime}) {
+    const decision = await services.dataIntegrityDiagnosisService.gatherAndDiagnose();
+
+    const details = {
+        reason,
+        status             : decision.status,
+        classificationCount: Array.isArray(decision.classifications) ? decision.classifications.length : 0,
+        healCount          : Array.isArray(decision.heals) ? decision.heals.length : 0,
+        checkedAt          : new Date().toISOString()
+    };
+    if (decision.probeError) details.probeError = decision.probeError;
+    if (decision.probes)     details.probes     = decision.probes;
+
+    // Chronic unsafe-input mis-wire alert: a sustained fail-closed for the same (action, collection) means a
+    // caller is mis-wired and that heal silently never executes — surface it (the immune system's own
+    // self-observability), since a single fail-closed is correct but a chronic one is otherwise invisible.
+    if (Array.isArray(decision.chronicUnsafeInput) && decision.chronicUnsafeInput.length > 0) {
+        details.chronicUnsafeInput = decision.chronicUnsafeInput;
+        runtime.writeLog?.('WARN', `[Orchestrator] chronic unsafe-input mis-wire: ${decision.chronicUnsafeInput.map(c => `${c.action}/${c.collection}×${c.count}`).join(', ')} — a heal is silently never executing`);
+    }
+
+    // Self-heal semantics: a clean store AND an autonomously-healed store are both healthy outcomes (the
+    // immune system worked). Only an unavailable probe is a not-healthy signal — there is no escalate state.
+    const notHealthy = decision.status === 'probe-unavailable';
+    services.healthService?.recordTaskOutcome?.(taskName, notHealthy ? 'failed' : 'completed', details);
+}
+
+/**
+ * @summary Stamps the stall-onset timestamp on the latching transition and preserves it across latched checks.
+ * @param {Object} options
+ * @param {Boolean} options.stalled
+ * @param {Boolean} options.shouldAlarm
+ * @param {Object|null} options.alarmState
+ * @param {Number} options.now
+ * @returns {Number|null}
+ */
+function resolveStallOnset({stalled, shouldAlarm, alarmState, now}) {
+    if (!stalled) return null;
+    return shouldAlarm ? now : (alarmState?.stalledSince ?? now);
+}
+
+/**
+ * @summary Formats a nullable epoch-ms timestamp as ISO-8601, preserving `null`.
+ * @param {Number|null} timestamp
+ * @returns {String|null}
+ */
+function toIsoOrNull(timestamp) {
+    return timestamp === null ? null : new Date(timestamp).toISOString();
+}
+
+/**
+ * @summary Fires a one-shot active stall alarm via the injected dispatcher. Never throws — an alarm
+ * dispatch failure is logged and swallowed (the passive health-record already captured the stall).
+ * @param {Object} options
+ * @param {Function} options.dispatcher Alarm dispatcher callback.
+ * @param {Object} options.payload Alarm payload forwarded to `dispatcher`.
+ * @param {String} options.label Subsystem label included in error logs.
+ * @param {Function} [options.writeLog] Logger callback.
+ * @returns {Promise<void>}
+ */
+async function dispatchStallAlarm({dispatcher, payload, label, writeLog}) {
+    if (typeof dispatcher !== 'function') return;
+
     try {
-        services.taskStateService.markStarted(taskName, reason);
-        services.healthService?.recordTaskOutcome?.(taskName, 'running', {reason, startedAt: new Date().toISOString()});
-
-        const decision = await services.dataIntegrityDiagnosisService.gatherAndDiagnose();
-
-        const details = {
-            reason,
-            status             : decision.status,
-            classificationCount: Array.isArray(decision.classifications) ? decision.classifications.length : 0,
-            healCount          : Array.isArray(decision.heals) ? decision.heals.length : 0,
-            checkedAt          : new Date().toISOString()
-        };
-        if (decision.probeError) details.probeError = decision.probeError;
-        if (decision.probes)     details.probes     = decision.probes;
-
-        // Chronic unsafe-input mis-wire alert: a sustained fail-closed for the same (action, collection) means a
-        // caller is mis-wired and that heal silently never executes — surface it (the immune system's own
-        // self-observability), since a single fail-closed is correct but a chronic one is otherwise invisible.
-        if (Array.isArray(decision.chronicUnsafeInput) && decision.chronicUnsafeInput.length > 0) {
-            details.chronicUnsafeInput = decision.chronicUnsafeInput;
-            runtime.writeLog?.('WARN', `[Orchestrator] chronic unsafe-input mis-wire: ${decision.chronicUnsafeInput.map(c => `${c.action}/${c.collection}×${c.count}`).join(', ')} — a heal is silently never executing`);
-        }
-
-        // Self-heal semantics: a clean store AND an autonomously-healed store are both healthy outcomes (the
-        // immune system worked). Only an unavailable probe is a not-healthy signal — there is no escalate state.
-        const notHealthy = decision.status === 'probe-unavailable';
-        services.healthService?.recordTaskOutcome?.(taskName, notHealthy ? 'failed' : 'completed', details);
-
-        services.taskStateService.markCompleted(taskName);
+        await dispatcher(payload);
     } catch (e) {
-        // Degrade to "no alarm": record the fault and clear running state, never rethrow.
-        try {
-            const state = services.taskStateService.getTaskState(taskName);
-            if (state) state.lastReason = e.message;
-            services.taskStateService.markFailed(taskName, 1);
-            services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
-                reason,
-                phase   : 'data-integrity-sweep-error',
-                error   : e.message,
-                failedAt: new Date().toISOString()
-            });
-            runtime.writeLog?.('ERROR', `[Orchestrator] data-integrity-sweep check failed (degraded to no-alarm): ${e.message}`);
-        } catch {
-            // Last-resort swallow: the never-fail guarantee dominates all observability.
-        }
+        writeLog?.('ERROR', `[Orchestrator] ${label} stall-alarm dispatch failed: ${e.message}`);
     }
 }
 
 /**
- * @summary Fires the one-shot active stall alarm via the injected dispatcher. Never throws — an alarm
- * dispatch failure is logged and swallowed (the passive health-record already captured the stall).
- * @param {Object} options
- * @returns {Promise<void>}
+ * @summary Resolves a runner from a dispatch table or records an unsupported-candidate dispatch fault.
+ * @param {Object} runners Lookup map of runner functions or descriptors.
+ * @param {String|undefined} key Lookup key in `runners`.
+ * @param {String} label Kind label for unsupported-candidate error messages.
+ * @param {Object} options Dispatch options carrying `{candidate, services, runtime}`.
+ * @returns {*|null} Resolved runner entry, or `null` after recording the dispatch fault.
  */
-async function dispatchEmbedDrainStallAlarm({dispatcher, ageMs, pendingCount, thresholdMs, stalledSince, writeLog}) {
-    if (typeof dispatcher !== 'function') return;
-    try {
-        await dispatcher({ageMs, pendingCount, thresholdMs, stalledSince});
-    } catch (e) {
-        writeLog?.('ERROR', `[Orchestrator] embed-drain stall-alarm dispatch failed: ${e.message}`);
-    }
-}
+function resolveCandidateRunner(runners, key, label, {candidate, services, runtime}) {
+    if (typeof key === 'string' && Object.hasOwn(runners, key)) return runners[key];
 
-async function dispatchRemConsolidationStallAlarm({
-    dispatcher,
-    hasCycle,
-    lastCompletedAt,
-    stalenessMs,
-    undigestedCount,
-    thresholdMs,
-    stalledSince,
-    writeLog
-}) {
-    if (typeof dispatcher !== 'function') return;
-    try {
-        await dispatcher({hasCycle, lastCompletedAt, stalenessMs, undigestedCount, thresholdMs, stalledSince});
-    } catch (e) {
-        writeLog?.('ERROR', `[Orchestrator] REM consolidation stall-alarm dispatch failed: ${e.message}`);
-    }
-}
+    const error = `Unsupported ${label}: ${key}`;
 
-function recordUnsupportedCandidate({candidate, error, healthService, writeLog}) {
-    writeLog?.('ERROR', `[Orchestrator] ${error}`);
-    healthService?.recordTaskOutcome?.(candidate.taskName, 'failed', {
+    runtime.writeLog?.('ERROR', `[Orchestrator] ${error}`);
+    services.healthService?.recordTaskOutcome?.(candidate.taskName, 'failed', {
         phase: 'dispatch',
         error
     });
+    return null;
 }
