@@ -282,15 +282,6 @@ export function evaluateHumanInput(idleMs) {
 }
 
 /**
- * @summary Whether a deferred outcome waited for a person rather than for a dialog.
- * @param {String} [reason] The adapter's `outcomeReason`.
- * @returns {Boolean}
- */
-export function isHumanInputDefer(reason) {
-    return reason === HUMAN_INPUT_ACTIVE || reason === HUMAN_INPUT_UNKNOWN
-}
-
-/**
  * @summary Whether a rotation is too old to type. An unreadable accept time is too old: a rotation that
  * cannot be aged cannot be shown to be on time.
  * @param {Object} record The receiver record ({@link rotationDeadline}).
@@ -509,7 +500,7 @@ export function evaluateRotationDeferredOutcome({record, outcomeReason, now, rot
     return {
         state: 'pending', retryMs, logLevel: 'warn',
         patch: {
-            deferCount, deferredAt: nowIso, deferReason: outcomeReason || 'interactive-dialog-pending',
+            deferCount, deferredAt: nowIso, deferReason: outcomeReason || 'unknown',
             seatHolder: record.seatHolder ?? null, frontLostCount: frontLost, systemEventsUnavailableCount,
             ...(attemptTimeoutCount > 0 ? {attemptTimeoutCount} : {})
         },

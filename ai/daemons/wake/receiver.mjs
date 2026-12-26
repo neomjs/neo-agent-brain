@@ -35,7 +35,6 @@ import {
     ROTATION_SCREEN_LOCKED,
     ROTATION_TIMEOUT_CONFIRMED_DELIVERED,
     SESSION_ROTATE_EVENT_TYPE,
-    SYSTEM_EVENTS_RECYCLED,
     WAKE_DIGEST_EVENT_TYPE,
     evaluateGuiRotationDispatch,
     evaluateRotationAttemptTimeout,
@@ -155,13 +154,11 @@ function deriveAcceptMetadata(envelope, nowMs) {
 }
 
 /**
- * Dialog-gate bound: how many times a wake deferred for a pending interactive prompt may
- * re-park before it exhausts into an observable failure. Dialogs are transient (seconds to
- * minutes), so the default covers a pending question across many drain cycles; a seat parked on a
- * dialog for good surfaces as `dialog-defer-bound-exhausted` rather than parking silently.
+ * How often a deferred wake is asked again before it fails as `defer-bound-exhausted`. A rotation has
+ * bounds of its own (`evaluateRotationDeferredOutcome`).
  * @type {Number}
  */
-const DIALOG_DEFER_BOUND = 20;
+const DEFER_BOUND = 20;
 /**
  * Coalesces the burst of filesystem events one atomic publish produces into a single reload.
  * @type {Number}
@@ -953,14 +950,14 @@ export function createWakeReceiver({
                     if (outcome === 'deferred') {
                         const deferCount = (dispatching.deferCount || 0) + 1;
 
-                        if (deferCount > DIALOG_DEFER_BOUND) {
+                        if (deferCount > DEFER_BOUND) {
                             await watched.transition(record.recordKey, 'dispatching', 'failed', {
-                                outcomeReason     : `dialog-defer-bound-exhausted:${outcomeReason || 'unknown'}`,
+                                outcomeReason     : `defer-bound-exhausted:${outcomeReason || 'unknown'}`,
                                 deferCount,
                                 dispatchFinishedAt: new Date().toISOString()
                             });
                             logger.error?.(
-                                `[Wake Receiver] dialog gate EXHAUSTED ${record.subscriptionId} after ` +
+                                `[Wake Receiver] wake EXHAUSTED ${record.subscriptionId} after ` +
                                 `${deferCount} deferrals (${outcomeReason}); surfacing as failed — ` +
                                 'the mailbox stays authoritative'
                             );
@@ -970,18 +967,14 @@ export function createWakeReceiver({
                         await watched.transition(record.recordKey, 'dispatching', 'pending', {
                             deferCount,
                             deferredAt : new Date().toISOString(),
-                            deferReason: outcomeReason || 'interactive-dialog-pending',
+                            deferReason: outcomeReason || 'unknown',
                             ...pendingGatePatch
                         });
-                        logger.warn?.(outcomeReason === SYSTEM_EVENTS_RECYCLED
-                            ? `[Wake Receiver] wake DEFERRED ${record.subscriptionId} (${outcomeReason}); ` +
-                              `System Events was recycled — retrying in ${rotationRetryMs} ms ` +
-                              `(defer #${deferCount}/${DIALOG_DEFER_BOUND})`
-                            : `[Wake Receiver] dialog gate DEFERRED ${record.subscriptionId}: a pending ` +
-                              `interactive prompt holds the seat's input path; the wake waits for ` +
-                              `composer state (defer #${deferCount}/${DIALOG_DEFER_BOUND})`
+                        logger.warn?.(
+                            `[Wake Receiver] wake DEFERRED ${record.subscriptionId} (${outcomeReason}); ` +
+                            `retrying in ${rotationRetryMs} ms (defer #${deferCount}/${DEFER_BOUND})`
                         );
-                        if (outcomeReason === SYSTEM_EVENTS_RECYCLED) scheduleRotationRetry(rotationRetryMs);
+                        scheduleRotationRetry();
                         continue;
                     }
                 } catch (error) {
