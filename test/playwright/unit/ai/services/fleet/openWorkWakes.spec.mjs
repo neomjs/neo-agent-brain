@@ -1,6 +1,18 @@
 import {expect, test}                                                                                                                                      from '@playwright/test';
 import {createHash}                                                                                                                                        from 'node:crypto';
-import {DEFAULT_ROUTINE_REVIEW_WEIGHTS, pickRotationSeat, planOpenWorkWakes, ROTATION_SILENT_MS, ROUTINE_COMMUNITY_REVIEW_KINDS, selectRoutineReviewSeat, wakeGateOf} from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
+import {
+    DEFAULT_GITHUB_ROUTED_REVIEW_SEATS,
+    DEFAULT_ROUTINE_REVIEW_WEIGHTS,
+    deriveGithubSeatAvailability,
+    GITHUB_SEAT_ACTIVE_WINDOW_MS,
+    pickRotationSeat,
+    planOpenWorkWakes,
+    ROTATION_SILENT_MS,
+    ROUTINE_COMMUNITY_REVIEW_KINDS,
+    selectRoutineReviewSeat,
+    wakeGateOf
+} from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
+import {composeOpenWorkWake, validateOpenWorkObservation} from '../../../../../../ai/services/fleet/openWorkWakeMessage.mjs';
 import {holderOf}                                                                                                                                          from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
 import {projectActiveReviewLoad}                                                                                                                           from '../../../../../../ai/services/memory-core/helpers/reviewLoadProjection.mjs';
 import {
@@ -2462,19 +2474,27 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
         expect(reducedRatio).toBeGreaterThan(0.8);
         expect(reducedRatio).toBeLessThan(1.25);
 
-        // In-round WIP balancing: two untouched outside PRs arriving in one pulse split 1 to Dorothy and 1 to Ada
+        // In-round WIP balancing: two untouched outside PRs arriving in one pulse split 1 to Dorothy (via relay) and 1 to Ada
+        const dorothyActivityRow = {
+            repo: 'neomjs/neo', number: 600, owner: outside, draft: true, ci: 'pending',
+            turns: [{at: iso(0), by: 'login:neo-dot-dorothy', member: true}]
+        };
         const run = journey();
         run.step(0, [
+            dorothyActivityRow,
             {repo: 'neomjs/neo', number: 601, owner: outside, ci: 'pending'},
             {repo: 'neomjs/neo', number: 602, owner: outside, ci: 'pending'}
         ], {}, {rotationSeats: roster, seatPresence});
 
         const balanced = run.step(1, [
+            dorothyActivityRow,
             {repo: 'neomjs/neo', number: 601, owner: outside, ci: 'green'},
             {repo: 'neomjs/neo', number: 602, owner: outside, ci: 'green'}
         ], {}, {rotationSeats: roster, seatPresence});
 
-        expect(balanced.wakes.map(wake => wake.to).sort()).toEqual([DOROTHY, ADA])
+        expect(balanced.wakes.map(wake => wake.requestReviewer ?? wake.to).sort()).toEqual([DOROTHY, ADA]);
+        expect(balanced.wakes.every(wake => wake.to === ADA)).toBe(true);
+        expect(balanced.wakes.filter(wake => wake.requestReviewer === DOROTHY)).toHaveLength(1)
     });
 
     test('excludes stale rows from active WIP load and counts changed-head begun reviews before weight', () => {
@@ -2488,28 +2508,32 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
         run.step(0, [
             {repo: 'neomjs/neo', number: 701, head: HEAD_2, owner: outside, ci: 'pending',
                 reviews : [{reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false}],
-                opinions: [{reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false}]},
+                opinions: [{reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false, at: iso(0)}]},
             {repo: 'neomjs/neo', number: 702, head: HEAD, owner: outside, ci: 'pending'}
         ], {}, {rotationSeats: roster, seatPresence});
 
         const picked = run.step(1, [
             {repo: 'neomjs/neo', number: 701, head: HEAD_2, owner: outside, ci: 'pending',
                 reviews : [{reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false}],
-                opinions: [{reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false}]},
+                opinions: [{reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false, at: iso(0)}]},
             {repo: 'neomjs/neo', number: 702, head: HEAD, owner: outside, ci: 'green'}
         ], {}, {rotationSeats: roster, seatPresence});
 
-        expect(picked.wakes.map(({number, to}) => ({number, to}))).toEqual([{number: 702, to: ADA}]);
+        expect(picked.wakes.map(({number, to, requestReviewer = null}) => ({number, to, requestReviewer})))
+            .toEqual([{number: 702, to: ADA, requestReviewer: null}]);
 
         // When the earlier row is stale (observed 10 minutes ago > 5m STALE_AFTER_MS), it does not count toward Dorothy's WIP
         const staleRun = journey();
         staleRun.step(0, [{repo: 'neomjs/neo', number: 702, head: HEAD, owner: outside, ci: 'pending'}], {}, {rotationSeats: roster, seatPresence});
         const staleResult = staleRun.step(10, [
+            {repo: 'neomjs/neo', number: 700, head: HEAD, owner: outside, draft: true, ci: 'pending', observedAt: iso(10),
+                turns: [{at: iso(5), by: 'login:neo-dot-dorothy', member: true}]},
             {repo: 'neomjs/neo', number: 701, head: HEAD_2, owner: outside, ci: 'pending', observedAt: iso(0), requested: [DOROTHY]},
             {repo: 'neomjs/neo', number: 702, head: HEAD, owner: outside, ci: 'green', observedAt: iso(10)}
         ], {}, {rotationSeats: roster, seatPresence, routineWeights: {[DOROTHY]: 100, [ADA]: 1}});
 
-        expect(staleResult.wakes.map(({number, to}) => ({number, to}))).toEqual([{number: 702, to: DOROTHY}])
+        expect(staleResult.wakes.map(({number, to, requestReviewer}) => ({number, to, requestReviewer})))
+            .toEqual([{number: 702, to: ADA, requestReviewer: DOROTHY}])
     });
 
     test('reserves Fable from automatic routing, waits cleanly when no eligible seat exists, and wakes once an eligible seat arrives', () => {
@@ -2683,5 +2707,154 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
         const greenApp = {...pendingApp, ci: 'green'};
         expect(holderOf(greenApp, {seatFamilies: families})).toEqual({role: 'operator', kind: 'merge', ids: []});
         expect(run.step(4, [greenApp], {}, opts).wakes).toEqual([])
+    });
+
+    test('deriveGithubSeatAvailability scans opinions, turns, and reviewRecords within window and fails closed without recent activity (#2576)', () => {
+        expect(DEFAULT_GITHUB_ROUTED_REVIEW_SEATS).toEqual({[DOROTHY]: {family: 'gpt', login: 'neo-dot-dorothy', weight: 2}});
+        expect(GITHUB_SEAT_ACTIVE_WINDOW_MS).toBe(24 * 60 * 60 * 1000);
+
+        const nowMs = at(1440);
+        // Empty rows -> fail closed inactive
+        expect(deriveGithubSeatAvailability([], {now: nowMs})).toEqual({[DOROTHY]: 'inactive'});
+
+        // Stale (>24h), future, or bot-only activity stays inactive
+        expect(deriveGithubSeatAvailability([
+            {opinions: [{reviewer: 'login:neo-dot-dorothy', at: iso(-1), bot: false}]},
+            {turns: [{by: DOROTHY, at: iso(1441), bot: false}]},
+            {turns: [{by: 'login:neo-dot-dorothy', at: iso(1439), bot: true}]}
+        ], {now: nowMs})).toEqual({[DOROTHY]: 'inactive'});
+
+        // Recent opinion (login: or @handle), turn, reviewRecords actor.login, or kind === 'reviewed' reviewer.login -> active
+        for (const sample of [
+            {opinions: [{reviewer: 'login:Neo-Dot-Dorothy', at: iso(0), bot: false}]},
+            {opinions: [{reviewer: DOROTHY, at: iso(1440), bot: false}]},
+            {turns: [{by: 'login:neo-dot-dorothy', at: iso(1000), bot: false}]},
+            {reviewRecords: {events: [{kind: 'requested', at: iso(1200), actor: {login: 'neo-dot-dorothy'}, reviewer: {login: 'other'}}]}},
+            {reviewRecords: {events: [{kind: 'reviewed', at: iso(1300), actor: {login: 'someone'}, reviewer: {login: 'neo-dot-dorothy'}}]}}
+        ]) {
+            expect(deriveGithubSeatAvailability([sample], {now: nowMs}), JSON.stringify(sample)).toEqual({[DOROTHY]: 'active'})
+        }
+    });
+
+    test('relay wake delivery picks a plane-reachable carrier (allowing same-lab fallback, never Fable), holds pending with no carrier, never pins respond(), and credits load to requestReviewer (#2576)', () => {
+        const
+            dorothyActive = {
+                repo: 'neomjs/neo', number: 900, owner: outside, draft: true, ci: 'pending',
+                turns: [{at: iso(0), by: 'login:neo-dot-dorothy', member: true}]
+            };
+
+        // 1. Claude-disclosed PR with ONLY Ada active on the plane: Dorothy (GPT) is picked as reviewer,
+        //    and Ada (Claude, same-lab) serves as relay carrier via same-lab carrier fallback
+        const sameLabCarrierRun = journey();
+        sameLabCarrierRun.step(0, [
+            dorothyActive,
+            {repo: 'neomjs/neo', number: 901, owner: outside, disclosedFamilies: ['claude'], ci: 'pending'}
+        ], {}, {rotationSeats: [ADA, CLIO], seatFamilies: {[ADA]: 'claude', [CLIO]: 'claude'}, seatPresence: {[ADA]: 'active', [CLIO]: 'active'}});
+
+        const relayed = sameLabCarrierRun.step(1, [
+            dorothyActive,
+            {repo: 'neomjs/neo', number: 901, owner: outside, disclosedFamilies: ['claude'], ci: 'green'}
+        ], {}, {rotationSeats: [ADA, CLIO], seatFamilies: {[ADA]: 'claude', [CLIO]: 'claude'}, seatPresence: {[ADA]: 'active', [CLIO]: 'active'}});
+
+        expect(relayed.wakes).toHaveLength(1);
+        expect(relayed.wakes[0]).toMatchObject({to: ADA, kind: 'triage-outside', requestReviewer: DOROTHY});
+        const validated = validateOpenWorkObservation({
+            repo: relayed.wakes[0].repo, number: relayed.wakes[0].number, head: relayed.wakes[0].head,
+            kind: relayed.wakes[0].kind, episode: relayed.wakes[0].episode, to: relayed.wakes[0].to,
+            requestReviewer: relayed.wakes[0].requestReviewer
+        });
+        expect(validated.errors).toEqual([]);
+        expect(composeOpenWorkWake(validated.observation).subject)
+            .toBe(`[open-work:triage-outside] neomjs/neo#901: request ${DOROTHY}'s review`);
+
+        // 2. Later outside comment on the relayed PR is NOT pinned to relay carrier Ada as reviewer (stays rotation respond-comment)
+        const commented = sameLabCarrierRun.step(2, [
+            dorothyActive,
+            {
+                repo: 'neomjs/neo', number: 901, owner: outside, disclosedFamilies: ['claude'], ci: 'green',
+                turns: [{at: iso(2), by: 'login:contributor', member: false}]
+            }
+        ], {}, {rotationSeats: [ADA, JULIA], seatFamilies: {[ADA]: 'claude', [JULIA]: 'gemini'}, seatPresence: {[ADA]: 'active', [JULIA]: 'active'}});
+        expect(commented.wakes.map(({role, kind}) => ({role, kind}))).toEqual([{role: 'rotation', kind: 'respond-comment'}]);
+
+        // 3. When NO plane-reachable non-Fable carrier exists (only Fable active / Ada inactive), holds pending
+        const noCarrierRun = journey();
+        noCarrierRun.step(0, [dorothyActive, {repo: 'neomjs/neo', number: 902, owner: outside, ci: 'pending'}], {}, {
+            rotationSeats: [CLIO, ADA], seatPresence: {[CLIO]: 'active', [ADA]: 'inactive'}
+        });
+        const pending = noCarrierRun.step(1, [dorothyActive, {repo: 'neomjs/neo', number: 902, owner: outside, ci: 'green'}], {}, {
+            rotationSeats: [CLIO, ADA], seatPresence: {[CLIO]: 'active', [ADA]: 'inactive'}
+        });
+        expect(pending.wakes).toEqual([]);
+        expect(Object.values(pending.ledger.holding)[0]).toMatchObject({status: 'pending', wake: {to: '@rotation'}})
+    });
+
+    test('multi-round ledger persistence balances 8 sequential outside PRs across 8 seats (1 each) and releases on head change, close, or GitHub request deduplication (RA-2)', () => {
+        const
+            seats        = Array.from({length: 8}, (_, index) => `@neo-seat-${index + 1}`),
+            seatPresence = Object.fromEntries(seats.map(seat => [seat, 'active'])),
+            run          = journey(),
+            rows         = [],
+            assigned     = [];
+
+        // Baseline pulse 0
+        run.step(0, [], {}, {rotationSeats: seats, seatPresence, githubRoutedSeats: {}});
+
+        // 8 consecutive rounds: 1 new untouched outside PR arrives per round, none yet in row.requested
+        for (let round = 1; round <= 8; round++) {
+            rows.push({repo: 'neomjs/neo', number: 1000 + round, owner: outside, ci: 'green'});
+            const res = run.step(round, rows, {}, {rotationSeats: seats, seatPresence, githubRoutedSeats: {}});
+            expect(res.wakes, `round ${round}`).toHaveLength(1);
+            assigned.push(res.wakes[0].to)
+        }
+
+        // Every single one of the 8 seats received exactly 1 PR
+        expect(new Set(assigned).size).toBe(8);
+        expect(assigned.slice().sort()).toEqual(seats.slice().sort());
+
+        // Release & deduplication test across 2 seats: head change or close releases ledger-seeded load, and
+        // reflecting the seat in row.requested does NOT double-count WIP
+        const
+            TWO_SEATS = [ADA, JULIA],
+            twoPres   = {[ADA]: 'active', [JULIA]: 'active'},
+            HEAD_2    = 'b'.repeat(40);
+
+        // Head change releases ledger load on the first PR
+        const headChangeRun = journey();
+        headChangeRun.step(0, [], {}, {rotationSeats: TWO_SEATS, seatPresence: twoPres, githubRoutedSeats: {}});
+        const firstPick = headChangeRun.step(1, [{repo: 'neomjs/neo', number: 1101, head: HEAD, owner: outside, ci: 'green'}], {}, {
+            rotationSeats: TWO_SEATS, seatPresence: twoPres, githubRoutedSeats: {}, routineWeights: {[ADA]: 100, [JULIA]: 1}
+        }).wakes[0].to;
+        expect(firstPick).toBe(ADA);
+        // First PR moves to HEAD_2 (still pending so no new wake on it) -> Ada's seeded load on HEAD is released, so the next PR picks Ada again (weight 100)
+        const afterHeadChange = headChangeRun.step(2, [
+            {repo: 'neomjs/neo', number: 1101, head: HEAD_2, owner: outside, ci: 'pending'},
+            {repo: 'neomjs/neo', number: 1102, head: HEAD, owner: outside, ci: 'green'}
+        ], {}, {rotationSeats: TWO_SEATS, seatPresence: twoPres, githubRoutedSeats: {}, routineWeights: {[ADA]: 100, [JULIA]: 1}});
+        expect(afterHeadChange.wakes.map(w => w.to)).toEqual([ADA]);
+
+        // Closed PR (gone from snapshot.rows) releases ledger load on the prior PR
+        const closedRun = journey();
+        closedRun.step(0, [], {}, {rotationSeats: TWO_SEATS, seatPresence: twoPres, githubRoutedSeats: {}});
+        expect(closedRun.step(1, [{repo: 'neomjs/neo', number: 1201, owner: outside, ci: 'green'}], {}, {
+            rotationSeats: TWO_SEATS, seatPresence: twoPres, githubRoutedSeats: {}, routineWeights: {[ADA]: 100, [JULIA]: 1}
+        }).wakes.map(w => w.to)).toEqual([ADA]);
+        expect(closedRun.step(2, [{repo: 'neomjs/neo', number: 1202, owner: outside, ci: 'green'}], {}, {
+            rotationSeats: TWO_SEATS, seatPresence: twoPres, githubRoutedSeats: {}, routineWeights: {[ADA]: 100, [JULIA]: 1}
+        }).wakes.map(w => w.to)).toEqual([ADA]);
+
+        // Deduplication once row.requested reflects the handed-out seat: Ada stays at WIP 1 (NOT 2), so when Julia also has WIP 1, Ada wins via weight 100
+        const dedupRun = journey();
+        dedupRun.step(0, [], {}, {rotationSeats: TWO_SEATS, seatPresence: twoPres, githubRoutedSeats: {}});
+        expect(dedupRun.step(1, [{repo: 'neomjs/neo', number: 1301, owner: outside, ci: 'green'}], {}, {
+            rotationSeats: TWO_SEATS, seatPresence: twoPres, githubRoutedSeats: {}, routineWeights: {[ADA]: 100, [JULIA]: 1}
+        }).wakes.map(w => w.to)).toEqual([ADA]);
+        // Round 2: first PR now lists requested: [ADA] and second lists requested: [JULIA] -> both at WIP 1 (not Ada=2, Julia=1), so the third picks Ada (weight 100)
+        const afterDedup = dedupRun.step(2, [
+            {repo: 'neomjs/neo', number: 1301, owner: outside, ci: 'green', requested: [ADA]},
+            {repo: 'neomjs/neo', number: 1302, owner: outside, ci: 'green', requested: [JULIA]},
+            {repo: 'neomjs/neo', number: 1303, owner: outside, ci: 'green'}
+        ], {}, {rotationSeats: TWO_SEATS, seatPresence: twoPres, githubRoutedSeats: {}, routineWeights: {[ADA]: 100, [JULIA]: 1}});
+        expect(afterDedup.wakes.find(w => w.number === 1303)?.to).toBe(ADA)
     })
 });

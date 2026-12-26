@@ -871,10 +871,50 @@ test.describe('openWorkHolder — Fable reservation, single owner, and early for
         expect(holderOf(row({owner: outside, requested: [MNEMO], reviewRecords: null})))
             .toEqual({role: 'reviewer', kind: 'review', ids: [MNEMO]});
         expect(holderOf(row({owner: outside, requested: [MNEMO], reviewRecords: records([reqEvent('neo-fable-mnemosyne', 'neo-fable-mnemosyne')], 'unavailable')})))
-            .toEqual({role: 'reviewer', kind: 'review', ids: [MNEMO]})
+            .toEqual({role: 'reviewer', kind: 'review', ids: [MNEMO]});
+
+        // Team PRs are NEVER suppressed by isSelfRequestedRoutineFable: Mnemosyne self-requesting on a green peer PR stays reviewer/review
+        const greenTeamPr = row({
+            owner        : {kind: 'seat', seat: '@neo-gpt-euclid', login: 'neo-gpt-euclid'},
+            requested    : [MNEMO],
+            reviews      : [],
+            opinions     : [],
+            reviewRecords: selfReq
+        });
+        expect(holderOf(greenTeamPr)).toEqual({role: 'reviewer', kind: 'review', ids: [MNEMO]})
     });
 
-    test('early formal on-head CHANGES_REQUESTED during pending CI returns custody to author, ignores bot CRs, and premature APPROVED never unlocks merge (#24944)', () => {
+    test('default GitHub-routed seat family excludes same-lab GPT approvals from Dorothy even when seatFamilies omits her (#2576)', () => {
+        const planeFamilies = {[ADA]: 'claude'};
+
+        for (const reviewer of [DOROTHY, 'login:neo-dot-dorothy']) {
+            const approved = {reviewer, state: 'APPROVED', onHead: true, bot: false};
+
+            // GPT-disclosed outside PR: Dorothy is same-lab GPT -> rotation/review and never leaks into operatorMergeVisibility
+            const gptPr = row({
+                owner            : outside,
+                disclosedFamilies: ['gpt'],
+                reviews          : [approved],
+                opinions         : [approved]
+            });
+            expect(holderOf(gptPr, {seatFamilies: planeFamilies}), reviewer)
+                .toEqual({role: 'rotation', kind: 'review', ids: []});
+            expect(operatorMergeVisibility(gptPr, {seatFamilies: planeFamilies}), reviewer)
+                .toEqual({visible: false, familyVerification: null});
+
+            // Claude-disclosed outside PR: Dorothy is cross-family GPT -> operator/merge
+            const claudePr = row({
+                owner            : outside,
+                disclosedFamilies: ['claude'],
+                reviews          : [approved],
+                opinions         : [approved]
+            });
+            expect(holderOf(claudePr, {seatFamilies: planeFamilies}), reviewer)
+                .toEqual({role: 'operator', kind: 'merge', ids: []})
+        }
+    });
+
+    test('early formal on-head CHANGES_REQUESTED during pending CI returns custody to author, preserves dev bot-CR behavior, and premature APPROVED never unlocks merge (#24944)', () => {
         const
             dorothyCr       = {reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: true, bot: false},
             botCr           = {reviewer: 'login:copilot', state: 'CHANGES_REQUESTED', onHead: true, bot: true},
@@ -888,11 +928,14 @@ test.describe('openWorkHolder — Fable reservation, single owner, and early for
         expect(holderOf(row({ci: 'pending', reviews: [dorothyCr], opinions: [dorothyCr]})))
             .toEqual({role: 'author', kind: 'address-changes', ids: [ADA]});
 
-        // Bot CHANGES_REQUESTED during pending CI is ignored on BOTH outside and seat-owned PRs
-        expect(holderOf(row({owner: outside, ci: 'pending', reviews: [botCr], opinions: [botCr]})))
-            .toEqual({role: 'none', kind: null, ids: []});
+        // dev behavior preserved for on-head bot CRs: outside red CI still stays rotation/repair-ci (not bypassed by bot CR),
+        // while pending/merge visibility keeps dev's onHead('CHANGES_REQUESTED') handling
+        expect(holderOf(row({owner: outside, ci: 'red', reviews: [review('COMMENTED'), botCr], opinions: [botCr]})))
+            .toEqual({role: 'rotation', kind: 'repair-ci', ids: []});
         expect(holderOf(row({ci: 'pending', reviews: [botCr], opinions: [botCr]})))
-            .toEqual({role: 'none', kind: null, ids: []});
+            .toEqual({role: 'author', kind: 'address-changes', ids: [ADA]});
+        expect(operatorMergeVisibility(row({owner: outside, ci: 'green', reviews: [dorothyApproved, botCr], opinions: [dorothyApproved, botCr]})))
+            .toEqual({visible: false, familyVerification: null});
 
         // Premature APPROVED during pending CI NEVER unlocks merge (even if mergeState reports CLEAN)
         expect(holderOf(row({owner: outside, ci: 'pending', mergeState: 'CLEAN', reviews: [dorothyApproved], opinions: [dorothyApproved]})))

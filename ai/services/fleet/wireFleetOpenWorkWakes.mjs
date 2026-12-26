@@ -16,7 +16,7 @@ import {absentOf, familiesOf, fileStore, rotationPresenceOf, seatReaders}    fro
 import {HOLDER_SILENT_MS, planOpenWorkWakes, ROTATION_SILENT_MS, wakeGateOf} from './openWorkWakes.mjs';
 import {REVIEW_ADMISSION_CONTEXT}                                            from './openWorkReducer.mjs';
 import {ciRepairEvidenceOf, mergeLineOf}                                     from './openWorkHolder.mjs';
-import {isOpenWorkCiRepair, isOpenWorkFailedChecks, OPEN_WORK_HOLDER_KINDS}  from './openWorkWakeMessage.mjs';
+import {isOpenWorkCiRepair, isOpenWorkFailedChecks, OPEN_WORK_HOLDER_KINDS, OPEN_WORK_REQUEST_REVIEWER_KINDS} from './openWorkWakeMessage.mjs';
 import {openWorkFreshness}                                                   from './openWorkFreshness.mjs';
 
 const
@@ -136,11 +136,12 @@ export function failedChecksOf(data) {
  * @private
  */
 function observationOf(wake, failedChecks, ciRepair = wake.ciRepair) {
-    const {repo, number, head, kind, episode, to, unblocks, holder} = wake;
+    const {repo, number, head, kind, episode, to, unblocks, holder, requestReviewer} = wake;
 
     return {repo, number, head, kind, episode, to, failedChecks, ...(kind === 'unblocked' ? {unblocks} : {}),
         ...(ciRepair ? {ciRepair} : {}),
-        ...(OPEN_WORK_HOLDER_KINDS.has(kind) ? {holder} : {})}
+        ...(OPEN_WORK_HOLDER_KINDS.has(kind) ? {holder} : {}),
+        ...(requestReviewer ? {requestReviewer} : {})}
 }
 
 /** @summary Binds outside repair names to their producer snapshot; newer verified evidence expires an old plan. */
@@ -211,13 +212,17 @@ function validateLedger(ledger, now) {
         holder = value => OPEN_WORK_HOLDER_KINDS.has(value.kind)
             ? value.role === 'rotation' && text(value.holder) && value.holder.startsWith('@') && value.holder !== value.to
             : !Object.hasOwn(value, 'holder'),
+        requestReviewer = value => Object.hasOwn(value, 'requestReviewer')
+            ? value.role === 'rotation' && OPEN_WORK_REQUEST_REVIEWER_KINDS.has(value.kind) &&
+                text(value.requestReviewer) && value.requestReviewer.startsWith('@') && value.requestReviewer !== value.to
+            : true,
         wake   = value => object(value) && text(value.repo) && Number.isInteger(value.number) && value.number > 0 &&
             (value.kind === 'closeout' ? value.head === null : text(value.head)) && text(value.to) && value.to.startsWith('@') && text(value.kind) &&
             text(value.episode) && text(value.reason) && ['author', 'reviewer', 'rotation', 'assignee'].includes(value.role) &&
             (!Object.hasOwn(value, 'ciRepair') || value.role === 'rotation' && value.kind === 'repair-ci' && isOpenWorkCiRepair(value.ciRepair)) &&
-            value.pr === `${value.repo}#${value.number}` && holder(value) &&
+            value.pr === `${value.repo}#${value.number}` && holder(value) && requestReviewer(value) &&
             value.key === JSON.stringify([value.repo, value.number, value.head, value.to, value.kind, value.episode,
-                ...(value.holder ? [value.holder] : [])]);
+                ...(value.holder ? [value.holder] : []), ...(value.requestReviewer ? [value.requestReviewer] : [])]);
 
     if (!object(ledger) || !text(ledger.pulse) || !Number.isFinite(Date.parse(ledger.pulse)) ||
         !object(ledger.holding) || !object(ledger.pendingMerges) || !object(ledger.baselines) ||
@@ -322,6 +327,7 @@ function freshWake(wake, state, now) {
  * @param {Object<String, Number>|null} [options.routineWeights=null] Optional per-seat weight overrides for routine
  *     community reviews.
  * @param {Iterable<String>|null} [options.reservedSeats=null] Optional reserved routine seats override.
+ * @param {Object|null} [options.githubRoutedSeats] Optional GitHub-routed reviewer seats override.
  * @param {Function} [options.now] Epoch milliseconds.
  * @param {Number} [options.routesTtlMs] Short cache duration for the existing route read.
  * @param {Function} [options.gateOf] Test seam; production uses wakeGateOf's measured observation gate.
@@ -339,7 +345,7 @@ function freshWake(wake, state, now) {
  */
 export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = async () => null, readExhausted = async () => null,
     readAbsent = async () => null, readSeatPresence = async () => null, readFamilies = async () => null, readReviewLoad = async () => null,
-    routineWeights = null, reservedSeats = null, now = Date.now, routesTtlMs = ROUTES_TTL_MS, gateOf = wakeGateOf, isEnabled = () => true,
+    routineWeights = null, reservedSeats = null, githubRoutedSeats, now = Date.now, routesTtlMs = ROUTES_TTL_MS, gateOf = wakeGateOf, isEnabled = () => true,
     rotationSeats, readFailedChecks = null, readDelivery = null, log = console}) {
     let running = null, queued = null, stopped = false, routes = null;
 
@@ -458,7 +464,7 @@ export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = a
             // A seat an admitted rotation slot waits on may have gone absent, so such a ledger reads who is first; so does
             // a PR waiting in the merge line, which an absent author ahead releases though no wake is planned yet
             held       = Object.values(ledger?.holding ?? {}).some(entry => entry.status === 'admitted' && entry.wake.role === 'rotation') ||
-                mergeLineOf(Object.values(state?.snapshot?.rows ?? {}), {now: time}).size > 0,
+                mergeLineOf(Object.values(state?.snapshot?.rows ?? {}), {now: time, ...(githubRoutedSeats !== undefined ? {githubRoutedSeats} : {})}).size > 0,
             heldRoute   = held ? await routeMap() : null,
             absentees   = heldRoute?.absent ?? null,
             presenceMap = heldRoute?.seatPresence ?? null,
@@ -470,6 +476,7 @@ export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = a
                 ...(loadMap ? {seatReviewLoad: loadMap} : {}),
                 ...(routineWeights !== null ? {routineWeights} : {}),
                 ...(reservedSeats !== null ? {reservedSeats} : {}),
+                ...(githubRoutedSeats !== undefined ? {githubRoutedSeats} : {}),
                 ...(roster !== undefined ? {rotationSeats: roster} : {})
             };
         let plan = planOpenWorkWakes({...args, now: time, quiet: !activation}), expired = 0;
@@ -664,11 +671,12 @@ export function reviewLoadOf(presence) {
  * @param {Array<String|Object>|Function} [options.rotationSeats]
  * @param {Object<String, Number>|null} [options.routineWeights]
  * @param {Iterable<String>|null} [options.reservedSeats]
+ * @param {Object|null} [options.githubRoutedSeats]
  * @param {Function} [options.createQuery] `(token) → query`; replaces the GitHub call (tests).
  * @param {Object} [options.log]
  * @returns {Function|null} onPulse with stop(), or null without the required registry/intake.
  */
-export function wireFleetOpenWorkWakes({registry, admitWake, readPresence, readDelivery, now, gateOf, isEnabled, rotationSeats, routineWeights, reservedSeats, createQuery, log} = {}) {
+export function wireFleetOpenWorkWakes({registry, admitWake, readPresence, readDelivery, now, gateOf, isEnabled, rotationSeats, routineWeights, reservedSeats, githubRoutedSeats, createQuery, log} = {}) {
     if (typeof registry?.getDataDir !== 'function' || typeof admitWake !== 'function') return null;
     let presence = null;
     // The refresh asks every reader at once, so one answer serves them all; the next refresh reads fresh
@@ -688,7 +696,7 @@ export function wireFleetOpenWorkWakes({registry, admitWake, readPresence, readD
             readFamilies     : async () => familiesOf(await answer()),
             readReviewLoad   : async () => reviewLoadOf(await answer())
         } : {}),
-        admitWake, readDelivery, now, gateOf, isEnabled, rotationSeats, routineWeights, reservedSeats, log
+        admitWake, readDelivery, now, gateOf, isEnabled, rotationSeats, routineWeights, reservedSeats, githubRoutedSeats, log
     })
 }
 

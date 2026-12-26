@@ -10,8 +10,9 @@ import Neo                                                                      
 import * as core                                                                          from 'neo.mjs/src/core/_export.mjs';
 import {createHash}                                                                       from 'node:crypto';
 import {createOpenWorkWakeRound, failedChecksOf, reviewLoadOf, undeliverableOf, wireFleetOpenWorkWakes} from '../../../../../../ai/services/fleet/wireFleetOpenWorkWakes.mjs';
-import {familiesOf, rotationPresenceOf, unclassifiedFamiliesOf}                           from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
-import {ROTATION_SILENT_MS}                                                               from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
+import {absentOf, familiesOf, rotationPresenceOf, unclassifiedFamiliesOf}               from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
+import {planOpenWorkWakes, ROTATION_SILENT_MS}                                            from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
+import {composeOpenWorkWake, validateOpenWorkObservation}                                 from '../../../../../../ai/services/fleet/openWorkWakeMessage.mjs';
 import {completeOutsideRepair}                                                            from '../../helpers/outsideRepairFixtures.mjs';
 
 const START  = Date.parse('2026-10-13T12:00:00.000Z'), HEAD = 'a'.repeat(40), SEAT = '@neo-opus-ada',
@@ -1777,5 +1778,190 @@ test.describe('wireFleetOpenWorkWakes — persisted rotation respond-comment slo
             expect(presenceReads).toBe(2);
             await round.stop()
         } finally { fs.rmSync(directory, {recursive: true, force: true}) }
+    });
+
+    test('real-Fleet-function integration: Dorothy is absent from who_is_online and pulses, receives ~2x relay exposure when active on GitHub, 0 on GPT PRs, and 0 when inactive on GitHub (RA-1)', async () => {
+        const
+            DOROTHY = '@neo-dot-dorothy',
+            JULIA   = '@neo-gemini-julia',
+            CLIO    = '@neo-fable-clio',
+            // Realistic verbose who_is_online payload: ONLY plane-resident seats, NO Dorothy
+            presence = {
+                agents: [
+                    {identity: SEAT,  state: 'online', family: 'claude', wake: {state: 'reachable'}, reviewLoad: {open: 0, returned: 0, loops: []}},
+                    {identity: JULIA, state: 'online', family: 'gemini', wake: {state: 'reachable'}, reviewLoad: {open: 0, returned: 0, loops: []}},
+                    {identity: CLIO,  state: 'online', family: 'claude', wake: {state: 'reachable'}, reviewLoad: {open: 0, returned: 0, loops: []}}
+                ]
+            },
+            seatFamilies = familiesOf(presence),
+            seatPresence = rotationPresenceOf(presence),
+            undeliverable = undeliverableOf(presence),
+            absentSeats  = absentOf(presence),
+            seatReviewLoad = reviewLoadOf(presence),
+            routeOf      = seat => undeliverable && Object.hasOwn(undeliverable, seat) ? 'unreachable' : 'unknown',
+            pulseSeats   = [{seat: SEAT, benched: false}, {seat: JULIA, benched: false}, {seat: CLIO, benched: false}],
+            activityRow  = {
+                key: 'neomjs/neo#1', repo: 'neomjs/neo', number: 1, head: HEAD,
+                owner: {kind: 'outside', seat: null, login: 'contributor'}, outsideRepair: outsideRepair(),
+                ci: 'pending', verdict: null, mergeable: 'MERGEABLE', draft: true, bot: false, authorAssociation: 'CONTRIBUTOR',
+                requested: [], reviews: [], opinions: [],
+                turns: [{at: iso(0), by: 'login:neo-dot-dorothy', member: true}],
+                partial: false, observedAt: iso(1)
+            },
+            buildState   = (number, {withDorothyActivity = true, disclosedFamilies = []} = {}) => {
+                const prKey = `neomjs/neo#${number}`;
+                const rows  = {
+                    ...(withDorothyActivity ? {'neomjs/neo#1': activityRow} : {}),
+                    [prKey]: {
+                        key: prKey, repo: 'neomjs/neo', number, head: HEAD,
+                        owner: {kind: 'outside', seat: null, login: 'contributor'}, outsideRepair: outsideRepair(),
+                        disclosedFamilies, ci: 'green', verdict: null, mergeable: 'MERGEABLE', draft: false, bot: false,
+                        authorAssociation: 'CONTRIBUTOR', requested: [], reviews: [], opinions: [],
+                        partial: false, observedAt: iso(1)
+                    }
+                };
+                return {
+                    observedAt: iso(1), coverage: 'complete', transitions: [],
+                    pulses    : [{at: iso(-1500)}, {at: iso(1), seats: pulseSeats}],
+                    snapshot  : {closed: {}, complete: true, rows}
+                }
+            },
+            baseLedger   = {pulse: iso(0), holding: {}, pendingMerges: {}, baselines: {}};
+
+        // 1. Dorothy active on GitHub across 300 non-GPT community PRs (no rotationSeats passed; roster comes from pulses[-1].seats):
+        //    Dorothy receives ~2x exposure vs Ada / Julia, ALWAYS via relay wakes addressed to plane-reachable seats, never Fable
+        const counts = {[DOROTHY]: 0, [SEAT]: 0, [JULIA]: 0};
+        let   sampleRelay = null;
+
+        for (let number = 100; number < 400; number++) {
+            const {wakes} = planOpenWorkWakes({
+                state: buildState(number, {withDorothyActivity: true}),
+                ledger: baseLedger,
+                now: at(1),
+                routeOf,
+                absentSeats,
+                seatPresence,
+                seatFamilies,
+                seatReviewLoad
+            });
+            expect(wakes).toHaveLength(1);
+            const wake = wakes[0];
+            expect([SEAT, JULIA]).toContain(wake.to);
+            expect(wake.to).not.toBe(DOROTHY);
+            expect(wake.to).not.toBe(CLIO);
+
+            const validated = validateOpenWorkObservation({
+                repo: wake.repo, number: wake.number, head: wake.head, kind: wake.kind,
+                episode: wake.episode, to: wake.to,
+                ...(wake.requestReviewer ? {requestReviewer: wake.requestReviewer} : {})
+            });
+            expect(validated.errors).toEqual([]);
+            const composed = composeOpenWorkWake(validated.observation);
+
+            if (wake.requestReviewer) {
+                expect(wake.requestReviewer).toBe(DOROTHY);
+                expect(composed.subject).toBe(`[open-work:triage-outside] neomjs/neo#${number}: request ${DOROTHY}'s review`);
+                expect(composed.body).toContain(`Requested reviewer: ${DOROTHY}`);
+                counts[DOROTHY]++;
+                sampleRelay ??= number
+            } else {
+                counts[wake.to]++
+            }
+        }
+
+        const peerAvg = (counts[SEAT] + counts[JULIA]) / 2;
+        expect(counts[DOROTHY] + counts[SEAT] + counts[JULIA]).toBe(300);
+        expect(counts[DOROTHY] / peerAvg).toBeGreaterThan(1.65);
+        expect(counts[DOROTHY] / peerAvg).toBeLessThan(2.35);
+
+        // Verify real wireFleetOpenWorkWakes persists and reloads the relay wake through validateLedger cleanly
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'open-work-wake-dorothy-relay-'));
+        try {
+            const sends = [];
+            let   minute = 0;
+            const wire = () => wireFleetOpenWorkWakes({
+                registry    : {getDataDir: () => directory},
+                readPresence: async () => structuredClone(presence),
+                gateOf      : openGate,
+                now         : () => at(minute),
+                admitWake   : async observation => ({messageId: `MESSAGE:${sends.push(observation)}`}),
+                log         : {}
+            });
+            let round = wire();
+            const pendingState = buildState(sampleRelay, {withDorothyActivity: true});
+            pendingState.observedAt = iso(0);
+            pendingState.pulses = [{at: iso(-1500)}, {at: iso(0), seats: pulseSeats}];
+            pendingState.snapshot.rows[`neomjs/neo#${sampleRelay}`].ci = 'pending';
+            pendingState.snapshot.rows[`neomjs/neo#${sampleRelay}`].observedAt = iso(0);
+            pendingState.snapshot.rows['neomjs/neo#1'].observedAt = iso(0);
+            await round(pendingState);
+
+            minute = 1;
+            await round(buildState(sampleRelay, {withDorothyActivity: true}));
+            expect(sends).toHaveLength(1);
+            expect(sends[0]).toMatchObject({kind: 'triage-outside', requestReviewer: DOROTHY});
+            expect([SEAT, JULIA]).toContain(sends[0].to);
+
+            // Restart from persisted ledger: validateLedger accepts requestReviewer and sends no duplicate
+            await round.stop();
+            round = wire();
+            minute = 2;
+            const nextState = buildState(sampleRelay, {withDorothyActivity: true});
+            nextState.observedAt = iso(2);
+            nextState.pulses = [{at: iso(-1500)}, {at: iso(2), seats: pulseSeats}];
+            nextState.snapshot.rows[`neomjs/neo#${sampleRelay}`].observedAt = iso(2);
+            nextState.snapshot.rows['neomjs/neo#1'].observedAt = iso(2);
+            await round(nextState);
+            expect(sends).toHaveLength(1);
+            await round.stop()
+        } finally { fs.rmSync(directory, {recursive: true, force: true}) }
+
+        // 2. GPT-disclosed outside PRs: Dorothy receives 0 selections (excluded by her 'gpt' family)
+        let gptDorothyPicks = 0;
+        for (let number = 500; number < 550; number++) {
+            const {wakes} = planOpenWorkWakes({
+                state: buildState(number, {withDorothyActivity: true, disclosedFamilies: ['gpt']}),
+                ledger: baseLedger, now: at(1), routeOf, absentSeats, seatPresence, seatFamilies, seatReviewLoad
+            });
+            expect(wakes).toHaveLength(1);
+            if (wakes[0].requestReviewer === DOROTHY || wakes[0].to === DOROTHY) gptDorothyPicks++
+        }
+        expect(gptDorothyPicks).toBe(0);
+
+        // 3. No recent GitHub activity for Dorothy: Dorothy receives 0 selections (fail-closed GitHub availability)
+        let inactiveDorothyPicks = 0;
+        for (let number = 600; number < 650; number++) {
+            const {wakes} = planOpenWorkWakes({
+                state: buildState(number, {withDorothyActivity: false}),
+                ledger: baseLedger, now: at(1), routeOf, absentSeats, seatPresence, seatFamilies, seatReviewLoad
+            });
+            expect(wakes).toHaveLength(1);
+            if (wakes[0].requestReviewer === DOROTHY || wakes[0].to === DOROTHY) inactiveDorothyPicks++
+        }
+        expect(inactiveDorothyPicks).toBe(0)
+    });
+
+    test('validateLedger refuses malformed requestReviewer fields on persisted rotation wakes (#2576)', async () => {
+        const validWake = {
+            repo: 'acme/app', number: 7, pr: 'acme/app#7', head: HEAD, to: SEAT,
+            role: 'rotation', kind: 'triage-outside', episode: iso(1),
+            reason: 'an untouched outside contributor pull request has finished CI',
+            requestReviewer: '@neo-dot-dorothy'
+        };
+        const slot = JSON.stringify(['acme/app', 7, HEAD, 'rotation', 'triage-outside']);
+        const badWakes = [
+            {...validWake, key: JSON.stringify(['acme/app', 7, HEAD, SEAT, 'triage-outside', iso(1)])}, // missing requestReviewer in key
+            {...validWake, requestReviewer: SEAT, key: JSON.stringify(['acme/app', 7, HEAD, SEAT, 'triage-outside', iso(1), SEAT])},
+            {...validWake, requestReviewer: 'neo-dot-dorothy', key: JSON.stringify(['acme/app', 7, HEAD, SEAT, 'triage-outside', iso(1), 'neo-dot-dorothy'])},
+            {...validWake, kind: 'repair-ci', key: JSON.stringify(['acme/app', 7, HEAD, SEAT, 'repair-ci', iso(1), '@neo-dot-dorothy'])}
+        ];
+
+        for (const wake of badWakes) {
+            const entrySlot = JSON.stringify([wake.repo, wake.number, wake.head, 'rotation', wake.kind]);
+            const ledger    = {pulse: iso(1), holding: {[entrySlot]: {wake, status: 'admitted'}}, pendingMerges: {}, baselines: {}};
+            await expect(createOpenWorkWakeRound({store: memoryStore(ledger), gateOf: openGate, now: () => at(2), admitWake: async () => {}, log: {}})(state(2, 'pending', {coverage: 'stale'})))
+                .rejects.toThrow('Malformed open-work wake ledger')
+        }
+        expect(slot).toContain('triage-outside')
     });
 });

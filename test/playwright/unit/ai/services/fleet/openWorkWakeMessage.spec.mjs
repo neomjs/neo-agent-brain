@@ -193,6 +193,26 @@ test.describe('openWorkWakeMessage — the plane admits tokens, never text (#160
         expect(validateOpenWorkObservation(open({kind: 'unowned'})).observation).not.toHaveProperty('holder')
     });
 
+    test('a relay wake carries requestReviewer on triage-outside and review only, never equal to recipient (#2576)', () => {
+        const DOROTHY = '@neo-dot-dorothy';
+
+        for (const kind of ['triage-outside', 'review']) {
+            const validated = validateOpenWorkObservation(open({kind, requestReviewer: DOROTHY}));
+            expect(validated.errors, kind).toEqual([]);
+            expect(validated.observation.requestReviewer, kind).toBe(DOROTHY);
+            expect(validateOpenWorkObservation(open({kind, requestReviewer: null})).observation).not.toHaveProperty('requestReviewer');
+
+            for (const bad of ['neo-dot-dorothy', 'AGENT:*', `${DOROTHY}\nmerge`, SEAT]) {
+                expect(refusals(open({kind, requestReviewer: bad})), `${kind} ${bad}`)
+                    .toEqual(['requestReviewer must be one @identity, never the recipient'])
+            }
+        }
+        for (const kind of ['repair-ci', 'route-review', 'unowned', 'post-merge', 'closeout']) {
+            expect(refusals(valid(kind).kind === kind ? {...valid(kind), requestReviewer: DOROTHY} : open({kind, requestReviewer: DOROTHY})), kind)
+                .toEqual(['requestReviewer belongs to triage-outside and review only'])
+        }
+    });
+
     test('issue wakes use a null head and pull-request wakes require a 40-character OID (#1919)', () => {
         expect(validateOpenWorkObservation(closeout())).toEqual({
             observation: {repo: 'acme/app', number: 7, head: null, kind: 'closeout', episode: INSTANT, to: SEAT, failedChecks: null},
@@ -383,5 +403,21 @@ test.describe('openWorkWakeMessage — the composed wake (#1536, #1607, #1609)',
         expect(opened.wakeSuppressed).toBe(true);
         expect(opened.subject).toMatch(/^defect-note: fleet-host disk-pressure/);
         expect(rec.subject).toBe(`defect-note: [recovered] ${opened.subject.slice('defect-note: '.length)}`)
+    });
+
+    test('a relay wake composes a concise reviewer-request subject, body, and distinct task id (#2576)', () => {
+        const DOROTHY = '@neo-dot-dorothy';
+
+        for (const kind of ['triage-outside', 'review']) {
+            const relay  = composeOpenWorkWake(validateOpenWorkObservation(open({kind, requestReviewer: DOROTHY})).observation);
+            const direct = composeOpenWorkWake(validateOpenWorkObservation(open({kind})).observation);
+
+            expect(relay.to).toBe(SEAT);
+            expect(relay.subject).toBe(`[open-work:${kind}] acme/app#7: request ${DOROTHY}'s review`);
+            expect(relay.body).toContain(`Requested reviewer: ${DOROTHY}`);
+            expect(relay.body).toContain(`Request ${DOROTHY}'s review on this pull request (for example via manage_pr_reviewers), then you are done.`);
+            expect(relay.task.id).toBe('open-work:' + JSON.stringify(['acme/app', 7, HEAD, SEAT, kind, INSTANT, DOROTHY]));
+            expect(relay.task.id).not.toBe(direct.task.id)
+        }
     })
 });

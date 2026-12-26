@@ -20,8 +20,9 @@
  * message rows and receive the per-reviewer projection.
  */
 
-import {isKnownModelFamily, resolveOutsideAuthorContext} from '../../graph/outsideCommitRepair.mjs';
-import {openWorkFreshness, UNAVAILABLE_AFTER_MS}         from '../../fleet/openWorkFreshness.mjs';
+import {isKnownModelFamily, resolveOutsideAuthorContext}           from '../../graph/outsideCommitRepair.mjs';
+import {openWorkFreshness, UNAVAILABLE_AFTER_MS}                   from '../../fleet/openWorkFreshness.mjs';
+import {DEFAULT_GITHUB_ROUTED_REVIEW_SEATS, githubSeatFamiliesOf}  from '../../fleet/openWorkHolder.mjs';
 
 /**
  * The trail horizon: a loop whose latest movement is older than this ages out of the count. A
@@ -149,25 +150,63 @@ export function deriveReviewLoad(messages, {horizonMs = REVIEW_LOAD_TRAIL_HORIZO
  * @param {Object} [options]
  * @param {Map|Object|null} [options.a2aLoad=null] Optional A2A review load by native seat.
  * @param {Object<String, String>|null} [options.seatFamilies=null] Native seat to concrete model family.
+ * @param {Object<String, {family?: String, login?: String}>|null} [options.githubRoutedSeats=DEFAULT_GITHUB_ROUTED_REVIEW_SEATS]
+ *     GitHub-routed reviewer seats whose `login:<login>` aliases and families merge into load projection.
+ * @param {Map<String, String>|Object<String, String>|null} [options.loginToSeat=null] Optional extra login-to-`@seat` alias map.
  * @param {Date|String|Number|null} [options.now=null] Clock source for stale-row filtering.
  * @param {Number|null} [options.staleAfterMs=null] Freshness bound matching `openWorkFreshness`.
  * @returns {Map<String, {open: Number, active: Number, begun: Number, changedHead: Number, items: Object[]}>}
  *     Native seat → active review load; absent entry indicates zero load.
  */
 export function projectActiveReviewLoad(rows, {
-    a2aLoad      = null,
-    seatFamilies = null,
-    now          = null,
-    staleAfterMs = null
+    a2aLoad           = null,
+    seatFamilies      = null,
+    githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS,
+    loginToSeat       = null,
+    now               = null,
+    staleAfterMs      = null
 } = {}) {
     const
-        hasFreshness = now !== null && now !== undefined && staleAfterMs !== null && staleAfterMs !== undefined,
-        nowMs        = !hasFreshness ? NaN
+        hasFreshness          = now !== null && now !== undefined && staleAfterMs !== null && staleAfterMs !== undefined,
+        nowMs                 = !hasFreshness ? NaN
             : now instanceof Date ? now.getTime()
                 : typeof now === 'number' ? now : Date.parse(now),
-        enforceFresh = hasFreshness && Number.isFinite(nowMs) && Number.isFinite(staleAfterMs) && staleAfterMs >= 0,
-        rowList      = Array.isArray(rows) ? rows : rows && typeof rows === 'object' ? Object.values(rows) : [],
-        itemsBySeat  = new Map();
+        enforceFresh          = hasFreshness && Number.isFinite(nowMs) && Number.isFinite(staleAfterMs) && staleAfterMs >= 0,
+        rowList               = Array.isArray(rows) ? rows : rows && typeof rows === 'object' ? Object.values(rows) : [],
+        effectiveSeatFamilies = {...githubSeatFamiliesOf(githubRoutedSeats), ...(seatFamilies ?? {})},
+        loginAliasMap         = new Map(),
+        itemsBySeat           = new Map();
+
+    if (githubRoutedSeats && typeof githubRoutedSeats === 'object' && !Array.isArray(githubRoutedSeats)) {
+        for (const [seat, config] of Object.entries(githubRoutedSeats)) {
+            if (!isNativeSeat(seat) || !config || typeof config !== 'object' || Array.isArray(config)) continue;
+            const login = (typeof config.login === 'string' && config.login.trim() ? config.login.trim() : seat.slice(1)).toLowerCase();
+            loginAliasMap.set(login, seat);
+            loginAliasMap.set(seat.slice(1).toLowerCase(), seat)
+        }
+    }
+    const extraAliases = loginToSeat instanceof Map
+        ? [...loginToSeat.entries()]
+        : loginToSeat && typeof loginToSeat === 'object' && !Array.isArray(loginToSeat)
+            ? Object.entries(loginToSeat)
+            : [];
+    for (const [rawLogin, seat] of extraAliases) {
+        if (typeof rawLogin !== 'string' || !isNativeSeat(seat)) continue;
+        const cleaned = rawLogin.replace(/^(?:login:|@)/i, '').trim().toLowerCase();
+        if (cleaned) loginAliasMap.set(cleaned, seat)
+    }
+
+    const resolveReviewerSeat = id => {
+        if (typeof id !== 'string') return null;
+        if (isNativeSeat(id)) {
+            return loginAliasMap.get(id.slice(1).toLowerCase()) ?? id
+        }
+        if (id.toLowerCase().startsWith('login:')) {
+            const login = id.slice(6).trim().toLowerCase();
+            return login ? (loginAliasMap.get(login) ?? null) : null
+        }
+        return null
+    };
 
     for (const row of rowList) {
         if (!row || typeof row !== 'object' || Array.isArray(row) || row.draft === true) continue;
@@ -182,18 +221,19 @@ export function projectActiveReviewLoad(rows, {
             requested      = Array.isArray(row.requested) ? row.requested : [],
             reviews        = Array.isArray(row.reviews) ? row.reviews : [],
             opinions       = Array.isArray(row.opinions) ? row.opinions : [],
-            rowKey         = `${typeof row.repo === 'string' ? row.repo : ''}#${row.number}`,
+            rowRepo        = typeof row.repo === 'string' && row.repo ? row.repo : null,
+            rowKey         = `${rowRepo ?? ''}#${row.number}`,
             outsideContext = resolveOutsideAuthorContext({
                 disclosedFamilies: row.disclosedFamilies,
                 head             : row.head,
                 outsideRepair    : row.outsideRepair,
-                seatFamilies
+                seatFamilies     : effectiveSeatFamilies
             }),
             repairSeatSet  = new Set(outsideContext.repairSeats),
             authorFamilies = new Set(outsideContext.authorFamilies);
 
-        if (row.owner?.kind === 'seat' && seatFamilies && isKnownModelFamily(seatFamilies[row.owner.seat])) {
-            authorFamilies.add(seatFamilies[row.owner.seat])
+        if (row.owner?.kind === 'seat' && isKnownModelFamily(effectiveSeatFamilies[row.owner.seat])) {
+            authorFamilies.add(effectiveSeatFamilies[row.owner.seat])
         }
 
         if (!outsideContext.repairValid && row.outsideRepair && typeof row.outsideRepair === 'object' &&
@@ -201,8 +241,8 @@ export function projectActiveReviewLoad(rows, {
             for (const seat of row.outsideRepair.repairSeats) {
                 if (isNativeSeat(seat)) {
                     repairSeatSet.add(seat);
-                    if (seatFamilies && isKnownModelFamily(seatFamilies[seat])) {
-                        authorFamilies.add(seatFamilies[seat])
+                    if (isKnownModelFamily(effectiveSeatFamilies[seat])) {
+                        authorFamilies.add(effectiveSeatFamilies[seat])
                     }
                 }
             }
@@ -213,23 +253,29 @@ export function projectActiveReviewLoad(rows, {
                 if (row.owner?.kind === 'seat' && row.owner.seat === seat) return false;
                 if (repairSeatSet.has(seat)) return false;
                 if (authorFamilies.size > 0) {
-                    const family = seatFamilies && isKnownModelFamily(seatFamilies[seat]) ? seatFamilies[seat] : null;
+                    const family = isKnownModelFamily(effectiveSeatFamilies[seat]) ? effectiveSeatFamilies[seat] : null;
                     if (family && authorFamilies.has(family)) return false
                 }
                 return true
             },
+            nonBotReviews                 = reviews
+                .filter(r => r && !r.bot)
+                .map(r => ({...r, reviewer: resolveReviewerSeat(r.reviewer)}))
+                .filter(r => r.reviewer),
+            nonBotOpinions                = opinions
+                .filter(o => o && !o.bot)
+                .map(o => ({...o, reviewer: resolveReviewerSeat(o.reviewer)}))
+                .filter(o => o.reviewer),
             isVerifiedIndependentApproval = opinion => {
-                if (!opinion || opinion.bot || !opinion.onHead || opinion.state !== 'APPROVED' || !isNativeSeat(opinion.reviewer)) return false;
+                if (!opinion.onHead || opinion.state !== 'APPROVED') return false;
                 if (!isIndependent(opinion.reviewer)) return false;
                 if (authorFamilies.size > 0) {
-                    const family = seatFamilies && isKnownModelFamily(seatFamilies[opinion.reviewer]) ? seatFamilies[opinion.reviewer] : null;
+                    const family = isKnownModelFamily(effectiveSeatFamilies[opinion.reviewer]) ? effectiveSeatFamilies[opinion.reviewer] : null;
                     return Boolean(family && !authorFamilies.has(family))
                 }
                 return true
             },
-            approvedOnHead                = opinions.some(isVerifiedIndependentApproval),
-            nonBotReviews                 = reviews.filter(r => r && !r.bot && isNativeSeat(r.reviewer)),
-            nonBotOpinions                = opinions.filter(o => o && !o.bot && isNativeSeat(o.reviewer)),
+            approvedOnHead                = nonBotOpinions.some(isVerifiedIndependentApproval),
             hasOnHead                     = seat => nonBotReviews.some(r => r.onHead && r.reviewer === seat) ||
                 nonBotOpinions.some(o => o.onHead && o.reviewer === seat),
             hasEarlier                    = seat => nonBotReviews.some(r => !r.onHead && r.state !== 'DISMISSED' && r.state !== 'PENDING' && r.reviewer === seat) ||
@@ -247,9 +293,12 @@ export function projectActiveReviewLoad(rows, {
                 bucket.items.push(item)
             };
 
-        for (const seat of requested) {
-            if (!isNativeSeat(seat)) continue;
+        for (const rawSeat of requested) {
+            const seat = resolveReviewerSeat(rawSeat);
+            if (!seat) continue;
             addItem(seat, {
+                repo       : rowRepo,
+                key        : rowKey,
                 pr         : row.number,
                 head       : row.head,
                 state      : 'requested',
@@ -277,6 +326,8 @@ export function projectActiveReviewLoad(rows, {
                 if (row.owner?.kind === 'seat' && row.owner.seat === seat) continue;
                 if (hasOnHead(seat)) continue;
                 addItem(seat, {
+                    repo       : rowRepo,
+                    key        : rowKey,
                     pr         : row.number,
                     head       : row.head,
                     state      : 'changed-head',
@@ -296,8 +347,9 @@ export function projectActiveReviewLoad(rows, {
                 : [],
         a2aBySeat  = new Map();
 
-    for (const [seat, entry] of a2aEntries) {
-        if (isNativeSeat(seat)) a2aBySeat.set(seat, entry)
+    for (const [rawSeat, entry] of a2aEntries) {
+        const seat = resolveReviewerSeat(rawSeat);
+        if (seat) a2aBySeat.set(seat, entry)
     }
 
     const
@@ -306,27 +358,33 @@ export function projectActiveReviewLoad(rows, {
 
     for (const seat of allSeats) {
         const
-            items      = itemsBySeat.get(seat)?.items ?? [],
-            countedPrs = new Set(items.map(item => item.pr)),
-            a2aEntry   = a2aBySeat.get(seat);
-        let open       = items.length;
+            items          = itemsBySeat.get(seat)?.items ?? [],
+            countedKeys    = new Set(items.filter(item => item.repo).map(item => `${item.repo}#${item.pr}`)),
+            countedBarePrs = new Set(items.map(item => item.pr)),
+            a2aEntry       = a2aBySeat.get(seat);
+        let open           = items.length;
 
         if (typeof a2aEntry === 'number' && Number.isInteger(a2aEntry) && a2aEntry >= 0) {
             open = Math.max(open, a2aEntry)
         } else if (a2aEntry && typeof a2aEntry === 'object' && !Array.isArray(a2aEntry)) {
             const loops = Array.isArray(a2aEntry.loops) ? a2aEntry.loops : null;
             if (loops && loops.length > 0) {
-                const extraPrs = new Set();
+                const extraLoops = new Set();
                 for (const loop of loops) {
                     const pr = Number(loop?.pr);
-                    if (Number.isInteger(pr) && pr > 0 && !countedPrs.has(pr)) {
-                        extraPrs.add(pr)
+                    if (!Number.isInteger(pr) || pr <= 0) continue;
+                    const loopRepo = typeof loop?.repo === 'string' && loop.repo ? loop.repo : null;
+                    if (loopRepo) {
+                        const loopKey = `${loopRepo}#${pr}`;
+                        if (!countedKeys.has(loopKey)) extraLoops.add(`repo:${loopKey}`)
+                    } else if (!countedBarePrs.has(pr)) {
+                        extraLoops.add(`pr:${pr}`)
                     }
                 }
                 const reportedExcess = Number.isInteger(a2aEntry.open) && a2aEntry.open > loops.length
                     ? a2aEntry.open - loops.length
                     : 0;
-                open = items.length + extraPrs.size + reportedExcess
+                open = items.length + extraLoops.size + reportedExcess
             } else if (Number.isInteger(a2aEntry.open) && a2aEntry.open >= 0) {
                 open = Math.max(open, a2aEntry.open)
             }

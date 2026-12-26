@@ -66,7 +66,7 @@ test.describe('reviewLoadProjection — projectActiveReviewLoad (#2576)', () => 
             active     : 1,
             begun      : 0,
             changedHead: 0,
-            items      : [{pr: 101, head: HEAD_1, state: 'requested', begun: false, changedHead: false, independent: true}]
+            items      : [{repo: 'neomjs/neo', key: 'neomjs/neo#101', pr: 101, head: HEAD_1, state: 'requested', begun: false, changedHead: false, independent: true}]
         });
         expect(fromMap.has(ADA)).toBe(false);
         expect(fromMap.has(JULIA)).toBe(false)
@@ -88,7 +88,7 @@ test.describe('reviewLoadProjection — projectActiveReviewLoad (#2576)', () => 
             active     : 1,
             begun      : 0,
             changedHead: 0,
-            items      : [{pr: 24948, head: HEAD_1, state: 'requested', begun: false, changedHead: false, independent: true}]
+            items      : [{repo: 'neomjs/neo', key: 'neomjs/neo#24948', pr: 24948, head: HEAD_1, state: 'requested', begun: false, changedHead: false, independent: true}]
         });
 
         const pr24948ChangedHead = row({
@@ -105,7 +105,7 @@ test.describe('reviewLoadProjection — projectActiveReviewLoad (#2576)', () => 
             active     : 1,
             begun      : 1,
             changedHead: 1,
-            items      : [{pr: 24948, head: HEAD_2, state: 'changed-head', begun: true, changedHead: true, independent: true}]
+            items      : [{repo: 'neomjs/neo', key: 'neomjs/neo#24948', pr: 24948, head: HEAD_2, state: 'changed-head', begun: true, changedHead: true, independent: true}]
         });
 
         const pr24948Approved = row({
@@ -153,7 +153,7 @@ test.describe('reviewLoadProjection — projectActiveReviewLoad (#2576)', () => 
             active     : 1,
             begun      : 1,
             changedHead: 1,
-            items      : [{pr: 310, head: HEAD_2, state: 'changed-head', begun: true, changedHead: true, independent: true}]
+            items      : [{repo: 'neomjs/neo', key: 'neomjs/neo#310', pr: 310, head: HEAD_2, state: 'changed-head', begun: true, changedHead: true, independent: true}]
         });
 
         // Seat-owned PR marks same-family sibling non-independent and cross-family peer independent
@@ -196,5 +196,80 @@ test.describe('reviewLoadProjection — projectActiveReviewLoad (#2576)', () => 
         expect(mergedTerse.get(ADA).open).toBe(1);
         expect(mergedTerse.get(JULIA)).toEqual({open: 2, active: 0, begun: 0, changedHead: 0, items: []});
         expect(mergedTerse.has(MNEMO)).toBe(false)
+    });
+
+    test('repo-qualifies counted reviews across repos sharing the same PR number and deduplicates repo-qualified vs bare A2A loops', () => {
+        const rows = [
+            row({repo: 'neomjs/neo-agent-brain', number: 2588, requested: [ADA]}),
+            row({repo: 'neomjs/neo-stage', number: 2588, requested: [ADA]})
+        ];
+
+        const base = projectActiveReviewLoad(rows);
+        expect(base.get(ADA)).toEqual({
+            open       : 2,
+            active     : 2,
+            begun      : 0,
+            changedHead: 0,
+            items      : [
+                {repo: 'neomjs/neo-agent-brain', key: 'neomjs/neo-agent-brain#2588', pr: 2588, head: HEAD_1, state: 'requested', begun: false, changedHead: false, independent: true},
+                {repo: 'neomjs/neo-stage', key: 'neomjs/neo-stage#2588', pr: 2588, head: HEAD_1, state: 'requested', begun: false, changedHead: false, independent: true}
+            ]
+        });
+
+        // Repo-qualified A2A loop on a third repo with the same PR number adds +1; matching repo-qualified and bare loops deduplicate
+        const withLoops = projectActiveReviewLoad(rows, {
+            a2aLoad: {
+                [ADA]: {
+                    open    : 4,
+                    returned: 0,
+                    loops   : [
+                        {repo: 'neomjs/neo-agent-brain', pr: 2588, returned: false},
+                        {repo: 'neomjs/neo', pr: 2588, returned: false},
+                        {pr: 2588, returned: false},
+                        {pr: 999, returned: false}
+                    ]
+                }
+            }
+        });
+        expect(withLoops.get(ADA).open).toBe(4);
+        expect(withLoops.get(ADA).active).toBe(2)
+    });
+
+    test('normalizes GitHub-routed login:<login> aliases and merges GitHub-routed seat families without plane presence', () => {
+        const rows = [
+            row({number: 501, requested: ['login:neo-dot-dorothy']}),
+            row({
+                number           : 502,
+                head             : HEAD_2,
+                disclosedFamilies: ['gpt'],
+                requested        : [],
+                reviews          : [
+                    {reviewer: 'login:neo-dot-dorothy', state: 'CHANGES_REQUESTED', onHead: false, bot: false},
+                    {reviewer: 'login:neo-dot-dorothy', state: 'APPROVED', onHead: true, bot: false},
+                    {reviewer: JULIA, state: 'CHANGES_REQUESTED', onHead: false, bot: false}
+                ],
+                opinions         : [
+                    {reviewer: 'login:neo-dot-dorothy', state: 'APPROVED', onHead: true, bot: false},
+                    {reviewer: JULIA, state: 'CHANGES_REQUESTED', onHead: false, bot: false}
+                ]
+            }),
+            row({number: 503, requested: ['login:custom-reviewer']})
+        ];
+
+        const load = projectActiveReviewLoad(rows, {
+            seatFamilies: {[ADA]: 'claude', [JULIA]: 'gemini'},
+            loginToSeat : {'custom-reviewer': '@neo-custom'}
+        });
+
+        expect(load.get(DOROTHY)).toEqual({
+            open       : 1,
+            active     : 1,
+            begun      : 0,
+            changedHead: 0,
+            items      : [{repo: 'neomjs/neo', key: 'neomjs/neo#501', pr: 501, head: HEAD_1, state: 'requested', begun: false, changedHead: false, independent: true}]
+        });
+        // Dorothy's GPT family is known by default, so her same-lab approval on the GPT-disclosed PR does NOT clear Julia's changed-head load
+        expect(load.get(JULIA)?.open).toBe(1);
+        expect(load.get('@neo-custom')?.open).toBe(1)
     })
 });

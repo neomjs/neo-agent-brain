@@ -3655,6 +3655,10 @@ paths:
                   type: string
                   nullable: true
                   description: "`holder-unreachable` and `holder-silent` only: the escalated holder's `@identity`, never the recipient."
+                requestReviewer:
+                  type: string
+                  nullable: true
+                  description: "`triage-outside` and `review` only: GitHub-routed reviewer `@identity` for the carrier to request, never `to`."
                 hostDisk:
                   type: object
                   additionalProperties: false

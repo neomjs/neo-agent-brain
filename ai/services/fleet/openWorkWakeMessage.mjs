@@ -52,6 +52,12 @@ const ESCALATION_ASKS = Object.freeze({
  */
 export const OPEN_WORK_HOLDER_KINDS = new Set(['holder-unreachable', 'holder-silent']);
 
+/**
+ * @summary Routine community review kinds permitted to carry a `requestReviewer` relay token.
+ * @member {Set<String>} OPEN_WORK_REQUEST_REVIEWER_KINDS
+ */
+export const OPEN_WORK_REQUEST_REVIEWER_KINDS = new Set(['triage-outside', 'review']);
+
 /** @summary Closed diagnostic vocabulary for the producer reads that did not establish complete coverage. */
 export const OPEN_WORK_CI_INCOMPLETE_READS = Object.freeze([
     'comments', 'reviews', 'review-requests', 'commits', 'check-suites', 'checks', 'legacy-coverage'
@@ -289,12 +295,12 @@ function validEpisode({repo, number, head, kind, episode, unblocks}) {
 /**
  * @summary Validates the observation a producer submits, and answers it normalized, or every reason it is refused.
  * Unknown fields are the tool schema's to refuse; this checks the fields the message is composed from.
- * @param {Object} args `{repo, number, head, kind, episode, to, failedChecks, ciRepair, unblocks, holder}`
+ * @param {Object} args `{repo, number, head, kind, episode, to, failedChecks, ciRepair, unblocks, holder, requestReviewer}`
  * @returns {{observation: Object|null, errors: String[]}}
  */
 export function validateOpenWorkObservation(args) {
     const
-        {repo, number, head, kind, episode, to, failedChecks = null, ciRepair, unblocks = null, holder = null, hostDisk, hostDiskSummary} = args ?? {},
+        {repo, number, head, kind, episode, to, failedChecks = null, ciRepair, unblocks = null, holder = null, requestReviewer = null, hostDisk, hostDiskSummary} = args ?? {},
         errors     = [],
         isHostDisk = kind === 'host-disk-pressure' || kind === 'host-disk-pressure-summary';
 
@@ -326,6 +332,13 @@ export function validateOpenWorkObservation(args) {
         errors.push('holder must be the escalated holder as one @identity, never the recipient')
     } else if (!OPEN_WORK_HOLDER_KINDS.has(kind) && holder !== null) {
         errors.push('holder belongs to holder-unreachable and holder-silent only')
+    }
+    if (requestReviewer !== null) {
+        if (!OPEN_WORK_REQUEST_REVIEWER_KINDS.has(kind)) {
+            errors.push('requestReviewer belongs to triage-outside and review only')
+        } else if (typeof requestReviewer !== 'string' || !IDENTITY.test(requestReviewer) || requestReviewer === to) {
+            errors.push('requestReviewer must be one @identity, never the recipient')
+        }
     }
 
     if (!errors.length && !validEpisode({repo, number, head, kind, episode, unblocks})) {
@@ -374,6 +387,7 @@ export function validateOpenWorkObservation(args) {
             ...(ciRepair ? {ciRepair: {...ciRepair,
                 ...(ciRepair.incompleteReads ? {incompleteReads: [...ciRepair.incompleteReads]} : {})}} : {}),
             ...(kind === 'unblocked' ? {unblocks} : {}), ...(OPEN_WORK_HOLDER_KINDS.has(kind) ? {holder} : {}),
+            ...(requestReviewer !== null && OPEN_WORK_REQUEST_REVIEWER_KINDS.has(kind) ? {requestReviewer} : {}),
             ...(kind === 'host-disk-pressure' ? {hostDisk: {
                 ...hostDisk,
                 topFolders    : hostDisk.topFolders.map(folder => ({...folder})),
@@ -541,7 +555,7 @@ export function composeOpenWorkWake(observation) {
     }
 
     const
-        {repo, number, head, kind, episode, to, failedChecks, ciRepair, unblocks, holder = null} = observation,
+        {repo, number, head, kind, episode, to, failedChecks, ciRepair, unblocks, holder = null, requestReviewer = null} = observation,
         pr                                                                             = `${repo}#${number}`,
         reason                                                                         = ciRepair ? 'CI is red on an outside contributor head' : OPEN_WORK_WAKE_REASONS[kind],
         failing                                                                        = kind === 'repair-ci' ? failingOf(failedChecks, !!ciRepair) : null,
@@ -556,10 +570,17 @@ export function composeOpenWorkWake(observation) {
 
     return {
         to,
-        subject: `[open-work:${kind}] ${issue ? unblocks : pr}: observed ${reason}${failing ? ` — failing: ${failing.subject}` : ''}`,
+        subject: requestReviewer
+            ? `[open-work:${kind}] ${pr}: request ${requestReviewer}'s review`
+            : `[open-work:${kind}] ${issue ? unblocks : pr}: observed ${reason}${failing ? ` — failing: ${failing.subject}` : ''}`,
         body   : lead +
             `Observed action: ${kind} — ${reason}.\n${failing ? `Failing checks: ${failing.body}.\n` : ''}` +
-            `${holder ? `Holder: ${holder}\n` : ''}Episode: ${episode}\n\n` + outsideRepairAsk(observation) + ask +
+            `${holder ? `Holder: ${holder}\n` : ''}` +
+            `${requestReviewer ? `Requested reviewer: ${requestReviewer}\n` : ''}` +
+            `Episode: ${episode}\n\n` + outsideRepairAsk(observation) + ask +
+            (requestReviewer
+                ? `Request ${requestReviewer}'s review on this pull request (for example via manage_pr_reviewers), then you are done. `
+                : '') +
             (issue
                 ? 'Re-check the live issue and its remaining blockers before acting. '
                 : closeout
@@ -570,7 +591,7 @@ export function composeOpenWorkWake(observation) {
         priority      : 'normal',
         wakeSuppressed: false,
         task          : {
-            id          : `open-work:${JSON.stringify([repo, number, head, to, kind, episode, ...(holder ? [holder] : [])])}`,
+            id          : `open-work:${JSON.stringify([repo, number, head, to, kind, episode, ...(holder ? [holder] : []), ...(requestReviewer ? [requestReviewer] : [])])}`,
             state       : 'Submitted',
             producerRole: 'fleet-open-work', kind, head, episode
         }

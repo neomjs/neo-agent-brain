@@ -72,6 +72,40 @@ const isSeat = id => typeof id === 'string' && id.startsWith('@') && id.length >
  */
 export const DEFAULT_RESERVED_ROUTINE_SEATS = Object.freeze(['@neo-fable-clio', '@neo-fable-mnemosyne']);
 
+/**
+ * @summary Default GitHub-routed reviewer seats participating in routine community review via
+ * GitHub review requests rather than direct plane wake delivery.
+ * @type {Readonly<Object<String, Readonly<{family: String, login: String, weight: Number}>>>}
+ */
+export const DEFAULT_GITHUB_ROUTED_REVIEW_SEATS = Object.freeze({
+    '@neo-dot-dorothy': Object.freeze({family: 'gpt', login: 'neo-dot-dorothy', weight: 2})
+});
+
+/**
+ * @summary Extracts concrete model families for configured GitHub-routed reviewer seats, keyed by
+ * both canonical `@seat` and `login:<login>` so cross-family checks recognize GitHub-routed reviews
+ * even when those seats do not appear in plane presence.
+ * @param {Object<String, {family?: String, login?: String}>|null} [githubRoutedSeats=DEFAULT_GITHUB_ROUTED_REVIEW_SEATS]
+ * @returns {Object<String, String>}
+ */
+export function githubSeatFamiliesOf(githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS) {
+    const families = {};
+    if (!githubRoutedSeats || typeof githubRoutedSeats !== 'object' || Array.isArray(githubRoutedSeats)) {
+        return families
+    }
+
+    for (const [seat, config] of Object.entries(githubRoutedSeats)) {
+        if (!isSeat(seat) || !config || typeof config !== 'object' || Array.isArray(config)) continue;
+        const family = typeof config.family === 'string' ? config.family.trim() : '';
+        if (!family || family.toLowerCase() === 'unknown') continue;
+        families[seat] = family;
+        const login = typeof config.login === 'string' ? config.login.trim() : '';
+        if (login) families[`login:${login}`] = family
+    }
+
+    return families
+}
+
 const RESERVED_FABLE_SEAT_PATTERN = /^@neo-fable(?:-|$)/i;
 
 /**
@@ -100,9 +134,11 @@ export function isReservedRoutineSeat(seat, reservedSeats = null) {
 
 /**
  * @summary Whether a pending review request is an unstarted self-request by a reserved Fable seat.
- * Fails closed (`false`) whenever the seat is not reserved, already has any non-bot review or
- * opinion on any head, `reviewRecords` is absent/unavailable, or another maintainer initiated the
- * latest request for that seat.
+ * {@link holderOf} applies this suppression to eligible outside contributor pull requests only,
+ * preserving team PRs (such as `@neo-fable-mnemosyne` self-requesting on a green peer PR). Fails
+ * closed (`false`) whenever the seat is not reserved, already has any non-bot review or opinion on
+ * any head, `reviewRecords` is absent/unavailable, or another maintainer initiated the latest
+ * request for that seat.
  * @param {String} seat
  * @param {Object} [context]
  * @param {Object[]} [context.reviews=[]]
@@ -188,14 +224,14 @@ const releasesLine = holder => holder.role === 'unknown' || holder.kind === 'add
  * @param {Number} [options.now=Date.now()] Epoch milliseconds the rows' freshness is read at.
  * @returns {Map<String,String>} Each waiting row's `owner/name#number` to that of the row it waits for.
  */
-export function mergeLineOf(rows, {seatFamilies = null, absentSeats = null, now = Date.now(), reservedSeats = null} = {}) {
+export function mergeLineOf(rows, {seatFamilies = null, absentSeats = null, now = Date.now(), reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
     const
         absent = new Set(absentSeats ?? []),
         lines  = new Map(),
         waits  = new Map(),
         holds  = row => decidableRow(row, now) && !(row.owner?.kind === 'seat' && absent.has(row.owner.seat)) &&
             // a blocked close target holds the merge whatever the head's next action is
-            !row.blockedTargets?.length && !releasesLine(holderOf(incompleteRow(row) ? {...row, partial: true} : row, {seatFamilies, reservedSeats}));
+            !row.blockedTargets?.length && !releasesLine(holderOf(incompleteRow(row) ? {...row, partial: true} : row, {seatFamilies, reservedSeats, githubRoutedSeats}));
 
     for (const row of rows) {
         const at = Math.min(...(Array.isArray(row?.opinions) ? row.opinions : [])
@@ -299,57 +335,61 @@ export function activeCiRepairClassification(row) {
  *     plane's identity reads; `null` when not read.
  * @param {Map<String,String>|null} [options.line=null] The snapshot's {@link mergeLineOf}; `null` decides per row.
  * @param {Iterable<String>|null} [options.reservedSeats=null] Reserved routine seats whose unstarted self-requests
- *     are suppressed from effective requested reviewers; `null` uses the `@neo-fable*` default.
+ *     are suppressed on eligible outside contributor PRs only (preserving team PRs); `null` uses the `@neo-fable*` default.
+ * @param {Object<String, {family?: String, login?: String}>|null} [options.githubRoutedSeats=DEFAULT_GITHUB_ROUTED_REVIEW_SEATS]
+ *     GitHub-routed reviewer seats whose known model families merge beneath `seatFamilies` for cross-family checks.
  * @returns {{role: 'rotation'|'author'|'reviewer'|'operator'|'none'|'unknown',
  *     kind: 'approve-runs'|'triage-outside'|'repair-ci'|'address-changes'|'rebase'|'await-merge-turn'|'review'|'route-review'|'await-prerequisite'|'merge'|null,
  *     ids: String[], targets?: String[], ahead?: String}} `targets` names the still-blocked issues an `await-prerequisite`
  *     PR closes; `ahead`, the PR an `await-merge-turn` PR waits for.
  */
 export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = null, draft, owner, authorAssociation = null, bot = false, authorType = null, runApproval = null, partial = false, requested = [], reviews = [], opinions, reviewRecords = null, disclosedFamilies = [], outsideRepair = null, blockedTargets = [], targetsComplete = false,
-    repo, number, head, ciRepairEvidence = null, ciRepairClassification = null, ciRepairRead = null}, {seatFamilies = null, line = null, reservedSeats = null} = {}) {
+    repo, number, head, ciRepairEvidence = null, ciRepairClassification = null, ciRepairRead = null}, {seatFamilies = null, line = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
     const baseIncomplete = partial || !Array.isArray(requested) || !Array.isArray(reviews) || !Array.isArray(opinions);
     requested = Array.isArray(requested) ? requested : [];
     reviews = Array.isArray(reviews) ? reviews : [];
     opinions = Array.isArray(opinions) ? opinions : [];
     const
-        effectiveRequested     = requested.filter(seat => !isSelfRequestedRoutineFable(seat, {reviews, opinions, reviewRecords}, reservedSeats)),
-        classification         = activeCiRepairClassification({repo, number, head, ciRepairEvidence, ciRepairClassification}),
-        admittedTouch          = ciRepairTouchOf({repo, number, head, ciRepairRead}),
-        onHead                 = state => (opinions ?? []).some(opinion => opinion.onHead && opinion.state === state),
-        onHeadChangesRequested = (opinions ?? []).some(opinion => opinion.onHead && opinion.state === 'CHANGES_REQUESTED' && !opinion.bot),
-        finished               = ci === 'red' || ci === 'green',
-        member                 = owner?.kind === 'seat' && owner.seat || owner?.kind === 'unowned',
-        clean                  = ci === 'green' || ci === null && mergeState === 'CLEAN',
-        settled                = ci === 'green' || member && ci === null && mergeState === 'CLEAN',
+        eligible              = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation}),
+        effectiveRequested    = eligible
+            ? requested.filter(seat => !isSelfRequestedRoutineFable(seat, {reviews, opinions, reviewRecords}, reservedSeats))
+            : requested,
+        effectiveSeatFamilies = {...githubSeatFamiliesOf(githubRoutedSeats), ...(seatFamilies ?? {})},
+        classification        = activeCiRepairClassification({repo, number, head, ciRepairEvidence, ciRepairClassification}),
+        admittedTouch         = ciRepairTouchOf({repo, number, head, ciRepairRead}),
+        onHead                = state => (opinions ?? []).some(opinion => opinion.onHead && opinion.state === state),
+        finished              = ci === 'red' || ci === 'green',
+        member                = owner?.kind === 'seat' && owner.seat || owner?.kind === 'unowned',
+        clean                 = ci === 'green' || ci === null && mergeState === 'CLEAN',
+        settled               = ci === 'green' || member && ci === null && mergeState === 'CLEAN',
         // No CI starts on a conflicting head: its author owes the rebase, and nothing else is settled yet
-        stuck                  = member && ci === null && mergeState === 'DIRTY',
-        reviewedHere           = new Set(reviews.filter(review => review.onHead).map(review => review.reviewer)),
+        stuck                 = member && ci === null && mergeState === 'DIRTY',
+        reviewedHere          = new Set(reviews.filter(review => review.onHead).map(review => review.reviewer)),
         // The seats that judged or reviewed an earlier head and have not reviewed this one, in their list order
-        earlier                = list => [...new Set(list.filter(item => !item.onHead && !item.bot && isSeat(item.reviewer) &&
+        earlier               = list => [...new Set(list.filter(item => !item.onHead && !item.bot && isSeat(item.reviewer) &&
             !reviewedHere.has(item.reviewer)).map(item => item.reviewer))],
-        judges                 = earlier(opinions ?? []),
+        judges                = earlier(opinions ?? []),
         // A judgment standing on an earlier head outranks a comment even after its seat reviewed this one
-        stands                 = (opinions ?? []).some(opinion => !opinion.onHead && !opinion.bot && isSeat(opinion.reviewer)),
-        engaged                = stands ? judges : earlier(reviews),
-        untouched              = !(ci === 'red' && (classification || admittedTouch)) && !effectiveRequested.length &&
+        stands                = (opinions ?? []).some(opinion => !opinion.onHead && !opinion.bot && isSeat(opinion.reviewer)),
+        engaged               = stands ? judges : earlier(reviews),
+        untouched             = !(ci === 'red' && (classification || admittedTouch)) && !effectiveRequested.length &&
             !reviews.some(review => review.onHead && !review.bot) && !engaged.length,
-        eligible               = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation}),
-        outsideEligibility     = resolveOutsideApprovalEligibility({
+        outsideEligibility    = resolveOutsideApprovalEligibility({
             disclosedFamilies,
             eligible,
             head,
             opinions,
             outsideRepair,
-            seatFamilies
+            seatFamilies: effectiveSeatFamilies
         }),
-        incomplete             = baseIncomplete || (eligible && outsideEligibility.repairEvidenceMissing),
-        named                  = outsideEligibility.named,
+        incomplete            = baseIncomplete || (eligible && outsideEligibility.repairEvidenceMissing),
+        named                 = outsideEligibility.named,
         // On a named or maintainer-repaired outside PR, an approval counts only from a non-repairing seat of a known other family
-        counts                 = outsideEligibility.counts,
-        approvesHead           = opinion => opinion.onHead && opinion.state === 'APPROVED' && counts(opinion),
-        approved               = outsideEligibility.approved,
+        counts                = outsideEligibility.counts,
+        approvesHead          = opinion => opinion.onHead && opinion.state === 'APPROVED' && counts(opinion),
+        approved              = outsideEligibility.approved,
         // A close target with an open blocker holds the merge for the author; an unread target cannot certify it
-        merge                  = blockedTargets.length ? {role: 'author', kind: 'await-prerequisite', ids: owner?.seat ? [owner.seat] : [], targets: [...blockedTargets]}
+        merge                 = blockedTargets.length ? {role: 'author', kind: 'await-prerequisite', ids: owner?.seat ? [owner.seat] : [], targets: [...blockedTargets]}
             : targetsComplete ? {role: 'operator', kind: 'merge', ids: []} : {role: 'unknown', kind: null, ids: []};
 
     // "untouched" and run-approval completeness require a complete read before handing an outside PR to the rotation
@@ -364,7 +404,7 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
     }
 
     // A confirmed conflict can itself turn CI red. Integrate the approved head first, then assess the new head's checks.
-    if (!incomplete && approved && mergeable === 'CONFLICTING' && !onHeadChangesRequested) {
+    if (!incomplete && approved && mergeable === 'CONFLICTING' && !onHead('CHANGES_REQUESTED')) {
         // Superseding a red CI action requires a countable approval from an independent, resolved maintainer seat.
         const independentApproval = opinion => approvesHead(opinion) && !opinion.bot && isSeat(opinion.reviewer) && opinion.reviewer !== owner?.seat;
         const integratesRed       = ci === 'red' && !draft && (eligible || owner?.kind === 'unowned' || owner?.kind === 'seat' && isSeat(owner.seat)) &&
@@ -382,7 +422,7 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         return {role: 'rotation', kind: 'repair-ci', ids: []}
     }
 
-    if (ci === 'red' || onHeadChangesRequested) {
+    if (ci === 'red' || onHead('CHANGES_REQUESTED')) {
         return {role: 'author', kind: ci === 'red' ? 'repair-ci' : 'address-changes', ids: owner?.seat ? [owner.seat] : []}
     }
 
@@ -463,8 +503,8 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
  * @param {String[]|Set<String>|null} [options.unclassifiedSeats=null] Bound seats carrying `'unknown'`.
  * @returns {{visible: Boolean, familyVerification: 'verified'|'unverifiable'|null}}
  */
-export function operatorMergeVisibility(row, {holder = null, seatFamilies = null, unclassifiedSeats = null, reservedSeats = null} = {}) {
-    const decided = holder ?? holderOf(row, {seatFamilies, reservedSeats});
+export function operatorMergeVisibility(row, {holder = null, seatFamilies = null, unclassifiedSeats = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
+    const decided = holder ?? holderOf(row, {seatFamilies, reservedSeats, githubRoutedSeats});
 
     if (decided.role === 'operator') {
         return {visible: true, familyVerification: 'verified'}
@@ -482,7 +522,7 @@ export function operatorMergeVisibility(row, {holder = null, seatFamilies = null
     }
 
     const clean = ci === 'green' || ci === null && mergeState === 'CLEAN';
-    if (!clean || opinions.some(opinion => opinion?.onHead && opinion.state === 'CHANGES_REQUESTED' && !opinion.bot)) {
+    if (!clean || opinions.some(opinion => opinion?.onHead && opinion.state === 'CHANGES_REQUESTED')) {
         return {visible: false, familyVerification: null}
     }
 
@@ -491,13 +531,14 @@ export function operatorMergeVisibility(row, {holder = null, seatFamilies = null
         return {visible: false, familyVerification: null}
     }
 
+    const effectiveSeatFamilies = {...githubSeatFamiliesOf(githubRoutedSeats), ...(seatFamilies ?? {})};
     const outsideEligibility = resolveOutsideApprovalEligibility({
         disclosedFamilies,
         eligible: true,
         head,
         opinions,
         outsideRepair,
-        seatFamilies,
+        seatFamilies: effectiveSeatFamilies,
         unclassifiedSeats
     });
 
