@@ -44,7 +44,12 @@ class HealthService extends BaseHealthService {
         runtimeFreshnessConfig: {
             serverKey  : 'neural-link',
             serviceName: 'Neural Link MCP server'
-        }
+        },
+        /**
+         * @member {String} serviceLabel='Neural Link'
+         * @protected
+         */
+        serviceLabel: 'Neural Link'
     }
 
     /**
@@ -102,6 +107,31 @@ class HealthService extends BaseHealthService {
             uptime          : process.uptime(),
             runtimeFreshness: await this.resolveRuntimeFreshness()
         };
+    }
+
+    /**
+     * @summary Extracts Neural Link Bridge failure details for {@link ensureHealthy} errors.
+     * @param {Object} health Health status payload.
+     * @returns {String[]}
+     * @protected
+     */
+    getHealthErrorDetails(health) {
+        if (Array.isArray(health?.details) && health.details.length) return health.details;
+
+        const details = [];
+
+        if (health?.bridge?.state) details.push(`Bridge state: ${health.bridge.state}`);
+        if (health?.bridge?.spawnFailure) {
+            const sf = health.bridge.spawnFailure;
+            details.push(`Spawn failure: ${typeof sf === 'string' ? sf : (sf.message || sf.code || JSON.stringify(sf))}`);
+        }
+        if (health?.bridge?.cwdFinding) {
+            const cf = health.bridge.cwdFinding;
+            details.push(`Working directory finding: ${typeof cf === 'string' ? cf : (cf.message || cf.reason || JSON.stringify(cf))}`);
+        }
+        if (!details.length && health?.message) details.push(health.message);
+
+        return details.length ? details : ['Neural Link Bridge is not connected'];
     }
 
     /**

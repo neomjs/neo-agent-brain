@@ -606,24 +606,22 @@ export function applyEmbeddingProbeOverlay(payload, probe, {
     if (probe.status === 'failed' || probe.status === 'terminal') {
         details.push(formatEmbeddingProbeFailureDetail(prefix, {...probe, error: probe.error || unknownError}, {includeDeadline}));
     } else if (probe.status === 'stale') {
-        const ageSec = Math.round(probe.ageMs / 1000),
-              detail = probe.stuck === 'budget-exceeded'
-                  ? `${includeDeadline ? 'has an attempt' : 'attempt'} STUCK in flight ${Math.round(probe.inFlightMs / 1000)}s, past the ${probe.issuedTimeoutMs}ms budget it was ISSUED under — the deadline did not fire`
+        const ageSec   = Math.round(probe.ageMs / 1000),
+              deadline = includeDeadline ? `, deadline ${probe.timeoutMs}ms` : '',
+              detail   = probe.stuck === 'budget-exceeded'
+                  ? `attempt STUCK in flight ${Math.round(probe.inFlightMs / 1000)}s, past the ${probe.issuedTimeoutMs}ms budget it was ISSUED under — the deadline did not fire`
                   : probe.stuck === 'unobservable'
-                      ? `${includeDeadline ? 'has an active flight whose' : 'a flight is active but its'} issued basis is unobservable — treating as stuck`
-                      : includeDeadline
-                          ? `is stale: last healthy vector is ${ageSec}s old (cadence ${probe.cadenceMs}ms, deadline ${probe.timeoutMs}ms, no attempt in flight)`
-                          : `loop not running (last healthy result ${ageSec}s old, cadence ${probe.cadenceMs}ms, no attempt in flight)`;
+                      ? 'a flight is active but its issued basis is unobservable — treating as stuck'
+                      : `loop not running — result is stale (last healthy result ${ageSec}s old, cadence ${probe.cadenceMs}ms${deadline}, no attempt in flight)`;
 
         details.push(`${prefix} ${detail}`);
     } else {
-        const reason = probe.status === 'unavailable'
-            ? formatUnavailableReason()
-            : probe.status === 'disabled'
-                ? (includeDeadline
-                    ? `producer intentionally disabled — no embedding observation exists (deadline ${probe.timeoutMs}ms)`
-                    : 'producer intentionally disabled (cadence <= 0) — scheduling is off until a positive cadence re-arms it')
-                : `${includeDeadline && probe.inFlight ? 'first ' : ''}${probe.inFlight ? 'run in flight' : 'no result yet'}${includeDeadline ? ` (deadline ${probe.timeoutMs}ms)` : ''}`;
+        const deadline = includeDeadline ? ` (deadline ${probe.timeoutMs}ms)` : '',
+              reason   = probe.status === 'unavailable'
+                  ? formatUnavailableReason()
+                  : probe.status === 'disabled'
+                      ? `producer intentionally disabled (cadence <= 0) — scheduling is off until a positive cadence re-arms it${deadline}`
+                      : `${probe.inFlight ? 'run in flight' : 'no result yet'}${deadline}`;
 
         details.push(`${prefix} ${probe.status}: ${reason}`);
     }

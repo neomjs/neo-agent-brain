@@ -23,8 +23,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  *   ordering (cache fields updated inside `.then()` before `.finally()` clears the
  *   in-flight promise). Services that stay live/uncached (Neural Link) leave
  *   `cacheHealthyResponses: false`.
- * - Parameterized `ensureHealthy()` gate (rejecting `unhealthy` + `degraded` by default,
- *   or `unhealthy` only for GitHub Workflow's degraded identity-drift contract).
+ * - Parameterized `ensureHealthy()` allowlist gate (accepting `['healthy']` by default so
+ *   unhealthy, degraded, missing, or unknown statuses fail closed, or `['healthy', 'degraded']`
+ *   for GitHub Workflow's degraded identity-drift contract).
  *
  * Optional subclass hooks: `getRuntimeFreshnessOptions()`, `refreshCachedHealth(cached, now, options)`,
  * `finalizeHealthResponse(payload, options)`, `onHealthCheckError(error)`, and
@@ -72,11 +73,12 @@ class BaseHealthService extends Base {
          */
         ensureHealthyOptions: null,
         /**
-         * Health statuses rejected by `ensureHealthy()`.
-         * @member {String[]} ensureHealthyRejectStatuses=['unhealthy', 'degraded']
+         * Health statuses accepted by `ensureHealthy()` (closed allowlist: any unlisted or missing
+         * status is rejected).
+         * @member {String[]} ensureHealthyAcceptStatuses=['healthy']
          * @protected
          */
-        ensureHealthyRejectStatuses: ['unhealthy', 'degraded'],
+        ensureHealthyAcceptStatuses: ['healthy'],
         /**
          * Declarative options for the default `getRuntimeFreshnessOptions()` builder
          * (`{serverKey, serviceName, includeConfigDigest?, assertionFacts?, restartScope?, ...}`).
@@ -275,7 +277,7 @@ class BaseHealthService extends Base {
     logStatusTransition(previousStatus, nextStatus) {
         if (!this.logger || previousStatus === nextStatus) return;
 
-        const tracksDegraded = this.ensureHealthyRejectStatuses.includes('degraded');
+        const tracksDegraded = !this.ensureHealthyAcceptStatuses.includes('degraded');
 
         if (previousStatus === 'unhealthy' && nextStatus === 'healthy') {
             this.logger.info(`🎉 [HealthService] System recovered! ${this.serviceLabel} is now fully operational.`);
@@ -350,15 +352,16 @@ class BaseHealthService extends Base {
 
     /**
      * @summary Gatekeeper ensuring the service is healthy before allowing an operation to proceed.
-     * @throws {Error} When `health.status` is listed in `ensureHealthyRejectStatuses`.
+     * Fails closed whenever `health?.status` is not listed in `ensureHealthyAcceptStatuses`.
+     * @throws {Error} When `health?.status` is not accepted by `ensureHealthyAcceptStatuses`.
      * @returns {Promise<void>}
      */
     async ensureHealthy() {
         const health = await this.healthcheck(this.ensureHealthyOptions ?? undefined);
 
-        if (this.ensureHealthyRejectStatuses.includes(health.status)) {
-            const details   = this.getHealthErrorDetails ? this.getHealthErrorDetails(health) : (health.details || []),
-                  statusMsg = health.status === 'unhealthy' ? 'not available' : 'not fully operational';
+        if (!this.ensureHealthyAcceptStatuses.includes(health?.status)) {
+            const details   = this.getHealthErrorDetails ? this.getHealthErrorDetails(health) : (health?.details || []),
+                  statusMsg = health?.status === 'degraded' ? 'not fully operational' : 'not available';
 
             throw new Error(`${this.serviceLabel} is ${statusMsg}:\n  - ${details.join('\n  - ')}`);
         }

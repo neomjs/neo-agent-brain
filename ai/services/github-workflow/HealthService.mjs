@@ -122,11 +122,11 @@ class HealthService extends BaseHealthService {
          */
         cacheHealthyResponses: true,
         /**
-         * GitHub Workflow rejects `unhealthy` only so degraded identity-drift diagnostics stay readable.
-         * @member {String[]} ensureHealthyRejectStatuses=['unhealthy']
+         * GitHub Workflow accepts both `healthy` and `degraded` so degraded identity-drift diagnostics stay readable.
+         * @member {String[]} ensureHealthyAcceptStatuses=['healthy', 'degraded']
          * @protected
          */
-        ensureHealthyRejectStatuses: ['unhealthy'],
+        ensureHealthyAcceptStatuses: ['healthy', 'degraded'],
         /**
          * @member {Object} runtimeFreshnessConfig
          * @protected
