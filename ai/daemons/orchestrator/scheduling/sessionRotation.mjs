@@ -48,8 +48,8 @@ import {
  *   from there. An unread high-priority direct message wakes the seat earlier (`wokenBy` on the record), unless
  *   the handover says `wakeEarly: false`.
  * - **The hold reaches the receiver:** the envelope carries `holdUntil`, the receipt's due time plus the
- *   window, so a receiver waiting for its opening (a locked screen, a person at the keyboard) never types
- *   after the plane stopped holding the seat's wakes.
+ *   window, so a receiver waiting for its opening (a closed app, a locked screen, a person at the keyboard)
+ *   never types after the plane stopped holding the seat's wakes.
  * - **A failed rotation closes early:** the orchestrator reads the receiver's record of a delivered request
  *   through the read-only bind of the receiver's records (`readRotationRecord`). A record that ended on the
  *   host (`failed`, `skipped`, `unknown`) closes the receipt as `incomplete` (`receiver-<state>`) on this

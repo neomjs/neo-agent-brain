@@ -299,6 +299,7 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
             stateDir,
             now                  : () => nowMs,
             readHumanIdleMs      : () => HUMAN_INPUT_QUIET_MS + 1_000,
+            readProcessStartTime : () => null,
             readScreenLocked     : () => false,
             resolveGuiInstancePid: async () => 4242,
             rotationGuard        : () => holder,
