@@ -10,7 +10,6 @@
     "ai/services/fleet/FleetLifecycleService.mjs": 2177,
     "ai/services/fleet/FleetManager.mjs": 1095,
     "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 2430,
-    "ai/services/github-workflow/PullRequestHistoryService.mjs": 1157,
     "ai/services/github-workflow/PullRequestService.mjs": 2487,
     "ai/services/graph/GoldenPathSynthesizer.mjs": 1063,
     "ai/services/graph/providerReadinessHelper.mjs": 2485,
