@@ -198,4 +198,42 @@ test.describe.serial('Neo.ai.services.neural-link.HealthService runtimeFreshness
             }
         }
     });
+
+    test('ensureHealthy names Neural Link, formats Bridge diagnostics, and fails closed on unknown statuses', async () => {
+        const ConnectionService  = (await import('../../../../../../ai/services/neural-link/ConnectionService.mjs')).default;
+        const originalGetStatus  = ConnectionService.getStatus;
+        const originalHealthcheck = HealthService.healthcheck;
+
+        HealthService.runtimeFreshnessReader = async () => ({
+            boot   : {configDigest: 'sha256:ok', openApiDigest: 'sha256:ok'},
+            current: {configDigest: 'sha256:ok', openApiDigest: 'sha256:ok'}
+        });
+
+        try {
+            ConnectionService.getStatus = () => ({
+                agentId         : 'agent-test',
+                agents          : [],
+                bridgeConnected : false,
+                bridgeConnecting: false,
+                cwdFinding      : {message: 'wrong runtime root'},
+                lastSpawnFailure: 'BRIDGE_EXIT_1',
+                port            : 8081,
+                sessions        : [],
+                windows         : []
+            });
+
+            await expect(HealthService.ensureHealthy()).rejects.toThrow(
+                /Neural Link is not available:[\s\S]*Bridge state: spawn_failed[\s\S]*Spawn failure: BRIDGE_EXIT_1[\s\S]*Working directory finding: wrong runtime root/
+            );
+
+            HealthService.healthcheck = async () => ({status: 'unrecognized_status'});
+            await expect(HealthService.ensureHealthy()).rejects.toThrow(/Neural Link is not available:/);
+
+            HealthService.healthcheck = async () => ({});
+            await expect(HealthService.ensureHealthy()).rejects.toThrow(/Neural Link is not available:/);
+        } finally {
+            ConnectionService.getStatus = originalGetStatus;
+            HealthService.healthcheck   = originalHealthcheck
+        }
+    });
 });
