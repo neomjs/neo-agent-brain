@@ -145,6 +145,56 @@ export function resolveCloudOnlyEnabled(key) {
 }
 
 /**
+ * Target-set restore storage methods forwarded lazily by `restore-empty-target`.
+ * @type {ReadonlyArray<String>}
+ */
+const RESTORE_STORAGE_METHODS = Object.freeze([
+    'inspectFreshTargetSet', 'stageTargetSet', 'validateStagedTargetSet', 'promoteComponent',
+    'revalidateProductionTargetSet', 'reconcileAttempt', 'cleanupUnpromotedStaging', 'cleanupCommittedArtifacts'
+]);
+
+/**
+ * Container-plane reactive service slots instantiated in dependency order during `initPlaneServices()`.
+ * `containerHealthControllerService` MUST follow `recoveryActuatorService` so construction wiring receives it.
+ * @type {ReadonlyArray<String>}
+ */
+const PLANE_SERVICE_SLOTS = Object.freeze([
+    'deploymentRuntimeAccessService', 'containerHealthDiagnosisService', 'deploymentStateBridgeService',
+    'recoveryActuatorService', 'containerHealthControllerService', 'diskPressureDefectService',
+    'dataRecoveryActuatorService', 'dataIntegrityDiagnosisService'
+]);
+
+/**
+ * @summary Ensures the container-plane graph database is ready before a graph-backed maintenance pass.
+ * @param {String} surface Caller label passed to `GraphService.requireDb`.
+ * @returns {Promise<void>}
+ */
+async function requireGraphReady(surface) {
+    await GraphService.ready();
+    GraphService.requireDb(surface);
+}
+
+/**
+ * @summary Races a boot-path promise against a timer deadline, clearing the timer on settlement.
+ * Resolves `true` when `promise` settles before `deadlineMs`, or `false` on deadline; propagates rejections.
+ * @param {Promise<*>|undefined} promise Boot-path promise to bound.
+ * @param {Number} deadlineMs Maximum wait in milliseconds.
+ * @returns {Promise<Boolean>}
+ */
+async function raceWithDeadline(promise, deadlineMs) {
+    let timer;
+
+    try {
+        return await Promise.race([
+            Promise.resolve(promise).then(() => true),
+            new Promise(resolve => { timer = setTimeout(() => resolve(false), deadlineMs); })
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
  * @summary Container-plane Neo daemon class for Agent OS maintenance scheduling.
  *
  * Extends {@link Neo.ai.daemons.OrchestratorBase} with container-plane capabilities
@@ -214,18 +264,47 @@ export class Orchestrator extends OrchestratorBase {
     containerHealthControllerWriteLog = (level, msg) => this.writeLog(level, msg)
 
     /**
+     * @summary Broadcasts a high-priority swarm/operator stall alarm over A2A and nudges the harness owner.
+     *
+     * Each transport leg is independently guarded so a failure in one never suppresses the other.
+     * `wakeSuppressed: false` is REQUIRED on the `AGENT:*` broadcast: fan-out is quiet by default, so
+     * omitting it would leave a pipeline-wide stall alarm mute until natural seat intake.
+     *
+     * @param {Object} options
+     * @param {String} options.label Watchdog label used in failure logs.
+     * @param {String} options.subject Alarm subject line.
+     * @param {String} options.body Durable alarm body.
+     * @returns {Promise<void>}
+     */
+    async dispatchStallAlarm({label, subject, body}) {
+        const sender = process.env.NEO_AGENT_IDENTITY
+            ? normalizeAgentIdentityNodeId(process.env.NEO_AGENT_IDENTITY)
+            : '@system';
+
+        try {
+            await RequestContextService.run({agentIdentityNodeId: sender}, () =>
+                MailboxService.addMessage({to: 'AGENT:*', subject, body, priority: 'high', wakeSuppressed: false})
+            );
+        } catch (e) {
+            this.writeLog('ERROR', `[Orchestrator] ${label} stall-alarm A2A broadcast failed: ${e.message}`);
+        }
+
+        const targetIdentity = this.swarmHeartbeatIdentity;
+        if (targetIdentity) {
+            try {
+                await WakeSubscriptionService.emitHeartbeatPulse({targetIdentity: normalizeAgentIdentityNodeId(targetIdentity)});
+            } catch (e) {
+                this.writeLog('ERROR', `[Orchestrator] ${label} stall-alarm wake pulse failed: ${e.message}`);
+            }
+        }
+    }
+
+    /**
      * @summary One-shot active alarm dispatcher for the embed-drain liveness watchdog.
      *
      * The watchdog's PASSIVE leg is its `recordTaskOutcome` health record (every check); this is the
-     * ACTIVE leg, fired once on stall-onset by the scheduling pipeline. It broadcasts a swarm- and
-     * operator-visible A2A alarm (`MailboxService.addMessage` to the `AGENT:*` sentinel — the
-     * `KbAlertingService.dispatchA2A` precedent) carrying the stall payload, then best-effort nudges a
-     * wake via `WakeSubscriptionService.emitHeartbeatPulse` to the harness owner. A2A is the durable
-     * carrier (heartbeat pulses have no payload column); the pulse is only a wake nudge.
-     *
-     * Bound arrow field so it can be passed as `services.embedDrainLivenessAlarmDispatcher`. The
-     * pipeline wraps the call, but each leg is also independently guarded so one failing leg never
-     * suppresses the other.
+     * ACTIVE leg, fired once on stall-onset by the scheduling pipeline. Bound arrow field so it can be
+     * passed as `services.embedDrainLivenessAlarmDispatcher`.
      *
      * @param {Object} payload
      * @param {Number} payload.ageMs Age of the oldest un-embedded WAL record.
@@ -235,13 +314,10 @@ export class Orchestrator extends OrchestratorBase {
      * @returns {Promise<void>}
      */
     embedDrainLivenessAlarmDispatcher = async ({ageMs, pendingCount, thresholdMs, stalledSince} = {}) => {
-        const sender = process.env.NEO_AGENT_IDENTITY
-            ? normalizeAgentIdentityNodeId(process.env.NEO_AGENT_IDENTITY)
-            : '@system';
         const stalledSinceIso = Number.isFinite(stalledSince) ? new Date(stalledSince).toISOString() : 'unknown';
         const ageHours        = (ageMs / (60 * 60 * 1000)).toFixed(1);
         const subject         = `[embed-drain-stall] oldest un-embedded WAL record is ${ageHours}h old`;
-        const body =
+        const body            =
             `The embed-drain liveness watchdog detected a STALLED embed pipeline.\n\n` +
             `- oldest un-embedded WAL record age: ${ageMs}ms (~${ageHours}h)\n` +
             `- pending (un-embedded) record count: ${pendingCount}\n` +
@@ -250,28 +326,7 @@ export class Orchestrator extends OrchestratorBase {
             `The embed drain has stopped reconciling the WAL (process-alive != draining). Semantic recall ` +
             `degrades while the backlog grows. Investigate the embed daemon / drain lock on the drainer clone.`;
 
-        try {
-            await RequestContextService.run({agentIdentityNodeId: sender}, async () => {
-                // `wakeSuppressed: false` is REQUIRED here, not decorative: `AGENT:*` fan-out is
-                // quiet by default, so a stall alarm that omitted it would persist silently and
-                // reach seats only at their next natural intake — and the `catch` below would turn
-                // the coherence rejection into one log line, leaving the watchdog mute. A stalled
-                // embed pipeline degrades semantic recall for every seat at once, which is the
-                // narrow class the fleet-wide election exists for.
-                await MailboxService.addMessage({to: 'AGENT:*', subject, body, priority: 'high', wakeSuppressed: false});
-            });
-        } catch (e) {
-            this.writeLog('ERROR', `[Orchestrator] embed-drain stall-alarm A2A broadcast failed: ${e.message}`);
-        }
-
-        const targetIdentity = this.swarmHeartbeatIdentity;
-        if (targetIdentity) {
-            try {
-                await WakeSubscriptionService.emitHeartbeatPulse({targetIdentity: normalizeAgentIdentityNodeId(targetIdentity)});
-            } catch (e) {
-                this.writeLog('ERROR', `[Orchestrator] embed-drain stall-alarm wake pulse failed: ${e.message}`);
-            }
-        }
+        await this.dispatchStallAlarm({label: 'embed-drain', subject, body});
     }
 
     /**
@@ -299,10 +354,8 @@ export class Orchestrator extends OrchestratorBase {
     /**
      * @summary One-shot active alarm dispatcher for the REM consolidation-liveness watchdog.
      *
-     * The watchdog's passive leg is the health record plus WARN log. This active leg mirrors
-     * {@link #embedDrainLivenessAlarmDispatcher}: a durable swarm/operator A2A alarm carries the
-     * consolidation-stall payload, then a best-effort wake pulse nudges the harness owner. Each leg is
-     * independently guarded so alarm transport failures never suppress the passive liveness record.
+     * Mirrors {@link #embedDrainLivenessAlarmDispatcher}: dispatches a durable swarm/operator A2A alarm
+     * carrying the consolidation-stall payload, then best-effort nudges the harness owner.
      *
      * @param {Object} payload
      * @param {Boolean} payload.hasCycle Whether a successful REM cycle has ever been observed.
@@ -313,23 +366,13 @@ export class Orchestrator extends OrchestratorBase {
      * @param {Number|null} payload.stalledSince Epoch ms the stall was first observed.
      * @returns {Promise<void>}
      */
-    remConsolidationLivenessAlarmDispatcher = async ({
-        hasCycle,
-        lastCompletedAt,
-        stalenessMs,
-        undigestedCount,
-        thresholdMs,
-        stalledSince
-    } = {}) => {
-        const sender = process.env.NEO_AGENT_IDENTITY
-            ? normalizeAgentIdentityNodeId(process.env.NEO_AGENT_IDENTITY)
-            : '@system';
+    remConsolidationLivenessAlarmDispatcher = async ({hasCycle, lastCompletedAt, stalenessMs, undigestedCount, thresholdMs, stalledSince} = {}) => {
         const stalledSinceIso = Number.isFinite(stalledSince) ? new Date(stalledSince).toISOString() : 'unknown';
         const staleHours      = (Number(stalenessMs || 0) / (60 * 60 * 1000)).toFixed(1);
         const subject         = hasCycle
             ? `[rem-consolidation-stall] last REM cycle is ${staleHours}h stale`
             : `[rem-consolidation-stall] no REM cycle recorded with ${undigestedCount} undigested sessions`;
-        const body =
+        const body            =
             `The REM consolidation-liveness watchdog detected a STALLED graph-digestion pipeline.\n\n` +
             `- last successful REM cycle: ${lastCompletedAt || 'none recorded'}\n` +
             `- age since last successful cycle: ${stalenessMs}ms (~${staleHours}h)\n` +
@@ -339,24 +382,7 @@ export class Orchestrator extends OrchestratorBase {
             `Golden Path can keep producing a fresh forecast while the graph stops absorbing sessions. ` +
             `Investigate the dream / REM consolidation lane on the host that owns local graph digestion.`;
 
-        try {
-            await RequestContextService.run({agentIdentityNodeId: sender}, async () => {
-                // Explicit wake election — see the embed-drain alarm above for why omission would
-                // make this watchdog mute rather than merely quiet.
-                await MailboxService.addMessage({to: 'AGENT:*', subject, body, priority: 'high', wakeSuppressed: false});
-            });
-        } catch (e) {
-            this.writeLog('ERROR', `[Orchestrator] REM consolidation stall-alarm A2A broadcast failed: ${e.message}`);
-        }
-
-        const targetIdentity = this.swarmHeartbeatIdentity;
-        if (targetIdentity) {
-            try {
-                await WakeSubscriptionService.emitHeartbeatPulse({targetIdentity: normalizeAgentIdentityNodeId(targetIdentity)});
-            } catch (e) {
-                this.writeLog('ERROR', `[Orchestrator] REM consolidation stall-alarm wake pulse failed: ${e.message}`);
-            }
-        }
+        await this.dispatchStallAlarm({label: 'REM consolidation', subject, body});
     }
 
     /**
@@ -371,13 +397,7 @@ export class Orchestrator extends OrchestratorBase {
             agentIdentityNodeId: '@system',
             principalClass     : 'system',
             sessionId          : 'dated-items-overdue'
-        }, () => MailboxService.addMessage({
-            to,
-            subject,
-            body,
-            priority      : 'normal',
-            wakeSuppressed: to === 'AGENT:*'
-        }));
+        }, () => MailboxService.addMessage({to, subject, body, priority: 'normal', wakeSuppressed: to === 'AGENT:*'}));
     }
 
     /**
@@ -387,8 +407,7 @@ export class Orchestrator extends OrchestratorBase {
      * @returns {Promise<{success: Boolean, sweptCount: Number}>}
      */
     async sweepExpiredTasks() {
-        await GraphService.ready();
-        GraphService.requireDb('Orchestrator.sweepExpiredTasks');
+        await requireGraphReady('Orchestrator.sweepExpiredTasks');
         return MailboxService.sweepExpiredTasks()
     }
 
@@ -400,8 +419,7 @@ export class Orchestrator extends OrchestratorBase {
      * @returns {Promise<Object>} The pass's counts.
      */
     async rotateSunsetSessions() {
-        await GraphService.ready();
-        GraphService.requireDb('Orchestrator.rotateSunsetSessions');
+        await requireGraphReady('Orchestrator.rotateSunsetSessions');
         const {windowMs, minIntervalMs, deliveredWithoutSuccessorMs} = AiConfig.orchestrator.sessionRotation;
         return runSessionRotation({
             db              : GraphService.db.storage.db,
@@ -498,6 +516,82 @@ export class Orchestrator extends OrchestratorBase {
     }
 
     /**
+     * @summary Resolves the heal-event ledger directory beneath a runtime data root.
+     * @param {String} [dataDir=this.dataDir] Runtime data directory.
+     * @returns {String}
+     */
+    getHealLedgerDir(dataDir = this.dataDir) {
+        return path.join(dataDir, HEAL_LEDGER_DIR_NAME);
+    }
+
+    /**
+     * @summary Reads and validates heal-ledger retention bounds fresh from the AiConfig provider.
+     * @returns {{maxEvents: Number, triggerBytes: Number}}
+     */
+    getHealLedgerRetention() {
+        return validateHealLedgerRetention(
+            AiConfig.orchestrator.recoveryActuator.healLedger.maxEvents,
+            AiConfig.orchestrator.recoveryActuator.healLedger.pruneTriggerBytes
+        );
+    }
+
+    /**
+     * @summary Appends one event to the heal ledger using freshly validated AiConfig retention bounds.
+     * @param {Object} event Heal ledger event payload.
+     * @param {Number} [now] Event epoch timestamp.
+     * @param {String} [dir=this.getHealLedgerDir()] Optional ledger directory override.
+     * @returns {Promise<Object>}
+     */
+    appendHealLedgerEvent(event, now, dir = this.getHealLedgerDir()) {
+        return appendHealEvent(event, {dir, now, ...this.getHealLedgerRetention()});
+    }
+
+    /**
+     * @summary Runs a task under the shared heavy-maintenance lease using this plane's lease path and staleness bound.
+     * @param {Function} task Lease-protected callback.
+     * @param {Object} options Lease acquisition options (`owner`, `reason`, optional `metadata` / `kbWriteExclusive`).
+     * @returns {Promise<Object>}
+     */
+    withPlaneHeavyMaintenanceLease(task, options) {
+        return withHeavyMaintenanceLease(task, {
+            ...options,
+            leasePath   : this.maintenanceBackpressureService.resolveHeavyMaintenanceLeasePath(),
+            staleAfterMs: AiConfig.orchestrator.heavyMaintenanceLease.staleAfterMs
+        });
+    }
+
+    /**
+     * @summary Executes a recovery task under the heavy-maintenance lease, normalizing unacquired leases to a deferral result.
+     * @param {Function} task Lease-protected callback.
+     * @param {Object} options Lease acquisition options.
+     * @returns {Promise<Object>}
+     */
+    async withDeferredWriterFence(task, options) {
+        const outcome = await this.withPlaneHeavyMaintenanceLease(task, options);
+
+        return ['completed', 'inherited'].includes(outcome.status)
+            ? outcome.result
+            : {
+                status: 'deferred',
+                detail: {
+                    reason: 'writer-fence-not-acquired',
+                    holder: outcome.lease?.owner ?? null
+                }
+            };
+    }
+
+    /**
+     * @summary Shared KB store-observation collaborators for dead-element gathering and defrag re-reads.
+     * @returns {{kbChromaManager: Object, runtimeAccessService: Object}}
+     */
+    getKbObservationDeps() {
+        return {
+            kbChromaManager     : this.kbChromaManager || KB_ChromaManager,
+            runtimeAccessService: this.deploymentRuntimeAccessService
+        };
+    }
+
+    /**
      * @summary Builds the reactive controller that routes container-health diagnoses to the actuator.
      *
      * The heal-ledger dir and its retention are resolved HERE, at the use site, and injected — the
@@ -508,14 +602,12 @@ export class Orchestrator extends OrchestratorBase {
      * @returns {Neo.ai.daemons.services.ContainerHealthControllerService}
      */
     beforeSetContainerHealthControllerService(value) {
-        const {healLedger} = AiConfig.orchestrator.recoveryActuator;
-
         return ClassSystemUtil.beforeSetInstance(value, ContainerHealthControllerService, {
-            recoveryActuator   : this.recoveryActuatorService,
+            recoveryActuator     : this.recoveryActuatorService,
             // Per-effect fence. The batch-level pulse in `consumeContainerHealthDecisions` answers "may
             // this sweep act"; this answers "may THIS service be acted on now", which is a different
             // question once a snapshot carries several unhealthy services and each actuation takes time.
-            isAuthorityHeld    : () => !this.authorityLeaseLost && this.pulseAuthorityLease() === 'held',
+            isAuthorityHeld      : () => this.hasObservationWriteAuthority(),
             // Recovery effects that compete with provider work consume this at their own last-owned
             // boundary. Residual restart refuses newly-admitted provider work; residency repair
             // refuses to join a declared heavy-maintenance lane after every intervening readiness await.
@@ -529,8 +621,8 @@ export class Orchestrator extends OrchestratorBase {
 
                 return true;
             },
-            healLedgerDir      : path.join(this.dataDir, HEAL_LEDGER_DIR_NAME),
-            healLedgerRetention: validateHealLedgerRetention(healLedger.maxEvents, healLedger.pruneTriggerBytes),
+            healLedgerDir      : this.getHealLedgerDir(),
+            healLedgerRetention: this.getHealLedgerRetention(),
             writeLog           : this.containerHealthControllerWriteLog
         });
     }
@@ -578,7 +670,7 @@ export class Orchestrator extends OrchestratorBase {
             providerActivityProbe      : options => this.readProviderActivityProjection(options),
             providerActivityWindowMs   : memoryCoreConfig.toolTelemetry.aggregateWindowMs,
             providerActivityLimit      : memoryCoreConfig.toolTelemetry.aggregateLimit,
-            healLedgerDir              : path.join(this.dataDir, HEAL_LEDGER_DIR_NAME),
+            healLedgerDir              : this.getHealLedgerDir(),
             writeLog                   : this.deploymentStateBridgeWriteLog
         });
     }
@@ -593,21 +685,18 @@ export class Orchestrator extends OrchestratorBase {
      * @returns {Object}
      */
     readProviderActivityProjection({sinceTs, limit, observedAt}) {
-        if (this.providerActivityTelemetryEnabledReader() !== true) {
-            return {status: 'unavailable', unavailableReason: 'provider-activity-disabled'};
-        }
+        const unavailable = unavailableReason => ({status: 'unavailable', unavailableReason});
 
+        if (this.providerActivityTelemetryEnabledReader() !== true) return unavailable('provider-activity-disabled');
         // Container-plane boot opens this exact shared graph database before polling. Do not depend
         // on GraphService readiness: swarm heartbeat is one initializer, but intentionally defaults
         // off on canonical Agent OS deployments.
-        const db = this.db;
-
-        if (!db) return {status: 'unavailable', unavailableReason: 'graph-database-unavailable'};
+        if (!this.db) return unavailable('graph-database-unavailable');
 
         let projection;
 
         try {
-            projection = getProviderActivityMetrics(db, {
+            projection = getProviderActivityMetrics(this.db, {
                 limit,
                 now                  : observedAt,
                 sinceTs,
@@ -627,14 +716,10 @@ export class Orchestrator extends OrchestratorBase {
             // an escaped throw would propagate through `isOllamaResidualRestartStillAdmitted` as an
             // unstructured error instead of an unavailable state that can never mean idle.
             this.deploymentStateBridgeWriteLog?.('ERROR', `provider-activity projection read failed: ${error?.message || error}`);
-
-            return {status: 'unavailable', unavailableReason: 'provider-activity-read-failed'};
+            return unavailable('provider-activity-read-failed');
         }
 
-        const observer = this.providerActivityStatusReader({
-            dbPath: memoryCoreConfig.storagePaths.graph,
-            sinceTs
-        });
+        const observer = this.providerActivityStatusReader({dbPath: memoryCoreConfig.storagePaths.graph, sinceTs});
 
         return {
             ...projection,
@@ -683,20 +768,15 @@ export class Orchestrator extends OrchestratorBase {
             return false;
         }
 
-        if (activeTask) {
-            this.writeLog('INFO', `[Orchestrator] Deferring provider residency repair; heavy maintenance task ${activeTask} is active.`);
-            this.recordProviderResidencyDeferral({
-                reasonText      : `heavy maintenance task ${activeTask} is active`,
-                blockingTaskName: activeTask
-            });
-            return false;
-        }
+        const deferralReason = activeTask
+            ? `heavy maintenance task ${activeTask} is active`
+            : this.isHeavyMaintenanceLeaseActive(now)
+                ? 'the shared heavy-maintenance lease is active or could not be inspected'
+                : null;
 
-        if (this.isHeavyMaintenanceLeaseActive(now)) {
-            this.writeLog('INFO', '[Orchestrator] Deferring provider residency repair; the shared heavy-maintenance lease is active or could not be inspected.');
-            this.recordProviderResidencyDeferral({
-                reasonText: 'the shared heavy-maintenance lease is active or could not be inspected'
-            });
+        if (deferralReason) {
+            this.writeLog('INFO', `[Orchestrator] Deferring provider residency repair; ${deferralReason}.`);
+            this.recordProviderResidencyDeferral({reasonText: deferralReason, blockingTaskName: activeTask || null});
             return false;
         }
 
@@ -772,95 +852,57 @@ export class Orchestrator extends OrchestratorBase {
             expectedDimension: AiConfig.vectorDimension
         });
 
-        const healLedgerDir      = path.join(this.dataDir, HEAL_LEDGER_DIR_NAME);
+        const healLedgerDir      = this.getHealLedgerDir();
         const freezeRecordsDir   = path.join(this.dataDir, 'data-freeze-records');
         const restoreLedgerDir   = path.join(this.dataDir, 'restore-empty-target-ledger');
         const restoreStagingRoot = path.join(this.dataDir, 'restore-empty-target-staging');
 
         // Imported at first use: only a defrag heal needs the maintenance script.
-        const loadDefragScript = () => import('../../scripts/maintenance/defragChromaDB.mjs');
+        const loadDefragScript    = () => import('../../scripts/maintenance/defragChromaDB.mjs');
+        const invalidateKbCache   = () => KB_ChromaManager.invalidateKnowledgeBaseCollectionCache();
+        const runWithDefragScript = async (fn, {ready = false} = {}) => {
+            if (ready) await KB_LifecycleService.ready();
+            return fn(await loadDefragScript(), this.kbDefragHealStatePath);
+        };
 
         let restoreStoragePromise = null;
 
-        const getRestoreStorage = () => {
-            if (!restoreStoragePromise) {
-                restoreStoragePromise = (async () => {
-                    await Promise.all([
-                        StorageRouter.ready(),
-                        ChromaManager.ready(),
-                        GraphService.ready()
-                    ]);
+        const getRestoreStorage = () => (restoreStoragePromise ??= (async () => {
+            await Promise.all([StorageRouter.ready(), ChromaManager.ready(), GraphService.ready()]);
 
-                    const graphDb = GraphService.db?.storage?.db;
-                    if (!graphDb) {
-                        throw new Error('restore-empty-target requires the live Memory Core graph database')
-                    }
-
-                    return createRestoreTargetSetStorage({
-                        chromaClient          : ChromaManager.client,
-                        dummyEmbeddingFunction: AiConfig.dummyEmbeddingFunction,
-                        graphDb,
-                        beforeGraphMutation   : () => {},
-                        expectedDestinations  : {
-                            memories : memoryCoreConfig.collections.memory,
-                            summaries: memoryCoreConfig.collections.session,
-                            graph    : memoryCoreConfig.storagePaths.graph
-                        },
-                        stagingRoot              : restoreStagingRoot,
-                        electionDir              : resolveVectorGenerationElectionDir({planeDataRoot: memoryCoreConfig.plane.dataRoot}),
-                        invalidateCollectionCache: type => ChromaManager.invalidateCollectionCache(type),
-                        syncGraphCache           : () => GraphService.db?.syncCache?.()
-                    })
-                })()
+            const graphDb = GraphService.db?.storage?.db;
+            if (!graphDb) {
+                throw new Error('restore-empty-target requires the live Memory Core graph database');
             }
 
-            return restoreStoragePromise
-        };
+            return createRestoreTargetSetStorage({
+                chromaClient          : ChromaManager.client,
+                dummyEmbeddingFunction: AiConfig.dummyEmbeddingFunction,
+                graphDb,
+                beforeGraphMutation   : () => {},
+                expectedDestinations  : {
+                    memories : memoryCoreConfig.collections.memory,
+                    summaries: memoryCoreConfig.collections.session,
+                    graph    : memoryCoreConfig.storagePaths.graph
+                },
+                stagingRoot              : restoreStagingRoot,
+                electionDir              : resolveVectorGenerationElectionDir({planeDataRoot: memoryCoreConfig.plane.dataRoot}),
+                invalidateCollectionCache: type => ChromaManager.invalidateCollectionCache(type),
+                syncGraphCache           : () => GraphService.db?.syncCache?.()
+            });
+        })());
 
         const restoreEmptyTarget = createRestoreEmptyTargetOperation({
-            withWriterFence: async (identity, task) => {
-                const result = await withHeavyMaintenanceLease(task, {
-                    owner       : 'restore-empty-target',
-                    reason      : 'target-set-recovery',
-                    metadata    : identity,
-                    leasePath   : this.maintenanceBackpressureService.resolveHeavyMaintenanceLeasePath(),
-                    staleAfterMs: AiConfig.orchestrator.heavyMaintenanceLease.staleAfterMs
-                });
-
-                return ['completed', 'inherited'].includes(result.status)
-                    ? result.result
-                    : {
-                        status: 'deferred',
-                        detail: {
-                            reason: 'writer-fence-not-acquired',
-                            holder: result.lease?.owner ?? null
-                        }
-                    }
-            },
-            inspectFreshTargetSet: async context =>
-                (await getRestoreStorage()).inspectFreshTargetSet(context),
-            stageTargetSet: async context =>
-                (await getRestoreStorage()).stageTargetSet(context),
-            validateStagedTargetSet: async context =>
-                (await getRestoreStorage()).validateStagedTargetSet(context),
-            promoteComponent: async context =>
-                (await getRestoreStorage()).promoteComponent(context),
-            revalidateProductionTargetSet: async context =>
-                (await getRestoreStorage()).revalidateProductionTargetSet(context),
-            reconcileAttempt: async context =>
-                (await getRestoreStorage()).reconcileAttempt(context),
-            cleanupUnpromotedStaging: async context =>
-                (await getRestoreStorage()).cleanupUnpromotedStaging(context),
-            cleanupCommittedArtifacts: async context =>
-                (await getRestoreStorage()).cleanupCommittedArtifacts(context),
-            readTransitions: ({attemptFingerprint}) => readRestoreTargetSetTransitions({
-                dir: restoreLedgerDir,
-                attemptFingerprint
+            withWriterFence: (identity, task) => this.withDeferredWriterFence(task, {
+                owner   : 'restore-empty-target',
+                reason  : 'target-set-recovery',
+                metadata: identity
             }),
-            appendTransition: transition => appendRestoreTargetSetTransition(
-                transition,
-                {dir: restoreLedgerDir}
-            )
+            ...Object.fromEntries(
+                RESTORE_STORAGE_METHODS.map(method => [method, async context => (await getRestoreStorage())[method](context)])
+            ),
+            readTransitions : ({attemptFingerprint}) => readRestoreTargetSetTransitions({dir: restoreLedgerDir, attemptFingerprint}),
+            appendTransition: transition => appendRestoreTargetSetTransition(transition, {dir: restoreLedgerDir})
         });
 
         return ClassSystemUtil.beforeSetInstance(value, DataRecoveryActuatorService, {
@@ -884,42 +926,27 @@ export class Orchestrator extends OrchestratorBase {
                     }
                 }),
                 // Quarantine-from-serving: the safe-default terminal for non-losslessly-recoverable corruption.
-                // Fences the collection (queryMemories / querySummaries fail-fast) until a repair or a clean
-                // re-audit lifts it. Lossless — no data mutated, no operator.
-                quarantine: async ({collection, evidence, now} = {}) => {
-                    // A store-level fault (sqlite-integrity) targets the service id, not a served collection, so
-                    // fence every served collection in the store — else no query guard observes the fence. The served
-                    // collection NAMES are owned by the Memory Core config (memoryCoreConfig.collections), the SSOT the
-                    // store consumers read — NOT top-level AiConfig (which has no `collections` key).
-                    const targets = storeFenceTargets(collection, [memoryCoreConfig.collections.memory, memoryCoreConfig.collections.session]);
-
-                    for (const target of targets) {
-                        await quarantineCollection(target, {
-                            dir   : AiConfig.engines.chroma.dataDir,
+                // Reuses the store-level fence factory (memory + session from memoryCoreConfig.collections)
+                // so quarantine and freeze fence the exact same served set.
+                quarantine: async ({collection, evidence, now} = {}) => ({
+                    status: 'quarantined',
+                    detail: {
+                        collection,
+                        fenced: await this.getStoreFenceOperations().fence({
+                            collection,
                             reason: evidence?.reasonCode ?? evidence?.mode ?? collection,
                             now
-                        });
+                        })
                     }
-
-                    return {status: 'quarantined', detail: {collection, fenced: targets}};
-                },
+                }),
                 // Freeze-from-serving: the safe terminal for a systemic / dimension-systemic fault. Fences the
                 // served collections (mirrors quarantine) AND persists a freeze-record so the autonomous re-probe
                 // cycle can auto-unfreeze when the fault clears — in cloud there is no operator (the top weeks-bar risk).
                 freeze: createFreezeHealOperation({
                     freezeRecordsDir,
-                    // Symmetric store-level fence (memory + session) — paired with the re-probe auto-unfence via the
-                    // same `createStoreFenceOperations` factory, so a freeze and its later auto-unfreeze lift exactly
-                    // the same served set (they cannot diverge into the unfreeze-lifts-only-the-record-key asymmetry).
-                    fence: this.getStoreFenceOperations().fence,
-                    // The LEDGER half of that symmetry. The re-probe runner already ledgers `unfreeze`;
-                    // without this the frozen set only ever subtracted, so `currentlyFrozen` was permanently empty
-                    // and read as healthy while fences were up.
+                    fence              : this.getStoreFenceOperations().fence,
                     healLedgerDir,
-                    healLedgerRetention: validateHealLedgerRetention(
-                        AiConfig.orchestrator.recoveryActuator.healLedger.maxEvents,
-                        AiConfig.orchestrator.recoveryActuator.healLedger.pruneTriggerBytes
-                    )
+                    healLedgerRetention: this.getHealLedgerRetention()
                 }),
                 // Throttle-shed: the resource-contention / exhaustion heal — open a bounded shed-window so the
                 // orchestrator defers ALL heavy-maintenance until the contended resource recovers, then auto-expires
@@ -931,45 +958,16 @@ export class Orchestrator extends OrchestratorBase {
                 'restore-empty-target': restoreEmptyTarget,
                 defrag                : createDefragHealOperation({
                     getExpectedCollection: () => kbConfig.collectionName,
-                    readDeadElements     : () => readLiveKbDeadElements({
-                        kbChromaManager     : this.kbChromaManager || KB_ChromaManager,
-                        runtimeAccessService: this.deploymentRuntimeAccessService
-                    }),
-                    withWriterFence: async task => {
-                        const outcome = await withHeavyMaintenanceLease(
-                            acquisition => task({lease: acquisition.lease}),
-                            {
-                                owner           : 'defrag-heal',
-                                reason          : 'kb-store-bloat-defrag',
-                                kbWriteExclusive: true,
-                                leasePath       : this.maintenanceBackpressureService.resolveHeavyMaintenanceLeasePath(),
-                                staleAfterMs    : AiConfig.orchestrator.heavyMaintenanceLease.staleAfterMs
-                            }
-                        );
-
-                        return ['completed', 'inherited'].includes(outcome.status)
-                            ? outcome.result
-                            : {
-                                status: 'deferred',
-                                detail: {
-                                    reason: 'writer-fence-not-acquired',
-                                    holder: outcome.lease?.owner ?? null
-                                }
-                            };
-                    },
+                    readDeadElements     : () => readLiveKbDeadElements(this.getKbObservationDeps()),
+                    withWriterFence      : task => this.withDeferredWriterFence(
+                        acquisition => task({lease: acquisition.lease}),
+                        {owner: 'defrag-heal', reason: 'kb-store-bloat-defrag', kbWriteExclusive: true}
+                    ),
                     probeKbWriteGate: async () => {
-                        const bridgeConfig = AiConfig.orchestrator.deploymentStateBridge,
-                              url          = bridgeConfig.directProbeUrls.find(candidate => {
-                                  try {
-                                      return new URL(candidate).hostname === 'kb-server';
-                                  } catch {
-                                      return false;
-                                  }
-                              });
+                        const bridgeConfig = AiConfig.orchestrator.deploymentStateBridge;
+                        const url          = bridgeConfig.directProbeUrls.find(candidate => URL.parse(candidate)?.hostname === 'kb-server');
 
-                        if (!url) {
-                            return null;
-                        }
+                        if (!url) return null;
 
                         let bearerToken = null;
                         if (bridgeConfig.bearerTokenFile) {
@@ -980,16 +978,16 @@ export class Orchestrator extends OrchestratorBase {
                             }
                         }
 
-                        const {runHealthcheck} = await import('../../scripts/diagnostics/mcpHealthcheck.mjs'),
-                              probeResult      = await runHealthcheck({
-                                  url,
-                                  clientName     : 'neo-defrag-heal-drain-probe',
-                                  identity       : 'neo-defrag-heal-drain-probe',
-                                  expectedStatus : bridgeConfig.directProbeExpectedStatus,
-                                  timeoutMs      : bridgeConfig.directProbeTimeoutMs,
-                                  bearerToken,
-                                  reportWriteGate: true
-                              });
+                        const {runHealthcheck} = await import('../../scripts/diagnostics/mcpHealthcheck.mjs');
+                        const probeResult      = await runHealthcheck({
+                            url,
+                            clientName     : 'neo-defrag-heal-drain-probe',
+                            identity       : 'neo-defrag-heal-drain-probe',
+                            expectedStatus : bridgeConfig.directProbeExpectedStatus,
+                            timeoutMs      : bridgeConfig.directProbeTimeoutMs,
+                            bearerToken,
+                            reportWriteGate: true
+                        });
 
                         return probeResult.writeGate ?? null;
                     },
@@ -998,69 +996,47 @@ export class Orchestrator extends OrchestratorBase {
                         const {runBackup} = await import('../../scripts/maintenance/backup.mjs');
                         return runBackup();
                     },
-                    checkFreeDisk: ({liveCount, dimension, hnswOccupancy, vectorSegmentIds}) =>
-                        measureChromaDiskHeadroom({
-                            dataDir: AiConfig.engines.chroma.dataDir,
-                            liveCount,
-                            dimension,
-                            hnswOccupancy,
-                            vectorSegmentIds
-                        }),
-                    promoteShadow: async ({collectionName, bundleRoot, kbDir, sourceIds, bundleSha, expectedDimension, now}) => {
-                        await KB_LifecycleService.ready();
-                        const {
-                                  assertNoIncompleteDefragState,
-                                  rewriteCollectionViaShadowPromotion
-                              }               = await loadDefragScript(),
-                              defragStatePath = this.kbDefragHealStatePath;
+                    checkFreeDisk: metrics => measureChromaDiskHeadroom({dataDir: AiConfig.engines.chroma.dataDir, ...metrics}),
+                    promoteShadow: ({collectionName, bundleRoot, kbDir, sourceIds, bundleSha, expectedDimension, now}) =>
+                        runWithDefragScript(async ({assertNoIncompleteDefragState, rewriteCollectionViaShadowPromotion}, statePath) => {
+                            await assertNoIncompleteDefragState({statePath});
 
-                        await assertNoIncompleteDefragState({statePath: defragStatePath});
+                            const result = await rewriteCollectionViaShadowPromotion({
+                                client      : KB_ChromaManager.client,
+                                collectionName,
+                                sourceIds,
+                                loadShadowFn: ({collection}) => streamKbBundleIntoCollection({
+                                    kbDir,
+                                    collection,
+                                    expectedDimension: AiConfig.vectorDimension
+                                }),
+                                embeddingFunction: kbConfig.dummyEmbeddingFunction,
+                                statePath,
+                                stateBase        : {
+                                    targetName       : 'knowledge-base',
+                                    bundleSha,
+                                    bundleRoot,
+                                    expectedDimension: expectedDimension ?? AiConfig.vectorDimension,
+                                    startedAt        : new Date(now).toISOString()
+                                },
+                                timestamp        : now
+                            });
 
-                        const result = await rewriteCollectionViaShadowPromotion({
-                            client      : KB_ChromaManager.client,
-                            collectionName,
-                            sourceIds,
-                            loadShadowFn: ({collection}) => streamKbBundleIntoCollection({
-                                kbDir,
-                                collection,
-                                expectedDimension: AiConfig.vectorDimension
-                            }),
-                            embeddingFunction: kbConfig.dummyEmbeddingFunction,
-                            statePath        : defragStatePath,
-                            stateBase        : {
-                                targetName       : 'knowledge-base',
-                                bundleSha,
-                                bundleRoot,
-                                expectedDimension: expectedDimension ?? AiConfig.vectorDimension,
-                                startedAt        : new Date(now).toISOString()
-                            },
-                            timestamp        : now
-                        });
-
-                        KB_ChromaManager.invalidateKnowledgeBaseCollectionCache();
-                        return result;
-                    },
+                            invalidateKbCache();
+                            return result;
+                        }, {ready: true}),
                     readAttemptState    : () => this.readKbDefragHealState(),
-                    writeAttemptState   : async state => (await loadDefragScript()).writeDefragState({statePath: this.kbDefragHealStatePath, state}),
-                    clearAttemptState   : async () => (await loadDefragScript()).clearDefragState({statePath: this.kbDefragHealStatePath}),
-                    discardAbortedShadow: async () => {
-                        await KB_LifecycleService.ready();
-                        return (await loadDefragScript()).discardAbortedShadow({client: KB_ChromaManager.client, statePath: this.kbDefragHealStatePath});
+                    writeAttemptState   : state => runWithDefragScript((mod, statePath) => mod.writeDefragState({statePath, state})),
+                    clearAttemptState   : () => runWithDefragScript((mod, statePath) => mod.clearDefragState({statePath})),
+                    discardAbortedShadow: () => runWithDefragScript((mod, statePath) => mod.discardAbortedShadow({client: KB_ChromaManager.client, statePath}), {ready: true}),
+                    restartService      : serviceKey => this.deploymentRuntimeAccessService.applyLifecycle({serviceKey, operation: 'restart'}),
+                    waitForChromaReady  : async () => {
+                        invalidateKbCache();
+                        await waitForChromaHeartbeat({heartbeatFn: () => KB_ChromaManager.client.heartbeat()});
                     },
-                    restartService: serviceKey => this.deploymentRuntimeAccessService.applyLifecycle({
-                        serviceKey,
-                        operation: 'restart'
-                    }),
-                    waitForChromaReady: async () => {
-                        KB_ChromaManager.invalidateKnowledgeBaseCollectionCache();
-                        await waitForChromaHeartbeat({
-                            heartbeatFn: () => KB_ChromaManager.client.heartbeat()
-                        });
-                    },
-                    revalidateCanonical: async ({collectionName, expectedIds, sampleRow}) => {
-                        KB_ChromaManager.invalidateKnowledgeBaseCollectionCache();
-                        const {listCollectionIds} = await loadDefragScript();
-                        let   collection          = null;
+                    revalidateCanonical: ({collectionName, expectedIds, sampleRow}) => runWithDefragScript(async ({listCollectionIds}) => {
+                        invalidateKbCache();
+                        let collection = null;
 
                         try {
                             collection = await KB_ChromaManager.client.getCollection({
@@ -1068,38 +1044,27 @@ export class Orchestrator extends OrchestratorBase {
                                 embeddingFunction: kbConfig.dummyEmbeddingFunction
                             });
                         } catch (error) {
-                            if (!KB_ChromaManager.isCollectionNotFoundError(error)) {
-                                throw error;
-                            }
+                            if (!KB_ChromaManager.isCollectionNotFoundError(error)) throw error;
                         }
 
-                        return validateCanonicalCollectionAgainstBundle({
-                            collection,
-                            expectedIds,
-                            sampleRow,
-                            listIdsFn: listCollectionIds
-                        });
-                    },
+                        return validateCanonicalCollectionAgainstBundle({collection, expectedIds, sampleRow, listIdsFn: listCollectionIds});
+                    }),
                     restoreFromBundle: async ({kbDir, extraIds}) => {
-                        KB_ChromaManager.invalidateKnowledgeBaseCollectionCache();
+                        invalidateKbCache();
                         const collection = await KB_ChromaManager.getKnowledgeBaseCollection();
 
                         if (Array.isArray(extraIds) && extraIds.length > 0) {
                             await collection.delete({ids: extraIds});
                         }
 
-                        await KB_DatabaseService.manageDatabaseBackup({
-                            action: 'import',
-                            file  : kbDir,
-                            mode  : 'merge'
-                        });
-                        KB_ChromaManager.invalidateKnowledgeBaseCollectionCache();
+                        await KB_DatabaseService.manageDatabaseBackup({action: 'import', file: kbDir, mode: 'merge'});
+                        invalidateKbCache();
                     }
                 })
             },
             // The ledger is observability, never a gate: readHealLedger now THROWS on an unreadable FILE, so an
             // unreadable ledger must not block a heal — degrade the anti-thrash projection to "no recent runs".
-            recentRunsReader : async targetKey => {
+            recentRunsReader: async targetKey => {
                 let events = [];
                 try {
                     events = await readHealLedger({dir: healLedgerDir});
@@ -1108,30 +1073,10 @@ export class Orchestrator extends OrchestratorBase {
                 }
                 return healEventsToRecentRuns(queryHealLedger(events, {collections: [targetKey]}));
             },
-            // Retention is read + VALIDATED from the AiConfig provider at the append boundary; the pure ledger helper
-            // owns no production default.
-            recordRun        : async ({action, collection, recoveryUnitKey, at}) => appendHealEvent(
-                {type: action, collection: collection ?? recoveryUnitKey, status: 'attempt'},
-                {
-                    dir: healLedgerDir,
-                    now: at,
-                    ...validateHealLedgerRetention(
-                        AiConfig.orchestrator.recoveryActuator.healLedger.maxEvents,
-                        AiConfig.orchestrator.recoveryActuator.healLedger.pruneTriggerBytes
-                    )
-                }
-            ),
-            recordHealOutcome: async ({action, collection, recoveryUnitKey, status, detail, healedAt}) => appendHealEvent(
-                {type: action, collection: collection ?? recoveryUnitKey, status, detail},
-                {
-                    dir: healLedgerDir,
-                    now: healedAt,
-                    ...validateHealLedgerRetention(
-                        AiConfig.orchestrator.recoveryActuator.healLedger.maxEvents,
-                        AiConfig.orchestrator.recoveryActuator.healLedger.pruneTriggerBytes
-                    )
-                }
-            )
+            recordRun: ({action, collection, recoveryUnitKey, at}) =>
+                this.appendHealLedgerEvent({type: action, collection: collection ?? recoveryUnitKey, status: 'attempt'}, at, healLedgerDir),
+            recordHealOutcome: ({action, collection, recoveryUnitKey, status, detail, healedAt}) =>
+                this.appendHealLedgerEvent({type: action, collection: collection ?? recoveryUnitKey, status, detail}, healedAt, healLedgerDir)
         });
     }
 
@@ -1285,16 +1230,11 @@ export class Orchestrator extends OrchestratorBase {
             return null
         }
 
-        this.embeddingAuthorizationFlight = withHeavyMaintenanceLease(
+        this.embeddingAuthorizationFlight = this.withPlaneHeavyMaintenanceLease(
             () => service.proveEmbeddingRecoveryAuthorization({
                 timeoutMs: AiConfig.orchestrator.heavyMaintenanceLease.fairnessYieldAfterMs
             }),
-            {
-                owner       : 'tenant-repo-sync:embedding-authorization',
-                reason      : 'embedding-recovery-authorization',
-                leasePath   : this.maintenanceBackpressureService.resolveHeavyMaintenanceLeasePath(),
-                staleAfterMs: AiConfig.orchestrator.heavyMaintenanceLease.staleAfterMs
-            }
+            {owner: 'tenant-repo-sync:embedding-authorization', reason: 'embedding-recovery-authorization'}
         );
 
         try {
@@ -1316,20 +1256,14 @@ export class Orchestrator extends OrchestratorBase {
     async runFreezeReprobeCycleIfActive(now = Date.now()) {
         return runFreezeReprobe({
             freezeRecordsDir   : path.join(this.dataDir, 'data-freeze-records'),
-            healLedgerDir      : path.join(this.dataDir, HEAL_LEDGER_DIR_NAME),
-            healLedgerRetention: validateHealLedgerRetention(
-                AiConfig.orchestrator.recoveryActuator.healLedger.maxEvents,
-                AiConfig.orchestrator.recoveryActuator.healLedger.pruneTriggerBytes
-            ),
+            healLedgerDir      : this.getHealLedgerDir(),
+            healLedgerRetention: this.getHealLedgerRetention(),
             now,
             probe              : collectionName => this.probeFrozenCollectionHealth(collectionName),
-            // The store-level unfence — paired with the `freeze` op's fence via createStoreFenceOperations, so a
-            // store-level freeze and its auto-unfreeze lift exactly the same served set (no asymmetry).
             // Effect-boundary lease fence: an unfence mutates the served plane, so a loss detected
             // while the re-probe was in flight must ABORT the success pipeline — a silent skip would
             // still ledger the unfreeze, tombstone the record, and report `unfrozen` over a store
-            // that was never unfenced. The throw routes to the cycle's `failed` outcome: stays
-            // frozen, no success bookkeeping, re-probed by the rightful holder next cycle.
+            // that was never unfenced. The throw routes to the cycle's `failed` outcome.
             unfence            : async (...args) => {
                 if (this.authorityLeaseLost) {
                     throw new FileLeaseLostError({
@@ -1359,75 +1293,62 @@ export class Orchestrator extends OrchestratorBase {
             // Systemic circuit-breaker: fold the heal-ledger → decide whether a cross-collection embedder outage
             // should suppress this cycle's heals (bounds read FRESH from the AiConfig recovery-actuator leaf).
             systemicCircuitGate: async ({now}) => {
-                const dir                               = path.join(this.dataDir, HEAL_LEDGER_DIR_NAME),
-                      bounds                            = AiConfig.orchestrator.recoveryActuator.systemicCircuit,
-                      {recentFailures, circuitOpenedAt} = foldSystemicCircuitState(await readHealLedger({dir}), {now, windowMs: bounds.windowMs});
+                const bounds                            = AiConfig.orchestrator.recoveryActuator.systemicCircuit,
+                      {recentFailures, circuitOpenedAt} = foldSystemicCircuitState(
+                          await readHealLedger({dir: this.getHealLedgerDir()}),
+                          {now, windowMs: bounds.windowMs}
+                      );
                 return decideSystemicCircuit({recentFailures, circuitOpenedAt, now, bounds});
             },
-            recordCircuitEvent: async ({type, at, detail}) => appendHealEvent(
-                {type, collection: '*', status: type === 'circuit-open' ? 'open' : 'close', detail},
-                {
-                    dir: path.join(this.dataDir, HEAL_LEDGER_DIR_NAME),
-                    now: at,
-                    ...validateHealLedgerRetention(
-                        AiConfig.orchestrator.recoveryActuator.healLedger.maxEvents,
-                        AiConfig.orchestrator.recoveryActuator.healLedger.pruneTriggerBytes
-                    )
-                }
-            ),
+            recordCircuitEvent: ({type, at, detail}) =>
+                this.appendHealLedgerEvent({type, collection: '*', status: type === 'circuit-open' ? 'open' : 'close', detail}, at),
             // Chronic unsafe-input mis-wire detector (observability): fold the heal-ledger for sustained
             // unsafe-input per (action, collection); bounds read FRESH from the AiConfig recovery-actuator leaf.
             chronicUnsafeInputDetector: async ({now}) => {
-                const dir    = path.join(this.dataDir, HEAL_LEDGER_DIR_NAME),
-                      bounds = AiConfig.orchestrator.recoveryActuator.chronicUnsafeInput;
-                return detectChronicUnsafeInput(await readHealLedger({dir}), {threshold: bounds.threshold, windowMs: bounds.windowMs, now});
+                const bounds = AiConfig.orchestrator.recoveryActuator.chronicUnsafeInput;
+                return detectChronicUnsafeInput(
+                    await readHealLedger({dir: this.getHealLedgerDir()}),
+                    {threshold: bounds.threshold, windowMs: bounds.windowMs, now}
+                );
             }
         });
+    }
+
+    /**
+     * @summary Propagates an updated dependency value onto a child service when instantiated.
+     * @param {Object|null} target Child service instance.
+     * @param {String} prop Target property name.
+     * @param {*} value Value to assign.
+     * @returns {void}
+     */
+    propagateToService(target, prop, value) {
+        if (target) target[prop] = value;
     }
 
     afterSetDataDir(value, oldValue) {
         if (oldValue === undefined) return;
         super.afterSetDataDir(value, oldValue);
-        if (this.recoveryActuatorService) this.recoveryActuatorService.dataDir = value;
-        // The bridge derives its heal-ledger dir from dataDir at construction — keep it coherent when dataDir
-        // changes at runtime, else the actuator writes the NEW ledger while the bridge keeps reading the OLD one.
-        if (this.deploymentStateBridgeService) {
-            this.deploymentStateBridgeService.healLedgerDir = path.join(value, HEAL_LEDGER_DIR_NAME);
-        }
-        // Same reasoning, third writer: the controller appends the lifecycle heal-events the bridge folds.
-        if (this.containerHealthControllerService) {
-            this.containerHealthControllerService.healLedgerDir = path.join(value, HEAL_LEDGER_DIR_NAME);
-        }
-        if (this.diskPressureDefectService) this.diskPressureDefectService.stateDir = value;
+        const healLedgerDir = this.getHealLedgerDir(value);
+        this.propagateToService(this.recoveryActuatorService, 'dataDir', value);
+        this.propagateToService(this.deploymentStateBridgeService, 'healLedgerDir', healLedgerDir);
+        this.propagateToService(this.containerHealthControllerService, 'healLedgerDir', healLedgerDir);
+        this.propagateToService(this.diskPressureDefectService, 'stateDir', value);
     }
     afterSetRecoveryActuatorService(value, oldValue) {
         super.afterSetRecoveryActuatorService(value, oldValue);
-        // Arrival-order independence, same contract as the supervisor back-link above: the controller is
-        // constructed after the actuator, but a runtime actuator swap must reach it too — a controller
-        // holding a stale actuator would route into an envelope nothing else is counting against.
-        if (this.containerHealthControllerService) {
-            this.containerHealthControllerService.recoveryActuator = value;
-        }
+        this.propagateToService(this.containerHealthControllerService, 'recoveryActuator', value);
     }
     afterSetTaskStateService(value, oldValue) {
         if (oldValue === undefined) return;
         super.afterSetTaskStateService(value, oldValue);
-        if (this.deploymentStateBridgeService) {
-            this.deploymentStateBridgeService.taskStateService = value;
-        }
+        this.propagateToService(this.deploymentStateBridgeService, 'taskStateService', value);
     }
     afterSetDeploymentRuntimeAccessService(value, oldValue) {
-        if (this.recoveryActuatorService) {
-            this.recoveryActuatorService.deploymentRuntimeAccessService = value;
-        }
-        if (this.deploymentStateBridgeService) {
-            this.deploymentStateBridgeService.runtimeAccessService = value;
-        }
+        this.propagateToService(this.recoveryActuatorService, 'deploymentRuntimeAccessService', value);
+        this.propagateToService(this.deploymentStateBridgeService, 'runtimeAccessService', value);
     }
     afterSetContainerHealthDiagnosisService(value, oldValue) {
-        if (this.deploymentStateBridgeService) {
-            this.deploymentStateBridgeService.diagnosisService = value;
-        }
+        this.propagateToService(this.deploymentStateBridgeService, 'diagnosisService', value);
     }
 
     get swarmHeartbeatExplicitTargets() {
@@ -1482,8 +1403,7 @@ export class Orchestrator extends OrchestratorBase {
     get dataIntegrityKbDeadElementGatherer() {
         return createLiveKbDeadElementGatherer({
             serviceId               : this.dataIntegrityServiceId,
-            kbChromaManager         : this.kbChromaManager || KB_ChromaManager,
-            runtimeAccessService    : this.deploymentRuntimeAccessService,
+            ...this.getKbObservationDeps(),
             readPendingDefragAttempt: () => this.readKbDefragHealState()
         });
     }
@@ -1494,56 +1414,44 @@ export class Orchestrator extends OrchestratorBase {
      * @returns {Function} `async () => Promise<{rows: Object[], probes: Object}>`
      */
     get dataIntegrityEvidenceGatherer() {
-        const coverageGatherer      = () => this.dataIntegrityCoverageGatherer(),
-              kbDeadElementGatherer = observedAt => this.dataIntegrityKbDeadElementGatherer(observedAt),
-              dimensionGatherer     = createLiveDimensionConsistencyGatherer({
+        const serviceId         = this.dataIntegrityServiceId,
+              dimensionGatherer = createLiveDimensionConsistencyGatherer({
                   storageRouter    : StorageRouter,
                   expectedDimension: AiConfig.vectorDimension,
-                  serviceId        : this.dataIntegrityServiceId
-              }),
-              serviceId             = this.dataIntegrityServiceId;
+                  serviceId
+              });
         return async () => {
             const observedAt        = Date.now();
             let   coverageDiagnosis = null,
-                coverageProbe     = {status: 'ok'};
+                  coverageProbe     = {status: 'ok'};
 
             try {
-                const coverageResult = await coverageGatherer();
+                const coverageResult = await this.dataIntegrityCoverageGatherer();
                 coverageDiagnosis    = buildDataIntegrityCoverageDiagnosis({coverageResult, observedAt, serviceId});
             } catch (error) {
-                coverageProbe = {
-                    status    : 'probe-unavailable',
-                    probeError: error?.message ?? String(error)
-                };
+                coverageProbe = {status: 'probe-unavailable', probeError: error?.message ?? String(error)};
             }
 
             const [dimensionDiagnosis, kbOutcome] = await Promise.all([
                 dimensionGatherer(observedAt),
-                kbDeadElementGatherer(observedAt)
+                this.dataIntegrityKbDeadElementGatherer(observedAt)
             ]);
 
-            const kbDiagnosis = kbOutcome?.diagnosis ?? null,
-                  kbProbe     = kbOutcome
-                      ? (({diagnosis: _omitted, ...probeSummary}) => probeSummary)(kbOutcome)
+            const {diagnosis: kbDiagnosis = null, ...kbProbeSummary} = kbOutcome || {},
+                  kbProbe = kbOutcome
+                      ? kbProbeSummary
                       : {status: 'probe-unavailable', probeError: 'kb dead-element gatherer returned no outcome'};
 
-            if (
-                coverageProbe.status === 'probe-unavailable' &&
-                kbProbe.status === 'probe-unavailable' &&
-                !dimensionDiagnosis
-            ) {
+            if (coverageProbe.status === 'probe-unavailable' && kbProbe.status === 'probe-unavailable' && !dimensionDiagnosis) {
                 throw new Error(`${coverageProbe.probeError}; kbDeadElements: ${kbProbe.probeError}`);
             }
 
-            const diagnoses = [coverageDiagnosis, dimensionDiagnosis, kbDiagnosis].filter(Boolean),
-                  rows      = assembleDataIntegrityEvidence({diagnoses, serviceId});
-
             return {
-                rows,
-                probes: {
-                    coverage      : coverageProbe,
-                    kbDeadElements: kbProbe
-                }
+                rows  : assembleDataIntegrityEvidence({
+                    diagnoses: [coverageDiagnosis, dimensionDiagnosis, kbDiagnosis].filter(Boolean),
+                    serviceId
+                }),
+                probes: {coverage: coverageProbe, kbDeadElements: kbProbe}
             };
         };
     }
@@ -1586,16 +1494,9 @@ export class Orchestrator extends OrchestratorBase {
 
         this.initBootIdentitySource();
 
-        this.deploymentRuntimeAccessService = {};
-        this.containerHealthDiagnosisService = {};
-        this.deploymentStateBridgeService = {};
-        this.recoveryActuatorService = {};
-        // AFTER the actuator on purpose: the controller takes it as a construction dependency, and
-        // `afterSetRecoveryActuatorService` only back-links a controller that already exists.
-        this.containerHealthControllerService = {};
-        this.diskPressureDefectService = {};
-        this.dataRecoveryActuatorService = {};
-        this.dataIntegrityDiagnosisService = {};
+        for (const slot of PLANE_SERVICE_SLOTS) {
+            this[slot] = {};
+        }
     }
 
     /**
@@ -1655,19 +1556,12 @@ export class Orchestrator extends OrchestratorBase {
             return;
         }
 
-        let timer;
-
         try {
-            await Promise.race([
-                // A rejection here is caught below; the receipt itself is memoized inside the bridge,
-                // so a read that lands after the deadline is still published on the next snapshot.
-                this.deploymentStateBridgeService?.collectProviderLaneShape(),
-                new Promise(resolve => { timer = setTimeout(resolve, deadlineMs) })
-            ]);
+            // A rejection here is caught below; the receipt itself is memoized inside the bridge,
+            // so a read that lands after the deadline is still published on the next snapshot.
+            await raceWithDeadline(this.deploymentStateBridgeService?.collectProviderLaneShape(), deadlineMs);
         } catch (error) {
             this.writeLog('ERROR', `[Orchestrator] Provider-lane shape observation failed: ${error.message}`);
-        } finally {
-            clearTimeout(timer);
         }
     }
 
@@ -1704,14 +1598,7 @@ export class Orchestrator extends OrchestratorBase {
             return;
         }
 
-        let timer;
-
-        const settled = await Promise.race([
-            this.maintenanceBackpressureService.ensureConfiguredTenantRepoLabels().then(() => true),
-            new Promise(resolve => { timer = setTimeout(() => resolve(false), timeoutMs) })
-        ]);
-
-        clearTimeout(timer);
+        const settled = await raceWithDeadline(this.maintenanceBackpressureService.ensureConfiguredTenantRepoLabels(), timeoutMs);
 
         if (!settled) {
             this.writeLog('WARN', `[Orchestrator] Configured tenant-repo coverage did not resolve within ${timeoutMs}ms; starting the scheduler on the unresolved fail-safe posture.`);
@@ -1807,30 +1694,37 @@ export class Orchestrator extends OrchestratorBase {
      */
     afterSuperviseContinuousTask(taskName, state, now, executeTask) {
         if (
-            taskName === 'chroma' &&
-            state?.running &&
-            this._chromaDefragPending &&
-            !this._chromaDefragInFlight &&
-            !this.isHeavyMaintenanceLeaseActive(now)
+            taskName !== 'chroma' || !state?.running || !this._chromaDefragPending ||
+            this._chromaDefragInFlight || this.isHeavyMaintenanceLeaseActive(now)
         ) {
-            this._chromaDefragInFlight = true;
-            this.probeChromaReady()
-                .then(ready => {
-                    // Deferred continuations re-fence on arrival: a lease lost after this
-                    // poll scheduled us must not produce a mutating effect. Latched flag —
-                    // prototypes without a lease wired are unaffected.
-                    if (this.authorityLeaseLost) {
-                        return;
-                    }
-
-                    if (ready && this._chromaDefragPending) {
-                        this._chromaDefragPending = false;
-                        executeTask('chromaDefrag', 'chroma-recycle-defrag');
-                    }
-                })
-                .catch(() => {})
-                .finally(() => { this._chromaDefragInFlight = false; });
+            return;
         }
+
+        this._chromaDefragInFlight = true;
+        this.probeChromaReady()
+            .then(ready => {
+                // Deferred continuations re-fence on arrival: a lease lost after this
+                // poll scheduled us must not produce a mutating effect. Latched flag —
+                // prototypes without a lease wired are unaffected.
+                if (this.authorityLeaseLost) return;
+
+                if (ready && this._chromaDefragPending) {
+                    this._chromaDefragPending = false;
+                    executeTask('chromaDefrag', 'chroma-recycle-defrag');
+                }
+            })
+            .catch(() => {})
+            .finally(() => { this._chromaDefragInFlight = false; });
+    }
+
+    /**
+     * @summary Attaches standard ERROR logging to a fire-and-forget container-plane poll effect.
+     * @param {String} label Human-readable effect failure prefix.
+     * @param {Promise<*>|undefined} promise In-flight effect promise.
+     * @returns {void}
+     */
+    runPollEffect(label, promise) {
+        promise?.catch(error => this.writeLog('ERROR', `[Orchestrator] ${label}: ${error.message}`));
     }
 
     /**
@@ -1841,36 +1735,29 @@ export class Orchestrator extends OrchestratorBase {
      * @protected
      */
     pollPlaneCapabilities(now) {
-        // Persist this process's advisory boot-identity fact to the shared runtime-state dir for the
-        // fleet control-plane's cross-process getBootIdentity() read. recordBootIdentityFact is fail-soft
-        // (never gates a cycle) and self-observing: a genuine produce/write failure is surfaced through
-        // onError (the LIVE log path); the trailing .catch is only a belt-and-suspenders guard for an
-        // unexpected rejection, matching the sibling writes below.
         if (this.isTaskAuthorityOwned('boot-identity-fact') && !this.authorityLeaseLost) {
-            this.recordBootIdentityFactFn({
-                source: this.bootIdentitySource,
-                dir   : this.dataDir,
-                // The write-time fence: the fact is produced async, so a loss detected mid-flight
-                // must void the write at its effect boundary — not only gate the invocation.
+            this.runPollEffect('Boot-identity fact write rejected', this.recordBootIdentityFactFn({
+                source   : this.bootIdentitySource,
+                dir      : this.dataDir,
                 writeImpl: (fact, opts) => this.writeBootIdentityFactIfHeld(fact, opts),
                 onError  : error => this.writeLog('ERROR', `[Orchestrator] Boot-identity fact write failed: ${error.message}`)
-            }).catch(error => this.writeLog('ERROR', `[Orchestrator] Boot-identity fact write rejected: ${error.message}`));
+            }));
         }
 
         if (this.isTaskAuthorityOwned('deployment-state-bridge') && !this.authorityLeaseLost) {
-            this.deploymentStateBridgeService?.writeSnapshotIfDue({shouldWrite: () => !this.authorityLeaseLost})
-                .then(result => this.consumeContainerHealthDecisions(result))
-                .catch(error => this.writeLog('ERROR', `[Orchestrator] Deployment state bridge failed: ${error.message}`));
+            this.runPollEffect(
+                'Deployment state bridge failed',
+                this.deploymentStateBridgeService?.writeSnapshotIfDue({shouldWrite: () => !this.authorityLeaseLost})
+                    .then(result => this.consumeContainerHealthDecisions(result))
+            );
         }
 
         if (this.isTaskAuthorityOwned('freeze-reprobe')) {
-            this.runFreezeReprobeCycleIfActive(now)
-                .catch(error => this.writeLog('ERROR', `[Orchestrator] Freeze re-probe cycle failed: ${error.message}`));
+            this.runPollEffect('Freeze re-probe cycle failed', this.runFreezeReprobeCycleIfActive(now));
         }
 
         if (this.isTaskAuthorityOwned('tenant-repo-sync') && this.tenantRepoSyncEnabled && !this.authorityLeaseLost) {
-            this.runEmbeddingAuthorizationProofIfNeeded()
-                .catch(error => this.writeLog('ERROR', `[Orchestrator] Embedding authorization proof failed: ${error.message}`));
+            this.runPollEffect('Embedding authorization proof failed', this.runEmbeddingAuthorizationProofIfNeeded());
         }
     }
 }
