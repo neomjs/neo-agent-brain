@@ -667,6 +667,16 @@ test.describe('MemoryService — context frontier trust-tier weighting (#10292)'
         });
     });
 
+    test('getContextFrontier leaves out a neighbor whose vector id points at the summary of another tenant', async () => {
+        for (const [id, userId] of [['summary-external', 'tenant-b'], ['summary-owner', 'tenant-a'], ['summary-legacy', 'shared']]) {
+            spyCollection.rows.set(id, {id, metadata: {userId}, document: id})
+        }
+
+        const view = await RequestContextService.run({userId: 'tenant-a'}, () => MemoryService.getContextFrontier({projection: 'full'}));
+
+        expect(view.semanticContexts.map(context => context.nodeId).sort()).toEqual(['legacy-node', 'owner-node']);
+    });
+
     test('getContextFrontier defaults to compact projection under 6,000 chars on a 446-neighbor fixture and carries neighborCounts and totalNeighbors (#1252 AC-1, AC-2, AC-3)', async () => {
         const typeBreakdown = [
             ['SESSION_SUMMARY', 402],
