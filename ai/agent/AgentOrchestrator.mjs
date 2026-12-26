@@ -1,10 +1,12 @@
 import Base                          from 'neo.mjs/src/core/Base.mjs';
 import Agent                         from '../Agent.mjs';
+import AiConfig                      from '../config.mjs';
 import crypto                        from 'crypto';
 import fs                            from 'fs';
 import path                          from 'path';
 import {fileURLToPath}               from 'url';
 import {resolvePlaneDataRoot}        from '../planeConfig.mjs';
+import {resolveProviderConfig}       from '../provider/resolveProviderClass.mjs';
 import {validateComputedRouteResult} from '../services/graph/computedRouteResult.mjs';
 
 /*
@@ -66,6 +68,18 @@ class AgentOrchestrator extends Base {
          * @member {Number} executionTimeoutMs=0
          */
         executionTimeoutMs: 0,
+        /**
+         * Optional provider alias or `Neo.ai.provider.Base` subclass override for the root agent.
+         * Defaults to `AiConfig.modelProvider` when `null`.
+         * @member {Function|String|null} modelProvider=null
+         */
+        modelProvider: null,
+        /**
+         * Optional provider constructor config override for the root agent.
+         * Defaults to `resolveProviderConfig(modelProvider)` when `null`.
+         * @member {Object|null} providerConfig=null
+         */
+        providerConfig: null,
         /**
          * Optional factory seam for tests or host runtimes that need a custom agent.
          * @member {Function|null} agentFactory=null
@@ -184,19 +198,25 @@ class AgentOrchestrator extends Base {
     }
 
     /**
-     * Creates the underlying autonomous agent. Kept as a seam so issue-outcome
-     * tests can drive execute() without booting real MCP servers.
+     * @summary Creates the underlying autonomous agent paired with its resolved provider configuration.
+     * Kept as a seam so issue-outcome tests can drive execute() without booting real MCP servers.
      * @returns {Neo.ai.Agent|Object}
      */
     createAgent() {
+        const modelProvider  = this.modelProvider ?? AiConfig.modelProvider,
+              providerConfig = this.providerConfig ?? resolveProviderConfig(modelProvider),
+              agentConfig    = {
+                  maxSubAgentLifespan: 20,
+                  modelProvider,
+                  providerConfig,
+                  servers            : ['knowledge-base', 'file-system', 'github-workflow']
+              };
+
         if (this.agentFactory) {
-            return this.agentFactory();
+            return this.agentFactory(agentConfig);
         }
 
-        return Neo.create(Agent, {
-            maxSubAgentLifespan: 20,
-            servers            : ['knowledge-base', 'file-system', 'github-workflow']
-        });
+        return Neo.create(Agent, agentConfig);
     }
 
     /**

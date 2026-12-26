@@ -14,13 +14,19 @@ setup({
 });
 
 import {test, expect}           from '@playwright/test';
+import fs                       from 'node:fs';
+import os                       from 'node:os';
+import path                     from 'node:path';
 import Neo                      from 'neo.mjs/src/Neo.mjs';
 import * as core                from 'neo.mjs/src/core/_export.mjs';
+import AiConfig                 from '../../../../../ai/config.template.mjs';
+import BaseProvider             from '../../../../../ai/provider/Base.mjs';
 import GeminiProvider           from '../../../../../ai/provider/Gemini.mjs';
 import OllamaProvider           from '../../../../../ai/provider/Ollama.mjs';
 import OpenAiCompatibleProvider from '../../../../../ai/provider/OpenAiCompatible.mjs';
 import {buildChatModel}         from '../../../../../ai/provider/buildChatModel.mjs';
-import {resolveProviderClass}   from '../../../../../ai/provider/resolveProviderClass.mjs';
+import {resolveProviderClass, resolveProviderConfig}
+    from '../../../../../ai/provider/resolveProviderClass.mjs';
 import {assertProviderAlias, formatSupportedAliases, isProviderAlias, PROVIDER_ALIASES}
     from '../../../../../ai/provider/providerAliases.mjs';
 
@@ -60,7 +66,7 @@ test.describe('provider alias vocabulary', () => {
     });
 
     /* ------------------------------------------------------------------ *
-     * RA-1 — cross-surface parity. Mutating EITHER consumer's accepted set
+     * Cross-surface parity. Mutating EITHER consumer's accepted set
      * must redden here, which is what makes the vocabulary shared rather
      * than merely matching.
      * ------------------------------------------------------------------ */
@@ -110,7 +116,7 @@ test.describe('provider alias vocabulary', () => {
     });
 
     /* ------------------------------------------------------------------ *
-     * RA-2 — the direct-class path is validated, not trusted.
+     * Direct-class path validation (validated, not trusted).
      * ------------------------------------------------------------------ */
 
     test('a provider CLASS passes through, since Agent declares one as its default', () => {
@@ -140,7 +146,7 @@ test.describe('provider alias vocabulary', () => {
     });
 
     /* ------------------------------------------------------------------ *
-     * RA-3 — an OBSERVABLE freeze control. The previous arm mutated
+     * Observable freeze control. An earlier mutation arm modified
      * `GeminiProvider` rather than the map, leaked that property into the
      * shared unit worker, and stayed green with the freeze removed.
      * ------------------------------------------------------------------ */
@@ -160,5 +166,129 @@ test.describe('provider alias vocabulary', () => {
     test('assertProviderAlias names the refusing surface, so a shared message stays attributable', () => {
         expect(() => assertProviderAlias('nope', 'buildChatModel')).toThrow(/^buildChatModel:/);
         expect(() => assertProviderAlias('nope', 'resolveProviderClass')).toThrow(/^resolveProviderClass:/);
+    });
+});
+
+test.describe('resolveProviderConfig', () => {
+    const createFixture = (options = {}) => ({
+        modelName: 'gemini-fixture-model',
+        ollama   : {
+            embeddingModel: 'nomic-embed-fixture',
+            host          : 'http://127.0.0.1:21434',
+            keep_alive    : 'keepAlive' in options ? options.keepAlive : -1,
+            model         : 'gemma4:26b-fixture'
+        },
+        openAiCompatible: {
+            apiKey    : 'apiKey' in options ? options.apiKey : 'sk-inline-key',
+            apiKeyFile: 'apiKeyFile' in options ? options.apiKeyFile : '',
+            host      : 'http://127.0.0.1:28080',
+            keep_alive: 'openAiKeep' in options ? options.openAiKeep : null,
+            model     : 'google/gemma-4-26b-a4b-fixture'
+        }
+    });
+
+    test('maps every canonical alias and provider class to its matching constructor config', () => {
+        const fixture = createFixture();
+
+        const expectedGemini = {modelName: 'gemini-fixture-model'};
+        expect(resolveProviderConfig('gemini', fixture)).toEqual(expectedGemini);
+        expect(resolveProviderConfig(GeminiProvider, fixture)).toEqual(expectedGemini);
+
+        const expectedOllama = {
+            embeddingModel: 'nomic-embed-fixture',
+            host          : 'http://127.0.0.1:21434',
+            keepAlive     : -1,
+            modelName     : 'gemma4:26b-fixture'
+        };
+        expect(resolveProviderConfig('ollama', fixture)).toEqual(expectedOllama);
+        expect(resolveProviderConfig(OllamaProvider, fixture)).toEqual(expectedOllama);
+
+        const expectedOpenAi = {
+            apiKey   : 'sk-inline-key',
+            host     : 'http://127.0.0.1:28080',
+            keepAlive: null,
+            modelName: 'google/gemma-4-26b-a4b-fixture'
+        };
+        expect(resolveProviderConfig('openAiCompatible', fixture)).toEqual(expectedOpenAi);
+        expect(resolveProviderConfig(OpenAiCompatibleProvider, fixture)).toEqual(expectedOpenAi);
+    });
+
+    test('resolves openAiCompatible apiKeyFile via readSecretCarrier and rejects conflicting carriers', () => {
+        const tempDir    = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-provider-secret-')),
+              secretPath = path.join(tempDir, 'api.key');
+
+        try {
+            fs.writeFileSync(secretPath, '  sk-from-file  \n', 'utf8');
+
+            const fileFixture = createFixture({apiKey: '', apiKeyFile: secretPath});
+            expect(resolveProviderConfig('openAiCompatible', fileFixture)).toEqual({
+                apiKey   : 'sk-from-file',
+                host     : 'http://127.0.0.1:28080',
+                keepAlive: null,
+                modelName: 'google/gemma-4-26b-a4b-fixture'
+            });
+
+            const conflictFixture = createFixture({apiKey: 'sk-inline', apiKeyFile: secretPath});
+            expect(() => resolveProviderConfig('openAiCompatible', conflictFixture))
+                .toThrow(/openAiCompatible\.apiKey.*openAiCompatible\.apiKeyFile/);
+        } finally {
+            fs.rmSync(tempDir, {force: true, recursive: true});
+        }
+    });
+
+    test('omits keepAlive only when keep_alive is undefined', () => {
+        const fixture = createFixture({keepAlive: undefined, openAiKeep: undefined});
+
+        expect(resolveProviderConfig('ollama', fixture)).toEqual({
+            embeddingModel: 'nomic-embed-fixture',
+            host          : 'http://127.0.0.1:21434',
+            modelName     : 'gemma4:26b-fixture'
+        });
+        expect(resolveProviderConfig('openAiCompatible', fixture)).toEqual({
+            apiKey   : 'sk-inline-key',
+            host     : 'http://127.0.0.1:28080',
+            modelName: 'google/gemma-4-26b-a4b-fixture'
+        });
+    });
+
+    test('reads live resolved leaves from canonical AiConfig when config argument is omitted', () => {
+        expect(resolveProviderConfig('gemini')).toEqual({
+            modelName: AiConfig.modelName
+        });
+
+        expect(resolveProviderConfig('ollama')).toEqual({
+            embeddingModel: AiConfig.ollama.embeddingModel,
+            host          : AiConfig.ollama.host,
+            keepAlive     : AiConfig.ollama.keep_alive,
+            modelName     : AiConfig.ollama.model
+        });
+
+        expect(resolveProviderConfig('openAiCompatible')).toMatchObject({
+            host     : AiConfig.openAiCompatible.host,
+            keepAlive: AiConfig.openAiCompatible.keep_alive,
+            modelName: AiConfig.openAiCompatible.model
+        });
+    });
+
+    test('supports provider subclasses and returns empty config for custom BaseProvider subclasses', () => {
+        class CustomOllama extends OllamaProvider {
+            static config = {className: 'Test.ai.provider.CustomOllama'}
+        }
+        Neo.setupClass(CustomOllama);
+
+        class CustomBase extends BaseProvider {
+            static config = {className: 'Test.ai.provider.CustomBase'}
+        }
+        Neo.setupClass(CustomBase);
+
+        const fixture = createFixture();
+        expect(resolveProviderConfig(CustomOllama, fixture)).toEqual(resolveProviderConfig('ollama', fixture));
+        expect(resolveProviderConfig(CustomBase, fixture)).toEqual({});
+    });
+
+    test('rejects unknown, mis-cased, and non-provider selectors identically to resolveProviderClass', () => {
+        for (const invalid of ['anthropic', 'Ollama', null, undefined, 42, {}]) {
+            expect(() => resolveProviderConfig(invalid)).toThrow(/unsupported modelProvider|expected a canonical alias/);
+        }
     });
 });
