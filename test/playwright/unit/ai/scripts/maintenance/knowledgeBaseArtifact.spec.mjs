@@ -1122,9 +1122,9 @@ test.describe('Knowledge Base release artifact — collection-scoped contract (#
             label       : 'degraded-producer',
             exportResult: {
                 status  : 'degraded',
-                reason  : 'source-grew-during-export',
-                count   : 3,
-                expected: 2,
+                reason  : 'scope-matched-no-rows',
+                count   : 0,
+                expected: 0,
                 scope   : {tenantId: KB_CONFIG.defaultTenantId}
             }
         })).rejects.toThrow(/did not complete cleanly \(status=degraded/);
@@ -1584,7 +1584,7 @@ test.describe('Knowledge Base release artifact — collection-scoped contract (#
             databaseService: {
                 manageDatabaseBackup: async ({backupPath}) => {
                     fs.writeFileSync(path.join(backupPath, `${KB_BACKUP_FILE_PREFIX}deg.jsonl`), jsonlFixture(['kb-1']));
-                    return {status: 'degraded', reason: 'source-grew-during-export', count: 1, expected: 1};
+                    return {status: 'degraded', reason: 'source-collection-unresolved', count: 0, expected: 0};
                 }
             },
             lifecycleService   : readyLifecycleSeam(),

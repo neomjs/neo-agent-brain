@@ -78,15 +78,17 @@ test.describe('Memory_DatabaseService — backupPath routing (#10129 Phase 2 pre
         const fakeCollection = (rows, name) => ({
             name,
             resolveCollectionId: async () => `${name}-collection-id`,
-            count              : async () => rows.length,
-            get                : async ({include = [], limit, offset = 0} = {}) => {
+            get                : async ({ids, include = []} = {}) => {
                 if (include.length === 0) return {ids: rows.map(r => r.id)};
-                const sliced = rows.slice(offset, offset + (limit ?? rows.length));
+
+                // A live agent writes a memory while the export runs
+                const held = [...rows, {id: `${name}-late`, embedding: [0.3], metadata: {}, document: 'late'}].filter(r => ids.includes(r.id));
+
                 return {
-                    ids       : sliced.map(r => r.id),
-                    documents : sliced.map(r => r.document),
-                    metadatas : sliced.map(r => r.metadata),
-                    embeddings: sliced.map(r => r.embedding)
+                    ids       : held.map(r => r.id),
+                    documents : held.map(r => r.document),
+                    metadatas : held.map(r => r.metadata),
+                    embeddings: held.map(r => r.embedding)
                 };
             }
         });
@@ -107,6 +109,7 @@ test.describe('Memory_DatabaseService — backupPath routing (#10129 Phase 2 pre
         expect(result.memories.expected).toBe(1);
         expect(result.summaries.exported).toBe(1);
         expect(result.summaries.expected).toBe(1);
+        expect(result.memories).not.toHaveProperty('grewDuringExport');
 
         // RED CONTROL for the source-identity fix — the receipt must carry the SOURCE identity the resolver reports, not the
         // proxy's `Neo.core.Base` instance id. Declaring `resolveCollectionId` on the fake proves only
@@ -136,23 +139,18 @@ test.describe('Memory_DatabaseService — backupPath routing (#10129 Phase 2 pre
         ];
 
         const partialCollection = {
-            count: async () => rows.length,
-            get  : async ({ids, include = [], limit, offset = 0} = {}) => {
-                if (ids) {
-                    const row = rows.find(item => item.id === ids[0]);
-                    if (row.id === 'mem-corrupt') throw new Error('Error finding id');
+            get: async ({ids, include = []} = {}) => {
+                if (include.length === 0) return {ids: ids ?? rows.map(r => r.id)};
+                if (ids.includes('mem-corrupt')) throw new Error('Error finding id');
 
-                    return {
-                        ids       : [row.id],
-                        documents : [row.document],
-                        metadatas : [row.metadata],
-                        embeddings: [row.embedding]
-                    }
+                const [row] = rows;
+
+                return {
+                    ids       : [row.id],
+                    documents : [row.document],
+                    metadatas : [row.metadata],
+                    embeddings: [row.embedding]
                 }
-
-                if (include.length === 0) return {ids: rows.map(r => r.id)};
-
-                throw new Error('batch embedding materialization failed');
             }
         };
 

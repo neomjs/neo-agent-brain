@@ -232,6 +232,9 @@ function assertEmbeddingFunction(embeddingFunction, label) {
  *    because it is not resolution — it creates nothing, so it carries none of the per-subsystem
  *    semantics listed below.
  *
+ * 5. **`chromaReadRows({collection, ids, logger})`** — yields the rows of some ids, for the exports
+ *    of both subsystems. Each of them owns its file and its receipt.
+ *
  * **What this module does NOT own (per V-B-A on the ticket's prescription):**
  *
  * - `getOrCreateCollection` / `getCollection` / `createCollection` — collection-resolution
@@ -402,4 +405,62 @@ export async function chromaListCollectionNames({client, pageSize = 1000} = {}) 
     }
 
     return names
+}
+
+/**
+ * @summary Yields the rows of some ids, page by page, so that an export holds what its collection held when the ids
+ * were read.
+ *
+ * Paging by offset moves with the collection: a row that another writer deletes shifts all later ones, and the next
+ * page skips one. Ids don't move. Rows written later aren't among them, and a row deleted before its turn counts as
+ * `gone`, because nothing is missing without it.
+ *
+ * One broken row fails the whole page it is on, so that page is read again row by row. A row that the collection holds
+ * but can't return is `unreadable`, and its caller decides what that means for the export.
+ *
+ * @param {Object}   options
+ * @param {Object}   options.collection     A Chroma collection, or a proxy with its `get()`.
+ * @param {String[]} options.ids            Usually the whole answer to `get({include: []})`, with or without a filter.
+ * @param {Object}  [options.logger]        Hears of each page and row that fails.
+ * @param {Number}  [options.pageSize=2000] Rows per request.
+ * @yields {{rows: Object[], gone: Number, unreadable: String[]}} A row is `{id, embedding, metadata, document}`.
+ */
+export async function* chromaReadRows({collection, ids, logger, pageSize = 2000}) {
+    const holds = async some => (await collection.get({ids: some, include: []})).ids,
+          read  = async some => {
+              const page = await collection.get({ids: some, include: ['documents', 'embeddings', 'metadatas']});
+
+              return page.ids.map((id, index) => ({
+                  id,
+                  embedding: page.embeddings[index],
+                  metadata : page.metadatas[index],
+                  document : page.documents[index]
+              }))
+          };
+
+    for (let start = 0; start < ids.length; start += pageSize) {
+        const wanted = ids.slice(start, start + pageSize);
+        let   rows   = [];
+
+        try {
+            rows = await read(wanted)
+        } catch (pageError) {
+            logger?.warn(`[ChromaClient] A page of ${wanted.length} rows failed, reading it row by row: ${pageError.message}`);
+
+            // Without a connection this throws, before each row would run into its own timeout
+            for (const id of await holds(wanted)) {
+                try {
+                    rows.push(...await read([id]))
+                } catch (rowError) {
+                    logger?.error(`[ChromaClient] Row ${id} is unreadable: ${rowError.message}`)
+                }
+            }
+        }
+
+        const seen       = new Set(rows.map(row => row.id)),
+              missing    = wanted.filter(id => !seen.has(id)),
+              unreadable = missing.length > 0 ? await holds(missing) : [];
+
+        yield {rows, gone: missing.length - unreadable.length, unreadable}
+    }
 }
