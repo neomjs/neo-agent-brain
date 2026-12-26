@@ -11,7 +11,7 @@
     "ai/services/fleet/FleetControlBridge.mjs": 1127,
     "ai/services/fleet/FleetLifecycleService.mjs": 2384,
     "ai/services/fleet/FleetManager.mjs": 1095,
-    "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 2631,
+    "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 2430,
     "ai/services/fleet/publishExecutor.mjs": 1137,
     "ai/services/github-workflow/PullRequestHistoryService.mjs": 1157,
     "ai/services/github-workflow/PullRequestService.mjs": 3079,
