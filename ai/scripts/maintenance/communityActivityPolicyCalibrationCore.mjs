@@ -1,5 +1,5 @@
-import {Command}                   from 'commander';
-import {hashEvidence, measurement} from './communityActivityShadowProbeCore.mjs';
+import {createHash} from 'node:crypto';
+import {Command}    from 'commander';
 
 /**
  * @module ai/scripts/maintenance/communityActivityPolicyCalibrationCore
@@ -124,6 +124,62 @@ export const OPTION_REVALIDATION_LEDGER = Object.freeze({
         revalidationTrigger: 'Revalidate activation thresholds after the shadow steward experiment in #100 records a retained vacancy and response-latency window'
     })
 });
+
+/**
+ * @summary Recursively sorts object keys so evidence hashes are independent of insertion order.
+ * @param {*} value JSON-compatible input.
+ * @returns {*} Canonicalized value.
+ */
+function canonicalize(value) {
+    if (Array.isArray(value)) {
+        return value.map(canonicalize)
+    }
+
+    if (value && typeof value === 'object') {
+        return Object.fromEntries(
+            Object.keys(value)
+                .sort()
+                .filter(key => value[key] !== undefined)
+                .map(key => [key, canonicalize(value[key])])
+        )
+    }
+
+    return value
+}
+
+/**
+ * @summary Returns a full SHA-256 hex digest for JSON-compatible evidence.
+ * @param {*} value JSON-compatible input.
+ * @returns {String}
+ */
+export function hashEvidence(value) {
+    return createHash('sha256').update(JSON.stringify(canonicalize(value))).digest('hex')
+}
+
+/**
+ * @summary Creates the uniform measured/lower-bound/fixture/unknown numeric envelope.
+ * @param {String} status `measured`, `lower-bound`, `fixture`, `unknown`, or `not-applicable`.
+ * @param {Number|null} value Numeric value, or null for unknown/not-applicable.
+ * @param {String} unit `count`, `bytes`, `milliseconds`, or `ratio`.
+ * @param {Object} [details]
+ * @param {Number|null} [details.numerator]
+ * @param {Number|null} [details.denominator]
+ * @param {String|null} [details.reasonCode]
+ * @returns {Object}
+ */
+export function measurement(status, value, unit, {numerator = null, denominator = null, reasonCode = null} = {}) {
+    const isUnknown = status === 'unknown' || status === 'not-applicable';
+
+    if (isUnknown && (value !== null || !reasonCode)) {
+        throw new Error(`measurement: ${status} requires value=null and a reasonCode`)
+    }
+
+    if (!isUnknown && (!Number.isFinite(value) || value < 0)) {
+        throw new Error(`measurement: ${status} requires a finite non-negative value`)
+    }
+
+    return {status, value, unit, numerator, denominator, reasonCode}
+}
 
 function ratioMetric(numerator, denominator, status = 'measured', reasonCode = null) {
     return denominator > 0
