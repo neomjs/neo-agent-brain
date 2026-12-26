@@ -19,7 +19,7 @@ import {
     deriveMemoryPressure,
     foldMemoryPressureIntoStatus
 }                                          from './memoryPressureDisposition.mjs';
-import {readSecretCarrier}   from '../../../services/shared/secretCarrier.mjs';
+import {readSecretCarrier}      from '../../../services/shared/secretCarrier.mjs';
 import {projectRuntimeRevision} from '../../../services/shared/projectRuntimeRevision.mjs';
 import {
     RUN_HEALTHCHECK_PROBE_DISPOSITION,
@@ -82,36 +82,13 @@ import {
 } from './tenantRepoCheckpointValidity.mjs';
 
 const KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS = Object.freeze({
-    missing: {
-        errorCode   : null,
-        messageClass: null
-    },
-    empty: {
-        errorCode   : null,
-        messageClass: null
-    },
-    loaded: {
-        errorCode   : null,
-        messageClass: null
-    },
-    'read-failed': {
-        errorCode   : 'KB_CONFIG_BOOTSTRAP_READ_FAILED',
-        messageClass: 'filesystem-read'
-    },
-    'parse-failed': {
-        errorCode   : 'KB_CONFIG_BOOTSTRAP_PARSE_FAILED',
-        messageClass: 'yaml-parse'
-    },
-    'invalid-shape': {
-        errorCode   : 'KB_CONFIG_BOOTSTRAP_INVALID_SHAPE',
-        messageClass: 'document-shape'
-    }
+    missing        : {errorCode: null, messageClass: null},
+    empty          : {errorCode: null, messageClass: null},
+    loaded         : {errorCode: null, messageClass: null},
+    'read-failed'  : {errorCode: 'KB_CONFIG_BOOTSTRAP_READ_FAILED', messageClass: 'filesystem-read'},
+    'parse-failed' : {errorCode: 'KB_CONFIG_BOOTSTRAP_PARSE_FAILED', messageClass: 'yaml-parse'},
+    'invalid-shape': {errorCode: 'KB_CONFIG_BOOTSTRAP_INVALID_SHAPE', messageClass: 'document-shape'}
 });
-const KB_CONFIG_BOOTSTRAP_FAILURE_STATUSES = new Set([
-    'read-failed',
-    'parse-failed',
-    'invalid-shape'
-]);
 /**
  * Restart-bearing recovery actions whose positive settlement moves Docker's restart count.
  * @member {Set<String>} PLANNED_RESTART_ACTIONS
@@ -161,13 +138,7 @@ function hasPositiveRestartSettlementEvidence(entry, serviceKey) {
     return sameContainer && Number.isFinite(baselineAt) && Number.isFinite(observedAt) && observedAt > baselineAt;
 }
 
-const EMBEDDING_RECOVERY_PROBE_STATUSES = new Set([
-    'never-started',
-    'pending',
-    'healthy',
-    'failed',
-    'terminal'
-]);
+const EMBEDDING_RECOVERY_PROBE_STATUSES = new Set(['never-started', 'pending', 'healthy', 'failed', 'terminal']);
 
 /**
  * @summary Writes a bounded, graph-independent deployment-state snapshot for KB/MC tools.
@@ -361,9 +332,10 @@ export class DeploymentStateBridgeService extends Base {
      * @returns {Promise<Object>}
      */
     async writeSnapshotIfDue({force = false, shouldWrite} = {}) {
-        const now = this.now();
+        const bridge = AiConfig.orchestrator.deploymentStateBridge,
+              now    = this.now();
 
-        if (!AiConfig.orchestrator.deploymentStateBridge.enabled) {
+        if (!bridge.enabled) {
             return {ok: true, status: 'disabled'};
         }
 
@@ -371,7 +343,7 @@ export class DeploymentStateBridgeService extends Base {
             return {ok: true, status: 'in-flight'};
         }
 
-        if (!force && this.lastWriteAt > 0 && now - this.lastWriteAt < AiConfig.orchestrator.deploymentStateBridge.writeIntervalMs) {
+        if (!force && this.lastWriteAt > 0 && now - this.lastWriteAt < bridge.writeIntervalMs) {
             return {ok: true, status: 'skipped'};
         }
 
@@ -388,9 +360,9 @@ export class DeploymentStateBridgeService extends Base {
             }
 
             const result = await writeDeploymentStateSnapshot({
-                filePath: AiConfig.orchestrator.deploymentStateBridge.snapshotPath,
+                filePath: bridge.snapshotPath,
                 snapshot,
-                maxBytes: AiConfig.orchestrator.deploymentStateBridge.maxSnapshotBytes
+                maxBytes: bridge.maxSnapshotBytes
             });
 
             this.lastWriteAt = now;
@@ -405,7 +377,7 @@ export class DeploymentStateBridgeService extends Base {
             if (logged) {
                 const transition = this.lastLoggedSignature === null ? 'first write' : 'service-state changed';
 
-                this.writeLog?.('INFO', `[DeploymentStateBridge] wrote ${snapshot.services.length} service snapshots to ${AiConfig.orchestrator.deploymentStateBridge.snapshotPath} (${transition})`);
+                this.writeLog?.('INFO', `[DeploymentStateBridge] wrote ${snapshot.services.length} service snapshots to ${bridge.snapshotPath} (${transition})`);
                 this.lastLoggedSignature = signature;
             }
 
@@ -637,16 +609,17 @@ export class DeploymentStateBridgeService extends Base {
         }
 
         try {
-            const isMemoryCore = serviceKey === 'mc-server',
-                  probeResult  = await probe({
+            const isMemoryCore          = serviceKey === 'mc-server',
+                  reportRuntimeRevision = isMemoryCore || serviceKey === 'kb-server',
+                  probeResult           = await probe({
                       url,
-                      clientName               : 'neo-orchestrator-direct-probe',
-                      expectedStatus           : bridgeConfig.directProbeExpectedStatus,
-                      identity                 : 'neo-orchestrator-direct-probe',
-                      timeoutMs                : bridgeConfig.directProbeTimeoutMs,
+                      clientName       : 'neo-orchestrator-direct-probe',
+                      expectedStatus   : bridgeConfig.directProbeExpectedStatus,
+                      identity         : 'neo-orchestrator-direct-probe',
+                      timeoutMs        : bridgeConfig.directProbeTimeoutMs,
                       bearerToken,
-                      reportServedPlane        : isMemoryCore,
-                      reportRuntimeRevision    : isMemoryCore || serviceKey === 'kb-server'
+                      reportServedPlane: isMemoryCore,
+                      reportRuntimeRevision
                   });
 
             return {
@@ -654,7 +627,7 @@ export class DeploymentStateBridgeService extends Base {
                 name   : 'direct-endpoint-probe',
                 message: null,
                 ...(probeResult?.plane ? {plane: probeResult.plane} : {}),
-                ...((isMemoryCore || serviceKey === 'kb-server') && probeResult?.runtimeRevision ? {runtimeRevision: projectRuntimeRevision(probeResult.runtimeRevision)} : {}),
+                ...(reportRuntimeRevision && probeResult?.runtimeRevision ? {runtimeRevision: projectRuntimeRevision(probeResult.runtimeRevision)} : {}),
                 ...disposition,
                 acknowledgeIntervention: Boolean(acknowledgeIntervention)
             };
@@ -720,10 +693,11 @@ export class DeploymentStateBridgeService extends Base {
         // Both are DERIVED here because the Memory Core process holds neither the backup mount nor
         // the task state. The resulting bounded bridge verdict is then safe for Memory Core's
         // operator healthcheck to consume without granting that container direct backup authority.
-        const base = {
-            durability,
-            stagingResidue: await summarizeStagingResidue(stagingResidueRoot)
-        };
+        const intervals = AiConfig.orchestrator.intervals,
+              base      = {
+                  durability,
+                  stagingResidue: await summarizeStagingResidue(stagingResidueRoot)
+              };
 
         let retryState = null,
             lastBackup = null;
@@ -731,47 +705,37 @@ export class DeploymentStateBridgeService extends Base {
         try {
             const outcome = await readBackupReceipt({filePath: receiptPath});
 
-            if (outcome.status === 'unreadable') {
-                lastBackup = {
-                    finishedAt: outcome.finishedAt,
-                    kind      : outcome.kind,
-                    status    : 'unreadable'
-                }
-            } else if (outcome.status === 'unreachable') {
+            if (outcome.status === 'ok') {
+                lastBackup = outcome.receipt
+            } else if (outcome.status === 'unreadable' || outcome.status === 'unreachable') {
                 // Projected as a PRESENT object rather than left null, because null is precisely the
                 // value the verdict function reads as observed-absent. An observer that cannot see
                 // the backup root has to say so in a field; staying quiet is indistinguishable from
                 // reporting that the lane has never run.
                 lastBackup = {
-                    finishedAt: null,
+                    finishedAt: outcome.status === 'unreadable' ? outcome.finishedAt : null,
                     kind      : outcome.kind,
-                    status    : 'unreachable'
+                    status    : outcome.status
                 }
-            } else if (outcome.status === 'ok') {
-                lastBackup = outcome.receipt
             }
-        } catch (error) {
-            lastBackup = {
-                finishedAt: null,
-                kind      : 'corrupt',
-                status    : 'unreadable'
-            }
+        } catch {
+            lastBackup = {finishedAt: null, kind: 'corrupt', status: 'unreadable'}
         }
 
         if (backupTaskState) {
             retryState = reconcileBackupRetryStateWithReceipt({
-                backupIntervalMs: AiConfig.orchestrator.intervals.backupMs,
+                backupIntervalMs: intervals.backupMs,
                 durability,
                 lastBackup,
                 now,
                 retryState      : describeBackupRetryState({
                     now,
-                    intervalMs   : AiConfig.orchestrator.intervals.backupMs,
-                    retryDelayMs : AiConfig.orchestrator.intervals.backupRetryDelayMs,
-                    retryWindowMs: AiConfig.orchestrator.intervals.backupRetryWindowMs,
+                    intervalMs   : intervals.backupMs,
+                    retryDelayMs : intervals.backupRetryDelayMs,
+                    retryWindowMs: intervals.backupRetryWindowMs,
                     taskState    : backupTaskState
                 }),
-                retryWindowMs   : AiConfig.orchestrator.intervals.backupRetryWindowMs
+                retryWindowMs   : intervals.backupRetryWindowMs
             });
             base.retry = retryState
         }
@@ -782,8 +746,8 @@ export class DeploymentStateBridgeService extends Base {
             durability,
             lastBackup,
             retryState,
-            backupIntervalMs: AiConfig.orchestrator.intervals.backupMs,
-            retryWindowMs   : AiConfig.orchestrator.intervals.backupRetryWindowMs
+            backupIntervalMs: intervals.backupMs,
+            retryWindowMs   : intervals.backupRetryWindowMs
         });
 
         return base
@@ -803,12 +767,8 @@ export class DeploymentStateBridgeService extends Base {
             proofs         = [],
             observationNow = () => Number.isFinite(observedAt) ? observedAt : this.now();
 
-        let inspect           = null,
-            stats             = null,
-            logs              = null,
-            events            = null,
-            providerResidency = null,
-            providerActivity  = null;
+        let logs             = null,
+            providerActivity = null;
 
         // Retained per operation because target IDENTITY, not just the payload, decides whether two
         // reads describe the same container. `readObserve` resolves a target per call, so a compose
@@ -828,11 +788,10 @@ export class DeploymentStateBridgeService extends Base {
             }
         };
 
-        inspect = await read('inspect');
-        stats   = await read('stats');
-        const statsObservedAt = observationNow();
-
-        const bridgeConfig = AiConfig.orchestrator.deploymentStateBridge;
+        const inspect         = await read('inspect'),
+              stats           = await read('stats'),
+              statsObservedAt = observationNow(),
+              bridgeConfig    = AiConfig.orchestrator.deploymentStateBridge;
 
         if (bridgeConfig.includeLogs) {
             // The interval is derived from the SAME inspect this snapshot publishes, so the slice
@@ -848,15 +807,19 @@ export class DeploymentStateBridgeService extends Base {
 
         const eventsAllowed = bridgeConfig.includeEvents === true &&
             Array.isArray(AiConfig.orchestrator.deploymentRuntimeAccess.readOperations) &&
-            AiConfig.orchestrator.deploymentRuntimeAccess.readOperations.includes('events');
+            AiConfig.orchestrator.deploymentRuntimeAccess.readOperations.includes('events'),
+              makeDeathRead = (status, unavailableReason = null) => ({
+                  status,
+                  source: 'docker-events',
+                  limit : bridgeConfig.recentDeathLimit,
+                  unavailableReason
+              });
 
         let deaths    = null,
-            deathRead = {
-                status           : eventsAllowed ? 'unavailable' : 'disabled',
-                source           : 'docker-events',
-                limit            : bridgeConfig.recentDeathLimit,
-                unavailableReason: eventsAllowed ? 'event-read-failed' : 'channel-disabled'
-            };
+            deathRead = makeDeathRead(
+                eventsAllowed ? 'unavailable' : 'disabled',
+                eventsAllowed ? 'event-read-failed' : 'channel-disabled'
+            );
 
         if (eventsAllowed) {
             // Contained to the CHANNEL, deliberately. Both validators below throw on a bad
@@ -870,9 +833,8 @@ export class DeploymentStateBridgeService extends Base {
             // leaf. An invalid optional channel degrades that one channel and says so; everything else
             // keeps writing, which is the property the arm below pins.
             try {
-                const eventWindow = this.resolveEventWindow({serviceKey, observedAt: observationNow()});
-
-                events = await read('events', eventWindow);
+                const eventWindow = this.resolveEventWindow({serviceKey, observedAt: observationNow()}),
+                      events      = await read('events', eventWindow);
 
                 if (events !== null) {
                     deaths = foldDockerDeathEvents(
@@ -882,12 +844,7 @@ export class DeploymentStateBridgeService extends Base {
                     );
                     this.recentDeathsByService.set(serviceKey, deaths);
                     this.eventCursorByService.set(serviceKey, events.appliedUntil || eventWindow.until);
-                    deathRead = {
-                        status           : 'available',
-                        source           : 'docker-events',
-                        limit            : bridgeConfig.recentDeathLimit,
-                        unavailableReason: null
-                    };
+                    deathRead = makeDeathRead('available');
                 } else {
                     deathRead.unavailableReason = errors.find(entry => entry?.operation === 'events')?.reason || 'event-read-failed';
                 }
@@ -896,16 +853,12 @@ export class DeploymentStateBridgeService extends Base {
                 // tell "the channel is misconfigured" from "the channel could not be read", and leave
                 // the cursor and the death history untouched so a corrected leaf recovers on its own.
                 this.writeLog?.('WARN', `[DeploymentStateBridge] REM run-state channel misconfigured, continuing without it: ${error.message}`);
-                deaths = null;
-                deathRead = {
-                    ...deathRead,
-                    status           : 'unavailable',
-                    unavailableReason: 'event-config-invalid'
-                };
+                deaths    = null;
+                deathRead = makeDeathRead('unavailable', 'event-config-invalid');
             }
         }
 
-        providerResidency = await this.collectProviderResidency({serviceKey, observedAt: observationNow()});
+        const providerResidency = await this.collectProviderResidency({serviceKey, observedAt: observationNow()});
 
         // Gated by its OWN predicate, not residency's. On a split-lane plane residency names the CHAT
         // service while this reading is taken against the EMBEDDING host — sharing the predicate
@@ -946,47 +899,34 @@ export class DeploymentStateBridgeService extends Base {
         // reads — so diagnosis consumes them rather than re-deriving, and there stays exactly one
         // place that decides what "a Node service" and "the log tail" mean.
         const
-            inspectSummary = summarizeInspect(inspect),
+            inspectSummary       = summarizeInspect(inspect),
+            nodeCommand          = inspectSummary?.nodeCommand ?? null,
+            incarnationStartedAt = inspectSummary?.currentRun?.startedAt ?? null,
+            inspectContainerId   = proofByOperation.inspect?.target?.containerId,
             // The interval proves a TIME RANGE; this proves it was applied to the container whose
             // inspect produced the stopped fact. Both are required before a slice may be called
             // incarnation-bounded — a matching range on a different container is not this run.
-            sameTarget     = Boolean(
-                proofByOperation.logs?.target?.containerId &&
-                proofByOperation.inspect?.target?.containerId &&
-                proofByOperation.logs.target.containerId === proofByOperation.inspect.target.containerId
-            ),
-            sampleContainerId = typeof proofByOperation.inspect?.target?.containerId === 'string' &&
-                proofByOperation.inspect.target.containerId === proofByOperation.stats?.target?.containerId
-                ? proofByOperation.inspect.target.containerId
+            sameTarget           = Boolean(inspectContainerId && proofByOperation.logs?.target?.containerId === inspectContainerId),
+            sampleContainerId    = typeof inspectContainerId === 'string' && inspectContainerId === proofByOperation.stats?.target?.containerId
+                ? inspectContainerId
                 : null,
-            logSummary     = summarizeLogs(logs, bridgeConfig.logMaxBytes, {
+            logSummary           = summarizeLogs(logs, bridgeConfig.logMaxBytes, {
                 sameTarget,
                 // Published INSIDE `logs` rather than as a sibling field, because it answers a
                 // question about the same stream: the tail says what this service is doing, the head
                 // says what it decided. A reader chasing one will look where the other lives.
-                startup: await this.readStartupLogHead({
-                    serviceKey,
-                    incarnationStartedAt: inspectSummary?.currentRun?.startedAt ?? null
-                })
+                startup: await this.readStartupLogHead({serviceKey, incarnationStartedAt})
             }),
             // Consumes the SAME `nodeCommand` observation the heap attribution uses, rather than
             // re-deriving what "a Node service" means. Placed after the summary for that reason
             // alone; it is otherwise a sibling of `providerResidency` — nullable, non-Docker-derived,
             // and published on the same record.
-            heapObservation = this.readHeapObservation({
-                serviceKey,
-                nodeCommand: inspectSummary?.nodeCommand ?? null,
-                observedAt : statsObservedAt
-            }),
+            heapObservation      = this.readHeapObservation({serviceKey, nodeCommand, observedAt: statsObservedAt}),
             // Consumes the same `nodeCommand` observation for the same reason the heap read does, and
             // additionally the incarnation start — because config is invalidated by a restart rather
             // than by elapsed time. Both are already resolved on `inspectSummary`; nothing here
             // re-derives what a Node service is or when this container came up.
-            resolvedConfig  = this.readResolvedConfig({
-                serviceKey,
-                nodeCommand         : inspectSummary?.nodeCommand ?? null,
-                incarnationStartedAt: inspectSummary?.currentRun?.startedAt ?? null
-            });
+            resolvedConfig       = this.readResolvedConfig({serviceKey, nodeCommand, incarnationStartedAt});
 
         // Remembered HERE rather than at the read above, because the heap observation rides ON the
         // stats sample and is only resolvable once `inspectSummary` exists. Nothing between the two
@@ -1008,11 +948,12 @@ export class DeploymentStateBridgeService extends Base {
             baseline  : churnBaseline,
             observedAt: observationNow()
         });
+        const residencyEligible = this.isProviderResidencyServiceKey(serviceKey);
 
         // Query after every preceding async read and immediately before the synchronous diagnosis.
         // This is the safety boundary: a snapshot-start projection can claim idle even though a
         // request began while earlier services were still being observed.
-        if (this.isProviderResidencyServiceKey(serviceKey)) {
+        if (residencyEligible) {
             providerActivity = await this.collectProviderActivity({observedAt: observationNow()});
         }
 
@@ -1031,13 +972,13 @@ export class DeploymentStateBridgeService extends Base {
                 providerActivity,
                 providerLaneShape,
                 providerModelIdentity,
-                providerResidencyEligible: this.isProviderResidencyServiceKey(serviceKey),
+                providerResidencyEligible: residencyEligible,
                 churnBaseline            : churnBaseline?.unreadable ? undefined : churnBaseline,
                 plannedRestarts          : plannedRestarts.count,
                 // `null` when `includeLogs` is off — which must surface as an UNAVAILABLE
                 // attribution, never as "not a heap death". A disabled channel is not evidence.
                 logs                 : logSummary,
-                nodeCommand          : inspectSummary?.nodeCommand ?? null,
+                nodeCommand,
                 declaredHeapCeilingMb: inspectSummary?.declaredHeapCeilingMb ?? null,
                 observedAt           : diagnosisObservedAt
             })
@@ -1092,7 +1033,7 @@ export class DeploymentStateBridgeService extends Base {
                 // Decides heap-vs-container scope, so the projection measures memory's window on the
                 // same clock the saturation fact does. Omitting it made the projection report a
                 // container-scope span for a heap-scope service.
-                nodeCommand: inspectSummary?.nodeCommand ?? null
+                nodeCommand
             })
             : null;
 
@@ -1139,7 +1080,7 @@ export class DeploymentStateBridgeService extends Base {
             //
             // The flag was already passed into `diagnose()` and simply never reached the record, so
             // every reader outside this process had strictly less information than the producer.
-            providerResidencyEligible: this.isProviderResidencyServiceKey(serviceKey),
+            providerResidencyEligible: residencyEligible,
             providerActivity,
             // AC-3: published on a HEALTHY plane too, not only on mismatch. Proving a lane is shaped
             // right previously took a shell on the host and a multi-session investigation; the whole
@@ -1181,20 +1122,23 @@ export class DeploymentStateBridgeService extends Base {
      */
     collectBridgeDiagnostics({services, observedAt}) {
         const
-            serviceList          = Array.isArray(services) ? services : [],
+            runtimeAccess        = AiConfig.orchestrator.deploymentRuntimeAccess,
+            bridge               = AiConfig.orchestrator.deploymentStateBridge,
+            serviceList          = copyArray(services),
             degradedServices     = serviceList.filter(service => service.status === 'degraded'),
+            allErrors            = serviceList.flatMap(service => service.errors || []),
             serviceFailureStates = serviceList.map(service => ({
                 serviceKey: service.serviceKey,
                 status    : service.status,
                 reasons   : unique((service.errors || []).map(error => error.reason).filter(Boolean))
             })),
-            failureReasonCounts    = countBy(serviceList.flatMap(service => (service.errors || []).map(error => error.reason || 'unknown'))),
-            operationFailureCounts = countBy(serviceList.flatMap(service => (service.errors || []).map(error => error.operation || 'unknown'))),
-            lookupFailureCount     = serviceList.filter(hasLookupFailure).length,
+            failureReasonCounts           = countBy(allErrors.map(error => error.reason || 'unknown')),
+            operationFailureCounts        = countBy(allErrors.map(error => error.operation || 'unknown')),
+            lookupFailureCount            = serviceList.filter(hasLookupFailure).length,
             undeclaredHeapCeilingServices = selectUndeclaredHeapCeilingServices(serviceList),
-            allServicesDegraded    = serviceList.length > 0 && degradedServices.length === serviceList.length,
-            broadLookupFailure     = serviceList.length > 0 && lookupFailureCount === serviceList.length,
-            reason                 = broadLookupFailure
+            allServicesDegraded           = serviceList.length > 0 && degradedServices.length === serviceList.length,
+            broadLookupFailure            = serviceList.length > 0 && lookupFailureCount === serviceList.length,
+            reason                        = broadLookupFailure
                 ? 'broad-service-lookup-failure'
                 : degradedServices.length > 0 ? 'partial-service-observation-failure' : null;
 
@@ -1205,25 +1149,25 @@ export class DeploymentStateBridgeService extends Base {
             status       : degradedServices.length > 0 ? 'degraded' : 'available',
             reason,
             runtimeAccess: {
-                enabled            : AiConfig.orchestrator.deploymentRuntimeAccess.enabled,
-                mechanism          : AiConfig.orchestrator.deploymentRuntimeAccess.mechanism,
-                composeProject     : AiConfig.orchestrator.deploymentRuntimeAccess.composeProject,
-                allowedServices    : Array.isArray(AiConfig.orchestrator.deploymentRuntimeAccess.allowedServices) ? [...AiConfig.orchestrator.deploymentRuntimeAccess.allowedServices] : [],
-                readOperations     : Array.isArray(AiConfig.orchestrator.deploymentRuntimeAccess.readOperations) ? [...AiConfig.orchestrator.deploymentRuntimeAccess.readOperations] : [],
-                lifecycleOperations: Array.isArray(AiConfig.orchestrator.deploymentRuntimeAccess.lifecycleOperations) ? [...AiConfig.orchestrator.deploymentRuntimeAccess.lifecycleOperations] : [],
-                auditMode          : AiConfig.orchestrator.deploymentRuntimeAccess.auditMode
+                enabled            : runtimeAccess.enabled,
+                mechanism          : runtimeAccess.mechanism,
+                composeProject     : runtimeAccess.composeProject,
+                allowedServices    : copyArray(runtimeAccess.allowedServices),
+                readOperations     : copyArray(runtimeAccess.readOperations),
+                lifecycleOperations: copyArray(runtimeAccess.lifecycleOperations),
+                auditMode          : runtimeAccess.auditMode
             },
             bridgeConfig: {
-                allowedServices             : Array.isArray(AiConfig.orchestrator.deploymentStateBridge.allowedServices) ? [...AiConfig.orchestrator.deploymentStateBridge.allowedServices] : [],
+                allowedServices             : copyArray(bridge.allowedServices),
                 effectiveServiceKeys        : this.getServiceKeys(),
-                includeEvents               : AiConfig.orchestrator.deploymentStateBridge.includeEvents,
-                includeLogs                 : AiConfig.orchestrator.deploymentStateBridge.includeLogs,
-                eventLookbackMs             : Number.isFinite(AiConfig.orchestrator.deploymentStateBridge.eventLookbackMs) ? AiConfig.orchestrator.deploymentStateBridge.eventLookbackMs : null,
-                recentDeathLimit            : Number.isFinite(AiConfig.orchestrator.deploymentStateBridge.recentDeathLimit) ? AiConfig.orchestrator.deploymentStateBridge.recentDeathLimit : null,
-                logTail                     : Number.isFinite(AiConfig.orchestrator.deploymentStateBridge.logTail) ? AiConfig.orchestrator.deploymentStateBridge.logTail : null,
-                logMaxBytes                 : Number.isFinite(AiConfig.orchestrator.deploymentStateBridge.logMaxBytes) ? AiConfig.orchestrator.deploymentStateBridge.logMaxBytes : null,
-                statsSampleWindow           : Number.isFinite(AiConfig.orchestrator.deploymentStateBridge.statsSampleWindow) ? AiConfig.orchestrator.deploymentStateBridge.statsSampleWindow : null,
-                providerResidencyServiceKeys: Array.isArray(AiConfig.orchestrator.deploymentStateBridge.providerResidencyServiceKeys) ? [...AiConfig.orchestrator.deploymentStateBridge.providerResidencyServiceKeys] : [],
+                includeEvents               : bridge.includeEvents,
+                includeLogs                 : bridge.includeLogs,
+                eventLookbackMs             : numberOrNull(bridge.eventLookbackMs),
+                recentDeathLimit            : numberOrNull(bridge.recentDeathLimit),
+                logTail                     : numberOrNull(bridge.logTail),
+                logMaxBytes                 : numberOrNull(bridge.logMaxBytes),
+                statsSampleWindow           : numberOrNull(bridge.statsSampleWindow),
+                providerResidencyServiceKeys: copyArray(bridge.providerResidencyServiceKeys),
                 // Residency keys the bridge will never evaluate, because it only ever tests the
                 // predicate against a service it ENUMERATES. The effect is PER KEY, not global: a
                 // listed key contributes nothing while any enumerated peer keeps observing normally,
@@ -1272,15 +1216,15 @@ export class DeploymentStateBridgeService extends Base {
         observedAt,
         acknowledgeIntervention = this.acknowledgeProviderResidencyIntervention
     }) {
-        if (!this.isProviderResidencyServiceKey(serviceKey)) {
-            return null;
-        }
+        if (!this.isProviderResidencyServiceKey(serviceKey)) return null;
 
         const targetIdentity = {kind: 'compose-service', id: serviceKey},
               probe          = this.providerResidencyProbe || probeProviderParallelModelCapacity;
 
+        let source, payload;
+
         try {
-            const result = await probe({
+            source = await probe({
                 timeoutMs: AiConfig.orchestrator.providerReadiness.timeoutMs,
                 serviceKey,
                 observedAt
@@ -1297,40 +1241,20 @@ export class DeploymentStateBridgeService extends Base {
             // production: not eligible (the check above), or an injected probe declining. That is
             // why `providerResidencyEligible` is now on the record — it separates them for a reader
             // who cannot see which probe was installed.
-            if (!result) {
-                return null;
-            }
+            if (!source) return null;
 
-            const disposition = resolveBridgeProbeDisposition(
-                result,
-                probe,
-                PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION
-            );
-
-            return {
-                ...result,
-                ...disposition,
-                acknowledgeIntervention: Boolean(acknowledgeIntervention),
-                targetIdentity
-            };
+            payload = source;
         } catch (error) {
-            const disposition = resolveBridgeProbeDisposition(
-                error,
-                probe,
-                PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION
-            );
-
-            return {
-                ready      : null,
-                degraded   : true,
-                provider   : 'unknown',
-                probeFailed: true,
-                message    : error.message,
-                ...disposition,
-                acknowledgeIntervention: Boolean(acknowledgeIntervention),
-                targetIdentity
-            };
+            source  = error;
+            payload = {ready: null, degraded: true, provider: 'unknown', probeFailed: true, message: error.message};
         }
+
+        return {
+            ...payload,
+            ...resolveBridgeProbeDisposition(source, probe, PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION),
+            acknowledgeIntervention: Boolean(acknowledgeIntervention),
+            targetIdentity
+        };
     }
 
     /**
@@ -1459,17 +1383,16 @@ export class DeploymentStateBridgeService extends Base {
     async collectProviderModelIdentity({observedAt = this.now()} = {}) {
         const host = getOpenAiCompatibleHost(AiConfig);
 
-        if (!host) {
-            return null;
-        }
+        if (!host) return null;
 
-        const configuredModel = AiConfig.openAiCompatible.embeddingModel;
+        const openAiConfig    = AiConfig.openAiCompatible,
+              configuredModel = openAiConfig.embeddingModel,
+              result          = (state, reason, servedModelIds = null) => ({
+                  state, configuredModel: configuredModel || null, servedModelIds, host, observedAt, reason
+              });
 
         if (!configuredModel) {
-            return {
-                state : 'unconfigured', configuredModel: null, servedModelIds: null, host, observedAt,
-                reason: 'no embedding model is configured for the OpenAI-compatible lane; nothing to compare against'
-            };
+            return result('unconfigured', 'no embedding model is configured for the OpenAI-compatible lane; nothing to compare against');
         }
 
         const probe = this.providerModelIdentityProbe || fetchOpenAiCompatibleModelIds;
@@ -1478,17 +1401,14 @@ export class DeploymentStateBridgeService extends Base {
 
         try {
             apiKey = this.providerModelIdentityKey ? this.providerModelIdentityKey() : readSecretCarrier({
-                value    : AiConfig.openAiCompatible.apiKey,
-                file     : AiConfig.openAiCompatible.apiKeyFile,
+                value    : openAiConfig.apiKey,
+                file     : openAiConfig.apiKeyFile,
                 valueName: 'openAiCompatible.apiKey',
                 fileName : 'openAiCompatible.apiKeyFile'
             })
         } catch (error) {
             // a misconfigured key is named in the carrier's own words, never reported as a silent endpoint
-            return {
-                state : 'unobservable', configuredModel, servedModelIds: null, host, observedAt,
-                reason: `${error.message} GET /v1/models was not asked; identity is unobserved, not confirmed`
-            };
+            return result('unobservable', `${error.message} GET /v1/models was not asked; identity is unobserved, not confirmed`);
         }
 
         try {
@@ -1498,22 +1418,17 @@ export class DeploymentStateBridgeService extends Base {
                 apiKey
             });
         } catch (error) {
-            return {
-                state : 'unobservable', configuredModel, servedModelIds: null, host, observedAt,
-                reason: error.status === 401 || error.status === 403
-                    ? `the endpoint ${apiKey ? 'refused the lane\'s key' : 'wants a key, and the lane has none'} on GET /v1/models (HTTP ${error.status}): check openAiCompatible.apiKey or apiKeyFile; identity is unobserved, not confirmed`
-                    : `the endpoint did not answer GET /v1/models (${error.message}); identity is unobserved, not confirmed`
-            };
+            return result('unobservable', error.status === 401 || error.status === 403
+                ? `the endpoint ${apiKey ? 'refused the lane\'s key' : 'wants a key, and the lane has none'} on GET /v1/models (HTTP ${error.status}): check openAiCompatible.apiKey or apiKeyFile; identity is unobserved, not confirmed`
+                : `the endpoint did not answer GET /v1/models (${error.message}); identity is unobserved, not confirmed`
+            );
         }
 
         // `/v1/models` is conventional rather than guaranteed: a proxy or minimal runtime can answer
         // 200 carrying nothing enumerable, and zero rows there cannot separate "serves no models"
         // from "does not answer this question". Unobservable, not a mismatch.
         if (!Array.isArray(servedModelIds) || servedModelIds.length === 0) {
-            return {
-                state : 'unobservable', configuredModel, servedModelIds: null, host, observedAt,
-                reason: 'the endpoint answered with no enumerable model list; identity is unobserved, not confirmed'
-            };
+            return result('unobservable', 'the endpoint answered with no enumerable model list; identity is unobserved, not confirmed');
         }
 
         // Implicit-tag tolerant for the same reason the embed path is: this lane's default host is
@@ -1522,11 +1437,8 @@ export class DeploymentStateBridgeService extends Base {
         // already correct. A confident wrong instruction is a worse failure than silence, which is
         // the argument this service's own remediation prose makes.
         return servedModelIds.some(servedId => satisfiesRequiredModelIdOnOpenAiCompatibleLane(configuredModel, servedId))
-            ? {state: 'match', configuredModel, servedModelIds, host, observedAt, reason: null}
-            : {
-                state : 'mismatch', configuredModel, servedModelIds, host, observedAt,
-                reason: `configured embedding model '${configuredModel}' is not served by this endpoint; observed=${servedModelIds.join(', ')}.`
-            };
+            ? result('match', null, servedModelIds)
+            : result('mismatch', `configured embedding model '${configuredModel}' is not served by this endpoint; observed=${servedModelIds.join(', ')}.`, servedModelIds);
     }
 
     isProviderResidencyServiceKey(serviceKey) {
@@ -1739,96 +1651,32 @@ export class DeploymentStateBridgeService extends Base {
      * @returns {Object} Always an envelope; `observation` is `null` whenever `status` is `unavailable`.
      */
     readHeapObservation({serviceKey, nodeCommand, observedAt, config = AiConfig.heapObservation}) {
-        const
-            maxSkewMs    = config.maxSkewMs,
-            staleAfterMs = config.staleAfterMs,
-            unavailable  = reason => ({
-                schemaVersion    : 1,
-                recordType       : 'deployment-heap-observation',
-                serviceKey,
-                provenance       : 'self-reported',
-                status           : 'unavailable',
-                unavailableReason: reason,
-                ageMs            : null,
-                pairable         : false,
-                maxSkewMs,
-                staleAfterMs,
-                observation      : null
-            });
+        const {maxSkewMs, staleAfterMs} = config;
 
-        if (!config.enabled) {
-            // A disabled channel is not evidence of a healthy heap, exactly as a disabled log read is
-            // not evidence of a clean exit.
-            return unavailable('channel-disabled')
-        }
-
-        // Fail closed on identity rather than on the file's absence: a non-Node service must never
-        // produce an observation even if a stale or hand-placed file sits at its path.
-        //
-        // **The REFUSAL is one decision; the REASON is two.** `nodeCommand !== true` is the correct
-        // gate — both "not Node" and "could not tell" must refuse — but reporting both as `not-node`
-        // collapses a positive classification together with an absence of one. A downstream consumer
-        // then reads `not-node` as an assertion that the service HAS no heap, when it may only mean
-        // the inspect was unreadable. That is exactly what happened: the diagnosis service treated an
-        // all-`not-node` window as source-owned authority for the container-scoped ratio, so an
-        // unknown identity manufactured a container fact it had no standing to make.
-        // A fail-closed refusal is not a positive classification, and must not be published as one.
-        if (nodeCommand !== true) {
-            return unavailable(nodeCommand === false ? 'not-node' : 'identity-unknown')
-        }
-
-        let record;
-
-        try {
-            record = fs.readJsonSync(path.resolve(config.dir, `${serviceKey}.json`))
-        } catch (error) {
-            return unavailable(error.code === 'ENOENT' ? 'absent' : 'unreadable')
-        }
-
-        if (record?.recordType !== 'process-heap-observation') {
-            return unavailable('malformed')
-        }
-
-        // The reader resolved this path from `serviceKey`; the writer stamped the record with its own.
-        // Comparing them is what makes a mixed-up mount or a copied file detectable instead of
-        // silently attributing one process's heap to another — the same falsifier `incarnationBounded`
-        // applies to log slices.
-        if (record.serviceKey !== serviceKey) {
-            return unavailable('identity-mismatch')
-        }
-
-        const stamp = record.observation?.observedAt;
-
-        if (!Number.isFinite(stamp)) {
-            return unavailable('malformed')
-        }
-
-        const ageMs = observedAt - stamp;
-
-        // A report from the future means the two clocks disagree, and pairing numbers across
-        // disagreeing clocks is the arithmetic hazard this bound exists to prevent. Reported as its
-        // own reason rather than folded into staleness, because the remedy is different.
-        if (ageMs < -maxSkewMs) {
-            return unavailable('clock-skew')
-        }
-
-        if (ageMs > staleAfterMs) {
-            return unavailable('stale')
-        }
-
-        return {
-            schemaVersion    : 1,
-            recordType       : 'deployment-heap-observation',
+        return readSelfReportedNodeFile({
             serviceKey,
-            provenance       : 'self-reported',
-            status           : 'available',
-            unavailableReason: null,
-            ageMs,
-            pairable         : Math.abs(ageMs) <= maxSkewMs,
-            maxSkewMs,
-            staleAfterMs,
-            observation      : record.observation
-        }
+            nodeCommand,
+            config,
+            fileName         : `${serviceKey}.json`,
+            recordType       : 'deployment-heap-observation',
+            sourceRecordType : 'process-heap-observation',
+            unavailableFields: {ageMs: null, pairable: false, maxSkewMs, staleAfterMs, observation: null},
+            project          : record => {
+                const stamp = record.observation?.observedAt;
+
+                if (!Number.isFinite(stamp)) return {unavailableReason: 'malformed'};
+
+                const ageMs = observedAt - stamp;
+
+                // A report from the future means the two clocks disagree, and pairing numbers across
+                // disagreeing clocks is the arithmetic hazard this bound exists to prevent. Reported as its
+                // own reason rather than folded into staleness, because the remedy is different.
+                if (ageMs < -maxSkewMs)   return {unavailableReason: 'clock-skew'};
+                if (ageMs > staleAfterMs) return {unavailableReason: 'stale'};
+
+                return {ageMs, pairable: Math.abs(ageMs) <= maxSkewMs, maxSkewMs, staleAfterMs, observation: record.observation};
+            }
+        });
     }
 
     /**
@@ -1871,59 +1719,46 @@ export class DeploymentStateBridgeService extends Base {
      * @returns {Promise<Object>} Always an envelope; `text` is `null` whenever `status` is `unavailable`.
      */
     async readStartupLogHead({serviceKey, incarnationStartedAt, config = AiConfig.orchestrator.deploymentStateBridge}) {
-        const unavailable = reason => ({
-            schemaVersion       : 1,
-            recordType          : 'deployment-startup-log-head',
-            serviceKey,
-            status              : 'unavailable',
-            unavailableReason   : reason,
-            incarnationStartedAt: incarnationStartedAt ?? null,
-            windowMs            : null,
-            lines               : null,
-            text                : null,
-            truncated           : false
-        });
+        const base = {
+                  schemaVersion       : 1,
+                  recordType          : 'deployment-startup-log-head',
+                  serviceKey,
+                  incarnationStartedAt: incarnationStartedAt ?? null
+              },
+              unavailable = reason => ({
+                  ...base,
+                  status           : 'unavailable',
+                  unavailableReason: reason,
+                  windowMs         : null,
+                  lines            : null,
+                  text             : null,
+                  truncated        : false
+              });
 
-        if (!config.includeLogs) {
-            // A disabled log channel is not evidence that the service reported nothing.
-            return unavailable('channel-disabled')
-        }
+        // A disabled log channel is not evidence that the service reported nothing.
+        if (!config.includeLogs) return unavailable('channel-disabled');
 
         const startedAtMs = Date.parse(incarnationStartedAt ?? '');
 
         // Without a known incarnation start there is no window to ask for, and guessing one would
         // reach into a PREVIOUS incarnation — the exact poison `since` exists to remove on the tail.
-        if (!Number.isFinite(startedAtMs)) {
-            return unavailable('incarnation-start-unknown')
-        }
+        if (!Number.isFinite(startedAtMs)) return unavailable('incarnation-start-unknown');
 
-        const windowMs = Number.isFinite(config.startupLogWindowMs) && config.startupLogWindowMs > 0
-            ? config.startupLogWindowMs
-            : null;
-
-        if (windowMs === null) {
-            return unavailable('window-not-configured')
-        }
-
-        const maxLines = Number.isFinite(config.startupLogMaxLines) && config.startupLogMaxLines > 0
-            ? config.startupLogMaxLines
-            : null;
+        const windowMs = positiveNumberOrNull(config.startupLogWindowMs);
+        if (windowMs === null) return unavailable('window-not-configured');
 
         // Refused rather than defaulted, for the same reason the window is. There IS a usable
         // fallback here — `readTargetLogs` resolves `tail ?? logTail ?? 200` — and taking it is the
         // failure: `logTail` is sized for recent activity, so the head read would come back as the
         // last ~200 lines OF the startup window. A missing ceiling that yields a tail-of-head is
         // worse than no head at all, because the wrong answer looks like the right one.
-        if (maxLines === null) {
-            return unavailable('line-ceiling-not-configured')
-        }
+        const maxLines = positiveNumberOrNull(config.startupLogMaxLines);
+        if (maxLines === null) return unavailable('line-ceiling-not-configured');
 
         const cached = this.startupLogHeadsByService.get(serviceKey);
 
         // Structural invalidation: same incarnation start means the same head, byte for byte.
-        if (cached && cached.startedAt === incarnationStartedAt) {
-            return cached.record
-        }
+        if (cached?.startedAt === incarnationStartedAt) return cached.record;
 
         let response;
 
@@ -1941,7 +1776,7 @@ export class DeploymentStateBridgeService extends Base {
                 tail     : maxLines
             });
         } catch (error) {
-            return unavailable(error.code === 'ENOENT' ? 'absent' : 'unreadable')
+            return unavailable(error.code === 'ENOENT' ? 'absent' : 'unreadable');
         }
 
         // `readObserve` answers `{data, proof}`; the payload is on `data`. Unwrapped here rather than
@@ -1949,21 +1784,24 @@ export class DeploymentStateBridgeService extends Base {
         // that skipped it would find `undefined` and report an empty window — a wrong reason rather
         // than a missing value, which is the harder failure to notice.
         const bounded = boundUtf8Head(response?.data?.logs, config.logMaxBytes),
-              text    = bounded.text.trim();
+              // Nothing is cached until the window has CLOSED, and that gate is the whole correctness of the
+              // cache. `since`/`until` name a fixed range in the past, so once `now` is beyond its end the
+              // content of that range is final and re-reading buys nothing. INSIDE the window it is still
+              // filling: a sweep landing at t+5s sees whatever flushed by t+5s, and caching that freezes a
+              // partial answer for the life of the incarnation.
+              //
+              // It is not a contrived window — `startupLogWindowMs` is sized at 60s against model loading,
+              // the slowest startup on this plane and the one whose geometry is most wanted, so the service
+              // most worth reading is exactly the one whose first observation lands in the empty part of its
+              // own window. A few uncached reads during the seconds a container boots is the entire cost.
+              cacheIfClosed = record => {
+                  if (this.now() > startedAtMs + windowMs) {
+                      this.startupLogHeadsByService.set(serviceKey, {startedAt: incarnationStartedAt, record});
+                  }
+                  return record;
+              };
 
-        // Nothing is cached until the window has CLOSED, and that gate is the whole correctness of the
-        // cache. `since`/`until` name a fixed range in the past, so once `now` is beyond its end the
-        // content of that range is final and re-reading buys nothing. INSIDE the window it is still
-        // filling: a sweep landing at t+5s sees whatever flushed by t+5s, and caching that freezes a
-        // partial answer for the life of the incarnation.
-        //
-        // It is not a contrived window — `startupLogWindowMs` is sized at 60s against model loading,
-        // the slowest startup on this plane and the one whose geometry is most wanted, so the service
-        // most worth reading is exactly the one whose first observation lands in the empty part of its
-        // own window. A few uncached reads during the seconds a container boots is the entire cost.
-        const windowClosed = this.now() > startedAtMs + windowMs;
-
-        if (!text) {
+        if (!bounded.text.trim()) {
             // Distinguished from a failed read: the window was asked for and came back empty, which on
             // a long-running container means rotation has carried the head away. Naming that is what
             // keeps a reader from concluding the service was silent at boot.
@@ -1973,22 +1811,16 @@ export class DeploymentStateBridgeService extends Base {
             // unreadable-startup-facts failure this read exists to prevent, arriving through its own
             // optimisation. `windowClosed` separates them: after the window ends, empty can only mean
             // rotated.
-            const empty = unavailable('window-empty-or-rotated');
-
-            if (windowClosed) {
-                this.startupLogHeadsByService.set(serviceKey, {startedAt: incarnationStartedAt, record: empty})
-            }
-
-            return empty
+            return cacheIfClosed(unavailable('window-empty-or-rotated'));
         }
 
-        const record = {
-            schemaVersion    : 1,
-            recordType       : 'deployment-startup-log-head',
-            serviceKey,
+        // Same gate as the empty arm, for the same reason: a head read at t+5s holds only what
+        // flushed by t+5s. Caching that freezes a PARTIAL banner, losing precisely the resolved
+        // geometry line — an engine's KV-cache and compute-buffer sizes — that the head is read for.
+        return cacheIfClosed({
+            ...base,
             status           : 'available',
             unavailableReason: null,
-            incarnationStartedAt,
             windowMs,
             // Counted on the string that is PUBLISHED. These used to disagree: the count came from
             // the trimmed text while the payload carried the untrimmed one, so a head ending in a
@@ -2002,16 +1834,7 @@ export class DeploymentStateBridgeService extends Base {
             lines    : countLines(bounded.text),
             text     : bounded.text,
             truncated: bounded.truncated
-        };
-
-        // Same gate as the empty arm, for the same reason: a head read at t+5s holds only what
-        // flushed by t+5s. Caching that freezes a PARTIAL banner, losing precisely the resolved
-        // geometry line — an engine's KV-cache and compute-buffer sizes — that the head is read for.
-        if (windowClosed) {
-            this.startupLogHeadsByService.set(serviceKey, {startedAt: incarnationStartedAt, record})
-        }
-
-        return record
+        });
     }
 
     /**
@@ -2053,83 +1876,39 @@ export class DeploymentStateBridgeService extends Base {
      * @returns {Object} Always an envelope; `disclosed` is `null` whenever `status` is `unavailable`.
      */
     readResolvedConfig({serviceKey, nodeCommand, incarnationStartedAt, config = AiConfig.heapObservation}) {
-        const unavailable = reason => ({
-            schemaVersion    : 1,
-            recordType       : 'deployment-resolved-config',
+        return readSelfReportedNodeFile({
             serviceKey,
-            provenance       : 'self-reported',
-            status           : 'unavailable',
-            unavailableReason: reason,
-            observedAt       : null,
-            disclosed        : null,
-            omitted          : null
+            nodeCommand,
+            config,
+            fileName         : `${serviceKey}.resolved-config.json`,
+            recordType       : 'deployment-resolved-config',
+            sourceRecordType : 'deployment-resolved-config',
+            unavailableFields: {observedAt: null, disclosed: null, omitted: null},
+            project          : record => {
+                if (!record.disclosed || typeof record.disclosed !== 'object' || Array.isArray(record.disclosed) || !Number.isFinite(record.observedAt)) {
+                    return {unavailableReason: 'malformed'};
+                }
+
+                const incarnationStart = Date.parse(incarnationStartedAt ?? '');
+
+                // Only refuse when the incarnation start is KNOWN and the record predates it. An unparseable
+                // start is an instrument gap, and refusing on it would convert "we cannot tell which
+                // incarnation this is from" into "the configuration is unknown" — discarding a record that is
+                // almost certainly current.
+                if (Number.isFinite(incarnationStart) && record.observedAt < incarnationStart) {
+                    return {unavailableReason: 'stale-incarnation'};
+                }
+
+                return {
+                    observedAt: new Date(record.observedAt).toISOString(),
+                    disclosed : record.disclosed,
+                    // Normalised to an array so a consumer never has to distinguish a writer that omitted
+                    // nothing from one that predates the field. An empty array is a real claim here — "every
+                    // allowlisted path reported" — while a null `disclosed` above is the absence of any claim.
+                    omitted   : Array.isArray(record.omitted) ? record.omitted : []
+                };
+            }
         });
-
-        if (!config.enabled) {
-            // A disabled channel is not evidence that the configuration is the default.
-            return unavailable('channel-disabled')
-        }
-
-        // Fail closed on identity, and split the reason exactly as the heap reader does: `not-node` is
-        // a positive classification ("this container cannot run a reporter"), `identity-unknown` is the
-        // absence of one. Collapsing them once let an unreadable inspect masquerade as a structural
-        // fact, and the remedy differs — the first is permanent, the second is an instrument problem.
-        if (nodeCommand !== true) {
-            return unavailable(nodeCommand === false ? 'not-node' : 'identity-unknown')
-        }
-
-        let record;
-
-        try {
-            record = fs.readJsonSync(path.resolve(config.dir, `${serviceKey}.resolved-config.json`))
-        } catch (error) {
-            return unavailable(error.code === 'ENOENT' ? 'absent' : 'unreadable')
-        }
-
-        if (record?.recordType !== 'deployment-resolved-config') {
-            return unavailable('malformed')
-        }
-
-        // The reader resolved this path from `serviceKey`; the writer stamped the record with its own.
-        // Comparing them makes a mixed-up mount or a copied file detectable instead of silently
-        // attributing one service's configuration to another — which on this field would be the exact
-        // wrong-process answer the whole design exists to avoid, arriving by a different route.
-        if (record.serviceKey !== serviceKey) {
-            return unavailable('identity-mismatch')
-        }
-
-        if (!record.disclosed || typeof record.disclosed !== 'object' || Array.isArray(record.disclosed)) {
-            return unavailable('malformed')
-        }
-
-        if (!Number.isFinite(record.observedAt)) {
-            return unavailable('malformed')
-        }
-
-        const incarnationStart = Date.parse(incarnationStartedAt ?? '');
-
-        // Only refuse when the incarnation start is KNOWN and the record predates it. An unparseable
-        // start is an instrument gap, and refusing on it would convert "we cannot tell which
-        // incarnation this is from" into "the configuration is unknown" — discarding a record that is
-        // almost certainly current.
-        if (Number.isFinite(incarnationStart) && record.observedAt < incarnationStart) {
-            return unavailable('stale-incarnation')
-        }
-
-        return {
-            schemaVersion    : 1,
-            recordType       : 'deployment-resolved-config',
-            serviceKey,
-            provenance       : 'self-reported',
-            status           : 'available',
-            unavailableReason: null,
-            observedAt       : new Date(record.observedAt).toISOString(),
-            disclosed        : record.disclosed,
-            // Normalised to an array so a consumer never has to distinguish a writer that omitted
-            // nothing from one that predates the field. An empty array is a real claim here — "every
-            // allowlisted path reported" — while a null `disclosed` above is the absence of any claim.
-            omitted          : Array.isArray(record.omitted) ? record.omitted : []
-        }
     }
 
     /**
@@ -2220,20 +1999,21 @@ export class DeploymentStateBridgeService extends Base {
     async collectPlannedRestarts({serviceKey, baseline, observedAt}) {
         // No usable anchor means no window to count inside — and `evaluateRestartChurn` reports
         // nothing on a first look or an unjudgeable baseline either. Zero here is a measured zero.
-        if (!baseline || baseline.unreadable) {
-            return {count: 0, reason: null, status: 'available'};
-        }
+        if (!baseline || baseline.unreadable) return {count: 0, reason: null, status: 'available'};
 
-        // The store's OWN retention bound, not the snapshot's publication cap (`recoveryRunLimit`).
-        // Reading fewer entries than the store retains would silently under-subtract.
-        const limit = AiConfig.orchestrator.recoveryActuator.recoveryRunRetentionLimit;
+        const degraded           = reason => ({count: Number.MAX_SAFE_INTEGER, reason, status: 'degraded'}),
+              isInBaselineWindow = (requestedAt, fallbackAt) => Number.isFinite(requestedAt)
+                  ? requestedAt >= baseline.observedAt
+                  : !(Number.isFinite(fallbackAt) && fallbackAt < baseline.observedAt),
+              isUnboundDispatch  = requestedAt => !Number.isFinite(requestedAt) || requestedAt > observedAt,
+              // The store's OWN retention bound, not the snapshot's publication cap (`recoveryRunLimit`).
+              // Reading fewer entries than the store retains would silently under-subtract.
+              limit              = AiConfig.orchestrator.recoveryActuator.recoveryRunRetentionLimit;
 
         // Checked before the read, because `readRecentRecoveryRunStates` answers a non-finite limit
         // with an empty array — which is indistinguishable from "no planned restarts" and would raise
         // false churn on a misconfigured plane rather than reporting that it cannot count.
-        if (!Number.isFinite(limit) || limit <= 0) {
-            return {count: Number.MAX_SAFE_INTEGER, reason: 'recovery-run-limit-invalid', status: 'degraded'};
-        }
+        if (!Number.isFinite(limit) || limit <= 0) return degraded('recovery-run-limit-invalid');
 
         try {
             // Same injection seam `collectRecoveryRunSnapshot` uses, rather than a second direct
@@ -2246,16 +2026,10 @@ export class DeploymentStateBridgeService extends Base {
                   entries       = Array.isArray(readResult) ? readResult : readResult?.entries,
                   activeEntries = Array.isArray(readResult?.activeEntries)
                       ? readResult.activeEntries
-                      : entries?.filter(entry =>
-                          entry?.details?.retentionClass === ACTIVE_RECOVERY_RUN_RETENTION_CLASS
-                      ),
-                  completeness  = Array.isArray(readResult)
-                      ? {status: 'complete'}
-                      : readResult?.completeness;
+                      : entries?.filter(entry => entry?.details?.retentionClass === ACTIVE_RECOVERY_RUN_RETENTION_CLASS),
+                  completeness  = Array.isArray(readResult) ? {status: 'complete'} : readResult?.completeness;
 
-            if (!Array.isArray(entries) || completeness?.status !== 'complete') {
-                return {count: Number.MAX_SAFE_INTEGER, reason: 'recovery-run-read-incomplete', status: 'degraded'};
-            }
+            if (!Array.isArray(entries) || completeness?.status !== 'complete') return degraded('recovery-run-read-incomplete');
 
             const activeTargetRestarts = activeEntries.filter(entry =>
                 entry?.targetIdentity?.kind === 'compose-service' &&
@@ -2263,16 +2037,12 @@ export class DeploymentStateBridgeService extends Base {
                 entry?.details?.retentionClass === ACTIVE_RECOVERY_RUN_RETENTION_CLASS
             );
 
-            if (activeTargetRestarts.some(entry =>
-                !Number.isFinite(entry?.details?.restartDispatch?.requestedAt) ||
-                entry.details.restartDispatch.requestedAt > observedAt
-            )) {
-                return {count: Number.MAX_SAFE_INTEGER, reason: 'recovery-run-window-unbound', status: 'degraded'};
+            if (activeTargetRestarts.some(entry => isUnboundDispatch(entry?.details?.restartDispatch?.requestedAt))) {
+                return degraded('recovery-run-window-unbound');
             }
 
-            const hasUnclassifiedActiveEffect = activeTargetRestarts.some(entry => {
-                const dispatchPending = entry.status === 'pending' &&
-                          entry.details?.reasonCode === 'restart-dispatch-pending',
+            if (activeTargetRestarts.some(entry => {
+                const dispatchPending = entry.status === 'pending' && entry.details?.reasonCode === 'restart-dispatch-pending',
                       effectUncertain = entry.status === 'reobserve-requested' &&
                           entry.details?.reasonCode === 'restart-effect-disposition-uncertain' &&
                           entry.reobserveRequest?.reason === 'effect-disposition-uncertain';
@@ -2280,31 +2050,18 @@ export class DeploymentStateBridgeService extends Base {
                 return !PLANNED_RESTART_ACTIONS.has(entry?.details?.action) ||
                     entry?.details?.effectDisposition !== 'uncertain' ||
                     !(dispatchPending || effectUncertain);
-            });
-
-            if (hasUnclassifiedActiveEffect) {
-                return {count: Number.MAX_SAFE_INTEGER, reason: 'recovery-run-effect-unclassified', status: 'degraded'};
+            })) {
+                return degraded('recovery-run-effect-unclassified');
             }
 
-            if (activeTargetRestarts.length > 0) {
-                return {count: Number.MAX_SAFE_INTEGER, reason: 'recovery-run-effect-uncertain', status: 'degraded'};
-            }
+            if (activeTargetRestarts.length > 0) return degraded('recovery-run-effect-uncertain');
 
-            const appliedSettlementCandidates = entries
-                .filter(entry => isAppliedRestartSettlementCandidate(entry, serviceKey))
-                .filter(entry => {
-                    const requestedAt = entry?.details?.restartDispatch?.requestedAt,
-                          terminalAt  = [entry?.updatedAt, entry?.completedAt].find(Number.isFinite) ?? null;
-
-                    return Number.isFinite(requestedAt)
-                        ? requestedAt >= baseline.observedAt
-                        : !(Number.isFinite(terminalAt) && terminalAt < baseline.observedAt)
-                });
-
-            if (appliedSettlementCandidates.some(entry =>
+            if (entries.some(entry =>
+                isAppliedRestartSettlementCandidate(entry, serviceKey) &&
+                isInBaselineWindow(entry?.details?.restartDispatch?.requestedAt, [entry?.updatedAt, entry?.completedAt].find(Number.isFinite)) &&
                 !hasPositiveRestartSettlementEvidence(entry, serviceKey)
             )) {
-                return {count: Number.MAX_SAFE_INTEGER, reason: 'recovery-run-effect-unclassified', status: 'degraded'};
+                return degraded('recovery-run-effect-unclassified');
             }
 
             // Entries arrive newest-first, so the last one is the furthest back this read reached.
@@ -2315,49 +2072,39 @@ export class DeploymentStateBridgeService extends Base {
             // Publishing the truncated count would UNDER-subtract and raise churn for restarts we
             // performed ourselves — the exact false positive that gets an alarm switched off.
             if (entries.length >= limit && (oldestAt === null || oldestAt >= baseline.observedAt)) {
-                return {count: Number.MAX_SAFE_INTEGER, reason: 'recovery-run-window-truncated', status: 'degraded'};
+                return degraded('recovery-run-window-truncated');
             }
 
-            const restartEntries = entries.filter(entry => {
-                const details           = entry?.details,
-                      proof             = details?.runtimeAccess,
-                      appliedSettlement = hasPositiveRestartSettlementEvidence(entry, serviceKey);
+            const windowCandidates = entries
+                .filter(entry => {
+                    const proof = entry?.details?.runtimeAccess;
 
-                return appliedSettlement || (
-                    proof?.capabilityEnvelope === 'lifecycle-write' &&
-                    proof.operation  === 'restart' &&
-                    proof.serviceKey === serviceKey
-                );
-            }),
-                windowCandidates = restartEntries
-                    .map(entry => ({
-                        entry,
-                        requestedAt: entry?.details?.restartDispatch?.requestedAt,
-                        responseAt : entry?.details?.runtimeAccess?.observedAt
-                    }))
-                    // A response observed before the baseline proves its dispatch happened before
-                    // the baseline too. Legacy rows with no dispatch stamp can therefore age out
-                    // honestly instead of degrading every future window until retention removes them.
-                    .filter(item => Number.isFinite(item.requestedAt)
-                        ? item.requestedAt >= baseline.observedAt
-                        : !(Number.isFinite(item.responseAt) && item.responseAt < baseline.observedAt)),
-                hasUnboundWindow = windowCandidates.some(item =>
-                    !Number.isFinite(item.requestedAt) || item.requestedAt > observedAt
-                );
+                    return hasPositiveRestartSettlementEvidence(entry, serviceKey) || (
+                        proof?.capabilityEnvelope === 'lifecycle-write' &&
+                        proof.operation  === 'restart' &&
+                        proof.serviceKey === serviceKey
+                    );
+                })
+                .map(entry => ({
+                    requestedAt: entry?.details?.restartDispatch?.requestedAt,
+                    responseAt : entry?.details?.runtimeAccess?.observedAt
+                }))
+                // A response observed before the baseline proves its dispatch happened before
+                // the baseline too. Legacy rows with no dispatch stamp can therefore age out
+                // honestly instead of degrading every future window until retention removes them.
+                .filter(item => isInBaselineWindow(item.requestedAt, item.responseAt));
 
-            if (hasUnboundWindow) {
-                return {count: Number.MAX_SAFE_INTEGER, reason: 'recovery-run-window-unbound', status: 'degraded'};
+            if (windowCandidates.some(item => isUnboundDispatch(item.requestedAt))) {
+                return degraded('recovery-run-window-unbound');
             }
 
-            const count = windowCandidates.filter(item => item.requestedAt <= observedAt).length;
-
-            return {count, reason: null, status: 'available'};
+            return {count: windowCandidates.filter(item => item.requestedAt <= observedAt).length, reason: null, status: 'available'};
         } catch {
             // Unknown provenance must not raise churn: an unreadable ledger means we cannot prove a
             // restart was ours, and a false churn alarm costs more than a missed one. Suppressing the
             // signal AND saying so is what makes the silence readable — the suppression alone is what
             // left an operator unable to tell a quiet plane from a broken detector.
-            return {count: Number.MAX_SAFE_INTEGER, reason: 'recovery-run-read-failed', status: 'degraded'};
+            return degraded('recovery-run-read-failed');
         }
     }
 
@@ -2410,51 +2157,59 @@ export class DeploymentStateBridgeService extends Base {
     }
 
     /**
+     * @summary Shared cap validation, disabled gate, and degraded-catch envelope for bounded ledger snapshots.
+     * @param {Object}   options
+     * @param {String}   options.source       Published snapshot source identifier.
+     * @param {String}   options.limitName    Config leaf name for validation error messages.
+     * @param {Number}   options.limit        Resolved cap value.
+     * @param {Boolean}  options.disabled     Whether the ledger section is disabled.
+     * @param {Object}   options.emptyPayload Payload fields for disabled and degraded envelopes.
+     * @param {String}   options.logLabel     Human label for failure warnings.
+     * @param {String}   options.errorReason  Degraded error reason code.
+     * @param {Function} options.read         Async reader returning the available payload fields.
+     * @returns {Promise<Object>}
+     * @protected
+     */
+    async collectBoundedLedgerSnapshot({source, limitName, limit, disabled, emptyPayload, logLabel, errorReason, read}) {
+        assertNonNegativeFiniteLimit(limitName, limit);
+
+        if (disabled) return {status: 'disabled', source, limit, ...emptyPayload, errors: []};
+
+        try {
+            return {status: 'available', source, limit, ...(await read()), errors: []};
+        } catch (error) {
+            this.writeLog?.('WARN', `[DeploymentStateBridge] ${logLabel} snapshot read failed: ${error.message}`);
+            return {status: 'degraded', source, limit, ...emptyPayload, errors: [{reason: errorReason, code: error.code || null}]};
+        }
+    }
+
+    /**
      * Reads the bounded recovery-run ledger for the public deployment inspection snapshot.
      * @returns {Promise<Object>}
      */
     async collectRecoveryRunSnapshot() {
-        const
-            bridgeConfig = AiConfig.orchestrator.deploymentStateBridge,
-            limit        = bridgeConfig.recoveryRunLimit,
-            source       = 'orchestrator-recovery-run-ledger';
+        const limit = AiConfig.orchestrator.deploymentStateBridge.recoveryRunLimit;
 
-        if (!Number.isFinite(limit)) {
-            throw new TypeError(`DeploymentStateBridgeService: recoveryRunLimit must be a finite number, got ${limit}`);
-        }
+        return this.collectBoundedLedgerSnapshot({
+            source      : 'orchestrator-recovery-run-ledger',
+            limitName   : 'recoveryRunLimit',
+            limit,
+            disabled    : limit === 0,
+            emptyPayload: {entries: []},
+            logLabel    : 'recovery-run',
+            errorReason : 'recovery-run-read-failed',
+            read        : async () => {
+                const reader     = this.recoveryRunStateReader || readRecentRecoveryRunStates,
+                      readResult = await reader({dir: AiConfig.orchestrator.recoveryActuator.recoveryRunStateDir, limit}),
+                      entries    = Array.isArray(readResult) ? readResult : readResult?.entries;
 
-        if (limit < 0) {
-            throw new RangeError(`DeploymentStateBridgeService: recoveryRunLimit must be >= 0, got ${limit}`);
-        }
+                if (!Array.isArray(entries)) {
+                    throw new TypeError('Recovery-run reader must return an entries array or {entries, completeness}');
+                }
 
-        if (limit === 0) {
-            return {status: 'disabled', source, limit, entries: [], errors: []};
-        }
-
-        try {
-            const reader     = this.recoveryRunStateReader || readRecentRecoveryRunStates,
-                  readResult = await reader({
-                      dir: AiConfig.orchestrator.recoveryActuator.recoveryRunStateDir,
-                      limit
-                  }),
-                  entries      = Array.isArray(readResult) ? readResult : readResult?.entries;
-
-            if (!Array.isArray(entries)) {
-                throw new TypeError('Recovery-run reader must return an entries array or {entries, completeness}');
+                return {entries};
             }
-
-            return {status: 'available', source, limit, entries, errors: []};
-        } catch (error) {
-            this.writeLog?.('WARN', `[DeploymentStateBridge] recovery-run snapshot read failed: ${error.message}`);
-
-            return {
-                status : 'degraded',
-                source,
-                limit,
-                entries: [],
-                errors : [{reason: 'recovery-run-read-failed', code: error.code || null}]
-            };
-        }
+        });
     }
 
     /**
@@ -2469,58 +2224,38 @@ export class DeploymentStateBridgeService extends Base {
      * @returns {Promise<Object>} `{status, source, limit, summary, freezeState, recentEvents, errors}`.
      */
     async collectSelfHealSnapshot() {
-        const
-            limit  = AiConfig.orchestrator.deploymentStateBridge.selfHealRecentEventLimit,
-            source = 'orchestrator-heal-event-ledger';
-
         // Validate the recent-event cap as its OWN surface (mirrors collectRecoveryRunSnapshot). queryHealLedger
         // treats a negative finite limit as "no cap", so an unvalidated negative would expand the snapshot to EVERY
         // retained event — fail fast instead. 0 = the recent-event list is empty (the folded summary still writes).
-        if (!Number.isFinite(limit)) {
-            throw new TypeError(`DeploymentStateBridgeService: selfHealRecentEventLimit must be a finite number, got ${limit}`);
-        }
-        if (limit < 0) {
-            throw new RangeError(`DeploymentStateBridgeService: selfHealRecentEventLimit must be >= 0, got ${limit}`);
-        }
+        const limit = AiConfig.orchestrator.deploymentStateBridge.selfHealRecentEventLimit;
 
-        if (!this.healLedgerDir) {
-            return {status: 'disabled', source, limit, summary: null, freezeState: null, recentEvents: [], errors: []};
-        }
+        return this.collectBoundedLedgerSnapshot({
+            source      : 'orchestrator-heal-event-ledger',
+            limitName   : 'selfHealRecentEventLimit',
+            limit,
+            disabled    : !this.healLedgerDir,
+            emptyPayload: {summary: null, freezeState: null, recentEvents: []},
+            logLabel    : 'heal-event ledger',
+            errorReason : 'heal-ledger-read-failed',
+            read        : async () => {
+                const reader = this.healLedgerReader || readHealLedger,
+                      events = await reader({dir: this.healLedgerDir});
 
-        try {
-            const reader = this.healLedgerReader || readHealLedger,
-                  events = await reader({dir: this.healLedgerDir});
-
-            return {
-                status : 'available',
-                source,
-                limit,
-                summary: summarizeHealLedger(events),
-                // `summary.currentlyFrozen` is a bare target list; this carries each freeze's escalation,
-                // verdict evidence and thaw condition, so an operator can see WHY a target is frozen and
-                // what clears it without reading the ledger.
-                //
-                // The bounds are read from the SAME AiConfig leaves the actuator enforces with, not
-                // left to the helper's defaults: this surface publishes `thawEligibleAt`, and a deadline that
-                // disagrees with the one the loop acts on is worse than none — it reads as authoritative while
-                // the breaker thaws on its own schedule.
-                freezeState : foldFutilityFreezeState(events, {now: Date.now(), bounds: AiConfig.orchestrator.recoveryActuator.futility}),
-                recentEvents: queryHealLedger(events, {limit}), // validated >= 0; limit 0 → [] (queryHealLedger caps)
-                errors      : []
-            };
-        } catch (error) {
-            this.writeLog?.('WARN', `[DeploymentStateBridge] heal-event ledger snapshot read failed: ${error.message}`);
-
-            return {
-                status      : 'degraded',
-                source,
-                limit,
-                summary     : null,
-                freezeState : null,
-                recentEvents: [],
-                errors      : [{reason: 'heal-ledger-read-failed', code: error.code || null}]
-            };
-        }
+                return {
+                    summary     : summarizeHealLedger(events),
+                    // `summary.currentlyFrozen` is a bare target list; this carries each freeze's escalation,
+                    // verdict evidence and thaw condition, so an operator can see WHY a target is frozen and
+                    // what clears it without reading the ledger.
+                    //
+                    // The bounds are read from the SAME AiConfig leaves the actuator enforces with, not
+                    // left to the helper's defaults: this surface publishes `thawEligibleAt`, and a deadline that
+                    // disagrees with the one the loop acts on is worse than none — it reads as authoritative while
+                    // the breaker thaws on its own schedule.
+                    freezeState : foldFutilityFreezeState(events, {now: Date.now(), bounds: AiConfig.orchestrator.recoveryActuator.futility}),
+                    recentEvents: queryHealLedger(events, {limit}) // validated >= 0; limit 0 → [] (queryHealLedger caps)
+                };
+            }
+        });
     }
 
     /**
@@ -2532,48 +2267,44 @@ export class DeploymentStateBridgeService extends Base {
      */
     async collectTenantRepoSyncSnapshot({observedAt}) {
         const
-            taskName  = 'tenant-repo-sync',
-            source    = 'orchestrator-tenant-repo-sync',
-            scheduler = {
+            taskName   = 'tenant-repo-sync',
+            source     = 'orchestrator-tenant-repo-sync',
+            syncConfig = AiConfig.orchestrator.tenantRepoSync,
+            scheduler  = {
                 globalCadenceMs: AiConfig.orchestrator.intervals.tenantRepoSyncMs,
-                sweepCadenceMs : AiConfig.orchestrator.tenantRepoSync.sweepCadenceMs,
-                jitterRatio    : AiConfig.orchestrator.tenantRepoSync.jitterRatio,
-                backoffCapMs   : AiConfig.orchestrator.tenantRepoSync.backoffCapMs,
+                sweepCadenceMs : syncConfig.sweepCadenceMs,
+                jitterRatio    : syncConfig.jitterRatio,
+                backoffCapMs   : syncConfig.backoffCapMs,
                 due            : null
             },
-            errors         = [];
+            errors     = [],
+            runRead    = async (reason, fn, onError) => {
+                try {
+                    await fn();
+                } catch (error) {
+                    const diagnostic = summarizeDiagnosticError(error, reason);
+                    errors.push(diagnostic);
+                    onError?.(diagnostic);
+                }
+            };
 
         let enabled                    = null,
             taskState                  = null,
             configEnumerationAvailable = true,
             revisionStateAvailable     = true,
-            configSummary              = {
-                status       : 'unavailable',
-                repoCount    : 0,
-                disabledCount: 0,
-                tierCounts   : {},
-                errors       : []
-            },
-            repos              = [],
-            persistedRevisions = {};
+            configSummary              = {status: 'unavailable', repoCount: 0, disabledCount: 0, tierCounts: {}, errors: []},
+            repos                      = [],
+            persistedRevisions         = {};
 
-        try {
-            if (typeof this.tenantRepoSyncEnabledReader !== 'function') {
-                throw createDiagnosticError('tenant-repo-sync-enabled-reader-missing');
-            }
+        await runRead('tenant-repo-sync-enabled-read-failed', () => {
+            if (typeof this.tenantRepoSyncEnabledReader !== 'function') throw createDiagnosticError('tenant-repo-sync-enabled-reader-missing');
             enabled = Boolean(this.tenantRepoSyncEnabledReader());
-        } catch (error) {
-            errors.push(summarizeDiagnosticError(error, 'tenant-repo-sync-enabled-read-failed'));
-        }
+        });
 
-        try {
-            if (!this.taskStateService?.getTaskState) {
-                throw createDiagnosticError('task-state-service-missing');
-            }
+        await runRead('task-state-read-failed', () => {
+            if (!this.taskStateService?.getTaskState) throw createDiagnosticError('task-state-service-missing');
             taskState = this.taskStateService.getTaskState(taskName) || null;
-        } catch (error) {
-            errors.push(summarizeDiagnosticError(error, 'task-state-read-failed'));
-        }
+        });
 
         if (taskState) {
             scheduler.due = Boolean(buildTenantRepoSyncTrigger({
@@ -2584,40 +2315,30 @@ export class DeploymentStateBridgeService extends Base {
             }));
         }
 
-        try {
-            if (!this.tenantRepoSyncService?.resolveTenantReposConfig) {
-                throw createDiagnosticError('tenant-repo-sync-service-missing');
-            }
-
+        await runRead('tenant-repo-config-read-failed', async () => {
+            if (!this.tenantRepoSyncService?.resolveTenantReposConfig) throw createDiagnosticError('tenant-repo-sync-service-missing');
             const resolvedConfig = await this.tenantRepoSyncService.resolveTenantReposConfig();
-            repos = Array.isArray(resolvedConfig.tenantRepos) ? resolvedConfig.tenantRepos : [];
+            repos         = copyArray(resolvedConfig.tenantRepos);
             configSummary = summarizeTenantRepoConfig(repos, resolvedConfig.configDiagnostics);
-        } catch (error) {
+        }, diagnostic => {
             configEnumerationAvailable = false;
-            errors.push(summarizeDiagnosticError(error, 'tenant-repo-config-read-failed'));
-            configSummary = {
-                ...configSummary,
-                status: 'degraded',
-                errors: [summarizeDiagnosticError(error, 'tenant-repo-config-read-failed')]
-            };
-        }
+            configSummary = {...configSummary, status: 'degraded', errors: [{...diagnostic}]};
+        });
 
-        try {
+        await runRead('tenant-repo-revision-state-read-failed', async () => {
             if (!this.tenantRepoSyncService?.readPersistedRevisions || !this.tenantRepoSyncService?.defaultRevisionsFilePath) {
                 throw createDiagnosticError('tenant-repo-revision-reader-missing');
             }
-
             persistedRevisions = await this.tenantRepoSyncService.readPersistedRevisions({
                 filePath: this.tenantRepoSyncService.defaultRevisionsFilePath(),
                 strict  : true
             });
-        } catch (error) {
+        }, () => {
             revisionStateAvailable = false;
-            errors.push(summarizeDiagnosticError(error, 'tenant-repo-revision-state-read-failed'));
-        }
+        });
 
         const baseEmbeddingRecoveryProbe = summarizeEmbeddingRecoveryProbe(
-            readEmbeddingRecoveryProbeSnapshot(this.tenantRepoSyncService)
+            readOptionalServiceMethod(this.tenantRepoSyncService, 'getEmbeddingRecoveryProbeSnapshot')
         );
         const embeddingRecoveryProbe = annotateEmbeddingProbeSweepDisagreement({
             probeSnapshot  : baseEmbeddingRecoveryProbe,
@@ -2638,7 +2359,7 @@ export class DeploymentStateBridgeService extends Base {
             globalCadenceMs   : scheduler.globalCadenceMs,
             jitterRatio       : scheduler.jitterRatio,
             backoffCapMs      : scheduler.backoffCapMs,
-            accessReadiness   : readTenantRepoAccessReadiness(this.tenantRepoSyncService, repo, observedAt),
+            accessReadiness   : readOptionalServiceMethod(this.tenantRepoSyncService, 'getTenantRepoAccessReadiness', repo, {observedAt}),
             embeddingRecoveryProbe
         }));
 
@@ -2978,23 +2699,21 @@ function summarizeRuntimeAccessError(error, {operation}) {
 }
 
 function sanitizeRuntimeAccessDetails(details) {
-    if (!details || typeof details !== 'object') {
-        return null;
-    }
+    if (!details || typeof details !== 'object') return null;
 
     return {
         enabled             : Boolean(details.enabled),
         mechanism           : details.mechanism || null,
         composeProject      : details.composeProject || null,
-        allowedServices     : Array.isArray(details.allowedServices) ? [...details.allowedServices] : [],
-        readOperations      : Array.isArray(details.readOperations) ? [...details.readOperations] : [],
-        lifecycleOperations : Array.isArray(details.lifecycleOperations) ? [...details.lifecycleOperations] : [],
+        allowedServices     : copyArray(details.allowedServices),
+        readOperations      : copyArray(details.readOperations),
+        lifecycleOperations : copyArray(details.lifecycleOperations),
         auditMode           : details.auditMode || null,
         socketPathConfigured: Boolean(details.socketPathConfigured),
         serviceKey          : details.serviceKey || null,
         filters             : details.filters || null,
-        matchCount          : Number.isFinite(details.matchCount) ? details.matchCount : null,
-        hints               : Array.isArray(details.hints) ? unique(details.hints.filter(Boolean)) : []
+        matchCount          : numberOrNull(details.matchCount),
+        hints               : unique(copyArray(details.hints).filter(Boolean))
     };
 }
 
@@ -3144,19 +2863,11 @@ function buildServiceStateSignature(services) {
 }
 
 function createDiagnosticError(code) {
-    const error = new Error(code);
-
-    error.code = code;
-
-    return error;
+    return Object.assign(new Error(code), {code});
 }
 
 function summarizeDiagnosticError(error, reason) {
-    return {
-        reason,
-        code        : error.code || null,
-        messageClass: error.name || 'Error'
-    };
+    return {reason, code: error.code || null, messageClass: error.name || 'Error'};
 }
 
 /**
@@ -3178,21 +2889,13 @@ function summarizeTenantRepoConfig(repos, configDiagnostics) {
         const tier = repo.configTier || 'unreported';
         tierCounts[tier] = (tierCounts[tier] || 0) + 1;
 
-        if (isTenantRepoDisabled(repo)) {
-            disabledCount++;
-        }
+        if (isTenantRepoDisabled(repo)) disabledCount++;
     }
 
     const
-        bootstrap = summarizeKbConfigBootstrapDiagnostic(
-            configDiagnostics && configDiagnostics.bootstrap
-        ),
-        errors = bootstrap && KB_CONFIG_BOOTSTRAP_FAILURE_STATUSES.has(bootstrap.status)
-            ? [{
-                reason      : `kb-config-bootstrap-${bootstrap.status}`,
-                code        : bootstrap.errorCode,
-                messageClass: bootstrap.messageClass
-            }]
+        bootstrap = summarizeKbConfigBootstrapDiagnostic(configDiagnostics?.bootstrap),
+        errors    = bootstrap?.errorCode
+            ? [{reason: `kb-config-bootstrap-${bootstrap.status}`, code: bootstrap.errorCode, messageClass: bootstrap.messageClass}]
             : [];
 
     return {
@@ -3211,62 +2914,40 @@ function summarizeTenantRepoConfig(repos, configDiagnostics) {
  * @returns {Object|null} Safe bootstrap state, or `null` for a legacy absent diagnostic.
  */
 function summarizeKbConfigBootstrapDiagnostic(diagnostic) {
-    if (diagnostic === null || diagnostic === undefined) {
-        return null;
-    }
+    if (diagnostic === null || diagnostic === undefined) return null;
 
     const
-        candidateStatus = typeof diagnostic === 'object' && diagnostic
-            ? diagnostic.status
-            : null,
-        status = Object.hasOwn(KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS, candidateStatus)
-            ? candidateStatus
-            : 'invalid-shape',
-        projection = KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS[status];
+        candidateStatus = typeof diagnostic === 'object' ? diagnostic.status : null,
+        status          = Object.hasOwn(KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS, candidateStatus) ? candidateStatus : 'invalid-shape',
+        projection      = KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS[status],
+        tenantCount     = status === 'missing' || status === 'empty'
+            ? 0
+            : status === 'loaded' && Number.isInteger(diagnostic.tenantCount) && diagnostic.tenantCount >= 0
+                ? diagnostic.tenantCount
+                : null;
 
-    let tenantCount = null;
-
-    if (status === 'missing' || status === 'empty') {
-        tenantCount = 0;
-    } else if (
-        status === 'loaded' &&
-        Number.isInteger(diagnostic.tenantCount) &&
-        diagnostic.tenantCount >= 0
-    ) {
-        tenantCount = diagnostic.tenantCount;
-    }
-
-    return {
-        status,
-        tenantCount,
-        errorCode   : projection.errorCode,
-        messageClass: projection.messageClass
-    };
+    return {status, tenantCount, errorCode: projection.errorCode, messageClass: projection.messageClass};
 }
 
 function summarizeTenantRepoTaskState(taskState) {
-    if (!taskState || typeof taskState !== 'object') {
-        return null;
-    }
+    if (!taskState || typeof taskState !== 'object') return null;
 
     return {
         running       : taskState.running === true,
-        pid           : Number.isFinite(taskState.pid) ? taskState.pid : null,
+        pid           : numberOrNull(taskState.pid),
         lastRunAt     : Number.isFinite(taskState.lastRunAt) && taskState.lastRunAt > 0 ? new Date(taskState.lastRunAt).toISOString() : null,
         lastSuccessAt : taskState.lastSuccessAt || null,
         lastErrorAt   : taskState.lastErrorAt || null,
-        lastExitCode  : Number.isFinite(taskState.lastExitCode) ? taskState.lastExitCode : null,
+        lastExitCode  : numberOrNull(taskState.lastExitCode),
         lastReason    : taskState.lastReason || null,
         lastCompletion: summarizeTenantRepoTaskCompletion(taskState.lastCompletion)
     };
 }
 
 function summarizeTenantRepoTaskCompletion(completion) {
-    if (!completion || typeof completion !== 'object') {
-        return null;
-    }
+    if (!completion || typeof completion !== 'object') return null;
 
-    const summary = {
+    return {
         status                   : completion.status || null,
         reason                   : completion.reason || null,
         reasonCode               : completion.reasonCode || null,
@@ -3275,20 +2956,12 @@ function summarizeTenantRepoTaskCompletion(completion) {
         failedCount              : numberOrNull(completion.failedCount),
         notDueCount              : numberOrNull(completion.notDueCount),
         revalidationDeferredCount: numberOrNull(completion.revalidationDeferredCount),
-        repos                    : []
+        repos                    : Array.isArray(completion.repos) ? completion.repos.slice(0, 50).map(summarizeTenantRepoOutcome) : []
     };
-
-    if (Array.isArray(completion.repos)) {
-        summary.repos = completion.repos.slice(0, 50).map(summarizeTenantRepoOutcome);
-    }
-
-    return summary;
 }
 
 function summarizeTenantRepoOutcome(outcome) {
-    if (!outcome || typeof outcome !== 'object') {
-        return null;
-    }
+    if (!outcome || typeof outcome !== 'object') return null;
 
     return {
         identityHash        : hashTenantRepoIdentity(outcome),
@@ -3310,25 +2983,21 @@ function summarizeTenantRepoOutcome(outcome) {
  * @returns {Object}
  */
 function summarizeCheckpointRevalidation({repoStates, stateAvailable}) {
-    const summary = {
-        status                      : stateAvailable ? 'available' : 'unavailable',
-        currentIngestContractVersion: TENANT_REPO_INGEST_CONTRACT_VERSION,
-        pendingCount                : stateAvailable ? 0 : null,
-        failedCount                 : stateAvailable ? 0 : null,
-        completeCount               : stateAvailable ? 0 : null,
-        uninitializedCount          : stateAvailable ? 0 : null,
-        unsupportedCount            : stateAvailable ? 0 : null
-    };
+    const initial = stateAvailable ? 0 : null,
+          summary = {
+              status                      : stateAvailable ? 'available' : 'unavailable',
+              currentIngestContractVersion: TENANT_REPO_INGEST_CONTRACT_VERSION,
+              pendingCount                : initial,
+              failedCount                 : initial,
+              completeCount               : initial,
+              uninitializedCount          : initial,
+              unsupportedCount            : initial
+          };
 
-    if (!stateAvailable) {
-        return summary;
-    }
-
-    for (const repoState of repoStates) {
-        const countKey = `${repoState.checkpointStatus}Count`;
-
-        if (Object.hasOwn(summary, countKey)) {
-            summary[countKey]++;
+    if (stateAvailable) {
+        for (const repoState of repoStates) {
+            const countKey = `${repoState.checkpointStatus}Count`;
+            if (Object.hasOwn(summary, countKey)) summary[countKey]++;
         }
     }
 
@@ -3336,36 +3005,17 @@ function summarizeCheckpointRevalidation({repoStates, stateAvailable}) {
 }
 
 /**
- * @summary Reads process-local access evidence without letting inspection trigger network work.
- * @param {Object|null} service TenantRepoSyncService-compatible source.
- * @param {Object} repo Effective repository entry.
- * @param {Number} observedAt Snapshot observation epoch.
- * @returns {Object|null}
+ * @summary Safely invokes an optional read-only service method without letting diagnostics perturb the lane.
+ * @param {Object|null} service Target service instance.
+ * @param {String}      method  Method name to invoke when present.
+ * @param {...*}        args    Arguments forwarded to the method.
+ * @returns {*} Return value, or `null` when absent or throwing.
  */
-function readTenantRepoAccessReadiness(service, repo, observedAt) {
-    if (typeof service?.getTenantRepoAccessReadiness !== 'function') {
-        return null;
-    }
+function readOptionalServiceMethod(service, method, ...args) {
+    if (typeof service?.[method] !== 'function') return null;
 
     try {
-        return service.getTenantRepoAccessReadiness(repo, {observedAt});
-    } catch {
-        return null;
-    }
-}
-
-/**
- * @summary Reads process-local embedding evidence without letting diagnostics perturb the lane.
- * @param {Object|null} service TenantRepoSyncService-compatible source.
- * @returns {Object|null}
- */
-function readEmbeddingRecoveryProbeSnapshot(service) {
-    if (typeof service?.getEmbeddingRecoveryProbeSnapshot !== 'function') {
-        return null;
-    }
-
-    try {
-        return service.getEmbeddingRecoveryProbeSnapshot();
+        return service[method](...args);
     } catch {
         return null;
     }
@@ -3377,58 +3027,28 @@ function readEmbeddingRecoveryProbeSnapshot(service) {
  * @returns {Object}
  */
 function summarizeEmbeddingRecoveryProbe(candidate) {
-    const
-        status = EMBEDDING_RECOVERY_PROBE_STATUSES.has(candidate?.status)
-            ? candidate.status
-            : 'unavailable',
-        checkedAt = Number.isFinite(candidate?.checkedAt) && candidate.checkedAt >= 0
-            ? candidate.checkedAt
-            : null,
-        nextAttemptAt = Number.isFinite(candidate?.nextAttemptAt) && candidate.nextAttemptAt >= 0
-            ? candidate.nextAttemptAt
-            : null,
-        stopReason = typeof candidate?.stopReason === 'string'
-            && /^attempt budget exhausted \(streak \d+, budget \d+\)$/u.test(candidate.stopReason)
-                ? candidate.stopReason
-                : null,
-        errorClassification = typeof candidate?.errorClassification === 'string'
-            && /^[a-z][a-z-]{0,63}$/u.test(candidate.errorClassification)
-                ? candidate.errorClassification
-                : null,
-        errorCode = typeof candidate?.errorCode === 'string'
-            && /^[A-Z][A-Z0-9_]{0,95}$/u.test(candidate.errorCode)
-                ? candidate.errorCode
-                : null;
+    const status    = EMBEDDING_RECOVERY_PROBE_STATUSES.has(candidate?.status) ? candidate.status : 'unavailable',
+          nonNegNum = value => Number.isFinite(value) && value >= 0 ? value : null,
+          matchStr  = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : null;
 
     return {
         status,
-        checkedAt,
-        lastDemandCached: typeof candidate?.lastDemandCached === 'boolean'
-            ? candidate.lastDemandCached
-            : null,
-        failureStreak: Number.isSafeInteger(candidate?.failureStreak) && candidate.failureStreak >= 0
-            ? candidate.failureStreak
-            : 0,
-        backoffMs: Number.isFinite(candidate?.backoffMs) && candidate.backoffMs >= 0
-            ? candidate.backoffMs
-            : 0,
-        nextAttemptAt,
-        terminal: status === 'terminal' && candidate?.terminal === true,
-        stopReason,
-        errorClassification,
-        errorCode,
+        checkedAt          : nonNegNum(candidate?.checkedAt),
+        lastDemandCached   : typeof candidate?.lastDemandCached === 'boolean' ? candidate.lastDemandCached : null,
+        failureStreak      : Number.isSafeInteger(candidate?.failureStreak) && candidate.failureStreak >= 0 ? candidate.failureStreak : 0,
+        backoffMs          : nonNegNum(candidate?.backoffMs) ?? 0,
+        nextAttemptAt      : nonNegNum(candidate?.nextAttemptAt),
+        terminal           : status === 'terminal' && candidate?.terminal === true,
+        stopReason         : matchStr(candidate?.stopReason, /^attempt budget exhausted \(streak \d+, budget \d+\)$/u),
+        errorClassification: matchStr(candidate?.errorClassification, /^[a-z][a-z-]{0,63}$/u),
+        errorCode          : matchStr(candidate?.errorCode, /^[A-Z][A-Z0-9_]{0,95}$/u),
         // The size the verdict was reached AT, carried onto the public surface for the same reason
         // the verdict is: a consumer deciding re-dispatch eligibility needs "healthy at 25% of the
         // admitted band", not "healthy". `probeSized: false` reports that the probe ran unsized — a
         // reading about coverage, never a claim that the lane can serve admitted work.
-        probeEstimateTokens: Number.isSafeInteger(candidate?.probeEstimateTokens) && candidate.probeEstimateTokens > 0
-            ? candidate.probeEstimateTokens
-            : null,
-        probeBandFraction: Number.isFinite(candidate?.probeBandFraction)
-            && candidate.probeBandFraction > 0 && candidate.probeBandFraction <= 1
-            ? candidate.probeBandFraction
-            : null,
-        probeSized: candidate?.probeSized === true
+        probeEstimateTokens: Number.isSafeInteger(candidate?.probeEstimateTokens) && candidate.probeEstimateTokens > 0 ? candidate.probeEstimateTokens : null,
+        probeBandFraction  : Number.isFinite(candidate?.probeBandFraction) && candidate.probeBandFraction > 0 && candidate.probeBandFraction <= 1 ? candidate.probeBandFraction : null,
+        probeSized         : candidate?.probeSized === true
     };
 }
 
@@ -3519,13 +3139,7 @@ function annotateEmbeddingProbeSweepDisagreement({
  * @returns {{status: String, code: String|null, checkedAt: String|null}}
  */
 function summarizeTenantRepoAccessState(candidate, disabled) {
-    if (disabled) {
-        return {
-            status   : 'not-required',
-            code     : null,
-            checkedAt: null
-        };
-    }
+    if (disabled) return {status: 'not-required', code: null, checkedAt: null};
 
     const
         status    = candidate?.status,
@@ -3534,15 +3148,9 @@ function summarizeTenantRepoAccessState(candidate, disabled) {
             ? new Date(candidate.checkedAt).toISOString()
             : null;
 
-    if (checkedAt && isTenantRepoAccessReadinessOutcome(status, code)) {
-        return {status, code, checkedAt};
-    }
-
-    return {
-        status   : 'unknown',
-        code     : null,
-        checkedAt: null
-    };
+    return checkedAt && isTenantRepoAccessReadinessOutcome(status, code)
+        ? {status, code, checkedAt}
+        : {status: 'unknown', code: null, checkedAt: null};
 }
 
 /**
@@ -3554,49 +3162,25 @@ function summarizeTenantRepoAccessState(candidate, disabled) {
  */
 function summarizeTenantRepoAccessReadiness({repoStates, stateAvailable}) {
     if (!stateAvailable) {
-        return {
-            status       : 'unknown',
-            requiredCount: null,
-            readyCount   : null,
-            degradedCount: null,
-            unknownCount : null,
-            checkedCount : null
-        };
+        return {status: 'unknown', requiredCount: null, readyCount: null, degradedCount: null, unknownCount: null, checkedCount: null};
     }
 
-    const required = repoStates.filter(repo => !repo.disabled);
-    const summary  = {
-        status       : 'not-required',
-        requiredCount: required.length,
-        readyCount   : 0,
-        degradedCount: 0,
-        unknownCount : 0,
-        checkedCount : 0
-    };
+    const required = repoStates.filter(repo => !repo.disabled),
+          summary  = {status: 'not-required', requiredCount: required.length, readyCount: 0, degradedCount: 0, unknownCount: 0, checkedCount: 0};
 
     for (const repo of required) {
         const status = repo.accessReadiness.status;
 
-        if (status === 'ready') {
-            summary.readyCount++;
-        } else if (status === 'degraded') {
-            summary.degradedCount++;
-        } else {
-            summary.unknownCount++;
-        }
+        if (status === 'ready')         summary.readyCount++;
+        else if (status === 'degraded') summary.degradedCount++;
+        else                            summary.unknownCount++;
 
-        if (repo.accessReadiness.checkedAt) {
-            summary.checkedCount++;
-        }
+        if (repo.accessReadiness.checkedAt) summary.checkedCount++;
     }
 
-    if (summary.degradedCount > 0) {
-        summary.status = 'degraded';
-    } else if (summary.unknownCount > 0) {
-        summary.status = 'unknown';
-    } else if (summary.readyCount > 0) {
-        summary.status = 'ready';
-    }
+    if (summary.degradedCount > 0)     summary.status = 'degraded';
+    else if (summary.unknownCount > 0) summary.status = 'unknown';
+    else if (summary.readyCount > 0)   summary.status = 'ready';
 
     return summary;
 }
@@ -3728,72 +3312,27 @@ function summarizeTenantRepoState({
  * @returns {String}
  */
 function classifyTenantRepoSyncStatus({enabled, taskState, repoCount, schedulerDue, configStatus, errors}) {
-    if (errors.length > 0) {
-        return 'degraded';
-    }
-
-    if (configStatus === 'degraded') {
-        return 'degraded';
-    }
-
-    if (enabled === false) {
-        return 'disabled';
-    }
-
-    if (taskState?.running) {
-        return 'running';
-    }
-
-    if (taskState && isLatestTaskOutcomeFailure(taskState)) {
-        return 'failed';
-    }
-
-    if (repoCount === 0) {
-        return 'no-configured-repos';
-    }
-
-    if (schedulerDue === false) {
-        return 'not-due';
-    }
-
-    if (taskState?.lastSuccessAt) {
-        return 'completed';
-    }
-
-    return 'idle';
+    if (errors.length > 0 || configStatus === 'degraded')   return 'degraded';
+    if (enabled === false)                                  return 'disabled';
+    if (taskState?.running)                                 return 'running';
+    if (taskState && isLatestTaskOutcomeFailure(taskState)) return 'failed';
+    if (repoCount === 0)                                    return 'no-configured-repos';
+    if (schedulerDue === false)                             return 'not-due';
+    return taskState?.lastSuccessAt ? 'completed' : 'idle';
 }
 
 function classifyTenantRepoState({disabled, due, persistedRepoState, lastOutcome}) {
-    if (disabled) {
-        return 'disabled';
-    }
-
-    if (lastOutcome?.status) {
-        return lastOutcome.status;
-    }
-
-    if (!due) {
-        return 'not-due';
-    }
-
-    if ((persistedRepoState?.consecutiveFailures ?? 0) > 0) {
-        return 'degraded';
-    }
-
-    if (persistedRepoState?.lastIngestedRev) {
-        return 'active';
-    }
-
-    return 'due';
+    if (disabled)                                           return 'disabled';
+    if (lastOutcome?.status)                                return lastOutcome.status;
+    if (!due)                                               return 'not-due';
+    if ((persistedRepoState?.consecutiveFailures ?? 0) > 0) return 'degraded';
+    return persistedRepoState?.lastIngestedRev ? 'active' : 'due';
 }
 
 function findTenantRepoOutcome(completion, repo) {
-    if (!completion || !Array.isArray(completion.repos)) {
-        return null;
-    }
+    if (!completion || !Array.isArray(completion.repos)) return null;
 
     const match = completion.repos.find(entry => entry?.tenantId === repo.tenantId && entry?.repoSlug === repo.repoSlug);
-
     return match ? summarizeTenantRepoOutcome(match) : null;
 }
 
@@ -3823,6 +3362,89 @@ function safeKnowledgeBaseErrorCode(value) {
 
 function isTenantRepoDisabled(repo) {
     return repo.disabled === true || repo.enabled === false;
+}
+
+/**
+ * @summary Shared fail-closed file gate and envelope assembly for self-reported Node service files.
+ * @param {Object}       options
+ * @param {String}       options.serviceKey        Compose service key.
+ * @param {Boolean|null} options.nodeCommand       Whether the container runs a Node process.
+ * @param {Object}       options.config            Resolved self-report channel leaves.
+ * @param {String}       options.fileName          Filename beneath `config.dir`.
+ * @param {String}       options.recordType        Published envelope `recordType`.
+ * @param {String}       options.sourceRecordType  Expected `recordType` inside the on-disk JSON.
+ * @param {Object}       options.unavailableFields Payload fields set when `status` is `'unavailable'`.
+ * @param {Function}     options.project           Validates and maps the parsed record to payload fields or `{unavailableReason}`.
+ * @returns {Object}
+ */
+function readSelfReportedNodeFile({
+    serviceKey, nodeCommand, config, fileName, recordType, sourceRecordType, unavailableFields, project
+}) {
+    const envelope = (status, unavailableReason, fields) => ({
+              schemaVersion: 1, recordType, serviceKey, provenance: 'self-reported', status, unavailableReason, ...fields
+          }),
+          unavailable = reason => envelope('unavailable', reason, unavailableFields);
+
+    // A disabled channel is not evidence of a healthy heap or default config.
+    if (!config.enabled) return unavailable('channel-disabled');
+
+    // Fail closed on identity rather than on the file's absence: a non-Node service must never
+    // produce an observation even if a stale or hand-placed file sits at its path.
+    // The REFUSAL is one decision; the REASON is two (`not-node` is a positive classification,
+    // `identity-unknown` is the absence of one). Collapsing them lets an unreadable inspect
+    // masquerade as a structural fact.
+    if (nodeCommand !== true) return unavailable(nodeCommand === false ? 'not-node' : 'identity-unknown');
+
+    let record;
+
+    try {
+        record = fs.readJsonSync(path.resolve(config.dir, fileName));
+    } catch (error) {
+        return unavailable(error.code === 'ENOENT' ? 'absent' : 'unreadable');
+    }
+
+    if (record?.recordType !== sourceRecordType) return unavailable('malformed');
+
+    // The reader resolved this path from `serviceKey`; the writer stamped the record with its own.
+    // Comparing them makes a mixed-up mount or copied file detectable instead of silently
+    // attributing one process's state to another.
+    if (record.serviceKey !== serviceKey) return unavailable('identity-mismatch');
+
+    const projected = project(record);
+
+    return projected.unavailableReason
+        ? unavailable(projected.unavailableReason)
+        : envelope('available', null, projected);
+}
+
+/**
+ * @summary Asserts a snapshot cap leaf is a non-negative finite number.
+ * @param {String} name  Config leaf name for error messages.
+ * @param {*}      limit Candidate cap value.
+ * @returns {Number}
+ */
+function assertNonNegativeFiniteLimit(name, limit) {
+    if (!Number.isFinite(limit)) throw new TypeError(`DeploymentStateBridgeService: ${name} must be a finite number, got ${limit}`);
+    if (limit < 0)               throw new RangeError(`DeploymentStateBridgeService: ${name} must be >= 0, got ${limit}`);
+    return limit;
+}
+
+/**
+ * @summary Shallow-copies an array value or returns an empty array for non-arrays.
+ * @param {*} value Candidate array.
+ * @returns {Array}
+ */
+function copyArray(value) {
+    return Array.isArray(value) ? [...value] : [];
+}
+
+/**
+ * @summary Returns a positive finite number or `null`.
+ * @param {*} value Candidate number.
+ * @returns {Number|null}
+ */
+function positiveNumberOrNull(value) {
+    return Number.isFinite(value) && value > 0 ? value : null;
 }
 
 function numberOrNull(value) {
