@@ -1,7 +1,7 @@
-import aiConfig                                 from '../../mcp/server/knowledge-base/config.mjs';
-import Base                                     from 'neo.mjs/src/core/Base.mjs';
-import ChromaManager                            from './ChromaManager.mjs';
-import RequestContextService, {normalizeUserId} from '../../mcp/server/shared/services/RequestContextService.mjs';
+import aiConfig              from '../../mcp/server/knowledge-base/config.mjs';
+import Base                  from 'neo.mjs/src/core/Base.mjs';
+import ChromaManager         from './ChromaManager.mjs';
+import RequestContextService from '../../mcp/server/shared/services/RequestContextService.mjs';
 
 /**
  * @summary Retrieves documents from the knowledge base.
@@ -25,6 +25,28 @@ class DocumentService extends Base {
          * @protected
          */
         singleton: true
+    }
+
+    /**
+     * @summary Resolves the server-side tenant scope for document reads.
+     * Authenticated requests return their tenant ID; an active request context without login
+     * fails closed to core-only (`aiConfig.defaultTenantId`); daemon/unbound calls stay unfiltered.
+     * @returns {String|undefined}
+     * @protected
+     */
+    resolveRequesterTenantScope() {
+        if (RequestContextService.isDaemon?.()) {
+            return undefined;
+        }
+
+        const effective = RequestContextService.getEffectiveTenantId();
+        if (effective) {
+            return effective;
+        }
+
+        return RequestContextService.get() !== undefined
+            ? aiConfig.defaultTenantId
+            : undefined;
     }
 
     /**
@@ -52,9 +74,12 @@ class DocumentService extends Base {
         // request context — never a client parameter. No context (stdio single-tenant /
         // offline daemon) → no filter, preserving the unscoped behavior. Mirrors the
         // QueryService.queryDocuments clause (inline per the memory-core MemoryService pattern).
-        const requesterTenantId = normalizeUserId(RequestContextService.getUserId());
+        const requesterTenantId = this.resolveRequesterTenantScope();
         if (requesterTenantId) {
-            getOptions.where = {tenantId: {$in: [requesterTenantId, aiConfig.defaultTenantId]}};
+            const allowedTenants = requesterTenantId === aiConfig.defaultTenantId
+                ? [aiConfig.defaultTenantId]
+                : [requesterTenantId, aiConfig.defaultTenantId];
+            getOptions.where = {tenantId: {$in: allowedTenants}};
         }
 
         const results = await collection.get(getOptions);
@@ -92,9 +117,12 @@ class DocumentService extends Base {
         // A document owned by another tenant resolves to
         // "not found" — fail-closed, indistinguishable from a genuinely absent id, so the
         // error leaks no cross-tenant existence signal. Mirrors QueryService.queryDocuments.
-        const requesterTenantId = normalizeUserId(RequestContextService.getUserId());
+        const requesterTenantId = this.resolveRequesterTenantScope();
         if (requesterTenantId) {
-            getOptions.where = {tenantId: {$in: [requesterTenantId, aiConfig.defaultTenantId]}};
+            const allowedTenants = requesterTenantId === aiConfig.defaultTenantId
+                ? [aiConfig.defaultTenantId]
+                : [requesterTenantId, aiConfig.defaultTenantId];
+            getOptions.where = {tenantId: {$in: allowedTenants}};
         }
 
         const result = await collection.get(getOptions);

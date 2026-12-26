@@ -418,7 +418,7 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
 
             // Valid RELATES_TO edge targeting existing `frontier` node still commits.
             const edges = GraphService.db.edges.items;
-            expect(edges.some(e => e.type === 'RELATES_TO' && e.source === 'test-concept')).toBe(true);
+            expect(edges.some(e => e.type === 'RELATES_TO' && e.source === 'concept:neo-shared::test-concept')).toBe(true);
 
             // Unresolved provenance edges are culled directly with zero external mkdir or appendFile writes.
             expect(edges.some(e => e.type === 'MENTIONED_IN' || e.type === 'DISCUSSED_IN')).toBe(false);
@@ -464,7 +464,7 @@ test.describe('Neo.ai.daemons.services.SemanticGraphExtractor', () => {
             });
 
             expect(db.storage.db.prepare(`SELECT source, type FROM Edges WHERE target = 'stored-concept'`).all())
-                .toEqual([{source: 'fresh-concept', type: 'RELATES_TO'}])
+                .toEqual([{source: 'concept:neo-shared::fresh-concept', type: 'RELATES_TO'}])
         } finally {
             OpenAiCompatible.prototype.generate = baseGenerate
         }

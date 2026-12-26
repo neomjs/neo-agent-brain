@@ -60,7 +60,10 @@ export function isDefectNoteSubject(subject) {
  */
 function hasDefectNoteTag(taggedConcepts) {
     return Array.isArray(taggedConcepts) && taggedConcepts.some(tag => {
-        const concept = String(tag ?? '').trim().replace(/^concept:/i, '');
+        const
+            raw     = String(tag ?? '').trim().replace(/^concept:/i, ''),
+            sep     = raw.lastIndexOf('::'),
+            concept = sep >= 0 ? raw.slice(sep + 2) : raw;
 
         return concept.toLowerCase() === 'defect-note';
     });

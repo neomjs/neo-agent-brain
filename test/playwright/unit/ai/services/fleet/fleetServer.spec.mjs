@@ -961,6 +961,7 @@ test.describe('composed Fleet S1 server', () => {
                 plane                       : {id: 'neo-local-canonical', dataRoot},
                 auth                        : {seatTokenRegistryPath: member('seat-tokens/registry.json'), tenantFamilyRosterPath: member('tenant-family-roster.json')},
                 wakeDaemonHeartbeatAlivePath: member('wake-daemon/heartbeat.alive'),
+                conceptsDir                 : member('concepts'),
                 remRunStateDir              : member('rem-runs'),
                 heartbeatConcurrencyLockPath: member('heartbeat-concurrency.lock'),
                 fleet                       : {

@@ -1,4 +1,5 @@
 import {conceptClusterKey, walkConceptNeighborhood} from './conceptNeighborhoodProbe.mjs';
+import {isEntityTenantVisible}                      from '../memory-core/helpers/graphRlsVisibility.mjs';
 
 /**
  * @module ai/services/graph/conceptAnchoredRetrieval
@@ -93,24 +94,57 @@ export function tokenizeQuery(query) {
 }
 
 /**
+ * @summary Scores one normalized candidate concept key against the tokenized retrieval query.
+ * @param {String} key Normalized concept key.
+ * @param {String} fullKey Full-query normalized key.
+ * @param {String[]} bigrams Adjacent query token bigrams.
+ * @param {String[]} tokens Query tokens.
+ * @returns {{matchType: String|null, score: Number}}
+ * @private
+ */
+function scoreConceptKeyMatch(key, fullKey, bigrams, tokens) {
+    if (!key) return {matchType: null, score: 0};
+
+    if (fullKey && key === fullKey) {
+        return {matchType: 'exact-key', score: 1.0};
+    }
+    if (bigrams.includes(key)) {
+        return {matchType: 'bigram-key', score: 0.8};
+    }
+    if (tokens.some(t => key === t || key.includes(`${t}-`) || key.includes(`-${t}`) || key.startsWith(`${t}`) && key.length <= t.length + 1)) {
+        return {matchType: 'token', score: 0.5};
+    }
+
+    return {matchType: null, score: 0};
+}
+
+/**
  * @summary Resolves a query to concept alias-clusters via lexical cluster-key matching.
  *
  * Match ladder (best per cluster wins): exact full-query key (1.0) > adjacent-token bigram key
  * (0.8) > single-token key containment (0.5). Deterministic, read-only, zero graph writes.
+ *
+ * Tenant-qualified concept IDs (`concept:<tenant>::<slug>` / `concept:<tenant>:<repo>::<slug>`)
+ * normalize to `<slug>` for lexical matching while `listNodeRecordsByType`, `isNodeVisibleToRequester`,
+ * and optional `tenantId` enforce the tenant boundary so another tenant's concepts or aliases never
+ * appear in `resolvedConcepts`.
  *
  * @param {Object} options
  * @param {Object} options.graphService Bound GraphService instance (or seam-compatible adapter).
  * @param {String} options.query Caller query.
  * @param {Number} [options.limit=5] Max clusters returned.
  * @param {Number} [options.scanLimit=25000] CONCEPT/CLASS rows scanned per label.
+ * @param {String|null} [options.tenantId=null] Optional explicit tenant boundary.
+ * @param {Boolean} [options.includeShared=true] Whether the shared core tenant is eligible alongside `tenantId`.
  * @returns {Object[]} `[{clusterKey, members: String[], matchType, score}]` best-first.
  */
-export function resolveConcepts({graphService, query, limit = 5, scanLimit = 25000}) {
+export function resolveConcepts({graphService, query, limit = 5, scanLimit = 25000, tenantId = null, includeShared = true}) {
     const
         tokens   = tokenizeQuery(query),
         fullKey  = conceptClusterKey(String(query || '')),
         bigrams  = tokens.slice(0, -1).map((t, i) => `${t}-${tokens[i + 1]}`),
-        clusters = new Map();
+        clusters = new Map(),
+        hasVis   = typeof graphService?.isNodeVisibleToRequester === 'function';
 
     if (!tokens.length) return [];
 
@@ -118,7 +152,11 @@ export function resolveConcepts({graphService, query, limit = 5, scanLimit = 250
         let records = [];
 
         try {
-            records = graphService.listNodeRecordsByType({type, limit: scanLimit})?.records || []
+            records = graphService.listNodeRecordsByType({
+                type,
+                limit: scanLimit,
+                ...(tenantId ? {tenantId} : {})
+            })?.records || []
         } catch {
             records = []
         }
@@ -127,6 +165,14 @@ export function resolveConcepts({graphService, query, limit = 5, scanLimit = 250
             const id = record?.id;
 
             if (!id) continue;
+
+            if (tenantId && !isEntityTenantVisible(record, tenantId, {includeShared})) {
+                continue;
+            }
+
+            if (hasVis && !(tenantId ? graphService.isNodeVisibleToRequester(id, {tenantId}) : graphService.isNodeVisibleToRequester(id))) {
+                continue;
+            }
 
             // consume the concept-spine canonical alias map: a node the defrag stamped with
             // `canonicalConceptId` clusters under ITS canonical, unifying true aliasOf synonyms the
@@ -137,23 +183,19 @@ export function resolveConcepts({graphService, query, limit = 5, scanLimit = 250
 
             cluster.members.add(id);
 
-            let matchType = null,
-                score     = 0;
+            const matchKeys = [
+                key,
+                ...(typeof record.properties?.name === 'string' ? [conceptClusterKey(record.properties.name)] : []),
+                ...(Array.isArray(record.properties?.aliases) ? record.properties.aliases.map(alias => conceptClusterKey(String(alias))) : [])
+            ].filter(Boolean);
 
-            if (fullKey && key === fullKey) {
-                matchType = 'exact-key';
-                score     = 1.0
-            } else if (bigrams.includes(key)) {
-                matchType = 'bigram-key';
-                score     = 0.8
-            } else if (tokens.some(t => key === t || key.includes(`${t}-`) || key.includes(`-${t}`) || key.startsWith(`${t}`) && key.length <= t.length + 1)) {
-                matchType = 'token';
-                score     = 0.5
-            }
+            for (const candidateKey of matchKeys) {
+                const {matchType, score} = scoreConceptKeyMatch(candidateKey, fullKey, bigrams, tokens);
 
-            if (score > cluster.score) {
-                cluster.matchType = matchType;
-                cluster.score     = score
+                if (score > cluster.score) {
+                    cluster.matchType = matchType;
+                    cluster.score     = score
+                }
             }
 
             clusters.set(key, cluster)
@@ -302,6 +344,8 @@ export async function enrichWithConceptWalk({
     terminalEdgeTypes     = null,
     rlsPredicate          = null,
     edgeRlsPredicate      = null,
+    tenantId              = null,
+    includeShared         = true,
     conceptLimit         = WALK_BUDGET.conceptLimit,
     maxHops              = WALK_BUDGET.maxHops,
     hopBudget            = WALK_BUDGET.hopBudget,
@@ -314,7 +358,7 @@ export async function enrichWithConceptWalk({
 
     const
         walkStartedAt = now(),
-        resolved      = resolveConcepts({graphService, query, limit: conceptLimit});
+        resolved      = resolveConcepts({graphService, query, limit: conceptLimit, tenantId, includeShared});
 
     if (!resolved.length) {
         const event = {
@@ -347,7 +391,7 @@ export async function enrichWithConceptWalk({
     // seam (test fixtures / the reachability probe) → null → no gate (full reachability, privacy at render).
     const effectiveRlsPredicate = rlsPredicate ??
         (typeof graphService?.isNodeVisibleToRequester === 'function'
-            ? nodeId => graphService.isNodeVisibleToRequester(nodeId)
+            ? nodeId => (tenantId ? graphService.isNodeVisibleToRequester(nodeId, {tenantId}) : graphService.isNodeVisibleToRequester(nodeId))
             : null);
 
     // Security-by-default (edge dimension): with no explicit edgeRlsPredicate, bind the GraphService-owned
@@ -355,7 +399,7 @@ export async function enrichWithConceptWalk({
     // expands/hydrates a candidate. Absent seam (fixtures / reachability probe) → null → no edge gate.
     const effectiveEdgeRlsPredicate = edgeRlsPredicate ??
         (typeof graphService?.isEdgeVisibleToRequester === 'function'
-            ? edge => graphService.isEdgeVisibleToRequester(edge)
+            ? edge => (tenantId ? graphService.isEdgeVisibleToRequester(edge, {tenantId}) : graphService.isEdgeVisibleToRequester(edge))
             : null);
 
     for (const cluster of resolved) {

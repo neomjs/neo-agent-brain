@@ -278,10 +278,10 @@ Completely different body content.
             .sort();
 
         expect(edgeKeys).toEqual([
+            'adr-0099|concept:neo-shared::mx-loop|CODIFIES_CONCEPT',
             'adr-0099|issue-1000|GOVERNS',
             'adr-0099|issue-456|GOVERNS',
             'adr-0099|issue-789|GOVERNS',
-            'adr-0099|mx-loop|CODIFIES_CONCEPT',
             'adr-0099|session:agent-session-abc|GRADUATED_FROM',
             'issue-1000|adr-0099|CITES_AUTHORITY',
             'issue-456|adr-0099|CITES_AUTHORITY',
@@ -292,7 +292,7 @@ Completely different body content.
         expect(GraphService.db.nodes.get('issue-456').label).toBe('ISSUE');
         expect(GraphService.db.nodes.get('pr-123').label).toBe('PULL_REQUEST');
         expect(GraphService.db.nodes.get('session:agent-session-abc').label).toBe('SESSION');
-        expect(GraphService.db.nodes.get('mx-loop').label).toBe('CONCEPT');
+        expect(GraphService.db.nodes.get('concept:neo-shared::mx-loop').label).toBe('CONCEPT');
     });
 
     test('should skip unchanged ADRs via payload hash match', async () => {
@@ -319,11 +319,11 @@ Ticket #456
         const edges    = AdrIngestor.parseEdges('adr-0026', 'Codifies CONCEPT:GoldenPath and CONCEPT:mx-loop.'),
               codifies = edges.filter(edge => edge.type === 'CODIFIES_CONCEPT').map(edge => edge.target);
 
-        // GoldenPath → the canonical kebab node the session/mailbox mints also target, not the raw PascalCase ref
-        expect(codifies).toContain('golden-path');
+        // GoldenPath → the canonical tenant-qualified node the session/mailbox mints also target, not the raw PascalCase ref
+        expect(codifies).toContain('concept:neo-shared::golden-path');
         expect(codifies).not.toContain('GoldenPath');
-        // an already-canonical ref passes through unchanged
-        expect(codifies).toContain('mx-loop');
+        // a kebab ref also resolves to the core tenant-qualified concept id
+        expect(codifies).toContain('concept:neo-shared::mx-loop');
     });
 
     test('should read the colon-inside Status spelling rather than defaulting it to Draft', async () => {
@@ -448,11 +448,11 @@ Codifies CONCEPT:adr-0038 and CONCEPT:golden-path.
             });
         }).toThrow(/Undeclared competing canonical ADR claim refused/);
 
-        // Explicit CONCEPT reference emits CODIFIES_CONCEPT to golden-path without collapsing the ADR node into CONCEPT
+        // Explicit CONCEPT reference emits CODIFIES_CONCEPT to the core golden-path concept without collapsing the ADR node into CONCEPT
         const codifiesEdges = GraphService.db.edges.items.filter(
             e => e.source === 'adr-0038' && e.type === 'CODIFIES_CONCEPT'
         );
-        expect(codifiesEdges.map(e => e.target)).toContain('golden-path');
+        expect(codifiesEdges.map(e => e.target)).toContain('concept:neo-shared::golden-path');
         expect(GraphService.db.nodes.get('adr-0038').label).toBe('ADR');
     });
 

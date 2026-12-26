@@ -1,5 +1,6 @@
 import crypto                                from 'crypto';
 import Base                                  from 'neo.mjs/src/core/Base.mjs';
+import kbConfig                              from '../../mcp/server/knowledge-base/config.mjs';
 import ConceptService                        from '../../services/ConceptService.mjs';
 import {Memory_GraphService as GraphService} from '../../services.mjs';
 import FileSystemIngestor                    from '../memory-core/FileSystemIngestor.mjs';
@@ -9,6 +10,18 @@ import {
     CONCEPT_EDGE_TYPE_SET,
     validateConceptEdgeTarget
 } from '../shared/conceptEdgeValidation.mjs';
+import {
+    buildTenantExtNodeId,
+    normalizeRepoSlug,
+    parseConceptId,
+    resolveConceptProvenance,
+    resolveConceptTenant,
+    validateTenantFileReference
+} from '../shared/conceptIdentity.mjs';
+import {
+    adoptLegacyBareConcepts,
+    inspectLegacyBareConcepts
+} from './helpers/adoptLegacyBareConcepts.mjs';
 
 const
     CONCEPT_PROJECTION_SOURCE  = 'concept-ontology-jsonl',
@@ -103,13 +116,19 @@ class ConceptIngestor extends Base {
      * @protected
      */
     computePayloadHash(conceptNode) {
-        const payload = {
+        const provenance = resolveConceptProvenance(conceptNode, {defaultTenantId: kbConfig.defaultTenantId});
+        const payload    = {
             aliases        : conceptNode.aliases     ?? [],
             codeGapEligible: conceptNode.codeGapEligible !== false,
             description    : conceptNode.description ?? '',
+            discoveredAt   : provenance.discoveredAt,
+            discoveredFrom : provenance.discoveredFrom,
             name           : conceptNode.name        ?? '',
             ontologyLayer  : conceptNode.ontologyLayer ?? 'code',
+            origin         : provenance.origin,
+            repoSlug       : provenance.repoSlug,
             tags           : conceptNode.tags        ?? [],
+            tenant         : provenance.tenant,
             tier           : conceptNode.tier        ?? 0,
             uniqueToNeo    : !!conceptNode.uniqueToNeo,
             // Unvalidated concepts are candidates from ConceptDiscoveryService awaiting human
@@ -162,33 +181,61 @@ class ConceptIngestor extends Base {
      * @returns {{edges: Object[], findings: Object[]}}
      * @protected
      */
-    normalizeOutboundEdges(conceptId, outboundEdges) {
+    normalizeOutboundEdges(conceptId, outboundEdges, {tenant = kbConfig.defaultTenantId} = {}) {
         const
-            edges    = [],
-            findings = [],
-            seen     = new Set();
+            defaultTenant = kbConfig.defaultTenantId,
+            isCoreTenant  = tenant === defaultTenant,
+            edges         = [],
+            findings      = [],
+            seen          = new Set();
 
         for (const edge of outboundEdges) {
-            const checked = validateConceptEdgeTarget(edge, {
-                resolveSplitTree: relPath => FileSystemIngestor.resolveSplitTreeReference(relPath)
-            });
+            const
+                edgeRepoSlug = normalizeRepoSlug(edge?.repoSlug),
+                checked      = validateConceptEdgeTarget(edge, {
+                    resolveSplitTree: isCoreTenant
+                        ? relPath => FileSystemIngestor.resolveSplitTreeReference(relPath)
+                        : relPath => validateTenantFileReference(relPath, {
+                            tenantId       : tenant,
+                            repoSlug       : edgeRepoSlug,
+                            defaultTenantId: defaultTenant
+                        })
+                });
 
             if (!checked.valid) {
                 findings.push(this.createIntegrityFinding(conceptId, edge, checked.code, checked.reason));
                 continue;
             }
 
-            const
-                type   = checked.type,
-                target = checked.runtimeTarget;
-            let rootFields = null,
+            if (checked.kind === 'concept') {
+                const
+                    targetNode   = ConceptService.nodes.get(checked.runtimeTarget),
+                    targetTenant = targetNode
+                        ? resolveConceptTenant(targetNode, defaultTenant)
+                        : parseConceptId(checked.runtimeTarget).tenant;
+
+                if (targetTenant && targetTenant !== tenant) {
+                    findings.push(this.createIntegrityFinding(
+                        conceptId,
+                        edge,
+                        'CROSS_TENANT_TARGET_CONCEPT',
+                        `Cross-tenant concept edge refused: '${conceptId}' (${tenant}) -> '${checked.runtimeTarget}' (${targetTenant})`
+                    ));
+                    continue;
+                }
+            }
+
+            const type   = checked.type;
+            let   target = checked.runtimeTarget,
+                rootFields = null,
                 targetSpec = null;
 
             if (checked.kind === 'file') {
                 // The root the file resolved in (and its pinned version) is data on the edge and the stub.
                 rootFields = {
                     targetRoot: checked.root,
-                    ...(checked.rootVersion ? {targetRootVersion: checked.rootVersion} : {})
+                    ...(checked.rootVersion ? {targetRootVersion: checked.rootVersion} : {}),
+                    ...(edgeRepoSlug ? {repoSlug: edgeRepoSlug} : {})
                 };
                 targetSpec = {
                     id        : target,
@@ -198,22 +245,35 @@ class ConceptIngestor extends Base {
                         isConceptEdgeStub: true,
                         path             : checked.resolution.relativePath,
                         root             : checked.root,
+                        ...(!isCoreTenant ? {tenantId: tenant} : {}),
+                        ...(edgeRepoSlug ? {repoSlug: edgeRepoSlug} : {}),
                         ...(checked.rootVersion ? {rootVersion: checked.rootVersion} : {})
                     }
                 };
             } else if (checked.kind === 'ext') {
+                const externalSlug = checked.storedTarget.slice('ext:'.length);
+                target = isCoreTenant
+                    ? checked.runtimeTarget
+                    : buildTenantExtNodeId({tenantId: tenant, externalSlug, defaultTenantId: defaultTenant});
                 targetSpec = {
                     id        : target,
-                    name      : target,
+                    name      : checked.storedTarget,
                     type      : 'EXT',
-                    properties: {isConceptEdgeStub: true}
+                    properties: {
+                        isConceptEdgeStub: true,
+                        tenant           : tenant,
+                        tenantId         : tenant
+                    }
                 };
             } else {
                 targetSpec = {
                     id        : target,
                     name      : target,
                     type      : 'CONCEPT',
-                    properties: {isConceptEdgeStub: true}
+                    properties: {
+                        isConceptEdgeStub: true,
+                        tenantId         : tenant
+                    }
                 };
             }
 
@@ -231,11 +291,13 @@ class ConceptIngestor extends Base {
 
             seen.add(tupleKey);
             edges.push({
-                note  : edge.note,
-                source: conceptId,
+                note    : edge.note,
+                repoSlug: edgeRepoSlug,
                 rootFields,
+                source  : conceptId,
                 target,
                 targetSpec,
+                tenant,
                 tupleKey,
                 type
             })
@@ -279,10 +341,12 @@ class ConceptIngestor extends Base {
             ...existingProperties,
             axes            : createProjectionAxes(),
             projectionSource: CONCEPT_PROJECTION_SOURCE,
+            tenantId        : edge.tenant ?? kbConfig.defaultTenantId,
             weight          : existingProperties.weight ?? 1.0
         };
 
         delete properties.note;
+        delete properties.repoSlug;
         delete properties.targetRoot;
         delete properties.targetRootVersion;
 
@@ -591,18 +655,21 @@ class ConceptIngestor extends Base {
      */
     async syncConceptsToGraph() {
         const stats = {
-            conceptsProcessed : 0,
-            conceptsUpserted  : 0,
-            conceptsSkipped   : 0,
-            edgesAdded        : 0,
-            edgesRemoved      : 0,
-            edgesReplaced     : 0,
-            edgesUnchanged    : 0,
-            edgesUpdated      : 0,
-            integrityFindings : [],
-            legacyStubsRemoved: 0,
-            orphansDetected   : 0,
-            errors            : []
+            conceptsProcessed        : 0,
+            conceptsUpserted         : 0,
+            conceptsSkipped          : 0,
+            edgesAdded               : 0,
+            edgesRemoved             : 0,
+            edgesReplaced            : 0,
+            edgesUnchanged           : 0,
+            edgesUpdated             : 0,
+            integrityFindings        : [],
+            legacyBareConceptsAdopted: 0,
+            legacyBareEdgesMerged    : 0,
+            legacyBareEdgesRewired   : 0,
+            legacyStubsRemoved       : 0,
+            orphansDetected          : 0,
+            errors                   : []
         };
 
         try {
@@ -613,8 +680,37 @@ class ConceptIngestor extends Base {
                 logger.warn(`[ConceptIngestor] ConceptService reported ${loadStats.errors.length} load errors — proceeding with valid subset.`);
             }
 
-            const db = GraphService.db;
+            const
+                db            = GraphService.db,
+                defaultTenant = kbConfig.defaultTenantId,
+                adoptionMap   = new Map(),
+                preparedNodes = [];
 
+            // Phase 0: identify legacy bare-slug core concepts that should be adopted into their
+            // re-keyed tenant-qualified replacements before edge reconciliation runs.
+            for (const [conceptId, conceptNode] of ConceptService.nodes) {
+                const
+                    provenance = resolveConceptProvenance(conceptNode, {defaultTenantId: defaultTenant}),
+                    parsed     = parseConceptId(conceptId);
+
+                if (
+                    parsed.qualified
+                    && !provenance.repoSlug
+                    && provenance.tenant === defaultTenant
+                    && parsed.slug
+                    && parsed.slug !== conceptId
+                    && !ConceptService.nodes.has(parsed.slug)
+                ) {
+                    adoptionMap.set(parsed.slug, conceptId);
+                }
+            }
+
+            const
+                activeAdoptions  = inspectLegacyBareConcepts({db, adoptionMap, defaultTenantId: defaultTenant}),
+                adoptionByTarget = new Map([...activeAdoptions.values()].map(info => [info.qualifiedId, info]));
+
+            // Phase 1: upsert all concept nodes first so FK targets exist before adopting bare
+            // concept nodes and rewiring inter-concept or inbound foreign edges.
             for (const [conceptId, conceptNode] of ConceptService.nodes) {
                 stats.conceptsProcessed++;
 
@@ -625,17 +721,18 @@ class ConceptIngestor extends Base {
                     db.getAdjacentNodes(conceptId, 'outbound');
 
                     const
+                        provenance       = resolveConceptProvenance(conceptNode, {defaultTenantId: defaultTenant}),
                         payloadHash      = this.computePayloadHash(conceptNode),
                         existingNode     = db.nodes.get(conceptId),
                         existingLabel    = existingNode ? (existingNode.isRecord ? existingNode.get('label') : existingNode.label) : null,
                         existingProps    = existingNode?.properties || {},
+                        adoptedBare      = adoptionByTarget.get(conceptId) || null,
                         hasSummaryVector = String(existingProps.semanticVectorId || existingNode?.semanticVectorId || '').startsWith('summary_'),
-                        adoptLegacy      = !!existingNode
-                            && /^[a-f0-9]{64}$/.test(existingProps.payloadHash || '')
-                            && existingProps.conceptProjectionVersion == null,
+                        adoptLegacy      = Boolean(adoptedBare?.adoptLegacy)
+                            || (!!existingNode
+                                && /^[a-f0-9]{64}$/.test(existingProps.payloadHash || '')
+                                && existingProps.conceptProjectionVersion == null),
                         weight           = ConceptService.calculateWeight(conceptNode),
-                        outboundEdges    = ConceptService.edgesBySource.get(conceptId) || [],
-                        normalized       = this.normalizeOutboundEdges(conceptId, outboundEdges),
                         nodePayloadMatch = existingLabel === 'CONCEPT'
                             && existingProps.name === conceptNode.name
                             && (existingProps.description ?? '') === (conceptNode.description ?? '')
@@ -645,19 +742,28 @@ class ConceptIngestor extends Base {
                     if (nodePayloadMatch) {
                         stats.conceptsSkipped++
                     } else {
+                        const preservedBare = !existingNode && adoptedBare ? adoptedBare.preservedProperties : {};
+
                         GraphService.upsertNode({
                             id  : conceptId,
                             type: 'CONCEPT',
                             name: conceptNode.name,
                             ...(hasSummaryVector ? {semanticVectorId: null} : {}),
                             properties: {
+                                ...preservedBare,
                                 aliases          : conceptNode.aliases     ?? [],
                                 codeGapEligible  : conceptNode.codeGapEligible !== false,
                                 description      : conceptNode.description ?? '',
+                                discoveredAt     : provenance.discoveredAt,
+                                discoveredFrom   : provenance.discoveredFrom,
                                 isConceptEdgeStub: false,
                                 ontologyLayer    : conceptNode.ontologyLayer ?? 'code',
+                                origin           : provenance.origin,
                                 payloadHash,
+                                repoSlug         : provenance.repoSlug,
                                 tags             : conceptNode.tags        ?? [],
+                                tenant           : provenance.tenant,
+                                tenantId         : provenance.tenant,
                                 tier             : conceptNode.tier        ?? 0,
                                 uniqueToNeo      : !!conceptNode.uniqueToNeo,
                                 validated        : conceptNode.validated !== false,
@@ -669,7 +775,30 @@ class ConceptIngestor extends Base {
                         stats.conceptsUpserted++
                     }
 
-                    const reconciliation = this.reconcileOutboundConceptEdges(conceptId, normalized.edges, adoptLegacy);
+                    preparedNodes.push({adoptLegacy, conceptId, conceptNode, provenance});
+                } catch (e) {
+                    stats.errors.push(`[${conceptId}] ${e.message}`);
+                    logger.warn(`[ConceptIngestor] Failed to upsert concept '${conceptId}': ${e.message}`);
+                }
+            }
+
+            // Phase 1.5: adopt any verified legacy bare CONCEPT nodes in one atomic transaction so
+            // all inbound/outbound links (message tags, ADR links, ontology edges) move onto the
+            // tenant-qualified nodes before Phase 2 reconciles ontology-owned outbound tuples.
+            if (activeAdoptions.size > 0) {
+                const adopted = adoptLegacyBareConcepts({db, activeAdoptions});
+                stats.legacyBareConceptsAdopted = adopted.conceptsAdopted;
+                stats.legacyBareEdgesRewired    = adopted.edgesRewired;
+                stats.legacyBareEdgesMerged     = adopted.edgesMerged;
+            }
+
+            // Phase 2: reconcile outbound ontology edges and projection metadata.
+            for (const {adoptLegacy, conceptId, conceptNode, provenance} of preparedNodes) {
+                try {
+                    const
+                        outboundEdges  = ConceptService.edgesBySource.get(conceptId) || [],
+                        normalized     = this.normalizeOutboundEdges(conceptId, outboundEdges, {tenant: provenance.tenant}),
+                        reconciliation = this.reconcileOutboundConceptEdges(conceptId, normalized.edges, adoptLegacy);
 
                     stats.edgesAdded     += reconciliation.added;
                     stats.edgesRemoved   += reconciliation.removed;
@@ -690,7 +819,7 @@ class ConceptIngestor extends Base {
                     }
                 } catch (e) {
                     stats.errors.push(`[${conceptId}] ${e.message}`);
-                    logger.warn(`[ConceptIngestor] Failed to upsert concept '${conceptId}': ${e.message}`);
+                    logger.warn(`[ConceptIngestor] Failed to reconcile concept '${conceptId}': ${e.message}`);
                 }
             }
 
@@ -700,7 +829,7 @@ class ConceptIngestor extends Base {
                 logger.warn(`[ConceptIngestor] ${stats.integrityFindings.length} projection integrity finding(s): ${JSON.stringify(stats.integrityFindings)}`)
             }
 
-            logger.info(`[ConceptIngestor] Sync complete: ${stats.conceptsUpserted} node payloads upserted, ${stats.conceptsSkipped} unchanged; edges ${stats.edgesAdded} added / ${stats.edgesUpdated} updated / ${stats.edgesRemoved} removed / ${stats.edgesUnchanged} unchanged; ${stats.legacyStubsRemoved} legacy stubs retired; ${stats.orphansDetected} orphans${stats.errors.length > 0 ? `, ${stats.errors.length} errors` : ''}.`);
+            logger.info(`[ConceptIngestor] Sync complete: ${stats.conceptsUpserted} node payloads upserted, ${stats.conceptsSkipped} unchanged; ${stats.legacyBareConceptsAdopted} bare concepts adopted (${stats.legacyBareEdgesRewired} edges rewired, ${stats.legacyBareEdgesMerged} merged); edges ${stats.edgesAdded} added / ${stats.edgesUpdated} updated / ${stats.edgesRemoved} removed / ${stats.edgesUnchanged} unchanged; ${stats.legacyStubsRemoved} legacy stubs retired; ${stats.orphansDetected} orphans${stats.errors.length > 0 ? `, ${stats.errors.length} errors` : ''}.`);
         } catch (e) {
             logger.error('[ConceptIngestor] Fatal sync error:', e);
             stats.errors.push(`[fatal] ${e.message}`);

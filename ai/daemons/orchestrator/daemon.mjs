@@ -26,12 +26,12 @@ import Neo             from 'neo.mjs/src/Neo.mjs';
 import * as core       from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
 
-import {fileURLToPath}                                                   from 'url';
-import fs                                                                from 'fs-extra';
-import path                                                              from 'path';
-import AiConfig                                                          from '../../config.mjs';
-import {OrchestratorBase, rotateLogFileIfNewDay}                         from './OrchestratorBase.mjs';
-import {acquireAuthorityLease, AUTHORITY_LEASE_TTL_MS}                   from './authorityLease.mjs';
+import {fileURLToPath}                                 from 'url';
+import fs                                              from 'fs-extra';
+import path                                            from 'path';
+import AiConfig                                        from '../../config.mjs';
+import {OrchestratorBase, rotateLogFileIfNewDay}       from './OrchestratorBase.mjs';
+import {acquireAuthorityLease, AUTHORITY_LEASE_TTL_MS} from './authorityLease.mjs';
 import {
     HOST_EDGE_FORBIDDEN_MODULE_TAILS,
     HOST_EDGE_FORBIDDEN_PACKAGES,
@@ -444,14 +444,9 @@ export async function startOrchestrator(options = {}) {
     let orchestrator;
 
     if (needsPlane) {
-        // Concept services are Neo-free of config imports. This entrypoint owns resolution and injects
-        // the already-resolved plane member after local overlays have applied, before any REM lane runs.
-        const [{default: ConceptService}, {default: Orchestrator}] = await Promise.all([
-            import('../../services/ConceptService.mjs'),
-            import('./Orchestrator.mjs')
-        ]);
-
-        ConceptService.defaultConceptsDir = path.join(AiConfig.plane.dataRoot, 'concepts');
+        // ConceptService and ConceptDiscoveryService read the declared `AiConfig.conceptsDir`
+        // plane-member leaf directly at the use site — no entrypoint injection.
+        const {default: Orchestrator} = await import('./Orchestrator.mjs');
         orchestrator = Orchestrator;
     } else {
         orchestrator = Neo.create(OrchestratorBase);

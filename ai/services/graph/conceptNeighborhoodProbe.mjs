@@ -133,6 +133,15 @@ export function detectAxisPresence(properties = {}) {
  * @returns {Object} `{root, hops: [{fromId, edge, neighborId, neighborLabel, axisPresence}], truncated}`
  */
 export function walkConceptNeighborhood({graphService, conceptId, maxHops = 2, hopBudget = 80, traversableLabels = null, traversableEdgeTypes = null, edgeRlsPredicate = null, rlsPredicate = null}) {
+    if (rlsPredicate) {
+        const rootNode  = graphService?.db?.getNode?.(conceptId),
+              rootLabel = rootNode?.label || 'CONCEPT';
+
+        if (!rlsPredicate(conceptId, rootLabel)) {
+            return {root: conceptId, hops: [], truncated: false}
+        }
+    }
+
     const
         visited = new Set([conceptId]),
         hops    = [];

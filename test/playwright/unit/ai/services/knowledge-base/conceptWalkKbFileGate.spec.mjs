@@ -72,4 +72,24 @@ test.describe('Neo.ai.services.knowledge-base.conceptWalkKbFileGate (#14504)', (
 
         expect(await gate('file:src/x.mjs', {neighborLabel: 'FILE'})).toBeNull();
     });
+
+    test('tenant-qualified FILE ids forward tenantId (and repoSlug when present) so core docs cannot substitute for a tenant file', async () => {
+        const received = [];
+        const gate     = buildKbFileResolveCandidate({
+            findKbDocBySource: async (source, scope) => {
+                received.push({source, scope});
+                return {id: `doc:${scope?.tenantId || 'core'}`, source};
+            }
+        });
+
+        await gate('file:tenant-a::src/core/Base.mjs', {neighborLabel: 'FILE'});
+        await gate('file:tenant-a:acme/orders::src/orders/Pipeline.mjs', {neighborLabel: 'FILE'});
+        await gate('file-src/core/Base.mjs', {neighborLabel: 'FILE'});
+
+        expect(received).toEqual([
+            {source: 'src/core/Base.mjs',        scope: {tenantId: 'tenant-a'}},
+            {source: 'src/orders/Pipeline.mjs',  scope: {tenantId: 'tenant-a', repoSlug: 'acme/orders'}},
+            {source: 'src/core/Base.mjs',        scope: undefined}
+        ]);
+    });
 });

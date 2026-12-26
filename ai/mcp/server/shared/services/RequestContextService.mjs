@@ -1,8 +1,8 @@
-import { AsyncLocalStorage }          from 'async_hooks';
-import Base                           from 'neo.mjs/src/core/Base.mjs';
-import {lookupIdentityTrustTier}      from '../../../../graph/agentIdentityTrust.mjs';
-import {normalizeAgentIdentityNodeId} from '../../../../graph/normalizeAgentIdentityNodeId.mjs';
-import {TRUST_TIERS}                  from '../../../../graph/trustTiers.mjs';
+import Base                                                       from 'neo.mjs/src/core/Base.mjs';
+import {isDaemonContextStore, requestContextStorage, runAsDaemon} from './requestContextStorage.mjs';
+import {lookupIdentityTrustTier}                                  from '../../../../graph/agentIdentityTrust.mjs';
+import {normalizeAgentIdentityNodeId}                             from '../../../../graph/normalizeAgentIdentityNodeId.mjs';
+import {TRUST_TIERS}                                              from '../../../../graph/trustTiers.mjs';
 
 /**
  * @summary Sentinel `userId` value tagging records that belong to the shared baseline —
@@ -268,7 +268,7 @@ class RequestContextService extends Base {
      * @member {AsyncLocalStorage}
      * @protected
      */
-    storage = new AsyncLocalStorage()
+    storage = requestContextStorage
 
     /**
      * Runs `callback` with the supplied context scoped to the active async call stack.
@@ -281,6 +281,11 @@ class RequestContextService extends Base {
      *                                                chain in stdio mode). Undefined when no
      *                                                identity is resolvable — services treat
      *                                                that as single-tenant fallthrough.
+     * @param {String}   [context.tenantId]           Active tenant identifier when a principal
+     *                                                queries inside an explicit tenant scope
+     *                                                (distinct from `userId` for dual-membership
+     *                                                principals). When omitted, tenant-aware reads
+     *                                                fall back to `userId`.
      * @param {String}   [context.username]           Human-readable display name for logging.
      * @param {String}   [context.agentIdentityNodeId] ID of the bound AgentIdentity graph node
      *                                                (`@`-prefixed GitHub login). Populated when
@@ -303,6 +308,27 @@ class RequestContextService extends Base {
     }
 
     /**
+     * @summary Runs `callback` inside an explicit plane-daemon context (`{daemon: true, source: 'daemon'}`).
+     *
+     * Background daemons and maintenance pipelines declare themselves explicitly through this seam
+     * so tenant-gated reads distinguish a trusted plane daemon from an unauthenticated request
+     * carrying an empty context (which fails closed to core-only visibility).
+     * @param {Function} callback Synchronous or async daemon work.
+     * @returns {*} Whatever `callback` returns.
+     */
+    runAsDaemon(callback) {
+        return runAsDaemon(callback)
+    }
+
+    /**
+     * @summary Returns `true` only when the active async call stack explicitly declared itself a plane daemon.
+     * @returns {Boolean}
+     */
+    isDaemon() {
+        return isDaemonContextStore()
+    }
+
+    /**
      * Returns the active request-scoped context, or `undefined` if none is set.
      * @returns {Object|undefined}
      */
@@ -319,6 +345,28 @@ class RequestContextService extends Base {
      */
     getUserId() {
         return this.storage.getStore()?.userId
+    }
+
+    /**
+     * Convenience accessor for the active tenant identifier bound to this request. Distinct from
+     * {@link RequestContextService#getUserId} for principals holding memberships in multiple tenants.
+     * Returns `undefined` when no explicit tenant scope is bound.
+     * @returns {String|undefined}
+     */
+    getTenantId() {
+        return this.storage.getStore()?.tenantId
+    }
+
+    /**
+     * @summary Resolves the canonical effective tenant identifier for the active request.
+     * Prefers explicit `tenantId` (dual-membership tenant gate) over `userId` (single-tenant
+     * legacy requests), normalized without a leading `@`. Returns `undefined` when no context
+     * identity is active.
+     * @returns {String|undefined}
+     */
+    getEffectiveTenantId() {
+        const raw = this.getTenantId() ?? this.getUserId();
+        return raw == null ? undefined : normalizeUserId(raw)
     }
 
     /**

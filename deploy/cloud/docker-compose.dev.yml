@@ -59,6 +59,7 @@ x-plane-env: &plane-env
   NEO_AUTH_SEAT_TOKEN_REGISTRY_PATH: /app/.neo-ai-data-parity/seat-tokens/registry.json
   NEO_TENANT_FAMILY_ROSTER_PATH: /app/.neo-ai-data-parity/tenant-family-roster.json
   NEO_HEARTBEAT_ALIVE_PATH: /app/.neo-ai-data-parity/wake-daemon/heartbeat.alive
+  NEO_CONCEPTS_DIR: /app/.neo-ai-data-parity/concepts
   NEO_HEARTBEAT_LOCK_PATH: /app/.neo-ai-data-parity/heartbeat-concurrency.lock
   NEO_FLEET_DATA_DIR: /app/.neo-ai-data-parity/fleet
   NEO_CHROMA_DATA_DIR: /app/.neo-ai-data-parity/chroma/unified

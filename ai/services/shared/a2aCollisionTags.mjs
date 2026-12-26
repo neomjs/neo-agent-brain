@@ -94,7 +94,10 @@ function segmentsOf(subject) {
  */
 export function collisionPreventionTag({subject = '', taggedConcepts = []} = {}) {
     for (const concept of Array.isArray(taggedConcepts) ? taggedConcepts : []) {
-        const name = String(concept).trim().toLowerCase();
+        const
+            raw  = String(concept).trim().toLowerCase(),
+            sep  = raw.lastIndexOf('::'),
+            name = sep >= 0 ? raw.slice(sep + 2) : raw;
 
         if (COLLISION_PREVENTION_TAGS.has(name)) {
             return name;

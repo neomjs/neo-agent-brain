@@ -3,6 +3,7 @@ import path           from 'path';
 import * as yaml      from 'js-yaml';
 import Base           from 'neo.mjs/src/core/Base.mjs';
 import ConceptService from '../../services/ConceptService.mjs';
+import kbConfig       from '../../mcp/server/knowledge-base/config.mjs';
 import {
     Memory_Config as aiConfig,
     Memory_GraphService as GraphService
@@ -10,8 +11,66 @@ import {
 import Json                                            from 'neo.mjs/src/util/Json.mjs';
 import logger                                          from '../../mcp/server/memory-core/logger.mjs';
 import {buildGraphProvider, resolveGraphModelProvider} from '../graph/providerDispatch.mjs';
-import {assertTestWriteIsolated}                       from '../shared/storeWriteGuard.mjs';
-import {readSecretCarrier}                             from '../shared/secretCarrier.mjs';
+import {
+    CONCEPT_ORIGINS,
+    buildConceptId,
+    normalizeRepoSlug,
+    normalizeTenantId,
+    parseConceptId,
+    resolveConceptTenant
+} from '../shared/conceptIdentity.mjs';
+import {assertTestWriteIsolated} from '../shared/storeWriteGuard.mjs';
+import {readSecretCarrier}       from '../shared/secretCarrier.mjs';
+
+const FORBIDDEN_REPOSITORY_SINK_SEGMENTS = new Set([
+    '.agents',
+    '.git',
+    '.github',
+    'ai',
+    'apps',
+    'cloud',
+    'deploy',
+    'docs',
+    'examples',
+    'learn',
+    'node_modules',
+    'resources',
+    'src',
+    'test'
+]);
+
+/**
+ * @summary Refuses any concepts sink directory that targets a repository root or tracked source tree.
+ * Plane-owned concept storage lives under the declared `conceptsDir` plane-member leaf, never inside
+ * repository source, guides, or tracked `resources/` trees.
+ * @param {String} sinkDir Resolved candidate concepts directory.
+ * @param {Object} options
+ * @param {String[]} [options.repositoryRoots=[]] Known repository checkout roots (`neoRootDir`, `projectRoot`).
+ * @returns {void}
+ */
+function assertNotRepositorySinkPath(sinkDir, {repositoryRoots = []} = {}) {
+    const resolvedSink = path.resolve(sinkDir);
+
+    for (const root of repositoryRoots) {
+        if (!root || typeof root !== 'string') continue;
+
+        const
+            resolvedRoot = path.resolve(root),
+            rel          = path.relative(resolvedRoot, resolvedSink);
+
+        if (rel === '') {
+            throw new Error(`[ConceptDiscoveryService] Refusing concept write targeting repository root '${resolvedSink}'; writes must target AiConfig.conceptsDir.`);
+        }
+
+        if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+            const topSegment = rel.split(path.sep)[0];
+
+            if (FORBIDDEN_REPOSITORY_SINK_SEGMENTS.has(topSegment)) {
+                throw new Error(`[ConceptDiscoveryService] Refusing concept write targeting repository path '${resolvedSink}' (under '${topSegment}/'); writes must target AiConfig.conceptsDir.`);
+            }
+        }
+    }
+}
 
 /**
  * System prompt establishing the Teaching Test + anti-patterns for the concept extraction
@@ -269,10 +328,14 @@ class ConceptDiscoveryService extends Base {
     }
 
     /**
-     * @summary Builds a dedupe index from the loaded ConceptService graph.
-     * @returns {Set<String>} Normalized concept-name keys.
+     * @summary Builds a tenant-scoped dedupe index from the loaded ConceptService graph.
+     * Only concepts owned by `tenant` contribute keys so discovery dedupe for tenant A
+     * never suppresses candidates belonging to tenant B.
+     * @param {Object} [options]
+     * @param {String|null} [options.tenant=null] Owning tenant identifier; defaults to `kbConfig.defaultTenantId`.
+     * @returns {Set<String>} Normalized concept-name keys for that tenant.
      */
-    getKnownConceptNameKeys() {
+    getKnownConceptNameKeys({tenant = null} = {}) {
         if (!ConceptService.loaded) {
             try {
                 ConceptService.loadGraph();
@@ -282,10 +345,18 @@ class ConceptDiscoveryService extends Base {
             }
         }
 
-        const keys = new Set();
+        const
+            targetTenant = normalizeTenantId(tenant) || kbConfig.defaultTenantId,
+            keys         = new Set();
 
         for (const node of ConceptService.nodes.values()) {
-            for (const value of [node.id, node.name, ...(Array.isArray(node.aliases) ? node.aliases : [])]) {
+            if (resolveConceptTenant(node, kbConfig.defaultTenantId) !== targetTenant) {
+                continue;
+            }
+
+            const parsed = parseConceptId(node.id);
+
+            for (const value of [parsed.slug, node.name, ...(Array.isArray(node.aliases) ? node.aliases : [])]) {
                 for (const key of this.getConceptDedupeKeys(value)) {
                     keys.add(key);
                 }
@@ -302,36 +373,42 @@ class ConceptDiscoveryService extends Base {
      * @returns {Boolean}
      */
     isKnownConceptCandidate(raw, knownConceptNameKeys) {
-        const values = [
-            raw?.id,
-            raw?.name,
-            ...(Array.isArray(raw?.aliases) ? raw.aliases : [])
-        ];
+        const
+            parsedId = parseConceptId(raw?.id),
+            values   = [
+                parsedId.qualified ? parsedId.slug : raw?.id,
+                raw?.name,
+                ...(Array.isArray(raw?.aliases) ? raw.aliases : [])
+            ];
 
         return values.some(value => this.getConceptDedupeKeys(value).some(key => knownConceptNameKeys.has(key)));
     }
 
     /**
-     * @summary Dedupes candidates by normalized name/id/alias keys before writing JSONL.
+     * @summary Dedupes candidates per tenant by normalized name/id/alias keys before writing JSONL.
      * @param {Object[]} candidates Candidate records.
-     * @returns {Object[]} First-seen candidates by normalized concept-name key.
+     * @returns {Object[]} First-seen candidates by `(tenant, normalizedName)` key.
      */
     dedupeCandidatesByNormalizedName(candidates) {
         const seen   = new Set();
         const unique = [];
 
         for (const candidate of candidates) {
-            const keys = [
-                ...this.getConceptDedupeKeys(candidate.id),
-                ...this.getConceptDedupeKeys(candidate.name),
-                ...(Array.isArray(candidate.aliases) ? candidate.aliases.flatMap(alias => this.getConceptDedupeKeys(alias)) : [])
-            ].filter(Boolean);
+            const
+                candidateTenant = resolveConceptTenant(candidate, kbConfig.defaultTenantId),
+                parsedId        = parseConceptId(candidate.id),
+                rawKeys         = [
+                    ...this.getConceptDedupeKeys(parsedId.qualified ? parsedId.slug : candidate.id),
+                    ...this.getConceptDedupeKeys(candidate.name),
+                    ...(Array.isArray(candidate.aliases) ? candidate.aliases.flatMap(alias => this.getConceptDedupeKeys(alias)) : [])
+                ].filter(Boolean),
+                scopedKeys      = rawKeys.map(key => `${candidateTenant}\u0000${key}`);
 
-            if (keys.some(key => seen.has(key))) {
+            if (scopedKeys.some(key => seen.has(key))) {
                 continue;
             }
 
-            for (const key of keys) {
+            for (const key of scopedKeys) {
                 seen.add(key);
             }
 
@@ -362,7 +439,10 @@ class ConceptDiscoveryService extends Base {
     async extractConceptsFromSource(sourceRef, text, {
         candidateDefaults = CANDIDATE_DEFAULTS,
         failOnError       = false,
-        buildProvider     = buildGraphProvider
+        buildProvider     = buildGraphProvider,
+        tenant            = null,
+        repoSlug          = null,
+        now               = () => new Date().toISOString()
     } = {}) {
         const minSourceLength = aiConfig.conceptDiscovery.minSourceLength;
         if (!text || text.trim().length < minSourceLength) return [];
@@ -412,25 +492,45 @@ class ConceptDiscoveryService extends Base {
         // Envelope-level extraction_metadata describes THIS extraction pass; it is denormalized
         // onto each candidate row below so nodes.jsonl stays the single store, and is null for
         // legacy candidates-only responses so the candidate-row schema stays additive.
-        const extractionMetadata   = this.normalizeExtractionMetadata(payload.extraction_metadata);
-        const knownConceptNameKeys = this.getKnownConceptNameKeys();
+        const
+            targetTenant         = normalizeTenantId(tenant) || kbConfig.defaultTenantId,
+            normalizedRepo       = normalizeRepoSlug(repoSlug),
+            discoveredAt         = now(),
+            extractionMetadata   = this.normalizeExtractionMetadata(payload.extraction_metadata),
+            knownConceptNameKeys = this.getKnownConceptNameKeys({tenant: targetTenant});
 
         const accepted = [];
         for (const raw of payload.candidates) {
             if (!raw || typeof raw !== 'object' || !raw.id || !raw.name) continue;
 
-            // Dedupe against existing concepts by alias/id and by normalized name variants.
-            if (ConceptService.resolveAlias(raw.name)) continue;
-            if (ConceptService.nodes.has(raw.id)) continue;
+            let qualifiedId;
+            try {
+                qualifiedId = buildConceptId({
+                    tenantId: targetTenant,
+                    repoSlug: normalizedRepo,
+                    name    : raw.id || raw.name
+                });
+            } catch {
+                continue;
+            }
+
+            // Dedupe strictly within the owning tenant by alias, tenant-qualified id, and normalized name variants.
+            if (ConceptService.resolveAlias(raw.name, {tenant: targetTenant})) continue;
+            if (ConceptService.nodes.has(qualifiedId)) continue;
             if (this.isKnownConceptCandidate(raw, knownConceptNameKeys)) continue;
 
             accepted.push({
-                id         : raw.id,
-                name       : raw.name,
-                description: raw.description || `Mined candidate from ${sourceRef}. Awaiting curator review — promote by flipping \`validated: true\` and adjusting tier/weight in nodes.jsonl.`,
-                aliases    : Array.isArray(raw.aliases) ? raw.aliases : [],
-                source     : sourceRef,
-                reasoning  : raw.reasoning || '',
+                id    : qualifiedId,
+                name  : raw.name,
+                tenant: targetTenant,
+                ...(normalizedRepo ? {repoSlug: normalizedRepo} : {}),
+                origin        : CONCEPT_ORIGINS.DISCOVERY,
+                discoveredFrom: sourceRef,
+                discoveredAt,
+                description   : raw.description || `Mined candidate from ${sourceRef}. Awaiting curator review — promote by flipping \`validated: true\` and adjusting tier/weight in nodes.jsonl.`,
+                aliases       : Array.isArray(raw.aliases) ? raw.aliases : [],
+                source        : sourceRef,
+                reasoning     : raw.reasoning || '',
                 ...candidateDefaults,
                 ...(extractionMetadata ? {extraction_metadata: extractionMetadata} : {})
             });
@@ -564,7 +664,7 @@ class ConceptDiscoveryService extends Base {
      * Returns `[]` gracefully when no epics exist or the LLM provider is unavailable.
      * @returns {Promise<Object[]>} Candidate concept records
      */
-    async mineFromEpics() {
+    async mineFromEpics({tenant = null, repoSlug = null} = {}) {
         const sources = await this.loadEpicSources();
         if (sources.length === 0) return [];
 
@@ -572,7 +672,7 @@ class ConceptDiscoveryService extends Base {
 
         const all = [];
         for (const {sourceRef, text} of sources) {
-            const candidates = await this.extractConceptsFromSource(sourceRef, text);
+            const candidates = await this.extractConceptsFromSource(sourceRef, text, {tenant, repoSlug});
             all.push(...candidates);
         }
 
@@ -587,9 +687,12 @@ class ConceptDiscoveryService extends Base {
      *
      * Caps at `this.prScanLimit` most-recent PRs per cycle to bound LLM cost. Returns `[]`
      * gracefully when no PRs exist or the provider is unavailable.
+     * @param {Object} [options]
+     * @param {String|null} [options.tenant=null] Optional owning tenant.
+     * @param {String|null} [options.repoSlug=null] Optional repository slug.
      * @returns {Promise<Object[]>} Candidate concept records
      */
-    async mineFromPullRequests() {
+    async mineFromPullRequests({tenant = null, repoSlug = null} = {}) {
         const sources = await this.loadPullRequestSources();
         if (sources.length === 0) return [];
 
@@ -597,7 +700,7 @@ class ConceptDiscoveryService extends Base {
 
         const all = [];
         for (const {sourceRef, text} of sources) {
-            const candidates = await this.extractConceptsFromSource(sourceRef, text);
+            const candidates = await this.extractConceptsFromSource(sourceRef, text, {tenant, repoSlug});
             all.push(...candidates);
         }
 
@@ -807,7 +910,7 @@ class ConceptDiscoveryService extends Base {
      * @param {Boolean} [options.markHarvested=true] Persist `conceptHarvested` markers.
      * @returns {Promise<Object>} Harvest stats and candidates.
      */
-    async runMessageConceptHarvest({messages, markHarvested = true} = {}) {
+    async runMessageConceptHarvest({messages, markHarvested = true, tenant = null, repoSlug = null} = {}) {
         if (!ConceptService.loaded) {
             try {
                 ConceptService.loadGraph();
@@ -824,7 +927,9 @@ class ConceptDiscoveryService extends Base {
             const sourceText = this.buildMessageConceptHarvestSource(report);
             candidates = await this.extractConceptsFromSource('message-concept-harvest', sourceText, {
                 candidateDefaults: PROCESS_MX_CANDIDATE_DEFAULTS,
-                failOnError      : true
+                failOnError      : true,
+                tenant,
+                repoSlug
             });
             candidates = this.dedupeCandidatesByNormalizedName(candidates);
         }
@@ -863,7 +968,7 @@ class ConceptDiscoveryService extends Base {
      * false` flowing through to the graph property (so `GapInferenceEngine` silences them).
      * @returns {Promise<Object>} `{candidatesAdded, candidates}`
      */
-    async runDiscoveryCycle() {
+    async runDiscoveryCycle({tenant = null, repoSlug = null} = {}) {
         if (!ConceptService.loaded) {
             try {
                 ConceptService.loadGraph();
@@ -872,8 +977,8 @@ class ConceptDiscoveryService extends Base {
             }
         }
 
-        const epicCandidates = await this.mineFromEpics();
-        const prCandidates   = await this.mineFromPullRequests();
+        const epicCandidates = await this.mineFromEpics({tenant, repoSlug});
+        const prCandidates   = await this.mineFromPullRequests({tenant, repoSlug});
 
         // Merge by id; epic-source wins on collision (tie-break is arbitrary but stable)
         const byId = new Map();
@@ -896,29 +1001,63 @@ class ConceptDiscoveryService extends Base {
     }
 
     /**
+     * @summary Resolves and validates the plane-owned `nodes.jsonl` write sink for concept discovery.
+     *
+     * Reads the declared `conceptsDir` plane-member leaf at the use site, refuses
+     * any non-absolute or repository-source path, and guarantees `nodesPath` stays strictly inside
+     * the resolved concepts directory.
+     * @param {Object} [options]
+     * @param {String|null} [options.conceptsDir=null] Optional isolated directory override for unit tests.
+     * @returns {{conceptsDir: String, nodesPath: String}}
+     */
+    resolveConceptsSink({conceptsDir = null} = {}) {
+        const rawDir = conceptsDir || ConceptService.defaultConceptsDir || aiConfig.conceptsDir;
+
+        if (!rawDir || typeof rawDir !== 'string' || !path.isAbsolute(rawDir)) {
+            throw new Error(`[ConceptDiscoveryService] Concepts sink directory must resolve to an absolute path; got ${JSON.stringify(rawDir)}.`);
+        }
+
+        const resolvedDir = path.resolve(rawDir);
+
+        assertNotRepositorySinkPath(resolvedDir, {
+            repositoryRoots: [aiConfig.neoRootDir, aiConfig.projectRoot]
+        });
+
+        const nodesPath = path.resolve(resolvedDir, 'nodes.jsonl');
+
+        if (path.dirname(nodesPath) !== resolvedDir) {
+            throw new Error(`[ConceptDiscoveryService] Concepts sink path escaped conceptsDir: ${nodesPath}`);
+        }
+
+        return {conceptsDir: resolvedDir, nodesPath};
+    }
+
+    /**
      * Appends candidate nodes as new JSONL rows. Pure filesystem operation — does not touch
      * the graph. The next `ConceptIngestor.syncConceptsToGraph` picks them up.
      *
-     * Each candidate serializes one per line matching the established schema
-     * (`{id, name, tier, description, uniqueToNeo, tags, aliases, validated, verifiedAt, source, reasoning}`),
+     * Each candidate serializes one per line matching the tenant-qualified provenance schema
+     * (`{id, name, tenant, origin, discoveredFrom, discoveredAt, tier, description, uniqueToNeo, tags, aliases, validated, verifiedAt, source, reasoning}`),
      * plus the optional `extraction_metadata` block when the LLM envelope carried one.
      * File is flush-written via `fs.promises.appendFile` which is atomic at the per-line level
      * on POSIX filesystems — safe for the single-writer REM pipeline pattern.
      * @param {Object[]} candidates
-     * @throws {Error} `STORE_WRITE_GUARD` when invoked from a test-runner context against the
-     *   production concepts dir (defense-in-depth via `assertTestWriteIsolated`) — never in production runtime.
+     * @param {Object} [options]
+     * @param {String|null} [options.conceptsDir=null] Optional isolated concepts directory override.
+     * @throws {Error} `STORE_WRITE_GUARD` when invoked from a test-runner context against a
+     *   non-disposable concepts dir, or when the resolved sink targets a repository path.
      * @protected
      */
-    async appendCandidates(candidates) {
-        const
-            conceptsDir = ConceptService.getConceptsDir(),
-            nodesPath   = path.join(conceptsDir, 'nodes.jsonl');
+    async appendCandidates(candidates, {conceptsDir: overrideDir = null} = {}) {
+        const {conceptsDir, nodesPath} = this.resolveConceptsSink({conceptsDir: overrideDir});
 
-        // Defense-in-depth: refuse a concept-ontology write to the production concepts dir from a
+        // Defense-in-depth: refuse a concept-ontology write to a non-disposable concepts dir from a
         // test-runner context (the orphan-bleed / backlog-corruption class). No-op in production
         // runtime (no test signal) and for disposable/tmp dirs — the file-store parallel to the
         // graph write-guard in SQLite.mjs.
         assertTestWriteIsolated({storePath: conceptsDir, subsystem: 'concept-ontology'});
+
+        await fs.promises.mkdir(conceptsDir, {recursive: true});
 
         let existing = '';
         try {

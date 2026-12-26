@@ -4689,7 +4689,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         expect(node.properties.to).toBe('@bob');
         expect(node.properties.inReplyTo).toBe('MESSAGE:abc');
         expect(node.properties.partOfThread).toBe('THREAD:xyz');
-        expect(node.properties.taggedConcepts).toEqual(['test']);
+        expect(node.properties.taggedConcepts).toEqual(['concept:neo-shared::test']);
         expect(node.properties.wakeSuppressed).toBe(false);
 
         let edges = GraphService.db.edges.items.filter(e => e.source === msgId);
@@ -4698,8 +4698,8 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         expect(edges.find(e => e.type === 'REFERENCES_TICKET' && e.target === 'issue-10168')).toBeDefined();
         expect(edges.find(e => e.type === 'IN_REPLY_TO' && e.target === 'MESSAGE:abc')).toBeDefined();
         expect(edges.find(e => e.type === 'PART_OF_THREAD' && e.target === 'THREAD:xyz')).toBeDefined();
-        expect(edges.find(e => e.type === 'TAGGED_CONCEPT' && e.target === 'test')).toBeDefined();
-        expect(GraphService.db.nodes.get('test').properties.canonicalConceptId).toBe('test');
+        expect(edges.find(e => e.type === 'TAGGED_CONCEPT' && e.target === 'concept:neo-shared::test')).toBeDefined();
+        expect(GraphService.db.nodes.get('concept:neo-shared::test').properties.canonicalConceptId).toBe('concept:neo-shared::test');
 
         await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
             const byLegacyFilter = await MailboxService.listMessages({
@@ -4733,7 +4733,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
 
         const node = GraphService.db.nodes.get(msgId);
         expect(node.properties.wakeSuppressed).toBe(true);
-        expect(node.properties.taggedConcepts).toEqual(['sunset-protocol-handover']);
+        expect(node.properties.taggedConcepts).toEqual(['concept:neo-shared::sunset-protocol-handover']);
         expect(node.properties.from).toBe('@alice');
         expect(node.properties.to).toBe('@alice');
         expect(node.properties.readAt).toBeNull();
@@ -5252,7 +5252,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
                 tagged     = messages.find(message => message.messageId === taggedId),
                 plain      = messages.find(message => message.messageId === plainId);
 
-            expect(tagged.taggedConcepts).toEqual(['lane-claim', 'fm-v1']);
+            expect(tagged.taggedConcepts).toEqual(['concept:neo-shared::lane-claim', 'concept:neo-shared::fm-v1']);
             expect(collisionPreventionTag(tagged)).toBe('lane-claim');
             expect(plain).toBeDefined();
             expect(plain).not.toHaveProperty('taggedConcepts');

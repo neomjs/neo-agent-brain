@@ -52,6 +52,8 @@ export const WAITER_ENTRY_STALE_AFTER_MS = 10 * 60 * 1000;
  * configured repo cannot lose the heavy lane to ordinary work while the resolver is in flight.
  * @type {Number}
  */
+import {runAsDaemon} from '../../../mcp/server/shared/services/requestContextStorage.mjs';
+
 export const CONFIGURED_TENANT_REPO_LABELS_TTL_MS = 60 * 1000;
 
 /**
@@ -67,7 +69,7 @@ export const CONFIGURED_TENANT_REPO_LABELS_TTL_MS = 60 * 1000;
  */
 async function resolveConfiguredTenantRepoLabels() {
     const {default: TenantRepoSyncService, isTenantRepoDisabled} = await import('./TenantRepoSyncService.mjs');
-    const resolved = await TenantRepoSyncService.resolveTenantReposConfig();
+    const resolved                                               = await runAsDaemon(() => TenantRepoSyncService.resolveTenantReposConfig());
 
     return (resolved?.tenantRepos || [])
         .filter(repo => repo?.tenantId && repo?.repoSlug && !isTenantRepoDisabled(repo))

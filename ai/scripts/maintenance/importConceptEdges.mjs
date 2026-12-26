@@ -17,17 +17,16 @@ import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
  *   node ./ai/scripts/maintenance/importConceptEdges.mjs --tenant <id> [--file <edges.jsonl>] [--dry-run]
  *
  * Contract:
- * - `--tenant <id>` is required and echoed in the JSON report. Today only the shared core corpus
- *   tenant (`kbConfig.defaultTenantId`) is admitted; any other tenant is refused before touching
- *   the store until multi-tenant concept rows and file roots land.
- * - Reads UTF-8 JSONL rows (`{source, target, type, note?}` or `{source, target, type, op: "remove", decision}`)
+ * - `--tenant <id>` is required and echoed in the JSON report. Source and target concepts must
+ *   belong to `--tenant`; cross-tenant edges are refused fail-closed.
+ * - Reads UTF-8 JSONL rows (`{source, target, type, repoSlug?, note?}` or `{source, target, type, repoSlug?, op: "remove", decision}`)
  *   from `--file <path>`, or from `stdin` when `--file` is omitted.
  * - Rejects malformed JSONL before any store access or write.
  * - Row classification is non-aborting per row: a `refused` or `differs` row does not prevent valid
  *   `added` or `removed` rows in the same batch from applying, so a run can exit `1` (`ok: false`)
  *   with `written: true`.
  * - Accepts no store-path flag or positional path; reaches the plane store solely via
- *   `ConceptService.getConceptsDir()`, configured here from `AiConfig.plane.dataRoot`.
+ *   `ConceptService.getConceptsDir()`, which reads the declared `AiConfig.conceptsDir` plane-member leaf.
  */
 
 const FORBIDDEN_STORE_FLAGS = new Set([
@@ -187,10 +186,12 @@ async function readStreamText(stream) {
 }
 
 /**
- * @summary Injects the resolved plane concept store directory (`<plane.dataRoot>/concepts`) into `ConceptService`.
+ * @summary Verifies the declared `AiConfig.conceptsDir` plane-member leaf is resolved before import.
+ * `ConceptService` reads `AiConfig.conceptsDir` directly at the use site.
+ * @returns {String}
  */
-function configurePlaneConceptStore() {
-    ConceptService.defaultConceptsDir = path.join(AiConfig.plane.dataRoot, 'concepts');
+function ensurePlaneConceptStoreConfigured() {
+    return AiConfig.conceptsDir;
 }
 
 /**
@@ -204,7 +205,7 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
         stdin          = process.stdin,
         stdout         = process.stdout,
         stderr         = process.stderr,
-        configureStore = configurePlaneConceptStore
+        configureStore = ensurePlaneConceptStoreConfigured
     } = deps;
 
     let args;

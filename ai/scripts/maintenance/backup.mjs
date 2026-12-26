@@ -125,7 +125,6 @@ const PROJECT_ROOT = path.resolve(__dirname, '../../..');
 // does not repeat on every scheduled run after an operator has read it and made a decision.
 const LEGACY_BACKUP_NOTICE_MARKER = '.legacy-backup-root-noticed';
 
-const DEFAULT_CONCEPTS_DIR      = path.join(PROJECT_ROOT, '.neo-ai-data', 'concepts');
 const DEFAULT_TRAJECTORIES_FILE = path.join(PROJECT_ROOT, '.neo-ai-data', 'datasets', 'rlaif', 'trajectories.jsonl');
 const DEFAULT_SENT_TO_CULL_FILE = path.join(path.dirname(mcConfig.storagePaths.graph), 'sent-to-cull.jsonl');
 export const LOCAL_AI_CONFIG_FILE = path.join(PROJECT_ROOT, 'ai', 'config.mjs');
@@ -459,7 +458,7 @@ async function assertBackupDestinationAbsent(targetPath, message) {
  */
 export async function runBackup({
     bundleRoot             = null,
-    conceptsSourceDir      = DEFAULT_CONCEPTS_DIR,
+    conceptsSourceDir      = AiConfig.conceptsDir,
     trajectoriesSourceFile = DEFAULT_TRAJECTORIES_FILE,
     sentToCullSourceFile   = DEFAULT_SENT_TO_CULL_FILE,
     ledgerSources,

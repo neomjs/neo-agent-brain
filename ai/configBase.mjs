@@ -369,6 +369,14 @@ class ConfigBase extends ConfigProvider {
              */
             remRunStateDir: leaf(path.resolve(planeDataRootDefault, 'rem-runs'), 'NEO_REM_RUN_STATE_DIR', 'string', {planeMember: true}),
             /**
+             * Plane-owned Concept Ontology JSONL store (`nodes.jsonl`, `edges.jsonl`).
+             * `ConceptService`, `ConceptDiscoveryService`, `importConceptEdges`, and backup/restore
+             * read this leaf at the use site so discovery writes and ontology reads stay strictly
+             * inside the declared plane and never target a repository path.
+             * @type {String}
+             */
+            conceptsDir: leaf(path.resolve(planeDataRootDefault, 'concepts'), 'NEO_CONCEPTS_DIR', 'string', {planeMember: true}),
+            /**
              * Path to the heartbeat CONCURRENCY lock — the mutex `withHeartbeatLock` creates while
              * expensive Agent OS work runs, and the absolute skip barrier the swarm-heartbeat lane
              * honours until the stale-lock TTL expires. Distinct from the liveness sentinel above:
@@ -3182,6 +3190,7 @@ export const PLANE_MEMBER_PATHS = Object.freeze([
     'auth.tenantFamilyRosterPath',
     'wakeDaemonHeartbeatAlivePath',
     'remRunStateDir',
+    'conceptsDir',
     'heartbeatConcurrencyLockPath',
     'fleet.dataDir',
     'engines.chroma.dataDirProd',

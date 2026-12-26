@@ -88,10 +88,15 @@ test.describe('Neo.ai.services.ConceptService', () => {
 
     // ── loadGraph ──────────────────────────────────────────────
 
-    test('getConceptsDir fails loud without composing-entrypoint injection', () => {
-        ConceptService.defaultConceptsDir = null;
+    test('getConceptsDir resolves declared AiConfig.conceptsDir when no test override is set and refuses non-absolute overrides', async () => {
+        const AiConfig = (await import('../../../../../ai/config.template.mjs')).default;
 
-        expect(() => ConceptService.getConceptsDir()).toThrow('concepts directory must be injected')
+        ConceptService.defaultConceptsDir = null;
+        expect(ConceptService.getConceptsDir()).toBe(AiConfig.conceptsDir);
+        expect(path.isAbsolute(ConceptService.getConceptsDir())).toBe(true);
+
+        ConceptService.defaultConceptsDir = 'relative/concepts';
+        expect(() => ConceptService.getConceptsDir()).toThrow('must resolve to an absolute path');
     });
 
     test('loadGraph should parse JSONL files and return correct statistics', () => {
@@ -872,10 +877,29 @@ test.describe('Neo.ai.services.ConceptService', () => {
             }
         });
 
-        test('requires tenant, refuses non-core tenants naming #473, and reports nothing written on missing store or dryRun', () => {
+        test('requires tenant, admits tenant-keyed non-core rows while refusing cross-tenant concepts (#473), and reports nothing written on missing store or dryRun', () => {
             const tmpDir = createSyntheticImportStore([]);
 
             try {
+                // Append a tenant-a concept node alongside the core alpha/beta nodes
+                const nodesPath   = path.join(tmpDir, 'nodes.jsonl'),
+                      currentText = fs.readFileSync(nodesPath, 'utf8'),
+                      prefix      = currentText.length > 0 && !currentText.endsWith('\n') ? '\n' : '';
+                fs.appendFileSync(
+                    nodesPath,
+                    `${prefix}${JSON.stringify({
+                        id         : 'concept:tenant-a::order-pipeline',
+                        name       : 'Order Pipeline',
+                        tier       : 2,
+                        description: 'Tenant A order pipeline.',
+                        uniqueToNeo: false,
+                        tags       : [],
+                        tenant     : 'tenant-a',
+                        origin     : 'seed'
+                    })}\n`,
+                    'utf8'
+                );
+
                 ConceptService.defaultConceptsDir = tmpDir;
 
                 const missingTenant = ConceptService.importEdges({
@@ -885,16 +909,37 @@ test.describe('Neo.ai.services.ConceptService', () => {
                 expect(missingTenant.written).toBe(false);
                 expect(missingTenant.code).toBe('MISSING_TENANT');
 
-                const foreignTenant = ConceptService.importEdges({
-                    tenant: 'other-tenant',
+                // Non-core tenant referencing a core concept row fails closed across tenant boundary
+                const crossTenantSource = ConceptService.importEdges({
+                    tenant: 'tenant-a',
                     rows  : [{source: 'alpha-concept', target: 'file:src/Neo.mjs', type: 'IMPLEMENTED_BY'}]
                 });
-                expect(foreignTenant.ok).toBe(false);
-                expect(foreignTenant.written).toBe(false);
-                expect(foreignTenant.tenant).toBe('other-tenant');
-                expect(foreignTenant.code).toBe('UNSUPPORTED_TENANT');
-                expect(foreignTenant.reason).toContain('#473');
+                expect(crossTenantSource.ok).toBe(false);
+                expect(crossTenantSource.written).toBe(false);
+                expect(crossTenantSource.tenant).toBe('tenant-a');
+                expect(crossTenantSource.refused).toMatchObject([{index: 0, code: 'CROSS_TENANT_SOURCE_CONCEPT'}]);
 
+                // Non-core tenant importing onto its own tenant-keyed concept succeeds with repoSlug
+                const tenantImport = ConceptService.importEdges({
+                    tenant: 'tenant-a',
+                    rows  : [{
+                        source  : 'concept:tenant-a::order-pipeline',
+                        target  : 'file:src/orders/Pipeline.mjs',
+                        type    : 'IMPLEMENTED_BY',
+                        repoSlug: 'acme/orders'
+                    }]
+                });
+                expect(tenantImport.ok).toBe(true);
+                expect(tenantImport.written).toBe(true);
+                expect(tenantImport.added).toMatchObject([{
+                    source  : 'concept:tenant-a::order-pipeline',
+                    target  : 'file:src/orders/Pipeline.mjs',
+                    type    : 'IMPLEMENTED_BY',
+                    tenant  : 'tenant-a',
+                    repoSlug: 'acme/orders'
+                }]);
+
+                const beforeDryRun = fs.readFileSync(path.join(tmpDir, 'edges.jsonl'), 'utf8');
                 const dryRunReport = ConceptService.importEdges({
                     tenant: 'neo-shared',
                     dryRun: true,
@@ -904,7 +949,7 @@ test.describe('Neo.ai.services.ConceptService', () => {
                 expect(dryRunReport.written).toBe(false);
                 expect(dryRunReport.dryRun).toBe(true);
                 expect(dryRunReport.added).toHaveLength(1);
-                expect(fs.readFileSync(path.join(tmpDir, 'edges.jsonl'), 'utf8')).toBe('');
+                expect(fs.readFileSync(path.join(tmpDir, 'edges.jsonl'), 'utf8')).toBe(beforeDryRun);
 
                 const missingStoreDir = path.join(tmpDir, 'does-not-exist');
                 ConceptService.defaultConceptsDir = missingStoreDir;

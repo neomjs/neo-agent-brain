@@ -1,15 +1,16 @@
-import {resolveTicketReference}                       from '../graph/ticketReferences.mjs';
-import Base                                           from 'neo.mjs/src/core/Base.mjs';
-import aiConfig                                       from '../../mcp/server/memory-core/config.mjs';
-import logger                                         from '../../mcp/server/memory-core/logger.mjs';
-import RequestContextService, {normalizeUserId}       from '../../mcp/server/shared/services/RequestContextService.mjs';
-import {canonicalizeTaggedConceptIds}                 from '../graph/conceptSpineCanonicalization.mjs';
-import GraphService, {isRlsVisible, resolveRlsUserId} from './GraphService.mjs';
-import MemoryCoreRecorderService                      from './MemoryCoreRecorderService.mjs';
-import PermissionService                              from './PermissionService.mjs';
-import SourceRegistryService                          from './SourceRegistryService.mjs';
-import WakeSubscriptionService                        from './WakeSubscriptionService.mjs';
-import {inspectDefectNoteCapture}                     from './helpers/defectObservationFold.mjs';
+import {resolveTicketReference}                            from '../graph/ticketReferences.mjs';
+import Base                                                from 'neo.mjs/src/core/Base.mjs';
+import aiConfig                                            from '../../mcp/server/memory-core/config.mjs';
+import logger                                              from '../../mcp/server/memory-core/logger.mjs';
+import RequestContextService, {normalizeUserId}            from '../../mcp/server/shared/services/RequestContextService.mjs';
+import {canonicalizeTaggedConceptIds, normalizeConceptKey} from '../graph/conceptSpineCanonicalization.mjs';
+import {parseConceptId}                                    from '../shared/conceptIdentity.mjs';
+import GraphService, {isRlsVisible, resolveRlsUserId}      from './GraphService.mjs';
+import MemoryCoreRecorderService                           from './MemoryCoreRecorderService.mjs';
+import PermissionService                                   from './PermissionService.mjs';
+import SourceRegistryService                               from './SourceRegistryService.mjs';
+import WakeSubscriptionService                             from './WakeSubscriptionService.mjs';
+import {inspectDefectNoteCapture}                          from './helpers/defectObservationFold.mjs';
 import {
     captureWalEndpointFacts,
     getMailboxEndpointRestoreSpec,
@@ -984,7 +985,7 @@ export function isHumanOperatorIdentity(db, identityId) {
  * @private
  */
 function isAllowedWakeSuppression({subject = '', taggedConcepts = []}) {
-    if (taggedConcepts.some(tag => WAKE_SUPPRESSION_ALLOWED_TAGS.has(tag))) {
+    if (taggedConcepts.some(tag => WAKE_SUPPRESSION_ALLOWED_TAGS.has(tag) || WAKE_SUPPRESSION_ALLOWED_TAGS.has(normalizeConceptKey(tag)))) {
         return true;
     }
 
@@ -1222,16 +1223,10 @@ function buildTaggedConceptFilterGroups(values = []) {
     const groups = new Map();
 
     for (const value of values) {
-        const
-            raw       = typeof value === 'string' ? value.trim() : '',
-            canonical = canonicalizeTaggedConceptIds([value])[0] || '',
-            key       = canonical || raw;
-
+        const raw = typeof value === 'string' ? value.trim() : '', canonical = canonicalizeTaggedConceptIds([value])[0] || '', bare = normalizeConceptKey(raw), key = canonical || bare || raw;
         if (!key) continue;
-        if (!groups.has(key)) groups.set(key, new Set());
-        if (canonical) groups.get(key).add(canonical);
-        if (raw) groups.get(key).add(raw);
-        if (key === 'request-publish') groups.get(key).add('requestPublish');
+        const group = groups.get(key) || groups.set(key, new Set()).get(key);
+        for (const item of [canonical, bare, raw, bare === 'request-publish' ? 'requestPublish' : '']) if (item) group.add(item);
     }
 
     return [...groups.values()].map(group => [...group]);
@@ -1410,15 +1405,8 @@ function ensureTaggedConceptNode(id) {
     try {
         // Storage answers a cold miss, so a persisted rich node is not overwritten by a stub
         if (GraphService.requireDb('MailboxService.ensureTaggedConceptNode').getNode(id)) return;
-
-        GraphService.upsertGlobalNode({
-            id,
-            type      : 'CONCEPT',
-            name      : id,
-            properties: {
-                canonicalConceptId: id
-            }
-        });
+        const parsed = parseConceptId(id), properties = {canonicalConceptId: id, ...(parsed.qualified ? {tenant: parsed.tenant, tenantId: parsed.tenant} : {})};
+        GraphService.upsertGlobalNode({id, type: 'CONCEPT', name: id, properties});
     } catch (e) {
         logger.warn(`[MailboxService] tagged concept node restore skipped for ${id}: ${e.message}`);
     }
@@ -3839,7 +3827,7 @@ class MailboxService extends Base {
 
         taggedConcepts = canonicalizeTaggedConceptIds(taggedConcepts);
         if (isRequestPublish) {
-            taggedConcepts = taggedConcepts.filter(concept => concept !== 'request-publish' && concept !== 'requestPublish');
+            taggedConcepts = taggedConcepts.filter(concept => concept !== 'requestPublish' && normalizeConceptKey(concept) !== 'request-publish');
             taggedConcepts.unshift('requestPublish');
         }
 

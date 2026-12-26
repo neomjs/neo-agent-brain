@@ -8,6 +8,7 @@ import {classifyBootFreshness}                                 from '../services
 import {listActiveWaitersSync}                                 from '../services/heavyMaintenanceWaiterLedger.mjs';
 import {inspectHeavyMaintenanceLeaseSync}                      from '../services/heavyMaintenanceLeasePrimitives.mjs';
 import {WAITER_ENTRY_STALE_AFTER_MS}                           from '../services/MaintenanceBackpressureService.mjs';
+import {runAsDaemon}                                           from '../../../mcp/server/shared/services/requestContextStorage.mjs';
 
 /**
  * Tasks that win the per-poll pick unconditionally when due. `backup` is data-safety:
@@ -476,7 +477,7 @@ export function executeCandidate({candidate, activeHeavyTask, services, runtime}
         return false;
     }
 
-    return execute({candidate, activeHeavyTask, services, runtime});
+    return runAsDaemon(() => execute({candidate, activeHeavyTask, services, runtime}));
 }
 
 function executeSupervisedCandidate({candidate, activeHeavyTask, services}) {

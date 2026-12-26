@@ -9,7 +9,9 @@
  * It has no caller yet; the Institution cockpit's concept-slice view is its first planned reader.
  */
 
-import {CONTRACT_AXES} from './conceptNeighborhoodProbe.mjs';
+import {CONTRACT_AXES}              from './conceptNeighborhoodProbe.mjs';
+import {isEntityTenantVisible}      from '../memory-core/helpers/graphRlsVisibility.mjs';
+import {isTenantQualifiedConceptId} from '../shared/conceptIdentity.mjs';
 
 const GAP_LABELS = Object.freeze([
     'TEST_GAP',
@@ -147,8 +149,8 @@ function getConceptEndpoint(edge, nodeById) {
     const target = nodeById.get(edge.target);
     if (target?.type === 'CONCEPT') return edge.target;
 
-    if (String(edge.source).startsWith('CONCEPT:')) return edge.source;
-    if (String(edge.target).startsWith('CONCEPT:')) return edge.target;
+    if (String(edge.source).startsWith('CONCEPT:') || isTenantQualifiedConceptId(edge.source)) return edge.source;
+    if (String(edge.target).startsWith('CONCEPT:') || isTenantQualifiedConceptId(edge.target)) return edge.target;
 
     return null
 }
@@ -183,13 +185,19 @@ export function buildConceptSlice({
     conceptLimit = 10,
     edgeDeltaLimit = 10,
     gapLimit = 10,
+    tenantId = null,
+    includeShared = true,
     capturedAt = new Date()
 } = {}) {
     const
         nodeItems = Array.isArray(graphService?.db?.nodes?.items) ? graphService.db.nodes.items : [],
         edgeItems = Array.isArray(graphService?.db?.edges?.items) ? graphService.db.edges.items : [],
-        nodes     = nodeItems.map(normalizeConceptSliceNode),
-        edges     = edgeItems.map(normalizeConceptSliceEdge),
+        nodes     = nodeItems
+            .map(normalizeConceptSliceNode)
+            .filter(node => !tenantId || isEntityTenantVisible(node, tenantId, {includeShared})),
+        edges     = edgeItems
+            .map(normalizeConceptSliceEdge)
+            .filter(edge => !tenantId || isEntityTenantVisible(edge, tenantId, {includeShared})),
         nodeById  = new Map(nodes.map(node => [node.id, node])),
         touched   = new Map();
 

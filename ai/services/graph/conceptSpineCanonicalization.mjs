@@ -1,4 +1,15 @@
+import {requestContextStorage} from '../../mcp/server/shared/services/requestContextStorage.mjs';
+import {
+    DEFAULT_CONCEPT_TENANT_ID,
+    buildConceptId,
+    isTenantQualifiedConceptId,
+    normalizeConceptSlug,
+    normalizeTenantId,
+    parseConceptId
+} from '../shared/conceptIdentity.mjs';
+
 const SEMANTIC_ID_PREFIXES = /^(CONCEPT|CLASS|PROCESS):/i;
+const CONCEPT_ID_PREFIX_RE = /^CONCEPT:/i;
 
 export const SEMANTIC_SPINE_NODE_TYPES = Object.freeze(['CONCEPT', 'CLASS', 'PROCESS']);
 export const SEMANTIC_SPINE_NODE_TYPE_SET = new Set(SEMANTIC_SPINE_NODE_TYPES);
@@ -16,17 +27,12 @@ export const SEMANTIC_SPINE_NODE_TYPE_SET = new Set(SEMANTIC_SPINE_NODE_TYPES);
 export function normalizeConceptKey(value) {
     if (typeof value !== 'string') return '';
 
-    return value
-        .trim()
-        .replace(SEMANTIC_ID_PREFIXES, '')
-        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-        .normalize('NFKD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/&/g, ' and ')
-        .replace(/[^A-Za-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .toLowerCase();
+    const parsed = parseConceptId(value);
+    if (parsed.qualified) {
+        return parsed.slug;
+    }
+
+    return normalizeConceptSlug(value);
 }
 
 /**
@@ -48,41 +54,120 @@ export function hasSemanticSpinePrefix(id) {
 }
 
 /**
- * @summary Canonicalizes one semantic concept id to the bare lower-kebab convention.
- * @param {String} value Raw concept id, name, or alias.
- * @returns {String}
+ * @summary Resolves the active concept tenant for write-time canonicalization.
+ *
+ * Uses an explicit caller override first, then an explicitly bound request `tenantId`, falling
+ * back to the core tenant (`neo-shared`) so shared swarm sessions land on core concepts instead
+ * of fragmenting per user handle.
+ *
+ * @param {Object} [options]
+ * @param {String|null} [options.tenantId=null]
+ * @param {String} [options.defaultTenantId=DEFAULT_CONCEPT_TENANT_ID]
+ * @returns {{activeTenant: String, coreTenant: String}}
+ * @private
  */
-export function canonicalizeConceptId(value) {
-    return normalizeConceptKey(value);
+function resolveCanonicalConceptTenant({tenantId = null, defaultTenantId = DEFAULT_CONCEPT_TENANT_ID} = {}) {
+    const
+        coreTenant   = normalizeTenantId(defaultTenantId) || DEFAULT_CONCEPT_TENANT_ID,
+        ctxTenant    = normalizeTenantId(requestContextStorage.getStore()?.tenantId),
+        activeTenant = normalizeTenantId(tenantId) || ctxTenant || coreTenant;
+
+    return {activeTenant, coreTenant};
+}
+
+/**
+ * @summary Canonicalizes one semantic concept id to its tenant-qualified canonical form
+ * (`concept:<tenant>[::<slug>|:<repoSlug>::<slug>]`).
+ *
+ * An already-qualified ID is preserved ONLY when it belongs to the active session's own tenant or
+ * the shared core tenant (`neo-shared`). A foreign tenant ID supplied inside text or untrusted
+ * input is re-scoped to the active tenant so a session can never plant a concept into another
+ * tenant's namespace.
+ *
+ * @param {String} value Raw concept id, name, or alias.
+ * @param {Object} [options]
+ * @param {String|null} [options.tenantId=null] Explicit tenant override.
+ * @param {String} [options.defaultTenantId=DEFAULT_CONCEPT_TENANT_ID] Core tenant identifier.
+ * @returns {String} Tenant-qualified canonical concept id, or `''` when no slug can be derived.
+ */
+export function canonicalizeConceptId(value, options = {}) {
+    if (typeof value !== 'string') return '';
+
+    const
+        {activeTenant, coreTenant} = resolveCanonicalConceptTenant(options),
+        parsed                     = parseConceptId(value);
+
+    if (parsed.qualified) {
+        if (parsed.tenant === activeTenant || parsed.tenant === coreTenant) {
+            return buildConceptId({
+                tenantId: parsed.tenant,
+                repoSlug: parsed.repoSlug,
+                name    : parsed.slug
+            });
+        }
+
+        // Foreign tenant ID in untrusted text: strip the spoofed tenant/repo scope and bind to own tenant.
+        return buildConceptId({
+            tenantId: activeTenant,
+            name    : parsed.slug
+        });
+    }
+
+    const slug = normalizeConceptKey(value);
+    if (!slug) return '';
+
+    return buildConceptId({
+        tenantId: activeTenant,
+        name    : slug
+    });
 }
 
 /**
  * @summary Canonicalizes a graph node id when the node belongs to the semantic spine.
+ *
+ * `CONCEPT` nodes and any already-qualified `concept:` IDs route through
+ * {@link canonicalizeConceptId} so tags and extracted concepts land on the core or the session's
+ * own tenant and never on a forged foreign tenant. Non-concept `CLASS`/`PROCESS` spine nodes
+ * retain bare lower-kebab keys.
+ *
  * @param {Object} node Graph node-ish record.
  * @param {String} node.id Raw node id.
  * @param {String} [node.type] Raw node type/label.
  * @param {String} [node.name] Raw node name.
+ * @param {Object} [options] Optional `{tenantId, defaultTenantId}`.
  * @returns {String}
  */
-export function canonicalizeSemanticGraphNodeId({id, type, name} = {}) {
+export function canonicalizeSemanticGraphNodeId({id, type, name} = {}, options = {}) {
+    if (isTenantQualifiedConceptId(id)) {
+        return canonicalizeConceptId(id, options) || id;
+    }
+
     if (!isSemanticSpineNodeType(type) && !hasSemanticSpinePrefix(id)) {
         return id;
     }
 
-    return canonicalizeConceptId(id || name) || id;
+    const isConcept = String(type || '').toUpperCase() === 'CONCEPT'
+        || (typeof id === 'string' && CONCEPT_ID_PREFIX_RE.test(id));
+
+    if (isConcept) {
+        return canonicalizeConceptId(id || name, options) || id;
+    }
+
+    return normalizeConceptKey(id || name) || id;
 }
 
 /**
- * @summary Canonicalizes message/search tagged concepts while preserving caller order.
+ * @summary Canonicalizes message/search tagged concepts to tenant-qualified concept IDs while preserving caller order.
  * @param {String[]} values Raw concept tags.
- * @returns {String[]} Unique canonical concept ids.
+ * @param {Object} [options] Optional `{tenantId, defaultTenantId}`.
+ * @returns {String[]} Unique canonical tenant-qualified concept ids.
  */
-export function canonicalizeTaggedConceptIds(values = []) {
+export function canonicalizeTaggedConceptIds(values = [], options = {}) {
     const seen   = new Set();
     const result = [];
 
     for (const value of Array.isArray(values) ? values : []) {
-        const canonical = canonicalizeConceptId(value);
+        const canonical = canonicalizeConceptId(value, options);
         if (!canonical || seen.has(canonical)) continue;
 
         seen.add(canonical);

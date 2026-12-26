@@ -600,15 +600,20 @@ class KBRecorderService extends Base {
     }
 
     /**
-     * @summary Resolves likely Concept Ontology anchors for an Agent FAQ query.
+     * @summary Resolves likely Concept Ontology anchors for an Agent FAQ query within one tenant scope.
+     *
+     * Defaults to the shared core tenant (`config.defaultTenantId`) so plane-wide `kb_query_faqs`
+     * rows never attach or disclose another tenant's private concept IDs.
      * @param {String} queryText Canonical FAQ question text.
      * @param {Number} [limit=config.kbFaqConceptLimit] Maximum concepts to return.
+     * @param {Object} [options]
+     * @param {String} [options.tenant=config.defaultTenantId] Tenant boundary for concept lookup.
      * @returns {String[]} Concept IDs.
      * @protected
      */
-    resolveRelatedConceptIds(queryText, limit = config.kbFaqConceptLimit) {
+    resolveRelatedConceptIds(queryText, limit = config.kbFaqConceptLimit, {tenant = config.defaultTenantId} = {}) {
         try {
-            return ConceptService.findConceptsRelevantTo(queryText, {limit})
+            return ConceptService.findConceptsRelevantTo(queryText, {limit, tenant})
                 .map(concept => concept.id)
                 .filter(Boolean);
         } catch (err) {

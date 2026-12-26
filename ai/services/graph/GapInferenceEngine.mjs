@@ -3,6 +3,8 @@ import {Memory_Config as aiConfig, Memory_GraphService as GraphService} from '..
 import KBRecorderService                                                from '../../services/knowledge-base/KBRecorderService.mjs';
 import logger                                                           from '../../mcp/server/memory-core/logger.mjs';
 import {NL_ACTION_TELEMETRY_NODE_TYPE, pruneNlActionTelemetry}          from '../memory-core/helpers/nlActionTelemetryStore.mjs';
+import {extractEntityTenantId}                                          from '../memory-core/helpers/graphRlsVisibility.mjs';
+import {DEFAULT_CONCEPT_TENANT_ID, normalizeTenantId}                   from '../shared/conceptIdentity.mjs';
 
 /**
  * Default freshness window for Concept Ontology source-grounding. Concepts with missing,
@@ -275,9 +277,21 @@ class GapInferenceEngine extends Base {
      * session — invoked once per REM cycle from `DreamService.processUndigestedSessions` after
      * the per-session loop, before garbage collection.
      */
-    async inferConceptGraphGaps() {
+    /**
+     * @summary Runs concept-graph gap inference for concepts within one tenant scope (defaulting
+     * to the shared core tenant plus untagged legacy nodes so private tenant concept names are
+     * never written into the plane-wide `sandman_handoff.md` artifact).
+     * @param {Object} [options]
+     * @param {String} [options.tenant=DEFAULT_CONCEPT_TENANT_ID] Tenant scope to inspect.
+     */
+    async inferConceptGraphGaps({tenant = DEFAULT_CONCEPT_TENANT_ID} = {}) {
         const
-            conceptNodes = GraphService.db.nodes.items.filter(n => n.label === 'CONCEPT'),
+            targetTenant = normalizeTenantId(tenant) || DEFAULT_CONCEPT_TENANT_ID,
+            conceptNodes = GraphService.db.nodes.items.filter(n => {
+                if (n.label !== 'CONCEPT') return false;
+                const nodeTenant = extractEntityTenantId(n);
+                return !nodeTenant || nodeTenant === targetTenant;
+            }),
             now          = Date.now();
 
         if (conceptNodes.length === 0) {

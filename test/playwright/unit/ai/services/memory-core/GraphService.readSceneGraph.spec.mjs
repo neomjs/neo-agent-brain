@@ -549,9 +549,9 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
             storage.RequestContextService = {getUserId: () => null};
 
             storage.addNodes([
-                node('expired-concept',            {kind: 'CONCEPT', gravity_well: true, gravity_well_asserted_at: expiredAt, strategic_weight: 0.85}),
-                node('session:v13_3_1_release',    {kind: 'SESSION', gravity_well: true, strategic_weight: 0.95}),
-                node('fresh-concept',              {kind: 'CONCEPT', gravity_well: true, gravity_well_asserted_at: freshAt, strategic_weight: 0.75})
+                node('concept:neo-shared::expired-concept', {kind: 'CONCEPT', gravity_well: true, gravity_well_asserted_at: expiredAt, strategic_weight: 0.85}),
+                node('session:v13_3_1_release',             {kind: 'SESSION', gravity_well: true, strategic_weight: 0.95}),
+                node('fresh-concept',                       {kind: 'CONCEPT', gravity_well: true, gravity_well_asserted_at: freshAt, strategic_weight: 0.75})
             ]);
             await storage.load();
             GraphService.db = db;
@@ -562,7 +562,7 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
                 before = await GraphService.readSceneGraph(),
                 wellIn = (scene, id) => scene.nodes.gravityWell[scene.nodes.ids.indexOf(id)];
 
-            expect(wellIn(before, 'expired-concept')).toBe(0);
+            expect(wellIn(before, 'concept:neo-shared::expired-concept')).toBe(0);
             expect(wellIn(before, 'session:v13_3_1_release')).toBe(0);
             expect(wellIn(before, 'fresh-concept')).toBe(1);
 
@@ -588,9 +588,9 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
                 meta: {sessionId: 'old-session-60d', timestamp: oldSessionAt}
             });
 
-            db.getAdjacentNodes('backlog-old-session-anchor', 'both');
-            expect(wellIn(await GraphService.readSceneGraph(), 'backlog-old-session-anchor')).toBe(0);
-            expect(db.nodes.get('backlog-old-session-anchor').properties.gravity_well_asserted_at).toBe(oldSessionAt);
+            db.getAdjacentNodes('concept:neo-shared::backlog-old-session-anchor', 'both');
+            expect(wellIn(await GraphService.readSceneGraph(), 'concept:neo-shared::backlog-old-session-anchor')).toBe(0);
+            expect(db.nodes.get('concept:neo-shared::backlog-old-session-anchor').properties.gravity_well_asserted_at).toBe(oldSessionAt);
 
             await SemanticGraphExtractor.commitTriVectorPayload({
                 session_artifact: {
@@ -612,9 +612,9 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
             });
 
             const afterReassert = await GraphService.readSceneGraph();
-            expect(wellIn(afterReassert, 'expired-concept')).toBe(1);
+            expect(wellIn(afterReassert, 'concept:neo-shared::expired-concept')).toBe(1);
 
-            const stampedAt = db.nodes.get('expired-concept').properties.gravity_well_asserted_at;
+            const stampedAt = db.nodes.get('concept:neo-shared::expired-concept').properties.gravity_well_asserted_at;
             expect(stampedAt).toBe(freshAt);
 
             // Interleaved older session drained after a newer one never moves the stored assertion stamp backwards
@@ -637,8 +637,8 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
                 meta: {sessionId: 'older-interleaved-session', timestamp: oldSessionAt}
             });
 
-            expect(db.nodes.get('expired-concept').properties.gravity_well_asserted_at).toBe(freshAt);
-            expect(wellIn(await GraphService.readSceneGraph(), 'expired-concept')).toBe(1);
+            expect(db.nodes.get('concept:neo-shared::expired-concept').properties.gravity_well_asserted_at).toBe(freshAt);
+            expect(wellIn(await GraphService.readSceneGraph(), 'concept:neo-shared::expired-concept')).toBe(1);
 
             // A later pass mentioning the same concept without gravity_well neither wipes nor refreshes its active window
             await SemanticGraphExtractor.commitTriVectorPayload({
@@ -660,8 +660,8 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
                 meta: {sessionId: 'passing-mention-session', timestamp: new Date(nowMs).toISOString()}
             });
 
-            expect(db.nodes.get('expired-concept').properties.gravity_well_asserted_at).toBe(freshAt);
-            expect(wellIn(await GraphService.readSceneGraph(), 'expired-concept')).toBe(1);
+            expect(db.nodes.get('concept:neo-shared::expired-concept').properties.gravity_well_asserted_at).toBe(freshAt);
+            expect(wellIn(await GraphService.readSceneGraph(), 'concept:neo-shared::expired-concept')).toBe(1);
         } finally {
             GraphService.db = originalDb;
             db.destroy();
