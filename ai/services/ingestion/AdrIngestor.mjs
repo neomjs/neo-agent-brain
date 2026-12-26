@@ -24,6 +24,8 @@ import {
 } from '../shared/adrIdentityCodec.mjs';
 import {
     SHARED_ADR_CATALOG_STATE,
+    addSharedAdrAliasBinding,
+    bindSharedAdrRecordAliases,
     ensureSharedReservationBucket,
     registerSharedForgeRepository,
     rehydrateAdrCatalogFromEvidence,
@@ -77,32 +79,6 @@ const
     QUALIFIED_DISC_NODE_REX  = /^(?:[a-z0-9_.-]+#)?discussion-\d+$/i,
     SESSION_NODE_REGEX       = /^session:[A-Za-z0-9_.:-]+$/,
     ADR_SHAPED_ID_REGEX      = /^(?:adr[-:]|.*#adr[-:])/i;
-
-function unresolvedResult(reasonCode, candidates = []) {
-    return {
-        status           : candidates.length > 1 ? 'ambiguous' : 'unresolved',
-        resolved         : false,
-        canonicalKey     : null,
-        identityResolved : false,
-        documentAvailable: false,
-        candidates,
-        reasonCode
-    };
-}
-
-function resolvedResult(record) {
-    return {
-        status           : 'resolved',
-        resolved         : true,
-        canonicalKey     : record.canonicalKey,
-        identityResolved : true,
-        documentAvailable: Boolean(record.documentAvailable),
-        kbAvailable      : Boolean(record.kbAvailable),
-        stale            : Boolean(record.stale),
-        record,
-        candidates       : [record.canonicalKey]
-    };
-}
 
 /**
  * @summary Deterministically ingests Architecture Decision Records into the Native Edge Graph as
@@ -180,7 +156,7 @@ class AdrIngestor extends Base {
         validateAdrIdentityFields({forge, repositoryId, namespace: currentNamespace, number: '0001'});
         this.registerForgeRepository({forge, repositoryId, namespace: currentNamespace, aliases: [previousNamespace]});
 
-        const bucket = this.#ensureReservationBucket(forge, repositoryId);
+        const bucket = ensureSharedReservationBucket(forge, repositoryId);
 
         for (const record of this.admissionCatalog.values()) {
             const touchesRepo = record.assignmentEvidence?.forge === forge && (
@@ -197,7 +173,7 @@ class AdrIngestor extends Base {
             );
 
             for (const binding of existingForRepo) {
-                this.#addAliasBinding(record, bucket, {
+                addSharedAdrAliasBinding(record, bucket, {
                     kind     : binding.kind,
                     value    : binding.value,
                     forge,
@@ -227,44 +203,6 @@ class AdrIngestor extends Base {
         return {forge, repositoryId, previousNamespace, currentNamespace};
     }
 
-    #ensureReservationBucket(forge, repositoryId) {
-        const key = `${forge}:${repositoryId}`;
-        if (!this.repositoryReservations.has(key)) {
-            this.repositoryReservations.set(key, {forge, repositoryId, numbers: new Set(), aliases: new Map()});
-        }
-        return this.repositoryReservations.get(key);
-    }
-
-    #addAliasBinding(record, bucket, binding) {
-        const
-            normalizedNs = binding.namespace.toLowerCase(),
-            matches      = item => item.kind === binding.kind && item.value === binding.value &&
-                                   item.forge === binding.forge && item.repositoryId === binding.repositoryId &&
-                                   item.namespace.toLowerCase() === normalizedNs,
-            existing     = record.aliasBindings.find(matches);
-
-        if (existing) {
-            existing.current = Boolean(binding.current);
-        } else {
-            record.aliasBindings.push({...binding});
-        }
-
-        if (!record.reservations.some(matches)) {
-            record.reservations.push({
-                kind        : binding.kind,
-                value       : binding.value,
-                forge       : binding.forge,
-                repositoryId: binding.repositoryId,
-                namespace   : binding.namespace,
-                targetKey   : record.canonicalKey
-            });
-        }
-
-        if (bucket) {
-            bucket.aliases.set(`${binding.kind}:${normalizedNs}:${binding.value}`, {...binding, targetKey: record.canonicalKey});
-        }
-    }
-
     /**
      * @summary Reserves historical ADR numbers (and optional slug/legacy-number locators) in a source
      * repository so move-outs and extractions never lower its local allocation floor.
@@ -273,7 +211,7 @@ class AdrIngestor extends Base {
     reserveHistoricalNumbers({forge = 'github.com', repositoryId, namespace, reservations = []} = {}) {
         this.rehydrateCatalogFromGraph();
         validateAdrIdentityFields({forge, repositoryId, namespace, number: '0001'});
-        const bucket = this.#ensureReservationBucket(forge, repositoryId);
+        const bucket = ensureSharedReservationBucket(forge, repositoryId);
 
         for (const item of reservations) {
             const
@@ -883,7 +821,7 @@ class AdrIngestor extends Base {
             evaluateAdrCandidateConflicts({
                 candidates,
                 admissionCatalog       : this.admissionCatalog,
-                ensureReservationBucket: (f, r) => this.#ensureReservationBucket(f, r),
+                ensureReservationBucket: ensureSharedReservationBucket,
                 sourceLineageEvidence,
                 legacyManifest,
                 refusedCandidates,
@@ -930,38 +868,13 @@ class AdrIngestor extends Base {
                         }
                     }
 
-                    const
-                        forge        = specRepo?.forge || identityInfo.assignedIdentity?.forge || 'github.com',
-                        sourceRepoId = specRepo?.repositoryId || null,
-                        sourceNs     = specRepo?.namespace || null,
-                        record       = buildAdmittedAdrRecord({existingRecord, adr, identityInfo, specRepo, payloadHash, contentHash});
+                    const record = buildAdmittedAdrRecord({existingRecord, adr, identityInfo, specRepo, payloadHash, contentHash});
 
                     if (specRepo) {
-                        const bucket = this.#ensureReservationBucket(forge, sourceRepoId);
-                        bucket.numbers.add(adr.adrNumber);
-
-                        for (const b of record.aliasBindings) {
-                            if (b.kind === 'slug' && b.forge === forge && b.repositoryId === sourceRepoId) {
-                                b.current = (b.value === adr.currentSlug && b.namespace.toLowerCase() === sourceNs.toLowerCase());
-                            }
-                        }
-
-                        this.#addAliasBinding(record, bucket, {kind: 'slug', value: adr.currentSlug, forge, repositoryId: sourceRepoId, namespace: sourceNs, targetKey: adr.canonicalKey, current: true});
-                        this.#addAliasBinding(record, bucket, {kind: 'legacy-number', value: adr.adrNumber, forge, repositoryId: sourceRepoId, namespace: sourceNs, targetKey: adr.canonicalKey, current: true});
-
-                        for (const histSlug of adr.historicalAliases) {
-                            const alreadyAdmitted = record.aliasBindings.some(b => b.kind === 'slug' && b.value === histSlug);
-                            if (!alreadyAdmitted && !identityInfo.isCustodyMove) {
-                                this.#addAliasBinding(record, bucket, {kind: 'slug', value: histSlug, forge, repositoryId: sourceRepoId, namespace: sourceNs, targetKey: adr.canonicalKey, current: false});
-                            }
-                        }
-
-                        if (record.assignmentEvidence?.repositoryId && record.assignmentEvidence.repositoryId !== sourceRepoId) {
-                            this.#ensureReservationBucket(record.assignmentEvidence.forge || forge, record.assignmentEvidence.repositoryId).numbers.add(adr.adrNumber);
-                        }
+                        bindSharedAdrRecordAliases(record, specRepo, adr, identityInfo.isCustodyMove, {bindOriginAliases: false});
                     } else {
-                        this.#addAliasBinding(record, null, {kind: 'slug', value: adr.currentSlug, forge: 'github.com', repositoryId: null, namespace: CORPUS_GRAPH_ORIGIN, targetKey: adr.canonicalKey, current: true});
-                        this.#addAliasBinding(record, null, {kind: 'legacy-number', value: adr.adrNumber, forge: 'github.com', repositoryId: null, namespace: CORPUS_GRAPH_ORIGIN, targetKey: adr.canonicalKey, current: true});
+                        addSharedAdrAliasBinding(record, null, {kind: 'slug', value: adr.currentSlug, forge: 'github.com', repositoryId: null, namespace: CORPUS_GRAPH_ORIGIN, targetKey: adr.canonicalKey, current: true});
+                        addSharedAdrAliasBinding(record, null, {kind: 'legacy-number', value: adr.adrNumber, forge: 'github.com', repositoryId: null, namespace: CORPUS_GRAPH_ORIGIN, targetKey: adr.canonicalKey, current: true});
                     }
 
                     this.admissionCatalog.set(adr.canonicalKey, record);
