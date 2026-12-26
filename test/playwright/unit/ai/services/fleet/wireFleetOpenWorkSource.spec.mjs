@@ -114,6 +114,26 @@ test.describe('wireFleetOpenWorkSource — the producer wired into a Fleet serve
         expect(identities.byName('Euclid')).toBeNull()
     });
 
+    test('seatIdentities scopes GitHub lookup strictly to GitHub seats and excludes GitLab-only seats and their plane rows (#1048)', () => {
+        const
+            mixedDefs = [
+                {id: 'gh-bob',  githubUsername: 'bob', metadata: {repo: {repoSlug: 'acme/app', cloneUrl: 'https://github.com/acme/app.git'}}},
+                {id: 'gl-eve',  githubUsername: 'eve', forge: 'gitlab', forgeHost: 'https://gitlab.beta.example.com', metadata: {repo: {repoSlug: 'beta/app', cloneUrl: 'https://gitlab.beta.example.com/beta/app.git', forge: 'gitlab'}}}
+            ],
+            identities = seatIdentities(() => mixedDefs, () => [
+                {identity: '@bob',         name: 'Bob'},
+                {identity: '@eve',         name: 'Eve'},
+                {identity: '@their-agent', name: 'Theirs'}
+            ]);
+
+        expect(identities.byLogin('bob')).toBe('@bob');
+        expect(identities.byName('Bob', 'bob')).toBe('@bob');
+        expect(identities.byLogin('their-agent')).toBe('@their-agent');
+        expect(identities.byName('Theirs', 'their-agent')).toBe('@their-agent');
+        expect(identities.byLogin('eve')).toBeNull();
+        expect(identities.byName('Eve', 'eve')).toBeNull()
+    });
+
     test('seatIdentities.byLogin resolves known former aliases bounded to registry/plane seats (#1765 AC-4)', () => {
         const aliasDefs = [
             ...definitions,

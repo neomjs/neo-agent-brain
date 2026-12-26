@@ -21,6 +21,7 @@ import {
     createGitLabGraphqlQuery,
     createGitLabOpenWorkProducer,
     gitlabProjectsOf,
+    gitlabSeatIdentities,
     gitlabSeatReaders,
     normalizeGitLabForgeHost,
     normalizeGitLabMergeRequest,
@@ -31,20 +32,23 @@ import {holderOf}                                   from '../../../../../../ai/s
 import {seatIdentities, wireFleetOpenWorkSource}    from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
 
 const
-    HOST_A     = 'https://gitlab.alpha.example.com',
-    HOST_B     = 'https://gitlab.beta.example.com',
-    T0         = '2026-12-26T09:00:00.000Z',
-    T1         = '2026-12-26T09:01:00.000Z',
-    identities = {
-        complete: () => true,
-        byLogin : login => ({
-            'lab-ada'     : '@lab-ada',
-            'lab-gpt'     : '@lab-gpt',
-            'lab-beta'    : '@lab-beta',
-            'neo-opus-ada': '@neo-opus-ada'
-        })[String(login ?? '').toLowerCase()] ?? null,
-        byName  : name => ({Ada: '@lab-ada', Euclid: '@lab-gpt'})[name] ?? null
-    };
+    HOST_A        = 'https://gitlab.alpha.example.com',
+    HOST_B        = 'https://gitlab.beta.example.com',
+    T0            = '2026-12-26T09:00:00.000Z',
+    T1            = '2026-12-26T09:01:00.000Z',
+    fixtureSeats  = [
+        {id: 'gl-ada',  githubUsername: 'lab-ada',      forge: 'gitlab', forgeHost: HOST_A},
+        {id: 'gl-gpt',  githubUsername: 'lab-gpt',      forge: 'gitlab', forgeHost: HOST_A},
+        {id: 'gl-beta', githubUsername: 'lab-beta',     forge: 'gitlab', forgeHost: HOST_B},
+        {id: 'gh-ada',  githubUsername: 'neo-opus-ada'}
+    ],
+    fixtureRows   = [
+        {identity: '@lab-ada',      name: 'Ada'},
+        {identity: '@lab-gpt',      name: 'Euclid'},
+        {identity: '@lab-beta',     name: 'Beta'},
+        {identity: '@neo-opus-ada', name: 'GithubAda'}
+    ],
+    identities    = gitlabSeatIdentities(() => fixtureSeats, () => fixtureRows);
 
 /**
  * @summary Builds a realistic GitLab merge-request GraphQL node for unit fixtures.
@@ -497,6 +501,115 @@ test.describe('gitlabOpenWorkProducer — AC-1, AC-3, AC-4 (#1048)', () => {
         expect(fetches).toBe(0)
     });
 
+    test('AC-1 & AC-3: GitLab identity resolution enforces (forge, forgeHost, login) across author, terminal owner, reviewer, approver, and attribution', () => {
+        const
+            defs = [
+                {id: 'alpha-author', githubUsername: 'alpha-author', forge: 'gitlab', forgeHost: HOST_A},
+                {id: 'alpha-valid',  githubUsername: 'valid',        forge: 'gitlab', forgeHost: HOST_A},
+                {id: 'gh-bob',       githubUsername: 'bob'},
+                {id: 'beta-eve',     githubUsername: 'eve',          forge: 'gitlab', forgeHost: HOST_B}
+            ],
+            presenceRows = [
+                {identity: '@alpha-author', name: 'AlphaAuthor'},
+                {identity: '@valid',        name: 'Valid'},
+                {identity: '@bob',          name: 'Bob'},
+                {identity: '@eve',          name: 'Eve'},
+                {identity: '@valid',        name: 'Shared'},
+                {identity: '@bob',          name: 'Shared'},
+                {identity: '@eve',          name: 'Shared'}
+            ],
+            glIds = gitlabSeatIdentities(() => defs, () => presenceRows),
+            ghIds = seatIdentities(() => defs, () => presenceRows);
+
+        // Strict host+forge qualification: no unqualified fallback, no cross-forge or cross-host match
+        expect(glIds.byLogin('valid', {forgeHost: HOST_A})).toBe('@valid');
+        expect(glIds.byLogin('VALID', {forgeHost: `${HOST_A}/`})).toBe('@valid');
+        expect(glIds.byLogin('bob', {forgeHost: HOST_A})).toBeNull();
+        expect(glIds.byLogin('eve', {forgeHost: HOST_A})).toBeNull();
+        expect(glIds.byLogin('eve', {forgeHost: HOST_B})).toBe('@eve');
+        expect(glIds.byLogin('valid', {forgeHost: HOST_B})).toBeNull();
+        expect(glIds.byLogin('valid')).toBeNull();
+        expect(glIds.byLogin('valid', {forgeHost: 'http://gitlab.alpha.example.com'})).toBeNull();
+
+        // Social name resolution is scoped to seats registered on the MR's own GitLab host
+        expect(glIds.byName('Valid', 'alpha-author', {forgeHost: HOST_A})).toBe('@valid');
+        expect(glIds.byName('Shared', 'alpha-author', {forgeHost: HOST_A})).toBe('@valid');
+        expect(glIds.byName('Bob', 'alpha-author', {forgeHost: HOST_A})).toBeNull();
+        expect(glIds.byName('Eve', 'alpha-author', {forgeHost: HOST_A})).toBeNull();
+        expect(glIds.byName('Eve', 'eve', {forgeHost: HOST_B})).toBe('@eve');
+
+        // Fail closed when forgeHost is absent, when an unqualified map is passed, when GitHub seatIdentities is passed,
+        // or when a resolver bound to HOST_B is passed for a HOST_A MR
+        const
+            unqualified = {complete: () => true, byLogin: login => `@${login}`, byName: () => '@bob'},
+            sampleMr    = mrNode({
+                iid      : '50',
+                author   : {username: 'alpha-author'},
+                reviewers: {pageInfo: {hasNextPage: false}, nodes: [{username: 'valid', mergeRequestInteraction: {reviewState: 'UNREVIEWED', approved: false}}]}
+            });
+
+        for (const [resolver, host] of [
+            [glIds, null],
+            [unqualified, HOST_A],
+            [ghIds, HOST_A],
+            [glIds.forHost(HOST_B), HOST_A]
+        ]) {
+            const openRow = normalizeGitLabMergeRequest(sampleMr, resolver, {forgeHost: host});
+            expect(openRow.owner).toEqual({kind: 'outside', seat: null, login: 'alpha-author'});
+            expect(openRow.requested).toEqual(['login:valid']);
+
+            const termRow = normalizeGitLabTerminal({...sampleMr, state: 'merged', mergedAt: T1}, resolver, {forgeHost: host});
+            expect(termRow.owner).toEqual({kind: 'outside', seat: null, login: 'alpha-author'})
+        }
+
+        // All four identity surfaces on HOST_A:
+        // 1) Reviewers + approvers: bob (GitHub-only) and eve (beta-only) stay external; valid (alpha) resolves to @valid
+        const reviewerRow = normalizeGitLabMergeRequest(mrNode({
+            iid                : '51',
+            author             : {username: 'alpha-author'},
+            detailedMergeStatus: 'NOT_APPROVED',
+            approvedBy         : {pageInfo: {hasNextPage: false}, nodes: [{username: 'bob'}, {username: 'eve'}]},
+            reviewers          : {pageInfo: {hasNextPage: false}, nodes: [
+                {username: 'bob',   mergeRequestInteraction: {reviewState: 'UNREVIEWED', approved: false}},
+                {username: 'eve',   mergeRequestInteraction: {reviewState: 'REQUESTED_CHANGES', approved: false}},
+                {username: 'valid', mergeRequestInteraction: {reviewState: 'UNREVIEWED', approved: false}}
+            ]}
+        }), glIds, {forgeHost: HOST_A});
+
+        expect(reviewerRow.owner).toEqual({kind: 'seat', seat: '@alpha-author', login: 'alpha-author'});
+        expect(reviewerRow.requested).toEqual(['@valid']);
+        expect(reviewerRow.opinions.map(({reviewer, state}) => [reviewer, state])).toEqual([
+            ['login:bob', 'APPROVED'],
+            ['login:eve', 'CHANGES_REQUESTED']
+        ]);
+
+        // 2) Authors: bob (GitHub-only) and eve (beta-only) stay external even if description tries to spoof @valid
+        for (const externalAuthor of ['bob', 'eve']) {
+            const extMr = mrNode({iid: '52', author: {username: externalAuthor}, description: 'Authored by @valid.'});
+            expect(normalizeGitLabMergeRequest(extMr, glIds, {forgeHost: HOST_A}).owner)
+                .toEqual({kind: 'outside', seat: null, login: externalAuthor});
+            expect(normalizeGitLabTerminal({...extMr, state: 'merged', mergedAt: T1}, glIds, {forgeHost: HOST_A}).owner)
+                .toEqual({kind: 'outside', seat: null, login: externalAuthor})
+        }
+
+        // 3) Attribution: cross-forge/cross-host handle or social name never hijacks ownership; same-host attribution resolves cleanly
+        for (const foreignLine of ['Authored by @bob.', 'Authored by Bob (GPT).', 'Authored by @eve.', 'Authored by Eve (Claude).']) {
+            const mr = mrNode({iid: '53', author: {username: 'alpha-author'}, description: foreignLine});
+            expect(normalizeGitLabMergeRequest(mr, glIds, {forgeHost: HOST_A}).owner)
+                .toEqual({kind: 'seat', seat: '@alpha-author', login: 'alpha-author'});
+            expect(normalizeGitLabTerminal({...mr, state: 'closed', closedAt: T1}, glIds, {forgeHost: HOST_A}).owner)
+                .toEqual({kind: 'seat', seat: '@alpha-author', login: 'alpha-author'})
+        }
+
+        for (const sameHostLine of ['Authored by @valid.', 'Authored by Valid (Gemini).', 'Authored by Shared (Gemini).']) {
+            const mr = mrNode({iid: '54', author: {username: 'alpha-author'}, description: sameHostLine});
+            expect(normalizeGitLabMergeRequest(mr, glIds, {forgeHost: HOST_A}).owner)
+                .toEqual({kind: 'seat', seat: '@valid', login: 'alpha-author'});
+            expect(normalizeGitLabTerminal({...mr, state: 'merged', mergedAt: T1}, glIds, {forgeHost: HOST_A}).owner)
+                .toEqual({kind: 'seat', seat: '@valid', login: 'alpha-author'})
+        }
+    });
+
     test('AC-1 & AC-4: wireFleetOpenWorkSource composes GitHub and GitLab seats while keeping GitHub parity 100% unchanged', async () => {
         const
             dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'open-work-mixed-')),
@@ -606,6 +719,303 @@ test.describe('gitlabOpenWorkProducer — AC-1, AC-3, AC-4 (#1048)', () => {
             // Per-seat narrowed query works for GitLab seats identically to GitHub seats
             expect(glOnlyBridge.openWorkSource.readOpenWork({seat: '@lab-ada'}).seats['@lab-ada'].authored.map(row => row.number)).toEqual([42])
         } finally {
+            fs.rmSync(dataDir, {recursive: true, force: true})
+        }
+    });
+
+    test('AC-1 & AC-3: mixed wireFleetOpenWorkSource isolates alpha reviewer, GitHub-only namesake, and beta-only namesake across reviewers, owners, attribution, and terminal MRs', async () => {
+        const
+            dataDir      = fs.mkdtempSync(path.join(os.tmpdir(), 'open-work-namesake-')),
+            stripTime    = card => ({
+                ...card,
+                authored : card.authored.map(row => ({...row, observedAt: null})),
+                reviewing: card.reviewing.map(row => ({...row, observedAt: null}))
+            }),
+            reviewerNode = username => ({username, bot: false, mergeRequestInteraction: {reviewState: 'UNREVIEWED', approved: false}}),
+            fourSeatDefs = [
+                {id: 'gl-alpha-author', githubUsername: 'alpha-author', forge: 'gitlab', forgeHost: HOST_A, metadata: {repo: {repoSlug: 'group/sub/app', cloneUrl: `${HOST_A}/group/sub/app.git`, forge: 'gitlab'}}},
+                {id: 'gl-alpha-valid',  githubUsername: 'valid',        forge: 'gitlab', forgeHost: HOST_A, metadata: {repo: {repoSlug: 'group/sub/app', cloneUrl: `${HOST_A}/group/sub/app.git`, forge: 'gitlab'}}},
+                {id: 'gh-bob',          githubUsername: 'bob',                                              metadata: {repo: {repoSlug: 'neomjs/neo',    cloneUrl: 'https://github.com/neomjs/neo.git'}}},
+                {id: 'gl-beta-eve',     githubUsername: 'eve',          forge: 'gitlab', forgeHost: HOST_B, metadata: {repo: {repoSlug: 'beta/app',      cloneUrl: `${HOST_B}/beta/app.git`, forge: 'gitlab'}}}
+            ],
+            presencePayload = async () => ({
+                agents: [
+                    {identity: '@alpha-author', name: 'AlphaAuthor', signals: {}},
+                    {identity: '@valid',        name: 'Valid',       signals: {}},
+                    {identity: '@bob',          name: 'Bob',         signals: {}},
+                    {identity: '@eve',          name: 'Eve',         signals: {}}
+                ]
+            }),
+            bobGhPr = reviewRequestLogins => ({
+                number                  : 99,
+                title                   : 'feat: bob github pr',
+                isDraft                 : false,
+                headRefOid              : 'b'.repeat(40),
+                reviewDecision          : 'REVIEW_REQUIRED',
+                mergeable               : 'MERGEABLE',
+                body                    : 'Authored by Bob (GPT).',
+                author                  : {login: 'bob'},
+                repository              : {nameWithOwner: 'neomjs/neo'},
+                reviewRequests          : {pageInfo: {hasNextPage: false}, nodes: reviewRequestLogins.map(login => ({requestedReviewer: {login}}))},
+                latestReviews           : {pageInfo: {hasNextPage: false}, nodes: []},
+                latestOpinionatedReviews: {pageInfo: {hasNextPage: false}, nodes: []},
+                commits                 : {nodes: [{commit: {oid: 'b'.repeat(40), statusCheckRollup: {state: 'SUCCESS'}}}]},
+                closingIssuesReferences : {pageInfo: {hasNextPage: false}, nodes: []}
+            }),
+            betaEveMr = mrNode({
+                iid        : '7',
+                title      : 'feat: eve beta mr',
+                webUrl     : `${HOST_B}/beta/app/-/merge_requests/7`,
+                reference  : 'beta/app!7',
+                project    : {fullPath: 'beta/app'},
+                author     : {username: 'eve', bot: false},
+                description: 'Authored by Eve (Claude).'
+            });
+
+        let
+            tick                = Date.parse(T0),
+            ghReviewRequests    = [],
+            alphaOpenByAuthor   = {},
+            alphaOpenByReviewer = {},
+            alphaTerminalByAuth = {};
+
+        const
+            bridge = {},
+            wired  = wireFleetOpenWorkSource({
+                registry: {
+                    listAgents       : () => fourSeatDefs,
+                    getDataDir       : () => dataDir,
+                    resolveCredential: id => id === 'gh-bob' ? 'ghp_bob' : `glpat_${id}`
+                },
+                bridge,
+                readPresence     : presencePayload,
+                now              : () => new Date(tick),
+                pulseMs          : 3600000,
+                query            : async (text, {query: search}) => ({
+                    rateLimit: {cost: 1},
+                    search   : {
+                        pageInfo: {hasNextPage: false},
+                        nodes   : search.includes('author:bob') && search.includes('is:open') ? [bobGhPr(ghReviewRequests)] : []
+                    }
+                }),
+                createGitLabQuery: ({forgeHost}) => async (doc, vars) => {
+                    if (forgeHost === HOST_B) {
+                        if (doc.includes('ListProjectTerminalMergeRequests')) {
+                            return {project: {fullPath: 'beta/app', mergeRequests: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: []}}}
+                        }
+                        return {
+                            project: {
+                                fullPath     : 'beta/app',
+                                mergeRequests: {
+                                    pageInfo: {hasNextPage: false, endCursor: null},
+                                    nodes   : vars.authorUsername === 'eve' ? [betaEveMr] : []
+                                }
+                            }
+                        }
+                    }
+
+                    if (doc.includes('ListProjectTerminalMergeRequests')) {
+                        return {
+                            project: {
+                                fullPath     : 'group/sub/app',
+                                mergeRequests: {
+                                    pageInfo: {hasNextPage: false, endCursor: null},
+                                    nodes   : alphaTerminalByAuth[vars.authorUsername] ?? []
+                                }
+                            }
+                        }
+                    }
+
+                    const nodes = vars.authorUsername
+                        ? (alphaOpenByAuthor[vars.authorUsername] ?? [])
+                        : (alphaOpenByReviewer[vars.reviewerUsername] ?? []);
+
+                    return {
+                        project: {
+                            fullPath     : 'group/sub/app',
+                            mergeRequests: {pageInfo: {hasNextPage: false, endCursor: null}, nodes}
+                        }
+                    }
+                }
+            });
+
+        try {
+            // Baseline: bob owns GitHub PR #99 and eve owns beta MR !7; alpha has no open MRs yet
+            await wired.pulse();
+            const
+                baseline   = bridge.openWorkSource.readOpenWork(),
+                bobCard    = stripTime(baseline.seats['@bob']),
+                eveCard    = stripTime(baseline.seats['@eve']);
+
+            expect(bobCard.authored.map(row => row.number)).toEqual([99]);
+            expect(bobCard.reviewing).toEqual([]);
+            expect(eveCard.authored.map(({number, forgeHost}) => [number, forgeHost])).toEqual([[7, HOST_B]]);
+            expect(eveCard.reviewing).toEqual([]);
+
+            // 1. Reviewer falsifier WITH positive control `valid`:
+            //    alpha MR !42 authored by alpha-author with reviewers ['bob', 'eve', 'valid']
+            const mr42WithValid = mrNode({
+                iid                : '42',
+                title              : 'feat: alpha review isolation',
+                author             : {username: 'alpha-author', bot: false},
+                detailedMergeStatus: 'NOT_APPROVED',
+                reviewers          : {
+                    pageInfo: {hasNextPage: false},
+                    nodes   : [reviewerNode('bob'), reviewerNode('eve'), reviewerNode('valid')]
+                }
+            });
+            alphaOpenByAuthor   = {'alpha-author': [mr42WithValid]};
+            alphaOpenByReviewer = {valid: [mr42WithValid]};
+            tick += 60000;
+            await wired.pulse();
+
+            const
+                withValidSnap = bridge.openWorkSource.readOpenWork(),
+                withValidRow  = wired.gitlabProducer.getState().snapshot.rows[`${HOST_A}|group/sub/app!42`],
+                withValidMr   = withValidSnap.seats['@alpha-author'].authored.find(row => row.number === 42);
+
+            expect(withValidRow.requested).toEqual(['@valid', 'login:bob', 'login:eve']);
+            expect(holderOf(withValidRow)).toEqual({role: 'reviewer', kind: 'review', ids: ['@valid', 'login:bob', 'login:eve']});
+            expect(withValidMr.holder).toEqual({role: 'reviewer', kind: 'review', ids: ['@valid', 'login:bob', 'login:eve']});
+            // Only the alpha seat (@valid) is resolved as a seat in holder.ids and reviewing
+            expect(withValidMr.holder.ids.filter(id => id.startsWith('@'))).toEqual(['@valid']);
+            expect(withValidSnap.seats['@valid'].reviewing.map(({number, forgeHost}) => [number, forgeHost])).toEqual([[42, HOST_A]]);
+            // GitHub-only bob and beta-only eve cards remain 100% unchanged
+            expect(stripTime(withValidSnap.seats['@bob'])).toEqual(bobCard);
+            expect(stripTime(withValidSnap.seats['@eve'])).toEqual(eveCard);
+
+            // 2. Reviewer falsifier WITHOUT positive control `valid`:
+            //    alpha MR !42 with only ['bob', 'eve'] as reviewers -> neither resolves as a seat
+            const mr42WithoutValid = mrNode({
+                iid                : '42',
+                title              : 'feat: alpha review isolation',
+                author             : {username: 'alpha-author', bot: false},
+                detailedMergeStatus: 'NOT_APPROVED',
+                reviewers          : {
+                    pageInfo: {hasNextPage: false},
+                    nodes   : [reviewerNode('bob'), reviewerNode('eve')]
+                }
+            });
+            alphaOpenByAuthor   = {'alpha-author': [mr42WithoutValid]};
+            alphaOpenByReviewer = {};
+            tick += 60000;
+            await wired.pulse();
+
+            const
+                noValidSnap = bridge.openWorkSource.readOpenWork(),
+                noValidRow  = wired.gitlabProducer.getState().snapshot.rows[`${HOST_A}|group/sub/app!42`],
+                noValidMr   = noValidSnap.seats['@alpha-author'].authored.find(row => row.number === 42);
+
+            expect(noValidRow.requested).toEqual(['login:bob', 'login:eve']);
+            expect(holderOf(noValidRow)).toEqual({role: 'reviewer', kind: 'review', ids: ['login:bob', 'login:eve']});
+            expect(noValidMr.holder.ids.filter(id => id.startsWith('@'))).toEqual([]);
+            expect(noValidSnap.seats['@valid']?.reviewing ?? []).toEqual([]);
+            expect(stripTime(noValidSnap.seats['@bob'])).toEqual(bobCard);
+            expect(stripTime(noValidSnap.seats['@eve'])).toEqual(eveCard);
+
+            // 3. Equivalent owner, attribution, and reverse GitHub isolation controls:
+            //    - MR !43 authored by bob (GitHub-only namesake, red CI) + MR !44 authored by eve (beta-only namesake, red CI)
+            //    - MR !45 authored by alpha-author with `Authored by @bob.` + MR !46 with `Authored by Eve (Claude).`
+            //    - MR !47 authored by alpha-author with `Authored by Valid (Gemini).` (same-host positive control)
+            //    - GitHub PR #99 requests review from `eve` and `valid` (GitLab-only namesakes stay external on GitHub too)
+            const
+                mr43BobAuthor = mrNode({
+                    iid         : '43',
+                    title       : 'fix: external bob namesake on alpha',
+                    description : 'Authored by @bob.',
+                    author      : {username: 'bob', bot: false},
+                    headPipeline: {status: 'FAILED', sha: 'a'.repeat(40)},
+                    reviewers   : {pageInfo: {hasNextPage: false}, nodes: [reviewerNode('valid')]}
+                }),
+                mr44EveAuthor = mrNode({
+                    iid         : '44',
+                    title       : 'fix: external eve namesake on alpha',
+                    description : 'Authored by Eve (Claude).',
+                    author      : {username: 'eve', bot: false},
+                    headPipeline: {status: 'FAILED', sha: 'a'.repeat(40)},
+                    reviewers   : {pageInfo: {hasNextPage: false}, nodes: [reviewerNode('valid')]}
+                }),
+                mr45ForeignHandleAttr = mrNode({
+                    iid        : '45',
+                    title      : 'chore: foreign handle attribution ignored',
+                    description: 'Authored by @bob.',
+                    author     : {username: 'alpha-author', bot: false}
+                }),
+                mr46ForeignNameAttr = mrNode({
+                    iid        : '46',
+                    title      : 'chore: foreign social-name attribution ignored',
+                    description: 'Authored by Eve (Claude).',
+                    author     : {username: 'alpha-author', bot: false}
+                }),
+                mr47SameHostAttr = mrNode({
+                    iid        : '47',
+                    title      : 'feat: same-host alpha attribution resolves cleanly',
+                    description: 'Authored by Valid (Gemini).',
+                    author     : {username: 'alpha-author', bot: false}
+                });
+
+            ghReviewRequests    = ['eve', 'valid'];
+            alphaOpenByAuthor   = {'alpha-author': [mr45ForeignHandleAttr, mr46ForeignNameAttr, mr47SameHostAttr]};
+            alphaOpenByReviewer = {valid: [mr43BobAuthor, mr44EveAuthor]};
+            tick += 60000;
+            await wired.pulse();
+
+            const
+                ownerSnap = bridge.openWorkSource.readOpenWork(),
+                glRows    = wired.gitlabProducer.getState().snapshot.rows,
+                ghRow99   = wired.producer.getState().snapshot.rows['neomjs/neo#99'];
+
+            // External alpha authors bob and eve stay outside with empty repair-ci holder ids
+            expect(glRows[`${HOST_A}|group/sub/app!43`].owner).toEqual({kind: 'outside', seat: null, login: 'bob'});
+            expect(holderOf(glRows[`${HOST_A}|group/sub/app!43`])).toEqual({role: 'author', kind: 'repair-ci', ids: []});
+            expect(glRows[`${HOST_A}|group/sub/app!44`].owner).toEqual({kind: 'outside', seat: null, login: 'eve'});
+            expect(holderOf(glRows[`${HOST_A}|group/sub/app!44`])).toEqual({role: 'author', kind: 'repair-ci', ids: []});
+
+            // Foreign attribution lines stay on @alpha-author; same-host attribution resolves to @valid
+            expect(glRows[`${HOST_A}|group/sub/app!45`].owner).toEqual({kind: 'seat', seat: '@alpha-author', login: 'alpha-author'});
+            expect(glRows[`${HOST_A}|group/sub/app!46`].owner).toEqual({kind: 'seat', seat: '@alpha-author', login: 'alpha-author'});
+            expect(glRows[`${HOST_A}|group/sub/app!47`].owner).toEqual({kind: 'seat', seat: '@valid', login: 'alpha-author'});
+
+            expect(ownerSnap.seats['@alpha-author'].authored.map(row => row.number).sort((a, b) => a - b)).toEqual([45, 46]);
+            expect(ownerSnap.seats['@valid'].authored.map(row => row.number)).toEqual([47]);
+            expect(ownerSnap.seats['@valid'].reviewing.map(row => row.number).sort((a, b) => a - b)).toEqual([43, 44]);
+
+            // Reverse isolation: GitHub PR #99 does NOT resolve GitLab-only eve/valid as seats
+            expect(ghRow99.requested).toEqual(['login:eve', 'login:valid']);
+            expect(ownerSnap.seats['@bob'].authored.map(row => row.number)).toEqual([99]);
+            expect(ownerSnap.seats['@bob'].reviewing).toEqual([]);
+            expect(stripTime(ownerSnap.seats['@eve'])).toEqual(eveCard);
+
+            // 4. Terminal owner control: merged alpha MRs (including unseen between-pulses bob/eve MRs) keep
+            //    cross-forge/cross-host authors external while resolving same-host alpha attribution cleanly
+            const mergedAt = new Date(tick + 30000).toISOString();
+            alphaOpenByAuthor   = {};
+            alphaOpenByReviewer = {};
+            alphaTerminalByAuth = {
+                'alpha-author': [
+                    {...mr45ForeignHandleAttr, state: 'merged', mergedAt},
+                    {...mr47SameHostAttr,      state: 'merged', mergedAt},
+                    mrNode({iid: '48', author: {username: 'bob', bot: false}, description: 'Authored by @bob.', state: 'merged', mergedAt}),
+                    mrNode({iid: '49', author: {username: 'eve', bot: false}, description: 'Authored by Eve (Claude).', state: 'closed', closedAt: mergedAt})
+                ]
+            };
+            tick += 60000;
+            await wired.pulse();
+
+            const terminalByNumber = Object.fromEntries(
+                wired.gitlabProducer.getState().transitions
+                    .filter(item => item.kind === 'merged' || item.kind === 'closed')
+                    .map(item => [item.number, item.owner])
+            );
+
+            expect(terminalByNumber[45]).toEqual({kind: 'seat',    seat: '@alpha-author', login: 'alpha-author'});
+            expect(terminalByNumber[47]).toEqual({kind: 'seat',    seat: '@valid',        login: 'alpha-author'});
+            expect(terminalByNumber[48]).toEqual({kind: 'outside', seat: null,            login: 'bob'});
+            expect(terminalByNumber[49]).toEqual({kind: 'outside', seat: null,            login: 'eve'});
+
+            await wired.stop()
+        } finally {
+            await wired.stop();
             fs.rmSync(dataDir, {recursive: true, force: true})
         }
     });
