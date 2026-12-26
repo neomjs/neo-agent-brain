@@ -487,6 +487,29 @@ an MCP read surface to maintain a second wake deliverer.
 **Revalidation trigger:** none unless a future architecture introduces a new Orchestrator-supervised
 wake-delivery child process, which triggers §9 lane classification before implementation.
 
+### 2026-12-25 — `host-shell` actuator taxonomy, Route 3 lint asymmetry, and `neuralLinkBridge` disposition (#32)
+
+The static script-plane closure (`ai/scripts/lint/scriptPlaneClosure.mjs`) previously treated any
+required `child_process` call as `host-shell`, convicting `temporal-summary` (`git log` over the
+image-carried `.git` checkout) against the 2026-08-05 reclassification:
+
+- **Host-shell taxonomy (AC-1):** a subprocess requires `host-shell` unless its binary is statically
+  known and one the container plane carries (`find`, `gh`, `git` against the built checkout, `grep`,
+  `node`, `npm`, `unzip`). Everything else counts as host: an actuator such as `docker`, `osascript` or
+  `tmux`, a binary nobody has listed, a command that starts a second one, and a command that cannot be
+  resolved, including parameter-fed wrappers without proven container-only callers.
+- **Route 3 lint asymmetry (AC-3):** after `#2555` retired `bridgeDaemon`, no authority-mapped
+  `host-edge` root carries a static `host-shell` or `docker-socket` capability. The closure lint
+  convicts **only in the container direction** (`authority-conflict-in-plane`) and does not infer or
+  police `host-edge` authority from static imports.
+- **`neuralLinkBridge` disposition (AC-4):** `neuralLinkBridge` (`ai/mcp/server/neural-link/run-bridge.mjs`)
+  stays `host-edge` by **network-locality authority** (binds host loopback `127.0.0.1:8081`,
+  ADR-0019 §10.7 / `#481`), which static subprocess/socket closure cannot verify.
+- **ADR successor-risk verdict:** `adr-amendment-required` — the two-role authority topology and
+  `TASK_AUTHORITY_BY_NAME` remain Accepted and unchanged. **Revalidation trigger:** re-evaluate if a
+  future `host-edge` task maps to a zero-edge root with statically verifiable host actuation, or if
+  container images stop carrying `.git` / container CLI tooling.
+
 ## 9. Status / Lifecycle
 
 - **Accepted** after PR #11738 merged to `dev` with cross-family review. Re-open the decision only if Sub B / C / D discovers evidence that invalidates the taxonomy.

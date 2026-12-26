@@ -16,27 +16,16 @@ import {runExplicitGraphStoreOwnershipLint} from './explicitGraphStoreOwnership.
 import {isEntryModule}                      from '../../services/shared/isEntryModule.mjs';
 
 /**
- * Fails a build when an `ai/scripts` entrypoint's declared execution authority disagrees with what
- * its code actually reaches.
+ * Fails a build when a container-plane or shared-primitive executable root requires a host capability.
  *
- * The entrypoint population is read from the repository package manifests' `ai:*` scripts rather than from a directory
- * listing, because the npm entry is the real invocation contract: a file nobody can invoke has no
- * plane to be wrong about, and a file invoked under a name is exactly where a wrong plane bites.
+ * **Two failure classes, deliberately asymmetric (ADR-0014 [not-ticket-ref: authority], 2026-12-25
+ * amendment, Route 3):**
  *
- * **Two failure classes, deliberately not equal:**
- *
- * - An **authority conflict** fails the build. The orchestrator declares a task's class and the
- *   closure found the opposite; one of them is wrong, and shipping either way means a script that
- *   breaks on the plane it is declared for.
- * - An **unresolved edge** does NOT fail on sight — it is ratcheted. A dynamic import on a
- *   runtime-computed path cannot be followed statically, and a large pre-existing population of them
- *   exists today (one site in the config provider accounts for most of it). Failing on all of them
- *   would put the lint permanently red, and a permanently red lint is a lint everyone routes around.
- *   Failing on an INCREASE keeps the population honest without pretending it is already zero.
- *
- * The ratchet baseline is a measured number, not a target. It must only ever be lowered — the same
- * discipline the fixed-sleep baseline carries, and for the same reason: a baseline that can be raised
- * to accommodate drift is a counter, not a gate.
+ * - An **authority conflict** (`authority-conflict-in-plane`) fails the build: the orchestrator
+ *   declares a non-host class and the closure requires a host-shell actuator or Docker socket.
+ *   `host-edge` declarations (e.g. `neuralLinkBridge`'s host loopback network locality) are not
+ *   independently reproducible from static subprocess/socket closure and are not policed here.
+ * - An **unresolved edge** is ratcheted by identity via `UNRESOLVED_EDGE_LEDGER` (may only shrink).
  */
 
 const
@@ -140,58 +129,8 @@ export const UNRESOLVED_EDGE_LEDGER = Object.freeze([
 ]);
 
 /**
- * @summary Authority conflicts that are KNOWN, ticketed, and not this lane's to resolve.
- *
- * Every entry carries the ticket that will retire it, and the list may only shrink — a conflict with
- * no ticket is not an entry, it is a silenced failure. This is the same primitive as the edge ledger
- * above and it exists for the same reason: a gate that cannot record a known state either goes red
- * forever, which teaches everyone to route around it, or grows a `default` branch, which is the
- * silent-fallback shape this whole lane was built to remove.
- *
- * The one entry is a disagreement between two accepted things rather than a bug in either.
- * ADR-0014 [not-ticket-ref: the authority whose verdict this entry defers to] deliberately
- * classes `temporal-summary` container-plane, because the container IS the
- * checkout, carrying `.git` at the built revision, which is exactly what
- * `TemporalSummaryAggregationService.execCommand()` reads with `git log`. This lint's capability
- * taxonomy maps ANY `child_process` use to `host-shell`, so it convicts a lane the ADR knowingly
- * accepts. **The taxonomy is the part that is wrong**, and correcting it is a decision about what
- * makes a lane host-edge, which belongs to the ADR and not to a lint that consumes it.
- * @type {ReadonlyArray<String>}
- */
-export const KNOWN_AUTHORITY_CONFLICTS = Object.freeze([
-    // #17217 [not-ticket-ref: this entry's warrant] — `child_process` is a subprocess predicate, not a
-    // plane predicate. An entry that outlives the ticket fails the lint's own check above.
-    'ai/scripts/maintenance/aggregate-temporal-summary.mjs::temporal-summary::authority-conflict-in-plane'
-]);
-
-/**
- * @summary Stable identity for one authority conflict.
- * @param {Object} finding A conflict finding.
- * @returns {String}
- */
-export function conflictIdentity(finding) {
-    return [finding.entrypoint, finding.taskName, finding.kind].join('::')
-}
-
-/**
- * @summary Every production executable root, from all three channels that can start one.
- *
- * **A population is a claim, and this one was wrong twice in the same direction.** It began as npm
- * scripts alone, which missed the modules a workflow runs directly — including this lint, which
- * invokes itself from a workflow and did not score itself. Adding workflows still missed the roots the
- * ORCHESTRATOR spawns: two `ai/scripts` modules and three daemons that appear in no npm script and no
- * workflow, and that carry a declared authority class the lint therefore never checked. A gate whose
- * population omits the artifacts with the strongest declarations is not conservative — it is quiet
- * exactly where it is most needed.
- *
- * The third channel is `taskDefinitions`, joined the same way the authority map is: **on the script
- * path from the definition's `args`**, never on a name.
- *
- * Daemons are included even though they are not under `ai/scripts`, and that is deliberate. The
- * population is *executable roots that declare a plane*, not *files in a directory* — a
- * directory-keyed predicate is the exact shape this lane retired, and re-introducing it as a
- * population filter would smuggle it back in through the census.
- *
+ * @summary Every production executable root across npm scripts, workflows, and orchestrator tasks,
+ * deduplicated by repo-relative module path.
  * @param {Object} [scripts] Combined repository package scripts.
  * @param {Object} [authorityByScript] Output of `buildAuthorityByScript`.
  * @returns {Array<{name: String, rel: String, via: String}>}
@@ -300,33 +239,8 @@ export function readWorkflowEntrypoints({
 }
 
 /**
- * @summary Joins orchestrator tasks to the module each one actually executes.
- *
- * **Keyed on the script PATH, never on a name.** The first version of this transformed the npm entry
- * into a task name — `ai:sync-github-workflow` → `syncGithubWorkflow` — and the authority map's key
- * is `githubWorkflowSync`. Same words, opposite order. That join matched **1 of 62** entrypoints, so
- * the authority cross-check was very nearly inert and the `githubWorkflowSync` fixture, which the
- * whole rule exists to catch, was not among the matches.
- *
- * A task definition already carries the joinable fact: its `args` contain the resolved module path.
- * Two names for one lane can disagree; a path is what the process actually runs.
- *
- * @param {Object} [options]
- * @returns {Object} repo-relative script path -> `{taskName, authorityClass}`.
- */
-/**
- * @summary Placeholder config that makes the task census MAXIMAL rather than default-shaped.
- *
- * `buildTaskDefinitions({})` is the descriptor layer's default, and one production root exists only
- * when a port is configured — `neuralLinkBridge` (host-edge). Censusing the default
- * therefore asks "what runs in an unconfigured process" when the question is **"which modules can be
- * spawned as a production root at all"**, and a root that appears only under configuration is still a
- * root whose declared authority nobody was checking.
- *
- * The values are sentinels and are never dialled, connected to, or read back: only the task TABLE's
- * shape depends on their presence. Reading real `AiConfig` here instead would drag a runtime overlay
- * into a static lint and make the population depend on the machine running it — the same
- * environment-shaped answer this whole lane exists to remove.
+ * @summary Sentinel config that surfaces config-gated task roots (e.g. `neuralLinkBridge`) without
+ * reading live `AiConfig`.
  * @type {Object}
  */
 export const CENSUS_TASK_CONFIG = Object.freeze({
@@ -337,6 +251,11 @@ export const CENSUS_TASK_CONFIG = Object.freeze({
     neuralLinkBridgePort             : 1
 });
 
+/**
+ * @summary Joins orchestrator tasks to the module each one executes (`args[0]`), keyed by script path.
+ * @param {Object} [options]
+ * @returns {Object} repo-relative script path -> `{taskName, authorityClass}`.
+ */
 export function buildAuthorityByScript({
     definitions     = buildTaskDefinitions(CENSUS_TASK_CONFIG),
     authorityByName = TASK_AUTHORITY_BY_NAME,
@@ -415,16 +334,14 @@ export function buildPlaneProjection({
 }
 
 /**
- * @summary Runs the lint over every npm-declared `ai/scripts` entrypoint.
+ * @summary Runs the lint over every executable root in the census.
  * @param {Object} [options]
- * @returns {{exitCode: Number, conflicts: Object[], edges: String[], appeared: String[],
- * resolved: String[], resolvedConflicts: String[], unobservableConflicts: String[], planes: Object}}
+ * @returns {{exitCode: Number, conflicts: Object[], edges: String[], appeared: String[], resolved: String[], planes: Object}}
  */
 export function runLint({
     entrypoints       = readEntrypoints(),
     authorityByScript = buildAuthorityByScript(),
     ledger            = UNRESOLVED_EDGE_LEDGER,
-    knownConflicts    = KNOWN_AUTHORITY_CONFLICTS,
     projectRoot       = PROJECT_ROOT
 } = {}) {
     const
@@ -457,28 +374,10 @@ export function runLint({
     });
 
     const
-        known                     = new Set(ledger),
-        knownConflict             = new Set(knownConflicts),
-        entrypointPaths           = new Set(entrypoints.map(({rel}) => rel)),
-        appeared                  = [...edges].filter(id => !known.has(id)).sort(),
-        resolved                  = [...known].filter(id => !edges.has(id)).sort(),
-        newConflicts              = conflicts.filter(finding => !knownConflict.has(conflictIdentity(finding))),
-        heldConflicts             = conflicts.filter(finding => knownConflict.has(conflictIdentity(finding))),
-        nonReproducingConflictIds = knownConflicts
-            .filter(id => !conflicts.some(finding => conflictIdentity(finding) === id)),
-        isConflictIdentityObservable = id => {
-            const [entrypoint, taskName] = id.split('::');
-
-            return entrypointPaths.has(entrypoint)
-                && authorityByScript[entrypoint]?.taskName === taskName
-        },
-        resolvedConflicts           = nonReproducingConflictIds
-            .filter(isConflictIdentityObservable)
-            .sort(),
-        unobservableConflicts       = nonReproducingConflictIds
-            .filter(id => !isConflictIdentityObservable(id))
-            .sort(),
-        byVia                       = via => entrypoints.filter(entry => entry.via === via).length;
+        known    = new Set(ledger),
+        appeared = [...edges].filter(id => !known.has(id)).sort(),
+        resolved = [...known].filter(id => !edges.has(id)).sort(),
+        byVia    = via => entrypoints.filter(entry => entry.via === via).length;
 
     console.log(`[lint-script-plane] ${entrypoints.length} executable root(s) — `
         + `${byVia('npm')} npm-declared, ${byVia('workflow')} workflow-invoked, `
@@ -486,24 +385,9 @@ export function runLint({
     console.log(`  host-edge ${planes['host-edge']} · container-plane ${planes['container-plane']} `
         + `· shared-primitive ${planes['shared-primitive']} · unresolved ${planes.unresolved}`);
 
-    heldConflicts.forEach(finding => {
-        console.log(`\n  KNOWN conflict, ticketed and held: ${finding.entrypoint} (${finding.taskName})`);
-        console.log(`    ${finding.message}`)
-    });
-
-    if (newConflicts.length === 0 && appeared.length === 0 && resolved.length === 0
-        && resolvedConflicts.length === 0 && unobservableConflicts.length === 0) {
-        console.log(`\n  OK — no new authority conflicts; ${edges.size} unresolved edge(s), all known.`);
-        return {
-            exitCode: 0,
-            conflicts,
-            edges   : [...edges],
-            appeared,
-            resolved,
-            resolvedConflicts,
-            unobservableConflicts,
-            planes
-        }
+    if (conflicts.length === 0 && appeared.length === 0 && resolved.length === 0) {
+        console.log(`\n  OK — 0 authority conflicts; ${edges.size} unresolved edge(s), all known.`);
+        return {exitCode: 0, conflicts, edges: [...edges], appeared, resolved, planes}
     }
 
     if (resolved.length > 0) {
@@ -514,25 +398,10 @@ export function runLint({
         console.error('  is a record, not a ratchet.\n')
     }
 
-    if (resolvedConflicts.length > 0) {
-        console.error(`\n[lint-script-plane] FAILED — stale known-conflict authority `
-            + `(${resolvedConflicts.length}):\n`);
-        resolvedConflicts.forEach(id => console.error(`    - ${id}`));
-        console.error('\n  Remove stale authority from KNOWN_AUTHORITY_CONFLICTS.\n')
-    }
+    if (conflicts.length > 0) {
+        console.error(`\n[lint-script-plane] FAILED — ${conflicts.length} authority conflict(s):\n`);
 
-    if (unobservableConflicts.length > 0) {
-        console.error(`\n[lint-script-plane] FAILED — known-conflict authority became unobservable `
-            + `(${unobservableConflicts.length}):\n`);
-        unobservableConflicts.forEach(id => console.error(`    - ${id}`));
-        console.error('\n  Restore the executable root or its task authority, or re-file the warrant');
-        console.error('  against the current identity. Do NOT delete the ledger row: absence is not a repair.\n')
-    }
-
-    if (newConflicts.length > 0) {
-        console.error(`\n[lint-script-plane] FAILED — ${newConflicts.length} authority conflict(s):\n`);
-
-        newConflicts.forEach(finding => {
+        conflicts.forEach(finding => {
             console.error(`  ${finding.entrypoint}  (task: ${finding.taskName})`);
             console.error(`    ${finding.message}`);
             (finding.evidence ?? []).forEach(site => console.error(`      ${site}`));
@@ -552,16 +421,7 @@ export function runLint({
         console.error('  the reason. Never swap one identity for another to keep a total steady.\n')
     }
 
-    return {
-        exitCode: 1,
-        conflicts,
-        edges   : [...edges],
-        appeared,
-        resolved,
-        resolvedConflicts,
-        unobservableConflicts,
-        planes
-    }
+    return {exitCode: 1, conflicts, edges: [...edges], appeared, resolved, planes}
 }
 
 // Import-safe: the workflow scan-root parity spec imports SCAN_SURFACE from this module, and a bare

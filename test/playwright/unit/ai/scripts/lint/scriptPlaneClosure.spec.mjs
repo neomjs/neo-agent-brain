@@ -3,7 +3,9 @@ import {test, expect} from '@playwright/test';
 import {
     FINDING,
     HOST_CAPABILITY,
+    CONTAINER_BINARIES,
     collectModuleFacts,
+    extractLeadingBinary,
     handlerAborts,
     invocationChain,
     isGracefullyDegraded,
@@ -26,30 +28,7 @@ import {
     runLint
 } from '../../../../../../ai/scripts/lint/lint-script-plane.mjs';
 
-/**
- * The complete unresolved-edge population of `backup.mjs` — MEASURED against the live tree, which is
- * what makes the substitution arm below a real falsifier rather than a fixture arguing with itself.
- *
- * **Four edges, and the three later ones are why this fixture is worth keeping honest.** The config
- * provider's runtime-path dynamic import has always been here. The tenant-parser loader and its
- * tenant-extractor sibling arrived with per-tenant registration: `IngestionService` imports both
- * statically, so every closure that reaches that service now reaches their runtime-path `import()`
- * too — including a maintenance entrypoint like `backup.mjs`, which has nothing to do with parsing.
- *
- * That widening is real and this fixture caught it, so it is recorded rather than trimmed. Moving the
- * loader behind a lazy import inside `resolveTenantParser` was considered and does NOT help: the
- * inner specifier is a static literal the closure follows anyway, so it adds a hop and removes
- * nothing. The edge is genuinely in the population; a fixture that said otherwise would be the
- * count-keeping this suite exists to prevent.
- *
- * The MCP client config arrived the same way, from the Neural Link data relocation. `RecorderService`
- * no longer opens a host SQLite file — it calls Memory Core through `memoryCoreArchiveClient`, which
- * reaches `ai/mcp/client/Client.mjs` and from there that config's runtime-path `import()`. So every
- * closure through `services.host.mjs` now carries it, `backup.mjs` included. The client import is
- * ALREADY lazy and load-bearing — a static one starts connection machinery at module load and hung two
- * specs past ten minutes — and lazy does not remove the edge, for the reason the paragraph above gives.
- * @type {String[]}
- */
+/** @summary Live unresolved-edge population of `backup.mjs` used by the ratchet substitution controls. */
 const KNOWN_BACKUP_EDGES = [
     'ai/ConfigProvider.mjs::dynamic-import::load',
     'ai/mcp/client/config.mjs::dynamic-import::load',
@@ -57,27 +36,7 @@ const KNOWN_BACKUP_EDGES = [
     'ai/services/knowledge-base/source/tenantExtractorLoader.mjs::dynamic-import::importModule'
 ];
 
-/**
- * The subject is the DISTINCTION, not the detection.
- *
- * A directory-keyed predicate and a per-file header were both tried and both retired against measured
- * falsifiers, on the same finding: a directory name and a header are both names, and a name can be
- * wrong while the code moves on without it. What replaced them derives the plane from what an
- * entrypoint REACHES — and the moment you do that, the load-bearing question stops being "does this
- * file touch a shell" and becomes "does it REQUIRE one".
- *
- * ADR-0014 [not-ticket-ref: the decision record these arms implement] is the fixture that settles
- * it. `backup.mjs` stamps a bundle with `git rev-parse HEAD`
- * inside a swallowing try, and the ADR rules that not a host dependency because it degrades to
- * `null`. Any predicate that convicts it is wrong against an accepted decision record — which is what
- * the retired token classifier did.
- *
- * Fixtures are in-memory: `walkCapabilityClosure` takes injected `readFile`/`resolve`, so these arms
- * pin the resolver's logic rather than the current shape of the repository. A closure test that reads
- * real files fails when someone edits an unrelated script, and then gets deleted for being flaky.
- */
-
-// A fixture graph: `{path: source}` plus the two injectables the walker needs.
+// In-memory fixture graph for `walkCapabilityClosure` unit specs.
 const graphOf = files => ({
     readFile: absPath => (absPath in files ? files[absPath] : null),
     resolve : (specifier, fromFile) => {
@@ -114,7 +73,7 @@ test.describe('scriptPlaneClosure', () => {
         const CALL = `import {execFile} from 'child_process';\n`;
 
         test('a bare capability call is REQUIRED', () => {
-            const facts = collectModuleFacts(`${CALL}execFile('git', ['status']);`);
+            const facts = collectModuleFacts(`${CALL}execFile('docker', ['ps']);`);
 
             expect(facts.capabilities).toHaveLength(1);
             expect(facts.capabilities[0].capability).toBe(HOST_CAPABILITY.shell);
@@ -123,7 +82,7 @@ test.describe('scriptPlaneClosure', () => {
 
         test('a call inside a swallowing try is USE, not requirement — the ADR-0014 shape', () => {
             const facts = collectModuleFacts(
-                `${CALL}let sha = null;\ntry { sha = execFile('git', ['rev-parse']); } catch (err) { console.warn(err); }`
+                `${CALL}let out = null;\ntry { out = execFile('docker', ['ps']); } catch (err) { console.warn(err); }`
             );
 
             expect(facts.capabilities[0].required).toBe(false);
@@ -131,7 +90,7 @@ test.describe('scriptPlaneClosure', () => {
 
         test('a catch that RETHROWS leaves the capability required', () => {
             const facts = collectModuleFacts(
-                `${CALL}try { execFile('git', []); } catch (err) { throw err; }`
+                `${CALL}try { execFile('docker', []); } catch (err) { throw err; }`
             );
 
             expect(facts.capabilities[0].required).toBe(true);
@@ -139,7 +98,7 @@ test.describe('scriptPlaneClosure', () => {
 
         test('a catch that process.exit()s leaves the capability required', () => {
             const facts = collectModuleFacts(
-                `${CALL}try { execFile('git', []); } catch { process.exit(1); }`
+                `${CALL}try { execFile('docker', []); } catch { process.exit(1); }`
             );
 
             expect(facts.capabilities[0].required).toBe(true);
@@ -149,7 +108,7 @@ test.describe('scriptPlaneClosure', () => {
             // The error still propagates past a finalizer, so the capability is required. Reading
             // `TryStatement` as "protected" without checking for a handler gets this backwards.
             const facts = collectModuleFacts(
-                `${CALL}try { execFile('git', []); } finally { cleanup(); }`
+                `${CALL}try { execFile('docker', []); } finally { cleanup(); }`
             );
 
             expect(facts.capabilities[0].required).toBe(true);
@@ -157,7 +116,7 @@ test.describe('scriptPlaneClosure', () => {
 
         test('a call inside the CATCH limb is not protected by that catch', () => {
             const facts = collectModuleFacts(
-                `${CALL}try { risky(); } catch (err) { execFile('git', []); }`
+                `${CALL}try { risky(); } catch (err) { execFile('docker', []); }`
             );
 
             expect(facts.capabilities[0].required).toBe(true);
@@ -168,7 +127,7 @@ test.describe('scriptPlaneClosure', () => {
             // only import bindings reports ZERO capability sites for backup.mjs, which reads as a
             // clean file rather than as a detector that cannot see.
             const facts = collectModuleFacts(
-                `${CALL}import {promisify} from 'util';\nconst run = promisify(execFile);\nrun('git', []);`
+                `${CALL}import {promisify} from 'util';\nconst run = promisify(execFile);\nrun('docker', []);`
             );
 
             expect(facts.capabilities).toHaveLength(1);
@@ -176,7 +135,7 @@ test.describe('scriptPlaneClosure', () => {
         });
 
         test('a plain alias carries the capability too', () => {
-            const facts = collectModuleFacts(`${CALL}const run = execFile;\nrun('git', []);`);
+            const facts = collectModuleFacts(`${CALL}const run = execFile;\nrun('docker', []);`);
 
             expect(facts.capabilities).toHaveLength(1);
         });
@@ -231,7 +190,7 @@ test.describe('scriptPlaneClosure', () => {
             const files = {
                 '/e.mjs'   : `import './mid.mjs';`,
                 '/mid.mjs' : `import './leaf.mjs';`,
-                '/leaf.mjs': `import {execFile} from 'child_process';\nexecFile('git', []);`
+                '/leaf.mjs': `import {execFile} from 'child_process';\nexecFile('docker', []);`
             };
 
             const closure = walkCapabilityClosure({entrypoint: '/e.mjs', ...graphOf(files)});
@@ -288,7 +247,7 @@ test.describe('scriptPlaneClosure', () => {
         test('a LITERAL dynamic import is followed like a static one', () => {
             const files = {
                 '/e.mjs'   : `await import('./leaf.mjs');`,
-                '/leaf.mjs': `import {execFile} from 'child_process';\nexecFile('x', []);`
+                '/leaf.mjs': `import {execFile} from 'child_process';\nexecFile('docker', []);`
             };
 
             const closure = walkCapabilityClosure({entrypoint: '/e.mjs', ...graphOf(files)});
@@ -310,20 +269,8 @@ test.describe('scriptPlaneClosure', () => {
     });
 
     test.describe('invocation-chain attribution — reaching is not invoking', () => {
-        /*
-         * The distinction that lets BOTH canonical fixtures pass at once, which no pure-reachability
-         * rule can do:
-         *
-         *   - `backup.mjs` reaches `spawn` inside service methods it never calls -> NOT host-required,
-         *     which is what the bundle-stamp decision demands.
-         *   - an entrypoint that CALLS a service method which spawns git -> host-required, which is
-         *     what a declared host authority says.
-         *
-         * Same import-graph shape, opposite verdicts. The only difference is whether the entrypoint
-         * CALLS the binding.
-         */
         const serviceWithDeferredShell = `import {spawn} from 'child_process';
-export default {run() { return spawn('git', []); }};`;
+export default {run() { return spawn('docker', []); }};`;
 
         test('an imported-but-never-called service does NOT make the entrypoint host-required', () => {
             const files = {
@@ -362,7 +309,7 @@ export default {run() { return spawn('git', []); }};`;
             const files = {
                 '/e.mjs'   : `import Svc from './svc.mjs';\nSvc.run();`,
                 '/svc.mjs' : `import Deep from './deep.mjs';\nexport default {run() { return Deep.go(); }};`,
-                '/deep.mjs': `import {spawn} from 'child_process';\nexport default {go() { return spawn('git', []); }};`
+                '/deep.mjs': `import {spawn} from 'child_process';\nexport default {go() { return spawn('docker', []); }};`
             };
 
             const closure = walkCapabilityClosure({entrypoint: '/e.mjs', ...graphOf(files)});
@@ -380,7 +327,7 @@ export default {run() { return spawn('git', []); }};`;
                 '/e.mjs'   : `import Svc from './svc.mjs';\nSvc.run();`,
                 '/svc.mjs' : `import Deep from './deep.mjs';\nexport default {run() { return Deep.safe(); }};`,
                 '/deep.mjs': `import {spawn} from 'child_process';
-export default {safe() { return 1 }, danger() { return spawn('git', []); }};`
+export default {safe() { return 1 }, danger() { return spawn('docker', []); }};`
             };
 
             const closure = walkCapabilityClosure({entrypoint: '/e.mjs', ...graphOf(files)});
@@ -432,7 +379,7 @@ export default {safe() { return 1 }, danger() { return spawn('git', []); }};`
                 '/svc.mjs': `import Base from './base.mjs';
 export default class Svc extends Base { run() { return this.shell() } }`,
                 '/base.mjs' : `import {spawn} from 'child_process';
-export default class Base { shell() { return spawn('git', []) } }`
+export default class Base { shell() { return spawn('docker', []) } }`
             };
 
             const closure = walkCapabilityClosure({entrypoint: '/e.mjs', ...graphOf(files)});
@@ -452,7 +399,7 @@ export default class Base { shell() { return spawn('git', []) } }`
                 '/svc.mjs': `import {spawn} from 'child_process';
 export default {
     run()   { return {adrs: this.fetch()} },
-    fetch() { return spawn('git', []) }
+    fetch() { return spawn('docker', []) }
 };`
             };
 
@@ -467,7 +414,7 @@ export default {
             // the former `lint-skill-manifest`'s git calls onto `backup.mjs`, convicting it against the
             // bundle-stamp decision of ADR-0014 [not-ticket-ref: the authority that was contradicted].
             const guarded = `import {spawn} from 'child_process';
-export function main() { return spawn('git', []) }
+export function main() { return spawn('docker', []) }
 if (process.argv[1] && process.argv[1] === 'x') { main() }`;
 
             const asImport = walkCapabilityClosure({
@@ -489,7 +436,7 @@ if (process.argv[1] && process.argv[1] === 'x') { main() }`;
             // `spawn` is `required` on sight — nothing defers it — so only the guard keeps it from
             // being attributed to everyone who imports the module.
             const guarded = `import {spawn} from 'child_process';
-if (process.argv[1] && process.argv[1] === 'x') { spawn('git', []) }
+if (process.argv[1] && process.argv[1] === 'x') { spawn('docker', []) }
 export default {};`;
 
             const asImport = walkCapabilityClosure({
@@ -513,7 +460,7 @@ export default {};`;
                 '/s.mjs': `import {spawn} from 'child_process';
 const cliEntryPath = process.argv[1] ? process.argv[1] : null;
 const modulePath   = 'x';
-function main() { return spawn('git', []) }
+function main() { return spawn('docker', []) }
 if (cliEntryPath && cliEntryPath === modulePath) { main() }
 export default {};`
             };
@@ -525,7 +472,7 @@ export default {};`
 
         test('the isEntryModule spelling of the guard is recognised', () => {
             const guarded = `import {spawn} from 'child_process';
-export function main() { return spawn('git', []) }
+export function main() { return spawn('docker', []) }
 if (isEntryModule(import.meta.url)) { main() }`;
 
             const asImport = walkCapabilityClosure({
@@ -548,7 +495,7 @@ if (isEntryModule(import.meta.url)) { main() }`;
                 '/e.mjs'     : `import {Svc} from './barrel.mjs';\nSvc.run();`,
                 '/barrel.mjs': `import _Svc from './svc.mjs';\nconst Svc = makeSafe(_Svc, {});\nexport {Svc};`,
                 '/svc.mjs'   : `import {spawn} from 'child_process';
-export default {run() { return spawn('git', []) }};`
+export default {run() { return spawn('docker', []) }};`
             };
 
             const closure = walkCapabilityClosure({entrypoint: '/e.mjs', ...graphOf(files)});
@@ -566,7 +513,7 @@ export default {run() { return spawn('git', []) }};`
                 '/e.mjs': `import {run, danger} from './m.mjs';\nrun(danger);`,
                 '/m.mjs': `import {spawn} from 'child_process';
 export function run(fn) { return fn() }
-export function danger() { return spawn('git', []) }`
+export function danger() { return spawn('docker', []) }`
             };
 
             const closure = walkCapabilityClosure({entrypoint: '/e.mjs', ...graphOf(files)});
@@ -609,7 +556,7 @@ a(); b();`},
             const files = {
                 '/e.mjs'   : `import Svc from './svc.mjs';\nSvc.run();`,
                 '/svc.mjs' : `import Deep from './deep.mjs';\nexport default {run() { return Deep.go(); }};`,
-                '/deep.mjs': `import {spawn} from 'child_process';\nexport default {go() { return spawn('git', []); }};`
+                '/deep.mjs': `import {spawn} from 'child_process';\nexport default {go() { return spawn('docker', []); }};`
             };
 
             const closure = walkCapabilityClosure({entrypoint: '/e.mjs', ...graphOf(files)}),
@@ -625,7 +572,7 @@ a(); b();`},
             const files = {
                 '/e.mjs'  : `import Svc from './svc.mjs';\nSvc.run();`,
                 '/svc.mjs': `import {spawn} from 'child_process';
-export default {run() { try { return spawn('git', []); } catch (e) { return null; } }};`
+export default {run() { try { return spawn('docker', []); } catch (e) { return null; } }};`
             };
 
             const closure = walkCapabilityClosure({entrypoint: '/e.mjs', ...graphOf(files)});
@@ -651,10 +598,14 @@ export default {run() { try { return spawn('git', []); } catch (e) { return null
             expect(result.findings.find(f => f.kind === FINDING.authorityConflictInPlane).evidence).toEqual(['/e.mjs:3']);
         });
 
-        test('AC-2 — authority `host-edge` against a clean closure is also reported', () => {
-            const result = resolveEntrypointPlane({closure: cleanClosure, authorityClass: 'host-edge'});
+        test('Route 3 (AC-3/AC-4) — authority `host-edge` against a clean closure stands silently', () => {
+            const result = resolveEntrypointPlane({
+                closure: cleanClosure, authorityClass: 'host-edge', taskName: 'neuralLinkBridge'
+            });
 
-            expect(result.findings.map(f => f.kind)).toContain(FINDING.authorityConflictHost);
+            expect(result.plane).toBe('host-edge');
+            expect(result.basis).toBe('authority');
+            expect(result.findings).toHaveLength(0);
         });
 
         test('AC-3 — core-corpus projection shape: container authority and clean closure agree', () => {
@@ -707,6 +658,68 @@ export default {run() { try { return spawn('git', []); } catch (e) { return null
             expect(result.findings.map(f => f.kind)).toContain(FINDING.unresolvedEdge);
             // Must NOT claim a host conflict: the closure found no requirement, only an unknown.
             expect(result.findings.map(f => f.kind)).not.toContain(FINDING.authorityConflictInPlane);
+        });
+    });
+
+    test.describe('host-shell actuator predicate and parameter-flow', () => {
+        const planeOf = (files, authorityClass = null) => resolveEntrypointPlane({
+            closure   : walkCapabilityClosure({entrypoint: '/e.mjs', ...graphOf(files)}),
+            authorityClass,
+            entrypoint: '/e.mjs'
+        });
+
+        test('AC-5 red-proof — same call syntax resolves docker to host-edge and git to container-plane', () => {
+            expect(CONTAINER_BINARIES.has('docker')).toBe(false);
+            expect(CONTAINER_BINARIES.has('git')).toBe(true);
+            expect(planeOf({'/e.mjs': `import {execFileSync} from 'node:child_process';\nexecFileSync('docker', ['ps']);`}).plane).toBe('host-edge');
+            expect(planeOf({'/e.mjs': `import {execFileSync} from 'node:child_process';\nexecFileSync('git', ['log']);`}).plane).toBe('container-plane');
+            expect(planeOf({'/e.mjs': `import {execSync} from 'node:child_process';\nexecSync('docker ps');`}).plane).toBe('host-edge');
+            expect(planeOf({'/e.mjs': `import {execSync} from 'node:child_process';\nexecSync('git log');`}).plane).toBe('container-plane');
+            expect(planeOf({'/e.mjs': `import {execFileSync} from 'node:child_process';\nexecFileSync(process.execPath, ['a.mjs']);`}).plane).toBe('container-plane');
+            expect(planeOf({'/e.mjs': `import {fork} from 'node:child_process';\nfork('./worker.mjs');`}).plane).toBe('container-plane');
+            expect(planeOf({'/e.mjs': `import {execSync} from 'node:child_process';\nexecSync('ENV=1 /usr/bin/docker ps');`}).plane).toBe('host-edge');
+            expect(planeOf({'/e.mjs': `import {execSync} from 'node:child_process';\nconst cmd = getCmd();\nexecSync(\`\${cmd} log\`);`}).plane).toBe('host-edge');
+            expect(extractLeadingBinary(parseModule('const x = `/usr/bin/docker ${a}`;').body[0].declarations[0].init)).toBe('docker');
+            expect(extractLeadingBinary(parseModule('const x = `doc${a}`;').body[0].declarations[0].init)).toBeNull();
+        });
+
+        test('a host call stays host-edge behind a second command, a shell, or a binary nobody listed', () => {
+            for (const call of [
+                `execSync('cd /tmp && docker ps')`,
+                `execSync('git log | xargs docker inspect')`,
+                'execSync(`git log ${a}; docker ps`)',
+                `execFileSync('sh', ['-c', 'docker ps'])`,
+                `execSync('sudo docker ps')`,
+                `execFileSync('pbcopy')`
+            ]) {
+                expect(planeOf({'/e.mjs': `import {execFileSync, execSync} from 'node:child_process';\n${call};`}).plane, call).toBe('host-edge')
+            }
+        });
+
+        test('parameter-flow — TemporalSummaryAggregationService shape stays clean on git and convicts on host/dynamic/uncalled', () => {
+            const svc = `import {execSync} from 'node:child_process';
+export default class Svc {
+    execCommand(cmd) { return execSync(cmd) }
+    fetchAdrs(x)     { return this.execCommand(\`git log --since=\${x}\`) }
+    fetchCommits(x)  { return this.execCommand(\`git log --until=\${x}\`) }
+    fetchDocker(x)   { return this.execCommand(\`docker ps \${x}\`) }
+    fetchDynamic(x)  { return this.execCommand(x) }
+}`;
+            const clean = planeOf({'/e.mjs': `import Svc from './svc.mjs';\nSvc.fetchAdrs('t');\nSvc.fetchCommits('t');`, '/svc.mjs': svc}, 'container-plane');
+
+            expect(clean.findings).toHaveLength(0);
+
+            const withDocker = planeOf({'/e.mjs': `import Svc from './svc.mjs';\nSvc.fetchAdrs('t');\nSvc.fetchDocker('t');`, '/svc.mjs': svc}, 'container-plane');
+
+            expect(withDocker.findings.map(f => f.kind)).toContain(FINDING.authorityConflictInPlane);
+
+            const withDynamic = planeOf({'/e.mjs': `import Svc from './svc.mjs';\nSvc.fetchAdrs('t');\nSvc.fetchDynamic(getCmd());`, '/svc.mjs': svc}, 'container-plane');
+
+            expect(withDynamic.findings.map(f => f.kind)).toContain(FINDING.authorityConflictInPlane);
+
+            const uncalled = planeOf({'/e.mjs': `import {execSync} from 'node:child_process';\nexport function execCommand(cmd) { return execSync(cmd) }`});
+
+            expect(uncalled.plane).toBe('host-edge');
         });
     });
 });
@@ -932,8 +945,7 @@ test.describe('the unresolved ratchet holds IDENTITIES, not a count', () => {
         const result = runLint({
             entrypoints,
             authorityByScript: {},
-            ledger           : KNOWN_BACKUP_EDGES,
-            knownConflicts   : []
+            ledger           : KNOWN_BACKUP_EDGES
         });
 
         expect(result.exitCode).toBe(0);
@@ -948,8 +960,7 @@ test.describe('the unresolved ratchet holds IDENTITIES, not a count', () => {
               result      = runLint({
                   entrypoints,
                   authorityByScript: {},
-                  ledger           : substituted,
-                  knownConflicts   : []
+                  ledger           : substituted
               });
 
         expect(substituted, 'the same number of entries').toHaveLength(KNOWN_BACKUP_EDGES.length);
@@ -964,91 +975,47 @@ test.describe('the unresolved ratchet holds IDENTITIES, not a count', () => {
         const result = runLint({
             entrypoints,
             authorityByScript: {},
-            ledger           : [...KNOWN_BACKUP_EDGES, 'ai/gone/Module.mjs::unparseable'],
-            knownConflicts   : []
+            ledger           : [...KNOWN_BACKUP_EDGES, 'ai/gone/Module.mjs::unparseable']
         });
 
         expect(result.exitCode, 'stale authority must fail the same gate that found it').toBe(1);
         expect(result.resolved).toEqual(['ai/gone/Module.mjs::unparseable']);
     });
 
-    test('a known conflict that no longer reproduces fails with its exact identity', () => {
-        const rel      = 'ai/scripts/maintenance/backup.mjs',
-              taskName = 'retired-task',
-              identity = `${rel}::${taskName}::authority-conflict-in-plane`,
-              result   = runLint({
-                  entrypoints,
-                  authorityByScript: {
-                      [rel]: {taskName, authorityClass: 'container-plane'}
-                  },
-                  ledger        : KNOWN_BACKUP_EDGES,
-                  knownConflicts: [identity]
-              });
-
-        expect(result.exitCode, 'stale conflict authority must not survive on green').toBe(1);
-        expect(result.resolvedConflicts).toEqual([identity]);
-        expect(result.unobservableConflicts).toEqual([]);
-    });
-
-    test('a known conflict whose root left the census is unobservable, not stale-and-deletable', () => {
-        const identity = 'ai/gone/Module.mjs::retired-task::authority-conflict-in-plane',
-              result   = runLint({
-                  entrypoints,
-                  authorityByScript: {},
-                  ledger           : KNOWN_BACKUP_EDGES,
-                  knownConflicts   : [identity]
-              });
-
-        expect(result.exitCode, 'lost observation must remain red without claiming a repair').toBe(1);
-        expect(result.resolvedConflicts).toEqual([]);
-        expect(result.unobservableConflicts).toEqual([identity]);
-    });
-
-    test('a known conflict whose task declaration was withdrawn is unobservable, not resolved', () => {
-        const rel      = entrypoints[0].rel,
-              identity = `${rel}::retired-task::authority-conflict-in-plane`,
-              result   = runLint({
-                  entrypoints,
-                  authorityByScript: {},
-                  ledger           : KNOWN_BACKUP_EDGES,
-                  knownConflicts   : [identity]
-              });
-
-        expect(result.exitCode, 'withdrawn authority must not mint a delete-ledger instruction').toBe(1);
-        expect(result.resolvedConflicts).toEqual([]);
-        expect(result.unobservableConflicts).toEqual([identity]);
-    });
-
-    test('an unlisted authority conflict fails; a ticketed one is held and still printed', () => {
-        // A root that requires a shell, declared container-plane: the severe direction, the script
-        // breaking on the plane it is declared for. It is a fixture because whether a real script
-        // requires a shell is a fact about today's tree, not the property under test.
+    test('an authority conflict fails runLint loudly', () => {
         const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'plane-conflict-')),
               rel         = 'ai/scripts/maintenance/requiresShell.mjs',
               conflicting = {[rel]: {taskName: 'shellTask', authorityClass: 'container-plane'}},
-              identity    = `${rel}::shellTask::authority-conflict-in-plane`,
-              lint        = (authorityByScript, knownConflicts) => runLint({
-                  entrypoints: [{name: 'x', rel, via: 'npm'}], authorityByScript, ledger: [], knownConflicts, projectRoot
+              lint        = authorityByScript => runLint({
+                  entrypoints: [{name: 'x', rel, via: 'npm'}], authorityByScript, ledger: [], projectRoot
               });
 
         try {
             fs.mkdirSync(path.join(projectRoot, path.dirname(rel)), {recursive: true});
             fs.writeFileSync(path.join(projectRoot, rel),
-                `import {execFileSync} from 'node:child_process';\nexecFileSync('git', ['rev-parse', 'HEAD']);\n`);
+                `import {execFileSync} from 'node:child_process';\nexecFileSync('docker', ['ps']);\n`);
 
-            expect(lint({}, []).planes['host-edge'], 'control: the fixture root requires a shell').toBe(1);
+            expect(lint({}).planes['host-edge'], 'control: the fixture root requires host-shell').toBe(1);
 
-            const unlisted = lint(conflicting, []);
+            const failed = lint(conflicting);
 
-            expect(unlisted.exitCode).toBe(1);
-            expect(unlisted.conflicts).toHaveLength(1);
-
-            const held = lint(conflicting, [identity]);
-
-            expect(held.exitCode, 'a ticketed conflict is held').toBe(0);
-            expect(held.conflicts, 'and it is still surfaced, never hidden').toHaveLength(1);
+            expect(failed.exitCode).toBe(1);
+            expect(failed.conflicts).toHaveLength(1);
         } finally {
             fs.rmSync(projectRoot, {recursive: true, force: true});
         }
+    });
+
+    test('AC-2 — live temporal-summary resolves container-plane with zero authority conflicts', () => {
+        const rel    = 'ai/scripts/maintenance/aggregate-temporal-summary.mjs',
+              result = runLint({
+                  entrypoints      : [{name: 'temporal-summary', rel, via: 'task'}],
+                  authorityByScript: {[rel]: {taskName: 'temporal-summary', authorityClass: 'container-plane'}},
+                  ledger           : KNOWN_BACKUP_EDGES
+              });
+
+        expect(result.exitCode).toBe(0);
+        expect(result.conflicts).toEqual([]);
+        expect(result.planes['container-plane']).toBe(1);
     });
 });
