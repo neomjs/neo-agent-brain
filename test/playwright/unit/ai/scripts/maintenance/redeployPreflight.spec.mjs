@@ -279,6 +279,23 @@ test.describe('redeploy preflight — the truth table (#16055 AC2/AC3/AC4)', () 
             verdictCode             : 'BUNDLE_INCOMPLETE'
         }).decision);
 
+        decisions.add(evaluateRedeployPreconditions({
+            bindMountReport    : {
+                clean           : false,
+                missingHostPaths: [{
+                    container: 'neo-local-agent-os-ingress-1',
+                    service  : 'ingress',
+                    source   : '/repo/deploy/cloud/Caddyfile.local-agent-os',
+                    target   : '/etc/caddy/Caddyfile'
+                }],
+                mountDrift         : [],
+                remediationCommands: ['docker compose -p neo-local-agent-os up -d --no-deps --force-recreate ingress']
+            },
+            initializeRequested: false,
+            markerPresent      : true,
+            verdictCode        : 'RESTORABLE'
+        }).decision);
+
         // All decisions reachable — otherwise the table has dead rows and the coverage above is
         // measuring less than it appears to.
         expect(decisions.size).toBe(Object.keys(REDEPLOY_PREFLIGHT_DECISION).length);
@@ -543,5 +560,106 @@ test.describe('redeploy preflight — wiring and marker durability (#16055 AC2)'
         expect(source).toMatch(/NEO_DEPLOY_PROJECT_NAME must be explicitly declared/);
         // The contract permits metadata observation, but no container lifecycle mutation before the gate.
         expect(source).toMatch(/read-only Docker volume metadata query/);
+    });
+
+    test('refuses ordinary redeploy on missing bind-mount host path without writing marker or mutating Docker', async () => {
+        const backupRoot = path.join(workRoot, 'backups'),
+              calls      = [],
+              result     = await runRedeployPreflight({
+                  backupRoot,
+                  composeProject: 'neo-local-agent-os',
+                  dockerRunFn   : async (command, args) => {
+                      calls.push({args, command});
+
+                      if (args[0] === 'ps') {
+                          return {
+                              code  : 0,
+                              ok    : true,
+                              stderr: '',
+                              stdout: 'neo-local-agent-os-ingress-1\tingress\trunning'
+                          }
+                      }
+
+                      if (args[0] === 'inspect' && args.includes('{{json .Mounts}}')) {
+                          return {
+                              code  : 0,
+                              ok    : true,
+                              stderr: '',
+                              stdout: JSON.stringify([{
+                                  Destination: '/etc/caddy/Caddyfile',
+                                  Mode       : 'ro',
+                                  RW         : false,
+                                  Source     : '/repo/deploy/cloud/Caddyfile.local-agent-os',
+                                  Type       : 'bind'
+                              }])
+                          }
+                      }
+
+                      if (args[0] === 'inspect' && args.includes('{{json .Config}}')) {
+                          return {
+                              code  : 0,
+                              ok    : true,
+                              stderr: '',
+                              stdout: JSON.stringify({
+                                  Labels: {
+                                      'com.docker.compose.project'             : 'neo-local-agent-os',
+                                      'com.docker.compose.project.config_files': '/repo/deploy/cloud/docker-compose.yml,/repo/deploy/cloud/docker-compose.local-agent-os.yml',
+                                      'com.docker.compose.project.working_dir' : '/repo/deploy/cloud'
+                                  }
+                              })
+                          }
+                      }
+
+                      if (args[0] === 'compose' && args.includes('config')) {
+                          return {
+                              code  : 0,
+                              ok    : true,
+                              stderr: '',
+                              stdout: JSON.stringify({
+                                  services: {
+                                      ingress: {
+                                          profiles: ['ingress'],
+                                          volumes : [{
+                                              read_only: true,
+                                              source   : '/repo/deploy/cloud/ingress-local',
+                                              target   : '/etc/caddy',
+                                              type     : 'bind'
+                                          }]
+                                      }
+                                  }
+                              })
+                          }
+                      }
+
+                      throw new Error(`unexpected docker command: ${command} ${args.join(' ')}`)
+                  },
+                  existsSyncFn: targetPath => targetPath === '/repo/deploy/cloud/ingress-local',
+                  logger      : silent,
+                  probeFn     : async () => ({
+                      bundleRoot              : path.join(backupRoot, 'backup-valid'),
+                      code                    : 'RESTORABLE',
+                      emptySubsystems         : [],
+                      priorStateEvidence      : true,
+                      recoverySourceAuthorized: true,
+                      restorable              : true,
+                      rowTotal                : 100
+                  })
+              });
+
+        expect(result.proceed).toBe(false);
+        expect(result.decision).toBe(REDEPLOY_PREFLIGHT_DECISION.REFUSE_BIND_MOUNT_DRIFT);
+        expect(result.writeMarker).toBe(false);
+        expect(await readInitializationMarker({backupRoot})).toBe(false);
+        expect(result.reason).toContain('neo-local-agent-os-ingress-1');
+        expect(result.reason).toContain('/repo/deploy/cloud/Caddyfile.local-agent-os');
+        expect(result.reason).toContain('up -d --no-deps --force-recreate ingress');
+        expect(result.bindMountReport.missingHostPaths).toHaveLength(1);
+        expect(result.bindMountReport.mountDrift).toHaveLength(2);
+
+        const flatArgs = calls.flatMap(call => call.args);
+
+        for (const forbidden of ['up', 'down', 'rm', 'remove', 'restart', 'start', 'stop', 'exec', 'create']) {
+            expect(flatArgs).not.toContain(forbidden)
+        }
     })
 });

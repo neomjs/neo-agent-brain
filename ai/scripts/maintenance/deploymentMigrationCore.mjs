@@ -1,3 +1,5 @@
+import path from 'path';
+
 /**
  * @module ai/scripts/maintenance/deploymentMigrationCore
  * @summary Pure core for the migration bootstrap: derives a deployment's config-contract delta from
@@ -219,6 +221,582 @@ function normalizeFinding(finding) {
 }
 
 /**
+ * @summary Normalizes a POSIX container target path, stripping trailing slashes except root.
+ * @param {String} rawPath
+ * @returns {String}
+ */
+function normalizeContainerTarget(rawPath) {
+    if (typeof rawPath !== 'string') {
+        return ''
+    }
+
+    const trimmed = rawPath.trim().replace(/\\/g, '/');
+
+    if (!trimmed) {
+        return ''
+    }
+
+    const normalized = path.posix.normalize(trimmed);
+
+    return normalized.length > 1 && normalized.endsWith('/') ? normalized.slice(0, -1) : normalized
+}
+
+/**
+ * @summary Normalizes a host bind-mount source path with optional base-dir and symlink resolution.
+ * @param {String}        rawPath
+ * @param {Object}        [options]
+ * @param {String|null}   [options.baseDir=null]
+ * @param {Function|null} [options.realpathSync=null]
+ * @returns {String}
+ */
+function normalizeHostPath(rawPath, {baseDir = null, realpathSync = null} = {}) {
+    if (typeof rawPath !== 'string') {
+        return ''
+    }
+
+    const trimmed = rawPath.trim();
+
+    if (!trimmed) {
+        return ''
+    }
+
+    let resolved = baseDir && !path.isAbsolute(trimmed)
+        ? path.resolve(baseDir, trimmed)
+        : path.normalize(trimmed);
+
+    if (typeof realpathSync === 'function') {
+        try {
+            const real = realpathSync(resolved);
+
+            if (typeof real === 'string' && real.length > 0) {
+                resolved = path.normalize(real)
+            }
+        } catch {
+            // Keep the lexical path when the target does not exist on disk.
+        }
+    }
+
+    return resolved.length > 1 && (resolved.endsWith('/') || resolved.endsWith(path.sep))
+        ? resolved.slice(0, -1)
+        : resolved
+}
+
+/**
+ * @summary Parses a Compose short-form volume string when it denotes a host bind mount.
+ * @param {String} spec
+ * @returns {{source: String, target: String, readOnly: Boolean}|null}
+ */
+function parseShortFormBind(spec) {
+    if (typeof spec !== 'string') {
+        return null
+    }
+
+    const parts = spec.split(':');
+
+    if (parts.length < 2) {
+        return null
+    }
+
+    const source     = parts[0].trim(),
+          target     = parts[1].trim(),
+          mode       = parts[2]?.trim() || '',
+          isHostPath = source === '.' || source === '..' ||
+              source.startsWith('/') || source.startsWith('./') || source.startsWith('../') ||
+              source.startsWith('~/') || source.includes('/');
+
+    if (!isHostPath || !target) {
+        return null
+    }
+
+    return {
+        source,
+        target,
+        readOnly: mode.split(',').includes('ro')
+    }
+}
+
+/**
+ * @summary Quotes a command token for POSIX shells only when it contains non-safe characters.
+ * @param {String} token
+ * @returns {String}
+ */
+function shellArg(token) {
+    const value = String(token);
+
+    if (/^[A-Za-z0-9_./:=+-]+$/.test(value)) {
+        return value
+    }
+
+    return `'${value.replace(/'/g, "'\\''")}'`
+}
+
+/**
+ * @summary Extracts and normalizes bind mounts (`Type === 'bind'`) from a Docker `.Mounts` array.
+ * @param {Object[]}      mounts
+ * @param {Object}        [options]
+ * @param {String|null}   [options.baseDir=null]
+ * @param {Function|null} [options.realpathSync=null]
+ * @returns {Array<{source: String, normalizedSource: String, target: String, normalizedTarget: String, readOnly: Boolean}>}
+ */
+export function extractBindMounts(mounts, {baseDir = null, realpathSync = null} = {}) {
+    if (!Array.isArray(mounts)) {
+        return []
+    }
+
+    const result = [];
+
+    for (const entry of mounts) {
+        if (!entry || typeof entry !== 'object') {
+            continue
+        }
+
+        const type = String(entry.Type ?? entry.type ?? '').toLowerCase();
+
+        if (type !== 'bind') {
+            continue
+        }
+
+        const rawSource = typeof entry.Source === 'string'
+                  ? entry.Source
+                  : (typeof entry.source === 'string' ? entry.source : ''),
+              rawTarget = typeof entry.Destination === 'string'
+                  ? entry.Destination
+                  : (typeof entry.Target === 'string'
+                      ? entry.Target
+                      : (typeof entry.target === 'string' ? entry.target : ''));
+
+        if (!rawSource || !rawTarget) {
+            continue
+        }
+
+        result.push({
+            source          : rawSource,
+            normalizedSource: normalizeHostPath(rawSource, {baseDir, realpathSync}),
+            target          : rawTarget,
+            normalizedTarget: normalizeContainerTarget(rawTarget),
+            readOnly        : entry.RW === false || entry.read_only === true ||
+                String(entry.Mode || '').split(',').includes('ro')
+        })
+    }
+
+    return result
+}
+
+/**
+ * @summary Extracts expected bind mounts per service from a rendered Compose JSON document.
+ *
+ * Includes both explicit `volumes` bind entries (long-form objects or short-form host paths) and
+ * file-backed Compose `secrets` entries, which Docker materializes as bind mounts under `/run/secrets`.
+ * @param {Object|null}   renderedCompose Output of `docker compose config --format json`.
+ * @param {Object}        [options]
+ * @param {String|null}   [options.workingDir=null]
+ * @param {Function|null} [options.realpathSync=null]
+ * @returns {Object<String, Array<{source: String, normalizedSource: String, target: String, normalizedTarget: String, readOnly: Boolean}>>}
+ */
+export function extractRenderedComposeBindMounts(renderedCompose, {workingDir = null, realpathSync = null} = {}) {
+    const services      = renderedCompose?.services,
+          topSecrets    = renderedCompose?.secrets || {},
+          bindsByService = {};
+
+    if (!services || typeof services !== 'object') {
+        return bindsByService
+    }
+
+    for (const [service, serviceConfig] of Object.entries(services)) {
+        if (!serviceConfig || typeof serviceConfig !== 'object') {
+            continue
+        }
+
+        const byTarget = new Map();
+
+        for (const volume of Array.isArray(serviceConfig.volumes) ? serviceConfig.volumes : []) {
+            let rawSource = '',
+                rawTarget = '',
+                readOnly  = false;
+
+            if (typeof volume === 'string') {
+                const parsed = parseShortFormBind(volume);
+
+                if (!parsed) {
+                    continue
+                }
+
+                ({source: rawSource, target: rawTarget, readOnly} = parsed)
+            } else if (volume && typeof volume === 'object' && String(volume.type || '').toLowerCase() === 'bind') {
+                rawSource = typeof volume.source === 'string' ? volume.source : '';
+                rawTarget = typeof volume.target === 'string' ? volume.target : '';
+                readOnly  = volume.read_only === true
+            } else {
+                continue
+            }
+
+            if (!rawSource || !rawTarget) {
+                continue
+            }
+
+            const normalizedTarget = normalizeContainerTarget(rawTarget);
+
+            byTarget.set(normalizedTarget, {
+                source          : rawSource,
+                normalizedSource: normalizeHostPath(rawSource, {baseDir: workingDir, realpathSync}),
+                target          : rawTarget,
+                normalizedTarget,
+                readOnly
+            })
+        }
+
+        for (const secretEntry of Array.isArray(serviceConfig.secrets) ? serviceConfig.secrets : []) {
+            const secretName = typeof secretEntry === 'string'
+                ? secretEntry
+                : (typeof secretEntry?.source === 'string' ? secretEntry.source : '');
+
+            if (!secretName) {
+                continue
+            }
+
+            const secretFile = topSecrets?.[secretName]?.file;
+
+            if (typeof secretFile !== 'string' || !secretFile.trim()) {
+                continue
+            }
+
+            const rawSecretTarget  = typeof secretEntry === 'object' && typeof secretEntry?.target === 'string' && secretEntry.target.trim()
+                      ? (secretEntry.target.startsWith('/') ? secretEntry.target : `/run/secrets/${secretEntry.target}`)
+                      : `/run/secrets/${secretName}`,
+                  normalizedTarget = normalizeContainerTarget(rawSecretTarget);
+
+            byTarget.set(normalizedTarget, {
+                source          : secretFile,
+                normalizedSource: normalizeHostPath(secretFile, {baseDir: workingDir, realpathSync}),
+                target          : rawSecretTarget,
+                normalizedTarget,
+                readOnly        : true
+            })
+        }
+
+        bindsByService[service] = [...byTarget.values()]
+    }
+
+    return bindsByService
+}
+
+/**
+ * @summary Builds an exact single-service Compose recreate command naming project, files, profiles, and service.
+ * @param {Object}        options
+ * @param {Object|null}   [options.composeIdentity=null] `{project, configFiles}`
+ * @param {String}        options.service Target Compose service name.
+ * @param {String[]}      [options.profiles=[]] Profiles declared by the service in rendered Compose.
+ * @returns {String}
+ */
+export function buildRecreateServiceCommand({composeIdentity = null, service, profiles = []} = {}) {
+    const tokens = ['docker', 'compose'];
+
+    if (composeIdentity?.project) {
+        tokens.push('-p', shellArg(composeIdentity.project))
+    }
+
+    for (const configFile of Array.isArray(composeIdentity?.configFiles) ? composeIdentity.configFiles : []) {
+        if (typeof configFile === 'string' && configFile.trim()) {
+            tokens.push('-f', shellArg(configFile.trim()))
+        }
+    }
+
+    const activeProfile = Array.isArray(profiles)
+        ? profiles.find(profile => typeof profile === 'string' && profile.trim())
+        : null;
+
+    if (activeProfile) {
+        tokens.push('--profile', shellArg(activeProfile.trim()))
+    }
+
+    tokens.push('up', '-d', '--no-deps', '--force-recreate', shellArg(service));
+
+    return tokens.join(' ')
+}
+
+/**
+ * @summary Pure evaluator for missing bind-mount host paths and live-vs-Compose bind-mount drift.
+ *
+ * Inspects every supplied project container's bind mounts (`Type === 'bind'`). Host-path existence is
+ * checked for every container via the injected `existsSync` predicate so deleted-inode mounts are caught
+ * before a host reboot fails container startup. When `renderedCompose` is supplied, compares each
+ * non-recreated service's live bind mounts against the rendered Compose service mounts and emits exact
+ * drift findings plus a targeted `--force-recreate` command.
+ *
+ * @param {Object}               options
+ * @param {Object[]}             options.containers Observed project containers (`{name, service, mounts}`).
+ * @param {Function}             options.existsSync Injectable `(hostPath) => Boolean` existence check.
+ * @param {Object|null}          [options.renderedCompose=null] Output of `docker compose config --format json`.
+ * @param {Object|null}          [options.composeIdentity=null] `{project, configFiles, workingDir}`
+ * @param {String|null}          [options.workingDir=null] Project directory for relative source paths.
+ * @param {Function|null}        [options.realpathSync=null] Optional injectable symlink resolver.
+ * @param {String[]|Set<String>|null} [options.recreatedServices=null] Services recreated by the caller's own
+ *                               cohort; skipped for Compose-drift comparison while still checked for missing host paths.
+ * @returns {Object} `{clean, inspectedContainerCount, bindMountCount, composeDriftEvaluated, missingHostPaths, mountDrift, remediationCommands, unchecked}`
+ */
+export function evaluateBindMountDrift({
+    containers        = [],
+    existsSync,
+    renderedCompose   = null,
+    composeIdentity   = null,
+    workingDir        = null,
+    realpathSync      = null,
+    recreatedServices = null
+} = {}) {
+    if (typeof existsSync !== 'function') {
+        throw new TypeError('evaluateBindMountDrift requires an injectable existsSync function')
+    }
+
+    const effectiveWorkingDir   = workingDir || composeIdentity?.workingDir || null,
+          expectedByService     = renderedCompose
+              ? extractRenderedComposeBindMounts(renderedCompose, {workingDir: effectiveWorkingDir, realpathSync})
+              : null,
+          recreatedSet          = recreatedServices instanceof Set
+              ? recreatedServices
+              : (Array.isArray(recreatedServices) ? new Set(recreatedServices) : null),
+          missingHostPaths      = [],
+          mountDrift            = [],
+          unchecked             = [],
+          remediationSet        = new Set();
+
+    let bindMountCount = 0;
+
+    for (const container of Array.isArray(containers) ? containers : []) {
+        const name       = String(container?.name ?? container?.containerName ?? container?.container ?? '<unknown>'),
+              service    = String(container?.service ?? name),
+              liveBinds  = extractBindMounts(container?.mounts, {baseDir: effectiveWorkingDir, realpathSync}),
+              profiles   = renderedCompose?.services?.[service]?.profiles || [],
+              remediate  = buildRecreateServiceCommand({composeIdentity, service, profiles});
+
+        bindMountCount += liveBinds.length;
+
+        for (const bind of liveBinds) {
+            const exists = effectiveWorkingDir && !path.isAbsolute(bind.source)
+                ? Boolean(existsSync(bind.normalizedSource))
+                : Boolean(existsSync(bind.normalizedSource) || (bind.normalizedSource !== bind.source && existsSync(bind.source)));
+
+            if (!exists) {
+                remediationSet.add(remediate);
+                missingHostPaths.push({
+                    kind              : 'missing-bind-mount-source',
+                    container         : name,
+                    service,
+                    source            : bind.source,
+                    normalizedSource  : bind.normalizedSource,
+                    target            : bind.target,
+                    normalizedTarget  : bind.normalizedTarget,
+                    remediationCommand: remediate,
+                    reason            : `container '${name}' (service '${service}') bind-mounts missing host path ` +
+                                        `'${bind.source}' -> '${bind.target}' (deleted inode; will fail on restart/reboot)`
+                })
+            }
+        }
+
+        if (!expectedByService) {
+            continue
+        }
+
+        if (recreatedSet?.has(service)) {
+            continue
+        }
+
+        if (!Object.prototype.hasOwnProperty.call(expectedByService, service)) {
+            unchecked.push(`service '${service}' (container '${name}'): absent from rendered Compose config — bind-mount drift not evaluated`);
+            continue
+        }
+
+        const expectedBinds   = expectedByService[service],
+              matchedLive     = new Set(),
+              matchedExpected = new Set();
+
+        // 1. Exact matches (both normalized source and normalized target agree).
+        liveBinds.forEach((live, liveIdx) => {
+            const expIdx = expectedBinds.findIndex((exp, idx) =>
+                !matchedExpected.has(idx) &&
+                exp.normalizedTarget === live.normalizedTarget &&
+                exp.normalizedSource === live.normalizedSource
+            );
+
+            if (expIdx !== -1) {
+                matchedLive.add(liveIdx);
+                matchedExpected.add(expIdx)
+            }
+        });
+
+        // 2. Same container target, diverging host source.
+        liveBinds.forEach((live, liveIdx) => {
+            if (matchedLive.has(liveIdx)) {
+                return
+            }
+
+            const expIdx = expectedBinds.findIndex((exp, idx) =>
+                !matchedExpected.has(idx) && exp.normalizedTarget === live.normalizedTarget
+            );
+
+            if (expIdx !== -1) {
+                const expected = expectedBinds[expIdx];
+
+                matchedLive.add(liveIdx);
+                matchedExpected.add(expIdx);
+                remediationSet.add(remediate);
+                mountDrift.push({
+                    kind              : 'bind-mount-compose-drift',
+                    driftKind         : 'source-mismatch',
+                    container         : name,
+                    service,
+                    liveSource        : live.source,
+                    liveTarget        : live.target,
+                    expectedSource    : expected.source,
+                    expectedTarget    : expected.target,
+                    remediationCommand: remediate,
+                    reason            : `service '${service}' (container '${name}') target '${live.target}' binds ` +
+                                        `'${live.source}' instead of rendered Compose source '${expected.source}'`
+                })
+            }
+        });
+
+        // 3. Same host source, diverging container target.
+        liveBinds.forEach((live, liveIdx) => {
+            if (matchedLive.has(liveIdx)) {
+                return
+            }
+
+            const expIdx = expectedBinds.findIndex((exp, idx) =>
+                !matchedExpected.has(idx) && exp.normalizedSource === live.normalizedSource
+            );
+
+            if (expIdx !== -1) {
+                const expected = expectedBinds[expIdx];
+
+                matchedLive.add(liveIdx);
+                matchedExpected.add(expIdx);
+                remediationSet.add(remediate);
+                mountDrift.push({
+                    kind              : 'bind-mount-compose-drift',
+                    driftKind         : 'target-mismatch',
+                    container         : name,
+                    service,
+                    liveSource        : live.source,
+                    liveTarget        : live.target,
+                    expectedSource    : expected.source,
+                    expectedTarget    : expected.target,
+                    remediationCommand: remediate,
+                    reason            : `service '${service}' (container '${name}') source '${live.source}' mounts at ` +
+                                        `'${live.target}' instead of rendered Compose target '${expected.target}'`
+                })
+            }
+        });
+
+        // 4. Rendered Compose bind mounts absent from the live container.
+        expectedBinds.forEach((expected, expIdx) => {
+            if (matchedExpected.has(expIdx)) {
+                return
+            }
+
+            remediationSet.add(remediate);
+            mountDrift.push({
+                kind              : 'bind-mount-compose-drift',
+                driftKind         : 'missing-bind',
+                container         : name,
+                service,
+                liveSource        : null,
+                liveTarget        : null,
+                expectedSource    : expected.source,
+                expectedTarget    : expected.target,
+                remediationCommand: remediate,
+                reason            : `service '${service}' (container '${name}') is missing rendered Compose bind mount ` +
+                                    `'${expected.source}' -> '${expected.target}'`
+            })
+        });
+
+        // 5. Live bind mounts absent from rendered Compose.
+        liveBinds.forEach((live, liveIdx) => {
+            if (matchedLive.has(liveIdx)) {
+                return
+            }
+
+            remediationSet.add(remediate);
+            mountDrift.push({
+                kind              : 'bind-mount-compose-drift',
+                driftKind         : 'unexpected-live-bind',
+                container         : name,
+                service,
+                liveSource        : live.source,
+                liveTarget        : live.target,
+                expectedSource    : null,
+                expectedTarget    : null,
+                remediationCommand: remediate,
+                reason            : `service '${service}' (container '${name}') carries live bind mount ` +
+                                    `'${live.source}' -> '${live.target}' absent from rendered Compose`
+            })
+        })
+    }
+
+    return {
+        clean                  : missingHostPaths.length === 0 && mountDrift.length === 0,
+        inspectedContainerCount: Array.isArray(containers) ? containers.length : 0,
+        bindMountCount,
+        composeDriftEvaluated  : Boolean(expectedByService),
+        missingHostPaths,
+        mountDrift,
+        remediationCommands    : [...remediationSet],
+        unchecked
+    }
+}
+
+/**
+ * @summary Formats a bind-mount evaluation report into operator-readable log lines.
+ * @param {Object|null} report Output of {@link evaluateBindMountDrift}.
+ * @param {String}      [prefix='[preflight]'] Line prefix.
+ * @returns {String[]}
+ */
+export function formatBindMountFindings(report, prefix = '[preflight]') {
+    if (!report) {
+        return []
+    }
+
+    const lines = [];
+
+    if (report.state === 'unavailable' || report.state === 'skipped') {
+        lines.push(`${prefix} bind mounts: ${report.state}`);
+        (report.unchecked || []).forEach(note => lines.push(`${prefix}   ? ${note}`));
+        return lines
+    }
+
+    if (report.clean) {
+        lines.push(
+            `${prefix} bind mounts: CLEAN (${report.inspectedContainerCount} container(s), ` +
+            `${report.bindMountCount} bind mount(s)` +
+            `${report.composeDriftEvaluated ? ', Compose spec verified' : ''})`
+        );
+        (report.unchecked || []).forEach(note => lines.push(`${prefix}   ? ${note}`));
+        return lines
+    }
+
+    lines.push(
+        `${prefix} bind mounts: DRIFT DETECTED (${report.missingHostPaths.length} missing host path(s), ` +
+        `${report.mountDrift.length} Compose drift item(s)):`
+    );
+
+    report.missingHostPaths.forEach(finding => lines.push(
+        `${prefix}   ✖ missing-bind-mount-source: ${finding.service} (${finding.container}) ${finding.source} -> ${finding.target}`
+    ));
+
+    report.mountDrift.forEach(finding => lines.push(
+        `${prefix}   ✖ bind-mount-compose-drift (${finding.driftKind}): ${finding.reason}`
+    ));
+
+    if (report.remediationCommands.length > 0) {
+        lines.push(`${prefix} remediation:`);
+        report.remediationCommands.forEach(command => lines.push(`${prefix}   $ ${command}`))
+    }
+
+    (report.unchecked || []).forEach(note => lines.push(`${prefix}   ? ${note}`));
+
+    return lines
+}
+
+/**
  * @summary Builds the apply gate: blockers that refuse, unchecked items that must be reported rather
  * than passed over, and informational notes.
  *
@@ -249,11 +827,13 @@ function normalizeFinding(finding) {
  * @param {Object}   config.deployedRevisions    Service name → revision string, or `null` for unreadable.
  * @param {String|null} config.targetRevision    The resolved 40-hex target, or `null` when resolution failed.
  * @param {String[]} [config.uncheckedNotes]     Entrypoint-supplied items it could not evaluate.
- * @returns {Object} `{clean, blockers, unchecked, notes, revisionDelta, contractDelta, configTransition}`
+ * @param {Object|null} [config.bindMountReport] Output of {@link evaluateBindMountDrift}; missing host
+ *                                              bind paths and non-recreated Compose mount drift block apply.
+ * @returns {Object} `{clean, blockers, unchecked, notes, revisionDelta, contractDelta, configTransition, bindMountReport}`
  */
 export function buildMigrationPlan({
     observedEnvByService, serviceScopes, census, desiredEnv = {}, composeIdentity, deployedRevisions,
-    targetRevision, uncheckedNotes = [], observationByService = null
+    targetRevision, uncheckedNotes = [], observationByService = null, bindMountReport = null
 }) {
     const blockers         = [],
           unchecked        = [...uncheckedNotes],
@@ -502,14 +1082,53 @@ export function buildMigrationPlan({
         `declared config transition on '${service}': ${entries.map(({key, from}) => `${key} (${from} -> declared)`).join(', ')}`
     ));
 
+    // 6. Bind-mount integrity & Compose drift across every container in the project.
+    if (bindMountReport) {
+        (bindMountReport.unchecked || []).forEach(note => unchecked.push(note));
+
+        (bindMountReport.missingHostPaths || []).forEach(finding => blockers.push({
+            kind              : 'missing-bind-mount-source',
+            key               : `${finding.service}:${finding.target}`,
+            container         : finding.container,
+            service           : finding.service,
+            source            : finding.source,
+            target            : finding.target,
+            remediationCommand: finding.remediationCommand,
+            reason            : `${finding.reason}; remediate with: ${finding.remediationCommand}`
+        }));
+
+        (bindMountReport.mountDrift || []).forEach(finding => blockers.push({
+            kind              : 'bind-mount-compose-drift',
+            driftKind         : finding.driftKind,
+            key               : `${finding.service}:${finding.expectedTarget || finding.liveTarget}`,
+            container         : finding.container,
+            service           : finding.service,
+            liveSource        : finding.liveSource,
+            liveTarget        : finding.liveTarget,
+            expectedSource    : finding.expectedSource,
+            expectedTarget    : finding.expectedTarget,
+            remediationCommand: finding.remediationCommand,
+            reason            : `${finding.reason}; remediate with: ${finding.remediationCommand}`
+        }));
+
+        if (bindMountReport.clean && bindMountReport.state !== 'unavailable' && bindMountReport.state !== 'skipped') {
+            notes.push(
+                `bind mounts: ${bindMountReport.inspectedContainerCount} container(s), ` +
+                `${bindMountReport.bindMountCount} bind mount(s) verified clean` +
+                `${bindMountReport.composeDriftEvaluated ? ' (Compose spec matched)' : ''}`
+            )
+        }
+    }
+
     return {
-        clean        : blockers.length === 0,
+        clean          : blockers.length === 0,
         blockers,
         unchecked,
         notes,
-        revisionDelta: {from: singleRunning, to: targetRevision, alreadyTarget},
+        bindMountReport: bindMountReport ?? null,
+        revisionDelta  : {from: singleRunning, to: targetRevision, alreadyTarget},
         configTransition,
-        contractDelta: {
+        contractDelta  : {
             profile          : census.profile,
             services,
             missingRequired  : aggregate.missingRequired,

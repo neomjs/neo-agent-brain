@@ -9,6 +9,8 @@ import * as core       from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
 import AiConfig        from '../../config.mjs';
 
+import {formatBindMountFindings}      from './deploymentMigrationCore.mjs';
+import {observeProjectBindMounts}     from './migrateDeployment.mjs';
 import {verifyLatestBackupRestorable} from './restore.mjs';
 import {isEntryModule}                from '../../services/shared/isEntryModule.mjs';
 import {
@@ -56,7 +58,7 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 
-export {observePrimaryStoreVolume, PRIMARY_STORE_VOLUME_NAME, PRIMARY_VOLUME_STATE};
+export {observePrimaryStoreVolume, observeProjectBindMounts, PRIMARY_STORE_VOLUME_NAME, PRIMARY_VOLUME_STATE};
 
 /**
  * Marker filename. A dotfile beside the bundles: same surviving mount, invisible to bundle
@@ -77,10 +79,42 @@ export const REDEPLOY_PREFLIGHT_DECISION = Object.freeze({
     PROCEED_MARKER_RECOVERED         : 'PROCEED_MARKER_RECOVERED',
     PROCEED_VERIFIED                 : 'PROCEED_VERIFIED',
     REFUSE_ALREADY_INITIALIZED       : 'REFUSE_ALREADY_INITIALIZED',
+    REFUSE_BIND_MOUNT_DRIFT          : 'REFUSE_BIND_MOUNT_DRIFT',
     REFUSE_INCOMPLETE_RECOVERY_SOURCE: 'REFUSE_INCOMPLETE_RECOVERY_SOURCE',
     REFUSE_NO_VERIFIED_BUNDLE        : 'REFUSE_NO_VERIFIED_BUNDLE',
     REFUSE_PLANE_STATE_UNKNOWN       : 'REFUSE_PLANE_STATE_UNKNOWN'
 });
+
+/**
+ * @summary Builds a single-line operator refusal reason from a failing bind-mount report.
+ * @param {Object} bindMountReport Output of `evaluateBindMountDrift` / `observeProjectBindMounts`.
+ * @returns {String}
+ */
+function formatBindMountRefusalReason(bindMountReport) {
+    const missing = Array.isArray(bindMountReport?.missingHostPaths) ? bindMountReport.missingHostPaths : [],
+          drift   = Array.isArray(bindMountReport?.mountDrift) ? bindMountReport.mountDrift : [],
+          parts   = [];
+
+    if (missing.length > 0) {
+        parts.push(
+            `${missing.length} missing host bind-mount path(s): ` +
+            missing.map(item => `${item.service} (${item.container}) ${item.source} -> ${item.target}`).join('; ')
+        )
+    }
+
+    if (drift.length > 0) {
+        parts.push(
+            `${drift.length} Compose bind-mount drift item(s): ` +
+            drift.map(item => `${item.service} (${item.driftKind})`).join('; ')
+        )
+    }
+
+    const remediation = Array.isArray(bindMountReport?.remediationCommands) && bindMountReport.remediationCommands.length > 0
+        ? ` Remediate with: ${bindMountReport.remediationCommands.join(' && ')}`
+        : '';
+
+    return `Container bind-mount health check failed (${parts.join(' | ') || 'drift detected'}).${remediation}`
+}
 
 /**
  * @summary The truth table. PURE — no filesystem, no config, no probe.
@@ -97,9 +131,11 @@ export const REDEPLOY_PREFLIGHT_DECISION = Object.freeze({
  * @param {Boolean} options.recoverySourceAuthorized Whether the bundle is complete enough to restore.
  * @param {String[]|null} [options.emptySubsystems=null] Named empty recovery substrates, when measured.
  * @param {String} options.verdictCode A `verifyLatestBackupRestorable` code.
+ * @param {Object|null} [options.bindMountReport=null] Optional project bind-mount evaluation report.
  * @returns {{decision: String, proceed: Boolean, writeMarker: Boolean, reason: String}}
  */
 export function evaluateRedeployPreconditions({
+    bindMountReport = null,
     markerPresent,
     initializeRequested,
     primaryVolumeState = null,
@@ -162,6 +198,15 @@ export function evaluateRedeployPreconditions({
 
     // Row 4 — the ordinary verified redeploy.
     if (markerPresent && bundleAuthorizesRecovery) {
+        if (bindMountReport && bindMountReport.clean === false) {
+            return {
+                decision   : REDEPLOY_PREFLIGHT_DECISION.REFUSE_BIND_MOUNT_DRIFT,
+                proceed    : false,
+                writeMarker: false,
+                reason     : formatBindMountRefusalReason(bindMountReport)
+            }
+        }
+
         return {
             decision   : REDEPLOY_PREFLIGHT_DECISION.PROCEED_VERIFIED,
             proceed    : true,
@@ -174,6 +219,15 @@ export function evaluateRedeployPreconditions({
     // is the anomaly rather than the deployment. Recorded rather than refused, otherwise a host that
     // lost its marker independently of its bundles could never deploy again.
     if (bundleAuthorizesRecovery) {
+        if (bindMountReport && bindMountReport.clean === false) {
+            return {
+                decision   : REDEPLOY_PREFLIGHT_DECISION.REFUSE_BIND_MOUNT_DRIFT,
+                proceed    : false,
+                writeMarker: false,
+                reason     : formatBindMountRefusalReason(bindMountReport)
+            }
+        }
+
         return {
             decision   : REDEPLOY_PREFLIGHT_DECISION.PROCEED_MARKER_RECOVERED,
             proceed    : true,
@@ -248,21 +302,33 @@ export async function writeInitializationMarker({backupRoot, decision, fsModule 
  *
  * @param {Object} [options]
  * @param {String} [options.backupRoot] Bundle root. Defaults to the resolved leaf.
- * @param {String} [options.composeProject] Compose project used for the exact volume-label lookup.
+ * @param {Function|null} [options.bindMountProbeFn=null] Optional read-only bind-mount observer seam.
+ * @param {String[]|null} [options.composeFiles=null] Explicit ordered Compose files for mount drift comparison.
+ * @param {String} [options.composeProject] Compose project used for the exact volume-label and container lookup.
+ * @param {Function|null} [options.dockerRunFn=null] Optional command runner seam for default bind-mount observation.
+ * @param {Function} [options.existsSyncFn=fs.existsSync] Host-path existence seam for bind-mount checks.
  * @param {Boolean} [options.initializeRequested=false] Explicit initialization declaration.
  * @param {Object} [options.logger=console] Log sink.
  * @param {Function} [options.probeFn=verifyLatestBackupRestorable] Probe seam.
  * @param {Function} [options.primaryVolumeProbeFn=observePrimaryStoreVolume] Docker observer seam.
+ * @param {Object|null} [options.renderedCompose=null] Optional pre-rendered Compose JSON for mount drift checks.
+ * @param {String|null} [options.workingDir=null] Optional Compose working directory for path normalization.
  * @param {Object} [options.fsModule=fs] Filesystem seam.
  * @returns {Promise<Object>}
  */
 export async function runRedeployPreflight({
     backupRoot,
+    bindMountProbeFn     = null,
+    composeFiles         = null,
     composeProject,
+    dockerRunFn          = null,
+    existsSyncFn         = fs.existsSync,
     initializeRequested  = false,
     logger               = console,
     probeFn              = verifyLatestBackupRestorable,
     primaryVolumeProbeFn = observePrimaryStoreVolume,
+    renderedCompose      = null,
+    workingDir           = null,
     fsModule             = fs
 } = {}) {
     const resolvedRoot  = backupRoot ?? AiConfig.backupPath,
@@ -271,7 +337,7 @@ export async function runRedeployPreflight({
           primaryVolume = initializeRequested
               ? await primaryVolumeProbeFn({composeProject})
               : {reason: 'not-required-for-ordinary-redeploy', state: null},
-          outcome       = evaluateRedeployPreconditions({
+          preliminary   = evaluateRedeployPreconditions({
               emptySubsystems         : verdict.emptySubsystems ?? null,
               initializeRequested,
               markerPresent,
@@ -281,6 +347,34 @@ export async function runRedeployPreflight({
               verdictCode             : verdict.code
           });
 
+    // Only inspect live container bind mounts on an ordinary redeploy whose survivability gate
+    // passed so a refused bundle gate never invokes Docker at all.
+    const shouldProbeBindMounts = preliminary.proceed && !initializeRequested && (
+              Boolean(composeProject) || Boolean(bindMountProbeFn)
+          ),
+          bindMountReport       = shouldProbeBindMounts
+              ? await (bindMountProbeFn ?? observeProjectBindMounts)({
+                  composeFiles,
+                  composeProject,
+                  existsSync: existsSyncFn,
+                  renderedCompose,
+                  workingDir,
+                  ...(dockerRunFn ? {runFn: dockerRunFn} : {})
+              })
+              : null,
+          outcome               = bindMountReport
+              ? evaluateRedeployPreconditions({
+                  bindMountReport,
+                  emptySubsystems         : verdict.emptySubsystems ?? null,
+                  initializeRequested,
+                  markerPresent,
+                  primaryVolumeState      : primaryVolume.state,
+                  priorStateEvidence      : verdict.priorStateEvidence === true,
+                  recoverySourceAuthorized: verdict.recoverySourceAuthorized === true,
+                  verdictCode             : verdict.code
+              })
+              : preliminary;
+
     if (outcome.proceed && outcome.writeMarker) {
         await writeInitializationMarker({backupRoot: resolvedRoot, decision: outcome.decision, fsModule});
     }
@@ -288,6 +382,7 @@ export async function runRedeployPreflight({
     return {
         ...outcome,
         backupRoot             : resolvedRoot,
+        bindMountReport,
         bundleRoot             : verdict.bundleRoot ?? null,
         composeProject         : composeProject ?? null,
         markerPresent,
@@ -322,6 +417,30 @@ function readCliOption(argv, option) {
 }
 
 /**
+ * @summary Reads repeatable or delimiter-separated values for a two-token CLI option.
+ * @param {String[]} argv CLI argument vector without the executable and script path.
+ * @param {String} option Option name, including its leading dashes.
+ * @returns {String[]|null}
+ */
+function readCliOptionList(argv, option) {
+    const values = [];
+
+    for (let i = 0; i < argv.length; i++) {
+        if (argv[i] !== option) {
+            continue
+        }
+
+        const raw = argv[i + 1];
+
+        if (typeof raw === 'string' && raw.length > 0 && !raw.startsWith('--')) {
+            raw.split(path.delimiter).map(item => item.trim()).filter(Boolean).forEach(item => values.push(item))
+        }
+    }
+
+    return values.length > 0 ? values : null
+}
+
+/**
  * @summary CLI entrypoint. Exit 0 proceeds; exit 1 refuses.
  * @returns {Promise<void>}
  */
@@ -330,7 +449,8 @@ async function main() {
           initializeRequested = args.includes('--initialize'),
           asJson              = args.includes('--json'),
           composeProject      = readCliOption(args, '--compose-project'),
-          result              = await runRedeployPreflight({composeProject, initializeRequested});
+          composeFiles        = readCliOptionList(args, '--compose-file'),
+          result              = await runRedeployPreflight({composeFiles, composeProject, initializeRequested});
 
     if (asJson) {
         console.log(JSON.stringify(result, null, 2));
@@ -340,6 +460,11 @@ async function main() {
         console.log(`[preflight] bundle root: ${result.backupRoot} (marker ${result.markerPresent ? 'present' : 'absent'}, probe ${result.verdictCode}${result.rowTotal === null ? '' : `, ${result.rowTotal} rows`})`);
         if (result.primaryVolumeState !== null) {
             console.log(`[preflight] primary volume: ${result.primaryVolumeState} (${result.primaryVolumeReason}${result.primaryVolumeName === null ? '' : `, ${result.primaryVolumeName}`})`);
+        }
+        if (result.bindMountReport !== null) {
+            for (const line of formatBindMountFindings(result.bindMountReport, '[preflight]')) {
+                console.log(line)
+            }
         }
     }
 

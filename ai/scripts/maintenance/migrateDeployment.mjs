@@ -7,7 +7,13 @@ import {promisify}        from 'node:util';
 import {fileURLToPath}    from 'url';
 import {load as loadYaml} from 'js-yaml';
 
-import {buildMigrationPlan, formatPlan, parseObservedEnv, resolveCensus} from './deploymentMigrationCore.mjs';
+import {
+    buildMigrationPlan,
+    evaluateBindMountDrift,
+    formatPlan,
+    parseObservedEnv,
+    resolveCensus
+} from './deploymentMigrationCore.mjs';
 import {isEntryModule}                                                   from '../../services/shared/isEntryModule.mjs';
 
 /**
@@ -438,6 +444,253 @@ async function discoverConfigCohort(project) {
     }
 
     return {services, error: null}
+}
+
+/**
+ * @summary Renders a Compose project's merged configuration as JSON via read-only `docker compose config`.
+ * @param {Object}        [options]
+ * @param {Object|null}   [options.composeIdentity=null] Discovered `{project, configFiles, workingDir}`.
+ * @param {String[]|null} [options.composeFiles=null] Explicit ordered Compose files overriding identity files.
+ * @param {String|null}   [options.workingDir=null] Project directory for relative path and `.env` resolution.
+ * @param {Function}      [options.runFn=run] Injectable command runner returning `{ok, stdout, stderr, code}`.
+ * @returns {Promise<{renderedCompose: Object|null, error: String|null}>}
+ */
+export async function renderComposeConfig({
+    composeIdentity = null,
+    composeFiles    = null,
+    workingDir      = null,
+    runFn           = run
+} = {}) {
+    const files = Array.isArray(composeFiles) && composeFiles.length > 0
+        ? composeFiles.filter(file => typeof file === 'string' && file.trim())
+        : (Array.isArray(composeIdentity?.configFiles)
+            ? composeIdentity.configFiles.filter(file => typeof file === 'string' && file.trim())
+            : []);
+
+    if (files.length === 0) {
+        return {renderedCompose: null, error: 'no Compose files available to render'}
+    }
+
+    const args       = ['compose'],
+          projectDir = workingDir || composeIdentity?.workingDir || null;
+
+    if (composeIdentity?.project) {
+        args.push('-p', composeIdentity.project)
+    }
+
+    if (projectDir) {
+        args.push('--project-directory', projectDir)
+    }
+
+    files.forEach(file => args.push('-f', file));
+    args.push('--profile', '*', 'config', '--format', 'json');
+
+    const result = await runFn('docker', args);
+
+    if (!result.ok) {
+        return {
+            renderedCompose: null,
+            error          : `docker compose config failed: ${result.stderr || `exit ${result.code}`}`
+        }
+    }
+
+    if (!result.stdout) {
+        return {renderedCompose: null, error: 'docker compose config produced empty output'}
+    }
+
+    try {
+        const parsed = JSON.parse(result.stdout);
+
+        if (!parsed || typeof parsed !== 'object' || !parsed.services || typeof parsed.services !== 'object') {
+            return {renderedCompose: null, error: 'docker compose config output carried no services map'}
+        }
+
+        return {renderedCompose: parsed, error: null}
+    } catch (error) {
+        return {renderedCompose: null, error: `docker compose config output was not valid JSON: ${error.message}`}
+    }
+}
+
+/**
+ * @summary Observes bind mounts across every container in a Compose project using read-only Docker
+ * commands (`ps`, `inspect`, and optional `compose config`), then evaluates missing host paths and
+ * rendered Compose mount drift.
+ * @param {Object}                     [options]
+ * @param {String}                     [options.composeProject] Target Compose project label.
+ * @param {Object|null}                [options.composeIdentity=null] Pre-discovered `{project, configFiles, workingDir}`.
+ * @param {String[]|null}              [options.composeFiles=null] Explicit ordered Compose files for config rendering.
+ * @param {String|null}                [options.workingDir=null] Project directory for path normalization.
+ * @param {Object|null}                [options.renderedCompose=null] Pre-rendered Compose JSON; skips CLI render when set.
+ * @param {String[]|Set<String>|null}  [options.recreatedServices=null] Services recreated by the caller's cohort.
+ * @param {Function}                   [options.runFn=run] Injectable command runner returning `{ok, stdout, stderr, code}`.
+ * @param {Function}                   [options.existsSync=fs.existsSync] Injectable host-path existence predicate.
+ * @param {Function|null}              [options.realpathSync] Optional injectable symlink resolver.
+ * @returns {Promise<Object>} Evaluation report plus `{composeIdentity, state}`.
+ */
+export async function observeProjectBindMounts({
+    composeProject,
+    composeIdentity   = null,
+    composeFiles      = null,
+    workingDir        = null,
+    renderedCompose   = null,
+    recreatedServices = null,
+    runFn             = run,
+    existsSync        = fs.existsSync,
+    realpathSync
+} = {}) {
+    const project           = typeof composeProject === 'string' ? composeProject.trim() : '',
+          effectiveRealpath = realpathSync !== undefined
+              ? realpathSync
+              : (existsSync === fs.existsSync ? fs.realpathSync : null);
+
+    if (!project) {
+        return {
+            ...evaluateBindMountDrift({containers: [], existsSync}),
+            composeIdentity: null,
+            state          : 'skipped',
+            unchecked      : ['bind-mount check skipped: compose project unavailable']
+        }
+    }
+
+    const listed = await runFn('docker', [
+        'ps', '-a',
+        '--filter', `label=com.docker.compose.project=${project}`,
+        '--format', '{{.Names}}\t{{.Label "com.docker.compose.service"}}\t{{.State}}'
+    ]);
+
+    if (!listed.ok) {
+        return {
+            ...evaluateBindMountDrift({containers: [], existsSync}),
+            composeIdentity,
+            state    : 'unavailable',
+            unchecked: [`bind-mount check unavailable: could not list containers for project '${project}' — ${listed.stderr || `exit ${listed.code}`}`]
+        }
+    }
+
+    const entries = listed.stdout
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean)
+        .map(line => {
+            const [name = '', service = '', state = ''] = line.split('\t');
+
+            return {name: name.trim(), service: service.trim(), state: state.trim()}
+        })
+        .filter(entry => entry.name.length > 0);
+
+    const containers       = [],
+          unchecked        = [],
+          hasExplicitFiles = Array.isArray(composeFiles) && composeFiles.length > 0;
+
+    let resolvedIdentity = composeIdentity;
+
+    for (const entry of entries) {
+        const mountsResult = await runFn('docker', ['inspect', entry.name, '--format', '{{json .Mounts}}']);
+
+        if (!mountsResult.ok) {
+            unchecked.push(
+                `container '${entry.name}'${entry.service ? ` (service '${entry.service}')` : ''}: ` +
+                `could not inspect mounts — ${mountsResult.stderr || `exit ${mountsResult.code}`}`
+            );
+            continue
+        }
+
+        let parsedMounts = null;
+
+        try {
+            parsedMounts = JSON.parse(mountsResult.stdout || '[]')
+        } catch (error) {
+            unchecked.push(`container '${entry.name}': mounts payload was not valid JSON — ${error.message}`);
+            continue
+        }
+
+        if (parsedMounts === null) {
+            parsedMounts = []
+        } else if (!Array.isArray(parsedMounts)) {
+            if (Array.isArray(parsedMounts?.Mounts)) {
+                parsedMounts = parsedMounts.Mounts
+            } else {
+                unchecked.push(`container '${entry.name}': mounts payload was not an array — bind-mount inspection skipped`);
+                continue
+            }
+        }
+
+        let serviceName = entry.service;
+
+        if (!resolvedIdentity && !hasExplicitFiles) {
+            const cfgResult = await runFn('docker', ['inspect', entry.name, '--format', '{{json .Config}}']);
+
+            if (cfgResult.ok && cfgResult.stdout) {
+                try {
+                    const parsedCfg = JSON.parse(cfgResult.stdout),
+                          labels    = parsedCfg?.Labels || {},
+                          cfgFiles  = (labels['com.docker.compose.project.config_files'] || '')
+                              .split(',').map(item => item.trim()).filter(Boolean);
+
+                    if (!serviceName && labels['com.docker.compose.service']) {
+                        serviceName = labels['com.docker.compose.service']
+                    }
+
+                    if (cfgFiles.length > 0) {
+                        resolvedIdentity = {
+                            project    : labels['com.docker.compose.project'] || project,
+                            configFiles: cfgFiles,
+                            workingDir : labels['com.docker.compose.project.working_dir'] || null
+                        }
+                    }
+                } catch {
+                    // Leave identity unresolved; host-path checks still run on live mounts.
+                }
+            }
+        }
+
+        containers.push({
+            name   : entry.name,
+            service: serviceName || entry.name,
+            state  : entry.state || null,
+            mounts : parsedMounts
+        })
+    }
+
+    const effectiveIdentity = resolvedIdentity || {
+        project,
+        configFiles: hasExplicitFiles ? composeFiles.filter(Boolean) : [],
+        workingDir : workingDir || null
+    };
+
+    let effectiveRendered = renderedCompose;
+
+    if (!effectiveRendered && containers.length > 0 && (hasExplicitFiles || effectiveIdentity.configFiles.length > 0)) {
+        const rendered = await renderComposeConfig({
+            composeIdentity: effectiveIdentity,
+            composeFiles,
+            workingDir     : workingDir || effectiveIdentity.workingDir,
+            runFn
+        });
+
+        effectiveRendered = rendered.renderedCompose;
+
+        if (rendered.error) {
+            unchecked.push(`rendered Compose bind-mount comparison skipped: ${rendered.error}`)
+        }
+    }
+
+    const report = evaluateBindMountDrift({
+        composeIdentity: effectiveIdentity,
+        containers,
+        existsSync,
+        realpathSync   : effectiveRealpath,
+        recreatedServices,
+        renderedCompose: effectiveRendered,
+        workingDir     : workingDir || effectiveIdentity.workingDir
+    });
+
+    return {
+        ...report,
+        composeIdentity: effectiveIdentity,
+        state          : 'observed',
+        unchecked      : [...unchecked, ...report.unchecked]
+    }
 }
 
 /**
@@ -944,7 +1197,14 @@ async function main() {
     // scope itself, so this only needs to carry the reason an operator would otherwise have to guess at.
     scopeErrors.forEach(message => unchecked.push(`declared-scope resolution: ${message}`));
 
+    const bindMountReport = await observeProjectBindMounts({
+        composeProject   : project,
+        composeIdentity,
+        recreatedServices: options.services
+    });
+
     const plan = buildMigrationPlan({
+        bindMountReport,
         observedEnvByService,
         observationByService,
         serviceScopes,
