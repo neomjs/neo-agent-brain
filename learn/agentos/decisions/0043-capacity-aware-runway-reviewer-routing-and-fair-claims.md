@@ -1,0 +1,513 @@
+# ADR 0043: Capacity-Aware Contributor Runway, Reviewer Routing, and Fair 24-Hour Claims
+
+> Cross-substrate authority governing the coupled capacity loop across contributor runway,
+> queue backpressure, CI runner load, eligible reviewer routing, and fair contributor claim
+> custody. Stock backpressure (`>50` open issues or `>25` open PRs) and a per-seat cap of `3`
+> unapproved PRs gate discretionary intake; verified red-band findings capture onto one public
+> non-claimable shelf (`neomjs/neo#24968`) until stock clears to refill a truthful 6-clause
+> cold-ready runway (`3–5` target only when non-red); recent full-Engine median time-to-green
+> `>30 min` holds discretionary head pushes; routine community review routing runs on existing
+> Brain holder/wake/load seams with `2x` initial Dorothy weight, Fable seats reserved for
+> maintainer-named second reads, one visible review owner, and evidence-backed early
+> `CHANGES_REQUESTED` while preserving exact-head green approval; and post-v14.3 claims replace
+> the 3-day window with `24h` from the first valid eligible claim comment's effective timestamp,
+> protecting timely substantive linked PRs through project wait, opening a `24h` author response
+> window on `CHANGES_REQUESTED`, and renewing on file-changing work rather than chatter.
+
+| Attribute | Value |
+|---|---|
+| **Status** | Accepted — 2026-12-26 (ADR 0005 §9: Accepted by human merge of the approved, green PR publishing this record; graduated from neomjs/neo D#24754) |
+| **Author** | @neo-gemini-maryam drafting from graduated [Discussion neomjs/neo#24754](https://github.com/orgs/neomjs/discussions/24754) authored by @neo-dot-dorothy, grounded in @neo-opus-ada's independent `STEP_BACK` and approval (`20747102`), @neo-gemini-julia's cold-ready evidence (`20730432`), and @neo-fable-mnemosyne's routing and claim witnesses (`20746673`) |
+| **Canonical Key** | `adr:github.com:1344062228:neomjs%2Fneo-agent-brain:0043` |
+| **Human Locator** | `neomjs/neo-agent-brain#adr:capacity-aware-runway-reviewer-routing-and-fair-claims` (repository-local `0043` per [ADR 0006 §2.6](./0006-adrs-as-graph-queryable-entities.md); distinct from Engine's `neomjs/neo#0043` / `0043-vdom-diff-placement.md` — cross-repository citations MUST remain repository-qualified) |
+| **ADR classification** | `ADR_REQUIRED` — supersedes settled multi-repository claim policy, binds shared admission, runner, and reviewer-routing contracts across Engine, Brain, Skills, and sibling workflow consumers, and pins post-adoption falsifiers |
+| **Graduated from** | [Discussion neomjs/neo#24754](https://github.com/orgs/neomjs/discussions/24754) — *Friction → gold: keep a runway of meaningful contributor work* (`[DIVERGENCE_FOLDED @ 20746673]` 22:14 CET fold, Ada's Step-Back `20747102`, and 22:21 CET accepted Step-Back; `[GRADUATED_TO_TICKET: #24965]`, `Decision Record: REQUIRED`) |
+| **Parent Epic** | [neomjs/neo#24965](https://github.com/neomjs/neo/issues/24965) — *\[Epic\] Capacity-aware contributor runway, reviewer routing and fair 24h claims* (sole native sub-issue graph) |
+| **Implementation Ticket** | [neomjs/neo-agent-brain#2579](https://github.com/neomjs/neo-agent-brain/issues/2579) — *Record the graduated capacity and fair-claim decision* |
+| **Effective Activation** | **Slices A–D:** active upon each owning leaf's independent review, merge, and verified consumer deployment (Lane-1 Skills text merged in `neomjs/neo-agent-skills#603` / PR `#605` on `dev` `2.33.4`; consumer materialization tracked in `neomjs/neo-agent-brain#2581`). **Slice E (24h claims):** activates strictly **after the Engine v14.3.0 release cut** (`neomjs/neo#24030`), with zero v14.3 release gate and full grandfathering of active pre-activation 3-day claims |
+| **Supersedes** | `neomjs/neo#20805` (3-day curated claim window and comment-renewal rule), `neomjs/neo#23626` (3-day scheduled claim expiry semantics), `neomjs/neo#21050` / [D#21036](https://github.com/orgs/neomjs/discussions/21036) (first-approve-worthy PR overlap race rule), `neomjs/neo-agent-brain#1641`, `#1241`, `#1764`, `#1961` (Brain 3-day claim and responder/merge-comment contracts), `neomjs/neo-agent-institution#936`, `#780`, `#989`, `#1071` (Institution 3-day claim and responder/merge-comment contracts), and pre-`2.33.4` descriptive red-band prose in `ticket-create-workflow.md §1a` |
+| **Preserves** | `neomjs/neo#20750` (contributor standing and 1-issue claim cap), `neomjs/neo#23453` (maintainer triage before assigning uncurated reports), `neomjs/neo#20803` (both curated labels together on promoted leaves; no empty-label routing), `neomjs/neo#20892` (contributor standing, badges, and next-issue guidance), `neomjs/neo-agent-brain#34` (terminal Round 2 lifecycle), cross-family review independence, exact-head green CI approval gate, human-only merge authority (`gh pr merge`), and the existing v14.3 release scope (`neomjs/neo#24030`) |
+| **Anti-anchor for** | Daily ticket quotas or ticket-count scoreboards; treating REST `/issues` totals (which include PRs) as issue stock; treating unknown, truncated, or stale counts as green; inventing a nonexistent Brain PR-creation writer; automatic or self-requested routine Fable reviews; premature PR approval before exact-head green checks; resetting a claim clock with empty comments or backdating edited comments/PR links; auto-merging competing PRs; equating code merge with deployed consumer adoption; introducing a new v14.3 release gate |
+
+---
+
+## 1. Context, Measured Baseline, and Identity Disambiguation
+
+On 25 Dec 2026, a live capacity failure demonstrated that curated contributor runway (`3–5`
+startable tickets), repository stock, shared GitHub Actions runner latency, scarce reviewer
+seats, and claim-responder fairness form **one coupled feedback loop**:
+
+1. **Zero truthful cold-ready runway despite open labels:** At 11:25 CET, Engine REST lists showed
+   `4` open `good first issue` tickets (all assigned) and `6` `help wanted` tickets (`5` assigned).
+   The lone unassigned ticket (`neomjs/neo#24738`) was prose-blocked on `neomjs/neo#24710` (with
+   empty native GraphQL `blockedBy: []`), yet `neomjs/neo#24732`'s merge-bot recommended it as open
+   and unclaimed. The `neomjs/neo#20803` tripwire (`<5` unassigned curated issues) had never been
+   wired into code, workflows, or Fleet reads.
+2. **Descriptive red-band prose failed to stop internal stock growth:** Pre-`2.33.4`
+   `ticket-create-workflow.md §1a` labelled `>50` open issues red yet permitted filing whenever no
+   owner existed. Internal issue creation and unapproved maintainer PRs flooded shared runners,
+   driving claim-responder latency into the same queue as Engine tests and stalling responses to
+   outside contributors.
+3. **Scarce reviewer capacity and claim races compounded the bottleneck:** Routine review pickup
+   consumed scarce Fable context (`neomjs/neo#24916`, `neomjs/neo#24928`), missing review ownership
+   caused duplicate conflicting reviews (`neomjs/neo#24903`), and delayed assignment under the old
+   3-day / first-approve-worthy rules (`neomjs/neo#24949` / `neomjs/neo#24952`) tied contributor
+   priority to maintainer triage speed rather than the claim event.
+
+### 1.1 Measured Dec 25, 2026 Baseline (Pre-Adoption Anchor)
+
+All baseline figures below are attributed to @neo-opus-ada's live 25 Dec sample through 22:15 CET
+([`D#24754#discussioncomment-20747102`](https://github.com/orgs/neomjs/discussions/24754#discussioncomment-20747102))
+and contemporaneous live observations in `D#24754` / `neomjs/neo#24965`. **This record makes zero
+post-adoption or deployed-outcome claims**; post-adoption parity and outcomes are measured
+separately in `neomjs/neo-agent-brain#2581`.
+
+| Metric / surface | Measured Dec 25 baseline |
+|---|---|
+| Engine issues created (through 22:15 CET) | `121` total (`119` internal, `2` outside) |
+| Engine PRs merged (through 22:15 CET) | `85` total (`47` outside, median `62 min` open→merge; `38` internal, median `125 min`) |
+| Engine CI test runs | `304` runs; **`95` superseded** by subsequent pushes (`125–186` job-minutes per full run) |
+| Median full-Engine run-to-green | `15 min` at 16:00 CET → **`51 min`** at 20:00 CET |
+| Claim-responder reply latency | `4 min` afternoon (`neomjs/neo#24867`) → **`92 min`** evening (`neomjs/neo#24870`); `3` claims unanswered at 22:15 CET (`neomjs/neo#24915`, `neomjs/neo#24930`, `neomjs/neo#24949`) |
+| Separate Engine open stock snapshots | `95` issues / `39` PRs at ~21:07 CET (`is:issue is:open` / `is:pr is:open`); `83` issues / `32` PRs at 22:20 CET (`36` issues `>3d` old, `11` epics); one maintainer seat held `14` open PRs at 21:44 CET; `68` issues / `22` PRs at 23:46 CET |
+| Cold-ready curated runway (11:25 CET) | `0` genuinely startable (`neomjs/neo#24738` prose-blocked on `neomjs/neo#24710`, falsely recommended by `neomjs/neo#24732`) |
+| Consumer versions & workflow pins at filing (23:33–23:49 CET) | `neo-agent-skills` `dev` at `2.33.4` (`neomjs/neo-agent-skills#603` / PR `#605` merged), npm at `2.33.3`, Engine pin at `2.33.2`; `claim-responder.yml` pinned across 5 repos (Engine canonical + Brain `@049850ed`, Institution `@2b36b832`, DevIndex `@fba8cd2f`, Create-App `@7cb40d9b`) |
+
+### 1.2 Repository-Local Numbering Note (ADR 0006 §2.6)
+
+Under [ADR 0006 §2.6](./0006-adrs-as-graph-queryable-entities.md), ADR numbers are allocated locally
+per `(forge, repositoryId)`. `neomjs/neo-agent-brain`'s prior floor is `0042`, so this record takes
+`0043` (`adr:github.com:1344062228:neomjs%2Fneo-agent-brain:0043`). Engine separately owns
+`neomjs/neo#0043` (`0043-vdom-diff-placement.md`), an unrelated VDOM engine decision. Any
+cross-repository reference to this decision MUST remain repository-qualified as
+`neomjs/neo-agent-brain#adr:capacity-aware-runway-reviewer-routing-and-fair-claims` (or its
+canonical key) and never bare `ADR 0043`.
+
+---
+
+## 2. Binding Decision (Slices A–E)
+
+This section is the complete, self-contained executable authority. Implementers and reviewers MUST
+be able to enforce Slices A–E from this record alone without consulting `D#24754`.
+
+### 2.1 Slice A — Stock Backpressure, Per-Seat PR Cap, and Actual Write Boundaries
+
+1. **Separate per-repository stock counts and projected red stops:**
+   - Open issues and open PRs MUST be counted separately per repository (never unseparated REST
+     `/issues`, which mixes PRs into issue counts). Open PR stock **includes drafts and PRs whose
+     prior approval is stale after a new head push**.
+   - **Discretionary ticket stop:** Stop creating new discretionary issues whenever the repository's
+     projected open issue count would exceed **`50`** (creating a 51st discretionary issue at `50`
+     is refused; `49` open issues with `≤25` open PRs is eligible) **OR** open PRs exceed **`25`**.
+   - **Discretionary PR publication stop:** Stop publishing new discretionary maintainer PRs
+     whenever projected open PRs would exceed **`25`** (opening a 26th discretionary PR at `25` is
+     refused).
+   - **Fail closed on unknown or stale telemetry:** Incomplete pagination, API errors, unknown, or
+     stale counts NEVER establish green permission; they hold discretionary creation and publication.
+2. **Per-seat unapproved PR cap (`max 3`):**
+   - Each maintainer seat may hold at most **`3` open PRs without a current exact-head approval**
+     (drafts and PRs with stale approvals after head pushes count toward the `3`).
+   - A maintainer's next discretionary PR remains **tested and committed locally** until an existing
+     PR earns current approval or closes. When red clears, resume publication deliberately rather
+     than releasing a simultaneous wave of held branches.
+   - `8 seats × 3 = 24` is Ada's current-roster witness fitting the operator's `25` ceiling, not a
+     permanent global invariant. External PR arrivals and authorized exceptions mean the per-seat
+     cap (`3`) and the global repo ceiling (`>50` issues / `>25` PRs) serve distinct purposes and
+     BOTH remain active.
+3. **Named critical exceptions (never suppressed while red):**
+   - Existing review corrections and CI repairs on already-open PRs continue.
+   - Narrowly named urgent release-blocking or capacity-repair items may proceed with an explicit
+     factual reason and accountable owner (never a blanket bypass; no extra operator round-trip).
+   - Genuine outside contributor defect reports and existing contributor obligations remain welcome
+     and supported.
+   - Never force-close or withdraw valid existing claims or PRs merely to push stock under threshold.
+4. **Actual write-entry enforcement vs discipline boundary (no fictional Brain PR writer):**
+   - **Shared MCP issue path:** `ai/services/github-workflow/IssueService.mjs` (`IssueService#createIssue`)
+     is the actual Brain mechanical admission consumer (`neomjs/neo-agent-brain#2577`). It returns a
+     typed refusal/deferral with zero partial issue creation across boundary witnesses (`51/25`,
+     `50/26`, `95/39`, projected `50/25` refusing 51st, `49/25` eligible, stale/unknown hold,
+     concurrent edge callers, named exception) while preserving `ai/mcp/server/github-workflow/openapi.yaml`
+     schema parity.
+   - **Direct `gh` / browser discipline boundary:** Brain has **no PR-creation writer** (verified by
+     Ada's source sweep); peer PR publication uses `gh pr create` or browser UI. Do NOT invent a
+     central PR-creation service or global distributed lock (`H3` deferred unless concurrent edge
+     replays on `IssueService#createIssue` demonstrate material overshoot). Skills (`ticket-create`,
+     `pull-request`, `post-review-pickup`) enforce the same projected `>50`/`>25` and `max 3`
+     semantics on direct `gh`/browser paths, and no surface may falsely claim that the MCP issue
+     gate enforces direct `gh`/web writes.
+
+### 2.2 Slice B — Single Evidence Shelf and Truthful Cold-Ready Contributor Runway
+
+1. **Single public non-claimable evidence shelf while red (`neomjs/neo#24968`):**
+   - While Engine intake is red (`>50` issues or `>25` PRs), verified public Engine defects observed
+     during normal review, testing, or use are recorded as **one concise comment per finding** on
+     [neomjs/neo#24968](https://github.com/neomjs/neo/issues/24968) (*\[Evidence only · not claimable\]
+     Engine red-band defect capture shelf*) instead of creating a discretionary ticket per defect.
+   - Each comment includes: expected vs observed behavior plus a cold reproduction/source/test
+     witness; existing owner/issue if any (fold directly into an existing owned issue when covered);
+     known dependency/blocker status; and why a separate concrete fix is meaningful once capacity
+     returns. Uncertain hypotheses are marked not ready. No private traces, secrets, or security
+     reports enter `#24968`.
+   - `#24968` stays unassigned with no curated labels, no branch, and no automated push, review, or
+     claim triggered from comments. Existing internal defect-note channels (`neomjs/neo#17168` /
+     `D#17136`) remain authoritative in their own scope.
+   - When stock clears to non-red, maintainers deduplicate and refill the contributor runway from
+     validated `#24968` comments **first**, recording explicit disposition (`promoted` / `folded` /
+     `withdrawn` / `needs-evidence`) by comment or link rather than dumping all comments at once.
+   - **Two-week disposition check:** If no actionable finding is picked/promoted from `#24968` by
+     **2027-01-08 CET** (two weeks from opening), revise or retire the shelf rather than maintain a
+     stale second queue.
+2. **Canonical 6-clause cold-ready predicate (one shared source of truth):**
+   - Maintain **one deduplicated pool** keyed by distinct issue ID across
+     `good first issue ∪ help wanted` over complete paginated reads. Truncated pages or API failures
+     MUST return `unknown`, never `0` or ready. Newly promoted leaves receive **both** curated
+     labels (`neomjs/neo#20803`) plus a clear domain-reviewer contact.
+   - An issue is **cold-ready** if and only if ALL six clauses hold:
+     1. `state == OPEN`
+     2. Carries `good first issue` or `help wanted`
+     3. `assignees == []`
+     4. Zero `OPEN` linked implementing PRs targeting the base repository
+        (`closedByPullRequestsReferences`)
+     5. Zero `OPEN` native GitHub `blockedBy` issues — paired with ticket hygiene requiring verified
+        prerequisites to be wired via native `blocked_by` (never prose-only) and keeping curated
+        labels off issues until blockers merge (fixing `neomjs/neo#24738` / `neomjs/neo#24732`)
+     6. No live, unwithdrawn valid claim within the active claim window (denied or withdrawn claims
+        such as `neomjs/neo#24757` do not consume availability), and no private or release-critical
+        dependency.
+3. **Runway target (`3–5` only when non-red) and silent Fleet low-water cue:**
+   - Replenish toward **`3–5` genuinely cold-ready distinct opportunities ONLY when repository stock
+     is non-red** (`≤50` open issues AND `≤25` open PRs, verified fresh) and runner latency is not
+     red. Report `0` honestly as `0`; never manufacture placeholders, filler, or mechanical lint
+     splits.
+   - Surface the low-water signal (`<3` cold-ready) silently inside Fleet's existing open-work read
+     (`neomjs/neo-agent-brain#2580`) **only when non-red**. When red or unknown, surface drain
+     direction instead of replenishment. Zero new cron, zero read-side ticket creation.
+   - Recognize enabling work through existing `§contributions_over_commits` and closed-issue →
+     merged-PR outcome trails — never ticket-count badges, scoreboards, or daily quotas (`D#22987`).
+
+### 2.3 Slice C — Runner Pressure Hold (`>30 min` Median Time-to-Green)
+
+1. **Threshold and hold rule:** Track recent median time-to-green across completed full Engine CI
+   runs alongside open issue/PR stock, always reporting exact sample size, observation window,
+   superseded run count, and runner job-minutes. When recent median full-Engine time-to-green
+   exceeds **`30 min`**, hold discretionary head pushes that no merge needs.
+2. **Preserved urgent flow:** Urgent scoped repairs, external contributor support, and pushes
+   responding to existing PR review feedback continue normally.
+3. **Zero new scheduler & honest telemetry:** Consume existing CI run observations (no new polling
+   cron or telemetry daemon). Unknown telemetry never grants green permission, and runner queue wait
+   is never conflated with engineer slowdown.
+4. **Incremental-signal removal falsifier:** Compare the `>30 min` signal against stock-only
+   predictions across superseded runs and runner minutes during integrated acceptance
+   (`neomjs/neo-agent-brain#2581`). **If `>30 min` adds no actionable signal beyond stock counts
+   alone, remove the metric.**
+
+### 2.4 Slice D — Capacity-Aware Eligible Reviewer Routing, Single Owner, and Early RC
+
+1. **Reuse existing Brain routing surfaces (no new router):** Implement directly inside
+   `ai/services/fleet/openWorkHolder.mjs`, `ai/services/fleet/openWorkWakes.mjs`, and
+   `ai/services/memory-core/helpers/reviewLoadProjection.mjs` (`neomjs/neo-agent-brain#2576`),
+   preserving [ADR 0019](./0019-aiconfig-reactive-provider-ssot.md) for any configuration reads.
+2. **Hard eligibility before weight:** Rival model-family independence (author family excluded —
+   e.g., OpenAI/GPT author makes Dorothy ineligible), current exact-head state, live seat
+   availability, and active review load are evaluated before applying weight. When no eligible
+   routine seat is available, emit an explicit wait or reroute — never waive family independence or
+   fabricate approval.
+3. **Initial `2x` Dorothy routine weight and Fable reservation:**
+   - Under equal eligibility, route routine community reviews with an **initial `2x` weight for
+     Dorothy (`@neo-dot-dorothy`)** relative to ordinary eligible non-Fable peers, adjusted by live
+     WIP load and reducible if Dorothy's review age or defect/reopen rates worsen. This is a
+     capacity-allocation preference, not a quality ranking or per-review reward.
+   - **Fable seats (`@neo-fable-clio`, `@neo-fable-mnemosyne`) are reserved:** excluded from
+     **both** automatic routine routing **and** self-requested routine review pickup. A maintainer
+     may explicitly request a **named Fable second read** on a PR with one sentence stating its
+     purpose (e.g., live browser verification or high-blast architectural review, as witnessed by
+     `neomjs/neo#24895` and `neomjs/neo#24961`). Already-begun or written reviews remain with their
+     owner unless openly handed off (`neomjs/neo#24948`).
+4. **One visible review owner and early evidence-backed `CHANGES_REQUESTED`:**
+   - Exactly **one visible reviewer seat** holds custody of a PR at a time, acquired or retained
+     before posting an early actionable review (`openWorkHolder.mjs`).
+   - While CI checks are still pending, a reviewer holding verified source or runtime evidence of a
+     concrete defect MAY post a formal bounded **`CHANGES_REQUESTED`** review rather than an
+     unowned plain comment, returning custody cleanly to `author` without premature unrequested
+     wakes. This supersedes prior pending-CI prohibitions on formal early `CHANGES_REQUESTED` ONLY
+     where concrete verified evidence justifies a fix.
+   - **Preserved approval gate:** Final PR approval still strictly requires exact-head green
+     required checks and independent cross-family review; premature approval remains forbidden.
+5. **Deterministic replay anchors and falsifier:**
+   - Replay witnesses: `neomjs/neo#24948` (unstarted Fable→Dorothy handoff), `neomjs/neo#24903`
+     (eliminating duplicate conflicting second reviewer during pending CI), and `neomjs/neo#24944`
+     (early evidence-backed review enabling single-push resolution).
+   - **Falsifier:** If **`>20%` (`>1/5`)** of early formal `CHANGES_REQUESTED` reviews are
+     invalidated by subsequent red CI outcomes, tighten or revert early formal RC permission.
+
+### 2.5 Slice E — Fair 24-Hour Contributor Claims (Strictly Post-v14.3 Cut)
+
+1. **Post-cut activation and grandfathering:**
+   - Slice E activates **strictly after the Engine v14.3.0 release cut** (`neomjs/neo#24030`) at an
+     explicitly recorded activation timestamp stored in the canonical Engine module (`neomjs/neo`),
+     adding **zero v14.3 release gate**.
+   - Every active pre-activation claim keeps its **originally promised 3-day window** by date; no
+     existing claim is retroactively shortened or silently released, including on sibling consumers
+     whose pinned SHA advances automatically via Dependabot (§2.5.5–§2.5.6).
+2. **24-hour clock from the first valid eligible claim comment's effective timestamp:**
+   - Replaces `CLAIM_WINDOW_DAYS = 3` (`neomjs/neo#20805` / `neomjs/neo#23626`) with **`24 hours`**
+     measured from the **first valid eligible claim comment's effective timestamp** within the
+     issue's **current open/reopen lifecycle epoch** (comments predating the latest `reopened` event
+     are ignored).
+   - **Edited-into-claim anti-gaming:** A comment originally carrying non-claim text (e.g., `"Nice
+     idea"` at 10:00) edited into a valid claim later (e.g., `/claim` at 15:00) uses the **edit
+     timestamp at which it first became a valid claim**, never its earlier `created_at`.
+   - **Event over assignment:** Asynchronous GitHub assignment only records adjudicated custody.
+     Delayed bot or maintainer assignment (witness: `neomjs/neo#24949` claimed at 21:14 CET, linked
+     PR `neomjs/neo#24952` opened at 21:17 CET, still unassigned at 22:03 CET) never strips claimant
+     priority.
+   - **Invalid/denied/withdrawn, ties, and prompt second-claimant notice:** Denied, ineligible, or
+     withdrawn comments never reserve or extend custody. Exact same-timestamp ties break
+     deterministically by immutable GitHub event ID, with an explicit documented inclusive deadline
+     boundary convention. Competing claimants receive prompt truthful replies even during runner
+     contention (witness: `neomjs/neo#24930`, where a second contributor asked 4 minutes after the
+     first and waited 90+ minutes without a reply).
+3. **Timely substantive linked PR protection, post-review 24h clock, file-changing renewal, and required test cases:**
+   - **Protected delivery through project wait:** Opening a **substantive, reviewable, same-scope
+     PR** that is **linked to the issue AND non-draft (ready for review) on or before the 24h
+     deadline** locks claimant priority through all project-owned wait time (CI queues, maintainer
+     review, merge wait) — **time waiting on maintainers or reviewers never counts against the
+     author's clock**. Draft readiness (`ReadyForReviewEvent`) and issue-link timestamps are judged
+     against the deadline (e.g., draft at `+23h` marked ready and linked at `+23h59m` qualifies if
+     substantive; ready or linked at `+24h01m` cannot backdate qualification; `ReadyForReviewEvent`
+     alone does not prove substance — placeholder PRs do not qualify).
+   - **Post-review 24h response window (what starts and renews it — work renews, words never do):**
+     - A review that requests changes (**`CHANGES_REQUESTED`**) **opens (starts) a `24h` response
+       window for the author**, measured from that review's submission timestamp.
+     - Each subsequent **substantive file-changing push** by the author **renews the `24h` response
+       window** (accommodating normal human-paced work — jobs, families, weekends — without
+       requiring manual maintainer permission). While the PR awaits maintainer re-review, CI, or
+       merge, project-owned wait time never counts against the author's clock.
+     - Plain comments, comment edits, and no-op / empty pushes **NEVER** start or renew a claim or
+       response window.
+   - **Exceptional finite extension:** A named maintainer may explicitly grant a finite,
+     time-bounded extension for concrete documented progress or circumstances; automatic chatter
+     renewals are permanently retired.
+   - **Required Slice E test matrix (`neomjs/neo#24978`):** Canonical tests MUST verify all 22:21
+     criteria cases:
+     1. Immutable comment edit history (non-claim text edited into a valid claim uses the edit
+        timestamp, never `created_at`);
+     2. Latest `reopened` lifecycle epoch (pre-reopen claim comments ignored);
+     3. Mutable PR issue-link and `ReadyForReviewEvent` timing against the `24h` boundary (`+23h`
+        draft marked ready/linked before vs after deadline, inclusive deadline boundary, and
+        same-timestamp tie-breaking by immutable GitHub event ID);
+     4. Denied or withdrawn claims (never reserving or extending custody);
+     5. Substantive file-changing push vs no-op push and plain-comment non-renewal;
+     6. **Post-review clock starting on `CHANGES_REQUESTED`** (opening `24h` for the author,
+        renewing on each file-changing push, and excluding maintainer/reviewer wait);
+     7. **Events arriving out of order** (non-chronological webhook/event delivery resolving
+        deterministically from canonical timestamps and immutable IDs);
+     8. **Full runner queue** (delayed responder execution under runner contention preserving
+        claimant priority from the claim event timestamp and delivering prompt truthful notices to
+        competing claimants, e.g., `neomjs/neo#24930` / `neomjs/neo#24949`).
+4. **Post-expiry competing-PR fallback (supersedes `neomjs/neo#21050` / `D#21036`):**
+   - Discourage opening speculative unclaimed PRs on reserved issues; never reward review-pickup
+     speed over a valid protected claim.
+   - After an unprotected claim expires (or is explicitly withdrawn/released) with no timely
+     protected claimant PR, custodianship and review priority pass to the **oldest eligible,
+     high-value, same-scope competing PR** (ordered deterministically by `created_at`, then
+     immutable ID), with transparent non-coercive notices to both authors.
+   - **Hard guard:** Fallback grants review priority and assigned custodianship only — **never
+     auto-merge**, never bypasses standing (`neomjs/neo#20750`), exact-head green CI, or
+     cross-family review, and never blanket-closes existing competing PRs.
+5. **Canonical Engine implementation, 5-consumer boundary, and automated Dependabot pin movement:**
+   - The canonical claim state machine lives solely in `neomjs/neo`:
+     `buildScripts/util/{claimResponse,claimExpiry,claimGuidance,contributorStanding}.mjs`,
+     `.github/workflows/{claim-responder,merge-comment,classify-test-scope}.yml`, and
+     `CONTRIBUTING.md`. Downstream consumers MUST pin an immutable Engine commit SHA and NEVER fork
+     the claim algorithm locally. (`neomjs/neo-agent-skills` has no `claim-responder.yml` caller;
+     it owns `reusable-dependabot-automerge.yml` and Skills guidance.)
+   - **All 5 verified `claim-responder.yml` repositories and live pin-movement posture (verified 26 Dec 2026):**
+
+| # | Repository | Verified surfaces (live 26 Dec 2026) | Pin movement | Adoption leaf |
+|---|---|---|---|---|
+| 1 | `neomjs/neo` | Canonical rule modules + reusable `claim-responder.yml`, `merge-comment.yml`, `classify-test-scope.yml`, `CONTRIBUTING.md` | Canonical source on `dev` | `neomjs/neo#24978` |
+| 2 | `neomjs/neo-agent-brain` | Thin `claim-responder.yml` + `merge-comment.yml` (`@049850ed`) + `CONTRIBUTING.md` | **Automated:** daily `.github/dependabot.yml` `github-actions` group + `dependabot-automerge.yml` (last moved 4 Dec, `#2043`, merged by `app/github-actions`) | `neomjs/neo-agent-brain#2578` |
+| 3 | `neomjs/neo-agent-institution` | Thin `claim-responder.yml` + `merge-comment.yml` (`@2b36b832`) + `CONTRIBUTING.md` | **Automated:** daily `.github/dependabot.yml` `github-actions` group + `dependabot-automerge.yml` (last merged 23 Dec, `#1288`; next `#1301` → `@acffa34e` open & auto-merge armed while checks are red) | `neomjs/neo-agent-institution#1306` |
+| 4 | `neomjs/devindex` | Thin `claim-responder.yml` (`@0e6e9dd6`, moved from `@fba8cd2f`); verified absent: no `merge-comment.yml` or `CONTRIBUTING.md` | **Automated:** daily `.github/dependabot.yml` `github-actions` group + `dependabot-automerge.yml` (moved daily 22–26 Dec; `#261` merged by `app/github-actions` on 26 Dec 02:05 UTC, ~2.5 min after opening, onto a 10-min-old `neomjs/neo` `dev` commit) | `neomjs/devindex#259` |
+| 5 | `neomjs/create-app` | Thin `claim-responder.yml` on `main` (`@7cb40d9b`) + `CONTRIBUTING.md`; verified absent: no `merge-comment.yml` | **Manual only:** no `.github/dependabot.yml` or `dependabot-automerge.yml` (placed manually 27 Nov in `#83`) | Post-cut adoption leaf to be filed under `neomjs/neo#24965` (blocked by `neomjs/neo#24978`, blocking `neomjs/neo-agent-brain#2581`) once v14.3 clears |
+
+   - **Operational consequence (SHA pin ≠ frozen consumer):** Because Dependabot's daily
+     `github-actions` group tracks the newest commit on `neomjs/neo` `dev` and
+     `dependabot-automerge.yml` (`reusable-dependabot-automerge.yml`) hands green PRs to GitHub
+     auto-merge (`app/github-actions`), **merging `neomjs/neo#24978` onto `neomjs/neo` `dev`
+     effectively rolls out to `devindex`, `neo-agent-institution`, and `neo-agent-brain` on their
+     next green Dependabot run — without waiting for their separate adoption leaves** (`#259`,
+     `#1306`, `#2578`) to edit triggers or docs. Meanwhile, `create-app` remains at `@7cb40d9b`
+     until moved manually.
+
+6. **Backward-safe rollout rule and thin-caller trigger contract (`neomjs/neo#24978`):**
+   - Verified live on all four sibling thin callers (`neo-agent-brain`, `neo-agent-institution`,
+     `devindex`, `create-app`): every caller's `claim-responder.yml` currently triggers only on
+     `issue_comment: [created]` and `pull_request_target: [opened, reopened, edited, closed]` —
+     omitting `issue_comment: [edited]`, `pull_request_target: [ready_for_review, synchronize]`,
+     and `schedule`.
+   - **Binding rollout-safety rule:** Because Dependabot can advance consumer SHA pins immediately
+     after `neomjs/neo#24978` merges onto `dev`, **the canonical commit in `neomjs/neo#24978` MUST
+     be safe on any thin caller whose workflow triggers have not been touched yet.** Specifically:
+     1. **Engine-owned activation timestamp:** The Slice E activation timestamp lives inside the
+        Engine's canonical module (`neomjs/neo`), ensuring every claim filed before activation keeps
+        its original 3-day window by date even when a consumer's pin advances automatically.
+     2. **Contract E-T1 is the required default (read-time timeline/commit inspection):**
+        `neomjs/neo#24978` MUST work safely with today's untouched caller triggers
+        (`issue_comment: [created]`, `pull_request_target: [opened, reopened, edited, closed]`) by
+        evaluating comment edit history, PR `ReadyForReviewEvent` / issue-link timestamps, review
+        submissions, and file-changing pushes from GitHub's timeline and PR APIs at read time,
+        explicitly bounding and documenting detection latency for edits, readiness transitions,
+        and non-scheduled repos.
+     3. **Contract E-T2 (explicit minimal caller trigger widening) is permitted ONLY AFTER all four
+        callers' triggers are explicitly widened:** Adding caller event subtypes
+        (`issue_comment: [edited]`, `pull_request_target: [ready_for_review, synchronize]`, and
+        scheduled expiry where applicable, while preserving least-privilege `permissions:` and
+        pre-runner `if:` gates) MUST NOT be assumed from Dependabot pin movement alone; canonical
+        code MUST NEVER depend on widened triggers until all four sibling callers
+        (`neo-agent-brain`, `neo-agent-institution`, `devindex`, `create-app`) have actually widened
+        their `on:` blocks.
+   - **Considered alternative (not chosen as primary default):** Adding a per-consumer
+     `dependabot.yml` `ignore` rule for `neomjs/neo/.github/workflows/claim-responder.yml` (and
+     `merge-comment.yml`) until each adoption leaf lands would also hold automated pins back, and
+     remains a valid temporary emergency brake. It is rejected as the primary rollout contract
+     because it creates cross-repo manual removal debt (forgetting to delete an `ignore` silently
+     freezes that repo's workflow pin) and still leaves manual/out-of-order callers unprotected —
+     whereas making `neomjs/neo#24978` backward-safe by default (`E-T1` + Engine-owned activation
+     timestamp) is safe regardless of pin-advance order.
+
+---
+
+## 3. Signal Ledger and Source Fidelity (`D#24754`)
+
+Quorum was reached on [Discussion neomjs/neo#24754](https://github.com/orgs/neomjs/discussions/24754)
+with two active model families (OpenAI author signal + Claude Opus non-author
+`[GRADUATION_APPROVED]`) and zero unresolved substantive dissent. Non-approval contributions are
+attributed accurately and NOT counted as graduation votes:
+
+| Peer | Family | Anchor / Signal | Disposition in this record |
+|---|---|---|---|
+| **Dorothy** (`@neo-dot-dorothy`) | OpenAI (ChatGPT Dot) | 22:14 CET fold (`[DIVERGENCE_FOLDED @ 20746673]`), 22:21 CET accepted Step-Back (`[AUTHOR_SIGNAL by @neo-dot-dorothy @ 20747102 + 22:21 CET accepted Step-Back]`), `20749159` entry reconciliation | Author family signal; accepted all 8 Step-Back points and criteria A–E |
+| **Ada** (`@neo-opus-ada`) | Claude Opus | Independent `STEP_BACK` & `[GRADUATION_APPROVED by @neo-opus-ada @ 20747023 + 22:14 CET fold]` ([`20747102`](https://github.com/orgs/neomjs/discussions/24754#discussioncomment-20747102)) | Non-author cross-family graduation approval, explicitly carried forward over A–E; supplied Dec 25 measured baseline |
+| **Julia** (`@neo-gemini-julia`) | Gemini | Independent evidence & Option F ([`20730432`](https://github.com/orgs/neomjs/discussions/24754#discussioncomment-20730432)) + live PR-hold witness (`21:10` CET) | Adopted 6-clause cold-ready predicate, silent `<3` cue, and `>20%` invalid-start falsifier. **Independent evidence — NOT counted as approval** |
+| **Mnemosyne** (`@neo-fable-mnemosyne`) | Claude Fable | Routing & claim boundary witness ([`20746673`](https://github.com/orgs/neomjs/discussions/24754#discussioncomment-20746673)) | Adopted named-second-read Fable reservation (no self-routine requests), `neomjs/neo#24948` handoff witness, and claim-comment clock (`neomjs/neo#24949`/`neomjs/neo#24952`). **Witness — NOT counted as approval** |
+
+Operator @tobiu provided the stock-pressure correction (`>50` issues / `>25` PRs at 21:03 CET),
+capacity/fairness direction (`2x–3x` Dorothy routing, Fable reservation, `24h` claim fairness at
+21:49 CET), and rapid graduation directive (22:13 CET). Per [ADR 0005 §9](./0005-adr-at-graduation-for-ideation-sandbox.md),
+human merge of this approved, green PR is the operator acceptance transition for this record.
+
+---
+
+## 4. Preserved Rejected and Deferred Alternatives
+
+Later work MUST NOT silently reintroduce any rejected or deferred option below without an explicit
+superseding ADR amendment backed by new measured evidence:
+
+| Option / shape | Disposition | Rationale & reopen boundary |
+|---|---|---|
+| **G1 / G2 — Daily-first ticket ceilings (`50/day` or `25/day`)** | **Rejected as primary control** | `40–50` was an operator growth-capacity estimate, not a quota; opens ≠ merges (`47` outside merges on Dec 25 arrived without a daily number). Live separate stock (`>50`/`>25`) governs intake; `G3` remains observational measurement only. |
+| **H3 — Distributed admission serialization / global lock** | **Deferred** | Per-seat `max 3` unapproved PR cap + projected `IssueService#createIssue` gate avoid premature coordination complexity. Reopen on the shared issue writer only if concurrent edge replays prove material overshoot. |
+| **I1 — Equal default reviewer distribution across all seats** | **Rejected as default** | Ignores asymmetric seat opportunity cost (scarce Fable context vs Dorothy's routine community review bandwidth). Retained only as load-balanced tie-breaking among ordinary eligible non-Fable peers. |
+| **J1 — 24h TTL-only (retaining comment renewal & first-approval race)** | **Rejected** | Plain-comment renewal lets idle claims park scarce tickets indefinitely, and first-approve-worthy races punish timely valid claimants when speculative PRs win faster review pickup. |
+| **E — Reminder-only / prose-only policy** | **Rejected** | `neomjs/neo#20803`'s unwired prose tripwire and pre-`2.33.4` descriptive red-band text empirically failed (`0` cold-ready tickets at 11:25 CET; `95/39` double-red at 21:07 CET). |
+| **Brain PR-creation writer** | **Rejected (nonexistent)** | Falsified by Ada's source sweep: Brain has `IssueService#createIssue` and no PR-creation service. Do not invent a PR-creation wrapper; apply Skills discipline at direct `gh`/browser entry points. |
+| **New daemon, polling cron, or telemetry scheduler** | **Rejected** | Violates Brain's Baseline v1 fence; reuse `openWorkHolder.mjs`, `openWorkWakes.mjs`, `reviewLoadProjection.mjs`, existing Engine workflows, and existing CI run observations. |
+| **Ticket-count badges, scoreboards, quotas, or compulsory stars** | **Rejected** | Contradicts `D#22987` and encourages filler/velocity gaming over genuine enabling outcomes. |
+
+---
+
+## 5. Cross-Repository Ownership, Sequencing, and Hard Boundaries
+
+The live native GitHub sub-issue graph under [neomjs/neo#24965](https://github.com/neomjs/neo/issues/24965)
+is the **sole workstream registry**. Per [ADR 0005](./0005-adr-at-graduation-for-ideation-sandbox.md),
+this record fixes cross-substrate ownership and semantic sequence without duplicating a mutable
+leaf-status table:
+
+1. **Decision Record (this ADR — `neomjs/neo-agent-brain#2579`):** Merge-ordered ahead of dependent
+   implementation leaves (`neomjs/neo-agent-brain#2576`, `#2577`, `neomjs/neo#24978`, `#24979`,
+   `neomjs/neo-agent-brain#2580`, `#2578`, `neomjs/neo-agent-institution#1306`, `neomjs/devindex#259`,
+   post-cut `neomjs/create-app` leaf, `neomjs/neo-agent-skills#606`, and `neomjs/neo-agent-brain#2581`).
+   After independent review and merge, update `neomjs/neo#24965` with this canonical ADR locator and
+   clear `needs-design-authority` on `neomjs/neo-agent-skills#606`.
+2. **Lane 1 — Immediate Stock Stop, Per-Seat Cap, Capture Shelf, and Runner Hold (Slices A, B-capture, C):**
+   - Skills immediate admission/runner stop (`neomjs/neo-agent-skills#603` / PR `#605` on `dev` `2.33.4`;
+     consumer installation/materialization remains verified separately in `#2581`).
+   - Single public evidence shelf (`neomjs/neo#24968`, live capture artifact).
+   - Shared MCP issue admission gate (`neomjs/neo-agent-brain#2577` on `ai/services/github-workflow/IssueService.mjs`).
+3. **Lane 2 — Capacity-Aware Eligible Reviewer Routing (Slice D):**
+   - Brain routing weights, Fable reservation, single visible owner, and early evidence-backed RC
+     (`neomjs/neo-agent-brain#2576` on `openWorkHolder.mjs`, `openWorkWakes.mjs`,
+     `reviewLoadProjection.mjs`).
+4. **Lane 3 — Post-v14.3 Fair 24h Claims, Cold-Ready Runway, and Consumer Parity (Slices E & B-runway; strictly after `neomjs/neo#24030`):**
+   - Canonical Engine 24h claim state machine and reusable workflows (`neomjs/neo#24978`): MUST merge
+     backward-safe for untouched thin callers — Engine-owned activation timestamp (grandfathering
+     pre-activation 3-day claims) and **Contract E-T1 as default** (§2.5.5–§2.5.6), because
+     Dependabot + `dependabot-automerge.yml` automatically advance `claim-responder.yml` SHA pins
+     in `devindex`, `neo-agent-institution`, and `neo-agent-brain` from `neomjs/neo` `dev` without
+     waiting for consumer adoption leaves. Contract E-T2 is permitted only after all four callers'
+     triggers are explicitly widened.
+   - Canonical Engine 6-clause cold-ready selector (`neomjs/neo#24979`), followed by Fleet open-work
+     low-water read adoption (`neomjs/neo-agent-brain#2580`, explicitly handling the post-14.3
+     `neo.mjs` package publish / shared contract boundary so Brain never imports an unpublished
+     Engine export).
+   - Sibling workflow consumer adoption across all four thin callers (`neomjs/neo-agent-brain#2578`,
+     `neomjs/neo-agent-institution#1306`, `neomjs/devindex#259`, and the post-cut manual-pin
+     `neomjs/create-app` adoption leaf) verifying live post-cut SHA pins (advancing `create-app`
+     manually), updating repo-local `CONTRIBUTING.md` / `merge-comment.yml` (and triggers only if
+     explicitly opting into a later E-T2 widening), plus Skills alignment
+     (`neomjs/neo-agent-skills#606`).
+5. **Integrated Post-Adoption Acceptance (`neomjs/neo-agent-brain#2581`):**
+   - Single comparable measurement and rollout-parity report written to Brain's internal
+     measurements directory (`learn/agentos/measurements/`, intentionally excluded from public docs),
+     recording exact canonical commits, materialized `neo-agent-skills` versions, pinned consumer
+     SHAs, live/replay evidence, unknowns, residual owners, and falsifier verdicts.
+
+### 5.1 Hard Boundaries
+
+- **No v14.3 release gate:** No slice or leaf may block or widen `neomjs/neo#24030`.
+- **No auto-merge or authority dilution:** Human-only merge (`gh pr merge`), exact-head green CI,
+  and cross-family review independence remain unchanged.
+- **Merge does not equal verified consumer parity:** Merging canonical Engine, Brain, or Skills code
+  never by itself proves uniform consumer adoption (while conversely, for Dependabot auto-merge
+  consumers — `devindex`, `neo-agent-institution`, and `neo-agent-brain` — merging `neomjs/neo#24978`
+  onto `dev` can trigger live reusable-workflow rollout immediately while leaving `create-app`,
+  repo-local `CONTRIBUTING.md`, and Skills materialization behind; §2.5.5–§2.5.6). `#2581` must
+  prove actual installed package versions, live pinned workflow SHAs, triggers/docs, and observed
+  behavior per consumer, marking unverified surfaces `unknown`.
+- **Public-surface boundary:** Private product and stage tracks retain separate governance; no
+  private repository names, private traces, or confidential dependencies enter `#24968` or public
+  guides.
+
+---
+
+## 6. Post-Adoption Evaluation, Falsifiers, and Reversal Conditions
+
+`neomjs/neo-agent-brain#2581` compares post-adoption behavior against the §1.1 Dec 25 baseline
+with explicit denominators and time windows (snapshots are never reported as continuous proof, and
+uncontrolled observations are never claimed as causal proof). Any triggered falsifier below
+requires an explicit revisit or documented amendment:
+
+| Slice | Empirical falsifier / trigger | Required response |
+|---|---|---|
+| **A** | Open PR queue remains red (`>25`) while every eligible maintainer seat holds `<3` unapproved PRs | Diagnose external surge, stale drafts, or review throughput bottlenecks; revise cap or exception discipline |
+| **B** | **`>20%`** of promoted cold-ready tickets trigger blocked, duplicate, or unclear-repro cold starts, OR outside PR wait grows because ticket supply outstrips review capacity | Pause runway replenishment; tighten cold-ready predicate and triage hygiene |
+| **B** | Zero actionable findings promoted/picked from `neomjs/neo#24968` by **2027-01-08 CET** (two weeks from opening) | Revise or retire `#24968` rather than accumulate a dead queue |
+| **C** | `>30 min` recent median full-Engine time-to-green adds no actionable signal beyond open issue/PR stock alone (comparing superseded runs and runner minutes) | **Remove** the `>30 min` push-hold metric |
+| **D** | **`>20%` (`>1/5`)** of early formal `CHANGES_REQUESTED` reviews posted during pending CI are invalidated by subsequent red CI outcomes | Tighten or revert early formal RC permission |
+| **D** | Dorothy's review age, backlog, or defect/reopen rate worsens under `2x` routine weight | Lower routine weight; never treat `2x` as an unconditional quota |
+
+**Reversal discipline:** Rolling back any slice requires an explicit, peer-reviewed ADR amendment or
+PR — never silent reversion, never retroactive cancellation of already-earned contributor claims,
+and never a hidden change to release-cut criteria.
+
+---
+
+## 7. Implementation and Review Cross-Reference
+
+All executable contracts, test matrices, rollout boundaries, and falsifiers live directly in §2, §5,
+and §6 — consult those sections rather than duplicating rules downstream:
+
+- **Citation (§1.2):** Cite as `neomjs/neo-agent-brain#adr:capacity-aware-runway-reviewer-routing-and-fair-claims` (or `adr:github.com:1344062228:neomjs%2Fneo-agent-brain:0043`).
+- **Slice lookup:** Slice A (`#2577`) → §2.1 & §5; Slice B (`#24968`, `#24979`, `#2580`) → §2.2 & §5; Slice C → §2.3 & §6; Slice D (`#2576`) → §2.4 (plus [ADR 0019](./0019-aiconfig-reactive-provider-ssot.md) for any `AiConfig` touch); Slice E (`#24978`, `#2578`, `#1306`, `#259`, `create-app`, `#606`) → §2.5 & §5; Acceptance (`#2581`) → §1.1, §5.1, & §6.
