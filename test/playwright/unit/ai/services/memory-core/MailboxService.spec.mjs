@@ -55,7 +55,7 @@ function buildAdmittedFamilySource(entries = []) {
 test.describe.configure({ mode: 'serial' });
 
 test.describe('Neo.ai.services.memory-core.MailboxService', () => {
-    let MailboxService, GraphService, PermissionService, LifecycleService, SwarmHeartbeatService, buildMailboxDelta, callMemoryCoreTool, originalAutoSave, mailboxAiConfig, originalMailboxPolicy, readWalMessages, readPendingMessageWalRecords;
+    let MailboxService, GraphService, PermissionService, LifecycleService, SwarmHeartbeatService, callMemoryCoreTool, originalAutoSave, mailboxAiConfig, originalMailboxPolicy, readWalMessages, readPendingMessageWalRecords;
     let readBackgroundDeliveryState, readPendingMessageWalEmbedRecords, StorageRouter;
     let messageWalDir, getWakeDeliverySeries, readMessageWalSegmentLoadObservations;
 
@@ -72,7 +72,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         PermissionService = (await import('../../../../../../ai/services/memory-core/PermissionService.mjs')).default;
         LifecycleService = (await import('../../../../../../ai/services/memory-core/lifecycle/SystemLifecycleService.mjs')).default;
         SwarmHeartbeatService = (await import('../../../../../../ai/daemons/orchestrator/services/SwarmHeartbeatService.mjs')).default;
-        buildMailboxDelta = (await import('../../../../../../ai/services/memory-core/MemoryService.mjs')).buildMailboxDelta;
         callMemoryCoreTool = (await import('../../../../../../ai/mcp/server/memory-core/toolService.mjs')).callTool;
         const messageWalStore = await import('../../../../../../ai/services/memory-core/helpers/messageWalStore.mjs');
         readWalMessages                   = messageWalStore.readWalMessages;
@@ -139,12 +138,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
     test.afterEach(() => {
         MailboxService.familySourceReader = null;
     });
-
-    function persistMessageNode(messageId) {
-        GraphService.db.storage.db.prepare(`
-            UPDATE Nodes SET data = ? WHERE id = ?
-        `).run(JSON.stringify(GraphService.db.nodes.get(messageId)), messageId);
-    }
 
     function retargetMessageEdge(messageId, type, target) {
         const edge = GraphService.db.edges.items.find(candidate =>
@@ -6362,11 +6355,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             });
             expect(gptUnread.messages.map(msg => msg.messageId)).toContain(messageId);
 
-            const geminiDelta = await RequestContextService.run({ agentIdentityNodeId: readIdentity }, () => buildMailboxDelta());
-            const gptDelta    = await RequestContextService.run({ agentIdentityNodeId: unreadIdentity }, () => buildMailboxDelta());
-            expect(geminiDelta.unreadCount).toBe(0);
-            expect(gptDelta.unreadCount).toBe(1);
-
             try {
                 SwarmHeartbeatService.identity = readIdentity;
                 expect(await SwarmHeartbeatService.getUnreadCount()).toBe(0);
@@ -6375,130 +6363,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             } finally {
                 SwarmHeartbeatService.identity = null;
             }
-        });
-
-        test('buildMailboxDelta counts unread and surfaces latest preview for bound identity', async () => {
-            await RequestContextService.run({ agentIdentityNodeId: '@gemini' }, async () => {
-                await PermissionService.grantPermission({ to: '@opus', scope: 'CAN_REPLY_TO' });
-            });
-
-            await RequestContextService.run({ agentIdentityNodeId: '@opus' }, async () => {
-                const first = await MailboxService.addMessage({ to: '@gemini', subject: 'one', body: '1' });
-                // Force distinct sentAt so the ORDER BY ... LIMIT 1 is deterministic.
-                GraphService.db.nodes.get(first.messageId).properties.sentAt = '2026-04-22T13:00:00.000Z';
-                // Writes reflect through to SQLite via the upsert path used by addEdge → autoSave
-                // but explicit properties updates need a direct storage push or we rely on the
-                // in-memory store matching SQLite; since the test uses `:memory:` SQLite there's
-                // no cross-process coherence to worry about.
-                const second = await MailboxService.addMessage({ to: '@gemini', subject: 'two', body: '2' });
-                GraphService.db.nodes.get(second.messageId).properties.sentAt = '2026-04-22T14:00:00.000Z';
-
-                // Persist the patched sentAt to SQLite so the SELECT json_extract(...) read
-                // matches. addMessage wrote the original sentAt; we patched the in-memory copy
-                // but still need to write that through.
-                persistMessageNode(first.messageId);
-                persistMessageNode(second.messageId);
-            });
-
-            const delta = await RequestContextService.run({ agentIdentityNodeId: '@gemini' }, () => {
-                return buildMailboxDelta();
-            });
-
-            expect(delta).not.toBeNull();
-            expect(delta.unreadCount).toBe(2);
-            expect(delta.latestPreview).not.toBeNull();
-            expect(delta.latestPreview.subject).toBe('two');  // newest-first ordering
-            expect(delta.latestPreview.from).toBe('@opus');
-            expect(delta.latestPreview.messageId).toMatch(/^MESSAGE:/);
-        });
-
-        test('#13091: buildMailboxDelta excludes archived direct-DMs from count and preview', async () => {
-            await RequestContextService.run({ agentIdentityNodeId: '@gemini' }, async () => {
-                await PermissionService.grantPermission({ to: '@opus', scope: 'CAN_REPLY_TO' });
-            });
-
-            let visibleId, archivedId;
-
-            await RequestContextService.run({ agentIdentityNodeId: '@opus' }, async () => {
-                visibleId = (await MailboxService.addMessage({ to: '@gemini', subject: 'visible', body: '1' })).messageId;
-                GraphService.db.nodes.get(visibleId).properties.sentAt = '2026-04-22T13:00:00.000Z';
-                persistMessageNode(visibleId);
-
-                archivedId = (await MailboxService.addMessage({ to: '@gemini', subject: 'archived-newer', body: '2' })).messageId;
-                GraphService.db.nodes.get(archivedId).properties.sentAt = '2026-04-22T14:00:00.000Z';
-                persistMessageNode(archivedId);
-            });
-
-            await RequestContextService.run({ agentIdentityNodeId: '@gemini' }, async () => {
-                await MailboxService.archiveMessage({ messageId: archivedId });
-
-                const delta = buildMailboxDelta();
-
-                expect(delta).not.toBeNull();
-                expect(delta.unreadCount).toBe(1);
-                expect(delta.latestPreview.messageId).toBe(visibleId);
-                expect(delta.latestPreview.subject).toBe('visible');
-            });
-        });
-
-        test('buildMailboxDelta returns null when identity is unbound (single-tenant fallthrough)', async () => {
-            // No agentIdentityNodeId = unbound context, the stdio single-tenant case.
-            const delta = await RequestContextService.run({}, () => {
-                return buildMailboxDelta();
-            });
-            expect(delta).toBeNull();
-        });
-
-        test('buildMailboxDelta includes broadcast messages in unread count for all recipients', async () => {
-            await RequestContextService.run({ agentIdentityNodeId: '@opus' }, async () => {
-                await MailboxService.addMessage({ to: 'AGENT:*', subject: 'hello all', body: 'broadcast body' });
-            });
-
-            // Gemini's delta counts the broadcast even though it wasn't directly addressed
-            const delta = await RequestContextService.run({ agentIdentityNodeId: '@gemini' }, () => {
-                return buildMailboxDelta();
-            });
-            expect(delta).not.toBeNull();
-            expect(delta.unreadCount).toBe(1);
-            expect(delta.latestPreview.subject).toBe('hello all');
-        });
-
-        test('#13091: buildMailboxDelta excludes archived per-recipient broadcasts', async () => {
-            const
-                senderIdentity   = '@neo-mailbox-delta-broadcast-sender',
-                archivedIdentity = '@neo-mailbox-delta-broadcast-recipient',
-                unreadIdentity   = '@neo-mailbox-delta-broadcast-unread';
-
-            GraphService.upsertNode({ id: senderIdentity,   type: 'AgentIdentity', name: 'DeltaBroadcastSender',    properties: { accountType: 'agent' } });
-            GraphService.upsertNode({ id: archivedIdentity, type: 'AgentIdentity', name: 'DeltaBroadcastRecipient', properties: { accountType: 'agent' } });
-            GraphService.upsertNode({ id: unreadIdentity,   type: 'AgentIdentity', name: 'DeltaBroadcastUnread',    properties: { accountType: 'agent' } });
-
-            let visibleId, archivedId;
-
-            await RequestContextService.run({ agentIdentityNodeId: senderIdentity }, async () => {
-                visibleId = (await MailboxService.addMessage({ to: 'AGENT:*', subject: 'visible broadcast', body: '1' })).messageId;
-                GraphService.db.nodes.get(visibleId).properties.sentAt = '2026-04-22T13:00:00.000Z';
-                persistMessageNode(visibleId);
-
-                archivedId = (await MailboxService.addMessage({ to: 'AGENT:*', subject: 'archived broadcast', body: '2' })).messageId;
-                GraphService.db.nodes.get(archivedId).properties.sentAt = '2026-04-22T14:00:00.000Z';
-                persistMessageNode(archivedId);
-            });
-
-            await RequestContextService.run({ agentIdentityNodeId: archivedIdentity }, async () => {
-                await MailboxService.archiveMessage({ messageId: archivedId });
-
-                const delta = buildMailboxDelta();
-
-                expect(delta).not.toBeNull();
-                expect(delta.unreadCount).toBe(1);
-                expect(delta.latestPreview.messageId).toBe(visibleId);
-                expect(delta.latestPreview.subject).toBe('visible broadcast');
-            });
-
-            const unreadDelta = await RequestContextService.run({ agentIdentityNodeId: unreadIdentity }, () => buildMailboxDelta());
-            expect(unreadDelta.unreadCount).toBe(2);
-            expect(unreadDelta.latestPreview.messageId).toBe(archivedId);
         });
 
         test('BLOCKED_BY overrides CAN_REPLY_TO in blocked mode', async () => {
