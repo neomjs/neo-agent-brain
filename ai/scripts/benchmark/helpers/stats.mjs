@@ -1,13 +1,14 @@
 /**
  * @module ai/scripts/benchmark/helpers/stats
- * @summary Pure statistical helpers for benchmark scripts — unit-testable without live LLM.
+ * @summary Pure statistical helpers for benchmark scripts — unit-testable without live I/O.
  *
  * Kept tiny on purpose: any benchmark script in `ai/scripts/benchmark/` that needs
  * median / percentile / summary can import from here instead of duplicating the
- * math. Lifted out of `gemma4-rem-benchmark.mjs` so the harness math is provably
- * correct independent of the (LLM-dependent) measurement loop.
+ * math. Consumed by `ai/scripts/benchmark/helpers/planeSamplerCore.mjs` and
+ * `ai/scripts/benchmark/setupClass-cold-start.mjs`.
  *
- * @see ai/scripts/benchmark/gemma4-rem-benchmark.mjs — primary consumer
+ * @see ai/scripts/benchmark/helpers/planeSamplerCore.mjs
+ * @see ai/scripts/benchmark/setupClass-cold-start.mjs
  * @see test/playwright/unit/ai/scripts/benchmark/stats.spec.mjs — unit tests
  */
 
@@ -19,7 +20,7 @@
 export function median(xs) {
     if (!Array.isArray(xs) || xs.length === 0) return 0;
     const sorted = [...xs].sort((a, b) => a - b);
-    const mid = Math.floor(sorted.length / 2);
+    const mid    = Math.floor(sorted.length / 2);
     return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
 
@@ -48,7 +49,7 @@ export function percentile(xs, p) {
     if (!Array.isArray(xs) || xs.length === 0) return 0;
     const sorted = [...xs].sort((a, b) => a - b);
     const rawIdx = Math.ceil(p * sorted.length) - 1;
-    const idx = Math.max(0, Math.min(rawIdx, sorted.length - 1));
+    const idx    = Math.max(0, Math.min(rawIdx, sorted.length - 1));
     return sorted[idx];
 }
 
@@ -65,10 +66,10 @@ export function percentile(xs, p) {
  */
 export function summarize(runs) {
     const okRuns = (runs || []).filter(r => !r.error);
-    const ttfts = okRuns.map(r => r.ttftMs);
-    const ttlts = okRuns.map(r => r.ttltMs);
-    const tpss = okRuns.map(r => r.tps);
-    const outs = okRuns.map(r => r.outputChars);
+    const ttfts  = okRuns.map(r => r.ttftMs);
+    const ttlts  = okRuns.map(r => r.ttltMs);
+    const tpss   = okRuns.map(r => r.tps);
+    const outs   = okRuns.map(r => r.outputChars);
 
     const summary = {
         n                 : okRuns.length,

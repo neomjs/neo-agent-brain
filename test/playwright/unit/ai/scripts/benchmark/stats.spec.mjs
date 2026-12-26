@@ -8,13 +8,11 @@ import {
 
 /**
  * @summary Coverage for `ai/scripts/benchmark/helpers/stats.mjs` — the pure
- * statistical helpers consumed by `gemma4-rem-benchmark.mjs` (Epic #12065 Sub 8 /
- * #12074).
+ * statistical helpers shared by Brain benchmark helpers (`planeSamplerCore.mjs`,
+ * `setupClass-cold-start.mjs`).
  *
- * The benchmark harness loops over LLM calls and reports per-bucket median /
- * p95. The math has to be provably right independent of whether a live gemma4
- * server is reachable, so these helpers live in their own module and get
- * exercised here without touching providers, sockets, or `.neo-ai-data/`.
+ * Keeps median / percentile / summary math provably right independent of live
+ * measurement loops, without touching providers, sockets, or `.neo-ai-data/`.
  *
  * Test axes:
  * - `median` — odd/even length, empty, single, unsorted input non-mutation
