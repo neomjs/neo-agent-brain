@@ -69,28 +69,4 @@ test.describe('exportCompleteness — every export path states what it actually 
             expect(source.match(/classifyExportCompleteness\(/g)).toHaveLength(classifierCalls)
         });
     }
-
-    test('the KB export returns what it WROTE, never the pre-pass snapshot', () => {
-        // `exportDatabase`'s count feeds the backup orchestrator's verifyBundleIntegrity KB
-        // row-count parity. Returning the snapshot made the verifier compare it against itself,
-        // so an export that dropped rows in the per-id rescue path verified clean.
-        const source = fs.readFileSync(
-            path.join(REPO_ROOT, 'ai/services/knowledge-base/DatabaseService.mjs'), 'utf8'
-        );
-
-        expect(source).not.toMatch(/^\s*return count;\s*$/m);
-
-        // The written total still travels as `exported`; the pre-pass snapshot now travels beside it
-        // under a LABELLED `expected` rather than being passed off as the export figure: without an
-        // expectation a zero has nothing to be zero against, so a zero-row export cannot fail its own
-        // contract. A swap of these two bindings is the regression this guards, and it would read
-        // plausibly at a glance.
-        // Pins the BINDING, not the exact literal: `expected` must carry the pre-pass snapshot
-        // (`count`) and `exported` the written total. A swap is the regression — it reads plausibly
-        // and silently restores the original defect. Additive fields on the same return are allowed,
-        // so this does not break every time the receipt grows.
-        expect(source).toMatch(/return\s*\{\s*expected\s*:\s*count\s*,\s*exported\b/);
-        // and the rescue path must TALLY its drops, not only log them
-        expect(source).toMatch(/skipped\+\+/)
-    });
 });

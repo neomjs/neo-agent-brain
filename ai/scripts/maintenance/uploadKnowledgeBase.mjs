@@ -266,8 +266,7 @@ async function stageLocalCollectionExport({
         throw new Error(
             `Knowledge Base export did not complete cleanly (status=${exportResult.status}, ` +
             `reason=${exportResult.reason ?? 'unknown'}, count=${exportResult.count ?? 'n/a'}, ` +
-            `expected=${exportResult.expected ?? 'n/a'}). Refusing to ship an incomplete or degraded release artifact ` +
-            '(if a Knowledge Base sync ran concurrently, re-run the command).'
+            `expected=${exportResult.expected ?? 'n/a'}). Refusing to ship an incomplete or degraded release artifact.`
         );
     }
 

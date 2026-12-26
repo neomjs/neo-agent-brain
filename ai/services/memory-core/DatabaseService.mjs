@@ -8,6 +8,7 @@ import DestructiveOperationGuard                                             fro
 import {classifyExportCompleteness, EXPORT_COMPLETENESS, recordExportGrowth} from './helpers/exportCompleteness.mjs';
 import {toChromaRecordSets}                                                  from './helpers/turnDocumentText.mjs';
 import {partitionRowsByVectorValidity, summarizeVectorRejections}            from './helpers/vectorWriteInvariant.mjs';
+import {chromaReadRows}                                                      from '../shared/vector/chromaClientPrimitives.mjs';
 import {validateJsonlSourceFile}                                             from './helpers/vectorJsonlSourceValidation.mjs';
 import {importGraphJsonl}                                                    from './helpers/graphJsonlImport.mjs';
 import {
@@ -85,9 +86,8 @@ class DatabaseService extends Base {
             ? await collection.resolveCollectionId()
             : collection?.id ?? null;
 
-        // 1. Get total count first
-        const count = await collection.count();
-        if (count === 0) {
+        const {ids} = await collection.get({include: []});
+        if (ids.length === 0) {
             logger.log(`No documents found in ${collectionName} to export.`);
             return {
                 collection     : collectionName,
@@ -101,7 +101,7 @@ class DatabaseService extends Base {
             }
         }
 
-        logger.log(`Found ${count} documents in ${collectionName} to export.`);
+        logger.log(`Found ${ids.length} documents in ${collectionName} to export.`);
 
         await fs.ensureDir(backupPath);
         const timestamp   = new Date().toISOString().replace(/:/g, '-');
@@ -113,83 +113,30 @@ class DatabaseService extends Base {
             backupFile,
             // A receipt for `bundle-meta.json`, never a reader input: readers detect by extension.
             payloadEncoding: bundlePayloadEncoding(backupFile),
-            expected       : count,
+            expected       : ids.length,
             exported       : 0,
             skipped        : 0,
             skippedIds     : []
         };
 
-        // 2. Paginated Fetch
-        const limit  = 2000; // Safe batch size
-        let   offset = 0;
-
-        while (offset < count) {
-            logger.log(`Fetching batch: ${offset} to ${Math.min(offset + limit, count)} of ${count}`);
-
-            let batch;
-            try {
-                batch = await collection.get({
-                    include: ["documents", "embeddings", "metadatas"],
-                    limit,
-                    offset : offset
-                });
-            } catch (batchErr) {
-                logger.log(`Batch ${offset} fetch failed: ${batchErr.message}. Initiating surgical 1-by-1 rescue mode...`);
-
-                // Fetch only IDs first to bypass corrupt payload/embedding pointers
-                const idBatch = await collection.get({
-                    include: [],
-                    limit,
-                    offset : offset
-                });
-
-                batch = {ids: [], metadatas: [], documents: [], embeddings: []};
-
-                for (const id of idBatch.ids) {
-                    try {
-                        const single = await collection.get({
-                            ids    : [id],
-                            include: ["documents", "embeddings", "metadatas"]
-                        });
-
-                        if (single.ids && single.ids.length > 0) {
-                            batch.ids.push(single.ids[0]);
-                            batch.documents.push(single.documents[0]);
-                            batch.metadatas.push(single.metadatas[0]);
-                            batch.embeddings.push(single.embeddings[0]);
-                        }
-                    } catch (singleErr) {
-                        stats.skipped++;
-                        stats.skippedIds.push(id);
-                        logger.error(`Skipping corrupted vector ID during export: ${id} (${singleErr.message})`);
-                    }
-                }
+        for await (const {rows, gone, unreadable} of chromaReadRows({collection, ids, logger})) {
+            for (const row of rows) {
+                writeStream.write(JSON.stringify(row) + '\n');
             }
 
-            if (!batch.ids || batch.ids.length === 0) break;
+            stats.expected -= gone;
+            stats.exported += rows.length;
+            stats.skipped  += unreadable.length;
+            stats.skippedIds.push(...unreadable);
 
-            for (let i = 0; i < batch.ids.length; i++) {
-                const record = {
-                    id       : batch.ids[i],
-                    embedding: batch.embeddings[i],
-                    metadata : batch.metadatas[i],
-                    document : batch.documents[i]
-                };
-                writeStream.write(JSON.stringify(record) + '\n');
-                stats.exported++;
-            }
-
-            offset += limit;
+            logger.log(`Exported ${stats.exported} of ${stats.expected} documents`);
         }
 
         await endBundlePayload(writeStream);
 
         const verdict = classifyExportCompleteness(stats.exported, stats.expected);
 
-        // An unreadable count cannot certify a bundle, and a collection that GREW is not a loss.
-        // Treating every inequality as a partial export aborted the entire backup on `32272/32271`
-        // — one row MORE than expected — because a live agent wrote a memory mid-export.
-        if (verdict === EXPORT_COMPLETENESS.partial || verdict === EXPORT_COMPLETENESS.indeterminate) {
+        if (verdict !== EXPORT_COMPLETENESS.complete) {
             const error = new Error(
                 `PARTIAL_COLLECTION_EXPORT: ${collectionName} exported ${stats.exported}/${stats.expected} ` +
                 `records to ${backupFile}; skipped ${stats.skipped} corrupted vector id(s). Verdict: ${verdict}.`
@@ -197,20 +144,6 @@ class DatabaseService extends Base {
             error.code    = 'PARTIAL_COLLECTION_EXPORT';
             error.details = {...stats, verdict};
             throw error
-        }
-
-        if (verdict === EXPORT_COMPLETENESS.grew) {
-            // Every row the snapshot knew about was written, plus late arrivals — aborting here
-            // destroys a usable bundle. It is NOT provable completeness either: this loop pages by
-            // offset, so an insert landing in an already-walked page shifts later rows, and a
-            // concurrent write can skip one row while duplicating another and still finish high.
-            recordExportGrowth(stats);
-
-            logger.warn(
-                `[DatabaseService] ${collectionName} grew during export: ${stats.exported}/${stats.expected} ` +
-                `(+${stats.growthDelta}). Every snapshotted row was captured; because this path pages by ` +
-                'offset, the bundle is complete-or-better but not provably exact.'
-            );
         }
 
         logger.log(`Successfully exported ${stats.exported}/${stats.expected} documents from ${collectionName} to: ${backupFile}`);

@@ -157,22 +157,10 @@ test.describe('KB_DatabaseService — manageDatabaseBackup (#10129 Phase 1)', ()
         ];
 
         const fakeCollection = {
-            name : 'fake-kb-populated',
-            count: async () => fakeRows.length,
-            get  : async ({include = [], limit, offset = 0} = {}) => {
-                if (include.length === 0) {
-                    return {ids: fakeRows.map(r => r.id)};
-                }
-
-                const sliced = fakeRows.slice(offset, offset + (limit ?? fakeRows.length));
-
-                return {
-                    ids       : sliced.map(r => r.id),
-                    documents : sliced.map(r => r.document),
-                    metadatas : sliced.map(r => r.metadata),
-                    embeddings: sliced.map(r => r.embedding)
-                };
-            }
+            name: 'fake-kb-populated',
+            get : async ({include = []} = {}) => include.length === 0
+                ? {ids: fakeRows.map(r => r.id)}
+                : {ids: fakeRows.map(r => r.id), documents: fakeRows.map(r => r.document), metadatas: fakeRows.map(r => r.metadata), embeddings: fakeRows.map(r => r.embedding)}
         };
 
         KB_ChromaManager.getKnowledgeBaseCollection = async () => fakeCollection;
@@ -210,9 +198,8 @@ test.describe('KB_DatabaseService — manageDatabaseBackup (#10129 Phase 1)', ()
         const rows                         = [{id: 'rel-1', embedding: [0.5, 0.6], metadata: {kind: 'class'}, document: 'doc'}];
 
         KB_ChromaManager.getKnowledgeBaseCollection = async () => ({
-            name : 'fake-kb-release',
-            count: async () => rows.length,
-            get  : async ({include = []} = {}) => include.length === 0
+            name: 'fake-kb-release',
+            get : async ({include = []} = {}) => include.length === 0
                 ? {ids: rows.map(r => r.id)}
                 : {ids: rows.map(r => r.id), documents: rows.map(r => r.document), metadatas: rows.map(r => r.metadata), embeddings: rows.map(r => r.embedding)}
         });
@@ -230,9 +217,8 @@ test.describe('KB_DatabaseService — manageDatabaseBackup (#10129 Phase 1)', ()
 
     test('returns gracefully without producing a JSONL when the collection is empty', async () => {
         const emptyCollection = {
-            name : 'fake-kb-empty',
-            count: async () => 0,
-            get  : async () => { throw new Error('get() should not be called on empty collection'); }
+            name: 'fake-kb-empty',
+            get : async () => ({ids: []})
         };
 
         KB_ChromaManager.getKnowledgeBaseCollection = async () => emptyCollection;
@@ -263,26 +249,25 @@ test.describe('KB_DatabaseService — manageDatabaseBackup (#10129 Phase 1)', ()
 
     /**
      * A two-tenant collection double that honours `where` the way Chroma does (a row without the field
-     * matches nothing) and records every `get`. `failBatchReads` breaks the full-row page reads so the
-     * per-id rescue path runs.
+     * matches nothing) and records every `get`. `failBatchReads` breaks each read of more than one full
+     * row, so that the row-by-row path runs.
      */
     const makeTenantCollection = ({rows, failBatchReads = false}) => {
         const calls = [];
 
         return {
             calls,
-            name : 'fake-kb-tenants',
-            count: async () => rows.length,
-            get  : async (args = {}) => {
+            name: 'fake-kb-tenants',
+            get : async (args = {}) => {
                 calls.push(args);
 
-                const {ids, where, include = [], limit = rows.length, offset = 0} = args;
+                const {ids, where, include = []} = args;
 
-                if (failBatchReads && !ids && include.includes('embeddings')) throw new Error('corrupted segment');
+                if (failBatchReads && ids?.length > 1 && include.includes('embeddings')) throw new Error('corrupted segment');
 
                 const selected = ids
                     ? rows.filter(row => ids.includes(row.id))
-                    : rows.filter(row => !where || row.metadata.tenantId === where.tenantId.$eq).slice(offset, offset + limit);
+                    : rows.filter(row => !where || row.metadata.tenantId === where.tenantId.$eq);
 
                 return {
                     ids       : selected.map(row => row.id),
@@ -318,11 +303,11 @@ test.describe('KB_DatabaseService — manageDatabaseBackup (#10129 Phase 1)', ()
 
         expect(readExportedIds(dir)).toEqual(['shared-1', 'shared-2']);
         expect(result.scope).toEqual({tenantId: defaultTenantId});
-        // `count()` cannot be scoped, so the snapshot is the scoped id count: a complete capture, not a partial one.
         expect(result.expected).toBe(2);
         expect(result.count).toBe(2);
         expect(result.status).toBe('complete');
-        expect(collection.calls.every(args => args.where?.tenantId?.$eq === defaultTenantId)).toBe(true)
+        // Every read is the scoped one or goes by the ids that it returned
+        expect(collection.calls.every(({ids, where}) => ids ? ids.every(id => id.startsWith('shared-')) : where.tenantId.$eq === defaultTenantId)).toBe(true)
     });
 
     test('the per-id rescue path keeps the tenant scope, so a corrupted page cannot rescue another tenant\'s rows', async () => {
@@ -337,7 +322,7 @@ test.describe('KB_DatabaseService — manageDatabaseBackup (#10129 Phase 1)', ()
         await KB_DatabaseService.manageDatabaseBackup({action: 'export', backupPath: dir, defaultTenantOnly: true});
 
         expect(readExportedIds(dir)).toEqual(['shared-1', 'shared-2']);
-        expect(collection.calls.some(args => args.ids)).toBe(true) // the rescue path ran
+        expect(collection.calls.filter(({ids, include}) => ids?.length === 1 && include.length > 0)).toHaveLength(2) // the row-by-row path ran
     });
 
     test('a default-tenant export that matches no rows is degraded as a scope miss, not reported as an empty corpus', async () => {

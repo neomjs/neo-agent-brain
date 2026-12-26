@@ -111,20 +111,48 @@ the shared skill substrate on npm. Inside this repository:
 
 1. **Looking for somewhere to start?** Take an issue labelled
    <a href="../../issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22">good first issue</a>
-   or <a href="../../issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22">help wanted</a>: comment on one to claim it (see 3).
-   No approval round needed; they are already approved. Most carry both labels, and both are open to you whether this
-   is your first pull request or your tenth. Good first issue means the ticket holds everything you need to finish it;
-   it is no promise that the work is small. An unassigned open issue works the same way.
+   or <a href="../../issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22">help wanted</a>: comment `/claim` on one to
+   claim it (see 3). No approval round needed; they are already approved. Most carry both labels, and both are open to
+   you whether this is your first pull request or your tenth. Good first issue means the ticket holds everything you
+   need to finish it; it is no promise that the work is small. On an unassigned issue without either curated label, ask
+   on the ticket and wait for a maintainer to confirm scope and assign it.
 2. For anything else, please ***always*** create a new issue inside our <a href="../../issues">Issues Tracker</a> first
    and wait for approval. This ensures that your idea fits the scope of the project and makes it less likely to get a
    rejected PR. We will do our best to reply to new tickets within 7d max. In case we don't, feel free to bump the ticket.
-3. **Claim before you start.** To work on an existing ticket, comment there; we assign the first person who asks.
-   An automatic reply tells you whether you are first in line. If you are, the ticket is yours: start right away, and a
-   maintainer confirms the assignment. You can open a PR without being assigned, but we merge the first approve-worthy PR
-   for a ticket, so if someone else holds it or gets there first, your work may not land. An assignment is what protects
-   your time.
-   To keep the project moving, a claim lasts 3 days, and any comment you leave on the ticket starts the 3 days again.
-   After 3 days without a word from you, the ticket may go to another contributor.
+3. **Claim before you start.** This repository follows the canonical Neo.mjs contributor claim policy
+   ([Engine `CONTRIBUTING.md`](https://github.com/neomjs/neo/blob/dev/CONTRIBUTING.md) and
+   [ADR 0043](learn/agentos/decisions/0043-capacity-aware-runway-reviewer-routing-and-fair-claims.md)) via the pinned
+   reusable workflows in [`neomjs/neo`](https://github.com/neomjs/neo). To work on a curated ticket (`good first issue`
+   or `help wanted`), comment `/claim` there. Priority belongs to the **first valid eligible claim comment** within the
+   issue's current reopen epoch (if a non-claim comment is edited into a claim later, the edit timestamp governs — never
+   its earlier creation time). Assignment records custody without extending or resetting the clock, so delayed bot or
+   maintainer assignment never strips claimant priority. On uncurated issues (without `good first issue` or
+   `help wanted`), a maintainer decides scope and assignment first.
+   You can hold one open curated claim in this repository, or two once you have five merged pull requests across the
+   public `neomjs` repositories. A denied claim starts no reservation (and freeing a slot never retroactively activates
+   it); comment `/claim` again once the issue or a slot becomes free. A maintainer can unassign and release a claim
+   from an account that sprays them.
+   **24-hour claim window and protected delivery.** Effective from **`2026-12-26T10:00:00Z`**, a valid claim reserves
+   the issue for **24 hours** from your claim comment's effective timestamp to open a **substantive, ready-for-review,
+   same-scope pull request** linked to the issue (a draft must be marked ready for review and linked by the 24-hour
+   deadline). Once opened on time, your priority is **protected through CI, reviewer, and merge waits** — time waiting
+   on maintainers or runners never counts against your clock. When a maintainer reviewer formally requests changes
+   (`CHANGES_REQUESTED`), a new **24-hour response window** starts from that review submission and renews only on each
+   **substantive file-changing commit**; plain comments, comment edits, and empty or no-op pushes never renew a claim or
+   response window. Finite explicit maintainer extensions (`/extend-claim @user until <ISO-8601>`) are exceptional and
+   honored when explicitly recorded. **Historical grandfathering:** pre-activation claims accepted before
+   `2026-12-26T10:00:00Z` — or explicitly promised 3 days under the superseded pre-activation policy — retain their
+   originally promised 3-day terms and are never retroactively shortened.
+   If your plans change sooner, comment `/unclaim` (or "please unassign me") on the ticket to release the claim cleanly
+   — an automatic reply confirms the release. After an unprotected claim expires without timely qualifying delivery or
+   is explicitly withdrawn, if eligible, substantive, ready-for-review, same-scope competing pull requests already
+   exist, review custody and assignment pass to the **oldest eligible pull request** (`created_at` / ID first) with
+   transparent, non-coercive notices to both authors — **never automatic merge or automatic closure**, and normal
+   standing, independent cross-family review, and exact-head green CI still apply. Please avoid opening speculative
+   unclaimed pull requests on reserved issues: speculative PRs do not win by review speed.
+   The claim responder also assigns the author of a qualifying pull request on an unclaimed curated issue when they are
+   eligible under the standing rules above, and posts neutral overlap, residual-scope, or release notices where
+   applicable.
 4. Please make sure that pull requests are always related to an issue inside our <a href="../../issues">Issues Tracker</a>.
    Every pull request resolves **one** issue and must include **`Resolves #<issue-id>` on its own line** in the PR
    description (`Fixes #N` and `Closes #N` are rejected by our `Shared PR Baseline` CI check). Opening a PR in the
@@ -179,8 +207,9 @@ the first meaningful content revision stays with you unless you ask for help soo
 * **Dependency dates vs. check-ins and claims:** A concrete reply-by date is used only when there is a named blocked
   dependency and an available author action; it gives at least three working days from the latest legitimate
   action-adding handback and states the date and timezone. Repeating an unchanged request does not reset the date.
-  Ordinary check-ins stay separate, and this repository's existing 3-day ticket-claim rules, competing-PR precedence,
-  and existing standing conventions stay unchanged (scoped help creates no priority over another PR).
+  Ordinary check-ins stay separate, and this repository's 24-hour ticket-claim rules (with pre-activation 3-day claims
+  grandfathered), post-expiry competing-PR custody rules, and existing standing conventions stay unchanged (scoped help
+  creates no priority over another PR).
 * **Truthful credit and merged close targets:** Your commit authorship and original PR credit stay intact, and declining
   help alone never justifies replacing your PR. If the original close-target issue merges through another PR while your
   PR still carries useful remaining work, a maintainer compares the residual diff against `dev` and offers to retarget
