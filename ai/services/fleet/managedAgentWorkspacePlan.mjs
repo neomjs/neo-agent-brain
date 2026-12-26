@@ -1,10 +1,11 @@
-import path                            from 'node:path';
-import {isDeepStrictEqual}             from 'node:util';
-import {MCP_SERVERS}                   from '../../../src/fleet/contract/mcpServers.mjs';
-import {REMOTE_MCP_CREDENTIAL_ENV_VAR} from './mcpServers.mjs';
-import {supportsTenantMcpTarget}       from '../../../src/fleet/contract/harnessTypes.mjs';
-import {LAUNCHABLE_HARNESS_TYPES}      from './deriveHarnessLaunchSpec.mjs';
-import {REPO_FORGES}                   from './deriveAgentRepoPath.mjs';
+import path                                           from 'node:path';
+import {isDeepStrictEqual}                            from 'node:util';
+import {MCP_SERVERS}                                  from '../../../src/fleet/contract/mcpServers.mjs';
+import {REMOTE_MCP_CREDENTIAL_ENV_VAR}                from './mcpServers.mjs';
+import {supportsTenantMcpTarget}                      from '../../../src/fleet/contract/harnessTypes.mjs';
+import {AGENT_IDENTITY_ENV_VAR, LAUNCHABLE_HARNESS_TYPES} from './deriveHarnessLaunchSpec.mjs';
+import {LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR}  from './mcpLaunchAdmission.mjs';
+import {REPO_FORGES}                                  from './deriveAgentRepoPath.mjs';
 
 const NEO_MCP_NAME_PREFIX = 'neo-mjs-';
 
@@ -436,6 +437,32 @@ export function launchRowEnvNames(server) {
         redeemed: keep([...server.runtimeEnv, ...server.requiredRuntimeEnv, ...server.secretEnv]),
         required: keep([...server.requiredRuntimeEnv, ...server.secretEnv])
     }
+}
+
+/**
+ * @summary True when an installed Codex row is the launcher table Fleet renders for a server it starts through
+ * the issuer: the bound runtime runs the launcher for that server, nothing is forwarded from the host, and the env
+ * holds the plan's Node runtime env, the seat's login, the plane placement, the issuer and a grant, nothing else.
+ * The grant is minted per Start, so only its presence is compared.
+ * @param {Object} transport The installed row's `transport`.
+ * @param {Object} planRow The bound plan row of that server.
+ * @param {String} identity The seat's forge login.
+ * @returns {Boolean}
+ */
+export function isLaunchedRow(transport, planRow, identity) {
+    const
+        env     = transport.env && typeof transport.env === 'object' ? transport.env : {},
+        runtime = planRow.environment || {},
+        allowed = new Set([...Object.keys(runtime), AGENT_IDENTITY_ENV_VAR, LAUNCH_ISSUER_ENV_VAR, LAUNCH_GRANT_ENV_VAR,
+            ...launchRowEnvNames(planRow).placement]);
+
+    return transport.command === planRow.command &&
+        isDeepStrictEqual(transport.args, [path.join(planRow.sourceRoot, LAUNCHER_ENTRYPOINT), '--server', planRow.key]) &&
+        !(transport.env_vars?.length) &&
+        Object.entries(runtime).every(([name, value]) => env[name] === value) &&
+        env[AGENT_IDENTITY_ENV_VAR] === identity &&
+        [LAUNCH_ISSUER_ENV_VAR, LAUNCH_GRANT_ENV_VAR].every(name => typeof env[name] === 'string' && env[name] !== '') &&
+        Object.keys(env).every(name => allowed.has(name))
 }
 
 /** @private */

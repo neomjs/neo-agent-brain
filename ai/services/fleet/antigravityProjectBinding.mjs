@@ -1,7 +1,10 @@
-import fs                             from 'node:fs/promises';
-import path                           from 'node:path';
-import {isDeepStrictEqual}            from 'node:util';
-import WebSocket                      from 'ws';
+import {realpathSync}               from 'node:fs';
+import fs                           from 'node:fs/promises';
+import path                         from 'node:path';
+import {isDeepStrictEqual}          from 'node:util';
+import WebSocket                    from 'ws';
+import {LAUNCH_ADMISSION_REASONS}   from '../../../src/fleet/contract/launchAdmission.mjs';
+import {recoverLaunchProfileGrants} from './launchProfileCustody.mjs';
 import {readAntigravityListenerChain} from './probeAntigravityRuntime.mjs';
 import {
     AntigravityProjectRegistryRefusal,
@@ -694,4 +697,110 @@ function terminateSocket(socket) {
     } catch {
         cleanup()
     }
+}
+
+/**
+ * @summary Finish a curated Antigravity Start only after its trusted project binding succeeds.
+ * The reservation remains reserved across the await. Failure or Stop revokes that exact generation
+ * before ordinary process cleanup; successful activation requires the same tracked live PID/birth.
+ * A bound Start proves the harness generation it ran. A refused binding, never a Stop, leaves one Fleet
+ * log line naming the seat, the refusal code and the harness generation it ran, and its error carries
+ * `harnessBindingRefusal` for {@link FleetLifecycleService#harnessBindingRetry}.
+ * @param {Object} lifecycle Lifecycle service instance.
+ * @param {Object} options `{id, agent, record, env, opts, callback}`
+ * @returns {Promise<Object>} Running status after binding, or a finite canceled Start result.
+ */
+export async function finishAntigravityStartRecord(lifecycle, {id, agent, record, env, opts, callback}) {
+    const
+        launchAdmission = opts.launchAdmission,
+        generation      = launchAdmission.generation,
+        signal          = opts.startSignal,
+        descriptor      = Object.freeze({id, pid: record.pid, pidStartedAt: record.pidStartedAt, instanceHome: record.instanceHome, cwd: record.cwd, signal});
+    let failureReason = null, failureCause = null;
+
+    try {
+        if (!signal.aborted) {
+            await callback(descriptor);
+            if (!signal.aborted && record.runtimeStart) {
+                await recoverLaunchProfileGrants({managedRoot: realpathSync(lifecycle.getInstanceRoot()),
+                    instanceHome: record.instanceHome, workspaceRoot: record.cwd, binding: record.runtimeStart.profile});
+            }
+        }
+
+        const live = !signal.aborted && lifecycle.processes.get(id) === record && record.pid === descriptor.pid &&
+                  record.pidStartedAt === descriptor.pidStartedAt ? lifecycle.probeSeat(record) : null,
+              reservation = !signal.aborted && live === 'live' && record.state === 'running'
+                  ? lifecycle.getLaunchAdmission().statusOf(id) : null;
+
+        failureReason = signal.aborted ? LAUNCH_ADMISSION_REASONS.STOP_REQUESTED
+            : live === 'gone' ? LAUNCH_ADMISSION_REASONS.PROCESS_EXITED
+            : live !== 'live' || record.state !== 'running' ? LAUNCH_ADMISSION_REASONS.START_FAILED
+            : reservation?.state !== 'reserved' || reservation.generation !== generation ? LAUNCH_ADMISSION_REASONS.PLAN_CHANGED : null;
+
+        if (!failureReason) {
+            await lifecycle.activateLaunchAdmission({id, agent, record, env, launchAdmission});
+            await lifecycle.markHarnessGenerationProven(opts.remoteMcpCapability?.harnessGeneration);
+            return lifecycle.status(id)
+        }
+    } catch (error) {
+        failureCause  = error;
+        failureReason = signal.aborted ? LAUNCH_ADMISSION_REASONS.STOP_REQUESTED : LAUNCH_ADMISSION_REASONS.START_FAILED
+    }
+
+    failureReason ??= LAUNCH_ADMISSION_REASONS.START_FAILED;
+    let stopResult = null, cleanupFailed = false;
+
+    const recordCleanupError = error => { failureCause ??= error; cleanupFailed = true; return null };
+    const tryCleanup         = async fn => { try { return await fn() } catch (error) { return recordCleanupError(error) } };
+
+    try { lifecycle.getLaunchAdmission().revoke(id, failureReason, {generation}) } catch (error) { recordCleanupError(error) }
+
+    if (lifecycle.processes.get(id) === record && record.state !== 'stopped') {
+        const ownership = lifecycle.probeSeat(record);
+
+        if (ownership === 'gone') {
+            // `gone` includes a PID now owned by a process born later. Finalize our record and
+            // lease without delivering a signal to that unrelated process.
+            await tryCleanup(() => lifecycle.finalizeExitedProcess(record, {code: null, signal: null}))
+        } else if (ownership === 'unknown') {
+            // An answering but unidentifiable PID is not safe to signal or call stopped. Hold
+            // this exact record so a later Start cannot replace it while ownership is unclear.
+            lifecycle.holdUnidentifiedSeat(record)
+        } else {
+            stopResult = await tryCleanup(() => lifecycle.stop(id, {cancelPending: false}))
+        }
+    } else if (record.finalizePromise) {
+        await tryCleanup(() => record.finalizePromise)
+    }
+
+    const originalSeat = record.ownershipUnresolved || record.state === 'stopped' ? null : lifecycle.probeSeat(record);
+    if (originalSeat === 'live') failureCause ??= new Error('the original Antigravity process is still live after its lifecycle record changed');
+    const cleanupUnresolved = Boolean(cleanupFailed || record.ownershipUnresolved || record.cleanupUnresolved || stopResult?.cleanupUnresolved || (originalSeat && originalSeat !== 'gone'));
+
+    const harnessGeneration = opts.remoteMcpCapability?.harnessGeneration;
+
+    if (!signal.aborted) {
+        // the Start answers the cockpit with a fixed refusal, so this line is the only record of which step refused
+        const code = typeof failureCause?.code === 'string' && /^[\w-]{1,64}$/.test(failureCause.code) ? failureCause.code : failureReason;
+
+        console.warn(`[FleetLifecycleService] seat '${id}' Antigravity binding refused (${code})` +
+            (harnessGeneration ? ` on generation ${harnessGeneration.shortVersion} (${String(harnessGeneration.generationId).slice(0, 12)})` : '') +
+            (cleanupUnresolved ? '; its cleanup is unresolved.' : '; the seat was stopped.'))
+    }
+
+    const bindingError = (message, extra = null) => Object.assign(
+        new Error(`FleetLifecycleService.start: Antigravity project binding failed; ${message}`,
+            failureCause ? {cause: failureCause} : undefined),
+        {code: 'ANTIGRAVITY_BINDING_FAILED'},
+        extra
+    );
+
+    if (cleanupUnresolved) throw bindingError(`cleanup for agent '${id}' is unresolved.`);
+    if (signal.aborted) return lifecycle.canceledStart(id);
+
+    // only the binding's own refusal can count against the build; a later step's failure says nothing about it
+    throw bindingError('the seat was stopped before admission activation.',
+        failureCause instanceof AntigravityProjectBindingRefusal && harnessGeneration
+            ? {harnessBindingRefusal: {family: harnessGeneration.family, generationId: harnessGeneration.generationId, code: failureCause.code}}
+            : null)
 }

@@ -16,7 +16,7 @@ import {toBareIdentity}                                             from '../../
 import {AUTH_FAILURES, LISTENER_STATE_RELATIVE}                     from '../../scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
 import {AGENT_IDENTITY_ENV_VAR, AGENT_IDENTITY_PATTERN, AMBIENT_ENV_KEYS, ENV_KEY_PATTERN, HARNESS_AUTH_MARKERS,
         HARNESS_BINARY_LEAF_KEYS, SURVIVING_HARNESS_TYPES, authHomeOf, deriveCodexHome, deriveHarnessLaunchSpec,
-        guiProfileDir, isCuratedAntigravity, isLaunchedRow, isPlainObject, mergeValidatedEnv, normalizeAgentIdentity,
+        guiProfileDir, isCuratedAntigravity, isPlainObject, mergeValidatedEnv, normalizeAgentIdentity,
         parseCodexMcpList, pickAmbientEnv, profileArgOf, resolveAgentLaunchSpec,
         resolveRemoteMcpCapabilityProbe} from './deriveHarnessLaunchSpec.mjs';
 import {readSeatSettings}                                                                         from './readSeatSettings.mjs';
@@ -30,19 +30,18 @@ import knowledgeBaseConfig                                                      
 import neuralLinkConfig                                                                           from '../../mcp/server/neural-link/config.mjs';
 import githubWorkflowConfig                                                                       from '../../mcp/server/github-workflow/config.mjs';
 import gitlabWorkflowConfig                                                                       from '../../mcp/server/gitlab-workflow/config.mjs';
-import {MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS}                                                 from './managedAgentWorkspacePlan.mjs';
+import {MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS, isLaunchedRow}                                  from './managedAgentWorkspacePlan.mjs';
 import McpLaunchAdmissionService                                                                  from './McpLaunchAdmissionService.mjs';
 import {LAUNCH_ADMISSION_REASONS}                                                                 from '../../../src/fleet/contract/launchAdmission.mjs';
 import {CODEX_HELPER_PROOF_MISSING_REASON, resolveCodexDesktopCapability, runCodexDesktopCleanup} from './manageCodexDesktopRuntime.mjs';
 import {HARNESS_GENERATION_STORE, appBundleOf, assertWaitingTrialGeneration,
         harnessGenerationBinaryPath, isHarnessGenerationId, readHarnessHostGate, selectStartHarnessGeneration} from './harnessGeneration.mjs';
-import {classifyBindingRefusal}            from './antigravityProjectBinding.mjs';
+import {classifyBindingRefusal, finishAntigravityStartRecord} from './antigravityProjectBinding.mjs';
 import {GIT_IDENTITY_ENV, gitIdentityEnv}  from './seatGitIdentity.mjs';
 import {runtimeGenerationPin}              from './runtimeGeneration.mjs';
 import {assertRuntimeGenerationReferences} from './runtimeGenerationLease.mjs';
-import {abortPendingStarts, admissionOwnsBridgeToken, clearBootstrapTimer, finishAntigravityStartRecord,
-        hasGenerationFamily, projectRoute, runWithRuntimePrefetch, shortGenerationId, stopOutcome,
-        teardownOpenCodeWakeRoute, verifyHandoffSurvivors, verifyRecoveredRuntimeSeats} from './runtimeGenerationRecovery.mjs';
+import {admissionOwnsBridgeToken, hasGenerationFamily, runWithRuntimePrefetch, shortGenerationId,
+        verifyHandoffSurvivors, verifyRecoveredRuntimeSeats} from './runtimeGenerationRecovery.mjs';
 import {BASE_PROCESS_RECORD, SEAT_LEASE_FILE, UNSUPERVISED_EXIT, adoptLeasedSeatRecord, createSeatRuntimeRecord,
         execBounded, failureMessage, gitlabProjectOf, hasSeatProfile, inspectProcess, isBridgeSigningAuthority,
         isUnresolvedCleanup, listProcessCommands, readSeatLeaseFile, readShebangLine, runsSeatLaunch, seatLeasePath,
@@ -86,6 +85,48 @@ const cloneMapEntry = (map, id) => {
 /** @summary True when `items` maps 1:1 onto `expectedKeys` with no missing or duplicate entries. */
 function hasExactKeys(items, byKey, expectedKeys) {
     return items.length === expectedKeys.length && byKey.size === expectedKeys.length && expectedKeys.every(key => byKey.has(key))
+}
+
+/** @summary Projects a tracked wake or rotation route into its non-secret status shape. */
+function projectRoute(route, includeOpenCode = false) {
+    if (!route) return null;
+    const keys   = [...(includeOpenCode ? ['port', 'sessionId', 'projectId', 'directory', 'envelopePath'] : []), 'adapter', 'addressType', 'instanceAddress', 'subscriptionId'],
+          result = {state: route.state, reason: route.reason};
+    for (const key of keys) result[key] = route[key] ?? null;
+    return result
+}
+
+/** @summary Clears any pending OpenCode wake-bootstrap timer on `record`. */
+const clearBootstrapTimer = record => { clearTimeout(record.openCodeBootstrapTimer); record.openCodeBootstrapTimer = null };
+
+/** @summary Formats the standard `{success, id, state, cleanupUnresolved}` answer returned by `stop`. */
+const stopOutcome = (record, {id = record.id, success = record.state === 'stopped', canceledStarts = 0} = {}) => ({
+    success, id, state: record?.state ?? 'stopped', cleanupUnresolved: isUnresolvedCleanup(record), ...(canceledStarts ? {canceledStarts} : {})
+});
+
+/** @summary Stops the OpenCode bootstrap timer, removes its wake envelope, and degrades `record.wakeRoute`. */
+function teardownOpenCodeWakeRoute(record, reason, {appendCleanupFailure = false} = {}) {
+    clearBootstrapTimer(record);
+    if (!record.wakeRoute) return;
+
+    let finalReason = typeof reason === 'function' ? reason(record.wakeRoute) : reason;
+    try { fs.rmSync(record.wakeRoute.envelopePath, {force: true}) } catch {
+        if (appendCleanupFailure) finalReason += '; stale envelope cleanup failed';
+    }
+    Object.assign(record.wakeRoute, {state: 'degraded', reason: finalReason, port: null, sessionId: null, projectId: null});
+}
+
+/** @summary Aborts every un-aborted controller on `channel` (`'stop'` or `'skip'`) for seat `id`, returning how many transitioned. */
+function abortPendingStarts(pendingStarts, id, channel, reason) {
+    let count = 0;
+    for (const attempt of pendingStarts.get(id)?.values() ?? []) {
+        const controller = attempt[channel];
+        if (!controller.signal.aborted) {
+            reason === undefined ? controller.abort() : controller.abort(reason);
+            count++
+        }
+    }
+    return count
 }
 
 /**
