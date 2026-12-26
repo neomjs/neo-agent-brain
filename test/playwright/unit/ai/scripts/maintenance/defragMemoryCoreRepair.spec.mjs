@@ -11,10 +11,12 @@ import {
     createUnrecoverablePreview,
     formatMemoryCoreRepairProgress,
     formatUnrecoverablePreview,
+    listCollectionIds,
     promoteLoadedShadowCollection,
     repairMemoryCoreCollectionViaResumableShadow,
     repairMemoryCoreCollectionsViaFullEnumeration,
     runDefragChromaDBCli,
+    validateLoadedCollection,
     writeDefragState
 } from '../../../../../../ai/scripts/maintenance/defragChromaDB.mjs';
 import AiConfig                     from '../../../../../../ai/mcp/server/memory-core/config.template.mjs';
@@ -562,6 +564,49 @@ test.describe('repairMemoryCoreCollectionViaResumableShadow (#14020)', () => {
             unrecoverable     : ['b']
         });
     });
+
+    test('listCollectionIds handles valid terminal pages and rejects malformed pages after a full page', async () => {
+        const makePaged = pages => {
+            let calls = 0;
+            return {get calls() { return calls }, async get({offset}) { calls++; return pages[offset] }}
+        };
+
+        expect(await listCollectionIds({collection: makePaged({0: {ids: []}}), batchSize: 2})).toEqual([]);
+        expect(await listCollectionIds({collection: makePaged({0: {ids: ['a', 'b']}, 2: {ids: []}}), batchSize: 2})).toEqual(['a', 'b']);
+
+        const shortFinal = makePaged({0: {ids: ['a', 'b']}, 2: {ids: ['c']}});
+        expect(await listCollectionIds({collection: shortFinal, batchSize: 2})).toEqual(['a', 'b', 'c']);
+        expect(shortFinal.calls).toBe(2);
+
+        for (const badPage of [{ids: null}, {}, null]) {
+            await expect(listCollectionIds({collection: makePaged({0: {ids: ['a', 'b']}, 2: badPage}), batchSize: 2})).rejects.toThrow(TypeError);
+        }
+    });
+
+    test('malformed id page after a full page stops extraction before any promotion', async () => {
+        const fullPage = Array.from({length: 2000}, (_, index) => `id-${index}`);
+        let   extracts = 0, promotes = 0;
+
+        for (const badPage of [{ids: null}, {}]) {
+            const shadow = {async get({offset}) { return offset === 0 ? {ids: fullPage} : badPage }};
+
+            await expect(repairMemoryCoreCollectionViaResumableShadow({
+                client        : createClient({'mc-memory-shadow-resume': shadow}),
+                collectionName: 'mc-memory',
+                collection    : createCollection({name: 'mc-memory'}),
+                allIds        : fullPage,
+                embedFn, embeddingFunction, statePath: '/state',
+                resumeState    : {phase: 'memory-core-repair-shadow-loading', shadowName: 'mc-memory-shadow-resume'},
+                extractFn      : async () => { extracts++; return {unrecoverable: [], counts: {}} },
+                promoteLoadedFn: async () => { promotes++; return {promoted: true} },
+                writeStateFn   : async () => {},
+                log            : () => {}
+            })).rejects.toThrow(TypeError);
+        }
+
+        expect(extracts).toBe(0);
+        expect(promotes).toBe(0);
+    });
 });
 
 test.describe('runDefragChromaDBCli (#14020)', () => {
@@ -677,27 +722,62 @@ test.describe('promoteLoadedShadowCollection — retained-parking lifecycle (#14
               };
 
         return {
-            client, deletedCollections, shadow, sourceIds, states,
-            writeStateFn: async ({state}) => { states.push(state) }
+            client, deletedCollections, live, shadow, sourceIds, states,
+            promote: (overrides = {}) => promoteLoadedShadowCollection({
+                client,
+                collectionName  : 'mc-memory',
+                shadowCollection: shadow,
+                shadowName      : 'mc-memory-shadow',
+                sourceIds,
+                embeddingFunction,
+                statePath       : '/state',
+                timestamp       : 123,
+                uuidFactory     : () => 'uuid-1',
+                writeStateFn    : async ({state}) => { states.push(state) },
+                ...overrides
+            })
         }
     }
 
-    test('deleteParking:false retains the parked source and records parking-retained', async () => {
+    test('rolls back parked live collection on shadow promotion failure while preserving resumable shadow', async () => {
         const harness = makePromoteHarness();
 
-        const result = await promoteLoadedShadowCollection({
-            client          : harness.client,
-            collectionName  : 'mc-memory',
-            shadowCollection: harness.shadow,
-            shadowName      : 'mc-memory-shadow',
-            sourceIds       : harness.sourceIds,
-            embeddingFunction,
-            statePath       : '/state',
-            deleteParking   : false,
-            timestamp       : 123,
-            uuidFactory     : () => 'uuid-1',
-            writeStateFn    : harness.writeStateFn
-        });
+        harness.shadow.modify = async () => { throw new Error('forced shadow promotion failure') };
+
+        await expect(harness.promote({warn: () => {}})).rejects.toThrow('forced shadow promotion failure');
+
+        expect(harness.live.name).toBe('mc-memory');
+        expect(harness.shadow.name).toBe('mc-memory-shadow');
+        expect(harness.deletedCollections).toEqual([]);
+        expect(harness.states.map(state => state.phase)).toEqual([
+            'memory-core-repair-shadow-loaded',
+            'live-parked',
+            'live-rollback-complete'
+        ]);
+    });
+
+    test('validateLoadedCollection enforces array data.ids, zero-count [], count match, and sample readability', async () => {
+        const zeroCol = {async count() { return 0 }, async get() { return {ids: []} }};
+
+        await expect(validateLoadedCollection({collection: zeroCol, data: {ids: []}, collectionName: 'mc-memory'})).resolves.toEqual({count: 0});
+        for (const badData of [{}, {ids: null}]) {
+            await expect(validateLoadedCollection({collection: zeroCol, data: badData, collectionName: 'mc-memory'})).rejects.toThrow(TypeError);
+        }
+
+        await expect(validateLoadedCollection({
+            collection: {async count() { return 2 }, async get({ids}) { return {ids} }}, data: {ids: ['a', 'b']}, collectionName: 'mc-memory'
+        })).resolves.toEqual({count: 2});
+        await expect(validateLoadedCollection({
+            collection: {async count() { return 1 }, async get() { return {ids: ['a']} }}, data: {ids: ['a', 'b']}, collectionName: 'mc-memory'
+        })).rejects.toThrow("Collection 'mc-memory' validation failed: expected 2 rows, found 1.");
+        await expect(validateLoadedCollection({
+            collection: {async count() { return 2 }, async get() { return {ids: []} }}, data: {ids: ['a', 'b']}, collectionName: 'mc-memory'
+        })).rejects.toThrow("Collection 'mc-memory' validation failed: sample id 'a' was not readable.");
+    });
+
+    test('deleteParking:false retains the parked source and records parking-retained', async () => {
+        const harness = makePromoteHarness(),
+              result  = await harness.promote({deleteParking: false});
 
         expect(harness.deletedCollections).toEqual([]);
         expect(result.parkingDeleted).toBe(false);
@@ -707,20 +787,8 @@ test.describe('promoteLoadedShadowCollection — retained-parking lifecycle (#14
     });
 
     test('deleteParking:true (default) deletes the parked source and records parking-deleted', async () => {
-        const harness = makePromoteHarness();
-
-        const result = await promoteLoadedShadowCollection({
-            client          : harness.client,
-            collectionName  : 'mc-memory',
-            shadowCollection: harness.shadow,
-            shadowName      : 'mc-memory-shadow',
-            sourceIds       : harness.sourceIds,
-            embeddingFunction,
-            statePath       : '/state',
-            timestamp       : 123,
-            uuidFactory     : () => 'uuid-1',
-            writeStateFn    : harness.writeStateFn
-        });
+        const harness = makePromoteHarness(),
+              result  = await harness.promote();
 
         expect(harness.deletedCollections).toHaveLength(1);
         expect(harness.deletedCollections[0]).toMatch(/^mc-memory-parking-/);
