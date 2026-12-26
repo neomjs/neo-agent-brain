@@ -21,7 +21,7 @@ import RequestContextService from '../../../../../../ai/mcp/server/shared/servic
  * The unread projection must observe a committed `mark_read`.
  *
  * Receipt state is STORAGE-owned, never cache-owned: every write path (`mark_read`, the repair
- * pass, `countMessages`, the wake digest's background reader) already treats the SQLite row as
+ * pass, the wake digest's background reader) already treats the SQLite row as
  * the authority — except `listMessages`, which resolved the per-recipient `DELIVERED_TO` edge
  * through the in-memory source index and believed its `readAt: null` forever when that
  * projection diverged from storage on a long-lived plane. Two live witnesses: a receipt-confirmed
