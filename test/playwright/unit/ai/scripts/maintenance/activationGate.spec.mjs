@@ -1,8 +1,8 @@
 import {test, expect} from '@playwright/test';
-import {spawnSync}      from 'node:child_process';
-import fs               from 'node:fs/promises';
-import os               from 'node:os';
-import path             from 'node:path';
+import {spawnSync}    from 'node:child_process';
+import fs             from 'node:fs/promises';
+import os             from 'node:os';
+import path           from 'node:path';
 
 import {
     ACTIVATION_DECISION,
@@ -13,6 +13,8 @@ import {
 import {
     authorizeDurableActivation,
     computeContainerConfigDigest,
+    isOneOffComposeContainer,
+    observeCurrentImageIds,
     observeExpectedComposeConfigHashes,
     observeTargetConfigDigest,
     parseActivationGateArgs,
@@ -25,19 +27,19 @@ import {
 import {runRedeployPreflight} from '../../../../../../ai/scripts/maintenance/redeployPreflight.mjs';
 
 const
-    repoRoot          = path.resolve(process.cwd()),
-    gateScriptPath    = path.join(repoRoot, 'ai/scripts/maintenance/activationGate.mjs'),
-    pipelinePath      = path.join(repoRoot, 'ai/examples/cloud-deployment/deploy-pipeline.sh'),
-    PROJECT           = 'neo-activation-test',
-    STAGE_ID          = 'stage-receipt:sha256-abcdef012345',
-    HASH_MC_OLD       = '1'.repeat(64),
-    HASH_MC_NEW       = '2'.repeat(64),
-    HASH_KB_OLD       = '3'.repeat(64),
-    HASH_KB_NEW       = '4'.repeat(64),
-    OBSERVED_AT       = '2026-12-26T22:00:00.000Z',
-    AUTH_NOW          = '2026-12-26T22:01:00.000Z',
-    VERIFY_NOW        = '2026-12-26T22:02:00.000Z',
-    RUN_ID            = '11111111-2222-4333-8444-555555555555';
+    repoRoot       = path.resolve(process.cwd()),
+    gateScriptPath = path.join(repoRoot, 'ai/scripts/maintenance/activationGate.mjs'),
+    pipelinePath   = path.join(repoRoot, 'ai/examples/cloud-deployment/deploy-pipeline.sh'),
+    PROJECT        = 'neo-activation-test',
+    STAGE_ID       = 'stage-receipt:sha256-abcdef012345',
+    HASH_MC_OLD    = '1'.repeat(64),
+    HASH_MC_NEW    = '2'.repeat(64),
+    HASH_KB_OLD    = '3'.repeat(64),
+    HASH_KB_NEW    = '4'.repeat(64),
+    OBSERVED_AT    = '2026-12-26T22:00:00.000Z',
+    AUTH_NOW       = '2026-12-26T22:01:00.000Z',
+    VERIFY_NOW     = '2026-12-26T22:02:00.000Z',
+    RUN_ID         = '11111111-2222-4333-8444-555555555555';
 
 /**
  * Builds a realistic `docker inspect` container record for tests.
@@ -45,10 +47,13 @@ const
  * @returns {Object}
  */
 function makeInspectedContainer({
+    id                = null,
     name              = '/neo-activation-test-mc-server-1',
     service           = 'mc-server',
     configHash        = HASH_MC_OLD,
     image             = 'sha256:old-image-digest',
+    imageRef          = 'neo-agent-os:local',
+    oneOff            = false,
     revisionLabel     = 'a'.repeat(40),
     entrypoint        = ['docker-entrypoint.sh'],
     cmd               = ['node', './ai/mcp/server/memory-core/mcp-stdio.mjs'],
@@ -57,7 +62,7 @@ function makeInspectedContainer({
     running           = true
 } = {}) {
     return {
-        Id    : `container-${service}`,
+        Id    : id ?? `container-${service}`,
         Image : image,
         Name  : name,
         State : {Running: running},
@@ -72,19 +77,21 @@ function makeInspectedContainer({
                 Test       : healthcheckTest,
                 Timeout    : 15_000_000_000
             },
-            Image : 'neo-agent-os:local',
+            Image : imageRef,
             Labels: {
                 'com.docker.compose.config-hash'    : configHash,
-                'com.docker.compose.project'        : PROJECT,
-                'com.docker.compose.service'        : service,
-                'org.opencontainers.image.revision' : revisionLabel
+                ...(oneOff ? {'com.docker.compose.oneoff': 'True'} : {}),
+                'com.docker.compose.project'       : PROJECT,
+                'com.docker.compose.service'       : service,
+                'org.opencontainers.image.revision': revisionLabel
             }
         }
     }
 }
 
 /**
- * Builds an injectable `execFileFn` modeling `docker ps`, `docker inspect`, and `docker compose config --hash=*`.
+ * Builds an injectable `execFileFn` modeling `docker ps`, `docker inspect`, `docker image inspect`,
+ * and `docker compose config --hash=*`.
  * @param {Object} state
  * @returns {Function}
  */
@@ -106,6 +113,26 @@ function createFakeDockerExec(state) {
                 throw new Error(state.inspectError)
             }
             return {stdout: JSON.stringify(state.containers), stderr: ''}
+        }
+
+        if (args[0] === 'image' && args[1] === 'inspect') {
+            if (state.imageInspectError) {
+                throw new Error(state.imageInspectError)
+            }
+            const refs = args.slice(2),
+                  rows = refs.map(ref => {
+                      const override = state.imageIds?.[ref];
+
+                      if (override) {
+                          return {Id: override}
+                      }
+
+                      const matching = (state.containers || []).find(c => !isOneOffComposeContainer(c) && c?.Config?.Image === ref);
+
+                      return {Id: matching?.Image ?? 'sha256:old-image-digest'}
+                  });
+
+            return {stdout: JSON.stringify(rows), stderr: ''}
         }
 
         if (args[0] === 'compose' && args.includes('--hash=*')) {
@@ -248,7 +275,7 @@ test.describe('activationGate — durable pre-mutation closure and post-mutation
 
         // 4. Stale receipt -> receipt-stale
         const stale = await authorizeDurableActivation({
-            composeProject: PROJECT, execFileFn, maxReceiptAgeMs: 30_000, now: AUTH_NOW,
+            composeProject   : PROJECT, execFileFn, maxReceiptAgeMs: 30_000, now: AUTH_NOW,
             outputReceiptPath: outPath, receiptPath, runId: RUN_ID, selectedStageReceiptId: STAGE_ID
         });
 
@@ -258,7 +285,7 @@ test.describe('activationGate — durable pre-mutation closure and post-mutation
         // 5. Receipt observed AT OR AFTER firstMutationAt -> receipt-not-pre-mutation
         const postMutation = await authorizeDurableActivation({
             composeProject: PROJECT, execFileFn, firstMutationAt: '2026-12-26T21:59:59.000Z',
-            now: AUTH_NOW, outputReceiptPath: outPath, receiptPath, runId: RUN_ID, selectedStageReceiptId: STAGE_ID
+            now           : AUTH_NOW, outputReceiptPath: outPath, receiptPath, runId: RUN_ID, selectedStageReceiptId: STAGE_ID
         });
 
         expect(postMutation.decision).toBe(ACTIVATION_DECISION.refuse);
@@ -335,7 +362,7 @@ test.describe('activationGate — durable pre-mutation closure and post-mutation
 
         const auth = await authorizeDurableActivation({
             composeProject: PROJECT, execFileFn, now: AUTH_NOW, receiptPath,
-            runId: RUN_ID, selectedStageReceiptId: STAGE_ID
+            runId         : RUN_ID, selectedStageReceiptId: STAGE_ID
         });
 
         expect(auth.decision).toBe(ACTIVATION_DECISION.authorize);
@@ -401,8 +428,150 @@ test.describe('activationGate — durable pre-mutation closure and post-mutation
         expect(verified.verified).toBe(true);
         expect(verified.reason).toBeNull();
         expect(verified.verifiedServices).toEqual(['kb-server', 'mc-server']);
+        expect(verified.verifiedImages).toEqual({
+            'kb-server': 'sha256:old-image-digest',
+            'mc-server': 'sha256:old-image-digest'
+        });
         expect(verified.receipt.status).toBe('verified');
         expect(verified.receipt.postMutationTargetConfigDigest).not.toBe(observed.digest)
+    });
+
+    test('AC4 (RA-2): image rebuilt for a new revision with IDENTICAL Compose config hash fails verify-post until the container is recreated', async () => {
+        const oldImageId    = 'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+              newImageId    = 'sha256:2222222222222222222222222222222222222222222222222222222222222222',
+              preContainers = [
+                  makeInspectedContainer({service: 'mc-server', configHash: HASH_MC_OLD, image: oldImageId, imageRef: 'neo-agent-os-mc:local'}),
+                  makeInspectedContainer({name: '/neo-activation-test-kb-server-1', service: 'kb-server', configHash: HASH_KB_OLD, image: oldImageId, imageRef: 'neo-agent-os-kb:local'})
+              ],
+              dockerState   = {
+                  containers    : preContainers,
+                  expectedHashes: {'kb-server': HASH_KB_OLD, 'mc-server': HASH_MC_OLD},
+                  imageIds      : {'neo-agent-os-kb:local': oldImageId, 'neo-agent-os-mc:local': oldImageId}
+              },
+              execFileFn    = createFakeDockerExec(dockerState),
+              observed      = await observeTargetConfigDigest({composeProject: PROJECT, execFileFn}),
+              receiptPath   = path.join(tmpDir, 'image-only-receipt.json');
+
+        await writeDurableActivationReceipt({
+            receipt: buildActivationReceipt({
+                bundleRoot        : path.join(tmpDir, 'backup-001'),
+                composeProject    : PROJECT,
+                observedAt        : OBSERVED_AT,
+                stageReceiptId    : STAGE_ID,
+                targetConfigDigest: observed.digest,
+                verdictCode       : RESTORABLE_VERDICT
+            }),
+            receiptPath
+        });
+
+        const auth = await authorizeDurableActivation({
+            composeProject: PROJECT, execFileFn, now: AUTH_NOW, receiptPath,
+            runId         : RUN_ID, selectedStageReceiptId: STAGE_ID
+        });
+
+        expect(auth.decision).toBe(ACTIVATION_DECISION.authorize);
+
+        // Real Compose omits `build` args from `com.docker.compose.config-hash`: rebuild changes ONLY
+        // the image ID pointed to by `neo-agent-os-mc:local`, while config hashes stay identical.
+        // Without container recreation, mc-server still runs `oldImageId` and MUST fail closed.
+        dockerState.imageIds['neo-agent-os-mc:local'] = newImageId;
+        dockerState.imageIds['neo-agent-os-kb:local'] = newImageId;
+        dockerState.containers = [
+            makeInspectedContainer({service: 'mc-server', configHash: HASH_MC_OLD, image: oldImageId, imageRef: 'neo-agent-os-mc:local'}),
+            makeInspectedContainer({name: '/neo-activation-test-kb-server-1', service: 'kb-server', configHash: HASH_KB_OLD, image: newImageId, imageRef: 'neo-agent-os-kb:local'})
+        ];
+
+        const staleImage = await verifyPostActivationContainers({
+            composeFiles  : ['deploy/cloud/docker-compose.yml'],
+            composeProject: PROJECT,
+            execFileFn,
+            now           : VERIFY_NOW,
+            receiptPath,
+            runId         : RUN_ID
+        });
+
+        expect(staleImage.verified).toBe(false);
+        expect(staleImage.reason).toBe(POST_ACTIVATION_REFUSAL_REASON.imageDrift);
+        expect(staleImage.driftedImages).toEqual([{
+            currentImageId: newImageId,
+            imageRef      : 'neo-agent-os-mc:local',
+            runningImageId: oldImageId,
+            service       : 'mc-server'
+        }]);
+
+        // Once mc-server is recreated from the rebuilt image, verify-post succeeds and records the new image IDs.
+        dockerState.containers = [
+            makeInspectedContainer({service: 'mc-server', configHash: HASH_MC_OLD, image: newImageId, imageRef: 'neo-agent-os-mc:local'}),
+            makeInspectedContainer({name: '/neo-activation-test-kb-server-1', service: 'kb-server', configHash: HASH_KB_OLD, image: newImageId, imageRef: 'neo-agent-os-kb:local'})
+        ];
+
+        const recreated = await verifyPostActivationContainers({
+            composeFiles  : ['deploy/cloud/docker-compose.yml'],
+            composeProject: PROJECT,
+            execFileFn,
+            now           : VERIFY_NOW,
+            receiptPath,
+            runId         : RUN_ID
+        });
+
+        expect(recreated.verified).toBe(true);
+        expect(recreated.verifiedImages).toEqual({'kb-server': newImageId, 'mc-server': newImageId});
+        expect(await observeCurrentImageIds({execFileFn, imageRefs: ['neo-agent-os-mc:local']})).toEqual({'neo-agent-os-mc:local': newImageId})
+    });
+
+    test('RA-3: one-off compose run containers (com.docker.compose.oneoff=True) never break pre-mutation binding or post-mutation verification', async () => {
+        const runningMc = makeInspectedContainer({service: 'mc-server', configHash: HASH_MC_OLD, running: true}),
+              exitedRun = makeInspectedContainer({
+                  id        : 'container-mc-server-run-1',
+                  name      : '/neo-activation-test-mc-server-run-abc123',
+                  service   : 'mc-server',
+                  configHash: HASH_MC_OLD,
+                  oneOff    : true,
+                  running   : false
+              }),
+              dockerState = {
+                  containers    : [runningMc],
+                  expectedHashes: {'mc-server': HASH_MC_OLD}
+              },
+              execFileFn  = createFakeDockerExec(dockerState),
+              observed    = await observeTargetConfigDigest({composeProject: PROJECT, execFileFn}),
+              receiptPath = path.join(tmpDir, 'oneoff-receipt.json');
+
+        await writeDurableActivationReceipt({
+            receipt: buildActivationReceipt({
+                bundleRoot        : path.join(tmpDir, 'backup-001'),
+                composeProject    : PROJECT,
+                observedAt        : OBSERVED_AT,
+                stageReceiptId    : STAGE_ID,
+                targetConfigDigest: observed.digest,
+                verdictCode       : RESTORABLE_VERDICT
+            }),
+            receiptPath
+        });
+
+        // A one-off container starts between preflight and authorize -> digest must stay identical.
+        dockerState.containers = [runningMc, exitedRun];
+
+        const auth = await authorizeDurableActivation({
+            composeProject: PROJECT, execFileFn, now: AUTH_NOW, receiptPath,
+            runId         : RUN_ID, selectedStageReceiptId: STAGE_ID
+        });
+
+        expect(auth.decision).toBe(ACTIVATION_DECISION.authorize);
+        expect(auth.observedTargetConfigDigest).toBe(observed.digest);
+
+        // An exited one-off container of mc-server alongside the running mc-server must not trigger container-not-running.
+        const post = await verifyPostActivationContainers({
+            composeFiles  : ['deploy/cloud/docker-compose.yml'],
+            composeProject: PROJECT,
+            execFileFn,
+            now           : VERIFY_NOW,
+            receiptPath,
+            runId         : RUN_ID
+        });
+
+        expect(post.verified).toBe(true);
+        expect(post.verifiedServices).toEqual(['mc-server'])
     });
 
     test('redeployPreflight emits a durable RESTORABLE activation receipt when --activation-receipt is requested', async () => {
@@ -467,7 +636,31 @@ test.describe('activationGate — durable pre-mutation closure and post-mutation
         });
 
         expect(() => parseActivationGateArgs(['unknown-mode'])).toThrow(/Unknown activationGate mode/);
-        expect(() => parseActivationGateArgs(['authorize', '--max-age-ms', '0'])).toThrow(/positive finite/)
+        expect(() => parseActivationGateArgs(['authorize', '--max-age-ms', '0'])).toThrow(/positive finite/);
+        expect(() => parseActivationGateArgs(['authorize', '--now', '2026-12-01T10:00:01.000Z'])).toThrow(/Unknown option: --now/);
+        expect(() => parseActivationGateArgs(['authorize', '--first-mutation-at', '2026-12-01T10:00:01.000Z'])).toThrow(/Unknown option: --first-mutation-at/);
+
+        const nowBypass = spawnSync(process.execPath, [
+            gateScriptPath, 'authorize',
+            '--receipt', path.join(tmpDir, 'does-not-exist.json'),
+            '--stage-receipt-id', STAGE_ID,
+            '--compose-project', PROJECT,
+            '--now', '2026-12-01T10:00:01.000Z'
+        ], {encoding: 'utf8'});
+
+        expect(nowBypass.status).toBe(1);
+        expect(nowBypass.stderr).toContain('Unknown option: --now');
+
+        const mutationBypass = spawnSync(process.execPath, [
+            gateScriptPath, 'authorize',
+            '--receipt', path.join(tmpDir, 'does-not-exist.json'),
+            '--stage-receipt-id', STAGE_ID,
+            '--compose-project', PROJECT,
+            '--first-mutation-at', '2026-12-01T10:00:01.000Z'
+        ], {encoding: 'utf8'});
+
+        expect(mutationBypass.status).toBe(1);
+        expect(mutationBypass.stderr).toContain('Unknown option: --first-mutation-at')
     });
 
     test('CLI black-box: deploy-pipeline.sh invokes real activationGate authorize -> compose up -> verify-post -> delivery receipt, and aborts on half-applied container drift', async () => {
@@ -490,12 +683,15 @@ test.describe('activationGate — durable pre-mutation closure and post-mutation
         // lightweight `node` wrapper delegate `activationGate.mjs`, `materializeDeploymentPrescriptions.mjs`,
         // and `randomUUID` to REAL Node while stubbing only `redeployPreflight.mjs` to emit a real
         // durable RESTORABLE activation receipt (avoiding SQLite/Chroma backup fixture setup in bash).
-        const preContainer  = makeInspectedContainer({service: 'mc-server', configHash: HASH_MC_OLD}),
-              postContainer = makeInspectedContainer({service: 'mc-server', configHash: HASH_MC_NEW});
+        const oldImgId      = 'sha256:old-img-blackbox',
+              newImgId      = 'sha256:new-img-blackbox',
+              preContainer  = makeInspectedContainer({service: 'mc-server', configHash: HASH_MC_OLD, image: oldImgId}),
+              postContainer = makeInspectedContainer({service: 'mc-server', configHash: HASH_MC_OLD, image: newImgId});
 
         await fs.writeFile(stateFile, JSON.stringify({
-            hashAfterUp: HASH_MC_NEW,
-            recreated  : false
+            currentImageId: newImgId,
+            imageAfterUp  : newImgId,
+            recreated     : false
         }));
 
         // Fake `git` answering the 40-hex commit peel probe.
@@ -508,7 +704,7 @@ test.describe('activationGate — durable pre-mutation closure and post-mutation
             'exit 0'
         ].join('\n'), {mode: 0o755});
 
-        // Fake `docker` serving real JSON for `ps`, `inspect`, `compose config --hash=*`, and logging `compose up`.
+        // Fake `docker` serving real JSON for `ps`, `inspect`, `image inspect`, `compose config --hash=*`, and logging `compose up`.
         const fakeDockerJs = path.join(binDir, 'fake-docker.mjs');
 
         await fs.writeFile(fakeDockerJs, `
@@ -523,12 +719,17 @@ if (args[0] === 'ps') {
     process.exit(0);
 }
 if (args[0] === 'inspect') {
-    const active = state.recreated && state.hashAfterUp === ${JSON.stringify(HASH_MC_NEW)} ? post : pre;
+    const active = state.recreated && state.imageAfterUp === ${JSON.stringify(newImgId)} ? post : pre;
     process.stdout.write(JSON.stringify([active]));
     process.exit(0);
 }
+if (args[0] === 'image' && args[1] === 'inspect') {
+    const refs = args.slice(2);
+    process.stdout.write(JSON.stringify(refs.map(() => ({Id: state.currentImageId}))));
+    process.exit(0);
+}
 if (args[0] === 'compose' && args.includes('--hash=*')) {
-    process.stdout.write('mc-server ' + ${JSON.stringify(HASH_MC_NEW)} + '\\n');
+    process.stdout.write('mc-server ' + ${JSON.stringify(HASH_MC_OLD)} + '\\n');
     process.exit(0);
 }
 if (args[0] === 'compose' && args.includes('up')) {
@@ -599,10 +800,11 @@ await writeDurableActivationReceipt({
 
         expect(logAfterBadStage).not.toContain('compose --env-file');
 
-        // Case 2: Half-applied third state (compose up ran, but container config-hash stayed HASH_MC_OLD) ->
-        // real activationGate.mjs verify-post FAILS CLOSED before delivery-receipt.json!
+        // Case 2: Half-applied third state (image rebuilt to newImgId with identical Compose config hash,
+        // but container was NOT recreated and still runs oldImgId) -> real activationGate.mjs verify-post
+        // FAILS CLOSED with image-drift before delivery-receipt.json!
         await fs.writeFile(dockerLog, '');
-        await fs.writeFile(stateFile, JSON.stringify({hashAfterUp: HASH_MC_OLD, recreated: false}));
+        await fs.writeFile(stateFile, JSON.stringify({currentImageId: newImgId, imageAfterUp: oldImgId, recreated: false}));
 
         const halfApplied = spawnSync('bash', [pipelinePath], {
             cwd     : repoRoot,
@@ -611,11 +813,11 @@ await writeDurableActivationReceipt({
         });
 
         expect(halfApplied.status).toBe(1);
-        expect(halfApplied.stderr).toContain('config-hash-drift');
+        expect(halfApplied.stderr).toContain('image-drift');
 
         // Case 3: Full happy path -> authorize + compose up + verify-post + delivery-receipt.json all succeed!
         await fs.writeFile(dockerLog, '');
-        await fs.writeFile(stateFile, JSON.stringify({hashAfterUp: HASH_MC_NEW, recreated: false}));
+        await fs.writeFile(stateFile, JSON.stringify({currentImageId: newImgId, imageAfterUp: newImgId, recreated: false}));
 
         const good = spawnSync('bash', [pipelinePath], {
             cwd     : repoRoot,
@@ -627,7 +829,7 @@ await writeDurableActivationReceipt({
         expect(good.stdout).toContain('[activation-gate] AUTHORIZED');
         expect(good.stdout).toContain('[activation-gate] VERIFIED (1 service(s)');
 
-        const runDirs = await fs.readdir(path.join(prescriptionRoot, 'runs'));
+        const runDirs       = await fs.readdir(path.join(prescriptionRoot, 'runs'));
         let   verifiedFound = false;
 
         for (const runDir of runDirs) {
@@ -652,8 +854,8 @@ await writeDurableActivationReceipt({
     });
 
     test('observeExpectedComposeConfigHashes builds exact compose argv with env-file, ordered -f, -p, and profiles', async () => {
-        let capturedArgs = null;
-        const hashes     = await observeExpectedComposeConfigHashes({
+        let   capturedArgs = null;
+        const hashes       = await observeExpectedComposeConfigHashes({
             composeFiles  : ['/tmp/base.yml', '/tmp/overlay.yml'],
             composeProject: PROJECT,
             envFile       : '/tmp/active.env',

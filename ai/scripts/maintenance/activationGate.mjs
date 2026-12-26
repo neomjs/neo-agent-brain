@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-import {execFile}    from 'node:child_process';
-import {createHash}  from 'node:crypto';
-import * as fs       from 'node:fs/promises';
-import path          from 'node:path';
-import {promisify}   from 'node:util';
+import {execFile}   from 'node:child_process';
+import {createHash} from 'node:crypto';
+import * as fs      from 'node:fs/promises';
+import path         from 'node:path';
+import {promisify}  from 'node:util';
 
 import {
     ACTIVATION_DECISION,
@@ -69,10 +69,23 @@ export const POST_ACTIVATION_REFUSAL_REASON = Object.freeze({
     configHashDrift        : 'config-hash-drift',
     containerInspectFailed : 'container-inspect-failed',
     containerNotRunning    : 'container-not-running',
+    imageDrift             : 'image-drift',
+    imageInspectFailed     : 'image-inspect-failed',
     missingExpectedServices: 'missing-expected-services',
     noReceipt              : 'no-receipt',
     receiptNotAuthorized   : 'receipt-not-authorized'
 });
+
+/**
+ * @summary Returns true when a `docker inspect` container record is a Compose one-off (`docker compose run`) container.
+ * @param {Object|null|undefined} container Single `docker inspect` container object.
+ * @returns {Boolean}
+ */
+export function isOneOffComposeContainer(container) {
+    const value = container?.Config?.Labels?.['com.docker.compose.oneoff'];
+
+    return typeof value === 'string' && value.trim().toLowerCase() === 'true'
+}
 
 /**
  * @summary Normalizes a Docker container `Config.Healthcheck` object into a plain JSON record.
@@ -126,11 +139,11 @@ export function extractResolvedContainerContract(container) {
         composeConfigHash: typeof labels['com.docker.compose.config-hash'] === 'string'
             ? labels['com.docker.compose.config-hash']
             : null,
-        entrypoint       : Array.isArray(config.Entrypoint) ? [...config.Entrypoint] : null,
-        envDigest        : digestContainerEnv(config.Env),
-        healthcheck      : normalizeHealthcheck(config.Healthcheck),
+        entrypoint : Array.isArray(config.Entrypoint) ? [...config.Entrypoint] : null,
+        envDigest  : digestContainerEnv(config.Env),
+        healthcheck: normalizeHealthcheck(config.Healthcheck),
         name,
-        service          : typeof labels['com.docker.compose.service'] === 'string' && labels['com.docker.compose.service'].length > 0
+        service    : typeof labels['com.docker.compose.service'] === 'string' && labels['com.docker.compose.service'].length > 0
             ? labels['com.docker.compose.service']
             : name
     }
@@ -235,7 +248,51 @@ export async function inspectProjectContainers({composeProject, execFileFn = exe
         throw new Error('docker inspect did not return a JSON array')
     }
 
-    return parsed
+    return parsed.filter(container => !isOneOffComposeContainer(container))
+}
+
+/**
+ * @summary Resolves the current local image ID (`sha256:...`) for each unique image reference via `docker image inspect`.
+ * @param {Object}   options
+ * @param {String[]} options.imageRefs Non-empty image references (`container.Config.Image`).
+ * @param {Function} [options.execFileFn] Injectable `(file, args, opts) => Promise<{stdout, stderr}>`.
+ * @returns {Promise<Object<String, String>>} Map of image reference to current immutable image ID.
+ */
+export async function observeCurrentImageIds({imageRefs, execFileFn = execFileAsync} = {}) {
+    const uniqueRefs = [...new Set(
+        (Array.isArray(imageRefs) ? imageRefs : [])
+            .map(ref => typeof ref === 'string' ? ref.trim() : '')
+            .filter(Boolean)
+    )];
+
+    if (uniqueRefs.length === 0) {
+        return {}
+    }
+
+    const inspectResult = await execFileFn('docker', ['image', 'inspect', ...uniqueRefs], {
+        encoding : 'utf8',
+        maxBuffer: 16 * 1024 * 1024
+    });
+
+    const parsed = JSON.parse(String(inspectResult?.stdout ?? ''));
+
+    if (!Array.isArray(parsed) || parsed.length !== uniqueRefs.length) {
+        throw new Error(`docker image inspect returned ${Array.isArray(parsed) ? parsed.length : 'non-array'} entries for ${uniqueRefs.length} image ref(s)`)
+    }
+
+    const byRef = {};
+
+    for (let i = 0; i < uniqueRefs.length; i++) {
+        const imageId = parsed[i]?.Id;
+
+        if (typeof imageId !== 'string' || imageId.trim().length === 0) {
+            throw new Error(`docker image inspect returned no image Id for "${uniqueRefs[i]}"`)
+        }
+
+        byRef[uniqueRefs[i]] = imageId.trim()
+    }
+
+    return byRef
 }
 
 /**
@@ -509,11 +566,11 @@ export async function verifyPostActivationContainers({
         return {reason: POST_ACTIVATION_REFUSAL_REASON.receiptNotAuthorized, verified: false}
     }
 
-    const receipt           = loaded.receipt,
-          observedMs        = parseInstant(receipt.observedAt),
-          firstMutationMs   = parseInstant(receipt.firstMutationAt),
-          runIdMatches      = runId === null || receipt.runId === runId,
-          validAuthorized   = receipt.status === 'authorized'
+    const receipt         = loaded.receipt,
+          observedMs      = parseInstant(receipt.observedAt),
+          firstMutationMs = parseInstant(receipt.firstMutationAt),
+          runIdMatches    = runId === null || receipt.runId === runId,
+          validAuthorized = receipt.status === 'authorized'
               && receipt.preflightRestorable === true
               && receipt.verdictCode === RESTORABLE_VERDICT
               && observedMs !== null
@@ -563,7 +620,9 @@ export async function verifyPostActivationContainers({
         if (contract.service) {
             byService.set(contract.service, {
                 contract,
-                running: container?.State?.Running === true
+                imageRef      : typeof container?.Config?.Image === 'string' ? container.Config.Image.trim() : '',
+                running       : container?.State?.Running === true,
+                runningImageId: typeof container?.Image === 'string' ? container.Image.trim() : ''
             })
         }
     }
@@ -618,8 +677,61 @@ export async function verifyPostActivationContainers({
         }
     }
 
+    const verifiedServices = Object.keys(expectedHashes).sort(),
+          missingImageMeta = verifiedServices.filter(service => {
+              const observed = byService.get(service);
+              return !observed.imageRef || !observed.runningImageId
+          });
+
+    if (missingImageMeta.length > 0) {
+        return {
+            error   : `missing container image metadata for service(s): ${missingImageMeta.join(', ')}`,
+            reason  : POST_ACTIVATION_REFUSAL_REASON.imageInspectFailed,
+            verified: false
+        }
+    }
+
+    let currentImageIds;
+
+    try {
+        currentImageIds = await observeCurrentImageIds({
+            execFileFn,
+            imageRefs: verifiedServices.map(service => byService.get(service).imageRef)
+        })
+    } catch (error) {
+        return {
+            error   : error.message,
+            reason  : POST_ACTIVATION_REFUSAL_REASON.imageInspectFailed,
+            verified: false
+        }
+    }
+
+    const driftedImages = [];
+
+    for (const service of verifiedServices) {
+        const observed       = byService.get(service),
+              currentImageId = currentImageIds[observed.imageRef];
+
+        if (observed.runningImageId !== currentImageId) {
+            driftedImages.push({
+                currentImageId,
+                imageRef      : observed.imageRef,
+                runningImageId: observed.runningImageId,
+                service
+            })
+        }
+    }
+
+    if (driftedImages.length > 0) {
+        return {
+            driftedImages,
+            reason  : POST_ACTIVATION_REFUSAL_REASON.imageDrift,
+            verified: false
+        }
+    }
+
     const postMutationTargetConfigDigest = computeContainerConfigDigest(inspected, {composeProject}),
-          verifiedServices               = Object.keys(expectedHashes).sort();
+          verifiedImages                 = Object.fromEntries(verifiedServices.map(service => [service, byService.get(service).runningImageId]));
 
     const verifiedReceipt = await writeDurableActivationReceipt({
         fsModule,
@@ -628,6 +740,7 @@ export async function verifyPostActivationContainers({
             postMutationTargetConfigDigest,
             status    : 'verified',
             verifiedAt: now,
+            verifiedImages,
             verifiedServices
         },
         receiptPath
@@ -638,6 +751,7 @@ export async function verifyPostActivationContainers({
         reason  : null,
         receipt : verifiedReceipt,
         verified: true,
+        verifiedImages,
         verifiedServices
     }
 }
@@ -655,10 +769,8 @@ export function parseActivationGateArgs(argv) {
               composeFiles          : [],
               composeProject        : null,
               envFile               : null,
-              firstMutationAt       : null,
               maxReceiptAgeMs       : DEFAULT_MAX_RECEIPT_AGE_MS,
               mode,
-              now                   : null,
               outputReceiptPath     : null,
               profiles              : [],
               receiptPath           : null,
@@ -748,18 +860,6 @@ export function parseActivationGateArgs(argv) {
             continue
         }
 
-        if (flag === '--first-mutation-at') {
-            options.firstMutationAt = takeValue(flag, i);
-            i++;
-            continue
-        }
-
-        if (flag === '--now') {
-            options.now = takeValue(flag, i);
-            i++;
-            continue
-        }
-
         throw new Error(`Unknown option: ${flag}`)
     }
 
@@ -772,12 +872,11 @@ export function parseActivationGateArgs(argv) {
  */
 async function main() {
     const opts = parseActivationGateArgs(process.argv.slice(2)),
-          now  = opts.now ?? new Date().toISOString();
+          now  = new Date().toISOString();
 
     if (opts.mode === 'authorize') {
         const result = await authorizeDurableActivation({
             composeProject        : opts.composeProject,
-            firstMutationAt       : opts.firstMutationAt,
             maxReceiptAgeMs       : opts.maxReceiptAgeMs,
             now,
             outputReceiptPath     : opts.outputReceiptPath,

@@ -263,8 +263,11 @@ test.describe('setupOrchestration', () => {
         expect(EFFECT_ORDER).toEqual(RECIPE_STEPS.filter(step => step.kind === STEP_KINDS.effect).map(step => step.effectId));
         expect(EFFECT_ORDER).toEqual([EFFECT_IDS.writeSecrets, EFFECT_IDS.writeEnv, EFFECT_IDS.composeUp, EFFECT_IDS.registerForge, EFFECT_IDS.startWakeReceiver, EFFECT_IDS.verify]);
         expect(receipts(record)).toEqual([['write-secrets', 'accepted'], ['write-env', 'accepted'], ['compose-up', 'accepted'], ['register-forge', 'accepted']]);
-        expect(run.calls.map(call => [call.command, call.args[0], call.cwd])).toEqual(Array(6).fill(['docker', 'compose', run.layout.composeDir]));
-        expect(run.calls[0].args).toContain('up');
+        expect(run.calls.map(call => [call.command, call.args[0], call.cwd])).toEqual([
+            ['docker', 'volume', run.layout.composeDir],
+            ...Array(6).fill(['docker', 'compose', run.layout.composeDir])
+        ]);
+        expect(run.calls[1].args).toContain('up');
         // the forge is read from the plane compose-up brought up, once for the input and once before the handler mutates
         expect(forgeCommands(run.calls)).toEqual([['status'], ['status'], ['init', '--apply'], ['register', '--provider', 'github', '--endpoint', 'https://api.github.com', '--apply'], ['status']]);
         expect(findReceipt(record, EFFECT_IDS.registerForge).references).toEqual(['forge-connection:conn-1']);

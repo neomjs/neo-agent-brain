@@ -22,6 +22,11 @@ import {writeFileAtomic}                     from '../shared/atomicFileWrite.mjs
 import {normalizeAmbientPath, setupToolDirs} from './ambientPath.mjs';
 import {ANY_FORGE_NAME, forgeProviderName}   from './forgeProviders.mjs';
 import {
+    observePrimaryStoreVolume,
+    PRIMARY_STORE_VOLUME_NAME,
+    PRIMARY_VOLUME_STATE
+} from './primaryStoreVolume.mjs';
+import {
     RECEIPT_OUTCOMES,
     RETIRE_REASONS,
     archiveReplacedReceipt,
@@ -519,12 +524,28 @@ export const hostEffectHandlers = Object.freeze({
         describe: input => `docker compose -p ${input?.project} up -d --wait`,
         expects : input => composeInvocationDigest(input),
         /**
+         * First-run-only Compose channel: confirms via read-only Docker volume metadata that the
+         * project has no existing Memory Core primary store before invoking `docker compose up`.
+         * An existing or unmeasurable plane fails closed so plane mutations never bypass the
+         * activation-gated deploy pipeline.
          * @param {Object} input `{project, cwd, envFile, composeFiles, envDigest?}` — the compose project, checkout, env carrier, files in order, and optional env content digest.
          * @param {Object} host
          * @returns {Promise<{digest: String, references: String[]}>}
          */
         async handler(input, host) {
-            const args = composeInvocationArgs(input);
+            const args   = composeInvocationArgs(input),
+                  volume = await observePrimaryStoreVolume({
+                      composeProject: input.project,
+                      execFileFn    : (command, cmdArgs, options) => host.run(command, cmdArgs, {...options, cwd: input.cwd})
+                  });
+
+            if (volume.state !== PRIMARY_VOLUME_STATE.ABSENT) {
+                throw new Error(
+                    volume.state === PRIMARY_VOLUME_STATE.PRESENT
+                        ? `compose-up: refused because compose project '${input.project}' already has primary-store volume '${volume.volumeName ?? PRIMARY_STORE_VOLUME_NAME}'. First-run setup cannot mutate an existing plane; use the activation-gated deploy pipeline.`
+                        : `compose-up: refused because primary-store volume absence for compose project '${input.project}' could not be proven (${volume.reason ?? 'unknown'}).`
+                );
+            }
 
             await host.run('docker', args, {cwd: input.cwd});
 

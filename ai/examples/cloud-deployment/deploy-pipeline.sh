@@ -85,7 +85,9 @@ cleanup_pipeline_temps() {
     if [ -n "$probe_dir" ]; then rm -rf "$probe_dir"; fi
     if [ -n "$preflight_activation_dir" ]; then rm -rf "$preflight_activation_dir"; fi
 }
-trap cleanup_pipeline_temps EXIT INT TERM
+trap cleanup_pipeline_temps EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # A stable project name pins named-volume identity across redeploys. Export the
 # same value consumed by docker-compose.yml for its top-level project name and
@@ -285,6 +287,8 @@ fi
         rmdir "$prescription_deploy_lock" 2>/dev/null || true
     }
     trap release_prescription_deploy_lock EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     # Bind state and receipt to this exact deployment transaction. The lock serializes the shared
     # active environment; the UUID prevents a later run from ever satisfying this run's receipt
@@ -330,9 +334,10 @@ fi
     # then fails the job, so a broken redeploy is never reported as success.
     compose up -d --build --wait
 
-    # POST-MUTATION CONTAINER-CONTRACT CHECK — assert via `docker inspect` that every active
-    # service container was recreated to match the pinned Compose contract (`config --hash=*`).
-    # Rebuilding images without recreating containers fails closed before delivery receipt emission.
+    # POST-MUTATION CONTAINER-CONTRACT CHECK — assert via `docker inspect` + `docker image inspect`
+    # that every active service container was recreated to match both the pinned Compose contract
+    # (`config --hash=*`) and the current built/resolved image ID. Rebuilding images without
+    # recreating containers fails closed before delivery receipt emission.
     if [ "${NEO_DEPLOY_INITIALIZE:-0}" != "1" ]; then
         node "$activation_gate_cli" verify-post \
             --receipt "$prescription_activation_receipt" \

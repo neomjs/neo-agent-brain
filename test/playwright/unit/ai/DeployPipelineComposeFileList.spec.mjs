@@ -1,10 +1,10 @@
-import {test, expect}  from '@playwright/test';
-import fs              from 'fs-extra';
-import path            from 'path';
-import {execFile}      from 'node:child_process';
-import {randomUUID}    from 'node:crypto';
-import {promisify}     from 'node:util';
-import {fileURLToPath} from 'url';
+import {test, expect}    from '@playwright/test';
+import fs                from 'fs-extra';
+import path              from 'path';
+import {execFile, spawn} from 'node:child_process';
+import {randomUUID}      from 'node:crypto';
+import {promisify}       from 'node:util';
+import {fileURLToPath}   from 'url';
 
 const execFileAsync = promisify(execFile),
       repoRoot      = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..'),
@@ -141,17 +141,17 @@ async function runPipeline({
         stdout = (error.stdout || '') + (error.stderr || '')
     }
 
-    const calls                = (await fs.readFile(logPath, 'utf8')).split('\n').filter(Boolean),
-          dockerCalls          = calls.filter(line => line.startsWith('docker ')),
-          gitCalls             = calls.filter(line => line.startsWith('git ')),
-          firstUp              = dockerCalls.find(line => line.includes(' up ')) || '',
-          preflightCallIndex         = calls.findIndex(line => line.startsWith('node ') && line.includes('redeployPreflight')),
-          materializeCallIndex       = calls.findIndex(line => line.startsWith('node ') && line.includes('materializeDeploymentPrescriptions.mjs materialize ')),
-          activationAuthorizeIndex   = calls.findIndex(line => line.startsWith('node ') && line.includes('activationGate.mjs authorize ')),
-          firstDockerIndex           = calls.findIndex(line => line.startsWith('docker ')),
-          activationVerifyPostIndex  = calls.findIndex(line => line.startsWith('node ') && line.includes('activationGate.mjs verify-post ')),
-          receiptCallIndex           = calls.findIndex(line => line.startsWith('node ') && line.includes('materializeDeploymentPrescriptions.mjs receipt ')),
-          deployLockExists           = await fs.pathExists(path.join(prescriptionRoot, 'deploy.lock'));
+    const calls                     = (await fs.readFile(logPath, 'utf8')).split('\n').filter(Boolean),
+          dockerCalls               = calls.filter(line => line.startsWith('docker ')),
+          gitCalls                  = calls.filter(line => line.startsWith('git ')),
+          firstUp                   = dockerCalls.find(line => line.includes(' up ')) || '',
+          preflightCallIndex        = calls.findIndex(line => line.startsWith('node ') && line.includes('redeployPreflight')),
+          materializeCallIndex      = calls.findIndex(line => line.startsWith('node ') && line.includes('materializeDeploymentPrescriptions.mjs materialize ')),
+          activationAuthorizeIndex  = calls.findIndex(line => line.startsWith('node ') && line.includes('activationGate.mjs authorize ')),
+          firstDockerIndex          = calls.findIndex(line => line.startsWith('docker ')),
+          activationVerifyPostIndex = calls.findIndex(line => line.startsWith('node ') && line.includes('activationGate.mjs verify-post ')),
+          receiptCallIndex          = calls.findIndex(line => line.startsWith('node ') && line.includes('materializeDeploymentPrescriptions.mjs receipt ')),
+          deployLockExists          = await fs.pathExists(path.join(prescriptionRoot, 'deploy.lock'));
 
     await fs.remove(workDir);
 
@@ -394,6 +394,96 @@ test.describe('deploy-pipeline.sh — ordered Compose-file set', () => {
         expect(result.composeArgs).toContain('-p compose-list-spec');
         expect(result.composeArgs).toContain(`--env-file ${result.prescriptionRoot}/active.env`);
         expect(result.dockerCalls.some(line => line.includes(' down '))).toBe(false)
+    });
+
+    test('SIGTERM and SIGINT during git ls-remote cancel the deploy with 143/130 and never invoke docker compose up', async () => {
+        const cases = [
+            {sig: 'SIGTERM', expectedCode: 143, killGroup: false, gitSleep: '0.4'},
+            {sig: 'SIGINT',  expectedCode: 130, killGroup: true,  gitSleep: '10'}
+        ];
+
+        for (const {sig, expectedCode, killGroup, gitSleep} of cases) {
+            const workDir          = await fs.mkdtemp(path.join(repoRoot, 'test/playwright/test-results/compose-signal-')),
+                  binDir           = path.join(workDir, 'bin'),
+                  logPath          = path.join(workDir, 'calls.log'),
+                  readyPath        = path.join(workDir, 'git-ready'),
+                  prescriptionRoot = path.join(workDir, 'deployment-prescriptions');
+
+            await fs.ensureDir(binDir);
+            await fs.writeFile(logPath, '');
+
+            await fs.writeFile(
+                path.join(binDir, 'git'),
+                '#!/usr/bin/env bash\n' +
+                'if [ "$1" = "ls-remote" ]; then\n' +
+                `    touch ${JSON.stringify(readyPath)}\n` +
+                `    sleep ${gitSleep}\n` +
+                '    printf \'%s\\trefs/heads/dev\\n\' "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n' +
+                '    exit 0\n' +
+                'fi\n' +
+                'exit 0\n',
+                {mode: 0o755}
+            );
+            await fs.writeFile(
+                path.join(binDir, 'docker'),
+                '#!/usr/bin/env bash\n' +
+                'printf \'docker %s\\n\' "$*" >> "$CALL_LOG"\n' +
+                'exit 0\n',
+                {mode: 0o755}
+            );
+            await fs.writeFile(
+                path.join(binDir, 'node'),
+                '#!/usr/bin/env bash\n' +
+                'printf \'node %s\\n\' "$*" >> "$CALL_LOG"\n' +
+                'exit 0\n',
+                {mode: 0o755}
+            );
+
+            try {
+                const child = spawn('bash', [PIPELINE], {
+                    cwd     : repoRoot,
+                    detached: killGroup,
+                    env     : {
+                        ...process.env,
+                        PATH                                 : `${binDir}:${process.env.PATH}`,
+                        CALL_LOG                             : logPath,
+                        NEO_REPO_URL                         : repoRoot,
+                        NEO_REF                              : 'dev',
+                        NEO_DEPLOY_PROJECT_NAME              : 'compose-signal-spec',
+                        NEO_DEPLOY_COMPOSE_FILE              : '/tmp/a.yml',
+                        NEO_HOST_DEPLOYMENT_PRESCRIPTION_ROOT: prescriptionRoot
+                    },
+                    stdio   : ['ignore', 'pipe', 'pipe']
+                });
+
+                const deadline = Date.now() + 5000;
+
+                while (!(await fs.pathExists(readyPath)) && Date.now() < deadline) {
+                    await new Promise(resolve => setTimeout(resolve, 25))
+                }
+
+                expect(await fs.pathExists(readyPath)).toBe(true);
+
+                if (killGroup) {
+                    process.kill(-child.pid, sig)
+                } else {
+                    child.kill(sig)
+                }
+
+                const outcome = await new Promise(resolve => {
+                    child.on('exit', (code, signal) => resolve({code, signal}))
+                });
+
+                expect(outcome.code === expectedCode || outcome.signal === sig).toBe(true);
+                expect(outcome.code).not.toBe(0);
+
+                const calls = (await fs.readFile(logPath, 'utf8')).split('\n').filter(Boolean);
+
+                expect(calls.filter(line => line.startsWith('docker '))).toEqual([])
+            } finally {
+                await fs.remove(workDir)
+            }
+        }
     });
 
 });

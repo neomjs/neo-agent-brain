@@ -305,25 +305,53 @@ test.describe('hostEffects', () => {
         expect(empty.receipt.reason).toMatch(/has no content/);
     });
 
-    test('compose-up runs the canonical invocation in the checkout and records it; a failed command is a failed receipt', async () => {
+    test('compose-up checks primary-store volume absence before running compose up, and refuses when a primary-store volume exists or cannot be observed', async () => {
         const
             {recordPath, host, record, calls} = await scratch(),
             input                             = {project: 'neo-local-agent-os', cwd: '/srv/brain/deploy/cloud', envFile: '/home/op/.neo-ai/config/local-agent-os.env', composeFiles: ['docker-compose.yml', 'docker-compose.local-agent-os.yml']},
             up                                = await applyEffect({effectId: EFFECT_IDS.composeUp, input, record, recordPath, host});
 
-        expect(calls).toEqual([{
-            command: 'docker',
-            args   : ['compose', '-p', 'neo-local-agent-os', '--env-file', '/home/op/.neo-ai/config/local-agent-os.env', '-f', 'docker-compose.yml', '-f', 'docker-compose.local-agent-os.yml', 'up', '-d', '--wait'],
-            options: {cwd: '/srv/brain/deploy/cloud'}
-        }]);
+        expect(calls).toEqual([
+            {
+                command: 'docker',
+                args   : ['volume', 'ls', '--quiet', '--filter', 'label=com.docker.compose.project=neo-local-agent-os', '--filter', 'label=com.docker.compose.volume=shared-sqlite-data'],
+                options: {cwd: '/srv/brain/deploy/cloud', encoding: 'utf8', maxBuffer: 64 * 1024, timeout: 5000}
+            },
+            {
+                command: 'docker',
+                args   : ['compose', '-p', 'neo-local-agent-os', '--env-file', '/home/op/.neo-ai/config/local-agent-os.env', '-f', 'docker-compose.yml', '-f', 'docker-compose.local-agent-os.yml', 'up', '-d', '--wait'],
+                options: {cwd: '/srv/brain/deploy/cloud'}
+            }
+        ]);
         expect(up.receipt).toMatchObject({outcome: RECEIPT_OUTCOMES.accepted, references: ['compose:neo-local-agent-os']});
         expect(hostEffectHandlers[EFFECT_IDS.composeUp].describe(input)).toBe('docker compose -p neo-local-agent-os up -d --wait');
+
+        // Existing primary-store volume -> fails closed BEFORE calling `docker compose up`
+        const
+            existingCalls = [],
+            existingHost  = createHost({
+                now: () => NOW,
+                run: async (command, args) => {
+                    existingCalls.push({command, args});
+                    if (args[0] === 'volume' && args[1] === 'ls') return {stdout: 'neo-local-agent-os_shared-sqlite-data\n', stderr: ''};
+                    if (args[0] === 'volume' && args[1] === 'inspect') {
+                        return {stdout: JSON.stringify({'com.docker.compose.project': 'existing-plane', 'com.docker.compose.volume': 'shared-sqlite-data'}), stderr: ''};
+                    }
+                    throw new Error(`unexpected compose call: ${args.join(' ')}`);
+                }
+            }),
+            existing      = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...input, project: 'existing-plane'}, record: up.record, recordPath, host: existingHost});
+
+        expect(existing.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(existing.receipt.reason).toContain('already has primary-store volume');
+        expect(existingCalls.some(call => call.args[0] === 'compose')).toBe(false);
 
         const
             broken = createHost({run: async () => { throw new Error('docker: command not found') }, now: () => NOW}),
             down   = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...input, project: 'other'}, record: up.record, recordPath, host: broken});
 
-        expect(down.receipt).toMatchObject({outcome: RECEIPT_OUTCOMES.failed, reason: 'docker: command not found'});
+        expect(down.receipt).toMatchObject({outcome: RECEIPT_OUTCOMES.failed});
+        expect(down.receipt.reason).toContain('primary-store volume absence');
 
         const partial = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {project: 'p'}, record, recordPath, host});
 
