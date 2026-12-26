@@ -18,6 +18,7 @@
 import {holderOf, mergeLineOf, operatorMergeVisibility}          from './openWorkHolder.mjs';
 import {credentialRefusalOf}                                     from './seatGitIdentity.mjs';
 import {openWorkFreshness, STALE_AFTER_MS, UNAVAILABLE_AFTER_MS} from './openWorkFreshness.mjs';
+import {projectRunwaySummary}                                    from './openWorkRunway.mjs';
 
 const UNVERIFIABLE_FAMILIES_REASON = 'seat model families unavailable — external cross-family approvals could not be verified';
 
@@ -101,7 +102,21 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
     }
 
     if (freshness === 'unavailable') {
-        return {state: 'unavailable', observedAt: state?.observedAt ?? null, coverage: 'unavailable', reason: state?.reason ?? null, detail: state?.detail ?? null, unobserved: 0, seats, awaitingMerge}
+        const runway = state?.runway
+            ? projectRunwaySummary(state.runway, {now: time, staleAfterMs, unavailableAfterMs, producerState: 'unavailable'})
+            : undefined;
+
+        return {
+            state     : 'unavailable',
+            observedAt: state?.observedAt ?? null,
+            coverage  : 'unavailable',
+            reason    : state?.reason ?? null,
+            detail    : state?.detail ?? null,
+            unobserved: 0,
+            seats,
+            awaitingMerge,
+            ...(runway ? {runway} : {})
+        }
     }
 
     const
@@ -134,15 +149,22 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
         )
     }
 
+    const
+        projectedState = freshness === 'stale' || state.coverage === 'stale' ? 'stale' : 'ok',
+        runway         = state?.runway
+            ? projectRunwaySummary(state.runway, {now: time, staleAfterMs, unavailableAfterMs, producerState: projectedState})
+            : undefined;
+
     return {
-        state     : freshness === 'stale' || state.coverage === 'stale' ? 'stale' : 'ok',
+        state     : projectedState,
         observedAt: state.observedAt,
         coverage  : familyVerificationDegraded && state.coverage === 'complete' ? 'partial' : state.coverage,
         reason    : state.reason ?? (familyVerificationDegraded ? UNVERIFIABLE_FAMILIES_REASON : null),
         detail    : state.detail ?? null,
         unobserved,
         seats,
-        awaitingMerge
+        awaitingMerge,
+        ...(runway ? {runway} : {})
     }
 }
 
@@ -244,7 +266,8 @@ export function mergeOpenWorkProjections(primary, secondaryState, options) {
             detail    : primary.detail ?? secondary.detail ?? null,
             unobserved,
             seats,
-            awaitingMerge
+            awaitingMerge,
+            ...(primary.runway ? {runway: primary.runway} : {})
         }
     }
 
@@ -265,7 +288,8 @@ export function mergeOpenWorkProjections(primary, secondaryState, options) {
         detail    : primary.detail ?? secondary.detail ?? null,
         unobserved,
         seats,
-        awaitingMerge
+        awaitingMerge,
+        ...(primary.runway ? {runway: primary.runway} : {})
     }
 }
 

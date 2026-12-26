@@ -38,6 +38,7 @@ import {
 import {
     normalizePullRequest, normalizeTerminal, normalizeCloseout, normalizeUnblocked, reduceOpenWork
 } from './openWorkReducer.mjs';
+import {DEFAULT_RUNWAY_REPOS, evaluateColdReadyRunway}      from './openWorkRunway.mjs';
 import {redactReadFailure}                                  from './redactReadFailure.mjs';
 import {classifyHttpCredentialRefusal, credentialRefusalOf} from './seatGitIdentity.mjs';
 
@@ -359,6 +360,8 @@ function classifySeatReadFailure(error, reason) {
  * @param {Number} [options.intervalMs] The existing producer cadence, recorded for gap assessment.
  * @param {Number}   [options.overlapMs]
  * @param {Number}   [options.concurrency] Maximum distinct seat-reader lanes executing concurrently per pulse.
+ * @param {Function|null} [options.readRunway] Optional read-only hook `({slugs, reader, at, previous}) => Promise<Object|undefined>`
+ *     evaluating the canonical Engine cold-ready contributor runway within the existing pulse.
  * @returns {{pulse: Function, getState: Function}}
  */
 export function createOpenWorkProducer({
@@ -372,7 +375,8 @@ export function createOpenWorkProducer({
     pulseWindow      = null,
     intervalMs       = 60000,
     overlapMs        = OVERLAP_MS,
-    concurrency      = SEAT_CONCURRENCY
+    concurrency      = SEAT_CONCURRENCY,
+    readRunway       = null
 }) {
     let state = FRESH, loadFailure = null, running = null;
 
@@ -679,6 +683,26 @@ export function createOpenWorkProducer({
                 readers    : readerOf, fallback: outsideReader?.query ? outsideReader : null, identities, tally, stamp, at
             });
 
+        let runway;
+        if (typeof readRunway === 'function') {
+            try {
+                runway = await readRunway({
+                    slugs,
+                    reader  : outsideReader ?? null,
+                    at,
+                    previous: state.runway ?? null
+                })
+            } catch (error) {
+                runway = evaluateColdReadyRunway({
+                    at,
+                    complete  : false,
+                    issues    : [],
+                    readError : error,
+                    repository: slugs.find(slug => DEFAULT_RUNWAY_REPOS.includes(slug)) ?? DEFAULT_RUNWAY_REPOS[0]
+                })
+            }
+        }
+
         return finish({
             snapshot   : {
                 rows  : next.rows,
@@ -698,7 +722,8 @@ export function createOpenWorkProducer({
             closeout   : nextCloseout,
             reason     : unreadReason(unread.filter(owes), failed.filter(read => owes(read.seat))),
             detail     : failed[0]?.failure ?? null,
-            transitions: retained
+            transitions: retained,
+            ...(runway !== undefined ? {runway} : {})
         }, {at, ...tally, seats: coverageSeats, outside, closeout: closeoutProgress, coverage, transitions: countBySeat(next.transitions), vanished: next.vanished, ...(unread.length || failed.length ? {unread: [...unread, ...failed.map(read => read.seat)]} : {})})
     }
 

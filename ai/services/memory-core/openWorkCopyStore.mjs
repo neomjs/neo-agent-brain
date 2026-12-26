@@ -1,4 +1,5 @@
-import {openWorkFreshness} from '../fleet/openWorkFreshness.mjs';
+import {openWorkFreshness}                           from '../fleet/openWorkFreshness.mjs';
+import {projectRunwaySummary, sanitizeRunwayForCopy} from '../fleet/openWorkRunway.mjs';
 
 /**
  * @module ai/services/memory-core/openWorkCopyStore
@@ -102,7 +103,7 @@ function workOf(work) {
  * @param {Number}   [options.now=Date.now()]
  * @returns {{publishedAt: String, tracked: Number, refused: Array<{seat: String, reason: String}>}}
  */
-export function writeOpenWorkCopy(publisher, {observedAt, coverage, reason = null, unobserved, tracked, seats = {}} = {}, {isAgent, now = Date.now()}) {
+export function writeOpenWorkCopy(publisher, {observedAt, coverage, reason = null, unobserved, tracked, seats = {}, runway} = {}, {isAgent, now = Date.now()}) {
     const refuse = message => {
         throw new Error(`Refused open-work copy: ${message}.`)
     };
@@ -115,7 +116,12 @@ export function writeOpenWorkCopy(publisher, {observedAt, coverage, reason = nul
     tracked.every(seat => SEAT_ID.test(seat))                     || refuse('tracked must list @identities');
     seats && typeof seats === 'object' && !Array.isArray(seats)   || refuse('seats must map seats to their open work');
     Object.keys(seats).every(seat => tracked.includes(seat))      || refuse('seats names a seat the publication does not track');
-    JSON.stringify(seats).length <= MAX_BYTES                     || refuse(`seats must hold at most ${MAX_BYTES} bytes`);
+
+    const {runway: sanitizedRunway, error: runwayError} = sanitizeRunwayForCopy(runway);
+    runwayError && refuse(runwayError);
+
+    JSON.stringify(sanitizedRunway ? {seats, runway: sanitizedRunway} : seats).length <= MAX_BYTES
+                                                                  || refuse(`seats must hold at most ${MAX_BYTES} bytes`);
 
     const entries = new Map(), refused = [];
 
@@ -135,6 +141,7 @@ export function writeOpenWorkCopy(publisher, {observedAt, coverage, reason = nul
         observedAt,
         publishedAt,
         reason    : text(reason),
+        runway    : sanitizedRunway,
         unobserved: Number.isInteger(unobserved) ? unobserved : null
     });
 
@@ -178,13 +185,16 @@ export function ownOpenWorkOf(identity, {now = Date.now()} = {}) {
         return {state: 'unavailable', observedAt: publication.observedAt, reason: 'the last open-work copy is too old to show'}
     }
 
+    const projectedState = freshness === 'stale' || publication.coverage === 'stale' ? 'stale' : 'ok';
+
     return {
-        state      : freshness === 'stale' || publication.coverage === 'stale' ? 'stale' : 'ok',
+        state      : projectedState,
         observedAt : publication.observedAt,
         publishedAt: publication.publishedAt,
         coverage   : publication.coverage,
         reason     : publication.reason,
         unobserved : publication.unobserved,
+        ...(publication.runway ? {runway: projectRunwaySummary(publication.runway, {now, producerState: projectedState})} : {}),
         ...structuredClone(work)
     }
 }
