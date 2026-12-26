@@ -9,15 +9,265 @@
  * goes blind exactly while actuation is in flight.
  *
  * Keying the set by knob rather than by leaf also keeps the transaction boundary here rather than in the
- * controller. A controller asks to *widen the mini-summary window*; it never names leaves, and so cannot
- * compose an arbitrary set of them. That is what keeps a recovery action a bounded config-and-lifecycle
- * change rather than an arbitrary config-write primitive: the actuator's authority is the enumerated set
- * below, and widening it is a deliberate edit here rather than an emergent property of a caller.
+ * controller. A controller asks to *widen the mini-summary window* or *scale a declared container
+ * memory ceiling*; it never names leaves, and so cannot compose an arbitrary set of them. That is what
+ * keeps a recovery action a bounded config-and-lifecycle change rather than an arbitrary config-write
+ * primitive: the actuator's authority is the enumerated set below, and widening it is a deliberate edit
+ * here rather than an emergent property of a caller.
  *
  * This module is pure: no filesystem, no graph, no actuator coupling. It answers *what may be turned and
  * to what*, so the answer can be tested, and so a controller can bind against it before any actuator code
  * exists.
  */
+
+/**
+ * Fewest items the mini-summary sweep must still be able to attempt for the backfill to be draining
+ * rather than crawling. Named rather than inlined so the ceiling it produces reads as a throughput trade
+ * instead of a magic number a later reader will "tune".
+ * @type {Number}
+ */
+const MINISUMMARY_MIN_ITEMS_PER_SWEEP = 4;
+
+const
+    MIB                                = 1024 ** 2,
+    GIB                                = 1024 ** 3,
+    DEFAULT_WORKING_SET_SAFETY_MARGIN  = 1.5,
+    CONTAINER_MEMORY_CEILING_MIN_BYTES = 8 * GIB,
+    CONTAINER_MEMORY_CEILING_MAX_BYTES = 16 * GIB,
+    KB_SERVER_CEILING_MIN_BYTES        = 1536 * MIB,
+    KB_SERVER_CEILING_MAX_BYTES        = 4 * GIB,
+    MC_SERVER_CEILING_MIN_BYTES        = 2 * GIB,
+    MC_SERVER_CEILING_MAX_BYTES        = 4 * GIB;
+
+/**
+ * @summary Builds the runtime context key names for one container-memory ceiling service.
+ * @param {String} serviceKey Declared Compose service key.
+ * @returns {{liveLimit: String, observedPeakWorkingSet: String, declaredHeapMb: String, direction: String}}
+ */
+export function ceilingContextKeysForService(serviceKey) {
+    return {
+        liveLimit             : `runtime.${serviceKey}.liveMemoryLimitBytes`,
+        observedPeakWorkingSet: `runtime.${serviceKey}.observedPeakWorkingSetBytes`,
+        declaredHeapMb        : `runtime.${serviceKey}.declaredHeapCeilingMb`,
+        direction             : `runtime.${serviceKey}.scalingDirection`
+    }
+}
+
+/**
+ * @summary Computes the minimum safe lower memory ceiling floor for a container-memory ceiling knob.
+ *
+ * Enforces both:
+ * 1. `observedPeakWorkingSetBytes * safetyMargin` over non-reclaimable working-set memory (excluding
+ *    `inactive_file`), and
+ * 2. for Node services declaring `nodeHeadroom`, `declaredHeapCeilingMb * MiB + totalNonHeapMb * MiB`
+ *    so V8 old space plus semi-space overhead, native RSS, and the healthcheck probe never cross the
+ *    cgroup limit into a silent kernel SIGKILL.
+ *
+ * Fails closed when working-set memory is unreadable/negative or when a Node service's declared V8
+ * heap ceiling is absent, non-positive, or divergent.
+ *
+ * @param {Object} options
+ * @param {String} options.knob Registered container-memory ceiling knob name.
+ * @param {Number} options.observedPeakWorkingSetBytes Peak non-reclaimable working-set bytes.
+ * @param {Number|null} [options.declaredHeapCeilingMb=null] Declared `--max-old-space-size` in MiB.
+ * @returns {Object} Structured floor breakdown with `valid` and `effectiveFloorBytes`.
+ */
+export function computeCeilingWorkingSetFloorBytes({
+    knob,
+    observedPeakWorkingSetBytes,
+    declaredHeapCeilingMb = null
+} = {}) {
+    if (!isKnownKnob(knob)) {
+        return {valid: false, reason: 'unknown-knob', effectiveFloorBytes: null}
+    }
+
+    const descriptor   = RECOVERY_KNOBS[knob],
+          safetyMargin = descriptor.safetyMargin;
+
+    if (!Number.isFinite(safetyMargin) || safetyMargin <= 1) {
+        return {valid: false, reason: 'invalid-safety-margin', effectiveFloorBytes: null}
+    }
+
+    if (!Number.isFinite(observedPeakWorkingSetBytes) || observedPeakWorkingSetBytes < 0) {
+        return {valid: false, reason: 'working-set-unreadable', effectiveFloorBytes: null}
+    }
+
+    const workingSetFloorBytes = Math.ceil(observedPeakWorkingSetBytes * safetyMargin);
+
+    let declaredHeapBytes      = 0,
+        nativeHeadroomBytes    = 0,
+        nodeHeadroomFloorBytes = 0;
+
+    if (descriptor.nodeHeadroom) {
+        if (!Number.isFinite(declaredHeapCeilingMb) || declaredHeapCeilingMb <= 0) {
+            return {
+                valid                 : false,
+                reason                : 'node-heap-ceiling-unreadable',
+                safetyMargin,
+                workingSetFloorBytes,
+                declaredHeapBytes     : null,
+                nativeHeadroomBytes   : Math.ceil(descriptor.nodeHeadroom.totalNonHeapMb * MIB),
+                nodeHeadroomFloorBytes: null,
+                effectiveFloorBytes   : null
+            }
+        }
+
+        declaredHeapBytes      = Math.ceil(declaredHeapCeilingMb * MIB);
+        nativeHeadroomBytes    = Math.ceil(descriptor.nodeHeadroom.totalNonHeapMb * MIB);
+        nodeHeadroomFloorBytes = declaredHeapBytes + nativeHeadroomBytes
+    }
+
+    return {
+        valid              : true,
+        reason             : null,
+        safetyMargin,
+        workingSetFloorBytes,
+        declaredHeapBytes,
+        nativeHeadroomBytes,
+        nodeHeadroomFloorBytes,
+        effectiveFloorBytes: Math.max(workingSetFloorBytes, nodeHeadroomFloorBytes)
+    }
+}
+
+/**
+ * @summary Builds one frozen container-memory ceiling knob descriptor with bidirectional bounds,
+ * a discrete step ladder, and the working-set-safe bidirectional invariant.
+ *
+ * @param {Object} options
+ * @param {String} options.knobName Closed registry key.
+ * @param {String} options.serviceKey Declared Compose service key.
+ * @param {String} options.description Human-readable rationale.
+ * @param {String} options.leafPath Dotted config leaf path (`deploy.*.memoryCeilingBytes`).
+ * @param {String} options.env Environment variable delivered to Docker Compose.
+ * @param {Number[]} options.steps Ascending discrete byte steps (`steps[0] === min`, `steps.at(-1) === max`).
+ * @param {Number} [options.safetyMargin=1.5] Multiplier applied to observed peak working set on downscale.
+ * @param {Object|null} [options.nodeHeadroom=null] Measured non-heap headroom in MiB for Node services.
+ * @returns {Object} Frozen knob descriptor.
+ */
+function createContainerMemoryCeilingKnob({
+    knobName,
+    serviceKey,
+    description,
+    leafPath,
+    env,
+    steps,
+    safetyMargin = DEFAULT_WORKING_SET_SAFETY_MARGIN,
+    nodeHeadroom = null
+}) {
+    const
+        frozenSteps = Object.freeze([...steps]),
+        min         = frozenSteps[0],
+        max         = frozenSteps.at(-1),
+        ctxKeys     = ceilingContextKeysForService(serviceKey),
+        lowerReq    = nodeHeadroom
+            ? Object.freeze([ctxKeys.liveLimit, ctxKeys.observedPeakWorkingSet, ctxKeys.declaredHeapMb])
+            : Object.freeze([ctxKeys.liveLimit, ctxKeys.observedPeakWorkingSet]);
+
+    return Object.freeze({
+        description,
+        serviceKey,
+        steps        : frozenSteps,
+        safetyMargin,
+        nodeHeadroom : nodeHeadroom ? Object.freeze({...nodeHeadroom}) : null,
+        requires     : Object.freeze([ctxKeys.liveLimit]),
+        lowerRequires: lowerReq,
+        /**
+         * @summary Selects the next discrete automatic step in the requested scaling direction.
+         *
+         * Never clamps at band edges: a raise at or above `max` proposes `live * 2` and a lower at or
+         * below `min` proposes `Math.floor(live / 2)` so registry validation refuses explicitly and
+         * autonomy terminates observably instead of looping fake successes.
+         *
+         * @param {Object} [context={}] Runtime-resolved knob context.
+         * @param {Object} [options={}]
+         * @param {'raise'|'lower'} [options.direction='raise'] Requested scaling direction.
+         * @returns {Object} Proposed values keyed by the knob's leaf path.
+         */
+        selectAutomaticValues: (context = {}, {direction} = {}) => {
+            const live              = context[ctxKeys.liveLimit],
+                  resolvedDirection = direction ?? context[ctxKeys.direction] ?? 'raise';
+
+            if (!Number.isFinite(live) || live <= 0) {
+                return {[leafPath]: NaN}
+            }
+
+            if (resolvedDirection === 'lower') {
+                const lowerStep = [...frozenSteps].reverse().find(step => step < live),
+                      selected  = lowerStep ?? Math.floor(live / 2);
+
+                return {[leafPath]: selected}
+            }
+
+            const higherStep = frozenSteps.find(step => step > live),
+                  selected   = higherStep ?? live * 2;
+
+            return {[leafPath]: selected}
+        },
+        leaves: Object.freeze([
+            // `resource` is load-bearing rather than descriptive. `role: 'ceiling'` says a leaf is an
+            // upper bound; it does not say of WHAT. Matching on `role` + `resource: 'container-memory'`
+            // ensures only cgroup memory ceiling leaves can authorize live `update-memory-limit` calls.
+            Object.freeze({
+                path    : leafPath,
+                env,
+                role    : 'ceiling',
+                resource: 'container-memory',
+                type    : 'number',
+                min,
+                max
+            })
+        ]),
+        /**
+         * @summary Materializer-only equality predicate for idempotent delivery reconciliation.
+         *
+         * Actuation requires a strict move (up or safely down), whereas host materialization on an
+         * ordinary redeploy observes equality once the scaled ceiling is already live and must keep
+         * delivering the same desired state without reverting to the Compose default.
+         *
+         * @param {Object} values
+         * @param {Object} [context={}]
+         * @returns {Boolean}
+         */
+        matchesCurrentDeployment: (values, context = {}) =>
+            values[leafPath] === context[ctxKeys.liveLimit],
+        invariants: Object.freeze([
+            Object.freeze({
+                id    : 'working-set-safe-bidirectional',
+                reason: 'A ceiling move must bind against a finite positive live limit, never be a no-op, ' +
+                        'and never lower a container without working-set proof strictly above ' +
+                        'observedPeakWorkingSet * safetyMargin (plus declared V8 heap + native headroom ' +
+                        'for Node services). An unknown, unlimited, or direction-mismatched bound refuses.',
+                holds : (values, context = {}) => {
+                    const live      = context[ctxKeys.liveLimit],
+                          proposed  = values[leafPath],
+                          direction = context[ctxKeys.direction];
+
+                    if (!Number.isFinite(live) || live <= 0) return false;
+                    if (proposed === live) return false;
+
+                    if (proposed > live) {
+                        return direction !== 'lower'
+                    }
+
+                    // Downscale (`proposed < live`): explicit working-set proof is mandatory so an
+                    // older raise prescription or stale raise caller can never silently become a
+                    // lowering instruction.
+                    if (direction === 'raise') return false;
+
+                    const floor = computeCeilingWorkingSetFloorBytes({
+                        knob                       : knobName,
+                        observedPeakWorkingSetBytes: context[ctxKeys.observedPeakWorkingSet],
+                        declaredHeapCeilingMb      : context[ctxKeys.declaredHeapMb]
+                    });
+
+                    if (!floor.valid) return false;
+
+                    return proposed > floor.effectiveFloorBytes
+                }
+            })
+        ])
+    })
+}
 
 /**
  * Every knob the actuator may turn. Adding an entry is a deliberate widening of the actuator's authority
@@ -28,132 +278,53 @@
  * expressed over the resolved values by leaf path.
  * @type {Object}
  */
-/**
- * Fewest items the mini-summary sweep must still be able to attempt for the backfill to be draining
- * rather than crawling. Named rather than inlined so the ceiling it produces reads as a throughput trade
- * instead of a magic number a later reader will "tune".
- * @type {Number}
- */
-const MINISUMMARY_MIN_ITEMS_PER_SWEEP = 4;
-
-/**
- * The autonomous band for the store's memory ceiling, in bytes. Both ends are DERIVED, not preferred,
- * and the derivation is the load-bearing content:
- *
- * - **Floor = the compose default (8 GiB).** Resident-vector arithmetic measured on the live plane:
- *   `rows x 4096 dims x 4 B x ~1.38 index overhead` puts a complete ~96k-row corpus at ~2.02 GiB, and
- *   8 GiB admits ~370k rows — about 4x the measured corpus. A request below the derived default is not
- *   a raise, and this knob expresses exactly one intent: raise.
- * - **Cap = 2x the default (16 GiB).** At ~34% of the 47 GiB Docker VM the sizing was measured
- *   against, a store that still saturates has outgrown ceiling-raising as a heal: the next move is a
- *   corpus-architecture decision (sharding, a second store, the dimension trade recorded on the
- *   ticket), which is design work, not actuation. The cap is where autonomy ENDS on purpose — a
- *   refusal here is the signal that forces that conversation, so it must never be widened casually to
- *   silence the refusal.
- * @type {Number}
- */
-const CONTAINER_MEMORY_CEILING_MIN_BYTES = 8  * 1024 ** 3;
-const CONTAINER_MEMORY_CEILING_MAX_BYTES = 16 * 1024 ** 3;
-
 export const RECOVERY_KNOBS = Object.freeze({
-    'container-memory-ceiling': Object.freeze({
-        description: 'Raise a store-backed service\'s memory ceiling. For a store the corpus IS the ' +
-                     'workload — resident memory tracks rows already persisted — so shedding relieves ' +
-                     'nothing and a restart mid-ingestion is the harm itself. The only coherent heal is ' +
-                     'more ceiling, bounded here. Values are BYTES; the env binding carries a Docker ' +
-                     'size string ("8g"), and the deploy layer that consumes the overlay owns that ' +
-                     'unit translation.',
-        /**
-         * The one service this knob addresses. The actuator refuses a knob/target mismatch against
-         * this declaration, so a controller cannot aim the store's ceiling intent at a different
-         * container. Widening to another service is a deliberate registry edit with its own sizing
-         * derivation — per-service ceilings are explicitly out of scope on the origin ticket.
-         */
-        serviceKey: 'chroma',
-        /**
-         * The LIVE ceiling, resolved by the caller from the runtime (Docker inspect
-         * `HostConfig.Memory`) rather than from any config leaf. Config cannot answer this bound: a
-         * plane that predates the parameterised compose default runs a live 2 GiB cap under an 8 GiB
-         * config story, and the raise-not-lower invariant must bind against what the container
-         * actually enforces. Routing this knob through a channel that resolves context from config
-         * only (`reconfigure`) therefore fails closed on missing context — which is correct, because
-         * that channel couples the mutation to a restart this knob exists to avoid.
-         */
-        requires: Object.freeze(['runtime.chroma.liveMemoryLimitBytes']),
-        /**
-         * Selects the next automatic raise from the live runtime bound. The finite ladder has exactly
-         * two declared boundaries: any positive live value below the 8 GiB floor reaches the floor;
-         * any value below the 16 GiB cap reaches the cap. This matters for operator-shaped 6/12 GiB
-         * limits too — autonomy must not stop before the cap merely because the live value is not one
-         * of its own prior steps.
-         *
-         * Deliberately no clamp at or above the cap: the selector proposes a value beyond it and
-         * validation refuses, turning the cap into an observable terminal instead of an endless
-         * stream of fake-success 16 GiB "raises".
-         *
-         * The policy lives beside the band and invariants rather than in a controller. A controller
-         * names the semantic knob; it never learns which config leaf moves or manufactures its value.
-         * @param {Object} context Runtime-resolved knob context.
-         * @returns {Object} Proposed values keyed by the registry leaf path.
-         */
-        selectAutomaticValues: (context = {}) => {
-            const live = context['runtime.chroma.liveMemoryLimitBytes'];
-
-            const selected = live < CONTAINER_MEMORY_CEILING_MIN_BYTES
-                ? CONTAINER_MEMORY_CEILING_MIN_BYTES
-                : (live < CONTAINER_MEMORY_CEILING_MAX_BYTES
-                    ? CONTAINER_MEMORY_CEILING_MAX_BYTES
-                    : live * 2);
-
-            return {'deploy.chroma.memoryCeilingBytes': selected}
-        },
-        leaves  : Object.freeze([
-            // `resource` is load-bearing rather than descriptive. `role: 'ceiling'` says a leaf is an
-            // upper bound; it does not say of WHAT. The envelope boundary in
-            // `DeploymentRuntimeAccessService` matched on the role alone, so any future ceiling leaf
-            // governing a different resource — a process-internal V8 old-space cap, say — would have
-            // silently become a legal target for a cgroup move. Declared here so that guard can
-            // REQUIRE it; a leaf omitting it matches nothing rather than defaulting to envelope.
-            Object.freeze({
-                path    : 'deploy.chroma.memoryCeilingBytes',
-                env     : 'NEO_CHROMA_MEMORY_LIMIT',
-                role    : 'ceiling',
-                resource: 'container-memory',
-                type    : 'number',
-                min     : CONTAINER_MEMORY_CEILING_MIN_BYTES,
-                max     : CONTAINER_MEMORY_CEILING_MAX_BYTES
-            })
-        ]),
-        /**
-         * Delivery reconciliation is not actuation admission. The actuator must only propose a
-         * strict raise, but after that raise has landed an ordinary redeploy sees equality and must
-         * keep delivering the same desired state. This predicate lets the host materializer
-         * distinguish that idempotent equality from a now-lower, dangerous stale prescription
-         * without weakening `raise-not-lower` for any producer or actuator caller.
-         * @param {Object} values
-         * @param {Object} context
-         * @returns {Boolean}
-         */
-        matchesCurrentDeployment: (values, context = {}) =>
-            values['deploy.chroma.memoryCeilingBytes'] ===
-            context['runtime.chroma.liveMemoryLimitBytes'],
-        invariants: Object.freeze([
-            Object.freeze({
-                id    : 'raise-not-lower',
-                reason: 'Lowering a store\'s ceiling below or to its live limit is an OOM ' +
-                        'instruction with extra steps: the corpus does not shrink to fit. Docker ' +
-                        'reports 0 for an UNLIMITED ceiling, and raising an unlimited ceiling is ' +
-                        'incoherent, so a non-finite, non-positive, or unresolved live value refuses ' +
-                        'rather than passes — an unknown bound is a refusal, never an absent one.',
-                holds : (values, context = {}) => {
-                    const live = context['runtime.chroma.liveMemoryLimitBytes'];
-
-                    if (!Number.isFinite(live) || live <= 0) return false;
-
-                    return values['deploy.chroma.memoryCeilingBytes'] > live
-                }
-            })
-        ])
+    'container-memory-ceiling': createContainerMemoryCeilingKnob({
+        knobName   : 'container-memory-ceiling',
+        serviceKey : 'chroma',
+        description: 'Bidirectionally scale the Chroma store\'s cgroup memory ceiling within [8, 16] GiB ' +
+                     'with no restart. Upscale responds to sustained saturation; downscale requires a ' +
+                     'sustained multi-hour low-watermark working set (excluding inactive_file) strictly ' +
+                     'above observedPeakWorkingSet * 1.5 and zero active heavy maintenance.',
+        leafPath    : 'deploy.chroma.memoryCeilingBytes',
+        env         : 'NEO_CHROMA_MEMORY_LIMIT',
+        steps       : [CONTAINER_MEMORY_CEILING_MIN_BYTES, 12 * GIB, CONTAINER_MEMORY_CEILING_MAX_BYTES],
+        safetyMargin: DEFAULT_WORKING_SET_SAFETY_MARGIN,
+        nodeHeadroom: null
+    }),
+    'kb-server-memory-ceiling': createContainerMemoryCeilingKnob({
+        knobName   : 'kb-server-memory-ceiling',
+        serviceKey : 'kb-server',
+        description: 'Bidirectionally scale kb-server\'s cgroup memory ceiling within [1536 MiB, 4 GiB] ' +
+                     'with no restart while preserving declared V8 --max-old-space-size plus measured ' +
+                     'non-heap headroom (v8 semi-space + native RSS + healthcheck probe = 316 MiB).',
+        leafPath    : 'deploy.kbServer.memoryCeilingBytes',
+        env         : 'NEO_KB_SERVER_MEMORY_LIMIT',
+        steps       : [KB_SERVER_CEILING_MIN_BYTES, 2 * GIB, 3 * GIB, KB_SERVER_CEILING_MAX_BYTES],
+        safetyMargin: DEFAULT_WORKING_SET_SAFETY_MARGIN,
+        nodeHeadroom: {
+            v8OverheadMb  : 96,
+            nativeMb      : 99,
+            probeMb       : 121,
+            totalNonHeapMb: 316
+        }
+    }),
+    'mc-server-memory-ceiling': createContainerMemoryCeilingKnob({
+        knobName   : 'mc-server-memory-ceiling',
+        serviceKey : 'mc-server',
+        description: 'Bidirectionally scale mc-server\'s cgroup memory ceiling within [2, 4] GiB with no ' +
+                     'restart while preserving declared V8 --max-old-space-size plus measured non-heap ' +
+                     'headroom (v8 semi-space + native RSS + healthcheck probe = 473 MiB).',
+        leafPath    : 'deploy.mcServer.memoryCeilingBytes',
+        env         : 'NEO_MC_SERVER_MEMORY_LIMIT',
+        steps       : [MC_SERVER_CEILING_MIN_BYTES, 3 * GIB, MC_SERVER_CEILING_MAX_BYTES],
+        safetyMargin: DEFAULT_WORKING_SET_SAFETY_MARGIN,
+        nodeHeadroom: {
+            v8OverheadMb  : 96,
+            nativeMb      : 256,
+            probeMb       : 121,
+            totalNonHeapMb: 473
+        }
     }),
     'minisummary-generation-window': Object.freeze({
         description: 'Nested generation timeouts for mini-summary backfill. Widened when generation ' +
@@ -218,6 +389,31 @@ export const RECOVERY_KNOBS = Object.freeze({
 });
 
 /**
+ * @summary Finds the closed-registry container-memory ceiling knob declared for a service, if any.
+ * @param {String} serviceKey Allowlisted Compose service key.
+ * @returns {{knobName: String, descriptor: Object, leaf: Object}|null}
+ */
+export function findContainerMemoryCeilingKnob(serviceKey) {
+    if (typeof serviceKey !== 'string' || serviceKey.length === 0) {
+        return null
+    }
+
+    for (const [knobName, descriptor] of Object.entries(RECOVERY_KNOBS)) {
+        if (descriptor?.serviceKey !== serviceKey) continue;
+
+        const leaf = descriptor.leaves?.find(
+            entry => entry.role === 'ceiling' && entry.resource === 'container-memory'
+        );
+
+        if (leaf) {
+            return {knobName, descriptor, leaf}
+        }
+    }
+
+    return null
+}
+
+/**
  * @summary Whether a name is a member of the closed set.
  * @param {String} knob
  * @returns {Boolean}
@@ -279,9 +475,10 @@ export function knobRequiredContext(knob) {
  * @param {Object} options
  * @param {String} options.knob Knob name.
  * @param {Object} [options.context] Runtime-resolved knob context.
+ * @param {'raise'|'lower'} [options.direction] Optional explicit scaling direction.
  * @returns {{valid: Boolean, values: Object|null, violations: String[]}}
  */
-export function selectAutomaticKnobTransaction({knob, context} = {}) {
+export function selectAutomaticKnobTransaction({knob, context, direction} = {}) {
     if (!isKnownKnob(knob)) {
         return {
             valid     : false,
@@ -290,7 +487,8 @@ export function selectAutomaticKnobTransaction({knob, context} = {}) {
         }
     }
 
-    const selector = RECOVERY_KNOBS[knob].selectAutomaticValues;
+    const descriptor = RECOVERY_KNOBS[knob],
+          selector   = descriptor.selectAutomaticValues;
 
     if (typeof selector !== 'function') {
         return {
@@ -300,8 +498,32 @@ export function selectAutomaticKnobTransaction({knob, context} = {}) {
         }
     }
 
-    const values     = selector(context),
-          validation = validateKnobTransaction({knob, values, context});
+    if (direction !== undefined && direction !== 'raise' && direction !== 'lower') {
+        return {
+            valid     : false,
+            values    : null,
+            violations: [`invalid scaling direction '${direction}' — expected 'raise' or 'lower'`]
+        }
+    }
+
+    const resolvedContext = context && typeof context === 'object' ? {...context} : {};
+
+    if (direction && typeof descriptor.serviceKey === 'string') {
+        const directionKey = ceilingContextKeysForService(descriptor.serviceKey).direction;
+
+        if (resolvedContext[directionKey] !== undefined && resolvedContext[directionKey] !== direction) {
+            return {
+                valid     : false,
+                values    : null,
+                violations: [`conflicting scaling direction '${direction}' vs context '${resolvedContext[directionKey]}'`]
+            }
+        }
+
+        resolvedContext[directionKey] = direction
+    }
+
+    const values     = selector(resolvedContext, {direction}),
+          validation = validateKnobTransaction({knob, values, context: resolvedContext});
 
     return {...validation, values}
 }

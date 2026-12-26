@@ -2,6 +2,8 @@ import {test, expect} from '@playwright/test';
 
 import {
     RECOVERY_KNOBS,
+    computeCeilingWorkingSetFloorBytes,
+    findContainerMemoryCeilingKnob,
     isKnownKnob,
     knobLeafPaths,
     knobRequiredContext,
@@ -184,8 +186,10 @@ const CEILING_KNOB = 'container-memory-ceiling';
 const CEIL_LEAF    = 'deploy.chroma.memoryCeilingBytes';
 const LIVE_LEAF    = 'runtime.chroma.liveMemoryLimitBytes';
 
-test.describe('recoveryKnobRegistry — container-memory-ceiling is the store\'s bounded raise (#16596)', () => {
-    test('the automatic policy owns the finite 2 → 8 → 16 → refusal sequence', () => {
+test.describe('recoveryKnobRegistry — bidirectional container-memory ceilings (#16596, #2172)', () => {
+    const MIB = 1024 ** 2;
+
+    test('the automatic policy owns the finite chroma discrete ladder up (2 → 8 → 12 → 16 → refusal) and down (16 → 12 → 8 → refusal)', () => {
         const incident = selectAutomaticKnobTransaction({
                   context: {[LIVE_LEAF]: 2 * GIB},
                   knob   : CEILING_KNOB
@@ -209,7 +213,7 @@ test.describe('recoveryKnobRegistry — container-memory-ceiling is the store\'s
 
         expect(incident).toEqual({valid: true, values: {[CEIL_LEAF]: 8 * GIB}, violations: []});
         expect(belowFloor).toEqual({valid: true, values: {[CEIL_LEAF]: 8 * GIB}, violations: []});
-        expect(second).toEqual({valid: true, values: {[CEIL_LEAF]: 16 * GIB}, violations: []});
+        expect(second).toEqual({valid: true, values: {[CEIL_LEAF]: 12 * GIB}, violations: []});
         expect(belowCap).toEqual({valid: true, values: {[CEIL_LEAF]: 16 * GIB}, violations: []});
 
         // No clamp at the cap. The invalid 32 GiB candidate remains inspectable, and the registry's
@@ -217,6 +221,38 @@ test.describe('recoveryKnobRegistry — container-memory-ceiling is the store\'s
         expect(terminal.valid).toBe(false);
         expect(terminal.values).toEqual({[CEIL_LEAF]: 32 * GIB});
         expect(terminal.violations.some(violation => violation.includes(`${8 * GIB}..${16 * GIB}`))).toBe(true);
+
+        // Safe downscale ladder: 16 → 12 → 8 → refusal below band floor (never clamps).
+        const downOne = selectAutomaticKnobTransaction({
+                  knob     : CEILING_KNOB,
+                  direction: 'lower',
+                  context  : {
+                      [LIVE_LEAF]                                 : 16 * GIB,
+                      'runtime.chroma.observedPeakWorkingSetBytes': 2 * GIB
+                  }
+              }),
+              downTwo = selectAutomaticKnobTransaction({
+                  knob     : CEILING_KNOB,
+                  direction: 'lower',
+                  context  : {
+                      [LIVE_LEAF]                                 : 12 * GIB,
+                      'runtime.chroma.observedPeakWorkingSetBytes': 2 * GIB
+                  }
+              }),
+              atFloor = selectAutomaticKnobTransaction({
+                  knob     : CEILING_KNOB,
+                  direction: 'lower',
+                  context  : {
+                      [LIVE_LEAF]                                 : 8 * GIB,
+                      'runtime.chroma.observedPeakWorkingSetBytes': 2 * GIB
+                  }
+              });
+
+        expect(downOne).toEqual({valid: true, values: {[CEIL_LEAF]: 12 * GIB}, violations: []});
+        expect(downTwo).toEqual({valid: true, values: {[CEIL_LEAF]: 8 * GIB}, violations: []});
+        expect(atFloor.valid).toBe(false);
+        expect(atFloor.values).toEqual({[CEIL_LEAF]: 4 * GIB});
+        expect(atFloor.violations.some(violation => violation.includes(`${8 * GIB}..${16 * GIB}`))).toBe(true);
     });
 
     test('a knob without an automatic policy remains operator-authored only', () => {
@@ -276,9 +312,9 @@ test.describe('recoveryKnobRegistry — container-memory-ceiling is the store\'s
         expect(violations.some(v => v.includes(CEIL_LEAF))).toBe(true);
     });
 
-    test('raise-not-lower binds against the LIVE limit — equal or lower proposals are refused', () => {
-        // The corpus does not shrink to fit. A proposal at or below what the container currently
-        // enforces is an OOM instruction, whatever the config story says the ceiling should be.
+    test('working-set-safe-bidirectional refuses equal proposals and any lowering lacking working-set proof', () => {
+        // An equal proposal is a no-op; a lowering without observed peak working-set proof (or with
+        // explicit raise direction) refuses fail-closed so an old raise can never become a lower.
         for (const [live, proposed] of [[16 * GIB, 16 * GIB], [12 * GIB, 8 * GIB]]) {
             const {valid, violations} = validateKnobTransaction({
                 context: {[LIVE_LEAF]: live},
@@ -287,8 +323,99 @@ test.describe('recoveryKnobRegistry — container-memory-ceiling is the store\'s
             });
 
             expect(valid, `live=${live} proposed=${proposed}`).toBe(false);
-            expect(violations.some(v => v.includes('raise-not-lower'))).toBe(true);
+            expect(violations.some(v => v.includes('working-set-safe-bidirectional'))).toBe(true);
         }
+
+        // Unsafe working-set floor: 6 GiB peak * 1.5 = 9 GiB >= 8 GiB proposed -> refused.
+        const unsafeLower = validateKnobTransaction({
+            knob   : CEILING_KNOB,
+            values : {[CEIL_LEAF]: 8 * GIB},
+            context: {
+                [LIVE_LEAF]                                 : 12 * GIB,
+                'runtime.chroma.observedPeakWorkingSetBytes': 6 * GIB,
+                'runtime.chroma.scalingDirection'           : 'lower'
+            }
+        });
+        expect(unsafeLower.valid).toBe(false);
+        expect(unsafeLower.violations.some(v => v.includes('working-set-safe-bidirectional'))).toBe(true);
+
+        // Safe working-set floor: 5 GiB peak * 1.5 = 7.5 GiB < 8 GiB proposed -> admitted.
+        expect(validateKnobTransaction({
+            knob   : CEILING_KNOB,
+            values : {[CEIL_LEAF]: 8 * GIB},
+            context: {
+                [LIVE_LEAF]                                 : 12 * GIB,
+                'runtime.chroma.observedPeakWorkingSetBytes': 5 * GIB,
+                'runtime.chroma.scalingDirection'           : 'lower'
+            }
+        })).toEqual({valid: true, violations: []});
+    });
+
+    test('declared Node transient plane services enforce V8 heap + native headroom floors (#469, #2172)', () => {
+        expect(findContainerMemoryCeilingKnob('kb-server')?.knobName).toBe('kb-server-memory-ceiling');
+        expect(findContainerMemoryCeilingKnob('mc-server')?.knobName).toBe('mc-server-memory-ceiling');
+        expect(findContainerMemoryCeilingKnob('local-model')).toBeNull();
+
+        // kb-server: non-heap headroom = 316 MiB. With declared heap 768 MiB -> floor 1084 MiB (< 1536 MiB).
+        expect(selectAutomaticKnobTransaction({
+            knob     : 'kb-server-memory-ceiling',
+            direction: 'lower',
+            context  : {
+                'runtime.kb-server.liveMemoryLimitBytes'       : 2 * GIB,
+                'runtime.kb-server.observedPeakWorkingSetBytes': 400 * MIB,
+                'runtime.kb-server.declaredHeapCeilingMb'      : 768
+            }
+        })).toEqual({
+            valid     : true,
+            values    : {'deploy.kbServer.memoryCeilingBytes': 1536 * MIB},
+            violations: []
+        });
+
+        // With declared heap 1280 MiB -> floor 1280 + 316 = 1596 MiB >= 1536 MiB -> refused!
+        const unsafeNodeHeap = selectAutomaticKnobTransaction({
+            knob     : 'kb-server-memory-ceiling',
+            direction: 'lower',
+            context  : {
+                'runtime.kb-server.liveMemoryLimitBytes'       : 2 * GIB,
+                'runtime.kb-server.observedPeakWorkingSetBytes': 300 * MIB,
+                'runtime.kb-server.declaredHeapCeilingMb'      : 1280
+            }
+        });
+        expect(unsafeNodeHeap.valid).toBe(false);
+        expect(unsafeNodeHeap.violations.some(v => v.includes('working-set-safe-bidirectional'))).toBe(true);
+
+        // Missing/unreadable declared heap fails closed for Node services.
+        expect(computeCeilingWorkingSetFloorBytes({
+            knob                       : 'mc-server-memory-ceiling',
+            observedPeakWorkingSetBytes: 300 * MIB,
+            declaredHeapCeilingMb      : null
+        })).toMatchObject({valid: false, reason: 'node-heap-ceiling-unreadable'});
+
+        // mc-server: non-heap headroom = 473 MiB. Declared heap 1600 MiB -> 2073 MiB >= 2048 MiB -> refused;
+        // declared heap 768 MiB + peak 600 MiB -> max(900, 1241) = 1241 MiB < 2048 MiB -> admitted.
+        expect(selectAutomaticKnobTransaction({
+            knob     : 'mc-server-memory-ceiling',
+            direction: 'lower',
+            context  : {
+                'runtime.mc-server.liveMemoryLimitBytes'       : 3 * GIB,
+                'runtime.mc-server.observedPeakWorkingSetBytes': 600 * MIB,
+                'runtime.mc-server.declaredHeapCeilingMb'      : 1600
+            }
+        }).valid).toBe(false);
+
+        expect(selectAutomaticKnobTransaction({
+            knob     : 'mc-server-memory-ceiling',
+            direction: 'lower',
+            context  : {
+                'runtime.mc-server.liveMemoryLimitBytes'       : 3 * GIB,
+                'runtime.mc-server.observedPeakWorkingSetBytes': 600 * MIB,
+                'runtime.mc-server.declaredHeapCeilingMb'      : 768
+            }
+        })).toEqual({
+            valid     : true,
+            values    : {'deploy.mcServer.memoryCeilingBytes': 2 * GIB},
+            violations: []
+        });
     });
 
     test('an unresolved or incoherent live limit REFUSES — including Docker\'s 0-means-unlimited', () => {

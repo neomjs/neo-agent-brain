@@ -1347,9 +1347,9 @@ test.describe('restart churn', () => {
     });
 
     test('a STORE already at its knob ceiling max routes to record (store-ceiling-at-cap), not raise-ceiling', () => {
-        const service   = createService(),
-              maxBytes  = 16 * 1024 ** 3,
-              atCap     = service.diagnose({
+        const service  = createService(),
+              maxBytes = 16 * 1024 ** 3,
+              atCap    = service.diagnose({
                   serviceKey        : 'chroma',
                   nodeCommand       : false,
                   runtimeContainerId: 'c-chroma',
@@ -2866,5 +2866,176 @@ test.describe('#493 — wrong-resident producer -> transport -> warm-provider ac
             controller.destroy();
             diagnosisService.destroy();
         }
+    });
+
+    test.describe('memory-overprovisioned detection & lower-ceiling routing (#2172)', () => {
+        const MIB     = 1024 ** 2,
+              GIB     = 1024 ** 3,
+              HOUR_MS = 60 * 60 * 1000;
+
+        function workingSetSample({containerId = 'c-1', usageBytes, inactiveFileBytes = 0, limitBytes, observedAtMs}) {
+            return {
+                containerId,
+                observedAtMs,
+                cpu_stats   : {online_cpus: 2, system_cpu_usage: 1_000_000_000, cpu_usage: {total_usage: 10_000_000}},
+                precpu_stats: {system_cpu_usage: 0, cpu_usage: {total_usage: 0}},
+                memory_stats: {
+                    usage: usageBytes,
+                    limit: limitBytes,
+                    stats: {inactive_file: inactiveFileBytes}
+                }
+            };
+        }
+
+        test('sustained low working-set (excluding inactive_file) over 6h routes above-floor chroma to lower-ceiling', () => {
+            const service = createService();
+
+            // 10 GiB raw usage minus 8 GiB inactive_file = 2 GiB working set (12.5% of 16 GiB < 40%).
+            // Proposed lower step = 12 GiB > 2 * 1.5 = 3 GiB floor -> lower-ceiling admitted!
+            const decision = service.diagnose({
+                serviceKey        : 'chroma',
+                nodeCommand       : false,
+                runtimeContainerId: 'c-chroma',
+                inspect           : {State: {Status: 'running'}, HostConfig: {Memory: 16 * GIB}},
+                statsSamples      : [
+                    workingSetSample({containerId: 'c-chroma', usageBytes: 10 * GIB, inactiveFileBytes: 8 * GIB, limitBytes: 16 * GIB, observedAtMs: 0}),
+                    workingSetSample({containerId: 'c-chroma', usageBytes: 10 * GIB, inactiveFileBytes: 8 * GIB, limitBytes: 16 * GIB, observedAtMs: 3 * HOUR_MS}),
+                    workingSetSample({containerId: 'c-chroma', usageBytes: 10 * GIB, inactiveFileBytes: 8 * GIB, limitBytes: 16 * GIB, observedAtMs: 6 * HOUR_MS})
+                ],
+                observedAt: 6 * HOUR_MS
+            });
+
+            expect(decision.status).toBe('diagnosed');
+            expect(decision.actionClass).toBe(CONTAINER_HEALTH_ACTION_CLASSES.lowerCeiling);
+            expect(decision.diagnosis).toMatchObject({
+                recoveryClass: 'config-drift',
+                details      : {classificationReason: 'memory-ceiling-overprovisioned'}
+            });
+            const fact = decision.facts.find(f => f.type === CONTAINER_HEALTH_FACT_TYPES.memoryOverprovisioned);
+            expect(fact.authoritative).toBe(true);
+            expect(fact.details).toMatchObject({
+                knob                       : 'container-memory-ceiling',
+                memoryLimitBytes           : 16 * GIB,
+                proposedMemoryLimitBytes   : 12 * GIB,
+                observedPeakWorkingSetBytes: 2 * GIB,
+                effectiveFloorBytes        : 3 * GIB,
+                downscaleAdmitted          : true
+            });
+        });
+
+        test('hysteresis window gating: sub-6h span, mid-window spike, or at-floor ceiling emit NO over-provisioning fact', () => {
+            const service = createService();
+
+            // 1. Short window (5h < 6h) stays healthy — outlasts idle gaps / ingestion pauses.
+            const shortWindow = service.diagnose({
+                serviceKey        : 'chroma',
+                nodeCommand       : false,
+                runtimeContainerId: 'c-chroma',
+                inspect           : {State: {Status: 'running'}, HostConfig: {Memory: 16 * GIB}},
+                statsSamples      : [
+                    workingSetSample({containerId: 'c-chroma', usageBytes: 2 * GIB, limitBytes: 16 * GIB, observedAtMs: 0}),
+                    workingSetSample({containerId: 'c-chroma', usageBytes: 2 * GIB, limitBytes: 16 * GIB, observedAtMs: 5 * HOUR_MS})
+                ],
+                observedAt: 5 * HOUR_MS
+            });
+            expect(shortWindow.status).toBe('healthy');
+            expect(shortWindow.facts).toHaveLength(0);
+
+            // 2. Single working-set spike >= 40% (7 GiB / 16 GiB = 43.75%) disqualifies window.
+            const spiked = service.diagnose({
+                serviceKey        : 'chroma',
+                nodeCommand       : false,
+                runtimeContainerId: 'c-chroma',
+                inspect           : {State: {Status: 'running'}, HostConfig: {Memory: 16 * GIB}},
+                statsSamples      : [
+                    workingSetSample({containerId: 'c-chroma', usageBytes: 2 * GIB, limitBytes: 16 * GIB, observedAtMs: 0}),
+                    workingSetSample({containerId: 'c-chroma', usageBytes: 7 * GIB, limitBytes: 16 * GIB, observedAtMs: 3 * HOUR_MS}),
+                    workingSetSample({containerId: 'c-chroma', usageBytes: 2 * GIB, limitBytes: 16 * GIB, observedAtMs: 6 * HOUR_MS})
+                ],
+                observedAt: 6 * HOUR_MS
+            });
+            expect(spiked.facts.some(f => f.type === CONTAINER_HEALTH_FACT_TYPES.memoryOverprovisioned)).toBe(false);
+
+            // 3. Already at declared 8 GiB band floor -> never emits over-provisioning.
+            const atFloor = service.diagnose({
+                serviceKey        : 'chroma',
+                nodeCommand       : false,
+                runtimeContainerId: 'c-chroma',
+                inspect           : {State: {Status: 'running'}, HostConfig: {Memory: 8 * GIB}},
+                statsSamples      : [
+                    workingSetSample({containerId: 'c-chroma', usageBytes: 1 * GIB, limitBytes: 8 * GIB, observedAtMs: 0}),
+                    workingSetSample({containerId: 'c-chroma', usageBytes: 1 * GIB, limitBytes: 8 * GIB, observedAtMs: 6 * HOUR_MS})
+                ],
+                observedAt: 6 * HOUR_MS
+            });
+            expect(atFloor.status).toBe('healthy');
+        });
+
+        test('active heavy-maintenance lease (ADR-0022) or unsafe Node V8 headroom routes over-provisioning to record', () => {
+            const service = createService();
+
+            // 1. Active heavy-maintenance lease defers chroma downscale to record.
+            const leaseBlocked = service.diagnose({
+                serviceKey            : 'chroma',
+                nodeCommand           : false,
+                runtimeContainerId    : 'c-chroma',
+                heavyMaintenanceActive: {active: true, reason: 'heavy-maintenance-lease-active'},
+                inspect               : {State: {Status: 'running'}, HostConfig: {Memory: 16 * GIB}},
+                statsSamples          : [
+                    workingSetSample({containerId: 'c-chroma', usageBytes: 2 * GIB, limitBytes: 16 * GIB, observedAtMs: 0}),
+                    workingSetSample({containerId: 'c-chroma', usageBytes: 2 * GIB, limitBytes: 16 * GIB, observedAtMs: 6 * HOUR_MS})
+                ],
+                observedAt: 6 * HOUR_MS
+            });
+
+            expect(leaseBlocked.status).toBe('diagnosed');
+            expect(leaseBlocked.actionClass).toBe(CONTAINER_HEALTH_ACTION_CLASSES.record);
+            expect(leaseBlocked.diagnosis.details.classificationReason).toBe('memory-ceiling-downscale-deferred-heavy-maintenance');
+            expect(leaseBlocked.facts.find(f => f.type === CONTAINER_HEALTH_FACT_TYPES.memoryOverprovisioned).authoritative).toBe(false);
+
+            // 2. Node service kb-server at 2 GiB with --max-old-space-size=1280 (floor 1596 MiB >= 1536 MiB) -> record!
+            const unsafeNode = service.diagnose({
+                serviceKey           : 'kb-server',
+                nodeCommand          : true,
+                declaredHeapCeilingMb: 1280,
+                runtimeContainerId   : 'c-kb',
+                inspect              : {
+                    State     : {Status: 'running'},
+                    HostConfig: {Memory: 2 * GIB},
+                    Config    : {Cmd: ['sh', '-c', 'node --max-old-space-size=1280 "$SERVER_ENTRYPOINT"']}
+                },
+                statsSamples: [
+                    workingSetSample({containerId: 'c-kb', usageBytes: 300 * MIB, limitBytes: 2 * GIB, observedAtMs: 0}),
+                    workingSetSample({containerId: 'c-kb', usageBytes: 300 * MIB, limitBytes: 2 * GIB, observedAtMs: 6 * HOUR_MS})
+                ],
+                observedAt: 6 * HOUR_MS
+            });
+
+            expect(unsafeNode.status).toBe('diagnosed');
+            expect(unsafeNode.actionClass).toBe(CONTAINER_HEALTH_ACTION_CLASSES.record);
+            expect(unsafeNode.diagnosis.details.classificationReason).toBe('memory-ceiling-downscale-unsafe-margin');
+
+            // 3. Positive control: kb-server at 2 GiB with --max-old-space-size=768 (floor 1084 MiB < 1536 MiB) -> lower-ceiling!
+            const safeNode = service.diagnose({
+                serviceKey           : 'kb-server',
+                nodeCommand          : true,
+                declaredHeapCeilingMb: 768,
+                runtimeContainerId   : 'c-kb',
+                inspect              : {
+                    State     : {Status: 'running'},
+                    HostConfig: {Memory: 2 * GIB},
+                    Config    : {Cmd: ['sh', '-c', 'node --max-old-space-size=768 "$SERVER_ENTRYPOINT"']}
+                },
+                statsSamples: [
+                    workingSetSample({containerId: 'c-kb', usageBytes: 300 * MIB, limitBytes: 2 * GIB, observedAtMs: 0}),
+                    workingSetSample({containerId: 'c-kb', usageBytes: 300 * MIB, limitBytes: 2 * GIB, observedAtMs: 6 * HOUR_MS})
+                ],
+                observedAt: 6 * HOUR_MS
+            });
+
+            expect(safeNode.status).toBe('diagnosed');
+            expect(safeNode.actionClass).toBe(CONTAINER_HEALTH_ACTION_CLASSES.lowerCeiling);
+            expect(safeNode.diagnosis.details.classificationReason).toBe('memory-ceiling-overprovisioned');
+        });
     });
 });

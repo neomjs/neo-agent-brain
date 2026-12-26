@@ -74,6 +74,36 @@
             "witness": "`Math.min(maxBackoffMs, pollIntervalMs * 2 ** Math.max(0, count - 1))` bounds total consecutive failures (and first `rate_limit` after unrelated failures) at 2m; test/playwright/unit/ai/scripts/lifecycle/hooks/wakeListenerHook.spec.mjs",
             "note": "General persisted failure count remains capped at `maxBackoffMs` (120s) until a turn reaches Stop."
         },
+        "ai/scripts/maintenance/materializeDeploymentPrescriptions.mjs#parseDockerMemUsageUsedBytes:08547db1": {
+            "kind": "not-a-retry",
+            "witness": "`1024 ** 4` is a static TiB-to-bytes lookup constant inside `parseDockerMemUsageUsedBytes`; literal exponent 4, no loop or attempt series.",
+            "note": "Byte-unit conversion table for parsing `docker stats --no-stream` memory usage strings."
+        },
+        "ai/scripts/maintenance/materializeDeploymentPrescriptions.mjs#parseDockerMemUsageUsedBytes:2d9c2f47": {
+            "kind": "not-a-retry",
+            "witness": "`1000 ** 2` is a static MB-to-bytes lookup constant inside `parseDockerMemUsageUsedBytes`; literal exponent 2, no loop or attempt series.",
+            "note": "Byte-unit conversion table for parsing `docker stats --no-stream` memory usage strings."
+        },
+        "ai/scripts/maintenance/materializeDeploymentPrescriptions.mjs#parseDockerMemUsageUsedBytes:9ec682d6": {
+            "kind": "not-a-retry",
+            "witness": "`1000 ** 4` is a static TB-to-bytes lookup constant inside `parseDockerMemUsageUsedBytes`; literal exponent 4, no loop or attempt series.",
+            "note": "Byte-unit conversion table for parsing `docker stats --no-stream` memory usage strings."
+        },
+        "ai/scripts/maintenance/materializeDeploymentPrescriptions.mjs#parseDockerMemUsageUsedBytes:ad3692d0": {
+            "kind": "not-a-retry",
+            "witness": "`1000 ** 3` is a static GB-to-bytes lookup constant inside `parseDockerMemUsageUsedBytes`; literal exponent 3, no loop or attempt series.",
+            "note": "Byte-unit conversion table for parsing `docker stats --no-stream` memory usage strings."
+        },
+        "ai/scripts/maintenance/materializeDeploymentPrescriptions.mjs#parseDockerMemUsageUsedBytes:adaad47b": {
+            "kind": "not-a-retry",
+            "witness": "`1024 ** 3` is a static GiB-to-bytes lookup constant inside `parseDockerMemUsageUsedBytes`; literal exponent 3, no loop or attempt series.",
+            "note": "Byte-unit conversion table for parsing `docker stats --no-stream` memory usage strings."
+        },
+        "ai/scripts/maintenance/materializeDeploymentPrescriptions.mjs#parseDockerMemUsageUsedBytes:febf10f4": {
+            "kind": "not-a-retry",
+            "witness": "`1024 ** 2` is a static MiB-to-bytes lookup constant inside `parseDockerMemUsageUsedBytes`; literal exponent 2, no loop or attempt series.",
+            "note": "Byte-unit conversion table for parsing `docker stats --no-stream` memory usage strings."
+        },
         "ai/services/fleet/fleetWakeSseConsumer.mjs#runLoop:5f68f770": {
             "kind": "retry-growth",
             "lifetime": "process-local",
@@ -147,15 +177,15 @@
             "witness": "`Math.min(grown, maxThawQuietMs)` at healEventLedgerStore.mjs#foldFutilityFreezeState; `maxThawQuietMs: 86400000` in DEFAULT_THAW_BOUNDS; spec arm \"the escalating window is CAPPED\" asserts saturation at the ceiling after 12 flap cycles",
             "note": "Nothing is re-attempted: the growth is how long a futile heal target stays contained before it may thaw, so each successive freeze demands a longer quiet window. Capped so enough flapping cannot turn containment into permanent abandonment."
         },
-        "ai/services/memory-core/helpers/recoveryKnobRegistry.mjs#<module>:092bcbf7": {
+        "ai/services/memory-core/helpers/recoveryKnobRegistry.mjs#<module>:59f7cfa2": {
             "kind": "not-a-retry",
-            "witness": "`16 * 1024 ** 3` — the same GiB-to-bytes unit arithmetic for the band cap; literal exponent 3, module-load constant.",
-            "note": "Sibling of bf9ea77a; the two constants ARE the bound a growth curve would need, which is why they look adjacent to one."
+            "witness": "`GIB = 1024 ** 3` is byte-unit arithmetic for container memory ceiling band bounds; literal exponent 3 evaluated once at module load, no loop or attempt series.",
+            "note": "The registry band itself is the anti-thrash VALUE bound: scaling terminates at the declared min/max by thrown violation, asserted in recoveryKnobRegistry.spec.mjs."
         },
-        "ai/services/memory-core/helpers/recoveryKnobRegistry.mjs#<module>:bf9ea77a": {
+        "ai/services/memory-core/helpers/recoveryKnobRegistry.mjs#<module>:692ef3dd": {
             "kind": "not-a-retry",
-            "witness": "`8 * 1024 ** 3` is byte-unit arithmetic — GiB to bytes for the container-memory-ceiling knob's band floor. The exponent is the literal 3 (KiB→MiB→GiB), evaluated once at module load; no loop, no attempt series.",
-            "note": "The band itself is the anti-thrash VALUE bound: growth terminates at the registry max by thrown violation, asserted in recoveryKnobRegistry.spec.mjs."
+            "witness": "`MIB = 1024 ** 2` is byte-unit arithmetic for container memory ceiling step/headroom bounds; literal exponent 2 evaluated once at module load, no loop or attempt series.",
+            "note": "Sibling of 59f7cfa2; static MiB constant for discrete ceiling ladders and Node non-heap headroom."
         },
         "ai/services/shared/boundedRetryGate.mjs#settleFlight:e1ea3176": {
             "kind": "retry-growth",

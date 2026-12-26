@@ -971,14 +971,25 @@ test.describe('Neo.ai.daemons.services.DeploymentRuntimeAccessService', () => {
         });
 
         test('a service NO ceiling knob declares is refused — the registry closed set IS the target list', async () => {
-            // The bypass the review caught: under flat allowlists the raw op could resize a transient
-            // service, skipping everything the knob enforces one layer up. The boundary now consults
-            // the same closed registry, so mc-server — allowlisted for lifecycle, declared by no
-            // ceiling knob — cannot be addressed at all, and no Docker read runs beyond identity.
-            const {service, calls} = createService({config: UPDATE_CONFIG});
+            // The bypass the review caught: under flat allowlists the raw op could resize an
+            // undeclared service, skipping everything the knob enforces one layer up. The boundary
+            // now consults the same closed registry, so local-model — allowlisted for lifecycle,
+            // declared by no ceiling knob — cannot be addressed at all, and no Docker read runs
+            // beyond identity.
+            const {service, calls} = createService({
+                config    : UPDATE_CONFIG,
+                containers: [makeContainer({
+                    Id    : 'local-model-abc',
+                    Names : ['/neo-local-model-1'],
+                    Labels: {
+                        'com.docker.compose.service': 'local-model',
+                        'com.docker.compose.project': 'neo'
+                    }
+                })]
+            });
 
             const error = await service.applyLifecycle({
-                serviceKey      : 'mc-server',
+                serviceKey      : 'local-model',
                 operation       : 'update-memory-limit',
                 memoryLimitBytes: 8 * GIB
             }).catch(e => e);
@@ -1131,6 +1142,192 @@ test.describe('Neo.ai.daemons.services.DeploymentRuntimeAccessService', () => {
                 expect(error.message, expectation).toContain(expectation);
                 expect(calls.some(call => String(call.path).endsWith('/update')), expectation).toBe(false);
             }
+        });
+
+        test('direction: lower succeeds above working-set floor (excluding inactive_file) with MemorySwap === Memory and zero restarts (#2172)', async () => {
+            // 10 GiB total usage minus 8 GiB inactive_file = 2 GiB working set -> floor = 3 GiB < 12 GiB.
+            const {service, calls} = createService({
+                config     : UPDATE_CONFIG,
+                containers : [chromaContainer()],
+                inspectData: {HostConfig: {Memory: 16 * GIB}},
+                statsData  : {memory_stats: {usage: 10 * GIB, limit: 16 * GIB, stats: {inactive_file: 8 * GIB}}}
+            });
+
+            const result = await service.applyLifecycle({
+                serviceKey                 : 'chroma',
+                operation                  : 'update-memory-limit',
+                direction                  : 'lower',
+                memoryLimitBytes           : 12 * GIB,
+                expectedLiveLimitBytes     : 16 * GIB,
+                observedPeakWorkingSetBytes: 2 * GIB,
+                reason                     : 'memory-ceiling-overprovisioned'
+            });
+
+            expect(result.ok).toBe(true);
+            expect(result.data).toMatchObject({
+                updated           : true,
+                direction         : 'lower',
+                previousLimitBytes: 16 * GIB,
+                memoryLimitBytes  : 12 * GIB
+            });
+            const updateCall = calls.find(call => String(call.path).endsWith('/update'));
+            expect(JSON.parse(updateCall.body)).toEqual({Memory: 12 * GIB, MemorySwap: 12 * GIB});
+            expect(calls.some(call => String(call.path).includes('/restart'))).toBe(false);
+        });
+
+        test('L0 FAILS CLOSED with zero Docker mutation when lowering at or below live working-set floor (#2172)', async () => {
+            // Caller claims 2 GiB peak, but live Docker stats show 6 GiB non-reclaimable working set:
+            // 6 * 1.5 = 9 GiB > 8 GiB proposed -> L0 refuses directly without trusting controller.
+            const {service, calls} = createService({
+                config     : UPDATE_CONFIG,
+                containers : [chromaContainer()],
+                inspectData: {HostConfig: {Memory: 12 * GIB}},
+                statsData  : {memory_stats: {usage: 7 * GIB, limit: 12 * GIB, stats: {inactive_file: 1 * GIB}}}
+            });
+
+            const error = await service.applyLifecycle({
+                serviceKey                 : 'chroma',
+                operation                  : 'update-memory-limit',
+                direction                  : 'lower',
+                memoryLimitBytes           : 8 * GIB,
+                observedPeakWorkingSetBytes: 2 * GIB
+            }).catch(e => e);
+
+            expect(error.reason).toBe('runtime-memory-limit-below-working-set-floor');
+            expect(error.details).toMatchObject({
+                liveWorkingSetBytes         : 6 * GIB,
+                effectivePeakWorkingSetBytes: 6 * GIB,
+                effectiveFloorBytes         : 9 * GIB
+            });
+            expect(calls.some(call => String(call.path).endsWith('/update'))).toBe(false);
+        });
+
+        test('L0 FAILS CLOSED for Node services when lowering violates V8 heap + native headroom or lacks declared heap (#469, #2172)', async () => {
+            const MIB         = 1024 ** 2,
+                  kbContainer = makeContainer({
+                      Id    : 'kb-abc',
+                      Names : ['/neo-kb-server-1'],
+                      Labels: {
+                          'com.docker.compose.service': 'kb-server',
+                          'com.docker.compose.project': 'neo'
+                      }
+                  });
+
+            // 1. Declared heap 1280 MiB + 316 MiB non-heap = 1596 MiB >= 1536 MiB proposed -> refused!
+            const highHeap = createService({
+                config     : UPDATE_CONFIG,
+                containers : [kbContainer],
+                inspectData: {
+                    HostConfig: {Memory: 2 * GIB},
+                    Config    : {Cmd: ['sh', '-c', 'node --max-old-space-size=1280 "$SERVER_ENTRYPOINT"']}
+                },
+                statsData  : {memory_stats: {usage: 400 * MIB, limit: 2 * GIB, stats: {inactive_file: 100 * MIB}}}
+            });
+
+            const highHeapError = await highHeap.service.applyLifecycle({
+                serviceKey      : 'kb-server',
+                operation       : 'update-memory-limit',
+                direction       : 'lower',
+                memoryLimitBytes: 1536 * MIB
+            }).catch(e => e);
+
+            expect(highHeapError.reason).toBe('runtime-memory-limit-below-working-set-floor');
+            expect(highHeapError.details.declaredHeapCeilingMb).toBe(1280);
+            expect(highHeap.calls.some(call => String(call.path).endsWith('/update'))).toBe(false);
+
+            // 2. Unreadable/missing --max-old-space-size -> refused fail-closed!
+            const missingHeap = createService({
+                config     : UPDATE_CONFIG,
+                containers : [kbContainer],
+                inspectData: {
+                    HostConfig: {Memory: 2 * GIB},
+                    Config    : {Cmd: ['node', 'server.mjs']}
+                },
+                statsData  : {memory_stats: {usage: 300 * MIB, limit: 2 * GIB, stats: {inactive_file: 0}}}
+            });
+
+            const missingError = await missingHeap.service.applyLifecycle({
+                serviceKey      : 'kb-server',
+                operation       : 'update-memory-limit',
+                direction       : 'lower',
+                memoryLimitBytes: 1536 * MIB
+            }).catch(e => e);
+
+            expect(missingError.reason).toBe('runtime-memory-limit-node-heap-unreadable');
+            expect(missingHeap.calls.some(call => String(call.path).endsWith('/update'))).toBe(false);
+
+            // 3. Safe positive control: 768 MiB heap + 316 MiB non-heap = 1084 MiB < 1536 MiB -> admitted!
+            const safeNode = createService({
+                config     : UPDATE_CONFIG,
+                containers : [kbContainer],
+                inspectData: {
+                    HostConfig: {Memory: 2 * GIB},
+                    Config    : {Cmd: ['sh', '-c', 'node --max-old-space-size=768 "$SERVER_ENTRYPOINT"']}
+                },
+                statsData  : {memory_stats: {usage: 400 * MIB, limit: 2 * GIB, stats: {inactive_file: 100 * MIB}}}
+            });
+
+            const ok = await safeNode.service.applyLifecycle({
+                serviceKey      : 'kb-server',
+                operation       : 'update-memory-limit',
+                direction       : 'lower',
+                memoryLimitBytes: 1536 * MIB
+            });
+
+            expect(ok.ok).toBe(true);
+            expect(ok.data.memoryLimitBytes).toBe(1536 * MIB);
+        });
+
+        test('L0 serialization + CAS refuses a concurrent stale lower after a raise wins (#2172)', async () => {
+            let liveLimitBytes = 12 * GIB;
+
+            const updates         = [],
+                  dockerRequestFn = async request => {
+                      if (request.path.startsWith('/containers/json')) {
+                          return {statusCode: 200, headers: {}, body: JSON.stringify([chromaContainer()])};
+                      }
+                      if (request.path.endsWith('/json')) {
+                          const observed = liveLimitBytes;
+                          await new Promise(resolve => setTimeout(resolve, 5));
+                          return {statusCode: 200, headers: {}, body: JSON.stringify({HostConfig: {Memory: observed}})};
+                      }
+                      if (request.path.includes('/stats?')) {
+                          return {statusCode: 200, headers: {}, body: JSON.stringify({memory_stats: {usage: 2 * GIB, limit: liveLimitBytes, stats: {inactive_file: 0}}})};
+                      }
+                      if (request.path.endsWith('/update')) {
+                          liveLimitBytes = JSON.parse(request.body).Memory;
+                          updates.push(liveLimitBytes);
+                          return {statusCode: 200, headers: {}, body: '{"Warnings":[]}'};
+                      }
+                      throw new Error(`Unexpected Docker request: ${request.method} ${request.path}`);
+                  };
+
+            const service = Neo.create(DeploymentRuntimeAccessService, {
+                runtimeAccessConfig: {...BASE_CONFIG, ...UPDATE_CONFIG},
+                dockerRequestFn
+            });
+
+            const [raiseRes, lowerRes] = await Promise.allSettled([
+                service.applyLifecycle({
+                    serviceKey      : 'chroma',
+                    operation       : 'update-memory-limit',
+                    direction       : 'raise',
+                    memoryLimitBytes: 16 * GIB
+                }),
+                service.applyLifecycle({
+                    serviceKey            : 'chroma',
+                    operation             : 'update-memory-limit',
+                    direction             : 'lower',
+                    memoryLimitBytes      : 8 * GIB,
+                    expectedLiveLimitBytes: 12 * GIB
+                })
+            ]);
+
+            expect(raiseRes.status).toBe('fulfilled');
+            expect(lowerRes.status).toBe('rejected');
+            expect(lowerRes.reason.reason).toBe('runtime-memory-limit-changed');
+            expect(liveLimitBytes).toBe(16 * GIB);
+            expect(updates).toEqual([16 * GIB]);
         });
     });
 });
@@ -1292,7 +1489,7 @@ test.describe('engine disk observation & bounded build-cache prune (#1430)', () 
     test('readObserve system-df normalizes /df and statfs into the engine-scoped disk breakdown', async () => {
         const calls       = [],
               statfsPaths = [];
-        const service     = Neo.create(DeploymentRuntimeAccessService, {
+        const service = Neo.create(DeploymentRuntimeAccessService, {
             runtimeAccessConfig: ENGINE_CONFIG,
             nowFn              : () => 1710000000000,
             statfsFn           : async mountPath => {

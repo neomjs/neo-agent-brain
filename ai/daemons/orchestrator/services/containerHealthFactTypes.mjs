@@ -20,6 +20,7 @@ export const CONTAINER_HEALTH_FACT_TYPES = Object.freeze({
     endpointProbeFailed       : 'endpoint-probe-failed',
     evalContention            : 'ollama-eval-contention',
     heapObservationUnavailable: 'heap-observation-unavailable',
+    memoryOverprovisioned     : 'memory-overprovisioned',
     memorySaturation          : 'memory-saturation',
     ollamaResidualLoad        : 'ollama-residual-load',
     providerLaneShape         : 'provider-lane-shape-diverged',
@@ -30,6 +31,7 @@ export const CONTAINER_HEALTH_FACT_TYPES = Object.freeze({
 });
 
 export const CONTAINER_HEALTH_ACTION_CLASSES = Object.freeze({
+    lowerCeiling   : 'lower-ceiling',
     pruneBuildCache: 'prune-build-cache',
     raiseCeiling   : 'raise-ceiling',
     record         : 'record',

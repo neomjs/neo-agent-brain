@@ -17,8 +17,14 @@ import {
     readDeploymentPrescriptions,
     validateDeploymentPrescriptionLedger
 } from '../../services/memory-core/helpers/deploymentPrescriptionStore.mjs';
-import {knobEnvBindings, RECOVERY_KNOBS} from '../../services/memory-core/helpers/recoveryKnobRegistry.mjs';
-import {isEntryModule}                   from '../../services/shared/isEntryModule.mjs';
+import {
+    ceilingContextKeysForService,
+    findContainerMemoryCeilingKnob,
+    knobEnvBindings,
+    RECOVERY_KNOBS
+} from '../../services/memory-core/helpers/recoveryKnobRegistry.mjs';
+import {parseDeclaredHeapCeilingMb} from '../../daemons/orchestrator/services/containerMemoryScaling.mjs';
+import {isEntryModule}              from '../../services/shared/isEntryModule.mjs';
 
 /**
  * @module ai/scripts/maintenance/materializeDeploymentPrescriptions
@@ -455,16 +461,46 @@ function digest(content) {
 }
 
 /**
+ * @summary Parses Docker `stats --format '{{.MemUsage}}'` used-memory prefix (e.g. `1.5GiB / 8GiB`) into bytes.
+ * @param {String} raw
+ * @returns {Number|null}
+ * @private
+ */
+function parseDockerMemUsageUsedBytes(raw) {
+    const
+        usedToken = String(raw ?? '').split('/')[0]?.trim() ?? '',
+        match     = usedToken.match(/^(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB|TiB|kB|MB|GB|TB)$/i);
+
+    if (!match) return null;
+
+    const
+        amount = Number(match[1]),
+        unit   = match[2].toLowerCase(),
+        scale  = {
+            b  : 1,
+            kib: 1024,
+            mib: 1024 ** 2,
+            gib: 1024 ** 3,
+            tib: 1024 ** 4,
+            kb : 1000,
+            mb : 1000 ** 2,
+            gb : 1000 ** 3,
+            tb : 1000 ** 4
+        }[unit];
+
+    return Number.isFinite(amount) && scale ? Math.ceil(amount * scale) : null
+}
+
+/**
  * @summary Resolves the current runtime context required to revalidate one active deployment knob.
  *
- * The stored `validatedAgainst.context` proves why the operator's append was valid THEN. It cannot
+ * The stored `validatedAgainst.context` proves why the producer's append was valid THEN. It cannot
  * authorize deployment NOW: a 12 GiB raise captured against an 8 GiB container becomes a lowering
- * instruction if the live container has since moved to 14 GiB. The materializer therefore asks Docker
- * for the one identity-proven Compose target immediately before rendering and substitutes that fresh
- * fact into current-registry validation.
+ * instruction if the live container has since moved to 14 GiB, and a pending downscale prescription
+ * must still clear the container's current live working set (and Node V8 heap + native headroom).
+ * The materializer therefore asks Docker for the one identity-proven Compose target immediately
+ * before rendering and substitutes fresh runtime facts into current-registry validation.
  *
- * The resolver is intentionally closed over today's deployment-capable requirement. A future knob with
- * another context leaf must add its own measured resolver rather than inheriting a guessed/default value.
  * @param {Object} record Active, trusted ledger record.
  * @param {Object} options
  * @param {String} options.composeProject Exact Compose project identity.
@@ -483,38 +519,94 @@ export async function resolveDeploymentRuntimeContext(record, {
 
     if (requirements.length === 0) return {};
 
-    if (requirements.length !== 1 || requirements[0] !== 'runtime.chroma.liveMemoryLimitBytes'
-        || record.targetIdentity?.id !== 'chroma') {
+    const
+        serviceKey   = record.targetIdentity?.id,
+        ceilingEntry = findContainerMemoryCeilingKnob(serviceKey);
+
+    if (!ceilingEntry || ceilingEntry.knobName !== record?.knob) {
         throw new Error(`no runtime-context resolver is declared for knob '${record?.knob}'`)
     }
 
-    const listed = await execFileImpl('docker', [
-        'ps', '-a',
-        '--filter', `label=com.docker.compose.project=${composeProject}`,
-        '--filter', `label=com.docker.compose.service=${record.targetIdentity.id}`,
-        '--format', '{{.ID}}'
-    ], {encoding: 'utf8'}),
-          ids = listed.stdout.split('\n').map(value => value.trim()).filter(Boolean);
+    const
+        ctxKeys = ceilingContextKeysForService(serviceKey),
+        listed  = await execFileImpl('docker', [
+            'ps', '-a',
+            '--filter', `label=com.docker.compose.project=${composeProject}`,
+            '--filter', `label=com.docker.compose.service=${serviceKey}`,
+            '--format', '{{.ID}}'
+        ], {encoding: 'utf8'}),
+        ids     = listed.stdout.split('\n').map(value => value.trim()).filter(Boolean);
 
     if (ids.length !== 1) {
         throw new Error(
-            `runtime-context resolution expected one '${record.targetIdentity.id}' container in ` +
+            `runtime-context resolution expected one '${serviceKey}' container in ` +
             `Compose project '${composeProject}', found ${ids.length}`
         )
     }
 
-    const inspected = await execFileImpl(
-        'docker',
-        ['inspect', ids[0], '--format', '{{.HostConfig.Memory}}'],
-        {encoding: 'utf8'}
-    ),
-          liveMemoryLimitBytes = Number(inspected.stdout.trim());
+    const
+        inspected            = await execFileImpl(
+            'docker',
+            ['inspect', ids[0], '--format', '{{.HostConfig.Memory}}'],
+            {encoding: 'utf8'}
+        ),
+        liveMemoryLimitBytes = Number(inspected.stdout.trim());
 
     if (!Number.isFinite(liveMemoryLimitBytes) || liveMemoryLimitBytes <= 0) {
         throw new Error(`runtime-context resolution returned no finite positive memory limit for '${ids[0]}'`)
     }
 
-    return {'runtime.chroma.liveMemoryLimitBytes': liveMemoryLimitBytes}
+    const baseContext = {[ctxKeys.liveLimit]: liveMemoryLimitBytes};
+
+    if (ceilingEntry.descriptor.matchesCurrentDeployment?.(record.values, baseContext)) {
+        return baseContext
+    }
+
+    const
+        storedContext = record.validatedAgainst?.context ?? {},
+        storedPeak    = storedContext[ctxKeys.observedPeakWorkingSet],
+        isLowerIntent = storedContext[ctxKeys.direction] === 'lower' || Number.isFinite(storedPeak);
+
+    if (!isLowerIntent) {
+        return baseContext
+    }
+
+    const
+        statsOutput         = await execFileImpl(
+            'docker',
+            ['stats', '--no-stream', '--format', '{{.MemUsage}}', ids[0]],
+            {encoding: 'utf8'}
+        ),
+        liveWorkingSetBytes = parseDockerMemUsageUsedBytes(statsOutput.stdout);
+
+    if (liveWorkingSetBytes === null) {
+        throw new Error(`runtime-context resolution returned no readable live working set for '${ids[0]}'`)
+    }
+
+    const nextContext = {
+        ...baseContext,
+        [ctxKeys.observedPeakWorkingSet]: Math.max(liveWorkingSetBytes, Number.isFinite(storedPeak) ? storedPeak : 0),
+        [ctxKeys.direction]             : 'lower'
+    };
+
+    if (ceilingEntry.descriptor.nodeHeadroom) {
+        const
+            cmdOutput = await execFileImpl(
+                'docker',
+                ['inspect', ids[0], '--format', '{{json .Config.Cmd}}'],
+                {encoding: 'utf8'}
+            ),
+            parsedCmd = JSON.parse(cmdOutput.stdout.trim()),
+            heapMb    = parseDeclaredHeapCeilingMb(parsedCmd);
+
+        if (!Number.isFinite(heapMb) || heapMb <= 0) {
+            throw new Error(`runtime-context resolution returned no readable declared V8 heap ceiling for '${ids[0]}'`)
+        }
+
+        nextContext[ctxKeys.declaredHeapMb] = heapMb
+    }
+
+    return nextContext
 }
 
 /**

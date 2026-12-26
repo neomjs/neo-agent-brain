@@ -7,7 +7,21 @@ import {
     createRecoveryDiagnosisEvent,
     createRecoveryTargetIdentity
 } from '../../../services/memory-core/helpers/recoveryRunStateStore.mjs';
-import {RECOVERY_KNOBS} from '../../../services/memory-core/helpers/recoveryKnobRegistry.mjs';
+import {
+    buildMemoryOverprovisioningFacts,
+    calculateDockerMemoryInUseBytes,
+    calculateDockerMemoryPercent,
+    classifyMemoryOverprovisioningFacts,
+    resolveContainerMemoryLimitBytes,
+    resolveStoreMemoryCeilingMaxBytes
+} from './containerMemoryScaling.mjs';
+
+export {
+    calculateDockerMemoryInUseBytes,
+    calculateDockerMemoryPercent,
+    resolveContainerMemoryLimitBytes,
+    resolveStoreMemoryCeilingMaxBytes
+};
 
 // Re-exported from a Neo-free module so a PURE consumer can name a fact type without importing this
 // class. One definition, unchanged import paths.
@@ -308,7 +322,9 @@ export const DEFAULT_CONTAINER_HEALTH_DIAGNOSIS_CONFIG = Object.freeze({
     // not move a CPU or provider clock. Its default matches the span the shipped sample retention
     // can actually produce — a window nothing can span is a detector that never fires; see
     // `describeMemoryWindowReachability`.
-    memorySaturationWindowMs     : 30000,
+    memorySaturationWindowMs          : 30000,
+    memoryDownscaleLowWatermarkPercent: 40,
+    memoryDownscaleHysteresisWindowMs : 6 * 60 * 60 * 1000,
     // Plane-wide Docker / data-mount disk-pressure thresholds and build-cache hygiene bounds.
     diskPressurePercent          : 90,
     diskPressureWindowMs         : 30000,
@@ -477,6 +493,8 @@ export class ContainerHealthDiagnosisService extends Base {
         inspect = null,
         stats = null,
         statsSamples = null,
+        memoryWorkingSetSamples = null,
+        heavyMaintenanceActive = false,
         endpointProbe = null,
         configCheck = null,
         ollamaEvalAttribution = null,
@@ -523,6 +541,7 @@ export class ContainerHealthDiagnosisService extends Base {
             ...this.collectRestartChurnFacts({serviceKey, churn, observedAt}),
             ...this.collectLifecycleFacts({serviceKey, inspect, observedAt, logs, nodeCommand, declaredHeapCeilingMb}),
             ...this.collectStatsFacts({serviceKey, stats, statsSamples, observedAt, nodeCommand, inspect, runtimeContainerId}),
+            ...this.collectMemoryOverprovisioningFacts({serviceKey, inspect, stats, statsSamples, memoryWorkingSetSamples, runtimeContainerId, declaredHeapCeilingMb, heavyMaintenanceActive, observedAt}),
             ...this.collectEndpointProbeFacts({serviceKey, endpointProbe, observedAt}),
             ...this.collectConfigFacts({serviceKey, configCheck, observedAt}),
             ...this.collectEvalAttributionFacts({serviceKey, ollamaEvalAttribution, observedAt}),
@@ -1143,6 +1162,21 @@ export class ContainerHealthDiagnosisService extends Base {
         }
 
         return facts;
+    }
+
+    /**
+     * @summary Collects the sustained low-watermark `memory-overprovisioned` fact when a declared
+     * ceiling-managed service sits above its band floor across the configured hysteresis window.
+     * @param {Object} options
+     * @returns {Object[]}
+     */
+    collectMemoryOverprovisioningFacts(params) {
+        return buildMemoryOverprovisioningFacts({
+            ...params,
+            createFact           : fact => this.createFact(fact),
+            config               : this.configValues,
+            serviceClassification: classifyServiceKey(params.serviceKey)
+        });
     }
 
     /**
@@ -1906,7 +1940,10 @@ export class ContainerHealthDiagnosisService extends Base {
             };
         }
 
-        return null;
+        return classifyMemoryOverprovisioningFacts({
+            facts,
+            selectEvidenceFacts: (allFacts, primaryFacts) => this.selectEvidenceFacts(allFacts, primaryFacts)
+        });
     }
 
     /**
@@ -2365,74 +2402,6 @@ export function classifyHeapExhaustion({logs, nodeCommand, declaredHeapCeilingMb
         heapExhaustion       : matched,
         unavailableReason    : null
     }
-}
-
-/**
- * @summary The memory a container holds that the kernel will not reclaim first: `usage` minus the inactive
- * file cache, as `docker stats` counts it. The kernel drops inactive file pages before it OOM-kills a cgroup,
- * so a store that reads its files through the page cache would otherwise show that cache as exhaustion.
- * A sample without the counter keeps its raw usage.
- * @param {Object} stats Docker stats sample.
- * @returns {Number|null} Bytes, or null when the usage is unreadable.
- */
-export function calculateDockerMemoryInUseBytes(stats) {
-    const
-        usage    = Number(stats?.memory_stats?.usage),
-        inactive = Number(stats?.memory_stats?.stats?.inactive_file);
-
-    if (!Number.isFinite(usage) || usage < 0) return null;
-
-    return Number.isFinite(inactive) && inactive >= 0 && inactive < usage ? usage - inactive : usage;
-}
-
-/**
- * @summary A container's memory in use against its limit, in percent. See {@link calculateDockerMemoryInUseBytes}.
- * @param {Object} stats Docker stats sample.
- * @returns {Number|null}
- */
-export function calculateDockerMemoryPercent(stats) {
-    const
-        inUse = calculateDockerMemoryInUseBytes(stats),
-        limit = Number(stats?.memory_stats?.limit);
-
-    if (inUse === null || !Number.isFinite(limit) || limit <= 0) {
-        return null;
-    }
-
-    return (inUse / limit) * 100;
-}
-
-/**
- * @summary Resolves a container's proved cgroup memory limit in bytes from `inspect.HostConfig.Memory`
- * (`null` when `inspect` is absent, incarnation is unproved, or `Memory` is `0` / unlimited).
- * @param {Object} [options]
- * @param {Object|null} [options.inspect=null]
- * @param {Boolean} [options.proved=false]
- * @returns {Number|null}
- */
-export function resolveContainerMemoryLimitBytes({inspect = null, proved = false} = {}) {
-    const declared = Number(inspect?.HostConfig?.Memory);
-
-    return proved && Number.isFinite(declared) && declared > 0 ? declared : null;
-}
-
-/**
- * @summary Returns the declared registry ceiling max in bytes for a store service, or `null` if none exists.
- * @param {String} serviceKey
- * @returns {Number|null}
- */
-export function resolveStoreMemoryCeilingMaxBytes(serviceKey) {
-    for (const descriptor of Object.values(RECOVERY_KNOBS)) {
-        if (descriptor?.serviceKey !== serviceKey || descriptor.leaves?.length !== 1) continue;
-
-        const leaf = descriptor.leaves[0];
-
-        if (leaf.role === 'ceiling' && leaf.resource === 'container-memory' && Number.isFinite(leaf.max)) {
-            return leaf.max;
-        }
-    }
-
-    return null;
 }
 
 /**

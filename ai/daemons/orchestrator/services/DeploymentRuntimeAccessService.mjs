@@ -1,9 +1,9 @@
-import fs                      from 'fs';
-import http                    from 'http';
-import Base                    from 'neo.mjs/src/core/Base.mjs';
-import AiConfig                from '../../../config.mjs';
-import {RECOVERY_KNOBS}        from '../../../services/memory-core/helpers/recoveryKnobRegistry.mjs';
-import {demultiplexDockerLogs} from './dockerLogStream.mjs';
+import fs                           from 'fs';
+import http                         from 'http';
+import Base                         from 'neo.mjs/src/core/Base.mjs';
+import AiConfig                     from '../../../config.mjs';
+import {executeL0MemoryLimitUpdate} from './containerMemoryScaling.mjs';
+import {demultiplexDockerLogs}      from './dockerLogStream.mjs';
 
 export const DEPLOYMENT_RUNTIME_MECHANISMS = Object.freeze([
     'docker-socket',
@@ -345,6 +345,9 @@ export class DeploymentRuntimeAccessService extends Base {
      * @param {String} [options.reason='manual'] Audit reason.
      * @param {Number} [options.restartTimeoutSeconds] Docker restart timeout.
      * @param {Number} [options.memoryLimitBytes] Target memory ceiling for `update-memory-limit`.
+     * @param {'raise'|'lower'} [options.direction='raise'] Explicit ceiling scaling direction for `update-memory-limit`.
+     * @param {Number|null} [options.expectedLiveLimitBytes=null] Optional CAS expectation on live memory ceiling.
+     * @param {Number|null} [options.observedPeakWorkingSetBytes=null] Optional caller-observed peak working-set bytes.
      * @param {Number} [options.keepStorageBytes] Positive integer warm-cache floor in bytes for `prune-build-cache`.
      * @param {Function|null} [options.isAuthorityHeld=null] Current-authority oracle, re-asked AFTER
      * target resolution and immediately before the mutating call. Optional: a caller that omits it
@@ -354,7 +357,7 @@ export class DeploymentRuntimeAccessService extends Base {
      * @param {Function|null} [options.onBeforeRestartDispatch=null] Durable restart-interlock writer.
      * @returns {Promise<Object>} Lifecycle result plus structured proof metadata.
      */
-    async applyLifecycle({serviceKey, operation = 'restart', reason = 'manual', restartTimeoutSeconds, memoryLimitBytes, keepStorageBytes, isAuthorityHeld = null, isEffectStillAdmitted = null, expectedContainerId = null, onBeforeRestartDispatch = null} = {}) {
+    async applyLifecycle({serviceKey, operation = 'restart', reason = 'manual', restartTimeoutSeconds, memoryLimitBytes, direction = 'raise', expectedLiveLimitBytes = null, observedPeakWorkingSetBytes = null, keepStorageBytes, isAuthorityHeld = null, isEffectStillAdmitted = null, expectedContainerId = null, onBeforeRestartDispatch = null} = {}) {
         this.assertEnabled();
         this.assertMechanismSupported();
         this.assertOperationAllowed('lifecycle-write', operation);
@@ -423,7 +426,15 @@ export class DeploymentRuntimeAccessService extends Base {
         }
 
         if (operation === 'update-memory-limit') {
-            return this.updateTargetMemoryLimit(target, {memoryLimitBytes, reason});
+            return this.updateTargetMemoryLimit(target, {
+                memoryLimitBytes,
+                direction,
+                expectedLiveLimitBytes,
+                observedPeakWorkingSetBytes,
+                reason,
+                isAuthorityHeld,
+                isEffectStillAdmitted
+            });
         }
 
         throw new TypeError(`Unsupported lifecycle-write operation '${operation}'`);
@@ -861,8 +872,8 @@ export class DeploymentRuntimeAccessService extends Base {
                 // container whose death it is attributing.
                 containerId: target.containerId ?? null,
                 // A daemon-error frame throws here, so the read fails instead of passing as log text
-                logs       : demultiplexDockerLogs(response.body, {headers: response.headers}),
-                tail       : tailCount
+                logs: demultiplexDockerLogs(response.body, {headers: response.headers}),
+                tail: tailCount
             },
             proof     : this.createProofMetadata({envelope: 'read-observe', operation: 'logs', target}),
             statusCode: response.statusCode
@@ -1086,149 +1097,43 @@ export class DeploymentRuntimeAccessService extends Base {
     /**
      * @summary Applies a live memory-ceiling change to a resolved target WITHOUT a restart.
      *
-     * `POST /containers/{id}/update` moves the cgroup limit on the running container — verified on the
-     * live plane: `RestartCount` and `StartedAt` unchanged, `memory.max` moved, and the
-     * interrupted 59,754-row restore resumed through the old cap instead of dying at it. That
-     * no-restart property is the entire reason this operation exists beside `restart`; a caller that
-     * wants the restart semantics already has `reconfigure`.
-     *
-     * `MemorySwap` is pinned to the same value: swap headroom would let the store balloon past the
-     * declared ceiling into thrash instead of surfacing renewed saturation to the diagnosis layer.
-     *
-     * The operation is policy-bounded AT this boundary, not only in the actuator above it: the
-     * closed knob registry decides which services are addressable and what band their values may
-     * occupy, and the live limit decides raise-only — so "one bounded resource limit" is a property
-     * of the raw capability, not a description of its best-behaved caller.
-     *
-     * The change is EPHEMERAL by Docker's contract — the next recreate re-applies the compose value.
-     * Durability belongs to the knob overlay this operation is paired with in the actuator; this
-     * method deliberately owns only the live half.
+     * Delegates to {@link executeL0MemoryLimitUpdate}, which enforces the closed ceiling knob
+     * registry, finite `[min, max]` band bounds, explicit `direction` (`'raise' | 'lower'`),
+     * per-target serialization (`withMemoryLimitExclusion`), optional live-limit CAS, live
+     * working-set + Node V8/native headroom floor on lowers, `MemorySwap === Memory`, and
+     * last-boundary authority/admission rechecks — failing closed with zero Docker mutation.
      *
      * @param {Object} target Resolved target.
-     * @param {Object} options
+     * @param {Object} [options={}]
      * @param {Number} options.memoryLimitBytes New ceiling in bytes.
-     * @param {String} options.reason Audit reason.
+     * @param {'raise'|'lower'} [options.direction='raise'] Explicit scaling direction.
+     * @param {Number|null} [options.expectedLiveLimitBytes=null] Optional CAS expectation on live limit.
+     * @param {Number|null} [options.observedPeakWorkingSetBytes=null] Optional caller peak working set.
+     * @param {String} [options.reason='manual'] Audit reason.
+     * @param {Function|null} [options.isAuthorityHeld=null] Live authority oracle.
+     * @param {Function|null} [options.isEffectStillAdmitted=null] Live heavy-maintenance admission oracle.
      * @returns {Promise<Object>}
      */
-    async updateTargetMemoryLimit(target, {memoryLimitBytes, reason} = {}) {
-        if (!Number.isFinite(memoryLimitBytes) || memoryLimitBytes <= 0) {
-            throw createRuntimeAccessError({
-                Type   : TypeError,
-                reason : 'runtime-memory-limit-invalid',
-                message: `update-memory-limit requires a positive finite memoryLimitBytes, received ${JSON.stringify(memoryLimitBytes)}`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey: target.serviceKey
-                }
-            });
-        }
-
-        // A bound is only real when every authority-bearing path inherits it (reviewer falsifier,
-        // review 1: the raw op under flat allowlists could lower chroma, exceed the cap, or resize
-        // a transient — bypassing everything the knob enforces one layer up). The boundary therefore
-        // consults the SAME closed registry the actuator validates against — one band source, never
-        // a second constant able to drift — and refuses before any Docker access:
-        //
-        // 1. Only a service some ceiling knob DECLARES is resizable at all. The registry's closed
-        //    set is the sanctioned-target list; a transient or unknown service has no knob, so the
-        //    op cannot address it.
-        // 2. That knob must govern THIS resource. `role: 'ceiling'` says a leaf is an upper bound; it
-        //    does not say of WHAT. This op widens the cgroup envelope (`HostConfig.Memory`), and a
-        //    ceiling over any other resource — a process-internal V8 old-space cap, say — is a
-        //    different authority that happens to share the word. Matching on the role alone would let
-        //    such a leaf sanction an envelope move for a service that declares no envelope knob, so
-        //    the resource is required rather than inferred. Fail-closed by construction: a leaf that
-        //    omits `resource` matches nothing here instead of defaulting to envelope.
-        // 3. The value must sit inside that knob's band. The cap that terminates the autonomous
-        //    ratchet holds here too — a caller with L0 access cannot express what the knob forbids.
-        //    A knob with no finite band therefore sanctions NOTHING: comparing a value against an
-        //    absent bound is NaN-false in BOTH directions, so an unbanded knob would silently delete
-        //    the cap rather than tighten it, leaving raise-only as the only surviving bound.
-        const containerCeilingLeafOf = knob => knob.leaves.find(
-            leaf => leaf.role === 'ceiling' && leaf.resource === 'container-memory'
-        );
-
-        const ceilingKnob = Object.values(RECOVERY_KNOBS).find(knob =>
-            knob.serviceKey === target.serviceKey && containerCeilingLeafOf(knob)
-        );
-
-        if (!ceilingKnob) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-memory-limit-unsanctioned-target',
-                message: `update-memory-limit refuses '${target.serviceKey}': no container-memory ceiling knob in the closed registry declares this service`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey: target.serviceKey
-                }
-            });
-        }
-
-        const ceilingLeaf = containerCeilingLeafOf(ceilingKnob);
-
-        if (!Number.isFinite(ceilingLeaf.min) || !Number.isFinite(ceilingLeaf.max)) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-memory-limit-unbanded-knob',
-                message: `update-memory-limit refuses '${target.serviceKey}': its container-memory ceiling knob declares no finite band, so it sanctions no value`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey: target.serviceKey
-                }
-            });
-        }
-
-        if (memoryLimitBytes < ceilingLeaf.min || memoryLimitBytes > ceilingLeaf.max) {
-            throw createRuntimeAccessError({
-                reason : 'runtime-memory-limit-out-of-band',
-                message: `update-memory-limit refuses ${memoryLimitBytes} for '${target.serviceKey}': outside the registry band ${ceilingLeaf.min}..${ceilingLeaf.max}`,
-                details: {
-                    ...this.createEffectiveConfigSummary(),
-                    serviceKey: target.serviceKey
-                }
-            });
-        }
-
-        // 3. Raise-only, bound against what the container ACTUALLY enforces — evaluated INSIDE the
-        //    per-target critical section, because the check is only as strong as its freshness.
-        //    Cycle-2 falsifier (@neo-gpt, run red at the previous head): two concurrent callers both
-        //    inspect 8 GiB; the 16 GiB update lands; the 12 GiB call — validated against its stale
-        //    read — then lands a LOWERING each call individually forbids. Docker's update endpoint
-        //    has no compare-and-set, so exclusion across inspect-through-update is the honest
-        //    primitive. Docker reports 0 for an unlimited ceiling, and lowering a store's limit is
-        //    an OOM instruction — the corpus does not shrink to fit. Within-band lowerings are
-        //    exactly the case the band alone cannot catch. Monotonic-raise plus the band cap also
-        //    bounds the direct path's total travel: it ratchets to the cap and then refuses forever.
-        return this.withMemoryLimitExclusion(target.serviceKey, async () => {
-            const inspection     = await this.inspectTarget(target),
-                  liveLimitBytes = Number(inspection.data?.HostConfig?.Memory);
-
-            if (!Number.isFinite(liveLimitBytes) || liveLimitBytes <= 0 || memoryLimitBytes <= liveLimitBytes) {
-                throw createRuntimeAccessError({
-                    reason : 'runtime-memory-limit-not-a-raise',
-                    message: !Number.isFinite(liveLimitBytes)
-                        ? `update-memory-limit refuses '${target.serviceKey}': the live memory limit is unreadable from inspect`
-                        : liveLimitBytes <= 0
-                            ? `update-memory-limit refuses '${target.serviceKey}': the container reports an unlimited ceiling, which cannot be raised`
-                            : `update-memory-limit refuses ${memoryLimitBytes} for '${target.serviceKey}': at or below the live limit ${liveLimitBytes}`,
-                    details: {
-                        ...this.createEffectiveConfigSummary(),
-                        serviceKey: target.serviceKey
-                    }
-                });
-            }
-
-            const response = await this.dockerRequest({
-                method : 'POST',
-                path   : `/containers/${encodeURIComponent(target.containerId)}/update`,
-                headers: {'Content-Type': 'application/json'},
-                body   : JSON.stringify({Memory: memoryLimitBytes, MemorySwap: memoryLimitBytes})
-            });
-
-            return {
-                ok        : true,
-                data      : {updated: true, memoryLimitBytes, reason},
-                proof     : this.createProofMetadata({envelope: 'lifecycle-write', operation: 'update-memory-limit', target, reason}),
-                statusCode: response.statusCode
-            };
+    async updateTargetMemoryLimit(target, {
+        memoryLimitBytes,
+        direction = 'raise',
+        expectedLiveLimitBytes = null,
+        observedPeakWorkingSetBytes = null,
+        reason = 'manual',
+        isAuthorityHeld = null,
+        isEffectStillAdmitted = null
+    } = {}) {
+        return executeL0MemoryLimitUpdate({
+            service    : this,
+            target,
+            memoryLimitBytes,
+            direction,
+            expectedLiveLimitBytes,
+            observedPeakWorkingSetBytes,
+            reason,
+            isAuthorityHeld,
+            isEffectStillAdmitted,
+            createError: createRuntimeAccessError
         });
     }
 

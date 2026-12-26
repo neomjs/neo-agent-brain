@@ -16,43 +16,42 @@ import {
     describeMemoryWindowReachability,
     describeSaturationThresholdDomain
 }                                                                                from './services/memoryPressureDisposition.mjs';
-import TenantRepoSyncService                                                      from './services/TenantRepoSyncService.mjs';
-import {getDueTask as summaryGetDueTaskImport}                                    from './scheduling/summary.mjs';
-import {getDueTask as backupGetDueTaskImport}                                     from './scheduling/backup.mjs';
-import {getDueTask as graphLogCompactionGetDueTaskImport}                         from './scheduling/graphLogCompaction.mjs';
-import {getDueTask as goldenPathGetDueTaskImport}                                 from './scheduling/goldenPath.mjs';
-import {getDueTask as dreamGetDueTaskImport}                                      from './scheduling/dream.mjs';
-import {getDueTask as embedDrainLivenessWatchdogGetDueTaskImport}                 from './scheduling/embedDrainLivenessWatchdog.mjs';
-import {getDueTask as datedItemsOverdueGetDueTaskImport}                          from './scheduling/datedItemsOverdue.mjs';
-import {runSessionRotation}                                                       from './scheduling/sessionRotation.mjs';
-import kbConfig                                                                   from '../../mcp/server/knowledge-base/config.mjs';
-import memoryCoreConfig                                                           from '../../mcp/server/memory-core/config.mjs';
-import {resolveVectorGenerationElectionDir}                                       from '../../services/shared/vector/generationElectionStore.mjs';
-import MailboxService                                                             from '../../services/memory-core/MailboxService.mjs';
-import WakeSubscriptionService                                                    from '../../services/memory-core/WakeSubscriptionService.mjs';
-import WebhookDeliveryService                                                     from '../../services/memory-core/WebhookDeliveryService.mjs';
-import {readWakeRecord}                                                           from '../../services/memory-core/wakeDeliveryReader.mjs';
-import OperatorPresenceService                                                    from '../../services/memory-core/OperatorPresenceService.mjs';
-import RequestContextService                                                      from '../../mcp/server/shared/services/RequestContextService.mjs';
-import {normalizeAgentIdentityNodeId}                                             from '../../graph/normalizeAgentIdentityNodeId.mjs';
-import DeploymentRuntimeAccessService                                             from './services/DeploymentRuntimeAccessService.mjs';
-import DeploymentStateBridgeService                                               from './services/DeploymentStateBridgeService.mjs';
-import RecoveryActuatorService                                                    from './services/RecoveryActuatorService.mjs';
-import ContainerHealthControllerService                                           from './services/ContainerHealthControllerService.mjs';
-import ContainerHealthDiagnosisService                                            from './services/ContainerHealthDiagnosisService.mjs';
-import DiskPressureDefectService, {reconcileSnapshotDefects}                      from './services/DiskPressureDefectService.mjs';
-import {buildBootIdentitySource}                                                  from './services/buildBootIdentitySource.mjs';
-import {recordBootIdentityFact}                                                   from './services/recordBootIdentityFact.mjs';
-import DataIntegrityDiagnosisService                                              from './services/DataIntegrityDiagnosisService.mjs';
-import DataRecoveryActuatorService                                                from './services/DataRecoveryActuatorService.mjs';
-import {auditChromaVectorCoverage}                                                from '../../scripts/maintenance/checkChromaIntegrity.mjs';
-import {createReEmbedMissingHeal, createReEmbedMissingHealOperation}              from '../../services/memory-core/helpers/reEmbedMissingHeal.mjs';
-import {appendHealEvent, healEventsToRecentRuns, queryHealLedger, readHealLedger} from '../../services/memory-core/helpers/healEventLedgerStore.mjs';
-import {validateHealLedgerRetention, HEAL_LEDGER_DIR_NAME}                        from '../../services/memory-core/helpers/healEventLedgerStore.mjs';
-import {detectChronicUnsafeInput}                                                 from '../../services/memory-core/helpers/healActionDispatch.mjs';
-import {quarantineCollection, storeFenceTargets, unquarantineCollection}          from '../../services/memory-core/helpers/quarantineStore.mjs';
-import {createFreezeHealOperation, createStoreFenceOperations, runFreezeReprobe}  from '../../services/memory-core/helpers/freezeReprobeRunner.mjs';
-import {createThrottleShedHealOperation}                                          from '../../services/memory-core/helpers/throttleShedHeal.mjs';
+import TenantRepoSyncService                                                                                                         from './services/TenantRepoSyncService.mjs';
+import {getDueTask as summaryGetDueTaskImport}                                                                                       from './scheduling/summary.mjs';
+import {getDueTask as backupGetDueTaskImport}                                                                                        from './scheduling/backup.mjs';
+import {getDueTask as graphLogCompactionGetDueTaskImport}                                                                            from './scheduling/graphLogCompaction.mjs';
+import {getDueTask as goldenPathGetDueTaskImport}                                                                                    from './scheduling/goldenPath.mjs';
+import {getDueTask as dreamGetDueTaskImport}                                                                                         from './scheduling/dream.mjs';
+import {getDueTask as embedDrainLivenessWatchdogGetDueTaskImport}                                                                    from './scheduling/embedDrainLivenessWatchdog.mjs';
+import {getDueTask as datedItemsOverdueGetDueTaskImport}                                                                             from './scheduling/datedItemsOverdue.mjs';
+import {runSessionRotation}                                                                                                          from './scheduling/sessionRotation.mjs';
+import kbConfig                                                                                                                      from '../../mcp/server/knowledge-base/config.mjs';
+import memoryCoreConfig                                                                                                              from '../../mcp/server/memory-core/config.mjs';
+import {resolveVectorGenerationElectionDir}                                                                                          from '../../services/shared/vector/generationElectionStore.mjs';
+import MailboxService                                                                                                                from '../../services/memory-core/MailboxService.mjs';
+import WakeSubscriptionService                                                                                                       from '../../services/memory-core/WakeSubscriptionService.mjs';
+import WebhookDeliveryService                                                                                                        from '../../services/memory-core/WebhookDeliveryService.mjs';
+import {readWakeRecord}                                                                                                              from '../../services/memory-core/wakeDeliveryReader.mjs';
+import OperatorPresenceService                                                                                                       from '../../services/memory-core/OperatorPresenceService.mjs';
+import RequestContextService                                                                                                         from '../../mcp/server/shared/services/RequestContextService.mjs';
+import {normalizeAgentIdentityNodeId}                                                                                                from '../../graph/normalizeAgentIdentityNodeId.mjs';
+import DeploymentRuntimeAccessService                                                                                                from './services/DeploymentRuntimeAccessService.mjs';
+import DeploymentStateBridgeService                                                                                                  from './services/DeploymentStateBridgeService.mjs';
+import RecoveryActuatorService                                                                                                       from './services/RecoveryActuatorService.mjs';
+import ContainerHealthControllerService                                                                                              from './services/ContainerHealthControllerService.mjs';
+import ContainerHealthDiagnosisService                                                                                               from './services/ContainerHealthDiagnosisService.mjs';
+import DiskPressureDefectService, {reconcileSnapshotDefects}                                                                         from './services/DiskPressureDefectService.mjs';
+import {buildBootIdentitySource}                                                                                                     from './services/buildBootIdentitySource.mjs';
+import {recordBootIdentityFact}                                                                                                      from './services/recordBootIdentityFact.mjs';
+import DataIntegrityDiagnosisService                                                                                                 from './services/DataIntegrityDiagnosisService.mjs';
+import DataRecoveryActuatorService                                                                                                   from './services/DataRecoveryActuatorService.mjs';
+import {auditChromaVectorCoverage}                                                                                                   from '../../scripts/maintenance/checkChromaIntegrity.mjs';
+import {createReEmbedMissingHeal, createReEmbedMissingHealOperation}                                                                 from '../../services/memory-core/helpers/reEmbedMissingHeal.mjs';
+import {appendHealEvent, healEventsToRecentRuns, queryHealLedger, readHealLedger, validateHealLedgerRetention, HEAL_LEDGER_DIR_NAME} from '../../services/memory-core/helpers/healEventLedgerStore.mjs';
+import {detectChronicUnsafeInput}                                                                                                    from '../../services/memory-core/helpers/healActionDispatch.mjs';
+import {quarantineCollection, storeFenceTargets, unquarantineCollection}                                                             from '../../services/memory-core/helpers/quarantineStore.mjs';
+import {createFreezeHealOperation, createStoreFenceOperations, runFreezeReprobe}                                                     from '../../services/memory-core/helpers/freezeReprobeRunner.mjs';
+import {createThrottleShedHealOperation}                                                                                             from '../../services/memory-core/helpers/throttleShedHeal.mjs';
 import {
     createDefragHealOperation,
     measureChromaDiskHeadroom,
@@ -97,6 +96,10 @@ import {
 } from '../../services/shared/providerActivityLedger.mjs';
 import {inspectProviderActivityStatus} from '../../services/shared/providerActivityStatusStore.mjs';
 import {withHeavyMaintenanceLease}     from './services/heavyMaintenanceLeasePrimitives.mjs';
+import {
+    buildContainerHealthDiagnosisConfig,
+    createOrchestratorDownscaleProbe
+} from './services/containerMemoryScaling.mjs';
 
 import {resolveCloudOnlyDefault} from './services/deploymentDurabilityPosture.mjs';
 
@@ -433,7 +436,7 @@ export class Orchestrator extends OrchestratorBase {
      */
     beforeSetContainerHealthDiagnosisService(value) {
         // Resolved at the use site and injected — the service holds no env reader of its own.
-        const {deploymentStateBridge, diskPressure, memorySaturation, restartChurn} = AiConfig.orchestrator;
+        const {deploymentStateBridge, diskPressure, memoryDownscale, memorySaturation, restartChurn} = AiConfig.orchestrator;
 
         // An unspannable memory window is not a tuning choice — it is a detector that cannot fire on
         // any scheduling path, and it looks identical from the outside to a service that is never
@@ -474,25 +477,7 @@ export class Orchestrator extends OrchestratorBase {
         }
 
         return ClassSystemUtil.beforeSetInstance(value, ContainerHealthDiagnosisService, {
-            diagnosisConfig: {
-                diskPressurePercent          : diskPressure.percent,
-                diskPressureWindowMs         : diskPressure.windowMs,
-                minReclaimableBuildCacheBytes: diskPressure.minReclaimableBuildCacheBytes,
-                // The saturation thresholds decide whether a lane at its ceiling is reported at all,
-                // so they are leaves resolved here rather than constants inside the service — same
-                // reason and same shape as the churn trio beside them.
-                memorySaturationPercent     : memorySaturation.percent,
-                // Memory's own window. The service's shared `sampleWindowMs` is deliberately NOT
-                // injected from here: it clocks CPU saturation and provider-activity freshness, and
-                // a memory leaf has no business moving either.
-                memorySaturationWindowMs    : memorySaturation.windowMs,
-                restartChurnSeverity        : restartChurn.severity,
-                restartChurnThreshold       : restartChurn.threshold,
-                restartChurnWindowMs        : restartChurn.windowMs,
-                storeMemorySaturationPercent: memorySaturation.storePercent
-            },
-            // A reader rather than a snapshot keeps a reactive endpoint override visible at the
-            // diagnosis use site without threading ollamaHost through diagnosisConfig.
+            diagnosisConfig : buildContainerHealthDiagnosisConfig({diskPressure, memoryDownscale, memorySaturation, restartChurn}),
             ollamaHostReader: () => AiConfig.ollama.host
         });
     }
@@ -525,6 +510,9 @@ export class Orchestrator extends OrchestratorBase {
                 }
                 if (decision?.actionClass === 'warm-provider') {
                     return this.isProviderWarmStillAdmitted();
+                }
+                if (decision?.actionClass === 'lower-ceiling') {
+                    return createOrchestratorDownscaleProbe(this)().admitted;
                 }
 
                 return true;
@@ -576,6 +564,7 @@ export class Orchestrator extends OrchestratorBase {
             tenantRepoSyncService      : this.tenantRepoSyncService,
             tenantRepoSyncEnabledReader: () => this.tenantRepoSyncEnabled,
             providerActivityProbe      : options => this.readProviderActivityProjection(options),
+            heavyMaintenanceProbe      : createOrchestratorDownscaleProbe(this),
             providerActivityWindowMs   : memoryCoreConfig.toolTelemetry.aggregateWindowMs,
             providerActivityLimit      : memoryCoreConfig.toolTelemetry.aggregateLimit,
             healLedgerDir              : path.join(this.dataDir, HEAL_LEDGER_DIR_NAME),

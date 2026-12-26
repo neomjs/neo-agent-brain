@@ -27,14 +27,13 @@ import {
     requiredContextForKnob,
     writeKnobOverride
 } from '../../../services/memory-core/helpers/recoveryOverrideStore.mjs';
+import {findContainerMemoryCeilingKnob} from '../../../services/memory-core/helpers/recoveryKnobRegistry.mjs';
 import {
-    knobLeafPaths,
-    RECOVERY_KNOBS,
-    selectAutomaticKnobTransaction
-} from '../../../services/memory-core/helpers/recoveryKnobRegistry.mjs';
-import {isStoreBackedService} from './ContainerHealthDiagnosisService.mjs';
+    evaluateCeilingDirectionCooldown,
+    executeBidirectionalCeilingAction
+} from './containerMemoryScaling.mjs';
 
-const DEFAULT_ACTIONS = Object.freeze(['reconfigure', 'restart', 'redeploy', 'warm-provider', 'raise-ceiling', 'prune-build-cache']);
+const DEFAULT_ACTIONS = Object.freeze(['reconfigure', 'restart', 'redeploy', 'warm-provider', 'raise-ceiling', 'lower-ceiling', 'prune-build-cache']);
 
 /**
  * @summary Fingerprints the OBSERVED STATE behind one diagnosis, for the futility breaker's run-breaker.
@@ -168,6 +167,14 @@ export class RecoveryActuatorService extends Base {
          * @reactive
          */
         recoveryOverrideDir_: null,
+        /**
+         * Optional explicit path to the durable deployment-prescription JSONL ledger. When `null`,
+         * derives `deployment-prescriptions.jsonl` beneath `recoveryOverrideDir`.
+         * @member {String|null} deploymentPrescriptionLedgerPath_=null
+         * @protected
+         * @reactive
+         */
+        deploymentPrescriptionLedgerPath_: null,
         /**
          * @member {Object|null} healthService_=null
          * @protected
@@ -307,7 +314,7 @@ export class RecoveryActuatorService extends Base {
      * @summary Applies one bounded recovery action if the target registry and anti-thrash envelope admit it.
      *
      * @param {String} serviceKey Stable recovery target key.
-     * @param {String} action reconfigure | restart | redeploy | warm-provider | raise-ceiling | prune-build-cache.
+     * @param {String} action reconfigure | restart | redeploy | warm-provider | raise-ceiling | lower-ceiling | prune-build-cache.
      * @param {Object} [options]
      * @param {Object|null} [options.diagnosisEvent=null] Optional structured diagnosis event.
      * @param {Object|null} [options.targetIdentity=null] Optional typed target identity.
@@ -316,6 +323,7 @@ export class RecoveryActuatorService extends Base {
      * @param {String|null} [options.reason=null] Operator/controller reason.
      * @param {Function|null} [options.isEffectStillAdmitted=null] Last-boundary effect predicate.
      * @param {String|null} [options.expectedContainerId=null] Diagnosed container incarnation.
+     * @param {Number|null} [options.observedPeakWorkingSetBytes=null] Observed peak working set for `lower-ceiling`.
      * @returns {Promise<Object>} Action outcome descriptor.
      */
     async apply(serviceKey, action, {
@@ -331,10 +339,9 @@ export class RecoveryActuatorService extends Base {
         isEffectStillAdmitted = null,
         expectedContainerId = null,
         diagnosedWrongResidents = null,
-        // `reconfigure` and `raise-ceiling` consume these. A controller names a KNOB, never a config
-        // leaf — the transaction boundary belongs to the closed set, so a caller cannot compose an
-        // arbitrary group of leaves and have it applied as one. `raise-ceiling` may omit values to
-        // invoke the knob's registry-owned automatic policy; `reconfigure` remains caller-authored.
+        observedPeakWorkingSetBytes = null,
+        // `reconfigure`, `raise-ceiling`, and `lower-ceiling` consume these. A controller names a KNOB,
+        // never a config leaf — the transaction boundary belongs to the closed set.
         knob = null,
         knobValues = null
     } = {}) {
@@ -553,9 +560,13 @@ export class RecoveryActuatorService extends Base {
                 knob,
                 knobValues,
                 reason,
+                now          : startedAt,
+                diagnosis,
+                recoveryRunId: runId,
                 isAuthorityHeld,
                 isEffectStillAdmitted,
                 expectedContainerId,
+                observedPeakWorkingSetBytes,
                 ...(resolvedWrongResidents.length > 0 ? {diagnosedWrongResidents: resolvedWrongResidents} : {}),
                 onBeforeRestartDispatch
             });
@@ -717,6 +728,7 @@ export class RecoveryActuatorService extends Base {
                 attempt            : nextAttempt,
                 backoffUntil       : nextBackoffAt,
                 now                : updatedAt,
+                actionedAt         : startedAt,
                 status             : finalStatus,
                 alarmOnly          : pruneFreedNothing,
                 alarmOnlyReasonCode: pruneFreedNothing ? 'prune-freed-nothing' : null
@@ -751,6 +763,8 @@ export class RecoveryActuatorService extends Base {
                 recorded         : result.recorded || null,
                 providerResidency: result.providerResidency || null,
                 ceilingRaise     : result.ceilingRaise || null,
+                ceilingLower     : result.ceilingLower || null,
+                prescription     : result.prescription || null,
                 buildCachePrune  : result.buildCachePrune || null
             },
             recoveryRunId: runId,
@@ -958,14 +972,8 @@ export class RecoveryActuatorService extends Base {
         // at boot, and a supervised in-process child has no such mount to read from. Admitting it there
         // would write a file nothing consults and report success over it.
         if (target.kind === 'compose-service') {
-            // `raise-ceiling` is additionally STORE-classed only. The action's premise — the corpus is
-            // the workload, nothing sheds, a restart is the harm — is a property of store-backed
-            // services, and the classification is DECLARED (SERVICE_CLASS_BY_KEY), so the admission
-            // matrix can enforce its own row mechanically. A transient service under memory pressure
-            // has arrival rate to shed; widening its ceiling would spend host memory to mask the
-            // signal the correct heal responds to.
-            if (action === 'raise-ceiling') {
-                return isStoreBackedService(target.id);
+            if (action === 'raise-ceiling' || action === 'lower-ceiling') {
+                return Boolean(findContainerMemoryCeilingKnob(target.id));
             }
 
             return action === 'reconfigure' || action === 'restart' || action === 'warm-provider';
@@ -1041,121 +1049,14 @@ export class RecoveryActuatorService extends Base {
     }
 
     /**
-     * @summary Raises a store-backed service's memory ceiling: durable knob override + LIVE cgroup
-     * update, with NO restart — the store-variant actuator envelope of
-     * ADR-0026 [not-ticket-ref: decision-record authority] §2.8.
-     *
-     * This is `reconfigureComposeService`'s deliberate sibling, differing in exactly the step it
-     * omits. For a transient service the restart IS the heal and the overlay needs a boot to be read.
-     * For a store the restart is the harm: a store crosses its ceiling WHILE INGESTING, and the
-     * restart that `reconfigure` couples to the mutation is what killed a 59,754-row restore at
-     * 24,000 rows — the incident this action exists to end. The live `update-memory-limit` operation
-     * makes the raise effective NOW on the running container, so no restart is necessary either.
-     *
-     * The raise-not-lower bound is resolved from the RUNTIME (`inspect` → `HostConfig.Memory`), not
-     * from config: a plane predating the parameterised compose default runs a live 2 GiB cap under an
-     * 8 GiB config story, and the invariant must bind against what the container actually enforces.
-     * An unreadable live limit refuses — an unknown bound is a refusal, never an absent one.
-     *
-     * Ordering: the override lands BEFORE the live update, mirroring `reconfigure`'s
-     * write-then-activate shape. A validated intent that fails activation leaves a durable record the
-     * next converge can apply; the inverse order could move the live ceiling on an intent that was
-     * never durably recorded.
+     * @summary Executes `raise-ceiling` or `lower-ceiling` for a declared compose service with NO
+     * restart, persisting both durable overlay and deployment prescription.
      *
      * @param {Object} options
-     * @param {Object} options.target Resolved compose-service target.
-     * @param {String} options.knob Knob name from the closed set.
-     * @param {Object|null} [options.knobValues=null] Explicit values keyed by leaf path. Omission
-     * selects the knob's registry-owned automatic transaction against the inspected live limit.
-     * @param {String|null} options.reason Controller reason.
      * @returns {Promise<Object>}
      */
-    async raiseComposeServiceCeiling({target, knob, knobValues, reason, isAuthorityHeld = null}) {
-        const declaredService = RECOVERY_KNOBS[knob]?.serviceKey;
-
-        // The knob declares which service its sizing derivation belongs to; an intent authored for the
-        // store cannot be re-aimed at another container by a caller naming a different target.
-        if (declaredService !== target.id) {
-            throw new Error(`Knob '${knob}' addresses service '${declaredService ?? 'none'}', not '${target.id}' — a ceiling intent cannot be re-aimed`);
-        }
-
-        if (!this.deploymentRuntimeAccessService?.readObserve) {
-            throw new Error('Deployment runtime access service is unavailable');
-        }
-
-        const leafPaths = knobLeafPaths(knob);
-
-        if (leafPaths.length !== 1) {
-            throw new Error(`Knob '${knob}' declares ${leafPaths.length} leaves; a ceiling knob carries exactly one`);
-        }
-
-        const inspection     = await this.deploymentRuntimeAccessService.readObserve({serviceKey: target.id, operation: 'inspect'}),
-              liveLimitBytes = Number(inspection.data?.HostConfig?.Memory),
-              context        = {[`runtime.${target.id}.liveMemoryLimitBytes`]: liveLimitBytes};
-
-        if (!Number.isFinite(liveLimitBytes)) {
-            throw new Error(`Live memory limit for '${target.id}' is unreadable from inspect — refusing to raise against an unknown bound`);
-        }
-
-        // Re-asserted after the awaited inspect and BEFORE the first durable write. The dispatch
-        // check happened before `readObserve` yielded; a successor can have taken the lease inside
-        // that window, and a displaced holder must not leave a durable knob override behind — the
-        // next converge would apply an intent its author no longer had authority to form.
-        this.assertAuthorityHeld({isAuthorityHeld, action: 'raise-ceiling', target});
-
-        let selectedKnobValues = knobValues;
-
-        if (selectedKnobValues === null || selectedKnobValues === undefined) {
-            const selection = selectAutomaticKnobTransaction({knob, context});
-
-            if (!selection.valid) {
-                throw new Error(`Automatic knob transaction refused for '${knob}': ${selection.violations.join('; ')}`);
-            }
-
-            selectedKnobValues = selection.values;
-        }
-
-        const {applied, path: overridePath, violations} = await writeKnobOverride({
-            context,
-            knob,
-            // Same writer-owned mount as `reconfigure` — one overlay, one owner, one revert surface.
-            overrideDir: this.recoveryOverrideDir,
-            values     : selectedKnobValues,
-            isAuthorityHeld
-        });
-
-        if (!applied) {
-            // Thrown, not returned, for the same reason `reconfigureComposeService` throws: this class
-            // signals action failure by throwing, and a second soft-failure convention would let a
-            // caller treat a refusal as success. The registry's violations — including the anti-thrash
-            // cap — surface verbatim in the recorded failure.
-            throw new Error(`Knob transaction refused for '${knob}': ${violations.join('; ')}`);
-        }
-
-        // The oracle travels into the live mutation as well: `writeKnobOverride` above is awaited, so
-        // this is a second yield point. `applyLifecycle` re-checks after it resolves the container —
-        // the last boundary Neo owns before the cgroup actually moves.
-        const memoryLimitBytes = selectedKnobValues[leafPaths[0]],
-              update           = await this.deploymentRuntimeAccessService.applyLifecycle({
-                  serviceKey: target.id,
-                  operation : 'update-memory-limit',
-                  memoryLimitBytes,
-                  reason    : reason || `recovery-actuator:${target.serviceKey}`,
-                  isAuthorityHeld
-              });
-
-        // DELIBERATELY no restartComposeService here. The omission is the contract, asserted by a
-        // negative spec: re-adding a restart on this path re-creates the mid-ingestion kill this
-        // action was built to remove.
-        return {
-            runtimeAccess: update.proof || null,
-            knob,
-            overridePath,
-            ceilingRaise : {
-                previousLimitBytes: liveLimitBytes,
-                memoryLimitBytes
-            }
-        }
+    async scaleComposeServiceCeiling(options) {
+        return executeBidirectionalCeilingAction({actuator: this, ...options});
     }
 
     /**
@@ -1192,7 +1093,7 @@ export class RecoveryActuatorService extends Base {
      * @param {Object} options
      * @returns {Promise<Object>}
      */
-    async executeTargetAction({target, action, reason, knob, knobValues, isAuthorityHeld = null, isEffectStillAdmitted = null, expectedContainerId = null, diagnosedWrongResidents = null, onBeforeRestartDispatch = null}) {
+    async executeTargetAction({target, action, reason, knob, knobValues, now = Date.now(), diagnosis = null, recoveryRunId = null, isAuthorityHeld = null, isEffectStillAdmitted = null, expectedContainerId = null, diagnosedWrongResidents = null, observedPeakWorkingSetBytes = null, onBeforeRestartDispatch = null}) {
         // The last COMMON point before every effect kind dispatches — common in syntax, which is not
         // the same as last-owned in time. It fences an action whose effect begins immediately
         // (`warm-provider` awaits its repair as its first statement), and it is NOT sufficient for an
@@ -1223,8 +1124,20 @@ export class RecoveryActuatorService extends Base {
             });
         }
 
-        if (action === 'raise-ceiling') {
-            return this.raiseComposeServiceCeiling({knob, knobValues, reason, target, isAuthorityHeld});
+        if (action === 'raise-ceiling' || action === 'lower-ceiling') {
+            return this.scaleComposeServiceCeiling({
+                action,
+                knob,
+                knobValues,
+                reason,
+                target,
+                now,
+                diagnosis,
+                recoveryRunId,
+                isAuthorityHeld,
+                isEffectStillAdmitted,
+                observedPeakWorkingSetBytes
+            });
         }
 
         if (action === 'prune-build-cache') {
@@ -1738,6 +1651,26 @@ export class RecoveryActuatorService extends Base {
             };
         }
 
+        const directionCooldown = evaluateCeilingDirectionCooldown({
+            attempts,
+            serviceKey,
+            action,
+            now,
+            getAttemptKey              : options => this.getAttemptKey(options),
+            downscaleCooldownMs        : this.cfg.ceilingDownscaleCooldownMs ?? AiConfig.orchestrator.recoveryActuator.ceilingDownscaleCooldownMs,
+            upscaleAfterLowerCooldownMs: this.cfg.ceilingUpscaleAfterLowerCooldownMs ?? AiConfig.orchestrator.recoveryActuator.ceilingUpscaleAfterLowerCooldownMs
+        });
+
+        if (directionCooldown.blocked) {
+            return {
+                admitted    : false,
+                attempt     : Math.max(1, state.attemptCount),
+                backoffUntil: directionCooldown.backoffUntil,
+                reasonCode  : directionCooldown.reasonCode,
+                status      : 'deferred'
+            };
+        }
+
         if (state.alarmOnly === true || state.attemptCount >= this.getMaxAttemptsPerWindow()) {
             state.alarmOnly = true;
             attempts[key] = state;
@@ -2021,7 +1954,7 @@ export class RecoveryActuatorService extends Base {
      * @param {Object} options
      * @returns {void}
      */
-    persistAttempt({attempts, serviceKey, action, attempt, backoffUntil, now, status, alarmOnly = false, alarmOnlyReasonCode = null}) {
+    persistAttempt({attempts, serviceKey, action, attempt, backoffUntil, now, actionedAt = now, status, alarmOnly = false, alarmOnlyReasonCode = null}) {
         const key   = this.getAttemptKey({serviceKey, action}),
               state = this.getCurrentAttemptState({attempts, key, now});
 
@@ -2030,9 +1963,10 @@ export class RecoveryActuatorService extends Base {
             attemptCount : attempt,
             lastAction   : action,
             lastAttemptAt: now,
-            lastStatus   : status,
+            ...(status === 'actioned' ? {lastActionedAt: actionedAt} : {}),
+            lastStatus: status,
             backoffUntil,
-            alarmOnly    : Boolean(alarmOnly) || attempt >= this.getMaxAttemptsPerWindow(),
+            alarmOnly : Boolean(alarmOnly) || attempt >= this.getMaxAttemptsPerWindow(),
             ...(alarmOnlyReasonCode ? {alarmOnlyReasonCode} : {})
         };
     }
@@ -2283,6 +2217,9 @@ export class RecoveryActuatorService extends Base {
     getRecoveryClassForAction({action, target}) {
         if (action === 'warm-provider') {
             return 'provider-role-residency';
+        }
+        if (action === 'lower-ceiling') {
+            return 'config-drift';
         }
         if (action === 'raise-ceiling' || action === 'prune-build-cache') {
             // The class the diagnosis layer emits for a store at its ceiling or an engine under disk

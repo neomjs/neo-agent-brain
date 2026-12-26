@@ -553,7 +553,7 @@ test.describe('Neo.ai.daemons.services.ContainerHealthControllerService', () => 
         expect(controller).toBeTruthy();
 
         for (const action of routed) {
-            expect(['reconfigure', 'restart', 'redeploy', 'warm-provider', 'raise-ceiling', 'prune-build-cache']).toContain(action);
+            expect(['reconfigure', 'restart', 'redeploy', 'warm-provider', 'raise-ceiling', 'lower-ceiling', 'prune-build-cache']).toContain(action);
         }
     });
 
@@ -1465,6 +1465,114 @@ test.describe('Neo.ai.daemons.services.ContainerHealthControllerService', () => 
             expect(outcomes[0].status).toBe('recorded');
             expect(outcomes[0].actuatorAction).toBeNull();
             expect(outcomes[0].reasonCode).toBe('diagnosis-record');
+            expect(runtimeCalls).toEqual([]);
+        });
+    });
+
+    test.describe('bidirectional lower-ceiling end-to-end controller flow (#2172)', () => {
+        const HOUR_MS = 60 * 60 * 1000;
+
+        test('sustained over-provisioning routes diagnose → controller → actuator → L0 lower-ceiling with NO restart', async () => {
+            const runtimeCalls = [],
+                  runtimeReads = [];
+
+            const {controller} = createStack({
+                liveLimitBytes: 16 * GIB,
+                actuatorConfig: {
+                    maxAttemptsPerWindow: 4,
+                    maxAttemptsWindowMs : 24 * HOUR_MS
+                }
+            });
+
+            // Upgrade mock runtime to answer both inspect and stats cleanly.
+            controller.recoveryActuator.deploymentRuntimeAccessService = {
+                runtimeAccessConfig: DEFAULT_RUNTIME_ACCESS_CONFIG,
+                async readObserve(options) {
+                    runtimeReads.push(options);
+                    if (options.operation === 'stats') {
+                        return {
+                            ok   : true,
+                            data : {memory_stats: {usage: 6 * GIB, limit: 16 * GIB, stats: {inactive_file: 4 * GIB}}},
+                            proof: {capabilityEnvelope: 'read-observe', operation: 'stats', serviceKey: options.serviceKey}
+                        };
+                    }
+                    return {
+                        ok   : true,
+                        data : {HostConfig: {Memory: 16 * GIB}, Config: {Cmd: ['run', '/config.yaml']}},
+                        proof: {capabilityEnvelope: 'read-observe', operation: 'inspect', serviceKey: options.serviceKey}
+                    };
+                },
+                async applyLifecycle(options) {
+                    runtimeCalls.push(options);
+                    return {
+                        ok   : true,
+                        proof: {capabilityEnvelope: 'lifecycle-write', operation: options.operation, serviceKey: options.serviceKey}
+                    };
+                }
+            };
+
+            const decision = diagnose({
+                serviceKey        : 'chroma',
+                nodeCommand       : false,
+                runtimeContainerId: 'c-chroma',
+                inspect           : {State: {Status: 'running'}, HostConfig: {Memory: 16 * GIB}},
+                statsSamples      : [
+                    {
+                        containerId : 'c-chroma',
+                        observedAtMs: OBSERVED_AT - 6 * HOUR_MS,
+                        cpu_stats   : {online_cpus: 2, system_cpu_usage: 1_000_000_000, cpu_usage: {total_usage: 10_000_000}},
+                        precpu_stats: {system_cpu_usage: 0, cpu_usage: {total_usage: 0}},
+                        memory_stats: {usage: 6 * GIB, limit: 16 * GIB, stats: {inactive_file: 4 * GIB}}
+                    },
+                    {
+                        containerId : 'c-chroma',
+                        observedAtMs: OBSERVED_AT,
+                        cpu_stats   : {online_cpus: 2, system_cpu_usage: 1_000_000_000, cpu_usage: {total_usage: 10_000_000}},
+                        precpu_stats: {system_cpu_usage: 0, cpu_usage: {total_usage: 0}},
+                        memory_stats: {usage: 6 * GIB, limit: 16 * GIB, stats: {inactive_file: 4 * GIB}}
+                    }
+                ]
+            });
+
+            expect(decision.status).toBe('diagnosed');
+            expect(decision.actionClass).toBe(CONTAINER_HEALTH_ACTION_CLASSES.lowerCeiling);
+
+            const outcome = await controller.consume({decision});
+
+            expect(outcome.status).toBe('actuated');
+            expect(outcome.actuatorAction).toBe('lower-ceiling');
+            expect(outcome.actuatorOutcome).toMatchObject({
+                status      : 'actioned',
+                ceilingLower: {previousLimitBytes: 16 * GIB, memoryLimitBytes: 12 * GIB}
+            });
+            expect(runtimeCalls).toHaveLength(1);
+            expect(runtimeCalls[0]).toMatchObject({
+                serviceKey                 : 'chroma',
+                operation                  : 'update-memory-limit',
+                direction                  : 'lower',
+                memoryLimitBytes           : 12 * GIB,
+                observedPeakWorkingSetBytes: 2 * GIB
+            });
+            expect(runtimeReads.map(r => r.operation)).toEqual(['inspect', 'stats']);
+        });
+
+        test('controller carries isEffectStillAdmitted into lower-ceiling so active heavy maintenance declines safely', async () => {
+            const {controller, runtimeCalls} = createStack({
+                liveLimitBytes  : 16 * GIB,
+                controllerConfig: {isEffectStillAdmitted: () => false}
+            });
+
+            const decision = decisionWithActionClass(CONTAINER_HEALTH_ACTION_CLASSES.lowerCeiling, {
+                serviceKey   : 'chroma',
+                recoveryClass: 'config-drift'
+            });
+
+            const outcome = await controller.consume({decision});
+
+            expect(outcome.actuatorOutcome).toMatchObject({
+                status    : 'declined',
+                reasonCode: 'effect-no-longer-admitted'
+            });
             expect(runtimeCalls).toEqual([]);
         });
     });

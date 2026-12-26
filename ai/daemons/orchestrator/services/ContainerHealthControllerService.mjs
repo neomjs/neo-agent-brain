@@ -1,8 +1,9 @@
 import Base from 'neo.mjs/src/core/Base.mjs';
 
-import {appendHealEvent}                 from '../../../services/memory-core/helpers/healEventLedgerStore.mjs';
-import {createRecoveryDiagnosisEvent}    from '../../../services/memory-core/helpers/recoveryRunStateStore.mjs';
-import {CONTAINER_HEALTH_ACTION_CLASSES} from './ContainerHealthDiagnosisService.mjs';
+import {appendHealEvent}                                              from '../../../services/memory-core/helpers/healEventLedgerStore.mjs';
+import {findContainerMemoryCeilingKnob}                               from '../../../services/memory-core/helpers/recoveryKnobRegistry.mjs';
+import {createRecoveryDiagnosisEvent}                                 from '../../../services/memory-core/helpers/recoveryRunStateStore.mjs';
+import {CONTAINER_HEALTH_ACTION_CLASSES, CONTAINER_HEALTH_FACT_TYPES} from './ContainerHealthDiagnosisService.mjs';
 
 /**
  * @module ai/daemons/orchestrator/services/ContainerHealthControllerService
@@ -93,6 +94,10 @@ export const CONTAINER_HEALTH_ACTION_ROUTES = Object.freeze({
         actuatorAction: 'raise-ceiling',
         knob          : 'container-memory-ceiling',
         reasonCode    : 'container-health-raise-ceiling'
+    }),
+    [CONTAINER_HEALTH_ACTION_CLASSES.lowerCeiling]: Object.freeze({
+        actuatorAction: 'lower-ceiling',
+        reasonCode    : 'container-health-lower-ceiling'
     }),
     [CONTAINER_HEALTH_ACTION_CLASSES.pruneBuildCache]: Object.freeze({
         actuatorAction: 'prune-build-cache',
@@ -306,12 +311,22 @@ export class ContainerHealthControllerService extends Base {
               classificationReason                 = diagnosis.details?.classificationReason,
               reason                               = `container-health-controller:${classificationReason || route.reasonCode}`,
               needsLiveAdmission                   = classificationReason === 'ollama-residual-load-restart' ||
-                  route.actuatorAction === 'warm-provider',
+                  route.actuatorAction === 'warm-provider' ||
+                  route.actuatorAction === 'lower-ceiling',
               needsResidualIdentity                = classificationReason === 'ollama-residual-load-restart',
               residualEvidence                     = needsResidualIdentity
                   ? diagnosis.evidenceFacts?.find(fact => fact?.type === 'ollama-residual-load')
                   : null,
-              expectedContainerId                   = residualEvidence?.details?.runtimeContainerId;
+              expectedContainerId                  = residualEvidence?.details?.runtimeContainerId,
+              isCeilingAction                      = route.actuatorAction === 'raise-ceiling' || route.actuatorAction === 'lower-ceiling',
+              resolvedKnob                         = isCeilingAction
+                  ? (findContainerMemoryCeilingKnob(serviceKey)?.knobName ?? route.knob ?? null)
+                  : (route.knob ?? null),
+              overprovisionedPeak                  = route.actuatorAction === 'lower-ceiling'
+                  ? diagnosis.evidenceFacts?.find(
+                      fact => fact?.type === CONTAINER_HEALTH_FACT_TYPES.memoryOverprovisioned
+                  )?.details?.observedPeakWorkingSetBytes
+                  : null;
 
         let outcome;
 
@@ -325,7 +340,8 @@ export class ContainerHealthControllerService extends Base {
                 targetIdentity: diagnosis.targetIdentity || decision.targetIdentity || null,
                 now,
                 reason,
-                ...(route.knob ? {knob: route.knob} : {}),
+                ...(resolvedKnob ? {knob: resolvedKnob} : {}),
+                ...(Number.isFinite(overprovisionedPeak) ? {observedPeakWorkingSetBytes: overprovisionedPeak} : {}),
                 // Carried INTO the actuator so it is revalidated after its own awaited preparation,
                 // immediately before the privileged effect. A check made out here is separated from
                 // the effect by `readHealAttempts`, which is I/O — and an authority check with an
@@ -497,6 +513,8 @@ export class ContainerHealthControllerService extends Base {
                     source        : 'container-health-controller',
                     targetIdentity: decision.diagnosis.targetIdentity || decision.targetIdentity || null,
                     evidenceFacts : decision.diagnosis.evidenceFacts || [],
+                    ...(outcome?.ceilingRaise ? {ceilingRaise: outcome.ceilingRaise} : {}),
+                    ...(outcome?.ceilingLower ? {ceilingLower: outcome.ceilingLower} : {}),
                     ...(outcome?.buildCachePrune ? {buildCachePrune: outcome.buildCachePrune} : {}),
                     ...(decision.diagnosis.details?.images ? {
                         images    : decision.diagnosis.details.images,

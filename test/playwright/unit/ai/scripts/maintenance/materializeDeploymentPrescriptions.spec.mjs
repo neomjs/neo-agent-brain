@@ -145,7 +145,11 @@ test.describe('registry-owned env merge', () => {
 
         const merged = mergePrescribedEnvironment(existing, `${ENV_KEY}=${PRESCRIBED}\n`);
 
-        expect(prescribedEnvironmentKeys()).toEqual(new Set([ENV_KEY]));
+        expect(prescribedEnvironmentKeys()).toEqual(new Set([
+            ENV_KEY,
+            'NEO_KB_SERVER_MEMORY_LIMIT',
+            'NEO_MC_SERVER_MEMORY_LIMIT'
+        ]));
         expect(merged).toBe(
             '# operator comment\r\n' +
             'TOKEN="s==x"\r\n' +
@@ -479,5 +483,110 @@ test.describe('operator append through exact delivery receipt', () => {
             .toBe(String(PRESCRIBED));
         expect(resolvedChromaMemory(empty.envPath), 'no ledger retains the production default')
             .toBe(baseline)
+    });
+
+    test('bidirectional raise → lower prescriptions converge cleanly on redeploy and refuse stale unsafe lowers (#2172)', async () => {
+        const MIB   = 1024 ** 2,
+              GIB   = 1024 ** 3,
+              paths = pathsFor('bidirectional');
+
+        // 1. Raise chroma 8 -> 12 GiB, then lower chroma 12 -> 8 GiB with working-set proof.
+        const raised = await appendDeploymentPrescription({
+            ledgerPath  : paths.ledgerPath,
+            prescription: semanticPrescription({
+                prescriptionId  : 'P:raise-1',
+                values          : {[LEAF]: 12 * GIB},
+                validatedAgainst: {
+                    context   : {'runtime.chroma.liveMemoryLimitBytes': 8 * GIB},
+                    observedAt: 1_000
+                }
+            }),
+            now: 1_000
+        });
+        expect(raised.appended).toBe(true);
+
+        const lowered = await appendDeploymentPrescription({
+            ledgerPath  : paths.ledgerPath,
+            prescription: semanticPrescription({
+                prescriptionId          : 'P:lower-2',
+                supersedesPrescriptionId: 'P:raise-1',
+                values                  : {[LEAF]: 8 * GIB},
+                validatedAgainst        : {
+                    context: {
+                        'runtime.chroma.liveMemoryLimitBytes'       : 12 * GIB,
+                        'runtime.chroma.observedPeakWorkingSetBytes': 2 * GIB,
+                        'runtime.chroma.scalingDirection'           : 'lower'
+                    },
+                    observedAt: 2_000
+                }
+            }),
+            now: 2_000
+        });
+        expect(lowered.appended).toBe(true);
+
+        // 2. Also add a Node transient service lower prescription (kb-server 2 GiB -> 1536 MiB).
+        const kbLowered = await appendDeploymentPrescription({
+            ledgerPath  : paths.ledgerPath,
+            prescription: {
+                prescriptionId          : 'P:kb-lower-1',
+                supersedesPrescriptionId: null,
+                knob                    : 'kb-server-memory-ceiling',
+                targetIdentity          : {kind: 'compose-service', id: 'kb-server'},
+                values                  : {'deploy.kbServer.memoryCeilingBytes': 1536 * MIB},
+                validatedAgainst        : {
+                    context: {
+                        'runtime.kb-server.liveMemoryLimitBytes'       : 2 * GIB,
+                        'runtime.kb-server.observedPeakWorkingSetBytes': 400 * MIB,
+                        'runtime.kb-server.declaredHeapCeilingMb'      : 768,
+                        'runtime.kb-server.scalingDirection'           : 'lower'
+                    },
+                    observedAt: 2_500
+                }
+            },
+            now: 2_500
+        });
+        expect(kbLowered.appended).toBe(true);
+
+        // 3. When live containers already converged to lowered ceilings, materialization admits idempotently!
+        const converged = await materializeDeploymentPrescriptions({
+            ...paths,
+            adoptExistingEnv: true,
+            resolveContext  : async record => record.targetIdentity.id === 'chroma'
+                ? {'runtime.chroma.liveMemoryLimitBytes': 8 * GIB}
+                : {'runtime.kb-server.liveMemoryLimitBytes': 1536 * MIB}
+        });
+
+        expect(converged.status).toBe('materialized');
+        expect(converged.activeCount).toBe(2);
+        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(
+            `NEO_CHROMA_MEMORY_LIMIT=${8 * GIB}\n` +
+            `NEO_KB_SERVER_MEMORY_LIMIT=${1536 * MIB}\n`
+        );
+
+        // 4. If a pending lower prescription has since become unsafe (live working set spiked to 6 GiB -> 9 GiB floor > 8 GiB),
+        // resolveDeploymentRuntimeContext tightens peak to 6 GiB and materialization REFUSES before writing!
+        const unsafePaths = pathsFor('bidirectional-unsafe');
+        await fs.copy(paths.ledgerPath, unsafePaths.ledgerPath);
+
+        await expect(materializeDeploymentPrescriptions({
+            ...unsafePaths,
+            adoptExistingEnv: true,
+            resolveContext  : record => resolveDeploymentRuntimeContext(record, {
+                composeProject: 'plane-a',
+                execFileImpl  : async (_cmd, args) => {
+                    if (args[0] === 'ps') return {stdout: `${record.targetIdentity.id}-cid\n`};
+                    if (args[0] === 'inspect' && args[3] === '{{.HostConfig.Memory}}') {
+                        return {stdout: `${record.targetIdentity.id === 'chroma' ? 12 * GIB : 2 * GIB}\n`};
+                    }
+                    if (args[0] === 'stats') {
+                        return {stdout: record.targetIdentity.id === 'chroma' ? '6GiB / 12GiB\n' : '300MiB / 2GiB\n'};
+                    }
+                    if (args[0] === 'inspect' && args[3] === '{{json .Config.Cmd}}') {
+                        return {stdout: '["sh","-c","node --max-old-space-size=768 \\"$SERVER_ENTRYPOINT\\""]\n'};
+                    }
+                    throw new Error(`Unexpected docker args: ${args.join(' ')}`);
+                }
+            })
+        })).rejects.toThrow('current runtime revalidation');
     })
 });

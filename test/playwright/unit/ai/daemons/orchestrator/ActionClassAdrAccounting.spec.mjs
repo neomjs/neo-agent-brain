@@ -35,6 +35,12 @@ const
      * claiming an accounting the ADR does not give.
      */
     ACTION_CLASS_ACCOUNTING = Object.freeze({
+        'lower-ceiling': {
+            disposition: 'admitted',
+            anchor     : 'lower-ceiling',
+            note       : 'Admitted for compose services declaring a container-memory ceiling knob in ' +
+                         'RECOVERY_KNOBS under the working-set-safe bidirectional envelope (§2.4 matrix, §2.8, AC-12).'
+        },
         'prune-build-cache': {
             disposition: 'admitted',
             anchor     : 'prune-build-cache',
@@ -43,8 +49,8 @@ const
         'raise-ceiling': {
             disposition: 'admitted',
             anchor     : 'raise-ceiling',
-            note       : 'Admitted for store-classed compose services only (§2.4 matrix + AC-12). ' +
-                         'Executor shipped in #16637.'
+            note       : 'Admitted for compose services declaring a container-memory ceiling knob in ' +
+                         'RECOVERY_KNOBS (§2.4 matrix + §2.8 + AC-12).'
         },
         'record': {
             disposition: 'terminal',
