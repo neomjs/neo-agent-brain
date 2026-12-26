@@ -2,7 +2,6 @@ import fs                                        from 'node:fs';
 import path                                      from 'node:path';
 import {expect, test}                            from '@playwright/test';
 import {readApproverFacts, resolveApproverMerge} from '../../../../../../../ai/services/github-workflow/shared/approverMerge.mjs';
-import {readMergeHoldComments}                   from '../../../../../../../ai/services/github-workflow/shared/mergeHoldTokens.mjs';
 
 /**
  * @summary The approver's verdict (`approverMerge`): every rule passes once and refuses once, by its own reason.
@@ -13,16 +12,15 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
     /** A pull request that an approver may merge: approved on its head at 10:00 by a seat of another family, one plain file. */
     const verdict = async ({
         repo = 'neomjs/neo', files = ['src/a.mjs'], changedFiles, onHead = [{login: 'reviewer', family: 'gpt', submittedAt: at('10:00')}],
-        approvals = [{oid: HEAD}], comments = [], truncated = false, reviewsRead = {available: true, hasPreviousPage: false}, ready = true, rest, node = {}, base = 'dev', checks = [{name: 'unit', state: 'success'}], readSnapshot
+        approvals = [{oid: HEAD}], comments = [], reviews = [], truncated = '', known = true, ready = true, rest, node = {}, base = 'dev', checks = [{name: 'unit', state: 'success'}], readSnapshot
     } = {}) => {
         const rows = files.map(file => typeof file === 'string' ? {filename: file, status: 'modified'} : file), paths = [],
-            talk = comments && {pageInfo: {hasPreviousPage: truncated}, nodes: comments.map(comment => comment && {author: comment[0] && {login: comment[0]}, body: comment[1], createdAt: at('10:30')})},
+            talk = (name, rows) => rows && {pageInfo: {hasPreviousPage: truncated === name}, nodes: rows.map(row => row && {author: row[0] && {login: row[0]}, bodyHTML: row[1]})},
             snapshot = {
-                number       : 7, baseRefName: base, baseRefOid: OLD, headRefOid: HEAD, approvals: {...reviewsRead, nodes: approvals}, checks: {nodes: checks},
-                holdComments : readMergeHoldComments(talk),
+                number       : 7, baseRefName: base, baseRefOid: OLD, headRefOid: HEAD, approvals: {available: known, nodes: approvals}, checks: {nodes: checks},
                 approverFacts: readApproverFacts({
-                    author: {login: 'author'}, body: 'Resolves #1', changedFiles: changedFiles ?? files.length, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []},
-                    comments: talk, reviews: {nodes: []}, ...node
+                    author: {login: 'author'}, bodyHTML: '<p>Resolves #1</p>', changedFiles: changedFiles ?? files.length, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []},
+                    comments: talk('comments', comments), reviews: talk('reviews', reviews), ...node
                 })
             };
         let again = 0;
@@ -70,18 +68,21 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
             expect(allowed).toBe(false);
             expect(reasons).toEqual([{code: 'STOP', message: `${login} holds it with [MERGE_HOLD] in a comment. Its writer or the operator takes it out there.`}])
         }
-        const written = await verdict({node: {body: 'Resolves #1\n\n[MERGE_HOLD] not before the release'}});
+        const written = await verdict({node: {bodyHTML: '<p>Resolves #1</p>\n<p>[MERGE_HOLD] not before the release</p>'}});
         expect(written.reasons[0].message).toContain('author holds it with [MERGE_HOLD] in the description');
         // Approved, but please wait: one text says both, so no moment lies between them.
-        const review = await verdict({node: {reviews: {nodes: [{author: {login: 'reviewer'}, state: 'APPROVED', body: 'Good.\n\n[MERGE_HOLD] until the film is out'}]}}});
+        const review = await verdict({reviews: [['reviewer', '<p>Good.<br>\n[MERGE_HOLD] until the film is out</p>']]});
         expect(review.reasons[0].message).toContain('reviewer holds it with [MERGE_HOLD] in a review');
         expect((await verdict({comments: [['peer', 'Nothing speaks for a [MERGE_HOLD] here']]})).allowed).toBe(true);
         // An account that is gone can't lift its stop any more. The stop doesn't go with it.
         const orphan = await verdict({comments: [[null, '[MERGE_HOLD] wait']]});
         expect(orphan.reasons).toEqual([{code: 'STOP', message: 'A deleted account holds it with [MERGE_HOLD] in a comment. Its writer or the operator takes it out there.'}]);
         expect((await verdict({comments: [[null, 'thank you']]})).allowed).toBe(true);
-        for (const unread of [{truncated: true}, {comments: null}, {comments: [null]}, {comments: [['peer']]}, {node: {reviews: {nodes: [{author: {login: 'peer'}}]}}}, {node: {reviews: undefined}},
-            {reviewsRead: {available: false}}, {reviewsRead: {available: true, hasPreviousPage: true}}]) {
+        // An answer that quotes it is none of its own. The description answers nobody.
+        expect((await verdict({comments: [['peer', '<blockquote>\n<p>[MERGE_HOLD] one question left</p>\n</blockquote>\n<p>Answered.</p>']]})).allowed).toBe(true);
+        expect(codes(await verdict({node: {bodyHTML: '<blockquote>\n<p><strong>Merge Hold (film pin):</strong> Do <strong>not</strong> merge this yet.</p>\n</blockquote>'}}))).toEqual(['STOP']);
+        for (const unread of [{truncated: 'comments'}, {truncated: 'reviews'}, {comments: null}, {comments: [null]}, {comments: [['peer']]}, {reviews: null}, {reviews: [['peer']]}, {known: false},
+            {node: {comments: {nodes: []}}}, {node: {comments: {pageInfo: {hasPreviousPage: false}}}}, {node: {bodyHTML: undefined}}]) {
             expect(codes(await verdict(unread)), JSON.stringify(unread)).toEqual(['TALK_INCOMPLETE'])
         }
     });
@@ -128,7 +129,7 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
     });
 
     test('the files belong to the commit and the target that were read, or nothing is allowed', async () => {
-        const moved = [{baseRefOid: 'c'.repeat(40)}, {headRefOid: 'c'.repeat(40)}, {holdComments: {available: true, truncated: false, nodes: [{login: 'peer', token: 'merge_hold'}]}}];
+        const moved = [{baseRefOid: 'c'.repeat(40)}, {headRefOid: 'c'.repeat(40)}, {approverFacts: {stops: [{login: 'peer', place: 'a comment', token: 'merge_hold'}]}}];
 
         for (const change of moved) {
             expect(codes(await verdict({readSnapshot: snapshot => ({...snapshot, ...change})})), JSON.stringify(change)).toEqual(['CHANGED_DURING_READ'])

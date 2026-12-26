@@ -391,6 +391,7 @@ export const GET_MERGE_READINESS = buildPullRequestQuery('GetMergeReadiness', ''
   mergeStateStatus
   reviewDecision
   body
+  bodyHTML
   authorAssociation
   changedFiles
   baseRepository {
@@ -414,7 +415,7 @@ export const GET_MERGE_READINESS = buildPullRequestQuery('GetMergeReadiness', ''
   ${buildBoundedLastConnection('reviews', `
     state
     submittedAt
-    body
+    bodyHTML
     ${AUTHOR_USER_SELECTION}
     commit {
       oid
@@ -426,6 +427,7 @@ export const GET_MERGE_READINESS = buildPullRequestQuery('GetMergeReadiness', ''
     authorAssociation
     ${AUTHOR_USER_SELECTION}
     body
+    bodyHTML
   `)}
   commits(last: 1) {
     nodes {

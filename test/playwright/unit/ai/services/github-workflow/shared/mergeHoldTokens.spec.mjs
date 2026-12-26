@@ -1,5 +1,6 @@
-import {test, expect}                                            from '@playwright/test';
-import {mergeHoldToken, readMergeHoldComments, resolveMergeHold} from '../../../../../../../ai/services/github-workflow/shared/mergeHoldTokens.mjs';
+import fs                                               from 'node:fs';
+import {test, expect}                                    from '@playwright/test';
+import {findMergeHold, mergeHoldToken, resolveMergeHold} from '../../../../../../../ai/services/github-workflow/shared/mergeHoldTokens.mjs';
 
 /**
  * Pure arms for the reviewer-hold reader.
@@ -23,16 +24,6 @@ test.describe('mergeHoldTokens', () => {
             // The whole point: otherwise any drive-by comment blocks any PR. An earlier cut
             // returned `true` here, reading "no review yet" as "nothing has cleared it".
             expect(resolveMergeHold({comments: [hold('drive-by', T1)], reviews: []}).held).toBe(false);
-        });
-
-        test('a hold whose account is gone is still read, and gives no standing here', () => {
-            const {nodes} = readMergeHoldComments({nodes: [
-                {author: null, createdAt: T1, databaseId: 5, body: '[MERGE_HOLD] wait'},
-                {author: null, createdAt: T1, databaseId: 6, body: 'thank you'}
-            ]});
-
-            expect(nodes).toEqual([{login: null, createdAt: T1, commentId: 5, token: 'merge_hold'}]);
-            expect(resolveMergeHold({comments: nodes, reviews: [rev('peer-a', T0)]}).held).toBe(false);
         });
 
         test('a commenter who reviewed but never APPROVED is not a holder', () => {
@@ -160,5 +151,27 @@ test.describe('mergeHoldTokens', () => {
             // Non-vacuity for the block rule: it must not reduce to "only the first line can hold".
             expect(mergeHoldToken('Some context first.\n\n[MERGE_HOLD] and here is the reason')).toBe('merge_hold');
         });
+    });
+
+    // Each text beside the HTML that GitHub's own renderer gave for it (`gh api markdown -f mode=gfm`), the form `bodyHTML` has.
+    test.describe('the wider reading, for a step that merges without another look', () => {
+        const shown = JSON.parse(fs.readFileSync(new URL('./mergeHoldShown.json', import.meta.url), 'utf8')),
+              each  = (kind, expected, options) => shown[kind].forEach(([text, html]) => expect(findMergeHold(html, options), text).toBe(expected));
+
+        test('reads a hold in every form that seats have written, and in every form that GitHub shows on a line of its own', () => {
+            each('hold', 'merge_hold');
+            each('reviewHold', 're_review_hold');
+            // The narrow reading misses the four that were really written and meant.
+            shown.hold.slice(2, 6).forEach(([text]) => expect(mergeHoldToken(text), text).toBe(null))
+        });
+
+        test('a mention, an example, a table, struck out or hidden text and a quote in an answer hold nothing', () => {
+            each('nothing', null);
+            each('quoted', null);
+            expect(findMergeHold('')).toBe(null);
+            expect(findMergeHold(undefined)).toBe(null)
+        });
+
+        test('a quoted hold counts in a description, which answers nobody', () => each('quoted', 'merge_hold', {quotes: true}));
     });
 });

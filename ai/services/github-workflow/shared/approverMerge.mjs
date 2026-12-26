@@ -8,7 +8,7 @@
  */
 
 import {isDeepStrictEqual} from 'node:util';
-import {mergeHoldToken}    from './mergeHoldTokens.mjs';
+import {findMergeHold}     from './mergeHoldTokens.mjs';
 
 /**
  * Paths that change how the team works or who may merge. They wait for the operator, whoever approved them. The last three
@@ -37,25 +37,26 @@ const shorten = names => `${names.slice(0, 3).join(', ')}${names.length > 3 ? ` 
 /**
  * @summary Keeps what the verdict needs of a pull request's GraphQL node and no text of it, so that two reads compare equal.
  * @param {Object} pullRequest The node of `GET_MERGE_READINESS`.
- * @returns {{defaultBranch: String|null, changedFiles: Number|null, forcePushedAt: String|null|undefined, stops: Object[], talkRead: Boolean,
+ * @returns {{defaultBranch: String|null, changedFiles: Number|null, forcePushedAt: String|null|undefined, stops: Object[], talkComplete: Boolean,
  *     withoutChecks: Boolean}}
  *     `forcePushedAt` is `null` when the branch was never rewritten and `undefined` when that was not read. `stops` are those
- *     in the pull request's own text and in its reviews, `{login, place, token}`. `talkRead` says that every comment and
- *     review came with its text.
+ *     in the description, in comments and in reviews, `{login, place, token}`, `login` is `null` for a deleted account.
+ *     `talkComplete` says that the description and every comment and review were read as GitHub shows them.
  */
 export function readApproverFacts(pullRequest) {
-    const commit      = pullRequest.commits?.nodes?.[0]?.commit,
-          forcePushes = pullRequest.timelineItems?.nodes;
+    const {comments, reviews} = pullRequest,
+          commit              = pullRequest.commits?.nodes?.[0]?.commit,
+          forcePushes         = pullRequest.timelineItems?.nodes,
+          texts               = [[pullRequest, 'the description'], ...(comments?.nodes ?? []).map(node => [node, 'a comment']), ...(reviews?.nodes ?? []).map(node => [node, 'a review'])];
 
     return {
         defaultBranch: pullRequest.baseRepository?.defaultBranchRef?.name ?? null,
         changedFiles : pullRequest.changedFiles ?? null,
         forcePushedAt: Array.isArray(forcePushes) ? forcePushes.at(-1)?.createdAt ?? null : undefined,
-        stops        : [
-            {...pullRequest, place: 'the description'},
-            ...(pullRequest.reviews?.nodes ?? []).map(review => ({...review, place: 'a review'}))
-        ].map(({author, body, place}) => ({login: author?.login ?? null, place, token: mergeHoldToken(body ?? '')})).filter(({token}) => token),
-        talkRead     : [pullRequest.comments, pullRequest.reviews].every(connection => connection?.nodes?.every(node => typeof node?.body === 'string')),
+        stops        : texts
+            .map(([node, place], index) => ({login: node?.author?.login ?? null, place, token: findMergeHold(node?.bodyHTML, {quotes: !index})}))
+            .filter(({token}) => token),
+        talkComplete : [comments, reviews].every(talk => talk?.pageInfo?.hasPreviousPage === false && talk.nodes) && texts.every(([node]) => typeof node?.bodyHTML === 'string'),
         withoutChecks: Boolean(commit?.oid) && commit.oid === pullRequest.headRefOid && commit.statusCheckRollup === null && commit.checkSuites?.totalCount === 0
     }
 }
@@ -116,7 +117,7 @@ function findApproval({approverFacts: {forcePushedAt}, approvals, headRefOid: he
 }
 
 /**
- * @summary Every stop that stands, in the description, in a comment or in a review.
+ * @summary Every stop that stands, in the description, in a comment or in the text of a review. A remark on a line of code is not read.
  *
  * It needs no standing of its writer: who writes one, the author included, wants somebody to look first. And no review lifts
  * it. An approval merges at once here, so "stop, then approve" would merge what its own reviewer wanted to hold. A stop ends
@@ -125,11 +126,10 @@ function findApproval({approverFacts: {forcePushedAt}, approvals, headRefOid: he
  * @param {Object} snapshot The normalized readiness snapshot.
  * @returns {Object[]} Reasons.
  */
-function findStops({approvals, approverFacts, holdComments: {truncated, nodes}}) {
-    const reasons = [...approverFacts.stops, ...nodes.map(({login, token}) => ({login, place: 'a comment', token}))]
-        .map(({login, place, token}) => ({code: 'STOP', message: `${login ?? 'A deleted account'} holds it with [${token.toUpperCase()}] in ${place}. Its writer or the operator takes it out there.`}));
+function findStops({approvals, approverFacts: {stops, talkComplete}}) {
+    const reasons = stops.map(({login, place, token}) => ({code: 'STOP', message: `${login ?? 'A deleted account'} holds it with [${token.toUpperCase()}] in ${place}. Its writer or the operator takes it out there.`}));
 
-    if (!approverFacts.talkRead || truncated || !approvals.available || approvals.hasPreviousPage) {
+    if (!talkComplete || !approvals.available) {
         reasons.push({code: 'TALK_INCOMPLETE', message: 'Not every comment and review was read, so a stop may be missing.'})
     }
 
