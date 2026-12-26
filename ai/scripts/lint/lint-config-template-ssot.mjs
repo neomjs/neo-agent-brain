@@ -181,9 +181,7 @@ export const AI_CONFIG_MODULE_SCOPE_BASELINE = Object.freeze([
  * @param {String} file Path to normalize.
  * @returns {String}
  */
-function normalizeFile(file) {
-    return file.split(path.sep).join('/');
-}
+const normalizeFile = file => file.split(path.sep).join('/');
 
 /**
  * @summary Recursively collects files matching `predicate` under a directory, skipping `node_modules`.
@@ -200,8 +198,7 @@ function walkFiles(dir, predicate) {
         const full = path.join(dir, entry.name);
 
         if (entry.isDirectory()) {
-            if (entry.name === 'node_modules') continue;
-            out.push(...walkFiles(full, predicate));
+            if (entry.name !== 'node_modules') out.push(...walkFiles(full, predicate));
         } else if (predicate(entry)) {
             out.push(full);
         }
@@ -215,30 +212,27 @@ function walkFiles(dir, predicate) {
  * @param {String} dir Absolute directory to walk.
  * @returns {String[]} Absolute file paths, sorted.
  */
-function walkConfigTemplates(dir) {
-    return walkFiles(dir, entry => entry.name === CONFIG_TEMPLATE_BASENAME || entry.name === CONFIG_BASE_BASENAME);
-}
+const walkConfigTemplates = dir => walkFiles(dir, e => e.name === CONFIG_TEMPLATE_BASENAME || e.name === CONFIG_BASE_BASENAME);
 
 /**
  * @summary Recursively collects `.mjs` files under a directory.
  * @param {String} dir Absolute directory to walk.
  * @returns {String[]} Absolute file paths, sorted.
  */
-function walkMjsFiles(dir) {
-    return walkFiles(dir, entry => entry.name.endsWith('.mjs'));
-}
+const walkMjsFiles = dir => walkFiles(dir, e => e.name.endsWith('.mjs'));
 
 /**
  * @summary Collects implementation files across the legacy `ai/` tree and canonical `src/`.
  * @param {String} rootDir Repository root.
- * @param {Function} walker Directory walker.
+ * @param {Function} [walker=walkMjsFiles] Directory walker.
  * @returns {String[]}
  */
-function walkImplementationRoots(rootDir, walker = walkMjsFiles) {
-    return IMPLEMENTATION_SCAN_ROOT_RELS
-        .flatMap(root => walker(path.join(rootDir, root)))
-        .sort()
-}
+const walkImplementationRoots = (rootDir, walker = walkMjsFiles) =>
+    IMPLEMENTATION_SCAN_ROOT_RELS.flatMap(root => walker(path.join(rootDir, root))).sort();
+
+const EXCLUDED_IMPLEMENTATION_BASENAMES = new Set([
+    CONFIG_TEMPLATE_BASENAME, CONFIG_BASE_BASENAME, CONFIG_OVERLAY_BASENAME
+]);
 
 /**
  * @summary Filters files to the Brain implementation scope for AiConfig SSOT implementation linting.
@@ -246,15 +240,12 @@ function walkImplementationRoots(rootDir, walker = walkMjsFiles) {
  * @returns {Boolean}
  */
 function shouldScanAiConfigImplementation(file) {
-    const normalized = normalizeFile(file),
-          basename   = path.basename(normalized);
+    const normalized = normalizeFile(file);
 
     return IMPLEMENTATION_SCAN_ROOT_RELS.some(root => normalized.startsWith(`${root}/`)) &&
         normalized.endsWith('.mjs') &&
         normalized !== SELF_REL_FILE &&
-        basename !== CONFIG_TEMPLATE_BASENAME &&
-        basename !== CONFIG_BASE_BASENAME &&
-        basename !== CONFIG_OVERLAY_BASENAME;
+        !EXCLUDED_IMPLEMENTATION_BASENAMES.has(path.basename(normalized));
 }
 
 /**
@@ -330,6 +321,9 @@ export function detectInlineEnvLeaves(source) {
     return violations;
 }
 
+const isCommentLine = trimmed => /^(?:\/\/|\/\*|\*)/.test(trimmed);
+const parenDelta    = text => text.split('(').length - text.split(')').length;
+
 /**
  * @summary Detects mechanical AiConfig SSOT implementation violations around `AiConfig`.
  *
@@ -342,19 +336,16 @@ export function detectInlineEnvLeaves(source) {
  * @returns {Array<{line: Number, kind: String, text: String}>}
  */
 export function detectAiConfigImplementationViolations(source) {
-    const violations = [],
-          lines      = source.split('\n');
+    const violations = [];
 
-    lines.forEach((text, index) => {
+    source.split('\n').forEach((text, index) => {
         const trimmed = text.trim();
 
-        if (!trimmed) return;
-        if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*') || trimmed.startsWith('*/')) return;
-        if (!/\bAiConfig(?:\?\.|\.)/.test(trimmed)) return;
+        if (!trimmed || isCommentLine(trimmed) || !/\bAiConfig(?:\?\.|\.)/.test(trimmed)) return;
 
         for (const rule of AI_CONFIG_IMPLEMENTATION_RULES) {
             if (rule.pattern.test(trimmed)) {
-                violations.push({line: index + 1, kind: rule.kind, rule: rule.id, text: trimmed})
+                violations.push({line: index + 1, kind: rule.kind, rule: rule.id, text: trimmed});
             }
         }
     });
@@ -383,54 +374,39 @@ export function collectConfigPathKindsFromSource(source) {
     for (const text of source.split('\n')) {
         const code    = stripStringsAndLineComment(text),
               trimmed = code.trim(),
-              indent  = (code.match(/^\s*/) || [''])[0].length;
+              indent  = code.length - code.trimStart().length;
 
         if (!insideData) {
             if (/^\s*data\s*:\s*\{/.test(code)) {
-                insideData = true;
-                dataIndent = indent;
+                insideData   = true;
+                dataIndent   = indent;
                 stack.length = 0;
             }
             continue;
         }
 
         if (leafCallDepth > 0) {
-            leafCallDepth += countChar(code, '(') - countChar(code, ')');
-            if (leafCallDepth <= 0) {
-                leafCallDepth = 0;
-            }
+            leafCallDepth = Math.max(0, leafCallDepth + parenDelta(code));
             continue;
         }
 
         if (trimmed.startsWith('}') && indent <= dataIndent) {
-            insideData = false;
+            insideData   = false;
             stack.length = 0;
             continue;
         }
 
-        while (stack.length > 0 && stack[stack.length - 1].indent >= indent) {
-            stack.pop();
-        }
+        while (stack.length > 0 && stack.at(-1).indent >= indent) stack.pop();
 
         const match = code.match(/^(\s*)([A-Za-z_$][\w$]*)\s*:\s*(leaf\s*\(|\{)/);
         if (!match) continue;
 
-        const prop = match[2],
-              rhs  = match[3],
-              key  = [...stack.map(entry => entry.prop), prop].join('.');
+        const [, , prop, rhs] = match,
+              key             = [...stack.map(entry => entry.prop), prop].join('.');
 
         if (rhs.startsWith('leaf')) {
-            if (/:\s*leaf\s*\(\s*\{/.test(code)) {
-                liveProxyPaths.add(key);
-            } else {
-                primitiveLeafPaths.add(key);
-            }
-
-            leafCallDepth = countChar(code.slice(code.indexOf('leaf')), '(') -
-                countChar(code.slice(code.indexOf('leaf')), ')');
-            if (leafCallDepth < 0) {
-                leafCallDepth = 0;
-            }
+            (/:\s*leaf\s*\(\s*\{/.test(code) ? liveProxyPaths : primitiveLeafPaths).add(key);
+            leafCallDepth = Math.max(0, parenDelta(code.slice(code.indexOf('leaf'))));
         } else {
             liveProxyPaths.add(key);
             stack.push({indent, prop});
@@ -479,6 +455,77 @@ async function withTier1ConfigForLint(rootDir, callback) {
 }
 
 /**
+ * @summary Walks a static `config.data` descriptor tree, dispatching leaf descriptors and namespaces.
+ * @param {Object} data Static `config.data` descriptor tree.
+ * @param {Object} handlers
+ * @param {Function} handlers.isLeaf Predicate identifying a leaf descriptor object.
+ * @param {Function} handlers.onLeaf Invoked with `(dotPath, descriptor)` for each leaf.
+ * @param {Function} [handlers.onNamespace] Invoked with `(dotPath, node)` for each non-leaf namespace.
+ * @param {String[]} [parts] Accumulated path segments.
+ * @returns {void}
+ */
+function walkConfigDataTree(data, {isLeaf, onLeaf, onNamespace}, parts = []) {
+    for (const [prop, value] of Object.entries(data || {})) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+
+        const nextParts = [...parts, prop],
+              key       = nextParts.join('.');
+
+        if (isLeaf(value)) {
+            onLeaf(key, value);
+        } else {
+            onNamespace?.(key, value);
+            walkConfigDataTree(value, {isLeaf, onLeaf, onNamespace}, nextParts);
+        }
+    }
+}
+
+/**
+ * @summary Returns existing files belonging to one template surface, template first so template classifications win over sibling `configBase.mjs`.
+ * @param {String} templatePath Absolute path to a `config.template.mjs` or `configBase.mjs`.
+ * @returns {String[]}
+ */
+function templateFamilyFiles(templatePath) {
+    const basePath = path.join(path.dirname(templatePath), CONFIG_BASE_BASENAME),
+          files    = path.basename(templatePath) !== CONFIG_BASE_BASENAME && fs.existsSync(basePath)
+              ? [templatePath, basePath]
+              : [templatePath];
+
+    return files.filter(file => fs.existsSync(file));
+}
+
+/**
+ * @summary Merges `source` path kinds into `target`, preserving earlier classifications.
+ * @param {{primitiveLeafPaths: Set<String>, liveProxyPaths: Set<String>}} target Destination kinds.
+ * @param {{primitiveLeafPaths: Set<String>, liveProxyPaths: Set<String>}} source Additional kinds.
+ * @returns {{primitiveLeafPaths: Set<String>, liveProxyPaths: Set<String>}}
+ */
+function mergeKindsInto(target, source) {
+    const classified = p => target.primitiveLeafPaths.has(p) || target.liveProxyPaths.has(p);
+
+    source.primitiveLeafPaths.forEach(p => {classified(p) || target.primitiveLeafPaths.add(p)});
+    source.liveProxyPaths.forEach(p => {classified(p) || target.liveProxyPaths.add(p)});
+    return target;
+}
+
+const flattenKindPaths = kinds => [...new Set([...kinds.primitiveLeafPaths, ...kinds.liveProxyPaths])].sort();
+
+/**
+ * @summary Collects the union of resolved path kinds across a template and its sibling `configBase.mjs`.
+ * @param {String} templatePath Absolute template path.
+ * @returns {Promise<{primitiveLeafPaths: Set<String>, liveProxyPaths: Set<String>}>}
+ */
+async function collectTemplateFamilyKinds(templatePath) {
+    const kinds = {primitiveLeafPaths: new Set(), liveProxyPaths: new Set()};
+
+    for (const file of templateFamilyFiles(templatePath)) {
+        mergeKindsInto(kinds, await collectConfigPathKindsFromTemplate(file));
+    }
+
+    return kinds;
+}
+
+/**
  * @summary Collects declared config paths from a config class's OWN static `config.data` tree —
  * the declaration-form-transparent collector.
  *
@@ -507,48 +554,34 @@ async function withTier1ConfigForLint(rootDir, callback) {
  * @returns {Promise<{primitiveLeafPaths: Set<String>, liveProxyPaths: Set<String>}>}
  */
 export async function collectConfigPathKindsFromTemplate(templatePath) {
-    const
-        neoRootDir         = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'),
-        primitiveLeafPaths = new Set(),
-          liveProxyPaths     = new Set(),
-          isDescriptor       = v => v && typeof v === 'object' && !Array.isArray(v) &&
-                              'default' in v && 'env' in v && 'type' in v;
+    const primitiveLeafPaths = new Set(),
+          liveProxyPaths     = new Set();
 
     // A template shell (createConfigProxy export, no own data) contributes nothing — its sibling
     // configBase carries the declarations, and the caller unions both.
     if (path.basename(templatePath) === CONFIG_TEMPLATE_BASENAME &&
         fs.existsSync(path.join(path.dirname(templatePath), CONFIG_BASE_BASENAME))
     ) {
-        return {primitiveLeafPaths, liveProxyPaths}
+        return {primitiveLeafPaths, liveProxyPaths};
     }
 
-    const
-        module_     = await withTier1ConfigForLint(neoRootDir, () =>
-            import(pathToFileURL(templatePath).href)),
-        ConfigClass = module_.default,
-        data        = ConfigClass?.config?.data;
+    const module_ = await withTier1ConfigForLint(ROOT_DIR, () => import(pathToFileURL(templatePath).href)),
+          data    = module_.default?.config?.data;
 
-    if (!data || typeof data !== 'object') {
-        return {primitiveLeafPaths, liveProxyPaths}
-    }
+    if (!data || typeof data !== 'object') return {primitiveLeafPaths, liveProxyPaths};
 
-    (function walk(node, parts) {
-        for (const [prop, value] of Object.entries(node)) {
-            const key = [...parts, prop].join('.');
+    walkConfigDataTree(data, {
+        isLeaf: v => 'default' in v && 'env' in v && 'type' in v,
+        onLeaf: (key, value) => {
+            // An instance, as an array, is the value itself: the config hands it out as it is
+            const isPlainObject = value.default != null && Object.getPrototypeOf(value.default) === Object.prototype;
 
-            if (isDescriptor(value)) {
-                // An instance, as an array, is the value itself: the config hands it out as it is
-                const isPlainObject = value.default != null && Object.getPrototypeOf(value.default) === Object.prototype;
+            (isPlainObject ? liveProxyPaths : primitiveLeafPaths).add(key);
+        },
+        onNamespace: key => liveProxyPaths.add(key)
+    });
 
-                (isPlainObject ? liveProxyPaths : primitiveLeafPaths).add(key)
-            } else if (value && typeof value === 'object' && !Array.isArray(value)) {
-                liveProxyPaths.add(key);
-                walk(value, [...parts, prop])
-            }
-        }
-    })(data, []);
-
-    return {primitiveLeafPaths, liveProxyPaths}
+    return {primitiveLeafPaths, liveProxyPaths};
 }
 
 /**
@@ -559,48 +592,7 @@ export async function collectConfigPathKindsFromTemplate(templatePath) {
  * @returns {Promise<String[]>} Sorted, de-duplicated declared paths.
  */
 export async function collectDeclaredConfigPathsFromTemplate(templatePath) {
-    const union    = new Set(),
-          basePath = path.join(path.dirname(templatePath), CONFIG_BASE_BASENAME);
-
-    for (const file of [basePath, templatePath]) {
-        if (!fs.existsSync(file)) continue;
-
-        const kinds = await collectConfigPathKindsFromTemplate(file);
-
-        kinds.primitiveLeafPaths.forEach(configPath => union.add(configPath));
-        kinds.liveProxyPaths.forEach(configPath => union.add(configPath))
-    }
-
-    return [...union].sort()
-}
-
-/**
- * @summary Collects env-bound defaults from one meta-leaf tree.
- * @param {Object} data Static `config.data` descriptor tree.
- * @param {String[]} [parts] Current config path.
- * @param {Object} [out] Env name to descriptor rows.
- * @returns {Object}
- */
-function collectConfigEnvDefaultsFromData(data, parts = [], out = {}) {
-    for (const [prop, value] of Object.entries(data || {})) {
-        const configPath = [...parts, prop];
-
-        if (value && typeof value === 'object' && !Array.isArray(value) &&
-            Object.hasOwn(value, 'default')
-        ) {
-            if (value.env) {
-                out[value.env] ||= [];
-                out[value.env].push({
-                    configPath: configPath.join('.'),
-                    default   : value.default
-                })
-            }
-        } else if (value && typeof value === 'object' && !Array.isArray(value)) {
-            collectConfigEnvDefaultsFromData(value, configPath, out)
-        }
-    }
-
-    return out
+    return flattenKindPaths(await collectTemplateFamilyKinds(templatePath));
 }
 
 /**
@@ -616,37 +608,23 @@ function collectConfigEnvDefaultsFromData(data, parts = [], out = {}) {
  */
 export async function buildConfigEnvDefaultsForTemplate({template, rootDir = ROOT_DIR}) {
     return withTier1ConfigForLint(rootDir, async () => {
-        const
-            rootBase    = path.join(rootDir, 'ai', CONFIG_BASE_BASENAME),
-            templateAbs = path.join(rootDir, template),
-            serverBase  = path.join(path.dirname(templateAbs), CONFIG_BASE_BASENAME),
-            files       = [...new Set([rootBase, serverBase])],
-            out         = {};
+        const rootBase   = path.join(rootDir, 'ai', CONFIG_BASE_BASENAME),
+              serverBase = path.join(path.dirname(path.join(rootDir, template)), CONFIG_BASE_BASENAME),
+              out        = {};
 
-        for (const file of files) {
+        for (const file of new Set([rootBase, serverBase])) {
             const ConfigClass = (await import(pathToFileURL(file).href)).default;
 
-            collectConfigEnvDefaultsFromData(ConfigClass?.config?.data, [], out)
+            walkConfigDataTree(ConfigClass?.config?.data, {
+                isLeaf: v => Object.hasOwn(v, 'default'),
+                onLeaf: (configPath, value) => {
+                    if (value.env) (out[value.env] ||= []).push({configPath, default: value.default});
+                }
+            });
         }
 
-        return out
-    })
-}
-
-/**
- * @summary Counts single-character occurrences in a string.
- * @param {String} text Source text.
- * @param {String} ch Character to count.
- * @returns {Number}
- */
-function countChar(text, ch) {
-    let count = 0;
-
-    for (const current of text) {
-        if (current === ch) count++;
-    }
-
-    return count;
+        return out;
+    });
 }
 
 /**
@@ -658,34 +636,33 @@ function countChar(text, ch) {
  * @returns {String|null} Absolute template path.
  */
 function resolveRepoAiSpecifierPath({rootDir, file, specifier}) {
-    const cleanSpecifier = specifier.replace(/[?#].*$/, '');
+    const clean = specifier.replace(/[?#].*$/, '');
     let   abs;
 
-    if (cleanSpecifier.startsWith('file:')) {
+    if (clean.startsWith('file:')) {
         try {
-            abs = fileURLToPath(cleanSpecifier);
+            abs = fileURLToPath(clean);
         } catch {
             return null;
         }
-    } else if (cleanSpecifier.startsWith('neo.mjs/')) {
-        abs = path.join(rootDir, cleanSpecifier.slice('neo.mjs/'.length));
-    } else if (cleanSpecifier.startsWith(`${SCAN_ROOT_REL}/`)) {
-        abs = path.join(rootDir, cleanSpecifier);
-    } else if (cleanSpecifier.startsWith('.')) {
-        abs = path.resolve(path.dirname(path.join(rootDir, file)), cleanSpecifier);
-    } else if (path.isAbsolute(cleanSpecifier)) {
-        abs = cleanSpecifier;
+    } else if (clean.startsWith('neo.mjs/')) {
+        abs = path.join(rootDir, clean.slice('neo.mjs/'.length));
+    } else if (clean.startsWith(`${SCAN_ROOT_REL}/`)) {
+        abs = path.join(rootDir, clean);
+    } else if (clean.startsWith('.')) {
+        abs = path.resolve(path.dirname(path.join(rootDir, file)), clean);
+    } else if (path.isAbsolute(clean)) {
+        abs = clean;
     } else {
         return null;
     }
 
     const relative = path.relative(rootDir, abs);
 
-    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
-    if (!(relative === `${SCAN_ROOT_REL}${path.sep}${CONFIG_OVERLAY_BASENAME}` ||
-        relative.startsWith(`${SCAN_ROOT_REL}${path.sep}`))) return null;
-
-    return abs;
+    return relative && !relative.startsWith('..') && !path.isAbsolute(relative) &&
+        relative.startsWith(`${SCAN_ROOT_REL}${path.sep}`)
+        ? abs
+        : null;
 }
 
 /**
@@ -697,13 +674,12 @@ function resolveRepoAiSpecifierPath({rootDir, file, specifier}) {
  * @returns {String|null} Absolute template path.
  */
 function resolveConfigTemplatePath({rootDir, file, specifier}) {
-    const abs = resolveRepoAiSpecifierPath({rootDir, file, specifier});
+    const abs      = resolveRepoAiSpecifierPath({rootDir, file, specifier}),
+          template = abs && path.basename(abs) === CONFIG_OVERLAY_BASENAME
+              ? path.join(path.dirname(abs), CONFIG_TEMPLATE_BASENAME)
+              : null;
 
-    if (!abs) return null;
-    if (path.basename(abs) !== CONFIG_OVERLAY_BASENAME) return null;
-
-    const template = path.join(path.dirname(abs), CONFIG_TEMPLATE_BASENAME);
-    return fs.existsSync(template) ? template : null;
+    return template && fs.existsSync(template) ? template : null;
 }
 
 /**
@@ -725,13 +701,51 @@ function resolveDirectConfigTemplatePath({rootDir, file, specifier}) {
  * @param {String} source Module source.
  * @returns {Object} Acorn Program node.
  */
-function parseModule(source) {
-    return parse(source, {
-        allowHashBang: true,
-        ecmaVersion  : 'latest',
-        locations    : true,
-        sourceType   : 'module'
-    });
+const parseModule = source => parse(source, {allowHashBang: true, ecmaVersion: 'latest', locations: true, sourceType: 'module'});
+
+const AST_META_KEYS            = new Set(['loc', 'start', 'end', 'type']);
+const SCOPE_NODE_TYPES         = new Set(['Program', 'BlockStatement', 'CatchClause', 'FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
+const VAR_SCOPE_TYPES          = new Set(['Program', 'FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
+const NON_EVALUATED_NODE_TYPES = new Set(['FunctionExpression', 'ArrowFunctionExpression', 'ClassExpression', 'FunctionDeclaration', 'ClassDeclaration']);
+const NON_COMPUTED_KEY_HOLDERS = new Set(['Property', 'PropertyDefinition', 'MethodDefinition']);
+
+/**
+ * @summary Collects direct child AST nodes of `node`, skipping metadata keys and optional filtered keys.
+ * @param {Object} node Acorn AST node.
+ * @param {Function} [skipKey] Optional `(key, node) => Boolean` predicate.
+ * @returns {Object[]}
+ */
+function astChildren(node, skipKey) {
+    const children = [];
+
+    for (const [key, value] of Object.entries(node)) {
+        if (AST_META_KEYS.has(key) || skipKey?.(key, node)) continue;
+
+        if (Array.isArray(value)) {
+            value.forEach(child => {if (child?.type) children.push(child)});
+        } else if (value?.type) {
+            children.push(value);
+        }
+    }
+
+    return children;
+}
+
+/**
+ * @summary Walks an AST depth-first; returning `true` short-circuits and `false` prunes the subtree.
+ * @param {Object} node Acorn AST node.
+ * @param {Function} visit Visitor receiving `node`.
+ * @param {Function} [skipKey] Optional `(key, node) => Boolean` predicate.
+ * @returns {Boolean}
+ */
+function walkAst(node, visit, skipKey) {
+    if (!node?.type) return false;
+
+    const verdict = visit(node);
+
+    if (verdict !== undefined) return verdict;
+
+    return astChildren(node, skipKey).some(child => walkAst(child, visit, skipKey));
 }
 
 /**
@@ -743,47 +757,30 @@ function parseModule(source) {
  * @returns {void}
  */
 function walkAstScoped(node, visitor, scopes = [], parent = null) {
-    if (!node || typeof node !== 'object' || typeof node.type !== 'string') return;
+    if (!node?.type) return;
 
-    const createsScope = node.type === 'Program' || node.type === 'BlockStatement' ||
-              node.type === 'CatchClause' || node.type === 'FunctionDeclaration' ||
-              node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression',
-          scope        = createsScope ? Object.assign(new Map(), {scopeType: node.type}) : null,
-          activeScopes = scope ? [...scopes, scope] : scopes;
+    const activeScopes = SCOPE_NODE_TYPES.has(node.type)
+        ? [...scopes, Object.assign(new Map(), {scopeType: node.type})]
+        : scopes;
 
     if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier') {
-        const targetScope = parent?.type === 'VariableDeclaration' && parent.kind === 'var'
-                  ? [...activeScopes].reverse().find(candidate => candidate.scopeType === 'Program' ||
-                      candidate.scopeType === 'FunctionDeclaration' ||
-                      candidate.scopeType === 'FunctionExpression' ||
-                      candidate.scopeType === 'ArrowFunctionExpression')
+        const target = parent?.type === 'VariableDeclaration' && parent.kind === 'var'
+                  ? [...activeScopes].reverse().find(c => VAR_SCOPE_TYPES.has(c.scopeType))
                   : activeScopes.at(-1),
-              declarations = targetScope.get(node.id.name) || [];
+              list   = target.get(node.id.name) || [];
 
-        if (node.init) declarations.push({init: node.init, start: node.start});
-        targetScope.set(node.id.name, declarations);
-    } else if (node.type === 'AssignmentExpression' && node.operator === '=' &&
-        node.left?.type === 'Identifier'
-    ) {
-        const scope = [...activeScopes].reverse().find(candidate => candidate.has(node.left.name)) ||
-                  activeScopes.at(-1),
-              declarations = scope.get(node.left.name) || [];
+        if (node.init) list.push({init: node.init, start: node.start});
+        target.set(node.id.name, list);
+    } else if (node.type === 'AssignmentExpression' && node.operator === '=' && node.left?.type === 'Identifier') {
+        const target = [...activeScopes].reverse().find(c => c.has(node.left.name)) || activeScopes.at(-1),
+              list   = target.get(node.left.name) || [];
 
-        declarations.push({init: node.right, start: node.start});
-        scope.set(node.left.name, declarations);
+        list.push({init: node.right, start: node.start});
+        target.set(node.left.name, list);
     }
 
     visitor(node, activeScopes);
-
-    for (const [key, value] of Object.entries(node)) {
-        if (key === 'loc' || key === 'start' || key === 'end' || key === 'type') continue;
-
-        if (Array.isArray(value)) {
-            value.forEach(child => walkAstScoped(child, visitor, activeScopes, node));
-        } else {
-            walkAstScoped(value, visitor, activeScopes, node);
-        }
-    }
+    astChildren(node).forEach(child => walkAstScoped(child, visitor, activeScopes, node));
 }
 
 /**
@@ -821,6 +818,53 @@ function readStaticString(node) {
     return null;
 }
 
+const getMemberProp = member => member.computed ? readStaticString(member.property) : member.property?.name;
+const createAstHit  = (node, lines, extra) => ({
+    line  : node.loc.start.line,
+    column: node.loc.start.column + 1,
+    start : node.start,
+    end   : node.end,
+    text  : lines[node.loc.start.line - 1].trim(),
+    ...extra
+});
+
+/**
+ * @summary Collects top-level `VariableDeclarator` nodes and locally exported identifier names from an ESM AST.
+ * @param {Object} ast Acorn Program node.
+ * @returns {{declarations: Object[], exportedNames: Set<String>}}
+ */
+function collectTopLevelDeclarations(ast) {
+    const declarations  = [],
+          exportedNames = new Set();
+
+    for (const statement of ast.body) {
+        const isExport    = statement.type === 'ExportNamedDeclaration',
+              declaration = statement.type === 'VariableDeclaration'
+                  ? statement
+                  : isExport && statement.declaration?.type === 'VariableDeclaration'
+                      ? statement.declaration
+                      : null;
+
+        if (declaration) {
+            declarations.push(...declaration.declarations);
+
+            if (isExport) {
+                declaration.declarations.forEach(item => {
+                    if (item.id?.type === 'Identifier') exportedNames.add(item.id.name);
+                });
+            }
+        }
+
+        if (isExport && !statement.source) {
+            statement.specifiers?.forEach(specifier => {
+                if (specifier.local?.name) exportedNames.add(specifier.local.name);
+            });
+        }
+    }
+
+    return {declarations, exportedNames};
+}
+
 /**
  * @summary Evaluates the bounded string-expression vocabulary used to construct dynamic import
  * specifiers in tests. Unknown runtime values fail closed to `null`; callers may still inspect
@@ -838,136 +882,96 @@ function evaluateStaticString(node, bindings, visitedBindings = new Set(), conte
 
     if (direct !== null) return direct;
 
+    const evalNode = expr => evaluateStaticString(expr, bindings, visitedBindings, context),
+          evalArgs = args => {
+              const values = args.map(evalNode);
+
+              return values.includes(null) ? null : values;
+          };
+
     if (node.type === 'Identifier' && bindings.has(node.name)) {
         if (visitedBindings.has(node.name)) return null;
 
-        const nextVisited = new Set(visitedBindings);
-        nextVisited.add(node.name);
-        return evaluateStaticString(bindings.get(node.name), bindings, nextVisited, context);
+        return evaluateStaticString(bindings.get(node.name), bindings, new Set([...visitedBindings, node.name]), context);
     }
 
     if (node.type === 'TemplateLiteral') {
-        let value = node.quasis[0]?.value?.cooked ?? '';
+        const parts = evalArgs(node.expressions);
 
-        for (let index = 0; index < node.expressions.length; index++) {
-            const expression = evaluateStaticString(node.expressions[index], bindings, visitedBindings, context);
-
-            if (expression === null) return null;
-            value += expression + (node.quasis[index + 1]?.value?.cooked ?? '');
-        }
-
-        return value;
+        return parts && node.quasis.reduce(
+            (acc, quasi, index) => acc + (quasi.value?.cooked ?? '') + (parts[index] ?? ''),
+            ''
+        );
     }
 
     if (node.type === 'BinaryExpression' && node.operator === '+') {
-        const left  = evaluateStaticString(node.left, bindings, visitedBindings, context),
-              right = evaluateStaticString(node.right, bindings, visitedBindings, context);
+        const parts = evalArgs([node.left, node.right]);
 
-        return left === null || right === null ? null : `${left}${right}`;
+        return parts && `${parts[0]}${parts[1]}`;
     }
 
     if (node.type === 'MemberExpression') {
-        const property = node.computed ? readStaticString(node.property) : node.property?.name;
+        const property = getMemberProp(node);
 
         if (node.object?.type === 'MetaProperty' && node.object.meta?.name === 'import' &&
             node.object.property?.name === 'meta'
         ) {
             const sourceFile = path.join(context.rootDir || ROOT_DIR, context.file || '');
 
-            if (property === 'dirname') return path.dirname(sourceFile);
-            if (property === 'filename') return sourceFile;
-            if (property === 'url') return pathToFileURL(sourceFile).href;
+            return property === 'dirname' ? path.dirname(sourceFile)
+                : property === 'filename' ? sourceFile
+                : property === 'url'      ? pathToFileURL(sourceFile).href
+                : null;
         }
 
-        if (property === 'href') return evaluateStaticString(node.object, bindings, visitedBindings, context);
+        if (property === 'href') return evalNode(node.object);
     }
 
     if (node.type === 'NewExpression' && node.callee?.name === 'URL') {
-        const relative = evaluateStaticString(node.arguments[0], bindings, visitedBindings, context),
-              base     = node.arguments.length > 1
-                  ? evaluateStaticString(node.arguments[1], bindings, visitedBindings, context)
-                  : null;
+        const values = evalArgs(node.arguments.slice(0, 2));
 
-        if (relative === null || node.arguments.length > 1 && base === null) return null;
+        if (!values?.length) return null;
 
         try {
-            return node.arguments.length > 1 ? new URL(relative, base).href : relative;
+            return values.length > 1 ? new URL(values[0], values[1]).href : values[0];
         } catch {
             return null;
         }
     }
 
     if (node.type === 'CallExpression') {
-        const property = node.callee?.type === 'MemberExpression'
-                  ? (node.callee.computed ? readStaticString(node.callee.property) : node.callee.property?.name)
-                  : null,
-              calleeName = node.callee?.type === 'Identifier' ? node.callee.name : null;
+        const property = node.callee?.type === 'MemberExpression' ? getMemberProp(node.callee) : null,
+              fnName   = property || (node.callee?.type === 'Identifier' ? node.callee.name : null);
+
+        if (property === 'cwd' && node.callee.object?.name === 'process') return context.rootDir || ROOT_DIR;
 
         if (property === 'join' && node.callee.object?.type === 'ArrayExpression') {
-            const separator = node.arguments.length === 0
-                      ? ','
-                      : evaluateStaticString(node.arguments[0], bindings, visitedBindings, context),
-                  values = node.callee.object.elements.map(element =>
-                      evaluateStaticString(element, bindings, visitedBindings, context)
-                  );
+            const separator = node.arguments.length === 0 ? ',' : evalNode(node.arguments[0]),
+                  values    = evalArgs(node.callee.object.elements);
 
-            return separator === null || values.includes(null) ? null : values.join(separator);
+            return separator === null || !values ? null : values.join(separator);
         }
 
         if (property === 'dirname' || property === 'join' || property === 'resolve') {
-            const values = node.arguments.map(argument =>
-                evaluateStaticString(argument, bindings, visitedBindings, context)
-            );
+            const values = evalArgs(node.arguments);
 
-            if (!values.includes(null)) return path[property](...values);
-
-            return null;
+            return values && path[property](...values);
         }
 
-        if (calleeName === 'pathToFileURL' || property === 'pathToFileURL') {
-            const value = evaluateStaticString(node.arguments[0], bindings, visitedBindings, context);
-
-            return value === null ? null : pathToFileURL(value).href;
-        }
-
-        if (calleeName === 'fileURLToPath' || property === 'fileURLToPath') {
-            const value = evaluateStaticString(node.arguments[0], bindings, visitedBindings, context);
+        if (fnName === 'pathToFileURL' || fnName === 'fileURLToPath') {
+            const value = evalNode(node.arguments[0]);
 
             if (value === null) return null;
 
             try {
-                return fileURLToPath(value);
+                return fnName === 'pathToFileURL' ? pathToFileURL(value).href : fileURLToPath(value);
             } catch {
                 return null;
             }
         }
-
-        if (property === 'cwd' && node.callee.object?.name === 'process') {
-            return context.rootDir || ROOT_DIR;
-        }
     }
 
     return null;
-}
-
-/**
- * @summary Collects a fully resolved candidate for one dynamic import.
- *
- * Partial literal contributors are intentionally not treated as checkout-relative paths. An
- * unknown prefix can be a disposable repository root; claiming its trailing `ai/config.mjs`
- * literal belongs to this checkout would create a false positive at the exact materialization
- * seam this rule must preserve.
- * @param {Object} node Dynamic-import source expression.
- * @param {Map<String,Object>} bindings Variable initializer map.
- * @param {{rootDir:String,file:String}} context Source-location context.
- * @returns {Array<{node: Object, specifier: String}>}
- */
-function collectDynamicImportCandidates(node, bindings, context) {
-    const evaluated = evaluateStaticString(node, bindings, new Set(), context);
-
-    if (evaluated !== null) return [{node, specifier: evaluated}];
-
-    return [];
 }
 
 /**
@@ -998,18 +1002,13 @@ export function detectTestConfigOverlayImports(source, {file, rootDir = ROOT_DIR
         if (seen.has(key)) return;
         seen.add(key);
 
-        hits.push({
+        hits.push(createAstHit(node, lines, {
             file,
-            line       : node.loc.start.line,
-            column     : node.loc.start.column + 1,
             kind,
             specifier,
             template   : normalizeFile(path.relative(rootDir, templatePath)),
-            replacement: specifier.replace(/config\.mjs(?=([?#]|$))/, CONFIG_TEMPLATE_BASENAME),
-            start      : node.start,
-            end        : node.end,
-            text       : lines[node.loc.start.line - 1].trim()
-        });
+            replacement: specifier.replace(/config\.mjs(?=([?#]|$))/, CONFIG_TEMPLATE_BASENAME)
+        }));
     };
 
     walkAstScoped(ast, (node, scopes) => {
@@ -1023,14 +1022,19 @@ export function detectTestConfigOverlayImports(source, {file, rootDir = ROOT_DIR
                     : 'static-import'
             );
         } else if (node.type === 'ImportExpression') {
-            const bindings = resolveVisibleBindings(scopes, node.start);
+            // Partial literal contributors are intentionally not treated as checkout-relative paths.
+            // An unknown prefix can be a disposable repository root; claiming its trailing
+            // `ai/config.mjs` literal belongs to this checkout would create a false positive at the
+            // exact materialization seam this rule must preserve.
+            const evaluated = evaluateStaticString(node.source, resolveVisibleBindings(scopes, node.start), new Set(), {rootDir, file});
 
-            collectDynamicImportCandidates(node.source, bindings, {rootDir, file})
-                .forEach(candidate => addNode(
-                    candidate.node,
+            if (evaluated !== null) {
+                addNode(
+                    node.source,
                     readStaticString(node.source) === null ? 'dynamic-import-computed' : 'dynamic-import',
-                    candidate.specifier
-                ));
+                    evaluated
+                );
+            }
         }
     });
 
@@ -1048,38 +1052,19 @@ export function detectTestConfigOverlayImports(source, {file, rootDir = ROOT_DIR
  * @returns {Boolean}
  */
 function expressionReadsConfigProvider(node, providerBindings, derivedBindings) {
-    if (!node || typeof node !== 'object' || typeof node.type !== 'string') return false;
-
-    if (node.type === 'Identifier') {
-        return providerBindings.has(node.name) || derivedBindings.has(node.name);
-    }
-
-    if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' ||
-        node.type === 'ClassExpression' || node.type === 'FunctionDeclaration' ||
-        node.type === 'ClassDeclaration'
-    ) {
-        return false;
-    }
-
-    for (const [key, value] of Object.entries(node)) {
-        if (key === 'loc' || key === 'start' || key === 'end' || key === 'type') continue;
-        if (key === 'property' && node.type === 'MemberExpression' && !node.computed) continue;
-        if (key === 'key' && (node.type === 'Property' || node.type === 'PropertyDefinition' ||
-            node.type === 'MethodDefinition') && !node.computed
-        ) {
-            continue;
-        }
-
-        if (Array.isArray(value)) {
-            if (value.some(child => expressionReadsConfigProvider(child, providerBindings, derivedBindings))) {
-                return true;
+    return walkAst(
+        node,
+        current => {
+            if (current.type === 'Identifier') {
+                return providerBindings.has(current.name) || derivedBindings.has(current.name) ? true : undefined;
             }
-        } else if (expressionReadsConfigProvider(value, providerBindings, derivedBindings)) {
-            return true;
-        }
-    }
-
-    return false;
+            if (NON_EVALUATED_NODE_TYPES.has(current.type)) return false;
+        },
+        (key, current) => !current.computed && (
+            (key === 'property' && current.type === 'MemberExpression') ||
+            (key === 'key' && NON_COMPUTED_KEY_HOLDERS.has(current.type))
+        )
+    );
 }
 
 /**
@@ -1102,32 +1087,21 @@ export function detectTestConfigProviderExports(
 ) {
     const providerBindings = new Set(),
           derivedBindings  = new Set(),
-          declarations     = [],
+          {declarations}   = collectTopLevelDeclarations(ast),
           hits             = [],
-          lines            = source.split('\n');
+          lines            = source.split('\n'),
+          readsProvider    = expr => expressionReadsConfigProvider(expr, providerBindings, derivedBindings),
+          addNode          = (node, kind) => hits.push(createAstHit(node, lines, {file, kind}));
 
     for (const statement of ast.body) {
-        if (statement.type === 'ImportDeclaration') {
-            const specifier = readStaticString(statement.source);
+        if (statement.type !== 'ImportDeclaration') continue;
 
-            if (!specifier || !resolveDirectConfigTemplatePath({rootDir, file, specifier})) continue;
+        const specifier = readStaticString(statement.source);
+        if (!specifier || !resolveDirectConfigTemplatePath({rootDir, file, specifier})) continue;
 
-            for (const binding of statement.specifiers) {
-                if (binding.type === 'ImportDefaultSpecifier' || binding.type === 'ImportNamespaceSpecifier' ||
-                    binding.type === 'ImportSpecifier' && binding.imported?.name === 'default'
-                ) {
-                    providerBindings.add(binding.local.name);
-                }
-            }
-        }
-
-        const declaration = statement.type === 'VariableDeclaration'
-                  ? statement
-                  : statement.type === 'ExportNamedDeclaration' && statement.declaration?.type === 'VariableDeclaration'
-                      ? statement.declaration
-                      : null;
-
-        if (declaration) declarations.push(...declaration.declarations);
+        statement.specifiers
+            .filter(b => b.type !== 'ImportSpecifier' || b.imported?.name === 'default')
+            .forEach(b => providerBindings.add(b.local.name));
     }
 
     let changed = true;
@@ -1136,52 +1110,30 @@ export function detectTestConfigProviderExports(
         changed = false;
 
         for (const declaration of declarations) {
-            if (declaration.id?.type !== 'Identifier' || !declaration.init ||
-                derivedBindings.has(declaration.id.name)
-            ) {
-                continue;
-            }
+            if (declaration.id?.type !== 'Identifier' || !declaration.init || derivedBindings.has(declaration.id.name)) continue;
 
-            if (expressionReadsConfigProvider(declaration.init, providerBindings, derivedBindings)) {
+            if (readsProvider(declaration.init)) {
                 derivedBindings.add(declaration.id.name);
                 changed = true;
             }
         }
     }
 
-    const addNode = (node, kind) => {
-        hits.push({
-            file,
-            line  : node.loc.start.line,
-            column: node.loc.start.column + 1,
-            kind,
-            start : node.start,
-            end   : node.end,
-            text  : lines[node.loc.start.line - 1].trim()
-        });
-    };
-
     for (const statement of ast.body) {
-        if ((statement.type === 'ExportAllDeclaration' ||
-            statement.type === 'ExportNamedDeclaration' && statement.source) &&
-            resolveDirectConfigTemplatePath({
-                rootDir,
-                file,
-                specifier: readStaticString(statement.source)
-            })
-        ) {
-            addNode(statement, 'config-provider-re-export');
+        if (statement.type === 'ExportAllDeclaration' || (statement.type === 'ExportNamedDeclaration' && statement.source)) {
+            const specifier = readStaticString(statement.source);
+
+            if (specifier && resolveDirectConfigTemplatePath({rootDir, file, specifier})) {
+                addNode(statement, 'config-provider-re-export');
+            }
             continue;
         }
 
         if (statement.type === 'ExportDefaultDeclaration') {
-            if (expressionReadsConfigProvider(statement.declaration, providerBindings, derivedBindings)) {
-                addNode(
-                    statement,
-                    statement.declaration.type === 'Identifier' && providerBindings.has(statement.declaration.name)
-                        ? 'config-provider-re-export'
-                        : 'config-provider-derived-export'
-                );
+            if (readsProvider(statement.declaration)) {
+                const isDirect = statement.declaration.type === 'Identifier' && providerBindings.has(statement.declaration.name);
+
+                addNode(statement, isDirect ? 'config-provider-re-export' : 'config-provider-derived-export');
             }
             continue;
         }
@@ -1189,21 +1141,16 @@ export function detectTestConfigProviderExports(
         if (statement.type !== 'ExportNamedDeclaration') continue;
 
         if (statement.declaration?.type === 'VariableDeclaration') {
-            for (const declaration of statement.declaration.declarations) {
-                if (expressionReadsConfigProvider(declaration.init, providerBindings, derivedBindings)) {
-                    addNode(declaration, 'config-provider-derived-export');
-                }
-            }
-        } else if (!statement.source) {
-            for (const specifier of statement.specifiers) {
+            statement.declaration.declarations.forEach(declaration => {
+                if (readsProvider(declaration.init)) addNode(declaration, 'config-provider-derived-export');
+            });
+        } else {
+            statement.specifiers.forEach(specifier => {
                 const localName = specifier.local?.name;
 
-                if (providerBindings.has(localName)) {
-                    addNode(specifier, 'config-provider-re-export');
-                } else if (derivedBindings.has(localName)) {
-                    addNode(specifier, 'config-provider-derived-export');
-                }
-            }
+                if (providerBindings.has(localName))     addNode(specifier, 'config-provider-re-export');
+                else if (derivedBindings.has(localName)) addNode(specifier, 'config-provider-derived-export');
+            });
         }
     }
 
@@ -1226,18 +1173,7 @@ async function getConfigPathKindsForTemplate(templatePath) {
     const key = normalizeFile(templatePath);
 
     if (!CONFIG_TEMPLATE_KIND_CACHE.has(key)) {
-        const kinds    = await collectConfigPathKindsFromTemplate(templatePath),
-              basePath = path.join(path.dirname(templatePath), CONFIG_BASE_BASENAME);
-
-        if (path.basename(templatePath) !== CONFIG_BASE_BASENAME && fs.existsSync(basePath)) {
-            const baseKinds  = await collectConfigPathKindsFromTemplate(basePath),
-                  classified = p => kinds.primitiveLeafPaths.has(p) || kinds.liveProxyPaths.has(p);
-
-            baseKinds.primitiveLeafPaths.forEach(p => {classified(p) || kinds.primitiveLeafPaths.add(p)});
-            baseKinds.liveProxyPaths.forEach(p => {classified(p) || kinds.liveProxyPaths.add(p)});
-        }
-
-        CONFIG_TEMPLATE_KIND_CACHE.set(key, kinds);
+        CONFIG_TEMPLATE_KIND_CACHE.set(key, await collectTemplateFamilyKinds(templatePath));
     }
 
     return CONFIG_TEMPLATE_KIND_CACHE.get(key);
@@ -1261,19 +1197,13 @@ async function getConfigPathKindsForTemplate(templatePath) {
  * @returns {String[]} Sorted, de-duplicated declared paths.
  */
 export function collectDeclaredConfigPaths(templatePath) {
-    const union    = new Set(),
-          basePath = path.join(path.dirname(templatePath), CONFIG_BASE_BASENAME);
+    const kinds = {primitiveLeafPaths: new Set(), liveProxyPaths: new Set()};
 
-    for (const file of [basePath, templatePath]) {
-        if (!fs.existsSync(file)) continue;
-
-        const kinds = collectConfigPathKindsFromSource(fs.readFileSync(file, 'utf8'));
-
-        kinds.primitiveLeafPaths.forEach(configPath => union.add(configPath));
-        kinds.liveProxyPaths.forEach(configPath => union.add(configPath))
+    for (const file of templateFamilyFiles(templatePath)) {
+        mergeKindsInto(kinds, collectConfigPathKindsFromSource(fs.readFileSync(file, 'utf8')));
     }
 
-    return [...union].sort()
+    return flattenKindPaths(kinds);
 }
 
 /**
@@ -1415,29 +1345,24 @@ and commit the snapshot in the SAME commit, so the removal is reviewable.`);
 export function collectComposeEnvironment(environment, out = new Map()) {
     if (Array.isArray(environment)) {
         environment.forEach(entry => collectComposeEnvironment(entry, out));
-        return out
+        return out;
     }
 
     if (typeof environment === 'string') {
-        const separator = environment.indexOf('='),
-              env       = separator === -1 ? environment : environment.slice(0, separator),
-              value     = separator === -1 ? null : environment.slice(separator + 1);
+        const sep = environment.indexOf('=');
 
-        out.set(env, value);
-        return out
+        out.set(sep === -1 ? environment : environment.slice(0, sep), sep === -1 ? null : environment.slice(sep + 1));
+        return out;
     }
 
     if (!environment || typeof environment !== 'object') return out;
-
-    if (Object.hasOwn(environment, '<<')) {
-        collectComposeEnvironment(environment['<<'], out)
-    }
+    if (Object.hasOwn(environment, '<<')) collectComposeEnvironment(environment['<<'], out);
 
     for (const [env, value] of Object.entries(environment)) {
-        if (env !== '<<') out.set(env, value)
+        if (env !== '<<') out.set(env, value);
     }
 
-    return out
+    return out;
 }
 
 /**
@@ -1453,6 +1378,35 @@ function serializeConfigDefault(value) {
 }
 
 /**
+ * @summary Loads a parity-document policy section and reads each declared profile file on disk.
+ * @param {Object} options
+ * @param {String} options.rootDir Repo root.
+ * @param {Object} [options.policy] Injected policy override.
+ * @param {String} options.policyKey Key inside `config-leaf-parity.json`.
+ * @param {String} options.unreadableKind Violation kind emitted when a profile file cannot be read or parsed.
+ * @param {Function} [options.parseSource] Optional source parser (e.g. `loadYaml`).
+ * @returns {{policy: Object|null, loaded: Object, violations: Object[]}}
+ */
+function loadPolicyProfiles({rootDir, policy, policyKey, unreadableKind, parseSource = source => source}) {
+    const resolved = policy || readParityDocument(rootDir)[policyKey];
+
+    if (!resolved) return {policy: null, loaded: {}, violations: []};
+
+    const loaded     = {},
+          violations = [];
+
+    for (const file of Object.keys(resolved.profiles || {})) {
+        try {
+            loaded[file] = parseSource(fs.readFileSync(path.join(rootDir, file), 'utf8'));
+        } catch (error) {
+            violations.push({error: error?.message || String(error), file, kind: unreadableKind});
+        }
+    }
+
+    return {policy: resolved, loaded, violations};
+}
+
+/**
  * @summary Compares parsed Compose profiles with declared config defaults and the committed census.
  *
  * This is deliberately a small deployment-boundary guard, not a general Compose evaluator:
@@ -1465,21 +1419,20 @@ function serializeConfigDefault(value) {
  * @returns {Array<Object>} Violations.
  */
 export function detectComposeDefaultRestatementsFromDocuments({
-    policy = {},
-    composeDocuments = {},
+    policy                = {},
+    composeDocuments      = {},
     envDefaultsByTemplate = {}
 } = {}) {
-    const
-        violations   = [],
-        forbiddenEnv = policy.forbiddenEnv || {},
-        environments = {};
+    const violations   = [],
+          forbiddenEnv = policy.forbiddenEnv || {},
+          environments = {};
 
     for (const [file, profile] of Object.entries(policy.profiles || {})) {
         const document = composeDocuments[file];
 
         if (!document) {
             violations.push({kind: 'compose-profile-missing', file});
-            continue
+            continue;
         }
 
         environments[file] = {};
@@ -1504,27 +1457,19 @@ export function detectComposeDefaultRestatementsFromDocuments({
             environments[file][service] = environment;
 
             for (const [env, value] of environment) {
+                const rendered = value == null ? null : String(value);
+
                 if (Object.hasOwn(forbiddenEnv, env)) {
-                    violations.push({
-                        env,
-                        file,
-                        kind  : 'derived-or-retired-env',
-                        reason: forbiddenEnv[env],
-                        service,
-                        value : value == null ? null : String(value)
-                    });
-                    continue
+                    violations.push({env, file, kind: 'derived-or-retired-env', reason: forbiddenEnv[env], service, value: rendered});
+                    continue;
                 }
 
-                const
-                    template = profile.services?.[service],
-                    rows     = envDefaultsByTemplate[template]?.[env] || [],
-                    rendered = value == null ? null : String(value);
+                const template = profile.services?.[service],
+                      rows     = envDefaultsByTemplate[template]?.[env] || [];
 
                 if (!template || rendered == null || rendered.includes('${')) continue;
 
                 const match = rows.find(row => serializeConfigDefault(row.default) === rendered);
-
                 if (!match) continue;
 
                 // A restatement that is DELIBERATE, named, and reasoned. The rule's subject is a second
@@ -1552,38 +1497,19 @@ export function detectComposeDefaultRestatementsFromDocuments({
                 if (Object.hasOwn(profile.exemptEnv || {}, env)) {
                     const reason = profile.exemptEnv[env];
 
-                    if (typeof reason !== 'string' || reason.trim() === '') {
-                        if (!reportedUnreasoned.has(env)) {
-                            reportedUnreasoned.add(env);
-
-                            violations.push({
-                                configPath: match.configPath,
-                                env,
-                                file,
-                                kind      : 'unreasoned-compose-default-exemption',
-                                reason
-                            })
-                        }
-
-                        // Counted as USED despite being rejected, so one malformed entry produces one
-                        // violation naming its real cause rather than also tripping the dormant-exemption
-                        // rule below. Two reports for one defect sends the reader to the wrong repair.
-                        usedExemptions.add(env);
-                        continue
+                    if ((typeof reason !== 'string' || !reason.trim()) && !reportedUnreasoned.has(env)) {
+                        reportedUnreasoned.add(env);
+                        violations.push({configPath: match.configPath, env, file, kind: 'unreasoned-compose-default-exemption', reason});
                     }
 
+                    // Counted as USED despite being rejected, so one malformed entry produces one
+                    // violation naming its real cause rather than also tripping the dormant-exemption
+                    // rule below. Two reports for one defect sends the reader to the wrong repair.
                     usedExemptions.add(env);
-                    continue
+                    continue;
                 }
 
-                violations.push({
-                    configPath: match.configPath,
-                    env,
-                    file,
-                    kind      : 'matches-config-default',
-                    service,
-                    value     : rendered
-                })
+                violations.push({configPath: match.configPath, env, file, kind: 'matches-config-default', service, value: rendered});
             }
         }
 
@@ -1597,23 +1523,16 @@ export function detectComposeDefaultRestatementsFromDocuments({
     const census = policy.census;
 
     if (census?.profile) {
-        const
-            actual = new Set(Object.values(environments[census.profile] || {})
-                .flatMap(environment => [...environment.keys()])
-                .filter(env => /^(?:NEO_|MCP_)/.test(env))),
-            buckets = [
-                ...(census.requiredDeploymentInputs || []),
-                ...(census.optionalOverrides || []),
-                ...(census.secrets || [])
-            ],
-            expected = new Set(buckets),
-            duplicates = [...new Set(buckets.filter((env, index) => buckets.indexOf(env) !== index))],
-            missing    = [...expected].filter(env => !actual.has(env)).sort(),
-            unexpected = [...actual].filter(env => !expected.has(env)).sort();
+        const actual = new Set(Object.values(environments[census.profile] || {})
+                  .flatMap(environment => [...environment.keys()])
+                  .filter(env => /^(?:NEO_|MCP_)/.test(env))),
+              buckets    = [...(census.requiredDeploymentInputs || []), ...(census.optionalOverrides || []), ...(census.secrets || [])],
+              expected   = new Set(buckets),
+              duplicates = [...new Set(buckets.filter((env, index) => buckets.indexOf(env) !== index))],
+              missing    = [...expected].filter(env => !actual.has(env)).sort(),
+              unexpected = [...actual].filter(env => !expected.has(env)).sort();
 
-        if (duplicates.length || missing.length || unexpected.length ||
-            actual.size !== census.remainingUniqueKeys
-        ) {
+        if (duplicates.length || missing.length || unexpected.length || actual.size !== census.remainingUniqueKeys) {
             violations.push({
                 actualUniqueKeys  : actual.size,
                 duplicates,
@@ -1622,11 +1541,11 @@ export function detectComposeDefaultRestatementsFromDocuments({
                 kind              : 'census-drift',
                 missing,
                 unexpected
-            })
+            });
         }
     }
 
-    return violations
+    return violations;
 }
 
 /**
@@ -1637,42 +1556,27 @@ export function detectComposeDefaultRestatementsFromDocuments({
  * @returns {Promise<Array<Object>>}
  */
 export async function detectComposeDefaultRestatements({rootDir = ROOT_DIR, policy} = {}) {
-    policy ||= readParityDocument(rootDir)[COMPOSE_DEFAULT_PARITY_KEY];
+    const {policy: resolved, loaded: composeDocuments, violations} = loadPolicyProfiles({
+        rootDir,
+        policy,
+        policyKey     : COMPOSE_DEFAULT_PARITY_KEY,
+        unreadableKind: 'compose-profile-unreadable',
+        parseSource   : loadYaml
+    });
 
-    if (!policy) return [];
+    if (!resolved) return [];
 
-    const
-        composeDocuments      = {},
-        envDefaultsByTemplate = {},
-        violations            = [];
-
-    for (const file of Object.keys(policy.profiles || {})) {
-        try {
-            composeDocuments[file] = loadYaml(fs.readFileSync(path.join(rootDir, file), 'utf8'))
-        } catch (error) {
-            violations.push({
-                error: error?.message || String(error),
-                file,
-                kind : 'compose-profile-unreadable'
-            })
-        }
-    }
-
-    const templates = new Set(Object.values(policy.profiles || {})
-        .flatMap(profile => Object.values(profile.services || {})));
+    const envDefaultsByTemplate = {},
+          templates             = new Set(Object.values(resolved.profiles || {})
+              .flatMap(profile => Object.values(profile.services || {})));
 
     for (const template of templates) {
-        envDefaultsByTemplate[template] = await buildConfigEnvDefaultsForTemplate({rootDir, template})
+        envDefaultsByTemplate[template] = await buildConfigEnvDefaultsForTemplate({rootDir, template});
     }
 
-    return [
-        ...violations,
-        ...detectComposeDefaultRestatementsFromDocuments({
-            composeDocuments,
-            envDefaultsByTemplate,
-            policy
-        })
-    ]
+    return [...violations, ...detectComposeDefaultRestatementsFromDocuments({
+        composeDocuments, envDefaultsByTemplate, policy: resolved
+    })];
 }
 
 const COMPOSE_VIOLATION_FORMATTERS = Object.freeze({
@@ -1779,18 +1683,15 @@ function classifyProjection(source, env, rows) {
  * @returns {Array<Object>} Violations.
  */
 export function detectUnprojectedBehaviorBindingClocksFromSources({composeSources, envDefaultsByFile, policy}) {
-    const
-        suffixes   = policy?.clockSuffixes || [],
-        violations = [];
+    const suffixes   = policy?.clockSuffixes || [],
+          violations = [];
 
     for (const [file, profile] of Object.entries(policy?.profiles || {})) {
         const source = composeSources[file];
-
         if (typeof source !== 'string') continue;
 
-        const
-            defaults   = envDefaultsByFile[file] || {},
-            namespaces = profile.namespaces || [];
+        const defaults   = envDefaultsByFile[file] || {},
+              namespaces = profile.namespaces || [];
 
         // The per-line trailing comment proves a line was annotated; it cannot prove the file still
         // explains what the knobs DO. Deleting every prose guidance block while leaving the one-line
@@ -1807,13 +1708,12 @@ export function detectUnprojectedBehaviorBindingClocksFromSources({composeSource
                     env          : profile.guidanceMarker,
                     file,
                     kind         : 'projection-guidance-blocks-missing'
-                })
+                });
             }
         }
 
         for (const [env, rows] of Object.entries(defaults)) {
-            if (!namespaces.some(namespace => env.startsWith(namespace))) continue;
-            if (!suffixes.some(suffix => env.endsWith(suffix)))            continue;
+            if (!namespaces.some(ns => env.startsWith(ns)) || !suffixes.some(s => env.endsWith(s))) continue;
 
             const kind = classifyProjection(source, env, rows);
 
@@ -1821,12 +1721,12 @@ export function detectUnprojectedBehaviorBindingClocksFromSources({composeSource
                 violations.push({
                     configDefault: (rows || []).map(row => serializeConfigDefault(row.default)).join(' | '),
                     env, file, kind
-                })
+                });
             }
         }
     }
 
-    return violations
+    return violations;
 }
 
 /**
@@ -1837,35 +1737,26 @@ export function detectUnprojectedBehaviorBindingClocksFromSources({composeSource
  * @returns {Promise<Array<Object>>}
  */
 export async function detectUnprojectedBehaviorBindingClocks({rootDir = ROOT_DIR, policy} = {}) {
-    policy ||= readParityDocument(rootDir)[BEHAVIOR_BINDING_PROJECTION_KEY];
+    const {policy: resolved, loaded: composeSources, violations} = loadPolicyProfiles({
+        rootDir,
+        policy,
+        policyKey     : BEHAVIOR_BINDING_PROJECTION_KEY,
+        unreadableKind: 'projection-profile-unreadable'
+    });
 
-    if (!policy) return [];
+    if (!resolved) return [];
 
-    const
-        composeSources    = {},
-        envDefaultsByFile = {},
-        violations        = [];
+    const envDefaultsByFile = {};
 
-    for (const [file, profile] of Object.entries(policy.profiles || {})) {
-        try {
-            composeSources[file] = fs.readFileSync(path.join(rootDir, file), 'utf8')
-        } catch (error) {
-            violations.push({
-                error: error?.message || String(error),
-                file,
-                kind : 'projection-profile-unreadable'
-            });
-
-            continue
-        }
-
-        envDefaultsByFile[file] = await buildConfigEnvDefaultsForTemplate({rootDir, template: profile.template})
+    for (const file of Object.keys(composeSources)) {
+        envDefaultsByFile[file] = await buildConfigEnvDefaultsForTemplate({
+            rootDir, template: resolved.profiles[file].template
+        });
     }
 
-    return [
-        ...violations,
-        ...detectUnprojectedBehaviorBindingClocksFromSources({composeSources, envDefaultsByFile, policy})
-    ]
+    return [...violations, ...detectUnprojectedBehaviorBindingClocksFromSources({
+        composeSources, envDefaultsByFile, policy: resolved
+    })];
 }
 
 const PROJECTION_VIOLATION_FORMATTERS = Object.freeze({
@@ -1895,9 +1786,8 @@ export async function buildConfigPathKindsByIdentifier({rootDir = ROOT_DIR, file
 
     for (const match of source.matchAll(/\bimport\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]*config\.mjs)['"]/g)) {
         const template = resolveConfigTemplatePath({rootDir, file, specifier: match[2]});
-        if (template) {
-            out.set(match[1], await getConfigPathKindsForTemplate(template));
-        }
+
+        if (template) out.set(match[1], await getConfigPathKindsForTemplate(template));
     }
 
     for (const match of source.matchAll(/\bimport\s*\{([^}]+)\}\s*from\s+['"]([^'"]*services\.mjs)['"]/g)) {
@@ -1908,17 +1798,14 @@ export async function buildConfigPathKindsByIdentifier({rootDir = ROOT_DIR, file
             const [imported, alias] = binding.split(/\s+as\s+/),
                   rel               = SERVICE_EXPORT_CONFIG_TEMPLATE_REL[imported];
 
-            if (rel) {
-                out.set(alias || imported, await getConfigPathKindsForTemplate(path.join(rootDir, rel)));
-            }
+            if (rel) out.set(alias || imported, await getConfigPathKindsForTemplate(path.join(rootDir, rel)));
         }
     }
 
     if (!out.has('AiConfig')) {
         const rootTemplate = path.join(rootDir, 'ai/config.template.mjs');
-        if (fs.existsSync(rootTemplate)) {
-            out.set('AiConfig', await getConfigPathKindsForTemplate(rootTemplate));
-        }
+
+        if (fs.existsSync(rootTemplate)) out.set('AiConfig', await getConfigPathKindsForTemplate(rootTemplate));
     }
 
     return out;
@@ -1942,22 +1829,17 @@ export function detectModuleScopeAiConfigCaptures(source, {configPathKindsByIden
     let   depth      = 0;
 
     source.split('\n').forEach((text, index) => {
-        const trimmed = text.trim(),
-              before  = depth;
+        const trimmed = text.trim();
 
-        if (before === 0 && isPotentialModuleScopeConfigCapture(trimmed) &&
+        if (depth === 0 && isPotentialModuleScopeConfigCapture(trimmed) &&
             shouldFlagModuleScopeCapture(trimmed, configPathKindsByIdentifier)
         ) {
             violations.push({line: index + 1, kind: 'module-scope-leaf-capture', text: trimmed});
         }
 
-        const code = stripStringsAndLineComment(text);
-        for (const ch of code) {
-            if (ch === '{') {
-                depth++;
-            } else if (ch === '}') {
-                depth = Math.max(0, depth - 1);
-            }
+        for (const ch of stripStringsAndLineComment(text)) {
+            if (ch === '{')      depth++;
+            else if (ch === '}') depth = Math.max(0, depth - 1);
         }
     });
 
@@ -1970,12 +1852,7 @@ export function detectModuleScopeAiConfigCaptures(source, {configPathKindsByIden
  * @returns {Boolean}
  */
 function isPotentialModuleScopeConfigCapture(trimmed) {
-    return Boolean(trimmed) &&
-        !trimmed.startsWith('//') &&
-        !trimmed.startsWith('*') &&
-        !trimmed.startsWith('/*') &&
-        !trimmed.startsWith('*/') &&
-        /\b(?:const|let|var)\b/.test(trimmed);
+    return Boolean(trimmed) && !isCommentLine(trimmed) && /\b(?:const|let|var)\b/.test(trimmed);
 }
 
 /**
@@ -1987,23 +1864,16 @@ function isPotentialModuleScopeConfigCapture(trimmed) {
 function shouldFlagModuleScopeCapture(trimmed, configPathKindsByIdentifier) {
     const captures = readModuleScopeCapturePaths(trimmed, configPathKindsByIdentifier);
 
-    if (captures.length === 0) return false;
-
     return captures.some(({identifier, path: capturePath}) => {
         const kinds = configPathKindsByIdentifier.get(identifier);
-
         if (!kinds) return true;
 
         const key = capturePath.join('.');
 
-        if (kinds.liveProxyPaths.has(key)) return false;
+        if (kinds.liveProxyPaths.has(key))     return false;
         if (kinds.primitiveLeafPaths.has(key)) return true;
 
-        for (const knownPath of [...kinds.liveProxyPaths, ...kinds.primitiveLeafPaths]) {
-            if (knownPath.startsWith(`${key}.`)) return false;
-        }
-
-        return true;
+        return ![...kinds.liveProxyPaths, ...kinds.primitiveLeafPaths].some(known => known.startsWith(`${key}.`));
     });
 }
 
@@ -2017,26 +1887,26 @@ function readModuleScopeCapturePaths(trimmed, configPathKindsByIdentifier) {
     const direct = trimmed.match(/\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*([A-Za-z_$][\w$]*)(?:\?\.|\.)((?:[A-Za-z_$][\w$]*)(?:\.[A-Za-z_$][\w$]*)*)/);
 
     if (direct) {
-        if (!isConfigCaptureIdentifier(direct[1], configPathKindsByIdentifier)) return [];
-        return [{identifier: direct[1], path: direct[2].split('.')}];
+        return isConfigCaptureIdentifier(direct[1], configPathKindsByIdentifier)
+            ? [{identifier: direct[1], path: direct[2].split('.')}]
+            : [];
     }
 
     const destructured = trimmed.match(/\b(?:const|let|var)\s*\{([^}]+)\}\s*=\s*([A-Za-z_$][\w$]*)\b/);
-    if (!destructured) return [];
-    if (!isConfigCaptureIdentifier(destructured[2], configPathKindsByIdentifier)) return [];
+
+    if (!destructured || !isConfigCaptureIdentifier(destructured[2], configPathKindsByIdentifier)) return [];
 
     return destructured[1]
         .split(',')
-        .map(part => part.trim())
-        .filter(Boolean)
-        .map(part => {
-            const localDefaultFree = part.split('=')[0].trim(),
-                  prop             = localDefaultFree.split(':')[0].trim();
-
-            return {identifier: destructured[2], path: [prop]};
-        })
-        .filter(({path}) => /^[A-Za-z_$][\w$]*$/.test(path[0]));
+        .map(part => part.split('=')[0].split(':')[0].trim())
+        .filter(prop => /^[A-Za-z_$][\w$]*$/.test(prop))
+        .map(prop => ({identifier: destructured[2], path: [prop]}));
 }
+
+const KNOWN_CONFIG_IDENTIFIERS = new Set([
+    'aiConfig', 'AiConfig', 'GH_Config', 'KB_Config', 'MC_Config',
+    'Memory_Config', 'kbConfig', 'mcConfig', 'memoryCoreConfig'
+]);
 
 /**
  * @summary Checks whether an identifier is a config provider alias worth classifying.
@@ -2045,17 +1915,7 @@ function readModuleScopeCapturePaths(trimmed, configPathKindsByIdentifier) {
  * @returns {Boolean}
  */
 function isConfigCaptureIdentifier(identifier, configPathKindsByIdentifier) {
-    return configPathKindsByIdentifier.has(identifier) || [
-        'aiConfig',
-        'AiConfig',
-        'GH_Config',
-        'KB_Config',
-        'MC_Config',
-        'Memory_Config',
-        'kbConfig',
-        'mcConfig',
-        'memoryCoreConfig'
-    ].includes(identifier);
+    return configPathKindsByIdentifier.has(identifier) || KNOWN_CONFIG_IDENTIFIERS.has(identifier);
 }
 
 /**
@@ -2069,32 +1929,23 @@ function stripStringsAndLineComment(line) {
         escaped = false;
 
     for (let i = 0; i < line.length; i++) {
-        const ch   = line[i],
-              next = line[i + 1];
+        const ch = line[i];
 
-        if (!quote && ch === '/' && next === '/') {
-            break;
-        }
+        if (!quote && ch === '/' && line[i + 1] === '/') break;
 
         if (quote) {
-            out += ' ';
-            if (escaped) {
-                escaped = false;
-            } else if (ch === '\\') {
-                escaped = true;
-            } else if (ch === quote) {
-                quote = null;
-            }
+            out    += ' ';
+            quote   = !escaped && ch === quote ? null : quote;
+            escaped = !escaped && ch === '\\';
             continue;
         }
 
         if (ch === '"' || ch === '\'' || ch === '`') {
             quote = ch;
-            out += ' ';
-            continue;
+            out  += ' ';
+        } else {
+            out += ch;
         }
-
-        out += ch;
     }
 
     return out;
@@ -2106,21 +1957,17 @@ function stripStringsAndLineComment(line) {
  * @returns {Set<String>} Declared environment names.
  */
 export function collectConfigEnvNamesFromSource(source) {
-    const names = new Set(),
-          ast   = parseModule(source);
+    const names = new Set();
 
-    walkAstScoped(ast, node => {
+    walkAst(parseModule(source), node => {
         if (node.type !== 'CallExpression') return;
 
-        const isLeaf = node.callee?.type === 'Identifier' && node.callee.name === 'leaf' ||
-            node.callee?.type === 'MemberExpression' &&
-            !node.callee.computed && node.callee.property?.name === 'leaf';
+        const isLeaf = (node.callee?.type === 'Identifier' && node.callee.name === 'leaf') ||
+            (node.callee?.type === 'MemberExpression' && !node.callee.computed && node.callee.property?.name === 'leaf');
+        const envArg = isLeaf ? node.arguments?.[1] : null;
 
-        if (!isLeaf) return;
-
-        const envArg = node.arguments?.[1];
         if (envArg?.type === 'Literal' && typeof envArg.value === 'string' && envArg.value) {
-            names.add(envArg.value)
+            names.add(envArg.value);
         }
     });
 
@@ -2158,11 +2005,11 @@ export function isThreadEntrypoint({source, ast = parseModule(source)}) {
     const callsMain = expression => {
         if (!expression) return false;
         if (expression.type === 'AwaitExpression' || expression.type === 'ChainExpression') {
-            return callsMain(expression.argument ?? expression.expression)
+            return callsMain(expression.argument ?? expression.expression);
         }
         if (expression.type !== 'CallExpression') return false;
         if (expression.callee?.type === 'Identifier' && expression.callee.name === 'main') return true;
-        return expression.callee?.type === 'MemberExpression' && callsMain(expression.callee.object)
+        return expression.callee?.type === 'MemberExpression' && callsMain(expression.callee.object);
     };
 
     for (const statement of ast.body) {
@@ -2184,28 +2031,21 @@ export function isThreadEntrypoint({source, ast = parseModule(source)}) {
 /**
  * @summary Collects `process.env.NAME` / `process.env['NAME']` references from an AST subtree.
  * @param {Object} node AST subtree.
- * @param {Set<String>} [out] Accumulator.
  * @returns {Set<String>} Environment names.
  */
-function collectProcessEnvNames(node, out = new Set()) {
-    if (!node || typeof node !== 'object') return out;
+function collectProcessEnvNames(node) {
+    const out = new Set();
 
-    if (node.type === 'MemberExpression' && node.object?.type === 'MemberExpression' &&
-        node.object.object?.type === 'Identifier' && node.object.object.name === 'process' &&
-        !node.object.computed && node.object.property?.name === 'env'
-    ) {
-        const name = node.computed ? node.property?.value : node.property?.name;
-        if (typeof name === 'string' && name) out.add(name)
-    }
+    walkAst(node, current => {
+        if (current.type === 'MemberExpression' && current.object?.type === 'MemberExpression' &&
+            current.object.object?.type === 'Identifier' && current.object.object.name === 'process' &&
+            !current.object.computed && current.object.property?.name === 'env'
+        ) {
+            const name = current.computed ? current.property?.value : current.property?.name;
 
-    for (const [key, value] of Object.entries(node)) {
-        if (['loc', 'start', 'end', 'type'].includes(key)) continue;
-        if (Array.isArray(value)) {
-            value.forEach(child => collectProcessEnvNames(child, out));
-        } else {
-            collectProcessEnvNames(value, out)
+            if (typeof name === 'string' && name) out.add(name);
         }
-    }
+    });
 
     return out;
 }
@@ -2230,49 +2070,21 @@ export function detectNonEntrypointConfigResolvers(
 ) {
     if (isThreadEntrypoint({source, ast})) return [];
 
-    const declarations = new Map(),
-          exported     = new Set(),
-          lines        = source.split('\n');
+    const {declarations, exportedNames} = collectTopLevelDeclarations(ast),
+          byName                        = new Map(declarations
+              .filter(item => item.id?.type === 'Identifier')
+              .map(item => [item.id.name, item])),
+          declaredNames                 = configEnvNames instanceof Set ? configEnvNames : new Set(),
+          lines                         = source.split('\n'),
+          violations                    = [];
 
-    const recordDeclaration = declaration => {
-        if (declaration?.type === 'VariableDeclaration') {
-            declaration.declarations.forEach(item => {
-                if (item.id?.type === 'Identifier') declarations.set(item.id.name, item)
-            })
-        }
-    };
-
-    for (const statement of ast.body) {
-        if (statement.type === 'VariableDeclaration') {
-            recordDeclaration(statement)
-        }
-
-        if (statement.type !== 'ExportNamedDeclaration') continue;
-
-        recordDeclaration(statement.declaration);
-
-        if (statement.declaration?.type === 'VariableDeclaration') {
-            statement.declaration.declarations.forEach(item => {
-                if (item.id?.type === 'Identifier') exported.add(item.id.name)
-            })
-        }
-
-        statement.specifiers?.forEach(specifier => {
-            if (specifier.local?.name) exported.add(specifier.local.name)
-        })
-    }
-
-    const declaredNames = configEnvNames instanceof Set ? configEnvNames : new Set(),
-          violations    = [];
-
-    for (const binding of exported) {
-        const declaration = declarations.get(binding);
+    for (const binding of exportedNames) {
+        const declaration = byName.get(binding);
         if (!declaration) continue;
 
-        const envNames = [...collectProcessEnvNames(declaration.init)]
-            .filter(name => declaredNames.has(name));
+        for (const env of collectProcessEnvNames(declaration.init)) {
+            if (!declaredNames.has(env)) continue;
 
-        for (const env of envNames) {
             const line = declaration.loc?.start?.line || 1;
             violations.push({
                 line,
@@ -2281,7 +2093,7 @@ export function detectNonEntrypointConfigResolvers(
                 binding,
                 env,
                 text: lines[line - 1]?.trim() || ''
-            })
+            });
         }
     }
 
@@ -2307,6 +2119,14 @@ export const ADR_0019_RULES = Object.freeze([
     ...TEST_CONFIG_RULES
 ]);
 
+const unwrapObjectFreeze = node =>
+    node?.type === 'CallExpression' &&
+    node.callee?.type === 'MemberExpression' &&
+    node.callee.object?.name === 'Object' &&
+    node.callee.property?.name === 'freeze'
+        ? node.arguments[0]
+        : null;
+
 /**
  * @summary Reads catalog ids from an exported array of executable rule objects.
  *
@@ -2319,49 +2139,39 @@ export function collectCatalogRuleIdsFromSource(source) {
     const ast = parseModule(source);
 
     for (const statement of ast.body) {
-        const declaration = statement.type === 'ExportNamedDeclaration'
-                  ? statement.declaration
-                  : statement,
-              declarator = declaration?.type === 'VariableDeclaration'
+        const declaration = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement,
+              declarator  = declaration?.type === 'VariableDeclaration'
                   ? declaration.declarations.find(item => item.id?.name === 'ADR_0019_RULES')
                   : null;
 
         if (!declarator) continue;
 
-        const expression = declarator.init?.type === 'CallExpression' &&
-              declarator.init.callee?.type === 'MemberExpression' &&
-              declarator.init.callee.object?.name === 'Object' &&
-              declarator.init.callee.property?.name === 'freeze'
-            ? declarator.init.arguments[0]
-            : declarator.init;
+        const expression = unwrapObjectFreeze(declarator.init) || declarator.init;
 
         if (expression?.type !== 'ArrayExpression') {
-            throw new Error('ADR_0019_RULES must be an exported array of executable rule objects')
+            throw new Error('ADR_0019_RULES must be an exported array of executable rule objects');
         }
 
         return expression.elements.map(element => {
-            if (element?.type !== 'CallExpression' ||
-                element.callee?.type !== 'MemberExpression' ||
-                element.callee.object?.name !== 'Object' ||
-                element.callee.property?.name !== 'freeze' ||
-                element.arguments[0]?.type !== 'ObjectExpression'
-            ) {
-                throw new Error('ADR_0019_RULES entries must be Object.freeze({...}) rule objects')
+            const frozenObj = unwrapObjectFreeze(element);
+
+            if (frozenObj?.type !== 'ObjectExpression') {
+                throw new Error('ADR_0019_RULES entries must be Object.freeze({...}) rule objects');
             }
 
-            const properties = element.arguments[0].properties,
+            const properties = frozenObj.properties,
                   idProperty = properties.find(property => property.key?.name === 'id'),
                   executable = properties.some(property => ['pattern', 'detect'].includes(property.key?.name));
 
             if (idProperty?.value?.type !== 'Literal' || typeof idProperty.value.value !== 'string' || !executable) {
-                throw new Error('Each ADR_0019_RULES object requires a string id plus pattern/detect')
+                throw new Error('Each ADR_0019_RULES object requires a string id plus pattern/detect');
             }
 
-            return idProperty.value.value
-        })
+            return idProperty.value.value;
+        });
     }
 
-    throw new Error('Guard source does not export ADR_0019_RULES')
+    throw new Error('Guard source does not export ADR_0019_RULES');
 }
 
 /**
@@ -2371,23 +2181,18 @@ export function collectCatalogRuleIdsFromSource(source) {
  */
 export function createAdr0019GuardRegistry({
     antipatternRules,
-    antipatternSource = fs.readFileSync(ANTIPATTERN_GUARD_FILE, 'utf8'),
+    antipatternSource  = fs.readFileSync(ANTIPATTERN_GUARD_FILE, 'utf8'),
     testMutationRules,
     testMutationSource = fs.readFileSync(TEST_MUTATION_GUARD_FILE, 'utf8'),
-    configSsotRules = ADR_0019_RULES
+    configSsotRules    = ADR_0019_RULES
 } = {}) {
-    const antipatternIds = antipatternRules
-              ? antipatternRules.map(rule => rule.id)
-              : collectCatalogRuleIdsFromSource(antipatternSource),
-          testMutationIds = testMutationRules
-              ? testMutationRules.map(rule => rule.id)
-              : collectCatalogRuleIdsFromSource(testMutationSource);
+    const idsOf = (rules, source) => new Set(rules ? rules.map(rule => rule.id) : collectCatalogRuleIdsFromSource(source));
 
     return new Map([
-        ['check-aiconfig-antipatterns', new Set(antipatternIds)],
-        ['check-aiconfig-test-mutation', new Set(testMutationIds)],
-        ['lint-config-template-ssot', new Set(configSsotRules.map(rule => rule.id))]
-    ])
+        ['check-aiconfig-antipatterns',  idsOf(antipatternRules, antipatternSource)],
+        ['check-aiconfig-test-mutation', idsOf(testMutationRules, testMutationSource)],
+        ['lint-config-template-ssot',    idsOf(configSsotRules)]
+    ]);
 }
 
 /**
@@ -2396,25 +2201,22 @@ export function createAdr0019GuardRegistry({
  * @returns {Array<{id: String, tag: String, guards: String[], unenforced: Boolean, line: Number}>}
  */
 export function parseAdr0019CatalogRows(source) {
-    const rows  = [],
-          lines = source.split('\n');
+    const rows      = [];
     let   inCatalog = false;
 
-    lines.forEach((line, index) => {
+    source.split('\n').forEach((line, index) => {
         if (/^## 3\.\s/.test(line)) {
             inCatalog = true;
-            return
+            return;
         }
         if (inCatalog && /^### Group D\/E\b/.test(line)) {
             inCatalog = false;
-            return
+            return;
         }
         if (!inCatalog || !/^\|/.test(line)) return;
 
-        const cells = line.split(/(?<!\\)\|/);
-        if (cells.length < 5) return;
-
-        const id = cells[1].match(/\b([A-C]\d+)\b/)?.[1];
+        const cells = line.split(/(?<!\\)\|/),
+              id    = cells.length >= 5 ? cells[1].match(/\b([A-C]\d+)\b/)?.[1] : null;
         if (!id) return;
 
         const tag          = cells[3].trim(),
@@ -2424,7 +2226,7 @@ export function parseAdr0019CatalogRows(source) {
                   ? guardedMatch[1].split(',').map(value => value.trim()).filter(Boolean)
                   : [];
 
-        rows.push({id, tag, guards, unenforced, line: index + 1})
+        rows.push({id, tag, guards, unenforced, line: index + 1});
     });
 
     return rows;
@@ -2447,33 +2249,29 @@ export function validateAdr0019GuardOwnership({
 }) {
     const rows       = parseAdr0019CatalogRows(adrSource),
           rowsById   = new Map(),
-          violations = [];
+          violations = [],
+          add        = (id, kind, extra) => violations.push({id, kind, ...extra});
 
     for (const row of rows) {
         if (rowsById.has(row.id)) {
-            violations.push({id: row.id, kind: 'duplicate-row', line: row.line});
+            add(row.id, 'duplicate-row', {line: row.line});
             continue;
         }
         rowsById.set(row.id, row);
 
-        if (row.guards.length === 0 && !row.unenforced) {
-            violations.push({id: row.id, kind: 'unverifiable-tag', line: row.line, tag: row.tag})
-        }
+        if (row.guards.length === 0 && !row.unenforced) add(row.id, 'unverifiable-tag', {line: row.line, tag: row.tag});
 
         for (const guard of row.guards) {
             const ids = guardRegistry.get(guard);
-            if (!ids) {
-                violations.push({id: row.id, guard, kind: 'unknown-guard', line: row.line});
-            } else if (!ids.has(row.id)) {
-                violations.push({id: row.id, guard, kind: 'overstates-enforcement', line: row.line})
+
+            if (!ids || !ids.has(row.id)) {
+                add(row.id, !ids ? 'unknown-guard' : 'overstates-enforcement', {guard, line: row.line});
             }
         }
 
         if (row.unenforced) {
             for (const [guard, ids] of guardRegistry) {
-                if (ids.has(row.id)) {
-                    violations.push({id: row.id, guard, kind: 'understates-enforcement', line: row.line})
-                }
+                if (ids.has(row.id)) add(row.id, 'understates-enforcement', {guard, line: row.line});
             }
         }
     }
@@ -2481,11 +2279,9 @@ export function validateAdr0019GuardOwnership({
     for (const [guard, ids] of guardRegistry) {
         for (const id of ids) {
             const row = rowsById.get(id);
-            if (!row) {
-                violations.push({id, guard, kind: 'guard-id-missing-from-adr'});
-            } else if (!row.guards.includes(guard)) {
-                violations.push({id, guard, kind: 'understates-enforcement', line: row.line})
-            }
+
+            if (!row)                              add(id, 'guard-id-missing-from-adr', {guard});
+            else if (!row.guards.includes(guard))  add(id, 'understates-enforcement', {guard, line: row.line});
         }
     }
 
@@ -2501,11 +2297,11 @@ export function validateAdr0019GuardOwnership({
  * @returns {{rows: Object[], violations: Object[]}}
  */
 export function lintAdr0019GuardOwnership({
-    rootDir      = ROOT_DIR,
-    adrSource   = fs.readFileSync(path.join(rootDir, ADR_0019_REL_FILE), 'utf8'),
+    rootDir   = ROOT_DIR,
+    adrSource = fs.readFileSync(path.join(rootDir, ADR_0019_REL_FILE), 'utf8'),
     guardRegistry
 } = {}) {
-    return validateAdr0019GuardOwnership({adrSource, guardRegistry})
+    return validateAdr0019GuardOwnership({adrSource, guardRegistry});
 }
 
 const implementationViolationKey = row => `${row.file}::${row.kind}::${row.text}`;
@@ -2522,17 +2318,22 @@ const implementationViolationKey = row => `${row.file}::${row.kind}::${row.text}
 function loadLintRecords({rootDir, files, collectPaths, filter}) {
     if (files) return filter ? files.filter(({file}) => filter(file)) : files;
 
-    const records = [];
-
-    for (const abs of collectPaths(rootDir)) {
-        const file = normalizeFile(path.relative(rootDir, abs));
-
-        if (filter && !filter(file)) continue;
-        records.push({file, source: fs.readFileSync(abs, 'utf8')});
-    }
-
-    return records;
+    return collectPaths(rootDir)
+        .map(abs => ({abs, file: normalizeFile(path.relative(rootDir, abs))}))
+        .filter(({file}) => !filter || filter(file))
+        .map(({abs, file}) => ({file, source: fs.readFileSync(abs, 'utf8')}));
 }
+
+const loadImplementationRecords = (rootDir, files) => loadLintRecords({
+    rootDir,
+    files,
+    collectPaths: walkImplementationRoots,
+    filter      : shouldScanAiConfigImplementation
+});
+
+const collectRecordHits = (records, detect) => records.flatMap(record =>
+    detect(record).map(hit => ({file: record.file, ...hit}))
+);
 
 /**
  * @summary Partitions live violations against a frozen baseline into new and stale-baseline sets.
@@ -2562,10 +2363,13 @@ function partitionBaselineViolations(violations, baseline, keyOf) {
  * @returns {{violations: Object[], newViolations: Object[], staleBaseline: Object[]}}
  */
 export function lintConfigTemplateSsot({rootDir = ROOT_DIR, files, baseline = BASELINE} = {}) {
-    const records    = loadLintRecords({rootDir, files, collectPaths: dir => walkImplementationRoots(dir, walkConfigTemplates)}),
-          violations = records.flatMap(({file, source}) => INLINE_ENV_LEAF_RULE.detect(source).map(hit => ({file, ...hit})));
+    const records = loadLintRecords({rootDir, files, collectPaths: dir => walkImplementationRoots(dir, walkConfigTemplates)});
 
-    return partitionBaselineViolations(violations, baseline, row => `${row.file}::${row.env}`);
+    return partitionBaselineViolations(
+        collectRecordHits(records, ({source}) => INLINE_ENV_LEAF_RULE.detect(source)),
+        baseline,
+        row => `${row.file}::${row.env}`
+    );
 }
 
 /**
@@ -2577,10 +2381,11 @@ export function lintConfigTemplateSsot({rootDir = ROOT_DIR, files, baseline = BA
  * @returns {{violations: Object[], newViolations: Object[], staleBaseline: Object[]}}
  */
 export function lintAiConfigImplementationSsot({rootDir = ROOT_DIR, files, baseline = AI_CONFIG_IMPLEMENTATION_BASELINE} = {}) {
-    const records    = loadLintRecords({rootDir, files, collectPaths: walkImplementationRoots, filter: shouldScanAiConfigImplementation}),
-          violations = records.flatMap(({file, source}) => detectAiConfigImplementationViolations(source).map(hit => ({file, ...hit})));
-
-    return partitionBaselineViolations(violations, baseline, implementationViolationKey);
+    return partitionBaselineViolations(
+        collectRecordHits(loadImplementationRecords(rootDir, files), ({source}) => detectAiConfigImplementationViolations(source)),
+        baseline,
+        implementationViolationKey
+    );
 }
 
 /**
@@ -2592,10 +2397,9 @@ export function lintAiConfigImplementationSsot({rootDir = ROOT_DIR, files, basel
  * @returns {{violations: Object[], newViolations: Object[], staleBaseline: Object[]}}
  */
 export async function lintAiConfigModuleScopeCaptures({rootDir = ROOT_DIR, files, baseline = AI_CONFIG_MODULE_SCOPE_BASELINE} = {}) {
-    const records    = loadLintRecords({rootDir, files, collectPaths: walkImplementationRoots, filter: shouldScanAiConfigImplementation}),
-          violations = [];
+    const violations = [];
 
-    for (const {file, source} of records) {
+    for (const {file, source} of loadImplementationRecords(rootDir, files)) {
         const configPathKindsByIdentifier = await buildConfigPathKindsByIdentifier({rootDir, file, source});
 
         for (const hit of MODULE_SCOPE_CAPTURE_RULE.detect(source, {configPathKindsByIdentifier})) {
@@ -2619,10 +2423,12 @@ export function lintNonEntrypointConfigResolvers({
     files,
     configEnvNames = collectDeclaredAiConfigEnvNames(rootDir)
 } = {}) {
-    const records    = loadLintRecords({rootDir, files, collectPaths: walkImplementationRoots, filter: shouldScanAiConfigImplementation}),
-          violations = records.flatMap(({file, source}) => C1_RESOLVER_RULE.detect(source, {configEnvNames}).map(hit => ({file, ...hit})));
-
-    return {violations};
+    return {
+        violations: collectRecordHits(
+            loadImplementationRecords(rootDir, files),
+            ({source}) => C1_RESOLVER_RULE.detect(source, {configEnvNames})
+        )
+    };
 }
 
 /**
@@ -2635,16 +2441,17 @@ export function lintNonEntrypointConfigResolvers({
  * @returns {{violations: Object[]}}
  */
 export function lintTestConfigAuthority({rootDir = ROOT_DIR, files} = {}) {
-    const records    = loadLintRecords({rootDir, files, collectPaths: dir => walkMjsFiles(path.join(dir, TEST_SCAN_ROOT_REL))}),
-          violations = records.flatMap(({file, source}) => {
-              const ast = parseModule(source);
+    const records = loadLintRecords({rootDir, files, collectPaths: dir => walkMjsFiles(path.join(dir, TEST_SCAN_ROOT_REL))});
 
-              return TEST_CONFIG_RULES.flatMap(rule =>
-                  rule.detect(source, {file, rootDir, ast}).map(hit => ({...hit, rule: rule.id}))
-              );
-          });
+    return {
+        violations: records.flatMap(({file, source}) => {
+            const ast = parseModule(source);
 
-    return {violations};
+            return TEST_CONFIG_RULES.flatMap(rule =>
+                rule.detect(source, {file, rootDir, ast}).map(hit => ({...hit, rule: rule.id}))
+            );
+        })
+    };
 }
 
 const FIX_HINT = 'Move env access into the leaf env-var-name argument — leaf(default, \'ENV_VAR\', type) — ' +
@@ -2688,18 +2495,11 @@ function reportViolationGroup(items, {header, label, formatItem, hint}) {
     for (const item of items) {
         const formatted = formatItem(item);
 
-        if (Array.isArray(formatted)) {
-            formatted.filter(Boolean).forEach(line => console.error(line));
-        } else {
-            console.error(formatted);
-        }
+        (Array.isArray(formatted) ? formatted.filter(Boolean) : [formatted]).forEach(line => console.error(line));
     }
 
-    if (hint) {
-        console.error(`\n${hint}\n`);
-    } else if (!header) {
-        console.error('');
-    }
+    if (hint)        console.error(`\n${hint}\n`);
+    else if (!header) console.error('');
 }
 
 /**
@@ -2709,19 +2509,10 @@ function reportViolationGroup(items, {header, label, formatItem, hint}) {
  */
 export async function runLint(options = {}) {
     const {
-              rootDir                = ROOT_DIR,
-              files,
-              baseline               = BASELINE,
-              implementationFiles,
-              implementationBaseline = AI_CONFIG_IMPLEMENTATION_BASELINE,
-              moduleScopeFiles,
-              moduleScopeBaseline    = AI_CONFIG_MODULE_SCOPE_BASELINE,
-              testConfigFiles,
-              c1Files,
-              configEnvNames,
-              adrSource,
-              guardRegistry
-          } = options,
+              rootDir = ROOT_DIR, files, baseline, implementationFiles, implementationBaseline,
+              moduleScopeFiles, moduleScopeBaseline, testConfigFiles, c1Files, configEnvNames,
+              adrSource, guardRegistry
+          }                        = options,
           result                   = lintConfigTemplateSsot({rootDir, files, baseline}),
           implementationResult     = lintAiConfigImplementationSsot({rootDir, files: implementationFiles, baseline: implementationBaseline}),
           moduleScopeResult        = await lintAiConfigModuleScopeCaptures({rootDir, files: moduleScopeFiles, baseline: moduleScopeBaseline}),
@@ -2732,9 +2523,7 @@ export async function runLint(options = {}) {
           composeDefaultViolations = await detectComposeDefaultRestatements({rootDir}),
           projectionViolations     = await detectUnprojectedBehaviorBindingClocks({rootDir}),
           {violations, newViolations, staleBaseline} = result,
-          hasParityFailures = Object.keys(parityResult.missing).length > 0 ||
-              Object.keys(parityResult.added).length > 0 ||
-              Object.keys(parityResult.errors || {}).length > 0 ||
+          hasParityFailures = [parityResult.missing, parityResult.added, parityResult.errors || {}].some(o => Object.keys(o).length > 0) ||
               parityResult.untracked.length > 0 || parityResult.vanished.length > 0,
           failureGroups = [
               [newViolations, 'new inline process.env read(s) in a leaf default',
@@ -2768,14 +2557,12 @@ export async function runLint(options = {}) {
 
     if (hasParityFailures) reportConfigLeafParity(parityResult);
 
-    reportViolationGroup(composeDefaultViolations, {
-        header    : '[lint-config-template-ssot] Compose default parity FAILED',
-        formatItem: v => (COMPOSE_VIOLATION_FORMATTERS[v.kind] || formatGenericFileViolation)(v)
-    });
-    reportViolationGroup(projectionViolations, {
-        header    : '[lint-config-template-ssot] Behavior-binding clock projection FAILED',
-        formatItem: v => (PROJECTION_VIOLATION_FORMATTERS[v.kind] || formatGenericFileViolation)(v)
-    });
+    for (const [items, header, formatters] of [
+        [composeDefaultViolations, '[lint-config-template-ssot] Compose default parity FAILED', COMPOSE_VIOLATION_FORMATTERS],
+        [projectionViolations,     '[lint-config-template-ssot] Behavior-binding clock projection FAILED', PROJECTION_VIOLATION_FORMATTERS]
+    ]) {
+        reportViolationGroup(items, {header, formatItem: v => (formatters[v.kind] || formatGenericFileViolation)(v)});
+    }
 
     const hasFailures = hasParityFailures || composeDefaultViolations.length > 0 || projectionViolations.length > 0 ||
         failureGroups.some(([items]) => items.length > 0);

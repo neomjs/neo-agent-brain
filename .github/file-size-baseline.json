@@ -4,7 +4,7 @@
     "ai/daemons/orchestrator/services/DeploymentStateBridgeService.mjs": 1797,
     "ai/daemons/orchestrator/services/TenantRepoSyncService.mjs": 1791,
     "ai/daemons/wake/receiver.mjs": 1107,
-    "ai/scripts/lint/lint-config-template-ssot.mjs": 1693,
+    "ai/scripts/lint/lint-config-template-ssot.mjs": 1464,
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
     "ai/services/fleet/FleetLifecycleService.mjs": 2177,
     "ai/services/fleet/FleetManager.mjs": 1095,
