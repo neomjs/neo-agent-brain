@@ -1,3 +1,5 @@
+import {canonicalRawMemoryGraphId} from './rawMemoryGraphIdentity.mjs';
+
 /**
  * @module ai/services/memory-core/helpers/miniSummaryBacklog
  * @summary Defines which raw turns still owe a compact summary.
@@ -15,6 +17,66 @@
 export const OWES_MINI_SUMMARY = `json_extract(memory.data, '$.properties.miniSummary') IS NULL
               AND json_extract(memory.data, '$.properties.miniSummaryExhaustedAt') IS NULL
               AND json_extract(memory.data, '$.properties.archivedAt') IS NULL`;
+
+/** @summary Queries pending `AGENT_MEMORY` node ids still owing a `miniSummary`, ordered by timestamp and id. */
+export function queryPendingMiniSummaryIds(sqlite, {direction = 'DESC', limit = 50} = {}) {
+    if (direction !== 'ASC' && direction !== 'DESC') {
+        throw new TypeError(`queryPendingMiniSummaryIds: direction must be 'ASC' or 'DESC', received ${JSON.stringify(direction)}`)
+    }
+
+    if (!sqlite?.prepare || !(limit > 0)) {
+        return []
+    }
+
+    return sqlite.prepare(`
+        SELECT memory.id AS id
+        FROM Nodes memory
+        WHERE json_extract(memory.data, '$.label') = 'AGENT_MEMORY'
+          AND ${OWES_MINI_SUMMARY}
+        ORDER BY json_extract(memory.data, '$.properties.timestamp') ${direction}, memory.id ${direction}
+        LIMIT ?
+    `).all(limit).map(row => row.id).filter(Boolean)
+}
+
+/**
+ * @summary Queries graph-owned `miniSummary` properties into a `nodeId -> miniSummary` map by `ids`
+ * (preserving the unary `+` label planner hint for PK `IN (...)` scans) or by `sessionId`.
+ */
+export function queryMiniSummariesMap(sqlite, {ids, sessionId} = {}) {
+    if (!sqlite?.prepare) {
+        return new Map()
+    }
+
+    let whereClause, params;
+
+    if (ids !== undefined) {
+        const lookupIds = Array.isArray(ids)
+            ? [...new Set(ids.flatMap(id => [id, canonicalRawMemoryGraphId(id)]).filter(Boolean))]
+            : [];
+
+        if (lookupIds.length === 0) {
+            return new Map()
+        }
+
+        // the + keeps the plan on the id list: with no planner stats, SQLite picks idx_nodes_label and walks every AGENT_MEMORY row
+        whereClause = `memory.id IN (${lookupIds.map(() => '?').join(', ')}) AND +json_extract(memory.data, '$.label') = 'AGENT_MEMORY'`;
+        params      = lookupIds;
+    } else if (sessionId !== undefined) {
+        whereClause = `json_extract(memory.data, '$.label') = 'AGENT_MEMORY' AND json_extract(memory.data, '$.properties.sessionId') = ?`;
+        params      = [sessionId];
+    } else {
+        return new Map()
+    }
+
+    const rows = sqlite.prepare(`
+        SELECT memory.id AS id, json_extract(memory.data, '$.properties.miniSummary') AS miniSummary
+        FROM Nodes memory
+        WHERE ${whereClause}
+          AND json_extract(memory.data, '$.properties.miniSummary') IS NOT NULL
+    `).all(...params);
+
+    return new Map(rows.filter(row => row.miniSummary).map(row => [row.id, row.miniSummary]))
+}
 
 /**
  * @summary One-time repair: brings back turns that were archived because their summaries kept failing.

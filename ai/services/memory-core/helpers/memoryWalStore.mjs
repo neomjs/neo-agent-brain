@@ -77,6 +77,39 @@ export function classifyMemoryWalDrain({
 }
 
 /**
+ * @summary Finds the oldest finite WAL record timestamp (epoch ms or ISO string), or `null` when none exist.
+ * @param {Object[]} records Pending WAL records.
+ * @returns {Number|null}
+ */
+export function findOldestWalTimestampMs(records) {
+    let oldest = null;
+
+    for (const record of records || []) {
+        const value = record?.timestamp;
+        const at    = typeof value === 'number'
+            ? (Number.isFinite(value) ? value : null)
+            : (Number.isFinite(Date.parse(value ?? '')) ? Date.parse(value) : null);
+
+        if (at !== null && (oldest === null || at < oldest)) {
+            oldest = at
+        }
+    }
+
+    return oldest
+}
+
+/**
+ * @summary Computes the age in ms of the oldest pending WAL record, or `null` when none carry a valid timestamp.
+ * @param {Object[]} records Pending WAL records.
+ * @param {Number} [now=Date.now()] Current epoch milliseconds.
+ * @returns {Number|null}
+ */
+export function computeOldestPendingAgeMs(records, now = Date.now()) {
+    const oldest = findOldestWalTimestampMs(records);
+    return oldest === null ? null : Math.max(0, now - oldest)
+}
+
+/**
  * @summary Names the `memoryWal` config leaves missing from a config slice.
  *
  * The stale-overlay guard: gitignored `config.mjs` files are MATERIALIZED copies of

@@ -73,3 +73,8 @@ export function resolveSharingPolicy({requested, configuredDefault}) {
         ? {clamped: true,  policy: configuredDefault}
         : {clamped: false, policy: requested}
 }
+
+/** @summary Checks whether a record owner satisfies the legacy/additive sharing policy (untagged, caller-owned, or shared). */
+export function matchesLegacyTenant(ownerId, userId, sharedUserId) {
+    return !ownerId || ownerId === userId || ownerId === sharedUserId
+}

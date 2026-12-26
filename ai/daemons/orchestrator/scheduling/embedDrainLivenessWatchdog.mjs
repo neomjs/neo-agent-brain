@@ -1,4 +1,4 @@
-import {classifyMemoryWalDrain, readPendingWalRecords} from '../../../services/memory-core/helpers/memoryWalStore.mjs';
+import {classifyMemoryWalDrain, findOldestWalTimestampMs, readPendingWalRecords} from '../../../services/memory-core/helpers/memoryWalStore.mjs';
 
 /**
  * @summary Read-only liveness watchdog for the embed-drain WAL backlog.
@@ -72,16 +72,8 @@ export async function getEmbedDrainPendingAge({walDir, now, readPending = readPe
         return {oldestAgeMs: 0, pendingCount: 0, oldestTimestamp: null};
     }
 
-    let oldestTimestamp = null;
-    for (const record of records) {
-        const timestamp = Number(record?.timestamp);
-        if (!Number.isFinite(timestamp)) continue;
-        if (oldestTimestamp === null || timestamp < oldestTimestamp) {
-            oldestTimestamp = timestamp;
-        }
-    }
-
-    const oldestAgeMs = oldestTimestamp === null ? 0 : Math.max(0, now - oldestTimestamp);
+    const oldestTimestamp = findOldestWalTimestampMs(records);
+    const oldestAgeMs     = oldestTimestamp === null ? 0 : Math.max(0, now - oldestTimestamp);
 
     return {oldestAgeMs, pendingCount: records.length, oldestTimestamp};
 }

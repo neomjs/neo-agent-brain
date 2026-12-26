@@ -43,3 +43,28 @@ export const TRUST_TIER_ORDER = Object.freeze([
     TRUST_TIERS.EXTERNAL,
     TRUST_TIERS.UNCLASSIFIED
 ]);
+
+/** @summary Highest-to-lowest trust rank lookup (`0` = highest trust, `UNCLASSIFIED` = lowest). */
+export const TRUST_TIER_RANKS = new Map(TRUST_TIER_ORDER.map((tier, index) => [tier, index]));
+
+/** @summary Resolves a summary row's provenance trust tier, failing closed to `unclassified`. */
+export function resolveSummaryTrustTier(metadata) {
+    return TRUST_TIER_RANKS.has(metadata?.sourceTrustTier)
+        ? metadata.sourceTrustTier
+        : TRUST_TIERS.UNCLASSIFIED
+}
+
+/** @summary Returns true when `trustTier` meets or exceeds the optional `minTrustTier` (unknown fails closed). */
+export function isTrustTierAtLeast(trustTier, minTrustTier) {
+    if (!minTrustTier) {
+        return true
+    }
+
+    const minRank = TRUST_TIER_RANKS.get(minTrustTier);
+    return minRank !== undefined && (TRUST_TIER_RANKS.get(trustTier) ?? TRUST_TIER_RANKS.get(TRUST_TIERS.UNCLASSIFIED)) <= minRank
+}
+
+/** @summary Builds the invalid `minTrustTier` error envelope shared by Memory Core query services. */
+export function buildInvalidTrustTierResponse(code) {
+    return {error: 'Invalid minTrustTier', message: `minTrustTier must be one of: ${TRUST_TIER_ORDER.join(', ')}`, code}
+}
