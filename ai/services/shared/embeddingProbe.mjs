@@ -543,3 +543,90 @@ export function createEmbeddingProbeProducer({wrapRun = (fn, ctx) => fn(ctx)} = 
 
     return {start, stop, clear, runNow, readState};
 }
+
+/**
+ * @summary Overlays a lifecycle producer's latest embedding-probe state onto a health payload
+ * without mutating the input payload.
+ *
+ * Unifies the shared projection across Memory Core (`Embedding write canary`) and Knowledge Base
+ * (`Knowledge Base embedding probe`). When `featureKey` is omitted and the probe is `healthy`,
+ * non-slow, and no prior prefix detail is present, returns `payload` unchanged (zero-clone fast
+ * path preserving cached payload identity).
+ *
+ * @param {Object} payload Health payload under construction or from cache.
+ * @param {Object} probe Snapshot from `producer.readState()`.
+ * @param {Object} options Consumer-owned wording and policy knobs.
+ * @param {String} options.prefix Detail-line prefix (e.g. `'Embedding write canary'`).
+ * @param {Function} options.formatUnavailableReason Lazy `() => String` returning the `unavailable`
+ *     reason so callers read their own `aiConfig` leaves inline at the use site.
+ * @param {Boolean} [options.degradeOnUnobserved=false] Whether `unavailable`/`disabled`/`pending`
+ *     degrade `status` and strip `'All features are operational'`.
+ * @param {String|null} [options.featureKey=null] Optional `payload.features[featureKey]` flag to
+ *     project (`true` on healthy, `false` on fault, `null` on unobserved).
+ * @param {String} [options.healthyArtifactLabel='result'] Noun for the last healthy observation.
+ * @param {Boolean} [options.includeDeadline=false] Include configured deadline in failure/stale/unobserved details.
+ * @param {String} [options.unknownError='unknown error'] Fallback error text when `probe.error` is absent.
+ * @returns {Object} The original payload (zero-clone fast path) or a non-mutating projected copy.
+ */
+export function applyEmbeddingProbeOverlay(payload, probe, {
+    prefix,
+    formatUnavailableReason,
+    degradeOnUnobserved  = false,
+    featureKey           = null,
+    healthyArtifactLabel = 'result',
+    includeDeadline      = false,
+    unknownError         = 'unknown error'
+}) {
+    const hadPrefix   = Boolean(payload.details?.some(detail => detail.startsWith(prefix))),
+          baseDetails = () => (payload.details || []).filter(detail => !detail.startsWith(prefix)),
+          withFeature = (next, value) => featureKey ? {...next, features: {...payload.features, [featureKey]: value}} : next;
+
+    if (probe.status === 'healthy') {
+        if (!featureKey && !probe.slow && !hadPrefix) return payload;
+
+        const details = baseDetails();
+
+        if (probe.slow) {
+            details.push(`${prefix} slow: an attempt has been in flight ${Math.round(probe.inFlightMs / 1000)}s (issued budget ${probe.issuedTimeoutMs}ms, last healthy ${healthyArtifactLabel} ${Math.round(probe.ageMs / 1000)}s old) — the loop is running SLOWLY, not stopped`);
+        }
+
+        return withFeature({...payload, details}, true);
+    }
+
+    const isFault = probe.status === 'failed' || probe.status === 'terminal' || probe.status === 'stale';
+
+    let details = baseDetails(),
+        status  = payload.status;
+
+    if (isFault || degradeOnUnobserved) {
+        status  = status === 'unhealthy' ? 'unhealthy' : 'degraded';
+        details = details.filter(detail => detail !== 'All features are operational');
+    }
+
+    if (probe.status === 'failed' || probe.status === 'terminal') {
+        details.push(formatEmbeddingProbeFailureDetail(prefix, {...probe, error: probe.error || unknownError}, {includeDeadline}));
+    } else if (probe.status === 'stale') {
+        const ageSec = Math.round(probe.ageMs / 1000),
+              detail = probe.stuck === 'budget-exceeded'
+                  ? `${includeDeadline ? 'has an attempt' : 'attempt'} STUCK in flight ${Math.round(probe.inFlightMs / 1000)}s, past the ${probe.issuedTimeoutMs}ms budget it was ISSUED under — the deadline did not fire`
+                  : probe.stuck === 'unobservable'
+                      ? `${includeDeadline ? 'has an active flight whose' : 'a flight is active but its'} issued basis is unobservable — treating as stuck`
+                      : includeDeadline
+                          ? `is stale: last healthy vector is ${ageSec}s old (cadence ${probe.cadenceMs}ms, deadline ${probe.timeoutMs}ms, no attempt in flight)`
+                          : `loop not running (last healthy result ${ageSec}s old, cadence ${probe.cadenceMs}ms, no attempt in flight)`;
+
+        details.push(`${prefix} ${detail}`);
+    } else {
+        const reason = probe.status === 'unavailable'
+            ? formatUnavailableReason()
+            : probe.status === 'disabled'
+                ? (includeDeadline
+                    ? `producer intentionally disabled — no embedding observation exists (deadline ${probe.timeoutMs}ms)`
+                    : 'producer intentionally disabled (cadence <= 0) — scheduling is off until a positive cadence re-arms it')
+                : `${includeDeadline && probe.inFlight ? 'first ' : ''}${probe.inFlight ? 'run in flight' : 'no result yet'}${includeDeadline ? ` (deadline ${probe.timeoutMs}ms)` : ''}`;
+
+        details.push(`${prefix} ${probe.status}: ${reason}`);
+    }
+
+    return withFeature({...payload, status, details}, isFault ? false : null);
+}

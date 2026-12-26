@@ -1,32 +1,13 @@
-import {exec}                   from 'child_process';
-import {promisify}              from 'util';
-import aiConfig                 from '../../mcp/server/github-workflow/config.mjs';
-import RuntimeFreshnessService  from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
-import Base                     from 'neo.mjs/src/core/Base.mjs';
-import logger                   from '../../mcp/server/github-workflow/logger.mjs';
-import semver                   from 'semver';
-import {assertExpectedIdentity} from '../../graph/assertExpectedIdentity.mjs';
-import {
-    formatRuntimeRevisionAdvisory,
-    readRuntimeRevisionSkew
-}                               from '../shared/runtimeRevisionSkew.mjs';
+import {exec}                          from 'child_process';
+import {promisify}                     from 'util';
+import aiConfig                        from '../../mcp/server/github-workflow/config.mjs';
+import BaseHealthService               from '../../mcp/server/shared/services/BaseHealthService.mjs';
+import logger                          from '../../mcp/server/github-workflow/logger.mjs';
+import semver                          from 'semver';
+import {assertExpectedIdentity}        from '../../graph/assertExpectedIdentity.mjs';
+import {formatRuntimeRevisionAdvisory} from '../shared/runtimeRevisionSkew.mjs';
 
-const
-    execAsync               = promisify(exec),
-    runtimeFreshnessTracker = RuntimeFreshnessService.createTracker({
-        rootDir: aiConfig.projectRoot,
-        files  : [{
-            key       : 'openApiDigest',
-            path      : new URL('../../mcp/server/github-workflow/openapi.yaml', import.meta.url),
-            errorLabel: 'OpenAPI digest'
-        }],
-        serviceName       : 'GitHub Workflow MCP server',
-        identityLabel     : 'schema identity',
-        assertionFacts    : 'tool-schema/source facts',
-        restartScope      : 'cached tool definitions',
-        statusFields      : ['openApiDigest'],
-        unavailableSummary: 'git metadata and OpenAPI digest'
-    });
+const execAsync = promisify(exec);
 
 /**
  * GitHub notification reasons that should become active wake-content signals.
@@ -120,10 +101,10 @@ export function buildHealthAdvisories(runtimeRevision) {
  * error messages to guide users toward resolution.
  *
  * @class Neo.ai.services.github-workflow.HealthService
- * @extends Neo.core.Base
+ * @extends Neo.ai.mcp.server.shared.services.BaseHealthService
  * @singleton
  */
-class HealthService extends Base {
+class HealthService extends BaseHealthService {
     static config = {
         /**
          * @member {String} className='Neo.ai.services.github-workflow.HealthService'
@@ -134,95 +115,46 @@ class HealthService extends Base {
          * @member {Boolean} singleton=true
          * @protected
          */
-        singleton: true
+        singleton: true,
+        /**
+         * @member {Boolean} cacheHealthyResponses=true
+         * @protected
+         */
+        cacheHealthyResponses: true,
+        /**
+         * GitHub Workflow rejects `unhealthy` only so degraded identity-drift diagnostics stay readable.
+         * @member {String[]} ensureHealthyRejectStatuses=['unhealthy']
+         * @protected
+         */
+        ensureHealthyRejectStatuses: ['unhealthy'],
+        /**
+         * @member {Object} runtimeFreshnessConfig
+         * @protected
+         */
+        runtimeFreshnessConfig: {
+            serverKey          : 'github-workflow',
+            serviceName        : 'GitHub Workflow MCP server',
+            includeConfigDigest: false,
+            identityLabel      : 'schema identity',
+            restartScope       : 'cached tool definitions',
+            unavailableSummary : 'git metadata and OpenAPI digest'
+        },
+        /**
+         * @member {String} serviceLabel='GitHub CLI'
+         * @protected
+         */
+        serviceLabel: 'GitHub CLI'
     }
 
     /**
-     * Duration (in milliseconds) for which cached HEALTHY results remain valid.
-     * Set to 5 minutes to balance freshness with performance.
-     * Unhealthy results are never cached to allow immediate recovery detection.
-     * @member {number} #cacheDuration
-     * @private
+     * GitHub Workflow logger reference for BaseHealthService cache/transition diagnostics.
+     * @member {Object} logger
+     * @protected
      */
-    #cacheDuration = 5 * 60 * 1000;
+    logger = logger;
 
     /**
-     * Cached result of the most recent health check.
-     * Used to avoid redundant `gh` CLI calls within the cache TTL window.
-     * @member {Object|null} #cachedHealth
-     * @private
-     */
-    #cachedHealth = null;
-
-    /**
-     * Timestamp (in milliseconds) of when the health check cache was last populated.
-     * @member {number|null} #lastCheckTime
-     * @private
-     */
-    #lastCheckTime = null;
-
-    /**
-     * Promise of the currently executing health check.
-     * Used for request deduplication to prevent "thundering herd" of gh CLI calls.
-     * @member {Promise<Object>|null} #healthCheckPromise
-     * @private
-     */
-    #healthCheckPromise = null;
-
-    /**
-     * The status from the previous health check, used to detect state transitions
-     * (e.g., recovery from 'unhealthy' to 'healthy') and log meaningful messages.
-     * @member {string|null} #previousStatus
-     * @private
-     */
-    #previousStatus = null;
-
-    /**
-     * Shared runtime freshness tracker.
-     * @member {RuntimeFreshnessTracker} #runtimeFreshnessTracker
-     * @private
-     */
-    #runtimeFreshnessTracker = runtimeFreshnessTracker;
-
-    /**
-     * Boot-time runtime identity captured before long-lived MCP clients can go stale.
-     * @member {Object} bootRuntimeIdentity
-     */
-    get bootRuntimeIdentity() {
-        return this.#runtimeFreshnessTracker.bootRuntimeIdentity;
-    }
-
-    set bootRuntimeIdentity(value) {
-        this.#runtimeFreshnessTracker.bootRuntimeIdentity = value || {};
-    }
-
-    /**
-     * Boot-time runtime identity read errors.
-     * @member {String[]} bootRuntimeFreshnessErrors
-     */
-    get bootRuntimeFreshnessErrors() {
-        return this.#runtimeFreshnessTracker.bootRuntimeFreshnessErrors;
-    }
-
-    set bootRuntimeFreshnessErrors(value) {
-        this.#runtimeFreshnessTracker.bootRuntimeFreshnessErrors = Array.isArray(value) ? value : [];
-    }
-
-    /**
-     * Optional unit-test seam for injecting boot/current runtime identity reads.
-     * @member {Function|null} runtimeFreshnessReader
-     */
-    runtimeFreshnessReader = null;
-
-    /**
-     * Optional unit-test seam for overriding {@link readRuntimeRevisionSkew} inputs
-     * (e.g. `buildInfoPath`, `filePath`, `compare`, `comparedTo`, `now`).
-     * @member {Object|null} runtimeRevisionSkewOptions
-     */
-    runtimeRevisionSkewOptions = null;
-
-    /**
-     * Optional unit-test seam replacing `execAsync` for `gh` CLI probes in {@link #healthcheck}.
+     * Optional unit-test seam replacing `execAsync` for `gh` CLI probes in {@link performHealthCheck}.
      * @member {Function|null} commandRunner
      */
     commandRunner = null;
@@ -246,22 +178,24 @@ class HealthService extends Base {
     memoryCoreIdentityReader = null;
 
     /**
-     * ISO timestamp captured when this server module was loaded.
-     * @member {String} runtimeStartedAt
+     * @summary Supplies the GitHub Workflow runtime-freshness tracker options with `rootDir`
+     * read inline from `aiConfig.projectRoot`.
+     * @returns {Object}
+     * @protected
      */
-    get runtimeStartedAt() {
-        return this.#runtimeFreshnessTracker.startedAt;
-    }
-
-    set runtimeStartedAt(value) {
-        this.#runtimeFreshnessTracker.startedAt = value;
+    getRuntimeFreshnessOptions() {
+        return {...super.getRuntimeFreshnessOptions(), rootDir: aiConfig.projectRoot};
     }
 
     /**
-     * Duration (in milliseconds) for which runtime freshness remains cached.
-     * @member {Number} runtimeFreshnessCacheDuration
+     * @summary Extracts GitHub CLI detail lines for `ensureHealthy()` failure formatting.
+     * @param {Object} health Payload returned by `healthcheck()`.
+     * @returns {String[]}
+     * @protected
      */
-    runtimeFreshnessCacheDuration = 30 * 1000;
+    getHealthErrorDetails(health) {
+        return health.githubCli.details;
+    }
 
     /**
      * Executes a shell command via the injected test seam or `execAsync`.
@@ -284,19 +218,15 @@ class HealthService extends Base {
      */
     async #checkGhAuth() {
         try {
-            const { stdout, stderr } = await this.execCommand('gh auth status');
-            const out                = this.#combineOutput(stdout, stderr);
-            return this.#parseAuthOutput(out);
+            const {stdout, stderr} = await this.execCommand('gh auth status');
+
+            return this.#parseAuthOutput(this.#combineOutput(stdout, stderr));
         } catch (e) {
-            if (this.#interpretExecError(e)) {
-                return {
-                    authenticated: false,
-                    error        : 'GitHub CLI is not installed or not available in PATH. Please install it or run `gh auth login`.'
-                };
-            }
             return {
                 authenticated: false,
-                error        : 'GitHub CLI is not authenticated. Please run `gh auth login`.'
+                error        : this.#interpretExecError(e)
+                    ? 'GitHub CLI is not installed or not available in PATH. Please install it or run `gh auth login`.'
+                    : 'GitHub CLI is not authenticated. Please run `gh auth login`.'
             };
         }
     }
@@ -317,42 +247,19 @@ class HealthService extends Base {
      */
     async #checkGhVersion() {
         try {
-            const { stdout, stderr } = await this.execCommand('gh --version');
-            const out                = this.#combineOutput(stdout, stderr);
-            return this.#parseVersionOutput(out, aiConfig.minGhVersion);
+            const {stdout, stderr} = await this.execCommand('gh --version');
+
+            return this.#parseVersionOutput(this.#combineOutput(stdout, stderr), aiConfig.minGhVersion);
         } catch (e) {
-            if (this.#interpretExecError(e)) {
-                return {
-                    installed: false,
-                    versionOk: false,
-                    version  : null,
-                    error    : 'GitHub CLI is not installed. Please install it from https://cli.github.com/'
-                };
-            }
             return {
                 installed: false,
                 versionOk: false,
                 version  : null,
-                error    : 'GitHub CLI is not installed or could not be queried.'
+                error    : this.#interpretExecError(e)
+                    ? 'GitHub CLI is not installed. Please install it from https://cli.github.com/'
+                    : 'GitHub CLI is not installed or could not be queried.'
             };
         }
-    }
-
-    /**
-     * Clears the health check cache, forcing the next call to perform a fresh check.
-     *
-     * Intent: This is primarily useful for testing and debugging scenarios where
-     * you need to immediately verify a fix (e.g., after running `gh auth login`)
-     * without waiting for the 5-minute cache to expire.
-     *
-     * In production, this would rarely be called directly, but it could be useful
-     * if we later add a "refresh" tool or administrative endpoint.
-     */
-    clearCache() {
-        this.#cachedHealth  = null;
-        this.#lastCheckTime = null;
-        this.#runtimeFreshnessTracker.clearCache();
-        logger.debug('[HealthService] Cache cleared, next health check will be fresh');
     }
 
     /**
@@ -362,150 +269,6 @@ class HealthService extends Base {
      */
     #combineOutput(stdout, stderr) {
         return `${stdout || ''}\n${stderr || ''}`;
-    }
-
-    /**
-     * Ensures the GitHub CLI is healthy before allowing an operation to proceed.
-     *
-     * Intent: This is the "gatekeeper" method used by tool handlers and internal
-     * services (like SyncService) to fail-fast with a clear error message if the
-     * GitHub CLI is not available.
-     *
-     * By throwing an exception, we ensure that:
-     * 1. The operation doesn't attempt to use `gh` and get cryptic subprocess errors
-     * 2. The agent receives a clear, actionable error message via the MCP protocol
-     * 3. Users understand exactly what needs to be fixed
-     *
-     * This method leverages the cached health check, so calling it frequently
-     * (e.g., before each tool invocation) has minimal performance impact.
-     * @throws {Error} If the GitHub CLI is unhealthy, with a detailed message
-     * @returns {Promise<void>}
-     */
-    async ensureHealthy() {
-        const health = await this.healthcheck();
-
-        if (health.status === 'unhealthy') {
-            // Build a multi-line error message with all the issues detected
-            const details = health.githubCli.details.join('\n  - ');
-            throw new Error(`GitHub CLI is not available:\n  - ${details}`);
-        }
-    }
-
-    /**
-     * Public API: Checks the health of the GitHub CLI with intelligent caching.
-     *
-     * Intent: This is the primary entry point for all health checks. It uses a
-     * 5-minute cache to avoid hammering the `gh` CLI with redundant subprocess
-     * calls, which is especially important when:
-     * - The MCP server is handling multiple concurrent tool requests
-     * - Agents are debugging issues and repeatedly calling healthcheck
-     * - The SyncService is running frequent syncs
-     *
-     * IMPORTANT: Only 'healthy' results are cached. Unhealthy results are always
-     * fresh, allowing immediate recovery detection when users fix issues (e.g.,
-     * by running `gh auth login`). This ensures good UX - users don't have to
-     * wait 5 minutes to retry after fixing a problem.
-     *
-     * Recovery detection: If the status changes between checks (e.g., from 'unhealthy'
-     * to 'healthy'), we log a clear message so users know their fix worked.
-     * @returns {Promise<object>} A health status payload with structure:
-     *   {
-     *     status: 'healthy' | 'degraded' | 'unhealthy',
-     *     timestamp: ISO string,
-     *     githubCli: {
-     *       installed: boolean,
-     *       authenticated: boolean,
-     *       versionOk: boolean,
-     *       version: string | null,
-     *       details: string[]
-     *     },
-     *     runtimeFreshness: {
-     *       status: 'current' | 'stale' | 'unknown',
-     *       stale: object,
-     *       details: string[],
-     *       hint: string | null
-     *     }
-     *   }
-     */
-    async healthcheck() {
-        const now = Date.now();
-
-        // Only use cache if the previous result was healthy
-        // Unhealthy results are never cached to allow immediate recovery
-        if (this.#cachedHealth &&
-            this.#cachedHealth.status === 'healthy' &&
-            this.#lastCheckTime) {
-            const age = now - this.#lastCheckTime;
-
-            // If the cache is still fresh (< 5 minutes old), return it immediately.
-            // `runtimeRevision` and `advisories` ride on `#cachedHealth`, so the tool gate
-            // (`ensureHealthy()`) never waits on a compare request inside the cache window,
-            // whether the last compare succeeded or failed.
-            if (age < this.#cacheDuration) {
-                logger.debug(`[HealthService] Using cached health status (age: ${Math.round(age / 1000)}s)`);
-                return {
-                    ...this.#cachedHealth,
-                    runtimeFreshness: await this.resolveRuntimeFreshness()
-                };
-            }
-        }
-
-        // Check for in-flight request (deduplication)
-        if (this.#healthCheckPromise) {
-            logger.debug('[HealthService] Joining in-flight health check...');
-            return this.#healthCheckPromise;
-        }
-
-        // Cache is stale, was unhealthy, or doesn't exist - perform a fresh check
-        logger.debug('[HealthService] Performing fresh health check');
-
-        // Store the cache BEFORE clearing `#healthCheckPromise` so callers resuming from the
-        // shared promise never observe an empty gap between dedup and cache.
-        this.#healthCheckPromise = this.#performHealthCheck().then(health => {
-            if (this.#previousStatus && this.#previousStatus !== health.status) {
-                if (this.#previousStatus === 'unhealthy' && health.status === 'healthy') {
-                    logger.info('🎉 [HealthService] System recovered! GitHub CLI is now fully operational.');
-                } else if (this.#previousStatus === 'healthy' && health.status === 'unhealthy') {
-                    logger.warn('⚠️  [HealthService] System became unhealthy. Tools may fail until dependencies are resolved.');
-                }
-            }
-
-            this.#cachedHealth   = health;
-            this.#lastCheckTime  = Date.now();
-            this.#previousStatus = health.status;
-
-            return health;
-        }).finally(() => {
-            this.#healthCheckPromise = null;
-        });
-
-        return this.#healthCheckPromise;
-    }
-
-    /**
-     * Resolves the live runtime freshness diagnostic for the attached MCP process.
-     *
-     * Intent: A process can be infrastructure-healthy while stale relative to the checkout an
-     * agent is inspecting. Keeping this as a lightweight, structured warning lets agents
-     * choose restart/re-handshake instead of filing duplicate source tickets.
-     *
-     * @returns {Promise<Object>} Runtime freshness diagnostic payload.
-     */
-    async resolveRuntimeFreshness() {
-        return this.#runtimeFreshnessTracker.resolve({
-            reader       : this.runtimeFreshnessReader,
-            cacheDuration: this.runtimeFreshnessCacheDuration
-        });
-    }
-
-    /**
-     * Resolves the running Brain revision and its commit distance behind `dev`.
-     * Read-only and advisory: never throws and never alters healthcheck `status`.
-     *
-     * @returns {Promise<{revision: (String|null), behindBy: (Number|null), comparedTo: String, checkedAt: String, reason: (String|null)}>}
-     */
-    async resolveRuntimeRevisionSkew() {
-        return readRuntimeRevisionSkew(this.runtimeRevisionSkewOptions || {});
     }
 
     /**
@@ -581,9 +344,9 @@ class HealthService extends Base {
      * 3. Authentication check (required for API operations)
      *
      * @returns {Promise<object>} A comprehensive health status payload
-     * @private
+     * @protected
      */
-    async #performHealthCheck() {
+    async performHealthCheck() {
         const payload = {
             status   : 'healthy',
             timestamp: new Date().toISOString(),

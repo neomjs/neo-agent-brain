@@ -1,46 +1,21 @@
-import path                                from 'path';
-import {fileURLToPath}                     from 'url';
-import aiConfig                            from '../../mcp/server/knowledge-base/config.mjs';
-import Base                                from 'neo.mjs/src/core/Base.mjs';
-import ChromaManager                       from './ChromaManager.mjs';
-import DatabaseLifecycleService            from './DatabaseLifecycleService.mjs';
+import aiConfig                 from '../../mcp/server/knowledge-base/config.mjs';
+import BaseHealthService        from '../../mcp/server/shared/services/BaseHealthService.mjs';
+import ChromaManager            from './ChromaManager.mjs';
+import DatabaseLifecycleService from './DatabaseLifecycleService.mjs';
 import {
+    applyEmbeddingProbeOverlay,
     createEmbeddingProbeProducer,
-    formatEmbeddingProbeFailureDetail,
     runAttributedEmbeddingProbe
-}                                            from '../shared/embeddingProbe.mjs';
-import {readDeployedRevision}              from '../shared/deployedRevision.mjs';
-import {createCachedRuntimeRevisionReader} from '../shared/runtimeRevisionSkew.mjs';
-import logger                              from '../../mcp/server/knowledge-base/logger.mjs';
-import RuntimeFreshnessService             from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
-import KBRecorderService                   from './KBRecorderService.mjs';
-import kbWriteGate                         from './helpers/kbWriteGate.mjs';
+}                               from '../shared/embeddingProbe.mjs';
+import {readDeployedRevision} from '../shared/deployedRevision.mjs';
+import logger                 from '../../mcp/server/knowledge-base/logger.mjs';
+import KBRecorderService      from './KBRecorderService.mjs';
+import kbWriteGate            from './helpers/kbWriteGate.mjs';
 
 // The embedding-probe policy is NOT frozen here. It was, with five literals byte-identical to
 // Memory Core's leaf defaults, which made the same policy configurable on one side of the plane and
 // unreachable on the other. Every value now resolves from `aiConfig.healthcheck` AT THE USE SITE so a
 // deployment change takes effect on the next arm rather than at the next image build.
-const
-    serviceDir              = path.dirname(fileURLToPath(import.meta.url)),
-    configPath              = path.resolve(serviceDir, '../../config.mjs'),
-    openApiPath             = path.resolve(serviceDir, '../../mcp/server/knowledge-base/openapi.yaml'),
-    runtimeFreshnessTracker = RuntimeFreshnessService.createTracker({
-        files  : [{
-            key       : 'configDigest',
-            path      : configPath,
-            errorLabel: 'config digest'
-        }, {
-            key       : 'openApiDigest',
-            path      : openApiPath,
-            errorLabel: 'OpenAPI digest'
-        }],
-        serviceName       : 'Knowledge Base MCP server',
-        identityLabel     : 'config/schema identity',
-        assertionFacts    : 'tool-schema/source facts',
-        restartScope      : 'cached source, config, and tool definitions',
-        statusFields      : ['configDigest', 'openApiDigest'],
-        unavailableSummary: 'config digest and OpenAPI digest'
-    });
 
 /**
  * @summary Probes the same embedding path used by Knowledge Base query and ingest operations.
@@ -99,10 +74,10 @@ export async function buildKnowledgeBaseEmbeddingProbeBlock({
  * error messages to guide users toward resolution.
  *
  * @class Neo.ai.services.knowledge-base.HealthService
- * @extends Neo.core.Base
+ * @extends Neo.ai.mcp.server.shared.services.BaseHealthService
  * @singleton
  */
-class HealthService extends Base {
+class HealthService extends BaseHealthService {
     static config = {
         /**
          * @member {String} className='Neo.ai.services.knowledge-base.HealthService'
@@ -115,6 +90,29 @@ class HealthService extends Base {
          */
         singleton: true,
         /**
+         * @member {Boolean} cacheHealthyResponses=true
+         * @protected
+         */
+        cacheHealthyResponses: true,
+        /**
+         * @member {Boolean} cacheRuntimeRevisionSkew=true
+         * @protected
+         */
+        cacheRuntimeRevisionSkew: true,
+        /**
+         * @member {Object} runtimeFreshnessConfig
+         * @protected
+         */
+        runtimeFreshnessConfig: {
+            serverKey  : 'knowledge-base',
+            serviceName: 'Knowledge Base MCP server'
+        },
+        /**
+         * @member {String} serviceLabel='Knowledge Base'
+         * @protected
+         */
+        serviceLabel: 'Knowledge Base',
+        /**
          * @member {Object} writeGate=kbWriteGate
          * @summary Shared Knowledge Base Chroma write-admission gate. Injectable for tests.
          */
@@ -122,27 +120,11 @@ class HealthService extends Base {
     }
 
     /**
-     * Cached result of the most recent health check.
-     * Used to avoid redundant ChromaDB calls within the cache TTL window.
-     * @member {Object|null} #cachedHealth
-     * @private
+     * Knowledge Base logger reference for BaseHealthService cache/transition diagnostics.
+     * @member {Object} logger
+     * @protected
      */
-    #cachedHealth = null;
-
-    /**
-     * Timestamp (in milliseconds) of when the health check cache was last populated.
-     * @member {number|null} #lastCheckTime
-     * @private
-     */
-    #lastCheckTime = null;
-
-    /**
-     * Promise of the currently executing health check.
-     * Used for request deduplication to prevent "thundering herd" of health checks.
-     * @member {Promise<Object>|null} #healthCheckPromise
-     * @private
-     */
-    #healthCheckPromise = null;
+    logger = logger;
 
     /**
      * Lifecycle-owned embedding probe producer (`createEmbeddingProbeProducer`).
@@ -164,92 +146,6 @@ class HealthService extends Base {
             }
         }
     });
-
-    /**
-     * Duration (in milliseconds) for which cached HEALTHY results remain valid.
-     * Set to 5 minutes to balance freshness with performance.
-     * Unhealthy results are never cached to allow immediate recovery detection.
-     * @member {number} #cacheDuration
-     * @private
-     */
-    #cacheDuration = 5 * 60 * 1000;
-
-    /**
-     * The status from the previous health check, used to detect state transitions
-     * (e.g., recovery from 'unhealthy' to 'healthy') and log meaningful messages.
-     * @member {string|null} #previousStatus
-     * @private
-     */
-    #previousStatus = null;
-
-    /**
-     * Shared runtime freshness tracker.
-     * @member {RuntimeFreshnessTracker} #runtimeFreshnessTracker
-     * @private
-     */
-    #runtimeFreshnessTracker = runtimeFreshnessTracker;
-
-    /**
-     * Single-flight TTL holder bounding runtime-revision compares to one per interval across all health states.
-     * @member {{resolve: Function, clearCache: Function}} #runtimeRevisionSkewTracker
-     * @private
-     */
-    #runtimeRevisionSkewTracker = createCachedRuntimeRevisionReader();
-
-    /**
-     * Boot-time runtime identity captured before long-lived MCP clients can go stale.
-     * @member {Object} bootRuntimeIdentity
-     */
-    get bootRuntimeIdentity() {
-        return this.#runtimeFreshnessTracker.bootRuntimeIdentity;
-    }
-
-    set bootRuntimeIdentity(value) {
-        this.#runtimeFreshnessTracker.bootRuntimeIdentity = value || {};
-    }
-
-    /**
-     * Boot-time runtime identity read errors.
-     * @member {String[]} bootRuntimeFreshnessErrors
-     */
-    get bootRuntimeFreshnessErrors() {
-        return this.#runtimeFreshnessTracker.bootRuntimeFreshnessErrors;
-    }
-
-    set bootRuntimeFreshnessErrors(value) {
-        this.#runtimeFreshnessTracker.bootRuntimeFreshnessErrors = Array.isArray(value) ? value : [];
-    }
-
-    /**
-     * Optional unit-test seam for injecting boot/current runtime identity reads.
-     * @member {Function|null} runtimeFreshnessReader
-     */
-    runtimeFreshnessReader = null;
-
-    /**
-     * Optional unit-test seam for overriding {@link readRuntimeRevisionSkew} inputs
-     * (e.g. `filePath`, `revision`, `compare`, `comparedTo`, `now`).
-     * @member {Object|null} runtimeRevisionSkewOptions
-     */
-    runtimeRevisionSkewOptions = null;
-
-    /**
-     * ISO timestamp captured when this server module was loaded.
-     * @member {String} runtimeStartedAt
-     */
-    get runtimeStartedAt() {
-        return this.#runtimeFreshnessTracker.startedAt;
-    }
-
-    set runtimeStartedAt(value) {
-        this.#runtimeFreshnessTracker.startedAt = value;
-    }
-
-    /**
-     * Duration (in milliseconds) for which runtime freshness remains cached.
-     * @member {Number} runtimeFreshnessCacheDuration
-     */
-    runtimeFreshnessCacheDuration = 30 * 1000;
 
     /**
      * Checks if ChromaDB is running and accessible.
@@ -280,48 +176,25 @@ class HealthService extends Base {
      * @private
      */
     async #checkKnowledgeBaseCollection() {
-        const base = {
-            name  : aiConfig.collectionName,
-            exists: false,
-            count : 0
-        };
-
-        let collection;
-
-        try {
-            collection = await ChromaManager.getKnowledgeBaseCollection();
-        } catch (error) {
-            return {
-                ...base,
-                error: error.message
-            };
-        }
+        const base = {name: aiConfig.collectionName, exists: false, count: 0};
 
         for (let attempt = 0; attempt < 2; attempt++) {
+            let collection;
+
             try {
-                return {
-                    ...base,
-                    exists: true,
-                    count : await collection.count()
-                };
+                collection = await ChromaManager.getKnowledgeBaseCollection();
+            } catch (error) {
+                return {...base, error: error.message};
+            }
+
+            try {
+                return {...base, exists: true, count: await collection.count()};
             } catch (error) {
                 if (attempt > 0 || !ChromaManager.isCollectionNotFoundError(error)) {
-                    return {
-                        ...base,
-                        error: error.message
-                    };
+                    return {...base, error: error.message};
                 }
 
                 ChromaManager.invalidateKnowledgeBaseCollectionCache();
-
-                try {
-                    collection = await ChromaManager.getKnowledgeBaseCollection();
-                } catch (retryError) {
-                    return {
-                        ...base,
-                        error: retryError.message
-                    };
-                }
             }
         }
 
@@ -374,49 +247,16 @@ class HealthService extends Base {
      * @private
      */
     #applyEmbeddingProbe(payload) {
-        const probe    = this.#embeddingProbeProducer.readState(),
-              prefix   = 'Knowledge Base embedding probe',
-              features = {...payload.features};
-
-        let details = (payload.details || []).filter(detail => !detail.startsWith(prefix)),
-            status  = payload.status;
-
-        if (probe.status === 'healthy') {
-            features.embedding = true;
-
-            if (probe.slow) {
-                details.push(`${prefix} slow: an attempt has been in flight ${Math.round(probe.inFlightMs / 1000)}s (issued budget ${probe.issuedTimeoutMs}ms, last healthy vector ${Math.round(probe.ageMs / 1000)}s old) — the loop is running SLOWLY, not stopped`);
-            }
-
-            return {...payload, features, details};
-        }
-
-        features.embedding = ['failed', 'terminal', 'stale'].includes(probe.status) ? false : null;
-        status             = status === 'unhealthy' ? 'unhealthy' : 'degraded';
-        details            = details.filter(detail => detail !== 'All features are operational');
-
-        if (probe.status === 'failed' || probe.status === 'terminal') {
-            details.push(formatEmbeddingProbeFailureDetail(
-                prefix,
-                {...probe, error: probe.error || 'unknown embedding-provider error'},
-                {includeDeadline: true}
-            ));
-        } else if (probe.status === 'stale') {
-            details.push(`${prefix} ${probe.stuck === 'budget-exceeded'
-                ? `has an attempt STUCK in flight ${Math.round(probe.inFlightMs / 1000)}s, past the ${probe.issuedTimeoutMs}ms budget it was ISSUED under — the deadline did not fire`
-                : probe.stuck === 'unobservable'
-                    ? 'has an active flight whose issued basis is unobservable — treating as stuck'
-                    : `is stale: last healthy vector is ${Math.round(probe.ageMs / 1000)}s old (cadence ${probe.cadenceMs}ms, deadline ${probe.timeoutMs}ms, no attempt in flight)`}`);
-        } else {
-            const reason = probe.status === 'unavailable'
-                ? `producer not started — no embedding observation exists (configured deadline ${aiConfig.healthcheck.embeddingProbeTimeoutMs}ms)`
-                : probe.status === 'disabled'
-                    ? `producer intentionally disabled — no embedding observation exists (deadline ${probe.timeoutMs}ms)`
-                    : `${probe.inFlight ? 'first run in flight' : 'no result yet'} (deadline ${probe.timeoutMs}ms)`;
-            details.push(`${prefix} ${probe.status}: ${reason}`);
-        }
-
-        return {...payload, status, features, details};
+        return applyEmbeddingProbeOverlay(payload, this.#embeddingProbeProducer.readState(), {
+            prefix                 : 'Knowledge Base embedding probe',
+            degradeOnUnobserved    : true,
+            featureKey             : 'embedding',
+            healthyArtifactLabel   : 'vector',
+            includeDeadline        : true,
+            unknownError           : 'unknown embedding-provider error',
+            formatUnavailableReason: () =>
+                `producer not started — no embedding observation exists (configured deadline ${aiConfig.healthcheck.embeddingProbeTimeoutMs}ms)`
+        });
     }
 
     /**
@@ -492,9 +332,9 @@ class HealthService extends Base {
      * - unhealthy: ChromaDB not reachable
      *
      * @returns {Promise<object>} A comprehensive health status payload
-     * @private
+     * @protected
      */
-    async #performHealthCheck() {
+    async performHealthCheck() {
         const payload = {
             status   : 'healthy',
             timestamp: new Date().toISOString(),
@@ -528,7 +368,7 @@ class HealthService extends Base {
         if (!connectionCheck.running) {
             payload.status = 'unhealthy';
             payload.details.push(connectionCheck.error);
-            return payload;
+            return this.#applyEmbeddingProbe(payload);
         }
 
         // Step 2: Check collections
@@ -548,180 +388,36 @@ class HealthService extends Base {
             payload.details.push('All features are operational');
         }
 
-        return payload;
+        return this.#applyEmbeddingProbe(payload);
     }
 
     /**
-     * Public API: Checks the health of the Knowledge Base with intelligent caching.
-     *
-     * Intent: This is the primary entry point for all health checks. It uses a
-     * 5-minute cache to avoid hammering ChromaDB with redundant heartbeat calls,
-     * which is especially important when:
-     * - The MCP server is handling multiple concurrent tool requests
-     * - Agents are debugging issues and repeatedly calling healthcheck
-     * - The startup sequence is running automatic summarization
-     *
-     * IMPORTANT: Only 'healthy' results are cached. Unhealthy/degraded results are
-     * always fresh, allowing immediate recovery detection when users fix issues
-     * (e.g., by starting ChromaDB or configuring the embedding provider). This ensures good UX -
-     * users don't have to wait 5 minutes to retry after fixing a problem.
-     *
-     * Recovery detection: If the status changes between checks (e.g., from 'unhealthy'
-     * to 'healthy'), we log a clear message so users know their fix worked.
-     *
-     * @returns {Promise<object>} A health status payload
+     * @summary Overlays live runtime freshness and embedding-probe state onto a cached healthy payload.
+     * @param {Object} cached Cached healthy payload.
+     * @returns {Promise<Object>}
+     * @protected
      */
-    async healthcheck() {
-        const now = Date.now();
+    async refreshCachedHealth(cached) {
+        return this.#applyEmbeddingProbe(await super.refreshCachedHealth(cached));
+    }
 
-        // Only use cache if the previous result was healthy
-        // Unhealthy/degraded results are never cached to allow immediate recovery
-        if (this.#cachedHealth &&
-            this.#cachedHealth.status === 'healthy' &&
-            this.#lastCheckTime) {
-            const age = now - this.#lastCheckTime;
-
-            // If the cache is still fresh (< 5 minutes old), return it immediately
-            if (age < this.#cacheDuration) {
-                logger.debug(`[HealthService] Using cached health status (age: ${Math.round(age / 1000)}s)`);
-                return this.#applyEmbeddingProbe({
-                    ...this.#cachedHealth,
-                    runtimeFreshness: await this.resolveRuntimeFreshness(),
-                    writeGate       : await this.resolveWriteGate()
-                });
-            }
-        }
-
-        // Check for in-flight request (deduplication)
-        if (this.#healthCheckPromise) {
-            logger.debug('[HealthService] Joining in-flight health check...');
-            const joined = await this.#healthCheckPromise;
-            return {
-                ...joined,
-                writeGate: await this.resolveWriteGate()
-            };
-        }
-
-        // Cache is stale, was unhealthy, or doesn't exist - perform a fresh check
-        logger.debug('[HealthService] Performing fresh health check');
-
-        // Create the promise and store it
-        this.#healthCheckPromise = this.#performHealthCheck()
-            .then(payload => this.#applyEmbeddingProbe(payload))
-            .finally(() => {
-                // Always clear the promise when done, success or fail
-                this.#healthCheckPromise = null;
-            });
-
-        const health = await this.#healthCheckPromise;
-
-        // Detect and log meaningful state transitions
-        // This helps users understand when their fixes (like starting ChromaDB) succeed
-        if (this.#previousStatus && this.#previousStatus !== health.status) {
-            if (this.#previousStatus === 'unhealthy' && health.status === 'healthy') {
-                logger.info('🎉 [HealthService] System recovered! Knowledge Base is now fully operational.');
-            } else if (this.#previousStatus === 'unhealthy' && health.status === 'degraded') {
-                logger.info('⚠️  [HealthService] System partially recovered. ChromaDB is running but some features unavailable.');
-            } else if (this.#previousStatus === 'degraded' && health.status === 'healthy') {
-                logger.info('✅ [HealthService] System fully recovered! All features now operational.');
-            } else if ((this.#previousStatus === 'healthy' || this.#previousStatus === 'degraded') && health.status === 'unhealthy') {
-                logger.warn('⚠️  [HealthService] System became unhealthy. Tools may fail until dependencies are resolved.');
-            }
-        }
-
-        // Update the cache with this fresh result
-        // Note: Even unhealthy results are stored, but won't be returned from cache
-        this.#cachedHealth   = health;
-        this.#lastCheckTime  = now;
-        this.#previousStatus = health.status;
-
+    /**
+     * @summary Attaches live write-gate state on every `healthcheck()` return path.
+     * @param {Object} payload Health payload.
+     * @returns {Promise<Object>}
+     * @protected
+     */
+    async finalizeHealthResponse(payload) {
         return {
-            ...health,
+            ...payload,
             writeGate: await this.resolveWriteGate()
         };
     }
 
     /**
-     * Ensures the Knowledge Base is healthy before allowing an operation to proceed.
-     *
-     * Intent: This is the "gatekeeper" method used by tool handlers to fail-fast
-     * with a clear error message if dependencies are not available.
-     *
-     * By throwing an exception, we ensure that:
-     * 1. The operation doesn't attempt to use ChromaDB/Gemini and get cryptic errors
-     * 2. The agent receives a clear, actionable error message via the MCP protocol
-     * 3. Users understand exactly what needs to be fixed
-     *
-     * This method leverages the cached health check, so calling it frequently
-     * (e.g., before each tool invocation) has minimal performance impact.
-     *
-     * Note: ChromaDB and an observed-healthy embedding path are required for retrieval, since
-     * adding/querying knowledge requires text embeddings. Provider configuration alone is never
-     * treated as availability. Database lifecycle is managed outside the MCP tool surface;
-     * degraded state only permits health/introspection helpers that do not touch the vector store.
-     *
-     * @throws {Error} If the Knowledge Base is not fully healthy, with a detailed message
-     * @returns {Promise<void>}
-     */
-    async ensureHealthy() {
-        const health = await this.healthcheck();
-
-        if (health.status !== 'healthy') {
-            // Build a multi-line error message with all the issues detected
-            const details   = health.details.join('\n  - ');
-            const statusMsg = health.status === 'unhealthy' ? 'not available' : 'not fully operational';
-            throw new Error(`Knowledge Base is ${statusMsg}:\n  - ${details}`);
-        }
-    }
-
-    /**
-     * Clears the health check cache, forcing the next call to perform a fresh check.
-     *
-     * Intent: This is primarily useful for testing and debugging scenarios where
-     * you need to immediately verify a fix (e.g., after starting ChromaDB)
-     * without waiting for the 5-minute cache to expire.
-     */
-    clearCache() {
-        this.#cachedHealth    = null;
-        this.#lastCheckTime   = null;
-        this.#runtimeFreshnessTracker.clearCache();
-        this.#runtimeRevisionSkewTracker.clearCache();
-        logger.debug('[HealthService] Cache cleared, next health check will be fresh');
-    }
-
-    /**
-     * Resolves the live runtime freshness diagnostic for the attached KB MCP process.
-     *
-     * Intent: a process can be dependency-healthy while stale relative to the checkout/config an
-     * agent is inspecting. Keeping this lightweight warning in healthcheck avoids duplicate source
-     * tickets when the right action is restart/reconnect.
-     *
-     * @returns {Promise<Object>} Runtime freshness diagnostic payload.
-     */
-    async resolveRuntimeFreshness() {
-        return this.#runtimeFreshnessTracker.resolve({
-            reader       : this.runtimeFreshnessReader,
-            cacheDuration: this.runtimeFreshnessCacheDuration
-        });
-    }
-
-    /**
-     * @summary Resolves the running plane image revision's commit distance behind `dev`.
-     *
-     * Delegates through a per-service single-flight 5-minute TTL holder over unauthenticated GitHub
-     * REST `fetch` so degraded and unhealthy checks never multiply compares. Never throws and never
-     * alters `status`.
-     *
-     * @returns {Promise<{revision: (String|null), behindBy: (Number|null), comparedTo: String, checkedAt: String, reason: (String|null)}>}
-     */
-    async resolveRuntimeRevisionSkew() {
-        return this.#runtimeRevisionSkewTracker.resolve(this.runtimeRevisionSkewOptions || {});
-    }
-
-    /**
      * @summary Resolves the live Knowledge Base write-gate state and in-flight Chroma write count.
      *
-     * Evaluated fresh on every `healthcheck()` return path (never served from `#cachedHealth`) so
+     * Evaluated fresh on every `healthcheck()` return path (never served from `cachedHealth`) so
      * maintenance coordinators polling for drain acknowledgement observe current gate and in-flight state.
      * @returns {Promise<{gate: String, leaseId: String|null, inFlightWrites: Number}>}
      */

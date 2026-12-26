@@ -1,25 +1,22 @@
-import fs                                  from 'fs/promises';
-import fsExtra                             from 'fs-extra';
-import path                                from 'path';
-import {fileURLToPath}                     from 'url';
-import aiConfig                            from '../../mcp/server/memory-core/config.mjs';
-import Base                                from 'neo.mjs/src/core/Base.mjs';
-import {isBundleRestorable}                from './helpers/bundleIntegrity.mjs';
-import {readWakeDelivery}                  from './wakeDeliveryReader.mjs';
-import {readDeployedRevision}              from '../shared/deployedRevision.mjs';
-import {createCachedRuntimeRevisionReader} from '../shared/runtimeRevisionSkew.mjs';
-import RuntimeFreshnessService             from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
-import ChromaManager                       from './managers/ChromaManager.mjs';
-import StorageRouter                       from './managers/StorageRouter.mjs';
-import ChromaLifecycleService              from './lifecycle/ChromaLifecycleService.mjs';
-import logger                              from '../../mcp/server/memory-core/logger.mjs';
-import {readGateState}                     from '../../scripts/lifecycle/wakeSafetyGate.mjs';
+import fs                     from 'fs/promises';
+import fsExtra                from 'fs-extra';
+import path                   from 'path';
+import aiConfig               from '../../mcp/server/memory-core/config.mjs';
+import BaseHealthService      from '../../mcp/server/shared/services/BaseHealthService.mjs';
+import {isBundleRestorable}   from './helpers/bundleIntegrity.mjs';
+import {readWakeDelivery}     from './wakeDeliveryReader.mjs';
+import {readDeployedRevision} from '../shared/deployedRevision.mjs';
+import ChromaManager          from './managers/ChromaManager.mjs';
+import StorageRouter          from './managers/StorageRouter.mjs';
+import ChromaLifecycleService from './lifecycle/ChromaLifecycleService.mjs';
+import logger                 from '../../mcp/server/memory-core/logger.mjs';
+import {readGateState}        from '../../scripts/lifecycle/wakeSafetyGate.mjs';
 import {
+    applyEmbeddingProbeOverlay,
     createEmbeddingProbeProducer,
     createEmbeddingProbeTimeoutError,
-    formatEmbeddingProbeFailureDetail,
     runAttributedEmbeddingProbe
-}                               from '../shared/embeddingProbe.mjs';
+}                             from '../shared/embeddingProbe.mjs';
 import RequestContextService, {
     SHARED_USER_ID,
     hasCoreSwarmParticipant,
@@ -43,29 +40,6 @@ import {
     probeLoopbackFamilies,
     tcpConnectProbe
 } from './helpers/loopbackFamilyProbe.mjs';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-const
-    configPath              = path.resolve(__dirname, '../../config.mjs'),
-    openApiPath             = path.resolve(__dirname, '../../mcp/server/memory-core/openapi.yaml'),
-    runtimeFreshnessTracker = RuntimeFreshnessService.createTracker({
-        files  : [{
-            key       : 'configDigest',
-            path      : configPath,
-            errorLabel: 'config digest'
-        }, {
-            key       : 'openApiDigest',
-            path      : openApiPath,
-            errorLabel: 'OpenAPI digest'
-        }],
-        serviceName       : 'Memory Core MCP server',
-        identityLabel     : 'config/schema identity',
-        assertionFacts    : 'provider, config, or tool-schema facts',
-        restartScope      : 'cached provider/config state',
-        statusFields      : ['configDigest', 'openApiDigest'],
-        unavailableSummary: 'config digest and OpenAPI digest'
-    });
 
 /**
  * @summary Heartbeat-liveness file path resolution shared with `SwarmHeartbeatService`.
@@ -587,7 +561,7 @@ async function buildSubscriptionArmingBlock() {
  * error messages to guide users toward resolution.
  *
  * @class Neo.ai.services.memory-core.HealthService
- * @extends Neo.core.Base
+ * @extends Neo.ai.mcp.server.shared.services.BaseHealthService
  * @singleton
  */
 
@@ -1109,16 +1083,7 @@ export function foldHeavyMaintenanceStarvation({payload, inspection, now, staleA
     return observation;
 }
 
-const UNHEALTHY_TRANSITION_LOG = ['warn', '⚠️  [HealthService] System became unhealthy. Tools may fail until dependencies are resolved.'],
-      STATUS_TRANSITION_LOGS   = {
-          'unhealthy->healthy' : ['info', '🎉 [HealthService] System recovered! Memory Core is now fully operational.'],
-          'unhealthy->degraded': ['info', '⚠️  [HealthService] System partially recovered. ChromaDB is running but some features unavailable.'],
-          'degraded->healthy'  : ['info', '✅ [HealthService] System fully recovered! All features now operational.'],
-          'healthy->unhealthy' : UNHEALTHY_TRANSITION_LOG,
-          'degraded->unhealthy': UNHEALTHY_TRANSITION_LOG
-      };
-
-class HealthService extends Base {
+class HealthService extends BaseHealthService {
     static config = {
         /**
          * @member {String} className='Neo.ai.services.memory-core.HealthService'
@@ -1129,40 +1094,50 @@ class HealthService extends Base {
          * @member {Boolean} singleton=true
          * @protected
          */
-        singleton: true
+        singleton: true,
+        /**
+         * @member {Boolean} cacheHealthyResponses=true
+         * @protected
+         */
+        cacheHealthyResponses: true,
+        /**
+         * @member {String} cacheLogMethod='fileDebug'
+         * @protected
+         */
+        cacheLogMethod: 'fileDebug',
+        /**
+         * @member {Boolean} cacheRuntimeRevisionSkew=true
+         * @protected
+         */
+        cacheRuntimeRevisionSkew: true,
+        /**
+         * @member {Object} ensureHealthyOptions={freshObservability:false}
+         * @protected
+         */
+        ensureHealthyOptions: {freshObservability: false},
+        /**
+         * @member {Object} runtimeFreshnessConfig
+         * @protected
+         */
+        runtimeFreshnessConfig: {
+            serverKey     : 'memory-core',
+            serviceName   : 'Memory Core MCP server',
+            assertionFacts: 'provider, config, or tool-schema facts',
+            restartScope  : 'cached provider/config state'
+        },
+        /**
+         * @member {String} serviceLabel='Memory Core'
+         * @protected
+         */
+        serviceLabel: 'Memory Core'
     }
 
     /**
-     * Cached result of the most recent health check.
-     * Used to avoid redundant ChromaDB calls within the cache TTL window.
-     * @member {Object|null} #cachedHealth
-     * @private
+     * Memory Core logger reference for BaseHealthService cache/transition diagnostics.
+     * @member {Object} logger
+     * @protected
      */
-    #cachedHealth = null;
-
-    /**
-     * Timestamp (in milliseconds) of when the health check cache was last populated.
-     * @member {number|null} #lastCheckTime
-     * @private
-     */
-    #lastCheckTime = null;
-
-    /**
-     * Promise of the currently executing health check.
-     * Used for request deduplication to prevent "thundering herd" of health checks.
-     * @member {Promise<Object>|null} #healthCheckPromise
-     * @private
-     */
-    #healthCheckPromise = null;
-
-    /**
-     * Duration (in milliseconds) for which cached HEALTHY results remain valid.
-     * Set to 5 minutes to balance freshness with performance.
-     * Unhealthy results are never cached to allow immediate recovery detection.
-     * @member {number} #cacheDuration
-     * @private
-     */
-    #cacheDuration = 5 * 60 * 1000;
+    logger = logger;
 
     /**
      * Lifecycle-owned embedding write-canary producer (`createEmbeddingProbeProducer`).
@@ -1174,14 +1149,6 @@ class HealthService extends Base {
     #embeddingWriteCanaryProducer = createEmbeddingProbeProducer({
         wrapRun: (fn, ctx) => MemoryCoreRecorderService.trackJob('embedding-write-canary', () => fn(ctx))
     });
-
-    /**
-     * The status from the previous health check, used to detect state transitions
-     * (e.g., recovery from 'unhealthy' to 'healthy') and log meaningful messages.
-     * @member {string|null} #previousStatus
-     * @private
-     */
-    #previousStatus = null;
 
     /**
      * Last-known outcomes for orchestrator-owned maintenance tasks.
@@ -1208,75 +1175,6 @@ class HealthService extends Base {
      * @private
      */
     #startupDependencies = {};
-
-    /**
-     * Shared runtime freshness tracker.
-     * @member {RuntimeFreshnessTracker} #runtimeFreshnessTracker
-     * @private
-     */
-    #runtimeFreshnessTracker = runtimeFreshnessTracker;
-
-    /**
-     * Single-flight TTL holder bounding runtime-revision compares to one per interval across all health states.
-     * @member {{resolve: Function, clearCache: Function}} #runtimeRevisionSkewTracker
-     * @private
-     */
-    #runtimeRevisionSkewTracker = createCachedRuntimeRevisionReader();
-
-    /**
-     * Boot-time runtime identity captured before long-lived MCP clients can go stale.
-     * @member {Object} bootRuntimeIdentity
-     */
-    get bootRuntimeIdentity() {
-        return this.#runtimeFreshnessTracker.bootRuntimeIdentity;
-    }
-
-    set bootRuntimeIdentity(value) {
-        this.#runtimeFreshnessTracker.bootRuntimeIdentity = value || {};
-    }
-
-    /**
-     * Boot-time runtime identity read errors.
-     * @member {String[]} bootRuntimeFreshnessErrors
-     */
-    get bootRuntimeFreshnessErrors() {
-        return this.#runtimeFreshnessTracker.bootRuntimeFreshnessErrors;
-    }
-
-    set bootRuntimeFreshnessErrors(value) {
-        this.#runtimeFreshnessTracker.bootRuntimeFreshnessErrors = Array.isArray(value) ? value : [];
-    }
-
-    /**
-     * Optional unit-test seam for injecting boot/current runtime identity reads.
-     * @member {Function|null} runtimeFreshnessReader
-     */
-    runtimeFreshnessReader = null;
-
-    /**
-     * Optional unit-test seam for overriding {@link readRuntimeRevisionSkew} inputs
-     * (e.g. `filePath`, `revision`, `compare`, `comparedTo`, `now`).
-     * @member {Object|null} runtimeRevisionSkewOptions
-     */
-    runtimeRevisionSkewOptions = null;
-
-    /**
-     * ISO timestamp captured when this service module was loaded.
-     * @member {String} runtimeStartedAt
-     */
-    get runtimeStartedAt() {
-        return this.#runtimeFreshnessTracker.startedAt;
-    }
-
-    set runtimeStartedAt(value) {
-        this.#runtimeFreshnessTracker.startedAt = value;
-    }
-
-    /**
-     * Duration (in milliseconds) for which runtime freshness remains cached.
-     * @member {Number} runtimeFreshnessCacheDuration
-     */
-    runtimeFreshnessCacheDuration = 30 * 1000;
 
     /**
      * Connect seam for the boot-time loopback bind-family probe.
@@ -1418,52 +1316,6 @@ class HealthService extends Base {
                 ChromaManager.invalidateCollectionCache(collectionType);
             }
         }
-    }
-
-    /**
-     * Builds a request-fresh healthcheck snapshot from a cached healthy payload.
-     *
-     * The broader healthcheck cache intentionally preserves expensive dependency probes for the
-     * `ensureHealthy()` gate. Direct operator healthcheck calls still need request-time observability:
-     * a fresh `timestamp` and live collection counts. Keeping this logic inside the singleton avoids
-     * exporting a one-off helper and lets the method use the existing private collection probe directly.
-     *
-     * @param {Object} cachedHealth Previously cached healthy healthcheck payload.
-     * @param {Number|Date} now Request time used for the returned `timestamp`.
-     * @param {Object} [options]
-     * @param {Number} [options.chromaProbeTimeoutMs=aiConfig.healthcheck.chromaProbeTimeoutMs] Chroma probe timeout budget.
-     * @returns {Promise<Object|null>} Fresh request snapshot or `null` when a full healthcheck is required.
-     * @private
-     */
-    async #buildRequestFreshCachedHealth(cachedHealth, now, {chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs} = {}) {
-        if (!cachedHealth) return null;
-
-        let collectionsCheck;
-        try {
-            collectionsCheck = await this.#checkCollections(chromaProbeTimeoutMs);
-        } catch {
-            return null;
-        }
-
-        if (collectionsCheck?.error || !collectionsCheck?.memories?.exists || !collectionsCheck?.summaries?.exists) {
-            return null;
-        }
-
-        const database   = cachedHealth.database || {},
-              connection = database.connection || {};
-
-        return this.#applyEmbeddingWriteCanary({
-            ...cachedHealth,
-            timestamp       : new Date(now).toISOString(),
-            runtimeFreshness: await this.resolveRuntimeFreshness(),
-            database        : {
-                ...database,
-                connection: {
-                    ...connection,
-                    collections: {memories: {...collectionsCheck.memories}, summaries: {...collectionsCheck.summaries}}
-                }
-            }
-        });
     }
 
     /**
@@ -1619,93 +1471,21 @@ class HealthService extends Base {
     }
 
     /**
-     * Resolves the live runtime freshness diagnostic for the attached Memory Core MCP process.
-     *
-     * A stale runtime is a warning, not a service outage: callers can still use healthy read
-     * paths while being told to restart before asserting provider/config/schema state.
-     *
-     * @returns {Promise<Object>} Runtime freshness diagnostic payload.
-     */
-    async resolveRuntimeFreshness() {
-        return this.#runtimeFreshnessTracker.resolve({
-            reader       : this.runtimeFreshnessReader,
-            cacheDuration: this.runtimeFreshnessCacheDuration
-        });
-    }
-
-    /**
-     * @summary Resolves the running plane image revision's commit distance behind `dev`.
-     *
-     * Delegates through a per-service single-flight 5-minute TTL holder over unauthenticated GitHub
-     * REST `fetch` so degraded and unhealthy checks never multiply compares. Never throws and never
-     * alters `status` or `posture`.
-     *
-     * @returns {Promise<{revision: (String|null), behindBy: (Number|null), comparedTo: String, checkedAt: String, reason: (String|null)}>}
-     */
-    async resolveRuntimeRevisionSkew() {
-        return this.#runtimeRevisionSkewTracker.resolve(this.runtimeRevisionSkewOptions || {});
-    }
-
-
-
-    /**
      * @summary Overlays current canary truth onto a health payload — EVERY return path, no exceptions.
      *
-     * The overlay is unconditional: a status-conditional overlay would drop current pending state,
-     * so pending projects as a non-degrading detail even
-     * when the payload stays healthy, and a settled failure degrades a cached-green payload
-     * immediately. When nothing degrades, the SAME object is returned (identity preserved for
-     * the `ensureHealthy()` fast path); when projecting, a new object with a new details array
-     * is built — a cached payload is never mutated in place.
-     *
-     * Degradation DETECTION, not verbose reporting: the lean liveness payload keeps status +
-     * one details entry (with the backoff reason), never the full canary sub-object.
+     * Delegates to {@link applyEmbeddingProbeOverlay} so healthy non-slow reads preserve cached
+     * payload identity (zero clone) while degraded/fault states return non-mutating copies.
      *
      * @param {Object} payload Health payload under construction or from cache.
      * @returns {Object} The same payload (healthy canary) or a projected copy.
      * @private
      */
     #applyEmbeddingWriteCanary(payload) {
-        const canary      = this.#embeddingWriteCanaryProducer.readState(),
-              prefix      = 'Embedding write canary',
-              hadCanary   = payload.details?.some(detail => detail.startsWith(prefix)),
-              baseDetails = () => (payload.details || []).filter(detail => !detail.startsWith(prefix));
-
-        if (canary.status === 'healthy') {
-            if (!canary.slow && !hadCanary) return payload;
-            const details = baseDetails();
-            // Report slowness without degrading status so healthy planes do not trigger container restarts.
-            if (canary.slow) {
-                details.push(`${prefix} slow: an attempt has been in flight ${Math.round(canary.inFlightMs / 1000)}s (issued budget ${canary.issuedTimeoutMs}ms, last healthy result ${Math.round(canary.ageMs / 1000)}s old) — the loop is running SLOWLY, not stopped`);
-            }
-            return {...payload, details};
-        }
-
-        let details = baseDetails(),
-            status  = payload.status;
-
-        if (canary.status === 'failed' || canary.status === 'terminal' || canary.status === 'stale') {
-            status  = status === 'unhealthy' ? 'unhealthy' : 'degraded';
-            details = details.filter(detail => detail !== 'All features are operational');
-            details.push(
-                canary.status === 'stale'
-                    ? `${prefix} ${canary.stuck === 'budget-exceeded'
-                        ? `attempt STUCK in flight ${Math.round(canary.inFlightMs / 1000)}s, past the ${canary.issuedTimeoutMs}ms budget it was ISSUED under — the deadline did not fire`
-                        : canary.stuck === 'unobservable'
-                            ? 'a flight is active but its issued basis is unobservable — treating as stuck'
-                            : `loop not running (last healthy result ${Math.round(canary.ageMs / 1000)}s old, cadence ${canary.cadenceMs}ms, no attempt in flight)`}`
-                    : formatEmbeddingProbeFailureDetail(prefix, {...canary, error: canary.error || 'unknown error'})
-            );
-        } else {
-            const reason = canary.status === 'unavailable'
-                ? `producer not started (configured cadence ${aiConfig.healthcheck.embeddingWriteCanaryCadenceMs}ms) — scheduling is owned by the server boot`
-                : canary.status === 'disabled'
-                    ? 'producer intentionally disabled (cadence <= 0) — scheduling is off until a positive cadence re-arms it'
-                    : (canary.inFlight ? 'run in flight' : 'no result yet');
-            details.push(`${prefix} ${canary.status}: ${reason}`);
-        }
-
-        return {...payload, status, details};
+        return applyEmbeddingProbeOverlay(payload, this.#embeddingWriteCanaryProducer.readState(), {
+            prefix                 : 'Embedding write canary',
+            formatUnavailableReason: () =>
+                `producer not started (configured cadence ${aiConfig.healthcheck.embeddingWriteCanaryCadenceMs}ms) — scheduling is owned by the server boot`
+        });
     }
 
     /**
@@ -1794,9 +1574,9 @@ class HealthService extends Base {
      * @param {Object} [options]
      * @param {Number} [options.chromaProbeTimeoutMs=aiConfig.healthcheck.chromaProbeTimeoutMs] Chroma probe timeout budget.
      * @returns {Promise<object>} A comprehensive health status payload
-     * @private
+     * @protected
      */
-    async #performHealthCheck({chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs} = {}) {
+    async performHealthCheck({chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs} = {}) {
         const payload = {
             status          : 'healthy',
             posture         : 'clear',
@@ -1895,91 +1675,65 @@ class HealthService extends Base {
      * request-bound `Mcp-Session-Id` first) in the caller's own request context.
      * @param {Object} payload Health payload, possibly shared.
      * @returns {Object} A copy carrying `session.currentId`; the shared payload is never mutated.
-     * @private
+     * @protected
      */
-    #forCaller(payload) {
-        return {...payload, session: {currentId: Neo.ns('Neo.ai.services.memory-core.SessionService', false)?.currentSessionId}}
+    finalizeHealthResponse(payload) {
+        return {...payload, session: {currentId: Neo.ns('Neo.ai.services.memory-core.SessionService', false)?.currentSessionId}};
     }
 
     /**
-     * Public API: Checks the health of the Memory Core with intelligent caching.
-     *
-     * Intent: This is the primary entry point for all health checks. It uses a
-     * 5-minute cache to avoid hammering ChromaDB with redundant heartbeat calls,
-     * which is especially important when:
-     * - The MCP server is handling multiple concurrent tool requests
-     * - Agents are debugging issues and repeatedly calling healthcheck
-     * - The startup sequence is running automatic summarization
-     *
-     * IMPORTANT: Only 'healthy' results are cached. Unhealthy/degraded results are
-     * always fresh, allowing immediate recovery detection when users fix issues
-     * (e.g., by starting ChromaDB or setting GEMINI_API_KEY). This ensures good UX -
-     * users don't have to wait 5 minutes to retry after fixing a problem.
-     *
-     * Recovery detection: If the status changes between checks (e.g., from 'unhealthy'
-     * to 'healthy'), we log a clear message so users know their fix worked.
-     *
+     * @summary Serves cached healthy payloads on the fast path (`freshObservability: false`) or
+     * refreshes live collection counts and runtime freshness for direct operator checks.
+     * @param {Object} cached Cached healthy payload.
+     * @param {Number} now Request timestamp in milliseconds.
      * @param {Object} [options]
      * @param {Boolean} [options.freshObservability=true] Refresh request-facing fields on cached healthy results.
      * @param {Number} [options.chromaProbeTimeoutMs=aiConfig.healthcheck.chromaProbeTimeoutMs] Chroma probe timeout budget.
-     * @returns {Promise<object>} A health status payload with session information
+     * @returns {Promise<Object|null>}
+     * @protected
      */
-    async healthcheck({freshObservability = true, chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs} = {}) {
+    async refreshCachedHealth(cached, now, {
+        freshObservability   = true,
+        chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs
+    } = {}) {
+        if (!freshObservability) return this.#applyEmbeddingWriteCanary(cached);
+
+        let collectionsCheck;
         try {
-            const now = Date.now();
+            collectionsCheck = await this.#checkCollections(chromaProbeTimeoutMs);
+        } catch {
+            return null;
+        }
 
-            // Every result is stored below, but only cached healthy results are served; unhealthy/degraded checks re-probe for immediate recovery.
-            if (this.#cachedHealth?.status === 'healthy' && this.#lastCheckTime) {
-                const age = now - this.#lastCheckTime;
+        if (collectionsCheck?.error || !collectionsCheck?.memories?.exists || !collectionsCheck?.summaries?.exists) {
+            return null;
+        }
 
-                if (age < this.#cacheDuration) {
-                    logger.fileDebug(`[HealthService] Using cached health status (age: ${Math.round(age / 1000)}s)`);
+        const database   = cached.database || {},
+              connection = database.connection || {};
 
-                    if (!freshObservability) {
-                        return this.#forCaller(this.#applyEmbeddingWriteCanary(this.#cachedHealth));
-                    }
-
-                    const freshCachedHealth = await this.#buildRequestFreshCachedHealth(this.#cachedHealth, now, {chromaProbeTimeoutMs});
-                    if (freshCachedHealth) {
-                        return this.#forCaller(freshCachedHealth);
-                    }
-
-                    this.clearCache();
+        return this.#applyEmbeddingWriteCanary({
+            ...cached,
+            timestamp       : new Date(now).toISOString(),
+            runtimeFreshness: await this.resolveRuntimeFreshness(),
+            database        : {
+                ...database,
+                connection: {
+                    ...connection,
+                    collections: {memories: {...collectionsCheck.memories}, summaries: {...collectionsCheck.summaries}}
                 }
             }
+        });
+    }
 
-            if (this.#healthCheckPromise) {
-                logger.fileDebug('[HealthService] Joining in-flight health check...');
-                return this.#forCaller(await this.#healthCheckPromise);
-            }
-
-            logger.fileDebug('[HealthService] Performing fresh health check');
-
-            this.#healthCheckPromise = this.#performHealthCheck({chromaProbeTimeoutMs})
-                .finally(() => { this.#healthCheckPromise = null; });
-
-            const health     = await this.#healthCheckPromise,
-                  transition = this.#previousStatus && STATUS_TRANSITION_LOGS[`${this.#previousStatus}->${health.status}`];
-
-            if (transition) {
-                logger[transition[0]](transition[1]);
-            }
-
-            this.#cachedHealth   = health;
-            this.#lastCheckTime  = now;
-            this.#previousStatus = health.status;
-
-            return this.#forCaller(health);
-        } catch (error) {
-            logger.error('[HealthService] Unexpected error during health check:', error);
-            return this.#applyEmbeddingWriteCanary({
-                status : 'unhealthy',
-                details: [`Unexpected error: ${error.message}`],
-                error  : 'Health check failed unexpectedly',
-                message: error.message,
-                code   : 'HEALTH_CHECK_ERROR'
-            });
-        }
+    /**
+     * @summary Returns a structured unhealthy payload carrying current canary state on unexpected errors.
+     * @param {Error} error Unexpected healthcheck failure.
+     * @returns {Object}
+     * @protected
+     */
+    onHealthCheckError(error) {
+        return this.#applyEmbeddingWriteCanary(this.buildUnexpectedHealthError(error, true));
     }
 
     /**
@@ -2012,39 +1766,6 @@ class HealthService extends Base {
             dbPath    : aiConfig.storagePaths.graph,
             currentPid: process.pid
         });
-    }
-
-    /**
-     * Ensures the Memory Core is healthy before allowing an operation to proceed.
-     *
-     * Intent: This is the "gatekeeper" method used by tool handlers to fail-fast
-     * with a clear error message if dependencies are not available.
-     *
-     * By throwing an exception, we ensure that:
-     * 1. The operation doesn't attempt to use unavailable storage/provider dependencies and get cryptic errors
-     * 2. The agent receives a clear, actionable error message via the MCP protocol
-     * 3. Users understand exactly what needs to be fixed
-     *
-     * This method leverages the cached health check, so calling it frequently
-     * (e.g., before each tool invocation) has minimal performance impact.
-     *
-     * Note: Embedding-dependent reads require ChromaDB and the configured embedding
-     * provider to be available. Local providers do not require `GEMINI_API_KEY`, and
-     * the server exempts mailbox, WAL-backed `add_memory`, and non-embedding recency
-     * reads from this gate when a model-provider surface is degraded.
-     *
-     * @throws {Error} If the Memory Core is not fully healthy, with a detailed message
-     * @returns {Promise<void>}
-     */
-    async ensureHealthy() {
-        const health = await this.healthcheck({freshObservability: false});
-
-        if (health.status !== 'healthy') {
-            // Build a multi-line error message with all the issues detected
-            const details   = health.details.join('\n  - ');
-            const statusMsg = health.status === 'unhealthy' ? 'not available' : 'not fully operational';
-            throw new Error(`Memory Core is ${statusMsg}:\n  - ${details}`);
-        }
     }
 
     /**
@@ -2129,23 +1850,6 @@ class HealthService extends Base {
     clearStartupDependencyState() {
         this.#startupDependencies = {};
         this.clearCache();
-    }
-
-    /**
-     * Clears the health check cache, forcing the next call to perform a fresh check.
-     *
-     * Intent: This is primarily useful for testing and debugging scenarios where
-     * you need to immediately verify a fix (e.g., after starting ChromaDB)
-     * without waiting for the 5-minute cache to expire.
-     * The routine invalidation notice is durable-file-only so diagnostic churn
-     * does not flood developer-facing console streams.
-     */
-    clearCache() {
-        this.#cachedHealth = null;
-        this.#lastCheckTime = null;
-        this.#runtimeFreshnessTracker.clearCache();
-        this.#runtimeRevisionSkewTracker.clearCache();
-        logger.fileDebug('[HealthService] Cache cleared, next health check will be fresh');
     }
 }
 

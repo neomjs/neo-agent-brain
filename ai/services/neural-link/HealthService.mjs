@@ -1,31 +1,6 @@
-import path                    from 'path';
-import {fileURLToPath}         from 'url';
-import Base                    from 'neo.mjs/src/core/Base.mjs';
-import ConnectionService       from './ConnectionService.mjs';
-import logger                  from '../../mcp/server/neural-link/logger.mjs';
-import RuntimeFreshnessService from '../../mcp/server/shared/services/RuntimeFreshnessService.mjs';
-
-const
-    serviceDir              = path.dirname(fileURLToPath(import.meta.url)),
-    configPath              = path.resolve(serviceDir, '../../config.mjs'),
-    openApiPath             = path.resolve(serviceDir, '../../mcp/server/neural-link/openapi.yaml'),
-    runtimeFreshnessTracker = RuntimeFreshnessService.createTracker({
-        files  : [{
-            key       : 'configDigest',
-            path      : configPath,
-            errorLabel: 'config digest'
-        }, {
-            key       : 'openApiDigest',
-            path      : openApiPath,
-            errorLabel: 'OpenAPI digest'
-        }],
-        serviceName       : 'Neural Link MCP server',
-        identityLabel     : 'config/schema identity',
-        assertionFacts    : 'tool-schema/source facts',
-        restartScope      : 'cached source, config, and tool definitions',
-        statusFields      : ['configDigest', 'openApiDigest'],
-        unavailableSummary: 'config digest and OpenAPI digest'
-    });
+import BaseHealthService from '../../mcp/server/shared/services/BaseHealthService.mjs';
+import ConnectionService from './ConnectionService.mjs';
+import logger            from '../../mcp/server/neural-link/logger.mjs';
 
 /**
  * @summary Monitors the health of the Neural Link MCP Server.
@@ -39,13 +14,13 @@ const
  * pre-merge frames undetected. The `runtimeFreshness` block in the healthcheck payload surfaces that
  * drift via the shared, digest-based {@link Neo.ai.mcp.server.shared.services.RuntimeFreshnessService}
  * (cloud-safe — no `gitHead` coupling), bringing the bridge to parity with the Memory Core, Knowledge
- * Base, and GitHub Workflow MCP servers.
+ * Base, and GitHub Workflow MCP servers. Health checks stay live and uncached (`cacheHealthyResponses: false`).
  *
  * @class Neo.ai.services.neural-link.HealthService
- * @extends Neo.core.Base
+ * @extends Neo.ai.mcp.server.shared.services.BaseHealthService
  * @singleton
  */
-class HealthService extends Base {
+class HealthService extends BaseHealthService {
     static config = {
         /**
          * @member {String} className='Neo.ai.services.neural-link.HealthService'
@@ -56,144 +31,87 @@ class HealthService extends Base {
          * @member {Boolean} singleton=true
          * @protected
          */
-        singleton: true
-    }
-
-    /**
-     * Shared runtime freshness tracker.
-     * @member {RuntimeFreshnessTracker} #runtimeFreshnessTracker
-     * @private
-     */
-    #runtimeFreshnessTracker = runtimeFreshnessTracker;
-
-    /**
-     * Optional unit-test seam for injecting boot/current runtime identity reads.
-     * @member {Function|null} runtimeFreshnessReader
-     */
-    runtimeFreshnessReader = null;
-
-    /**
-     * Duration (in milliseconds) for which runtime freshness remains cached.
-     * @member {Number} runtimeFreshnessCacheDuration
-     */
-    runtimeFreshnessCacheDuration = 30 * 1000;
-
-    /**
-     * Boot-time runtime identity captured before long-lived MCP clients can go stale.
-     * @member {Object} bootRuntimeIdentity
-     */
-    get bootRuntimeIdentity() {
-        return this.#runtimeFreshnessTracker.bootRuntimeIdentity;
-    }
-
-    set bootRuntimeIdentity(value) {
-        this.#runtimeFreshnessTracker.bootRuntimeIdentity = value || {};
-    }
-
-    /**
-     * Boot-time runtime identity read errors.
-     * @member {String[]} bootRuntimeFreshnessErrors
-     */
-    get bootRuntimeFreshnessErrors() {
-        return this.#runtimeFreshnessTracker.bootRuntimeFreshnessErrors;
-    }
-
-    set bootRuntimeFreshnessErrors(value) {
-        this.#runtimeFreshnessTracker.bootRuntimeFreshnessErrors = Array.isArray(value) ? value : [];
-    }
-
-    /**
-     * ISO timestamp captured when this server module was loaded.
-     * @member {String} runtimeStartedAt
-     */
-    get runtimeStartedAt() {
-        return this.#runtimeFreshnessTracker.startedAt;
-    }
-
-    set runtimeStartedAt(value) {
-        this.#runtimeFreshnessTracker.startedAt = value;
-    }
-
-    /**
-     * Checks the health of the Neural Link server, reporting the observed Bridge state
-     * (`connected`, `spawn_failed`, `starting`, or `unreachable`) alongside active sessions and
-     * runtime freshness.
-     * @returns {Promise<Object>} The health status payload.
-     */
-    async healthcheck() {
-        try {
-            const status      = ConnectionService.getStatus(),
-                  bridgeState = status.bridgeConnected
-                      ? 'connected'
-                      : status.lastSpawnFailure
-                          ? 'spawn_failed'
-                          : status.bridgeConnecting
-                              ? 'starting'
-                              : 'unreachable';
-            let health = 'healthy';
-
-            if (!status.bridgeConnected) {
-                health = 'unhealthy'
-            }
-
-            return {
-                status   : health,
-                timestamp: new Date().toISOString(),
-                bridge   : {
-                    connected: status.bridgeConnected,
-                    state    : bridgeState,
-                    agentId  : status.agentId,
-                    // From the status projection, which resolves the port the connection actually
-                    // uses. Reading `ConnectionService.port` reported a class-field default, so a
-                    // server on a configured port still answered 8081 and sent operators to the
-                    // wrong socket.
-                    port     : status.port,
-                    // Present only when a spawn failed, so "unhealthy" carries its cause instead of
-                    // leaving the operator to guess whether the Bridge is down, slow, or unspawnable.
-                    ...(status.lastSpawnFailure ? {spawnFailure: status.lastSpawnFailure} : {}),
-                    // Present only when the assigned `--cwd` cannot run the Bridge script. Known before the
-                    // first spawn, so a wrong runtime root is named while nothing has failed yet.
-                    ...(status.cwdFinding ? {cwdFinding: status.cwdFinding} : {})
-                },
-                sessions        : status.sessions,
-                windows         : status.windows,
-                agents          : status.agents,
-                version         : '1.1.0',
-                uptime          : process.uptime(),
-                runtimeFreshness: await this.resolveRuntimeFreshness()
-            };
-        } catch (error) {
-            logger.error('[HealthService] Unexpected error during health check:', error);
-            return {
-                status : 'unhealthy',
-                error  : 'Health check failed unexpectedly',
-                message: error.message,
-                code   : 'HEALTH_CHECK_ERROR'
-            };
+        singleton: true,
+        /**
+         * @member {String|null} cacheLogMethod=null
+         * @protected
+         */
+        cacheLogMethod: null,
+        /**
+         * @member {Object} runtimeFreshnessConfig
+         * @protected
+         */
+        runtimeFreshnessConfig: {
+            serverKey  : 'neural-link',
+            serviceName: 'Neural Link MCP server'
         }
     }
 
     /**
-     * Resolves the live runtime freshness diagnostic for the attached Neural Link MCP process.
-     *
-     * A process can be bridge-healthy while stale relative to the checkout/config an agent is
-     * inspecting. Surfacing this lightweight warning in the healthcheck avoids duplicate source
-     * tickets when the right action is restart/reconnect.
-     *
-     * @returns {Promise<Object>} Runtime freshness diagnostic payload.
+     * Neural Link logger reference for unexpected error diagnostics.
+     * @member {Object} logger
+     * @protected
      */
-    async resolveRuntimeFreshness() {
-        return this.#runtimeFreshnessTracker.resolve({
-            reader       : this.runtimeFreshnessReader,
-            cacheDuration: this.runtimeFreshnessCacheDuration
-        });
+    logger = logger;
+
+    /**
+     * Checks the live health of the Neural Link server, reporting the observed Bridge state
+     * (`connected`, `spawn_failed`, `starting`, or `unreachable`) alongside active sessions and
+     * runtime freshness.
+     * @returns {Promise<Object>} The health status payload.
+     * @protected
+     */
+    async performHealthCheck() {
+        const status      = ConnectionService.getStatus(),
+              bridgeState = status.bridgeConnected
+                  ? 'connected'
+                  : status.lastSpawnFailure
+                      ? 'spawn_failed'
+                      : status.bridgeConnecting
+                          ? 'starting'
+                          : 'unreachable';
+        let health = 'healthy';
+
+        if (!status.bridgeConnected) {
+            health = 'unhealthy';
+        }
+
+        return {
+            status   : health,
+            timestamp: new Date().toISOString(),
+            bridge   : {
+                connected: status.bridgeConnected,
+                state    : bridgeState,
+                agentId  : status.agentId,
+                // From the status projection, which resolves the port the connection actually
+                // uses. Reading `ConnectionService.port` reported a class-field default, so a
+                // server on a configured port still answered 8081 and sent operators to the
+                // wrong socket.
+                port     : status.port,
+                // Present only when a spawn failed, so "unhealthy" carries its cause instead of
+                // leaving the operator to guess whether the Bridge is down, slow, or unspawnable.
+                ...(status.lastSpawnFailure ? {spawnFailure: status.lastSpawnFailure} : {}),
+                // Present only when the assigned `--cwd` cannot run the Bridge script. Known before the
+                // first spawn, so a wrong runtime root is named while nothing has failed yet.
+                ...(status.cwdFinding ? {cwdFinding: status.cwdFinding} : {})
+            },
+            sessions        : status.sessions,
+            windows         : status.windows,
+            agents          : status.agents,
+            version         : '1.1.0',
+            uptime          : process.uptime(),
+            runtimeFreshness: await this.resolveRuntimeFreshness()
+        };
     }
 
     /**
-     * Clears the short runtime-freshness cache, forcing the next resolve to re-read identity.
+     * @summary Returns a structured unhealthy payload on unexpected bridge inspection errors.
+     * @param {Error} error Unexpected failure.
+     * @returns {Object}
+     * @protected
      */
-    clearCache() {
-        this.#runtimeFreshnessTracker.clearCache();
+    onHealthCheckError(error) {
+        return this.buildUnexpectedHealthError(error);
     }
 }
 
