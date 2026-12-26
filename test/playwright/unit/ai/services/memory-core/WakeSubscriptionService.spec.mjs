@@ -5353,5 +5353,20 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                 expect(row.routeWithdrawalReason).toBe(skipped[0].reason);
             });
         });
+
+        test('list() rejects when the graph is not mounted instead of reporting an empty list', async () => {
+            const db = GraphService.db;
+            GraphService.db = null;
+            try {
+                await expect(
+                    RequestContextService.run(
+                        {userId: 'neo-test', agentIdentityNodeId: '@neo-test'},
+                        () => WakeSubscriptionService.list()
+                    )
+                ).rejects.toThrow();
+            } finally {
+                GraphService.db = db;
+            }
+        });
     });
 });

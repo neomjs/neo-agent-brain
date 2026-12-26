@@ -908,9 +908,9 @@ class WakeSubscriptionService extends Base {
                 agents: projected.map((row, index) => ({
                     ...row,
                     ...identityLoginFieldsOf(nodes[index]),
-                    trustTier  : trustTierOf(nodes[index]),
-                    axes       : unobservedComposedAxes(),
-                    seats      : hostSeatsForIdentity(seatsAxes, row.identity),
+                    trustTier: trustTierOf(nodes[index]),
+                    axes     : unobservedComposedAxes(),
+                    seats    : hostSeatsForIdentity(seatsAxes, row.identity),
                     // an unreadable trail serves honest absence (null), never a fabricated zero —
                     // the load envelope above carries the degraded reason
                     reviewLoad: reviewTrail.available
@@ -1748,8 +1748,11 @@ class WakeSubscriptionService extends Base {
 
         // Fallback for test environments without raw SQLite storage. The cache may be partial
         // (lazy-loaded); walk the in-memory graph when no durable scan is available.
-        const subscriptions = this._listDurableSubscriptionsForOwner(caller)
-            ?? this._scanMemorySubscriptions({owner: caller, cache: true});
+        let subscriptions = this._listDurableSubscriptionsForOwner(caller);
+        if (!subscriptions) {
+            GraphService.requireDb('WakeSubscriptionService.list');
+            subscriptions = this._scanMemorySubscriptions({owner: caller, cache: true});
+        }
 
         return {subscriptions: this._withRouteDelivery(subscriptions)};
     }
