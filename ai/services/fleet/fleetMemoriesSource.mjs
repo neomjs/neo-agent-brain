@@ -8,67 +8,7 @@
  * honest capability state, never a fabricated empty history.
  */
 
-import {redactReadFailure} from './redactReadFailure.mjs';
-
-const
-    CANONICAL_IDENTITY = /^@[A-Za-z0-9][A-Za-z0-9._-]*$/,
-    MAX_LIMIT          = 50,
-    DEFAULT_LIMIT      = 20;
-
-/**
- * @summary Coerce one supported time value to finite epoch milliseconds.
- * @param {Date|String|Number} value
- * @param {String} name
- * @returns {Number}
- * @private
- */
-function toMs(value, name) {
-    const ms = value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Date.parse(value);
-
-    if (!Number.isFinite(ms)) {
-        throw new TypeError(`fleet memories: ${name} must be a finite timestamp`)
-    }
-
-    return ms
-}
-
-/**
- * @summary Validate the paging offset. Absent resolves to 0; anything but a non-negative integer
- * is rejected rather than coerced, so a caller bug stays visible.
- * @param {Number|undefined} offset
- * @returns {Number}
- * @private
- */
-function validateOffset(offset) {
-    if (offset === undefined) {
-        return 0
-    }
-
-    if (!Number.isInteger(offset) || offset < 0) {
-        throw new TypeError('fleet memories: offset must be a non-negative integer')
-    }
-
-    return offset
-}
-
-/**
- * @summary Validate the page size. Absent resolves to the default; anything outside the closed
- * integer range is rejected rather than clamped.
- * @param {Number|undefined} limit
- * @returns {Number}
- * @private
- */
-function validateLimit(limit) {
-    if (limit === undefined) {
-        return DEFAULT_LIMIT
-    }
-
-    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
-        throw new TypeError(`fleet memories: limit must be an integer between 1 and ${MAX_LIMIT}`)
-    }
-
-    return limit
-}
+import * as ReadModel from './fleetReadModelPrimitives.mjs';
 
 /**
  * @summary Create the process-lifetime Fleet memories source.
@@ -91,20 +31,12 @@ export function createFleetMemoriesSource({
     resolveViewerIdentity,
     now = () => new Date()
 } = {}) {
-    if (typeof getAllSummaries !== 'function' || typeof resolveViewerIdentity !== 'function' ||
-        typeof now !== 'function') {
-        throw new TypeError('createFleetMemoriesSource: getAllSummaries, resolveViewerIdentity, and now are required')
-    }
+    ReadModel.assertFunctions(
+        [getAllSummaries, resolveViewerIdentity, now],
+        'createFleetMemoriesSource: getAllSummaries, resolveViewerIdentity, and now are required'
+    );
 
-    const resolveViewer = async () => {
-        const viewer = await resolveViewerIdentity();
-
-        if (typeof viewer !== 'string' || !CANONICAL_IDENTITY.test(viewer)) {
-            throw new Error('fleet memories: authenticated ingress did not bind a canonical viewer identity')
-        }
-
-        return viewer
-    };
+    const resolveViewer = ReadModel.createCanonicalViewerResolver(resolveViewerIdentity, 'fleet memories');
 
     return {
         /**
@@ -133,59 +65,29 @@ export function createFleetMemoriesSource({
                 throw new TypeError('fleet memories: the @me alias is not admitted on this wire — name the concrete identity')
             }
 
-            if (typeof target !== 'string' || !CANONICAL_IDENTITY.test(target)) {
+            if (typeof target !== 'string' || !ReadModel.CANONICAL_IDENTITY.test(target)) {
                 throw new TypeError('fleet memories: agentIdentity must be a canonical @identity')
             }
 
             const
-                offset     = validateOffset(params?.offset),
-                limit      = validateLimit(params?.limit),
-                capturedAt = new Date(toMs(now(), 'now')).toISOString(),
-                page       = {offset, limit},
-                shared     = {viewer, target, page};
+                offset     = ReadModel.validateOffset(params?.offset, 'fleet memories'),
+                limit      = ReadModel.validateLimit(params?.limit, 'fleet memories'),
+                capturedAt = new Date(ReadModel.toMs(now(), 'now', 'fleet memories')).toISOString(),
+                page       = {offset, limit};
 
-            let result;
-
-            try {
-                result = await getAllSummaries({
-                    agentIdentity: target,
-                    limit,
-                    ...(offset > 0 ? {offset} : {})
-                })
-            } catch (error) {
-                const detail = redactReadFailure(error);
-
-                // one fact, two consumers: the envelope carries it to the operator surface, the
-                // warn is the fleet child's own copy — the log line whose absence made this
-                // failure class silently undiagnosable server-side
-                console.warn(`[fleet] memories read failed (${target}): ${detail ?? 'no legible error'}`);
-
-                return {
-                    capability: {state: 'unavailable', reason: 'memories-read-failed', capturedAt, ...(detail ? {detail} : {})},
-                    ...shared,
-                    sessions: [],
-                    count   : 0,
-                    total   : null
-                }
-            }
-
-            if (!result || typeof result !== 'object' || !Array.isArray(result.summaries)) {
-                return {
-                    capability: {state: 'unavailable', reason: 'memories-payload-unrecognized', capturedAt},
-                    ...shared,
-                    sessions: [],
-                    count   : 0,
-                    total   : null
-                }
-            }
-
-            return {
-                capability: {state: 'wired', capturedAt},
-                ...shared,
-                sessions: result.summaries,
-                count   : Number.isFinite(result.count) ? result.count : result.summaries.length,
-                total   : Number.isFinite(result.total) ? result.total : result.summaries.length
-            }
+            // one fact, two consumers: the envelope carries it to the operator surface, the
+            // warn is the fleet child's own copy — the log line whose absence made this
+            // failure class silently undiagnosable server-side
+            return ReadModel.readPagedSourceOperation({
+                operation   : getAllSummaries,
+                request     : {agentIdentity: target, limit, ...(offset > 0 ? {offset} : {})},
+                capturedAt,
+                shared      : {viewer, target, page},
+                logPrefix   : `memories read failed (${target})`,
+                reasonPrefix: 'memories',
+                resultKey   : 'summaries',
+                outputKey   : 'sessions'
+            })
         }
     }
 }

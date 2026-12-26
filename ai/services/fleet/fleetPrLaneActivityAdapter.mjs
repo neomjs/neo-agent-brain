@@ -5,8 +5,8 @@ import {
     extractIssueCommentBlocks,
     getPrDeferDisposition,
     getPrHumanGateState
-} from '../graph/issueFocusSections.mjs'
-import {redactCredentials} from './redactCredentials.mjs'
+} from '../graph/issueFocusSections.mjs';
+import * as ReadModel from './fleetReadModelPrimitives.mjs';
 
 /**
  * @module ai/services/fleet/fleetPrLaneActivityAdapter
@@ -57,32 +57,25 @@ export function createFleetPrLaneActivitySnapshot({
     limit = DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT,
     prEvents = true
 } = {}) {
-    const observedAt = toIsoString(capturedAt)
+    const observedAt = ReadModel.toIsoString(capturedAt)
 
     if (error) {
+        const reason = ReadModel.normalizeError(error)
+
         return {
-            capability: createActivityCapability({
+            capability: ReadModel.createCapabilityEnvelope({
+                source    : FLEET_COCKPIT_SOURCES.activity,
                 capturedAt: observedAt,
                 confidence: 'none',
-                reason    : normalizeError(error),
+                reason,
                 state     : 'degraded'
             }),
             counts: [],
-            events: [createFleetCockpitEvent({
-                eventId   : createFleetCockpitEventId('pr-lane', 'source-degraded'),
-                type      : 'source-degraded',
-                source    : FLEET_COCKPIT_SOURCES.activity,
-                confidence: 'none',
-                occurredAt: observedAt,
-                payload   : {
-                    kind  : 'source-degraded',
-                    reason: normalizeError(error)
-                }
-            })]
+            events: [createSourceDegradedEvent(observedAt, reason)]
         }
     }
 
-    const failures = asArray(partialFailures).filter(Boolean).map(normalizeError)
+    const failures = ReadModel.asArray(partialFailures).filter(Boolean).map(ReadModel.normalizeError)
 
     const events = [
         ...(prEvents ? createPrActivityEvents(prs, {capturedAt: observedAt}) : []),
@@ -95,36 +88,25 @@ export function createFleetPrLaneActivitySnapshot({
     const lanes = createIssueLaneFacts(issues, {capturedAt: observedAt})
 
     if (failures.length > 0) {
-        const reason = normalizeError(failures.join(' · '))
+        const reason = ReadModel.normalizeError(failures.join(' · '))
 
         return {
-            capability: createActivityCapability({
+            capability: ReadModel.createCapabilityEnvelope({
+                source    : FLEET_COCKPIT_SOURCES.activity,
                 capturedAt: observedAt,
                 confidence: 'observed',
                 reason,
                 state     : 'degraded'
             }),
             counts: [],
-            events: [
-                createFleetCockpitEvent({
-                    eventId   : createFleetCockpitEventId('pr-lane', 'source-degraded'),
-                    type      : 'source-degraded',
-                    source    : FLEET_COCKPIT_SOURCES.activity,
-                    confidence: 'none',
-                    occurredAt: observedAt,
-                    payload   : {
-                        kind  : 'source-degraded',
-                        reason
-                    }
-                }),
-                ...events
-            ],
-            lanes: {...lanes, reason, state: 'degraded'}
+            events: [createSourceDegradedEvent(observedAt, reason), ...events],
+            lanes : {...lanes, reason, state: 'degraded'}
         }
     }
 
     return {
-        capability: createActivityCapability({
+        capability: ReadModel.createCapabilityEnvelope({
+            source    : FLEET_COCKPIT_SOURCES.activity,
             capturedAt: observedAt,
             confidence: 'observed',
             state     : 'wired'
@@ -160,7 +142,7 @@ export function createIssueLaneFacts(issues = [], {capturedAt = new Date()} = {}
             }
         }
 
-    for (const issue of asArray(issues).filter(Boolean)) {
+    for (const issue of ReadModel.asArray(issues).filter(Boolean)) {
         const normalized = normalizeIssue(issue, capturedAt)
 
         if (normalized.number === null || String(normalized.state).toUpperCase() !== 'OPEN') continue;
@@ -170,7 +152,7 @@ export function createIssueLaneFacts(issues = [], {capturedAt = new Date()} = {}
 
         for (const comment of normalized.comments) {
             if (comment.author && LANE_CLAIM_PATTERN.test(comment.body || '')) {
-                keepNewest(claims, {agentId: comment.author, issue: ref, line, occurredAt: toIsoString(comment.createdAt, normalized.updatedAt)})
+                keepNewest(claims, {agentId: comment.author, issue: ref, line, occurredAt: ReadModel.toIsoString(comment.createdAt, normalized.updatedAt)})
             }
         }
 
@@ -190,11 +172,11 @@ export function createIssueLaneFacts(issues = [], {capturedAt = new Date()} = {}
  * @returns {Object[]}
  */
 export function createPrActivityEvents(prs = [], {capturedAt = new Date()} = {}) {
-    return asArray(prs)
+    return ReadModel.asArray(prs)
         .filter(Boolean)
         .map(pr => {
             const number         = getNumber(pr.number),
-                  author         = getLogin(pr.author),
+                  author         = ReadModel.normalizeAgentLogin(pr.author),
                   repoSlug       = normalizeOrigin(pr.repoSlug),
                   relatedTickets = extractRefs(`${pr.title || ''} ${pr.body || ''}`)
 
@@ -210,7 +192,7 @@ export function createPrActivityEvents(prs = [], {capturedAt = new Date()} = {})
                 source    : FLEET_COCKPIT_SOURCES.githubPr,
                 agentId   : author,
                 confidence: 'observed',
-                occurredAt: toIsoString(pr.updatedAt || pr.mergedAt || pr.closedAt || pr.createdAt, capturedAt),
+                occurredAt: ReadModel.toIsoString(pr.updatedAt || pr.mergedAt || pr.closedAt || pr.createdAt, capturedAt),
                 payload   : {
                     kind            : 'pull-request',
                     number,
@@ -244,7 +226,7 @@ export function createPrActivityEvents(prs = [], {capturedAt = new Date()} = {})
 export function createIssueActivityEvents(issues = [], {capturedAt = new Date()} = {}) {
     const events = []
 
-    for (const issue of asArray(issues).filter(Boolean)) {
+    for (const issue of ReadModel.asArray(issues).filter(Boolean)) {
         const normalized = normalizeIssue(issue, capturedAt)
 
         if (normalized.number !== null) {
@@ -278,7 +260,7 @@ export function createIssueActivityEvents(issues = [], {capturedAt = new Date()}
                 source    : FLEET_COCKPIT_SOURCES.commentLane,
                 agentId   : comment.author || null,
                 confidence: 'observed',
-                occurredAt: toIsoString(comment.createdAt, normalized.updatedAt || capturedAt),
+                occurredAt: ReadModel.toIsoString(comment.createdAt, normalized.updatedAt || capturedAt),
                 payload   : {
                     kind          : 'lane-claim',
                     issueNumber   : normalized.number,
@@ -319,7 +301,7 @@ export function createIssueActivityEvents(issues = [], {capturedAt = new Date()}
  * @returns {Object[]}
  */
 export function createStallActivityEvents(stallFindings = [], {capturedAt = new Date()} = {}) {
-    return asArray(stallFindings)
+    return ReadModel.asArray(stallFindings)
         .filter(Boolean)
         .map(finding => {
             const
@@ -339,13 +321,13 @@ export function createStallActivityEvents(stallFindings = [], {capturedAt = new 
                 source    : FLEET_COCKPIT_SOURCES.graphStall,
                 agentId   : finding.subject?.owner || null,
                 confidence: finding.sourceFidelity === 'candidate' || finding.grade === 'candidate-stall' ? 'inferred' : 'observed',
-                occurredAt: toIsoString(anchoredAt, capturedAt),
+                occurredAt: ReadModel.toIsoString(anchoredAt, capturedAt),
                 payload   : {
                     kind              : 'work-stall',
                     findingClass      : finding.findingClass || null,
                     grade             : finding.grade || null,
                     motionPredicate   : finding.motionPredicate || null,
-                    evidenceRefs      : asArray(finding.evidenceRefs),
+                    evidenceRefs      : ReadModel.asArray(finding.evidenceRefs),
                     verificationSource: finding.verificationSource || null,
                     waitingSince      : finding.waitingSince || null,
                     observedAt        : finding.observedAt || null,
@@ -358,14 +340,15 @@ export function createStallActivityEvents(stallFindings = [], {capturedAt = new 
         .filter(Boolean)
 }
 
-function createActivityCapability({capturedAt, confidence, reason = null, state}) {
-    return {
-        source: FLEET_COCKPIT_SOURCES.activity,
-        state,
-        confidence,
-        capturedAt,
-        reason
-    }
+function createSourceDegradedEvent(occurredAt, reason) {
+    return createFleetCockpitEvent({
+        eventId   : createFleetCockpitEventId('pr-lane', 'source-degraded'),
+        type      : 'source-degraded',
+        source    : FLEET_COCKPIT_SOURCES.activity,
+        confidence: 'none',
+        occurredAt,
+        payload   : {kind: 'source-degraded', reason}
+    })
 }
 
 function normalizeIssue(issue, capturedAt) {
@@ -381,8 +364,8 @@ function normalizeIssue(issue, capturedAt) {
         title,
         url           : issue.url || meta.githubUrl || meta.url || null,
         state         : issue.state || meta.state || null,
-        createdAt     : toIsoString(issue.createdAt || meta.createdAt, capturedAt),
-        updatedAt     : toIsoString(issue.updatedAt || meta.updatedAt || issue.createdAt || meta.createdAt, capturedAt),
+        createdAt     : ReadModel.toIsoString(issue.createdAt || meta.createdAt, capturedAt),
+        updatedAt     : ReadModel.toIsoString(issue.updatedAt || meta.updatedAt || issue.createdAt || meta.createdAt, capturedAt),
         assignees     : normalizeLogins(issue.assignees || meta.assignees),
         labels        : normalizeLabels(issue.labels || meta.labels),
         relatedTickets: extractRefs(`${title || ''} ${content}`),
@@ -396,7 +379,7 @@ function normalizeComments(issue, content = '') {
     if (Array.isArray(commentNodes) && commentNodes.length > 0) {
         return commentNodes.map(comment => ({
             id       : comment.id || comment.node_id || null,
-            author   : getLogin(comment.author || comment.user),
+            author   : ReadModel.normalizeAgentLogin(comment.author || comment.user),
             body     : comment.body || '',
             createdAt: comment.createdAt || comment.created_at || comment.submittedAt || null
         }))
@@ -428,28 +411,21 @@ function normalizeDeferDisposition(disposition = {}) {
         anchorArtifact: disposition.anchorArtifact || null,
         authority     : disposition.authority || null,
         deferredAt    : disposition.deferredAt || null,
-        evidenceRefs  : asArray(disposition.evidenceRefs),
+        evidenceRefs  : ReadModel.asArray(disposition.evidenceRefs),
         state         : disposition.state || 'none'
     }
 }
 
 function normalizeLabels(labels = []) {
-    return asArray(labels)
+    return ReadModel.asArray(labels)
         .map(label => typeof label === 'string' ? label : label?.name)
         .filter(Boolean)
 }
 
 function normalizeLogins(values = []) {
-    return asArray(values)
-        .map(getLogin)
+    return ReadModel.asArray(values)
+        .map(ReadModel.normalizeAgentLogin)
         .filter(Boolean)
-}
-
-function getLogin(value) {
-    if (!value) return null
-    if (typeof value === 'string') return value.replace(/^@/, '')
-
-    return value.login || value.name || null
 }
 
 function getNumber(value) {
@@ -466,26 +442,4 @@ function extractRefs(text = '') {
     }
 
     return [...refs].sort((a, b) => a - b)
-}
-
-function normalizeError(error) {
-    return redactSecretText(String(error?.message || error || 'source unavailable')).replace(/\s+/g, ' ').slice(0, 240)
-}
-
-function redactSecretText(text) {
-    return redactCredentials(text)
-}
-
-function toIsoString(value, fallback = new Date()) {
-    // null is MISSING, not a date: `new Date(null)` is the valid epoch, which would silently rank
-    // an anchorless event into 1970 instead of taking the declared fallback.
-    const date = value == null ? new Date(NaN) : (value instanceof Date ? value : new Date(value))
-    if (!Number.isNaN(date.getTime())) return date.toISOString()
-
-    const fallbackDate = fallback instanceof Date ? fallback : new Date(fallback)
-    return fallbackDate.toISOString()
-}
-
-function asArray(value) {
-    return Array.isArray(value) ? value : []
 }

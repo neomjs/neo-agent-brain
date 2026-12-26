@@ -1,4 +1,5 @@
 import FleetControlBridge       from './FleetControlBridge.mjs';
+import {wireFleetBridgeSource}  from './fleetReadModelPrimitives.mjs';
 import {createFleetTasksSource} from './fleetTasksSource.mjs';
 
 /**
@@ -22,29 +23,15 @@ import {createFleetTasksSource} from './fleetTasksSource.mjs';
  * @param {Function} [options.createSource=createFleetTasksSource]
  * @returns {Object|null}
  */
-export function wireFleetTasksSource({
-    getDeploymentStateSnapshot,
-    getRemPipelineState,
-    getIngestionProgress,
-    resolveViewerIdentity,
-    now,
-    bridge       = FleetControlBridge,
-    createSource = createFleetTasksSource
-} = {}) {
-    if (typeof getDeploymentStateSnapshot !== 'function' || typeof getRemPipelineState !== 'function' ||
-        typeof resolveViewerIdentity !== 'function') {
-        return null
-    }
-
-    bridge.tasksSource = createSource({
-        getDeploymentStateSnapshot,
-        getRemPipelineState,
-        resolveViewerIdentity,
-        ...(typeof getIngestionProgress === 'function' ? {getIngestionProgress} : {}),
-        ...(now ? {now} : {})
-    });
-
-    return bridge.tasksSource
+export function wireFleetTasksSource(options = {}) {
+    return wireFleetBridgeSource(options, {
+        bridge           : FleetControlBridge,
+        createSource     : createFleetTasksSource,
+        slot             : 'tasksSource',
+        required         : ['getDeploymentStateSnapshot', 'getRemPipelineState', 'resolveViewerIdentity'],
+        optionalFunctions: ['getIngestionProgress'],
+        passthrough      : ['now']
+    })
 }
 
 export default wireFleetTasksSource;

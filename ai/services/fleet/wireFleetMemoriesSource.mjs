@@ -1,5 +1,6 @@
 import FleetControlBridge          from './FleetControlBridge.mjs';
 import {createFleetMemoriesSource} from './fleetMemoriesSource.mjs';
+import {wireFleetBridgeSource}     from './fleetReadModelPrimitives.mjs';
 
 /**
  * @module ai/services/fleet/wireFleetMemoriesSource
@@ -18,24 +19,14 @@ import {createFleetMemoriesSource} from './fleetMemoriesSource.mjs';
  * @param {Function} [options.createSource=createFleetMemoriesSource]
  * @returns {Object|null}
  */
-export function wireFleetMemoriesSource({
-    getAllSummaries,
-    resolveViewerIdentity,
-    now,
-    bridge       = FleetControlBridge,
-    createSource = createFleetMemoriesSource
-} = {}) {
-    if (typeof getAllSummaries !== 'function' || typeof resolveViewerIdentity !== 'function') {
-        return null
-    }
-
-    bridge.memoriesSource = createSource({
-        getAllSummaries,
-        resolveViewerIdentity,
-        ...(now ? {now} : {})
-    });
-
-    return bridge.memoriesSource
+export function wireFleetMemoriesSource(options = {}) {
+    return wireFleetBridgeSource(options, {
+        bridge      : FleetControlBridge,
+        createSource: createFleetMemoriesSource,
+        slot        : 'memoriesSource',
+        required    : ['getAllSummaries', 'resolveViewerIdentity'],
+        passthrough : ['now']
+    })
 }
 
 export default wireFleetMemoriesSource;

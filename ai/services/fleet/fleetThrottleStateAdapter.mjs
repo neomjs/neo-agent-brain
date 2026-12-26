@@ -20,7 +20,7 @@
  * rendered as `none`.
  */
 
-import {redactCredentials} from './redactCredentials.mjs'
+import * as ReadModel from './fleetReadModelPrimitives.mjs';
 
 export const THROTTLE_STATES = Object.freeze(['none', 'overage', 'rate-limited', 'unknown'])
 
@@ -57,41 +57,25 @@ export async function readFleetThrottleStateSnapshot({
     resolveThrottleState = null,
     capturedAt = new Date()
 } = {}) {
-    const hasReader = Boolean(resolveThrottleState),
-          states    = []
+    const hasReader      = Boolean(resolveThrottleState),
+          noReaderReason = 'no throttle truth source exists yet: watchdog-signals producer not landed',
+          states         = [],
+          counters       = {failedRows: 0, invalidRows: 0};
 
-    let failedRows  = 0,
-        invalidRows = 0
-
-    for (const agent of asArray(agents)) {
+    for (const agent of ReadModel.asArray(agents)) {
         const agentId = agent?.id
 
         if (!agentId) continue
 
         // Diagnostics are ROW-LOCAL by contract: one agent's reader failure names only its own
-        // row — sibling rows keep their own truth and their own reasons.
-        let throttle  = 'unknown',
-            rowReason = hasReader ? null : 'no throttle truth source exists yet: watchdog-signals producer not landed'
-
-        if (hasReader) {
-            try {
-                const answer = await resolveThrottleState(agent)
-
-                if (answer === 'unknown') {
-                    rowReason = 'truth source answered unknown'
-                } else if (THROTTLE_STATES.includes(answer)) {
-                    throttle = answer
-                } else {
-                    // An out-of-contract answer is an INVALID result, not a quiet unknown — it is
-                    // counted into the capability so a producer-contract violation is visible.
-                    invalidRows++
-                    rowReason = 'truth source returned an out-of-contract value'
-                }
-            } catch (error) {
-                failedRows++
-                rowReason = redactReason(error)
-            }
-        }
+        // row — sibling rows keep their own truth and their own reasons. An out-of-contract answer
+        // is an INVALID result, not a quiet unknown — it is counted into the capability so a
+        // producer-contract violation is visible.
+        const {value: throttle, reason: rowReason} = await ReadModel.readAgentAxisValue(
+            agent,
+            resolveThrottleState,
+            {allowedStates: THROTTLE_STATES, noReaderReason, counters}
+        );
 
         const row = {
             agentId,
@@ -107,20 +91,21 @@ export async function readFleetThrottleStateSnapshot({
         states.push(row)
     }
 
-    const fullyOk = hasReader && failedRows === 0 && invalidRows === 0
+    const {failedRows, invalidRows} = counters,
+          fullyOk                   = hasReader && failedRows === 0 && invalidRows === 0
 
     return {
-        capability: {
+        capability: ReadModel.createCapabilityEnvelope({
             source    : THROTTLE_SOURCE_LABEL,
             state     : fullyOk ? 'wired' : 'degraded',
             confidence: fullyOk ? 'observed' : (hasReader ? 'partial' : 'none'),
-            capturedAt: toIsoString(capturedAt),
+            capturedAt: ReadModel.toIsoString(capturedAt),
             reason    : fullyOk ? null : [
-                hasReader ? null : 'no throttle truth source exists yet: watchdog-signals producer not landed',
+                hasReader ? null : noReaderReason,
                 failedRows > 0 ? `throttle reader failed for ${failedRows} agent(s)` : null,
                 invalidRows > 0 ? `throttle reader returned out-of-contract values for ${invalidRows} agent(s)` : null
             ].filter(Boolean).join('; ') || null
-        },
+        }),
         states
     }
 }
@@ -133,39 +118,4 @@ export async function readFleetThrottleStateSnapshot({
  */
 export function normalizeThrottleState(value) {
     return THROTTLE_STATES.includes(value) && value !== 'unknown' ? value : 'unknown'
-}
-
-function normalizeReason(error) {
-    return String(error?.message || error || 'source unavailable').replace(/\s+/g, ' ').slice(0, 240)
-}
-
-/**
- * @summary Bounds AND redacts a diagnostic before it can reach a Body-side projection: whitespace
- * collapsed and length capped here, credentials masked by the shared authority — a throwing
- * transport's dump can never leak internals into a row reason.
- *
- * The masking used to live inline, and this JSDoc used to promise that consolidating it into a
- * shared module "rides the post-merge alignment of the two producer branches". It didn't: the
- * private copy shipped, four siblings grew their own, and none of the five learned `github_pat_`
- * when that family arrived — every one leaked a fine-grained PAT verbatim into an operator-visible
- * reason. Bounding stays local because each adapter's caps differ; masking is the shared contract
- * because a per-adapter copy is exactly how the gap survived.
- *
- * @param {*} error
- * @returns {String|null}
- */
-function redactReason(error) {
-    if (error == null) return null
-
-    return redactCredentials(normalizeReason(error))
-}
-
-function toIsoString(value) {
-    const date = value instanceof Date ? value : new Date(value)
-
-    return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString()
-}
-
-function asArray(value) {
-    return Array.isArray(value) ? value : []
 }

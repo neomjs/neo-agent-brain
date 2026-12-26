@@ -6,28 +6,13 @@
  * Fleet synthesis, ranking, digest, graph/browser write, or result cache on this path.
  */
 
+import {CANONICAL_IDENTITY, assertFunctions, createCanonicalViewerResolver, toMs} from './fleetReadModelPrimitives.mjs';
+
 const FIRST_USE_PRESET_MS = Object.freeze({
     daily  : 24 * 60 * 60 * 1000,
     '3-day': 3 * 24 * 60 * 60 * 1000,
     weekly : 7 * 24 * 60 * 60 * 1000
 });
-
-/**
- * @summary Coerce one supported time value to finite epoch milliseconds.
- * @param {Date|String|Number} value
- * @param {String} name
- * @returns {Number}
- * @private
- */
-function toMs(value, name) {
-    const ms = value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Date.parse(value);
-
-    if (!Number.isFinite(ms)) {
-        throw new TypeError(`fleet catch-up: ${name} must be a finite timestamp`)
-    }
-
-    return ms
-}
 
 /**
  * @summary Resolve one explicit half-open window and reject reversed or future bounds.
@@ -36,8 +21,8 @@ function toMs(value, name) {
  * @private
  */
 function validateWindow({windowStart, windowEnd, nowMs}) {
-    const startMs = toMs(windowStart, 'windowStart'),
-          endMs   = toMs(windowEnd,   'windowEnd');
+    const startMs = toMs(windowStart, 'windowStart', 'fleet catch-up'),
+          endMs   = toMs(windowEnd,   'windowEnd',   'fleet catch-up');
 
     if (startMs >= endMs) {
         throw new RangeError('fleet catch-up: windowStart must be before windowEnd')
@@ -58,7 +43,7 @@ function validateWindow({windowStart, windowEnd, nowMs}) {
  * @private
  */
 function validatePartition(partition='unified') {
-    if (partition === 'unified' || /^@[A-Za-z0-9][A-Za-z0-9._-]*$/.test(partition)) {
+    if (partition === 'unified' || CANONICAL_IDENTITY.test(partition)) {
         return partition
     }
 
@@ -114,23 +99,14 @@ export function createFleetCatchUpSource({
     resolveViewerIdentity,
     now = () => new Date()
 } = {}) {
-    if (typeof exploreMemoryHistory !== 'function' || typeof explorePullRequestHistory !== 'function' ||
-        typeof resolveViewerIdentity !== 'function' || typeof now !== 'function') {
-        throw new TypeError('createFleetCatchUpSource: both history operations, resolveViewerIdentity, and now are required')
-    }
+    assertFunctions(
+        [exploreMemoryHistory, explorePullRequestHistory, resolveViewerIdentity, now],
+        'createFleetCatchUpSource: both history operations, resolveViewerIdentity, and now are required'
+    );
 
     // Runtime anchors only. A new source instance (Fleet-service restart) starts empty by design.
-    const viewerState = new Map();
-
-    const resolveViewer = async () => {
-        const viewer = await resolveViewerIdentity();
-
-        if (typeof viewer !== 'string' || !/^@[A-Za-z0-9][A-Za-z0-9._-]*$/.test(viewer)) {
-            throw new Error('fleet catch-up: authenticated ingress did not bind a canonical viewer identity')
-        }
-
-        return viewer
-    };
+    const viewerState   = new Map(),
+          resolveViewer = createCanonicalViewerResolver(resolveViewerIdentity, 'fleet catch-up');
 
     const getState = viewer => {
         let state = viewerState.get(viewer);
@@ -153,7 +129,7 @@ export function createFleetCatchUpSource({
             const viewer     = await resolveViewer(),
                   state      = getState(viewer),
                   generation = ++state.readGeneration,
-                  nowMs      = toMs(now(), 'now'),
+                  nowMs      = toMs(now(), 'now', 'fleet catch-up'),
                   partition  = validatePartition(params?.partition),
                   hasStart   = params?.windowStart !== undefined,
                   hasEnd     = params?.windowEnd !== undefined;
@@ -234,8 +210,8 @@ export function createFleetCatchUpSource({
         async markCaughtUp({windowEnd} = {}) {
             const viewer  = await resolveViewer(),
                   state   = getState(viewer),
-                  nowMs   = toMs(now(), 'now'),
-                  markMs  = toMs(windowEnd, 'windowEnd'),
+                  nowMs   = toMs(now(), 'now', 'fleet catch-up'),
+                  markMs  = toMs(windowEnd, 'windowEnd', 'fleet catch-up'),
                   markIso = new Date(markMs).toISOString();
 
             if (!state.lastRenderedWindowEnd || markIso !== state.lastRenderedWindowEnd) {
