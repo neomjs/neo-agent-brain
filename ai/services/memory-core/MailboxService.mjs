@@ -2208,25 +2208,6 @@ function deferUnreadableMessageWalCandidate(id, signature, reason) {
 }
 
 /**
- * @summary Returns one shared physical payload load for a WAL segment generation.
- *
- * `readWalMessagesByIds()` parses a whole JSONL segment even for one requested id. Keying the
- * transient promise by segment, payload signature, and projected-id cohort lets global mailbox
- * views and explicit-id repair calls share that physical work while retaining independent record
- * selection afterward. The cohort digest is load-bearing: a projection marker can land after the
- * payload append without changing the payload signature, and that later id must not join a result
- * filtered through the first caller's older marker snapshot.
- * The promise resolves to an error envelope so one unreadable segment never rejects unrelated
- * mailbox reads.
- *
- * @param {Object} options
- * @param {String} options.segmentKey Segment coordinate.
- * @param {Map<String,String>} options.segmentById Complete projected id-to-segment index.
- * @param {Map<String,String>} options.payloadSignatureBySegment Payload signatures.
- * @returns {{joined: Boolean, pending: Promise<{recordById: Map<String,Object>, error: Error|null}>, signature: String}}
- * @private
- */
-/**
  * @summary Registers an in-flight promise in a single-flight map and clears its slot once settled.
  * @param {Map<String,Promise>} map Target single-flight map.
  * @param {String} key Slot key.
@@ -2303,6 +2284,25 @@ function appendWalGraphProjectionMarkerForRecord(record, overrides = {}) {
     }, {dir: aiConfig.messageWal.dir});
 }
 
+/**
+ * @summary Returns one shared physical payload load for a WAL segment generation.
+ *
+ * `readWalMessagesByIds()` parses a whole JSONL segment even for one requested id. Keying the
+ * transient promise by segment, payload signature, and projected-id cohort lets global mailbox
+ * views and explicit-id repair calls share that physical work while retaining independent record
+ * selection afterward. The cohort digest is load-bearing: a projection marker can land after the
+ * payload append without changing the payload signature, and that later id must not join a result
+ * filtered through the first caller's older marker snapshot.
+ * The promise resolves to an error envelope so one unreadable segment never rejects unrelated
+ * mailbox reads.
+ *
+ * @param {Object} options
+ * @param {String} options.segmentKey Segment coordinate.
+ * @param {Map<String,String>} options.segmentById Complete projected id-to-segment index.
+ * @param {Map<String,String>} options.payloadSignatureBySegment Payload signatures.
+ * @returns {{joined: Boolean, pending: Promise<{recordById: Map<String,Object>, error: Error|null}>, signature: String}}
+ * @private
+ */
 function getMessageWalCandidateSegmentLoad({segmentKey, segmentById, payloadSignatureBySegment}) {
     const signature = payloadSignatureBySegment.get(segmentKey) || 'payload-unavailable',
         segmentIds  = [];
