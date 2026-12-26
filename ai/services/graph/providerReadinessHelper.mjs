@@ -24,20 +24,38 @@ import {writeFileAtomicSync}             from '../shared/atomicFileWrite.mjs';
 
 const logger = createLazyLogger(() => import('../../mcp/server/memory-core/logger.mjs').then(mod => mod.default));
 
-let openAiCompatibleEmbeddingServingProbeQueue = Promise.resolve(),
-    lmsResidencyMutationQueue                  = Promise.resolve(),
-    defaultLmsLoadFailureGuard                 = null,
-    defaultLmsLoadFailureGuardPolicyKey        = null,
-    defaultLmsReplacementFailureStore          = null,
-    defaultLmsReplacementFailureStoreKey       = null;
+let defaultLmsLoadFailureGuard           = null,
+    defaultLmsLoadFailureGuardPolicyKey  = null,
+    defaultLmsReplacementFailureStore    = null,
+    defaultLmsReplacementFailureStoreKey = null;
+
+/**
+ * @summary Creates a process-wide FIFO promise serializer so concurrent operations never overlap.
+ * @returns {Function}
+ */
+function createSerialQueue() {
+    let tail = Promise.resolve();
+
+    return task => {
+        const next = tail.catch(() => {}).then(task);
+
+        tail = next.catch(() => {});
+        return next;
+    };
+}
 
 const
+    enqueueEmbeddingServingProbe       = createSerialQueue(),
+    enqueueLmsResidencyMutation        = createSerialQueue(),
     providerDiscoveryCache             = new Map(),
     providerDiscoveryForceInflight     = new Map(),
     ollamaWarmInflight                 = new Map(),
     PROVIDER_DISCOVERY_FORCE           = 'force',
     PROVIDER_DISCOVERY_ROUTINE         = 'routine',
-    LMS_LOAD_FAILURE_MESSAGE_MAX_CHARS = 1000;
+    LMS_LOAD_FAILURE_MESSAGE_MAX_CHARS = 1000,
+    LMS_CONTEXT_LENGTH_KEYS            = ['contextLength', 'context_length', 'context', 'contextWindow', 'context_window', 'n_ctx', 'num_ctx'],
+    LMS_PARALLEL_KEYS                  = ['parallel', 'parallelism', 'slots', 'numParallel', 'num_parallel'],
+    LMS_PASSTHROUGH_KEYS               = ['type', 'modelKey', 'format', 'displayName', 'publisher', 'path', 'indexedModelIdentifier', 'architecture', 'ttlMs'];
 
 /**
  * @summary Stable code for a readiness caller whose Ollama warm wait ended before provider work.
@@ -302,6 +320,345 @@ export function getOpenAiCompatibleModelIds(payload) {
 }
 
 /**
+ * @summary Throws a TypeError when a required precondition does not hold.
+ * @param {*} condition Truthy precondition.
+ * @param {String} message Fail-loud TypeError message.
+ * @returns {void}
+ */
+function assertRequired(condition, message) {
+    if (!condition) {
+        throw new TypeError(message);
+    }
+}
+
+/**
+ * @summary Validates required numeric retry-loop timing parameters (`attempts`, `delayMs`, `timeoutMs`).
+ * @param {String} caller Exported function name for fail-loud errors.
+ * @param {Object} timing Timing arguments.
+ * @param {String} [suffix=''] Optional guidance suffix appended to the error message.
+ * @returns {void}
+ */
+function assertRetryTiming(caller, {attempts, delayMs, timeoutMs}, suffix = '') {
+    assertRequired(
+        typeof attempts === 'number' && typeof delayMs === 'number' && typeof timeoutMs === 'number',
+        `${caller}: attempts, delayMs, and timeoutMs are required${suffix}`
+    );
+}
+
+/**
+ * @summary Builds freshness/TTL discovery options, omitting `cacheTtlMs` unless freshness is `routine`.
+ * @param {String} freshness Discovery freshness mode (`'force'` or `'routine'`).
+ * @param {Number} [cacheTtlMs] Routine cache TTL in milliseconds.
+ * @returns {{freshness: String, cacheTtlMs: Number|undefined}}
+ */
+function buildDiscoveryFreshnessOptions(freshness, cacheTtlMs) {
+    return {
+        freshness,
+        cacheTtlMs: freshness === PROVIDER_DISCOVERY_ROUTINE ? cacheTtlMs : undefined
+    };
+}
+
+/**
+ * @summary Reads response body text safely when the fetch response exposes `text()`.
+ * @param {Object} response Fetch response object.
+ * @returns {Promise<String>}
+ */
+async function readResponseText(response) {
+    return typeof response.text === 'function' ? await response.text() : '';
+}
+
+/**
+ * @summary Extracts optional child-process settlement metadata (`code`, `signal`, `killed`) from an error.
+ * @param {*} error Error or failure value.
+ * @returns {Object}
+ */
+function extractCliErrorMetadata(error) {
+    if (!error || typeof error !== 'object') {
+        return {};
+    }
+
+    return {
+        ...(error.code === undefined ? {} : {code: error.code}),
+        ...(error.signal === undefined ? {} : {signal: error.signal}),
+        ...(error.killed === undefined ? {} : {killed: error.killed === true})
+    };
+}
+
+/**
+ * @summary Normalizes an LMS CLI error or message into a bounded, home-redacted diagnostic string.
+ * @param {*} error Error or message value.
+ * @param {Object} [options]
+ * @param {String} [options.fallback='unknown LM Studio load failure'] Fallback text when empty.
+ * @param {Boolean} [options.redactImperatives=false] Scrub `lms load`/`lms unload`/`operator action` phrasing.
+ * @returns {String}
+ */
+function sanitizeLmsFailureMessage(error, {
+    fallback          = 'unknown LM Studio load failure',
+    redactImperatives = false
+} = {}) {
+    let text = String(error?.message || error || fallback).replaceAll(os.homedir(), '~');
+
+    if (redactImperatives) {
+        text = text
+            .replace(/\blms\s+(unload|load)\b/gi, 'LM Studio $1')
+            .replace(/\boperator action\b/gi, 'automated heal');
+    }
+
+    return text.replace(/\s+/g, ' ').trim().slice(0, LMS_LOAD_FAILURE_MESSAGE_MAX_CHARS);
+}
+
+/**
+ * @summary Executes an `lms` CLI subcommand with bounded timeout, SIGKILL settlement, and optional abort support.
+ * @param {Object} options
+ * @param {String[]} options.args CLI arguments passed to `lms`.
+ * @param {String} options.operation Diagnostic label for failure wrapping.
+ * @param {Number} options.timeoutMs Bounded child lifetime in milliseconds.
+ * @param {Function} [options.execFileFn=execFile] Child-process seam for tests.
+ * @param {AbortSignal} [options.signal] Optional caller-owned abort signal.
+ * @param {String} [options.abortMessage] Optional fallback error message when aborted without an Error reason.
+ * @returns {Promise<{stdout: String, stderr: String}>}
+ */
+function execLmsCli({args, operation, timeoutMs, execFileFn = execFile, signal, abortMessage}) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            const abortError = signal.reason instanceof Error ? signal.reason : Object.assign(
+                new Error(abortMessage || `${operation} aborted`),
+                {name: 'AbortError', code: 'ABORT_ERR'}
+            );
+
+            reject(abortError);
+            return;
+        }
+
+        execFileFn('lms', args, lmsExecOptions({
+            timeout   : timeoutMs,
+            killSignal: 'SIGKILL',
+            ...(signal ? {signal} : {})
+        }), (error, stdout = '', stderr = '') => {
+            if (error) {
+                const isCallerAbort = signal?.aborted && (
+                    error === signal.reason ||
+                    error?.cause === signal.reason ||
+                    error?.name === 'AbortError' ||
+                    error?.code === 'ABORT_ERR'
+                );
+
+                if (isCallerAbort) {
+                    reject(signal.reason instanceof Error ? signal.reason : error);
+                    return;
+                }
+
+                reject(createLmsCliError(operation, error, stderr));
+                return;
+            }
+
+            resolve({stdout, stderr});
+        });
+    });
+}
+
+/**
+ * @summary Retries an async probe up to `attempts` times with a fixed `delayMs` pause between failures.
+ * @param {Object} options
+ * @param {Number} options.attempts Maximum attempt count.
+ * @param {Number} options.delayMs Delay in milliseconds between failed attempts.
+ * @param {String} options.failurePrefix Error prefix when all attempts fail.
+ * @param {Function} options.run Async probe body.
+ * @returns {Promise<{attempt: Number, value: *}>}
+ */
+async function retryProbe({attempts, delayMs, failurePrefix, run}) {
+    let lastError;
+
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        try {
+            return {attempt, value: await run(attempt)};
+        } catch (error) {
+            lastError = error;
+            if (attempt < attempts) {
+                await new Promise(resolve => setTimeout(resolve, delayMs));
+            }
+        }
+    }
+
+    throw new Error(`${failurePrefix}: ${lastError?.message || lastError}`);
+}
+
+/**
+ * @summary Refuses a privileged provider mutation when the live recovery-authority oracle is no longer held.
+ * @param {Function|null} isAuthorityHeld Optional authority oracle; non-functions pass without refusal.
+ * @param {String} message Fail-loud error message.
+ * @returns {void}
+ */
+function assertRuntimeAuthorityHeld(isAuthorityHeld, message) {
+    if (typeof isAuthorityHeld === 'function' && isAuthorityHeld() !== true) {
+        throw Object.assign(new Error(message), {reason: 'runtime-authority-lost'});
+    }
+}
+
+/**
+ * @summary Refuses a provider mutation when live demand admission has closed, attaching partial/uncertain disposition evidence.
+ * @param {Object} options
+ * @param {Function|null} options.isEffectStillAdmitted Optional demand-admission oracle.
+ * @param {String} options.message Fail-loud refusal message.
+ * @param {String} options.provider Provider key (`'openAiCompatible'` or `'ollama'`).
+ * @param {Boolean} options.priorProviderEffect True when an earlier mutation in this pass already took effect.
+ * @param {Boolean} options.priorAttemptUncertain True when no effect is confirmed but an earlier attempt failed.
+ * @param {*} options.refusedModel Refused model id or role envelope.
+ * @param {Function} options.buildResidencyFields Lazy factory for provider-specific residency lists.
+ * @returns {void}
+ */
+function assertRuntimeEffectAdmitted({
+    isEffectStillAdmitted,
+    message,
+    provider,
+    priorProviderEffect,
+    priorAttemptUncertain,
+    refusedModel,
+    buildResidencyFields
+}) {
+    if (typeof isEffectStillAdmitted !== 'function' || isEffectStillAdmitted() === true) {
+        return;
+    }
+
+    const error = new Error(message);
+
+    error.reason = priorProviderEffect
+        ? 'runtime-effect-partially-applied'
+        : priorAttemptUncertain
+            ? 'runtime-effect-disposition-uncertain'
+            : 'runtime-effect-not-admitted';
+
+    if (priorProviderEffect || priorAttemptUncertain) {
+        error.effectDisposition = priorProviderEffect ? 'partial' : 'uncertain';
+        error.providerResidency = {
+            action   : 'warm-provider',
+            provider,
+            ready    : false,
+            admission: priorProviderEffect ? 'refused-after-partial' : 'refused-after-uncertain-attempt',
+            refusedModel,
+            ...buildResidencyFields()
+        };
+    }
+
+    throw error;
+}
+
+/**
+ * @summary Returns true when an error represents a runtime authority or effect-admission refusal.
+ * @param {*} error Thrown error.
+ * @param {Object} [options]
+ * @param {Boolean} [options.includeAuthority=true] Whether `runtime-authority-*` reasons count as admission terminals.
+ * @returns {Boolean}
+ */
+function isRuntimeAdmissionError(error, {includeAuthority = true} = {}) {
+    const reason = error?.reason;
+
+    if (typeof reason !== 'string') {
+        return false;
+    }
+
+    return reason.startsWith('runtime-effect-') || (includeAuthority && reason.startsWith('runtime-authority-'));
+}
+
+/**
+ * @summary Summarizes observed vs required model residency under one provider's model-id matching rule.
+ *
+ * Keeps required-available, extra, and missing derived from the same predicate so a payload can
+ * never contradict itself (e.g. reporting an Ollama `:latest` alias as both extra and missing).
+ *
+ * @param {Object} options
+ * @param {String[]} options.requiredModels Unique configured model ids.
+ * @param {String[]} options.availableModelIds Unique observed model ids.
+ * @param {String} options.provider Provider key (`'ollama'` or `'openAiCompatible'`).
+ * @param {Number} options.requireParallelModels Configured parallel-model threshold.
+ * @returns {{missingModels: String[], extraModels: String[], observedCount: Number, observedRequiredCount: Number, requiredResidentModels: Number}}
+ */
+function summarizeModelResidency({requiredModels, availableModelIds, provider, requireParallelModels}) {
+    const satisfiedBy = id => resolveRequiredModelId(id, requiredModels, provider);
+
+    return {
+        missingModels         : requiredModels.filter(required =>
+            !availableModelIds.some(observed => satisfiesRequiredModelId(required, observed, provider))),
+        extraModels           : availableModelIds.filter(id => !satisfiedBy(id)),
+        observedCount         : availableModelIds.length,
+        observedRequiredCount : availableModelIds.filter(satisfiedBy).length,
+        requiredResidentModels: Math.min(requireParallelModels, requiredModels.length)
+    };
+}
+
+/**
+ * @summary Builds a `{[modelId]: maxFiniteNumber}` map from `[modelId, value]` pairs.
+ *
+ * Same-model chat+embedding edge: when both roles share a model id (operator points chat +
+ * embedding at the same identifier), keeps the LARGER cap so the role with the bigger envelope or
+ * slot demand is not silently reduced by the smaller role's threshold.
+ *
+ * @param {Array<[String|undefined, *]>} entries Candidate `[modelId, value]` pairs.
+ * @returns {Object}
+ */
+function buildRoleMaxMap(entries) {
+    const map = {};
+
+    for (const [modelId, value] of entries) {
+        if (!modelId || !Neo.isNumber(value)) {
+            continue;
+        }
+        if (map[modelId] === undefined || value > map[modelId]) {
+            map[modelId] = value;
+        }
+    }
+
+    return map;
+}
+
+/**
+ * @summary Selects active configured provider roles (`modelProvider`, `graphProvider`, `embeddingProvider`) matching one provider family.
+ * @param {Object} options
+ * @param {Object} options.config aiConfig-shaped provider config.
+ * @param {Function} options.matchesProvider Predicate over a configured provider key.
+ * @param {String} [options.chatModel] Chat-role model identifier.
+ * @param {String} [options.embeddingModel] Embedding-role model identifier.
+ * @param {Number} [options.chatContextLength] Chat-role context limit.
+ * @param {Number} [options.embeddingContextLength] Embedding-role context limit.
+ * @param {Number} [options.chatParallel] Chat-role parallel slot count.
+ * @param {Number} [options.embeddingParallel] Embedding-role parallel slot count.
+ * @returns {Object[]}
+ */
+function selectProviderRoles({
+    config,
+    matchesProvider,
+    chatModel,
+    embeddingModel,
+    chatContextLength,
+    embeddingContextLength,
+    chatParallel,
+    embeddingParallel
+}) {
+    return [{
+        provider     : config.modelProvider,
+        providerRole : 'modelProvider',
+        role         : 'chat',
+        model        : chatModel,
+        contextLength: chatContextLength,
+        ...(chatParallel === undefined ? {} : {parallel: chatParallel})
+    }, {
+        provider     : config.graphProvider,
+        providerRole : 'graphProvider',
+        role         : 'chat',
+        model        : chatModel,
+        contextLength: chatContextLength,
+        ...(chatParallel === undefined ? {} : {parallel: chatParallel})
+    }, {
+        provider     : config.embeddingProvider,
+        providerRole : 'embeddingProvider',
+        role         : 'embedding',
+        model        : embeddingModel,
+        contextLength: embeddingContextLength,
+        ...(embeddingParallel === undefined ? {} : {parallel: embeddingParallel})
+    }].filter(entry => matchesProvider(entry.provider) && entry.model);
+}
+
+/**
  * @summary Converts CLI/API numeric fields into finite numbers when possible.
  * @param {*} value Candidate numeric value.
  * @returns {Number|undefined}
@@ -494,21 +851,10 @@ function classifyLmsLoadedModelObservation({
  * @returns {Object[]}
  */
 export function getLmsLoadedModels(payload, {strict = false} = {}) {
-    const rows = Array.isArray(payload)
-        ? payload
-        : Array.isArray(payload?.models)
-            ? payload.models
-            : Array.isArray(payload?.data)
-                ? payload.data
-                : Array.isArray(payload?.loadedModels)
-                    ? payload.loadedModels
-                    : null;
+    const rows = [payload, payload?.models, payload?.data, payload?.loadedModels].find(Array.isArray) ?? null;
 
     if (!rows) {
-        if (strict) {
-            throw new TypeError('lms ps --json returned an invalid loaded-model envelope');
-        }
-
+        assertRequired(!strict, 'lms ps --json returned an invalid loaded-model envelope');
         return [];
     }
 
@@ -526,42 +872,22 @@ export function getLmsLoadedModels(payload, {strict = false} = {}) {
             throw new TypeError('lms ps --json returned conflicting or invalid loaded-model identifiers');
         }
         if (!id || (strict && (typeof id !== 'string' || id.trim() === ''))) {
-            if (strict) {
-                throw new TypeError('lms ps --json returned a loaded-model row without an identifier');
-            }
-
+            assertRequired(!strict, 'lms ps --json returned a loaded-model row without an identifier');
             continue;
         }
         if (seen.has(id)) {
-            if (strict) {
-                throw new TypeError(`lms ps --json returned conflicting rows for '${id}'`);
-            }
-
+            assertRequired(!strict, `lms ps --json returned conflicting rows for '${id}'`);
             continue;
         }
 
         seen.add(id);
         const model = {
             id,
-            contextLength: readNumericField(row, [
-                'contextLength',
-                'context_length',
-                'context',
-                'contextWindow',
-                'context_window',
-                'n_ctx',
-                'num_ctx'
-            ], {strict, fieldName: `context metadata for '${id}'`}),
-            parallel: readNumericField(row, [
-                'parallel',
-                'parallelism',
-                'slots',
-                'numParallel',
-                'num_parallel'
-            ], {strict, fieldName: `parallel metadata for '${id}'`})
+            contextLength: readNumericField(row, LMS_CONTEXT_LENGTH_KEYS, {strict, fieldName: `context metadata for '${id}'`}),
+            parallel     : readNumericField(row, LMS_PARALLEL_KEYS, {strict, fieldName: `parallel metadata for '${id}'`})
         };
 
-        for (const key of ['type', 'modelKey', 'format', 'displayName', 'publisher', 'path', 'indexedModelIdentifier', 'architecture', 'ttlMs']) {
+        for (const key of LMS_PASSTHROUGH_KEYS) {
             if (row?.[key] !== undefined) {
                 model[key] = row[key];
             }
@@ -599,50 +925,26 @@ export function fetchLmsLoadedModels({
         return Promise.reject(new TypeError('fetchLmsLoadedModels: timeoutMs is required'));
     }
 
-    const runProbe = () => new Promise((resolve, reject) => {
-        if (signal?.aborted) {
-            const abortError = signal.reason instanceof Error ? signal.reason : Object.assign(
-                new Error('fetchLmsLoadedModels aborted'),
-                {name: 'AbortError', code: 'ABORT_ERR'}
-            );
-
-            reject(abortError);
-            return;
-        }
-
-        execFileFn('lms', ['ps', '--json'], lmsExecOptions({
-            timeout   : timeoutMs,
-            killSignal: 'SIGKILL',
-            ...(signal ? {signal} : {})
-        }), (error, stdout = '', stderr = '') => {
-            if (error) {
-                const isCallerAbort = signal?.aborted && (
-                    error === signal.reason ||
-                    error?.cause === signal.reason ||
-                    error?.name === 'AbortError' ||
-                    error?.code === 'ABORT_ERR'
-                );
-
-                if (isCallerAbort) {
-                    reject(signal.reason instanceof Error ? signal.reason : error);
-                    return;
-                }
-
-                reject(createLmsCliError('lms ps --json', error, stderr));
-                return;
-            }
-
-            try {
-                if (!stdout.trim()) {
-                    throw new TypeError('lms ps --json returned empty output');
-                }
-
-                resolve(getLmsLoadedModels(JSON.parse(stdout), {strict: true}));
-            } catch (parseError) {
-                reject(new Error(`lms ps --json returned invalid JSON: ${parseError.message}`));
-            }
+    const runProbe = async () => {
+        const {stdout} = await execLmsCli({
+            args        : ['ps', '--json'],
+            operation   : 'lms ps --json',
+            timeoutMs,
+            execFileFn,
+            signal,
+            abortMessage: 'fetchLmsLoadedModels aborted'
         });
-    });
+
+        try {
+            if (!stdout.trim()) {
+                throw new TypeError('lms ps --json returned empty output');
+            }
+
+            return getLmsLoadedModels(JSON.parse(stdout), {strict: true});
+        } catch (parseError) {
+            throw new Error(`lms ps --json returned invalid JSON: ${parseError.message}`);
+        }
+    };
 
     if (signal || unshared) {
         assertProviderDiscoveryFreshness({freshness, cacheTtlMs, caller: 'fetchLmsLoadedModels'});
@@ -656,6 +958,41 @@ export function fetchLmsLoadedModels({
         caller: 'fetchLmsLoadedModels',
         runProbe
     });
+}
+
+/**
+ * @summary Normalizes Ollama running-model entries (strings or `/api/ps` objects) into deduplicated `{id, contextLength}` rows.
+ * @param {Array<String|Object>} items Raw model ids or `/api/ps` model entries.
+ * @param {Object} [options]
+ * @param {Boolean} [options.preferId=false] Prefer `.id` over `.name`/`.model` and accept bare strings.
+ * @returns {Object[]}
+ */
+function normalizeOllamaModelRows(items, {preferId = false} = {}) {
+    if (!Array.isArray(items)) {
+        return [];
+    }
+
+    const map = new Map();
+
+    for (const item of items) {
+        if (preferId && typeof item === 'string') {
+            if (item) map.set(item, {id: item, contextLength: undefined});
+            continue;
+        }
+
+        const id = preferId ? (item?.id || item?.name || item?.model) : (item?.name || item?.model || item?.id);
+        if (!id || (!preferId && map.has(id))) {
+            continue;
+        }
+
+        const contextLength = preferId && Neo.isNumber(item.contextLength)
+            ? item.contextLength
+            : (Neo.isNumber(item?.context_length) ? item.context_length : undefined);
+
+        map.set(id, {id, contextLength});
+    }
+
+    return [...map.values()];
 }
 
 /**
@@ -683,27 +1020,7 @@ export function getOllamaRunningModelIds(payload) {
  * @returns {Object[]}
  */
 export function getOllamaRunningModels(payload) {
-    if (!Array.isArray(payload?.models)) {
-        return [];
-    }
-
-    const models = [];
-    const seen   = new Set();
-
-    for (const item of payload.models) {
-        const id = item?.name || item?.model || item?.id;
-        if (!id || seen.has(id)) {
-            continue;
-        }
-
-        seen.add(id);
-        models.push({
-            id,
-            contextLength: Neo.isNumber(item?.context_length) ? item.context_length : undefined
-        });
-    }
-
-    return models;
+    return normalizeOllamaModelRows(payload?.models);
 }
 
 /**
@@ -728,12 +1045,8 @@ export async function fetchOpenAiCompatibleModelIds({
     freshness  = PROVIDER_DISCOVERY_FORCE,
     cacheTtlMs
 } = {}) {
-    if (!host) {
-        throw new TypeError('fetchOpenAiCompatibleModelIds: host is required');
-    }
-    if (typeof timeoutMs !== 'number') {
-        throw new TypeError('fetchOpenAiCompatibleModelIds: timeoutMs is required');
-    }
+    assertRequired(host, 'fetchOpenAiCompatibleModelIds: host is required');
+    assertRequired(typeof timeoutMs === 'number', 'fetchOpenAiCompatibleModelIds: timeoutMs is required');
 
     // an observation belongs to the credential that asked: the cache is scoped by a fingerprint, never the key itself
     const scope = apiKey ? `bearer:${createHash('sha256').update(apiKey).digest('hex').slice(0, 16)}` : 'anonymous';
@@ -753,7 +1066,7 @@ export async function fetchOpenAiCompatibleModelIds({
             });
 
             if (!response.ok) {
-                const text = typeof response.text === 'function' ? await response.text() : '';
+                const text = await readResponseText(response);
 
                 throw Object.assign(
                     new Error(`OpenAI-compatible model enumeration failed: HTTP ${response.status}${text ? ` - ${text}` : ''}`),
@@ -799,35 +1112,23 @@ export async function checkOpenAiCompatibleEmbeddingServing({
     fetchFn = fetch,
     shouldRun
 } = {}) {
-    if (!host) {
-        throw new TypeError('checkOpenAiCompatibleEmbeddingServing: host is required');
-    }
-    if (!model) {
-        throw new TypeError('checkOpenAiCompatibleEmbeddingServing: model is required');
-    }
-    if (typeof timeoutMs !== 'number') {
-        throw new TypeError('checkOpenAiCompatibleEmbeddingServing: timeoutMs is required');
-    }
-    if (!metadataOnly && (!Neo.isString(input) || input.length === 0)) {
-        throw new TypeError('checkOpenAiCompatibleEmbeddingServing: non-empty input is required');
-    }
-    if (!metadataOnly && Buffer.byteLength(input, 'utf8') > 256) {
-        throw new TypeError('checkOpenAiCompatibleEmbeddingServing: input must be <= 256 UTF-8 bytes');
-    }
+    assertRequired(host, 'checkOpenAiCompatibleEmbeddingServing: host is required');
+    assertRequired(model, 'checkOpenAiCompatibleEmbeddingServing: model is required');
+    assertRequired(typeof timeoutMs === 'number', 'checkOpenAiCompatibleEmbeddingServing: timeoutMs is required');
+    assertRequired(metadataOnly || (Neo.isString(input) && input.length > 0), 'checkOpenAiCompatibleEmbeddingServing: non-empty input is required');
+    assertRequired(metadataOnly || Buffer.byteLength(input, 'utf8') <= 256, 'checkOpenAiCompatibleEmbeddingServing: input must be <= 256 UTF-8 bytes');
 
-    const gate = !metadataOnly && shouldRun ? await shouldRun({host, model, timeoutMs}) : true;
+    const base        = {provider: 'openAiCompatible', host, model},
+          degraded    = extra => ({ready: false, degraded: true, ...base, ...extra}),
+          readyResult = extra => ({ready: true, degraded: false, ...base, ...extra}),
+          gate        = !metadataOnly && shouldRun ? await shouldRun({host, model, timeoutMs}) : true;
 
     if (gate === false || gate?.run === false || gate?.skipped === true) {
-        return {
-            ready   : false,
-            degraded: true,
-            skipped : true,
-            provider: 'openAiCompatible',
-            host,
-            model,
-            reason  : gate?.reason || 'embedding-serving-canary-skipped',
-            warning : gate?.warning || `[provider/openAiCompatible] embedding-serving canary skipped for '${model}': ${gate?.reason || 'load gate returned false'}`
-        };
+        return degraded({
+            skipped: true,
+            reason : gate?.reason || 'embedding-serving-canary-skipped',
+            warning: gate?.warning || `[provider/openAiCompatible] embedding-serving canary skipped for '${model}': ${gate?.reason || 'load gate returned false'}`
+        });
     }
 
     const loadedModel = Array.isArray(lmsLoadedModels)
@@ -844,44 +1145,24 @@ export async function checkOpenAiCompatibleEmbeddingServing({
 
     if (loadedModel && Number.isFinite(Number(loadedModel.contextLength)) &&
         isEmbeddingContextBelowSafeBand(loadedModel.contextLength, safeProcessingLimitTokens)) {
-        return {
-            ready   : false,
-            degraded: true,
-            provider: 'openAiCompatible',
-            host,
-            model,
-            reason  : 'embedding-context-below-safe-band',
-            warning : `[provider/openAiCompatible] embedding lane for '${model}' cannot hold a safe-band input (loadedContext=${loadedModel.contextLength}, safeProcessingLimitTokens=${safeProcessingLimitTokens})`
-        };
+        return degraded({
+            reason : 'embedding-context-below-safe-band',
+            warning: `[provider/openAiCompatible] embedding lane for '${model}' cannot hold a safe-band input (loadedContext=${loadedModel.contextLength}, safeProcessingLimitTokens=${safeProcessingLimitTokens})`
+        });
     }
 
     if (metadataOnly) {
         if (!loadedModel || !Number.isFinite(Number(loadedModel.contextLength))) {
-            return {
-                ready   : false,
-                degraded: true,
-                provider: 'openAiCompatible',
-                host,
-                model,
-                reason  : 'embedding-context-unobservable',
-                warning : `[provider/openAiCompatible] embedding lane context for '${model}' is not observable`
-            };
+            return degraded({
+                reason : 'embedding-context-unobservable',
+                warning: `[provider/openAiCompatible] embedding lane context for '${model}' is not observable`
+            });
         }
 
-        return {
-            ready                : true,
-            degraded             : false,
-            provider             : 'openAiCompatible',
-            host,
-            model,
-            observedContextLength: Number(loadedModel.contextLength)
-        }
+        return readyResult({observedContextLength: Number(loadedModel.contextLength)});
     }
 
-    const headers = {'content-type': 'application/json'};
-    if (apiKey) {
-        headers.authorization = `Bearer ${apiKey}`;
-    }
+    const headers = {'content-type': 'application/json', ...(apiKey ? {authorization: `Bearer ${apiKey}`} : {})};
     const requestInput = withLmsEmbeddingInputSuffix(input, loadedModel);
 
     const runProbe = async () => {
@@ -893,65 +1174,33 @@ export async function checkOpenAiCompatibleEmbeddingServing({
         });
 
         if (!response.ok) {
-            const text    = typeof response.text === 'function' ? await response.text() : '',
+            const text    = await readResponseText(response),
                   message = `HTTP ${response.status}${text ? ` - ${text.slice(0, 256)}` : ''}`;
 
-            return {
-                ready   : false,
-                degraded: true,
-                provider: 'openAiCompatible',
-                host,
-                model,
-                status  : response.status,
-                error   : {message},
-                warning : `[provider/openAiCompatible] embedding-serving canary failed for '${model}': ${message}`
-            };
+            return degraded({
+                status : response.status,
+                error  : {message},
+                warning: `[provider/openAiCompatible] embedding-serving canary failed for '${model}': ${message}`
+            });
         }
 
         const payload = await response.json(),
               vector  = payload?.data?.[0]?.embedding;
 
         if (!Array.isArray(vector)) {
-            return {
-                ready   : false,
-                degraded: true,
-                provider: 'openAiCompatible',
-                host,
-                model,
-                error   : {message: 'response did not contain data[0].embedding[]'},
-                warning : `[provider/openAiCompatible] embedding-serving canary failed for '${model}': response did not contain data[0].embedding[]`
-            };
+            return degraded({
+                error  : {message: 'response did not contain data[0].embedding[]'},
+                warning: `[provider/openAiCompatible] embedding-serving canary failed for '${model}': response did not contain data[0].embedding[]`
+            });
         }
 
-        return {
-            ready       : true,
-            degraded    : false,
-            provider    : 'openAiCompatible',
-            host,
-            model,
-            vectorLength: vector.length
-        };
+        return readyResult({vectorLength: vector.length});
     };
 
-    const queuedProbe = openAiCompatibleEmbeddingServingProbeQueue
-        .catch(() => {})
-        .then(runProbe)
-        .catch(error => ({
-            ready   : false,
-            degraded: true,
-            provider: 'openAiCompatible',
-            host,
-            model,
-            error   : {
-                message: error?.message || String(error),
-                code   : error?.code
-            },
-            warning : `[provider/openAiCompatible] embedding-serving canary failed for '${model}': ${error?.message || error}`
-        }));
-
-    openAiCompatibleEmbeddingServingProbeQueue = queuedProbe.catch(() => {});
-
-    return queuedProbe;
+    return enqueueEmbeddingServingProbe(runProbe).catch(error => degraded({
+        error  : {message: error?.message || String(error), code: error?.code},
+        warning: `[provider/openAiCompatible] embedding-serving canary failed for '${model}': ${error?.message || error}`
+    }));
 }
 
 /**
@@ -978,12 +1227,8 @@ export async function checkOpenAiCompatibleEmbeddingServing({
  * @returns {Promise<Object[]|null>} Decoded `/slots` payload, or `null` when unreadable.
  */
 export async function fetchEmbeddingLaneSlots({host, timeoutMs, fetchFn = fetch} = {}) {
-    if (!host) {
-        throw new TypeError('fetchEmbeddingLaneSlots: host is required');
-    }
-    if (typeof timeoutMs !== 'number') {
-        throw new TypeError('fetchEmbeddingLaneSlots: timeoutMs is required');
-    }
+    assertRequired(host, 'fetchEmbeddingLaneSlots: host is required');
+    assertRequired(typeof timeoutMs === 'number', 'fetchEmbeddingLaneSlots: timeoutMs is required');
 
     const {path, method} = PROVIDER_LANE_ENDPOINT_CONTRACT.embedding.slotContext;
 
@@ -1022,12 +1267,8 @@ export async function fetchOllamaRunningModelIds({host, timeoutMs, fetchFn = fet
  * @returns {Promise<Object[]>}
  */
 export async function fetchOllamaRunningModels({host, timeoutMs, fetchFn = fetch} = {}) {
-    if (!host) {
-        throw new TypeError('fetchOllamaRunningModels: host is required');
-    }
-    if (typeof timeoutMs !== 'number') {
-        throw new TypeError('fetchOllamaRunningModels: timeoutMs is required');
-    }
+    assertRequired(host, 'fetchOllamaRunningModels: host is required');
+    assertRequired(typeof timeoutMs === 'number', 'fetchOllamaRunningModels: timeoutMs is required');
 
     const url      = new URL('/api/ps', host).toString();
     const response = await fetchFn(url, {
@@ -1036,7 +1277,7 @@ export async function fetchOllamaRunningModels({host, timeoutMs, fetchFn = fetch
     });
 
     if (!response.ok) {
-        const text = typeof response.text === 'function' ? await response.text() : '';
+        const text = await readResponseText(response);
         throw new Error(`Ollama running-model enumeration failed: HTTP ${response.status}${text ? ` - ${text}` : ''}`);
     }
 
@@ -1080,36 +1321,23 @@ export async function warmOllamaRoleModel({
     service = 'orchestrator',
     log = logger
 } = {}) {
-    if (!host) {
-        throw new TypeError('warmOllamaRoleModel: host is required');
-    }
-    if (!model) {
-        throw new TypeError('warmOllamaRoleModel: model is required');
-    }
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-        throw new TypeError('warmOllamaRoleModel: timeoutMs must be a positive number');
-    }
-    if (role !== 'chat' && role !== 'embedding') {
-        throw new TypeError("warmOllamaRoleModel: role must be 'chat' or 'embedding'");
-    }
-    if (keepAlive !== undefined && typeof keepAlive !== 'string' && !Number.isFinite(keepAlive)) {
-        throw new TypeError('warmOllamaRoleModel: keepAlive must be a string or finite number when provided');
-    }
+    assertRequired(host, 'warmOllamaRoleModel: host is required');
+    assertRequired(model, 'warmOllamaRoleModel: model is required');
+    assertRequired(Number.isFinite(timeoutMs) && timeoutMs > 0, 'warmOllamaRoleModel: timeoutMs must be a positive number');
+    assertRequired(role === 'chat' || role === 'embedding', "warmOllamaRoleModel: role must be 'chat' or 'embedding'");
+    assertRequired(
+        keepAlive === undefined || typeof keepAlive === 'string' || Number.isFinite(keepAlive),
+        'warmOllamaRoleModel: keepAlive must be a string or finite number when provided'
+    );
 
     const endpoint = role === 'embedding' ? '/api/embed' : '/api/chat';
-    const payload  = role === 'embedding'
-        ? {model, input: ''}
-        : {model, messages: [{role: 'user', content: ''}], stream: false};
-
-    if (keepAlive !== undefined) {
-        payload.keep_alive = keepAlive;
-    }
-    if (Neo.isNumber(contextLength)) {
-        payload.options = {
-            ...(payload.options || {}),
-            num_ctx: contextLength
-        };
-    }
+    const payload  = {
+        ...(role === 'embedding'
+            ? {model, input: ''}
+            : {model, messages: [{role: 'user', content: ''}], stream: false}),
+        ...(keepAlive !== undefined ? {keep_alive: keepAlive} : {}),
+        ...(Neo.isNumber(contextLength) ? {options: {num_ctx: contextLength}} : {})
+    };
 
     const operationKey = JSON.stringify([
         new URL(endpoint, host).toString(),
@@ -1139,28 +1367,21 @@ export async function warmOllamaRoleModel({
                 });
 
                 if (!response.ok) {
-                    const text = typeof response.text === 'function' ? await response.text() : '';
+                    const text = await readResponseText(response);
                     throw new Error(`Ollama ${role} model warmup failed for '${model}': HTTP ${response.status}${text ? ` - ${text}` : ''}`);
                 }
 
                 let raw = null;
 
-                if (typeof response.text === 'function') {
-                    const text = await response.text();
-
-                    if (text.trim()) {
-                        try {
-                            raw = JSON.parse(text);
-                        } catch (error) {
-                            raw = null;
-                        }
-                    }
-                } else if (typeof response.json === 'function') {
-                    try {
+                try {
+                    if (typeof response.text === 'function') {
+                        const text = await response.text();
+                        if (text.trim()) raw = JSON.parse(text);
+                    } else if (typeof response.json === 'function') {
                         raw = await response.json();
-                    } catch (error) {
-                        raw = null;
                     }
+                } catch {
+                    raw = null;
                 }
 
                 return {
@@ -1172,18 +1393,12 @@ export async function warmOllamaRoleModel({
             }
         });
         ollamaWarmInflight.set(operationKey, providerPromise);
-        providerPromise.then(
-            () => {
-                if (ollamaWarmInflight.get(operationKey) === providerPromise) {
-                    ollamaWarmInflight.delete(operationKey);
-                }
-            },
-            () => {
-                if (ollamaWarmInflight.get(operationKey) === providerPromise) {
-                    ollamaWarmInflight.delete(operationKey);
-                }
+        const clearInflight = () => {
+            if (ollamaWarmInflight.get(operationKey) === providerPromise) {
+                ollamaWarmInflight.delete(operationKey);
             }
-        );
+        };
+        providerPromise.then(clearInflight, clearInflight);
     }
 
     return new Promise((resolve, reject) => {
@@ -1241,35 +1456,16 @@ export async function warmOllamaRoleModel({
  * @probeDisposition intervention (warm-or-evict, advance-state)
  * @returns {Promise<{stdout: String, stderr: String}>}
  */
-export function loadLmsModel(model, {execFileFn = execFile, contextLength, parallel, identifier, timeoutMs} = {}) {
-    if (!model) {
-        return Promise.reject(new TypeError('loadLmsModel: model is required'));
-    }
-    if (!Neo.isNumber(timeoutMs) || timeoutMs <= 0) {
-        return Promise.reject(new TypeError('loadLmsModel: timeoutMs is required'));
-    }
+export async function loadLmsModel(model, {execFileFn = execFile, contextLength, parallel, identifier, timeoutMs} = {}) {
+    assertRequired(model, 'loadLmsModel: model is required');
+    assertRequired(Neo.isNumber(timeoutMs) && timeoutMs > 0, 'loadLmsModel: timeoutMs is required');
 
     const args = ['load', model];
-    if (Neo.isNumber(contextLength)) {
-        args.push('--context-length', String(contextLength));
-    }
-    if (Neo.isNumber(parallel)) {
-        args.push('--parallel', String(parallel));
-    }
-    if (Neo.isString(identifier) && identifier) {
-        args.push('--identifier', identifier);
-    }
+    if (Neo.isNumber(contextLength)) args.push('--context-length', String(contextLength));
+    if (Neo.isNumber(parallel)) args.push('--parallel', String(parallel));
+    if (Neo.isString(identifier) && identifier) args.push('--identifier', identifier);
 
-    return new Promise((resolve, reject) => {
-        execFileFn('lms', args, lmsExecOptions({timeout: timeoutMs, killSignal: 'SIGKILL'}), (error, stdout = '', stderr = '') => {
-            if (error) {
-                reject(createLmsCliError(`lms load ${model}`, error, stderr));
-                return;
-            }
-
-            resolve({stdout, stderr});
-        });
-    });
+    return execLmsCli({args, operation: `lms load ${model}`, timeoutMs, execFileFn});
 }
 
 /**
@@ -1285,23 +1481,15 @@ export function loadLmsModel(model, {execFileFn = execFile, contextLength, paral
  * @probeDisposition intervention (warm-or-evict, advance-state)
  * @returns {Promise<{stdout: String, stderr: String}>}
  */
-export function unloadLmsModel(identifier, {execFileFn = execFile, timeoutMs} = {}) {
-    if (!Neo.isString(identifier) || !identifier) {
-        return Promise.reject(new TypeError('unloadLmsModel: identifier is required'));
-    }
-    if (!Neo.isNumber(timeoutMs) || timeoutMs <= 0) {
-        return Promise.reject(new TypeError('unloadLmsModel: timeoutMs is required'));
-    }
+export async function unloadLmsModel(identifier, {execFileFn = execFile, timeoutMs} = {}) {
+    assertRequired(Neo.isString(identifier) && identifier, 'unloadLmsModel: identifier is required');
+    assertRequired(Neo.isNumber(timeoutMs) && timeoutMs > 0, 'unloadLmsModel: timeoutMs is required');
 
-    return new Promise((resolve, reject) => {
-        execFileFn('lms', ['unload', identifier], lmsExecOptions({timeout: timeoutMs, killSignal: 'SIGKILL'}), (error, stdout = '', stderr = '') => {
-            if (error) {
-                reject(createLmsCliError(`LM Studio CLI unload (${identifier})`, error, stderr));
-                return;
-            }
-
-            resolve({stdout, stderr});
-        });
+    return execLmsCli({
+        args     : ['unload', identifier],
+        operation: `LM Studio CLI unload (${identifier})`,
+        timeoutMs,
+        execFileFn
     });
 }
 
@@ -1317,9 +1505,7 @@ export function unloadLmsModel(identifier, {execFileFn = execFile, timeoutMs} = 
  * @returns {String[]} Selected runtime rows, sorted for stable fingerprinting.
  */
 export function getLmsSelectedRuntimeRows(output) {
-    if (!Neo.isString(output)) {
-        throw new TypeError('getLmsSelectedRuntimeRows: output must be a string');
-    }
+    assertRequired(Neo.isString(output), 'getLmsSelectedRuntimeRows: output must be a string');
 
     return output
         .split(/\r?\n/)
@@ -1336,22 +1522,12 @@ export function getLmsSelectedRuntimeRows(output) {
  * @param {Number} options.timeoutMs Bounded child lifetime.
  * @returns {Promise<String[]>}
  */
-export function fetchLmsSelectedRuntimeRows({execFileFn = execFile, timeoutMs} = {}) {
-    if (!Neo.isNumber(timeoutMs) || timeoutMs <= 0) {
-        return Promise.reject(new TypeError('fetchLmsSelectedRuntimeRows: timeoutMs is required'));
-    }
+export async function fetchLmsSelectedRuntimeRows({execFileFn = execFile, timeoutMs} = {}) {
+    assertRequired(Neo.isNumber(timeoutMs) && timeoutMs > 0, 'fetchLmsSelectedRuntimeRows: timeoutMs is required');
 
-    return new Promise((resolve, reject) => {
-        execFileFn('lms', ['runtime', 'ls'], lmsExecOptions({timeout: timeoutMs, killSignal: 'SIGKILL'}),
-            (error, stdout = '', stderr = '') => {
-                if (error) {
-                    reject(createLmsCliError('lms runtime ls', error, stderr));
-                    return;
-                }
+    const {stdout} = await execLmsCli({args: ['runtime', 'ls'], operation: 'lms runtime ls', timeoutMs, execFileFn});
 
-                resolve(getLmsSelectedRuntimeRows(stdout));
-            });
-    });
+    return getLmsSelectedRuntimeRows(stdout);
 }
 
 /**
@@ -1394,28 +1570,16 @@ export function createLmsLoadFailureGuard({
         }
     }
 
-    const states          = new Map();
-    const sanitizeMessage = error => String(error?.message || error || 'unknown LM Studio load failure')
-        .replaceAll(os.homedir(), '~')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, LMS_LOAD_FAILURE_MESSAGE_MAX_CHARS);
-    const readRuntime = async timeoutMs => {
-        try {
-            const rows = await fetchRuntimeRows({timeoutMs});
+    const states      = new Map(),
+          readRuntime = async timeoutMs => {
+              try {
+                  const rows = await fetchRuntimeRows({timeoutMs});
 
-            return {
-                status      : rows.length ? 'observed' : 'unknown',
-                selectedRows: rows
-            }
-        } catch (error) {
-            return {
-                status      : 'unknown',
-                selectedRows: [],
-                error       : sanitizeMessage(error)
-            }
-        }
-    };
+                  return {status: rows.length ? 'observed' : 'unknown', selectedRows: rows};
+              } catch (error) {
+                  return {status: 'unknown', selectedRows: [], error: sanitizeLmsFailureMessage(error)};
+              }
+          };
     const buildStateKey      = ({host, model}) => JSON.stringify({host, model});
     const buildGenerationKey = ({host, model, contextLength, parallel, identifier}) => JSON.stringify({
         host,
@@ -1452,27 +1616,28 @@ export function createLmsLoadFailureGuard({
                   effectiveRuntime = runtime.status === 'unknown' && state?.runtime?.status === 'observed'
                       ? state.runtime
                       : runtime,
-                  currentTime   = now();
+                  currentTime      = now(),
+                  admit            = (extra = {}) => ({
+                      admitted          : true,
+                      generationKey,
+                      host,
+                      model,
+                      runtime           : effectiveRuntime,
+                      runtimeObservation: runtime,
+                      stateKey,
+                      ...extra
+                  });
 
             if (!state || state.generationKey !== generationKey) {
-                return {admitted: true, generationKey, host, model, runtime: effectiveRuntime, runtimeObservation: runtime, stateKey};
+                return admit();
             }
             if (state.runtime.status === 'observed' && runtime.status === 'observed' &&
                 JSON.stringify(state.runtime.selectedRows) !== JSON.stringify(runtime.selectedRows)) {
                 states.delete(stateKey);
-                return {admitted: true, generationKey, host, model, runtime, runtimeObservation: runtime, stateKey};
+                return admit({runtime});
             }
             if (!state.terminal) {
-                return {
-                    admitted          : true,
-                    generationKey,
-                    halfOpen          : false,
-                    host,
-                    model,
-                    runtime           : effectiveRuntime,
-                    runtimeObservation: runtime,
-                    stateKey
-                };
+                return admit({halfOpen: false});
             }
             if (currentTime >= state.nextAttemptAt) {
                 // Reserve before returning control to the caller. Some correct terminal paths
@@ -1481,16 +1646,7 @@ export function createLmsLoadFailureGuard({
                 // and every subsequent readiness cycle becomes another "one" half-open probe.
                 state.nextAttemptAt = currentTime + state.halfOpenAfterMs;
 
-                return {
-                    admitted          : true,
-                    generationKey,
-                    halfOpen          : true,
-                    host,
-                    model,
-                    runtime           : effectiveRuntime,
-                    runtimeObservation: runtime,
-                    stateKey
-                };
+                return admit({halfOpen: true});
             }
 
             return {
@@ -1501,13 +1657,8 @@ export function createLmsLoadFailureGuard({
         },
 
         recordFailure({attempt, error}) {
-            const failure = {
-                message: sanitizeMessage(error),
-                ...(error?.code === undefined ? {} : {code: error.code}),
-                ...(error?.signal === undefined ? {} : {signal: error.signal}),
-                ...(error?.killed === undefined ? {} : {killed: error.killed === true})
-            };
-            const failureFingerprint = JSON.stringify(failure),
+            const failure            = {message: sanitizeLmsFailureMessage(error), ...extractCliErrorMetadata(error)},
+                  failureFingerprint = JSON.stringify(failure),
                   prior              = states.get(attempt.stateKey),
                   continues          = prior?.generationKey === attempt.generationKey &&
                       prior.failureFingerprint === failureFingerprint,
@@ -1580,13 +1731,10 @@ function getDefaultLmsLoadFailureGuard() {
  * @private
  */
 function sanitizeLmsReplacementMessage(message) {
-    return String(message?.message || message || 'unknown LM Studio replacement failure')
-        .replaceAll(os.homedir(), '~')
-        .replace(/\blms\s+(unload|load)\b/gi, 'LM Studio $1')
-        .replace(/\boperator action\b/gi, 'automated heal')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, LMS_LOAD_FAILURE_MESSAGE_MAX_CHARS);
+    return sanitizeLmsFailureMessage(message, {
+        fallback         : 'unknown LM Studio replacement failure',
+        redactImperatives: true
+    });
 }
 
 /**
@@ -1630,11 +1778,7 @@ export function createLmsReplacementFailureStore({
             return parsed && typeof parsed.roles === 'object' && parsed.roles !== null
                 ? {...parsed.roles}
                 : {};
-        } catch (error) {
-            if (error?.code === 'ENOENT') {
-                return {};
-            }
-
+        } catch {
             return {};
         }
     };
@@ -1732,22 +1876,29 @@ export function createLmsReplacementFailureStore({
 }
 
 /**
+ * @summary Resolves the per-role consecutive replacement-failure cap from an explicit override or live AiConfig.
+ * @param {Number} [override] Optional positive numeric override.
+ * @returns {Number}
+ * @private
+ */
+function resolveMaxReplacementFailures(override) {
+    return Neo.isNumber(override) && override > 0
+        ? override
+        : aiConfig.orchestrator.lms.loadFailureCircuit.maxEquivalentFailures;
+}
+
+/**
  * @summary Returns the process-shared persisted replacement-failure store for the resolved AiConfig policy.
  * @returns {Object}
  * @private
  */
 function getDefaultLmsReplacementFailureStore(maxFailuresOverride) {
     const statePath   = aiConfig.orchestrator.recoveryActuator.lmsReplacementFailuresPath,
-          maxFailures = Neo.isNumber(maxFailuresOverride) && maxFailuresOverride > 0
-              ? maxFailuresOverride
-              : aiConfig.orchestrator.lms.loadFailureCircuit.maxEquivalentFailures,
+          maxFailures = resolveMaxReplacementFailures(maxFailuresOverride),
           key         = JSON.stringify({statePath, maxFailures});
 
     if (!defaultLmsReplacementFailureStore || defaultLmsReplacementFailureStoreKey !== key) {
-        defaultLmsReplacementFailureStore = createLmsReplacementFailureStore({
-            statePath,
-            maxFailures
-        });
+        defaultLmsReplacementFailureStore    = createLmsReplacementFailureStore({statePath, maxFailures});
         defaultLmsReplacementFailureStoreKey = key;
     }
 
@@ -1769,26 +1920,20 @@ function getDefaultLmsReplacementFailureStore(maxFailuresOverride) {
 function normalizeDiagnosedForeignByModel(diagnosedWrongResidents = null) {
     const map = new Map();
 
-    if (Array.isArray(diagnosedWrongResidents)) {
-        for (const entry of diagnosedWrongResidents) {
-            const configuredModel = typeof entry?.configuredModel === 'string' ? entry.configuredModel.trim() : '',
-                  observedModel   = typeof entry?.observedModel === 'string' ? entry.observedModel.trim() : '';
-
-            if (configuredModel && observedModel && observedModel !== configuredModel && !map.has(configuredModel)) {
-                map.set(configuredModel, observedModel);
-            }
-        }
+    if (!diagnosedWrongResidents || typeof diagnosedWrongResidents !== 'object') {
         return map;
     }
 
-    if (diagnosedWrongResidents && typeof diagnosedWrongResidents === 'object') {
-        for (const [configuredModel, observedModel] of Object.entries(diagnosedWrongResidents)) {
-            const cleanConfigured = typeof configuredModel === 'string' ? configuredModel.trim() : '',
-                  cleanObserved   = typeof observedModel === 'string' ? observedModel.trim() : '';
+    const pairs = Array.isArray(diagnosedWrongResidents)
+        ? diagnosedWrongResidents.map(entry => [entry?.configuredModel, entry?.observedModel])
+        : Object.entries(diagnosedWrongResidents);
 
-            if (cleanConfigured && cleanObserved && cleanObserved !== cleanConfigured) {
-                map.set(cleanConfigured, cleanObserved);
-            }
+    for (const [configuredModel, observedModel] of pairs) {
+        const cleanConfigured = typeof configuredModel === 'string' ? configuredModel.trim() : '',
+              cleanObserved   = typeof observedModel === 'string' ? observedModel.trim() : '';
+
+        if (cleanConfigured && cleanObserved && cleanObserved !== cleanConfigured && !map.has(cleanConfigured)) {
+            map.set(cleanConfigured, cleanObserved);
         }
     }
 
@@ -1813,9 +1958,7 @@ export function createLmsReadinessHelper({
     replacementFailureStore,
     ...defaults
 } = {}) {
-    const maxFailures = Neo.isNumber(maxReplacementFailures) && maxReplacementFailures > 0
-              ? maxReplacementFailures
-              : aiConfig.orchestrator.lms.loadFailureCircuit.maxEquivalentFailures,
+    const maxFailures       = resolveMaxReplacementFailures(maxReplacementFailures),
           resolvedStatePath = replacementStatePath === undefined
               ? aiConfig.orchestrator.recoveryActuator.lmsReplacementFailuresPath
               : replacementStatePath,
@@ -1861,22 +2004,10 @@ export function buildLmsContextLengthsMap({
     chatContextLength,
     embeddingContextLength
 } = {}) {
-    const map    = {};
-    const setMax = (modelId, value) => {
-        if (!modelId || !Neo.isNumber(value)) {
-            return;
-        }
-        // Same-model chat+embedding edge: when both roles share a model id (operator
-        // points chat + embedding at the same identifier), keep the LARGER cap so
-        // the role with the bigger context-window envelope is not silently capped
-        // by the smaller role's threshold.
-        if (map[modelId] === undefined || value > map[modelId]) {
-            map[modelId] = value;
-        }
-    };
-    setMax(chatModel, chatContextLength);
-    setMax(embeddingModel, embeddingContextLength);
-    return map;
+    return buildRoleMaxMap([
+        [chatModel, chatContextLength],
+        [embeddingModel, embeddingContextLength]
+    ]);
 }
 
 /**
@@ -1897,60 +2028,26 @@ export function buildLmsContextLengthsMap({
  */
 export function buildLmsPreloadConfig(config = aiConfig) {
     const openAiCompatibleConfig = config.openAiCompatible,
-          chatModel              = openAiCompatibleConfig.model,
-          embeddingModel         = openAiCompatibleConfig.embeddingModel,
-          chatContextLength      = config.localModels.chat.contextLimitTokens,
-          embeddingContextLength = config.localModels.embedding.contextLimitTokens,
-          chatParallel           = config.localModels.chat.parallel,
-          embeddingParallel      = config.localModels.embedding.parallel,
-          roles                  = [{
-              provider     : config.modelProvider,
-              model        : chatModel,
-              contextRole  : 'chat',
-              contextLength: chatContextLength
-          }, {
-              provider     : config.graphProvider,
-              model        : chatModel,
-              contextRole  : 'chat',
-              contextLength: chatContextLength
-          }, {
-              provider     : config.embeddingProvider,
-              model        : embeddingModel,
-              contextRole  : 'embedding',
-              contextLength: embeddingContextLength
-          }].filter(role => isOpenAiCompatibleProvider(role.provider) && role.model);
-
-    const models              = [...new Set(roles.map(role => role.model))],
-          selectedContextRole = role => roles.some(({contextRole}) => contextRole === role),
-          contextLengths      = buildLmsContextLengthsMap({
-              chatModel     : selectedContextRole('chat') ? chatModel : undefined,
-              embeddingModel: selectedContextRole('embedding') ? embeddingModel : undefined,
-              chatContextLength,
-              embeddingContextLength
-    });
+          roles                  = selectProviderRoles({
+              config,
+              matchesProvider       : isOpenAiCompatibleProvider,
+              chatModel             : openAiCompatibleConfig.model,
+              embeddingModel        : openAiCompatibleConfig.embeddingModel,
+              chatContextLength     : config.localModels.chat.contextLimitTokens,
+              embeddingContextLength: config.localModels.embedding.contextLimitTokens,
+              chatParallel          : config.localModels.chat.parallel,
+              embeddingParallel     : config.localModels.embedding.parallel
+          });
 
     // `--parallel` is a per-model request-slot count (each slot = an independent KV cache = a RAM
     // multiplier), distinct from `requireParallelModels` (how many DISTINCT models stay co-resident).
     // Keyed by model id so each selected role carries one additive-load option and shape expectation.
     // When an operator points chat + embedding at one LM Studio id, keep the larger requested slot count.
-    const parallels   = {};
-    const setParallel = (model, value) => {
-        if (!model || !Neo.isNumber(value)) {
-            return;
-        }
-        if (parallels[model] === undefined || value > parallels[model]) {
-            parallels[model] = value;
-        }
+    return {
+        models        : [...new Set(roles.map(role => role.model))],
+        contextLengths: buildRoleMaxMap(roles.map(role => [role.model, role.contextLength])),
+        parallels     : buildRoleMaxMap(roles.map(role => [role.model, role.parallel]))
     };
-
-    if (selectedContextRole('chat')) {
-        setParallel(chatModel, chatParallel);
-    }
-    if (selectedContextRole('embedding')) {
-        setParallel(embeddingModel, embeddingParallel);
-    }
-
-    return {models, contextLengths, parallels}
 }
 
 /**
@@ -1965,27 +2062,18 @@ export function buildLmsPreloadConfig(config = aiConfig) {
  */
 export function buildLmsRoleByModelMap(config = aiConfig) {
     const openAiCompatibleConfig = config.openAiCompatible,
-          chatModel              = openAiCompatibleConfig.model,
-          embeddingModel         = openAiCompatibleConfig.embeddingModel,
-          roles                  = [{
-              provider   : config.modelProvider,
-              model      : chatModel,
-              contextRole: 'chat'
-          }, {
-              provider   : config.graphProvider,
-              model      : chatModel,
-              contextRole: 'chat'
-          }, {
-              provider   : config.embeddingProvider,
-              model      : embeddingModel,
-              contextRole: 'embedding'
-          }].filter(role => isOpenAiCompatibleProvider(role.provider) && role.model),
+          roles                  = selectProviderRoles({
+              config,
+              matchesProvider: isOpenAiCompatibleProvider,
+              chatModel      : openAiCompatibleConfig.model,
+              embeddingModel : openAiCompatibleConfig.embeddingModel
+          }),
           roleByModel            = {};
 
-    for (const {model, contextRole} of roles) {
+    for (const {model, role} of roles) {
         if (!roleByModel[model]) {
-            roleByModel[model] = contextRole;
-        } else if (roleByModel[model] !== contextRole) {
+            roleByModel[model] = role;
+        } else if (roleByModel[model] !== role) {
             roleByModel[model] = 'chat+embedding';
         }
     }
@@ -2010,36 +2098,17 @@ export function buildOllamaReadinessConfig(config = aiConfig) {
           embeddingModel         = ollamaConfig.embeddingModel,
           chatContextLength      = config.localModels.chat.contextLimitTokens,
           embeddingContextLength = config.localModels.embedding.contextLimitTokens,
-          roles                  = [{
-              provider     : config.modelProvider,
-              providerRole : 'modelProvider',
-              role         : 'chat',
-              model        : chatModel,
-              contextLength: chatContextLength
-          }, {
-              provider     : config.graphProvider,
-              providerRole : 'graphProvider',
-              role         : 'chat',
-              model        : chatModel,
-              contextLength: chatContextLength
-          }, {
-              provider     : config.embeddingProvider,
-              providerRole : 'embeddingProvider',
-              role         : 'embedding',
-              model        : embeddingModel,
-              contextLength: embeddingContextLength
-          }].filter(role => role.provider === 'ollama' && role.model);
-
-    const dedupedRoles = [];
-    const seenRoles    = new Set();
-
-    for (const role of roles) {
-        const key = `${role.role}:${role.model}`;
-        if (!seenRoles.has(key)) {
-            seenRoles.add(key);
-            dedupedRoles.push(role);
-        }
-    }
+          roles                  = selectProviderRoles({
+              config,
+              matchesProvider       : provider => provider === 'ollama',
+              chatModel,
+              embeddingModel,
+              chatContextLength,
+              embeddingContextLength
+          }),
+          dedupedRoles           = roles.filter((role, index, all) =>
+              all.findIndex(item => item.role === role.role && item.model === role.model) === index
+          );
 
     return {
         provider             : 'ollama',
@@ -2050,13 +2119,8 @@ export function buildOllamaReadinessConfig(config = aiConfig) {
         embeddingModel,
         roles                : dedupedRoles,
         models               : [...new Set(dedupedRoles.map(role => role.model))],
-        contextLengths       : buildLmsContextLengthsMap({
-            chatModel     : dedupedRoles.some(role => role.role === 'chat') ? chatModel : undefined,
-            embeddingModel: dedupedRoles.some(role => role.role === 'embedding') ? embeddingModel : undefined,
-            chatContextLength,
-            embeddingContextLength
-        })
-    }
+        contextLengths       : buildRoleMaxMap(dedupedRoles.map(role => [role.model, role.contextLength]))
+    };
 }
 
 /**
@@ -2160,13 +2224,7 @@ function formatLmsReplacementFailedSummary(failedEntries = []) {
  * @returns {Promise<Object>}
  */
 export function ensureLmsModelsLoaded(options = {}) {
-    const queuedRepair = lmsResidencyMutationQueue
-        .catch(() => {})
-        .then(() => ensureLmsModelsLoadedOnce(options));
-
-    lmsResidencyMutationQueue = queuedRepair.catch(() => {});
-
-    return queuedRepair;
+    return enqueueLmsResidencyMutation(() => ensureLmsModelsLoadedOnce(options));
 }
 
 /**
@@ -2202,91 +2260,61 @@ async function ensureLmsModelsLoadedOnce({
     isAuthorityHeld   = null,
     isEffectStillAdmitted = null
 } = {}) {
-    if (!Array.isArray(models) || models.length === 0) {
-        throw new TypeError('ensureLmsModelsLoaded: models must contain at least one configured model');
-    }
-    if (typeof attempts !== 'number' || typeof delayMs !== 'number' || typeof timeoutMs !== 'number') {
-        throw new TypeError('ensureLmsModelsLoaded: attempts, delayMs, and timeoutMs are required');
-    }
+    assertRequired(Array.isArray(models) && models.length > 0, 'ensureLmsModelsLoaded: models must contain at least one configured model');
+    assertRetryTiming('ensureLmsModelsLoaded', {attempts, delayMs, timeoutMs});
 
     const requiredModels = [...new Set(models.filter(Boolean))];
-    if (requiredModels.length === 0) {
-        throw new TypeError('ensureLmsModelsLoaded: models must contain at least one configured model');
-    }
+    assertRequired(requiredModels.length > 0, 'ensureLmsModelsLoaded: models must contain at least one configured model');
 
     const mutationTimeoutMs = Math.max(
-          timeoutMs,
-          attempts * timeoutMs + Math.max(0, attempts - 1) * delayMs
-    ),
+              timeoutMs,
+              attempts * timeoutMs + Math.max(0, attempts - 1) * delayMs
+          ),
           effectiveExecFileFn             = execFileFn || execFile,
           effectiveLoadFailureGuard       = loadFailureGuard === undefined
               ? (loadModel || execFileFn) ? null : getDefaultLmsLoadFailureGuard()
               : loadFailureGuard,
-          effectiveMaxReplacementFailures = Neo.isNumber(maxReplacementFailures) && maxReplacementFailures > 0
-              ? maxReplacementFailures
-              : aiConfig.orchestrator.lms.loadFailureCircuit.maxEquivalentFailures,
+          effectiveMaxReplacementFailures = resolveMaxReplacementFailures(maxReplacementFailures),
           effectiveReplacementStore       = replacementFailureStore || (
               replacementStatePath !== undefined
-                  ? createLmsReplacementFailureStore({
-                      statePath  : replacementStatePath,
-                      maxFailures: effectiveMaxReplacementFailures
-                  })
+                  ? createLmsReplacementFailureStore({statePath: replacementStatePath, maxFailures: effectiveMaxReplacementFailures})
                   : getDefaultLmsReplacementFailureStore(effectiveMaxReplacementFailures)
           ),
           diagnosedForeignByModel         = normalizeDiagnosedForeignByModel(diagnosedWrongResidents),
-          resolveRoleKey                  = model => (
-              typeof roleByModel?.[model] === 'string' && roleByModel[model]
-                  ? roleByModel[model]
-                  : model
+          resolveRoleKey                  = model => (typeof roleByModel?.[model] === 'string' && roleByModel[model]) || model,
+          cliOptions                      = options => ({...options, execFileFn: effectiveExecFileFn, timeoutMs: mutationTimeoutMs}),
+          invokeLoadModel                 = loadModel || ((model, options) => loadLmsModel(model, cliOptions(options))),
+          invokeUnloadModel               = unloadModel || (
+              (loadModel && !execFileFn)
+                  ? async () => ({stdout: '', stderr: ''})
+                  : (identifier, options) => unloadLmsModel(identifier, cliOptions(options))
           );
-    const invokeLoadModel = loadModel || ((model, options) => loadLmsModel(model, {
-        ...options,
-        execFileFn: effectiveExecFileFn,
-        timeoutMs : mutationTimeoutMs
-    }));
-    const invokeUnloadModel = unloadModel || (
-        (loadModel && !execFileFn)
-            ? async () => ({stdout: '', stderr: ''})
-            : (identifier, options) => unloadLmsModel(identifier, {
-                ...options,
-                execFileFn: effectiveExecFileFn,
-                timeoutMs : mutationTimeoutMs
+    const assertMutationAdmitted = refusedModel => {
+        assertRuntimeAuthorityHeld(isAuthorityHeld, 'Authority moved before an LM Studio residency mutation; refusing.');
+        assertRuntimeEffectAdmitted({
+            isEffectStillAdmitted,
+            message              : 'Provider demand changed before an LM Studio residency mutation; refusing.',
+            provider             : 'openAiCompatible',
+            priorProviderEffect  : loadedModels.length > 0 || unloadedModels.length > 0,
+            priorAttemptUncertain: loadedModels.length === 0 && unloadedModels.length === 0 && failedModels.length > 0,
+            refusedModel,
+            buildResidencyFields : () => ({
+                attemptedModels: [...attemptedModels],
+                loadedModels   : [...loadedModels],
+                unloadedModels : [...unloadedModels],
+                failedModels   : [...failedModels]
             })
-    );
-    const assertMutationAdmitted = ({attemptedModels, loadedModels, unloadedModels = [], failedModels, refusedModel}) => {
-        if (typeof isAuthorityHeld === 'function' && isAuthorityHeld() !== true) {
-            const error = new Error('Authority moved before an LM Studio residency mutation; refusing.');
+        });
+    };
+    const buildLoadOptions = model => {
+        const contextLength = contextLengths?.[model],
+              parallel      = parallels?.[model],
+              loadOptions   = {identifier: model};
 
-            error.reason = 'runtime-authority-lost';
-            throw error;
-        }
-        if (typeof isEffectStillAdmitted === 'function' && isEffectStillAdmitted() !== true) {
-            const error               = new Error('Provider demand changed before an LM Studio residency mutation; refusing.');
-            const priorProviderEffect = loadedModels.length > 0 || unloadedModels.length > 0,
-                  priorAttemptUncertain = !priorProviderEffect && failedModels.length > 0;
+        if (Neo.isNumber(contextLength)) loadOptions.contextLength = contextLength;
+        if (Neo.isNumber(parallel)) loadOptions.parallel = parallel;
 
-            error.reason = priorProviderEffect
-                ? 'runtime-effect-partially-applied'
-                : priorAttemptUncertain
-                    ? 'runtime-effect-disposition-uncertain'
-                    : 'runtime-effect-not-admitted';
-
-            if (priorProviderEffect || priorAttemptUncertain) {
-                error.effectDisposition = priorProviderEffect ? 'partial' : 'uncertain';
-                error.providerResidency = {
-                    action         : 'warm-provider',
-                    provider       : 'openAiCompatible',
-                    ready          : false,
-                    admission      : priorProviderEffect ? 'refused-after-partial' : 'refused-after-uncertain-attempt',
-                    refusedModel,
-                    attemptedModels: [...attemptedModels],
-                    loadedModels   : [...loadedModels],
-                    unloadedModels : [...unloadedModels],
-                    failedModels   : [...failedModels]
-                };
-            }
-            throw error;
-        }
+        return {contextLength, parallel, loadOptions};
     };
     const loadedShape = rows => ({
         lmsLoadedModels: rows,
@@ -2310,41 +2338,25 @@ async function ensureLmsModelsLoadedOnce({
         return {
             unknown     : observations.filter(item => item.status === 'unknown'),
             missing     : observations.filter(item => item.status === 'missing').map(item => item.model),
-            insufficient: observations.filter(item => item.status === 'mismatch').map(item => ({
-                model                : item.model,
-                contextLength        : item.contextLength,
-                requiredContextLength: item.requiredContextLength,
-                parallel             : item.parallel,
-                requiredParallel     : item.requiredParallel
-            }))
+            insufficient: observations
+                .filter(item => item.status === 'mismatch')
+                .map(({model, contextLength, requiredContextLength, parallel, requiredParallel}) => ({
+                    model, contextLength, requiredContextLength, parallel, requiredParallel
+                }))
         };
     };
-    const probeCatalog = async (phase, freshness = modelDiscoveryFreshness) => {
-        let lastError;
+    const probeCatalog = (phase, freshness = modelDiscoveryFreshness) => retryProbe({
+        attempts,
+        delayMs,
+        failurePrefix: `LM Studio model readiness failed during ${phase}`,
+        run          : () => fetchModelIds({
+            host,
+            timeoutMs,
+            ...buildDiscoveryFreshnessOptions(freshness, modelDiscoveryCacheTtlMs)
+        })
+    });
 
-        for (let attempt = 1; attempt <= attempts; attempt++) {
-            try {
-                return {
-                    attempt,
-                    availableModels: await fetchModelIds({
-                        host,
-                        timeoutMs,
-                        freshness,
-                        cacheTtlMs: freshness === PROVIDER_DISCOVERY_ROUTINE ? modelDiscoveryCacheTtlMs : undefined
-                    })
-                };
-            } catch (error) {
-                lastError = error;
-                if (attempt < attempts) {
-                    await new Promise(resolve => setTimeout(resolve, delayMs));
-                }
-            }
-        }
-
-        throw new Error(`LM Studio model readiness failed during ${phase}: ${lastError?.message || lastError}`);
-    };
-
-    let   availableModels    = (await probeCatalog('initial /v1/models probe')).availableModels;
+    let   availableModels    = (await probeCatalog('initial /v1/models probe')).value;
     let   activeLoadedModels = [];
     const attemptedModels    = [],
           loadedModels        = [],
@@ -2431,19 +2443,7 @@ async function ensureLmsModelsLoadedOnce({
             ...(elapsedMs === undefined ? {} : {elapsedMs})
         };
     };
-    const failObservation = ({
-        status,
-        warning,
-        rows = activeLoadedModels,
-        missingModels = [],
-        unknownLoadedModels = [],
-        insufficientLoadedModels = [],
-        exhaustedRoles = [],
-        failedReplacements = [],
-        observedLoadError,
-        attempt,
-        elapsedMs
-    }) => {
+    const failObservation = ({status, warning, ...rest}) => {
         const cleanWarning = sanitizeLmsReplacementMessage(warning);
 
         log.warn?.(`[ProviderReadinessHelper] ${cleanWarning}`);
@@ -2455,26 +2455,8 @@ async function ensureLmsModelsLoadedOnce({
             ready            : false,
             ...(status === 'heal-exhausted' || status === 'replacement-failed' ? {status} : {}),
             observationStatus: status,
-            rows,
-            missingModels,
-            unknownLoadedModels,
-            insufficientLoadedModels,
-            exhaustedRoles,
-            failedReplacements,
-            observedLoadError,
-            attempt,
-            elapsedMs
+            ...rest
         });
-    };
-    const rejectUnreadableObservation = (assessment, rows, context = 'loaded-model observation') => {
-        if (assessment.unknown.length) {
-            return failObservation({
-                status             : 'metadata-unknown',
-                warning            : `LM Studio ${context} failed: ${assessment.unknown.map(item => `${item.model} (${item.reason})`).join('; ')}`,
-                rows,
-                unknownLoadedModels: assessment.unknown
-            });
-        }
     };
     const completeReadyResult = async result => {
         if (result.ready !== true || typeof embeddingServingProbe !== 'function') {
@@ -2523,57 +2505,66 @@ async function ensureLmsModelsLoadedOnce({
             });
         }
     };
+    const forceResidencyOptions    = {timeoutMs, freshness: PROVIDER_DISCOVERY_FORCE, unshared: true};
+    const observeVerifiedResidency = async (options, context = 'loaded-model observation') => {
+        const rows = await fetchResidency(options);
 
-    activeLoadedModels = await fetchResidency({
+        if (!Array.isArray(rows)) {
+            return {refusal: rows};
+        }
+
+        activeLoadedModels = rows;
+        const nextAssessment = assessResidency(rows);
+
+        if (nextAssessment.unknown.length) {
+            return {
+                refusal: failObservation({
+                    status             : 'metadata-unknown',
+                    warning            : `LM Studio ${context} failed: ${nextAssessment.unknown.map(item => `${item.model} (${item.reason})`).join('; ')}`,
+                    rows,
+                    unknownLoadedModels: nextAssessment.unknown
+                })
+            };
+        }
+
+        return {rows, assessment: nextAssessment};
+    };
+
+    const initialObservation = await observeVerifiedResidency({
         timeoutMs,
-        freshness : modelDiscoveryFreshness,
-        cacheTtlMs: modelDiscoveryFreshness === PROVIDER_DISCOVERY_ROUTINE ? modelDiscoveryCacheTtlMs : undefined
+        ...buildDiscoveryFreshnessOptions(modelDiscoveryFreshness, modelDiscoveryCacheTtlMs)
     });
-    if (!Array.isArray(activeLoadedModels)) {
-        return activeLoadedModels;
+    if (initialObservation.refusal) {
+        return initialObservation.refusal;
     }
 
-    let   assessment     = assessResidency(activeLoadedModels);
-    const initialRefusal = rejectUnreadableObservation(assessment, activeLoadedModels);
-
-    if (initialRefusal) {
-        return initialRefusal;
-    }
+    let assessment = initialObservation.assessment;
 
     if (assessment.missing.length || (assessment.insufficient.length && modelDiscoveryFreshness !== PROVIDER_DISCOVERY_FORCE)) {
-        const fresh = await fetchResidency({
-            timeoutMs,
-            freshness: PROVIDER_DISCOVERY_FORCE,
-            unshared : true
-        });
+        const fresh = await observeVerifiedResidency(forceResidencyOptions, 'force-fresh loaded-model preflight');
 
-        if (!Array.isArray(fresh)) {
-            return fresh;
+        if (fresh.refusal) {
+            return fresh.refusal;
         }
-
-        activeLoadedModels = fresh;
-        assessment = assessResidency(fresh);
-        const freshRefusal = rejectUnreadableObservation(assessment, fresh, 'force-fresh loaded-model preflight');
-
-        if (freshRefusal) {
-            return freshRefusal;
-        }
+        assessment = fresh.assessment;
     }
 
     // Build bounded per-role replacement plan (at most one replacement per role per pass):
     // 1. Pinned identifier resident at the wrong contextLength or parallel shape.
     // 2. Diagnosed foreign resident proven to answer a missing role's requests.
-    const replacementPlans = [],
-          seenRoles        = new Set(),
-          replacedMissing  = new Set();
+    const replacementPlans    = [],
+          seenRoles           = new Set(),
+          replacedMissing     = new Set(),
+          scheduleReplacement = (role, plan) => {
+              if (seenRoles.has(role)) return false;
+
+              seenRoles.add(role);
+              replacementPlans.push({role, ...plan});
+              return true;
+          };
 
     for (const mismatch of assessment.insufficient) {
-        const role = resolveRoleKey(mismatch.model);
-        if (seenRoles.has(role)) continue;
-
-        seenRoles.add(role);
-        replacementPlans.push({
-            role,
+        scheduleReplacement(resolveRoleKey(mismatch.model), {
             unloadId             : mismatch.model,
             loadModelId          : mismatch.model,
             observedContextLength: mismatch.contextLength,
@@ -2585,10 +2576,8 @@ async function ensureLmsModelsLoadedOnce({
         const scheduledForeignIds = new Set();
 
         for (const missingModel of assessment.missing) {
-            const role = resolveRoleKey(missingModel);
-            if (seenRoles.has(role)) continue;
-
-            const diagnosedForeignId = diagnosedForeignByModel.get(missingModel);
+            const role               = resolveRoleKey(missingModel),
+                  diagnosedForeignId = !seenRoles.has(role) && diagnosedForeignByModel.get(missingModel);
             if (!diagnosedForeignId || scheduledForeignIds.has(diagnosedForeignId)) continue;
 
             const foreignRow = activeLoadedModels.find(row =>
@@ -2599,10 +2588,8 @@ async function ensureLmsModelsLoadedOnce({
             if (!foreignRow) continue;
 
             scheduledForeignIds.add(foreignRow.id);
-            seenRoles.add(role);
             replacedMissing.add(missingModel);
-            replacementPlans.push({
-                role,
+            scheduleReplacement(role, {
                 unloadId             : foreignRow.id,
                 loadModelId          : missingModel,
                 observedContextLength: foreignRow.contextLength,
@@ -2612,15 +2599,49 @@ async function ensureLmsModelsLoadedOnce({
         }
     }
 
-    const additiveMissing        = assessment.missing.filter(model => !replacedMissing.has(model)),
-          dispatchedReplacements = [],
-          failedReplacements     = [],
-          exhaustedRoles         = [];
+    const additiveMissing          = assessment.missing.filter(model => !replacedMissing.has(model)),
+          dispatchedReplacements   = [],
+          failedReplacements       = [],
+          exhaustedRoles           = [],
+          recordReplacementFailure = ({
+              plan,
+              contextLength = plan.contextLength,
+              parallel = plan.parallel,
+              targetShape = plan.targetShape,
+              error
+          }) => {
+              const entry = effectiveReplacementStore.recordFailure(plan.role, {
+                  model        : plan.loadModelId,
+                  unloadedModel: plan.unloadId,
+                  targetShape,
+                  error
+              });
+
+              failedModels.push({
+                  role         : plan.role,
+                  model        : plan.loadModelId,
+                  unloadedModel: plan.unloadId,
+                  contextLength,
+                  parallel,
+                  error        : entry.lastError,
+                  ...extractCliErrorMetadata(error)
+              });
+              failedReplacements.push(entry);
+              if (entry.exhausted) {
+                  exhaustedRoles.push(entry);
+              }
+
+              const failureLine = entry.exhausted
+                  ? formatLmsHealExhaustedSummary([entry])
+                  : formatLmsReplacementFailedSummary([entry]);
+
+              log.warn?.(`[ProviderReadinessHelper] ${failureLine}`);
+              return {entry, failureLine};
+          };
 
     for (const plan of replacementPlans) {
-        const contextLength = contextLengths?.[plan.loadModelId],
-              parallel      = parallels?.[plan.loadModelId],
-              targetShape   = {model: plan.loadModelId, contextLength, parallel};
+        const {contextLength, parallel, loadOptions} = buildLoadOptions(plan.loadModelId),
+              targetShape                            = {model: plan.loadModelId, contextLength, parallel};
 
         if (!allowExhaustedRetry && effectiveReplacementStore.isExhausted(plan.role, targetShape)) {
             const entry = effectiveReplacementStore.getEntry(plan.role);
@@ -2630,66 +2651,22 @@ async function ensureLmsModelsLoadedOnce({
             continue;
         }
 
-        const loadOptions = {identifier: plan.loadModelId};
-        if (Neo.isNumber(contextLength)) loadOptions.contextLength = contextLength;
-        if (Neo.isNumber(parallel)) loadOptions.parallel = parallel;
-
         try {
-            assertMutationAdmitted({
-                attemptedModels,
-                loadedModels,
-                unloadedModels,
-                failedModels,
-                refusedModel: plan.loadModelId
-            });
+            assertMutationAdmitted(plan.loadModelId);
             attemptedModels.push(plan.loadModelId);
             await invokeUnloadModel(plan.unloadId);
             unloadedModels.push(plan.unloadId);
 
-            assertMutationAdmitted({
-                attemptedModels,
-                loadedModels,
-                unloadedModels,
-                failedModels,
-                refusedModel: plan.loadModelId
-            });
+            assertMutationAdmitted(plan.loadModelId);
             await invokeLoadModel(plan.loadModelId, loadOptions);
             loadedModels.push(plan.loadModelId);
             dispatchedReplacements.push({...plan, contextLength, parallel, targetShape});
         } catch (error) {
-            if (error?.reason?.startsWith('runtime-authority-') || error?.reason?.startsWith('runtime-effect-')) {
+            if (isRuntimeAdmissionError(error)) {
                 throw error;
             }
 
-            const cleanError = sanitizeLmsReplacementMessage(error),
-                  entry      = effectiveReplacementStore.recordFailure(plan.role, {
-                      model        : plan.loadModelId,
-                      unloadedModel: plan.unloadId,
-                      targetShape,
-                      error        : cleanError
-                  }),
-                  failed     = {
-                      role         : plan.role,
-                      model        : plan.loadModelId,
-                      unloadedModel: plan.unloadId,
-                      contextLength,
-                      parallel,
-                      error        : cleanError,
-                      ...(error?.code === undefined ? {} : {code: error.code}),
-                      ...(error?.signal === undefined ? {} : {signal: error.signal}),
-                      ...(error?.killed === undefined ? {} : {killed: error.killed === true})
-                  };
-
-            failedModels.push(failed);
-            failedReplacements.push(entry);
-            if (entry.exhausted) {
-                exhaustedRoles.push(entry);
-            }
-
-            const failureLine = entry.exhausted
-                ? formatLmsHealExhaustedSummary([entry])
-                : formatLmsReplacementFailedSummary([entry]);
-            log.warn?.(`[ProviderReadinessHelper] ${failureLine}`);
+            const {entry, failureLine} = recordReplacementFailure({plan, contextLength, parallel, targetShape, error});
 
             if (!allowPartial && !entry.exhausted) {
                 throw new Error(failureLine, {cause: error});
@@ -2698,48 +2675,29 @@ async function ensureLmsModelsLoadedOnce({
     }
 
     for (const model of additiveMissing) {
-        const immediate = await fetchResidency({
-            timeoutMs,
-            freshness: PROVIDER_DISCOVERY_FORCE,
-            unshared : true
-        });
+        const immediate = await observeVerifiedResidency(
+            forceResidencyOptions,
+            `immediate loaded-model witness for '${model}'`
+        );
 
-        if (!Array.isArray(immediate)) {
-            return immediate;
+        if (immediate.refusal) {
+            return immediate.refusal;
         }
-
-        activeLoadedModels = immediate;
-        const immediateAssessment = assessResidency(immediate),
-              immediateRefusal    = rejectUnreadableObservation(
-                  immediateAssessment,
-                  immediate,
-                  `immediate loaded-model witness for '${model}'`
-              );
-
-        if (immediateRefusal) {
-            return immediateRefusal;
-        }
-        if (!immediateAssessment.missing.includes(model)) {
+        if (!immediate.assessment.missing.includes(model)) {
             continue;
         }
 
-        const contextLength = contextLengths?.[model],
-              parallel      = parallels?.[model],
-              loadOptions   = {identifier: model};
-
-        if (Neo.isNumber(contextLength)) loadOptions.contextLength = contextLength;
-        if (Neo.isNumber(parallel)) loadOptions.parallel = parallel;
-
-        const loadAttempt = typeof effectiveLoadFailureGuard?.beforeAttempt === 'function'
-            ? await effectiveLoadFailureGuard.beforeAttempt({
-                host,
-                model,
-                contextLength,
-                parallel,
-                identifier: model,
-                timeoutMs
-            })
-            : {admitted: true};
+        const {contextLength, parallel, loadOptions} = buildLoadOptions(model),
+              loadAttempt                            = typeof effectiveLoadFailureGuard?.beforeAttempt === 'function'
+                  ? await effectiveLoadFailureGuard.beforeAttempt({
+                      host,
+                      model,
+                      contextLength,
+                      parallel,
+                      identifier: model,
+                      timeoutMs
+                  })
+                  : {admitted: true};
 
         if (loadAttempt.admitted === false) {
             const blocked = {
@@ -2759,28 +2717,18 @@ async function ensureLmsModelsLoadedOnce({
         }
 
         try {
-            assertMutationAdmitted({
-                attemptedModels,
-                loadedModels,
-                unloadedModels,
-                failedModels,
-                refusedModel: model
-            });
+            assertMutationAdmitted(model);
             attemptedModels.push(model);
             await invokeLoadModel(model, loadOptions);
             loadedModels.push(model);
             effectiveLoadFailureGuard?.clear?.({host, model});
         } catch (error) {
-            if (error?.reason?.startsWith('runtime-authority-') || error?.reason?.startsWith('runtime-effect-')) {
+            if (isRuntimeAdmissionError(error)) {
                 throw error;
             }
 
             if (isLmsIdentifierCollision(error)) {
-                const collisionRows = await fetchResidency({
-                    timeoutMs,
-                    freshness: PROVIDER_DISCOVERY_FORCE,
-                    unshared : true
-                });
+                const collisionRows = await fetchResidency(forceResidencyOptions);
 
                 if (Array.isArray(collisionRows)) {
                     const observation = classifyLmsLoadedModelObservation({
@@ -2803,19 +2751,16 @@ async function ensureLmsModelsLoadedOnce({
             }
 
             const loadFailureCircuit = typeof effectiveLoadFailureGuard?.recordFailure === 'function'
-                ? effectiveLoadFailureGuard.recordFailure({attempt: loadAttempt, error})
-                : null;
-            const cleanMessage = sanitizeLmsReplacementMessage(loadFailureCircuit?.failure?.message || error.message);
-            const failed       = {
-                model,
-                contextLength,
-                parallel,
-                error: cleanMessage,
-                ...(error?.code === undefined ? {} : {code: error.code}),
-                ...(error?.signal === undefined ? {} : {signal: error.signal}),
-                ...(error?.killed === undefined ? {} : {killed: error.killed === true}),
-                ...(loadFailureCircuit ? {loadFailureCircuit} : {})
-            };
+                      ? effectiveLoadFailureGuard.recordFailure({attempt: loadAttempt, error})
+                      : null,
+                  failed             = {
+                      model,
+                      contextLength,
+                      parallel,
+                      error: sanitizeLmsReplacementMessage(loadFailureCircuit?.failure?.message || error.message),
+                      ...extractCliErrorMetadata(error),
+                      ...(loadFailureCircuit ? {loadFailureCircuit} : {})
+                  };
 
             failedModels.push(failed);
             if (loadFailureCircuit) {
@@ -2826,61 +2771,49 @@ async function ensureLmsModelsLoadedOnce({
 
             if (!allowPartial) {
                 if (loadFailureCircuit) {
-                    const guardedError = new Error(failed.error, {cause: error});
-
-                    guardedError.code                  = error.code;
-                    guardedError.killed                = error.killed;
-                    guardedError.signal                = error.signal;
-                    guardedError.lmsLoadFailureCircuit = loadFailureCircuit;
-                    throw guardedError;
+                    throw Object.assign(new Error(failed.error, {cause: error}), {
+                        code                 : error.code,
+                        killed               : error.killed,
+                        signal               : error.signal,
+                        lmsLoadFailureCircuit: loadFailureCircuit
+                    });
                 }
                 throw error;
             }
         }
     }
 
-    if (
-        exhaustedRoles.length > 0 &&
-        dispatchedReplacements.length === 0 &&
-        failedReplacements.length === 0 &&
-        additiveMissing.length === 0
-    ) {
+    if (exhaustedRoles.length > 0 && !dispatchedReplacements.length && !failedReplacements.length && !additiveMissing.length) {
         return buildResult({
             ready                   : false,
             status                  : 'heal-exhausted',
-            observationStatus       : 'heal-exhausted',
-            rows                    : activeLoadedModels,
             missingModels           : assessment.missing,
             insufficientLoadedModels: assessment.insufficient,
-            exhaustedRoles,
-            attempt                 : 1
+            exhaustedRoles
         });
     }
 
-    const startedAt       = Date.now(),
-          completedByRole = new Map();
+    const startedAt                = Date.now(),
+          completedByRole          = new Map(),
+          resolveReplacementStatus = (ready, replacedModels) =>
+              ready && replacedModels.length > 0
+                  ? 'replaced'
+                  : exhaustedRoles.length > 0
+                      ? 'heal-exhausted'
+                      : (failedReplacements.length > 0 || assessment.insufficient.length > 0)
+                          ? 'replacement-failed'
+                          : undefined;
     let missingModels = [];
 
     for (let attempt = 1; attempt <= attempts; attempt++) {
-        availableModels = (await probeCatalog('post-load /v1/models probe', PROVIDER_DISCOVERY_FORCE)).availableModels;
+        availableModels = (await probeCatalog('post-load /v1/models probe', PROVIDER_DISCOVERY_FORCE)).value;
 
-        const finalRows = await fetchResidency({
-            timeoutMs,
-            freshness: PROVIDER_DISCOVERY_FORCE,
-            unshared : true
-        });
+        const verified = await observeVerifiedResidency(forceResidencyOptions, 'post-load observation');
 
-        if (!Array.isArray(finalRows)) {
-            return finalRows;
+        if (verified.refusal) {
+            return verified.refusal;
         }
-
-        activeLoadedModels = finalRows;
-        assessment = assessResidency(finalRows);
-        const finalRefusal = rejectUnreadableObservation(assessment, finalRows, 'post-load observation');
-
-        if (finalRefusal) {
-            return finalRefusal;
-        }
+        assessment = verified.assessment;
 
         const catalogMissing = requiredModels.filter(model => !availableModels.includes(model));
 
@@ -2907,24 +2840,16 @@ async function ensureLmsModelsLoadedOnce({
         if (missingModels.length === 0 && assessment.insufficient.length === 0) {
             const ready          = failedModels.length === 0 && exhaustedRoles.length === 0,
                   replacedModels = [...completedByRole.values()],
-                  resultStatus   = ready && replacedModels.length > 0
-                      ? 'replaced'
-                      : exhaustedRoles.length > 0
-                          ? 'heal-exhausted'
-                          : failedReplacements.length > 0
-                              ? 'replacement-failed'
-                              : undefined;
+                  resultStatus   = resolveReplacementStatus(ready, replacedModels);
 
             return completeReadyResult(buildResult({
                 ready,
-                status           : resultStatus,
-                observationStatus: resultStatus,
-                rows             : finalRows,
+                status   : resultStatus,
                 replacedModels,
                 exhaustedRoles,
                 failedReplacements,
                 attempt,
-                elapsedMs        : Date.now() - startedAt
+                elapsedMs: Date.now() - startedAt
             }));
         }
         if (attempt < attempts) {
@@ -2941,42 +2866,18 @@ async function ensureLmsModelsLoadedOnce({
                       `${Neo.isNumber(stillMismatch.requiredParallel) ? `, parallel ${stillMismatch.parallel ?? 'unknown'}` : ''}; ` +
                       `expected context ${stillMismatch.requiredContextLength ?? 'any'}` +
                       `${Neo.isNumber(stillMismatch.requiredParallel) ? `, parallel ${stillMismatch.requiredParallel}` : ''}`
-                  : `post-load model '${plan.loadModelId}' missing from residency verification`,
-              entry         = effectiveReplacementStore.recordFailure(plan.role, {
-                  model        : plan.loadModelId,
-                  unloadedModel: plan.unloadId,
-                  targetShape  : plan.targetShape,
-                  error        : reason
-              });
+                  : `post-load model '${plan.loadModelId}' missing from residency verification`;
 
-        failedModels.push({
-            role         : plan.role,
-            model        : plan.loadModelId,
-            unloadedModel: plan.unloadId,
-            contextLength: plan.contextLength,
-            parallel     : plan.parallel,
-            error        : entry.lastError
-        });
-        failedReplacements.push(entry);
-        if (entry.exhausted) {
-            exhaustedRoles.push(entry);
-        }
-        log.warn?.(`[ProviderReadinessHelper] ${entry.exhausted ? formatLmsHealExhaustedSummary([entry]) : formatLmsReplacementFailedSummary([entry])}`);
+        recordReplacementFailure({plan, error: reason});
     }
 
     const replacedModels = [...completedByRole.values()],
-          degradedStatus = exhaustedRoles.length > 0
-              ? 'heal-exhausted'
-              : (failedReplacements.length > 0 || assessment.insufficient.length > 0)
-                  ? 'replacement-failed'
-                  : undefined;
+          degradedStatus = resolveReplacementStatus(false, replacedModels);
 
     if (allowPartial || degradedStatus === 'heal-exhausted') {
         return buildResult({
             ready                   : false,
             status                  : degradedStatus,
-            observationStatus       : degradedStatus,
-            rows                    : activeLoadedModels,
             missingModels,
             insufficientLoadedModels: assessment.insufficient,
             replacedModels,
@@ -3038,111 +2939,32 @@ export async function ensureOllamaModelsReady({
     isAuthorityHeld = null,
     isEffectStillAdmitted = null
 } = {}) {
-    if (!Array.isArray(roles) || roles.length === 0) {
-        throw new TypeError('ensureOllamaModelsReady: roles must contain at least one configured Ollama role');
-    }
-
-    /**
-     * Asserted immediately before EACH warm, not once on entry. This function polls readiness and
-     * warms per role in a loop, so every iteration sits behind a fresh await — a single entry check
-     * would bind the first warm and nothing after it.
-     *
-     * Null oracle is not a refusal: startup and readiness callers hold no lease and are unaffected.
-     */
-    const assertHeld = () => {
-        if (typeof isAuthorityHeld === 'function' && isAuthorityHeld() !== true) {
-            const error = new Error('Authority moved before an Ollama model warm; refusing.');
-
-            error.reason = 'runtime-authority-lost';
-
-            throw error;
-        }
-    };
-    const assertEffectAdmitted = ({attemptedModels, failedModels, pendingModels, refusedModel, warmedModels}) => {
-        if (typeof isEffectStillAdmitted === 'function' && isEffectStillAdmitted() !== true) {
-            const error = new Error('Provider demand changed before an Ollama model warm; refusing.');
-
-            const priorProviderEffect   = warmedModels.length > 0 || pendingModels.length > 0,
-                  priorAttemptUncertain = !priorProviderEffect && failedModels.length > 0;
-
-            if (priorProviderEffect) {
-                error.reason = 'runtime-effect-partially-applied';
-            } else if (priorAttemptUncertain) {
-                error.reason = 'runtime-effect-disposition-uncertain';
-            } else {
-                error.reason = 'runtime-effect-not-admitted';
-            }
-
-            if (priorProviderEffect || priorAttemptUncertain) {
-                error.effectDisposition = priorProviderEffect ? 'partial' : 'uncertain';
-                error.providerResidency = {
-                    action         : 'warm-provider',
-                    provider       : 'ollama',
-                    ready          : false,
-                    admission      : priorProviderEffect ? 'refused-after-partial' : 'refused-after-uncertain-attempt',
-                    refusedModel,
-                    attemptedModels: attemptedModels.map(toRoleEnvelope),
-                    warmedModels   : warmedModels.map(toRoleEnvelope),
-                    pendingModels  : pendingModels.map(toRoleEnvelope),
-                    failedModels   : failedModels.map(toRoleEnvelope)
-                };
-            }
-
-            throw error;
-        }
-    };
-    if (!Neo.isNumber(requireParallelModels)) {
-        throw new TypeError('ensureOllamaModelsReady: requireParallelModels is required');
-    }
-    if (typeof attempts !== 'number' || typeof delayMs !== 'number' || typeof timeoutMs !== 'number') {
-        throw new TypeError('ensureOllamaModelsReady: attempts, delayMs, and timeoutMs are required');
-    }
+    assertRequired(Array.isArray(roles) && roles.length > 0, 'ensureOllamaModelsReady: roles must contain at least one configured Ollama role');
+    assertRequired(Neo.isNumber(requireParallelModels), 'ensureOllamaModelsReady: requireParallelModels is required');
+    assertRetryTiming('ensureOllamaModelsReady', {attempts, delayMs, timeoutMs});
 
     const requiredModels = [...new Set(roles.map(role => role.model).filter(Boolean))];
-    if (requiredModels.length === 0) {
-        throw new TypeError('ensureOllamaModelsReady: roles must contain at least one configured model');
-    }
+    assertRequired(requiredModels.length > 0, 'ensureOllamaModelsReady: roles must contain at least one configured model');
 
-    const requiredResidentModels = Math.min(requireParallelModels, requiredModels.length);
-    const requiredModelSet       = new Set(requiredModels);
-    const normalizeAvailable     = available => [...new Map((Array.isArray(available) ? available : []).map(item => {
-        if (typeof item === 'string') {
-            return [item, {id: item, contextLength: undefined}];
-        }
-        const id = item?.id || item?.name || item?.model;
-        return id ? [id, {
-            id,
-            contextLength: Neo.isNumber(item.contextLength) ? item.contextLength :
-                Neo.isNumber(item.context_length) ? item.context_length : undefined
-        }] : null;
-    }).filter(Boolean)).values()];
     const toIds = available => available.map(item => item.id);
     // ONE predicate behind every derived verdict — required-available, extra, missing, and context.
     // A model-identity rule applied at only some of them produces a payload that contradicts itself:
     // a resident `x:latest` reported as EXTRA while `x` is reported as MISSING, in the same result.
-    const satisfiesRequired    = item => resolveRequiredModelId(item.id, requiredModelSet, 'ollama');
-    const getRequiredAvailable = available => available.filter(satisfiesRequired);
-    const getExtraModels       = available => toIds(available.filter(item => !satisfiesRequired(item)));
-    const contextRequirements  = roles.reduce((map, role) => {
-        if (!role.model || !Neo.isNumber(role.contextLength)) {
-            return map;
-        }
-
-        const current = map.get(role.model);
-        if (!Neo.isNumber(current) || role.contextLength > current) {
-            map.set(role.model, role.contextLength);
-        }
-
-        return map;
-    }, new Map());
+    const summarizeResidency  = available => summarizeModelResidency({
+        requiredModels,
+        availableModelIds: toIds(available),
+        provider         : 'ollama',
+        requireParallelModels
+    });
+    const contextRequirements = new Map(Object.entries(
+        buildRoleMaxMap(roles.map(role => [role.model, role.contextLength]))
+    ));
     const toRoleEnvelope = role => ({
         model       : role.model,
         role        : role.role,
         providerRole: role.providerRole,
         ...(Neo.isNumber(role.contextLength) ? {contextLength: role.contextLength} : {})
     });
-    const getMissing = available => requiredModels.filter(model =>
-        !toIds(available).some(observed => satisfiesRequiredModelId(model, observed, 'ollama')));
     // Resolved by requirement, not by exact key: a context requirement keyed on the configured
     // `qwen3-embedding` would MISS an observed `qwen3-embedding:latest`, and a requirement that is
     // not found is a requirement not enforced — the low-context alias would pass the check that
@@ -3157,88 +2979,95 @@ export async function ensureOllamaModelsReady({
             contextLength        : item.contextLength,
             requiredContextLength: contextRequirements.get(required)
         }));
-    const getWarning = ({availableModels, missingModels, observedRequiredCount}) => {
-        const availableModelIds = toIds(availableModels);
+    const formatPendingWarning = items =>
+        `[provider/ollama] model warm still in flight: ${items.map(item => `${item.role}:${item.model}`).join(', ')}; provider work remains coalesced and will be re-observed on the next readiness cycle.`;
+    const formatContextWarning = items => items.length
+        ? `[provider/ollama] loaded context too small: ${items.map(item => `${item.observedModel || item.model} observed=${item.contextLength ?? 'unknown'} required>=${item.requiredContextLength}`).join(', ')}; warm with options.num_ctx matching localModels context caps.`
+        : null;
+    const getActivePendingModels = (missing, insufficient) => {
+        const contextIds = new Set(insufficient.map(item => item.model));
 
-        return createParallelModelCapacityWarning({
-            provider             : 'ollama',
-            model                : roles.find(role => role.role === 'chat')?.model,
-            embeddingModel       : roles.find(role => role.role === 'embedding')?.model,
-            requiredModels,
-            availableModels      : availableModelIds,
-            missingModels,
-            extraModels          : getExtraModels(availableModels),
-            observedCount        : availableModelIds.length,
-            observedRequiredCount,
-            requireParallelModels: requiredResidentModels
-        });
+        return pendingModels.filter(item => missing.includes(item.model) || contextIds.has(item.model));
     };
+    const buildDegradedWarning = ({available, residency, contextItems, pending}) =>
+        pending.length
+            ? formatPendingWarning(pending)
+            : (formatContextWarning(contextItems) || createParallelModelCapacityWarning({
+                provider             : 'ollama',
+                model                : roles.find(role => role.role === 'chat')?.model,
+                embeddingModel       : roles.find(role => role.role === 'embedding')?.model,
+                requiredModels,
+                availableModels      : toIds(available),
+                ...residency,
+                requireParallelModels: residency.requiredResidentModels
+            }));
+    const probeModels = phase => retryProbe({
+        attempts,
+        delayMs,
+        failurePrefix: `Ollama model readiness failed during ${phase}`,
+        run          : async () => normalizeOllamaModelRows(await fetchModelIds({host, timeoutMs}), {preferId: true})
+    });
 
-    const probeModels = async phase => {
-        let lastError;
+    const startedAt          = Date.now(),
+          warmedModels       = [],
+          failedModels       = [],
+          pendingModels      = [],
+          attemptedModels    = [],
+          evalSamples        = [],
+          getEvalAttribution = () => evalSamples.length ? buildOllamaEvalAttribution(evalSamples) : null,
+          buildOllamaResult  = ({
+              ready = false,
+              available = [],
+              residency = summarizeResidency(available),
+              insufficientContextModels = [],
+              pending = pendingModels,
+              warning = null,
+              attempt = attempts,
+              error,
+              includeObservedDetails = true
+          }) => ({
+              ready,
+              degraded                 : !ready,
+              provider                 : 'ollama',
+              host,
+              warmedModels,
+              attemptedModels,
+              failedModels,
+              pendingModels            : pending,
+              ...residency,
+              insufficientContextModels,
+              requiredModels,
+              availableModels          : toIds(available),
+              ...(includeObservedDetails ? {loadedContexts: Object.fromEntries(available.map(item => [item.id, item.contextLength]))} : {}),
+              requireParallelModels,
+              ...(error ? {error} : {}),
+              warning,
+              ...(includeObservedDetails ? {ollamaEvalAttribution: getEvalAttribution()} : {}),
+              attempts                 : attempt,
+              elapsedMs                : Date.now() - startedAt
+          });
 
-        for (let attempt = 1; attempt <= attempts; attempt++) {
-            try {
-                return {
-                    attempt,
-                    availableModels: normalizeAvailable(await fetchModelIds({host, timeoutMs}))
-                };
-            } catch (error) {
-                lastError = error;
-                if (attempt < attempts) {
-                    await new Promise(resolve => setTimeout(resolve, delayMs));
-                }
-            }
-        }
-
-        throw new Error(`Ollama model readiness failed during ${phase}: ${lastError?.message || lastError}`);
-    };
-
-    const startedAt = Date.now();
     let availableModels, initialProbeAttempt;
 
     try {
-        ({availableModels, attempt: initialProbeAttempt} = await probeModels('initial /api/ps probe'));
+        ({value: availableModels, attempt: initialProbeAttempt} = await probeModels('initial /api/ps probe'));
     } catch (error) {
         if (!allowPartial) {
             throw error;
         }
 
-        return {
-            ready                    : false,
-            degraded                 : true,
-            provider                 : 'ollama',
-            host,
-            requiredModels,
-            availableModels          : [],
-            extraModels              : [],
-            missingModels            : requiredModels,
-            insufficientContextModels: [],
-            observedCount            : 0,
-            observedRequiredCount    : 0,
-            requireParallelModels,
-            requiredResidentModels,
-            warmedModels             : [],
-            attemptedModels          : [],
-            failedModels             : [],
-            pendingModels            : [],
-            error                    : {message: error.message},
-            warning                  : `[provider/ollama] model residency probe failed: ${error.message}`,
-            attempts,
-            elapsedMs                : Date.now() - startedAt
-        };
+        return buildOllamaResult({
+            error                 : {message: error.message},
+            warning               : `[provider/ollama] model residency probe failed: ${error.message}`,
+            includeObservedDetails: false
+        });
     }
 
-    const initialMissing             = getMissing(availableModels);
-    const initialInsufficientContext = getInsufficientContext(availableModels);
-    const initialContextModelIds     = new Set(initialInsufficientContext.map(item => item.model));
-    const rolesToWarm                = roles.filter(role => initialMissing.includes(role.model) || initialContextModelIds.has(role.model));
-    const warmedModels               = [];
-    const failedModels               = [];
-    const pendingModels              = [];
-    const attemptedModels            = [];
-    const evalSamples                = [];
-    const getEvalAttribution         = () => evalSamples.length ? buildOllamaEvalAttribution(evalSamples) : null;
+    const initialResidency           = summarizeResidency(availableModels),
+          initialMissing             = initialResidency.missingModels,
+          initialInsufficientContext = getInsufficientContext(availableModels),
+          initialContextModelIds     = new Set(initialInsufficientContext.map(item => item.model)),
+          rolesToWarm                = roles.filter(role => initialMissing.includes(role.model) || initialContextModelIds.has(role.model));
 
     for (const role of rolesToWarm) {
         const roleEnvelope = toRoleEnvelope(role);
@@ -3256,23 +3085,31 @@ export async function ensureOllamaModelsReady({
         }
 
         try {
-            const warmOptions = {host, keepAlive, timeoutMs};
-            if (providerActivityRecorder) {
-                warmOptions.providerActivityRecorder = providerActivityRecorder;
-            }
-            if (Neo.isNumber(role.contextLength)) {
-                warmOptions.contextLength = role.contextLength;
-            }
+            const warmOptions = {
+                host,
+                keepAlive,
+                timeoutMs,
+                ...(providerActivityRecorder ? {providerActivityRecorder} : {}),
+                ...(Neo.isNumber(role.contextLength) ? {contextLength: role.contextLength} : {})
+            };
 
-            // Last point owned before this specific warm leaves the process. The readiness poll and
-            // the previous role's warm are both awaited above, so the entry check is stale here.
-            assertHeld();
-            assertEffectAdmitted({
-                attemptedModels,
-                failedModels,
-                pendingModels,
-                refusedModel: roleEnvelope,
-                warmedModels
+            // Asserted immediately before EACH warm, not once on entry: every iteration sits behind
+            // a fresh await, so an entry check is stale here. Null oracle is not a refusal (startup
+            // and readiness callers hold no lease and are unaffected).
+            assertRuntimeAuthorityHeld(isAuthorityHeld, 'Authority moved before an Ollama model warm; refusing.');
+            assertRuntimeEffectAdmitted({
+                isEffectStillAdmitted,
+                message              : 'Provider demand changed before an Ollama model warm; refusing.',
+                provider             : 'ollama',
+                priorProviderEffect  : warmedModels.length > 0 || pendingModels.length > 0,
+                priorAttemptUncertain: warmedModels.length === 0 && pendingModels.length === 0 && failedModels.length > 0,
+                refusedModel         : roleEnvelope,
+                buildResidencyFields : () => ({
+                    attemptedModels: attemptedModels.map(toRoleEnvelope),
+                    warmedModels   : warmedModels.map(toRoleEnvelope),
+                    pendingModels  : pendingModels.map(toRoleEnvelope),
+                    failedModels   : failedModels.map(toRoleEnvelope)
+                })
             });
 
             if (typeof isEffectStillAdmitted === 'function') {
@@ -3301,11 +3138,9 @@ export async function ensureOllamaModelsReady({
             });
         } catch (error) {
             // These are admission terminals, not degraded provider results. A refusal before the
-            // The first refusal stays zero-effect. A confirmed prior warm is partial; a failed
-            // prior attempt is uncertain because the provider-dispatch boundary is not proven.
-            if ((error?.reason === 'runtime-authority-lost' && typeof isEffectStillAdmitted === 'function') ||
-                error?.reason === 'runtime-effect-not-admitted' || error?.reason === 'runtime-effect-partially-applied' ||
-                error?.reason === 'runtime-effect-disposition-uncertain') {
+            // first warm stays zero-effect. A confirmed prior warm is partial; a failed prior
+            // attempt is uncertain because the provider-dispatch boundary is not proven.
+            if (isRuntimeAdmissionError(error, {includeAuthority: typeof isEffectStillAdmitted === 'function'})) {
                 throw error;
             }
 
@@ -3322,88 +3157,48 @@ export async function ensureOllamaModelsReady({
     }
 
     if (pendingModels.length > 0) {
-        const observedRequiredCount = getRequiredAvailable(availableModels).length;
-
-        return {
-            ready                    : false,
-            degraded                 : true,
-            provider                 : 'ollama',
-            host,
-            warmedModels,
-            attemptedModels,
-            failedModels,
-            pendingModels,
-            missingModels            : initialMissing,
+        return buildOllamaResult({
+            available                : availableModels,
+            residency                : initialResidency,
             insufficientContextModels: initialInsufficientContext,
-            requiredModels,
-            availableModels          : toIds(availableModels),
-            extraModels              : getExtraModels(availableModels),
-            loadedContexts           : Object.fromEntries(availableModels.map(item => [item.id, item.contextLength])),
-            observedCount            : availableModels.length,
-            observedRequiredCount,
-            requireParallelModels,
-            requiredResidentModels,
-            warning                  : `[provider/ollama] model warm still in flight: ${pendingModels.map(item => `${item.role}:${item.model}`).join(', ')}; provider work remains coalesced and will be re-observed on the next readiness cycle.`,
-            ollamaEvalAttribution    : getEvalAttribution(),
-            attempts                 : initialProbeAttempt,
-            elapsedMs                : Date.now() - startedAt
-        };
+            warning                  : formatPendingWarning(pendingModels),
+            attempt                  : initialProbeAttempt
+        });
     }
 
-    let missingModels             = initialMissing;
-    let insufficientContextModels = initialInsufficientContext;
+    let residency                 = initialResidency,
+        insufficientContextModels = initialInsufficientContext;
 
     for (let attempt = 1; attempt <= attempts; attempt++) {
-        ({availableModels} = await probeModels('post-warm /api/ps probe'));
-        missingModels = getMissing(availableModels);
+        ({value: availableModels} = await probeModels('post-warm /api/ps probe'));
+        residency                 = summarizeResidency(availableModels);
         insufficientContextModels = getInsufficientContext(availableModels);
 
-        const failedModelIds        = new Set(failedModels.map(item => item.model));
-        const contextModelIds       = new Set(insufficientContextModels.map(item => item.model));
-        const activePendingModels   = pendingModels.filter(item => missingModels.includes(item.model) || contextModelIds.has(item.model));
-        const serviceableMissing    = missingModels.filter(model => !failedModelIds.has(model));
-        const serviceableContext    = insufficientContextModels.filter(item => !failedModelIds.has(item.model));
-        const observedCount         = availableModels.length;
-        const observedRequiredCount = getRequiredAvailable(availableModels).length;
-        const capacityReady         = observedRequiredCount >= requiredResidentModels;
-        const ready                 = capacityReady && missingModels.length === 0 && insufficientContextModels.length === 0 && failedModels.length === 0 && activePendingModels.length === 0;
-        const capacityOnlyGap       = missingModels.length === 0 && !capacityReady;
-
-        const contextOnlyGap = missingModels.length === 0 && serviceableContext.length > 0;
+        const {missingModels}     = residency,
+              failedModelIds      = new Set(failedModels.map(item => item.model)),
+              activePendingModels = getActivePendingModels(missingModels, insufficientContextModels),
+              serviceableMissing  = missingModels.filter(model => !failedModelIds.has(model)),
+              serviceableContext  = insufficientContextModels.filter(item => !failedModelIds.has(item.model)),
+              capacityReady       = residency.observedRequiredCount >= residency.requiredResidentModels,
+              ready               = capacityReady && missingModels.length === 0 && insufficientContextModels.length === 0 && failedModels.length === 0 && activePendingModels.length === 0,
+              capacityOnlyGap     = missingModels.length === 0 && !capacityReady,
+              contextOnlyGap      = missingModels.length === 0 && serviceableContext.length > 0;
 
         if (ready || (allowPartial && (serviceableMissing.length === 0 || capacityOnlyGap || contextOnlyGap))) {
-            const degraded       = !ready;
-            const contextWarning = serviceableContext.length
-                ? `[provider/ollama] loaded context too small: ${serviceableContext.map(item => `${item.observedModel || item.model} observed=${item.contextLength ?? 'unknown'} required>=${item.requiredContextLength}`).join(', ')}; warm with options.num_ctx matching localModels context caps.`
-                : null;
-            return {
+            return buildOllamaResult({
                 ready,
-                degraded,
-                provider       : 'ollama',
-                host,
-                warmedModels,
-                attemptedModels,
-                failedModels,
-                pendingModels  : activePendingModels,
-                missingModels,
+                available: availableModels,
+                residency,
                 insufficientContextModels,
-                requiredModels,
-                availableModels: toIds(availableModels),
-                extraModels    : getExtraModels(availableModels),
-                loadedContexts : Object.fromEntries(availableModels.map(item => [item.id, item.contextLength])),
-                observedCount,
-                observedRequiredCount,
-                requireParallelModels,
-                requiredResidentModels,
-                warning        : degraded
-                    ? (activePendingModels.length
-                        ? `[provider/ollama] model warm still in flight: ${activePendingModels.map(item => `${item.role}:${item.model}`).join(', ')}; provider work remains coalesced and will be re-observed on the next readiness cycle.`
-                        : (contextWarning || getWarning({availableModels, missingModels, observedRequiredCount})))
-                    : null,
-                ollamaEvalAttribution: getEvalAttribution(),
-                attempts             : attempt,
-                elapsedMs            : Date.now() - startedAt
-            };
+                pending  : activePendingModels,
+                warning  : ready ? null : buildDegradedWarning({
+                    available   : availableModels,
+                    residency,
+                    contextItems: serviceableContext,
+                    pending     : activePendingModels
+                }),
+                attempt
+            });
         }
 
         if (attempt < attempts) {
@@ -3411,45 +3206,25 @@ export async function ensureOllamaModelsReady({
         }
     }
 
-    const contextWarning = insufficientContextModels.length
-        ? `[provider/ollama] loaded context too small: ${insufficientContextModels.map(item => `${item.observedModel || item.model} observed=${item.contextLength ?? 'unknown'} required>=${item.requiredContextLength}`).join(', ')}; warm with options.num_ctx matching localModels context caps.`
-        : null;
-    const observedRequiredCount = getRequiredAvailable(availableModels).length;
-    const contextModelIds       = new Set(insufficientContextModels.map(item => item.model));
-    const activePendingModels   = pendingModels.filter(item => missingModels.includes(item.model) || contextModelIds.has(item.model));
-    const warning               = activePendingModels.length
-        ? `[provider/ollama] model warm still in flight: ${activePendingModels.map(item => `${item.role}:${item.model}`).join(', ')}; provider work remains coalesced and will be re-observed on the next readiness cycle.`
-        : (contextWarning || getWarning({availableModels, missingModels, observedRequiredCount}));
+    const activePendingModels = getActivePendingModels(residency.missingModels, insufficientContextModels),
+          warning             = buildDegradedWarning({
+              available   : availableModels,
+              residency,
+              contextItems: insufficientContextModels,
+              pending     : activePendingModels
+          });
+
     if (allowPartial) {
-        return {
-            ready                : false,
-            degraded             : true,
-            provider             : 'ollama',
-            host,
-            warmedModels,
-            attemptedModels,
-            failedModels,
-            pendingModels        : activePendingModels,
-            missingModels,
+        return buildOllamaResult({
+            available: availableModels,
+            residency,
             insufficientContextModels,
-            requiredModels,
-            availableModels      : toIds(availableModels),
-            extraModels          : getExtraModels(availableModels),
-            loadedContexts       : Object.fromEntries(availableModels.map(item => [item.id, item.contextLength])),
-            observedCount        : availableModels.length,
-            observedRequiredCount,
-            requireParallelModels,
-            requiredResidentModels,
-            warning,
-            ollamaEvalAttribution: getEvalAttribution(),
-            attempts,
-            elapsedMs            : Date.now() - startedAt
-        };
+            pending  : activePendingModels,
+            warning
+        });
     }
 
-    throw new Error(
-        `Ollama model readiness failed: ${warning}`
-    );
+    throw new Error(`Ollama model readiness failed: ${warning}`);
 }
 
 /**
@@ -3498,34 +3273,32 @@ export async function repairProviderRoleSetResidency({
      * a successor re-warming is idempotent — but "the effect is recoverable" is not the same as "the
      * effect may fire unauthorised", and only the second question is this guard's business.
      */
-    const assertHeld = () => {
-        if (typeof isAuthorityHeld === 'function' && isAuthorityHeld() !== true) {
-            const error = new Error('Authority moved before the provider residency repair; refusing.');
+    const assertHeld = () => assertRuntimeAuthorityHeld(
+        isAuthorityHeld,
+        'Authority moved before the provider residency repair; refusing.'
+    );
+    assertRequired(config && typeof config === 'object', 'repairProviderRoleSetResidency: config is required');
+    assertRetryTiming('repairProviderRoleSetResidency', {attempts, delayMs, timeoutMs});
 
-            error.reason = 'runtime-authority-lost';
-
-            throw error;
-        }
-    };
-    if (!config || typeof config !== 'object') {
-        throw new TypeError('repairProviderRoleSetResidency: config is required');
-    }
-    if (typeof attempts !== 'number' || typeof delayMs !== 'number' || typeof timeoutMs !== 'number') {
-        throw new TypeError('repairProviderRoleSetResidency: attempts, delayMs, and timeoutMs are required');
-    }
-
-    const provider = resolveGraphModelProvider(config);
+    const provider            = resolveGraphModelProvider(config),
+          skippedResult       = (reason, extra = {}) => ({ready: true, skipped: true, provider, reason, ...extra}),
+          sharedRepairOptions = {
+              allowPartial: true,
+              attempts,
+              delayMs,
+              timeoutMs,
+              log,
+              // Into the helper, not merely before it: the default helper polls and warms/loads
+              // per role, so each mutation sits behind its own await and only a per-mutation check binds them.
+              isAuthorityHeld,
+              ...(typeof isEffectStillAdmitted === 'function' ? {isEffectStillAdmitted} : {})
+          };
 
     if (provider === 'ollama') {
         const readinessConfig = buildOllamaReadinessConfig(config);
 
         if (readinessConfig.roles.length === 0) {
-            return {
-                ready  : true,
-                skipped: true,
-                provider,
-                reason : 'no-active-ollama-roles'
-            };
+            return skippedResult('no-active-ollama-roles');
         }
 
         // Last point owned before the warm sequence leaves this process. The role
@@ -3533,50 +3306,31 @@ export async function repairProviderRoleSetResidency({
         assertHeld();
 
         const result = await ollamaRepairFn({
+            ...sharedRepairOptions,
             host                 : readinessConfig.host,
             roles                : readinessConfig.roles,
             keepAlive            : readinessConfig.keepAlive,
-            requireParallelModels: readinessConfig.requireParallelModels,
-            allowPartial         : true,
-            attempts,
-            delayMs,
-            timeoutMs,
-            log,
-            // Into the helper, not merely before it: the default helper polls and warms per role,
-            // so each warm sits behind its own await and only a per-mutation check binds them.
-            isAuthorityHeld,
-            ...(typeof isEffectStillAdmitted === 'function' ? {isEffectStillAdmitted} : {})
+            requireParallelModels: readinessConfig.requireParallelModels
         });
 
-        return {
-            ...result,
-            provider,
-            action: 'warm-provider'
-        };
+        return {...result, provider, action: 'warm-provider'};
     }
 
     if (isOpenAiCompatibleProvider(provider)) {
         if (config.orchestrator.lms.enabled !== true) {
-            return {
+            return skippedResult('lms-disabled', {
                 ready   : false,
                 degraded: true,
-                skipped : true,
-                provider,
-                reason  : 'lms-disabled',
                 warning : '[provider/openAiCompatible] provider role-set repair requires orchestrator.lms.enabled=true; non-LM-Studio OpenAI-compatible endpoints remain observe-only.'
-            };
+            });
         }
 
         const preloadConfig = buildLmsPreloadConfig(config),
-              roleByModel   = buildLmsRoleByModelMap(config);
+              roleByModel   = buildLmsRoleByModelMap(config),
+              host          = getOpenAiCompatibleHost(config);
 
         if (preloadConfig.models.length === 0) {
-            return {
-                ready  : true,
-                skipped: true,
-                provider,
-                reason : 'no-active-openai-compatible-roles'
-            };
+            return skippedResult('no-active-openai-compatible-roles');
         }
 
         // Same last-owned point on the LMS arm. Both providers reach a privileged effect from this
@@ -3585,41 +3339,21 @@ export async function repairProviderRoleSetResidency({
         assertHeld();
 
         const result = await lmsRepairFn({
-            // Same reason as the ollama arm: the default helper may add missing models one by one.
-            isAuthorityHeld,
-            ...(typeof isEffectStillAdmitted === 'function'
-                ? {isEffectStillAdmitted}
-                : {}),
-            host          : getOpenAiCompatibleHost(config),
+            ...sharedRepairOptions,
+            host,
             models        : preloadConfig.models,
             contextLengths: preloadConfig.contextLengths,
             parallels     : preloadConfig.parallels,
             roleByModel,
             ...(Array.isArray(diagnosedWrongResidents) && diagnosedWrongResidents.length > 0
                 ? {diagnosedWrongResidents}
-                : {}),
-            allowPartial  : true,
-            attempts,
-            delayMs,
-            timeoutMs,
-            log
+                : {})
         });
 
-        return {
-            ...result,
-            provider,
-            host  : getOpenAiCompatibleHost(config),
-            action: 'warm-provider'
-        };
+        return {...result, provider, host, action: 'warm-provider'};
     }
 
-    return {
-        ready    : true,
-        skipped  : true,
-        provider,
-        supported: false,
-        reason   : 'unsupported-provider'
-    };
+    return skippedResult('unsupported-provider', {supported: false});
 }
 
 /**
@@ -3644,35 +3378,20 @@ export function getGraphProviderReadinessTarget(config = aiConfig) {
         };
     }
 
-    const isOllama = provider === 'ollama';
-    const host     = isOllama
-        ? config.ollama?.host
-        : getOpenAiCompatibleHost(config);
-    const endpoint       = isOllama ? '/api/tags' : '/v1/models';
-    const model          = isOllama ? config.ollama?.model : config.openAiCompatible?.model;
-    const embeddingModel = config.embeddingProvider === provider
-        ? (isOllama ? config.ollama?.embeddingModel : config.openAiCompatible?.embeddingModel)
-        : null;
-    const roles = [{providerRole: 'graphProvider', role: 'chat', model}];
+    const isOllama       = provider === 'ollama',
+          providerConfig = isOllama ? config.ollama : config.openAiCompatible,
+          host           = isOllama ? config.ollama?.host : getOpenAiCompatibleHost(config),
+          endpoint       = isOllama ? '/api/tags' : '/v1/models',
+          model          = providerConfig?.model,
+          embeddingModel = config.embeddingProvider === provider ? providerConfig?.embeddingModel : null,
+          roles          = [
+              {providerRole: 'graphProvider', role: 'chat', model},
+              ...(config.modelProvider === provider ? [{providerRole: 'modelProvider', role: 'chat', model}] : []),
+              ...(embeddingModel ? [{providerRole: 'embeddingProvider', role: 'embedding', model: embeddingModel}] : [])
+          ],
+          url            = host ? `${host.replace(/\/+$/, '')}${endpoint}` : null;
 
-    if (config.modelProvider === provider) {
-        roles.push({providerRole: 'modelProvider', role: 'chat', model});
-    }
-    if (embeddingModel) {
-        roles.push({providerRole: 'embeddingProvider', role: 'embedding', model: embeddingModel});
-    }
-    const url = host ? `${host.replace(/\/+$/, '')}${endpoint}` : null;
-
-    return {
-        provider,
-        supported,
-        endpoint,
-        host,
-        model,
-        embeddingModel,
-        roles,
-        url
-    };
+    return {provider, supported, endpoint, host, model, embeddingModel, roles, url};
 }
 
 /**
@@ -3757,85 +3476,71 @@ export async function probeProviderParallelModelCapacity({
     modelDiscoveryFreshness     = PROVIDER_DISCOVERY_FORCE,
     modelDiscoveryCacheTtlMs
 } = {}) {
-    if (!config || typeof config !== 'object') {
-        throw new TypeError('probeProviderParallelModelCapacity: config is required');
-    }
-    if (typeof timeoutMs !== 'number') {
-        throw new TypeError('probeProviderParallelModelCapacity: timeoutMs is required');
-    }
+    assertRequired(config && typeof config === 'object', 'probeProviderParallelModelCapacity: config is required');
+    assertRequired(typeof timeoutMs === 'number', 'probeProviderParallelModelCapacity: timeoutMs is required');
 
-    const target = getGraphProviderReadinessTarget(config);
+    const target      = getGraphProviderReadinessTarget(config),
+          disposition = {
+              probeDisposition  : PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION.probeDisposition,
+              interventionEffect: [...PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION.interventionEffect]
+          };
 
     if (!target.supported || !target.host) {
         return {
-            ready             : true,
-            skipped           : true,
-            provider          : target.provider,
-            supported         : target.supported,
-            reason            : target.supported ? 'missing-host' : 'unsupported-provider',
-            probeDisposition  : PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION.probeDisposition,
-            interventionEffect: [...PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION.interventionEffect]
+            ready    : true,
+            skipped  : true,
+            provider : target.provider,
+            supported: target.supported,
+            reason   : target.supported ? 'missing-host' : 'unsupported-provider',
+            ...disposition
         };
     }
 
-    const providerConfig        = config[target.provider];
-    const requireParallelModels = providerConfig?.requireParallelModels;
-
-    if (!Neo.isNumber(requireParallelModels)) {
-        throw new TypeError(`probeProviderParallelModelCapacity: config.${target.provider}.requireParallelModels must be configured as a number`);
-    }
+    const requireParallelModels = config[target.provider]?.requireParallelModels;
+    assertRequired(
+        Neo.isNumber(requireParallelModels),
+        `probeProviderParallelModelCapacity: config.${target.provider}.requireParallelModels must be configured as a number`
+    );
 
     const requiredModels  = getRequiredProviderModels(target);
     const availableModels = target.provider === 'ollama'
         ? await fetchOllamaModels({host: target.host, timeoutMs})
         : await fetchOpenAiCompatibleModels({
-            host      : target.host,
+            host: target.host,
             timeoutMs,
-            freshness : modelDiscoveryFreshness,
-            cacheTtlMs: modelDiscoveryFreshness === PROVIDER_DISCOVERY_ROUTINE
-                ? modelDiscoveryCacheTtlMs
-                : undefined
+            ...buildDiscoveryFreshnessOptions(modelDiscoveryFreshness, modelDiscoveryCacheTtlMs)
         });
     const uniqueAvailable = [...new Set(availableModels)];
     // THE production seam: this result feeds `DeploymentStateBridgeService`, whose residency verdict
     // licenses `warmProvider`. Comparing exactly here — while the helpers below canonicalise — would
     // leave the actuator driven by the very false negative this fixes, with green helper tests over it.
-    const satisfiedBy   = model => resolveRequiredModelId(model, requiredModels, target.provider);
-    const missingModels = requiredModels.filter(required =>
-        !uniqueAvailable.some(observed => satisfiesRequiredModelId(required, observed, target.provider)));
-    const extraModels            = uniqueAvailable.filter(model => !satisfiedBy(model));
-    const observedCount          = uniqueAvailable.length;
-    const observedRequiredCount  = uniqueAvailable.filter(satisfiedBy).length;
-    const requiredResidentModels = Math.min(requireParallelModels, requiredModels.length);
-    const ready                  = observedRequiredCount >= requiredResidentModels && missingModels.length === 0;
+    const residency = summarizeModelResidency({
+        requiredModels,
+        availableModelIds: uniqueAvailable,
+        provider         : target.provider,
+        requireParallelModels
+    });
+    const ready = residency.observedRequiredCount >= residency.requiredResidentModels && residency.missingModels.length === 0;
 
     return {
         ready,
-        provider          : target.provider,
-        host              : target.host,
-        model             : target.model,
-        embeddingModel    : target.embeddingModel,
+        provider       : target.provider,
+        host           : target.host,
+        model          : target.model,
+        embeddingModel : target.embeddingModel,
         requireParallelModels,
         requiredModels,
-        availableModels   : uniqueAvailable,
-        extraModels,
-        missingModels,
-        observedCount,
-        observedRequiredCount,
-        requiredResidentModels,
-        probeDisposition  : PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION.probeDisposition,
-        interventionEffect: [...PROBE_PROVIDER_PARALLEL_MODEL_CAPACITY_DISPOSITION.interventionEffect],
-        warning           : ready ? null : createParallelModelCapacityWarning({
+        availableModels: uniqueAvailable,
+        ...residency,
+        ...disposition,
+        warning        : ready ? null : createParallelModelCapacityWarning({
             provider             : target.provider,
             model                : target.model,
             embeddingModel       : target.embeddingModel,
             requiredModels,
             availableModels      : uniqueAvailable,
-            missingModels,
-            extraModels,
-            observedCount,
-            observedRequiredCount,
-            requireParallelModels: requiredResidentModels
+            ...residency,
+            requireParallelModels: residency.requiredResidentModels
         })
     };
 }
@@ -3903,9 +3608,7 @@ export function checkProvider({
     modelDiscoveryFreshness = PROVIDER_DISCOVERY_FORCE,
     modelDiscoveryCacheTtlMs
 } = {}) {
-    if (typeof timeoutMs !== 'number') {
-        throw new TypeError('checkProvider: timeoutMs is required (pass from config.orchestrator.providerReadiness.timeoutMs)');
-    }
+    assertRequired(typeof timeoutMs === 'number', 'checkProvider: timeoutMs is required (pass from config.orchestrator.providerReadiness.timeoutMs)');
     const
         source = config ?? aiConfig.data,
         target = getGraphProviderReadinessTarget(source);
@@ -3916,19 +3619,16 @@ export function checkProvider({
 
     if (target.provider === 'openAiCompatible') {
         return fetchOpenAiCompatibleModelIds({
-            host      : target.host,
+            host  : target.host,
             timeoutMs,
             // read where it is used; a carrier misconfiguration throws here, never folded into "not ready"
-            apiKey    : readSecretCarrier({
+            apiKey: readSecretCarrier({
                 value    : source.openAiCompatible.apiKey,
                 file     : source.openAiCompatible.apiKeyFile,
                 valueName: 'openAiCompatible.apiKey',
                 fileName : 'openAiCompatible.apiKeyFile'
             }),
-            freshness : modelDiscoveryFreshness,
-            cacheTtlMs: modelDiscoveryFreshness === PROVIDER_DISCOVERY_ROUTINE
-                ? modelDiscoveryCacheTtlMs
-                : undefined
+            ...buildDiscoveryFreshnessOptions(modelDiscoveryFreshness, modelDiscoveryCacheTtlMs)
         }).then(() => true, () => false);
     }
 
@@ -3981,37 +3681,31 @@ export async function waitForProvider({
     modelDiscoveryCacheTtlMs,
     output = process.stdout
 } = {}) {
-    if (typeof attempts !== 'number' || typeof delayMs !== 'number' || typeof timeoutMs !== 'number') {
-        throw new TypeError('waitForProvider: attempts, delayMs, and timeoutMs are required (pass from config.orchestrator.providerReadiness)');
-    }
+    assertRetryTiming('waitForProvider', {attempts, delayMs, timeoutMs}, ' (pass from config.orchestrator.providerReadiness)');
 
     const probe = providerCheck ?? (() => checkProvider({
         timeoutMs,
         modelDiscoveryFreshness,
         modelDiscoveryCacheTtlMs
     }));
-    const startedAt = Date.now();
+    const startedAt       = Date.now(),
+          buildWaitResult = (running, attemptCount) => ({
+              running,
+              attempts : attemptCount,
+              elapsedMs: Date.now() - startedAt,
+              timeoutMs: attempts * delayMs
+          });
 
     for (let i = 0; i < attempts; i++) {
         if (await probe()) {
-            return {
-                running  : true,
-                attempts : i + 1,
-                elapsedMs: Date.now() - startedAt,
-                timeoutMs: attempts * delayMs
-            };
+            return buildWaitResult(true, i + 1);
         }
 
         output.write('.');
         await new Promise(resolve => setTimeout(resolve, delayMs));
     }
 
-    return {
-        running  : false,
-        attempts,
-        elapsedMs: Date.now() - startedAt,
-        timeoutMs: attempts * delayMs
-    };
+    return buildWaitResult(false, attempts);
 }
 
 /**
@@ -4020,14 +3714,16 @@ export async function waitForProvider({
  * @returns {Object}
  */
 export function assertProviderReadinessConfig(readinessConfig) {
-    if (!readinessConfig || typeof readinessConfig !== 'object') {
-        throw new TypeError('AiConfig.orchestrator.providerReadiness is required; copy the providerReadiness block from ai/config.template.mjs or set its env-backed values in ai/config.mjs');
-    }
+    assertRequired(
+        readinessConfig && typeof readinessConfig === 'object',
+        'AiConfig.orchestrator.providerReadiness is required; copy the providerReadiness block from ai/config.template.mjs or set its env-backed values in ai/config.mjs'
+    );
 
     const missing = ['attempts', 'delayMs', 'timeoutMs', 'routineCacheTtlMs'].filter(key => typeof readinessConfig[key] !== 'number');
-    if (missing.length > 0) {
-        throw new TypeError(`AiConfig.orchestrator.providerReadiness.${missing.join('|')} must be configured as number(s); no code-level fallback is applied`);
-    }
+    assertRequired(
+        missing.length === 0,
+        `AiConfig.orchestrator.providerReadiness.${missing.join('|')} must be configured as number(s); no code-level fallback is applied`
+    );
 
     return readinessConfig;
 }
