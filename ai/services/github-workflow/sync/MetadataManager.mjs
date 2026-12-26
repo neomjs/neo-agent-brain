@@ -58,8 +58,106 @@ class MetadataManager extends Base {
     }
 
     /**
-     * Loads the synchronization metadata file from disk.
-     * If the file doesn't exist, it returns a default empty metadata object.
+     * @summary Checks whether a candidate path sits strictly inside a parent directory.
+     * @param {String} parentDir
+     * @param {String} candidatePath
+     * @returns {Boolean}
+     * @private
+     */
+    #isWithinDir(parentDir, candidatePath) {
+        if (!parentDir || !candidatePath) return false;
+
+        const relative = path.relative(path.resolve(parentDir), path.resolve(candidatePath));
+
+        return !path.isAbsolute(relative) && relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`);
+    }
+
+    /**
+     * @summary Aligns existing active-tier metadata paths with final on-disk placements from the
+     * active-chunk ordinal pass.
+     *
+     * Updates only existing rows whose current `path` resolves inside this origin's active directory
+     * for the given facet and outside `archiveRoot`. Missing rows, pathless rows, sealed archive rows,
+     * and foreign-origin rows remain untouched, as do all non-path fields.
+     *
+     * @param {Object} metadata The metadata accumulator.
+     * @param {Array<{type: 'issues'|'pulls'|'discussions', placements: Array<{id: Number|String, filePath: String}>}>} [facetPlacements=[]]
+     *     Final active placements per facet, including unchanged items so previously displaced rows heal.
+     * @returns {{aligned: Number, byType: {issues: Number, pulls: Number, discussions: Number}}}
+     */
+    alignActivePaths(metadata, facetPlacements = []) {
+        const
+            issueSyncConfig = aiConfig.issueSync,
+            baseRoot        = issueSyncConfig.metadataBaseRoot,
+            archiveRoot     = issueSyncConfig.archiveRoot,
+            activeDirs      = {
+                discussions: issueSyncConfig.discussionsDir,
+                issues     : issueSyncConfig.issuesDir,
+                pulls      : issueSyncConfig.pullsDir
+            },
+            byType          = {issues: 0, pulls: 0, discussions: 0};
+
+        let aligned = 0;
+
+        if (!metadata || !baseRoot) {
+            return {aligned, byType};
+        }
+
+        const resolvedBaseRoot = path.resolve(baseRoot);
+
+        for (const {type, placements = []} of facetPlacements) {
+            const
+                activeDir = activeDirs[type],
+                rows      = metadata[type];
+
+            if (!activeDir || !rows || typeof rows !== 'object') {
+                continue;
+            }
+
+            for (const {id, filePath} of placements) {
+                if (id === undefined || id === null || !filePath) {
+                    continue;
+                }
+
+                const key = String(id);
+
+                if (!Object.hasOwn(rows, key)) {
+                    continue;
+                }
+
+                const row = rows[key];
+
+                if (!row || typeof row !== 'object' || typeof row.path !== 'string' || row.path.length === 0) {
+                    continue;
+                }
+
+                const
+                    resolvedCurrent = path.resolve(resolvedBaseRoot, row.path),
+                    resolvedTarget  = path.resolve(resolvedBaseRoot, filePath);
+
+                if (!this.#isWithinDir(activeDir, resolvedCurrent) ||
+                    !this.#isWithinDir(activeDir, resolvedTarget)  ||
+                    (archiveRoot && this.#isWithinDir(archiveRoot, resolvedCurrent)) ||
+                    (archiveRoot && this.#isWithinDir(archiveRoot, resolvedTarget))
+                ) {
+                    continue;
+                }
+
+                const nextPath = path.relative(resolvedBaseRoot, resolvedTarget);
+
+                if (row.path !== nextPath) {
+                    row.path = nextPath;
+                    byType[type]++;
+                    aligned++;
+                }
+            }
+        }
+
+        return {aligned, byType};
+    }
+
+    /**
+     * @summary Loads the synchronization metadata file from disk, or returns an empty structure when absent.
      * @returns {Promise<object>} The parsed metadata object.
      * @throws {Error} If reading the file fails for reasons other than not existing.
      */
@@ -85,9 +183,7 @@ class MetadataManager extends Base {
     }
 
     /**
-     * Saves the provided metadata object to the configured metadata file on disk,
-     * ensuring the directory exists. This method also prunes the data to save only
-     * essential fields for change detection.
+     * @summary Prunes and persists synchronization metadata, skipping identical or timestamp-only rewrites.
      * @param {object} metadata The metadata object to serialize and save.
      * @returns {Promise<void>}
      */
@@ -175,14 +271,17 @@ class MetadataManager extends Base {
             prunedMetadata.discussions[key] = entry;
         }
 
-        const dir = path.dirname(issueSyncConfig.metadataFile);
+        const
+            dir        = path.dirname(issueSyncConfig.metadataFile),
+            serialized = JSON.stringify(prunedMetadata, null, 2);
+
         await fs.mkdir(dir, { recursive: true });
 
         try {
             const existingData     = await fs.readFile(issueSyncConfig.metadataFile, 'utf-8');
             const existingMetadata = JSON.parse(existingData);
 
-            if (this.#onlyRootTelemetryTimestampsChanged(existingMetadata, prunedMetadata)) {
+            if (existingData === serialized || this.#onlyRootTelemetryTimestampsChanged(existingMetadata, prunedMetadata)) {
                 return;
             }
         } catch (error) {
@@ -191,7 +290,7 @@ class MetadataManager extends Base {
             }
         }
 
-        await fs.writeFile(issueSyncConfig.metadataFile, JSON.stringify(prunedMetadata, null, 2), 'utf-8');
+        await fs.writeFile(issueSyncConfig.metadataFile, serialized, 'utf-8');
     }
 }
 

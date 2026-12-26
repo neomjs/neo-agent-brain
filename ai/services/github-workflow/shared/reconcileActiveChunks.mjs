@@ -30,8 +30,9 @@ import {createContentIndexEntry, updateContentIndex} from './contentIndex.mjs';
  * @param {'issues'|'pulls'|'discussions'} options.type Content type segment.
  * @param {String} options.filePrefix File-leaf prefix (e.g. `'pr-'`, `'issue-'`, `'discussion-'`).
  * @param {Number} [options.itemsPerChunk=100] Items per chunk (ADR-mandated 100).
- * @returns {Promise<{type: String, total: Number, moved: Number, deduped: Number}>} Unique item
- *     count + relocations made + duplicate copies removed.
+ * @returns {Promise<{type: String, total: Number, moved: Number, deduped: Number, placements: Array<{id: Number, filePath: String}>}>}
+ *     Unique item count, relocations made, duplicate copies removed, and every final active placement
+ *     (including unchanged items) so callers can align persisted metadata paths.
  * @see ai/services/github-workflow/shared/contentPath.mjs
  * @see learn/agentos/decisions/0004-github-content-architecture.md
  */
@@ -42,7 +43,7 @@ export default async function reconcileActiveChunks(issueSyncConfig = {}, {repoS
         activeDir   = path.join(originRoot, type);
 
     if (!existsSync(activeDir)) {
-        return {type, total: 0, moved: 0};
+        return {type, total: 0, moved: 0, deduped: 0, placements: []};
     }
 
     // Match `{prefix}<id>.md` leaves anywhere under the active tier (current chunk-* folders).
@@ -85,8 +86,9 @@ export default async function reconcileActiveChunks(issueSyncConfig = {}, {repoS
         unique.push(keep)
     }
 
-    const upsert = [];
-    let   moved  = 0;
+    const upsert     = [],
+          placements = [];
+    let   moved      = 0;
 
     for (let itemIndex = 0; itemIndex < unique.length; itemIndex++) {
         const
@@ -99,6 +101,8 @@ export default async function reconcileActiveChunks(issueSyncConfig = {}, {repoS
             await fs.rename(absPath, targetPath);
             moved++
         }
+
+        placements.push({id, filePath: targetPath});
 
         // Realign the deep-link index entry to the (possibly new) chunk so `getIssueById` / KB
         // ingestion never resolve a stale path after a relocation.
@@ -114,7 +118,7 @@ export default async function reconcileActiveChunks(issueSyncConfig = {}, {repoS
     // Drop folders emptied by relocation (e.g. the 1-item chunk-12/14/18 drift buckets).
     await pruneEmptyDirs(activeDir);
 
-    return {type, total: unique.length, moved, deduped}
+    return {type, total: unique.length, moved, deduped, placements}
 }
 
 /**

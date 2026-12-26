@@ -76,7 +76,8 @@ class SyncService extends Base {
      * 6. Facet `pulls`: reconciles closed pull locations, syncs pulls, repairs duplicates, realigns
      *    `_index.json`, and takes the integrity verdict that decides whether the facet advances at all
      *    (`PullRequestSyncer`).
-     * 7. Re-chunks every corpus facet to its canonical ordinal-100 layout.
+     * 7. Re-chunks every corpus facet to its canonical ordinal-100 layout and aligns persisted active
+     *    metadata paths for facets that advanced.
      * 8. Throws one aggregate verdict naming every facet that did not advance — partial progress must
      *    never report as a clean run.
      * @param {Object} [options]
@@ -271,12 +272,33 @@ class SyncService extends Base {
         // 7.5 Ordinal-100 enforcement: re-rank the full active corpus into exact-100 folders. Position-
         //     dependent chunking drifts whenever the delta sync re-places only the items it touched; this
         //     idempotent pass belongs HERE, with the corpus writer — the emitter leaves the corpus
-        //     canonical, so no reader has to repair layout it never wrote. It runs before the verdict
-        //     below, so a failed facet does not leave the facets that advanced in a drifted layout. The
-        //     `issueSync` block is read at the use site; only its `contentRoot` leaf is consumed.
-        await reconcileActiveChunks(aiConfig.issueSync, {repoSlug: aiConfig.repo, type: 'pulls',       filePrefix: 'pr-'});
-        await reconcileActiveChunks(aiConfig.issueSync, {repoSlug: aiConfig.repo, type: 'issues',      filePrefix: 'issue-'});
-        await reconcileActiveChunks(aiConfig.issueSync, {repoSlug: aiConfig.repo, type: 'discussions', filePrefix: 'discussion-'});
+        //     canonical, so no reader has to repair layout it never wrote. Final active placements
+        //     (including unchanged files) feed back into MetadataManager for facets that advanced before
+        //     the verdict, so persisted paths stay aligned without advancing failed facets.
+        const
+            pullRechunk       = await reconcileActiveChunks(aiConfig.issueSync, {repoSlug: aiConfig.repo, type: 'pulls',       filePrefix: 'pr-'}),
+            issueRechunk      = await reconcileActiveChunks(aiConfig.issueSync, {repoSlug: aiConfig.repo, type: 'issues',      filePrefix: 'issue-'}),
+            discussionRechunk = await reconcileActiveChunks(aiConfig.issueSync, {repoSlug: aiConfig.repo, type: 'discussions', filePrefix: 'discussion-'});
+
+        const advancedPlacements = [pullRechunk, issueRechunk, discussionRechunk]
+            .filter(({type}) => advanced(type));
+
+        if (advancedPlacements.length > 0) {
+            const
+                alignedTypes = advancedPlacements.map(({type}) => type),
+                snapshot     = new Map(alignedTypes.map(type => [type, structuredClone(metadata[type])]));
+
+            if (MetadataManager.alignActivePaths(metadata, advancedPlacements).aligned > 0) {
+                try {
+                    await MetadataManager.save(metadata);
+                } catch (error) {
+                    alignedTypes.forEach(type => {
+                        metadata[type] = snapshot.get(type)
+                    });
+                    throw error;
+                }
+            }
+        }
 
         const failedFacets = outcomes.filter(outcome => !outcome.advanced);
 

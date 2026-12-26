@@ -245,4 +245,193 @@ test.describe('Neo.ai.services.github-workflow.sync.MetadataManager', () => {
         expect(loaded.releasesLastFetched).toBe('2026-06-03T00:00:00Z');
         expect(loaded.issues['10267'].contentHash).toBe('hash-10267-updated');
     });
+
+    test('alignActivePaths() updates only existing active rows for the current origin and facet', async () => {
+        const
+            corpusRoot   = path.join(os.tmpdir(), `neo-mm-align-${Date.now()}`),
+            restoreScope = snapshotAiConfig(aiConfig, {
+                'repo'                         : 'neo',
+                'issueSync.contentRootOverride': corpusRoot
+            });
+
+        try {
+            const metadata = {
+                lastSync           : '2026-10-01T00:00:00Z',
+                releasesLastFetched: '2026-10-01T00:00:00Z',
+                issues             : {
+                    '25004': {
+                        state        : 'OPEN',
+                        path         : 'neo/issues/chunk-7/issue-25004.md',
+                        closedAt     : null,
+                        updatedAt    : '2026-09-01T00:00:00Z',
+                        contentHash  : 'hash-issue-25004',
+                        milestone    : '14.4.0',
+                        commentsTotal: 4,
+                        customField  : 'preserved-in-memory'
+                    },
+                    '7000': {
+                        state        : 'CLOSED',
+                        path         : 'neo/archive/issues/v14.2.0/chunk-1/issue-7000.md',
+                        closedAt     : '2026-08-01T00:00:00Z',
+                        updatedAt    : '2026-08-02T00:00:00Z',
+                        contentHash  : 'hash-archived-7000',
+                        milestone    : '14.2.0',
+                        commentsTotal: 1
+                    },
+                    '8000': {
+                        state        : 'OPEN',
+                        path         : 'neo-agent-brain/issues/chunk-2/issue-8000.md',
+                        closedAt     : null,
+                        updatedAt    : '2026-09-05T00:00:00Z',
+                        contentHash  : 'hash-foreign-8000',
+                        milestone    : null,
+                        commentsTotal: 0
+                    }
+                },
+                discussions: {
+                    '501': {
+                        number     : 501,
+                        path       : 'neo/discussions/chunk-4/discussion-501.md',
+                        closed     : false,
+                        closedAt   : null,
+                        contentHash: 'hash-disc-501',
+                        updatedAt  : '2026-09-02T00:00:00Z',
+                        nodeId     : 'D_kwDO_501'
+                    },
+                    '502': {
+                        number     : 502,
+                        contentHash: 'hash-disc-502-pathless',
+                        updatedAt  : '2026-08-01T00:00:00Z'
+                    }
+                },
+                pulls: {
+                    '901': {
+                        state      : 'OPEN',
+                        path       : 'neo/pulls/chunk-3/pr-901.md',
+                        closedAt   : null,
+                        mergedAt   : null,
+                        milestone  : '14.4.0',
+                        updatedAt  : '2026-09-03T00:00:00Z',
+                        contentHash: 'hash-pr-901'
+                    }
+                },
+                releases: {
+                    'v14.3.0': {
+                        publishedAt: '2026-10-01T00:00:00Z',
+                        contentHash: 'hash-release'
+                    }
+                }
+            };
+
+            const first = MetadataManager.alignActivePaths(metadata, [
+                {
+                    type      : 'issues',
+                    placements: [
+                        {id: 25004, filePath: path.join(corpusRoot, 'neo', 'issues', 'chunk-1', 'issue-25004.md')},
+                        {id: 7000,  filePath: path.join(corpusRoot, 'neo', 'issues', 'chunk-1', 'issue-7000.md')},
+                        {id: 8000,  filePath: path.join(corpusRoot, 'neo', 'issues', 'chunk-1', 'issue-8000.md')},
+                        {id: 9999,  filePath: path.join(corpusRoot, 'neo-agent-brain', 'issues', 'chunk-1', 'issue-9999.md')}
+                    ]
+                },
+                {
+                    type      : 'discussions',
+                    placements: [
+                        {id: 501, filePath: path.join(corpusRoot, 'neo', 'discussions', 'chunk-1', 'discussion-501.md')},
+                        {id: 502, filePath: path.join(corpusRoot, 'neo', 'discussions', 'chunk-1', 'discussion-502.md')}
+                    ]
+                },
+                {
+                    type      : 'pulls',
+                    placements: [
+                        {id: 901, filePath: path.join(corpusRoot, 'neo', 'pulls', 'chunk-1', 'pr-901.md')},
+                        {id: 902, filePath: path.join(corpusRoot, 'neo', 'pulls', 'chunk-1', 'pr-902.md')}
+                    ]
+                }
+            ]);
+
+            expect(first).toEqual({aligned: 3, byType: {issues: 1, pulls: 1, discussions: 1}});
+            expect(metadata.issues['25004']).toEqual({
+                state        : 'OPEN',
+                path         : 'neo/issues/chunk-1/issue-25004.md',
+                closedAt     : null,
+                updatedAt    : '2026-09-01T00:00:00Z',
+                contentHash  : 'hash-issue-25004',
+                milestone    : '14.4.0',
+                commentsTotal: 4,
+                customField  : 'preserved-in-memory'
+            });
+            expect(metadata.issues['7000'].path).toBe('neo/archive/issues/v14.2.0/chunk-1/issue-7000.md');
+            expect(metadata.issues['8000'].path).toBe('neo-agent-brain/issues/chunk-2/issue-8000.md');
+            expect(metadata.discussions['501']).toEqual({
+                number     : 501,
+                path       : 'neo/discussions/chunk-1/discussion-501.md',
+                closed     : false,
+                closedAt   : null,
+                contentHash: 'hash-disc-501',
+                updatedAt  : '2026-09-02T00:00:00Z',
+                nodeId     : 'D_kwDO_501'
+            });
+            expect(metadata.discussions['502'].path).toBeUndefined();
+            expect(metadata.pulls['901']).toEqual({
+                state      : 'OPEN',
+                path       : 'neo/pulls/chunk-1/pr-901.md',
+                closedAt   : null,
+                mergedAt   : null,
+                milestone  : '14.4.0',
+                updatedAt  : '2026-09-03T00:00:00Z',
+                contentHash: 'hash-pr-901'
+            });
+            expect(metadata.pulls['902']).toBeUndefined();
+            expect(metadata.releases['v14.3.0']).toEqual({
+                publishedAt: '2026-10-01T00:00:00Z',
+                contentHash: 'hash-release'
+            });
+
+            // Replaying the same placements reports zero changes.
+            const second = MetadataManager.alignActivePaths(metadata, [
+                {type: 'issues',      placements: [{id: 25004, filePath: path.join(corpusRoot, 'neo', 'issues', 'chunk-1', 'issue-25004.md')}]},
+                {type: 'discussions', placements: [{id: 501,   filePath: path.join(corpusRoot, 'neo', 'discussions', 'chunk-1', 'discussion-501.md')}]},
+                {type: 'pulls',       placements: [{id: 901,   filePath: path.join(corpusRoot, 'neo', 'pulls', 'chunk-1', 'pr-901.md')}]}
+            ]);
+
+            expect(second).toEqual({aligned: 0, byType: {issues: 0, pulls: 0, discussions: 0}});
+        } finally {
+            restoreScope();
+        }
+    });
+
+    test('save() skips identical rewrites without touching disk', async () => {
+        const metadata = {
+            lastSync           : '2026-06-01T00:00:00Z',
+            releasesLastFetched: '2026-06-01T00:00:00Z',
+            issues             : {
+                '10': {
+                    state        : 'OPEN',
+                    path         : 'neo/issues/chunk-1/issue-10.md',
+                    closedAt     : null,
+                    updatedAt    : '2026-06-01T00:00:00Z',
+                    contentHash  : 'hash-10',
+                    milestone    : null,
+                    commentsTotal: 0
+                }
+            },
+            releases   : {},
+            pulls      : {},
+            discussions: {}
+        };
+
+        await MetadataManager.save(metadata);
+
+        const
+            past          = new Date('2026-01-01T00:00:00Z'),
+            beforeContent = await fs.readFile(testMetadataFile, 'utf-8');
+
+        await fs.utimes(testMetadataFile, past, past);
+        await MetadataManager.save(metadata);
+
+        const afterStat = await fs.stat(testMetadataFile);
+
+        expect(afterStat.mtimeMs).toBe(past.getTime());
+        expect(await fs.readFile(testMetadataFile, 'utf-8')).toBe(beforeContent);
+    });
 });
