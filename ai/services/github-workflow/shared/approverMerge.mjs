@@ -41,7 +41,7 @@ const shorten = names => `${names.slice(0, 3).join(', ')}${names.length > 3 ? ` 
  *     withoutChecks: Boolean}}
  *     `forcePushedAt` is `null` when the branch was never rewritten and `undefined` when that was not read. `stops` are those
  *     in the description, in comments and in reviews, `{login, place, token}`, `login` is `null` for a deleted account.
- *     `talkComplete` says that every comment and review was read, with its text.
+ *     `talkComplete` says that the description and every comment and review were read as GitHub shows them.
  */
 export function readApproverFacts(pullRequest) {
     const {comments, reviews} = pullRequest,
@@ -54,9 +54,9 @@ export function readApproverFacts(pullRequest) {
         changedFiles : pullRequest.changedFiles ?? null,
         forcePushedAt: Array.isArray(forcePushes) ? forcePushes.at(-1)?.createdAt ?? null : undefined,
         stops        : texts
-            .map(([node, place], index) => ({login: node?.author?.login ?? null, place, token: findMergeHold(node?.body ?? '', {quotes: !index})}))
+            .map(([node, place], index) => ({login: node?.author?.login ?? null, place, token: findMergeHold(node?.bodyHTML, {quotes: !index})}))
             .filter(({token}) => token),
-        talkComplete : [comments, reviews].every(talk => talk?.pageInfo?.hasPreviousPage === false && talk.nodes?.every(node => typeof node?.body === 'string')),
+        talkComplete : [comments, reviews].every(talk => talk?.pageInfo?.hasPreviousPage === false && talk.nodes) && texts.every(([node]) => typeof node?.bodyHTML === 'string'),
         withoutChecks: Boolean(commit?.oid) && commit.oid === pullRequest.headRefOid && commit.statusCheckRollup === null && commit.checkSuites?.totalCount === 0
     }
 }

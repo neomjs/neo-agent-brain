@@ -1,0 +1,150 @@
+{
+    "hold": [
+        [
+            "[MERGE_HOLD]",
+            "<p>[MERGE_HOLD]</p>"
+        ],
+        [
+            "## `[MERGE_HOLD]`",
+            "<h2><code class=\"notranslate\">[MERGE_HOLD]</code></h2>"
+        ],
+        [
+            "## 🔴 [MERGE_HOLD] Self-reported: this fix TRADES one worker error for another.",
+            "<h2>🔴 [MERGE_HOLD] Self-reported: this fix TRADES one worker error for another.</h2>"
+        ],
+        [
+            "**[MERGE_HOLD]** — author's hold, despite the approval.",
+            "<p><strong>[MERGE_HOLD]</strong> — author's hold, despite the approval.</p>"
+        ],
+        [
+            "**[MERGE_HOLD] Lifetime, raised by the operator.** I approved this twice.",
+            "<p><strong>[MERGE_HOLD] Lifetime, raised by the operator.</strong> I approved this twice.</p>"
+        ],
+        [
+            "## Merge hold: the exit-wait scaffolding is gone",
+            "<h2>Merge hold: the exit-wait scaffolding is gone</h2>"
+        ],
+        [
+            "Approved.\n[MERGE_HOLD] until Monday",
+            "<p>Approved.<br>\n[MERGE_HOLD] until Monday</p>"
+        ],
+        [
+            "## Status\n[MERGE_HOLD] wait",
+            "<h2>Status</h2>\n<p>[MERGE_HOLD] wait</p>"
+        ],
+        [
+            "- [MERGE-HOLD] wait",
+            "<ul>\n<li>[MERGE-HOLD] wait</li>\n</ul>"
+        ],
+        [
+            "- [ ] [MERGE_HOLD] wait",
+            "<ul class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Incomplete task\"> [MERGE_HOLD] wait</li>\n</ul>"
+        ],
+        [
+            "1. [merge hold] wait",
+            "<ol>\n<li>[merge hold] wait</li>\n</ol>"
+        ],
+        [
+            "1. Approved.\n\n    [MERGE_HOLD] until Monday",
+            "<ol>\n<li>\n<p>Approved.</p>\n<p>[MERGE_HOLD] until Monday</p>\n</li>\n</ol>"
+        ],
+        [
+            "[lane-update] [MERGE_HOLD]",
+            "<p>[lane-update] [MERGE_HOLD]</p>"
+        ],
+        [
+            "> [!IMPORTANT]\n> [MERGE_HOLD] wait",
+            "<div class=\"markdown-alert markdown-alert-important\"><p class=\"markdown-alert-title\"><svg data-component=\"Octicon\" class=\"octicon octicon-report mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0 1 14.25 13H8.06l-2.573 2.573A1.458 1.458 0 0 1 3 14.543V13H1.75A1.75 1.75 0 0 1 0 11.25Zm1.75-.25a.25.25 0 0 0-.25.25v9.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h6.5a.25.25 0 0 0 .25-.25v-9.5a.25.25 0 0 0-.25-.25Zm7 2.25v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 9a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z\"></path></svg>Important</p><p>[MERGE_HOLD] wait</p>\n</div>"
+        ],
+        [
+            "````md\n```\n````\n\n[MERGE_HOLD] wait",
+            "<div class=\"highlight highlight-text-md\"><pre class=\"notranslate\"><span class=\"pl-s\">```</span><span class=\"pl-c1\"></span></pre></div>\n<p>[MERGE_HOLD] wait</p>"
+        ],
+        [
+            "[MERGE_HOLD] wait | until Monday",
+            "<p>[MERGE_HOLD] wait | until Monday</p>"
+        ],
+        [
+            "Thanks!\n\n> [MERGE_HOLD] one question left\n\n[MERGE_HOLD] mine too",
+            "<p>Thanks!</p>\n<blockquote>\n<p>[MERGE_HOLD] one question left</p>\n</blockquote>\n<p>[MERGE_HOLD] mine too</p>"
+        ],
+        [
+            "=> [MERGE_HOLD] wait",
+            "<p>=&gt; [MERGE_HOLD] wait</p>"
+        ]
+    ],
+    "reviewHold": [
+        [
+            "**[RE_REVIEW_HOLD]** new head",
+            "<p><strong>[RE_REVIEW_HOLD]</strong> new head</p>"
+        ],
+        [
+            "[RE-REVIEW HOLD]",
+            "<p>[RE-REVIEW HOLD]</p>"
+        ]
+    ],
+    "nothing": [
+        [
+            "The `[MERGE_HOLD]` stands until a record exists.",
+            "<p>The <code class=\"notranslate\">[MERGE_HOLD]</code> stands until a record exists.</p>"
+        ],
+        [
+            "This review clears my `[MERGE_HOLD]`.",
+            "<p>This review clears my <code class=\"notranslate\">[MERGE_HOLD]</code>.</p>"
+        ],
+        [
+            "No reason to hold this merge.",
+            "<p>No reason to hold this merge.</p>"
+        ],
+        [
+            "```\n[MERGE_HOLD]\n```",
+            "<pre class=\"notranslate\"><code class=\"notranslate\">[MERGE_HOLD]\n</code></pre>"
+        ],
+        [
+            "    [MERGE_HOLD]",
+            "<pre class=\"notranslate\"><code class=\"notranslate\">[MERGE_HOLD]\n</code></pre>"
+        ],
+        [
+            "````md\n```\n[MERGE_HOLD] sample\n```\n````",
+            "<div class=\"highlight highlight-text-md\"><pre class=\"notranslate\"><span class=\"pl-s\">```</span><span class=\"pl-c1\"></span>\n<span class=\"pl-c1\">[MERGE_HOLD] sample</span>\n<span class=\"pl-c1\"></span><span class=\"pl-s\">```</span></pre></div>"
+        ],
+        [
+            "| Marker | Meaning |\n|---|---|\n| `[MERGE_HOLD]` | Wait |",
+            "<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th>Marker</th>\n<th>Meaning</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><code class=\"notranslate\">[MERGE_HOLD]</code></td>\n<td>Wait</td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>"
+        ],
+        [
+            "Marker | Meaning\n--- | ---\n`[MERGE_HOLD]` | Wait",
+            "<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th>Marker</th>\n<th>Meaning</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><code class=\"notranslate\">[MERGE_HOLD]</code></td>\n<td>Wait</td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>"
+        ],
+        [
+            "~~[MERGE_HOLD]~~ answered",
+            "<p><del>[MERGE_HOLD]</del> answered</p>"
+        ],
+        [
+            "- > [MERGE_HOLD] previous answer",
+            "<ul>\n<li>\n<blockquote>\n<p>[MERGE_HOLD] previous answer</p>\n</blockquote>\n</li>\n</ul>"
+        ],
+        [
+            "[MERGE_HOLD lifted] approved again at the head",
+            "<p>[MERGE_HOLD lifted] approved again at the head</p>"
+        ],
+        [
+            "<!-- [MERGE_HOLD] -->\nGood.",
+            "\n<p>Good.</p>"
+        ],
+        [
+            "I took my **[MERGE_HOLD]** out yesterday.",
+            "<p>I took my <strong>[MERGE_HOLD]</strong> out yesterday.</p>"
+        ]
+    ],
+    "quoted": [
+        [
+            "> [MERGE_HOLD] one question left\n\nAnswered, thank you.",
+            "<blockquote>\n<p>[MERGE_HOLD] one question left</p>\n</blockquote>\n<p>Answered, thank you.</p>"
+        ],
+        [
+            "> **Merge Hold (film pin):** Do **not** merge this yet.",
+            "<blockquote>\n<p><strong>Merge Hold (film pin):</strong> Do <strong>not</strong> merge this yet.</p>\n</blockquote>"
+        ]
+    ]
+}

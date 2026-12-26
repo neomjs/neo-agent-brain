@@ -59,27 +59,6 @@ const MERGE_HOLD_TOKENS = new Set([
  * @returns {String|null} the matched token name (lower-case), or `null`.
  */
 export function mergeHoldToken(body = '') {
-    for (const {line, opensBlock} of linesOutsideCode(body)) {
-        const run = opensBlock && line.match(/^\s*[#`\s]*(?:\[[^\]]*\]\s*`?\s*)+/);
-
-        for (const match of (run ? run[0] : '').matchAll(/\[([^\]]*)\]/g)) {
-            const name = match[1].trim().toLowerCase();
-
-            if (MERGE_HOLD_TOKENS.has(name)) {
-                return name;
-            }
-        }
-    }
-
-    return null
-}
-
-/**
- * @summary Walks over the lines of a text that are no code example, and says of each whether it opens a block.
- * @param {String} body
- * @returns {Generator<{line: String, opensBlock: Boolean}>}
- */
-function* linesOutsideCode(body) {
     let
         blockStart = true,
         fenced     = false;
@@ -106,33 +85,74 @@ function* linesOutsideCode(body) {
             continue;
         }
 
-        yield {line, opensBlock: blockStart};
+        const
+            opensBlock = blockStart,
+            run        = line.match(/^\s*[#`\s]*(?:\[[^\]]*\]\s*`?\s*)+/);
 
         // Every non-blank line consumes the block opening, whether or not it carries a token.
         blockStart = false;
+
+        if (!opensBlock || !run) {
+            continue;
+        }
+
+        for (const match of run[0].matchAll(/\[([^\]]*)\]/g)) {
+            const name = match[1].trim().toLowerCase();
+
+            if (MERGE_HOLD_TOKENS.has(name)) {
+                return name;
+            }
+        }
     }
+
+    return null
 }
 
-/** A line that opens with a hold: before it only marks and other tags, no word, no table cell and nothing struck out. */
-const OPENS_WITH_HOLD = /^(?:\s*\d+[.)])?[^\p{L}\p{N}[|~]*(?:\[[^\]]*\][^\p{L}\p{N}[|~]*)*?(?:\[\s*(merge|re[ _-]?review)[ _-]?hold\s*\]|(merge|re[ _-]?review)[ _-]hold\b)/iu;
+/** What GitHub shows as an example, in a table or struck out: nobody asks to wait there. */
+const ASIDE = ['pre', 'table', 'del', 's'];
+
+/** Tags that stay inside a line. Every other one begins a new line. */
+const INSIDE_A_LINE = ['a', 'b', 'code', 'del', 'em', 'g-emoji', 'i', 'img', 'input', 'ins', 'kbd', 's', 'span', 'strong', 'sub', 'sup'];
+
+const MARKUP = /<(\/?)([a-z][\w-]*)(?:"[^"]*"|'[^']*'|[^"'>])*>|([^<]+)/gi;
+
+/** A line that opens with a hold: before it stand only marks and other tags, no word. */
+const OPENS_WITH_HOLD = /^[^\p{L}\p{N}[]*(?:\[[^\]]*\][^\p{L}\p{N}[]*)*?(?:\[\s*(merge|re[ _-]?review)[ _-]?hold\s*\]|(merge|re[ _-]?review)[ _-]hold\b)/iu;
 
 /**
  * @summary The wider reading, for a step that merges at once: any line that opens with a hold, as a token or in words.
  *
  * {@link mergeHoldToken} takes care not to read a mention as a hold, because a person looks at its answer. A step doesn't, so
  * here the doubt goes the other way. Seats have written `**[MERGE_HOLD]**`, `## 🔴 [MERGE_HOLD]` and `> **Merge Hold (film pin):**`,
- * all three meant, and the narrow reading sees none of them. Code is an example in both.
- * @param {String} body
+ * all three meant, and the narrow reading sees none of them. It reads what GitHub shows (`bodyHTML`) and not the source, so
+ * GitHub says where a line, an example, a table or a quote begins and ends.
+ * @param {String} html
  * @param {Object} [options]
  * @param {Boolean} [options.quotes=false] Whether a quoted line counts. In an answer it is somebody else's word, in a description it isn't.
  * @returns {String|null} `merge_hold`, `re_review_hold` or `null`.
  */
-export function findMergeHold(body = '', {quotes = false} = {}) {
-    for (const {line} of linesOutsideCode(body)) {
-        const match = (quotes || !/^\s*>/.test(line)) && line.match(OPENS_WITH_HOLD);
+export function findMergeHold(html, {quotes = false} = {}) {
+    const aside = quotes ? ASIDE : [...ASIDE, 'blockquote'];
+    let line = '', depth = 0;
 
-        if (match) {
-            return /^merge/i.test(match[1] ?? match[2]) ? 'merge_hold' : 're_review_hold'
+    for (const [, close, tag, text] of `${html}<p>`.matchAll(MARKUP)) {
+        if (text) {
+            line += depth ? '' : text.replace(/&#?\w+;/g, ' ');
+            continue
+        }
+
+        if (aside.includes(tag)) {
+            depth += close ? -1 : 1
+        }
+
+        if (!INSIDE_A_LINE.includes(tag)) {
+            const match = line.match(OPENS_WITH_HOLD);
+
+            if (match) {
+                return /^merge/i.test(match[1] ?? match[2]) ? 'merge_hold' : 're_review_hold'
+            }
+
+            line = ''
         }
     }
 
@@ -143,7 +163,8 @@ export function findMergeHold(body = '', {quotes = false} = {}) {
  * @summary Reduces a comment connection to the comments that carry a hold: who, when and which, never their text.
  *
  * A snapshot that is compared across two reads must not move with a peer's unrelated comment. So a hold that appears
- * or goes moves the answer, and ordinary talk doesn't.
+ * or goes moves the answer, and ordinary talk doesn't. `login` is `null` when the account no longer exists: the hold is
+ * still there to read, and each reader of this list says for itself whether it needs a name.
  * @param {Object|undefined} connection A GraphQL `comments` connection.
  * @returns {{available: Boolean, truncated: Boolean, nodes: Object[]}} Each node is `{login, createdAt, commentId, token}`.
  */
@@ -158,7 +179,7 @@ export function readMergeHoldComments(connection) {
                 commentId: node?.databaseId ?? null,
                 token    : mergeHoldToken(node?.body ?? '')
             }))
-            .filter(node => node.token && node.login && node.createdAt)
+            .filter(node => node.token)
     }
 }
 

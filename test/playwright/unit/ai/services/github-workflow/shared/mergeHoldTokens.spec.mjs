@@ -1,3 +1,4 @@
+import fs                                               from 'node:fs';
 import {test, expect}                                    from '@playwright/test';
 import {findMergeHold, mergeHoldToken, resolveMergeHold} from '../../../../../../../ai/services/github-workflow/shared/mergeHoldTokens.mjs';
 
@@ -152,36 +153,25 @@ test.describe('mergeHoldTokens', () => {
         });
     });
 
+    // Each text beside the HTML that GitHub's own renderer gave for it (`gh api markdown -f mode=gfm`), the form `bodyHTML` has.
     test.describe('the wider reading, for a step that merges without another look', () => {
-        const hold = (...texts) => texts.forEach(text => expect(findMergeHold(text), text).toBe('merge_hold')),
-              none = (...texts) => texts.forEach(text => expect(findMergeHold(text), text).toBe(null));
+        const shown = JSON.parse(fs.readFileSync(new URL('./mergeHoldShown.json', import.meta.url), 'utf8')),
+              each  = (kind, expected, options) => shown[kind].forEach(([text, html]) => expect(findMergeHold(html, options), text).toBe(expected));
 
-        test('reads the holds that seats have really written', () => {
-            // Real texts, all of them meant. The narrow reading misses every one.
-            const real = ['## 🔴 [MERGE_HOLD] Self-reported: this fix TRADES one worker error for another.', '**[MERGE_HOLD]** — author\'s hold, despite the approval.',
-                '**[MERGE_HOLD] Lifetime, raised by the operator.** I approved this twice.', '## Merge hold: the exit-wait scaffolding is gone'];
-
-            hold(...real, '[MERGE_HOLD]', '## `[MERGE_HOLD]`');
-            real.forEach(text => expect(mergeHoldToken(text), text).toBe(null))
+        test('reads a hold in every form that seats have written, and in every form that GitHub shows on a line of its own', () => {
+            each('hold', 'merge_hold');
+            each('reviewHold', 're_review_hold');
+            // The narrow reading misses the four that were really written and meant.
+            shown.hold.slice(2, 6).forEach(([text]) => expect(mergeHoldToken(text), text).toBe(null))
         });
 
-        test('needs no paragraph of its own, no exact spelling and no plain line', () => {
-            hold('Approved.\n[MERGE_HOLD] until Monday', '## Status\n[MERGE_HOLD] wait', '---\n[merge hold] wait', '- [MERGE-HOLD] wait', '- [ ] [MERGE_HOLD] wait', '1. [MERGE_HOLD] wait', '🛑 [MERGE_HOLD]', '[lane-update] [MERGE_HOLD]');
-            expect(findMergeHold('**[RE_REVIEW_HOLD]** new head')).toBe('re_review_hold');
-            expect(findMergeHold('[RE-REVIEW HOLD]')).toBe('re_review_hold')
+        test('a mention, an example, a table, struck out or hidden text and a quote in an answer hold nothing', () => {
+            each('nothing', null);
+            each('quoted', null);
+            expect(findMergeHold('')).toBe(null);
+            expect(findMergeHold(undefined)).toBe(null)
         });
 
-        test('a mention, an example, a table and what is struck out hold nothing', () => {
-            none('The `[MERGE_HOLD]` stands until a record exists.', 'This review clears my `[MERGE_HOLD]`.', 'No reason to hold this merge.', '```\n[MERGE_HOLD]\n```', '    [MERGE_HOLD]',
-                '| `[MERGE_HOLD]` | Wait even if already approved. |', '~~[MERGE_HOLD]~~ answered', '[MERGE_HOLD lifted] approved again at the head', '', undefined)
-        });
-
-        test('a quoted hold is somebody else\'s word, but not in a description', () => {
-            // The second one has stood in a description.
-            for (const text of ['> [MERGE_HOLD] one question left\n\nAnswered, thank you.', '> **Merge Hold (film pin):** Do **not** merge this yet.']) {
-                expect(findMergeHold(text), text).toBe(null);
-                expect(findMergeHold(text, {quotes: true}), text).toBe('merge_hold')
-            }
-        });
+        test('a quoted hold counts in a description, which answers nobody', () => each('quoted', 'merge_hold', {quotes: true}));
     });
 });

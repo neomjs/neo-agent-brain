@@ -514,7 +514,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
         commitsHasNextPage = false,
         // Social prose selects no identity; opener fallback is explicit in the protected fixture.
         body = 'Authored by Vega (Claude Opus 5, Claude Code).',
-        reviews = [{state: 'APPROVED', submittedAt: '2026-07-29T07:00:00.000Z', commit: {oid: HEAD}, author: {login: 'neo-gpt-emmy'}, body: ''}],
+        reviews = [{state: 'APPROVED', submittedAt: '2026-07-29T07:00:00.000Z', commit: {oid: HEAD}, author: {login: 'neo-gpt-emmy'}, bodyHTML: ''}],
         reviewsHasPreviousPage = false,
         // A fetched-and-empty comment connection: the default fixture models a PR nobody has held,
         // which is what arms about other rules need. `null` models a connection GitHub did not
@@ -1270,7 +1270,11 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
     // The verdict's own rules live in `shared/approverMerge.spec.mjs`. These arms hold what only the whole read can break.
     test('#2772: says who may merge this commit, on facts that the same read fetched', async () => {
         const ask = async (options = {}, facts = {}, meanwhile = {}) => {
-            const node = {...pullRequest(options), baseRefOid: NEXT_HEAD, changedFiles: 1, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []}, ...facts},
+            // GitHub's shown form of a text without any markup but bold and paragraphs
+            const html = (text = '') => `<p>${text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replaceAll('\n\n', '</p>\n<p>')}</p>`,
+                show = ({body, ...item}) => ({...item, body, bodyHTML: html(body)}),
+                raw  = pullRequest(options),
+                node = {...show(raw), comments: {...raw.comments, nodes: raw.comments.nodes.map(show)}, reviews: {...raw.reviews, nodes: raw.reviews.nodes.map(show)}, baseRefOid: NEXT_HEAD, changedFiles: 1, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []}, ...facts},
                 deps   = dependencies({snapshots: [node, node, {...node, ...meanwhile}], rules: [RULES, RULES, [{filename: 'src/a.mjs', status: 'modified'}]]}),
                 result = await project(deps);
 
@@ -1306,7 +1310,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
         expect(await early([checkRun('pending', {name: 'e2e-grid'})])).toMatchObject({codes: ['CHECKS_RUNNING'], strict: 'merge-ready-observed'});
         expect((await early([checkRun('skipped', {name: 'automerge'})])).allowed).toBe(true);
         // The count stays 1 and both readings before the files agree. Only the one after them sees the move.
-        for (const meanwhile of [{baseRefOid: 'd'.repeat(40)}, {headRefOid: 'd'.repeat(40)}, {body: 'Resolves #1\n\n[MERGE_HOLD]'}]) {
+        for (const meanwhile of [{baseRefOid: 'd'.repeat(40)}, {headRefOid: 'd'.repeat(40)}, {bodyHTML: '<p>[MERGE_HOLD]</p>'}]) {
             expect((await ask({}, {}, meanwhile)).codes, JSON.stringify(meanwhile)).toEqual(['CHANGED_DURING_READ'])
         }
         expect((await ask({baseRefName: 'main'})).codes).toEqual(['BASE_NOT_DEFAULT']);
