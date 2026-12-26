@@ -5183,4 +5183,101 @@ test.describe('direct-probe bearer credential — evidence that cannot authentic
             plane: {id: 'neo-local-canonical', dataRoot: '/app/.neo-ai-data'}
         });
     });
+
+    test('collectTenantRepoSyncSnapshot evaluates enabled, task state, due trigger, and config reader start in the synchronous prefix', async () => {
+        const state = {
+            running       : false,
+            pid           : null,
+            lastRunAt     : 0,
+            lastSuccessAt : null,
+            lastErrorAt   : null,
+            lastExitCode  : null,
+            lastReason    : null,
+            lastCompletion: null
+        };
+        const taskStateService = {
+            getTaskState: taskName => taskName === 'tenant-repo-sync' ? state : null,
+            markStarted : (taskName, reason) => {
+                if (taskName !== 'tenant-repo-sync') return;
+                state.running    = true;
+                state.lastRunAt  = OBSERVED_AT;
+                state.lastReason = reason;
+            }
+        };
+
+        let configReadStarted = false;
+
+        const service = createService({
+            taskStateService,
+            tenantRepoSyncEnabledReader: () => true,
+            tenantRepoSyncService      : {
+                resolveTenantReposConfig() {
+                    configReadStarted = true;
+                    return Promise.resolve({
+                        tenantRepos      : [],
+                        configDiagnostics: {bootstrap: {status: 'empty', tenantCount: 0}}
+                    });
+                },
+                defaultRevisionsFilePath: () => '/state/tenant-repo-sync-revisions.json',
+                readPersistedRevisions  : async () => ({})
+            }
+        });
+
+        const pending = service.collectTenantRepoSyncSnapshot({observedAt: OBSERVED_AT});
+
+        expect(configReadStarted).toBe(true);
+        taskStateService.markStarted('tenant-repo-sync', 'test');
+
+        const snapshot = await pending;
+
+        expect(snapshot.scheduler.due).toBe(true);
+        expect(snapshot.errors).toEqual([]);
+    });
+
+    test('collectServiceSnapshot re-evaluates provider residency eligibility after awaiting provider activity', async () => {
+        let eligible     = true,
+            diagnoseArgs = null;
+
+        const service = createService({
+            runtimeAccessService: {
+                readObserve: async ({operation}) => ({
+                    data : operation === 'inspect' ? {State: {Status: 'running'}} : null,
+                    proof: {operation}
+                })
+            },
+            diagnosisService: {
+                diagnose: args => {
+                    diagnoseArgs = args;
+                    return {status: 'healthy', facts: []};
+                }
+            },
+            providerActivityProbe: async () => {
+                await Promise.resolve();
+                eligible = false;
+                return {
+                    status                    : 'ok',
+                    nativeAdmission           : {},
+                    totalActivities           : 0,
+                    totalInFlight             : 0,
+                    totalRecentCompletions    : 0,
+                    totalReaped               : 0,
+                    inFlightTruncated         : false,
+                    recentCompletionsTruncated: false,
+                    reapedTruncated           : false,
+                    reapedThisRead            : 0,
+                    inFlight                  : [],
+                    recentCompletions         : [],
+                    reaped                    : []
+                };
+            }
+        });
+
+        service.isProviderResidencyServiceKey = () => eligible;
+
+        const snapshot = await service.collectServiceSnapshot({serviceKey: 'model', observedAt: OBSERVED_AT});
+
+        expect(snapshot.providerActivity.status).toBe('ok');
+        expect(diagnoseArgs.providerResidencyEligible).toBe(false);
+        expect(snapshot.providerResidencyEligible).toBe(false);
+    });
 });

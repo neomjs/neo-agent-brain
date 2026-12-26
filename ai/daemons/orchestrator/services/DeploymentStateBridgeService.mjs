@@ -948,12 +948,11 @@ export class DeploymentStateBridgeService extends Base {
             baseline  : churnBaseline,
             observedAt: observationNow()
         });
-        const residencyEligible = this.isProviderResidencyServiceKey(serviceKey);
 
         // Query after every preceding async read and immediately before the synchronous diagnosis.
         // This is the safety boundary: a snapshot-start projection can claim idle even though a
         // request began while earlier services were still being observed.
-        if (residencyEligible) {
+        if (this.isProviderResidencyServiceKey(serviceKey)) {
             providerActivity = await this.collectProviderActivity({observedAt: observationNow()});
         }
 
@@ -972,7 +971,7 @@ export class DeploymentStateBridgeService extends Base {
                 providerActivity,
                 providerLaneShape,
                 providerModelIdentity,
-                providerResidencyEligible: residencyEligible,
+                providerResidencyEligible: this.isProviderResidencyServiceKey(serviceKey),
                 churnBaseline            : churnBaseline?.unreadable ? undefined : churnBaseline,
                 plannedRestarts          : plannedRestarts.count,
                 // `null` when `includeLogs` is off — which must surface as an UNAVAILABLE
@@ -1080,7 +1079,7 @@ export class DeploymentStateBridgeService extends Base {
             //
             // The flag was already passed into `diagnose()` and simply never reached the record, so
             // every reader outside this process had strictly less information than the producer.
-            providerResidencyEligible: residencyEligible,
+            providerResidencyEligible: this.isProviderResidencyServiceKey(serviceKey),
             providerActivity,
             // AC-3: published on a HEALTHY plane too, not only on mismatch. Proving a lane is shaped
             // right previously took a shell on the host and a multi-session investigation; the whole
@@ -2277,14 +2276,12 @@ export class DeploymentStateBridgeService extends Base {
                 backoffCapMs   : syncConfig.backoffCapMs,
                 due            : null
             },
-            errors     = [],
-            runRead    = async (reason, fn, onError) => {
+            errors      = [],
+            runSyncRead = (reason, fn) => {
                 try {
-                    await fn();
+                    fn();
                 } catch (error) {
-                    const diagnostic = summarizeDiagnosticError(error, reason);
-                    errors.push(diagnostic);
-                    onError?.(diagnostic);
+                    errors.push(summarizeDiagnosticError(error, reason));
                 }
             };
 
@@ -2296,12 +2293,12 @@ export class DeploymentStateBridgeService extends Base {
             repos                      = [],
             persistedRevisions         = {};
 
-        await runRead('tenant-repo-sync-enabled-read-failed', () => {
+        runSyncRead('tenant-repo-sync-enabled-read-failed', () => {
             if (typeof this.tenantRepoSyncEnabledReader !== 'function') throw createDiagnosticError('tenant-repo-sync-enabled-reader-missing');
             enabled = Boolean(this.tenantRepoSyncEnabledReader());
         });
 
-        await runRead('task-state-read-failed', () => {
+        runSyncRead('task-state-read-failed', () => {
             if (!this.taskStateService?.getTaskState) throw createDiagnosticError('task-state-service-missing');
             taskState = this.taskStateService.getTaskState(taskName) || null;
         });
@@ -2315,17 +2312,19 @@ export class DeploymentStateBridgeService extends Base {
             }));
         }
 
-        await runRead('tenant-repo-config-read-failed', async () => {
+        try {
             if (!this.tenantRepoSyncService?.resolveTenantReposConfig) throw createDiagnosticError('tenant-repo-sync-service-missing');
             const resolvedConfig = await this.tenantRepoSyncService.resolveTenantReposConfig();
             repos         = copyArray(resolvedConfig.tenantRepos);
             configSummary = summarizeTenantRepoConfig(repos, resolvedConfig.configDiagnostics);
-        }, diagnostic => {
+        } catch (error) {
             configEnumerationAvailable = false;
+            const diagnostic = summarizeDiagnosticError(error, 'tenant-repo-config-read-failed');
+            errors.push(diagnostic);
             configSummary = {...configSummary, status: 'degraded', errors: [{...diagnostic}]};
-        });
+        }
 
-        await runRead('tenant-repo-revision-state-read-failed', async () => {
+        try {
             if (!this.tenantRepoSyncService?.readPersistedRevisions || !this.tenantRepoSyncService?.defaultRevisionsFilePath) {
                 throw createDiagnosticError('tenant-repo-revision-reader-missing');
             }
@@ -2333,9 +2332,10 @@ export class DeploymentStateBridgeService extends Base {
                 filePath: this.tenantRepoSyncService.defaultRevisionsFilePath(),
                 strict  : true
             });
-        }, () => {
+        } catch (error) {
             revisionStateAvailable = false;
-        });
+            errors.push(summarizeDiagnosticError(error, 'tenant-repo-revision-state-read-failed'));
+        }
 
         const baseEmbeddingRecoveryProbe = summarizeEmbeddingRecoveryProbe(
             readOptionalServiceMethod(this.tenantRepoSyncService, 'getEmbeddingRecoveryProbeSnapshot')
