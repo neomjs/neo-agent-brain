@@ -6,7 +6,6 @@
     "ai/daemons/orchestrator/services/TenantRepoSyncService.mjs": 1791,
     "ai/daemons/wake/receiver.mjs": 1107,
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1693,
-    "ai/scripts/maintenance/defragChromaDB.mjs": 1094,
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
     "ai/services/fleet/FleetControlBridge.mjs": 1127,
     "ai/services/fleet/FleetLifecycleService.mjs": 2177,
