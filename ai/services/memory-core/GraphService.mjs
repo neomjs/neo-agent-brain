@@ -377,15 +377,14 @@ const ANCHORED_ISSUE_EDGE_TYPE_SET = new Set(ANCHORED_ISSUE_EDGE_TYPES);
  * `GraphService#getOrphanedNodes` may return it. REM extraction creates a `CONCEPT` with the edge
  * that names it; the Concept Ontology's sync creates its concepts with the ontology's edges, or
  * edgeless when the ontology declares none, which the ownership rule below keeps. A label joins only
- * when its writers create it with edges and no other service owns its lifecycle, or when nothing
- * writes it any more (such as retired `HARNESS_PRESENCE`).
+ * when its writers create it with edges and no other service owns its lifecycle.
  *
  * A node an ingestor projects carries that ingestor's `payloadHash`, and the ingestor owns it: the
  * Concept Ontology's `ConceptIngestor.syncConceptsToGraph()` re-derives every concept it declares on
  * each run, so collecting one only deletes what the next cycle re-creates. Such a node is never
  * collectable, whatever its label.
  */
-const ORPHAN_COLLECTABLE_LABELS = Object.freeze(['CONCEPT', 'HARNESS_PRESENCE']);
+const ORPHAN_COLLECTABLE_LABELS = Object.freeze(['CONCEPT']);
 
 /**
  * The populations other services read straight from the cache, which its collector must never shrink:
@@ -2170,19 +2169,20 @@ class GraphService extends Base {
      * record proves nothing about its use: many are written edgeless by construction (the decay clock,
      * a KB tenant's manifest, an NL archive, presence), and a defect can strip the edges of any durable
      * one (a message, a session summary, a raw memory).
+     * @param {String[]} [labels=ORPHAN_COLLECTABLE_LABELS]
      * @returns {String[]} Array of node IDs mapping to orphaned vectors.
      */
-    getOrphanedNodes() {
+    getOrphanedNodes(labels = ORPHAN_COLLECTABLE_LABELS) {
         if (!this.db || !this.db.storage || !this.db.storage.db) return [];
 
         return this.db.storage.db.prepare(`
             SELECT n.id
             FROM Nodes n
-            WHERE json_extract(n.data, '$.label') IN (${ORPHAN_COLLECTABLE_LABELS.map(() => '?').join(', ')})
+            WHERE json_extract(n.data, '$.label') IN (${labels.map(() => '?').join(', ')})
               AND json_extract(n.data, '$.properties.payloadHash') IS NULL
               AND NOT EXISTS (SELECT 1 FROM Edges WHERE source = n.id)
               AND NOT EXISTS (SELECT 1 FROM Edges WHERE target = n.id)
-        `).pluck().all(...ORPHAN_COLLECTABLE_LABELS);
+        `).pluck().all(...labels);
     }
 
     /**

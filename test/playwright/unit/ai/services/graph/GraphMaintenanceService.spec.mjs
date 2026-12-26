@@ -185,14 +185,20 @@ test.describe('Neo.ai.services.graph.GraphMaintenanceService', () => {
         expect(orphaned, 'a faded, unowned concept is still collectable').toContain('CONCEPT:gc-faded')
     });
 
-    test('an edgeless retired HARNESS_PRESENCE node is collectable by the orphan sweep (#2729)', async () => {
-        GraphService.db.addNode({id: 'HARNESS_PRESENCE:@stale-seat:boot-1', label: 'HARNESS_PRESENCE', properties: {}});
+    test('nodes of a retired label leave storage in every run, a concept only with the opt-in (#2729)', async () => {
+        GraphService.db.addNode({id: 'HARNESS_PRESENCE:@seat:cached', label: 'HARNESS_PRESENCE', properties: {}});
+        GraphService.db.addNode({id: 'HARNESS_PRESENCE:@seat:stored', label: 'HARNESS_PRESENCE', properties: {}});
         GraphService.db.addNode({id: 'AGENT_TURN_PRESENCE:live-seat', label: 'AGENT_TURN_PRESENCE', properties: {}});
+        GraphService.db.addNode({id: 'CONCEPT:gc-kept', label: 'CONCEPT', properties: {}});
+        evict('HARNESS_PRESENCE:@seat:stored');
 
-        const orphaned = GraphService.getOrphanedNodes();
+        const summary = await GraphMaintenanceService.runGarbageCollection();
 
-        expect(orphaned, 'retired HARNESS_PRESENCE is returned by the orphan sweep').toContain('HARNESS_PRESENCE:@stale-seat:boot-1');
-        expect(orphaned, 'live AGENT_TURN_PRESENCE stays out of the orphan sweep').not.toContain('AGENT_TURN_PRESENCE:live-seat')
+        expect(summary).toEqual({severedEdges: 0, orphanedCount: 1, removedNodes: 2, pruned: false});
+        expect(nodeRow('HARNESS_PRESENCE:@seat:cached')).toBeUndefined();
+        expect(nodeRow('HARNESS_PRESENCE:@seat:stored'), 'the evicted one also left storage').toBeUndefined();
+        expect(nodeRow('AGENT_TURN_PRESENCE:live-seat')).toBeDefined();
+        expect(nodeRow('CONCEPT:gc-kept')).toBeDefined()
     });
 
     test('default runGarbageCollection runs dry-run census on orphaned CONCEPTs without deleting rows or vectors (#517)', async () => {
