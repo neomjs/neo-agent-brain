@@ -3020,19 +3020,16 @@ function validatePrReviewBudget({
             version: familyResolver.version ?? null}
     };
 
-    // Fail CLOSED on a reviewer the identity graph cannot classify. The alternative reads as
-    // generosity and is the opposite: an unrostered login would spend nobody's budget, so it could
-    // request changes without limit while every rostered family stayed bounded. A gate that cannot
-    // name the spender must refuse the charge, not waive it.
+    // Both cases refuse the charge. Show only the bounded reason code since the roster reader can include a local path.
     if (!reviewerFamily.classified) {
+        const message = audit.familySource.state === 'unavailable'
+            ? `The maintainer family source is unavailable (${audit.familySource.code}). Cannot check the review budget for REQUEST_CHANGES.`
+            : `The submitting reviewer (${reviewerFamily.login || 'no resolvable login'}) is not a classifiable maintainer family, so this REQUEST_CHANGES cannot be charged to a review budget. Refusing rather than granting an unbounded round.`;
+
         return {
-            failure: getReviewBudgetFailure(
-                pr_number,
-                `The submitting reviewer (${reviewerFamily.login || 'no resolvable login'}) is not a classifiable maintainer family, so this REQUEST_CHANGES cannot be charged to a review budget. Refusing rather than granting an unbounded round.`,
-                audit
-            ),
+            failure: getReviewBudgetFailure(pr_number, message, audit),
             body,
-            audit: null
+            audit  : null
         }
     }
 

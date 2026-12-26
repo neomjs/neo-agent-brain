@@ -3840,10 +3840,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         expect(mutationCallCount, 'the refusal reached no mutation').toBe(1);
     });
 
-    test('#17141: an unclassifiable submitter is refused, never granted an unbounded round', async () => {
-        // Fail CLOSED. Waiving the charge reads as generosity and is the opposite: a login the identity
-        // graph cannot place would spend nobody's budget, so it could request changes without limit
-        // while every rostered family stayed bounded. A gate that cannot name the spender must refuse.
+    test('a family source outage and an unclassified submitter give distinct review budget refusals', async () => {
         let mutationCallCount = 0;
 
         GraphqlService.query = async queryString => {
@@ -3852,20 +3849,36 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             return {addPullRequestReview: {pullRequestReview: {...REVIEW_NODE, state: 'CHANGES_REQUESTED'}}}
         };
 
-        submittingLogin = 'some-human-contributor';
-        const result = await manageReview({
+        const request = {
             action   : 'create',
             pr_number: 17141,
             state    : 'REQUEST_CHANGES',
             body     : VALID_ORDINARY_REQUEST_CHANGES_BODY
-        });
-        expect(result.code).toBe('PR_REVIEW_BUDGET_VALIDATION_FAILED');
-        expect(result.message).toContain('not a classifiable maintainer family');
+        };
 
-        // Note the shape: a PR with ZERO prior reviews. Under the old global count this was the freest
-        // possible case, so the refusal cannot be inherited from an exhausted budget — it comes only
-        // from the submitter being unplaceable.
-        expect(mutationCallCount, 'the unclassified submitter reached no mutation').toBe(0);
+        // A normally classified reviewer cannot be charged when the roster is unavailable.
+        const missing = await manageReview(request, {
+            readFamilySource: async () => ({state: 'unavailable', code: 'tenant-roster-missing', reason: 'private fixture path'})
+        });
+        expect(missing.code).toBe('PR_REVIEW_BUDGET_VALIDATION_FAILED');
+        expect(missing.reviewBudget.familySource).toEqual({state: 'unavailable', code: 'tenant-roster-missing', version: null});
+        expect(missing.message).toContain('family source is unavailable (tenant-roster-missing)');
+        expect(missing.message).not.toContain('private fixture path');
+
+        const failed = await manageReview(request, {
+            readFamilySource: async () => { throw new Error('private fixture error') }
+        });
+        expect(failed.code).toBe('PR_REVIEW_BUDGET_VALIDATION_FAILED');
+        expect(failed.reviewBudget.familySource).toEqual({state: 'unavailable', code: 'family-source-unavailable', version: null});
+        expect(failed.message).toContain('family source is unavailable (family-source-unavailable)');
+        expect(failed.message).not.toContain('private fixture error');
+
+        submittingLogin = 'some-human-contributor';
+        const result = await manageReview(request);
+        expect(result.code).toBe('PR_REVIEW_BUDGET_VALIDATION_FAILED');
+        expect(result.reviewBudget.familySource).toEqual({state: 'available', code: null, version: 1});
+        expect(result.message).toContain('not a classifiable maintainer family');
+        expect(mutationCallCount, 'all refusals stop before the mutation').toBe(0);
     });
 
     test('a missing original provider viewer refuses before any review mutation', async () => {
@@ -6772,5 +6785,3 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         }
     });
 });
-
- 
