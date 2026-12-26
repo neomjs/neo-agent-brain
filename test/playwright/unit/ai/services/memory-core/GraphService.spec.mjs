@@ -917,6 +917,54 @@ test.describe('Neo.ai.services.memory-core.GraphService', () => {
         expect(issueOnly.strategicNeighbors.every(neighbor => neighbor.type === 'ISSUE')).toBe(true);
     });
 
+    test('preserves inbound-first tie order for getContextFrontier and queryNodeTopology while keeping getNeighbors control (#2693)', async () => {
+        await GraphService.upsertNode({id: 'frontier', type: 'SYSTEM_ANCHOR'});
+        await GraphService.upsertNode({id: 'A', type: 'ISSUE', name: 'Inbound A'});
+        await GraphService.upsertNode({id: 'B', type: 'ISSUE', name: 'Outbound B'});
+
+        await GraphService.linkNodes('A', 'frontier', 'RELATES_TO', 1.0);
+        await GraphService.linkNodes('frontier', 'B', 'RELATES_TO', 1.0);
+
+        const frontier = await GraphService.getContextFrontier({neighborLimit: 1});
+        expect(frontier.strategicNeighbors.map(n => [n.id, n.direction])).toEqual([['A', 'inbound']]);
+
+        const topology = await GraphService.queryNodeTopology({nodeId: 'frontier', maxDepth: 1});
+        expect(topology.nodes.map(n => n.id)).toEqual(['frontier', 'A', 'B']);
+        expect(topology.edges.map(e => `${e.source}->${e.target}`)).toEqual(['A->frontier', 'frontier->B']);
+
+        const neighbors = await GraphService.getNeighbors({id: 'frontier'});
+        expect(neighbors.neighbors.map(n => `${n.source}->${n.target}`)).toEqual(['A->frontier', 'frontier->B']);
+
+        // Outbound-first tie control: reciprocal equal-weight/same-relationship edges keep outbound ahead of inbound.
+        await GraphService.linkNodes('frontier', 'A', 'RELATES_TO', 1.0);
+        const reciprocal = await GraphService.getNeighbors({id: 'frontier'});
+        expect(reciprocal.neighbors.map(n => `${n.source}->${n.target}`)).toEqual(['frontier->A', 'A->frontier', 'frontier->B']);
+    });
+
+    test('honors higher-weight outbound control and self-loop multiplicity parity across frontier, topology, and neighbors (#2693)', async () => {
+        await GraphService.upsertNode({id: 'frontier', type: 'SYSTEM_ANCHOR'});
+        await GraphService.upsertNode({id: 'A', type: 'ISSUE', name: 'Inbound A'});
+        await GraphService.upsertNode({id: 'B', type: 'ISSUE', name: 'Outbound B'});
+
+        await GraphService.linkNodes('A', 'frontier', 'RELATES_TO', 0.9);
+        await GraphService.linkNodes('frontier', 'B', 'RELATES_TO', 1.3);
+
+        const weighted = await GraphService.getContextFrontier({neighborLimit: 1});
+        expect(weighted.strategicNeighbors.map(n => [n.id, n.direction])).toEqual([['B', 'outbound']]);
+
+        await GraphService.linkNodes('frontier', 'frontier', 'SELF_LOOP', 1.5);
+
+        const frontierLoops = (await GraphService.getContextFrontier()).strategicNeighbors.filter(n => n.id === 'frontier');
+        expect(frontierLoops.map(n => [n.relationship, n.direction])).toEqual([['SELF_LOOP', 'outbound'], ['SELF_LOOP', 'outbound']]);
+
+        const topology = await GraphService.queryNodeTopology({nodeId: 'frontier', maxDepth: 1});
+        expect(topology.nodes.filter(n => n.id === 'frontier')).toHaveLength(1);
+        expect(topology.edges.filter(e => e.source === 'frontier' && e.target === 'frontier')).toHaveLength(1);
+
+        const neighborLoops = (await GraphService.getNeighbors({id: 'frontier', direction: 'both'})).neighbors.filter(n => n.id === 'frontier');
+        expect(neighborLoops.map(n => n.relationship)).toEqual(['SELF_LOOP']);
+    });
+
     test('should trigger a SQLite lazy-load on cache miss when fetching a Node', async () => {
         await GraphService.upsertNode({id: 'LazyNode', name: 'Wait For It'});
         await GraphService.upsertNode({id: 'ConnectedNode', name: 'Linked'});
