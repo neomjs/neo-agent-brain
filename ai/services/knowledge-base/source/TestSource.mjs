@@ -55,17 +55,9 @@ class TestSource extends Base {
      * @returns {Promise<{count: Number, yieldedSourcePaths: String[], skippedSourcePaths: Object[]}>}
      */
     async extractFromRepository({context, writeStream, createHashFn} = {}) {
-        const reader = context?.repositoryReader;
-
-        if (!reader || typeof reader.readText !== 'function') {
-            throw new TypeError('TestSource repository extraction requires context.repositoryReader')
-        }
-
         const
-            assignments = [...(context?.territory?.assignments || [])]
-                .sort((left, right) => left.entry.sourcePath === right.entry.sourcePath
-                    ? 0
-                    : left.entry.sourcePath < right.entry.sourcePath ? -1 : 1),
+            reader             = this.requireRepositoryReader(context, 'TestSource'),
+            assignments        = this.sortTerritoryAssignments(context),
             yieldedSourcePaths = [],
             skippedSourcePaths = [];
 
@@ -86,30 +78,13 @@ class TestSource extends Base {
                 continue
             }
 
-            let content;
-
-            try {
-                content = await reader.readText(sourcePath);
-            } catch (error) {
-                if (error.code === 'KB_REVISION_READER_BINARY_BLOB') {
-                    skippedSourcePaths.push({sourcePath, reason: 'binary'});
-                    continue
-                }
-                throw error
-            }
+            const {content, skipped} = await this.readRepositoryText(reader, sourcePath, skippedSourcePaths);
+            if (skipped) continue;
 
             const chunks = TestParser.parse(content, sourcePath);
+            if (!chunks.length) chunks.push(TestParser.createFallbackChunk(content, sourcePath));
 
-            if (!chunks.length) {
-                chunks.push(TestParser.createFallbackChunk(content, sourcePath));
-            }
-
-            for (const chunk of chunks) {
-                chunk.hash = createHashFn(chunk);
-                writeStream.write(JSON.stringify(chunk) + '\n');
-                count++;
-            }
-
+            count += this.writeChunks({chunks, createHashFn, writeStream});
             yieldedSourcePaths.push(sourcePath);
         }
 
@@ -117,85 +92,34 @@ class TestSource extends Base {
     }
 
     /**
-     * Recursively scans a directory and indexes files as raw source chunks.
-     * @param {Object}   writeStream           The stream to write chunks to.
-     * @param {Function} createHashFn          Function to create content hash.
-     * @param {String}   relativePath          The relative path from cwd to scan.
-     * @param {String}   defaultType           The default type to assign to chunks.
-     * @param {Object}   options               Configuration options.
-     * @param {String[]} options.include       Array of file extensions to include (e.g. ['.mjs', '.md']).
-     * @param {String[]} options.exclude       Array of directory names to exclude.
-     * @param {Object}   options.typeOverrides Map of path segments to type values (e.g. {'examples': 'example'}).
+     * @summary Recursively scans a directory and indexes Playwright `.mjs` modules.
+     * @param {Object}   writeStream          The stream to write chunks to.
+     * @param {Function} createHashFn         Function to create content hash.
+     * @param {String}   relativePath         The relative path from cwd to scan.
+     * @param {String}   [defaultType='test'] Legacy type argument retained for signature compatibility.
+     * @param {Object}   [options={}]         Configuration options.
+     * @param {String[]} [options.include]    Array of file extensions to include (defaults to `['.mjs']`).
+     * @param {String[]} [options.exclude]    Array of directory names to exclude.
      * @returns {Promise<Number>} The number of chunks created.
      * @private
      */
-    async indexRawDirectory(writeStream, createHashFn, relativePath, defaultType, options={}) {
-        let   count    = 0;
-        const fullPath = path.resolve(aiConfig.neoRootDir, relativePath);
+    async indexRawDirectory(writeStream, createHashFn, relativePath, defaultType = 'test', options = {}) {
+        const exclude = options.exclude || [],
+              include = options.include || ['.mjs'];
 
-        if (!await fs.pathExists(fullPath)) return 0;
+        return await this.walkRawDirectory({
+            directoryPath: path.resolve(aiConfig.neoRootDir, relativePath),
+            relativePath,
+            shouldVisit  : ({entry}) => entry.isDirectory() ? !exclude.includes(entry.name) : include.includes(path.extname(entry.name)),
+            onFile       : async ({absolutePath, relativeEntryPath}) => {
+                const content = await fs.readFile(absolutePath, 'utf-8'),
+                      chunks  = TestParser.parse(content, relativeEntryPath);
 
-        const entries = await fs.readdir(fullPath, {withFileTypes: true});
-        entries.sort((a, b) => a.name.localeCompare(b.name));
+                if (!chunks.length) chunks.push(TestParser.createFallbackChunk(content, relativeEntryPath));
 
-        for (const entry of entries) {
-            const entryName         = entry.name;
-            const entryPath         = path.join(fullPath, entryName);
-            const relativeEntryPath = path.join(relativePath, entryName);
-
-            if (entry.isDirectory()) {
-                if (options.exclude?.includes(entryName)) continue;
-                count += await this.indexRawDirectory(writeStream, createHashFn, relativeEntryPath, defaultType, options);
-            } else if (entry.isFile()) {
-                const ext = path.extname(entryName);
-                if (options.include?.includes(ext)) {
-                    const content = await fs.readFile(entryPath, 'utf-8');
-                    let   type    = defaultType;
-
-                    if (options.typeOverrides) {
-                        for (const [key, value] of Object.entries(options.typeOverrides)) {
-                            if (relativeEntryPath.includes(`/${key}/`)) {
-                                type = value;
-                                break;
-                            }
-                        }
-                    }
-
-                    // Special handling for Playwright test files to split them into bounded outline chunks
-                    if (type === 'test' && ext === '.mjs') {
-                        const testChunks = TestParser.parse(content, relativeEntryPath);
-                        const emitted    = testChunks.length > 0
-                            ? testChunks
-                            : [TestParser.createFallbackChunk(content, relativeEntryPath)];
-
-                        emitted.forEach(chunk => {
-                            chunk.hash = createHashFn(chunk);
-                            writeStream.write(JSON.stringify(chunk) + '\n');
-                            count++;
-                        });
-                        continue; // Skip default processing
-                    }
-
-                    // Determine kind based on extension or content
-                    let kind = 'module';
-                    if (type === 'test') kind = 'test-spec';
-                    if (ext === '.md')   kind = 'documentation';
-
-                    const chunk = {
-                        type,
-                        kind,
-                        name  : relativeEntryPath,
-                        content,
-                        source: relativeEntryPath
-                    };
-
-                    chunk.hash = createHashFn(chunk);
-                    writeStream.write(JSON.stringify(chunk) + '\n');
-                    count++;
-                }
+                return this.writeChunks({chunks, createHashFn, writeStream})
             }
-        }
-        return count;
+        })
     }
 }
 

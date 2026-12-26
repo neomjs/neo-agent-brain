@@ -77,17 +77,12 @@ class RawRepoSource extends Base {
      * @returns {Promise<Number>} Number of file chunks extracted.
      */
     async extract(writeStream, createHashFn) {
-        const config   = this.normalizeConfig(aiConfig.sourcePaths.RawRepoSource),
-              rootPath = path.resolve(aiConfig.projectRoot, config.root);
-
-        if (!await fs.pathExists(rootPath)) {
-            return 0;
-        }
+        const config = this.normalizeConfig(aiConfig.sourcePaths.RawRepoSource);
 
         return await this.indexRawDirectory({
             config,
             createHashFn,
-            directoryPath: rootPath,
+            directoryPath: path.resolve(aiConfig.projectRoot, config.root),
             writeStream
         });
     }
@@ -108,18 +103,10 @@ class RawRepoSource extends Base {
      * @returns {Promise<{count: Number, yieldedSourcePaths: String[], skippedSourcePaths: Object[]}>}
      */
     async extractFromRepository({context, options = {}, writeStream, createHashFn} = {}) {
-        const reader = context?.repositoryReader;
-
-        if (!reader || typeof reader.readText !== 'function') {
-            throw new TypeError('RawRepoSource repository extraction requires context.repositoryReader')
-        }
-
         const
-            config      = this.normalizeConfig(options),
-            assignments = [...(context?.territory?.assignments || [])]
-                .sort((left, right) => left.entry.sourcePath === right.entry.sourcePath
-                    ? 0
-                    : left.entry.sourcePath < right.entry.sourcePath ? -1 : 1),
+            reader             = this.requireRepositoryReader(context, 'RawRepoSource'),
+            config             = this.normalizeConfig(options),
+            assignments        = this.sortTerritoryAssignments(context),
             yieldedSourcePaths = [],
             skippedSourcePaths = [];
 
@@ -136,23 +123,10 @@ class RawRepoSource extends Base {
                 continue
             }
 
-            let content;
+            const {content, skipped} = await this.readRepositoryText(reader, sourcePath, skippedSourcePaths);
+            if (skipped) continue;
 
-            try {
-                content = await reader.readText(sourcePath)
-            } catch (error) {
-                if (error.code === 'KB_REVISION_READER_BINARY_BLOB') {
-                    skippedSourcePaths.push({sourcePath, reason: 'binary'});
-                    continue
-                }
-
-                throw error
-            }
-
-            const chunk = this.createChunk({config, content, sourcePath});
-
-            chunk.hash = createHashFn(chunk);
-            writeStream.write(JSON.stringify(chunk) + '\n');
+            this.writeChunks({chunks: [this.createChunk({config, content, sourcePath})], createHashFn, writeStream});
             yieldedSourcePaths.push(sourcePath)
         }
 
@@ -170,37 +144,23 @@ class RawRepoSource extends Base {
      * @protected
      */
     async indexRawDirectory({config, createHashFn, directoryPath, writeStream}) {
-        const entries = await fs.readdir(directoryPath, {withFileTypes: true});
-        entries.sort((a, b) => a.name.localeCompare(b.name));
+        const toSourcePath = filePath => this.toSourcePath(path.relative(aiConfig.projectRoot, filePath));
 
-        let count = 0;
+        return await this.walkRawDirectory({
+            directoryPath,
+            shouldVisit: ({absolutePath, entry}) => {
+                const sourcePath = toSourcePath(absolutePath);
+                if (this.isPathExcluded(sourcePath, config.excludePaths)) return false;
+                return entry.isDirectory() || this.isFileIncluded(sourcePath, config)
+            },
+            onFile: async ({absolutePath}) => {
+                const sourcePath = toSourcePath(absolutePath),
+                      content    = await fs.readFile(absolutePath, 'utf-8'),
+                      chunk      = this.createChunk({config, content, sourcePath});
 
-        for (const entry of entries) {
-            const absolutePath = path.join(directoryPath, entry.name),
-                  sourcePath   = this.toSourcePath(path.relative(aiConfig.projectRoot, absolutePath));
-
-            if (this.isPathExcluded(sourcePath, config.excludePaths)) {
-                continue;
+                return this.writeChunks({chunks: [chunk], createHashFn, writeStream})
             }
-
-            if (entry.isDirectory()) {
-                count += await this.indexRawDirectory({
-                    config,
-                    createHashFn,
-                    directoryPath: absolutePath,
-                    writeStream
-                });
-            } else if (entry.isFile() && this.isFileIncluded(sourcePath, config)) {
-                const content = await fs.readFile(absolutePath, 'utf-8'),
-                      chunk   = this.createChunk({config, content, sourcePath});
-
-                chunk.hash = createHashFn(chunk);
-                writeStream.write(JSON.stringify(chunk) + '\n');
-                count++;
-            }
-        }
-
-        return count;
+        })
     }
 
     /**
