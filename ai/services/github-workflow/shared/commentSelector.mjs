@@ -250,3 +250,56 @@ export function omitScopedBody(conversation) {
 
     return {...rest, bodyOmitted: true}
 }
+
+/**
+ * @summary Reports whether any comment-scoping selector is active on a conversation request.
+ * @param {Object} [selectors]
+ * @param {*}      [selectors.comment_id]
+ * @param {*}      [selectors.since_comment_id]
+ * @param {*}      [selectors.last_n]
+ * @returns {Boolean}
+ */
+export function hasCommentSelector({comment_id, since_comment_id, last_n} = {}) {
+    return isSelectorPresent(comment_id) || isSelectorPresent(since_comment_id) || (typeof last_n === 'number' && last_n > 0);
+}
+
+/**
+ * @summary Applies `comment_id` > `since_comment_id` > `last_n` > full precedence to a projected conversation.
+ *
+ * Returns a structured `MALFORMED_COMMENT_ID` error when an explicit id cannot be parsed, the unscoped
+ * conversation unchanged when no selector is active, or the narrowed conversation with its parent body
+ * omitted via {@link omitScopedBody}.
+ *
+ * @param {Object} conversation Trust-projected PR, Issue, or Discussion conversation node.
+ * @param {Object} [selectors]
+ * @param {*}      [selectors.comment_id]
+ * @param {*}      [selectors.since_comment_id]
+ * @param {Number} [selectors.last_n]
+ * @returns {Object} Filtered conversation, unscoped conversation, or structured error.
+ */
+export function applyCommentSelector(conversation, {comment_id, since_comment_id, last_n} = {}) {
+    const allComments = conversation.comments?.nodes || [];
+    let filtered;
+
+    if (isSelectorPresent(comment_id) || isSelectorPresent(since_comment_id)) {
+        const isSingle = isSelectorPresent(comment_id),
+              field    = isSingle ? 'comment_id' : 'since_comment_id',
+              rawId    = isSingle ? comment_id : since_comment_id,
+              selector = parseCommentId(rawId);
+
+        if (!selector) return malformedCommentIdError(field, rawId);
+
+        if (isSingle) {
+            filtered = allComments.filter(comment => commentMatches(comment, selector));
+        } else {
+            const anchorIdx = allComments.findIndex(comment => commentMatches(comment, selector));
+            filtered = anchorIdx === -1 ? [] : allComments.slice(anchorIdx + 1);
+        }
+    } else if (typeof last_n === 'number' && last_n > 0) {
+        filtered = allComments.slice(-last_n);
+    } else {
+        return conversation;
+    }
+
+    return omitScopedBody({...conversation, comments: {...conversation.comments, nodes: filtered}});
+}

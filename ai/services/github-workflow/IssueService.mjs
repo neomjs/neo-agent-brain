@@ -4,7 +4,7 @@ import Base                                                                     
 import GraphqlService                                                                                                                                                                                                                                     from './GraphqlService.mjs';
 import RepositoryService                                                                                                                                                                                                                                  from './RepositoryService.mjs';
 import logger                                                                                                                                                                                                                                             from '../../mcp/server/github-workflow/logger.mjs';
-import {commentMatches, isSelectorPresent, malformedCommentIdError, omitScopedBody, parseCommentId}                                                                                                                                                       from './shared/commentSelector.mjs';
+import {applyCommentSelector}                                                                                                                                                                                                                         from './shared/commentSelector.mjs';
 import {projectConversationTrust}                                                                                                                                                                                                                         from './shared/conversationTrust.mjs';
 import {resolveRepositoryTarget}                                                                                                                                                                                                                          from './shared/repositoryTarget.mjs';
 import {checkRepoIssueStockAdmission, evaluateIssueStockAdmission, resolveIssueStockCeiling, validateAdmissionException}                                                                                                                                      from './shared/issueStockAdmission.mjs';
@@ -325,41 +325,9 @@ class IssueService extends Base {
             // Trust-project at the read boundary: every authored node gains `authorTrust`,
             // untrusted-author bodies are defanged, the root carries a `contentTrust` summary.
             // Applied before selector filtering so all return paths inherit projected nodes.
-            const issue       = projectConversationTrust(data.repository.issue, {trustByLogin: await dependencies?.readTrustByLogin?.() ?? dependencies?.trustByLogin}),
-                  allComments = issue.comments?.nodes || [];
+            const issue = projectConversationTrust(data.repository.issue, {trustByLogin: await dependencies?.readTrustByLogin?.() ?? dependencies?.trustByLogin});
 
-            // Selector precedence: comment_id > since_comment_id > last_n > full.
-            let filtered;
-
-            if (isSelectorPresent(comment_id)) {
-                // A malformed id is an ERROR, never an empty comment list. The old strict equality
-                // filtered every comment away for the two spellings a peer actually holds — a URL
-                // anchor or a bare number — and the caller's only way to learn that was to re-read
-                // the whole thread, which is the cost this parameter exists to avoid.
-                const selector = parseCommentId(comment_id);
-                if (!selector) return malformedCommentIdError('comment_id', comment_id);
-
-                filtered = allComments.filter(comment => commentMatches(comment, selector));
-            } else if (isSelectorPresent(since_comment_id)) {
-                const selector = parseCommentId(since_comment_id);
-                if (!selector) return malformedCommentIdError('since_comment_id', since_comment_id);
-
-                const anchorIdx = allComments.findIndex(comment => commentMatches(comment, selector));
-                // Well-formed but absent from this thread → empty result set. Distinguishable from
-                // the malformed case above, which errors: "not here" and "not an id" are different
-                // answers and the caller acts differently on each.
-                filtered = anchorIdx === -1 ? [] : allComments.slice(anchorIdx + 1);
-            } else if (typeof last_n === 'number' && last_n > 0) {
-                filtered = allComments.slice(-last_n);
-            } else {
-                // No selector — return the full conversation shape unchanged.
-                return issue;
-            }
-
-            // Scoped paths narrow the comments AND drop the parent body: a request for part of a
-            // thread was previously charged for all of it, so the cheapest correct usage paid the
-            // most expensive payload. Unscoped calls above still return the body untouched.
-            return omitScopedBody({...issue, comments: {...issue.comments, nodes: filtered}});
+            return applyCommentSelector(issue, {comment_id, since_comment_id, last_n});
         } catch (error) {
             return this.handleGraphqlError(`Error getting conversation for ${target.fullName} issue #${issue_number} via GraphQL:`, error);
         }
