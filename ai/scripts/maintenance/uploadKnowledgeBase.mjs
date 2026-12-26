@@ -1,9 +1,9 @@
-import {execFile}      from 'child_process';
-import fs              from 'fs-extra';
-import os              from 'os';
-import path            from 'path';
-import {promisify}     from 'util';
-import {fileURLToPath} from 'url';
+import {execFile}             from 'child_process';
+import fs                     from 'fs-extra';
+import os                     from 'os';
+import path                   from 'path';
+import {parseArgs, promisify} from 'node:util';
+import {fileURLToPath}        from 'url';
 
 import {closeBundlePayload, openBundlePayload} from '../../services/shared/bundlePayload.mjs';
 
@@ -28,15 +28,12 @@ import {
     ARTIFACT_META_FILENAME,
     ARTIFACT_SCHEMA_VERSION,
     ARTIFACT_VECTORS_FILENAME,
-    EXPORT_ARTIFACT_SUBDIR,
-    EXPORT_RECEIPT_FILENAME,
-    KB_BACKUP_FILE_PREFIX,
     assertCollectionScopedArtifact,
     assertTenantScopedRows,
     assertValidContainerName,
-    buildExportReceipt,
     packArtifactToV2,
-    verifyStagedExportHandoff
+    resolveSingleArtifactJsonl,
+    verifyStagedArtifact
 } from './knowledgeBaseArtifact.mjs';
 import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
 
@@ -79,25 +76,13 @@ const CHROMA_CONNECT_RE = /Failed to connect to chromadb|ChromaConnectionError|E
  * ## Containerized Agent OS export handoff
  *
  * On the canonical Docker Agent OS plane, `chroma` listens on the internal Compose network
- * (`chroma:8000`) while host loopback `127.0.0.1:8000` stays unbound. The host holds the Engine
- * checkout, `zip`, and `gh` credentials; the running `orchestrator` / `kb-server` container holds
- * Node + `KB_DatabaseService` + internal Chroma access. Three explicit invocation modes preserve
- * that trust boundary without exposing host ports or modifying Compose bindings:
+ * (`chroma:8000`) while host loopback `127.0.0.1:8000` stays unbound. The host keeps the Engine
+ * checkout, `zip`, and `gh`; the running `orchestrator` container exports the 3 v2 files
+ * (`--export-only`), `docker cp` copies them to the host, `verifyStagedArtifact` checks them in
+ * place (zero scratch copy), and the host zips and uploads:
  *
- * 1. **Direct host loopback** (non-Docker hosts where host Chroma is reachable):
- *    `npm run ai:post-release-sync -- --target-repo-root /absolute/path/to/neo`
- * 2. **Automated containerized export handoff** (canonical Docker Agent OS plane):
- *    `npm run ai:post-release-sync -- --target-repo-root /absolute/path/to/neo --chroma-container neo-local-agent-os-orchestrator-1`
- * 3. **Two-step offline handoff** (stage inside `orchestrator` / `kb-server`, verify & upload on host):
- *    - Container: `node /app/ai/scripts/maintenance/uploadKnowledgeBase.mjs --export-only --export-dir /tmp/kb-release-export --tag <version>`
- *    - Host copy: `docker cp <container>:/tmp/kb-release-export /tmp/kb-release-export`
- *    - Host upload: `npm run ai:post-release-sync -- --target-repo-root /absolute/path/to/neo --from-export /tmp/kb-release-export`
- *
- * Across the container-to-host boundary, `--export-only` emits `<exportDir>/artifact/` (strictly the
- * 3 v2 files) plus `<exportDir>/kb-export-receipt.json`. Before zipping or uploading, the host
- * independently re-runs `assertCollectionScopedArtifact`, `assertTenantScopedRows` against its own
- * default tenant, verifies exact row-count parity with the receipt, and validates vector integrity
- * via `rehydrateArtifactFromV2` on a scratch copy so the original 3 files remain untouched.
+ * - Host loopback: `npm run ai:post-release-sync -- --target-repo-root /absolute/path/to/neo`
+ * - Docker plane:  `npm run ai:post-release-sync -- --target-repo-root /absolute/path/to/neo --chroma-container neo-local-agent-os-orchestrator-1`
  *
  * ## Pipeline position
  *
@@ -152,98 +137,52 @@ async function countJsonlRecords(filePath) {
 }
 
 /**
- * @summary Parses CLI arguments for `uploadKnowledgeBase.mjs`, failing closed on unknown,
- * incomplete, malformed, or mutually exclusive flags.
- *
- * Supported modes:
- * - Default (no mode flag): direct host-loopback Chroma export + zip + upload.
- * - `--export-only --export-dir <dir> --tag <version>`: stage 3-file v2 artifact + structured
- *   export receipt without zipping or calling `gh`.
- * - `--from-export <dir>`: verify a staged export handoff on the host, zip, and upload.
- * - `--chroma-container <name>`: drive `--export-only` inside a running Brain container via
- *   `docker exec` + `docker cp`, verify on the host, zip, and upload.
- *
+ * @summary Parses CLI arguments via strict `node:util` `parseArgs` (`--chroma-container`, or
+ * container-side `--export-only --export-dir <dir> --tag <version>`).
  * @param {String[]} [argv=[]] Arguments after the script path.
- * @returns {{exportOnly: Boolean, exportDir: String|null, fromExport: String|null, chromaContainer: String|null, tagName: String|undefined}}
- * @throws {Error} On unknown flags, missing/invalid values, or conflicting mode combinations.
+ * @returns {{exportOnly: Boolean, exportDir: String|null, chromaContainer: String|null, tagName: String|undefined}}
  */
 export function parseUploadArgs(argv = []) {
-    if (!Array.isArray(argv)) {
-        throw new Error('Invalid CLI arguments: expected an array.');
-    }
-
-    const parsed = {
-        exportOnly     : false,
-        exportDir      : null,
-        fromExport     : null,
-        chromaContainer: null,
-        tagName        : undefined
-    };
-
-    const readValue = (flag, index) => {
-        const value = argv[index + 1];
-
-        if (typeof value !== 'string' || !value.trim() || value.startsWith('--')) {
-            throw new Error(`Flag '${flag}' requires a non-empty value.`);
+    const {values} = parseArgs({
+        args            : argv,
+        strict          : true,
+        allowPositionals: false,
+        options         : {
+            'export-only'     : {type: 'boolean', default: false},
+            'export-dir'      : {type: 'string'},
+            'chroma-container': {type: 'string'},
+            tag               : {type: 'string'}
         }
+    });
 
-        return value;
-    };
+    const exportOnly      = values['export-only'],
+          exportDir       = values['export-dir'] ?? null,
+          chromaContainer = values['chroma-container'] !== undefined
+              ? assertValidContainerName(values['chroma-container'])
+              : null,
+          tagName         = values.tag;
 
-    for (let i = 0; i < argv.length; i++) {
-        const arg = argv[i];
-
-        if (arg === '--export-only') {
-            parsed.exportOnly = true;
-        } else if (arg === '--export-dir') {
-            if (parsed.exportDir !== null) {
-                throw new Error("Duplicate flag '--export-dir'.");
-            }
-            parsed.exportDir = readValue(arg, i++);
-        } else if (arg === '--from-export') {
-            if (parsed.fromExport !== null) {
-                throw new Error("Duplicate flag '--from-export'.");
-            }
-            parsed.fromExport = readValue(arg, i++);
-        } else if (arg === '--chroma-container') {
-            if (parsed.chromaContainer !== null) {
-                throw new Error("Duplicate flag '--chroma-container'.");
-            }
-            parsed.chromaContainer = assertValidContainerName(readValue(arg, i++));
-        } else if (arg === '--tag') {
-            if (parsed.tagName !== undefined) {
-                throw new Error("Duplicate flag '--tag'.");
-            }
-            const tag = readValue(arg, i++);
-
-            if (!SAFE_TAG_PATTERN.test(tag)) {
-                throw new Error(`Invalid release tag ${JSON.stringify(tag)}: expected /^[0-9A-Za-z._-]+$/.`);
-            }
-            parsed.tagName = tag;
-        } else {
-            throw new Error(`Unknown or unexpected argument: ${JSON.stringify(arg)}.`);
-        }
+    if (tagName !== undefined && !SAFE_TAG_PATTERN.test(tagName)) {
+        throw new Error(`Invalid release tag ${JSON.stringify(tagName)}: expected /^[0-9A-Za-z._-]+$/.`);
     }
 
-    const activeModes = [
-        parsed.exportOnly      ? '--export-only' : null,
-        parsed.fromExport      ? '--from-export' : null,
-        parsed.chromaContainer ? '--chroma-container' : null
-    ].filter(Boolean);
-
-    if (activeModes.length > 1) {
-        throw new Error(`Conflicting flags: ${activeModes.join(' and ')} are mutually exclusive.`);
+    if (exportOnly && chromaContainer) {
+        throw new Error("Conflicting flags: '--export-only' and '--chroma-container' are mutually exclusive.");
     }
 
-    if (parsed.exportDir && !parsed.exportOnly) {
+    if (exportDir !== null && !exportDir.trim()) {
+        throw new Error("Flag '--export-dir' requires a non-empty value.");
+    }
+
+    if (exportDir && !exportOnly) {
         throw new Error("'--export-dir' may only be used together with '--export-only'.");
     }
 
-    if (parsed.exportOnly && !parsed.exportDir) {
+    if (exportOnly && !exportDir) {
         throw new Error("'--export-only' requires '--export-dir <directory>'.");
     }
 
-    return parsed;
+    return {exportOnly, exportDir, chromaContainer, tagName};
 }
 
 /**
@@ -264,19 +203,14 @@ function isChromaUnreachableError(error) {
  * @param {Object} options
  * @param {Error}  options.cause
  * @param {String} options.endpoint
- * @param {String} options.resolvedTag
  * @returns {Error}
  * @private
  */
-function createUnreachableChromaError({cause, endpoint, resolvedTag}) {
+function createUnreachableChromaError({cause, endpoint}) {
     const error = new Error(
         `Knowledge Base export refused: host Chroma at http://${endpoint} is unreachable (${cause.message}).\n` +
-        'On the containerized Agent OS plane (where host loopback Chroma is unbound), run the sanctioned containerized export handoff:\n' +
-        '  npm run ai:post-release-sync -- --target-repo-root <path-to-neo> --chroma-container <orchestrator-or-kb-server-container>\n' +
-        'Or run the explicit two-step export handoff:\n' +
-        `  docker exec <container> node ${CONTAINER_SCRIPT} --export-only --export-dir /tmp/kb-release-export --tag ${resolvedTag}\n` +
-        '  docker cp <container>:/tmp/kb-release-export /tmp/kb-release-export\n' +
-        '  npm run ai:post-release-sync -- --target-repo-root <path-to-neo> --from-export /tmp/kb-release-export'
+        'On the containerized Agent OS plane (where host loopback Chroma is unbound), pass the running orchestrator container:\n' +
+        '  npm run ai:post-release-sync -- --target-repo-root <path-to-neo> --chroma-container neo-local-agent-os-orchestrator-1'
     );
 
     error.code  = 'CHROMA_HOST_UNREACHABLE';
@@ -285,24 +219,10 @@ function createUnreachableChromaError({cause, endpoint, resolvedTag}) {
 }
 
 /**
- * @summary Exports the default-tenant KB collection locally into `artifactDir`, packs vectors to
- * schema v2, writes `kb-artifact-meta.json`, asserts collection scope, and returns the structured
- * export receipt alongside artifact paths.
- *
- * Shared by direct host-loopback uploads and in-container `--export-only` staging so both paths
- * enforce the identical export, tenant-scope, packing, and completeness invariants.
- *
+ * @summary Exports the default-tenant KB collection into `artifactDir`, packs vectors to v2,
+ * writes `kb-artifact-meta.json` last, and asserts collection scope.
  * @param {Object} options
- * @param {String} options.artifactDir         Empty target directory for the exact 3 release files.
- * @param {String} options.resolvedTag         Target release version/tag.
- * @param {Object} options.databaseService     KB database SDK seam.
- * @param {Object} options.lifecycleService    KB lifecycle SDK seam.
- * @param {Object} options.embeddingConfig     Config exposing `embeddingProvider` + `vectorDimension`.
- * @param {Object} options.knowledgeBaseConfig Config exposing `collectionName` + tenant defaults.
- * @param {String|null} [options.chromaEndpoint=null] Optional endpoint label for diagnostics (tests).
- * @param {Boolean} [options.wrapUnreachableHint=false] Wrap Chroma connection failures with container handoff guidance.
- * @param {Object} options.logger              Log sink.
- * @returns {Promise<{jsonlPath: String, metaPath: String, vectorsPath: String, meta: Object, receipt: Object, recordCount: Number, embeddingProvider: String, dimension: Number}>}
+ * @returns {Promise<{jsonlPath: String, metaPath: String, vectorsPath: String, meta: Object, recordCount: Number, embeddingProvider: String, dimension: Number}>}
  * @private
  */
 async function stageLocalCollectionExport({
@@ -336,7 +256,7 @@ async function stageLocalCollectionExport({
         if (wrapUnreachableHint && isChromaUnreachableError(error)) {
             const endpoint = chromaEndpoint ?? `${AiConfig.engines.chroma.host}:${AiConfig.engines.chroma.port}`;
 
-            throw createUnreachableChromaError({cause: error, endpoint, resolvedTag});
+            throw createUnreachableChromaError({cause: error, endpoint});
         }
 
         throw error;
@@ -345,21 +265,13 @@ async function stageLocalCollectionExport({
     if (exportResult?.status !== undefined && exportResult.status !== 'complete') {
         throw new Error(
             `Knowledge Base export did not complete cleanly (status=${exportResult.status}, ` +
-            `reason=${exportResult.reason ?? 'unknown'}). Refusing to ship an incomplete or degraded release artifact.`
+            `reason=${exportResult.reason ?? 'unknown'}, count=${exportResult.count ?? 'n/a'}, ` +
+            `expected=${exportResult.expected ?? 'n/a'}). Refusing to ship an incomplete or degraded release artifact ` +
+            '(if a Knowledge Base sync ran concurrently, re-run the command).'
         );
     }
 
-    const stagedJsonl = (await fs.readdir(artifactDir))
-        .filter(name => name.startsWith(KB_BACKUP_FILE_PREFIX) && name.endsWith('.jsonl'));
-
-    if (stagedJsonl.length !== 1) {
-        throw new Error(
-            `Expected exactly one '${KB_BACKUP_FILE_PREFIX}*.jsonl' export in the staging dir, found ${stagedJsonl.length}. ` +
-            `Refusing to build an ambiguous artifact.`
-        );
-    }
-
-    const jsonlPath   = path.join(artifactDir, stagedJsonl[0]),
+    const jsonlPath   = await resolveSingleArtifactJsonl({artifactDir}),
           recordCount = await countJsonlRecords(jsonlPath);
 
     if (recordCount === 0) {
@@ -369,14 +281,14 @@ async function stageLocalCollectionExport({
     if (exportResult?.count !== undefined && exportResult.count !== recordCount) {
         throw new Error(
             `Knowledge Base export reported ${exportResult.count} record(s), but staged JSONL holds ${recordCount}. ` +
-            'Refusing to ship a mismatched export.'
+            'Refusing to ship a mismatched export (re-run if a Knowledge Base sync ran concurrently).'
         );
     }
 
     if (exportResult?.expected !== undefined && exportResult.expected !== recordCount) {
         throw new Error(
             `Knowledge Base export expected ${exportResult.expected} record(s), but staged JSONL holds ${recordCount}. ` +
-            'Refusing to ship an incomplete export.'
+            'Refusing to ship an incomplete export (re-run if a Knowledge Base sync ran concurrently).'
         );
     }
 
@@ -417,35 +329,18 @@ async function stageLocalCollectionExport({
               createdAt
           };
 
+    // Write metadata LAST so an interrupted export never presents a complete 3-file directory.
     await fs.writeJson(metaPath, meta, {spaces: 2});
 
     // Defense-in-depth: prove the staged artifact is collection-scoped (no MC, no sqlite/).
     await assertCollectionScopedArtifact({artifactDir});
     logger.log(`✅ Artifact is collection-scoped: ${recordCount} '${collectionName}' chunks, no Memory Core collections, no sqlite/.`);
 
-    const receipt = buildExportReceipt({
-        tagName      : resolvedTag,
-        collection   : collectionName,
-        embeddingProvider,
-        dimension,
-        recordCount,
-        expectedCount: exportResult?.expected ?? recordCount,
-        collectionId : exportResult?.collectionId ?? null,
-        vectorDigest : packed.vectorDigest,
-        byteOrder    : packed.byteOrder,
-        tenantScope,
-        jsonlFilename: stagedJsonl[0],
-        status       : exportResult?.status ?? 'complete',
-        reason       : exportResult?.reason ?? null,
-        createdAt
-    });
-
     return {
         jsonlPath,
         metaPath,
         vectorsPath,
         meta,
-        receipt,
         recordCount,
         embeddingProvider,
         dimension
@@ -453,22 +348,12 @@ async function stageLocalCollectionExport({
 }
 
 /**
- * @summary Stages a verified 3-file v2 Knowledge Base export plus structured receipt into
- * `exportDir` without zipping or contacting GitHub — the container-side half of the split boundary.
- *
- * Refuses non-empty target directories and missing/placeholder (`0.0.0`) tags so the handoff
- * directory is always clean and explicitly version-bound. Writes `kb-export-receipt.json` LAST so
- * an interrupted export cannot present as complete.
- *
+ * @summary Stages the 3-file v2 Knowledge Base artifact directly into `exportDir` without zipping
+ * or calling GitHub — the container-side half of the split boundary.
  * @param {Object} options
- * @param {String} options.exportDir             Empty or absent destination directory.
- * @param {String} [options.tagName]             Explicit Engine release tag (required; `0.0.0` refused).
- * @param {Object} [options.databaseService]     KB database SDK seam (tests).
- * @param {Object} [options.lifecycleService]    KB lifecycle SDK seam (tests).
- * @param {Object} [options.embeddingConfig]     Tier-1 AI config seam.
- * @param {Object} [options.knowledgeBaseConfig] KB server config seam.
- * @param {Object} [options.logger=console]      Log sink.
- * @returns {Promise<{tagName: String, exportDir: String, artifactDir: String, receiptPath: String, receipt: Object, recordCount: Number, embeddingProvider: String, dimension: Number}>}
+ * @param {String} options.exportDir Empty or absent destination directory.
+ * @param {String} [options.tagName] Explicit Engine release tag (`0.0.0` refused).
+ * @returns {Promise<Object>}
  */
 export async function exportKnowledgeBaseArtifact({
     exportDir,
@@ -512,14 +397,11 @@ export async function exportKnowledgeBaseArtifact({
         }
     }
 
-    const artifactDir = path.join(resolvedExportDir, EXPORT_ARTIFACT_SUBDIR),
-          receiptPath = path.join(resolvedExportDir, EXPORT_RECEIPT_FILENAME);
-
-    await fs.ensureDir(artifactDir);
+    await fs.ensureDir(resolvedExportDir);
 
     try {
         const staged = await stageLocalCollectionExport({
-            artifactDir,
+            artifactDir: resolvedExportDir,
             resolvedTag,
             databaseService,
             lifecycleService,
@@ -528,24 +410,23 @@ export async function exportKnowledgeBaseArtifact({
             logger
         });
 
-        // Write the receipt LAST so an interrupted export never produces a complete handoff.
-        await fs.writeJson(receiptPath, staged.receipt, {spaces: 2});
-        logger.log(`✅ Export handoff staged at ${resolvedExportDir} (${staged.recordCount} records).`);
+        logger.log(`✅ Export staged at ${resolvedExportDir} (${staged.recordCount} records).`);
 
         return {
             tagName          : resolvedTag,
             exportDir        : resolvedExportDir,
-            artifactDir,
-            receiptPath,
-            receipt          : staged.receipt,
+            jsonlPath        : staged.jsonlPath,
+            metaPath         : staged.metaPath,
+            vectorsPath      : staged.vectorsPath,
+            meta             : staged.meta,
             recordCount      : staged.recordCount,
             embeddingProvider: staged.embeddingProvider,
             dimension        : staged.dimension
         };
     } catch (error) {
-        await fs.remove(artifactDir);
-        await fs.remove(receiptPath);
-        if (!existedBefore) {
+        if (existedBefore) {
+            await fs.emptyDir(resolvedExportDir);
+        } else {
             await fs.remove(resolvedExportDir);
         }
         throw error;
@@ -553,93 +434,45 @@ export async function exportKnowledgeBaseArtifact({
 }
 
 /**
- * @summary Runs `--export-only` inside a verified running Docker container via `docker exec` and
- * copies the staged handoff directory to the host via `docker cp`, cleaning the container temp dir
- * in `finally`.
- *
- * Uses argv arrays exclusively (`execFile`, never shell strings) and validates the container target
- * before invoking Docker.
- *
- * @param {Object}   options
- * @param {String}   options.chromaContainer Validated Docker container name or ID.
- * @param {String}   options.resolvedTag     Target Engine release tag/version.
- * @param {String}   options.hostExportDir   Absent destination directory on the host.
- * @param {Function} options.runDocker       Async `(args[]) => Promise<{stdout, stderr}>` seam.
- * @param {Object}   options.logger          Log sink.
- * @returns {Promise<String>} The populated `hostExportDir`.
+ * @summary Runs `--export-only` inside the `orchestrator` container via `docker exec`, copies the
+ * 3-file directory to `hostExportDir` via `docker cp`, and cleans the container temp dir in `finally`.
+ * @param {Object} options
+ * @returns {Promise<String>} Populated `hostExportDir`.
  * @private
  */
 async function exportFromContainer({chromaContainer, resolvedTag, hostExportDir, runDocker, logger}) {
-    const containerName = assertValidContainerName(chromaContainer);
+    const containerName      = assertValidContainerName(chromaContainer),
+          containerExportDir = `/tmp/neo-kb-release-export-${process.pid}-${Date.now()}`;
 
-    let inspectResult;
+    const runStep = async (args, code, label, fallback) => {
+        try {
+            await runDocker(args);
+        } catch (error) {
+            const detail = String(error?.stderr || error?.stdout || error?.message || '').trim(),
+                  err    = new Error(`${label} (${detail || fallback}).`);
 
-    try {
-        inspectResult = await runDocker(['inspect', '--format', '{{.State.Running}}', containerName]);
-    } catch (error) {
-        const detail = String(error?.stderr || error?.message || '').trim(),
-              err    = new Error(
-                  `Containerized Knowledge Base export refused: Docker container '${containerName}' ` +
-                  `could not be inspected (${detail || 'docker inspect failed'}). ` +
-                  'Ensure Docker is running and pass a running orchestrator or kb-server container via --chroma-container.'
-              );
-
-        err.code  = 'CHROMA_CONTAINER_UNAVAILABLE';
-        err.cause = error;
-        throw err;
-    }
-
-    if (String(inspectResult?.stdout ?? '').trim() !== 'true') {
-        const err = new Error(
-            `Containerized Knowledge Base export refused: Docker container '${containerName}' is not running ` +
-            `(State.Running=${JSON.stringify(String(inspectResult?.stdout ?? '').trim())}). ` +
-            'Start the Agent OS container plane before running post-release sync.'
-        );
-
-        err.code = 'CHROMA_CONTAINER_UNAVAILABLE';
-        throw err;
-    }
-
-    const containerExportDir = `/tmp/neo-kb-release-export-${process.pid}-${Date.now()}`;
+            err.code  = code;
+            err.cause = error;
+            throw err;
+        }
+    };
 
     try {
         logger.log(`🐳 Staging Knowledge Base export inside container '${containerName}'...`);
-
-        try {
-            await runDocker([
-                'exec', containerName,
-                'node', CONTAINER_SCRIPT,
-                '--export-only',
-                '--export-dir', containerExportDir,
-                '--tag', resolvedTag
-            ]);
-        } catch (error) {
-            const detail = String(error?.stderr || error?.stdout || error?.message || '').trim(),
-                  err    = new Error(
-                      `Containerized Knowledge Base export failed inside container '${containerName}' ` +
-                      `(${detail || 'docker exec exited non-zero'}).`
-                  );
-
-            err.code  = 'CONTAINER_EXPORT_FAILED';
-            err.cause = error;
-            throw err;
-        }
+        await runStep(
+            ['exec', containerName, 'node', CONTAINER_SCRIPT, '--export-only', '--export-dir', containerExportDir, '--tag', resolvedTag],
+            'CONTAINER_EXPORT_FAILED',
+            `Containerized Knowledge Base export failed inside container '${containerName}'`,
+            'docker exec exited non-zero'
+        );
 
         logger.log(`📥 Copying staged Knowledge Base export from '${containerName}:${containerExportDir}' to host...`);
-
-        try {
-            await runDocker(['cp', `${containerName}:${containerExportDir}`, hostExportDir]);
-        } catch (error) {
-            const detail = String(error?.stderr || error?.message || '').trim(),
-                  err    = new Error(
-                      `Failed to copy staged Knowledge Base export from container '${containerName}' ` +
-                      `(${detail || 'docker cp failed'}).`
-                  );
-
-            err.code  = 'CONTAINER_EXPORT_COPY_FAILED';
-            err.cause = error;
-            throw err;
-        }
+        await runStep(
+            ['cp', `${containerName}:${containerExportDir}`, hostExportDir],
+            'CONTAINER_EXPORT_COPY_FAILED',
+            `Failed to copy staged Knowledge Base export from container '${containerName}'`,
+            'docker cp failed'
+        );
 
         return hostExportDir;
     } finally {
@@ -658,10 +491,9 @@ async function exportFromContainer({chromaContainer, resolvedTag, hostExportDir,
  *
  * @param {Object}  [options]
  * @param {String}  [options.tagName]            Override the resolved release tag (tests / `--export-only`).
- * @param {Boolean} [options.exportOnly=false]   Stage 3-file v2 export + receipt into `exportDir` without zip/gh.
+ * @param {Boolean} [options.exportOnly=false]   Stage 3-file v2 artifact into `exportDir` without zip/gh.
  * @param {String}  [options.exportDir=null]     Destination directory for `exportOnly` mode.
- * @param {String}  [options.fromExport=null]    Host-side offline handoff directory produced by `--export-only`.
- * @param {String}  [options.chromaContainer=null] Running Docker container name/ID to execute `--export-only` in.
+ * @param {String}  [options.chromaContainer=null] Running Docker `orchestrator` container name/ID.
  * @param {Object}  [options.databaseService]    KB database SDK seam (tests).
  * @param {Object}  [options.lifecycleService]   KB lifecycle SDK seam (tests).
  * @param {Object}  [options.embeddingConfig]    Tier-1 AI config seam exposing `embeddingProvider` + `vectorDimension`.
@@ -680,7 +512,6 @@ export async function uploadKnowledgeBase({
     tagName,
     exportOnly          = false,
     exportDir           = null,
-    fromExport          = null,
     chromaContainer     = null,
     databaseService     = KB_DatabaseService,
     lifecycleService    = KB_LifecycleService,
@@ -694,14 +525,8 @@ export async function uploadKnowledgeBase({
     stageRoot           = os.tmpdir(),
     logger              = console
 } = {}) {
-    const activeModes = [
-        exportOnly      ? 'exportOnly' : null,
-        fromExport      ? 'fromExport' : null,
-        chromaContainer ? 'chromaContainer' : null
-    ].filter(Boolean);
-
-    if (activeModes.length > 1) {
-        throw new Error(`Conflicting upload modes: ${activeModes.join(' and ')} are mutually exclusive.`);
+    if (exportOnly && chromaContainer) {
+        throw new Error('Conflicting upload modes: exportOnly and chromaContainer are mutually exclusive.');
     }
 
     if (exportOnly) {
@@ -740,36 +565,32 @@ export async function uploadKnowledgeBase({
             }
         }
 
-        let jsonlPath, metaPath, vectorsPath, recordCount, embeddingProvider, dimension, receipt;
+        let jsonlPath, metaPath, vectorsPath, recordCount, embeddingProvider, dimension;
 
-        if (chromaContainer || fromExport) {
-            const handoffDir = chromaContainer
-                ? await exportFromContainer({
-                    chromaContainer,
-                    resolvedTag,
-                    hostExportDir: path.join(stageDir, 'container-export'),
-                    runDocker,
-                    logger
-                })
-                : path.resolve(fromExport);
-
-            logger.log(`🔐 Verifying staged export handoff at ${handoffDir}...`);
-            const verified = await verifyStagedExportHandoff({
-                exportDir         : handoffDir,
-                expectedTag       : resolvedTag,
-                expectedCollection: collectionName,
-                expectedTenantId  : resolveTenantIsolationConfig(knowledgeBaseConfig).defaultTenantId,
-                scratchParentDir  : stageDir
+        if (chromaContainer) {
+            const handoffDir = await exportFromContainer({
+                chromaContainer,
+                resolvedTag,
+                hostExportDir: path.join(stageDir, 'container-export'),
+                runDocker,
+                logger
             });
 
-            ({jsonlPath, metaPath, vectorsPath, receipt} = verified);
-            recordCount       = verified.receipt.recordCount;
+            logger.log(`🔐 Verifying copied 3-file export at ${handoffDir}...`);
+            const verified = await verifyStagedArtifact({
+                artifactDir       : handoffDir,
+                expectedTag       : resolvedTag,
+                expectedCollection: collectionName,
+                expectedTenantId  : resolveTenantIsolationConfig(knowledgeBaseConfig).defaultTenantId
+            });
+
+            ({jsonlPath, metaPath, vectorsPath, recordCount} = verified);
             embeddingProvider = verified.meta.embeddingProvider;
             dimension         = verified.meta.dimension;
 
             logger.log(
-                `✅ Handoff verified on host: ${recordCount} '${collectionName}' chunks ` +
-                `(tenant '${verified.tenantScope.tenantId}', scratch v2 rehydration clean).`
+                `✅ Export verified on host in place: ${recordCount} '${collectionName}' chunks ` +
+                `(tenant '${verified.tenantScope.tenantId}').`
             );
         } else {
             const staged = await stageLocalCollectionExport({
@@ -784,7 +605,7 @@ export async function uploadKnowledgeBase({
                 logger
             });
 
-            ({jsonlPath, metaPath, vectorsPath, recordCount, embeddingProvider, dimension, receipt} = staged);
+            ({jsonlPath, metaPath, vectorsPath, recordCount, embeddingProvider, dimension} = staged);
         }
 
         // Zip the exact 3 validated files (flat) into the canonical artifact, then upload.
@@ -803,7 +624,7 @@ export async function uploadKnowledgeBase({
             logger.log(`✅ Upload complete: https://github.com/neomjs/neo/releases/download/${resolvedTag}/${artifactName}`);
         }
 
-        return {tagName: resolvedTag, artifactName, recordCount, embeddingProvider, dimension, artifactPath, receipt};
+        return {tagName: resolvedTag, artifactName, recordCount, embeddingProvider, dimension, artifactPath};
     } finally {
         await fs.remove(stageDir);
         if (!skipUpload && await fs.pathExists(artifactPath)) {

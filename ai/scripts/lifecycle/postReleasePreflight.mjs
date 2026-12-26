@@ -1,4 +1,5 @@
 import path                       from 'node:path';
+import {parseArgs}                from 'node:util';
 import {assertValidContainerName} from '../maintenance/knowledgeBaseArtifact.mjs';
 
 /**
@@ -95,127 +96,66 @@ export function resolveTargetRepoRoot({argv, readPackageJson, runtimeRoot, resol
  * @summary Parses and validates all CLI flags for `ai:post-release-sync` before any cwd mutation
  * or upload step runs.
  *
- * Accepts the mandatory `--target-repo-root <path>` plus at most one optional sanctioned
- * containerized export source (`--chroma-container <name>` or `--from-export <dir>`). Refuses
- * unknown flags, version overrides, extra positional arguments, duplicate flags, invalid container
- * names, and mutually exclusive source combinations. Resolves `--from-export` before the caller
- * switches cwd to the Engine checkout so relative host paths stay anchored to the operator's shell.
+ * Accepts the mandatory `--target-repo-root <path>` plus the optional `--chroma-container <name>`
+ * flag for containerized Agent OS planes. Uses `node:util` `parseArgs` in strict mode so unknown
+ * flags, version overrides, extra positional arguments, and missing values fail closed.
  *
  * @param {Object}   config
  * @param {String[]} config.argv CLI arguments after the script path.
  * @param {Function} config.readPackageJson Reads `<target>/package.json` (test seam).
  * @param {String}   config.runtimeRoot Absolute or relative Brain runtime root.
  * @param {Function} [config.resolvePath=path.resolve] Path resolver (test seam).
- * @returns {{targetRepoRoot: String, chromaContainer: String|null, fromExport: String|null}}
- * @throws {Error} On missing target root, malformed flags, invalid container target, or conflicts.
+ * @returns {{targetRepoRoot: String, chromaContainer: String|null}}
+ * @throws {Error} On missing target root, unknown/malformed flags, or invalid container target.
  */
 export function parsePostReleaseSyncArgs({argv, readPackageJson, runtimeRoot, resolvePath = path.resolve}) {
-    if (!Array.isArray(argv)) {
+    const {values} = parseArgs({
+        args            : argv,
+        strict          : true,
+        allowPositionals: false,
+        options         : {
+            'target-repo-root': {type: 'string'},
+            'chroma-container': {type: 'string'}
+        }
+    });
+
+    const targetRaw = values['target-repo-root'];
+
+    if (!targetRaw?.trim()) {
         throw new Error(
             'Post-release sync refused: target repository root is required explicitly. ' +
             'Usage: npm run ai:post-release-sync -- --target-repo-root /absolute/path/to/neo ' +
-            '[--chroma-container <container> | --from-export <dir>].'
-        );
-    }
-
-    let targetRaw       = null,
-        chromaContainer = null,
-        fromExportRaw   = null;
-
-    const readValue = (flag, index) => {
-        const value = argv[index + 1];
-
-        if (typeof value !== 'string' || !value.trim() || value.startsWith('--')) {
-            throw new Error(`Post-release sync refused: flag '${flag}' requires a non-empty value.`);
-        }
-
-        return value;
-    };
-
-    for (let i = 0; i < argv.length; i++) {
-        const arg = argv[i];
-
-        if (arg === '--target-repo-root') {
-            if (targetRaw !== null) {
-                throw new Error("Post-release sync refused: duplicate '--target-repo-root' flag.");
-            }
-            targetRaw = readValue(arg, i++);
-        } else if (arg === '--chroma-container') {
-            if (chromaContainer !== null) {
-                throw new Error("Post-release sync refused: duplicate '--chroma-container' flag.");
-            }
-            chromaContainer = assertValidContainerName(readValue(arg, i++));
-        } else if (arg === '--from-export') {
-            if (fromExportRaw !== null) {
-                throw new Error("Post-release sync refused: duplicate '--from-export' flag.");
-            }
-            fromExportRaw = readValue(arg, i++);
-        } else {
-            throw new Error(
-                `Post-release sync refused: unexpected argument ${JSON.stringify(arg)}. ` +
-                'Usage: npm run ai:post-release-sync -- --target-repo-root /absolute/path/to/neo ' +
-                '[--chroma-container <container> | --from-export <dir>].'
-            );
-        }
-    }
-
-    if (targetRaw === null) {
-        throw new Error(
-            'Post-release sync refused: target repository root is required explicitly. ' +
-            'Usage: npm run ai:post-release-sync -- --target-repo-root /absolute/path/to/neo ' +
-            '[--chroma-container <container> | --from-export <dir>]. ' +
+            '[--chroma-container <container>]. ' +
             'Ambient process.cwd() is never a target-root fallback.'
         );
     }
 
-    if (chromaContainer !== null && fromExportRaw !== null) {
-        throw new Error(
-            'Post-release sync refused: --chroma-container and --from-export are mutually exclusive.'
-        );
-    }
-
-    const targetRepoRoot = resolveTargetRepoRoot({
-        argv: ['--target-repo-root', targetRaw],
-        readPackageJson,
-        runtimeRoot,
-        resolvePath
-    });
+    const chromaContainer = values['chroma-container'] !== undefined
+        ? assertValidContainerName(values['chroma-container'])
+        : null;
 
     return {
-        targetRepoRoot,
-        chromaContainer,
-        fromExport: fromExportRaw !== null ? resolvePath(fromExportRaw) : null
+        targetRepoRoot: resolveTargetRepoRoot({
+            argv: ['--target-repo-root', targetRaw],
+            readPackageJson,
+            runtimeRoot,
+            resolvePath
+        }),
+        chromaContainer
     };
 }
 
 /**
- * @summary Builds the argv array forwarded to `uploadKnowledgeBase.mjs` for the selected export mode.
+ * @summary Builds the argv array forwarded to `uploadKnowledgeBase.mjs`.
  * @param {Object} [options]
  * @param {String|null} [options.chromaContainer=null] Validated Docker container target.
- * @param {String|null} [options.fromExport=null]      Resolved host path to a staged export handoff.
  * @returns {String[]} Child argv tokens (never shell-interpolated).
- * @throws {Error} When both modes are supplied or container target is invalid.
+ * @throws {Error} When `chromaContainer` fails container-name validation.
  */
-export function buildUploadScriptArgs({chromaContainer = null, fromExport = null} = {}) {
-    if (chromaContainer !== null && fromExport !== null) {
-        throw new Error(
-            'Post-release sync refused: --chroma-container and --from-export are mutually exclusive.'
-        );
-    }
-
-    if (chromaContainer !== null) {
-        return ['--chroma-container', assertValidContainerName(chromaContainer)];
-    }
-
-    if (fromExport !== null) {
-        if (typeof fromExport !== 'string' || !fromExport.trim()) {
-            throw new Error("Post-release sync refused: '--from-export' must be a non-empty path.");
-        }
-
-        return ['--from-export', fromExport];
-    }
-
-    return [];
+export function buildUploadScriptArgs({chromaContainer = null} = {}) {
+    return chromaContainer !== null
+        ? ['--chroma-container', assertValidContainerName(chromaContainer)]
+        : [];
 }
 
 /**

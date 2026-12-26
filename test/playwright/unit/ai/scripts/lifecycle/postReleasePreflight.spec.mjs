@@ -140,19 +140,17 @@ test.describe('postReleasePreflight (#17239)', () => {
     test.describe('parsePostReleaseSyncArgs & buildUploadScriptArgs — sanctioned containerized export handoff', () => {
         const
             resolvePath     = value => ({
-                brain  : '/runtime/brain',
-                engine : '/targets/neo',
-                handoff: '/tmp/host-kb-export'
+                brain : '/runtime/brain',
+                engine: '/targets/neo'
             }[value] ?? value),
             readPackageJson = root => root === '/targets/neo' ? {name: 'neo.mjs'} : {name: 'neo-agent-brain'};
 
-        test('accepts default host-loopback, --chroma-container, and --from-export modes', () => {
+        test('accepts default host-loopback and --chroma-container modes', () => {
             expect(parsePostReleaseSyncArgs({
                 argv: ['--target-repo-root', 'engine'], readPackageJson, resolvePath, runtimeRoot: 'brain'
             })).toEqual({
                 targetRepoRoot : '/targets/neo',
-                chromaContainer: null,
-                fromExport     : null
+                chromaContainer: null
             });
 
             expect(parsePostReleaseSyncArgs({
@@ -160,40 +158,21 @@ test.describe('postReleasePreflight (#17239)', () => {
                 readPackageJson, resolvePath, runtimeRoot: 'brain'
             })).toEqual({
                 targetRepoRoot : '/targets/neo',
-                chromaContainer: 'neo-local-agent-os-orchestrator-1',
-                fromExport     : null
-            });
-
-            expect(parsePostReleaseSyncArgs({
-                argv: ['--from-export', 'handoff', '--target-repo-root', 'engine'],
-                readPackageJson, resolvePath, runtimeRoot: 'brain'
-            })).toEqual({
-                targetRepoRoot : '/targets/neo',
-                chromaContainer: null,
-                fromExport     : '/tmp/host-kb-export'
+                chromaContainer: 'neo-local-agent-os-orchestrator-1'
             });
         });
 
-        test('refuses mutually exclusive export modes, missing target root, and version overrides', () => {
+        test('refuses missing target root, retired --from-export, unknown flags, version overrides, and positionals', () => {
             expect(() => parsePostReleaseSyncArgs({
                 argv: ['--chroma-container', 'neo-local-agent-os-orchestrator-1'],
                 readPackageJson, resolvePath, runtimeRoot: 'brain'
             })).toThrow(/required explicitly/);
 
-            expect(() => parsePostReleaseSyncArgs({
-                argv: [
-                    '--target-repo-root', 'engine',
-                    '--chroma-container', 'neo-local-agent-os-orchestrator-1',
-                    '--from-export', 'handoff'
-                ],
-                readPackageJson, resolvePath, runtimeRoot: 'brain'
-            })).toThrow(/mutually exclusive/);
-
-            for (const extra of [['--tag', '13.3.0'], ['--version', '13.3.0'], ['extra']]) {
+            for (const extra of [['--from-export', '/tmp/kb'], ['--tag', '13.3.0'], ['--version', '13.3.0'], ['extra']]) {
                 expect(() => parsePostReleaseSyncArgs({
                     argv: ['--target-repo-root', 'engine', ...extra],
                     readPackageJson, resolvePath, runtimeRoot: 'brain'
-                }), `unexpected ${JSON.stringify(extra)} must be refused`).toThrow(/unexpected argument/);
+                }), `unexpected ${JSON.stringify(extra)} must be refused`).toThrow(/Unknown option|Unexpected argument/);
             }
         });
 
@@ -202,18 +181,19 @@ test.describe('postReleasePreflight (#17239)', () => {
                 expect(() => parsePostReleaseSyncArgs({
                     argv: ['--target-repo-root', 'engine', '--chroma-container', bad],
                     readPackageJson, resolvePath, runtimeRoot: 'brain'
-                }), `container ${JSON.stringify(bad)} must be refused`).toThrow(/Invalid Docker container target|requires a non-empty value/);
+                }), `container ${JSON.stringify(bad)} must be refused`).toThrow(/Invalid Docker container target|argument is ambiguous/);
             }
+
+            expect(() => parsePostReleaseSyncArgs({
+                argv: ['--target-repo-root', 'engine', '--chroma-container=-it'],
+                readPackageJson, resolvePath, runtimeRoot: 'brain'
+            })).toThrow(/Invalid Docker container target/);
         });
 
-        test('buildUploadScriptArgs builds sanitized argv arrays for each mode', () => {
+        test('buildUploadScriptArgs builds sanitized argv arrays', () => {
             expect(buildUploadScriptArgs()).toEqual([]);
-            expect(buildUploadScriptArgs({chromaContainer: 'neo-local-agent-os-kb-server-1'}))
-                .toEqual(['--chroma-container', 'neo-local-agent-os-kb-server-1']);
-            expect(buildUploadScriptArgs({fromExport: '/tmp/kb-export'}))
-                .toEqual(['--from-export', '/tmp/kb-export']);
-            expect(() => buildUploadScriptArgs({chromaContainer: 'c1', fromExport: '/tmp/x'}))
-                .toThrow(/mutually exclusive/);
+            expect(buildUploadScriptArgs({chromaContainer: 'neo-local-agent-os-orchestrator-1'}))
+                .toEqual(['--chroma-container', 'neo-local-agent-os-orchestrator-1']);
             expect(() => buildUploadScriptArgs({chromaContainer: '--bad'}))
                 .toThrow(/Invalid Docker container target/);
         });
