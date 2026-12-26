@@ -165,6 +165,7 @@ function projectBaseMemoryRow(id, metadata) {
  * @returns {Promise<{content: String|null, metadata: Object|null}>}
  */
 async function fetchNeighborSummaryDocument(collection, vectorId, userId) {
+    // Filter by owner even on direct id lookup: a neighbor's semanticVectorId can point at another tenant's summary.
     const getArgs = {
               ids    : [vectorId],
               include: ['documents', 'metadatas'],
