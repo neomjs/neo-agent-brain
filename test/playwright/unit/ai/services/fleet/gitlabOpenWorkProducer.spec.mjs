@@ -840,7 +840,7 @@ test.describe('gitlabOpenWorkProducer — AC-1, AC-3, AC-4 (#1048)', () => {
             });
 
         try {
-            // Baseline: bob owns GitHub PR #99 and eve owns beta MR !7; alpha has no open MRs yet
+            // Baseline: bob owns the GitHub pull request and eve owns beta MR !7; alpha has no open MRs yet
             await wired.pulse();
             const
                 baseline   = bridge.openWorkSource.readOpenWork(),
@@ -917,7 +917,7 @@ test.describe('gitlabOpenWorkProducer — AC-1, AC-3, AC-4 (#1048)', () => {
             //    - MR !43 authored by bob (GitHub-only namesake, red CI) + MR !44 authored by eve (beta-only namesake, red CI)
             //    - MR !45 authored by alpha-author with `Authored by @bob.` + MR !46 with `Authored by Eve (Claude).`
             //    - MR !47 authored by alpha-author with `Authored by Valid (Gemini).` (same-host positive control)
-            //    - GitHub PR #99 requests review from `eve` and `valid` (GitLab-only namesakes stay external on GitHub too)
+            //    - The GitHub pull request requests review from `eve` and `valid` (GitLab-only namesakes stay external on GitHub too)
             const
                 mr43BobAuthor = mrNode({
                     iid         : '43',
@@ -980,7 +980,7 @@ test.describe('gitlabOpenWorkProducer — AC-1, AC-3, AC-4 (#1048)', () => {
             expect(ownerSnap.seats['@valid'].authored.map(row => row.number)).toEqual([47]);
             expect(ownerSnap.seats['@valid'].reviewing.map(row => row.number).sort((a, b) => a - b)).toEqual([43, 44]);
 
-            // Reverse isolation: GitHub PR #99 does NOT resolve GitLab-only eve/valid as seats
+            // Reverse isolation: the GitHub pull request does NOT resolve GitLab-only eve/valid as seats
             expect(ghRow99.requested).toEqual(['login:eve', 'login:valid']);
             expect(ownerSnap.seats['@bob'].authored.map(row => row.number)).toEqual([99]);
             expect(ownerSnap.seats['@bob'].reviewing).toEqual([]);
