@@ -230,14 +230,14 @@ export const incompleteRow = row => row.partial !== false || !Array.isArray(row.
     !Array.isArray(row.reviews) || !Array.isArray(row.opinions);
 
 /**
- * @summary Whether the wake round decides a row at `now`: freshly observed, and either read completely or a red outside
- * head, whose CI investigation needs no complete read. Only such a row holds a place in the merge line.
+ * @summary Only a fresh, undisputed head can hold a place in the merge line. A red outside head
+ * can start CI investigation even if the rest of the read is incomplete.
  * @param {Object} row Normalized producer row.
  * @param {Number} now Epoch milliseconds.
  * @returns {Boolean}
  */
 export function decidableRow(row, now) {
-    return openWorkFreshness(row.observedAt, {now}) === 'ok' &&
+    return !row.headDisputed && openWorkFreshness(row.observedAt, {now}) === 'ok' &&
         !(incompleteRow(row) && !(row.ci === 'red' && isEligibleOutsidePullRequest(row)))
 }
 
@@ -366,7 +366,7 @@ export function activeCiRepairClassification(row) {
 }
 
 /**
- * @summary The holder of one open snapshot row; the first rule below that matches wins.
+ * @summary The holder of one open snapshot row. Even a red head cannot direct repairs while its identity is disputed.
  * @param {Object} row An open row of the producer's snapshot.
  * @param {Object} [options]
  * @param {Object<String,String>|null} [options.seatFamilies=null] Native seat to its model family, from the
@@ -382,7 +382,9 @@ export function activeCiRepairClassification(row) {
  *     PR closes; `ahead`, the PR an `await-merge-turn` PR waits for.
  */
 export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = null, draft, owner, authorAssociation = null, bot = false, authorType = null, runApproval = null, partial = false, requested = [], reviews = [], opinions, reviewRecords = null, disclosedFamilies = [], outsideRepair = null, blockedTargets = [], targetsComplete = false,
-    repo, number, head, ciRepairEvidence = null, ciRepairClassification = null, ciRepairRead = null}, {seatFamilies = null, line = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
+    repo, number, head, headDisputed = false, ciRepairEvidence = null, ciRepairClassification = null, ciRepairRead = null}, {seatFamilies = null, line = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
+    if (headDisputed) return {role: 'unknown', kind: null, ids: []};
+
     const baseIncomplete = partial || !Array.isArray(requested) || !Array.isArray(reviews) || !Array.isArray(opinions);
     requested = Array.isArray(requested) ? requested : [];
     reviews = Array.isArray(reviews) ? reviews : [];

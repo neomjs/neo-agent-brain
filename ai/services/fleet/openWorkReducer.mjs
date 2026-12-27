@@ -737,6 +737,8 @@ const loginKey = login => typeof login === 'string' && login ? login.toLowerCase
  */
 function missedBy(row, {searches = null, missed = []} = {}) {
     if (searches && typeof searches === 'object') {
+        if (searches.disputedHeads?.[row.key]) return true;
+
         const
             seatLogins     = (searches.seatLogins ?? []).map(loginKey).filter(Boolean),
             authoredLogins = (searches.authoredLogins ?? []).map(loginKey).filter(Boolean),
@@ -778,7 +780,8 @@ function missedBy(row, {searches = null, missed = []} = {}) {
  * @param {Object|null} pulse.previous `{rows: {[key]: row}, closed: {[key]: at}, closeouts?: {[key]: at}, openSubs?: {[key]: pulseId}, complete, missed, searches?}`, or null on the first pulse.
  * @param {{rows: Object[], complete: Boolean, missed?: String[], searches?: Object}} pulse.observed The open rows this pulse read;
  *     `complete` when the seats that owe coverage read every page, `missed` the other seats whose read did not,
- *     `searches` the actual GitHub author-login and held-reviewer search coverage.
+ *     `searches` the actual GitHub author-login and held-reviewer search coverage. Its `disputedHeads`
+ *     are open PR keys with no agreed head. They cannot establish a change or refresh a prior observation.
  * @param {{rows: Object[], complete: Boolean}} pulse.terminal Terminal rows ({@link normalizeTerminal}) read since `since`.
  * @param {{rows: Object[], complete: Boolean, since?: String|null}|null} [pulse.closeout=null] Parent closeout and open-sub rows ({@link normalizeCloseout}) read since `closeout.since`.
  * @param {String|null} pulse.since The watermark: where the terminal read began, ISO.
@@ -801,8 +804,14 @@ export function reduceOpenWork({previous, observed, terminal, closeout = null, s
         vanished            = [];
 
     for (const row of observed.rows) {
+        const before = previous?.rows[row.key];
+
+        if (searches?.disputedHeads?.[row.key]) {
+            if (before) rows[row.key] = {...before, partial: true, headDisputed: true};
+            continue
+        }
+
         const
-            before        = previous?.rows[row.key],
             retainedOwner = before && !row.ownerComplete && before.owner?.kind === 'seat' &&
                 before.owner.login === row.owner?.login && typeof row.ownerName === 'string' && before.ownerName === row.ownerName
                 ? before.owner
@@ -833,7 +842,8 @@ export function reduceOpenWork({previous, observed, terminal, closeout = null, s
     if (!previous) return {rows, closed, complete, missed, ...(searches ? {searches} : {}), transitions, vanished};
 
     for (const row of terminal.rows) {
-        if (!rows[row.key] && closed[row.key] !== row.at && (!since || row.at >= since)) {
+        // Even without a prior row the searches agree the PR is open. An overlapping close may predate a reopening.
+        if (!rows[row.key] && !searches?.disputedHeads?.[row.key] && closed[row.key] !== row.at && (!since || row.at >= since)) {
             const before = previous.rows[row.key] ?? row;
 
             closed[row.key] = row.at;
