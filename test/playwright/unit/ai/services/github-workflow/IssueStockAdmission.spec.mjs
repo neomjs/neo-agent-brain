@@ -38,7 +38,7 @@ test.describe('issueStockAdmission — pure governed-repo policy unit contract',
         expect(Object.isFrozen(GOVERNED_ISSUE_STOCK_CEILINGS)).toBe(true);
         expect(Object.isFrozen(GOVERNED_ISSUE_STOCK_CEILINGS['neomjs/neo'])).toBe(true);
         expect(GOVERNED_ISSUE_STOCK_CEILINGS).toEqual({
-            'neomjs/neo': {maxOpenIssues: 50, maxOpenPullRequests: 25}
+            'neomjs/neo': {maxOpenPullRequests: 25}
         });
         expect(ADMISSION_EXCEPTION_CATEGORIES).toEqual([
             'urgent-release-blocker',
@@ -47,8 +47,8 @@ test.describe('issueStockAdmission — pure governed-repo policy unit contract',
             'existing-correction'
         ]);
 
-        expect(resolveIssueStockCeiling('neomjs', 'neo')).toEqual({maxOpenIssues: 50, maxOpenPullRequests: 25});
-        expect(resolveIssueStockCeiling('NeoMJS', 'NEO')).toEqual({maxOpenIssues: 50, maxOpenPullRequests: 25});
+        expect(resolveIssueStockCeiling('neomjs', 'neo')).toEqual({maxOpenPullRequests: 25});
+        expect(resolveIssueStockCeiling('NeoMJS', 'NEO')).toEqual({maxOpenPullRequests: 25});
         expect(resolveIssueStockCeiling('neomjs', 'devindex')).toBeNull();
         expect(resolveIssueStockCeiling('neomjs', 'neo-agent-brain')).toBeNull();
         expect(resolveIssueStockCeiling('external-org', 'app')).toBeNull();
@@ -63,56 +63,42 @@ test.describe('issueStockAdmission — pure governed-repo policy unit contract',
         expect(resolveIssueStockCeiling('neomjs', 'neo', customCeilings)).toBeNull()
     });
 
-    test('evaluates exact projected issue and PR boundaries (49/25, 50/25, 51/25, 49/26, 50/26, 95/39) and custom ceilings', () => {
+    test('admits neomjs/neo regardless of open-issue count while <=25 PRs, blocks >25 PRs, and honors custom ceilings', () => {
         const observedAt = '2026-12-26T04:30:00.000Z';
 
-        const greenEdge = evaluateIssueStockAdmission({
-            openIssues      : 49,
-            openPullRequests: 25,
-            repo            : 'neomjs/neo',
-            observedAt
-        });
+        for (const openIssues of [0, 49, 50, 150, 500]) {
+            const admitted = evaluateIssueStockAdmission({
+                openIssues,
+                openPullRequests: 25,
+                repo            : 'neomjs/neo',
+                observedAt
+            });
 
-        expect(greenEdge).toEqual({
-            admitted : true,
-            admission: {
-                status    : 'admitted',
-                reasonCode: 'stock-within-limits',
-                repo      : 'neomjs/neo',
-                observedAt,
-                stock     : {
-                    openIssues         : 49,
-                    openPullRequests   : 25,
-                    projectedOpenIssues: 50,
-                    state              : 'green'
+            expect(admitted, `openIssues=${openIssues}`).toEqual({
+                admitted : true,
+                admission: {
+                    status    : 'admitted',
+                    reasonCode: 'stock-within-limits',
+                    repo      : 'neomjs/neo',
+                    observedAt,
+                    stock     : {
+                        openIssues,
+                        openPullRequests   : 25,
+                        projectedOpenIssues: openIssues + 1,
+                        state              : 'green'
+                    }
                 }
-            }
-        });
-        expect('schemaVersion' in greenEdge.admission).toBe(false);
-        expect('thresholds' in greenEdge.admission).toBe(false);
-        expect('enforcementBoundary' in greenEdge.admission).toBe(false);
-
-        const zeroStock = evaluateIssueStockAdmission({
-            openIssues      : 0,
-            openPullRequests: 0,
-            repo            : 'neomjs/neo',
-            observedAt
-        });
-
-        expect(zeroStock.admitted).toBe(true);
-        expect(zeroStock.admission.stock).toEqual({
-            openIssues         : 0,
-            openPullRequests   : 0,
-            projectedOpenIssues: 1,
-            state              : 'green'
-        });
+            });
+            expect('schemaVersion' in admitted.admission).toBe(false);
+            expect('thresholds' in admitted.admission).toBe(false);
+            expect('enforcementBoundary' in admitted.admission).toBe(false)
+        }
 
         const blockedWitnesses = [
-            {openIssues: 50, openPullRequests: 25, expectedReason: 'projected-issues-ceiling-exceeded', projected: 51},
-            {openIssues: 51, openPullRequests: 25, expectedReason: 'issues-ceiling-exceeded',           projected: 52},
-            {openIssues: 49, openPullRequests: 26, expectedReason: 'prs-ceiling-exceeded',              projected: 50},
-            {openIssues: 50, openPullRequests: 26, expectedReason: 'issues-and-prs-ceiling-exceeded',   projected: 51},
-            {openIssues: 95, openPullRequests: 39, expectedReason: 'issues-and-prs-ceiling-exceeded',   projected: 96}
+            {openIssues: 49,  openPullRequests: 26, expectedReason: 'prs-ceiling-exceeded', projected: 50},
+            {openIssues: 50,  openPullRequests: 26, expectedReason: 'prs-ceiling-exceeded', projected: 51},
+            {openIssues: 95,  openPullRequests: 39, expectedReason: 'prs-ceiling-exceeded', projected: 96},
+            {openIssues: 500, openPullRequests: 26, expectedReason: 'prs-ceiling-exceeded', projected: 501}
         ];
 
         for (const witness of blockedWitnesses) {
@@ -127,10 +113,10 @@ test.describe('issueStockAdmission — pure governed-repo policy unit contract',
             expect(verdict.error).toBe('Queue Stock Admission Deferred');
             expect(verdict.code).toBe('QUEUE_PRESSURE_DEFERRED');
             expect(verdict.message).toContain(String(witness.openIssues));
-            expect(verdict.message).toContain(String(witness.projected));
+            expect(verdict.message).toContain('no open-issue cap');
+            expect(verdict.message).not.toContain('undefined');
             expect(verdict.message).toContain(String(witness.openPullRequests));
-            expect(verdict.message).toContain('50');
-            expect(verdict.message).toContain('25');
+            expect(verdict.message).toContain('ceiling 25');
             expect(verdict.message).toContain('Direct gh CLI and browser UI writes are not enforced');
             expect(verdict.admission).toEqual({
                 status    : 'deferred',
@@ -167,7 +153,18 @@ test.describe('issueStockAdmission — pure governed-repo policy unit contract',
         expect(customDeferred.admitted).toBe(false);
         expect(customDeferred.admission.reasonCode).toBe('projected-issues-ceiling-exceeded');
         expect(customDeferred.message).toContain('ceiling 10');
-        expect(customDeferred.message).toContain('ceiling 4')
+        expect(customDeferred.message).toContain('ceiling 4');
+
+        const customBoth = evaluateIssueStockAdmission({
+            openIssues      : 11,
+            openPullRequests: 5,
+            repo            : 'acme/widget',
+            ceiling         : customCeiling,
+            observedAt
+        });
+
+        expect(customBoth.admitted).toBe(false);
+        expect(customBoth.admission.reasonCode).toBe('issues-and-prs-ceiling-exceeded')
     });
 
     test('fails closed on unknown, incomplete, negative, non-integer, or errored stock telemetry', () => {
@@ -202,7 +199,9 @@ test.describe('issueStockAdmission — pure governed-repo policy unit contract',
                 projectedOpenIssues: null,
                 state              : 'unknown'
             });
-            expect(verdict.admission.stock.error.length).toBeGreaterThan(0)
+            expect(verdict.admission.stock.error.length).toBeGreaterThan(0);
+            expect(verdict.message).toContain('ceilings: <=25 open PRs');
+            expect(verdict.message).not.toContain('undefined')
         }
     });
 
@@ -239,7 +238,7 @@ test.describe('issueStockAdmission — pure governed-repo policy unit contract',
             expect(redAdmitted.admission).toMatchObject({
                 status    : 'admitted-exception',
                 reasonCode: 'named-exception',
-                blockedBy : 'issues-and-prs-ceiling-exceeded',
+                blockedBy : 'prs-ceiling-exceeded',
                 stock     : {openIssues: 95, openPullRequests: 39, projectedOpenIssues: 96, state: 'red'},
                 exception : {category, reason: 'blocks release cut', owner: 'neo-gemini-maryam'}
             });
@@ -478,13 +477,12 @@ test.describe('IssueService.createIssue — governed vs ungoverned queue-stock a
         expect(steps).toEqual(['permission', 'stock'])
     });
 
-    test('refuses all red boundary witnesses (51/25, 50/26, 95/39, 50/25, 49/26 incl. drafts) with zero REST POST or project attach', async () => {
+    test('refuses all red PR boundary witnesses (49/26, 50/26, 95/39, 500/26 incl. drafts) with zero REST POST or project attach', async () => {
         const witnesses = [
-            {openIssues: 51, openPullRequests: 25, reasonCode: 'issues-ceiling-exceeded'},
-            {openIssues: 50, openPullRequests: 26, reasonCode: 'issues-and-prs-ceiling-exceeded'},
-            {openIssues: 95, openPullRequests: 39, reasonCode: 'issues-and-prs-ceiling-exceeded'},
-            {openIssues: 50, openPullRequests: 25, reasonCode: 'projected-issues-ceiling-exceeded'},
-            {openIssues: 49, openPullRequests: 26, reasonCode: 'prs-ceiling-exceeded'}
+            {openIssues: 49,  openPullRequests: 26, reasonCode: 'prs-ceiling-exceeded'},
+            {openIssues: 50,  openPullRequests: 26, reasonCode: 'prs-ceiling-exceeded'},
+            {openIssues: 95,  openPullRequests: 39, reasonCode: 'prs-ceiling-exceeded'},
+            {openIssues: 500, openPullRequests: 26, reasonCode: 'prs-ceiling-exceeded'}
         ];
 
         RepositoryService.getViewerPermission = async () => ({permission: 'WRITE'});
@@ -588,7 +586,7 @@ test.describe('IssueService.createIssue — governed vs ungoverned queue-stock a
             expect(redResult.issueNumber).toBe(25100);
             expect(redResult.admission).toMatchObject({
                 status   : 'admitted-exception',
-                blockedBy: 'issues-and-prs-ceiling-exceeded',
+                blockedBy: 'prs-ceiling-exceeded',
                 stock    : {openIssues: 95, openPullRequests: 39, projectedOpenIssues: 96, state: 'red'},
                 exception: {category, reason: 'critical defect evidence', owner: '@tobiu'}
             });
@@ -640,7 +638,7 @@ test.describe('IssueService.createIssue — governed vs ungoverned queue-stock a
         expect(permissionCalls).toBe(0)
     });
 
-    test('observes drain and restore cleanly across exact issue and PR boundaries', async () => {
+    test('admits past 50 open issues and observes drain and restore cleanly across the PR boundary', async () => {
         let openIssues       = 50;
         let openPullRequests = 25;
         let postCount        = 0;
@@ -657,30 +655,29 @@ test.describe('IssueService.createIssue — governed vs ungoverned queue-stock a
             return {number: 25400 + postCount, html_url: `https://github.com/neomjs/neo/issues/${25400 + postCount}`}
         };
 
-        const blockedAt50 = await IssueService.createIssue({title: 'Blocked at 50/25'});
-        expect(blockedAt50.code).toBe('QUEUE_PRESSURE_DEFERRED');
-        expect(blockedAt50.admission.reasonCode).toBe('projected-issues-ceiling-exceeded');
-        expect(postCount).toBe(0);
-
-        openIssues = 49;
-        const admittedAt49 = await IssueService.createIssue({title: 'Admitted after issue drain to 49/25'});
-        expect(admittedAt49.issueNumber).toBe(25401);
-        expect(admittedAt49.admission.status).toBe('admitted');
+        const admittedAt50 = await IssueService.createIssue({title: 'Admitted at 50/25 (no open-issue cap)'});
+        expect(admittedAt50.issueNumber).toBe(25401);
+        expect(admittedAt50.admission.status).toBe('admitted');
         expect(postCount).toBe(1);
-        expect(openIssues).toBe(50);
+        expect(openIssues).toBe(51);
 
-        openIssues       = 49;
+        openIssues = 150;
+        const admittedAt150 = await IssueService.createIssue({title: 'Admitted at 150/25 (mountain sub-issues)'});
+        expect(admittedAt150.issueNumber).toBe(25402);
+        expect(admittedAt150.admission.status).toBe('admitted');
+        expect(postCount).toBe(2);
+
         openPullRequests = 26;
         const blockedByPrs = await IssueService.createIssue({title: 'Blocked when PRs hit 26'});
         expect(blockedByPrs.code).toBe('QUEUE_PRESSURE_DEFERRED');
         expect(blockedByPrs.admission.reasonCode).toBe('prs-ceiling-exceeded');
-        expect(postCount).toBe(1);
+        expect(postCount).toBe(2);
 
         openPullRequests = 25;
-        const restoredAfterPrDrain = await IssueService.createIssue({title: 'Restored after PR drain to 49/25'});
-        expect(restoredAfterPrDrain.issueNumber).toBe(25402);
+        const restoredAfterPrDrain = await IssueService.createIssue({title: 'Restored after PR drain to 151/25'});
+        expect(restoredAfterPrDrain.issueNumber).toBe(25403);
         expect(restoredAfterPrDrain.admission.status).toBe('admitted');
-        expect(postCount).toBe(2)
+        expect(postCount).toBe(3)
     });
 
     test('OpenAPI Zod input/output schemas enforce structured admissionException and admit governed/ungoverned responses', () => {
@@ -734,7 +731,7 @@ test.describe('IssueService.createIssue — governed vs ungoverned queue-stock a
 
         const sampleDeferred = evaluateIssueStockAdmission({
             openIssues      : 50,
-            openPullRequests: 25,
+            openPullRequests: 26,
             repo            : 'neomjs/neo',
             observedAt      : '2026-12-26T04:30:00.000Z'
         });

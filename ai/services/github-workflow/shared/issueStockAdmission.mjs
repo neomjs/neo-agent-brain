@@ -1,16 +1,17 @@
 /**
  * Pure queue-stock admission policy for governed GitHub repositories at the shared MCP
- * issue-creation boundary. Evaluates separate open issue and open pull request ceilings,
- * validates structured critical exceptions, and fails closed on missing or invalid telemetry.
+ * issue-creation boundary. Evaluates live open pull request ceilings (plus optional per-repo
+ * open issue ceilings when explicitly configured), validates structured critical exceptions,
+ * and fails closed on missing or invalid telemetry.
  *
  * @module ai/services/github-workflow/shared/issueStockAdmission
- * @summary Enforces per-repository open issue and open pull request ceilings for governed
- * repositories at `IssueService#createIssue`, failing closed on unknown telemetry unless a
- * valid structured critical exception is supplied.
+ * @summary Enforces per-repository queue-stock ceilings (open PR ceiling for `neomjs/neo`, with
+ * optional open-issue ceilings when explicitly configured) at `IssueService#createIssue`, failing
+ * closed on unknown telemetry unless a valid structured critical exception is supplied.
  */
 
 export const GOVERNED_ISSUE_STOCK_CEILINGS = Object.freeze({
-    'neomjs/neo': Object.freeze({maxOpenIssues: 50, maxOpenPullRequests: 25})
+    'neomjs/neo': Object.freeze({maxOpenPullRequests: 25})
 });
 
 export const ADMISSION_EXCEPTION_CATEGORIES = Object.freeze([
@@ -72,11 +73,23 @@ function buildAdmissionRecord({status, reasonCode, repo, observedAt, stock, bloc
 }
 
 /**
+ * @summary Formats the active numeric ceilings into a concise diagnostic phrase.
+ * @param {Object} ceiling Active ceiling object.
+ * @returns {String}
+ */
+function formatActiveCeilings({maxOpenIssues, maxOpenPullRequests}) {
+    const parts = [];
+    if (isNonNegativeInteger(maxOpenIssues))       parts.push(`<=${maxOpenIssues} projected open issues`);
+    if (isNonNegativeInteger(maxOpenPullRequests)) parts.push(`<=${maxOpenPullRequests} open PRs`);
+    return parts.join(', ')
+}
+
+/**
  * @summary Resolves the configured queue-stock ceiling for a repository, or `null` if ungoverned.
  * @param {String} owner                                    Repository owner login or organization.
  * @param {String} repo                                     Repository name.
  * @param {Object} [ceilings=GOVERNED_ISSUE_STOCK_CEILINGS] Governed repository ceiling map.
- * @returns {{maxOpenIssues: Number, maxOpenPullRequests: Number}|null}
+ * @returns {{maxOpenIssues?: Number, maxOpenPullRequests?: Number}|null}
  */
 export function resolveIssueStockCeiling(owner, repo, ceilings = GOVERNED_ISSUE_STOCK_CEILINGS) {
     const normalizedOwner = typeof owner === 'string' ? owner.trim().toLowerCase() : '',
@@ -130,10 +143,10 @@ export function validateAdmissionException(admissionException) {
 /**
  * @summary Evaluates projected queue-stock admission for one governed repository issue creation request.
  *
- * Separate open issue and open pull request counts (PRs including drafts) are checked against the
- * active ceiling: creating an issue when `openIssues + 1 > maxOpenIssues` or `openPullRequests >
- * maxOpenPullRequests` defers discretionary creation. Unknown, incomplete, or errored stock
- * telemetry fails closed unless a valid structured exception is supplied.
+ * Live open pull request counts (including drafts) — and projected open issue counts when
+ * `maxOpenIssues` is explicitly configured on `ceiling` — are checked against the active ceiling.
+ * Unknown, incomplete, or errored stock telemetry fails closed unless a valid structured exception
+ * is supplied.
  *
  * @param {Object}  [options]
  * @param {Number}  [options.openIssues]         Live open issue count (excluding pull requests).
@@ -141,25 +154,32 @@ export function validateAdmissionException(admissionException) {
  * @param {*}       [options.stockError]         Optional telemetry error from the stock query.
  * @param {*}       [options.admissionException] Optional structured critical exception.
  * @param {String}  [options.repo]               Target `owner/name` repository coordinate.
- * @param {Object}  [options.ceiling]            Active `{maxOpenIssues, maxOpenPullRequests}` ceiling.
+ * @param {Object}  [options.ceiling]            Active `{maxOpenIssues?, maxOpenPullRequests?}` ceiling.
  * @param {String}  [options.observedAt]         Optional ISO-8601 observation timestamp.
  * @returns {Object} Typed admission verdict (`admitted: true` with `admission`, or `admitted: false`
  *     with `error`, `code`, `message`, and `admission`).
  */
 export function evaluateIssueStockAdmission({openIssues, openPullRequests, stockError, admissionException, repo, ceiling = DEFAULT_CEILING, observedAt} = {}) {
     const {maxOpenIssues, maxOpenPullRequests} = ceiling;
-    const exceptionCheck = validateAdmissionException(admissionException),
-          repoName       = typeof repo === 'string' && repo.trim() ? repo.trim() : null,
-          repoLabel      = repoName || 'the target repository',
-          timestamp      = typeof observedAt === 'string' && observedAt.trim() ? observedAt : new Date().toISOString(),
-          hasValidStock  = !stockError && isNonNegativeInteger(openIssues) && isNonNegativeInteger(openPullRequests);
+    const hasIssueCeiling                      = isNonNegativeInteger(maxOpenIssues),
+          hasPrCeiling    = isNonNegativeInteger(maxOpenPullRequests),
+          exceptionCheck  = validateAdmissionException(admissionException),
+          repoName        = typeof repo === 'string' && repo.trim() ? repo.trim() : null,
+          repoLabel       = repoName || 'the target repository',
+          timestamp       = typeof observedAt === 'string' && observedAt.trim() ? observedAt : new Date().toISOString(),
+          hasValidStock   = !stockError && isNonNegativeInteger(openIssues) && isNonNegativeInteger(openPullRequests);
 
     const admit  = fields => ({admitted: true, admission: buildAdmissionRecord({repo: repoName, observedAt: timestamp, ...fields})});
     const refuse = (error, code, message, fields) => ({admitted: false, error, code, message, admission: buildAdmissionRecord({repo: repoName, observedAt: timestamp, ...fields})});
 
     if (!exceptionCheck.valid) {
         const stock = hasValidStock
-            ? {openIssues, openPullRequests, projectedOpenIssues: openIssues + 1, state: openIssues + 1 > maxOpenIssues || openPullRequests > maxOpenPullRequests ? 'red' : 'green'}
+            ? {
+                openIssues,
+                openPullRequests,
+                projectedOpenIssues: openIssues + 1,
+                state              : (hasIssueCeiling && openIssues + 1 > maxOpenIssues) || (hasPrCeiling && openPullRequests > maxOpenPullRequests) ? 'red' : 'green'
+            }
             : {
                 openIssues         : isNonNegativeInteger(openIssues) ? openIssues : null,
                 openPullRequests   : isNonNegativeInteger(openPullRequests) ? openPullRequests : null,
@@ -181,15 +201,15 @@ export function evaluateIssueStockAdmission({openIssues, openPullRequests, stock
             return admit({status: 'admitted-exception', reasonCode: 'named-exception', stock, exception: exceptionCheck.normalized})
         }
 
-        const message = `Discretionary issue creation in ${repoLabel} is held because live separate open issue and open pull request counts could not be verified (${errorDetail}). Unknown or incomplete stock telemetry fails closed (ceilings: <=${maxOpenIssues} projected open issues, <=${maxOpenPullRequests} open PRs). Retry once telemetry recovers, or pass a structured admissionException ({category, reason, owner}) for an urgent critical item. Direct gh CLI and browser UI writes are not enforced by this MCP gate.`;
+        const message = `Discretionary issue creation in ${repoLabel} is held because live separate open issue and open pull request counts could not be verified (${errorDetail}). Unknown or incomplete stock telemetry fails closed (ceilings: ${formatActiveCeilings(ceiling)}). Retry once telemetry recovers, or pass a structured admissionException ({category, reason, owner}) for an urgent critical item. Direct gh CLI and browser UI writes are not enforced by this MCP gate.`;
         return refuse('Queue Stock Telemetry Unavailable', 'QUEUE_STOCK_UNKNOWN', message, {
             status: 'held-unknown', reasonCode: 'stock-telemetry-unavailable', stock
         })
     }
 
     const projectedOpenIssues = openIssues + 1,
-          issuesOverLimit     = projectedOpenIssues > maxOpenIssues,
-          prsOverLimit        = openPullRequests > maxOpenPullRequests;
+          issuesOverLimit     = hasIssueCeiling && projectedOpenIssues > maxOpenIssues,
+          prsOverLimit        = hasPrCeiling && openPullRequests > maxOpenPullRequests;
 
     if (!issuesOverLimit && !prsOverLimit) {
         return admit({
@@ -212,7 +232,13 @@ export function evaluateIssueStockAdmission({openIssues, openPullRequests, stock
         return admit({status: 'admitted-exception', reasonCode: 'named-exception', blockedBy: reasonCode, stock, exception: exceptionCheck.normalized})
     }
 
-    const message = `Discretionary issue creation in ${repoLabel} is deferred due to queue pressure (${reasonCode}): observed ${openIssues} open issues (projected ${projectedOpenIssues} vs ceiling ${maxOpenIssues}) and ${openPullRequests} open pull requests including drafts (ceiling ${maxOpenPullRequests}). Drain existing open issues or pull requests before filing discretionary issues, or pass a structured admissionException ({category, reason, owner}) for an urgent critical item. Direct gh CLI and browser UI writes are not enforced by this MCP gate.`;
+    const issueSummary = hasIssueCeiling
+        ? `${openIssues} open issues (projected ${projectedOpenIssues} vs ceiling ${maxOpenIssues})`
+        : `${openIssues} open issues (no open-issue cap)`;
+    const prSummary = hasPrCeiling
+        ? `${openPullRequests} open pull requests including drafts (ceiling ${maxOpenPullRequests})`
+        : `${openPullRequests} open pull requests including drafts`;
+    const message = `Discretionary issue creation in ${repoLabel} is deferred due to queue pressure (${reasonCode}): observed ${issueSummary} and ${prSummary}. Drain existing open pull requests${hasIssueCeiling ? ' or issues' : ''} before filing discretionary issues, or pass a structured admissionException ({category, reason, owner}) for an urgent critical item. Direct gh CLI and browser UI writes are not enforced by this MCP gate.`;
     return refuse('Queue Stock Admission Deferred', 'QUEUE_PRESSURE_DEFERRED', message, {status: 'deferred', reasonCode, stock})
 }
 

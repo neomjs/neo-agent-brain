@@ -92,6 +92,14 @@ be able to enforce Slices A–E from this record alone without consulting `D#247
 
 ### 2.1 Slice A — Stock Backpressure, Per-Seat PR Cap, and Actual Write Boundaries
 
+> **2026-12-27 Operator Amendment (`neomjs/neo-agent-brain#2829`):** Operator @tobiu explicitly
+> retired the `>50` open-issue ceiling on `neomjs/neo` so mountain epics can publish meaningful
+> community-claimable sub-issues without hitting an artificial 50-issue wall. `IssueService#createIssue`
+> (`ai/services/github-workflow/shared/issueStockAdmission.mjs`) now enforces the **`>25` open-PR
+> ceiling (including drafts)**, fail-closed unknown-telemetry guard, and structured
+> `admissionException` without capping open issues on `neomjs/neo`. Per-seat `max 3` unapproved PRs
+> and Slices B–E remain unchanged unless separately amended.
+
 1. **Separate per-repository stock counts and projected red stops:**
    - Open issues and open PRs MUST be counted separately per repository (never unseparated REST
      `/issues`, which mixes PRs into issue counts). Open PR stock **includes drafts and PRs whose
