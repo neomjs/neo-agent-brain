@@ -1,9 +1,10 @@
-import {test, expect}  from '@playwright/test';
-import fs              from 'fs-extra';
-import os              from 'node:os';
-import path            from 'path';
-import {load}          from 'js-yaml';
-import {packMcpServer} from '../../../../../../ai/scripts/setup/packMcpServer.mjs';
+import {test, expect}                        from '@playwright/test';
+import {execFileSync}                        from 'node:child_process';
+import fs                                    from 'fs-extra';
+import os                                    from 'node:os';
+import path                                  from 'path';
+import {load}                                from 'js-yaml';
+import {packMcpServer, resolvePublishTarget} from '../../../../../../ai/scripts/setup/packMcpServer.mjs';
 
 const MCP_SERVERS = [
     'file-system',
@@ -132,21 +133,94 @@ test.describe('MCP Registry server.json manifests', () => {
         const workflow                  = load(source);
         const {pack, publish, registry} = workflow.jobs;
 
-        expect(workflow.on.push).toEqual({branches: ['dev'], paths: ['ai/mcp/server/neural-link/server.json']});
-        expect(workflow.on.workflow_dispatch.inputs.server.options).toEqual(['neural-link']);
+        expect(workflow.on.push).toEqual({
+            branches: ['dev'],
+            paths   : [
+                'ai/mcp/server/neural-link/server.json',
+                'ai/mcp/server/memory-core/server.json'
+            ]
+        });
+        expect(workflow.on.workflow_dispatch.inputs.server.options).toEqual(['neural-link', 'memory-core']);
+        expect(workflow.env).toBeUndefined();
         expect(workflow.permissions).toEqual({contents: 'read'});
         expect(source).not.toContain('secrets.');
 
         expect(pack.permissions).toBeUndefined();
         expect(pack.environment).toBeUndefined();
+        expect(pack.outputs.server).toBe('${{ steps.pack.outputs.server }}');
+        expect(pack.steps[0].with?.['fetch-depth']).toBe(0);
 
         expect(publish.needs).toBe('pack');
         expect(publish.if).toContain("github.ref == 'refs/heads/dev'");
         expect(publish.environment).toBe('npm-publish');
         expect(publish.permissions).toEqual({'id-token': 'write'});
+        expect(publish.env.TARGET_SERVER).toBe('${{ needs.pack.outputs.server }}');
         expect(publish.steps.some(step => step.uses?.startsWith('actions/checkout'))).toBe(false);
 
-        expect(registry.needs).toBe('publish');
+        expect(registry.needs).toEqual(['pack', 'publish']);
         expect(registry.uses).toBe('./.github/workflows/publish-mcp-registry.yml');
+        expect(registry.with).toEqual({server: '${{ needs.pack.outputs.server }}'});
+    });
+
+    test('resolvePublishTarget resolves single standalone targets and fails closed on dual-manifest or unmatched pushes', () => {
+        expect(resolvePublishTarget({eventName: 'workflow_dispatch', inputServer: 'neural-link'})).toBe('neural-link');
+        expect(resolvePublishTarget({eventName: 'workflow_dispatch', inputServer: 'memory-core'})).toBe('memory-core');
+        expect(() => resolvePublishTarget({eventName: 'workflow_dispatch', inputServer: 'all'})).toThrow(/invalid workflow_dispatch server/i);
+        expect(() => resolvePublishTarget({eventName: 'workflow_dispatch', inputServer: ''})).toThrow(/invalid workflow_dispatch server/i);
+
+        expect(resolvePublishTarget({
+            eventName   : 'push',
+            changedFiles: ['README.md', 'ai/mcp/server/neural-link/server.json']
+        })).toBe('neural-link');
+        expect(resolvePublishTarget({
+            eventName   : 'push',
+            changedFiles: ['ai/mcp/server/memory-core/server.json']
+        })).toBe('memory-core');
+
+        expect(() => resolvePublishTarget({
+            eventName   : 'push',
+            changedFiles: [
+                'ai/mcp/server/neural-link/server.json',
+                'ai/mcp/server/memory-core/server.json'
+            ]
+        })).toThrow(/multiple standalone MCP server\.json manifests/i);
+
+        expect(() => resolvePublishTarget({
+            eventName   : 'push',
+            changedFiles: ['ai/mcp/server/github-workflow/server.json']
+        })).toThrow(/no standalone MCP server\.json manifest/i);
+
+        expect(() => resolvePublishTarget({
+            eventName   : 'push',
+            changedFiles: []
+        })).toThrow(/no standalone MCP server\.json manifest/i);
+
+        expect(() => resolvePublishTarget({eventName: 'pull_request', inputServer: 'neural-link'})).toThrow(/unsupported event/i);
+
+        const cliPath      = path.join(process.cwd(), 'ai/scripts/setup/packMcpServer.mjs');
+        const resolvedPush = execFileSync(process.execPath, [
+            cliPath,
+            '--resolve-target',
+            '--event', 'push',
+            '--changed-files', 'ai/mcp/server/memory-core/server.json'
+        ], {encoding: 'utf8'}).trim();
+        expect(resolvedPush).toBe('memory-core');
+
+        const resolvedDispatch = execFileSync(process.execPath, [
+            cliPath,
+            '--resolve-target',
+            '--event', 'workflow_dispatch',
+            '--input-server', 'neural-link'
+        ], {encoding: 'utf8'}).trim();
+        expect(resolvedDispatch).toBe('neural-link');
+
+        expect(() => execFileSync(process.execPath, [
+            cliPath,
+            '--resolve-target',
+            '--event', 'push',
+            '--changed-files',
+            'ai/mcp/server/neural-link/server.json',
+            'ai/mcp/server/memory-core/server.json'
+        ], {encoding: 'utf8', stdio: 'pipe'})).toThrow();
     });
 });
