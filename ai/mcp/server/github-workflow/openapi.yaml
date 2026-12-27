@@ -1558,7 +1558,7 @@ paths:
       description: |
         Creates a new GitHub issue. **MANDATORY** pre-step: read `.agents/skills/ticket-create/SKILL.md` for duplicate sweeps, body structure, labels, and chaining.
 
-        **Queue-stock admission (governed repos only, initially `neomjs/neo`):** Checks separate live open issues (refuses projected >50) and open PRs including drafts (refuses >25), failing closed on unavailable telemetry (`QUEUE_PRESSURE_DEFERRED` / `QUEUE_STOCK_UNKNOWN`). Ungoverned repositories bypass this check directly. Pass structured `admissionException` (`category`, `reason`, `owner`) only for narrow critical items on governed repos. Enforces shared MCP `create_issue` only (not direct `gh` CLI or browser UI writes).
+        **Queue-stock admission (governed repos only, initially `neomjs/neo`):** Checks live open PRs including drafts (refuses >25; no open-issue cap on `neomjs/neo`), failing closed on unavailable telemetry (`QUEUE_PRESSURE_DEFERRED` / `QUEUE_STOCK_UNKNOWN`). Ungoverned repositories bypass this check directly. Pass structured `admissionException` (`category`, `reason`, `owner`) only for narrow critical items on governed repos. Enforces shared MCP `create_issue` only (not direct `gh` CLI or browser UI writes).
 
         **ProjectV2 membership:** Use `projects` to attach the issue to org-level ProjectV2 boards atomically instead of deprecated `release:v*` proxy labels.
       tags: [Issues]

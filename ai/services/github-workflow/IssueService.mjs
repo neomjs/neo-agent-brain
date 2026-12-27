@@ -1,15 +1,15 @@
-import {createHash}                                                                                                                                                                                                                                       from 'node:crypto';
-import aiConfig                                                                                                                                                                                                                                           from '../../mcp/server/github-workflow/config.mjs';
-import Base                                                                                                                                                                                                                                               from 'neo.mjs/src/core/Base.mjs';
-import GraphqlService                                                                                                                                                                                                                                     from './GraphqlService.mjs';
-import RepositoryService                                                                                                                                                                                                                                  from './RepositoryService.mjs';
-import logger                                                                                                                                                                                                                                             from '../../mcp/server/github-workflow/logger.mjs';
-import {applyCommentSelector}                                                                                                                                                                                                                         from './shared/commentSelector.mjs';
-import {projectConversationTrust}                                                                                                                                                                                                                         from './shared/conversationTrust.mjs';
-import {resolveRepositoryTarget}                                                                                                                                                                                                                          from './shared/repositoryTarget.mjs';
-import {checkRepoIssueStockAdmission, evaluateIssueStockAdmission, resolveIssueStockCeiling, validateAdmissionException}                                                                                                                                      from './shared/issueStockAdmission.mjs';
+import {createHash}                                                                                                                                                                                                                from 'node:crypto';
+import aiConfig                                                                                                                                                                                                                    from '../../mcp/server/github-workflow/config.mjs';
+import Base                                                                                                                                                                                                                        from 'neo.mjs/src/core/Base.mjs';
+import GraphqlService                                                                                                                                                                                                              from './GraphqlService.mjs';
+import RepositoryService                                                                                                                                                                                                           from './RepositoryService.mjs';
+import logger                                                                                                                                                                                                                      from '../../mcp/server/github-workflow/logger.mjs';
+import {applyCommentSelector}                                                                                                                                                                                                      from './shared/commentSelector.mjs';
+import {projectConversationTrust}                                                                                                                                                                                                  from './shared/conversationTrust.mjs';
+import {resolveRepositoryTarget}                                                                                                                                                                                                   from './shared/repositoryTarget.mjs';
+import {checkRepoIssueStockAdmission, evaluateIssueStockAdmission, resolveIssueStockCeiling, validateAdmissionException}                                                                                                           from './shared/issueStockAdmission.mjs';
 import {GET_ISSUE_LABEL_IDS, GET_PULL_REQUEST_LABEL_IDS, GET_ISSUE_PARENT, GET_BLOCKED_BY, GET_ISSUE_ASSIGNEES, GET_ISSUE_CONVERSATION, GET_REPO_OPEN_STOCK, FETCH_ISSUES_LIST, FETCH_ISSUES_LIST_NO_FILTER, buildIssuesListQuery} from './queries/issueQueries.mjs';
-import {GET_PULL_REQUEST_ID}                                                                                                                                                                                                                              from './queries/pullRequestQueries.mjs';
+import {GET_PULL_REQUEST_ID}                                                                                                                                                                                                       from './queries/pullRequestQueries.mjs';
 import {
     ADD_LABELS, REMOVE_LABELS, ADD_SUB_ISSUE, REMOVE_SUB_ISSUE, ADD_BLOCKED_BY, REMOVE_BLOCKED_BY,
     GET_ISSUE_ID, GET_ISSUE_BODY_TARGET, GET_PULL_REQUEST_BODY_TARGET, UPDATE_ISSUE_BODY, UPDATE_PULL_REQUEST_BODY,
@@ -530,8 +530,8 @@ class IssueService extends Base {
 
         if (targetError) return targetError;
 
-        const isPR        = !!pr_number,
-              number      = isPR ? pr_number : issue_number,
+        const isPR   = !!pr_number,
+              number = isPR ? pr_number : issue_number,
               // The PR query uses 'prNumber', the Issue query uses 'number'
               idVariables = {owner: target.owner, repo: target.repo, [isPR ? 'prNumber' : 'number']: number};
 
@@ -576,8 +576,8 @@ class IssueService extends Base {
      * then optionally attaches it to ProjectV2 boards.
      *
      * **Queue-stock admission (governed repositories only):** Resolves the target repository against
-     * `GOVERNED_ISSUE_STOCK_CEILINGS` (initially `neomjs/neo`: `<=50` projected open issues and `<=25`
-     * open pull requests including drafts). Ungoverned repositories skip `admissionException`
+     * `GOVERNED_ISSUE_STOCK_CEILINGS` (initially `neomjs/neo`: `<=25` open pull requests including
+     * drafts, with no open-issue cap). Ungoverned repositories skip `admissionException`
      * validation and `GET_REPO_OPEN_STOCK` completely and proceed directly to the REST `POST` flow.
      * Governed repositories enforce `validate admissionException -> permission check -> GraphQL
      * GET_REPO_OPEN_STOCK -> evaluate ceiling -> REST POST`, failing closed on unknown telemetry
@@ -879,8 +879,8 @@ class IssueService extends Base {
         );
 
         return {
-            message : `Attempted to remove issue #${issueNumber} from ${projectNumbers.length} project(s).`,
-            removed : results,
+            message: `Attempted to remove issue #${issueNumber} from ${projectNumbers.length} project(s).`,
+            removed: results,
             warnings
         };
     }
@@ -1634,8 +1634,8 @@ class IssueService extends Base {
                   ? (hasAssigneeFilter ? FETCH_ISSUES_LIST : FETCH_ISSUES_LIST_NO_FILTER)
                   : buildIssuesListQuery({withAssigneeFilter: hasAssigneeFilter, orderField}),
               variables         = {
-                  owner       : target.owner,
-                  repo        : target.repo,
+                  owner: target.owner,
+                  repo : target.repo,
                   limit,
                   cursor,
                   states,
