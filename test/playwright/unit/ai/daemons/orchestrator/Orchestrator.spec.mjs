@@ -1642,9 +1642,9 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
 
     test('supervises lms via the supervisor HTTP liveness probe — (re)start only when the endpoint is down (#12262 / #12090)', async () => {
         const saved = {
-            lms              : {...AiConfig.orchestrator.lms},
-            openAiCompatible : {...AiConfig.openAiCompatible},
-            providerReadiness: {...AiConfig.orchestrator.providerReadiness},
+            lms              : JSON.parse(JSON.stringify(AiConfig.orchestrator.lms)),
+            openAiCompatible : JSON.parse(JSON.stringify(AiConfig.openAiCompatible)),
+            providerReadiness: JSON.parse(JSON.stringify(AiConfig.orchestrator.providerReadiness)),
             modelProvider    : AiConfig.modelProvider,
             graphProvider    : AiConfig.graphProvider,
             embeddingProvider: AiConfig.embeddingProvider

@@ -17,18 +17,19 @@
  * seat owes the pulse no coverage. That one read per pulse also supplies the identity rows.
  */
 
-import fs                                                           from 'fs';
-import path                                                         from 'path';
-import AiConfig                                                     from '../../config.mjs';
-import boundRosterRead                                              from './boundRosterRead.mjs';
-import FleetControlBridge                                           from './FleetControlBridge.mjs';
-import {createFleetOpenWorkSource}                                  from './fleetOpenWorkSource.mjs';
+import fs                                                                      from 'fs';
+import path                                                                    from 'path';
+import AiConfig                                                                from '../../config.mjs';
+import boundRosterRead                                                         from './boundRosterRead.mjs';
+import FleetControlBridge                                                      from './FleetControlBridge.mjs';
+import {createFleetOpenWorkSource}                                             from './fleetOpenWorkSource.mjs';
 import {createGitLabOpenWorkProducer, gitlabSeatIdentities, gitlabSeatReaders} from './gitlabOpenWorkProducer.mjs';
-import {createOpenWorkProducer}                                     from './openWorkProducer.mjs';
-import {participationOf, PRESENCE_STATES, presenceIdentityForAgent} from './fleetPresenceStateAdapter.mjs';
-import {attachCredentialRefusal, classifyHttpCredentialRefusal}     from './seatGitIdentity.mjs';
-import {isKnownModelFamily}                                         from '../graph/outsideCommitRepair.mjs';
-import {writeFileAtomicSync}                                        from '../shared/atomicFileWrite.mjs';
+import {createOpenWorkProducer}                                                from './openWorkProducer.mjs';
+import {createRunwayPulseReader, DEFAULT_RUNWAY_REPOS}                         from './openWorkRunway.mjs';
+import {participationOf, PRESENCE_STATES, presenceIdentityForAgent}            from './fleetPresenceStateAdapter.mjs';
+import {attachCredentialRefusal, classifyHttpCredentialRefusal}                from './seatGitIdentity.mjs';
+import {isKnownModelFamily}                                                    from '../graph/outsideCommitRepair.mjs';
+import {writeFileAtomicSync}                                                   from '../shared/atomicFileWrite.mjs';
 
 /** @summary The existing pulse cadence; measured quota evidence determines whether it fits each issuer. */
 const PULSE_MS = 60 * 1000;
@@ -156,8 +157,8 @@ export function seatIdentities(listDefinitions, identityRows = () => []) {
         };
 
     return {
-        complete  : () => rows() !== null,
-        byName    : (name, login) => {
+        complete: () => rows() !== null,
+        byName  : (name, login) => {
             const current = scopedRows();
 
             if (!current) return null;
@@ -549,6 +550,10 @@ export function wireFleetOpenWorkSource({
     bridge            = FleetControlBridge,
     query,
     createQuery,
+    rest,
+    createRest,
+    readRunway,
+    runwayRepos       = DEFAULT_RUNWAY_REPOS,
     gitlabQuery,
     createGitLabQuery,
     gitlabFetchImpl,
@@ -603,12 +608,16 @@ export function wireFleetOpenWorkSource({
                 resolveCredential: id => query ? 'injected' : registry.resolveCredential?.(id) ?? null,
                 apiBase,
                 readPresence     : readRows,
-                ...(query ? {createQuery: () => query} : createQuery ? {createQuery} : {})
+                ...(query ? {createQuery: () => query} : createQuery ? {createQuery} : {}),
+                ...(rest ? {createRest: () => rest} : createRest ? {createRest} : (query || createQuery) ? {createRest: null} : {})
             }),
             repos     : async () => githubSlugsOf(listDefinitions()),
             identities,
             store     : fileStore(path.join(registry.getDataDir(), 'open-work.json')),
             intervalMs: pulseMs,
+            readRunway: readRunway !== undefined
+                ? readRunway
+                : ((!query && !createQuery) || rest || createRest ? createRunwayPulseReader({repos: runwayRepos}) : null),
             ...(now ? {now} : {})
         }),
         gitlabProducer      = createGitLabOpenWorkProducer({
