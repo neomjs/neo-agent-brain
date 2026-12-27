@@ -358,6 +358,106 @@ test.describe('hostEffects', () => {
         expect(partial.receipt.reason).toMatch(/needs project, cwd, envFile and composeFiles/);
     });
 
+    test('compose-up allows retrying a project whose volume this setup run created, while still refusing foreign volumes, rebound targets, and unknown volume state', async () => {
+        const
+            {recordPath, record} = await scratch(),
+            baseInput            = {project: 'neo-first-run', cwd: '/srv/brain/deploy/cloud', envFile: '/home/op/.neo-ai/config/local-agent-os.env', composeFiles: ['docker-compose.yml', 'docker-compose.local-agent-os.yml']},
+            volumeHost           = ({volumePresent, failCompose = false, volumeError = null}) => {
+                const calls = [];
+
+                return {
+                    calls,
+                    host: createHost({
+                        now: () => NOW,
+                        run: async (command, args) => {
+                            calls.push({command, args});
+                            if (args[0] === 'volume' && args[1] === 'ls') {
+                                if (volumeError) throw new Error(volumeError);
+                                return {stdout: volumePresent ? `${baseInput.project}_shared-sqlite-data\n` : '', stderr: ''};
+                            }
+                            if (args[0] === 'volume' && args[1] === 'inspect') {
+                                return {stdout: JSON.stringify({'com.docker.compose.project': baseInput.project, 'com.docker.compose.volume': 'shared-sqlite-data'}), stderr: ''};
+                            }
+                            if (args[0] === 'compose') {
+                                if (failCompose) throw new Error('dependency failed to start: container mc-server is unhealthy');
+                                return {stdout: '', stderr: ''};
+                            }
+                            throw new Error(`unexpected command: ${command} ${args.join(' ')}`);
+                        }
+                    })
+                };
+            };
+
+        // 1) Try 1 on a fresh host: volume ABSENT -> compose up runs, creates volume, then fails healthcheck
+        const
+            try1Host = volumeHost({volumePresent: false, failCompose: true}),
+            try1     = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v1'}, record, recordPath, host: try1Host.host});
+
+        expect(try1.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(try1.receipt.reason).toContain('mc-server is unhealthy');
+        expect(try1.receipt.references).toEqual(['compose:neo-first-run']);
+        expect(try1Host.calls.some(call => call.args[0] === 'compose')).toBe(true);
+
+        // 2) Try 2 after operator fixes setting (envDigest changed) while Try 1's volume now exists -> ALLOWED
+        const
+            try2Host = volumeHost({volumePresent: true, failCompose: false}),
+            try2     = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v2'}, record: try1.record, recordPath, host: try2Host.host});
+
+        expect(try2.applied).toBe(true);
+        expect(try2.receipt.outcome).toBe(RECEIPT_OUTCOMES.accepted);
+        expect(try2.receipt.references).toEqual(['compose:neo-first-run']);
+        expect(try2Host.calls.some(call => call.args[0] === 'compose')).toBe(true);
+
+        // 3) Re-applying accepted compose-up on envMutated while volume exists -> ALLOWED
+        const
+            envMutatedHost = volumeHost({volumePresent: true, failCompose: false}),
+            envMutated     = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v3'}, record: try2.record, recordPath, host: envMutatedHost.host, reapplyAccepted: true});
+
+        expect(envMutated.applied).toBe(true);
+        expect(envMutated.receipt.outcome).toBe(RECEIPT_OUTCOMES.accepted);
+
+        // 4) Unmeasurable Docker volume state STILL fails closed even on an owned run
+        const
+            unknownHost = volumeHost({volumePresent: true, volumeError: 'Cannot connect to the Docker daemon'}),
+            unknownRes  = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v4'}, record: envMutated.record, recordPath, host: unknownHost.host, reapplyAccepted: true});
+
+        expect(unknownRes.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(unknownRes.receipt.reason).toContain('primary-store volume absence');
+        expect(unknownHost.calls.some(call => call.args[0] === 'compose')).toBe(false);
+
+        // 5) After a transient UNKNOWN failure, the prior input-changed history still keeps volume ownership on recovery
+        const
+            recoveredHost = volumeHost({volumePresent: true, failCompose: false}),
+            recovered     = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v4'}, record: unknownRes.record, recordPath, host: recoveredHost.host});
+
+        expect(recovered.applied).toBe(true);
+        expect(recovered.receipt.outcome).toBe(RECEIPT_OUTCOMES.accepted);
+
+        // 6) Foreign pre-existing volume: Try 1 refused WITHOUT ownership references, so Try 2 STILL refuses!
+        const
+            foreign1Host = volumeHost({volumePresent: true}),
+            foreign1     = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v1'}, record, recordPath, host: foreign1Host.host}),
+            foreign2Host = volumeHost({volumePresent: true}),
+            foreign2     = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v2'}, record: foreign1.record, recordPath, host: foreign2Host.host});
+
+        expect(foreign1.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(foreign1.receipt.references).toBeUndefined();
+        expect(foreign1Host.calls.some(call => call.args[0] === 'compose')).toBe(false);
+        expect(foreign2.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(foreign2.receipt.reason).toContain('already has primary-store volume');
+        expect(foreign2Host.calls.some(call => call.args[0] === 'compose')).toBe(false);
+
+        // 7) Rebinding to a new target (target-changed) retires volume ownership -> refuses existing volume
+        const
+            rebound     = retireCurrentProof(try2.record, {target: {...target, planeId: 'plane-b'}, recipeVersion: RECIPE_VERSION, reason: RETIRE_REASONS.targetChanged, now: () => NOW}),
+            reboundHost = volumeHost({volumePresent: true}),
+            reboundRes  = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v5'}, record: rebound, recordPath, host: reboundHost.host});
+
+        expect(reboundRes.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(reboundRes.receipt.reason).toContain('already has primary-store volume');
+        expect(reboundHost.calls.some(call => call.args[0] === 'compose')).toBe(false);
+    });
+
     test('register-forge observes first inside the plane\'s Fleet service: an absent store is initialized and the endpoint registered, a bound one adopted, an initialized one only registered; nothing replays, and no credential reaches a command or the receipt', async () => {
         const
             {recordPath, record} = await scratch(),
