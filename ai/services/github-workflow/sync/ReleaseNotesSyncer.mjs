@@ -1,6 +1,5 @@
 import aiConfig                                        from '../../../mcp/server/github-workflow/config.mjs';
 import Base                                            from 'neo.mjs/src/core/Base.mjs';
-import crypto                                          from 'crypto';
 import fs                                              from 'fs/promises';
 import logger                                          from '../../../mcp/server/github-workflow/logger.mjs';
 import matter                                          from 'gray-matter';
@@ -8,6 +7,7 @@ import path                                            from 'path';
 import GraphqlService                                  from '../GraphqlService.mjs';
 import {FETCH_RELEASES, FETCH_LATEST_RELEASE}          from '../queries/releaseQueries.mjs';
 import contentPath, {contentBucketDir, chunkNumberFor} from '../shared/contentPath.mjs';
+import {calculateContentHash}                          from './syncCorpusHelpers.mjs';
 
 /**
  * @param {String} filePath
@@ -50,16 +50,6 @@ class ReleaseNotesSyncer extends Base {
          * @protected
          */
         sortedReleases: null
-    }
-
-    /**
-     * Calculates a SHA-256 hash of the given content for change detection.
-     * @param {string} content The content to hash.
-     * @returns {string} The hex-encoded hash.
-     * @private
-     */
-    #calculateContentHash(content) {
-        return crypto.createHash('sha256').update(content).digest('hex');
     }
 
     /**
@@ -319,7 +309,7 @@ class ReleaseNotesSyncer extends Base {
                     // GraphQL returns 'description' not 'body'
                     const body        = `# ${release.name}\n\n${release.description || ''}`;
                     const content     = matter.stringify(body, frontmatter);
-                    const currentHash = this.#calculateContentHash(content);
+                    const currentHash = calculateContentHash(content);
 
                     if (cachedHash !== currentHash || !await exists(filePath)) {
                         await fs.mkdir(path.dirname(filePath), { recursive: true });
