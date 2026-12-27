@@ -136,6 +136,8 @@ test.describe('Neo.ai.services.fleet.acp.Connection', () => {
 
         expect(await settle(connection.request({method: 'late', params: {}, signal: controller.signal})), 'an aborted signal asks nothing')
             .toEqual({code: ERROR_CODES.cancelled, message: 'late: nobody needs it'});
+        expect(await settle(connection.request({method: 'late', params: {}, signal: AbortSignal.abort('no error at all')})))
+            .toEqual({code: ERROR_CODES.cancelled, message: 'late: no error at all'});
         expect(sent()).toEqual([])
     });
 
@@ -193,6 +195,34 @@ test.describe('Neo.ai.services.fleet.acp.Connection', () => {
         output.write('x');
         await setImmediate();
         expect(events).toEqual([['close', `the agent sent a line of more than ${AiConfig.fleet.acp.maxLineLength} characters`]])
+    });
+
+    for (const [name, cuts] of [['in one piece', 1], ['in three', 3]]) {
+        test(`a line that is too long closes the connection although it ends, sent ${name}, and what came before it is read`, async () => {
+            const big    = line({method: 'big', params: {text: 'x'.repeat(AiConfig.fleet.acp.maxLineLength)}}),
+                  size   = Math.ceil(big.length / cuts),
+                  pieces = Array.from({length: cuts}, (value, index) => big.slice(index * size, (index + 1) * size));
+
+            pieces[0] = line({method: 'small', params: {}}) + pieces[0];
+            pieces.forEach(piece => output.write(piece));
+            await setImmediate();
+
+            expect(events).toEqual([
+                ['small', {}],
+                ['close', `the agent sent a line of more than ${AiConfig.fleet.acp.maxLineLength} characters`]
+            ])
+        })
+    }
+
+    test('the same message twice is read twice, wherever the second one is cut', async () => {
+        const text = line({method: 'x', params: {}});
+
+        output.write(text + text.slice(0, -1));
+        await setImmediate();
+        output.write('\n');
+        await setImmediate();
+
+        expect(events).toEqual([['x', {}], ['x', {}]])
     });
 
     for (const how of ['close', 'destroy']) {

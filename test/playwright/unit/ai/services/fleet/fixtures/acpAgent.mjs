@@ -19,6 +19,8 @@
  * | `child` | leaves a process behind that holds its output, and says its number |
  * | `log <text>` | writes to its error output |
  * | `die` | ends in the middle of a message, with code 3 |
+ * | `escape` | leaves a process behind in a group of its own that holds its output, and ends with code 7 |
+ * | `last` | ends the turn once its input closes, and lives on for a moment |
  *
  * Flags: `--exit` ends before the hello, `--login` wants a login until a file `login` exists, `--no-load` can't
  * continue a conversation, `--protocol <n>` speaks another version, `--resume` continues without repeating,
@@ -77,6 +79,16 @@ const turns = {
     },
     env(id) {
         say(id, JSON.stringify(process.env))
+    },
+    escape(id) {
+        const left = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], {detached: true, stdio: ['ignore', 'inherit', 'ignore']});
+
+        fs.writeFileSync('escaped', String(left.pid));
+        process.exit(7)
+    },
+    async last() {
+        await new Promise(resolve => process.stdin.once('end', resolve));
+        setTimeout(() => {}, 300)
     },
     log(id, value) {
         fs.writeSync(2, value)

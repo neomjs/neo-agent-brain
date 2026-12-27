@@ -291,9 +291,11 @@ class Seat extends Base {
         child.stderr.setEncoding('utf8').on('data', text => me.isDestroyed || me.fire('log', {seat: me, text}));
 
         child.once('exit', async (code, signal) => {
-            // What the agent started and left behind would keep the pipes open
+            // What the agent started and left behind would keep the pipes open. A child that left the group still can
             me.signal('SIGKILL', child);
             await once(child, 'close', {signal: AbortSignal.timeout(AiConfig.fleet.acp.stopGraceMs)}).catch(Neo.emptyFn);
+            child.stdout.destroy();
+            child.stderr.destroy();
 
             me.isDestroyed || me.onExit(`${me.connection.closeReason?.message ?? 'the agent is gone'}; it ended with ${signal ?? `code ${code}`}`)
         });
@@ -335,6 +337,8 @@ class Seat extends Base {
 
         me.state = me.endState;
 
+        // The pipes can outlive the process, so a turn that still waits hears of the end here
+        connection.close(new Error(me.exitReason));
         connection.destroy();
         exit.resolve(true);
         queue.forEach(({reject}) => reject(protocolError('session/prompt', {message: me.exitReason})))
@@ -430,7 +434,7 @@ class Seat extends Base {
     prompt(content) {
         let me = this;
 
-        if (!me.child) return Promise.reject(protocolError('session/prompt', {message: `the seat is ${me.state}`}));
+        if (!me.child || me.ending) return Promise.reject(protocolError('session/prompt', {message: `the seat is ${me.child ? 'ending' : me.state}`}));
 
         return me.trap(new Promise((resolve, reject) => {
             const turn = {content: typeof content === 'string' ? [{type: 'text', text: content}] : content, reject, resolve};
@@ -465,7 +469,8 @@ class Seat extends Base {
             reject(error)
         }
 
-        if (!me.isDestroyed && me.state === 'busy') {
+        // A seat that is ending has no next turn, its agent no longer listens
+        if (!me.isDestroyed && me.state === 'busy' && !me.ending) {
             me.turn  = null;
             me.state = 'idle'
         }

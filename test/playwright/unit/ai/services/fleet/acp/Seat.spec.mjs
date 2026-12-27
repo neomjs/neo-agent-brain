@@ -173,6 +173,40 @@ test.describe('Neo.ai.services.fleet.acp.Seat', () => {
         expect(seat.queue).toEqual([])
     });
 
+    test('a prompt is told the reason also when a child the agent left behind holds its output', async () => {
+        const seat = create();
+
+        await seat.start();
+
+        const lost = await seat.prompt('escape').catch(error => error);
+
+        process.kill(Number(fs.readFileSync(path.join(cwd, 'escaped'), 'utf8')), 'SIGKILL');
+
+        expect(lost.message).toBe('session/prompt: the agent is gone; it ended with code 7');
+        expect([seat.state, seat.child]).toEqual(['failed', null])
+    });
+
+    test('a seat that is being stopped starts no other prompt', async () => {
+        const seat = create();
+
+        await seat.start();
+
+        const last = seat.prompt('last'),
+              next = settle(seat.prompt('say never'));
+
+        await until(() => seat.state === 'busy');
+
+        const stopped = seat.stop();
+
+        expect(await last).toEqual({stopReason: 'end_turn'});
+        expect(await settle(seat.prompt('say late'))).toEqual({message: 'session/prompt: the seat is ending'});
+        await stopped;
+
+        expect(await next).toEqual({message: 'session/prompt: the seat was stopped'});
+        expect(states).toEqual(['starting', 'idle', 'busy', 'stopped']);
+        expect(said()).toEqual([])
+    });
+
     for (const [name, flags, repeats] of [['repeats the conversation', [], true], ['continues quietly', ['--resume'], false]]) {
         test(`a killed agent that ${name} still knows the word from before`, async () => {
             const seat = create(flags);

@@ -135,6 +135,20 @@ class Connection extends Base {
     }
 
     /**
+     * @summary Closes the connection on a line that is longer than `AiConfig.fleet.acp.maxLineLength`.
+     * @param {String} line With its end or without it.
+     * @returns {Boolean} Whether the line may be read.
+     * @protected
+     */
+    fits(line) {
+        const fits = line.length <= AiConfig.fleet.acp.maxLineLength;
+
+        fits || this.close(new Error(`the agent sent a line of more than ${AiConfig.fleet.acp.maxLineLength} characters`));
+
+        return fits
+    }
+
+    /**
      * @summary Whether a question of ours with this method still waits for its answer. It changes with the line that
      * brings the answer, before the asker's promise settles, so it tells what an update belongs to.
      * @param {String} method
@@ -154,7 +168,8 @@ class Connection extends Base {
     }
 
     /**
-     * @summary Takes what arrived. A line that grows past `AiConfig.fleet.acp.maxLineLength` closes the connection.
+     * @summary Takes what arrived. A line longer than `AiConfig.fleet.acp.maxLineLength` closes the connection,
+     * whether it has ended or not, and what came before it is still read.
      * @param {String} chunk
      * @protected
      */
@@ -164,16 +179,14 @@ class Connection extends Base {
 
         me.rest = rest;
 
-        if (rest.length > AiConfig.fleet.acp.maxLineLength) {
-            me.close(new Error(`the agent sent a line of more than ${AiConfig.fleet.acp.maxLineLength} characters`))
-        }
-
         for (const line of lines) {
             // Whoever read the last line may have ended the conversation
             if (me.isDestroyed || me.closeReason) return;
 
-            me.onLine(line)
+            me.fits(line) && me.onLine(line)
         }
+
+        me.isDestroyed || me.fits(rest)
     }
 
     /**
@@ -282,24 +295,21 @@ class Connection extends Base {
      * @returns {Promise<*>} The answer. Rejects with an error that names the method and has the agent's `code`.
      */
     async request({method, params, signal}) {
-        let me = this,
-            id = ++me.lastId,
+        let me        = this,
+            id        = ++me.lastId,
+            cancelled = () => protocolError(method, {code: ERROR_CODES.cancelled, message: signal.reason?.message ?? String(signal.reason)}),
             withdraw;
 
-        if (me.closeReason) throw protocolError(method, me.closeReason);
+        if (me.closeReason)  throw protocolError(method, me.closeReason);
+        if (signal?.aborted) throw cancelled();
 
         try {
             return await new Promise((resolve, reject) => {
                 withdraw = () => {
                     me.outgoing.delete(id);
                     me.notify('$/cancel_request', {requestId: id});
-                    reject(protocolError(method, {code: ERROR_CODES.cancelled, message: signal.reason.message}))
+                    reject(cancelled())
                 };
-
-                if (signal?.aborted) {
-                    reject(protocolError(method, {code: ERROR_CODES.cancelled, message: signal.reason.message}));
-                    return
-                }
 
                 signal?.addEventListener('abort', withdraw, {once: true});
                 me.outgoing.set(id, {method, reject, resolve});
