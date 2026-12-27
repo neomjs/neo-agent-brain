@@ -8,6 +8,7 @@ import {fileURLToPath}    from 'url';
 import {load as loadYaml} from 'js-yaml';
 
 import {buildMigrationPlan, formatPlan, parseObservedEnv, resolveCensus} from './deploymentMigrationCore.mjs';
+import {collectProjectBindMountFindings}                                from './bindMountDrift.mjs';
 import {isEntryModule}                                                   from '../../services/shared/isEntryModule.mjs';
 
 /**
@@ -944,6 +945,16 @@ async function main() {
     // scope itself, so this only needs to carry the reason an operator would otherwise have to guess at.
     scopeErrors.forEach(message => unchecked.push(`declared-scope resolution: ${message}`));
 
+    // Read-only bind-mount check across EVERY container in the project (including services this
+    // migration never recreates). Missing host sources and live-vs-rendered mount drift block the
+    // plan with a concrete recreate command; nothing here mutates a container.
+    const {findings: bindMountFindings, uncheckedNotes: bindMountUnchecked} = await collectProjectBindMountFindings({
+        composeProject   : project,
+        composeFiles,
+        recreatedServices: options.services,
+        cwd              : repoRoot
+    });
+
     const plan = buildMigrationPlan({
         observedEnvByService,
         observationByService,
@@ -953,7 +964,9 @@ async function main() {
         composeIdentity,
         deployedRevisions,
         targetRevision,
-        uncheckedNotes: unchecked
+        uncheckedNotes: unchecked,
+        bindMountFindings,
+        bindMountUnchecked
     });
 
     console.log('');
