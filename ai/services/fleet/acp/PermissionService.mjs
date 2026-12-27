@@ -215,10 +215,11 @@ class PermissionService extends Base {
         }
 
         const settled = me.settlePending(id, {
-            decidedBy: principal,
+            decidedBy             : principal,
             option,
-            reason   : 'viewer-answered',
-            status   : 'answered'
+            reason                : 'viewer-answered',
+            rollbackOnPersistError: true,
+            status                : 'answered'
         });
 
         return {
@@ -281,6 +282,28 @@ class PermissionService extends Base {
             toolCall  : params?.toolCall ?? null,
             turnSignal: turnSignal ?? null
         })
+    }
+
+    /**
+     * @summary Clears an entry's timer and listener cleanup hooks without throwing.
+     * @param {Object} entry
+     * @protected
+     */
+    cleanupEntry(entry) {
+        if (entry.timer) {
+            clearTimeout(entry.timer);
+            entry.timer = null
+        }
+
+        for (const fn of entry.cleanup) {
+            try {
+                fn()
+            } catch {
+                // Listener already removed
+            }
+        }
+
+        entry.cleanup = []
     }
 
     /**
@@ -662,7 +685,14 @@ class PermissionService extends Base {
         }
 
         me.pending.set(requestId, entry);
-        me.persist();
+
+        try {
+            me.persist()
+        } catch (error) {
+            me.pending.delete(requestId);
+            me.cleanupEntry(entry);
+            throw error
+        }
 
         me.isDestroyed || me.fire('requestOpen', {
             request,
@@ -682,10 +712,11 @@ class PermissionService extends Base {
      * @protected
      */
     recordImmediateClose(request, {decidedBy, option, reason, status}) {
-        let me        = this,
-            decidedAt = new Date().toISOString(),
-            outcome   = option ? 'selected' : 'cancelled',
-            record    = Object.freeze({
+        let me            = this,
+            decidedAt     = new Date().toISOString(),
+            outcome       = option ? 'selected' : 'cancelled',
+            priorResolved = new Map(me.resolved),
+            record        = Object.freeze({
                 asked    : request.asked,
                 decidedAt,
                 decidedBy,
@@ -701,7 +732,13 @@ class PermissionService extends Base {
             });
 
         me.recordResolved(record);
-        me.persist();
+
+        try {
+            me.persist()
+        } catch (error) {
+            me.resolved = priorResolved;
+            throw error
+        }
 
         me.isDestroyed || me.fire('requestClosed', {
             ...record,
@@ -734,40 +771,28 @@ class PermissionService extends Base {
     }
 
     /**
-     * @summary Atomically removes a pending request, cleans up timers/listeners, persists the closed
-     * decision, fires `requestClosed`, and resolves the awaiting seat handler.
-     * @param {String} requestId
-     * @param {Object} settlement
+     * @summary Atomically removes a pending request, persists the closed decision, cleans up
+     * timers/listeners, fires `requestClosed`, and resolves the awaiting seat handler. When
+     * `rollbackOnPersistError` is true (interactive viewer answers), a persistence failure restores
+     * the pending entry and resolved history so disk, queue, seat, and subsequent retries agree.
+     * @param {String}  requestId
+     * @param {Object}  settlement
+     * @param {Boolean} [settlement.rollbackOnPersistError=false]
      * @returns {Object|null}
      * @protected
      */
-    settlePending(requestId, {decidedBy, option, persist=true, reason, status}) {
+    settlePending(requestId, {decidedBy, option, persist=true, reason, rollbackOnPersistError=false, status}) {
         let me    = this,
             entry = me.pending.get(requestId);
 
         if (!entry) return null;
 
-        me.pending.delete(requestId);
-
-        if (entry.timer) {
-            clearTimeout(entry.timer);
-            entry.timer = null
-        }
-
-        for (const fn of entry.cleanup) {
-            try {
-                fn()
-            } catch {
-                // Listener already removed
-            }
-        }
-
-        entry.cleanup = [];
-
         const
-            decidedAt = new Date().toISOString(),
-            outcome   = option ? 'selected' : 'cancelled',
-            record    = Object.freeze({
+            decidedAt     = new Date().toISOString(),
+            outcome       = option ? 'selected' : 'cancelled',
+            priorPending  = new Map(me.pending),
+            priorResolved = new Map(me.resolved),
+            record        = Object.freeze({
                 asked    : entry.request.asked,
                 decidedAt,
                 decidedBy,
@@ -782,11 +807,22 @@ class PermissionService extends Base {
                 status
             });
 
+        me.pending.delete(requestId);
         me.recordResolved(record);
 
         if (persist) {
-            me.persist()
+            try {
+                me.persist()
+            } catch (error) {
+                if (rollbackOnPersistError) {
+                    me.pending  = priorPending;
+                    me.resolved = priorResolved;
+                    throw error
+                }
+            }
         }
+
+        me.cleanupEntry(entry);
 
         me.isDestroyed || me.fire('requestClosed', {
             ...record,

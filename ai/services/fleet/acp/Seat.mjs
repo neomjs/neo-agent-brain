@@ -445,12 +445,27 @@ class Seat extends Base {
             me.state = 'asks'
         }
 
+        let abortTimer = null,
+            onAbort    = null;
+
         try {
-            rawResult = await Promise.race([
-                me.permissionFn?.(params, {seat: me, signal, turnSignal}),
-                new Promise(resolve => signal.addEventListener('abort', () => resolve(null), {once: true}))
-            ])
+            const
+                pending     = me.permissionFn?.(params, {seat: me, signal, turnSignal}),
+                abortResult = new Promise(resolve => {
+                    onAbort = () => {
+                        // Let an abort-aware permissionFn finish resolving its provenance record on
+                        // the microtask queue before falling back to null for opaque callbacks.
+                        abortTimer = setImmediate(() => resolve(null))
+                    };
+
+                    signal.aborted ? onAbort() : signal.addEventListener('abort', onAbort, {once: true})
+                });
+
+            rawResult = await Promise.race([pending, abortResult])
         } finally {
+            onAbort && signal.removeEventListener('abort', onAbort);
+            abortTimer && clearImmediate(abortTimer);
+
             if (!me.isDestroyed) {
                 me.pendingPermissions = Math.max(0, me.pendingPermissions - 1);
 

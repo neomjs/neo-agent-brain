@@ -673,5 +673,160 @@ test.describe('Neo.ai.services.fleet.acp.PermissionService', () => {
             outcome  : 'selected',
             reason   : 'matched-read-rule'
         })
+    });
+
+    test('failed persistence rolls back both open and answer transitions cleanly across disk, queue, seat, and retry', async () => {
+        const
+            service      = createService(),
+            origPersist  = service.persist.bind(service),
+            openedEvents = [],
+            closedEvents = [];
+
+        service.on('requestOpen',   event => openedEvents.push(event));
+        service.on('requestClosed', event => closedEvents.push(event));
+
+        // 1. Opening a question while persist() throws leaves no phantom pending request or leaked listeners.
+        let failNextPersist = true;
+
+        service.persist = () => {
+            if (failNextPersist) {
+                failNextPersist = false;
+                throw new Error('simulated disk full on open')
+            }
+
+            return origPersist()
+        };
+
+        await expect(service.requestPermission({
+            options  : [{kind: 'allow_once', name: 'Allow', optionId: 'yes'}, {kind: 'reject_once', name: 'Refuse', optionId: 'no'}],
+            seatId   : 'seat-a',
+            sessionId: 'session-fail-open',
+            toolCall : {kind: 'write', rawInput: {path: '/repo/a.txt'}, toolCallId: 'call-fail-open'}
+        })).rejects.toThrow('simulated disk full on open');
+
+        expect(service.listPermissionRequests({}, ADMIT_A).count).toBe(0);
+        expect(service.pending.size).toBe(0);
+        expect(openedEvents).toHaveLength(0);
+
+        // 2. Answering a real waiting seat while persist() throws rolls back cleanly so disk, queue, seat, and retry agree.
+        const seat = createSeat(service, {seatId: 'seat-a'});
+
+        await seat.start();
+
+        const turn = seat.prompt('ask');
+
+        await until(() => service.listPermissionRequests({}, ADMIT_A).count === 1 && seat.state === 'asks');
+
+        const
+            listed    = service.listPermissionRequests({}, ADMIT_A),
+            requestId = listed.requests[0].requestId,
+            diskBefore = JSON.parse(fs.readFileSync(service.getStorePath(), 'utf8'));
+
+        expect(diskBefore.pending.map(item => item.requestId)).toEqual([requestId]);
+        expect(diskBefore.resolved).toHaveLength(0);
+
+        failNextPersist = true;
+
+        expect(() => service.answerPermission({optionId: 'no', requestId}, ADMIT_A))
+            .toThrow('simulated disk full on open');
+
+        // Disk, queue, resolved map, events, and waiting seat must still agree after rollback.
+        expect(service.listPermissionRequests({}, ADMIT_A).requests.map(item => item.requestId)).toEqual([requestId]);
+        expect(service.resolved.has(requestId)).toBe(false);
+        expect(closedEvents).toHaveLength(0);
+        expect(seat.state).toBe('asks');
+        expect(seat.pendingPermissions).toBe(1);
+
+        const diskAfterFail = JSON.parse(fs.readFileSync(service.getStorePath(), 'utf8'));
+
+        expect(diskAfterFail.pending.map(item => item.requestId)).toEqual([requestId]);
+        expect(diskAfterFail.resolved).toHaveLength(0);
+
+        // Once persistence recovers, repeating the answer settles the waiting seat cleanly.
+        const retried = service.answerPermission({optionId: 'no', requestId}, ADMIT_A);
+
+        expect(retried).toMatchObject({
+            decidedBy: OWNER_A,
+            ok       : true,
+            optionId : 'no',
+            requestId,
+            status   : 'answered'
+        });
+
+        expect(await turn).toEqual({stopReason: 'end_turn'});
+        expect(seat.state).toBe('idle');
+        expect(seat.pendingPermissions).toBe(0);
+        expect(service.listPermissionRequests({}, ADMIT_A).count).toBe(0);
+        expect(closedEvents).toHaveLength(1);
+        expect(closedEvents[0].requestId).toBe(requestId);
+
+        const diskAfterRetry = JSON.parse(fs.readFileSync(service.getStorePath(), 'utf8'));
+
+        expect(diskAfterRetry.pending).toHaveLength(0);
+        expect(diskAfterRetry.resolved.map(item => item.requestId)).toContain(requestId);
+
+        // Now a subsequent duplicate answer honestly reports already-answered.
+        expect(service.answerPermission({optionId: 'yes', requestId}, ADMIT_A)).toMatchObject({
+            decidedBy: OWNER_A,
+            ok       : false,
+            optionId : 'no',
+            requestId,
+            status   : 'already-answered'
+        });
+
+        await seat.stop()
+    });
+
+    test('cancelling a waiting turn preserves the queued requestId across requestClosed, lastPermissionOutcome, and transcript', async () => {
+        const
+            transcriptDir = path.join(cwd, 'cancel-provenance-transcripts'),
+            service       = createService(),
+            closedEvents  = [],
+            seat          = createSeat(service, {seatId: 'seat-a', transcriptDir});
+
+        service.on('requestClosed', event => closedEvents.push(event));
+
+        await seat.start();
+
+        const turn = seat.prompt('ask-wait');
+
+        await until(() => service.listPermissionRequests({}, ADMIT_A).count === 1 && seat.state === 'asks');
+
+        const queuedId = service.listPermissionRequests({}, ADMIT_A).requests[0].requestId;
+
+        expect(seat.cancel()).toBe(true);
+        expect(await turn).toEqual({stopReason: 'cancelled'});
+
+        const sessionId = seat.sessionId;
+
+        await seat.stop();
+
+        expect(closedEvents).toHaveLength(1);
+        expect(closedEvents[0]).toMatchObject({
+            decidedBy: 'system:cancelled',
+            outcome  : 'cancelled',
+            reason   : 'turn-cancelled',
+            requestId: queuedId,
+            status   : 'cancelled'
+        });
+        expect(seat.lastPermissionOutcome).toMatchObject({
+            decidedBy: 'system:cancelled',
+            optionId : null,
+            outcome  : 'cancelled',
+            reason   : 'turn-cancelled',
+            requestId: queuedId
+        });
+
+        const
+            transcript = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId}),
+            permEntry  = transcript.entries.find(entry => entry.kind === 'permission');
+
+        expect(permEntry).toMatchObject({
+            decidedBy: 'system:cancelled',
+            optionId : null,
+            outcome  : 'cancelled',
+            reason   : 'turn-cancelled',
+            requestId: queuedId
+        })
     })
 });
