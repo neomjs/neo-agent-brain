@@ -2992,6 +2992,165 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
         expect(namedWakes.wakes.map(({to, role, kind}) => ({to, role, kind}))).toEqual([
             {to: CLIO, role: 'reviewer', kind: 'review'},
             {to: CLIO, role: 'reviewer', kind: 'respond-comment'}
-        ])
+        ]);
+
+        // 5. Configured GitHub-only identities (@neo-dot-dorothy) with unknown-route control stay excluded from
+        // direct outside reply fallbacks (last commenter, requested, opinions, reviews) and unsent reply reuse
+        const
+            unknownRoute = () => 'unknown',
+            dorothyCases = [
+                ['dorothy-last-commenter', {
+                    ci   : 'pending',
+                    turns: [{at: iso(0), by: DOROTHY, member: true}, {at: iso(1), by: 'login:contributor', member: false}]
+                }],
+                ['dorothy-requested', {
+                    ci       : 'pending',
+                    requested: [DOROTHY],
+                    turns    : [{at: iso(1), by: 'login:contributor', member: false}]
+                }],
+                ['dorothy-opinion', {
+                    ci      : 'pending',
+                    opinions: [{reviewer: DOROTHY, state: 'COMMENTED', onHead: true, bot: false, at: iso(0)}],
+                    turns   : [{at: iso(1), by: 'login:contributor', member: false}]
+                }],
+                ['dorothy-review', {
+                    ci     : 'pending',
+                    reviews: [{reviewer: DOROTHY, onHead: true, bot: false}],
+                    turns  : [{at: iso(1), by: 'login:contributor', member: false}]
+                }]
+            ];
+
+        for (const [label, change] of dorothyCases) {
+            for (const blockedRoster of [fableRoster, withDorothy]) {
+                const run = journey();
+                run.step(0, [{repo: 'neomjs/neo', number: 1410, owner: outside, ci: 'pending', turns: []}], {}, {
+                    routeOf: unknownRoute, rotationSeats: blockedRoster, seatPresence: presenceOf(blockedRoster), seatFamilies: families
+                });
+                const first = run.step(1, [{repo: 'neomjs/neo', number: 1410, owner: outside, ...change}], {}, {
+                    routeOf: unknownRoute, rotationSeats: blockedRoster, seatPresence: presenceOf(blockedRoster), seatFamilies: families
+                });
+                expect(first.wakes, `${label} (${blockedRoster.length}) holds pending`).toEqual([]);
+                expect(Object.values(first.ledger.holding), `${label} (${blockedRoster.length}) pending slot`)
+                    .toEqual([expect.objectContaining({
+                        status: 'pending',
+                        wake  : expect.objectContaining({to: '@rotation', kind: 'respond-comment', episode: iso(1)})
+                    })]);
+
+                const arrival = run.step(2, [{repo: 'neomjs/neo', number: 1410, head: HEAD_2, owner: outside, ...change}], {}, {
+                    routeOf: unknownRoute, rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+                });
+                expect(arrival.wakes.map(({to, requestReviewer, kind, episode}) => ({
+                    to, requestReviewer: requestReviewer ?? null, kind, episode
+                })), `${label} (${blockedRoster.length}) wakes Julia once`)
+                    .toEqual([{to: JULIA, requestReviewer: null, kind: 'respond-comment', episode: iso(1)}]);
+
+                expect(run.step(3, [{repo: 'neomjs/neo', number: 1410, head: HEAD_2, owner: outside, ...change}], {}, {
+                    routeOf: unknownRoute, rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+                }).wakes, `${label} (${blockedRoster.length}) no repeat`).toEqual([])
+            }
+
+            // When Julia is already available, wake Julia directly (never Dorothy)
+            const direct = journey();
+            direct.step(0, [{repo: 'neomjs/neo', number: 1411, owner: outside, ci: 'pending', turns: []}], {}, {
+                routeOf: unknownRoute, rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+            });
+            const woken = direct.step(1, [{repo: 'neomjs/neo', number: 1411, owner: outside, ...change}], {}, {
+                routeOf: unknownRoute, rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+            });
+            expect(woken.wakes.map(({to, requestReviewer, kind}) => ({to, requestReviewer: requestReviewer ?? null, kind})), `${label} direct`)
+                .toEqual([{to: JULIA, requestReviewer: null, kind: 'respond-comment'}])
+        }
+
+        // Unsent pending direct reply slot held for Dorothy is NOT reused on eligible outside PRs;
+        // episode stays preserved through pending rotation and wakes Julia once on arrival
+        const
+            unsentRow    = {
+                repo  : 'neomjs/neo',
+                number: 1412,
+                owner : outside,
+                ci    : 'pending',
+                turns : [{at: iso(0), by: DOROTHY, member: true}, {at: iso(1), by: 'login:contributor', member: false}]
+            },
+            seededSlot   = JSON.stringify(['neomjs/neo', 1412, HEAD, DOROTHY, 'respond-comment']),
+            seededLedger = {
+                pulse  : iso(1),
+                holding: {
+                    [seededSlot]: {
+                        status: 'pending',
+                        wake  : {
+                            key    : `open-work:${seededSlot}`,
+                            pr     : 'neomjs/neo#1412',
+                            repo   : 'neomjs/neo',
+                            number : 1412,
+                            head   : HEAD,
+                            to     : DOROTHY,
+                            role   : 'reviewer',
+                            kind   : 'respond-comment',
+                            episode: iso(1)
+                        }
+                    }
+                },
+                pendingMerges: {},
+                baselines    : {}
+            },
+            requeued = planOpenWorkWakes({
+                state        : state(2, [unsentRow]),
+                ledger       : seededLedger,
+                now          : at(2),
+                routeOf      : unknownRoute,
+                rotationSeats: fableRoster,
+                seatPresence : presenceOf(fableRoster),
+                seatFamilies : families
+            });
+
+        expect(requeued.wakes).toEqual([]);
+        expect(Object.values(requeued.ledger.holding)).toEqual([expect.objectContaining({
+            status: 'pending',
+            wake  : expect.objectContaining({to: '@rotation', kind: 'respond-comment', episode: iso(1)})
+        })]);
+
+        const afterReuseArrival = planOpenWorkWakes({
+            state        : state(3, [unsentRow]),
+            ledger       : JSON.parse(JSON.stringify(requeued.ledger)),
+            now          : at(3),
+            routeOf      : unknownRoute,
+            rotationSeats: withJulia,
+            seatPresence : presenceOf(withJulia),
+            seatFamilies : families
+        });
+        expect(afterReuseArrival.wakes.map(({to, requestReviewer, kind, episode}) => ({
+            to, requestReviewer: requestReviewer ?? null, kind, episode
+        }))).toEqual([{to: JULIA, requestReviewer: null, kind: 'respond-comment', episode: iso(1)}]);
+
+        // Preserved controls under unknown-route: explicit named second read and team PR replies stay direct
+        const namedAfterDorothy = journey();
+        namedAfterDorothy.step(0, [{repo: 'neomjs/neo', number: 1413, owner: outside, ci: 'pending', requested: [CLIO], reviewRecords: namedRecords, turns: []}], {}, {
+            routeOf: unknownRoute, rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+        });
+        expect(namedAfterDorothy.step(1, [{
+            repo         : 'neomjs/neo',
+            number       : 1413,
+            owner        : outside,
+            ci           : 'pending',
+            requested    : [CLIO],
+            reviewRecords: namedRecords,
+            turns        : [{at: iso(0), by: DOROTHY, member: true}, {at: iso(1), by: 'login:contributor', member: false}]
+        }], {}, {
+            routeOf: unknownRoute, rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+        }).wakes.map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: CLIO, role: 'reviewer', kind: 'respond-comment'}]);
+
+        const teamReply = journey();
+        teamReply.step(0, [{repo: 'neomjs/neo', number: 1414, owner: {kind: 'seat', seat: ADA}, ci: 'pending', turns: []}], {}, {
+            routeOf: unknownRoute, rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+        });
+        expect(teamReply.step(1, [{
+            repo  : 'neomjs/neo',
+            number: 1414,
+            owner : {kind: 'seat', seat: ADA},
+            ci    : 'pending',
+            turns : [{at: iso(0), by: DOROTHY, member: true}, {at: iso(1), by: 'login:contributor', member: false}]
+        }], {}, {
+            routeOf: unknownRoute, rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+        }).wakes.map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: ADA, role: 'author', kind: 'respond-comment'}])
     })
 });

@@ -106,6 +106,31 @@ export function githubSeatFamiliesOf(githubRoutedSeats = DEFAULT_GITHUB_ROUTED_R
     return families
 }
 
+/**
+ * @summary Whether `seat` identifies a configured GitHub-routed reviewer seat (matching its
+ * canonical `@seat` key or `@<login>`, case-insensitively). GitHub-routed seats participate via
+ * GitHub review requests rather than direct plane wake delivery.
+ * @param {*} seat
+ * @param {Object<String, {family?: String, login?: String}>|null} [githubRoutedSeats=DEFAULT_GITHUB_ROUTED_REVIEW_SEATS]
+ * @returns {Boolean}
+ */
+export function isGithubRoutedSeat(seat, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS) {
+    if (!isSeat(seat) || !githubRoutedSeats || typeof githubRoutedSeats !== 'object' || Array.isArray(githubRoutedSeats)) {
+        return false
+    }
+
+    const lower = seat.toLowerCase();
+
+    for (const [key, config] of Object.entries(githubRoutedSeats)) {
+        if (!isSeat(key) || !config || typeof config !== 'object' || Array.isArray(config)) continue;
+        if (key.toLowerCase() === lower) return true;
+        const login = typeof config.login === 'string' ? config.login.trim().toLowerCase() : '';
+        if (login && `@${login}` === lower) return true
+    }
+
+    return false
+}
+
 const RESERVED_FABLE_SEAT_PATTERN = /^@neo-fable(?:-|$)/i;
 
 /**
@@ -568,9 +593,10 @@ export function operatorMergeVisibility(row, {holder = null, seatFamilies = null
  * it and the next outside turn opens another. An outside turn needs an author GitHub still names: a bot's turn, or
  * one whose author is gone, is neither a question nor an answer. The PR's author seat answers its own PR; otherwise
  * the seat that spoke last, then a requested seat, then a seat that judged or reviewed it, and with none the
- * rotation. On eligible outside contributor PRs, reserved Fable seats are skipped unless `reviewRecords` certifies
- * another maintainer explicitly requested that seat as a named second reviewer, so incidental Fable comments do not
- * pull Fable seats back into routine outside replies. `turns` holds only the conversation's latest page, so the owed
+ * rotation. On eligible outside contributor PRs, configured GitHub-routed seats (which carry no plane inbox)
+ * are always skipped, and reserved Fable seats are skipped unless `reviewRecords` certifies another maintainer
+ * explicitly requested that seat as a named second reviewer, so incidental comments or requests do not direct
+ * plane reply wakes to GitHub-only or reserved seats. `turns` holds only the conversation's latest page, so the owed
  * turn can slide out of it: a `held` episode stays the episode until a member turn after it shows.
  * @param {Object} row An open row of the producer's snapshot.
  * @param {Object} [options]
@@ -579,9 +605,11 @@ export function operatorMergeVisibility(row, {holder = null, seatFamilies = null
  *     the turns it woke a seat for; only a later outside turn is owed.
  * @param {Iterable<String>|null} [options.reservedSeats=null] Reserved routine seats excluded from routine outside
  *     reply custody unless explicitly requested by another maintainer; `null` uses the `@neo-fable*` default.
+ * @param {Object<String, {family?: String, login?: String}>|null} [options.githubRoutedSeats=DEFAULT_GITHUB_ROUTED_REVIEW_SEATS]
+ *     Configured GitHub-routed reviewer seats excluded from direct plane reply custody on eligible outside PRs.
  * @returns {{role: 'author'|'reviewer'|'rotation', kind: 'respond-comment', ids: String[], episode: String}|null}
  */
-export function responderOf({draft, owner, bot = false, authorType = null, authorAssociation = null, requested = [], reviews = [], opinions = [], reviewRecords = null, turns}, {held = null, since = null, reservedSeats = null} = {}) {
+export function responderOf({draft, owner, bot = false, authorType = null, authorAssociation = null, requested = [], reviews = [], opinions = [], reviewRecords = null, turns}, {held = null, since = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
     if (draft || bot || authorType === 'Bot' || !Array.isArray(turns)) return null;
 
     const
@@ -603,7 +631,9 @@ export function responderOf({draft, owner, bot = false, authorType = null, autho
         eligible   = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation}),
         canRespond = seat => {
             if (!isSeat(seat)) return false;
-            if (!eligible || !isReservedRoutineSeat(seat, reservedSeats)) return true;
+            if (!eligible) return true;
+            if (isGithubRoutedSeat(seat, githubRoutedSeats)) return false;
+            if (!isReservedRoutineSeat(seat, reservedSeats)) return true;
             const actorLogin = latestRequestActorLogin(seat, reviewRecords);
             return Boolean(actorLogin && actorLogin !== seat.slice(1).toLowerCase())
         },

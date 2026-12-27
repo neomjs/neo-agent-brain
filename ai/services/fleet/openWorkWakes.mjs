@@ -57,8 +57,8 @@ import {projectActiveReviewLoad}           from '../memory-core/helpers/reviewLo
 import {openWorkFreshness, STALE_AFTER_MS} from './openWorkFreshness.mjs';
 import {
     activeCiRepairClassification, ciRepairEvidenceOf, decidableRow, DEFAULT_GITHUB_ROUTED_REVIEW_SEATS,
-    githubSeatFamiliesOf, holderOf, incompleteRow, isEligibleOutsidePullRequest, isReservedRoutineSeat,
-    mergeLineOf, responderOf
+    githubSeatFamiliesOf, holderOf, incompleteRow, isEligibleOutsidePullRequest, isGithubRoutedSeat,
+    isReservedRoutineSeat, mergeLineOf, responderOf
 } from './openWorkHolder.mjs';
 import {isOpenWorkCiIncompleteReads, OPEN_WORK_WAKE_REASONS as REASONS, unblockedEpisodeOf} from './openWorkWakeMessage.mjs';
 import {OPEN_WORK_QUERY_COSTS}                                                              from '../github-workflow/queries/openWorkQueries.mjs';
@@ -788,7 +788,7 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             existing = Object.values(holding).find(({wake}) => wake.pr === row.key && wake.kind === 'respond-comment') ?? null,
             held     = existing?.wake.episode ?? null;
 
-        let responder = responderOf(row, {held, reservedSeats});
+        let responder = responderOf(row, {held, reservedSeats, githubRoutedSeats: githubSeats});
 
         if (!responder || !REASONS[responder.kind]) return;
 
@@ -802,7 +802,7 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             if (triage?.status === 'admitted' && native(triage.wake.to) && !triage.wake.requestReviewer) {
                 const coveredEpisode = responder.episode;
 
-                responder = responderOf(row, {held, since: triage.wake.episode, reservedSeats});
+                responder = responderOf(row, {held, since: triage.wake.episode, reservedSeats, githubRoutedSeats: githubSeats});
 
                 if (!responder) {
                     if (existing && (existing.status === 'admitted' || existing.status === 'baseline') &&
@@ -825,7 +825,8 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
                 role = 'reviewer';
                 ids  = [triage.wake.to]
             } else if (existing && existing.wake.role !== 'rotation' && native(existing.wake.to) &&
-                (existing.status === 'admitted' || !isEligibleOutsidePullRequest(row) || !isReservedRoutineSeat(existing.wake.to, reservedSeats)) &&
+                (existing.status === 'admitted' || !isEligibleOutsidePullRequest(row) ||
+                    (!isReservedRoutineSeat(existing.wake.to, reservedSeats) && !isGithubRoutedSeat(existing.wake.to, githubSeats))) &&
                 Date.parse(responder.episode) <= Date.parse(existing.wake.episode)) {
                 holdSeat(row, existing.wake.to, existing.wake.role, responder.kind, rowBaseline, existing.wake.episode);
                 return
