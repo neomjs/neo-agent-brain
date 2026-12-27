@@ -1,11 +1,11 @@
-import {spawn}                                         from 'node:child_process';
-import {once}                                          from 'node:events';
-import {createRequire}                                 from 'node:module';
-import AiConfig                                        from '../../../config.mjs';
-import Base                                            from 'neo.mjs/src/core/Base.mjs';
-import Connection                                      from './Connection.mjs';
-import Transcript                                      from './Transcript.mjs';
-import {ERROR_CODES, protocolError}                    from './framing.mjs';
+import {spawn}                      from 'node:child_process';
+import {once}                       from 'node:events';
+import {createRequire}              from 'node:module';
+import AiConfig                     from '../../../config.mjs';
+import Base                         from 'neo.mjs/src/core/Base.mjs';
+import Connection                   from './Connection.mjs';
+import Transcript                   from './Transcript.mjs';
+import {ERROR_CODES, protocolError} from './framing.mjs';
 import {
     formatPermissionPrompt,
     normalizePermissionOptions
@@ -828,9 +828,9 @@ class Seat extends Base {
 
         if (me.serverPlan) {
             const
-                rows         = normalizeServerPlanRows(me.serverPlan),
-                needsPlane   = rows.some(row => row.enabled && row.transport === 'streamable-http' && !row.url),
-                resources    = needsPlane ? me.resolvePlaneResources() : null;
+                rows       = normalizeServerPlanRows(me.serverPlan),
+                needsPlane = rows.some(row => row.enabled && row.transport === 'streamable-http' && !row.url),
+                resources  = needsPlane ? me.resolvePlaneResources() : null;
 
             resolved = planToAcpMcpServers({
                 agentosRuntimeRoot: me.agentosRuntimeRoot,

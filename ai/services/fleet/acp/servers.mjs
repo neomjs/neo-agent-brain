@@ -1,7 +1,7 @@
-import path                                       from 'node:path';
+import path                                           from 'node:path';
 import {MCP_SERVERS, mcpCatalogFor, resolveMcpMatrix} from '../../../../src/fleet/contract/mcpServers.mjs';
-import {MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS}   from '../managedAgentWorkspacePlan.mjs';
-import {REMOTE_MCP_CREDENTIAL_ENV_VAR}              from '../mcpServers.mjs';
+import {MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS}     from '../managedAgentWorkspacePlan.mjs';
+import {REMOTE_MCP_CREDENTIAL_ENV_VAR}                from '../mcpServers.mjs';
 
 /**
  * @module ai/services/fleet/acp/servers
@@ -13,10 +13,10 @@ import {REMOTE_MCP_CREDENTIAL_ENV_VAR}              from '../mcpServers.mjs';
  */
 
 const
-    NEO_MCP_NAME_PREFIX  = 'neo-mjs-',
-    REMOTE_SERVER_KEYS   = new Set(['memory-core', 'knowledge-base']),
-    SECRET_HEADER_NAMES  = new Set(['authorization', 'proxy-authorization', 'x-api-key']),
-    SECRET_ENV_NAMES     = new Set([
+    NEO_MCP_NAME_PREFIX = 'neo-mjs-',
+    REMOTE_SERVER_KEYS  = new Set(['memory-core', 'knowledge-base']),
+    SECRET_HEADER_NAMES = new Set(['authorization', 'proxy-authorization', 'x-api-key']),
+    SECRET_ENV_NAMES    = new Set([
         REMOTE_MCP_CREDENTIAL_ENV_VAR,
         'GH_TOKEN',
         'GITHUB_TOKEN',

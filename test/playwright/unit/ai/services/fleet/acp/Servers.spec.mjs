@@ -5,16 +5,16 @@ setup({
     appConfig: {name: 'AcpSeatServersTest'}
 });
 
-import {test, expect}                       from '@playwright/test';
-import {execFileSync, spawn}                from 'node:child_process';
-import crypto                               from 'node:crypto';
-import fs                                   from 'node:fs';
-import os                                   from 'node:os';
-import path                                 from 'node:path';
-import {fileURLToPath}                      from 'node:url';
-import Neo                                  from 'neo.mjs/src/Neo.mjs';
-import * as core                            from 'neo.mjs/src/core/_export.mjs';
-import Seat                                 from '../../../../../../../ai/services/fleet/acp/Seat.mjs';
+import {test, expect}        from '@playwright/test';
+import {execFileSync, spawn} from 'node:child_process';
+import crypto                from 'node:crypto';
+import fs                    from 'node:fs';
+import os                    from 'node:os';
+import path                  from 'node:path';
+import {fileURLToPath}       from 'node:url';
+import Neo                   from 'neo.mjs/src/Neo.mjs';
+import * as core             from 'neo.mjs/src/core/_export.mjs';
+import Seat                  from '../../../../../../../ai/services/fleet/acp/Seat.mjs';
 import {
     BRIDGE_ENTRYPOINT,
     SERVER_USAGE_STATES,
@@ -25,8 +25,8 @@ import {
     redactSecrets,
     summarizeServerUsage
 }                                           from '../../../../../../../ai/services/fleet/acp/servers.mjs';
-import {createManagedAgentWorkspacePlan}    from '../../../../../../../ai/services/fleet/managedAgentWorkspacePlan.mjs';
-import {REMOTE_MCP_CREDENTIAL_ENV_VAR}      from '../../../../../../../ai/services/fleet/mcpServers.mjs';
+import {createManagedAgentWorkspacePlan} from '../../../../../../../ai/services/fleet/managedAgentWorkspacePlan.mjs';
+import {REMOTE_MCP_CREDENTIAL_ENV_VAR}   from '../../../../../../../ai/services/fleet/mcpServers.mjs';
 
 const
     AGENT        = fileURLToPath(new URL('../fixtures/acpServersAgent.mjs', import.meta.url)),
@@ -47,9 +47,9 @@ const
  */
 function snapshotOutside(root, skipDir) {
     const
-        entries  = [],
-        skipAbs  = path.resolve(skipDir),
-        walk     = current => {
+        entries = [],
+        skipAbs = path.resolve(skipDir),
+        walk    = current => {
             for (const name of fs.readdirSync(current).sort()) {
                 const full = path.join(current, name);
 

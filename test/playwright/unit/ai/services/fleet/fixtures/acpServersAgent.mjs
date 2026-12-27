@@ -127,8 +127,8 @@ const turns = {
 const methods = {
     initialize: () => ({
         agentCapabilities: {
-            loadSession       : !has('--no-load'),
-            mcpCapabilities   : {
+            loadSession    : !has('--no-load'),
+            mcpCapabilities: {
                 http: !has('--no-http'),
                 ...(has('--no-stdio') && {stdio: false})
             },
