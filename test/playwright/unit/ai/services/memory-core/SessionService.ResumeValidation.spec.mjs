@@ -412,6 +412,44 @@ test.describe('SessionService validateSessionForResume (#10725)', () => {
         }
     });
 
+    test('a receipt that cannot be restored is counted, and the sweep still reaches its sessions', async () => {
+        const GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default;
+        await GraphService.ready();
+
+        const
+            sqlite    = GraphService.db.storage.db,
+            service   = SDK.Memory_SessionService,
+            sessionId = `corrupt-receipt-${crypto.randomUUID()}`,
+            originals = {
+                findSessionsToSummarize: service.findSessionsToSummarize,
+                claimSummarizationJob  : service.claimSummarizationJob
+            },
+            originalConsoleError = console.error,
+            claimed              = [],
+            lines                = [];
+
+        sqlite.prepare(`
+            INSERT INTO SummarizationJobs (session_id, status, result_envelope, result_encoding, result_staged_at)
+            VALUES (?, 'completed', ?, 'gzip-json-v1', 1)
+        `).run(sessionId, Buffer.from('not-gzip'));
+        Object.assign(service, {
+            findSessionsToSummarize: async () => ['waiting'],
+            claimSummarizationJob  : id => claimed.push(id) < 0
+        });
+        console.error = (...args) => lines.push(args.join(' '));
+
+        try {
+            await service.summarizeSessions();
+
+            expect(claimed).toEqual(['waiting']);
+            expect(lines.find(line => line.includes('drift complete'))).toContain('unverifiedReceipts=1');
+        } finally {
+            Object.assign(service, originals);
+            console.error = originalConsoleError;
+            sqlite.prepare('DELETE FROM SummarizationJobs WHERE session_id = ?').run(sessionId);
+        }
+    });
+
     test('#13462: summarizeSessions enables completed-row repair for drift candidates', async () => {
         const originalFind      = SDK.Memory_SessionService.findSessionsToSummarize;
         const originalClaim     = SDK.Memory_SessionService.claimSummarizationJob;
