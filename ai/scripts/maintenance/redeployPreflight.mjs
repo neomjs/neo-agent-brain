@@ -21,6 +21,7 @@ import {
     PRIMARY_STORE_VOLUME_NAME,
     PRIMARY_VOLUME_STATE
 } from '../../services/fleet/primaryStoreVolume.mjs';
+import {collectProjectBindMountFindings} from './bindMountDrift.mjs';
 
 /**
  * @module ai/scripts/maintenance/redeployPreflight
@@ -263,6 +264,7 @@ export async function writeInitializationMarker({backupRoot, decision, fsModule 
  * @param {Function} [options.probeFn=verifyLatestBackupRestorable] Probe seam.
  * @param {Function} [options.primaryVolumeProbeFn=observePrimaryStoreVolume] Docker observer seam.
  * @param {Function} [options.observeTargetConfigDigestFn=observeTargetConfigDigest] Container-config digest observer seam.
+ * @param {Function} [options.bindMountProbeFn=collectProjectBindMountFindings] Read-only bind-mount observer seam.
  * @param {Object} [options.fsModule=fs] Filesystem seam.
  * @returns {Promise<Object>}
  */
@@ -278,6 +280,7 @@ export async function runRedeployPreflight({
     probeFn                     = verifyLatestBackupRestorable,
     primaryVolumeProbeFn        = observePrimaryStoreVolume,
     observeTargetConfigDigestFn = observeTargetConfigDigest,
+    bindMountProbeFn            = collectProjectBindMountFindings,
     fsModule                    = fs
 } = {}) {
     const resolvedRoot  = backupRoot ?? AiConfig.backupPath,
@@ -298,6 +301,31 @@ export async function runRedeployPreflight({
 
     if (outcome.proceed && outcome.writeMarker) {
         await writeInitializationMarker({backupRoot: resolvedRoot, decision: outcome.decision, fsModule});
+    }
+
+    // Read-only bind-mount check across EVERY container in the Compose project, including services
+    // the deploy never recreates (`ingress`, `chroma`). A container whose host bind source vanished
+    // keeps running on a deleted inode and fails on the next reboot — the deleted-inode failure mode.
+    // This never mutates a container; findings are surfaced loudly and carried in the result.
+    // Only runs when the preflight is proceeding: a refusal must leave Docker untouched, and the
+    // refusal itself already stops the deploy before any container is addressed.
+    let bindMountFindings = [],
+        bindMountUnchecked = [];
+
+    if (outcome.proceed && typeof composeProject === 'string' && composeProject.trim().length > 0) {
+        const bindObservation = await bindMountProbeFn({composeProject});
+
+        bindMountFindings  = bindObservation.findings || [];
+        bindMountUnchecked = bindObservation.uncheckedNotes || [];
+
+        bindMountFindings.forEach(finding => {
+            const detail = finding.kind === 'missing-host-bind-source'
+                ? `container '${finding.container}'${finding.service ? ` (service '${finding.service}')` : ''} bind source '${finding.source}' -> '${finding.target}' is absent on disk`
+                : `container '${finding.container}' (service '${finding.service}') live bind mounts diverge from the rendered Compose profile`;
+
+            logger.warn(`[preflight] WARNING: ${detail}${finding.remediation ? ` — recreate with: ${finding.remediation}` : ''}`)
+        });
+        bindMountUnchecked.forEach(note => logger.warn(`[preflight] WARNING: ${note}`))
     }
 
     let activationReceipt = null;
@@ -329,6 +357,8 @@ export async function runRedeployPreflight({
         activationReceipt,
         activationReceiptPath  : activationReceipt ? activationReceiptPath : null,
         backupRoot             : resolvedRoot,
+        bindMountFindings,
+        bindMountUnchecked,
         bundleRoot             : verdict.bundleRoot ?? null,
         composeProject         : composeProject ?? null,
         markerPresent,

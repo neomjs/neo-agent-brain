@@ -249,19 +249,63 @@ function normalizeFinding(finding) {
  * @param {Object}   config.deployedRevisions    Service name → revision string, or `null` for unreadable.
  * @param {String|null} config.targetRevision    The resolved 40-hex target, or `null` when resolution failed.
  * @param {String[]} [config.uncheckedNotes]     Entrypoint-supplied items it could not evaluate.
+ * @param {Object[]} [config.bindMountFindings]  Read-only bind-mount findings from `bindMountDrift.mjs`.
+ * @param {String[]} [config.bindMountUnchecked] Bind-mount checks that could not be evaluated.
  * @returns {Object} `{clean, blockers, unchecked, notes, revisionDelta, contractDelta, configTransition}`
  */
 export function buildMigrationPlan({
     observedEnvByService, serviceScopes, census, desiredEnv = {}, composeIdentity, deployedRevisions,
-    targetRevision, uncheckedNotes = [], observationByService = null
+    targetRevision, uncheckedNotes = [], observationByService = null,
+    bindMountFindings = [], bindMountUnchecked = []
 }) {
     const blockers         = [],
-          unchecked        = [...uncheckedNotes],
+          unchecked        = [...uncheckedNotes, ...(Array.isArray(bindMountUnchecked) ? bindMountUnchecked : [])],
           notes            = [],
           configTransition = {},
           services         = Object.keys(observedEnvByService || {}).sort(),
           optionalPresent  = new Set(),
           attributed       = new Set();
+
+    // Bind-mount findings are observed on the live plane, not derived from the census. A missing
+    // host source is the deleted-inode failure mode; drift on a non-recreated service
+    // means the running container holds a mount the rendered profile no longer declares. Both block
+    // so `apply` cannot report a clean plan while a guaranteed next-reboot outage is present.
+    (Array.isArray(bindMountFindings) ? bindMountFindings : []).forEach(finding => {
+        if (finding.kind === 'missing-host-bind-source') {
+            blockers.push({
+                kind  : 'missing-host-bind-source',
+                key   : finding.service ? `${finding.service}:${finding.target}` : `${finding.container}:${finding.target}`,
+                reason: `container '${finding.container}'${finding.service ? ` (service '${finding.service}')` : ''} holds bind mount ` +
+                        `'${finding.source}' -> '${finding.target}' whose host source path is absent on disk (guaranteed ` +
+                        `reboot failure / deleted-inode mount)` +
+                        (finding.remediation ? ` — recreate with: ${finding.remediation}` : '')
+            });
+            return
+        }
+
+        if (finding.kind === 'bind-mount-drift') {
+            const detail = (finding.differences || []).map(difference => {
+                if (difference.kind === 'missing-live-mount') {
+                    return `missing live mount '${difference.target}' (rendered source '${difference.renderedSource}')`
+                }
+                if (difference.kind === 'source-mismatch') {
+                    return `'${difference.target}' live source '${difference.liveSource}' != rendered '${difference.renderedSource}'`
+                }
+                if (difference.kind === 'read-only-mismatch') {
+                    return `'${difference.target}' read-only ${difference.liveReadOnly} != rendered ${difference.renderedReadOnly}`
+                }
+                return `unexpected live mount '${difference.target}' (source '${difference.liveSource}')`
+            }).join('; ');
+
+            blockers.push({
+                kind  : 'bind-mount-drift',
+                key   : finding.service,
+                reason: `service '${finding.service}' (container '${finding.container}') is not recreated by this migration and its ` +
+                        `live bind mounts diverge from the rendered Compose profile: ${detail}` +
+                        (finding.remediation ? ` — recreate with: ${finding.remediation}` : '')
+            })
+        }
+    });
 
     // 1. Nothing observed at all. Refused before deriving anything, because an EMPTY observation would
     // otherwise derive "every required key is missing" — a spectacular-looking delta whose real cause is
