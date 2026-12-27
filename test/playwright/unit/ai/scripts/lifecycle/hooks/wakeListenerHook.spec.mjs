@@ -155,7 +155,7 @@ test.describe('AC-2: a digest wakes, the backlog does not', () => {
 
     test('a due handover opens the digest, and a gauge that cannot be read never costs the wake', async () => {
         const transcript = path.join(homeDir, 'session.jsonl'),
-              gauge      = payload => readHandoverLine(payload, async () => false),
+              gauge      = payload => readHandoverLine(payload, {isAway: async () => false}),
               wake       = async options => {
                   writeState({watermark: 50, source: SOURCE});
 
@@ -166,7 +166,7 @@ test.describe('AC-2: a digest wakes, the backlog does not', () => {
         expect(await wake()).toBe('[WAKE] D');
 
         fs.writeFileSync(transcript, '{"type":"assistant","message":{"usage":{"input_tokens":760000}}}\n');
-        expect(await wake()).toMatch(/^Context 760k of 1000k tokens: .+\n\n\[WAKE\] D$/);
+        expect(await wake()).toMatch(/^Context 760,000 tokens · hand over at 750k.+\n\n\[WAKE\] D$/);
 
         expect(await wake({transcript: path.join(homeDir, 'missing.jsonl')})).toBe('[WAKE] D');
         expect(await wake({gauge: undefined, transcript: undefined})).toBe('[WAKE] D')

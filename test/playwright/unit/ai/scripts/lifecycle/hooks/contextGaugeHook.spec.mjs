@@ -7,22 +7,21 @@ import {fileURLToPath} from 'node:url';
 
 import {
     countAutoCompactions,
-    HANDOVER_SHARE,
-    MODEL_WINDOW,
+    HANDOVER_AT,
     readContextTokens,
     readHandoverLine,
     TAIL_BYTES
 } from '../../../../../../../ai/scripts/lifecycle/hooks/claude/contextGaugeHook.mjs';
 
 /**
- * The Claude seat's context gauge (`contextGaugeHook.mjs`): a session past the handover line, or one the
- * harness has compacted, hears it before a model request, after a compaction and before a wake digest.
+ * The Claude seat's context gauge (`contextGaugeHook.mjs`): a session from 750k on, or one the harness has
+ * compacted, hears it before a model request, after a compaction and before a wake digest.
  */
 
 const
     HOOK     = fileURLToPath(new URL('../../../../../../../ai/scripts/lifecycle/hooks/claude/contextGaugeHook.mjs', import.meta.url)),
     MANIFEST = fileURLToPath(new URL('../../../../../../../ai/scripts/lifecycle/hooks/claude/events.manifest.json', import.meta.url)),
-    LINE     = MODEL_WINDOW * HANDOVER_SHARE;
+    LIMITS   = 'hand over at 750k · auto-compact at 817k';
 
 const
     // The harness splits one context over the four counters
@@ -36,9 +35,15 @@ const
 
 let dir, transcript;
 
+const compactWindow = (autoCompactWindow, file = 'settings.json') =>
+    fs.writeFileSync(path.join(dir, '.claude', file), JSON.stringify({autoCompactWindow}));
+
 test.beforeEach(() => {
     dir        = fs.mkdtempSync(path.join(os.tmpdir(), 'context-gauge-'));
-    transcript = path.join(dir, 'session.jsonl')
+    transcript = path.join(dir, 'session.jsonl');
+
+    fs.mkdirSync(path.join(dir, '.claude'));
+    compactWindow(850000)
 });
 
 test.afterEach(() => {
@@ -47,7 +52,8 @@ test.afterEach(() => {
 
 const write = (...records) => fs.writeFileSync(transcript, records.map(record => `${JSON.stringify(record)}\n`).join(''));
 
-const hear = (event, {isAway = here, ...payload} = {}) => readHandoverLine({hook_event_name: event, transcript_path: transcript, ...payload}, isAway);
+const hear = (event, {isAway = here, ...payload} = {}) =>
+    readHandoverLine({hook_event_name: event, transcript_path: transcript, ...payload}, {isAway, projectDir: dir});
 
 test.describe('the gauge', () => {
     test('is the last request of the session itself, however much its tools returned after it', () => {
@@ -86,22 +92,25 @@ test.describe('the gauge', () => {
 });
 
 test.describe('before a model request', () => {
-    test('says nothing at 749k and names the gauge at 750k', async () => {
-        write(request(LINE - 1000));
+    test('says nothing at 749k, and at 750k what the band above the prompt says', async () => {
+        write(request(HANDOVER_AT - 1000));
         expect(await hear('PostToolBatch')).toBeNull();
 
-        write(request(LINE));
+        write(request(HANDOVER_AT));
         expect(await hear('PostToolBatch')).toBe(
-            'Context 750k of 1000k tokens: trigger 1 of session-sunset holds. ' +
-            'This session hands over once the step at hand is done, and starts nothing new.'
+            `Context 750,000 tokens · ${LIMITS}. Trigger 1 of session-sunset holds: ` +
+            'this session hands over once the step at hand is done, and starts nothing new.'
         )
     });
 
-    test('takes the model window the harness names', async () => {
-        write(request(150000));
+    test('names the point where this seat compacts, its own setting first, and none without a setting', async () => {
+        write(request(800000));
 
-        expect(await hear('PostToolBatch')).toBeNull();
-        expect(await hear('PostToolBatch', {context_window: {context_window_size: 200000}})).toContain('Context 150k of 200k tokens')
+        compactWindow(1000000, 'settings.local.json');
+        expect(await hear('PostToolBatch')).toContain('hand over at 750k · auto-compact at 967k.');
+
+        fs.rmSync(path.join(dir, '.claude'), {recursive: true});
+        expect(await hear('PostToolBatch')).toContain('hand over at 750k. Trigger 1')
     });
 
     test('says nothing inside a subagent, whose context is not this one', async () => {
@@ -115,10 +124,10 @@ test.describe('after a compaction', () => {
     test('the handover the session missed is still due, before the harness has written the compaction down', async () => {
         write(request(816000));
 
-        expect(await hear('SessionStart', {source: 'compact'})).toMatch(/^Compacted at 816k of 1000k tokens: trigger 1 of session-sunset holds\./)
+        expect(await hear('SessionStart', {source: 'compact'})).toContain(`Compacted at 816,000 tokens · ${LIMITS}. Trigger 1 of session-sunset holds`)
     });
 
-    test('a person who compacts a session below the line hears nothing', async () => {
+    test('a person who compacts a session below 750k hears nothing', async () => {
         write(request(300000));
 
         expect(await hear('SessionStart', {source: 'compact'})).toBeNull()
@@ -126,11 +135,11 @@ test.describe('after a compaction', () => {
 });
 
 test.describe('before a wake digest', () => {
-    test('a compacted session hears it at any gauge, one that was never compacted only past the line', async () => {
+    test('a compacted session hears it at any gauge, one that was never compacted only from 750k on', async () => {
         write(request(816000), compacted('auto'), request(210000));
         expect(await hear('Stop')).toBe(
-            'Context 210k of 1000k tokens, compacted once: trigger 1 of session-sunset holds. ' +
-            'This session hands over now, and its successor takes the wakes below.'
+            `Context 210,000 tokens, compacted once · ${LIMITS}. Trigger 1 of session-sunset holds: ` +
+            'this session hands over now, and its successor takes the wakes below.'
         );
 
         write(compacted('auto'), compacted('auto'), request(210000));
@@ -139,8 +148,8 @@ test.describe('before a wake digest', () => {
         write(request(300000), compacted('manual'), request(210000));
         expect(await hear('Stop')).toBeNull();
 
-        write(request(LINE));
-        expect(await hear('Stop')).toMatch(/^Context 750k of 1000k tokens: /)
+        write(request(HANDOVER_AT));
+        expect(await hear('Stop')).toContain(`Context 750,000 tokens · ${LIMITS}.`)
     })
 });
 
@@ -171,12 +180,12 @@ test.describe('the process the harness runs', () => {
         write(request(800000));
         record('present');
 
-        const {status, stdout}     = run(payload, {NEO_OPERATOR_PRESENCE_PATH: presence}),
+        const {status, stdout}     = run(payload, {CLAUDE_PROJECT_DIR: dir, NEO_OPERATOR_PRESENCE_PATH: presence}),
               {hookSpecificOutput} = JSON.parse(stdout);
 
         expect(status).toBe(0);
         expect(hookSpecificOutput.hookEventName).toBe('PostToolBatch');
-        expect(hookSpecificOutput.additionalContext).toContain('Context 800k of 1000k tokens');
+        expect(hookSpecificOutput.additionalContext).toContain(`Context 800,000 tokens · ${LIMITS}.`);
 
         record('away');
         expect(run(payload, {NEO_OPERATOR_PRESENCE_PATH: presence})).toMatchObject({status: 0, stdout: ''})

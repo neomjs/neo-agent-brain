@@ -1566,10 +1566,10 @@ test.describe('ai/scripts/bootstrapWorktree', () => {
 
             const expected = enumerateProjection(path.resolve(process.cwd())).map(entry => entry.target).sort();
 
-            // The whole declared projection, not a sample: the eleven executables projectSeatHooks.spec
+            // The whole declared projection, not a sample: the twelve executables projectSeatHooks.spec
             // pins and both config artifacts, written with the provenance receipt that describes them.
             // A partial placement is the half-wired seat this test exists to end.
-            expect(expected.length).toBe(13);
+            expect(expected.length).toBe(14);
             expect(result.seatHooks.written.sort()).toEqual([...expected, PROVENANCE_RECEIPT].sort());
 
             for (const target of expected) {
@@ -1722,7 +1722,7 @@ test.describe('ai/scripts/bootstrapWorktree', () => {
             const composed = JSON.parse(await fs.readFile(path.join(claudeDir, 'settings.json'), 'utf-8'));
 
             expect(Object.keys(composed.hooks).sort())
-                .toEqual(['PostToolUse', 'PreToolUse', 'SessionStart', 'Stop', 'StopFailure', 'UserPromptSubmit']);
+                .toEqual(['PostToolBatch', 'PostToolUse', 'PreToolUse', 'SessionStart', 'Stop', 'StopFailure', 'UserPromptSubmit']);
 
             // The Engine's entry survived the Brain's pass — neither authority overwrote the other.
             expect(JSON.stringify(composed.hooks.PreToolUse)).toContain('rgReplaceGuardHook');

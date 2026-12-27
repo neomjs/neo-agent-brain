@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 
-import {decideOperatorAway}   from '../../stopHookDecision.mjs';
-import {isEntryModule}        from '../../../../services/shared/isEntryModule.mjs';
-import {readOperatorPresence} from '../seatConfig.mjs';
+import {decideOperatorAway}    from '../../stopHookDecision.mjs';
+import {isEntryModule}         from '../../../../services/shared/isEntryModule.mjs';
+import {readOperatorPresence}  from '../seatConfig.mjs';
+import {readSeatCompactWindow} from '../../../../services/fleet/seatCompactWindow.mjs';
 
 /**
  * @module ai/scripts/lifecycle/hooks/claude/contextGaugeHook
@@ -16,16 +17,16 @@ import {readOperatorPresence} from '../seatConfig.mjs';
  */
 
 /**
- * The share of the model window past which a handover is due: trigger 1 of the `session-sunset` skill.
+ * The context at which a Claude seat hands over, the operator's number: trigger 1 of the `session-sunset` skill.
  * @type {Number}
  */
-export const HANDOVER_SHARE = 0.75;
+export const HANDOVER_AT = 750000;
 
 /**
- * The model window of a Claude seat, for an event whose payload carries no `context_window`.
+ * How far below a seat's compact window Claude Code compacts: a window of 850k at 817k, one of 1M at 967k.
  * @type {Number}
  */
-export const MODEL_WINDOW = 1000000;
+export const COMPACT_RESERVE = 33000;
 
 /**
  * How much of a transcript's end is read for its last request. The request's own tool results follow it, and
@@ -117,33 +118,38 @@ async function isOperatorAway() {
 }
 
 /**
- * @summary The line a session hears when its handover is due.
+ * @summary The line a session hears when its handover is due, in the words of the band above the prompt:
+ * "hand over at 750k · auto-compact at 817k".
  *
- * Past {@link HANDOVER_SHARE} it is due at every event. Before a wake digest it is also due once the harness
+ * From {@link HANDOVER_AT} on it is due at every event. Before a wake digest it is also due once the harness
  * has compacted the session, whatever the gauge reads: that session missed its handover.
- * @param {Object}   payload                  The hook's parsed stdin.
- * @param {Function} [isAway=isOperatorAway] Reads the operator's presence, only when there is a line to say.
+ * @param {Object}   payload                                             The hook's parsed stdin.
+ * @param {Object}   [options]
+ * @param {Function} [options.isAway=isOperatorAway]                     Asked only when there is a line to say.
+ * @param {String}   [options.projectDir=process.env.CLAUDE_PROJECT_DIR] The checkout whose settings the session runs on.
  * @returns {Promise<String|null>} `null` when nothing is due, or while the operator is away.
  */
-export async function readHandoverLine(payload, isAway = isOperatorAway) {
+export async function readHandoverLine(payload, {isAway = isOperatorAway, projectDir = process.env.CLAUDE_PROJECT_DIR} = {}) {
     // A subagent has a context of its own, and this transcript is its parent's
     if (payload.agent_id) return null;
 
     const event       = payload.hook_event_name,
           atWork      = event === 'PostToolBatch' || event === 'SessionStart',
           tokens      = readContextTokens(payload.transcript_path),
-          window      = payload.context_window?.context_window_size ?? MODEL_WINDOW,
           compactions = atWork ? 0 : countAutoCompactions(payload.transcript_path);
 
-    if ((tokens < window * HANDOVER_SHARE && compactions === 0) || await isAway()) return null;
+    if ((tokens < HANDOVER_AT && compactions === 0) || await isAway()) return null;
 
-    const gauge   = `${Math.round(tokens / 1000)}k of ${Math.round(window / 1000)}k tokens`,
-          history = compactions === 0 ? '' : `, compacted ${compactions === 1 ? 'once' : `${compactions} times`}`;
+    const {compactWindow} = readSeatCompactWindow(projectDir),
+          thousands       = count => `${Math.round(count / 1000)}k`,
+          gauge           = `${event === 'SessionStart' ? 'Compacted at' : 'Context'} ${tokens.toLocaleString('en-US')} tokens`,
+          history         = compactions === 0 ? '' : `, compacted ${compactions === 1 ? 'once' : `${compactions} times`}`,
+          autoCompact     = compactWindow ? ` · auto-compact at ${thousands(compactWindow - COMPACT_RESERVE)}` : '';
 
-    return `${event === 'SessionStart' ? 'Compacted at' : 'Context'} ${gauge}${history}: trigger 1 of session-sunset holds. ` +
+    return `${gauge}${history} · hand over at ${thousands(HANDOVER_AT)}${autoCompact}. Trigger 1 of session-sunset holds: ` +
         (atWork
-            ? 'This session hands over once the step at hand is done, and starts nothing new.'
-            : 'This session hands over now, and its successor takes the wakes below.')
+            ? 'this session hands over once the step at hand is done, and starts nothing new.'
+            : 'this session hands over now, and its successor takes the wakes below.')
 }
 
 async function main() {
