@@ -1,5 +1,5 @@
-import {expect, test}                                                                                                                                      from '@playwright/test';
-import {createHash}                                                                                                                                        from 'node:crypto';
+import {expect, test} from '@playwright/test';
+import {createHash}   from 'node:crypto';
 import {
     DEFAULT_GITHUB_ROUTED_REVIEW_SEATS,
     DEFAULT_ROUTINE_REVIEW_WEIGHTS,
@@ -9,12 +9,13 @@ import {
     planOpenWorkWakes,
     ROTATION_SILENT_MS,
     ROUTINE_COMMUNITY_REVIEW_KINDS,
+    ROUTINE_OUTSIDE_MAINTAINER_KINDS,
     selectRoutineReviewSeat,
     wakeGateOf
 } from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
 import {composeOpenWorkWake, validateOpenWorkObservation} from '../../../../../../ai/services/fleet/openWorkWakeMessage.mjs';
-import {holderOf}                                                                                                                                          from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
-import {projectActiveReviewLoad}                                                                                                                           from '../../../../../../ai/services/memory-core/helpers/reviewLoadProjection.mjs';
+import {holderOf}                                         from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
+import {projectActiveReviewLoad}                          from '../../../../../../ai/services/memory-core/helpers/reviewLoadProjection.mjs';
 import {
     OPEN_WORK_QUERY_COSTS,
     OPEN_WORK_OUTSIDE_SNAPSHOT,
@@ -2470,7 +2471,7 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
 
         for (let number = 1; number <= 300; number++) {
             const pick = selectRoutineReviewSeat({
-                row: {repo: 'neomjs/neo', number, head: HEAD},
+                row : {repo: 'neomjs/neo', number, head: HEAD},
                 kind: 'triage-outside',
                 roster,
                 seatPresence
@@ -2515,7 +2516,7 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
 
         // In-round WIP balancing: two untouched outside PRs arriving in one pulse split 1 to Dorothy (via relay) and 1 to Ada
         const dorothyActivityRow = {
-            repo: 'neomjs/neo', number: 600, owner: outside, draft: true, ci: 'pending',
+            repo : 'neomjs/neo', number: 600, owner: outside, draft: true, ci: 'pending',
             turns: [{at: iso(0), by: 'login:neo-dot-dorothy', member: true}]
         };
         const run = journey();
@@ -2627,7 +2628,7 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
 
         // Step 1: Green PR carries an unstarted Fable self-request -> suppressed, never wakes Mnemosyne/Clio; routes to eligible routine seat
         const step1 = run.step(1, [{
-            repo: 'neomjs/neo', number: 24948, head: HEAD, owner: outside, ci: 'green',
+            repo     : 'neomjs/neo', number: 24948, head: HEAD, owner: outside, ci: 'green',
             requested: [MNEMO], reviewRecords: selfReqMnemo
         }], {}, opts);
         expect(step1.wakes).toHaveLength(1);
@@ -2636,7 +2637,7 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
 
         // Step 2: Explicit handoff removes Mnemosyne and requests Dorothy -> single visible review owner Dorothy, zero load on Mnemosyne
         const handoffRow = {
-            repo: 'neomjs/neo', number: 24948, head: HEAD, owner: outside, ci: 'green',
+            repo     : 'neomjs/neo', number: 24948, head: HEAD, owner: outside, ci: 'green',
             requested: [DOROTHY], reviews: [], opinions: [], observedAt: iso(2)
         };
         const step2 = run.step(2, [handoffRow], {}, opts);
@@ -2648,14 +2649,14 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
         // Step 3: Dorothy posts CHANGES_REQUESTED on H1 -> custody returns cleanly to author (0 wakes)
         const crOnH1 = {reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: true, bot: false};
         expect(run.step(3, [{
-            repo: 'neomjs/neo', number: 24948, head: HEAD, owner: outside, ci: 'green',
+            repo     : 'neomjs/neo', number: 24948, head: HEAD, owner: outside, ci: 'green',
             requested: [], reviews: [crOnH1], opinions: [crOnH1]
         }], {}, opts).wakes).toEqual([]);
 
         // Step 4: Author pushes H2 (CI pending) -> 0 wakes while checks run; Dorothy preserves changed-head load
-        const crPast = {reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false};
+        const crPast    = {reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false};
         const h2Pending = {
-            repo: 'neomjs/neo', number: 24948, head: HEAD_2, owner: outside, ci: 'pending',
+            repo     : 'neomjs/neo', number: 24948, head: HEAD_2, owner: outside, ci: 'pending',
             requested: [], reviews: [crPast], opinions: [crPast], observedAt: iso(4)
         };
         expect(run.step(4, [h2Pending], {}, opts).wakes).toEqual([]);
@@ -2664,7 +2665,7 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
 
         // Step 5: H2 turns green -> Round 2 returns ONLY to Dorothy
         const step5 = run.step(5, [{
-            repo: 'neomjs/neo', number: 24948, head: HEAD_2, owner: outside, ci: 'green',
+            repo     : 'neomjs/neo', number: 24948, head: HEAD_2, owner: outside, ci: 'green',
             requested: [], reviews: [crPast], opinions: [crPast]
         }], {}, opts);
         expect(step5.wakes.map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: DOROTHY, role: 'reviewer', kind: 'review'}]);
@@ -2672,8 +2673,8 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
         // Step 6: Dorothy approves exact H2 green -> operator merge unlocked, 0 further wakes
         const approvedH2 = {reviewer: DOROTHY, state: 'APPROVED', onHead: true, bot: false};
         const finalRow   = {
-            repo: 'neomjs/neo', number: 24948, head: HEAD_2, owner: outside, ci: 'green', mergeable: 'MERGEABLE',
-            draft: false, requested: [], reviews: [crPast, approvedH2], opinions: [approvedH2],
+            repo         : 'neomjs/neo', number: 24948, head: HEAD_2, owner: outside, ci: 'green', mergeable: 'MERGEABLE',
+            draft        : false, requested: [], reviews: [crPast, approvedH2], opinions: [approvedH2],
             outsideRepair: completeOutsideRepair(HEAD_2), blockedTargets: [], targetsComplete: true
         };
         expect(holderOf(finalRow, {seatFamilies: families})).toEqual({role: 'operator', kind: 'merge', ids: []});
@@ -2699,7 +2700,7 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
         // Step 2: Author pushes H2 and CI turns green -> returns cleanly ONLY to Ada (never wakes Dorothy or Julia)
         const adaCrPast = {reviewer: ADA, state: 'CHANGES_REQUESTED', onHead: false, bot: false};
         const round2    = run.step(2, [{
-            repo: 'neomjs/neo', number: 24903, head: HEAD_2, owner: outside, ci: 'green',
+            repo     : 'neomjs/neo', number: 24903, head: HEAD_2, owner: outside, ci: 'green',
             requested: [ADA], reviews: [adaCrPast], opinions: [adaCrPast]
         }], {}, opts);
         expect(round2.wakes.map(({to, role, kind}) => ({to, role, kind}))).toEqual([{to: ADA, role: 'reviewer', kind: 'review'}])
@@ -2717,10 +2718,10 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
         run.step(0, [{repo: 'neomjs/neo', number: 24944, head: HEAD, owner: outside, ci: 'pending'}], {}, opts);
 
         // Step 1: Dorothy holds concrete evidence and posts formal CHANGES_REQUESTED during pending CI -> custody to author, 0 wakes
-        const earlyCr   = {reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: true, bot: false};
-        const earlyRow  = {
-            repo: 'neomjs/neo', number: 24944, head: HEAD, owner: outside, ci: 'pending', mergeable: 'MERGEABLE',
-            draft: false, requested: [], reviews: [earlyCr], opinions: [earlyCr],
+        const earlyCr  = {reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: true, bot: false};
+        const earlyRow = {
+            repo         : 'neomjs/neo', number: 24944, head: HEAD, owner: outside, ci: 'pending', mergeable: 'MERGEABLE',
+            draft        : false, requested: [], reviews: [earlyCr], opinions: [earlyCr],
             outsideRepair: completeOutsideRepair(HEAD), blockedTargets: [], targetsComplete: true
         };
         expect(holderOf(earlyRow, {seatFamilies: families})).toEqual({role: 'author', kind: 'address-changes', ids: []});
@@ -2730,8 +2731,8 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
         const crPast     = {reviewer: DOROTHY, state: 'CHANGES_REQUESTED', onHead: false, bot: false};
         const premature  = {reviewer: DOROTHY, state: 'APPROVED', onHead: true, bot: false};
         const pendingApp = {
-            repo: 'neomjs/neo', number: 24944, head: HEAD_2, owner: outside, ci: 'pending', mergeable: 'MERGEABLE',
-            draft: false, requested: [], reviews: [crPast, premature], opinions: [premature],
+            repo         : 'neomjs/neo', number: 24944, head: HEAD_2, owner: outside, ci: 'pending', mergeable: 'MERGEABLE',
+            draft        : false, requested: [], reviews: [crPast, premature], opinions: [premature],
             outsideRepair: completeOutsideRepair(HEAD_2), blockedTargets: [], targetsComplete: true
         };
         expect(holderOf(pendingApp, {seatFamilies: families})).toEqual({role: 'none', kind: null, ids: []});
@@ -2778,7 +2779,7 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
     test('relay wake delivery picks a plane-reachable carrier (allowing same-lab fallback, never Fable), holds pending with no carrier, never pins respond(), and credits load to requestReviewer (#2576)', () => {
         const
             dorothyActive = {
-                repo: 'neomjs/neo', number: 900, owner: outside, draft: true, ci: 'pending',
+                repo : 'neomjs/neo', number: 900, owner: outside, draft: true, ci: 'pending',
                 turns: [{at: iso(0), by: 'login:neo-dot-dorothy', member: true}]
             };
 
@@ -2798,8 +2799,8 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
         expect(relayed.wakes).toHaveLength(1);
         expect(relayed.wakes[0]).toMatchObject({to: ADA, kind: 'triage-outside', requestReviewer: DOROTHY});
         const validated = validateOpenWorkObservation({
-            repo: relayed.wakes[0].repo, number: relayed.wakes[0].number, head: relayed.wakes[0].head,
-            kind: relayed.wakes[0].kind, episode: relayed.wakes[0].episode, to: relayed.wakes[0].to,
+            repo           : relayed.wakes[0].repo, number: relayed.wakes[0].number, head: relayed.wakes[0].head,
+            kind           : relayed.wakes[0].kind, episode: relayed.wakes[0].episode, to: relayed.wakes[0].to,
             requestReviewer: relayed.wakes[0].requestReviewer
         });
         expect(validated.errors).toEqual([]);
@@ -2810,7 +2811,7 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
         const commented = sameLabCarrierRun.step(2, [
             dorothyActive,
             {
-                repo: 'neomjs/neo', number: 901, owner: outside, disclosedFamilies: ['claude'], ci: 'green',
+                repo : 'neomjs/neo', number: 901, owner: outside, disclosedFamilies: ['claude'], ci: 'green',
                 turns: [{at: iso(2), by: 'login:contributor', member: false}]
             }
         ], {}, {rotationSeats: [ADA, JULIA], seatFamilies: {[ADA]: 'claude', [JULIA]: 'gemini'}, seatPresence: {[ADA]: 'active', [JULIA]: 'active'}});
@@ -2895,5 +2896,102 @@ test.describe('openWorkWakes — capacity-aware eligible routine reviewer routin
             {repo: 'neomjs/neo', number: 1303, owner: outside, ci: 'green'}
         ], {}, {rotationSeats: TWO_SEATS, seatPresence: twoPres, githubRoutedSeats: {}, routineWeights: {[ADA]: 100, [JULIA]: 1}});
         expect(afterDedup.wakes.find(w => w.number === 1303)?.to).toBe(ADA)
+    });
+
+    test('outside approve-runs and respond-comment keep reserved Fable seats and GitHub-only reviewers off routine wakes, wake on arrival, and preserve named second reads (#2810)', () => {
+        expect(ROUTINE_OUTSIDE_MAINTAINER_KINDS).toEqual(['approve-runs', 'respond-comment']);
+
+        const
+            HEAD_2        = 'b'.repeat(40),
+            fableRoster   = [MNEMO, CLIO],
+            withJulia     = [MNEMO, CLIO, JULIA],
+            withDorothy   = [MNEMO, CLIO, DOROTHY],
+            presenceOf    = roster => Object.fromEntries(roster.map(seat => [seat, 'active'])),
+            dorothyActive = {
+                repo    : 'neomjs/neo',
+                number  : 1400,
+                owner   : outside,
+                ci      : 'pending',
+                opinions: [{reviewer: DOROTHY, state: 'COMMENTED', onHead: true, bot: false, at: iso(0)}]
+            },
+            cases          = [
+                ['approve-runs',      {ci: 'red',     runApproval: 'action_required'}, 'approve-runs'],
+                ['reply-by-rotation', {ci: 'pending', turns: [{at: iso(1), by: 'login:contributor', member: false}]}, 'respond-comment'],
+                ['reply-after-fable', {ci: 'pending', turns: [{at: iso(0), by: CLIO, member: true}, {at: iso(1), by: 'login:contributor', member: false}]}, 'respond-comment']
+            ];
+
+        for (const [label, change, expectedKind] of cases) {
+            // 1. Only Fable seats (and even with GitHub-active Dorothy in roster) -> hold pending @rotation, zero wakes, zero duplicates on repeat
+            for (const blockedRoster of [fableRoster, withDorothy]) {
+                const run = journey();
+                run.step(0, [dorothyActive, {repo: 'neomjs/neo', number: 1401, owner: outside, ci: 'pending', turns: []}], {}, {
+                    rotationSeats: blockedRoster, seatPresence: presenceOf(blockedRoster), seatFamilies: families
+                });
+                const first = run.step(1, [dorothyActive, {repo: 'neomjs/neo', number: 1401, owner: outside, ...change}], {}, {
+                    rotationSeats: blockedRoster, seatPresence: presenceOf(blockedRoster), seatFamilies: families
+                });
+                expect(first.wakes, `${label} (${blockedRoster.length}) first`).toEqual([]);
+                expect(Object.values(first.ledger.holding), `${label} (${blockedRoster.length}) held`)
+                    .toEqual([expect.objectContaining({status: 'pending', wake: expect.objectContaining({to: '@rotation', kind: expectedKind})})]);
+
+                const repeat = run.step(2, [dorothyActive, {repo: 'neomjs/neo', number: 1401, owner: outside, ...change}], {}, {
+                    rotationSeats: blockedRoster, seatPresence: presenceOf(blockedRoster), seatFamilies: families
+                });
+                expect(repeat.wakes, `${label} (${blockedRoster.length}) repeat`).toEqual([]);
+
+                // 2. When an eligible non-Fable plane seat arrives (including across a head push for respond-comment), the pending slot wakes once without requestReviewer
+                const nextRow = expectedKind === 'respond-comment'
+                    ? {repo: 'neomjs/neo', number: 1401, head: HEAD_2, owner: outside, ...change}
+                    : {repo: 'neomjs/neo', number: 1401, owner: outside, ...change};
+                const arrival = run.step(3, [dorothyActive, nextRow], {}, {
+                    rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+                });
+                expect(arrival.wakes.map(({to, requestReviewer, kind}) => ({to, requestReviewer: requestReviewer ?? null, kind})), `${label} arrival`)
+                    .toEqual([{to: JULIA, requestReviewer: null, kind: expectedKind}]);
+
+                // Repeating after arrival emits zero duplicates
+                const afterArrival = run.step(4, [dorothyActive, nextRow], {}, {
+                    rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+                });
+                expect(afterArrival.wakes, `${label} post-arrival repeat`).toEqual([])
+            }
+
+            // 3. When Julia is already eligible alongside Fable seats -> Julia wakes directly (never Clio/Mnemo, never requestReviewer), zero duplicates on repeat
+            const direct = journey();
+            direct.step(0, [{repo: 'neomjs/neo', number: 1402, owner: outside, ci: 'pending', turns: []}], {}, {
+                rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+            });
+            const woken = direct.step(1, [{repo: 'neomjs/neo', number: 1402, owner: outside, ...change}], {}, {
+                rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+            });
+            expect(woken.wakes.map(({to, requestReviewer, kind}) => ({to, requestReviewer: requestReviewer ?? null, kind})), `${label} direct`)
+                .toEqual([{to: JULIA, requestReviewer: null, kind: expectedKind}]);
+            expect(direct.step(2, [{repo: 'neomjs/neo', number: 1402, owner: outside, ...change}], {}, {
+                rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+            }).wakes, `${label} direct repeat`).toEqual([])
+        }
+
+        // 4. Direct maintainer-named Fable second review + follow-up reply stay preserved
+        const
+            namedRecords = records([reqEvent('neo-fable-clio', 'neo-opus-ada')]),
+            namedRun     = journey();
+        namedRun.step(0, [{repo: 'neomjs/neo', number: 1403, owner: outside, ci: 'pending', requested: [CLIO], reviewRecords: namedRecords, turns: []}], {}, {
+            rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+        });
+        const namedWakes = namedRun.step(1, [{
+            repo         : 'neomjs/neo',
+            number       : 1403,
+            owner        : outside,
+            ci           : 'green',
+            requested    : [CLIO],
+            reviewRecords: namedRecords,
+            turns        : [{at: iso(0), by: CLIO, member: true}, {at: iso(1), by: 'login:contributor', member: false}]
+        }], {}, {
+            rotationSeats: withJulia, seatPresence: presenceOf(withJulia), seatFamilies: families
+        });
+        expect(namedWakes.wakes.map(({to, role, kind}) => ({to, role, kind}))).toEqual([
+            {to: CLIO, role: 'reviewer', kind: 'review'},
+            {to: CLIO, role: 'reviewer', kind: 'respond-comment'}
+        ])
     })
 });

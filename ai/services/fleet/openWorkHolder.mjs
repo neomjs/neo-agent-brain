@@ -133,6 +133,37 @@ export function isReservedRoutineSeat(seat, reservedSeats = null) {
 }
 
 /**
+ * @summary Returns the lowercase actor login of the latest `requested` review event targeting `seat`,
+ * or `null` when `reviewRecords` is missing, unavailable, or contains no matching request event.
+ * @param {String} seat
+ * @param {Object|null} [reviewRecords=null]
+ * @returns {String|null}
+ * @private
+ */
+function latestRequestActorLogin(seat, reviewRecords = null) {
+    if (!isSeat(seat) || !reviewRecords || typeof reviewRecords !== 'object' ||
+        reviewRecords.historyCoverage === 'unavailable' || !Array.isArray(reviewRecords.events)) {
+        return null
+    }
+
+    const bareLogin = seat.slice(1).toLowerCase();
+    let   latest    = null, latestAt = NaN;
+
+    for (const event of reviewRecords.events) {
+        if (event?.kind !== 'requested') continue;
+        const reviewerLogin = typeof event?.reviewer?.login === 'string' ? event.reviewer.login.toLowerCase() : null;
+        if (reviewerLogin !== bareLogin) continue;
+        const at = Date.parse(event.at);
+        if (!latest || (Number.isFinite(at) ? (!Number.isFinite(latestAt) || at >= latestAt) : !Number.isFinite(latestAt))) {
+            latest   = event;
+            latestAt = Number.isFinite(at) ? at : latestAt
+        }
+    }
+
+    return typeof latest?.actor?.login === 'string' ? latest.actor.login.toLowerCase() : null
+}
+
+/**
  * @summary Whether a pending review request is an unstarted self-request by a reserved Fable seat.
  * {@link holderOf} applies this suppression to eligible outside contributor pull requests only,
  * preserving team PRs (such as `@neo-fable-mnemosyne` self-requesting on a green peer PR). Fails
@@ -159,26 +190,8 @@ export function isSelfRequestedRoutineFable(seat, {reviews = [], opinions = [], 
                 opinion && !opinion.bot && typeof opinion.reviewer === 'string' && opinion.reviewer.toLowerCase() === lowerSeat);
 
     if (hasStarted) return false;
-    if (!reviewRecords || typeof reviewRecords !== 'object' || reviewRecords.historyCoverage === 'unavailable' ||
-        !Array.isArray(reviewRecords.events)) return false;
 
-    let latest = null, latestAt = NaN;
-
-    for (const event of reviewRecords.events) {
-        if (event?.kind !== 'requested') continue;
-        const reviewerLogin = typeof event?.reviewer?.login === 'string' ? event.reviewer.login.toLowerCase() : null;
-        if (reviewerLogin !== bareLogin) continue;
-        const at = Date.parse(event.at);
-        if (!latest || (Number.isFinite(at) ? (!Number.isFinite(latestAt) || at >= latestAt) : !Number.isFinite(latestAt))) {
-            latest   = event;
-            latestAt = Number.isFinite(at) ? at : latestAt
-        }
-    }
-
-    if (!latest) return false;
-
-    const actorLogin = typeof latest.actor?.login === 'string' ? latest.actor.login.toLowerCase() : null;
-    return actorLogin === bareLogin
+    return latestRequestActorLogin(seat, reviewRecords) === bareLogin
 }
 
 /** @summary Canonical native identity spelling; producer admission owns maintainer authorization. */
@@ -350,8 +363,8 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
     reviews = Array.isArray(reviews) ? reviews : [];
     opinions = Array.isArray(opinions) ? opinions : [];
     const
-        eligible              = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation}),
-        effectiveRequested    = eligible
+        eligible           = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation}),
+        effectiveRequested = eligible
             ? requested.filter(seat => !isSelfRequestedRoutineFable(seat, {reviews, opinions, reviewRecords}, reservedSeats))
             : requested,
         effectiveSeatFamilies = {...githubSeatFamiliesOf(githubRoutedSeats), ...(seatFamilies ?? {})},
@@ -532,9 +545,9 @@ export function operatorMergeVisibility(row, {holder = null, seatFamilies = null
     }
 
     const effectiveSeatFamilies = {...githubSeatFamiliesOf(githubRoutedSeats), ...(seatFamilies ?? {})};
-    const outsideEligibility = resolveOutsideApprovalEligibility({
+    const outsideEligibility    = resolveOutsideApprovalEligibility({
         disclosedFamilies,
-        eligible: true,
+        eligible    : true,
         head,
         opinions,
         outsideRepair,
@@ -555,16 +568,20 @@ export function operatorMergeVisibility(row, {holder = null, seatFamilies = null
  * it and the next outside turn opens another. An outside turn needs an author GitHub still names: a bot's turn, or
  * one whose author is gone, is neither a question nor an answer. The PR's author seat answers its own PR; otherwise
  * the seat that spoke last, then a requested seat, then a seat that judged or reviewed it, and with none the
- * rotation. `turns` holds only the conversation's latest page, so the owed turn can slide out of it: a `held`
- * episode stays the episode until a member turn after it shows.
+ * rotation. On eligible outside contributor PRs, reserved Fable seats are skipped unless `reviewRecords` certifies
+ * another maintainer explicitly requested that seat as a named second reviewer, so incidental Fable comments do not
+ * pull Fable seats back into routine outside replies. `turns` holds only the conversation's latest page, so the owed
+ * turn can slide out of it: a `held` episode stays the episode until a member turn after it shows.
  * @param {Object} row An open row of the producer's snapshot.
  * @param {Object} [options]
  * @param {String|null} [options.held=null] The episode of the reply already held for this PR.
  * @param {String|null} [options.since=null] An instant whose earlier turns are already covered, as a triage covers
  *     the turns it woke a seat for; only a later outside turn is owed.
+ * @param {Iterable<String>|null} [options.reservedSeats=null] Reserved routine seats excluded from routine outside
+ *     reply custody unless explicitly requested by another maintainer; `null` uses the `@neo-fable*` default.
  * @returns {{role: 'author'|'reviewer'|'rotation', kind: 'respond-comment', ids: String[], episode: String}|null}
  */
-export function responderOf({draft, owner, bot = false, authorType = null, requested = [], reviews = [], opinions = [], turns}, {held = null, since = null} = {}) {
+export function responderOf({draft, owner, bot = false, authorType = null, authorAssociation = null, requested = [], reviews = [], opinions = [], reviewRecords = null, turns}, {held = null, since = null, reservedSeats = null} = {}) {
     if (draft || bot || authorType === 'Bot' || !Array.isArray(turns)) return null;
 
     const
@@ -582,8 +599,16 @@ export function responderOf({draft, owner, bot = false, authorType = null, reque
 
     if (owner?.kind === 'seat' && isSeat(owner.seat)) return reply('author', [owner.seat]);
 
-    const seat = people.findLast(turn => turn.member && isSeat(turn.by))?.by ?? requested.find(isSeat) ??
-        [...opinions, ...reviews].find(item => !item.bot && isSeat(item.reviewer))?.reviewer;
+    const
+        eligible   = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation}),
+        canRespond = seat => {
+            if (!isSeat(seat)) return false;
+            if (!eligible || !isReservedRoutineSeat(seat, reservedSeats)) return true;
+            const actorLogin = latestRequestActorLogin(seat, reviewRecords);
+            return Boolean(actorLogin && actorLogin !== seat.slice(1).toLowerCase())
+        },
+        seat       = people.findLast(turn => turn.member && canRespond(turn.by))?.by ?? requested.find(canRespond) ??
+            [...opinions, ...reviews].find(item => !item.bot && canRespond(item.reviewer))?.reviewer;
 
     return seat ? reply('reviewer', [seat]) : reply('rotation', [])
 }
