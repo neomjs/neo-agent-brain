@@ -22,9 +22,9 @@ function openWorkRef(row) {
 
 /**
  * @summary The digest's open-work section: the seat's own open pull requests and the reviews requested of it, from
- * the plane's copy of the Fleet's projection. A stale copy says since when, and an unavailable copy or one that does
- * not track the seat says that, so none of them reads as "no open work". No answer renders nothing, which keeps the
- * push path's digests unchanged.
+ * the plane's copy of the Fleet's projection. Only a fresh, complete read with no omitted rows can
+ * establish an empty queue. Preserve uncertain review requests without assigning the next action.
+ * No answer renders nothing, which keeps the push path's digests unchanged.
  * @param {Object|null} openWork `openWorkCopyStore#ownOpenWorkOf`'s answer for the recipient.
  * @returns {String}
  */
@@ -46,10 +46,18 @@ export function formatOwnOpenWork(openWork) {
 
     list(openWork.authored, row => `- your PR ${openWorkRef(row)}: CI ${row.ci ?? 'unknown'}${row.verdict ? `, ${row.verdict}` : ''}` +
         `; next: ${row.holder?.role ?? 'unknown'}${row.holder?.kind ? ` (${row.holder.kind})` : ''}`);
-    list(openWork.reviewing, row => `- review requested of you: ${openWorkRef(row)}`);
+    list(openWork.reviewing, row => !row.holder?.role || row.holder.role === 'unknown'
+        ? `- review request on record for ${openWorkRef(row)} (next action unknown)`
+        : `- review requested of you: ${openWorkRef(row)}`);
 
-    return `\n\nYour open work (as of ${openWork.observedAt}${stale}${partial}):` +
-        (lines.length ? `\n${lines.join('\n')}` : ' no open pull request of yours and no review requested of you.')
+    const heading = `\n\nYour open work (as of ${openWork.observedAt}${stale}${partial}):`;
+
+    if (lines.length) return `${heading}\n${lines.join('\n')}`;
+
+    return heading + (openWork.state === 'ok' && openWork.coverage === 'complete' &&
+        openWork.authoredComplete === true && openWork.unobserved === 0
+        ? ' no open pull request of yours and no review requested of you.'
+        : ' current work could not be verified.')
 }
 
 /**

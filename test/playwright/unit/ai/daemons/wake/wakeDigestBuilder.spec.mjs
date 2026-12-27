@@ -1,5 +1,7 @@
-import {test, expect}                       from '@playwright/test';
-import {buildWakeDigest, formatOwnOpenWork} from '../../../../../../ai/daemons/wake/wakeDigestBuilder.mjs';
+import {test, expect}                                       from '@playwright/test';
+import {buildWakeDigest, formatOwnOpenWork}                  from '../../../../../../ai/daemons/wake/wakeDigestBuilder.mjs';
+import {openWorkPublicationOf}                               from '../../../../../../ai/services/fleet/wireFleetOpenWorkCopy.mjs';
+import {ownOpenWorkOf, resetOpenWorkCopy, writeOpenWorkCopy} from '../../../../../../ai/services/memory-core/openWorkCopyStore.mjs';
 import {
     WAKE_DEFER_DIRECTIVE,
     WAKE_LANE_DIRECTIVE
@@ -184,7 +186,7 @@ test.describe('wakeDigestBuilder — the recipient\'s own open work (#762)', () 
         pr     = (number, extra = {}) => ({repo: 'acme/app', number, title: `change ${number}`, ci: 'green', verdict: 'APPROVED', stale: false,
             holder: {role: 'operator', kind: null}, ...extra}),
         work   = (extra = {}) => ({state: 'ok', observedAt: '2026-11-13T06:00:00.000Z', coverage: 'complete', reason: null,
-            authored: [], reviewing: [], ...extra});
+            authored: [], reviewing: [], authoredComplete: true, unobserved: 0, ...extra});
 
     test('the push path passes no open work, and its digest is unchanged', () => {
         expect(buildWakeDigest('@alice', events, {})).toBe(buildWakeDigest('@alice', events));
@@ -211,6 +213,49 @@ test.describe('wakeDigestBuilder — the recipient\'s own open work (#762)', () 
         expect(formatOwnOpenWork(work({authored: Array.from({length: 7}, (_, i) => pr(i + 1))}))).toMatch(/- and 2 more$/);
         expect(formatOwnOpenWork(work({state: 'stale'}))).toContain('(as of 2026-11-13T06:00:00.000Z, stale since 2026-11-13T06:00:00.000Z)');
         expect(formatOwnOpenWork(work({coverage: 'partial', reason: 'one seat unread'}))).toContain(', partial: one seat unread):')
+    });
+
+    test('an incomplete empty copy cannot clear the recipient’s queue', () => {
+        for (const gap of [
+            {coverage: 'partial'}, {state: 'stale'}, {coverage: 'stale'}, {coverage: undefined},
+            {authoredComplete: false}, {authoredComplete: null}, {unobserved: 1}, {unobserved: null}
+        ]) {
+            const digest = buildWakeDigest('@alice', events, {openWork: work(gap)});
+
+            expect(digest).toContain('current work could not be verified');
+            expect(digest).not.toContain('no open pull request');
+            expect(digest.endsWith(WAKE_DEFER_DIRECTIVE)).toBe(true)
+        }
+    });
+
+    test('a disputed review survives publication as uncertain, then expires without an all-clear', () => {
+        const
+            now      = () => Date.parse(FRESH),
+            digestOf = (observedAt, headDisputed) => {
+                const
+                    row  = {...pr(7), head: 'a1', observedAt, headDisputed, partial: headDisputed,
+                        owner: {kind: 'seat', seat: '@bob'}, requested: ['@alice'], opinions: [], reviews: [], mergeable: 'MERGEABLE'},
+                    copy = openWorkPublicationOf({
+                        coverage: headDisputed ? 'partial' : 'complete', observedAt: FRESH,
+                        seatReads: {'@alice': {observedAt: FRESH}}, snapshot: {rows: {'acme/app#7': row}}
+                    }, {now});
+
+                writeOpenWorkCopy('@publisher', copy, {isAgent: () => true, now: now()});
+                return buildWakeDigest('@alice', events, {openWork: ownOpenWorkOf('@alice', {now: now()})})
+            };
+
+        resetOpenWorkCopy();
+        try {
+            expect(digestOf(FRESH, false)).toContain('review requested of you: acme/app#7');
+            expect(digestOf(FRESH, true)).toContain('next action unknown');
+            const uncertain = digestOf('2026-08-01T11:15:00Z', true);
+            expect(uncertain).toContain('acme/app#7 "change 7" (stale)');
+            expect(uncertain).toContain('next action unknown');
+            expect(uncertain).not.toContain('review requested of you');
+            expect(digestOf(STALE, true)).toContain('current work could not be verified')
+        } finally {
+            resetOpenWorkCopy()
+        }
     });
 
     test('an unavailable or untracked copy is named as such, never as no work', () => {
