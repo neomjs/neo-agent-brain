@@ -1,16 +1,27 @@
-import {spawn}                      from 'node:child_process';
-import {once}                       from 'node:events';
-import {createRequire}              from 'node:module';
-import AiConfig                     from '../../../config.mjs';
-import Base                         from 'neo.mjs/src/core/Base.mjs';
-import Connection                   from './Connection.mjs';
-import Transcript                   from './Transcript.mjs';
-import {ERROR_CODES, protocolError} from './framing.mjs';
+import {spawn}                                         from 'node:child_process';
+import {once}                                          from 'node:events';
+import {createRequire}                                 from 'node:module';
+import AiConfig                                        from '../../../config.mjs';
+import Base                                            from 'neo.mjs/src/core/Base.mjs';
+import Connection                                      from './Connection.mjs';
+import Transcript                                      from './Transcript.mjs';
+import {ERROR_CODES, protocolError}                    from './framing.mjs';
 import {
     formatPermissionPrompt,
     normalizePermissionOptions
-}                                   from './permissionFormatting.mjs';
-import {pickAmbientEnv}             from '../deriveHarnessLaunchSpec.mjs';
+}                                                      from './permissionFormatting.mjs';
+import {
+    buildWorkingRulesBlocks,
+    collectSecretValues,
+    describeHandedOverServers,
+    matchCalledMcpServer,
+    normalizeServerPlanRows,
+    planToAcpMcpServers,
+    redactSecrets,
+    summarizeServerUsage
+}                                                      from './servers.mjs';
+import {pickAmbientEnv}                                from '../deriveHarnessLaunchSpec.mjs';
+import {normalizeSecureMcpEndpoint, planeMcpResources} from '../mcpWireParsing.mjs';
 
 const PROTOCOL_VERSION = 1;
 
@@ -65,6 +76,11 @@ class Seat extends Base {
          */
         agentId: null,
         /**
+         * Absolute path to the installed AgentOS runtime root used for `stdio` MCP servers and the HTTP bridge.
+         * @member {String|null} agentosRuntimeRoot=null
+         */
+        agentosRuntimeRoot: null,
+        /**
          * @member {String[]|null} args=null
          */
         args: null,
@@ -84,10 +100,15 @@ class Seat extends Base {
          */
         env: null,
         /**
-         * The MCP servers of the session, in the protocol's own form.
+         * The MCP servers of the session, in the protocol's own form. Used directly when {@link #serverPlan} is null.
          * @member {Object[]|null} mcpServers=null
          */
         mcpServers: null,
+        /**
+         * Node executable path used when launching `stdio` MCP servers or the local HTTP bridge.
+         * @member {String|null} nodePath=null
+         */
+        nodePath: null,
         /**
          * Number of open permission questions this seat is currently waiting on.
          * @member {Number} pendingPermissions_=0
@@ -108,6 +129,23 @@ class Seat extends Base {
          */
         permissionTimeoutMs: null,
         /**
+         * Seat MCP plan translated via `servers.mjs` against the agent's negotiated capabilities on session setup.
+         * @member {Object|null} serverPlan=null
+         */
+        serverPlan: null,
+        /**
+         * Secret-free report of which MCP servers were handed over and which the agent actually called.
+         * @member {Object|null} serverState_=null
+         * @reactive
+         */
+        serverState_: null,
+        /**
+         * Seat bearer token handed strictly to remote Streamable HTTP plane servers (header or bridge env).
+         * Never exposed in logs, updates, errors, or {@link #serverState}.
+         * @member {String|null} serverToken=null
+         */
+        serverToken: null,
+        /**
          * The agent's name for the conversation. Set it before {@link #start} to continue one.
          * @member {String|null} sessionId_=null
          * @reactive
@@ -123,14 +161,31 @@ class Seat extends Base {
          * JSONL session transcripts. When null, no transcript is written.
          * @member {String|null} transcriptDir=null
          */
-        transcriptDir: null
+        transcriptDir: null,
+        /**
+         * Institutional working rules delivered once in the first prompt's embedded context for each session.
+         * @member {String|null} workingRules=null
+         */
+        workingRules: null
     }
 
+    /**
+     * All secret values ever passed into this seat's MCP configuration, retained so rotated tokens cannot leak later.
+     * @member {Set<String>} activeSecrets
+     * @protected
+     */
+    activeSecrets = new Set()
     /**
      * What the agent said about itself: `{authMethods, capabilities, info}`, `null` before its first hello.
      * @member {Object|null} agent=null
      */
     agent = null
+    /**
+     * Tool call IDs already counted toward server usage so update frames do not double-count one invocation.
+     * @member {Set<String>} calledToolCallIds
+     * @protected
+     */
+    calledToolCallIds = new Set()
     /**
      * @member {ChildProcess|null} child=null
      * @protected
@@ -165,20 +220,50 @@ class Seat extends Base {
      */
     exitReason = null
     /**
+     * Public descriptors of the MCP servers handed over to the current session.
+     * @member {Array<{key: String, name: String, transport: String}>} handedOverServers=[]
+     * @protected
+     */
+    handedOverServers = []
+    /**
      * Most recent settled permission outcome and reason observed by this seat.
      * @member {Object|null} lastPermissionOutcome=null
      */
     lastPermissionOutcome = null
+    /**
+     * Deferred server/token reload waiters queued while a turn or another reload is active.
+     * @member {{waiters: Array<{reject: Function, resolve: Function}>}|null} pendingReload=null
+     * @protected
+     */
+    pendingReload = null
     /**
      * Prompts that wait for their turn, `{content, reject, resolve}`.
      * @member {Object[]} queue=[]
      */
     queue = []
     /**
+     * Active session-reload promise when re-opening the session with updated servers/token.
+     * @member {Promise|null} reloading=null
+     * @protected
+     */
+    reloading = null
+    /**
+     * Session ID that has already received {@link #workingRules} on its first prompt.
+     * @member {String|null} rulesDeliveredSessionId=null
+     * @protected
+     */
+    rulesDeliveredSessionId = null
+    /**
      * The number of the last update.
      * @member {Number} seq=0
      */
     seq = 0
+    /**
+     * Observed tool-call counts per handed-over MCP server name in the current session.
+     * @member {Map<String, Number>} serverCalls
+     * @protected
+     */
+    serverCalls = new Map()
     /**
      * Durable transcript listener owned by this seat when {@link #transcriptDir} is set.
      * @member {Neo.ai.services.fleet.acp.Transcript|null} transcript=null
@@ -192,13 +277,19 @@ class Seat extends Base {
     turn = null
 
     /**
-     * An idle seat takes the next prompt.
+     * An idle seat flushes any deferred server reload first, then takes the next queued prompt.
      * @param {String} value
      * @param {String} oldValue
      * @protected
      */
     afterSetState(value, oldValue) {
-        value === 'idle' && this.queue.length && this.runTurn(this.queue.shift())
+        if (value === 'idle' && !this.reloading) {
+            if (this.pendingReload) {
+                this.flushPendingReload().catch(Neo.emptyFn)
+            } else if (this.queue.length) {
+                this.runTurn(this.queue.shift())
+            }
+        }
     }
 
     /**
@@ -233,6 +324,9 @@ class Seat extends Base {
     construct(config) {
         super.construct(config);
 
+        this.rememberSecrets(this.mcpServers);
+        this.serverState = summarizeServerUsage([], this.serverCalls);
+
         if (this.transcriptDir) {
             this.transcript = Neo.create(Transcript, {
                 agentId: this.agentId,
@@ -247,6 +341,7 @@ class Seat extends Base {
      * @param {...*} args
      */
     destroy(...args) {
+        this.pendingReload = null;
         this.signal('SIGKILL');
         this.connection?.destroy();
         this.transcript?.destroy();
@@ -279,6 +374,51 @@ class Seat extends Base {
             await me.trap(exit.promise)
         } finally {
             done.abort()
+        }
+    }
+
+    /**
+     * @summary Drain any coalesced {@link #updateServers} reload requests after a turn finishes or while idle.
+     * @returns {Promise<void>}
+     * @protected
+     */
+    async flushPendingReload() {
+        let me = this;
+
+        if (me.reloading) return me.reloading;
+
+        const run = (async () => {
+            while (me.pendingReload && !me.isDestroyed && !me.ending && me.child) {
+                const {waiters} = me.pendingReload;
+
+                me.pendingReload = null;
+
+                try {
+                    const state = await me.trap(me.openSession());
+
+                    waiters.forEach(({resolve}) => resolve(state))
+                } catch (error) {
+                    const scrubbed = me.redactError(error);
+
+                    if (!me.isDestroyed && !me.ending && me.child && me.state === 'busy') {
+                        me.state = 'idle'
+                    }
+
+                    waiters.forEach(({reject}) => reject(scrubbed))
+                }
+            }
+        })();
+
+        me.reloading = run;
+
+        try {
+            await run
+        } finally {
+            me.reloading = null;
+
+            if (!me.isDestroyed && !me.ending && me.state === 'idle' && !me.pendingReload && me.queue.length) {
+                me.runTurn(me.queue.shift())
+            }
         }
     }
 
@@ -345,7 +485,7 @@ class Seat extends Base {
         });
 
         child.on('error', Neo.emptyFn);
-        child.stderr.setEncoding('utf8').on('data', text => me.isDestroyed || me.fire('log', {seat: me, text}));
+        child.stderr.setEncoding('utf8').on('data', text => me.isDestroyed || me.fire('log', {seat: me, text: me.redact(text)}));
 
         child.once('exit', async (code, signal) => {
             // What the agent started and left behind would keep the pipes open. A child that left the group still can
@@ -381,15 +521,16 @@ class Seat extends Base {
      * @protected
      */
     onExit(message) {
-        let me                        = this,
-            {connection, exit, queue} = me;
+        let me                                       = this,
+            {connection, exit, pendingReload, queue} = me;
 
         Object.assign(me, {
-            child     : null,
-            connection: null,
-            exitReason: me.endState === 'stopped' ? 'the seat was stopped' : message,
-            queue     : [],
-            turn      : null
+            child        : null,
+            connection   : null,
+            exitReason   : me.redact(me.endState === 'stopped' ? 'the seat was stopped' : message),
+            pendingReload: null,
+            queue        : [],
+            turn         : null
         });
 
         me.pendingPermissions = 0;
@@ -399,7 +540,8 @@ class Seat extends Base {
         connection.close(new Error(me.exitReason));
         connection.destroy();
         exit.resolve(true);
-        queue.forEach(({reject}) => reject(protocolError('session/prompt', {message: me.exitReason})))
+        queue.forEach(({reject}) => reject(protocolError('session/prompt', {message: me.exitReason})));
+        pendingReload?.waiters.forEach(({reject}) => reject(protocolError('session/load', {message: me.exitReason})))
     }
 
     /**
@@ -412,12 +554,29 @@ class Seat extends Base {
         let me = this;
 
         if (method === 'session/update' && params?.update) {
+            const
+                replay = me.connection.isWaitingFor('session/load'),
+                update = me.redact(params.update);
+
+            if (!replay) {
+                const serverName = matchCalledMcpServer(update, me.handedOverServers);
+
+                if (serverName) {
+                    const callId = update.toolCallId;
+
+                    if (!callId || !me.calledToolCallIds.has(callId)) {
+                        callId && me.calledToolCallIds.add(callId);
+                        me.recordServerCall(serverName)
+                    }
+                }
+            }
+
             me.fire('update', {
-                replay   : me.connection.isWaitingFor('session/load'),
+                replay,
                 seat     : me,
                 seq      : ++me.seq,
                 sessionId: params.sessionId,
-                update   : params.update
+                update
             })
         }
     }
@@ -520,7 +679,7 @@ class Seat extends Base {
             requestId: decisionObj?.requestId ?? null,
             seat     : me,
             sessionId: params?.sessionId ?? me.sessionId,
-            toolCall : params?.toolCall ?? null
+            toolCall : me.redact(params?.toolCall ?? null)
         });
 
         return result
@@ -529,17 +688,18 @@ class Seat extends Base {
     /**
      * @summary Opens the session, or continues the one {@link #sessionId} names, without a repetition where the agent
      * can do that. An agent that can't continue at all gets a new session, and `sessionId` changes. {@link #start}
-     * calls it; call it again once a login is done.
+     * calls it; call it again once a login is done or after {@link #updateServers}.
      * @returns {Promise<String>} The state it led to: `idle`, or `login` if the agent still wants one.
      */
     async openSession() {
         let me               = this,
             {capabilities}   = me.agent,
             {cwd, sessionId} = me,
+            mcpServers       = me.resolveSessionServers(),
             method           = 'session/new',
-            params           = {cwd, mcpServers: me.mcpServers ?? []},
+            params           = {cwd, mcpServers},
             state            = 'idle',
-            answer;
+            answer, nextSessionId;
 
         if (sessionId && (capabilities.sessionCapabilities?.resume || capabilities.loadSession)) {
             method           = capabilities.sessionCapabilities?.resume ? 'session/resume' : 'session/load';
@@ -547,10 +707,20 @@ class Seat extends Base {
         }
 
         try {
-            answer       = await me.connection.request({method, params, signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)});
-            me.sessionId = params.sessionId ?? answer.sessionId
+            answer        = await me.connection.request({method, params, signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)});
+            nextSessionId = params.sessionId ?? answer.sessionId;
+
+            if (nextSessionId !== sessionId) {
+                me.calledToolCallIds.clear();
+                me.serverCalls.clear();
+                me.rulesDeliveredSessionId = null
+            }
+
+            me.handedOverServers = describeHandedOverServers(mcpServers);
+            me.serverState       = summarizeServerUsage(me.handedOverServers, me.serverCalls);
+            me.sessionId         = nextSessionId
         } catch (error) {
-            if (error.code !== ERROR_CODES.authRequired) throw error;
+            if (error.code !== ERROR_CODES.authRequired) throw me.redactError(error);
 
             state = 'login'
         }
@@ -574,8 +744,109 @@ class Seat extends Base {
         return me.trap(new Promise((resolve, reject) => {
             const turn = {content: typeof content === 'string' ? [{type: 'text', text: content}] : content, reject, resolve};
 
-            me.state === 'idle' ? me.runTurn(turn) : me.queue.push(turn)
+            me.state === 'idle' && !me.reloading && !me.pendingReload ? me.runTurn(turn) : me.queue.push(turn)
         }))
+    }
+
+    /**
+     * @summary Record a verified call to one handed-over MCP server and refresh {@link #serverState}.
+     * @param {String} serverName Handed-over server name or canonical catalog key.
+     */
+    recordServerCall(serverName) {
+        let me    = this,
+            entry = me.handedOverServers.find(item => item.name === serverName || item.key === serverName);
+
+        if (!entry) return;
+
+        me.serverCalls.set(entry.name, (me.serverCalls.get(entry.name) ?? 0) + 1);
+        me.serverState = summarizeServerUsage(me.handedOverServers, me.serverCalls)
+    }
+
+    /**
+     * @summary Redact every active or previously rotated secret value from outbound text or structured updates.
+     * @param {*} value
+     * @returns {*}
+     * @protected
+     */
+    redact(value) {
+        return redactSecrets(value, this.activeSecrets)
+    }
+
+    /**
+     * @summary Scrub secrets from an error's message without dropping its protocol error code or method metadata.
+     * @param {Error} error
+     * @returns {Error}
+     * @protected
+     */
+    redactError(error) {
+        if (error instanceof Error && typeof error.message === 'string') {
+            const scrubbed = this.redact(error.message);
+
+            if (scrubbed !== error.message) {
+                error.message = scrubbed
+            }
+        }
+
+        return error
+    }
+
+    /**
+     * @summary Retain all secret values present in `mcpServers` and {@link #serverToken} for outbound redaction.
+     * @param {Object[]|null} [mcpServers=null]
+     * @protected
+     */
+    rememberSecrets(mcpServers=null) {
+        for (const secret of collectSecretValues(mcpServers, this.serverToken ? [this.serverToken] : [])) {
+            this.activeSecrets.add(secret)
+        }
+    }
+
+    /**
+     * @summary Resolve remote plane MCP resource URLs directly from `AiConfig.fleet.{planeBase,localPlaneBase}`
+     * at the use site, returning `null` when no plane base is configured.
+     * @returns {Object<String, {url: String}>|null}
+     * @protected
+     */
+    resolvePlaneResources() {
+        const
+            configuredBase = AiConfig.fleet.planeBase.trim(),
+            planeBase      = configuredBase ? configuredBase : AiConfig.fleet.localPlaneBase.trim(),
+            endpoint       = planeBase ? normalizeSecureMcpEndpoint(planeBase) : null;
+
+        return endpoint ? planeMcpResources(endpoint) : null
+    }
+
+    /**
+     * @summary Resolve the ACP `mcpServers` list for the current session, translating {@link #serverPlan}
+     * against the agent's negotiated capabilities when present or falling back to explicit {@link #mcpServers}.
+     * @returns {Object[]}
+     * @protected
+     */
+    resolveSessionServers() {
+        let me = this,
+            resolved;
+
+        if (me.serverPlan) {
+            const
+                rows         = normalizeServerPlanRows(me.serverPlan),
+                needsPlane   = rows.some(row => row.enabled && row.transport === 'streamable-http' && !row.url),
+                resources    = needsPlane ? me.resolvePlaneResources() : null;
+
+            resolved = planToAcpMcpServers({
+                agentosRuntimeRoot: me.agentosRuntimeRoot,
+                capabilities      : me.agent?.capabilities ?? null,
+                nodePath          : me.nodePath ?? process.execPath,
+                plan              : me.serverPlan,
+                resources,
+                token             : me.serverToken
+            })
+        } else {
+            resolved = me.mcpServers ?? []
+        }
+
+        me.rememberSecrets(resolved);
+
+        return resolved
     }
 
     /**
@@ -587,17 +858,32 @@ class Seat extends Base {
      * @protected
      */
     async runTurn({content, reject, resolve}) {
-        let me = this;
+        let me           = this,
+            promptBlocks = content,
+            deliverRules = Boolean(me.workingRules && me.rulesDeliveredSessionId !== me.sessionId),
+            answer;
+
+        if (deliverRules) {
+            const ruleBlocks = buildWorkingRulesBlocks(me.workingRules, me.agent?.capabilities ?? null);
+
+            if (ruleBlocks.length) {
+                promptBlocks = [...ruleBlocks, ...content]
+            }
+        }
 
         me.turn  = new AbortController();
         me.state = 'busy';
-        me.fire('turnStart', {content, seat: me, sessionId: me.sessionId});
+        me.fire('turnStart', {content: me.redact(content), seat: me, sessionId: me.sessionId});
 
         try {
-            const answer = await me.connection.request({method: 'session/prompt', params: {prompt: content, sessionId: me.sessionId}});
+            answer = await me.connection.request({method: 'session/prompt', params: {prompt: promptBlocks, sessionId: me.sessionId}});
+
+            if (deliverRules) {
+                me.rulesDeliveredSessionId = me.sessionId
+            }
 
             me.isDestroyed || me.fire('turnEnd', {
-                answer,
+                answer    : me.redact(answer),
                 error     : null,
                 seat      : me,
                 sessionId : me.sessionId,
@@ -613,22 +899,29 @@ class Seat extends Base {
                 error = protocolError('session/prompt', {message: me.exitReason})
             }
 
+            const scrubbed = me.redactError(error);
+
             me.isDestroyed || me.fire('turnEnd', {
                 answer    : null,
-                error     : error?.message ?? String(error),
+                error     : scrubbed?.message ?? me.redact(String(error)),
                 seat      : me,
                 sessionId : me.sessionId,
                 stopReason: 'error',
                 usage     : null
             });
 
-            reject(error)
+            reject(scrubbed)
         }
 
         // A seat that is ending has no next turn, its agent no longer listens
         if (!me.isDestroyed && (me.state === 'busy' || me.state === 'asks') && !me.ending) {
-            me.turn  = null;
-            me.state = 'idle'
+            me.turn = null;
+
+            if (me.pendingReload) {
+                await me.flushPendingReload()
+            } else {
+                me.state = 'idle'
+            }
         }
     }
 
@@ -681,14 +974,14 @@ class Seat extends Base {
 
                 if (broken) error = protocolError(error.method, {message: me.exitReason});
 
-                me.exitReason = error.message
+                me.exitReason = me.redact(error.message)
             } else if (me.state === 'starting' && !me.isDestroyed) {
                 // Without a usable command there never was a process
-                me.exitReason = error.message;
+                me.exitReason = me.redact(error.message);
                 me.state      = 'failed'
             }
 
-            throw error
+            throw me.redactError(error)
         }
     }
 
@@ -706,6 +999,38 @@ class Seat extends Base {
         } else {
             me.state = 'stopped'
         }
+    }
+
+    /**
+     * @summary Update the seat's MCP server configuration or bearer token. If the seat is in a turn,
+     * the running turn finishes first and the session is then reloaded with the new server list without
+     * losing the turn or the session; if idle, the session reloads immediately.
+     * @param {Object} [updates={}]
+     * @param {Object[]|null} [updates.mcpServers] Explicit ACP `mcpServers` list (when not using `serverPlan`).
+     * @param {Object|null} [updates.serverPlan] Updated seat MCP plan.
+     * @param {String|null} [updates.serverToken] Updated bearer token for remote Streamable HTTP plane servers.
+     * @returns {Promise<String>} Resolves with the resulting seat state once the updated servers are active.
+     */
+    updateServers(updates={}) {
+        let me = this;
+
+        if (Object.hasOwn(updates, 'serverPlan'))  me.serverPlan  = updates.serverPlan;
+        if (Object.hasOwn(updates, 'mcpServers'))  me.mcpServers  = updates.mcpServers;
+        if (Object.hasOwn(updates, 'serverToken')) me.serverToken = updates.serverToken;
+
+        me.rememberSecrets(me.mcpServers);
+
+        if (!me.child || me.ending || me.state === 'stopped' || me.state === 'failed' || me.state === 'login') {
+            return Promise.resolve(me.state)
+        }
+
+        return me.trap(new Promise((resolve, reject) => {
+            (me.pendingReload ??= {waiters: []}).waiters.push({reject, resolve});
+
+            if (me.state === 'idle' && !me.reloading) {
+                me.flushPendingReload().catch(Neo.emptyFn)
+            }
+        }))
     }
 }
 
