@@ -8,7 +8,8 @@
  * 8.5 hours as nothing but per-deferral log lines. This lane converts that state into a health fact:
  * any live waiter whose unbroken deferral streak exceeds `starvationDegradeAfterMs` degrades the
  * orchestrator health surface with a receipt naming the waiter, its class, `deferredSince`, and the
- * current lease holder.
+ * current lease holder. A task that runs and always fails never waits, so no ledger entry shows it;
+ * {@link findFailingTasks} names it from its own task state, in the same receipt.
  *
  * ## Hard constraints (mirroring the sibling liveness watchdogs)
  *
@@ -129,6 +130,30 @@ export function evaluateWaiterStarvation({ledgerReading, now, degradeAfterMs, le
         degradeAfterMs,
         leaseHolder
     };
+}
+
+/**
+ * @summary Names the tasks whose runs have all failed for longer than the bound.
+ *
+ * A single failure spans nothing, so it never counts, however long ago it was.
+ *
+ * @param {Object} options
+ * @param {Object<String,Object>} options.taskStates `TaskStateService#getState()`.
+ * @param {Number} options.degradeAfterMs The starvation bound; `<= 0` (or non-finite) names nothing.
+ * @returns {{taskName: String, failingSince: String, lastErrorAt: String}[]}
+ */
+export function findFailingTasks({taskStates, degradeAfterMs}) {
+    const failing = [];
+
+    if (degradeAfterMs > 0) {
+        for (const [taskName, {failingSince, lastErrorAt}] of Object.entries(taskStates)) {
+            if (Date.parse(lastErrorAt) - Date.parse(failingSince) > degradeAfterMs) {
+                failing.push({taskName, failingSince, lastErrorAt});
+            }
+        }
+    }
+
+    return failing;
 }
 
 /**

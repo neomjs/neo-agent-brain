@@ -1026,7 +1026,8 @@ export function foldServiceMemoryPressure({payload, inspection, now, staleAfterM
  * verdict (`status`) is never touched: a starved maintenance lane is a fact about maintenance, not
  * about whether the server answers (see {@link noteHealthAdvisory}). Recovery needs no clearing
  * logic — the watchdog recomputes its verdict from the live ledger each check, so a non-degraded
- * receipt simply stops the fold from firing.
+ * receipt simply stops the fold from firing. The receipt's `failing` tasks raise an advisory of their
+ * own under the same freshness guards, whatever the starvation posture says.
  *
  * Pure and injectable so the consumption matrix is unit-testable: the caller supplies the snapshot
  * inspection and the clock; this function owns only the decision.
@@ -1077,6 +1078,11 @@ export function foldHeavyMaintenanceStarvation({payload, inspection, now, staleA
         payload.details.push('Heavy-maintenance starvation: the watchdog could not determine a verdict — starvation state is unknown, not clear.');
     } else {
         observation.state = 'consumed-clear';
+    }
+
+    if (observation.state.startsWith('consumed') && receipt.failing?.length > 0) {
+        noteHealthAdvisory(payload, {axis: 'maintenanceTaskFailure', state: 'failing', tasks: receipt.failing});
+        payload.details.push(`Maintenance tasks that fail on every run: ${receipt.failing.map(task => `${task.taskName} since ${task.failingSince}`).join(', ')}`);
     }
 
     payload.heavyMaintenanceStarvation = observation;

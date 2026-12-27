@@ -5314,16 +5314,16 @@ components:
           example: "clear"
         advisories:
           type: array
-          description: "Open advisories, one per axis that reports a problem while the server serves: backup durability (`backup`), heavy-maintenance starvation (`heavyMaintenanceStarvation`), a service at its memory ceiling (`serviceMemoryPressure`), core corpus projection freshness (`corpusProjectionFreshness`), provider admission served from the validation cache (`providerAdmission`). Each entry carries the axis's own state and reason codes; `details` names the same items in prose. Empty when `posture` is `clear`."
+          description: "Open advisories, one per axis that reports a problem while the server serves: backup durability (`backup`), heavy-maintenance starvation (`heavyMaintenanceStarvation`), an orchestrator task that fails on every run (`maintenanceTaskFailure`), a service at its memory ceiling (`serviceMemoryPressure`), core corpus projection freshness (`corpusProjectionFreshness`), provider admission served from the validation cache (`providerAdmission`). Each entry carries the axis's own state and reason codes; `details` names the same items in prose. Empty when `posture` is `clear`."
           items:
             type: object
             properties:
               axis:
                 type: string
-                enum: [backup, heavyMaintenanceStarvation, serviceMemoryPressure, corpusProjectionFreshness, providerAdmission]
+                enum: [backup, heavyMaintenanceStarvation, maintenanceTaskFailure, serviceMemoryPressure, corpusProjectionFreshness, providerAdmission]
               state:
                 type: string
-                description: "The axis's own state word (`degraded`, `consumed-degraded`, `consumed-unknown`, `stale`)."
+                description: "The axis's own state word (`degraded`, `consumed-degraded`, `consumed-unknown`, `failing`, `stale`)."
               reasonCodes:
                 type: array
                 items:

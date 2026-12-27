@@ -8,6 +8,7 @@ import {
     describeHolderYield,
     describeStarvationReceiptReachability,
     evaluateWaiterStarvation,
+    findFailingTasks,
     getDueTask
 } from '../../../../../../../ai/daemons/orchestrator/scheduling/heavyMaintenanceStarvationWatchdog.mjs';
 import {listActiveWaitersSync} from '../../../../../../../ai/daemons/orchestrator/services/heavyMaintenanceWaiterLedger.mjs';
@@ -447,6 +448,65 @@ test.describe('describeHolderYield — the holder’s last cycle rides the recei
             expect(skipped).toEqual({taskName: 'tenant-repo-sync', leaseYielded: null, observedYieldCause: null, cycleAt: stamp()});
             expect(Date.parse(skipped.cycleAt)).toBeGreaterThanOrEqual(Date.parse(failed.cycleAt));
             expect(service.getTaskState('tenant-repo-sync').lastSuccessAt, 'the success clock did not move — the stamp is not an alias of it').toBe(completed.cycleAt)
+        } finally {
+            fs.rmSync(dir, {recursive: true, force: true})
+        }
+    })
+});
+
+test.describe('findFailingTasks — a task that runs and always fails never waits', () => {
+    test('over the REAL task-state writer: named past the bound, silent once anything ended better', async () => {
+        const
+            bound   = 20,
+            dir     = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-failing-tasks-')),
+            options = {stateFile: path.join(dir, 'task-state.json'), taskDefinitions: {backup: {}, summary: {}}, writeLogFn: () => {}},
+            service = Neo.create(TaskStateService, options),
+            find    = () => findFailingTasks({taskStates: service.getState(), degradeAfterMs: bound}),
+            names   = () => find().map(task => task.taskName),
+            later   = () => new Promise(resolve => setTimeout(resolve, bound + 10));
+
+        service.configure(options);
+
+        try {
+            expect(names(), 'nothing ran yet').toEqual([]);
+
+            service.markFailed('summary', 1);
+            service.markSpawnFailed('backup');
+            const failingSince = service.getTaskState('summary').lastErrorAt;
+
+            await later();
+            expect(names(), 'one failure is no streak, however old it is').toEqual([]);
+
+            service.markFailed('summary', 1);
+            service.markSpawnFailed('backup');
+            expect(names(), 'a start that throws counts as well').toEqual(['backup', 'summary']);
+            expect(find()[1]).toEqual({taskName: 'summary', failingSince, lastErrorAt: service.getTaskState('summary').lastErrorAt});
+            expect(findFailingTasks({taskStates: service.getState(), degradeAfterMs: 0}), 'the bound is off').toEqual([]);
+
+            for (const [taskName, end] of [['backup', 'markReady'], ['summary', 'markSkipped']]) {
+                const
+                    windowOpened = service.getTaskState(taskName).failureStreakStartedAt,
+                    named        = () => find().find(task => task.taskName === taskName);
+
+                await later();
+                service[end](taskName);
+                expect(named(), `${end} ends it`).toBeUndefined();
+
+                await later();
+                service.markFailed(taskName, 1);
+                expect(named(), `one failure after ${end} is no streak`).toBeUndefined();
+
+                const {lastErrorAt} = service.getTaskState(taskName);
+
+                await later();
+                service.markFailed(taskName, 1);
+                expect(named(), `counted from the first failure after ${end}`)
+                    .toEqual({taskName, failingSince: lastErrorAt, lastErrorAt: service.getTaskState(taskName).lastErrorAt});
+                expect(service.getTaskState(taskName).failureStreakStartedAt, 'the retry window of the backup keeps its start').toBe(windowOpened)
+            }
+
+            service.markCompleted('summary');
+            expect(names()).toEqual(['backup'])
         } finally {
             fs.rmSync(dir, {recursive: true, force: true})
         }
