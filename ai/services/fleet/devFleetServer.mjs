@@ -1072,7 +1072,7 @@ async function boot() {
         }) : null;
 
         openWork = wireFleetOpenWorkSource({registry: FleetRegistryService, readPresence,
-            onPulse: (state, {gitlabState} = {}) => {
+            onPulse: (state, {gitlabState, ...projectionInputs} = {}) => {
                 recordOpenWorkPulse(state, gitlabState);
                 const externalIssueRead = externalIssueRound?.().catch(() => {
                     console.warn('[fleet] external issue watch list or checkpoints unreadable for this pulse.');
@@ -1080,7 +1080,7 @@ async function boot() {
                 // Trigger off the awaited GitHub pulse so a slow recursive disk walk never stalls review wakes;
                 // `wireFleetHostDiskPressure` owns its single-flight lifetime and `closeObservedWorkAndPlane` drains it.
                 void hostDiskPressureRound?.pulse();
-                return Promise.all([wakeRound?.(state), copyRound?.(state), hostAxesRound?.publishNow(), externalIssueRead])
+                return Promise.all([wakeRound?.(state), copyRound?.(state, projectionInputs), hostAxesRound?.publishNow(), externalIssueRead])
             }});
 
         // Nothing but the Fleet ever updates a seat's harness: it fetches and admits every opted-in family's

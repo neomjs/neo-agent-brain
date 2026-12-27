@@ -30,6 +30,8 @@ import {
     seatReaders,
     wireFleetOpenWorkSource
 } from '../../../../../../ai/services/fleet/wireFleetOpenWorkSource.mjs';
+import {wireFleetOpenWorkCopy}                                             from '../../../../../../ai/services/fleet/wireFleetOpenWorkCopy.mjs';
+import {outsideCommitMessages}                                             from '../../helpers/outsideRepairFixtures.mjs';
 import {normalizePullRequest}                                               from '../../../../../../ai/services/fleet/openWorkReducer.mjs';
 import {planOpenWorkWakes}                                                  from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
 import {OPEN_WORK_OUTSIDE_SNAPSHOT, OPEN_WORK_SNAPSHOT, OPEN_WORK_TERMINAL} from '../../../../../../ai/services/github-workflow/queries/openWorkQueries.mjs';
@@ -437,6 +439,92 @@ test.describe('wireFleetOpenWorkSource — the producer wired into a Fleet serve
 
             expect([...new Set(tokens.map(([token]) => token))]).toEqual(['pat-ada'])
         } finally {
+            fs.rmSync(dataDir, {recursive: true, force: true})
+        }
+    });
+
+    test('the published copy and cockpit share the pulse’s unexpired family and absence evidence', async () => {
+        const
+            dataDir  = fs.mkdtempSync(path.join(os.tmpdir(), 'open-work-copy-')),
+            seats    = [definitions[0], {id: 'gpt', githubUsername: 'neo-gpt'}, definitions[2]],
+            head     = 'a'.repeat(40),
+            author   = {__typename: 'User', login: 'contributor', databaseId: 99},
+            list     = (...nodes) => ({nodes, pageInfo: {hasNextPage: false}}),
+            approved = (number, login) => {
+                const opinion = {author: {login: 'neo-gpt'}, state: 'APPROVED', commit: {oid: head},
+                    submittedAt: `2026-12-27T18:0${number}:00Z`};
+
+                return {
+                    number, headRefOid: head, repository: {nameWithOwner: 'acme/app'}, reviewDecision: 'APPROVED',
+                    author: login ? {login} : author, authorAssociation: login ? 'MEMBER' : 'CONTRIBUTOR',
+                    body: login ? `Authored by @${login} (Claude).` : 'Authored by Contributor (Gemini).',
+                    baseRefOid: '0'.repeat(40), commitMessages: outsideCommitMessages({head, author}),
+                    mergeable: login ? 'CONFLICTING' : 'MERGEABLE', closingIssuesReferences: list(),
+                    reviewRequests: number === 2 ? list({requestedReviewer: {login: 'idle-seat'}}) : list(),
+                    latestReviews: list(opinion), latestOpinionatedReviews: list(opinion),
+                    commits: list({commit: {oid: head, statusCheckRollup: {state: 'SUCCESS'}}})
+                }
+            },
+            query = async (text, {query: search}) => {
+                const rows = text === OPEN_WORK_OUTSIDE_SNAPSHOT ? [approved(3)]
+                    : text !== OPEN_WORK_SNAPSHOT ? []
+                    : search.includes('author:idle-seat') ? [approved(1, 'idle-seat')]
+                    : search.includes('author:neo-opus-ada') || search.includes('review-requested:idle-seat') ? [approved(2, 'neo-opus-ada')] : [];
+
+                return {rateLimit: {cost: 1}, search: list(...rows)}
+            };
+
+        let ms = Date.parse('2026-12-27T18:30:00Z'), reads = 0, family = 'gpt', copy, wired;
+        const publish = wireFleetOpenWorkCopy({now: () => ms, publish: async value => { copy = value }});
+
+        try {
+            wired = wireFleetOpenWorkSource({
+                registry: {listAgents: () => seats, getDataDir: () => dataDir}, bridge: {}, query,
+                now: () => new Date(ms), pulseMs: 3600000, onPulse: publish,
+                readPresence: async () => {
+                    reads++;
+                    if (family === 'failed') throw new Error('offline');
+                    return {agents: [
+                        {identity: '@neo-gpt', family, name: 'Private roster name'},
+                        {identity: '@idle-seat', family: 'claude', state: 'dark', wake: {state: 'undeliverable'}}
+                    ]}
+                }
+            });
+
+            const check = async (coverage, kind) => {
+                const previous = reads;
+                await wired.pulse();
+                const read = wired.source.readOpenWork();
+
+                expect(reads).toBe(previous + 1);
+                expect(read.coverage).toBe(coverage);
+                expect(copy.coverage).toBe(coverage);
+                expect(copy.reason).toBe(read.reason);
+                if (coverage === 'partial') expect(copy.reason).toContain('seat model families unavailable');
+                expect(read.awaitingMerge.map(row => row.number)).toEqual(family === 'unknown' ? [] : [3]);
+                expect(copy.seats['@neo-gpt']).toMatchObject({authoredComplete: coverage === 'complete', authored: [], reviewing: []});
+                expect(copy.seats['@neo-opus-ada'].authored[0].holder.kind).toBe(kind);
+                expect(copy.seats['@idle-seat'].reviewing[0].holder.kind).toBe(kind);
+                for (const [seat, work] of Object.entries(read.seats)) {
+                    for (const key of ['authored', 'reviewing']) {
+                        expect(copy.seats[seat][key].map(row => row.holder)).toEqual(work[key].map(({holder: {role, kind}}) => ({role, kind})))
+                    }
+                }
+                expect(JSON.stringify(copy)).not.toMatch(/Private roster name|seatFamilies|unclassifiedSeats|absentSeats|gitlabState/);
+                ms += 60000
+            };
+
+            await check('complete', 'rebase');
+            family = 'failed';
+            await check('complete', 'rebase');
+            ms++; // one millisecond past the retained observation’s two-minute limit
+            await check('partial', 'await-merge-turn');
+            family = null;
+            await check('partial', 'rebase');
+            family = 'unknown';
+            await check('complete', 'rebase')
+        } finally {
+            await wired?.stop();
             fs.rmSync(dataDir, {recursive: true, force: true})
         }
     });

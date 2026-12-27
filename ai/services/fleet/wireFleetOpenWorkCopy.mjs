@@ -83,10 +83,13 @@ function seatAuthoredComplete(state, projection, seat) {
  * @param {Object|null} state The producer's state.
  * @param {Object}   options
  * @param {Function} options.now `() → epoch ms`.
+ * @param {Object|null} [options.seatFamilies] Known reviewer families from the pulse.
+ * @param {String[]|null} [options.unclassifiedSeats] Seats explicitly bound to an unknown family.
+ * @param {String[]|null} [options.absentSeats] Authors who cannot hold a place in the merge line.
  * @returns {Object|null} The `publish_open_work_copy` arguments, or null.
  */
-export function openWorkPublicationOf(state, {now}) {
-    const projection = projectOpenWork(state, {now});
+export function openWorkPublicationOf(state, {now, seatFamilies, unclassifiedSeats, absentSeats}) {
+    const projection = projectOpenWork(state, {now, seatFamilies, unclassifiedSeats, absentSeats});
 
     if (projection.state === 'unavailable') return null;
 
@@ -113,13 +116,13 @@ export function openWorkPublicationOf(state, {now}) {
  * @param {Function} options.publish `args → Promise`: the plane client's `publish_open_work_copy` call.
  * @param {Function} [options.now]
  * @param {Object}   [options.log=console]
- * @returns {Function} `state → Promise<void>`.
+ * @returns {Function} `(state, projectionInputs) → Promise<void>`. The presence inputs stay on the host.
  */
 export function wireFleetOpenWorkCopy({publish, now = () => Date.now(), log = console}) {
     let lastFailure = null;
 
-    return async state => {
-        const publication = openWorkPublicationOf(state, {now});
+    return async (state, projectionInputs) => {
+        const publication = openWorkPublicationOf(state, {...projectionInputs, now});
 
         if (!publication) return;
 
