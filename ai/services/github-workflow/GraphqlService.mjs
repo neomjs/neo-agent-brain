@@ -119,7 +119,7 @@ class GraphqlService extends Base {
         return Object.freeze({
             source: Object.freeze({authProvider: 'github', providerBaseUrl: restApiUrl}),
             query : (query, variables = {}, options = false) => this.#queryAt(apiUrl, token, query, variables, options, true),
-            rest  : (method, requestPath, body = null) => this.#restAt(restApiUrl, token, method, requestPath, body, true)
+            rest  : (method, requestPath, body = null, options = {}) => this.#restAt(restApiUrl, token, method, requestPath, body, true, options)
         });
     }
 
@@ -255,20 +255,21 @@ class GraphqlService extends Base {
      * resolution a GraphQL mutation would require, and preserving the exact semantics of the
      * `gh` command it replaces.
      *
-     * @param {String} method      HTTP method, e.g. 'GET', 'POST', 'PATCH', 'DELETE'.
-     * @param {String} path        REST path beginning with '/', e.g. '/repos/owner/name/issues'.
-     * @param {Object} [body=null] Optional JSON request body; omitted for bodyless methods.
+     * @param {String} method         HTTP method, e.g. 'GET', 'POST', 'PATCH', 'DELETE'.
+     * @param {String} path           REST path beginning with '/', e.g. '/repos/owner/name/issues'.
+     * @param {Object} [body=null]    Optional JSON request body; omitted for bodyless methods.
+     * @param {Object} [options={}]   Optional request behavior (`{retry: false}` disables transient retries for non-idempotent writes).
      * @returns {Promise<Object|null>} The parsed JSON response, or `null` for an empty `204` response.
      * @throws {Error} If authentication fails, or the request fails after exhausting transient retries.
      */
-    async rest(method, path, body=null) {
+    async rest(method, path, body=null, options={}) {
         const token = await this.#getAuthToken();
 
-        return this.#restAt(null, token, method, path, body);
+        return this.#restAt(null, token, method, path, body, false, options);
     }
 
     /** @summary Runs shared REST handling; ordinary calls capture their base at request construction as before. */
-    async #restAt(restApiUrl, token, method, path, body, bound = false) {
+    async #restAt(restApiUrl, token, method, path, body, bound = false, options = {}) {
         const headers = {
             'Accept'              : 'application/vnd.github+json',
             'Authorization'       : `bearer ${token}`,
@@ -294,10 +295,14 @@ class GraphqlService extends Base {
                 !target.pathname.startsWith(`${base.pathname.replace(/\/$/, '')}/`)) throw unbound();
         }
 
+        const retryConfig = options?.retry === false
+            ? {maxRetryAttempts: 0, retryableHttpStatuses: []}
+            : this;
+
         const response = await fetchWithRetry({
             url,
             init,
-            retryConfig        : this,
+            retryConfig,
             logger,
             logPrefix          : 'GraphqlService',
             bound,

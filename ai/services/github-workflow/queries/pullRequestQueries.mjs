@@ -754,6 +754,19 @@ export const FETCH_PULL_REQUESTS_FOR_SYNC = buildRepositoryQuery('FetchPullReque
 export const FETCH_SINGLE_PULL_FOR_SYNC = buildPullRequestQuery('FetchSinglePullForSync', '$maxComments: Int!, $maxReviews: Int!', PR_SYNC_NODE_FIELDS);
 
 /**
+ * @summary Fetches the authenticated GitHub User viewer for bound identity and approver checks.
+ */
+export const GET_AUTHENTICATED_VIEWER = `
+  query GetAuthenticatedViewer {
+    viewer {
+      __typename
+      login
+      databaseId
+    }
+  }
+`;
+
+/**
  * Query to get the global ID of a pull request.
  *
  * Variables required:

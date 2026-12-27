@@ -642,6 +642,7 @@
         "owner",
         "projectRoot",
         "pullRequest",
+        "pullRequest.approverMergeEnabled",
         "pullRequest.defaults",
         "pullRequest.defaults.limit",
         "pullRequest.defaults.state",

@@ -20,7 +20,7 @@ const GOVERNED_PATHS = [
     /^\.agents\//,
     /^\.claude\/settings[^/]*\.json$/,
     /^\.codex\/rules\//,
-    /^ai\/services\/github-workflow\/(PullRequestService|outsideRepairEvidence|queries\/pullRequestQueries|shared\/(approver[^/]*|mergeHoldTokens))\.mjs$/,
+    /^ai\/services\/github-workflow\/(PullRequestService|outsideRepairEvidence|queries\/pullRequestQueries|shared\/(approver[^/]*|mergeHoldTokens|mergeReadinessChecks))\.mjs$/,
     /^ai\/services\/graph\/(tenantFamilyRoster|disclosedModelFamilies|outsideCommitRepair)\.mjs$/,
     /^ai\/scripts\/lifecycle\/validateMergeReady\.mjs$/
 ];
