@@ -1,8 +1,10 @@
+import fs from 'node:fs';
+
 /**
  * @module ai/scripts/lifecycle/hooks/seatConfig
  * @summary The config every seat hook reads: the plane it reaches, from the seat-side leaves
  * (`AiConfig.seat`) the seat's launcher injects with its own credential — never `fleet.*`, the Fleet
- * transport's — and the turn-presence writer's deadline.
+ * transport's — the operator's presence, and the turn-presence writer's deadline.
  *
  * Not projected (only `hooks/<harness>/*.mjs` are): a projected hook reaches it through its rewritten
  * import. The config is imported lazily so the hook modules load without booting the Neo Provider.
@@ -42,6 +44,34 @@ export async function readClaudeWeeklyResetRule() {
     await bootNeo();
     const {default: AiConfig} = await import('../../../config.mjs');
     return AiConfig.seat.claudeWeeklyReset;
+}
+
+/**
+ * @summary Reads the Fleet's host record of the operator's presence. One local file read: a hook never waits
+ * on the plane. Any failure (no path, no file, bad JSON, not an object) reads as no record.
+ * @param {String} filePath The record's absolute path; empty when the seat was not started by a Fleet.
+ * @returns {Object|null} `{mode, since, until, writtenAt}`, or `null`.
+ */
+export function readOperatorPresenceRecord(filePath) {
+    if (!filePath) return null;
+
+    try {
+        const record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+
+        return record && typeof record === 'object' && !Array.isArray(record) ? record : null
+    } catch {
+        return null
+    }
+}
+
+/**
+ * @summary The seat's operator presence record, the file `seat.operatorPresencePath` names.
+ * @returns {Promise<Object|null>} See {@link readOperatorPresenceRecord}.
+ */
+export async function readOperatorPresence() {
+    await bootNeo();
+    const {default: AiConfig} = await import('../../../config.mjs');
+    return readOperatorPresenceRecord(AiConfig.seat.operatorPresencePath);
 }
 
 /**

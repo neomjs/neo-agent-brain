@@ -4,8 +4,8 @@ import {writeFileAtomicSync} from '../shared/atomicFileWrite.mjs';
 
 /**
  * @module ai/services/fleet/operatorPresenceRecord
- * @summary The Fleet's host record of the operator's presence: one JSON file that every seat's Stop hook
- * reads with a local file read, so a turn-end never waits on the plane.
+ * @summary The Fleet's host record of the operator's presence: one JSON file that every seat's hooks read
+ * with a local file read, so no turn waits on the plane.
  *
  * The plane's `OperatorPresenceService` stays the truth. This file mirrors the reading the Fleet last set or
  * read, `{mode, since, until, writtenAt}`, beneath the Fleet's own data directory, and the Fleet hands each

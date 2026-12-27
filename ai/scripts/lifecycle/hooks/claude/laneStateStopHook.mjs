@@ -79,7 +79,8 @@ import {collectMaterialArtifactsFromJsonl,
         evaluateMaterialArtifactKey} from '../../materialArtifactKey.mjs';
 import {appendHookProjection,
         readConfiguredHookProjection} from '../../hookProjectionReader.mjs';
-import {isEntryModule} from '../../../../services/shared/isEntryModule.mjs';
+import {readOperatorPresence} from '../seatConfig.mjs';
+import {isEntryModule}        from '../../../../services/shared/isEntryModule.mjs';
 
 export {isOperatorInLoop, parseOutcomeToVerdict};
 
@@ -117,7 +118,6 @@ async function resolveStopHookPolicy() {
         return {
             deferenceMirror        : AiConfig.stopHook.deferenceMirror,
             laneContinuation       : AiConfig.stopHook.laneContinuation,
-            operatorPresencePath   : AiConfig.seat.operatorPresencePath,
             operatorPresenceGraceMs: AiConfig.stopHook.operatorPresenceGraceMs,
             projection             : {
                 path              : projection.path,
@@ -778,31 +778,11 @@ export function extractLatestHumanUserTextFromJsonl(jsonl = '') {
 }
 
 /**
- * @summary Reads the Fleet's host record of the operator's presence, the file `seat.operatorPresencePath` names.
- * One local file read: a turn-end never waits on the plane. Any failure (no path, no file, bad JSON, not an
- * object) reads as no record.
- * @param {String} filePath The record's absolute path; empty when the seat was not started by a Fleet.
- * @returns {Object|null} `{mode, since, until, writtenAt}`, or `null`.
- * @protected
- */
-export function readOperatorPresenceRecord(filePath) {
-    if (!filePath) return null;
-
-    try {
-        const record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-
-        return record && typeof record === 'object' && !Array.isArray(record) ? record : null
-    } catch {
-        return null
-    }
-}
-
-/**
  * @summary This turn-end's "away" reading by the Fleet's record. The record decides when there is one, and the
  * prompting message ends an away when the operator wrote it, whatever it says: "Nightshift is over, I am back"
  * is a return although its wording reads as a handoff. A `[WAKE]` delivery, synthetic noise or an unattested
  * chain never ends one, and the grace keeps the good-night message sent with the switch from ending it.
- * @param {Object|null} record The host record ({@link readOperatorPresenceRecord}).
+ * @param {Object|null} record The host record ({@link readOperatorPresence}).
  * @param {{timestamp: (String|null)}} promptingMessage From {@link extractLatestHumanUserMessageFromJsonl}.
  * @param {{operatorAuthored: Boolean}} promptContext From `classifyPromptingContext`.
  * @param {Object} [options]
@@ -862,7 +842,6 @@ async function main() {
     const {
         deferenceMirror        : DEFERENCE_MIRROR,
         laneContinuation       : LANE_CONTINUATION,
-        operatorPresencePath   : OPERATOR_PRESENCE_PATH,
         operatorPresenceGraceMs: OPERATOR_PRESENCE_GRACE_MS,
         projection             : PROJECTION
     } = policy;
@@ -916,7 +895,7 @@ async function main() {
 
     // The Fleet's record of the operator's presence decides "away" when there is one; the prompting
     // classifier above stays the reading without one. Only an operator message can end an away.
-    const presenceRecord = readOperatorPresenceRecord(OPERATOR_PRESENCE_PATH),
+    const presenceRecord = await readOperatorPresence(),
           operatorAway   = decideTurnOperatorAway(presenceRecord, promptingMessage, promptContext, {graceMs: OPERATOR_PRESENCE_GRACE_MS});
 
     const wrapUpAsk         = extractTurnWrapUpAskFromJsonl(transcriptJsonl),

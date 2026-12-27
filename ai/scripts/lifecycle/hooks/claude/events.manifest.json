@@ -36,7 +36,10 @@
     "StopFailure runs instead of Stop when a turn ends on an API error, so it carries the Stop listener",
     "entry byte for byte: without it a failed turn leaves the seat with no listener. Its exit 2 rewakes",
     "the session as on Stop. turnPresenceHook closes that turn as aborted there,",
-    "synchronously within 2 s, because a failed turn never reaches add_memory, which closes the others."
+    "synchronously within 2 s, because a failed turn never reaches add_memory, which closes the others.",
+    "contextGaugeHook is ours: once before each model request (PostToolBatch), and after a compaction, it tells",
+    "a session that its handover is due. Both stay sync, because the harness delivers a background hook's",
+    "context later than the request it is meant for; the read is local, and 5 s bound it."
   ],
   "events": {
     "PreToolUse": [
@@ -75,6 +78,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/env node \"$(git rev-parse --show-toplevel)/.claude/hooks/contextGaugeHook.mjs\"",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -105,6 +118,17 @@
             "type": "command",
             "command": "/usr/bin/env node \"$(git rev-parse --show-toplevel)/.claude/hooks/turnPresenceHook.mjs\" progress",
             "async": true
+          }
+        ]
+      }
+    ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/env node \"$(git rev-parse --show-toplevel)/.claude/hooks/contextGaugeHook.mjs\"",
+            "timeout": 5
           }
         ]
       }
