@@ -54,7 +54,23 @@ export function redactCredentials(text) {
         .replace(/\bgithub_pat_[A-Za-z0-9_]+/g, '[redacted-token]')
         .replace(/\bgh[pousr]_[A-Za-z0-9_]+/g, '[redacted-token]')
         .replace(/\bglpat-[A-Za-z0-9_-]+/g, '[redacted-token]')
+        // Bare provider credentials aligned with the repository secret scanner (`check-secrets.mjs`).
+        // Anthropic keys run before OpenAI keys so `sk-ant-…` is masked in full rather than left behind.
+        .replace(/(?<![0-9A-Za-z_-])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/g, '[redacted-token]')
+        .replace(/(?<![0-9A-Za-z_.-])ya29\.[0-9A-Za-z_-]{30,}/g, '[redacted-token]')
+        .replace(/(?<![0-9A-Za-z_-])sk-ant-(?:api|admin)\d{2}-[0-9A-Za-z_-]{80,}/g, '[redacted-token]')
+        .replace(/(?<![0-9A-Za-z_-])sk-(?:(?:proj|svcacct|admin)-[0-9A-Za-z_-]{40,}|[0-9A-Za-z]{48}(?![0-9A-Za-z_-]))/g, '[redacted-token]')
+        .replace(/(?<![0-9A-Z])(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])/g, '[redacted-token]')
 }
+
+const
+    SAMPLE_GOOGLE_API_KEY  = `AIza${'A'.repeat(35)}`,
+    SAMPLE_GOOGLE_OAUTH    = `ya29.${'a'.repeat(35)}`,
+    SAMPLE_OPENAI_PROJ_KEY = `sk-proj-${'a'.repeat(45)}`,
+    SAMPLE_OPENAI_LEGACY   = `sk-${'b'.repeat(48)}`,
+    SAMPLE_ANTHROPIC_KEY   = `sk-ant-api03-${'c'.repeat(85)}`,
+    SAMPLE_AWS_ACCESS_KEY  = `AKIA${'0'.repeat(16)}`,
+    SAMPLE_AWS_SESSION_KEY = `ASIA${'9'.repeat(16)}`;
 
 /**
  * @summary Every credential family this module masks, exported so a witness can enumerate the
@@ -76,6 +92,13 @@ export const CREDENTIAL_FAMILIES = Object.freeze([
     {name: 'github-classic',          sample: 'ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGG1234',                secret: 'ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGG1234'},
     {name: 'github-oauth',            sample: 'gho_AAAABBBBCCCCDDDDEEEEFFFFGGGG1234',                secret: 'gho_AAAABBBBCCCCDDDDEEEEFFFFGGGG1234'},
     {name: 'gitlab-pat',              sample: 'glpat-AAAABBBBCCCCDDDD1234',                          secret: 'glpat-AAAABBBBCCCCDDDD1234'},
+    {name: 'google-api-key',          sample: SAMPLE_GOOGLE_API_KEY,                                 secret: SAMPLE_GOOGLE_API_KEY},
+    {name: 'google-oauth-token',      sample: SAMPLE_GOOGLE_OAUTH,                                   secret: SAMPLE_GOOGLE_OAUTH},
+    {name: 'openai-key',              sample: SAMPLE_OPENAI_PROJ_KEY,                                secret: SAMPLE_OPENAI_PROJ_KEY},
+    {name: 'openai-key-legacy',       sample: SAMPLE_OPENAI_LEGACY,                                  secret: SAMPLE_OPENAI_LEGACY},
+    {name: 'anthropic-key',           sample: SAMPLE_ANTHROPIC_KEY,                                  secret: SAMPLE_ANTHROPIC_KEY},
+    {name: 'aws-access-key-id',       sample: SAMPLE_AWS_ACCESS_KEY,                                 secret: SAMPLE_AWS_ACCESS_KEY},
+    {name: 'aws-session-key-id',      sample: SAMPLE_AWS_SESSION_KEY,                                secret: SAMPLE_AWS_SESSION_KEY},
     {name: 'bearer',                  sample: 'Authorization: Bearer sk-live-AAAABBBBCCCC1234',      secret: 'sk-live-AAAABBBBCCCC1234'},
     {name: 'basic',                   sample: 'Authorization: Basic dXNlcjpwYXNzd29yZA==',           secret: 'dXNlcjpwYXNzd29yZA=='},
     {name: 'digest',                  sample: 'Authorization: Digest username="u", nonce="abc123"',  secret: 'abc123'},

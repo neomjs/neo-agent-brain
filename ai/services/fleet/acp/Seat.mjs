@@ -4,6 +4,7 @@ import {createRequire}              from 'node:module';
 import AiConfig                     from '../../../config.mjs';
 import Base                         from 'neo.mjs/src/core/Base.mjs';
 import Connection                   from './Connection.mjs';
+import Transcript                   from './Transcript.mjs';
 import {ERROR_CODES, protocolError} from './framing.mjs';
 import {pickAmbientEnv}             from '../deriveHarnessLaunchSpec.mjs';
 
@@ -28,7 +29,9 @@ const PROTOCOL_VERSION = 1;
  * else of ours. It runs in a process group of its own, and what it started ends with it.
  *
  * Events: `update` `{replay, seat, seq, sessionId, update}` for each `session/update` as it arrived, `replay` being
- * `true` while the agent repeats an old conversation; `log` `{seat, text}` for what it writes to its error output.
+ * `true` while the agent repeats an old conversation; `log` `{seat, text}` for what it writes to its error output;
+ * `permission` `{decision, options, seat, sessionId, toolCall}` when a permission request settles; `turnStart`
+ * `{content, seat, sessionId}` and `turnEnd` `{answer, error, seat, sessionId, stopReason, usage}` around each prompt.
  * @class Neo.ai.services.fleet.acp.Seat
  * @extends Neo.core.Base
  */
@@ -52,6 +55,11 @@ class Seat extends Base {
          * @protected
          */
         className: 'Neo.ai.services.fleet.acp.Seat',
+        /**
+         * Optional seat identifier carried on recorded transcript entries.
+         * @member {String|null} agentId=null
+         */
+        agentId: null,
         /**
          * @member {String[]|null} args=null
          */
@@ -93,7 +101,13 @@ class Seat extends Base {
          * @member {String} state_='stopped'
          * @reactive
          */
-        state_: 'stopped'
+        state_: 'stopped',
+        /**
+         * Optional folder where a seat-owned {@link Neo.ai.services.fleet.acp.Transcript} persists durable
+         * JSONL session transcripts. When null, no transcript is written.
+         * @member {String|null} transcriptDir=null
+         */
+        transcriptDir: null
     }
 
     /**
@@ -145,6 +159,11 @@ class Seat extends Base {
      */
     seq = 0
     /**
+     * Durable transcript listener owned by this seat when {@link #transcriptDir} is set.
+     * @member {Neo.ai.services.fleet.acp.Transcript|null} transcript=null
+     */
+    transcript = null
+    /**
      * Aborts once the running turn is cancelled, `null` between two turns.
      * @member {AbortController|null} turn=null
      * @protected
@@ -188,12 +207,29 @@ class Seat extends Base {
     }
 
     /**
+     * @param {Object} config
+     */
+    construct(config) {
+        super.construct(config);
+
+        if (this.transcriptDir) {
+            this.transcript = Neo.create(Transcript, {
+                agentId: this.agentId,
+                dir    : this.transcriptDir,
+                seat   : this
+            })
+        }
+    }
+
+    /**
      * Kills the agent. {@link #stop} is the gentle way.
      * @param {...*} args
      */
     destroy(...args) {
         this.signal('SIGKILL');
         this.connection?.destroy();
+        this.transcript?.destroy();
+        this.transcript = null;
         super.destroy(...args)
     }
 
@@ -388,7 +424,17 @@ class Seat extends Base {
         chosen = signal.aborted ? null :
             options.find(option => option.optionId === optionId) ?? options.find(option => option.kind === 'reject_once');
 
-        return {outcome: chosen ? {optionId: chosen.optionId, outcome: 'selected'} : {outcome: 'cancelled'}}
+        const result = {outcome: chosen ? {optionId: chosen.optionId, outcome: 'selected'} : {outcome: 'cancelled'}};
+
+        me.isDestroyed || me.fire('permission', {
+            decision : result.outcome,
+            options,
+            seat     : me,
+            sessionId: params?.sessionId ?? me.sessionId,
+            toolCall : params?.toolCall ?? null
+        });
+
+        return result
     }
 
     /**
@@ -456,15 +502,36 @@ class Seat extends Base {
 
         me.turn  = new AbortController();
         me.state = 'busy';
+        me.fire('turnStart', {content, seat: me, sessionId: me.sessionId});
 
         try {
-            resolve(await me.connection.request({method: 'session/prompt', params: {prompt: content, sessionId: me.sessionId}}))
+            const answer = await me.connection.request({method: 'session/prompt', params: {prompt: content, sessionId: me.sessionId}});
+
+            me.isDestroyed || me.fire('turnEnd', {
+                answer,
+                error     : null,
+                seat      : me,
+                sessionId : me.sessionId,
+                stopReason: answer?.stopReason ?? null,
+                usage     : answer?.usage ?? null
+            });
+
+            resolve(answer)
         } catch (error) {
             if (me.connection?.closeReason) {
                 // The process ends with its connection. The sender hears of it once the state says so too
                 await me.exit.promise;
                 error = protocolError('session/prompt', {message: me.exitReason})
             }
+
+            me.isDestroyed || me.fire('turnEnd', {
+                answer    : null,
+                error     : error?.message ?? String(error),
+                seat      : me,
+                sessionId : me.sessionId,
+                stopReason: 'error',
+                usage     : null
+            });
 
             reject(error)
         }

@@ -74,7 +74,9 @@ export const FLEET_S1_METHOD_POLICY = Object.freeze({
     fleetSeatModelCatalog : 'awaiting-s4',
     confirmSeatFamily     : 'ready',
     correctSeatFamily     : 'ready',
-    fleetSeatFamilyDetail : 'ready'
+    fleetSeatFamilyDetail : 'ready',
+    readTranscript        : 'awaiting-s5',
+    listTranscripts       : 'awaiting-s5'
 });
 
 /**
@@ -151,7 +153,9 @@ export const FLEET_METHOD_SCOPE_CLASSES = Object.freeze({
     fleetSeatModelCatalog: 'lifecycle-write',
     confirmSeatFamily    : 'lifecycle-write',
     correctSeatFamily    : 'lifecycle-write',
-    fleetSeatFamilyDetail: 'read-observe'
+    fleetSeatFamilyDetail: 'read-observe',
+    readTranscript       : 'read-observe',
+    listTranscripts      : 'read-observe'
 });
 
 const SLICE_LABELS = Object.freeze({

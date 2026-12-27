@@ -759,7 +759,20 @@ class ConfigBase extends ConfigProvider {
                      * the next step follows. Milliseconds.
                      * @type {number}
                      */
-                    stopGraceMs: leaf(2000, 'NEO_FLEET_ACP_STOP_GRACE_MS', 'number')
+                    stopGraceMs: leaf(2000, 'NEO_FLEET_ACP_STOP_GRACE_MS', 'number'),
+                    /**
+                     * Byte ceiling for an inline tool result or content payload inside a single transcript
+                     * JSONL line. Larger payloads are cut to a preview and written beside the transcript file
+                     * with their byte size recorded on the entry.
+                     * @type {number}
+                     */
+                    transcriptResultMaxBytes: leaf(16 * 1024, 'NEO_FLEET_ACP_TRANSCRIPT_RESULT_MAX_BYTES', 'number'),
+                    /**
+                     * Soft total byte limit for one seat's transcript folder. Past it, the oldest closed
+                     * `.jsonl` sessions are gzip-compressed beside the active session and never cut in half.
+                     * @type {number}
+                     */
+                    transcriptSeatMaxBytes: leaf(128 * 1024 * 1024, 'NEO_FLEET_ACP_TRANSCRIPT_SEAT_MAX_BYTES', 'number')
                 },
                 harnessBinaries : {
                     /**

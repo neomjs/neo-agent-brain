@@ -1,6 +1,8 @@
-import crypto                                    from 'node:crypto';
-import Base                                      from 'neo.mjs/src/core/Base.mjs';
-import AiConfig                                  from '../../config.mjs';
+import crypto   from 'node:crypto';
+import Base     from 'neo.mjs/src/core/Base.mjs';
+import AiConfig from '../../config.mjs';
+import {listSeatTranscriptsFromHost,
+        readSeatTranscriptFromHost}              from './acp/transcriptStore.mjs';
 import boundRosterRead                           from './boundRosterRead.mjs';
 import FleetManager, {resolveBoundPlaneEndpoint} from './FleetManager.mjs';
 import FleetRegistryService                      from './FleetRegistryService.mjs';
@@ -806,6 +808,13 @@ class FleetControlBridge extends Base {
      * @member {Object|null} memoryCandidatesSource=null
      */
     memoryCandidatesSource = null
+    /**
+     * Optional injected transcript reader exposing `readTranscript(params)` and `listTranscripts(params)`.
+     * When null, {@link #readTranscript} and {@link #listTranscripts} read directly from the host's
+     * seat transcript folder (`<agentsRoot>/<agentId>/transcripts`).
+     * @member {Object|null} transcriptSource=null
+     */
+    transcriptSource = null
     /**
      * The operator presence this process last wrote to the host record, so a roster read that agrees with it
      * writes nothing. `null` until the first write, so a fresh process mirrors its first reading.
@@ -2383,6 +2392,30 @@ class FleetControlBridge extends Base {
             return seatFamilyDetailUnavailable({...query, code: 'selection-changed'});
         }
         return result;
+    }
+
+    /**
+     * @summary READ-OBSERVE: lists recorded ACP transcript sessions for one seat with `title`,
+     * `begin`, `end`, `turns`, and `lastLine`.
+     * @param {Object} [params={}]
+     * @returns {Promise<Object>|Object}
+     */
+    listTranscripts(params = {}) {
+        return typeof this.transcriptSource?.listTranscripts === 'function'
+            ? this.transcriptSource.listTranscripts(params)
+            : listSeatTranscriptsFromHost(this.getRegistry().getAgentsRoot(), params)
+    }
+
+    /**
+     * @summary READ-OBSERVE: reads entries from one recorded ACP transcript session, bounded to
+     * 200 entries and 256 KB. An unknown session returns an empty entry list with a reason.
+     * @param {Object} [params={}]
+     * @returns {Promise<Object>|Object}
+     */
+    readTranscript(params = {}) {
+        return typeof this.transcriptSource?.readTranscript === 'function'
+            ? this.transcriptSource.readTranscript(params)
+            : readSeatTranscriptFromHost(this.getRegistry().getAgentsRoot(), params)
     }
 }
 
