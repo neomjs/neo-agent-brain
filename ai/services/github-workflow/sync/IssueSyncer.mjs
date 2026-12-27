@@ -13,21 +13,58 @@ import {updateContentIndex}                                                   fr
 import {createContentTrustSummary}                                            from '../shared/conversationTrust.mjs';
 import pruneEmptyDirs                                                         from '../shared/pruneEmptyDirs.mjs';
 import {
+    assertNamedRefetched,
+    buildBucketPlans,
     buildSyncContentPath,
     buildSyncInventory,
     calculateContentHash,
     createSyncIndexEntry,
     deriveClosedAtVersion,
     deriveMilestoneVersion,
-    finalizeBucketPlans,
     isDenylistedItem,
     projectSyncAuthoredNode,
+    reconcileClosedCorpusLocations,
     reconcileCorpusIndex,
+    refetchCorpusItemsByNumber,
     relativeSyncPath,
+    removeOtherCorpusCopies,
     resolveSyncPath
 } from './syncCorpusHelpers.mjs';
 
 const lineBreaksRegex = /[\r\n]+/g;
+
+const TIMELINE_EVENT_FORMATTERS = Object.freeze({
+    LabeledEvent           : e => `added the \`${e.label?.name || '(deleted label)'}\` label`,
+    UnlabeledEvent         : e => `removed the \`${e.label?.name || '(deleted label)'}\` label`,
+    AssignedEvent          : e => `assigned to @${e.assignee?.login || 'Ghost'}`,
+    UnassignedEvent        : e => `unassigned from @${e.assignee?.login || 'Ghost'}`,
+    ClosedEvent            : () => 'closed this issue',
+    ReopenedEvent          : () => 'reopened this issue',
+    RenamedTitleEvent      : e => `changed title from **${e.previousTitle}** to **${e.currentTitle}**`,
+    MilestonedEvent        : e => `added this to the **${e.milestoneTitle}** milestone`,
+    DemilestonedEvent      : e => `removed this from the **${e.milestoneTitle}** milestone`,
+    ReferencedEvent        : e => `referenced in commit \`${e.commit?.oid?.substring(0, 7) || '(deleted commit)'}\` - "${e.commit?.message?.split('\\n')[0] || '(no message)'}"`,
+    CrossReferencedEvent   : e => `cross-referenced by ${e.source ? (e.source.__typename === 'Issue' ? `#${e.source.number}` : `PR #${e.source.number}`) : '(deleted)'}`,
+    SubIssueAddedEvent     : e => `added sub-issue #${e.subIssue?.number ?? '?'}`,
+    SubIssueRemovedEvent   : e => `removed sub-issue #${e.subIssue?.number ?? '?'}`,
+    ParentIssueAddedEvent  : e => `added parent issue #${e.parent?.number ?? '?'}`,
+    ParentIssueRemovedEvent: e => `removed parent issue #${e.parent?.number ?? '?'}`,
+    BlockedByAddedEvent    : e => `marked this issue as being blocked by #${e.blockingIssue?.number ?? '?'}`,
+    BlockingAddedEvent     : e => `marked this issue as blocking #${e.blockedIssue?.number ?? '?'}`,
+    BlockedByRemovedEvent  : e => `removed the block by #${e.blockingIssue?.number ?? '?'}`,
+    BlockingRemovedEvent   : e => `removed the block on #${e.blockedIssue?.number ?? '?'}`
+});
+
+const RELATIONSHIP_EVENT_FIELDS = Object.freeze({
+    SubIssueAddedEvent     : 'subIssue',
+    SubIssueRemovedEvent   : 'subIssue',
+    ParentIssueAddedEvent  : 'parent',
+    ParentIssueRemovedEvent: 'parent',
+    BlockedByAddedEvent    : 'blockingIssue',
+    BlockedByRemovedEvent  : 'blockingIssue',
+    BlockingAddedEvent     : 'blockedIssue',
+    BlockingRemovedEvent   : 'blockedIssue'
+});
 
 /**
  * @summary Checks whether an issue carries any configured dropped label.
@@ -262,79 +299,11 @@ class IssueSyncer extends Base {
             return `### @${actor} - ${event.createdAt}\n\n${projected.body}\n\n`;
         }
 
-        let details = '';
-
         // GitHub GraphQL can null out referenced entities after deletion. Optional chaining plus
         // stable fallback markers keep a single missing user, label, issue, commit, or source from
         // aborting a long sync run after thousands of issues have already been processed.
-        switch (event.__typename) {
-            case 'LabeledEvent':
-                details = `added the \`${event.label?.name || '(deleted label)'}\` label`;
-                break;
-            case 'UnlabeledEvent':
-                details = `removed the \`${event.label?.name || '(deleted label)'}\` label`;
-                break;
-            case 'AssignedEvent':
-                details = `assigned to @${event.assignee?.login || 'Ghost'}`;
-                break;
-            case 'UnassignedEvent':
-                details = `unassigned from @${event.assignee?.login || 'Ghost'}`;
-                break;
-            case 'ClosedEvent':
-                details = `closed this issue`;
-                break;
-            case 'ReopenedEvent':
-                details = `reopened this issue`;
-                break;
-            case 'RenamedTitleEvent':
-                details = `changed title from **${event.previousTitle}** to **${event.currentTitle}**`;
-                break;
-            case 'MilestonedEvent':
-                details = `added this to the **${event.milestoneTitle}** milestone`;
-                break;
-            case 'DemilestonedEvent':
-                details = `removed this from the **${event.milestoneTitle}** milestone`;
-                break;
-            case 'ReferencedEvent':
-                const commitMessage = event.commit?.message?.split('\\n')[0] || '(no message)';
-                const commitOid     = event.commit?.oid?.substring(0, 7) || '(deleted commit)';
-                details = `referenced in commit \`${commitOid}\` - "${commitMessage}"`;
-                break;
-            case 'CrossReferencedEvent':
-                if (event.source) {
-                    const sourceRef = event.source.__typename === 'Issue' ? `#${event.source.number}` : `PR #${event.source.number}`;
-                    details = `cross-referenced by ${sourceRef}`;
-                } else {
-                    details = `cross-referenced by (deleted)`;
-                }
-                break;
-            case 'SubIssueAddedEvent':
-                details = `added sub-issue #${event.subIssue?.number ?? '?'}`;
-                break;
-            case 'SubIssueRemovedEvent':
-                details = `removed sub-issue #${event.subIssue?.number ?? '?'}`;
-                break;
-            case 'ParentIssueAddedEvent':
-                details = `added parent issue #${event.parent?.number ?? '?'}`;
-                break;
-            case 'ParentIssueRemovedEvent':
-                details = `removed parent issue #${event.parent?.number ?? '?'}`;
-                break;
-            case 'BlockedByAddedEvent':
-                details = `marked this issue as being blocked by #${event.blockingIssue?.number ?? '?'}`;
-                break;
-            case 'BlockingAddedEvent':
-                details = `marked this issue as blocking #${event.blockedIssue?.number ?? '?'}`;
-                break;
-            case 'BlockedByRemovedEvent':
-                details = `removed the block by #${event.blockingIssue?.number ?? '?'}`;
-                break;
-            case 'BlockingRemovedEvent':
-                details = `removed the block on #${event.blockedIssue?.number ?? '?'}`;
-                break;
-            default:
-                details = `performed a "${event.__typename}" event`;
-        }
+        const formatter = TIMELINE_EVENT_FORMATTERS[event.__typename];
+        const details   = formatter ? formatter(event) : `performed a "${event.__typename}" event`;
 
         return `- ${event.createdAt} @${actor} ${details}\n`;
     }
@@ -350,112 +319,63 @@ class IssueSyncer extends Base {
      */
     #planBuckets(metadata, fetchedIssues = [], {inventory = null} = {}) {
         const issueSyncConfig = aiConfig.issueSync;
-        const combined        = new Map();
 
-        for (const [idStr, issue] of Object.entries(metadata.issues || {})) {
-            let oldVersion = null;
-            if (issue.state === 'CLOSED' && issue.path) {
-                const absPath = path.resolve(issueSyncConfig.metadataBaseRoot, issue.path);
-                if (absPath.startsWith(issueSyncConfig.archiveRoot)) {
-                    const relativeToArchive = path.relative(issueSyncConfig.archiveRoot, absPath);
-                    const parts             = relativeToArchive.split(path.sep);
-                    if (parts.length >= 2 && parts[0] === 'issues') {
-                        oldVersion = parts[1];
+        return buildBucketPlans(metadata.issues, fetchedIssues, {
+            inventory,
+            mapCached: (number, issue) => {
+                let oldVersion = null;
+
+                if (issue.state === 'CLOSED' && issue.path) {
+                    const absPath = path.resolve(issueSyncConfig.metadataBaseRoot, issue.path);
+
+                    if (absPath.startsWith(issueSyncConfig.archiveRoot)) {
+                        const parts = path.relative(issueSyncConfig.archiveRoot, absPath).split(path.sep);
+                        if (parts.length >= 2 && parts[0] === 'issues') oldVersion = parts[1];
                     }
                 }
-            }
 
-            combined.set(parseInt(idStr, 10), {
-                number     : parseInt(idStr, 10),
+                return {number, state: issue.state, milestone: issue.milestone ? {title: issue.milestone} : null, closedAt: issue.closedAt, oldVersion, fromFetched: false};
+            },
+            mapFetched: (issue, existing) => isDroppedIssue(issue) ? null : {
+                number     : issue.number,
                 state      : issue.state,
-                milestone  : issue.milestone ? { title: issue.milestone } : null,
+                milestone  : issue.milestone,
                 closedAt   : issue.closedAt,
-                oldVersion,
-                fromFetched: false
-            });
-        }
+                oldVersion : existing?.oldVersion ?? null,
+                fromFetched: true
+            },
+            resolveVersion: issue => {
+                if (issue.state !== 'CLOSED') return null;
 
-        for (const issue of fetchedIssues) {
-            if (isDroppedIssue(issue)) {
-                combined.delete(issue.number);
-                continue;
-            }
+                let   version  = null;
+                const oldValid = Boolean(issue.oldVersion && semver.valid(semver.clean(issue.oldVersion)) !== null);
 
-            if (combined.has(issue.number)) {
-                const existing = combined.get(issue.number);
-                existing.state = issue.state;
-                existing.milestone = issue.milestone;
-                existing.closedAt = issue.closedAt;
-                existing.fromFetched = true;
-            } else {
-                combined.set(issue.number, {
-                    number     : issue.number,
-                    state      : issue.state,
-                    milestone  : issue.milestone,
-                    closedAt   : issue.closedAt,
-                    oldVersion : null,
-                    fromFetched: true
-                });
-            }
-        }
-
-        const buckets     = new Map();
-        const activeItems = [];
-
-        for (const issue of combined.values()) {
-            let version = null;
-            if (issue.state === 'CLOSED') {
-                if (!issue.fromFetched && issue.oldVersion && semver.valid(semver.clean(issue.oldVersion)) !== null) {
-                    // Use cached path-derived version when present and valid semver. Unchanged closed
-                    // issues seeded from existing serialized metadata may lack milestone data but still
-                    // have a known on-disk bucket via oldVersion. Skipping closedAt timestamp inference
-                    // here prevents false-positive bucket-shift WARN on unchanged archived issues: the
-                    // path is the canonical bucket when no milestone data exists.
+                if (!issue.fromFetched && oldValid) {
                     version = issue.oldVersion;
                 } else if (issue.closedAt) {
                     version = deriveClosedAtVersion(issue.closedAt, ReleaseNotesSyncer.sortedReleases);
                 }
 
-                if (!version) {
-                    version = deriveMilestoneVersion(issue, 'issues');
-                }
+                version ||= deriveMilestoneVersion(issue, 'issues');
+                if (!version && oldValid) version = issue.oldVersion;
+                if (!version) return null;
 
-                if (!version && issue.oldVersion && semver.valid(semver.clean(issue.oldVersion)) !== null) {
-                    version = issue.oldVersion;
-                }
-            }
+                if (issue.oldVersion && issue.oldVersion !== version) {
+                    const newValid = semver.valid(semver.clean(version)) !== null;
 
-            if (issue.state !== 'CLOSED' || !version) {
-                activeItems.push(issue.number);
-                continue;
-            }
-
-            if (issue.oldVersion && issue.oldVersion !== version) {
-                // Suppress false-positive WARN volume during archive topology migrations. `oldVersion`
-                // derives from the cached path directory and can contain pre-cut title-derived strings
-                // that fail semver validation. Sealed-chunk enforcement already prevents those
-                // non-semver buckets from causing actual moves, so only release-boundary recalculations where both
-                // sides are valid semver remain WARN-worthy.
-                const oldIsValidTag = semver.valid(semver.clean(issue.oldVersion)) !== null;
-                const newIsValidTag = semver.valid(semver.clean(version))            !== null;
-
-                if (oldIsValidTag && newIsValidTag) {
-                    // Dedupe across multiple `#planBuckets` call sites within one sync cycle.
-                    if (!this.#warnedAnomalies.has(issue.number)) {
-                        this.#warnedAnomalies.add(issue.number);
-                        logger.warn(`🚨 [ARCHIVE ANOMALY] Issue #${issue.number} closedAt shift detected: moving from bucket '${issue.oldVersion}' to '${version}'. Dry-run review required.`);
+                    if (oldValid && newValid) {
+                        if (!this.#warnedAnomalies.has(issue.number)) {
+                            this.#warnedAnomalies.add(issue.number);
+                            logger.warn(`🚨 [ARCHIVE ANOMALY] Issue #${issue.number} closedAt shift detected: moving from bucket '${issue.oldVersion}' to '${version}'. Dry-run review required.`);
+                        }
+                    } else {
+                        logger.debug(`[ARCHIVE MIGRATION] Issue #${issue.number}: oldBucket='${issue.oldVersion}' → newBucket='${version}' (sealed-chunk enforcement preserves location)`);
                     }
-                } else {
-                    // Migration-state mismatch (one side is not a valid semver tag) — quiet observability only.
-                    logger.debug(`[ARCHIVE MIGRATION] Issue #${issue.number}: oldBucket='${issue.oldVersion}' → newBucket='${version}' (sealed-chunk enforcement preserves location)`);
                 }
+
+                return version;
             }
-
-            if (!buckets.has(version)) buckets.set(version, []);
-            buckets.get(version).push(issue.number);
-        }
-
-        return finalizeBucketPlans(activeItems, buckets, inventory);
+        });
     }
 
     /**
@@ -479,41 +399,6 @@ class IssueSyncer extends Base {
         }
 
         return buildSyncContentPath('issues', issue.number, planBuckets.get(issue.number));
-    }
-
-    /**
-     * @summary Removes every copy of an issue except the rendering just written to `targetPath`.
-     *
-     * The metadata path alone cannot find them: historical sync metadata may still point at a
-     * pre-rechunk folder, and an earlier release bucket can still hold a copy. The inventory names
-     * both. Sealing decides where an issue is written, never that a second file stays:
-     * `SyncService#emitConversationCorpus` refuses to publish a number that has two in the archive.
-     * @param {Number} issueNumber
-     * @param {String} targetPath The fresh rendering
-     * @param {Map<Number, Array<{absPath: String}>>} inventory Output of `buildContentInventory`
-     * @param {String|null} oldAbsolutePath The metadata path
-     * @returns {Promise<Number>} The count of removed files
-     * @private
-     */
-    async #removeOtherCopies(issueNumber, targetPath, inventory, oldAbsolutePath) {
-        // Compared resolved: an absolute metadata path may spell the target differently (`..`)
-        const candidates = new Set((inventory.get(issueNumber) || []).map(copy => path.resolve(copy.absPath)));
-
-        if (oldAbsolutePath) candidates.add(path.resolve(oldAbsolutePath));
-        candidates.delete(path.resolve(targetPath));
-
-        let removed = 0;
-
-        for (const absPath of candidates) {
-            try {
-                await fs.unlink(absPath);
-                removed++;
-            } catch (e) {
-                if (e.code !== 'ENOENT') logger.warn(`Could not remove a stale copy of #${issueNumber} at ${absPath}: ${e.message}`);
-            }
-        }
-
-        return removed;
     }
 
     /**
@@ -699,7 +584,7 @@ class IssueSyncer extends Base {
                     logger.debug(`✅ Updated #${issueNumber}: ${targetPath}`);
                 }
 
-                if (await this.#removeOtherCopies(issueNumber, targetPath, inventory, oldAbsolutePath) > 0) {
+                if (await removeOtherCorpusCopies(issueNumber, targetPath, inventory, oldAbsolutePath, {itemLabel: 'issue'}) > 0) {
                     shouldPruneEmptyDirs = true;
                 }
             }
@@ -743,30 +628,11 @@ class IssueSyncer extends Base {
             }
 
             // 2. Timeline Scan for Relationship Events
-            if (issue.timelineItems?.nodes) {
-                issue.timelineItems.nodes.forEach(event => {
-                    // Only care about events that happened AFTER the last sync
-                    if (new Date(event.createdAt) <= lastSyncDate) return;
+            for (const event of issue.timelineItems?.nodes || []) {
+                if (new Date(event.createdAt) <= lastSyncDate) continue;
 
-                    switch (event.__typename) {
-                        case 'SubIssueAddedEvent':
-                        case 'SubIssueRemovedEvent':
-                            if (event.subIssue) relatedIssuesToUpdate.add(event.subIssue.number);
-                            break;
-                        case 'ParentIssueAddedEvent':
-                        case 'ParentIssueRemovedEvent':
-                            if (event.parent) relatedIssuesToUpdate.add(event.parent.number);
-                            break;
-                        case 'BlockedByAddedEvent':
-                        case 'BlockedByRemovedEvent':
-                            if (event.blockingIssue) relatedIssuesToUpdate.add(event.blockingIssue.number);
-                            break;
-                        case 'BlockingAddedEvent':
-                        case 'BlockingRemovedEvent':
-                            if (event.blockedIssue) relatedIssuesToUpdate.add(event.blockedIssue.number);
-                            break;
-                    }
-                });
+                const relatedField = RELATIONSHIP_EVENT_FIELDS[event.__typename];
+                if (relatedField && event[relatedField]) relatedIssuesToUpdate.add(event[relatedField].number);
             }
         });
 
@@ -780,14 +646,11 @@ class IssueSyncer extends Base {
         if (relatedIssuesToUpdate.size > 0) {
             logger.info(`🔄 Force-updating ${relatedIssuesToUpdate.size} issues: relationship activity, plus ${refetchIssues.length} named...`);
             const refetchStats = await this.refetchIssuesByNumber([...relatedIssuesToUpdate], newMetadata, indexMutations, {trustByLogin});
+
             stats.pulled.count   += refetchStats.refetched.count;
             stats.pulled.updated += refetchStats.refetched.count;
             stats.pulled.issues.push(...refetchStats.refetched.issues);
-
-            const missing = refetchIssues.filter(issueNumber => !refetchStats.refetched.issues.includes(issueNumber));
-            if (missing.length > 0) {
-                throw new Error(`Named issues were not refetched: #${missing.join(', #')}`);
-            }
+            assertNamedRefetched('issues', refetchIssues, refetchStats.refetched.issues);
         }
 
         await pruneEmptyDirs(issueSyncConfig.issuesDir);
@@ -824,78 +687,28 @@ class IssueSyncer extends Base {
      */
     async refetchIssuesByNumber(numbers, metadata, indexMutations = null, {trustByLogin = null} = {}) {
         const issueSyncConfig = aiConfig.issueSync;
-        const stats           = {refetched: {count: 0, issues: []}, errors: []};
-        const list            = [...numbers];
 
-        // Build the complete-membership inventory ONCE for the whole refetch batch — a full corpus scan
-        // per issue would be pathological; every planned ordinal reads the same complete membership.
-        const inventory = await buildSyncInventory('issues');
-
-        for (const issueNumber of list) {
-            try {
-                const data = await GraphqlService.query(
-                    FETCH_SINGLE_ISSUE,
-                    {
-                        owner           : aiConfig.owner,
-                        repo            : aiConfig.repo,
-                        number          : issueNumber,
-                        maxLabels       : issueSyncConfig.maxLabelsPerIssue,
-                        maxAssignees    : issueSyncConfig.maxAssigneesPerIssue,
-                        maxSubIssues    : issueSyncConfig.maxSubIssuesPerIssue,
-                        maxTimelineItems: issueSyncConfig.maxTimelineItemsPerIssue
-                    },
-                    true
-                );
-
-                const issue = data.repository.issue;
-                if (!issue) {
-                    logger.warn(`Issue #${issueNumber} not found on GitHub, skipping refetch`);
-                    continue;
-                }
-
-                await this.#exhaustTimelineItems(issue);
-
-                const planBuckets = this.#planBuckets(metadata, [issue], {inventory});
-                const targetPath  = this.#getIssuePath(issue, planBuckets);
-                if (!targetPath) {
-                    if (indexMutations) {
-                        indexMutations.remove.push({ repoSlug: aiConfig.repo, type: 'issues', id: issueNumber });
-                    }
-                    continue;
-                }
-
-                const markdown    = this.#formatIssueMarkdown(issue, trustByLogin);
-                const contentHash = calculateContentHash(markdown);
-
-                const oldAbsolutePath = resolveSyncPath(metadata.issues[issueNumber]?.path);
-
-                await fs.mkdir(path.dirname(targetPath), {recursive: true});
-                await fs.writeFile(targetPath, markdown, 'utf-8');
-                await this.#removeOtherCopies(issueNumber, targetPath, inventory, oldAbsolutePath);
-
-                stats.refetched.count++;
-                stats.refetched.issues.push(issueNumber);
-                logger.debug(`✅ Refetched issue #${issueNumber}`);
-
-                metadata.issues[issueNumber] = buildIssueMetadata(
-                    issue,
-                    targetPath,
-                    contentHash,
-                    this.#countTimelineComments(issue)
-                );
-
-                if (indexMutations) {
-                    indexMutations.upsert.push(
-                        createSyncIndexEntry('issues', issueNumber, resolveSyncPath(relativeSyncPath(targetPath)))
-                    );
-                }
-            } catch (e) {
-                logger.error(`Failed to refetch issue #${issueNumber}: ${e.message}`);
-                stats.errors.push({issueNumber, error: e.message});
+        return refetchCorpusItemsByNumber('issues', numbers, indexMutations, {
+            fetchItem: async number => (await GraphqlService.query(FETCH_SINGLE_ISSUE, {
+                owner           : aiConfig.owner,
+                repo            : aiConfig.repo,
+                number,
+                maxLabels       : issueSyncConfig.maxLabelsPerIssue,
+                maxAssignees    : issueSyncConfig.maxAssigneesPerIssue,
+                maxSubIssues    : issueSyncConfig.maxSubIssuesPerIssue,
+                maxTimelineItems: issueSyncConfig.maxTimelineItemsPerIssue
+            }, true)).repository.issue,
+            hydrateItem  : issue => this.#exhaustTimelineItems(issue),
+            resolveTarget: (issue, inventory) => ({targetPath: this.#getIssuePath(issue, this.#planBuckets(metadata, [issue], {inventory}))}),
+            renderItem   : issue => this.#formatIssueMarkdown(issue, trustByLogin),
+            afterWrite   : (number, targetPath, inventory) => removeOtherCorpusCopies(
+                number, targetPath, inventory, resolveSyncPath(metadata.issues[number]?.path), {itemLabel: 'issue'}
+            ),
+            recordItem: ({item, number, contentHash, targetPath, indexMutations: mutations}) => {
+                metadata.issues[number] = buildIssueMetadata(item, targetPath, contentHash, this.#countTimelineComments(item));
+                mutations?.upsert.push(createSyncIndexEntry('issues', number, resolveSyncPath(relativeSyncPath(targetPath))));
             }
-        }
-
-        return stats;
+        });
     }
 
     /**
@@ -904,141 +717,48 @@ class IssueSyncer extends Base {
      * @returns {Promise<{count: number, issues: number[], indexed: number, collisions: number[]}>} Stats about reconciled issues
      */
     async reconcileClosedIssueLocations(metadata) {
-        const issueSyncConfig = aiConfig.issueSync;
-
-        logger.info('🔄 Reconciling closed issue locations...');
-
-        const stats                = { count: 0, issues: [], indexed: 0, collisions: [] };
-        const indexUpserts         = [];
-        let   shouldPruneEmptyDirs = false;
-
-        // Ensure releases are loaded
-        if (!ReleaseNotesSyncer.sortedReleases || ReleaseNotesSyncer.sortedReleases.length === 0) {
-            logger.warn('No releases available for reconciliation, skipping.');
-            return stats;
-        }
-
-        // Build the complete-membership inventory ONCE for the reconcile pass (not per closed issue) —
-        // every "where SHOULD this land" ordinal reads the same complete membership.
-        const inventory = await buildSyncInventory('issues');
-
-        // One bucket plan per pass as well, re-planned only when a move CUTS an archive bucket that did
-        // not exist before it. That is the one planner input this pass mutates: `deriveMilestoneVersion`
-        // routes a milestone issue only into an already-cut bucket (`existsSync`), so a bucket cut by an
-        // earlier move in the same pass must be visible to the issues planned after it. A move's other
-        // effect — the issue's path — resolves to the same release either way. Re-planning per NEW bucket
-        // is bounded by the release count, not the closed backlog; planning per closed active issue made
-        // this pass quadratic — ~35 minutes for zero moves on the Engine corpus.
         let planBuckets = null;
 
-        const plan = () => planBuckets ??= this.#planBuckets(metadata, [], {inventory});
+        return reconcileClosedCorpusLocations('issues', ReleaseNotesSyncer.sortedReleases, {
+            collectCandidates: (inventory, activeDir) => {
+                const candidates = [];
 
-        for (const issueNumber in metadata.issues) {
-            const issueData            = metadata.issues[issueNumber];
-            const id                   = parseInt(issueNumber, 10);
-            const metadataAbsolutePath = resolveSyncPath(issueData.path);
+                for (const issueNumber in metadata.issues) {
+                    const issueData   = metadata.issues[issueNumber];
+                    const id          = parseInt(issueNumber, 10);
+                    let   currentPath = resolveSyncPath(issueData.path);
 
-            if (!metadataAbsolutePath || !metadataAbsolutePath.startsWith(issueSyncConfig.issuesDir)) {
-                continue; // Already archived, skip it
-            }
+                    if (!currentPath || !currentPath.startsWith(activeDir) || issueData.state !== 'CLOSED') continue;
 
-            // Only process CLOSED issues
-            if (issueData.state !== 'CLOSED') {
-                continue;
-            }
-
-            let currentAbsolutePath = metadataAbsolutePath;
-            if (!existsSync(currentAbsolutePath)) {
-                const activeCopies = (inventory.get(id) || []).filter(copy => !copy.version && !copy.bucket);
-                if (activeCopies.length === 1) {
-                    currentAbsolutePath = activeCopies[0].absPath;
-                }
-            }
-
-            // Calculate where this closed issue SHOULD be
-            const correctPath = this.#getIssuePath({
-                number   : id,
-                state    : issueData.state,
-                milestone: issueData.milestone ? { title: issueData.milestone } : null,
-                closedAt : issueData.closedAt,
-                updatedAt: issueData.updatedAt
-            }, plan());
-
-            // If the correct path is null, the issue should be dropped (shouldn't happen here)
-            if (!correctPath) {
-                logger.warn(`Issue #${issueNumber} has null target path during reconciliation, skipping.`);
-                continue;
-            }
-
-            // Check if the issue needs to be moved to an archive
-            if (currentAbsolutePath !== correctPath) {
-                // Verify the correct path is actually in an archive, not back to active directory
-                if (correctPath.startsWith(issueSyncConfig.issuesDir)) {
-                    logger.debug(`Issue #${issueNumber} correct path is still in active directory, no move needed.`);
-                    continue;
-                }
-
-                if (existsSync(correctPath)) {
-                    logger.warn(`⚠️ Issue #${id} already has an artifact at ${correctPath} — leaving both in place rather than renaming over it.`);
-                    stats.collisions.push(id);
-                    continue;
-                }
-
-                logger.debug(`📦 Archiving closed issue #${issueNumber}: ${currentAbsolutePath} → ${correctPath}`);
-
-                // `archive/issues/<version>` — the bucket this move lands in. Its existence is a planner
-                // input (`#deriveMilestoneVersion`), so the plan is refreshed whenever THIS move changes
-                // it — keyed on the directory state, not on the rename succeeding: `mkdir` can cut the
-                // bucket and the rename still fail, and that failure is caught below.
-                const bucketDir    = path.dirname(path.dirname(correctPath)),
-                      bucketWasCut = existsSync(bucketDir);
-
-                try {
-                    // Ensure target directory exists
-                    await fs.mkdir(path.dirname(correctPath), { recursive: true });
-
-                    // Move the file
-                    await fs.rename(currentAbsolutePath, correctPath);
-                    shouldPruneEmptyDirs = true;
-
-                    indexUpserts.push(createSyncIndexEntry('issues', id, correctPath));
-
-                    // Update metadata with relative path
-                    metadata.issues[issueNumber].path = relativeSyncPath(correctPath);
-
-                    stats.count++;
-                    stats.issues.push(id);
-
-                    logger.debug(`✅ Archived #${issueNumber} to ${path.relative(process.cwd(), correctPath)}`);
-                } catch (e) {
-                    logger.error(`❌ Failed to archive #${issueNumber}: ${e.message}`);
-                } finally {
-                    if (!bucketWasCut && existsSync(bucketDir)) {
-                        planBuckets = null; // the bucket exists now — see the comment above the loop
+                    if (!existsSync(currentPath)) {
+                        const activeCopies = (inventory.get(id) || []).filter(copy => !copy.version && !copy.bucket);
+                        if (activeCopies.length === 1) currentPath = activeCopies[0].absPath;
                     }
+
+                    candidates.push({
+                        id,
+                        currentPath,
+                        item: {number: id, state: issueData.state, milestone: issueData.milestone ? {title: issueData.milestone} : null, closedAt: issueData.closedAt, updatedAt: issueData.updatedAt}
+                    });
                 }
+
+                return candidates;
+            },
+            resolveTargetPath: ({item}, inventory) => this.#getIssuePath(item, planBuckets ??= this.#planBuckets(metadata, [], {inventory})),
+            onNullTarget     : ({id}) => logger.warn(`Issue #${id} has null target path during reconciliation, skipping.`),
+            onStillActive    : ({id}) => logger.debug(`Issue #${id} correct path is still in active directory, no move needed.`),
+            beforeMove       : correctPath => {
+                const bucketDir = path.dirname(path.dirname(correctPath));
+                return {bucketDir, bucketWasCut: existsSync(bucketDir)};
+            },
+            onMoved: (id, correctPath) => {
+                metadata.issues[id].path = relativeSyncPath(correctPath);
+                logger.debug(`✅ Archived #${id} to ${path.relative(process.cwd(), correctPath)}`);
+            },
+            afterMove: ({bucketDir, bucketWasCut}) => {
+                if (!bucketWasCut && existsSync(bucketDir)) planBuckets = null;
             }
-        }
-
-        if (indexUpserts.length > 0) {
-            try {
-                await updateContentIndex(issueSyncConfig, {upsert: indexUpserts});
-                stats.indexed = indexUpserts.length;
-            } catch (e) {
-                logger.error(`❌ Archived ${indexUpserts.length} issue(s) but could not update _index.json: ${e.message}`);
-                throw e;
-            }
-        }
-
-        await pruneEmptyDirs(issueSyncConfig.issuesDir);
-
-        if (stats.count > 0) {
-            logger.info(`📦 Archived ${stats.count} closed issue(s) (${stats.indexed} index entr${stats.indexed === 1 ? 'y' : 'ies'} realigned)`);
-        } else {
-            logger.info('✓ No closed issues need archiving');
-        }
-
-        return stats;
+        });
     }
 
     /**

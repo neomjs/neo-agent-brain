@@ -16,23 +16,27 @@ import {
 } from '../queries/discussionQueries.mjs';
 import {
     createContentIndexEntry,
-    readContentIndex,
     updateContentIndex
 } from '../shared/contentIndex.mjs';
 import {createContentTrustSummary}            from '../shared/conversationTrust.mjs';
 import {classifyDiscussionRoutingDisposition} from '../shared/discussionRoutingDisposition.mjs';
-import pruneEmptyDirs                         from '../shared/pruneEmptyDirs.mjs';
 import {
+    assertNamedRefetched,
+    buildBucketPlans,
     buildSyncContentPath,
     buildSyncInventory,
-    calculateContentHash,
     computeDeltaSinceCutoff,
     deriveClosedAtVersion,
-    finalizeBucketPlans,
+    formatAuthoredCommentBlocks,
     isDenylistedItem,
+    paginateDeltaConnection,
     projectSyncAuthoredNode,
+    readRepoTypeIndexEntries,
+    refetchCorpusItemsByNumber,
     relativeSyncPath,
-    resolveSyncPath
+    removeOtherCorpusCopies,
+    resolveSyncPath,
+    syncDeltaMarkdownItems
 } from './syncCorpusHelpers.mjs';
 import {verifyDiscussionFrontmatter} from './verifyFrontmatterIntegrity.mjs';
 
@@ -165,64 +169,12 @@ class DiscussionSyncer extends Base {
      * @private
      */
     async #removeOtherCopies(discussionNumber, targetPath, inventory, oldAbsolutePath) {
-        const candidates = new Set();
-
-        for (const copy of inventory.get(discussionNumber) || []) {
-            const resolved = path.resolve(copy.absPath);
-
-            if (this.#isOwnedDiscussionCopy(resolved, discussionNumber)) {
-                candidates.add(resolved);
-            } else {
-                logger.warn(`⚠️ Skipping non-owned inventory path ${resolved} for discussion #${discussionNumber}.`);
-            }
-        }
-
-        if (oldAbsolutePath) {
-            const resolvedOld = path.resolve(oldAbsolutePath);
-
-            if (this.#isOwnedDiscussionCopy(resolvedOld, discussionNumber)) {
-                candidates.add(resolvedOld);
-            } else {
-                logger.warn(`⚠️ Skipping non-owned stale metadata path ${resolvedOld} for discussion #${discussionNumber}.`);
-            }
-        }
-
-        if (targetPath) candidates.delete(path.resolve(targetPath));
-
-        const unlinked = new Set();
-        let   removed  = 0;
-
-        try {
-            for (const absPath of candidates) {
-                try {
-                    await fs.unlink(absPath);
-                    unlinked.add(absPath);
-                    removed++;
-                } catch (e) {
-                    if (e.code === 'ENOENT') {
-                        unlinked.add(absPath);
-                        continue;
-                    }
-
-                    throw new Error(
-                        `Could not remove cached copy of discussion #${discussionNumber} at ${absPath}: ${e.message}`,
-                        {cause: e}
-                    );
-                }
-            }
-        } finally {
-            if (unlinked.size > 0 && inventory.has(discussionNumber)) {
-                const remaining = inventory.get(discussionNumber).filter(copy => !unlinked.has(path.resolve(copy.absPath)));
-
-                if (remaining.length > 0) {
-                    inventory.set(discussionNumber, remaining);
-                } else {
-                    inventory.delete(discussionNumber);
-                }
-            }
-        }
-
-        return removed;
+        return removeOtherCorpusCopies(discussionNumber, targetPath, inventory, oldAbsolutePath, {
+            isOwnedPath   : absPath => this.#isOwnedDiscussionCopy(absPath, discussionNumber),
+            strict        : true,
+            scrubInventory: true,
+            itemLabel     : 'discussion'
+        });
     }
 
     /**
@@ -650,46 +602,12 @@ class DiscussionSyncer extends Base {
      * @private
      */
     #planBuckets(metadata, fetchedDiscussions = [], inventory = null) {
-        const combined = new Map();
-
-        for (const [idStr, discussion] of Object.entries(metadata.discussions || {})) {
-            combined.set(parseInt(idStr, 10), {
-                number  : parseInt(idStr, 10),
-                closed  : discussion.closed,
-                closedAt: discussion.closedAt
-            });
-        }
-
-        for (const discussion of fetchedDiscussions) {
-            combined.set(discussion.number, {
-                number  : discussion.number,
-                closed  : discussion.closed,
-                closedAt: discussion.closedAt
-            });
-        }
-
-        const buckets     = new Map();
-        const activeItems = [];
-
-        for (const discussion of combined.values()) {
-            const version = deriveClosedAtVersion(discussion.closedAt, ReleaseNotesSyncer.sortedReleases);
-
-            // Closed-post-latest-release: no release-version applies yet. Keep in active because
-            // archive folders for vN.M.K are created at release cut by publish.mjs, never pre-staged.
-            // `buildSyncContentPath` falls back to the active tier when no archive version applies,
-            // matching IssueSyncer and PullRequestSyncer.
-            if (!discussion.closed || !version) {
-                activeItems.push(discussion.number);
-                continue;
-            }
-
-            if (!buckets.has(version)) {
-                buckets.set(version, []);
-            }
-            buckets.get(version).push(discussion.number);
-        }
-
-        return finalizeBucketPlans(activeItems, buckets, inventory);
+        return buildBucketPlans(metadata.discussions, fetchedDiscussions, {
+            inventory,
+            mapCached     : (number, d) => ({number, closed: d.closed, closedAt: d.closedAt}),
+            mapFetched    : d => ({number: d.number, closed: d.closed, closedAt: d.closedAt}),
+            resolveVersion: d => d.closed ? deriveClosedAtVersion(d.closedAt, ReleaseNotesSyncer.sortedReleases) : null
+        });
     }
 
     /**
@@ -916,45 +834,12 @@ class DiscussionSyncer extends Base {
             throw new Error(`Discussion #${discussion.number} cannot be rendered from an incomplete conversation.`)
         }
 
-        let body = projectedDiscussion.body || '';
-
-        // Build comments structure
-        if (discussion.comments && discussion.comments.nodes && discussion.comments.nodes.length > 0) {
-            body += '\n\n## Comments\n\n';
-            for (const comment of discussion.comments.nodes) {
-                const projectedComment = projectSyncAuthoredNode(
-                    comment,
-                    contentTrust,
-                    `comment:${comment.id || comment.createdAt || 'unknown'}`,
-                    trustByLogin
-                );
-
-                body += `### \`@${comment.author?.login || 'unknown'}\` commented on ${comment.createdAt}\n\n`;
-                if (comment.isAnswer) {
-                    body += '> [!ANSWER]\n\n';
-                }
-                body += `${projectedComment.body}\n\n`;
-
-                // Parse replies if any
-                if (comment.replies && comment.replies.nodes && comment.replies.nodes.length > 0) {
-                    for (const reply of comment.replies.nodes) {
-                        const projectedReply = projectSyncAuthoredNode(
-                            reply,
-                            contentTrust,
-                            `comment:${comment.id || comment.createdAt || 'unknown'}/reply:${reply.id || reply.createdAt || 'unknown'}`,
-                            trustByLogin
-                        );
-
-                        body += `#### Reply depth=1 by \`@${reply.author?.login || 'unknown'}\` on ${reply.createdAt}\n\n`;
-                        if (reply.isAnswer) {
-                            body += '> [!ANSWER]\n\n';
-                        }
-                        body += `${projectedReply.body}\n\n`;
-                    }
-                }
-                body += '---\n\n';
-            }
-        }
+        let body = (projectedDiscussion.body || '') + formatAuthoredCommentBlocks(
+            discussion.comments?.nodes,
+            contentTrust,
+            trustByLogin,
+            {includeReplies: true, includeAnswerCallout: true}
+        );
 
         // Gray-matter serialization
         const content = matter.stringify(body, frontmatter);
@@ -986,12 +871,9 @@ class DiscussionSyncer extends Base {
 
         logger.info('💭 Fetching discussions from GitHub via GraphQL...');
 
-        let allDiscussions = [];
-        let hasNextPage    = true;
-        let cursor         = null;
-        let pageSize       = issueSyncConfig.discussionOuterPageSize;
+        const initialPageSize = issueSyncConfig.discussionOuterPageSize;
 
-        if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 30) {
+        if (!Number.isInteger(initialPageSize) || initialPageSize < 1 || initialPageSize > 30) {
             throw new Error('issueSync.discussionOuterPageSize must be an integer between 1 and 30.');
         }
 
@@ -1003,51 +885,33 @@ class DiscussionSyncer extends Base {
         // Ensure directory exists
         await fs.mkdir(issueSyncConfig.discussionsDir, { recursive: true });
 
-        while (hasNextPage) {
-            let data;
+        let allDiscussions = await paginateDeltaConnection(
+            sinceCutoff,
+            async ({cursor, pageSize}) => (await GraphqlService.query(FETCH_DISCUSSIONS_FOR_SYNC, {
+                owner      : aiConfig.owner,
+                repo       : aiConfig.repo,
+                limit      : pageSize,
+                cursor,
+                maxComments: conversationPageSizes.comments,
+                maxReplies : conversationPageSizes.replies
+            })).repository.discussions,
+            {
+                initialPageSize,
+                onPageError: ({error, cursor, pageSize}) => {
+                    if (!this.#isResourceLimitError(error) || pageSize === 1) return null;
 
-            try {
-                data = await GraphqlService.query(FETCH_DISCUSSIONS_FOR_SYNC, {
-                    owner      : aiConfig.owner,
-                    repo       : aiConfig.repo,
-                    limit      : pageSize,
-                    cursor,
-                    maxComments: conversationPageSizes.comments,
-                    maxReplies : conversationPageSizes.replies
-                });
-            } catch (error) {
-                if (!this.#isResourceLimitError(error) || pageSize === 1) {
-                    throw error;
+                    const nextPageSize = Math.max(1, Math.floor(pageSize / 2));
+
+                    logger.warn(
+                        `[DiscussionSyncer] GitHub GraphQL resource limit exceeded; retrying the same ` +
+                        `${cursor === null ? 'initial' : 'continuation'} cursor with outer page size ` +
+                        `${nextPageSize} (was ${pageSize}).`
+                    );
+
+                    return nextPageSize;
                 }
-
-                const nextPageSize = Math.max(1, Math.floor(pageSize / 2));
-
-                logger.warn(
-                    `[DiscussionSyncer] GitHub GraphQL resource limit exceeded; retrying the same ` +
-                    `${cursor === null ? 'initial' : 'continuation'} cursor with outer page size ` +
-                    `${nextPageSize} (was ${pageSize}).`
-                );
-
-                pageSize = nextPageSize;
-                continue;
             }
-
-            const discussions = data.repository.discussions;
-
-            if (discussions.nodes.length === 0) {
-                break;
-            }
-
-            allDiscussions.push(...discussions.nodes);
-
-            // Stop once the oldest discussion in this UPDATED_AT-DESC batch predates the cutoff —
-            // everything beyond is already current (re-processed in-window items no-op via content-hash).
-            const oldestDisc = discussions.nodes[discussions.nodes.length - 1];
-            if (Date.parse(oldestDisc.updatedAt) < sinceCutoff) break;
-
-            hasNextPage = discussions.pageInfo.hasNextPage;
-            cursor      = discussions.pageInfo.endCursor;
-        }
+        );
 
         const stats = {
             count  : 0,
@@ -1081,9 +945,7 @@ class DiscussionSyncer extends Base {
         let   indexedNumbers = [];
 
         try {
-            const contentIndex = await readContentIndex(issueSyncConfig);
-            indexedNumbers = contentIndex
-                .filter(entry => entry.repoSlug === aiConfig.repo && entry.type === 'discussions')
+            indexedNumbers = (await readRepoTypeIndexEntries('discussions'))
                 .map(entry => Number(entry.id))
                 .filter(number => Number.isInteger(number) && number > 0);
         } catch (error) {
@@ -1121,71 +983,14 @@ class DiscussionSyncer extends Base {
 
         const planBuckets = this.#planBuckets(metadata, allDiscussions, inventory);
 
-        for (const discussion of allDiscussions) {
-            try {
-                const targetPath = buildSyncContentPath('discussions', discussion.number, planBuckets.get(discussion.number));
-                if (!targetPath) continue;
+        await syncDeltaMarkdownItems('discussions', allDiscussions, cachedDiscussions, stats, {
+            resolveTargetPath : discussion => buildSyncContentPath('discussions', discussion.number, planBuckets.get(discussion.number)),
+            renderItem        : discussion => this.#renderDiscussionMarkdown(discussion, {trustByLogin}),
+            isOwnedOldPath    : (absPath, num) => this.#isOwnedDiscussionCopy(absPath, num),
+            shouldPruneArchive: shouldPruneEmptyDirs
+        });
 
-                const content     = this.#renderDiscussionMarkdown(discussion, {trustByLogin});
-                const currentHash = calculateContentHash(content);
-
-                const cachedDiscussion = cachedDiscussions[discussion.number];
-                const oldPathRelative  = cachedDiscussion?.path;
-                const oldAbsolutePath  = oldPathRelative ? resolveSyncPath(oldPathRelative) : null;
-
-                const needsUpdate = !cachedDiscussion ||
-                    oldAbsolutePath !== targetPath;
-
-                // Diff cache
-                if (!needsUpdate && cachedDiscussion && cachedDiscussion.contentHash === currentHash) {
-                    logger.debug(`Skipping discussion #${discussion.number}, content unchanged.`);
-
-                    // We must still transfer the hash and path to the new run's metadata to persist it
-                    discussion.contentHash = currentHash;
-                    discussion.relativeOutputPath = oldPathRelative;
-                    continue;
-                }
-
-                await fs.mkdir(path.dirname(targetPath), { recursive: true });
-                await fs.writeFile(targetPath, content, 'utf-8');
-
-                if (oldAbsolutePath && oldAbsolutePath !== targetPath && this.#isOwnedDiscussionCopy(oldAbsolutePath, discussion.number)) {
-                    try {
-                        await fs.unlink(oldAbsolutePath);
-                        shouldPruneEmptyDirs = true;
-                        logger.debug(`📦 Moved Discussion #${discussion.number}: ${oldAbsolutePath} → ${targetPath}`);
-                    } catch (e) {
-                        // File might not exist
-                    }
-                }
-
-                logger.debug(`✅ Synced discussion #${discussion.number}`);
-
-                discussion.contentHash = currentHash;
-                discussion.relativeOutputPath = relativeSyncPath(targetPath);
-
-                stats.count++;
-                stats.synced.push(discussion.number);
-            } catch (e) {
-                logger.warn(`⚠️ Could not sync discussion #${discussion.number}: ${e.message}`);
-            }
-        }
-
-        await pruneEmptyDirs(issueSyncConfig.discussionsDir);
-        if (shouldPruneEmptyDirs) {
-            await pruneEmptyDirs(path.join(issueSyncConfig.archiveRoot, 'discussions'));
-        }
-
-        // Cache for the main orchestrator to merge
-        // MERGED into the existing cache, never replaced. `allDiscussions` is only what THIS run
-        // fetched, so replacing dropped every entry the delta skipped. That was harmless while the
-        // cutoff was stuck at 0 and the fetch was therefore the whole corpus — and it becomes a
-        // corpus-churn bug the moment the cutoff works, because an untouched discussion would lose
-        // its `path` and `contentHash`, miss the unchanged-content shortcut, and be rewritten on
-        // every subsequent run. The two changes are one change: persisting `updatedAt` below without
-        // this merge would trade a loud failure for a permanent non-empty generated diff.
-        // The delta cutoff reads `updatedAt` and nothing else — persisting it here and in refetch
-        // keeps the `UPDATED_AT`-descending early break live across syncs.
+        // Cache for the main orchestrator to merge — merged into existing cache, never replaced.
         const indexEntries = [];
 
         allDiscussions.forEach(d => {
@@ -1203,11 +1008,7 @@ class DiscussionSyncer extends Base {
 
             stats.count += refetchStats.refetched.count;
             stats.synced.push(...refetchStats.refetched.discussions);
-
-            const missing = refetchDiscussions.filter(number => !refetchStats.refetched.discussions.includes(number));
-            if (missing.length > 0) {
-                throw new Error(`Named discussions were not refetched: #${missing.join(', #')}`);
-            }
+            assertNamedRefetched('discussions', refetchDiscussions, refetchStats.refetched.discussions);
         }
 
         await updateContentIndex(issueSyncConfig, indexMutations);
@@ -1246,81 +1047,27 @@ class DiscussionSyncer extends Base {
      * @returns {Promise<{refetched: {count: Number, discussions: Number[]}, errors: Array<{discussionNumber: Number, error: String}>}>}
      */
     async refetchDiscussionsByNumber(numbers, metadata, indexMutations = null, {trustByLogin = null} = {}) {
-        const stats = {refetched: {count: 0, discussions: []}, errors: []};
-        const list  = [...numbers];
-
-        // Build the complete-membership inventory ONCE for the whole refetch batch — a full corpus scan
-        // per discussion would be pathological; every planned ordinal reads the same complete membership.
-        const inventory = await buildSyncInventory('discussions');
-
-        for (const discussionNumber of list) {
-            try {
-                const data = await GraphqlService.query(
-                    FETCH_SINGLE_DISCUSSION_FOR_SYNC,
-                    {
-                        owner      : aiConfig.owner,
-                        repo       : aiConfig.repo,
-                        number     : discussionNumber,
-                        maxComments: conversationPageSizes.comments,
-                        maxReplies : conversationPageSizes.replies
-                    },
-                    true
-                );
-
-                const discussion = data.repository.discussion;
-                if (!discussion) {
-                    logger.warn(`Discussion #${discussionNumber} not found on GitHub, skipping refetch`);
-                    continue;
-                }
-
-                if (isDenylistedItem(discussion, 'discussionDenylist')) {
-                    logger.warn(`🛡️ Discussion #${discussionNumber} is denylisted (containment); not refetched.`);
-                    if (indexMutations) {
-                        indexMutations.remove.push({repoSlug: aiConfig.repo, type: 'discussions', id: discussionNumber});
-                    }
-                    continue;
-                }
-
-                await this.#hydrateDiscussionConversation(discussion);
-
-                const planBuckets = this.#planBuckets(metadata, [discussion], inventory);
-                const targetPath  = buildSyncContentPath('discussions', discussion.number, planBuckets.get(discussion.number));
-                if (!targetPath) {
-                    if (indexMutations) {
-                        indexMutations.remove.push({repoSlug: aiConfig.repo, type: 'discussions', id: discussionNumber});
-                    }
-                    continue;
-                }
-
-                const content         = this.#renderDiscussionMarkdown(discussion, {trustByLogin});
-                const contentHash     = calculateContentHash(content);
-                const oldAbsolutePath = resolveSyncPath(metadata.discussions[discussionNumber]?.path);
-
-                await fs.mkdir(path.dirname(targetPath), {recursive: true});
-                await fs.writeFile(targetPath, content, 'utf-8');
-                await this.#removeOtherCopies(discussionNumber, targetPath, inventory, oldAbsolutePath);
-
-                stats.refetched.count++;
-                stats.refetched.discussions.push(discussionNumber);
-                logger.debug(`✅ Refetched discussion #${discussionNumber}`);
-
-                // `updatedAt` belongs here too, because this write OVERWRITES the row rather than
-                // patching it. The delta cutoff is computed from this field across cached entries, so a
-                // recovery pass that omitted it would silently strip the high-water mark from every
-                // discussion it repaired — lowering the cutoff, or zeroing it once enough rows lost the
-                // field, and re-paging the whole history again. A recovery path that reintroduces the
-                // defect it recovered from is worse than no recovery path.
-                recordDiscussionSyncEntry(
-                    metadata, discussion, contentHash, relativeSyncPath(targetPath),
-                    planBuckets.get(discussionNumber), indexMutations ? indexMutations.upsert : null
-                );
-            } catch (e) {
-                logger.error(`Failed to refetch discussion #${discussionNumber}: ${e.message}`);
-                stats.errors.push({discussionNumber, error: e.message});
-            }
-        }
-
-        return stats;
+        return refetchCorpusItemsByNumber('discussions', numbers, indexMutations, {
+            fetchItem: async number => (await GraphqlService.query(FETCH_SINGLE_DISCUSSION_FOR_SYNC, {
+                owner      : aiConfig.owner,
+                repo       : aiConfig.repo,
+                number,
+                maxComments: conversationPageSizes.comments,
+                maxReplies : conversationPageSizes.replies
+            }, true)).repository.discussion,
+            hydrateItem  : discussion => this.#hydrateDiscussionConversation(discussion),
+            resolveTarget: (discussion, inventory) => {
+                const plan = this.#planBuckets(metadata, [discussion], inventory).get(discussion.number);
+                return {plan, targetPath: buildSyncContentPath('discussions', discussion.number, plan)};
+            },
+            renderItem: discussion => this.#renderDiscussionMarkdown(discussion, {trustByLogin}),
+            afterWrite: (number, targetPath, inventory) => this.#removeOtherCopies(
+                number, targetPath, inventory, resolveSyncPath(metadata.discussions[number]?.path)
+            ),
+            recordItem: ({item, contentHash, targetPath, plan, indexMutations: mutations}) => recordDiscussionSyncEntry(
+                metadata, item, contentHash, relativeSyncPath(targetPath), plan, mutations?.upsert || null
+            )
+        });
     }
 }
 

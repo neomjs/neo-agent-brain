@@ -1,5 +1,6 @@
 import crypto                                                                  from 'crypto';
 import {existsSync}                                                            from 'fs';
+import fs                                                                      from 'fs/promises';
 import path                                                                    from 'path';
 import semver                                                                  from 'semver';
 import aiConfig                                                                from '../../../mcp/server/github-workflow/config.mjs';
@@ -8,6 +9,7 @@ import {createContentIndexEntryFromPath, readContentIndex, updateContentIndex} f
 import {buildContentInventory}                                                 from '../shared/contentInventory.mjs';
 import contentPath                                                             from '../shared/contentPath.mjs';
 import {projectAuthoredNodeTrust}                                              from '../shared/conversationTrust.mjs';
+import pruneEmptyDirs                                                          from '../shared/pruneEmptyDirs.mjs';
 
 /**
  * @module ai/services/github-workflow/sync/syncCorpusHelpers
@@ -326,6 +328,16 @@ function indexEntriesMatch(previous, entry, compareBucket) {
  * @param {Function|null} [options.warnAmbiguous=null] Optional callback invoked with `skippedAmbiguous`.
  * @returns {Promise<{reindexed: Number, unchanged: Number, removed: Number, skippedAmbiguous: Number[]}>}
  */
+/**
+ * @summary Reads `_index.json` entries belonging to the active repository and one corpus type.
+ * @param {'issues'|'pulls'|'discussions'} type Content type segment.
+ * @returns {Promise<Array<Object>>}
+ */
+export async function readRepoTypeIndexEntries(type) {
+    return (await readContentIndex(aiConfig.issueSync))
+        .filter(entry => entry.repoSlug === aiConfig.repo && entry.type === type);
+}
+
 export async function reconcileCorpusIndex({
     type,
     filePrefix      = null,
@@ -342,11 +354,7 @@ export async function reconcileCorpusIndex({
     const issueSyncConfig = aiConfig.issueSync;
     const contentRoot     = path.resolve(issueSyncConfig.contentRoot);
     const corpus          = inventory || await buildSyncInventory(type, filePrefix);
-    const existing        = new Map(
-        (await readContentIndex(issueSyncConfig))
-            .filter(entry => entry.repoSlug === aiConfig.repo && entry.type === type)
-            .map(entry => [Number(entry.id), entry])
-    );
+    const existing        = new Map((await readRepoTypeIndexEntries(type)).map(entry => [Number(entry.id), entry]));
 
     const upsert           = [],
           remove           = [],
@@ -396,4 +404,388 @@ export async function reconcileCorpusIndex({
     }
 
     return {reindexed: upsert.length, unchanged, removed: remove.length, skippedAmbiguous};
+}
+
+const SYNC_TYPE_META = Object.freeze({
+    issues     : {label: 'issue',        short: 'Issue',      errorIdKey: 'issueNumber',      reconcileKey: 'issues',       denylistKey: null,                 collisionSuffix: 'leaving both in place rather than renaming over it.'},
+    pulls      : {label: 'pull request', short: 'PR',         errorIdKey: 'prNumber',         reconcileKey: 'pullRequests', denylistKey: null,                 collisionSuffix: 'leaving both in place for duplicate repair rather than renaming over it.'},
+    discussions: {label: 'discussion',   short: 'Discussion', errorIdKey: 'discussionNumber', reconcileKey: 'discussions',  denylistKey: 'discussionDenylist', collisionSuffix: 'leaving both in place rather than renaming over it.'}
+});
+
+/**
+ * @summary Merges cached metadata and fetched GitHub items, assigns buckets, and computes ordinals.
+ * @param {Object|null|undefined} cachedEntries Metadata map keyed by numeric item id string.
+ * @param {Array<Object>} fetchedItems Newly fetched GitHub nodes carrying `number`.
+ * @param {Object} handlers Planning callbacks (`mapCached`, `mapFetched`, `resolveVersion`, optional `inventory`).
+ * @returns {Map<Number, {version: String|null, itemCount: Number, itemIndex: Number}>}
+ */
+export function buildBucketPlans(cachedEntries, fetchedItems, {mapCached, mapFetched, resolveVersion, inventory = null}) {
+    const combined = new Map();
+
+    for (const [idStr, entry] of Object.entries(cachedEntries || {})) {
+        const id = parseInt(idStr, 10);
+        combined.set(id, mapCached(id, entry));
+    }
+
+    for (const item of fetchedItems) {
+        const mapped = mapFetched(item, combined.get(item.number));
+        if (mapped === null) combined.delete(item.number);
+        else combined.set(item.number, mapped);
+    }
+
+    const buckets     = new Map();
+    const activeItems = [];
+
+    for (const entry of combined.values()) {
+        const version = resolveVersion(entry);
+
+        if (!version) {
+            activeItems.push(entry.number);
+        } else {
+            if (!buckets.has(version)) buckets.set(version, []);
+            buckets.get(version).push(entry.number);
+        }
+    }
+
+    return finalizeBucketPlans(activeItems, buckets, inventory);
+}
+
+/**
+ * @summary Paginates an `UPDATED_AT`-descending GraphQL connection until exhaustion or delta cutoff.
+ * @param {Number} sinceCutoff Epoch ms high-water mark (`0` traverses full history).
+ * @param {Function} fetchPage Async callback `({cursor, pageSize}) => {nodes, pageInfo}`.
+ * @param {Object} [options] Optional `{initialPageSize, onPageError}` adaptive page-size controls.
+ * @returns {Promise<Array<Object>>}
+ */
+export async function paginateDeltaConnection(sinceCutoff, fetchPage, {initialPageSize = null, onPageError = null} = {}) {
+    const items       = [];
+    let   hasNextPage = true;
+    let   cursor      = null;
+    let   pageSize    = initialPageSize;
+
+    while (hasNextPage) {
+        let connection;
+
+        try {
+            connection = await fetchPage({cursor, pageSize});
+        } catch (error) {
+            const nextPageSize = onPageError?.({error, cursor, pageSize});
+            if (nextPageSize == null) throw error;
+            pageSize = nextPageSize;
+            continue;
+        }
+
+        if (connection.nodes.length === 0) break;
+        items.push(...connection.nodes);
+
+        if (Date.parse(connection.nodes[connection.nodes.length - 1].updatedAt) < sinceCutoff) break;
+        hasNextPage = connection.pageInfo.hasNextPage;
+        cursor      = connection.pageInfo.endCursor;
+    }
+
+    return items;
+}
+
+/**
+ * @summary Formats a Markdown `## Comments` section from GitHub comment nodes with content-trust projection.
+ * @param {Array<Object>|null|undefined} comments GraphQL comment nodes.
+ * @param {Object} contentTrust Content-trust summary accumulator.
+ * @param {Map|Object|null} [trustByLogin=null] Optional graph-backed login -> trustTier map.
+ * @param {Object} [options] Optional `{includeReplies, includeAnswerCallout}` for Discussion threads.
+ * @returns {String} Rendered Markdown section, or `''` when `comments` is empty.
+ */
+export function formatAuthoredCommentBlocks(comments, contentTrust, trustByLogin = null, {includeReplies = false, includeAnswerCallout = false} = {}) {
+    if (!comments?.length) return '';
+
+    let section = '\n\n## Comments\n\n';
+
+    for (const comment of comments) {
+        const signal    = `comment:${comment.id || comment.createdAt || 'unknown'}`;
+        const projected = projectSyncAuthoredNode(comment, contentTrust, signal, trustByLogin);
+
+        section += `### \`@${comment.author?.login || 'unknown'}\` commented on ${comment.createdAt}\n\n`;
+        if (includeAnswerCallout && comment.isAnswer) section += '> [!ANSWER]\n\n';
+        section += `${projected.body}\n\n`;
+
+        if (includeReplies && comment.replies?.nodes?.length) {
+            for (const reply of comment.replies.nodes) {
+                const replyProjected = projectSyncAuthoredNode(reply, contentTrust, `${signal}/reply:${reply.id || reply.createdAt || 'unknown'}`, trustByLogin);
+
+                section += `#### Reply depth=1 by \`@${reply.author?.login || 'unknown'}\` on ${reply.createdAt}\n\n`;
+                if (includeAnswerCallout && reply.isAnswer) section += '> [!ANSWER]\n\n';
+                section += `${replyProjected.body}\n\n`;
+            }
+        }
+
+        section += '---\n\n';
+    }
+
+    return section;
+}
+
+/**
+ * @summary Writes modified delta items to disk, skips unchanged content hashes, removes moved old copies, and prunes empty directories.
+ * @param {'pulls'|'discussions'} type Content type segment.
+ * @param {Array<Object>} items Fetched GitHub nodes to write.
+ * @param {Object} cachedMap Cached metadata entries keyed by item number.
+ * @param {Object} stats Mutable sync stats carrying `{count, synced}`.
+ * @param {Object} handlers Callbacks (`resolveTargetPath`, `renderItem`, optional `checkUpdatedAt`, `isOwnedOldPath`, `shouldPruneArchive`).
+ * @returns {Promise<void>}
+ */
+export async function syncDeltaMarkdownItems(type, items, cachedMap, stats, {resolveTargetPath, renderItem, checkUpdatedAt = false, isOwnedOldPath = null, shouldPruneArchive = false}) {
+    const issueSyncConfig = aiConfig.issueSync;
+    const meta            = SYNC_TYPE_META[type];
+    let   pruneArchive    = shouldPruneArchive;
+
+    for (const item of items) {
+        try {
+            const targetPath = resolveTargetPath(item);
+            if (!targetPath) continue;
+
+            const content         = renderItem(item);
+            const currentHash     = calculateContentHash(content);
+            const cached          = cachedMap[item.number];
+            const oldPathRelative = cached?.path;
+            const oldAbsolutePath = oldPathRelative ? resolveSyncPath(oldPathRelative) : null;
+            const needsUpdate     = !cached || (checkUpdatedAt && cached.updatedAt !== item.updatedAt) || oldAbsolutePath !== targetPath;
+
+            if (!needsUpdate && cached.contentHash === currentHash) {
+                logger.debug(`Skipping ${meta.label} #${item.number}, content unchanged.`);
+                item.contentHash        = currentHash;
+                item.relativeOutputPath = oldPathRelative;
+                continue;
+            }
+
+            await fs.mkdir(path.dirname(targetPath), {recursive: true});
+            await fs.writeFile(targetPath, content, 'utf-8');
+
+            if (oldAbsolutePath && oldAbsolutePath !== targetPath && (!isOwnedOldPath || isOwnedOldPath(oldAbsolutePath, item.number))) {
+                try {
+                    await fs.unlink(oldAbsolutePath);
+                    pruneArchive = true;
+                    logger.debug(`📦 Moved ${meta.short} #${item.number}: ${oldAbsolutePath} → ${targetPath}`);
+                } catch (e) { /* File might not exist */ }
+            }
+
+            logger.debug(`✅ Synced ${meta.label} #${item.number}`);
+            item.contentHash        = currentHash;
+            item.relativeOutputPath = relativeSyncPath(targetPath);
+            stats.count++;
+            stats.synced.push(item.number);
+        } catch (e) {
+            logger.warn(`⚠️ Could not sync ${meta.label} #${item.number}: ${e.message}`);
+        }
+    }
+
+    await pruneEmptyDirs(issueSyncConfig[`${type}Dir`]);
+    if (pruneArchive) await pruneEmptyDirs(path.join(issueSyncConfig.archiveRoot, type));
+}
+
+/**
+ * @summary Removes every stale on-disk copy of a corpus item except `targetPath`.
+ *
+ * Preserves the verified syncer error-polarity split: `strict: true` propagates non-`ENOENT`
+ * unlink errors and scrubs unlinked paths from `inventory` in `finally` (`DiscussionSyncer`),
+ * while `strict: false` logs a warning and continues (`IssueSyncer`).
+ * @param {Number} itemNumber GitHub item number.
+ * @param {String|null} targetPath Fresh rendering path to retain (`null` evicts all copies).
+ * @param {Map<Number, Array<{absPath: String}>>} inventory Complete on-disk corpus inventory.
+ * @param {String|null} oldAbsolutePath Prior metadata path.
+ * @param {Object} [options] Optional `{isOwnedPath, strict, scrubInventory, itemLabel}`.
+ * @returns {Promise<Number>} Count of removed files.
+ */
+export async function removeOtherCorpusCopies(itemNumber, targetPath, inventory, oldAbsolutePath, {isOwnedPath = null, strict = false, scrubInventory = false, itemLabel = 'item'} = {}) {
+    const candidates = new Set();
+    const addPath    = (rawPath, source) => {
+        const resolved = path.resolve(rawPath);
+        if (!isOwnedPath || isOwnedPath(resolved)) candidates.add(resolved);
+        else logger.warn(`⚠️ Skipping non-owned ${source} path ${resolved} for ${itemLabel} #${itemNumber}.`);
+    };
+
+    for (const copy of inventory.get(itemNumber) || []) addPath(copy.absPath, 'inventory');
+    if (oldAbsolutePath) addPath(oldAbsolutePath, 'stale metadata');
+    if (targetPath) candidates.delete(path.resolve(targetPath));
+
+    const unlinked = new Set();
+    let   removed  = 0;
+
+    try {
+        for (const absPath of candidates) {
+            try {
+                await fs.unlink(absPath);
+                unlinked.add(absPath);
+                removed++;
+            } catch (e) {
+                if (e.code === 'ENOENT') {
+                    unlinked.add(absPath);
+                    continue;
+                }
+                if (strict) throw new Error(`Could not remove cached copy of ${itemLabel} #${itemNumber} at ${absPath}: ${e.message}`, {cause: e});
+                logger.warn(`Could not remove a stale copy of #${itemNumber} at ${absPath}: ${e.message}`);
+            }
+        }
+    } finally {
+        if (scrubInventory && unlinked.size > 0 && inventory.has(itemNumber)) {
+            const remaining = inventory.get(itemNumber).filter(copy => !unlinked.has(path.resolve(copy.absPath)));
+            if (remaining.length > 0) inventory.set(itemNumber, remaining);
+            else inventory.delete(itemNumber);
+        }
+    }
+
+    return removed;
+}
+
+/**
+ * @summary Verifies that every required named item was refetched by a force-refetch pass.
+ * @param {'issues'|'pulls'|'discussions'} type Content type segment.
+ * @param {Number[]} requiredNumbers Item numbers that must all appear in `refetchedIds`.
+ * @param {Number[]} refetchedIds Numbers returned as refetched.
+ * @throws {Error} When any required item failed to refetch.
+ */
+export function assertNamedRefetched(type, requiredNumbers, refetchedIds) {
+    const missing = requiredNumbers.filter(number => !refetchedIds.includes(number));
+    if (missing.length > 0) throw new Error(`Named ${SYNC_TYPE_META[type].label}s were not refetched: #${missing.join(', #')}`);
+}
+
+/**
+ * @summary Force-refetches specific GitHub items by number, re-renders them, and records metadata/index updates.
+ * @param {'issues'|'pulls'|'discussions'} type Content type segment.
+ * @param {Iterable<Number>} numbers Item numbers to refetch.
+ * @param {Object|null} indexMutations Optional `_index.json` mutation accumulator.
+ * @param {Object} handlers Syncer callbacks (`fetchItem`, optional `hydrateItem`, `resolveTarget`, `renderItem`, optional `afterWrite`, `recordItem`).
+ * @returns {Promise<{refetched: Object, errors: Array<Object>}>}
+ */
+export async function refetchCorpusItemsByNumber(type, numbers, indexMutations, {fetchItem, hydrateItem = null, resolveTarget, renderItem, afterWrite = null, recordItem}) {
+    const meta      = SYNC_TYPE_META[type];
+    const cap       = meta.label[0].toUpperCase() + meta.label.slice(1);
+    const stats     = {refetched: {count: 0, [type]: []}, errors: []};
+    const inventory = await buildSyncInventory(type);
+
+    for (const number of [...numbers]) {
+        try {
+            const item = await fetchItem(number);
+
+            if (!item) {
+                logger.warn(`${cap} #${number} not found on GitHub, skipping refetch`);
+                continue;
+            }
+
+            if (meta.denylistKey && isDenylistedItem(item, meta.denylistKey)) {
+                logger.warn(`🛡️ ${cap} #${number} is denylisted (containment); not refetched.`);
+                indexMutations?.remove.push({repoSlug: aiConfig.repo, type, id: number});
+                continue;
+            }
+
+            if (hydrateItem) await hydrateItem(item);
+
+            const {targetPath, plan} = resolveTarget(item, inventory);
+
+            if (!targetPath) {
+                indexMutations?.remove.push({repoSlug: aiConfig.repo, type, id: number});
+                continue;
+            }
+
+            const content     = renderItem(item);
+            const contentHash = calculateContentHash(content);
+
+            await fs.mkdir(path.dirname(targetPath), {recursive: true});
+            await fs.writeFile(targetPath, content, 'utf-8');
+            if (afterWrite) await afterWrite(number, targetPath, inventory);
+
+            stats.refetched.count++;
+            stats.refetched[type].push(number);
+            logger.debug(`✅ Refetched ${meta.label} #${number}`);
+
+            recordItem({item, number, contentHash, targetPath, plan, indexMutations});
+        } catch (e) {
+            logger.error(`Failed to refetch ${meta.label} #${number}: ${e.message}`);
+            stats.errors.push({[meta.errorIdKey]: number, error: e.message});
+        }
+    }
+
+    return stats;
+}
+
+/**
+ * @summary Reconciles closed/merged corpus items from their active directory into archive buckets and updates `_index.json`.
+ *
+ * Preserves collision safety (`existsSync(correctPath)` records `stats.collisions` without
+ * overwriting), archive-only movement (never moves into active), batched `_index.json` updates
+ * with loud failure rethrow, and empty-directory pruning.
+ * @param {'issues'|'pulls'} type Content type segment.
+ * @param {Array<Object>|null|undefined} sortedReleases Chronological releases reference.
+ * @param {Object} handlers Syncer callbacks (`collectCandidates`, `resolveTargetPath`, `onMoved`, optional `requireActiveDirExists`, `onNullTarget`, `onStillActive`, `beforeMove`, `afterMove`).
+ * @returns {Promise<Object>}
+ */
+export async function reconcileClosedCorpusLocations(type, sortedReleases, {requireActiveDirExists = false, collectCandidates, resolveTargetPath, onNullTarget = null, onStillActive = null, beforeMove = null, onMoved, afterMove = null}) {
+    const issueSyncConfig = aiConfig.issueSync;
+    const meta            = SYNC_TYPE_META[type];
+    const activeDir       = issueSyncConfig[`${type}Dir`];
+    const stats           = {count: 0, [meta.reconcileKey]: [], indexed: 0, collisions: []};
+
+    logger.info(`🔄 Reconciling closed ${meta.label} locations...`);
+
+    if (!sortedReleases?.length) {
+        logger.warn(type === 'pulls' ? 'No releases available for pull-request reconciliation, skipping.' : 'No releases available for reconciliation, skipping.');
+        return stats;
+    }
+
+    if (requireActiveDirExists && !existsSync(activeDir)) return stats;
+
+    const inventory    = await buildSyncInventory(type);
+    const candidates   = await collectCandidates(inventory, activeDir);
+    const indexUpserts = [];
+
+    for (const candidate of candidates) {
+        const {id, currentPath} = candidate;
+        const correctPath       = resolveTargetPath(candidate, inventory);
+
+        if (!correctPath) {
+            onNullTarget?.(candidate);
+            continue;
+        }
+        if (currentPath === correctPath) continue;
+        if (correctPath.startsWith(activeDir)) {
+            onStillActive?.(candidate);
+            continue;
+        }
+        if (existsSync(correctPath)) {
+            logger.warn(`⚠️ ${meta.short} #${id} already has an artifact at ${correctPath} — ${meta.collisionSuffix}`);
+            stats.collisions.push(id);
+            continue;
+        }
+
+        logger.debug(`📦 Archiving closed ${type === 'pulls' ? 'PR' : meta.label} #${id}: ${currentPath} → ${correctPath}`);
+        const moveCtx = beforeMove?.(correctPath) ?? null;
+
+        try {
+            await fs.mkdir(path.dirname(correctPath), {recursive: true});
+            await fs.rename(currentPath, correctPath);
+            indexUpserts.push(createSyncIndexEntry(type, id, correctPath));
+            onMoved(id, correctPath);
+            stats.count++;
+            stats[meta.reconcileKey].push(id);
+        } catch (e) {
+            logger.error(`❌ Failed to archive ${type === 'pulls' ? 'PR ' : ''}#${id}: ${e.message}`);
+        } finally {
+            afterMove?.(moveCtx);
+        }
+    }
+
+    if (indexUpserts.length > 0) {
+        try {
+            await updateContentIndex(issueSyncConfig, {upsert: indexUpserts});
+            stats.indexed = indexUpserts.length;
+        } catch (e) {
+            logger.error(`❌ Archived ${indexUpserts.length} ${meta.label}(s) but could not update _index.json: ${e.message}`);
+            throw e;
+        }
+    }
+
+    await pruneEmptyDirs(activeDir);
+    logger.info(stats.count > 0
+        ? `📦 Archived ${stats.count} closed ${meta.label}(s) (${stats.indexed} index entr${stats.indexed === 1 ? 'y' : 'ies'} realigned)`
+        : `✓ No closed ${meta.label}s need archiving`);
+
+    return stats;
 }
