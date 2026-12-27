@@ -221,6 +221,7 @@
         "fleet",
         "fleet.acp",
         "fleet.acp.maxLineLength",
+        "fleet.acp.registryUrl",
         "fleet.acp.startTimeoutMs",
         "fleet.acp.stopGraceMs",
         "fleet.admissionTokenFile",

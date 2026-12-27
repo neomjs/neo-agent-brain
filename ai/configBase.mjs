@@ -733,7 +733,8 @@ class ConfigBase extends ConfigProvider {
                  */
                 shutdownBudgetMs: leaf(10000, 'NEO_FLEET_SHUTDOWN_BUDGET_MS', 'number'),
                 /**
-                 * Limits of a seat that speaks the Agent Client Protocol (`acp/Seat.mjs`, `acp/Connection.mjs`).
+                 * Agents that speak the Agent Client Protocol (`ai/services/fleet/acp/`): where the list of them
+                 * is, and the limits of a seat.
                  */
                 acp: {
                     /**
@@ -742,6 +743,11 @@ class ConfigBase extends ConfigProvider {
                      * @type {number}
                      */
                     maxLineLength: leaf(32 * 1024 * 1024, 'NEO_FLEET_ACP_MAX_LINE_LENGTH', 'number'),
+                    /**
+                     * The public list of agents, with how to get and start each of them.
+                     * @type {string}
+                     */
+                    registryUrl: leaf('https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json', 'NEO_FLEET_ACP_REGISTRY_URL', 'string'),
                     /**
                      * How long an agent has for its hello, and again for opening or loading its session, which
                      * includes connecting to the session's MCP servers. Milliseconds.
