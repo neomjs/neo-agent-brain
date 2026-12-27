@@ -16,10 +16,79 @@ import {
 } from './transcriptParts.mjs';
 
 const
+    AGENT_ID_RE      = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/,
     DIR_MODE         = 0o700,
     FILE_MODE        = 0o600,
     HEAD_SCAN_BYTES  = 32 * 1024,
     TAIL_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * @summary Resolves one validated seat's transcript folder beneath `agentsRoot`, returning `null`
+ * when `agentId` is blank or attempts path traversal.
+ * @param {String} agentsRoot
+ * @param {*}      agentId
+ * @returns {String|null}
+ * @private
+ */
+function resolveSeatDir(agentsRoot, agentId) {
+    if (typeof agentId !== 'string' || !AGENT_ID_RE.test(agentId)) return null;
+
+    return path.resolve(agentsRoot, agentId, 'transcripts')
+}
+
+/**
+ * @summary Bridge helper: lists recorded ACP transcript sessions for one validated `agentId` under
+ * `agentsRoot`.
+ * @param {String} agentsRoot
+ * @param {Object} [params={}]
+ * @returns {{agentId: String|null, reason?: String, sessions: Object[]}}
+ */
+export function listSeatTranscriptsFromHost(agentsRoot, params={}) {
+    const dir = resolveSeatDir(agentsRoot, params?.agentId);
+
+    if (!dir) {
+        return {agentId: params?.agentId ?? null, reason: 'agentId must be a valid seat identifier', sessions: []}
+    }
+
+    return listTranscripts({agentId: params.agentId, dir})
+}
+
+/**
+ * @summary Bridge helper: reads bounded entries (`<= 200` entries, `<= 256 KB`) from one recorded
+ * ACP session under `agentsRoot`, returning an empty list with a reason on invalid seat or unknown
+ * session.
+ * @param {String} agentsRoot
+ * @param {Object} [params={}]
+ * @returns {Object}
+ */
+export function readSeatTranscriptFromHost(agentsRoot, params={}) {
+    const dir = resolveSeatDir(agentsRoot, params?.agentId);
+
+    if (!dir) {
+        return {
+            agentId         : params?.agentId ?? null,
+            bytes           : 0,
+            entries         : [],
+            firstSeq        : null,
+            hasMore         : false,
+            lastSeq         : null,
+            reason          : 'agentId must be a valid seat identifier',
+            sessionId       : params?.sessionId ?? null,
+            truncatedByBytes: false
+        }
+    }
+
+    return readTranscript({
+        after        : params?.after ?? null,
+        agentId      : params.agentId,
+        before       : params?.before ?? null,
+        dir,
+        lastTurnFirst: Boolean(params?.lastTurnFirst),
+        limit        : params?.limit,
+        sessionId    : params?.sessionId,
+        turn         : params?.turn ?? null
+    })
+}
 
 /**
  * @summary Ensures a seat's transcript folder exists with owner-only (`0o700`) permissions.

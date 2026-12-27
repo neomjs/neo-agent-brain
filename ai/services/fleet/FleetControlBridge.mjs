@@ -1,9 +1,8 @@
 import crypto   from 'node:crypto';
-import path     from 'node:path';
 import Base     from 'neo.mjs/src/core/Base.mjs';
 import AiConfig from '../../config.mjs';
-import {listTranscripts as listSeatTranscripts,
-        readTranscript as readSeatTranscript}    from './acp/transcriptStore.mjs';
+import {listSeatTranscriptsFromHost,
+        readSeatTranscriptFromHost}              from './acp/transcriptStore.mjs';
 import boundRosterRead                           from './boundRosterRead.mjs';
 import FleetManager, {resolveBoundPlaneEndpoint} from './FleetManager.mjs';
 import FleetRegistryService                      from './FleetRegistryService.mjs';
@@ -2396,85 +2395,27 @@ class FleetControlBridge extends Base {
     }
 
     /**
-     * @summary Resolves one validated seat's transcript folder on this host, rejecting blank or
-     * path-escaping `agentId` values.
-     * @param {*} agentId
-     * @returns {String|null}
-     * @protected
-     */
-    resolveSeatTranscriptDir(agentId) {
-        if (!isNonEmptyString(agentId) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(agentId)) {
-            return null
-        }
-
-        return path.resolve(this.getRegistry().getAgentsRoot(), agentId, 'transcripts')
-    }
-
-    /**
      * @summary READ-OBSERVE: lists recorded ACP transcript sessions for one seat with `title`,
      * `begin`, `end`, `turns`, and `lastLine`.
      * @param {Object} [params={}]
-     * @param {String} params.agentId
      * @returns {Promise<Object>|Object}
      */
     listTranscripts(params = {}) {
-        if (typeof this.transcriptSource?.listTranscripts === 'function') {
-            return this.transcriptSource.listTranscripts(params)
-        }
-
-        const dir = this.resolveSeatTranscriptDir(params?.agentId);
-
-        if (!dir) {
-            return {agentId: params?.agentId ?? null, reason: 'agentId must be a valid seat identifier', sessions: []}
-        }
-
-        return listSeatTranscripts({agentId: params.agentId, dir})
+        return typeof this.transcriptSource?.listTranscripts === 'function'
+            ? this.transcriptSource.listTranscripts(params)
+            : listSeatTranscriptsFromHost(this.getRegistry().getAgentsRoot(), params)
     }
 
     /**
      * @summary READ-OBSERVE: reads entries from one recorded ACP transcript session, bounded to
      * 200 entries and 256 KB. An unknown session returns an empty entry list with a reason.
-     * @param {Object}      [params={}]
-     * @param {Number|null} [params.after]
-     * @param {String}      params.agentId
-     * @param {Number|null} [params.before]
-     * @param {Boolean}     [params.lastTurnFirst]
-     * @param {Number}      [params.limit]
-     * @param {String}      params.sessionId
-     * @param {Number|null} [params.turn]
+     * @param {Object} [params={}]
      * @returns {Promise<Object>|Object}
      */
     readTranscript(params = {}) {
-        if (typeof this.transcriptSource?.readTranscript === 'function') {
-            return this.transcriptSource.readTranscript(params)
-        }
-
-        const dir = this.resolveSeatTranscriptDir(params?.agentId);
-
-        if (!dir) {
-            return {
-                agentId         : params?.agentId ?? null,
-                bytes           : 0,
-                entries         : [],
-                firstSeq        : null,
-                hasMore         : false,
-                lastSeq         : null,
-                reason          : 'agentId must be a valid seat identifier',
-                sessionId       : params?.sessionId ?? null,
-                truncatedByBytes: false
-            }
-        }
-
-        return readSeatTranscript({
-            after        : params?.after ?? null,
-            agentId      : params.agentId,
-            before       : params?.before ?? null,
-            dir,
-            lastTurnFirst: Boolean(params?.lastTurnFirst),
-            limit        : params?.limit,
-            sessionId    : params?.sessionId,
-            turn         : params?.turn ?? null
-        })
+        return typeof this.transcriptSource?.readTranscript === 'function'
+            ? this.transcriptSource.readTranscript(params)
+            : readSeatTranscriptFromHost(this.getRegistry().getAgentsRoot(), params)
     }
 }
 
