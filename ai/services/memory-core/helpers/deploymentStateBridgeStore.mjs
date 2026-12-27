@@ -1,8 +1,42 @@
 import fs                from 'fs-extra';
 import {StringDecoder}   from 'node:string_decoder';
 import {writeFileAtomic} from '../../shared/atomicFileWrite.mjs';
+import {
+    ACTIVE_RECOVERY_RUN_RETENTION_CLASS
+} from './recoveryRunStateStore.mjs';
+import {
+    calculateDockerCpuPercent,
+    calculateDockerMemoryInUseBytes,
+    calculateDockerMemoryPercent,
+    isNodeCommand,
+    isObjectRecord,
+    parseDeclaredHeapCeilingMb,
+    toSafeBoolean,
+    toSafeNumber,
+    toSafeString
+} from '../../../daemons/orchestrator/services/containerHealthEvaluators.mjs';
+
+export {toSafeNumber as numberOrNull};
 
 export const DEPLOYMENT_STATE_BRIDGE_SCHEMA_VERSION = 1;
+
+/**
+ * @summary Runtime-access failure reasons classified as service lookup failures.
+ * @member {Set<String>} LOOKUP_FAILURE_REASONS
+ */
+export const LOOKUP_FAILURE_REASONS = new Set([
+    'compose-service-no-match', 'compose-service-ambiguous', 'docker-socket-forbidden',
+    'docker-socket-unavailable', 'docker-container-list-failed', 'docker-container-list-invalid-json',
+    'docker-container-list-invalid-shape', 'runtime-access-disabled', 'runtime-mechanism-unsupported',
+    'runtime-sidecar-unimplemented', 'runtime-service-not-allowlisted'
+]);
+
+/**
+ * Restart-bearing recovery actions whose positive settlement moves Docker's restart count.
+ * @summary Restart-bearing recovery action names tracked for planned-restart subtraction.
+ * @member {Set<String>} PLANNED_RESTART_ACTIONS
+ */
+export const PLANNED_RESTART_ACTIONS = new Set(['reconfigure', 'restart']);
 
 const DEFAULT_MAX_SNAPSHOT_BYTES = 256 * 1024;
 const DEFAULT_STALE_AFTER_MS     = 2 * 60 * 1000;
@@ -245,45 +279,18 @@ export async function readDeploymentStateSnapshot({
         const snapshot          = JSON.parse(await fs.readFile(filePath, 'utf8')),
               ageMs             = Number.isFinite(snapshot.generatedAt) ? Math.max(0, now - snapshot.generatedAt) : null,
               stale             = Number.isFinite(ageMs) && staleAfterMs > 0 && ageMs > staleAfterMs,
-              schemaDiagnostics = inspectSnapshotSchema(snapshot);
+              schemaDiagnostics = inspectSnapshotSchema(snapshot),
+              base              = {filePath, ageMs, staleAfterMs, snapshot, schemaDiagnostics};
 
         if (stale) {
-            return {
-                ok    : false,
-                status: 'stale',
-                filePath,
-                ageMs,
-                staleAfterMs,
-                snapshot,
-                schemaDiagnostics,
-                reason: 'snapshot-stale'
-            };
+            return {ok: false, status: 'stale', ...base, reason: 'snapshot-stale'};
         }
 
         if (schemaDiagnostics.status === 'degraded') {
-            return {
-                ok     : false,
-                status : 'degraded',
-                filePath,
-                ageMs,
-                staleAfterMs,
-                snapshot,
-                schemaDiagnostics,
-                reason : schemaDiagnostics.reason,
-                details: schemaDiagnostics
-            };
+            return {ok: false, status: 'degraded', ...base, reason: schemaDiagnostics.reason, details: schemaDiagnostics};
         }
 
-        return {
-            ok    : true,
-            status: 'available',
-            filePath,
-            ageMs,
-            staleAfterMs,
-            snapshot,
-            schemaDiagnostics,
-            reason: null
-        };
+        return {ok: true, status: 'available', ...base, reason: null};
     } catch (error) {
         if (error.code === 'ENOENT') {
             return unavailable({filePath, reason: 'snapshot-missing'});
@@ -293,13 +300,8 @@ export async function readDeploymentStateSnapshot({
     }
 }
 
-/**
- * @summary Bounds a UTF-8 string to the last `maxBytes` bytes.
- * @param {String|null|undefined} value Text to bound.
- * @param {Number} maxBytes Byte cap.
- * @returns {{text: String, truncated: Boolean, maxBytes: Number}}
- */
-export function boundUtf8Tail(value, maxBytes) {
+/** @summary Shared UTF-8 byte-bounding scaffold for head and tail slices. */
+function boundUtf8(value, maxBytes, sliceFn) {
     const text = value == null ? '' : String(value);
 
     if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
@@ -307,15 +309,22 @@ export function boundUtf8Tail(value, maxBytes) {
     }
 
     const buffer = Buffer.from(text, 'utf8');
+
     if (buffer.length <= maxBytes) {
         return {text, truncated: false, maxBytes};
     }
 
-    return {
-        text     : buffer.subarray(buffer.length - maxBytes).toString('utf8'),
-        truncated: true,
-        maxBytes
-    };
+    return {text: sliceFn(buffer), truncated: true, maxBytes};
+}
+
+/**
+ * @summary Bounds a UTF-8 string to the last `maxBytes` bytes.
+ * @param {String|null|undefined} value Text to bound.
+ * @param {Number} maxBytes Byte cap.
+ * @returns {{text: String, truncated: Boolean, maxBytes: Number}}
+ */
+export function boundUtf8Tail(value, maxBytes) {
+    return boundUtf8(value, maxBytes, buffer => buffer.subarray(buffer.length - maxBytes).toString('utf8'));
 }
 
 /**
@@ -343,31 +352,17 @@ export function boundUtf8Tail(value, maxBytes) {
  * @returns {{text: String, truncated: Boolean, maxBytes: Number}}
  */
 export function boundUtf8Head(value, maxBytes) {
-    const text = value == null ? '' : String(value);
+    return boundUtf8(value, maxBytes, buffer => {
+        // `write()` retains an incomplete trailing multi-byte sequence instead of emitting it, so the
+        // slice never ends in a half character. Decoding with `toString('utf8')` would emit U+FFFD there,
+        // and the newline cut below only hides it when a newline exists to cut at.
+        const sliced      = new StringDecoder('utf8').write(buffer.subarray(0, maxBytes)),
+              lastNewline = sliced.lastIndexOf('\n');
 
-    if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
-        return {text: '', truncated: text.length > 0, maxBytes};
-    }
-
-    const buffer = Buffer.from(text, 'utf8');
-
-    if (buffer.length <= maxBytes) {
-        return {text, truncated: false, maxBytes};
-    }
-
-    // `write()` retains an incomplete trailing multi-byte sequence instead of emitting it, so the
-    // slice never ends in a half character. Decoding with `toString('utf8')` would emit U+FFFD there,
-    // and the newline cut below only hides it when a newline exists to cut at.
-    const sliced      = new StringDecoder('utf8').write(buffer.subarray(0, maxBytes)),
-          lastNewline = sliced.lastIndexOf('\n');
-
-    return {
         // No newline inside the cap means one line longer than the whole budget — keep the byte cut
         // rather than returning nothing, since an over-long single line is still evidence.
-        text     : lastNewline > 0 ? sliced.slice(0, lastNewline + 1) : sliced,
-        truncated: true,
-        maxBytes
-    };
+        return lastNewline > 0 ? sliced.slice(0, lastNewline + 1) : sliced;
+    });
 }
 
 function unavailable({filePath = null, reason, details = null}) {
@@ -429,4 +424,377 @@ function assertFilePath(filePath, callerName) {
     if (typeof filePath !== 'string' || filePath.length === 0) {
         throw new TypeError(`${callerName}: filePath is required`);
     }
+}
+
+/**
+ * @summary Identifies a terminal that claims an uncertain restart settled as applied.
+ * @param {Object} entry Recovery-run entry.
+ * @param {String} serviceKey Compose service whose count is being projected.
+ * @returns {Boolean}
+ */
+export function isAppliedRestartSettlementCandidate(entry, serviceKey) {
+    const details = entry?.details;
+
+    return details?.reasonCode === 'restart-effect-observed-applied' &&
+        details?.effectDisposition === 'applied' &&
+        details?.serviceKey === serviceKey &&
+        PLANNED_RESTART_ACTIONS.has(details?.action) &&
+        entry?.targetIdentity?.kind === 'compose-service' &&
+        entry.targetIdentity.id === serviceKey;
+}
+
+/**
+ * @summary Verifies the same-container StartedAt movement behind an applied settlement claim.
+ * @param {Object} entry Recovery-run entry.
+ * @param {String} serviceKey Compose service whose count is being projected.
+ * @returns {Boolean}
+ */
+export function hasPositiveRestartSettlementEvidence(entry, serviceKey) {
+    if (!isAppliedRestartSettlementCandidate(entry, serviceKey)) return false;
+    if (
+        entry.status !== 'actioned' ||
+        entry.reobserveRequest !== null ||
+        entry.details?.status !== 'actioned' ||
+        !Number.isFinite(entry.completedAt)
+    ) return false;
+
+    const baseline      = entry.details?.reobservation?.baseline,
+          observed      = entry.details?.reobservation?.observed,
+          baselineAt    = Date.parse(baseline?.startedAt || ''),
+          observedAt    = Date.parse(observed?.startedAt || ''),
+          sameContainer = typeof baseline?.containerId === 'string' &&
+              baseline.containerId.length > 0 &&
+              baseline.containerId === observed?.containerId;
+
+    return sameContainer && Number.isFinite(baselineAt) && Number.isFinite(observedAt) && observedAt > baselineAt;
+}
+
+/**
+ * @summary Normalizes legacy array and completeness-bearing recovery-run reader results.
+ * @param {Array|Object} readResult            Raw recovery-run reader result.
+ * @param {Boolean}      [includeActive=false] Whether to extract active retention-class entries.
+ * @returns {{entries: Array|undefined, activeEntries?: Array|undefined, completeness: Object|undefined}}
+ */
+export function normalizeRecoveryRunRead(readResult, includeActive = false) {
+    const isArray = Array.isArray(readResult),
+          entries = isArray ? readResult : readResult?.entries,
+          result  = {entries, completeness: isArray ? {status: 'complete'} : readResult?.completeness};
+
+    if (includeActive) {
+        result.activeEntries = Array.isArray(readResult?.activeEntries)
+            ? readResult.activeEntries
+            : entries?.filter(entry => entry?.details?.retentionClass === ACTIVE_RECOVERY_RUN_RETENTION_CLASS);
+    }
+
+    return result;
+}
+
+/**
+ * @summary Summarizes a container's Docker inspect payload into the bounded bridge projection.
+ * @param {Object|null} inspect Docker inspect payload.
+ * @param {Function} summarizeProbeReliability Health-ring reliability summarizer.
+ * @returns {Object|null}
+ */
+export function summarizeInspect(inspect, summarizeProbeReliability) {
+    if (!isObjectRecord(inspect)) return null;
+
+    const state = inspect.State || {};
+
+    return {
+        name        : inspect.Name || null,
+        image       : inspect.Config?.Image || inspect.Image || null,
+        restartCount: toSafeNumber(inspect.RestartCount),
+        // Admitted by this ticket's Contract Ledger. Paired with `stats.memoryLimitBytes`, which is
+        // already published, it lets a reader see a ceiling declared BELOW the container's own
+        // allowance — the shape that aborts Node while the cgroup still looks half-idle.
+        //
+        // `nodeCommand` travels WITH it because the two are only meaningful together: a null ceiling
+        // is a finding on a Node service and a non-event on anything else. Publishing the ceiling
+        // alone would make every reader re-derive the qualifier, and re-derivation is where the
+        // image-name proxy gets invented.
+        declaredHeapCeilingMb: parseDeclaredHeapCeilingMb(inspect.Config?.Cmd),
+        nodeCommand          : isNodeCommand(inspect.Config?.Cmd),
+        // Named `currentRun`, not `state`. A
+        // container runtime's `State` block describes the run that is happening NOW, so after an OOM
+        // kill and restart it reports the NEW run's `ExitCode: 0` and `OOMKilled: false` — which is
+        // how seven hours of work got built on "the process exited cleanly" for a container that had
+        // been killed. A reader who sees an unqualified `exitCode` under a service has no way to know
+        // which run it describes, and the wrong default assumption is the dangerous one.
+        //
+        // The cause of a restart is in `deaths[]` beside this, and it is the only place it is
+        // trustworthy. These fields stay, because a current run's own exit status is real
+        // information; they are named so it cannot be mistaken for the death that preceded it.
+        currentRun: {
+            status    : state.Status || null,
+            health    : state.Health?.Status || null,
+            startedAt : state.StartedAt || null,
+            finishedAt: state.FinishedAt || null,
+            exitCode  : toSafeNumber(state.ExitCode),
+            oomKilled : toSafeBoolean(state.OOMKilled),
+            error     : state.Error || null,
+            // Published BESIDE `health`, never folded into it. `health` remains the runtime's own
+            // verdict — consumers and the recovery lane depend on that meaning being untouched —
+            // while this carries the rate that verdict cannot express.
+            probeReliability: summarizeProbeReliability(state.Health)
+        }
+    };
+}
+
+/**
+ * Counts the lines of a published text, treating a trailing terminator as ending the last line
+ * rather than starting a new empty one.
+ *
+ * `'a\nb\n'.split('\n')` is three segments and two lines — the third is what follows the final
+ * terminator, which is nothing. Reporting three would put the record at odds with anyone who counts
+ * what they were given, and the count is the field that gets used.
+ *
+ * @summary Lines in a text, where a trailing newline terminates rather than opens a line.
+ * @param {String} text
+ * @returns {Number}
+ */
+export function countLines(text) {
+    if (!text) return 0;
+
+    const segments = text.split('\n').length;
+
+    return text.endsWith('\n') ? segments - 1 : segments;
+}
+
+/** @summary Summarizes a Docker stats payload into bounded CPU, memory, and PID metrics. */
+export function summarizeStats(stats) {
+    if (!isObjectRecord(stats)) return null;
+
+    return {
+        cpuPercent      : calculateDockerCpuPercent(stats),
+        memoryPercent   : calculateDockerMemoryPercent(stats),
+        memoryUsageBytes: toSafeNumber(Number(stats.memory_stats?.usage)),
+        // what the percent counts: usage without the file cache the kernel reclaims first
+        memoryInUseBytes: calculateDockerMemoryInUseBytes(stats),
+        memoryLimitBytes: toSafeNumber(Number(stats.memory_stats?.limit)),
+        pidsCurrent     : toSafeNumber(Number(stats.pids_stats?.current))
+    };
+}
+
+/** @summary Bounds and packages container tail logs alongside the optional startup-head envelope. */
+export function summarizeLogs(logs, maxBytes, {sameTarget = false, startup = null} = {}) {
+    // A missing tail read must not suppress the startup head: the two come from separate reads and
+    // fail independently, so collapsing them would hide a head that was successfully captured behind
+    // an unrelated tail failure.
+    if (!isObjectRecord(logs)) return startup ? {startup} : null;
+
+    const bounded = boundUtf8Tail(logs.logs, maxBytes);
+
+    return {
+        // The head of THIS incarnation, where the process reported what it decided. Always an
+        // envelope, never a bare string — every unavailable arm carries its own reason, so an absent
+        // head is never read as "this service printed nothing at startup".
+        startup,
+        // `incarnationBounded` is set ONLY from the producer's echoed receipt — never from a
+        // caller-supplied flag and never inferred here. A consumer that attributes a death to this
+        // slice is trusting that the daemon actually applied the interval, so the claim has to
+        // originate where it was applied rather than where it is wanted.
+        appliedSince: toSafeString(logs.appliedSince),
+        appliedUntil: toSafeString(logs.appliedUntil),
+        // BOTH proofs or nothing: the producer applied a real interval, AND it applied it to the
+        // same container the stopped fact describes.
+        incarnationBounded: logs.bounded === true && sameTarget === true,
+        maxBytes          : bounded.maxBytes,
+        tail              : toSafeNumber(logs.tail),
+        text              : bounded.text,
+        truncated         : bounded.truncated
+    };
+}
+
+/** @summary Projects a runtime-access error into a bounded diagnostic entry. */
+export function summarizeRuntimeAccessError(error, {operation}) {
+    return {
+        operation,
+        message: error.message,
+        reason : error.reason || 'runtime-access-error',
+        code   : error.code || null,
+        details: sanitizeRuntimeAccessDetails(error.details)
+    };
+}
+
+/** @summary Reduces runtime-access error details to its safe public allowlist. */
+export function sanitizeRuntimeAccessDetails(details) {
+    if (!isObjectRecord(details)) return null;
+
+    return {
+        enabled             : Boolean(details.enabled),
+        mechanism           : details.mechanism || null,
+        composeProject      : details.composeProject || null,
+        allowedServices     : copyArray(details.allowedServices),
+        readOperations      : copyArray(details.readOperations),
+        lifecycleOperations : copyArray(details.lifecycleOperations),
+        auditMode           : details.auditMode || null,
+        socketPathConfigured: Boolean(details.socketPathConfigured),
+        serviceKey          : details.serviceKey || null,
+        filters             : details.filters || null,
+        matchCount          : toSafeNumber(details.matchCount),
+        hints               : unique(copyArray(details.hints).filter(Boolean))
+    };
+}
+
+/** @summary Reports whether any error on a service snapshot is a runtime lookup failure. */
+export function hasLookupFailure(service) {
+    return (service.errors || []).some(error => LOOKUP_FAILURE_REASONS.has(error.reason));
+}
+
+/** @summary Builds deduplicated remediation hints for bridge-level lookup failures. */
+export function buildBridgeHints({reason, failureReasonCounts}) {
+    const hints = [];
+
+    if (reason === 'broad-service-lookup-failure') {
+        hints.push('All observed services failed runtime lookup; verify the orchestrator Docker socket mount and Compose project/service labels before investigating individual services.');
+    }
+
+    if (failureReasonCounts['compose-service-no-match']) {
+        hints.push('If the stack uses a non-default Compose project, set NEO_ORCHESTRATOR_RUNTIME_ACCESS_COMPOSE_PROJECT to the project label shown by Docker Compose.');
+        hints.push('Ensure NEO_ORCHESTRATOR_RUNTIME_ACCESS_ALLOWED_SERVICES and NEO_DEPLOYMENT_STATE_BRIDGE_ALLOWED_SERVICES name Docker com.docker.compose.service labels, not container names.');
+    }
+
+    if (failureReasonCounts['compose-service-ambiguous']) {
+        hints.push('Multiple containers matched a service label; configure NEO_ORCHESTRATOR_RUNTIME_ACCESS_COMPOSE_PROJECT to disambiguate.');
+    }
+
+    if (failureReasonCounts['docker-socket-unavailable'] || failureReasonCounts['docker-socket-forbidden']) {
+        hints.push('Mount /var/run/docker.sock into the orchestrator with sufficient read permissions when B1 runtime diagnostics are intended, or disable runtime access explicitly.');
+    }
+
+    return unique(hints);
+}
+
+/** @summary Counts items grouped by a derived key function. */
+export function countBy(values, getKey = value => value) {
+    return values.reduce((acc, value) => {
+        const key = getKey(value);
+        acc[key] = (acc[key] || 0) + 1;
+        return acc;
+    }, {});
+}
+
+/** @summary Returns a deduplicated array preserving first-seen order. */
+export function unique(values) {
+    return [...new Set(values)];
+}
+
+/** @summary Checks whether a candidate service key contains only safe identifier characters. */
+export function isSafeServiceKey(value) {
+    return typeof value === 'string' && /^[a-zA-Z0-9_.-]+$/.test(value);
+}
+
+/**
+ * @summary Folds Docker OOM/die events into a bounded newest-first death history.
+ * @param {Object[]} events Normalized Docker events.
+ * @param {Object[]} [previous=[]] Previously published death records.
+ * @param {Number} [limit=10] Maximum records to retain.
+ * @returns {Object[]}
+ */
+export function foldDockerDeathEvents(events, previous = [], limit = 10) {
+    if (!Number.isInteger(limit) || limit < 0) {
+        throw new TypeError('foldDockerDeathEvents: limit must be a non-negative integer');
+    }
+
+    const merged      = new Map(),
+          recordDeath = (atMs, exitCode, oomKilled) => {
+              if (!Number.isFinite(atMs)) return;
+
+              const normalized = {at: new Date(atMs).toISOString(), exitCode: toSafeNumber(exitCode), oomKilled: oomKilled === true},
+                    key        = `${normalized.at}|${normalized.exitCode ?? 'null'}`,
+                    prior      = merged.get(key);
+
+              merged.set(key, prior?.oomKilled ? prior : normalized);
+          };
+
+    for (const record of copyArray(previous)) {
+        recordDeath(Date.parse(record?.at || ''), record?.exitCode, record?.oomKilled);
+    }
+
+    const grouped = new Map();
+
+    for (const event of copyArray(events)) {
+        const action = String(event?.action || '').toLowerCase();
+
+        if (!event || typeof event.containerId !== 'string' || !event.containerId ||
+            positiveNumberOrNull(event.atMs) === null || (action !== 'oom' && action !== 'die')) {
+            continue;
+        }
+
+        const list = grouped.get(event.containerId) || [];
+        list.push({atMs: event.atMs, action, exitCode: event.exitCode});
+        grouped.set(event.containerId, list);
+    }
+
+    for (const list of grouped.values()) {
+        let oomSeen = false;
+
+        list.sort((left, right) => left.atMs - right.atMs);
+
+        for (const event of list) {
+            if (event.action === 'oom') {
+                oomSeen = true;
+                continue;
+            }
+
+            recordDeath(event.atMs, event.exitCode, oomSeen);
+            oomSeen = false;
+        }
+    }
+
+    return [...merged.values()]
+        .sort((left, right) => Date.parse(right.at) - Date.parse(left.at))
+        .slice(0, limit);
+}
+
+/**
+ * Builds a stable, order-independent signature of the snapshot's per-service status. Used to
+ * edge-trigger the success log: an unchanged signature means a healthy steady-state write whose
+ * log line carries no new information and is therefore suppressed.
+ * @summary Order-independent per-service status signature for edge-triggered bridge logging.
+ * @param {Object[]} services Collected per-service snapshot envelopes.
+ * @returns {String}
+ */
+export function buildServiceStateSignature(services) {
+    return (Array.isArray(services) ? services : [])
+        .map(service => `${service.serviceKey}:${service.status}`)
+        .sort()
+        .join(',');
+}
+
+/** @summary Creates an Error tagged with a stable diagnostic `code`. */
+export function createDiagnosticError(code, message = code) {
+    return Object.assign(new Error(message), {code});
+}
+
+/** @summary Projects an error into a bounded `{reason, code, messageClass}` diagnostic envelope. */
+export function summarizeDiagnosticError(error, reason) {
+    return {reason, code: error.code || null, messageClass: error.name || 'Error'};
+}
+
+/**
+ * @summary Shallow-copies an array value or returns an empty array for non-arrays.
+ * @param {*} value Candidate array.
+ * @returns {Array}
+ */
+export function copyArray(value) {
+    return Array.isArray(value) ? [...value] : [];
+}
+
+/**
+ * @summary Formats a positive finite epoch timestamp as an ISO string, or `null`.
+ * @param {*} value Candidate epoch ms.
+ * @returns {String|null}
+ */
+export function positiveIsoOrNull(value) {
+    return positiveNumberOrNull(value) !== null ? new Date(value).toISOString() : null;
+}
+
+/**
+ * @summary Returns a positive finite number or `null`.
+ * @param {*} value Candidate number.
+ * @returns {Number|null}
+ */
+export function positiveNumberOrNull(value) {
+    return Number.isFinite(value) && value > 0 ? value : null;
 }

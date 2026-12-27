@@ -1,4 +1,8 @@
 import path from 'path';
+import {
+    countBy,
+    createDiagnosticError as createContractError
+} from '../../memory-core/helpers/deploymentStateBridgeStore.mjs';
 
 /**
  * @summary Normalizes and guards tenant repo-access config entries for server-side KB ingestion.
@@ -65,6 +69,25 @@ const TENANT_REPO_ACCESS_CODES_BY_STATUS = Object.freeze({
     ])
 });
 
+const CREDENTIAL_REF_SPECS = Object.freeze({
+    env : Object.freeze({field: 'name',     validate: value => ENV_CREDENTIAL_NAME_RE.test(value), message: 'Tenant repo env credentialRef requires a valid environment-variable name'}),
+    file: Object.freeze({field: 'filePath', validate: Boolean,                                     message: 'Tenant repo file credentialRef requires filePath'}),
+    ssh : Object.freeze({field: 'keyPath',  validate: Boolean,                                     message: 'Tenant repo ssh credentialRef requires keyPath'})
+});
+
+/**
+ * @summary Allowlisted bootstrap diagnostic projection keyed by resolver status.
+ * @member {Object<String, {errorCode: String|null, messageClass: String|null}>} KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS
+ */
+export const KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS = Object.freeze({
+    missing        : {errorCode: null, messageClass: null},
+    empty          : {errorCode: null, messageClass: null},
+    loaded         : {errorCode: null, messageClass: null},
+    'read-failed'  : {errorCode: 'KB_CONFIG_BOOTSTRAP_READ_FAILED', messageClass: 'filesystem-read'},
+    'parse-failed' : {errorCode: 'KB_CONFIG_BOOTSTRAP_PARSE_FAILED', messageClass: 'yaml-parse'},
+    'invalid-shape': {errorCode: 'KB_CONFIG_BOOTSTRAP_INVALID_SHAPE', messageClass: 'document-shape'}
+});
+
 /**
  * @summary Checks the strict public status/code pairing for tenant-repo access evidence.
  * @param {String} status Candidate readiness status.
@@ -73,6 +96,114 @@ const TENANT_REPO_ACCESS_CODES_BY_STATUS = Object.freeze({
  */
 export function isTenantRepoAccessReadinessOutcome(status, code) {
     return TENANT_REPO_ACCESS_CODES_BY_STATUS[status]?.includes(code) === true;
+}
+
+/** @summary Reports whether a tenant repository config entry is disabled. */
+export function isTenantRepoDisabled(repo) {
+    return repo.disabled === true || repo.enabled === false;
+}
+
+/**
+ * @summary Summarizes effective tenant-repo config and projects bounded bootstrap provenance.
+ *
+ * Bootstrap document content never crosses this public diagnostic boundary. Failure fields are
+ * derived from the allowlisted status rather than copied from the upstream payload, preventing a
+ * malformed diagnostic from carrying paths, YAML, tenant identities, credentials, or raw messages.
+ *
+ * @param {Object[]} repos Effective tenant repository entries.
+ * @param {Object} [configDiagnostics] Resolver-owned bounded config diagnostics.
+ * @returns {Object}
+ */
+export function summarizeTenantRepoConfig(repos, configDiagnostics) {
+    const
+        tierCounts    = countBy(repos, repo => repo.configTier || 'unreported'),
+        disabledCount = repos.filter(isTenantRepoDisabled).length,
+        bootstrap     = summarizeKbConfigBootstrapDiagnostic(configDiagnostics?.bootstrap),
+        errors        = bootstrap?.errorCode
+            ? [{reason: `kb-config-bootstrap-${bootstrap.status}`, code: bootstrap.errorCode, messageClass: bootstrap.messageClass}]
+            : [];
+
+    return {
+        status   : errors.length > 0 ? 'degraded' : 'available',
+        repoCount: repos.length,
+        disabledCount,
+        tierCounts,
+        bootstrap,
+        errors
+    };
+}
+
+/**
+ * @summary Reduces an internal bootstrap diagnostic to the public allowlisted projection.
+ * @param {*} diagnostic Candidate resolver diagnostic.
+ * @returns {Object|null} Safe bootstrap state, or `null` for a legacy absent diagnostic.
+ */
+export function summarizeKbConfigBootstrapDiagnostic(diagnostic) {
+    if (diagnostic === null || diagnostic === undefined) return null;
+
+    const
+        candidateStatus = typeof diagnostic === 'object' ? diagnostic.status : null,
+        status          = Object.hasOwn(KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS, candidateStatus) ? candidateStatus : 'invalid-shape',
+        projection      = KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS[status],
+        tenantCount     = status === 'missing' || status === 'empty'
+            ? 0
+            : status === 'loaded' && Number.isInteger(diagnostic.tenantCount) && diagnostic.tenantCount >= 0
+                ? diagnostic.tenantCount
+                : null;
+
+    return {status, tenantCount, errorCode: projection.errorCode, messageClass: projection.messageClass};
+}
+
+/**
+ * @summary Reduces one cached access result to its strict public allowlist.
+ * @param {Object|null} candidate Process-local readiness candidate.
+ * @param {Boolean} disabled Whether the repository is disabled.
+ * @returns {{status: String, code: String|null, checkedAt: String|null}}
+ */
+export function summarizeTenantRepoAccessState(candidate, disabled) {
+    if (disabled) return {status: 'not-required', code: null, checkedAt: null};
+
+    const
+        status    = candidate?.status,
+        code      = typeof candidate?.code === 'string' ? candidate.code : null,
+        checkedAt = typeof candidate?.checkedAt === 'string' && Number.isFinite(Date.parse(candidate.checkedAt))
+            ? new Date(candidate.checkedAt).toISOString()
+            : null;
+
+    return checkedAt && isTenantRepoAccessReadinessOutcome(status, code)
+        ? {status, code, checkedAt}
+        : {status: 'unknown', code: null, checkedAt: null};
+}
+
+/**
+ * @summary Builds aggregate access-readiness counts without exposing repository identities.
+ * @param {Object[]} repoStates Redacted per-repo diagnostic rows.
+ * @param {Boolean} stateAvailable Whether effective repo enumeration succeeded.
+ * @returns {Object}
+ */
+export function summarizeTenantRepoAccessReadiness(repoStates, stateAvailable) {
+    if (!stateAvailable) {
+        return {status: 'unknown', requiredCount: null, readyCount: null, degradedCount: null, unknownCount: null, checkedCount: null};
+    }
+
+    const required = repoStates.filter(repo => !repo.disabled),
+          summary  = {status: 'not-required', requiredCount: required.length, readyCount: 0, degradedCount: 0, unknownCount: 0, checkedCount: 0};
+
+    for (const repo of required) {
+        const status = repo.accessReadiness.status;
+
+        if (status === 'ready')         summary.readyCount++;
+        else if (status === 'degraded') summary.degradedCount++;
+        else                            summary.unknownCount++;
+
+        if (repo.accessReadiness.checkedAt) summary.checkedCount++;
+    }
+
+    summary.status = summary.degradedCount > 0
+        ? 'degraded'
+        : summary.unknownCount > 0 ? 'unknown' : summary.readyCount > 0 ? 'ready' : 'not-required';
+
+    return summary;
 }
 
 // Stderr signatures, matched against ALREADY-REDACTED text. They exist because a remote operator
@@ -120,21 +251,6 @@ export function classifyTenantRepoAccessFailure(error) {
     if (Number.isInteger(error?.exitCode)) return TenantRepoAccessCode.DENIED_OR_NOT_FOUND;
 
     return TenantRepoAccessCode.PROBE_FAILED;
-}
-
-/**
- * @summary Creates a contract error with a stable code for callers and tests.
- * @param {String} code Stable error code.
- * @param {String} message Human-readable error message.
- * @returns {Error}
- * @private
- */
-function createContractError(code, message) {
-    const error = new Error(message);
-
-    error.code = code;
-
-    return error;
 }
 
 /**
@@ -366,31 +482,19 @@ export function normalizeRepoSlug(repoSlug) {
  */
 export function normalizeTenantRepoCredentialRef(credentialRef, {allowOmitted = false} = {}) {
     if (credentialRef === null || credentialRef === undefined) {
-        if (allowOmitted) {
-            return null;
-        }
+        if (allowOmitted) return null;
 
-        throw createContractError(
-            'KB_TENANT_REPO_CREDENTIAL_REF_REQUIRED',
-            'Tenant repo config entries require credentialRef'
-        );
+        throw createContractError('KB_TENANT_REPO_CREDENTIAL_REF_REQUIRED', 'Tenant repo config entries require credentialRef');
     }
 
+    const invalidRef = message => createContractError('KB_TENANT_REPO_CREDENTIAL_REF_INVALID', message);
     let candidate;
 
     if (typeof credentialRef === 'string') {
         const value = credentialRef.trim();
 
-        if (!value) {
-            throw createContractError(
-                'KB_TENANT_REPO_CREDENTIAL_REF_INVALID',
-                'Tenant repo credentialRef must be a non-empty supported reference'
-            );
-        }
-
-        if (value === 'none') {
-            return {type: 'none'};
-        }
+        if (!value) throw invalidRef('Tenant repo credentialRef must be a non-empty supported reference');
+        if (value === 'none') return {type: 'none'};
 
         const separatorIndex = value.indexOf(':');
 
@@ -401,82 +505,39 @@ export function normalizeTenantRepoCredentialRef(credentialRef, {allowOmitted = 
                 type   = value.slice(0, separatorIndex),
                 target = value.slice(separatorIndex + 1).trim();
 
-            if (type === 'env') {
-                candidate = {type, name: target};
-            } else if (type === 'file') {
-                candidate = {type, filePath: target};
-            } else if (type === 'ssh') {
-                candidate = {type, keyPath: target};
-            } else {
-                throw createContractError(
-                    'KB_TENANT_REPO_CREDENTIAL_REF_INVALID',
-                    'Tenant repo credentialRef uses an unsupported scheme'
-                );
+            if (!Object.hasOwn(CREDENTIAL_REF_SPECS, type)) {
+                throw invalidRef('Tenant repo credentialRef uses an unsupported scheme');
             }
+
+            candidate = {type, [CREDENTIAL_REF_SPECS[type].field]: target};
         }
     } else if (typeof credentialRef === 'object' && !Array.isArray(credentialRef)) {
         candidate = credentialRef;
     } else {
-        throw createContractError(
-            'KB_TENANT_REPO_CREDENTIAL_REF_INVALID',
-            'Tenant repo credentialRef must be a supported string or object reference'
-        );
+        throw invalidRef('Tenant repo credentialRef must be a supported string or object reference');
     }
 
     const type = candidate.type;
 
     if (!['none', 'env', 'file', 'ssh'].includes(type)) {
-        throw createContractError(
-            'KB_TENANT_REPO_CREDENTIAL_REF_INVALID',
-            'Tenant repo credentialRef uses an unsupported type'
-        );
+        throw invalidRef('Tenant repo credentialRef uses an unsupported type');
     }
 
     const normalized = {type};
 
-    if (type === 'env') {
-        const name = typeof candidate.name === 'string' ? candidate.name.trim() : '';
+    if (type !== 'none') {
+        const spec  = CREDENTIAL_REF_SPECS[type],
+              value = typeof candidate[spec.field] === 'string' ? candidate[spec.field].trim() : '';
 
-        if (!ENV_CREDENTIAL_NAME_RE.test(name)) {
-            throw createContractError(
-                'KB_TENANT_REPO_CREDENTIAL_REF_INVALID',
-                'Tenant repo env credentialRef requires a valid environment-variable name'
-            );
-        }
-
-        normalized.name = name;
-    } else if (type === 'file') {
-        const filePath = typeof candidate.filePath === 'string' ? candidate.filePath.trim() : '';
-
-        if (!filePath) {
-            throw createContractError(
-                'KB_TENANT_REPO_CREDENTIAL_REF_INVALID',
-                'Tenant repo file credentialRef requires filePath'
-            );
-        }
-
-        normalized.filePath = filePath;
-    } else if (type === 'ssh') {
-        const keyPath = typeof candidate.keyPath === 'string' ? candidate.keyPath.trim() : '';
-
-        if (!keyPath) {
-            throw createContractError(
-                'KB_TENANT_REPO_CREDENTIAL_REF_INVALID',
-                'Tenant repo ssh credentialRef requires keyPath'
-            );
-        }
-
-        normalized.keyPath = keyPath;
+        if (!spec.validate(value)) throw invalidRef(spec.message);
+        normalized[spec.field] = value;
     }
 
     if (Object.hasOwn(candidate, 'username')) {
         const username = typeof candidate.username === 'string' ? candidate.username.trim() : '';
 
         if (!['env', 'file'].includes(type) || !username || /[\r\n]/u.test(username)) {
-            throw createContractError(
-                'KB_TENANT_REPO_CREDENTIAL_REF_INVALID',
-                'Tenant repo env/file credentialRef username must be a non-empty single-line string'
-            );
+            throw invalidRef('Tenant repo env/file credentialRef username must be a non-empty single-line string');
         }
 
         normalized.username = username;

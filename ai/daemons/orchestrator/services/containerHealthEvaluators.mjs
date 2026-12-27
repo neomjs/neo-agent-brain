@@ -965,3 +965,81 @@ export function toSafeObject(value) {
 export function toSafeNumber(value) {
     return Number.isFinite(value) ? value : null;
 }
+
+/**
+ * @summary Flattens `Config.Cmd` to searchable text, tolerating the array and string forms Docker uses.
+ * @param {String[]|String} cmd `Config.Cmd`, as Docker returns it.
+ * @returns {String}
+ */
+function commandText(cmd) {
+    return Array.isArray(cmd) ? cmd.join(' ') : typeof cmd === 'string' ? cmd : '';
+}
+
+/**
+ * @summary Reads the V8 old-space ceiling a container was STARTED with, from its command.
+ *
+ * Three states, and the third is the point. `Config.Cmd` records the argument the container was
+ * launched with; when a command has several `node` invocations (the overlay/no-overlay branches the
+ * MCP servers carry) it does NOT say which branch is executing. So a divergent pair is not a
+ * value to choose between — reporting either one would be a guess with a number attached. It
+ * reports `'unknown'` instead, and the caller treats that as "not observable", never as a reading.
+ *
+ * This is what the container was TOLD, never what V8 enforces. No V8-scoped metric exists for a
+ * sibling container anywhere in `ai/`, so the field name says `declared` and means it.
+ *
+ * @param {String[]|String} cmd `Config.Cmd`, as Docker returns it.
+ * @returns {Number|String|null} the agreed ceiling in MB · `'unknown'` when declarations diverge ·
+ * `null` when none is declared.
+ */
+export function parseDeclaredHeapCeilingMb(cmd) {
+    const
+        text     = commandText(cmd),
+        declared = [...text.matchAll(/--max-old-space-size=(\d+)/g)].map(match => Number(match[1]));
+
+    if (declared.length === 0)      return null;
+    if (new Set(declared).size > 1) return 'unknown';
+
+    return declared[0];
+}
+
+/**
+ * @summary Whether a container's command launches Node at all.
+ *
+ * A missing heap ceiling only means something for a **Node** service — `chroma` runs
+ * `["run", "/config.yaml"]` and has no V8 to bound, so an undeclared-ceiling finding against it
+ * would be noise the reader has to learn to ignore.
+ *
+ * Derived from the command rather than inferred from the image name. The image is a **proxy** for
+ * runtime — it holds until someone adds a Node service on a different base or a non-Node entrypoint
+ * to the shared image, and then it holds silently and wrongly. The command is the direct
+ * observation.
+ *
+ * @param {String[]|String} cmd `Config.Cmd`, as Docker returns it.
+ * @returns {Boolean}
+ */
+export function isNodeCommand(cmd) {
+    return /(^|[\s;&|"'`(])node(\s|$)/.test(commandText(cmd));
+}
+
+/**
+ * @summary Names the Node services that were started with no declared heap ceiling.
+ *
+ * Pure on purpose — the enclosing `collectBridgeDiagnostics` reads `AiConfig` and runtime-holder
+ * state, so folding this inline would make the rule testable only through a live service. The rule
+ * is the part worth guarding.
+ *
+ * Three populations are deliberately NOT findings:
+ * - **non-Node** services — nothing with a V8 heap to bound.
+ * - **`'unknown'`** — divergent declarations mean the ceiling could not be OBSERVED. Listing it
+ *   would publish *observed an absence* where the truth is *could not observe*.
+ * - an **unreadable `inspect`** — a failed read is already reported as a degraded service.
+ *
+ * @param {Object[]} services Per-service snapshots carrying `summarizeInspect()` output.
+ * @returns {String[]} service keys, in input order.
+ */
+export function selectUndeclaredHeapCeilingServices(services) {
+    return (Array.isArray(services) ? services : [])
+        .filter(service => service?.inspect?.nodeCommand === true &&
+                           service?.inspect?.declaredHeapCeilingMb === null)
+        .map(service => service.serviceKey);
+}
