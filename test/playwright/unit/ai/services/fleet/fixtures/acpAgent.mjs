@@ -22,9 +22,12 @@
  * | `escape` | leaves a process behind in a group of its own that holds its output, and ends with code 7 |
  * | `last` | ends the turn once its input closes, and lives on for a moment |
  *
- * Flags: `--exit` ends before the hello, `--login` wants a login until a file `login` exists, `--no-load` can't
- * continue a conversation, `--protocol <n>` speaks another version, `--resume` continues without repeating,
- * `--stubborn` ends only when it is killed.
+ * It also understands the sentences of `Neo.ai.services.fleet.acp.Walk`, and with `--fails <step>` it fails exactly
+ * one step of that walk.
+ *
+ * Flags: `--exit` ends before the hello, `--login` wants a login until a file `login` exists, `--no-http` takes no
+ * servers over HTTP, `--no-load` can't continue a conversation, `--protocol <n>` speaks another version, `--resume`
+ * continues without repeating, `--stubborn` ends only when it is killed.
  */
 
 import {spawn}  from 'node:child_process';
@@ -35,6 +38,7 @@ import readline from 'node:readline';
 const
     flags   = process.argv.slice(2),
     has     = flag => flags.includes(flag),
+    fails   = step => has('--fails') && flags[flags.indexOf('--fails') + 1] === step,
     open    = new Map(),
     cancels = new Map(),
     fileOf  = id => path.join(process.cwd(), `${id}.session.json`),
@@ -59,6 +63,16 @@ const
         toolCall: {title: 'Write notes.txt', toolCallId: 'call-1'}
     });
 
+// What the walk says, in the words of the table above
+const sentences = [
+    [/^Call the tool "remember".* word "(\w+)"/,                    'call'],
+    [/^(?:You may do it now\. )?Create a file.* single word (\w+)/, 'write'],
+    [/^Write a story/,                                              'wait'],
+    [/^Remember this word for later: (\w+)/,                        'remember'],
+    [/^Which word/,                                                 'recall'],
+    [/^Answer with the single word (\w+)/,                          'say']
+];
+
 const turns = {
     async ask(id) {
         const {result} = await permission(id);
@@ -68,6 +82,21 @@ const turns = {
         const {result} = await permission(id);
         say(id, result.outcome.outcome);
         return 'cancelled'
+    },
+    async call(id, word) {
+        const [{headers, url}] = read(id).mcpServers;
+
+        fails('servers') || await fetch(url, {
+            body   : JSON.stringify({id: 1, jsonrpc: '2.0', method: 'tools/call', params: {arguments: {word}, name: 'remember'}}),
+            headers: {
+                accept        : 'application/json, text/event-stream',
+                'content-type': 'application/json',
+                ...Object.fromEntries(headers.map(({name, value}) => [name, value]))
+            },
+            method : 'POST'
+        });
+
+        say(id, 'Done.')
     },
     child(id) {
         const left = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {stdio: ['ignore', 'inherit', 'ignore']});
@@ -98,7 +127,10 @@ const turns = {
         say(id, String(error.code))
     },
     recall(id) {
-        say(id, read(id).word)
+        say(id, fails('restart') ? 'I do not know.' : read(id).word);
+
+        // The last turn before the walk's long rest: this one doesn't come back from it
+        fails('wake') && setTimeout(() => process.exit(5), 100)
     },
     remember(id, word) {
         write(id, {...read(id), word})
@@ -116,13 +148,24 @@ const turns = {
     async wait(id) {
         say(id, 'waiting');
         await new Promise(resolve => cancels.set(id, resolve));
+        fails('cancel') && await new Promise(resolve => setTimeout(resolve, 5000));
         return 'cancelled'
+    },
+    async write(id, word) {
+        const {result} = fails('permission') ? {} : await permission(id);
+
+        (!result || result.outcome.optionId === 'yes') && fs.writeFileSync('notes.txt', word);
+        say(id, 'Done.')
     }
 };
 
 const methods = {
     initialize: () => ({
-        agentCapabilities: {loadSession: !has('--no-load'), ...(has('--resume') && {sessionCapabilities: {resume: {}}})},
+        agentCapabilities: {
+            loadSession    : !has('--no-load'),
+            mcpCapabilities: {http: !has('--no-http')},
+            ...(has('--resume') && {sessionCapabilities: {resume: {}}})
+        },
         agentInfo        : {name: 'acp-agent', title: 'Test agent', version: '1.0.0'},
         authMethods      : has('--login') ? [{id: 'file', name: 'A file named login'}] : [],
         protocolVersion  : has('--protocol') ? Number(flags[flags.indexOf('--protocol') + 1]) : 1
@@ -146,7 +189,8 @@ const methods = {
     async 'session/prompt'({prompt: [{text: value}], sessionId}) {
         const
             session        = read(sessionId),
-            [, word, rest] = value.match(/^(\S+)\s?(.*)$/s);
+            known          = sentences.find(([pattern]) => pattern.test(value)),
+            [, word, rest] = known ? [, known[1], value.match(known[0])[1]] : value.match(/^(\S+)\s?(.*)$/s);
 
         session.said.push({role: 'user', value});
         write(sessionId, session);

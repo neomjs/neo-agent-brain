@@ -26,11 +26,11 @@ const
      * Complete production census of every module under `ai/` that constructs `new AbortController()`
      * or arms `AbortSignal.timeout()`.
      *
-     * Keying on one spelling misses the other. Every module in this 33-module population is
+     * Keying on one spelling misses the other. Every module in this 34-module population is
      * accounted for here and partitioned into:
      * - `probeSurface: true` (12 modules): modules carrying probe / canary / liveness / readiness
      *   entry points that must declare `@probeDisposition` in `PROBE_POPULATION_CENSUS`.
-     * - `probeSurface: false` (21 modules): workload request transports, OAuth/PAT verification,
+     * - `probeSurface: false` (22 modules): workload request transports, OAuth/PAT verification,
      *   daemon lifecycle shutdown signals, or outbound delivery clients that are not probes.
      */
     ABORT_DEADLINE_MODULE_CENSUS = Object.freeze({
@@ -113,6 +113,11 @@ const
             probeSurface     : false,
             deadlineSpellings: ['new AbortController()', 'AbortSignal.timeout()'],
             role             : 'Cancels the running turn of an ACP agent, and bounds its hello, the opening of its session and the end of its process.'
+        },
+        'services/fleet/acp/Walk.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['new AbortController()', 'AbortSignal.timeout()'],
+            role             : 'Bounds each turn of the walk that shows what an ACP agent can do, and the read of the public registry.'
         },
         'services/fleet/FleetTenantService.mjs': {
             probeSurface     : true,
@@ -1223,7 +1228,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(33);
+        expect(liveModules.length).toBe(34);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];
