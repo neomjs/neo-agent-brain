@@ -20,11 +20,13 @@ import {
     SERVER_USAGE_STATES,
     WORKING_RULES_URI,
     buildWorkingRulesBlocks,
+    createSecretStreamRedactor,
     matchCalledMcpServer,
     planToAcpMcpServers,
     redactSecrets,
     summarizeServerUsage
 }                                           from '../../../../../../../ai/services/fleet/acp/servers.mjs';
+import {readTranscript}                  from '../../../../../../../ai/services/fleet/acp/transcriptStore.mjs';
 import {createManagedAgentWorkspacePlan} from '../../../../../../../ai/services/fleet/managedAgentWorkspacePlan.mjs';
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR}   from '../../../../../../../ai/services/fleet/mcpServers.mjs';
 
@@ -324,7 +326,28 @@ test.describe('ai/services/fleet/acp/servers (pure)', () => {
         const scrubbed = redactSecrets({a: `Bearer ${token}`, b: [encodeURIComponent(token)]}, [token]);
 
         expect(JSON.stringify(scrubbed)).not.toContain(token);
-        expect(scrubbed).toEqual({a: 'Bearer [REDACTED]', b: ['[REDACTED]']})
+        expect(scrubbed).toEqual({a: 'Bearer [REDACTED]', b: ['[REDACTED]']});
+
+        // Streaming redactor scrubs secrets split across two or many chunks and flushes harmless prefixes intact
+        const
+            stream  = createSecretStreamRedactor(() => new Set([token])),
+            half    = Math.floor(token.length / 2),
+            emitted = [
+                stream.push(`my header is ${token.slice(0, half)}`),
+                stream.push(`${token.slice(half)} then `),
+                ...[...token].map(ch => stream.push(ch)),
+                stream.push(` and ${token.slice(0, 6)}`),
+                stream.flush()
+            ];
+
+        expect(emitted.join('')).toBe(`my header is [REDACTED] then [REDACTED] and ${token.slice(0, 6)}`);
+        expect(emitted.join('')).not.toContain(token);
+
+        // Zero secrets -> zero holdback
+        const plain = createSecretStreamRedactor(() => new Set());
+
+        expect(plain.push('Hello')).toBe('Hello');
+        expect(plain.hasPending()).toBe(false)
     })
 });
 
@@ -541,6 +564,190 @@ test.describe('Neo.ai.services.fleet.acp.Seat servers integration', () => {
         } finally {
             bridgeChild.kill('SIGKILL')
         }
+
+        await seat.stop()
+    });
+
+    test('AC-3 (split chunks): redacts tokens split across consecutive update and stderr chunks before events and transcript disk writes', async () => {
+        const
+            secret        = 'neo_secret_token_do_not_leak_8842',
+            rotatedSecret = 'neo_secret_token_rotated_split_9911',
+            transcriptDir = path.join(seatDir, 'transcripts'),
+            seat          = createSeat([], {
+                agentId   : 'seat-split-leak',
+                serverPlan: {
+                    mcpMatrix: {'memory-core': true, 'knowledge-base': false, 'neural-link': false, 'github-workflow': false},
+                    resources: RESOURCES
+                },
+                serverToken  : secret,
+                transcriptDir
+            });
+
+        await seat.start();
+
+        const sessionId = seat.sessionId;
+
+        await seat.prompt('split-leak');
+
+        // Rotate token and verify an adversarial split leak of the PREVIOUS token is still scrubbed
+        await seat.updateServers({serverToken: rotatedSecret});
+        await seat.prompt(`split-leak ${secret}`);
+        await seat.prompt('split-leak');
+        await seat.stop();
+
+        const
+            joinedLogs    = logs.join(''),
+            joinedUpdates = said().join(''),
+            jsonlPath     = path.join(transcriptDir, `${sessionId}.jsonl`),
+            rawJsonl      = fs.readFileSync(jsonlPath, 'utf8'),
+            transcript    = readTranscript({agentId: 'seat-split-leak', dir: transcriptDir, sessionId});
+
+        for (const forbidden of [secret, rotatedSecret]) {
+            expect(joinedLogs).not.toContain(forbidden);
+            expect(joinedUpdates).not.toContain(forbidden);
+            expect(JSON.stringify(updates)).not.toContain(forbidden);
+            expect(rawJsonl).not.toContain(forbidden)
+        }
+
+        expect(joinedLogs).toContain('stderr-split:[REDACTED]');
+        expect(joinedUpdates).toContain('my header is [REDACTED]');
+        expect(joinedUpdates).toContain(`safe-prefix:${secret.slice(0, 6)}ary`);
+        expect(transcript.entries.some(entry => entry.kind === 'message' && entry.role === 'agent' && entry.text.includes('my header is [REDACTED]'))).toBe(true)
+    });
+
+    test('AC-3 (permission requests): redacts tokens from asked, option names, permissionFn inputs, lastPermissionOutcome, events, and transcript', async () => {
+        const
+            secret           = 'neo_secret_perm_token_7731',
+            transcriptDir    = path.join(seatDir, 'transcripts'),
+            seenByDecider    = [],
+            permissionEvents = [],
+            seat             = createSeat([], {
+                agentId  : 'seat-perm-leak',
+                listeners: {
+                    log       : data => {logs.push(data.text)},
+                    permission: data => {permissionEvents.push(data)},
+                    update    : data => {updates.push(data)}
+                },
+                permissionFn: params => {
+                    seenByDecider.push(params);
+
+                    return 'yes'
+                },
+                serverPlan: {
+                    mcpMatrix: {'memory-core': true, 'knowledge-base': false, 'neural-link': false, 'github-workflow': false},
+                    resources: RESOURCES
+                },
+                serverToken: secret,
+                transcriptDir
+            });
+
+        await seat.start();
+
+        const sessionId = seat.sessionId;
+
+        await seat.prompt('ask-leak');
+        await seat.stop();
+
+        const
+            wireReply  = JSON.parse(said().at(-1)),
+            jsonlPath  = path.join(transcriptDir, `${sessionId}.jsonl`),
+            rawJsonl   = fs.readFileSync(jsonlPath, 'utf8'),
+            transcript = readTranscript({agentId: 'seat-perm-leak', dir: transcriptDir, sessionId}),
+            permEntry  = transcript.entries.find(entry => entry.kind === 'permission');
+
+        expect(wireReply).toEqual({outcome: {optionId: 'yes', outcome: 'selected'}});
+        expect(seenByDecider).toHaveLength(1);
+        expect(JSON.stringify(seenByDecider)).not.toContain(secret);
+        expect(JSON.stringify(seat.lastPermissionOutcome)).not.toContain(secret);
+        expect(seat.lastPermissionOutcome.asked.summary).toContain('[REDACTED]');
+        expect(seat.lastPermissionOutcome.option.name).toBe('Allow with [REDACTED]');
+
+        expect(permissionEvents).toHaveLength(1);
+        expect(JSON.stringify(permissionEvents[0].asked)).not.toContain(secret);
+        expect(JSON.stringify(permissionEvents[0].options)).not.toContain(secret);
+        expect(JSON.stringify(permissionEvents[0].option)).not.toContain(secret);
+        expect(JSON.stringify(permissionEvents[0].toolCall)).not.toContain(secret);
+        expect(permissionEvents[0].options.map(option => option.name)).toEqual([
+            'Allow with [REDACTED]',
+            'Reject with [REDACTED]'
+        ]);
+
+        expect(rawJsonl).not.toContain(secret);
+        expect(permEntry).toBeTruthy();
+        expect(permEntry.asked.summary).toContain('[REDACTED]');
+        expect(permEntry.option.name).toBe('Allow with [REDACTED]')
+    });
+
+    test('AC-5 (non-continuable agent): updateServers keeps the live session intact and reports pendingForNextSession until a new session opens', async () => {
+        const
+            token1 = 'neo_tok_nocont_1_aaa',
+            token2 = 'neo_tok_nocont_2_bbb',
+            seat   = createSeat(['--no-load'], {
+                serverPlan : {
+                    mcpMatrix: {'memory-core': true, 'knowledge-base': false, 'neural-link': false, 'github-workflow': false},
+                    resources: RESOURCES
+                },
+                serverToken: token1
+            });
+
+        await seat.start();
+
+        const originalSessionId = seat.sessionId;
+
+        expect(seat.serverState.pendingForNextSession).toBe(false);
+        expect(seat.serverState.pendingServers).toEqual([]);
+
+        await seat.prompt('remember harbour');
+        await seat.prompt('token-hash');
+        expect(said().at(-1)).toBe(sha256(token1));
+
+        // Rotate token mid-turn: active turn finishes, live session is NOT replaced, conversation survives
+        const slowTurn = seat.prompt('slow 80 harbour-turn');
+
+        await expect.poll(() => seat.state).toBe('busy');
+
+        const
+            updatePromise = seat.updateServers({serverToken: token2}),
+            recallTurn    = seat.prompt('recall'),
+            hashTurn      = seat.prompt('token-hash'),
+            metaTurn      = seat.prompt('servers-meta');
+
+        const [slowResult, updateState] = await Promise.all([slowTurn, updatePromise, recallTurn, hashTurn, metaTurn]);
+
+        expect(slowResult.stopReason).toBe('end_turn');
+        expect(updateState).toBe('idle');
+        expect(seat.sessionId).toBe(originalSessionId);
+        expect(seat.serverState.pendingForNextSession).toBe(true);
+        expect(seat.serverState.pendingServers).toEqual(['neo-mjs-memory-core']);
+        expect(JSON.stringify(seat.serverState)).not.toContain(token1);
+        expect(JSON.stringify(seat.serverState)).not.toContain(token2);
+
+        const
+            lines  = said(),
+            joined = lines.join('');
+
+        expect(joined).toContain('started:harbour-turn');
+        expect(joined).toContain('finished:harbour-turn');
+        expect(lines.at(-3)).toBe('harbour');
+        expect(lines.at(-2)).toBe(sha256(token1));
+        expect(JSON.parse(lines.at(-1)).reloads).toBe(0);
+
+        // Recording a server call during the retained session preserves pendingForNextSession
+        await seat.prompt('call-mcp neo-mjs-memory-core add_memory call-nocont-1');
+        expect(seat.serverState.called).toEqual(['neo-mjs-memory-core']);
+        expect(seat.serverState.pendingForNextSession).toBe(true);
+
+        // Starting a fresh session applies the waiting token and clears pendingForNextSession
+        await seat.stop();
+        seat.sessionId = null;
+        await seat.start();
+
+        expect(seat.sessionId).not.toBe(originalSessionId);
+        expect(seat.serverState.pendingForNextSession).toBe(false);
+        expect(seat.serverState.pendingServers).toEqual([]);
+
+        await seat.prompt('token-hash');
+        expect(said().at(-1)).toBe(sha256(token2));
 
         await seat.stop()
     });

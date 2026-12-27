@@ -13,6 +13,7 @@ import {
 import {
     buildWorkingRulesBlocks,
     collectSecretValues,
+    createSecretStreamRedactor,
     describeHandedOverServers,
     matchCalledMcpServer,
     normalizeServerPlanRows,
@@ -237,6 +238,12 @@ class Seat extends Base {
      */
     pendingReload = null
     /**
+     * Public descriptors of an updated server list waiting for the next session when the agent cannot continue in place.
+     * @member {Array<{key: String, name: String, transport: String}>|null} pendingServers=null
+     * @protected
+     */
+    pendingServers = null
+    /**
      * Prompts that wait for their turn, `{content, reject, resolve}`.
      * @member {Object[]} queue=[]
      */
@@ -265,6 +272,12 @@ class Seat extends Base {
      */
     serverCalls = new Map()
     /**
+     * Streaming secret redactor bound to the active child process's stderr pipe.
+     * @member {{flush: Function, hasPending: Function, push: Function, reset: Function}|null} stderrRedactor=null
+     * @protected
+     */
+    stderrRedactor = null
+    /**
      * Durable transcript listener owned by this seat when {@link #transcriptDir} is set.
      * @member {Neo.ai.services.fleet.acp.Transcript|null} transcript=null
      */
@@ -275,6 +288,12 @@ class Seat extends Base {
      * @protected
      */
     turn = null
+    /**
+     * Active streaming text-chunk redactor and frame metadata held across consecutive `session/update` chunks.
+     * @member {Object|null} updateStream=null
+     * @protected
+     */
+    updateStream = null
 
     /**
      * An idle seat flushes any deferred server reload first, then takes the next queued prompt.
@@ -303,6 +322,30 @@ class Seat extends Base {
     }
 
     /**
+     * @summary Compose the current secret-free {@link #serverState} snapshot from active and pending server descriptors.
+     * @returns {Object}
+     * @protected
+     */
+    buildServerState() {
+        return summarizeServerUsage(this.handedOverServers, this.serverCalls, {
+            pendingForNextSession: this.pendingServers !== null,
+            pendingServers       : this.pendingServers ?? []
+        })
+    }
+
+    /**
+     * @summary Report whether the connected agent advertises `session/resume` or `session/load` so an open session
+     * can be continued without replacing its conversation.
+     * @returns {Boolean}
+     * @protected
+     */
+    canContinueSession() {
+        const capabilities = this.agent?.capabilities;
+
+        return Boolean(capabilities?.sessionCapabilities?.resume || capabilities?.loadSession)
+    }
+
+    /**
      * @summary Ends the running turn. Its {@link #prompt} resolves with the stop reason `cancelled` as soon as the
      * agent has stopped, and the next one in the queue follows.
      * @returns {Boolean} `false` if no turn was running.
@@ -325,7 +368,7 @@ class Seat extends Base {
         super.construct(config);
 
         this.rememberSecrets(this.mcpServers);
-        this.serverState = summarizeServerUsage([], this.serverCalls);
+        this.serverState = this.buildServerState();
 
         if (this.transcriptDir) {
             this.transcript = Neo.create(Transcript, {
@@ -341,7 +384,10 @@ class Seat extends Base {
      * @param {...*} args
      */
     destroy(...args) {
-        this.pendingReload = null;
+        this.pendingReload  = null;
+        this.pendingServers = null;
+        this.stderrRedactor = null;
+        this.updateStream   = null;
         this.signal('SIGKILL');
         this.connection?.destroy();
         this.transcript?.destroy();
@@ -379,6 +425,8 @@ class Seat extends Base {
 
     /**
      * @summary Drain any coalesced {@link #updateServers} reload requests after a turn finishes or while idle.
+     * When the agent cannot continue an open session (`!resume && !loadSession`), preserves the live session
+     * and records the updated server list as pending for the next session instead of replacing the conversation.
      * @returns {Promise<void>}
      * @protected
      */
@@ -387,16 +435,33 @@ class Seat extends Base {
 
         if (me.reloading) return me.reloading;
 
-        const run = (async () => {
+        let resolveRun;
+
+        me.reloading = new Promise(resolve => {resolveRun = resolve});
+
+        try {
             while (me.pendingReload && !me.isDestroyed && !me.ending && me.child) {
                 const {waiters} = me.pendingReload;
 
                 me.pendingReload = null;
 
                 try {
-                    const state = await me.trap(me.openSession());
+                    if (me.sessionId && !me.canContinueSession()) {
+                        const nextServers = me.resolveSessionServers();
 
-                    waiters.forEach(({resolve}) => resolve(state))
+                        me.pendingServers = describeHandedOverServers(nextServers);
+                        me.serverState    = me.buildServerState();
+
+                        const settledState = !me.isDestroyed && !me.ending && me.child && me.state === 'busy'
+                            ? (me.state = 'idle')
+                            : me.state;
+
+                        waiters.forEach(({resolve}) => resolve(settledState))
+                    } else {
+                        const state = await me.trap(me.openSession());
+
+                        waiters.forEach(({resolve}) => resolve(state))
+                    }
                 } catch (error) {
                     const scrubbed = me.redactError(error);
 
@@ -407,18 +472,55 @@ class Seat extends Base {
                     waiters.forEach(({reject}) => reject(scrubbed))
                 }
             }
-        })();
-
-        me.reloading = run;
-
-        try {
-            await run
         } finally {
             me.reloading = null;
+            resolveRun();
 
             if (!me.isDestroyed && !me.ending && me.state === 'idle' && !me.pendingReload && me.queue.length) {
                 me.runTurn(me.queue.shift())
             }
+        }
+    }
+
+    /**
+     * @summary Emit any buffered stderr tail held by {@link #stderrRedactor} once the pipe closes or the seat exits.
+     * @protected
+     */
+    flushStderrStream() {
+        let me   = this,
+            text = me.stderrRedactor?.flush() ?? '';
+
+        if (text && !me.isDestroyed) {
+            me.fire('log', {seat: me, text})
+        }
+    }
+
+    /**
+     * @summary Emit any buffered streaming `session/update` text tail held by {@link #updateStream} at stream or turn boundaries.
+     * @protected
+     */
+    flushUpdateStream() {
+        let me     = this,
+            stream = me.updateStream;
+
+        if (!stream) return;
+
+        me.updateStream = null;
+
+        const text = stream.redactor.flush();
+
+        if (text && !me.isDestroyed) {
+            const update = stream.isStringContent
+                ? {...stream.template, content: text}
+                : {...stream.template, content: {...stream.template.content, text}};
+
+            me.fire('update', {
+                replay   : stream.replay,
+                seat     : me,
+                seq      : ++me.seq,
+                sessionId: stream.sessionId,
+                update
+            })
         }
     }
 
@@ -470,6 +572,8 @@ class Seat extends Base {
                 windowsHide: true
             });
 
+        const stderrRedactor = createSecretStreamRedactor(() => me.activeSecrets);
+
         Object.assign(me, {
             child,
             connection: Neo.create(Connection, {
@@ -478,14 +582,25 @@ class Seat extends Base {
                 listeners: {close: me.onConnectionClose, notification: me.onNotification, scope: me},
                 output   : child.stdout
             }),
-            endState  : 'failed',
-            ending    : null,
-            exit      : Promise.withResolvers(),
-            exitReason: null
+            endState    : 'failed',
+            ending      : null,
+            exit        : Promise.withResolvers(),
+            exitReason  : null,
+            stderrRedactor,
+            updateStream: null
         });
 
         child.on('error', Neo.emptyFn);
-        child.stderr.setEncoding('utf8').on('data', text => me.isDestroyed || me.fire('log', {seat: me, text: me.redact(text)}));
+        child.stderr.setEncoding('utf8')
+            .on('data', chunk => {
+                if (me.isDestroyed) return;
+
+                const text = stderrRedactor.push(chunk);
+
+                text && me.fire('log', {seat: me, text})
+            })
+            .on('end',   () => me.flushStderrStream())
+            .on('close', () => me.flushStderrStream());
 
         child.once('exit', async (code, signal) => {
             // What the agent started and left behind would keep the pipes open. A child that left the group still can
@@ -524,13 +639,18 @@ class Seat extends Base {
         let me                                       = this,
             {connection, exit, pendingReload, queue} = me;
 
+        me.flushStderrStream();
+        me.flushUpdateStream();
+
         Object.assign(me, {
-            child        : null,
-            connection   : null,
-            exitReason   : me.redact(me.endState === 'stopped' ? 'the seat was stopped' : message),
-            pendingReload: null,
-            queue        : [],
-            turn         : null
+            child         : null,
+            connection    : null,
+            exitReason    : me.redact(me.endState === 'stopped' ? 'the seat was stopped' : message),
+            pendingReload : null,
+            queue         : [],
+            stderrRedactor: null,
+            turn          : null,
+            updateStream  : null
         });
 
         me.pendingPermissions = 0;
@@ -555,8 +675,61 @@ class Seat extends Base {
 
         if (method === 'session/update' && params?.update) {
             const
-                replay = me.connection.isWaitingFor('session/load'),
-                update = me.redact(params.update);
+                replay       = me.connection.isWaitingFor('session/load'),
+                rawUpdate    = params.update,
+                kind         = rawUpdate.sessionUpdate,
+                isTextStream = (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk' || kind === 'user_message_chunk') && (
+                    typeof rawUpdate.content === 'string' ||
+                    (rawUpdate.content?.type === 'text' && typeof rawUpdate.content.text === 'string')
+                );
+
+            if (isTextStream) {
+                const
+                    isStringContent = typeof rawUpdate.content === 'string',
+                    rawText         = isStringContent ? rawUpdate.content : rawUpdate.content.text,
+                    sameStream      = Boolean(
+                        me.updateStream &&
+                        me.updateStream.sessionUpdate === kind &&
+                        me.updateStream.sessionId === params.sessionId &&
+                        me.updateStream.replay === replay &&
+                        me.updateStream.isStringContent === isStringContent
+                    );
+
+                if (!sameStream) {
+                    me.flushUpdateStream();
+                    me.updateStream = {
+                        isStringContent,
+                        redactor     : createSecretStreamRedactor(() => me.activeSecrets),
+                        replay,
+                        sessionId    : params.sessionId,
+                        sessionUpdate: kind,
+                        template     : me.redact(rawUpdate)
+                    }
+                } else {
+                    me.updateStream.template = me.redact(rawUpdate)
+                }
+
+                const emitted = me.updateStream.redactor.push(rawText);
+
+                if (!emitted) return;
+
+                const update = isStringContent
+                    ? {...me.updateStream.template, content: emitted}
+                    : {...me.updateStream.template, content: {...me.updateStream.template.content, text: emitted}};
+
+                me.fire('update', {
+                    replay,
+                    seat     : me,
+                    seq      : ++me.seq,
+                    sessionId: params.sessionId,
+                    update
+                });
+                return
+            }
+
+            me.flushUpdateStream();
+
+            const update = me.redact(rawUpdate);
 
             if (!replay) {
                 const serverName = matchCalledMcpServer(update, me.handedOverServers);
@@ -597,6 +770,23 @@ class Seat extends Base {
             turnSignal = me.turn?.signal ?? null,
             chosen, decisionObj, optionId, rawResult, reason;
 
+        me.flushUpdateStream();
+
+        const
+            scrubbedToolCall   = me.redact(params?.toolCall ?? null),
+            scrubbedRawOptions = options.map(option => (
+                option && typeof option === 'object'
+                    ? {...option, ...(typeof option.name === 'string' ? {name: me.redact(option.name)} : {})}
+                    : option
+            )),
+            scrubbedParams     = params && typeof params === 'object'
+                ? {
+                    ...params,
+                    ...(Object.hasOwn(params, 'options')  ? {options : scrubbedRawOptions} : {}),
+                    ...(Object.hasOwn(params, 'toolCall') ? {toolCall: scrubbedToolCall}   : {})
+                }
+                : params;
+
         signal = AbortSignal.any([signal, turnSignal].filter(Boolean));
         me.pendingPermissions++;
 
@@ -609,7 +799,7 @@ class Seat extends Base {
 
         try {
             const
-                pending     = me.permissionFn?.(params, {seat: me, signal, turnSignal}),
+                pending     = me.permissionFn?.(scrubbedParams, {seat: me, signal, turnSignal}),
                 abortResult = new Promise(resolve => {
                     onAbort = () => {
                         // Let an abort-aware permissionFn finish resolving its provenance record on
@@ -649,21 +839,41 @@ class Seat extends Base {
             : (decisionObj?.reason ?? (chosen ? null : 'cancelled'));
 
         const
-            asked     = decisionObj?.asked ?? formatPermissionPrompt(params?.toolCall ?? null),
-            decidedAt = decisionObj?.decidedAt ?? new Date().toISOString(),
-            decidedBy = signal.aborted
+            normalizedPairs   = normalizePermissionOptions(scrubbedRawOptions).map(option => ({
+                raw      : option.optionId,
+                sanitized: Object.freeze({
+                    kind    : option.kind,
+                    name    : me.redact(option.name),
+                    optionId: me.redact(option.optionId)
+                })
+            })),
+            normalizedOptions = Object.freeze(normalizedPairs.map(pair => pair.sanitized)),
+            chosenOption      = chosen
+                ? normalizedPairs.find(pair => pair.raw === chosen.optionId)?.sanitized ?? Object.freeze({
+                    kind    : typeof chosen.kind === 'string' && chosen.kind.trim() ? chosen.kind.trim() : null,
+                    name    : me.redact(typeof chosen.name === 'string' ? chosen.name : chosen.optionId),
+                    optionId: me.redact(chosen.optionId)
+                })
+                : null,
+            scrubbedOptionId  = chosen ? me.redact(chosen.optionId) : null,
+            asked             = decisionObj?.asked !== undefined && decisionObj?.asked !== null
+                ? me.redact(decisionObj.asked)
+                : formatPermissionPrompt(scrubbedToolCall),
+            decidedAt         = decisionObj?.decidedAt ?? new Date().toISOString(),
+            decidedBy         = signal.aborted
                 ? (decisionObj?.decidedBy ?? (seatGone ? 'system:seat-exit' : 'system:cancelled'))
                 : (decisionObj?.decidedBy ?? (chosen ? 'seat:default' : 'system:cancelled')),
-            outcome   = chosen ? {optionId: chosen.optionId, outcome: 'selected'} : {outcome: 'cancelled'},
-            result    = reason === 'permission-timeout' ? {_meta: {reason}, outcome} : {outcome};
+            outcome           = chosen ? {optionId: chosen.optionId, outcome: 'selected'} : {outcome: 'cancelled'},
+            publicOutcome     = chosen ? {optionId: scrubbedOptionId, outcome: 'selected'} : {outcome: 'cancelled'},
+            result            = reason === 'permission-timeout' ? {_meta: {reason}, outcome} : {outcome};
 
         me.lastPermissionOutcome = Object.freeze({
             asked,
             decidedAt,
             decidedBy,
-            option   : chosen ?? null,
-            optionId : chosen?.optionId ?? null,
-            outcome  : outcome.outcome,
+            option   : chosenOption,
+            optionId : scrubbedOptionId,
+            outcome  : publicOutcome.outcome,
             reason,
             requestId: decisionObj?.requestId ?? null
         });
@@ -672,14 +882,14 @@ class Seat extends Base {
             asked,
             decidedAt,
             decidedBy,
-            decision : outcome,
-            option   : chosen ?? null,
-            options  : normalizePermissionOptions(options),
+            decision : publicOutcome,
+            option   : chosenOption,
+            options  : normalizedOptions,
             reason,
             requestId: decisionObj?.requestId ?? null,
             seat     : me,
             sessionId: params?.sessionId ?? me.sessionId,
-            toolCall : me.redact(params?.toolCall ?? null)
+            toolCall : scrubbedToolCall
         });
 
         return result
@@ -701,13 +911,14 @@ class Seat extends Base {
             state            = 'idle',
             answer, nextSessionId;
 
-        if (sessionId && (capabilities.sessionCapabilities?.resume || capabilities.loadSession)) {
+        if (sessionId && me.canContinueSession()) {
             method           = capabilities.sessionCapabilities?.resume ? 'session/resume' : 'session/load';
             params.sessionId = sessionId
         }
 
         try {
             answer        = await me.connection.request({method, params, signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)});
+            me.flushUpdateStream();
             nextSessionId = params.sessionId ?? answer.sessionId;
 
             if (nextSessionId !== sessionId) {
@@ -717,9 +928,12 @@ class Seat extends Base {
             }
 
             me.handedOverServers = describeHandedOverServers(mcpServers);
-            me.serverState       = summarizeServerUsage(me.handedOverServers, me.serverCalls);
+            me.pendingServers    = null;
+            me.serverState       = me.buildServerState();
             me.sessionId         = nextSessionId
         } catch (error) {
+            me.flushUpdateStream();
+
             if (error.code !== ERROR_CODES.authRequired) throw me.redactError(error);
 
             state = 'login'
@@ -759,7 +973,7 @@ class Seat extends Base {
         if (!entry) return;
 
         me.serverCalls.set(entry.name, (me.serverCalls.get(entry.name) ?? 0) + 1);
-        me.serverState = summarizeServerUsage(me.handedOverServers, me.serverCalls)
+        me.serverState = me.buildServerState()
     }
 
     /**
@@ -877,6 +1091,7 @@ class Seat extends Base {
 
         try {
             answer = await me.connection.request({method: 'session/prompt', params: {prompt: promptBlocks, sessionId: me.sessionId}});
+            me.flushUpdateStream();
 
             if (deliverRules) {
                 me.rulesDeliveredSessionId = me.sessionId
@@ -893,6 +1108,8 @@ class Seat extends Base {
 
             resolve(answer)
         } catch (error) {
+            me.flushUpdateStream();
+
             if (me.connection?.closeReason) {
                 // The process ends with its connection. The sender hears of it once the state says so too
                 await me.exit.promise;
@@ -1004,12 +1221,14 @@ class Seat extends Base {
     /**
      * @summary Update the seat's MCP server configuration or bearer token. If the seat is in a turn,
      * the running turn finishes first and the session is then reloaded with the new server list without
-     * losing the turn or the session; if idle, the session reloads immediately.
+     * losing the turn or the session; if the agent cannot continue an open session (`!resume && !loadSession`),
+     * the live session is kept with its current list and {@link #serverState} reports that the updated
+     * list waits for the next session.
      * @param {Object} [updates={}]
      * @param {Object[]|null} [updates.mcpServers] Explicit ACP `mcpServers` list (when not using `serverPlan`).
      * @param {Object|null} [updates.serverPlan] Updated seat MCP plan.
      * @param {String|null} [updates.serverToken] Updated bearer token for remote Streamable HTTP plane servers.
-     * @returns {Promise<String>} Resolves with the resulting seat state once the updated servers are active.
+     * @returns {Promise<String>} Resolves with the resulting seat state once the update has settled.
      */
     updateServers(updates={}) {
         let me = this;

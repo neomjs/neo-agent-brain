@@ -788,7 +788,8 @@ class Transcript extends Base {
             seq           = ++me.seq,
             maxBytes      = me.resultMaxBytes ?? AiConfig.fleet.acp.transcriptResultMaxBytes,
             maxEntryBytes = Math.min(MAX_TRANSCRIPT_READ_BYTES - 1024, Math.max(maxBytes + 4096, 2048)),
-            redacted      = redactValue(payload);
+            baseRedacted  = redactValue(payload),
+            redacted      = me.seat?.redact ? me.seat.redact(baseRedacted) : baseRedacted;
 
         for (const field of SPILLABLE_FIELDS) {
             if (Object.hasOwn(redacted, field) && redacted[field] !== null && redacted[field] !== undefined) {

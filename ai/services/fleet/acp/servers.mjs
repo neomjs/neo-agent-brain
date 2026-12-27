@@ -445,12 +445,16 @@ export function matchCalledMcpServer(update, handedOver) {
 
 /**
  * @summary Build the secret-free server usage report for a seat: which servers were handed over,
- * which the agent actually called, and an aggregate state (`"handed over, not used"` when none were called).
+ * which the agent actually called, an aggregate state (`"handed over, not used"` when none were
+ * called), and whether an updated server/token list is waiting for the next session.
  * @param {Array<{key: String, name: String, transport: String}>} handedOver
- * @param {Map<String, Number>} calledCounts Map from server `name` to observed call count.
- * @returns {{called: String[], handedOver: String[], servers: Object[], state: String, unused: String[]}}
+ * @param {Map<String, Number>} [calledCounts=new Map()] Map from server `name` to observed call count.
+ * @param {Object} [options={}]
+ * @param {Boolean} [options.pendingForNextSession=false] True when an updated server/token list waits for the next session.
+ * @param {Array<{name: String}>} [options.pendingServers=[]] Public descriptors waiting for the next session.
+ * @returns {{called: String[], handedOver: String[], pendingForNextSession: Boolean, pendingServers: String[], servers: Object[], state: String, unused: String[]}}
  */
-export function summarizeServerUsage(handedOver, calledCounts=new Map()) {
+export function summarizeServerUsage(handedOver, calledCounts=new Map(), {pendingForNextSession=false, pendingServers=[]}={}) {
     const
         servers = (handedOver || []).map(({key, name, transport}) => {
             const
@@ -469,7 +473,9 @@ export function summarizeServerUsage(handedOver, calledCounts=new Map()) {
         }),
         handedOverNames = servers.map(entry => entry.name),
         calledNames     = servers.filter(entry => entry.called).map(entry => entry.name),
-        unusedNames     = servers.filter(entry => !entry.called).map(entry => entry.name);
+        unusedNames     = servers.filter(entry => !entry.called).map(entry => entry.name),
+        pending         = Boolean(pendingForNextSession),
+        pendingNames    = pending ? (pendingServers || []).map(entry => entry.name) : [];
 
     let state = SERVER_USAGE_STATES.NONE;
 
@@ -484,11 +490,13 @@ export function summarizeServerUsage(handedOver, calledCounts=new Map()) {
     }
 
     return {
-        called    : calledNames,
-        handedOver: handedOverNames,
+        called               : calledNames,
+        handedOver           : handedOverNames,
+        pendingForNextSession: pending,
+        pendingServers       : pendingNames,
         servers,
         state,
-        unused    : unusedNames
+        unused               : unusedNames
     }
 }
 
@@ -540,6 +548,121 @@ export function collectSecretValues(mcpServers, extraSecrets=[]) {
 }
 
 /**
+ * @summary Expand an iterable of secret values into deduplicated raw and URI-encoded needles, sorted longest-first.
+ * @param {Iterable<String>|null} secrets
+ * @returns {String[]}
+ * @private
+ */
+function collectRedactionNeedles(secrets) {
+    return [...new Set([...(secrets || [])].filter(s => typeof s === 'string' && s.length > 0).flatMap(s => {
+        const encoded = encodeURIComponent(s);
+
+        return encoded !== s ? [s, encoded] : [s]
+    }))].sort((a, b) => b.length - a.length)
+}
+
+/**
+ * @summary Replace every occurrence of `needles` in `input` with `[REDACTED]`.
+ * @param {String}   input
+ * @param {String[]} needles
+ * @returns {String}
+ * @private
+ */
+function scrubStringWithNeedles(input, needles) {
+    let output = input;
+
+    for (const needle of needles) {
+        if (output.includes(needle)) {
+            output = output.split(needle).join('[REDACTED]')
+        }
+    }
+
+    return output
+}
+
+/**
+ * @summary Create a streaming string redactor that scrubs secrets even when a secret arrives split
+ * across consecutive chunks.
+ *
+ * After redacting `buffer + chunk` against the active secrets, holds back only the longest trailing
+ * suffix that matches a proper non-empty prefix of any active secret needle (zero holdback when no
+ * secrets exist or the tail cannot start a secret), emitting all guaranteed-safe text immediately.
+ * Call `flush()` at stream boundaries to emit any remaining held suffix cleanly.
+ * @param {Function|Iterable<String>} getSecrets Secret iterable or getter returning the current active secrets.
+ * @returns {{flush: Function, hasPending: Function, push: Function, reset: Function}}
+ */
+export function createSecretStreamRedactor(getSecrets) {
+    let buffer = '';
+
+    const resolveNeedles = () => collectRedactionNeedles(
+        typeof getSecrets === 'function' ? getSecrets() : getSecrets
+    );
+
+    return {
+        flush() {
+            if (!buffer) return '';
+
+            const
+                needles = resolveNeedles(),
+                output  = needles.length ? scrubStringWithNeedles(buffer, needles) : buffer;
+
+            buffer = '';
+
+            return output
+        },
+
+        hasPending() {
+            return buffer.length > 0
+        },
+
+        push(chunk) {
+            if (typeof chunk !== 'string' || !chunk.length) return '';
+
+            const needles = resolveNeedles();
+
+            if (!needles.length) {
+                const output = buffer + chunk;
+
+                buffer = '';
+
+                return output
+            }
+
+            const
+                combined     = buffer + chunk,
+                scrubbed     = scrubStringWithNeedles(combined, needles),
+                maxNeedleLen = needles[0].length,
+                maxCheck     = Math.min(scrubbed.length, maxNeedleLen - 1);
+
+            let holdLen = 0;
+
+            for (let len = maxCheck; len >= 1; len--) {
+                const suffix = scrubbed.slice(scrubbed.length - len);
+
+                if (needles.some(needle => needle.length > len && needle.startsWith(suffix))) {
+                    holdLen = len;
+                    break
+                }
+            }
+
+            if (holdLen > 0) {
+                buffer = scrubbed.slice(scrubbed.length - holdLen);
+
+                return scrubbed.slice(0, scrubbed.length - holdLen)
+            }
+
+            buffer = '';
+
+            return scrubbed
+        },
+
+        reset() {
+            buffer = ''
+        }
+    }
+}
+
+/**
  * @summary Redact every occurrence of `secrets` (raw and URI-encoded forms) from a string, array, or plain object.
  * Leaves non-secret primitives untouched and returns the original string when no secret appears.
  * @param {*} value
@@ -547,30 +670,14 @@ export function collectSecretValues(mcpServers, extraSecrets=[]) {
  * @returns {*}
  */
 export function redactSecrets(value, secrets) {
-    const needles = [...new Set([...(secrets || [])].filter(s => typeof s === 'string' && s.length > 0).flatMap(s => {
-        const encoded = encodeURIComponent(s);
-
-        return encoded !== s ? [s, encoded] : [s]
-    }))].sort((a, b) => b.length - a.length);
+    const needles = collectRedactionNeedles(secrets);
 
     if (!needles.length) return value;
 
     const seen = new WeakMap();
 
-    const scrubString = input => {
-        let output = input;
-
-        for (const needle of needles) {
-            if (output.includes(needle)) {
-                output = output.split(needle).join('[REDACTED]')
-            }
-        }
-
-        return output
-    };
-
     const walk = node => {
-        if (typeof node === 'string') return scrubString(node);
+        if (typeof node === 'string') return scrubStringWithNeedles(node, needles);
         if (!node || typeof node !== 'object') return node;
         if (seen.has(node)) return seen.get(node);
 

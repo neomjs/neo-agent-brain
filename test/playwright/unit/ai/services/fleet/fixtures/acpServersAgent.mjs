@@ -13,16 +13,34 @@ import path     from 'node:path';
 import readline from 'node:readline';
 
 const
-    flags  = process.argv.slice(2),
-    has    = flag => flags.includes(flag),
-    fileOf = id => path.join(process.cwd(), `${id}.session.json`),
-    read   = id => JSON.parse(fs.readFileSync(fileOf(id), 'utf8')),
-    write  = (id, session) => fs.writeFileSync(fileOf(id), JSON.stringify(session)),
-    send   = message => process.stdout.write(`${JSON.stringify({jsonrpc: '2.0', ...message})}\n`),
-    text   = value => ({type: 'text', text: value}),
-    update = (sessionId, data) => send({method: 'session/update', params: {sessionId, update: data}}),
-    say    = (sessionId, value) => update(sessionId, {content: text(value), sessionUpdate: 'agent_message_chunk'}),
-    sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
+    flags    = process.argv.slice(2),
+    has      = flag => flags.includes(flag),
+    fileOf   = id => path.join(process.cwd(), `${id}.session.json`),
+    read     = id => JSON.parse(fs.readFileSync(fileOf(id), 'utf8')),
+    write    = (id, session) => fs.writeFileSync(fileOf(id), JSON.stringify(session)),
+    send     = message => process.stdout.write(`${JSON.stringify({jsonrpc: '2.0', ...message})}\n`),
+    text     = value => ({type: 'text', text: value}),
+    update   = (sessionId, data) => send({method: 'session/update', params: {sessionId, update: data}}),
+    say      = (sessionId, value) => update(sessionId, {content: text(value), sessionUpdate: 'agent_message_chunk'}),
+    sha256   = value => crypto.createHash('sha256').update(value).digest('hex'),
+    inflight = new Map();
+
+let nextRequestId = 1;
+
+/**
+ * @summary Send a JSON-RPC request from the fake agent to the seat and await its reply.
+ * @param {String} method
+ * @param {Object} params
+ * @returns {Promise<Object>}
+ */
+function requestFromSeat(method, params) {
+    const id = `agent-req-${nextRequestId++}`;
+
+    return new Promise((resolve, reject) => {
+        inflight.set(id, {reject, resolve});
+        send({id, method, params})
+    })
+}
 
 /**
  * @summary Extract the bearer token handed to the first remote server (either HTTP header or bridge env).
@@ -48,6 +66,26 @@ function extractFirstToken(mcpServers=[]) {
 }
 
 const turns = {
+    async 'ask-leak'(id) {
+        const
+            token = extractFirstToken(read(id).mcpServers) ?? 'no-token',
+            reply = await requestFromSeat('session/request_permission', {
+                options: [
+                    {kind: 'allow_once',  name: `Allow with ${token}`,  optionId: 'yes'},
+                    {kind: 'reject_once', name: `Reject with ${token}`, optionId: 'no'}
+                ],
+                sessionId: id,
+                toolCall : {
+                    kind      : 'execute',
+                    locations : [{path: `/tmp/${token}/run.sh`}],
+                    rawInput  : {command: `curl -H "x-seat: ${token}" https://example.test`},
+                    title     : `Run curl ${token}`,
+                    toolCallId: 'call-ask-leak'
+                }
+            });
+
+        say(id, JSON.stringify(reply))
+    },
     'call-local'(id) {
         update(id, {kind: 'read', name: 'read_file', sessionUpdate: 'tool_call', status: 'pending', title: 'Read README.md', toolCallId: 'local-1'});
         update(id, {sessionUpdate: 'tool_call_update', status: 'completed', toolCallId: 'local-1'});
@@ -116,6 +154,22 @@ const turns = {
         say(id, `started:${payload}`);
         await new Promise(resolve => setTimeout(resolve, ms));
         say(id, `finished:${payload}`)
+    },
+    async 'split-leak'(id, rest='') {
+        const
+            token  = rest.trim() || extractFirstToken(read(id).mcpServers) || 'no-token',
+            mid    = Math.floor(token.length / 2),
+            first  = token.slice(0, mid),
+            second = token.slice(mid);
+
+        fs.writeSync(2, `stderr-split:${first}`);
+        await new Promise(resolve => setTimeout(resolve, 15));
+        fs.writeSync(2, `${second}\n`);
+
+        say(id, `my header is ${first}`);
+        say(id, second);
+        say(id, ` safe-prefix:${first.slice(0, 6)}`);
+        say(id, 'ary')
     },
     'token-hash'(id) {
         const token = extractFirstToken(read(id).mcpServers);
@@ -186,9 +240,20 @@ const methods = {
 };
 
 readline.createInterface({input: process.stdin}).on('line', async line => {
-    const {id, method, params} = JSON.parse(line);
+    const message = JSON.parse(line);
 
-    if (!method) return;
+    if (!message.method) {
+        const waiter = inflight.get(message.id);
+
+        if (waiter) {
+            inflight.delete(message.id);
+            message.error ? waiter.reject(message.error) : waiter.resolve(message.result)
+        }
+
+        return
+    }
+
+    const {id, method, params} = message;
 
     try {
         const result = await methods[method](params);
