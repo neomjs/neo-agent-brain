@@ -3,7 +3,7 @@
     "ai/daemons/orchestrator/services/TenantRepoSyncService.mjs": 1404,
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1381,
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
-    "ai/services/fleet/FleetLifecycleService.mjs": 1784,
+    "ai/services/fleet/FleetLifecycleService.mjs": 1438,
     "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 1683,
     "ai/services/github-workflow/PullRequestService.mjs": 2299,
     "ai/services/graph/providerReadinessHelper.mjs": 1354,

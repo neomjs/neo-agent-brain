@@ -1,9 +1,10 @@
-import fs                                                                    from 'node:fs';
-import path                                                                  from 'node:path';
-import {isDeepStrictEqual}                                                   from 'node:util';
-import {LAUNCH_ADMISSION_REASONS}                                            from '../../../src/fleet/contract/launchAdmission.mjs';
-import {createResidentMcpInputOwner, restoreLaunchCredentialOwner}           from './launchCredentialOwners.mjs';
-import {recoverLaunchProfileGrants}                                          from './launchProfileCustody.mjs';
+import fs                                                          from 'node:fs';
+import path                                                        from 'node:path';
+import {isDeepStrictEqual}                                         from 'node:util';
+import {LAUNCH_ADMISSION_REASONS}                                  from '../../../src/fleet/contract/launchAdmission.mjs';
+import {HARNESS_GENERATION_FAMILIES}                               from './harnessGeneration.mjs';
+import {createResidentMcpInputOwner, restoreLaunchCredentialOwner} from './launchCredentialOwners.mjs';
+import {recoverLaunchProfileGrants}                                from './launchProfileCustody.mjs';
 import {LAUNCH_ADMISSION_PROTOCOL, readRuntimeGeneration,
         readRuntimeGenerationRecord, runtimeGenerationPin}                   from './runtimeGeneration.mjs';
 import {assertRuntimeGenerationReferences, waitForRuntimeGenerationReferences} from './runtimeGenerationLease.mjs';
@@ -147,13 +148,13 @@ export async function readOriginalRuntimeInputs({
 }) {
     const record = lifecycle.processes.get(start.agentId), registry = lifecycle.getRegistry();
     if (!isMatchingTrackedStart(lifecycle, record, start, adopted)) throw new Error('original Start record missing or changed');
-    const capabilities   = await readGrants({managedRoot: fs.realpathSync(lifecycle.getInstanceRoot()),
+    const capabilities = await readGrants({managedRoot: fs.realpathSync(lifecycle.getInstanceRoot()),
         instanceHome: record.instanceHome, workspaceRoot: record.cwd, binding: start.profile});
-    const owners         = Object.fromEntries(Object.entries(saved.credentialBindings).map(([name, binding]) =>
+    const owners = Object.fromEntries(Object.entries(saved.credentialBindings).map(([name, binding]) =>
         [name, restoreLaunchCredentialOwner(binding, {registry, tenantService})]));
     const residentInputs = Object.fromEntries(Object.entries(saved.residentBindings).map(([key, source]) =>
         [key, createResidentMcpInputOwner({binding: source.binding, names: source.names, read: () => lifecycle.readResidentMcpInput(key)})]));
-    const probe          = () => isMatchingTrackedStart(lifecycle, record, start, adopted) &&
+    const probe = () => isMatchingTrackedStart(lifecycle, record, start, adopted) &&
         !record.runtimeUnresolved ? lifecycle.probeSeat(record) : 'unknown';
     return {capabilities, owners, residentInputs, probe}
 }
@@ -269,4 +270,22 @@ export async function verifyHandoffSurvivors({
     }));
     const failed = outcomes.find(outcome => outcome.status === 'rejected');
     if (failed) throw failed.reason
+}
+
+/** @summary True when `harnessType` is a family managed by harness generations. */
+export const hasGenerationFamily = harnessType => Object.hasOwn(HARNESS_GENERATION_FAMILIES, harnessType);
+
+/** @summary Formats a harness generation id to its 12-character log prefix. */
+export const shortGenerationId = id => String(id).slice(0, 12);
+
+/**
+ * @summary Whether a Start's launch admission owns the seat's Bridge token. A packaged Start whose admission plan
+ * enables `neural-link` gets a renewing owner ({@link FleetLifecycleService#launchAdmissionOwners}): every launch
+ * redeems a token minted for it, so the seat env carries no static copy.
+ * @param {Object|null} runtimeGeneration The Start's packaged runtime, or the pin its record keeps.
+ * @param {Object|null} launchAdmission The Start's `{generation, plan, …}` admission.
+ * @returns {Boolean}
+ */
+export function admissionOwnsBridgeToken(runtimeGeneration, launchAdmission) {
+    return Boolean(runtimeGeneration) && launchAdmission?.plan.some(row => row.key === 'neural-link' && row.enabled) === true
 }
