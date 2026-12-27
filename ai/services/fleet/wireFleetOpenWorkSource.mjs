@@ -541,7 +541,8 @@ export function fileStore(filePath, {fsync = false} = {}) {
  * @param {Number}   [options.presenceTimeoutMs=AiConfig.fleet.rosterAxisTimeoutMs] Axis timeout bounding `readPresence` via {@link module:ai/services/fleet/boundRosterRead} so a slow plane serves retained presence while younger than `AiConfig.fleet.rosterRetainedMaxAgeMs`, and expires past it.
  * @param {Function} [options.now]
  * @param {String} [options.apiBase] Existing query endpoint, recorded with quota evidence.
- * @param {Function|null} [options.onPulse] Awaited after the existing pulse; concurrent rounds share it.
+ * @param {Function|null} [options.onPulse] Awaited as `(state, {gitlabState, seatFamilies, unclassifiedSeats, absentSeats})`.
+ *     The three projection inputs are null without unexpired presence rows.
  * @returns {{producer: Object, gitlabProducer: Object, source: Object, pulse: Function, stop: Function}|null} null without a registry.
  */
 export function wireFleetOpenWorkSource({
@@ -600,6 +601,11 @@ export function wireFleetOpenWorkSource({
                 recordPresence(report);
                 return report
             }),
+        /** @summary Read the current rows on demand for the cockpit, or the same observation for all three pulse inputs. */
+        fromPresence        = select => (agents = currentIdentityRows()) => agents?.length ? select({agents}) : null,
+        seatFamilies        = fromPresence(familiesOf),
+        unclassifiedSeats   = fromPresence(unclassifiedFamiliesOf),
+        absentSeats         = fromPresence(absentOf),
         identities          = seatIdentities(listDefinitions, currentIdentityRows),
         gitlabIdentities    = gitlabSeatIdentities(listDefinitions, currentIdentityRows),
         producer            = createOpenWorkProducer({
@@ -634,32 +640,24 @@ export function wireFleetOpenWorkSource({
         }),
         pulse               = () => stopped ? (running ?? Promise.resolve(producer.getState())) :
             running ??= Promise.all([producer.pulse(), gitlabProducer.pulse()])
-                .then(async ([state, gitlabState]) => { await onPulse?.(state, {gitlabState}); return state })
+                .then(async ([state, gitlabState]) => {
+                    const agents = currentIdentityRows();
+
+                    await onPulse?.(state, {
+                        gitlabState,
+                        seatFamilies     : seatFamilies(agents),
+                        unclassifiedSeats: unclassifiedSeats(agents),
+                        absentSeats      : absentSeats(agents)
+                    });
+                    return state
+                })
                 .catch(error => console.error('[fleet] open-work pulse failed:', error)).finally(() => { running = null }),
         timer               = setInterval(pulse, pulseMs);
 
     timer.unref?.();
-    // the pulse's last unexpired presence rows give the projection the families and absent seats the wake round
-    // decides with
     bridge.openWorkSource = createFleetOpenWorkSource({
-        producer,
-        gitlabProducer,
-        ...(now ? {now: nowMs} : {}),
-        seatFamilies: () => {
-            const rows = currentIdentityRows();
-
-            return rows?.length ? familiesOf({agents: rows}) : null
-        },
-        unclassifiedSeats: () => {
-            const rows = currentIdentityRows();
-
-            return rows?.length ? unclassifiedFamiliesOf({agents: rows}) : null
-        },
-        absentSeats: () => {
-            const rows = currentIdentityRows();
-
-            return rows?.length ? absentOf({agents: rows}) : null
-        }
+        producer, gitlabProducer, seatFamilies, unclassifiedSeats, absentSeats,
+        ...(now ? {now: nowMs} : {})
     });
     pulse();
 
