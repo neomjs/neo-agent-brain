@@ -5,8 +5,8 @@ import {buildChatModel}                              from '../../provider/buildC
 import {invokeWithGuardrail}                         from './helpers/consumerFrictionHelper.mjs';
 import {withTimeout}                                 from './helpers/withTimeout.mjs';
 import {appendWalEmbedMarker, readPendingWalRecords} from './helpers/memoryWalStore.mjs';
-import {queryMiniSummariesMap}                         from './helpers/miniSummaryBacklog.mjs';
-import {verifyPersistedVector}                         from './helpers/verifyPersistedVector.mjs';
+import {queryMiniSummariesMap}                       from './helpers/miniSummaryBacklog.mjs';
+import {verifyPersistedVector}                       from './helpers/verifyPersistedVector.mjs';
 import {
     canonicalizeSessionTurnInput,
     computeSessionTurnInputRevision,
@@ -1471,7 +1471,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
             // Exact durable replay wins over model re-synthesis. For new receipts, this repairs
             // Chroma before drift detection; legacy completed rows without an envelope still flow
             // through the existing allowCompletedRepair fallback below.
-            await this.recoverSessionSummaryReceipts({sessionId: sessionId || null});
+            const {unverified} = await this.recoverSessionSummaryReceipts({sessionId: sessionId || null});
 
             if (sessionId) {
                 const result = await runClaimedSummarization(sessionId);
@@ -1520,7 +1520,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
                     processed.push(...results.filter(Boolean));
                 }
 
-                console.error(`[INFO] [SessionService] session summarization drift complete: candidates=${total}; processed=${processed.length}; failed=${failedCount}; skippedClaims=${skippedClaims}; backoff=${backoffCount}`);
+                console.error(`[INFO] [SessionService] session summarization drift complete: candidates=${total}; processed=${processed.length}; failed=${failedCount}; skippedClaims=${skippedClaims}; backoff=${backoffCount}; unverifiedReceipts=${unverified}`);
             }
 
             return {processed: processed.length, sessions: processed};
