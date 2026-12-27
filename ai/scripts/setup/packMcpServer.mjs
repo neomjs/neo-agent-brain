@@ -310,6 +310,66 @@ export function assertNoForbiddenDeps(target, packages, forbidden = FORBIDDEN_RU
 }
 
 /**
+ * @summary Resolves the single standalone MCP server target for a CI publish run and fails closed on ambiguity.
+ *
+ * - On `workflow_dispatch`, requires `inputServer` to match a declared key in {@link PACK_TARGETS}.
+ * - On `push`, matches `changedFiles` against `<serverDir>/server.json` for every key in {@link PACK_TARGETS}
+ *   and returns the target only when exactly one standalone server manifest changed. Pushes modifying
+ *   multiple standalone manifests or none throw so CI never publishes the wrong server or silently skips one.
+ *
+ * @param {Object} [options={}]
+ * @param {String} [options.eventName] GitHub Actions event name (`'push'` | `'workflow_dispatch'`).
+ * @param {String} [options.inputServer] Dispatch input server key (used when `eventName === 'workflow_dispatch'`).
+ * @param {String[]} [options.changedFiles=[]] Repo-relative POSIX paths changed in a `push` event.
+ * @returns {String} Key in {@link PACK_TARGETS}.
+ */
+export function resolvePublishTarget({eventName, inputServer, changedFiles = []} = {}) {
+    const validTargets = Object.keys(PACK_TARGETS);
+
+    if (eventName === 'workflow_dispatch') {
+        const selected = typeof inputServer === 'string' ? inputServer.trim() : '';
+
+        if (!Object.hasOwn(PACK_TARGETS, selected)) {
+            throw new Error(
+                `resolvePublishTarget: invalid workflow_dispatch server "${inputServer ?? ''}" (expected: ${validTargets.join(', ')})`
+            );
+        }
+
+        return selected;
+    }
+
+    if (eventName === 'push') {
+        const changed = new Set(
+            (Array.isArray(changedFiles) ? changedFiles : [])
+                .map(file => String(file).trim().replace(/\\/g, '/'))
+                .filter(Boolean)
+        );
+
+        const matched = validTargets.filter(
+            target => changed.has(`${PACK_TARGETS[target].serverDir}/server.json`)
+        );
+
+        if (matched.length === 0) {
+            throw new Error(
+                `resolvePublishTarget: push changed no standalone MCP server.json manifest (expected exactly one of: ${validTargets.map(target => `${PACK_TARGETS[target].serverDir}/server.json`).join(', ')})`
+            );
+        }
+
+        if (matched.length > 1) {
+            throw new Error(
+                `resolvePublishTarget: push changed multiple standalone MCP server.json manifests (${matched.join(', ')}); dispatch publish-mcp-npm.yml once per server instead`
+            );
+        }
+
+        return matched[0];
+    }
+
+    throw new Error(
+        `resolvePublishTarget: unsupported event "${eventName ?? ''}" (expected: push, workflow_dispatch)`
+    );
+}
+
+/**
  * @summary Assembles a standalone MCP server package directory (and optional npm tarball) for the named target.
  * @param {Object} options
  * @param {String} [options.target='neural-link'] Target key (`'neural-link'` | `'memory-core'`).
@@ -397,20 +457,32 @@ if (isEntryModule(import.meta.url)) {
         .option('-t, --target <server>', 'MCP server target (neural-link | memory-core)', 'neural-link')
         .option('-o, --out <dir>', 'directory the package is written into (replaced)')
         .option('--tarball', 'also run npm pack inside the output directory', false)
+        .option('--resolve-target', 'resolve and print the single CI publish target instead of packing', false)
+        .option('--event <name>', 'GitHub event name for --resolve-target (push | workflow_dispatch)')
+        .option('--input-server <server>', 'workflow_dispatch inputs.server value for --resolve-target')
+        .option('--changed-files <paths...>', 'changed repo-relative paths for --resolve-target on push')
         .parse(process.argv)
         .opts();
 
-    const resolvedOut = path.resolve(opts.out || path.join(os.tmpdir(), `neo-pack-${opts.target}`));
-    const result      = await packMcpServer({
-        target     : opts.target,
-        out        : resolvedOut,
-        packTarball: Boolean(opts.tarball)
-    });
+    if (opts.resolveTarget) {
+        console.log(resolvePublishTarget({
+            eventName   : opts.event,
+            inputServer : opts.inputServer,
+            changedFiles: opts.changedFiles || []
+        }));
+    } else {
+        const resolvedOut = path.resolve(opts.out || path.join(os.tmpdir(), `neo-pack-${opts.target}`));
+        const result      = await packMcpServer({
+            target     : opts.target,
+            out        : resolvedOut,
+            packTarball: Boolean(opts.tarball)
+        });
 
-    console.log(
-        `✅ ${result.manifest.name}@${result.manifest.version} → ${resolvedOut}: ${result.files.length} modules, ${result.packages.length} dependencies (${result.packages.join(', ')})`
-    );
-    if (result.tarballPath) {
-        console.log(`📦 ${result.tarballPath}`);
+        console.log(
+            `✅ ${result.manifest.name}@${result.manifest.version} → ${resolvedOut}: ${result.files.length} modules, ${result.packages.length} dependencies (${result.packages.join(', ')})`
+        );
+        if (result.tarballPath) {
+            console.log(`📦 ${result.tarballPath}`);
+        }
     }
 }
