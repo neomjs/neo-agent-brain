@@ -618,4 +618,137 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(projection.runway.runway.needsRefill).toBe(false);
         expect(RUNWAY_STOCK_QUERY).toContain('openPullRequests');
     });
+
+    test('AC-2: rejects contradictory retained refill advice at writeOpenWorkCopy (preserving prior copy) and fails closed in projectRunwaySummary', () => {
+        const
+            makeReadyIssue = number => ({
+                assignees       : [],
+                blockedBy       : [],
+                blocking        : [],
+                body            : 'Verified issue.',
+                comments        : [],
+                created_at      : '2026-12-26T12:00:00Z',
+                events          : [],
+                id              : 7200000000 + number,
+                isPrivate       : false,
+                labels          : [{name: 'good first issue'}, {name: 'help wanted'}],
+                number,
+                openPullRequests: [],
+                repository      : REPO_FULL,
+                state           : 'open',
+                user            : {id: 1, login: 'neo-gemini-julia', type: 'User'}
+            }),
+            validLowWater = projectRunwaySummary(evaluateColdReadyRunway({
+                at        : POST_CUT_AT,
+                complete  : true,
+                issues    : [],
+                repository: REPO_FULL,
+                stock     : {openIssues: 49, openPullRequests: 16}
+            }), {now: NOW_MS}),
+            redStockResult = evaluateColdReadyRunway({
+                at        : POST_CUT_AT,
+                complete  : true,
+                issues    : [],
+                repository: REPO_FULL,
+                stock     : {openIssues: 50, openPullRequests: 16}
+            }),
+            redRunnerResult = evaluateColdReadyRunway({
+                at        : POST_CUT_AT,
+                complete  : true,
+                issues    : [],
+                repository: REPO_FULL,
+                runner    : {medianMinutes: 35, sampleSize: 10},
+                stock     : {openIssues: 49, openPullRequests: 16}
+            }),
+            healthyFourResult = evaluateColdReadyRunway({
+                at        : POST_CUT_AT,
+                complete  : true,
+                issues    : [25401, 25402, 25403, 25404].map(makeReadyIssue),
+                repository: REPO_FULL,
+                stock     : {openIssues: 49, openPullRequests: 16}
+            }),
+            envelope = runway => ({
+                observedAt: POST_CUT_AT,
+                coverage  : 'complete',
+                tracked   : ['@neo-gemini-julia'],
+                seats     : {'@neo-gemini-julia': {authored: [], reviewing: []}},
+                ...(runway !== undefined ? {runway} : {})
+            });
+
+        // Control 1: absent runway field remains accepted and omitted on read
+        writeOpenWorkCopy('@operator', envelope(undefined), {isAgent: () => true, now: NOW_MS});
+        const absentRead = ownOpenWorkOf('@neo-gemini-julia', {now: NOW_MS});
+        expect(absentRead.state).toBe('ok');
+        expect(absentRead.runway).toBeUndefined();
+
+        // Control 2: genuine low-water writes cleanly and reads back with refill-from-evidence-shelf
+        writeOpenWorkCopy('@operator', envelope(validLowWater), {isAgent: () => true, now: NOW_MS});
+        const validRead = ownOpenWorkOf('@neo-gemini-julia', {now: NOW_MS});
+        expect(validRead.runway.state).toBe('complete');
+        expect(validRead.runway.runway.signal).toBe('low-water');
+        expect(validRead.runway.runway.action).toBe('refill-from-evidence-shelf');
+        expect(validRead.runway.runway.needsRefill).toBe(true);
+
+        // Control 3: aging the valid low-water copy past 300_000 ms downgrades to stale hold
+        const agedRead = ownOpenWorkOf('@neo-gemini-julia', {now: Date.parse(POST_CUT_AT) + 300_001});
+        expect(agedRead.state).toBe('stale');
+        expect(agedRead.runway.state).toBe('stale');
+        expect(agedRead.runway.runway.signal).toBe('hold-unknown');
+        expect(agedRead.runway.runway.action).toBe('hold');
+        expect(agedRead.runway.runway.needsRefill).toBe(false);
+
+        // Contradictory publications: retained low-water advice paired with conflicting evidence
+        const contradictions = [
+            {
+                name          : 'unknown completeness with retained refill',
+                payload       : {...validLowWater, state: 'unknown', complete: false, readyCount: null, readyNumbers: []},
+                expectedAction: 'hold',
+                expectedSignal: 'hold-unknown',
+                expectedBand  : 'unknown'
+            },
+            {
+                name          : 'red stock with retained refill',
+                payload       : {...validLowWater, band: 'red', stock: structuredClone(redStockResult.stock)},
+                expectedAction: 'drain',
+                expectedSignal: 'drain-red',
+                expectedBand  : 'red'
+            },
+            {
+                name          : 'red runner with retained refill',
+                payload       : {...validLowWater, runner: structuredClone(redRunnerResult.runner)},
+                expectedAction: 'hold',
+                expectedSignal: 'hold-unknown',
+                expectedBand  : 'unknown'
+            },
+            {
+                name          : 'ready count at or above threshold (4) with retained refill',
+                payload       : {...validLowWater, readyCount: healthyFourResult.readyCount, readyNumbers: [...healthyFourResult.readyNumbers]},
+                expectedAction: 'hold',
+                expectedSignal: 'hold-unknown',
+                expectedBand  : 'unknown'
+            }
+        ];
+
+        for (const scenario of contradictions) {
+            // Copy-write boundary refuses BEFORE replacing the previously stored valid copy
+            expect(sanitizeRunwayForCopy(scenario.payload).error, scenario.name).toBeTruthy();
+            expect(
+                () => writeOpenWorkCopy('@operator', envelope(scenario.payload), {isAgent: () => true, now: NOW_MS}),
+                scenario.name
+            ).toThrow(/Refused open-work copy:/);
+
+            // Prior valid publication remains untouched on read after the refused write
+            const preserved = ownOpenWorkOf('@neo-gemini-julia', {now: NOW_MS});
+            expect(preserved.runway, scenario.name).toEqual(validLowWater);
+
+            // Direct projection boundary also fails closed to coherent drain or hold (never refill)
+            const projected = projectRunwaySummary(scenario.payload, {now: NOW_MS});
+            expect(projected.band, scenario.name).toBe(scenario.expectedBand);
+            expect(projected.runway.action, scenario.name).toBe(scenario.expectedAction);
+            expect(projected.runway.signal, scenario.name).toBe(scenario.expectedSignal);
+            expect(projected.runway.needsRefill, scenario.name).toBe(false);
+            expect(projected.runway.lowWater, scenario.name).toBeNull();
+            expect(projected.unknownReasons, scenario.name).toContain('inconsistent-runway-projection');
+        }
+    });
 });

@@ -343,9 +343,176 @@ function failClosedSummary({
 }
 
 /**
+ * @summary Re-evaluates a runway payload's observed completeness, ready list, stock counts, and runner
+ * telemetry through the Engine's canonical {@link evaluateColdReadyRunway} so policy authority remains
+ * solely in `contributorStanding.mjs` and contradictory retained advice cannot survive copy or projection.
+ * @param {Object} raw
+ * @returns {{expected: Object|null, band: String, error: String|null}}
+ * @private
+ */
+function verifyRunwayCoherence(raw) {
+    if (typeof raw.complete !== 'boolean') {
+        return {expected: null, band: 'unknown', error: 'runway.complete must be a boolean'}
+    }
+
+    if ((raw.state === 'complete') !== raw.complete) {
+        return {expected: null, band: 'unknown', error: `runway.state '${raw.state}' contradicts runway.complete=${raw.complete}`}
+    }
+
+    const
+        repository = raw.repository,
+        evalAt     = raw.observedAt ?? '1970-01-01T00:00:00.000Z';
+
+    let issues = [];
+
+    if (raw.complete) {
+        if (!Number.isInteger(raw.readyCount) || raw.readyCount < 0) {
+            return {expected: null, band: 'unknown', error: 'runway.readyCount must be a non-negative integer when complete'}
+        }
+
+        if (!Array.isArray(raw.readyNumbers) || raw.readyNumbers.length !== raw.readyCount) {
+            return {expected: null, band: 'unknown', error: 'runway.readyNumbers length must match runway.readyCount when complete'}
+        }
+
+        if (new Set(raw.readyNumbers).size !== raw.readyNumbers.length) {
+            return {expected: null, band: 'unknown', error: 'runway.readyNumbers must not contain duplicates'}
+        }
+
+        issues = raw.readyNumbers.map(number => ({
+            assignees       : [],
+            blockedBy       : [],
+            blocking        : [],
+            body            : '',
+            comments        : [],
+            created_at      : evalAt,
+            events          : [],
+            id              : number,
+            isPrivate       : false,
+            labels          : [{name: 'good first issue'}, {name: 'help wanted'}],
+            number,
+            openPullRequests: [],
+            repository,
+            state           : 'open',
+            user            : {id: 1, login: 'neo-open-work', type: 'User'}
+        }))
+    } else if (raw.readyCount !== null) {
+        return {expected: null, band: 'unknown', error: 'runway.readyCount must be null when runway is not complete'}
+    }
+
+    const
+        stockRaw   = raw.stock,
+        stockValid = Number.isInteger(stockRaw.openIssues) && stockRaw.openIssues >= 0 &&
+            Number.isInteger(stockRaw.openPullRequests) && stockRaw.openPullRequests >= 0,
+        stockInput  = stockValid
+            ? {openIssues: stockRaw.openIssues, openPullRequests: stockRaw.openPullRequests}
+            : {incomplete: true},
+        runnerRaw   = raw.runner,
+        runnerNum   = typeof runnerRaw.medianMinutes === 'number' && Number.isFinite(runnerRaw.medianMinutes) && runnerRaw.medianMinutes >= 0,
+        runnerInput = runnerRaw.state === 'not-evaluated' && (runnerRaw.medianMinutes === null || runnerRaw.medianMinutes === undefined)
+            ? undefined
+            : runnerNum
+                ? {
+                    medianMinutes: runnerRaw.medianMinutes,
+                    ...(Number.isInteger(runnerRaw.sampleSize) && runnerRaw.sampleSize >= 0 ? {sampleSize: runnerRaw.sampleSize} : {}),
+                    ...(typeof runnerRaw.window === 'string' && runnerRaw.window ? {window: runnerRaw.window} : {}),
+                    ...(Number.isInteger(runnerRaw.supersededRuns) && runnerRaw.supersededRuns >= 0 ? {supersededRuns: runnerRaw.supersededRuns} : {}),
+                    ...(typeof runnerRaw.jobMinutes === 'number' && Number.isFinite(runnerRaw.jobMinutes) ? {jobMinutes: runnerRaw.jobMinutes} : {})
+                }
+                : {incomplete: true};
+
+    const
+        expected = evaluateColdReadyRunway({
+            at            : evalAt,
+            complete      : raw.complete,
+            issues,
+            repository,
+            runner        : runnerInput,
+            stock         : stockInput,
+            unknownReasons: Array.isArray(raw.unknownReasons) ? raw.unknownReasons : []
+        }),
+        expectedBand = classifyRunwayBand({complete: expected.complete, stock: expected.stock, runner: expected.runner});
+
+    if (raw.complete && expected.readyCount !== raw.readyCount) {
+        return {expected, band: expectedBand, error: `runway.readyCount (${raw.readyCount}) contradicts canonical Engine evaluation (${expected.readyCount})`}
+    }
+
+    if (stockRaw.state !== expected.stock.state) {
+        return {expected, band: expectedBand, error: `runway.stock.state '${stockRaw.state}' contradicts observed stock counts (expected '${expected.stock.state}')`}
+    }
+
+    if (stockRaw.headroomIssues !== undefined && stockRaw.headroomIssues !== expected.stock.headroomIssues) {
+        return {expected, band: expectedBand, error: `runway.stock.headroomIssues (${stockRaw.headroomIssues}) contradicts Engine stock guard (${expected.stock.headroomIssues})`}
+    }
+
+    if (stockRaw.projectedOpenIssues !== undefined && stockRaw.projectedOpenIssues !== expected.stock.projectedOpenIssues) {
+        return {expected, band: expectedBand, error: `runway.stock.projectedOpenIssues (${stockRaw.projectedOpenIssues}) contradicts Engine stock guard (${expected.stock.projectedOpenIssues})`}
+    }
+
+    if (stockRaw.projectedOpenPullRequests !== undefined && stockRaw.projectedOpenPullRequests !== expected.stock.projectedOpenPullRequests) {
+        return {expected, band: expectedBand, error: `runway.stock.projectedOpenPullRequests (${stockRaw.projectedOpenPullRequests}) contradicts Engine stock guard (${expected.stock.projectedOpenPullRequests})`}
+    }
+
+    if (runnerRaw.state !== expected.runner.state) {
+        return {expected, band: expectedBand, error: `runway.runner.state '${runnerRaw.state}' contradicts observed runner telemetry (expected '${expected.runner.state}')`}
+    }
+
+    if (raw.band !== undefined && raw.band !== expectedBand) {
+        return {expected, band: expectedBand, error: `runway.band '${raw.band}' contradicts Engine capacity band '${expectedBand}'`}
+    }
+
+    const
+        advice         = raw.runway,
+        expectedAdvice = expected.runway,
+        allowedSignals = !expected.complete && expected.stock.state === 'red'
+            ? new Set(['drain-red', 'hold-unknown'])
+            : new Set([expectedAdvice.signal]);
+
+    if (!allowedSignals.has(advice.signal)) {
+        return {expected, band: expectedBand, error: `runway.runway.signal '${advice.signal}' contradicts Engine evaluation '${expectedAdvice.signal}'`}
+    }
+
+    if (advice.action !== expectedAdvice.action) {
+        return {expected, band: expectedBand, error: `runway.runway.action '${advice.action}' contradicts Engine evaluation '${expectedAdvice.action}'`}
+    }
+
+    if (advice.needsRefill !== expectedAdvice.needsRefill) {
+        return {expected, band: expectedBand, error: `runway.runway.needsRefill (${advice.needsRefill}) contradicts Engine evaluation (${expectedAdvice.needsRefill})`}
+    }
+
+    if (advice.lowWater !== expectedAdvice.lowWater) {
+        return {expected, band: expectedBand, error: `runway.runway.lowWater (${advice.lowWater}) contradicts Engine evaluation (${expectedAdvice.lowWater})`}
+    }
+
+    if (advice.belowLowWater !== undefined && advice.belowLowWater !== expectedAdvice.belowLowWater) {
+        return {expected, band: expectedBand, error: `runway.runway.belowLowWater (${advice.belowLowWater}) contradicts Engine evaluation (${expectedAdvice.belowLowWater})`}
+    }
+
+    if (advice.capacityAllowsRefill !== undefined && advice.capacityAllowsRefill !== expectedAdvice.capacityAllowsRefill) {
+        return {expected, band: expectedBand, error: `runway.runway.capacityAllowsRefill (${advice.capacityAllowsRefill}) contradicts Engine evaluation (${expectedAdvice.capacityAllowsRefill})`}
+    }
+
+    if (advice.evidenceShelfFirst !== undefined && advice.evidenceShelfFirst !== expectedAdvice.evidenceShelfFirst) {
+        return {expected, band: expectedBand, error: `runway.runway.evidenceShelfFirst (${advice.evidenceShelfFirst}) contradicts Engine evaluation (${expectedAdvice.evidenceShelfFirst})`}
+    }
+
+    if (advice.isQuota === true) {
+        return {expected, band: expectedBand, error: 'runway.runway.isQuota must be false'}
+    }
+
+    if (advice.recommendedRefillRange !== undefined && (
+        advice.recommendedRefillRange?.min !== expectedAdvice.recommendedRefillRange.min ||
+        advice.recommendedRefillRange?.max !== expectedAdvice.recommendedRefillRange.max
+    )) {
+        return {expected, band: expectedBand, error: 'runway.runway.recommendedRefillRange contradicts Engine evaluation'}
+    }
+
+    return {expected, band: expectedBand, error: null}
+}
+
+/**
  * @summary Projects a raw canonical Engine runway result (or retained summary) into the compact,
- * freshness-guarded Fleet open-work runway envelope. Stale or unavailable observations never emit a
- * low-water refill cue; they downgrade to drain (when stock is red) or hold-unknown.
+ * freshness-guarded Fleet open-work runway envelope. Stale, unavailable, or internally contradictory
+ * observations never emit a low-water refill cue; they downgrade to drain (when stock is red) or hold-unknown.
  * @param {Object|null} raw Raw `evaluateColdReadyRunway` output or retained summary.
  * @param {Object} [options]
  * @param {Number} [options.now=Date.now()] Current clock in epoch ms.
@@ -412,11 +579,25 @@ export function projectRunwaySummary(raw, {
     }
 
     if (producerState === 'stale' || freshness === 'stale' || raw.state === 'stale') {
+        const
+            stockValid = raw.stock && typeof raw.stock === 'object' &&
+                Number.isInteger(raw.stock.openIssues) && raw.stock.openIssues >= 0 &&
+                Number.isInteger(raw.stock.openPullRequests) && raw.stock.openPullRequests >= 0,
+            verified   = evaluateColdReadyRunway({
+                at      : observedAt ?? '1970-01-01T00:00:00.000Z',
+                complete: false,
+                issues  : [],
+                repository,
+                stock   : stockValid
+                    ? {openIssues: raw.stock.openIssues, openPullRequests: raw.stock.openPullRequests}
+                    : {incomplete: true}
+            });
+
         return failClosedSummary({
             repository,
             observedAt,
             state              : 'stale',
-            stock              : raw.stock ? structuredClone(raw.stock) : null,
+            stock              : verified.stock,
             runner             : raw.runner ? structuredClone(raw.runner) : null,
             reasons            : ['runway-observation-stale', ...baseReasons],
             deduplication      : raw.deduplication ? structuredClone(raw.deduplication) : null,
@@ -427,7 +608,6 @@ export function projectRunwaySummary(raw, {
 
     const
         complete = raw.complete === true && raw.state === 'complete',
-        band     = classifyRunwayBand({complete, stock: raw.stock, runner: raw.runner}),
         numbers  = Array.isArray(raw.readyNumbers)
             ? raw.readyNumbers.filter(n => Number.isInteger(n) && n > 0).slice(0, MAX_NUMBERS)
             : [],
@@ -446,7 +626,8 @@ export function projectRunwaySummary(raw, {
             : [],
         runwayBlock = raw.runway && typeof raw.runway === 'object' ? structuredClone(raw.runway) : null;
 
-    if (!runwayBlock || !ALLOWED_SIGNALS.has(runwayBlock.signal) || !ALLOWED_ACTIONS.has(runwayBlock.action)) {
+    if (!runwayBlock || !ALLOWED_SIGNALS.has(runwayBlock.signal) || !ALLOWED_ACTIONS.has(runwayBlock.action) ||
+        !raw.stock || typeof raw.stock !== 'object' || !raw.runner || typeof raw.runner !== 'object') {
         return failClosedSummary({
             repository,
             observedAt,
@@ -459,6 +640,24 @@ export function projectRunwaySummary(raw, {
             observation        : resolvedObservation
         })
     }
+
+    const coherence = verifyRunwayCoherence({...raw, repository, observedAt});
+
+    if (coherence.error) {
+        return failClosedSummary({
+            repository,
+            observedAt,
+            state              : 'unknown',
+            stock              : coherence.expected?.stock ?? null,
+            runner             : coherence.expected?.runner ?? null,
+            reasons            : ['inconsistent-runway-projection', ...baseReasons],
+            deduplication      : raw.deduplication ? structuredClone(raw.deduplication) : null,
+            proseBlockerRepairs: repairs,
+            observation        : resolvedObservation
+        })
+    }
+
+    const band = coherence.band;
 
     return {
         contractVersion   : COLD_READY_CONTRACT_VERSION,
@@ -538,6 +737,12 @@ export function sanitizeRunwayForCopy(raw) {
     if (!Array.isArray(raw.readyNumbers) || raw.readyNumbers.length > MAX_NUMBERS ||
         raw.readyNumbers.some(n => !Number.isInteger(n) || n < 1)) {
         return {error: `runway.readyNumbers must be at most ${MAX_NUMBERS} positive integers`}
+    }
+
+    const coherence = verifyRunwayCoherence(raw);
+
+    if (coherence.error) {
+        return {error: coherence.error}
     }
 
     return {runway: structuredClone(raw)}
