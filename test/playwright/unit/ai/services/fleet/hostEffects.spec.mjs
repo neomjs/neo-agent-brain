@@ -458,6 +458,113 @@ test.describe('hostEffects', () => {
         expect(reboundHost.calls.some(call => call.args[0] === 'compose')).toBe(false);
     });
 
+    test('compose-up persists ownership onto the pending receipt before invoking docker compose, so an interrupted first start settled via settleReceipt can re-apply after an envDigest change', async () => {
+        const
+            {recordPath, record} = await scratch(),
+            baseInput            = {project: 'neo-interrupted', cwd: '/srv/brain/deploy/cloud', envFile: '/home/op/.neo-ai/config/local-agent-os.env', composeFiles: ['docker-compose.yml', 'docker-compose.local-agent-os.yml']};
+
+        let diskRecordDuringCompose = null;
+        let releaseCompose;
+
+        const
+            interruptedHost = createHost({
+                now: () => NOW,
+                run: async (command, args) => {
+                    if (args[0] === 'volume' && args[1] === 'ls') {
+                        return {stdout: '', stderr: ''};
+                    }
+                    if (args[0] === 'compose') {
+                        diskRecordDuringCompose = (await readSetupRecord(recordPath, {fsModule: fs})).record;
+                        await new Promise(resolve => { releaseCompose = resolve });
+                        return {stdout: '', stderr: ''};
+                    }
+                    throw new Error(`unexpected command: ${command} ${args.join(' ')}`);
+                }
+            }),
+            inFlight        = applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v1'}, record, recordPath, host: interruptedHost});
+
+        // Wait until docker compose has been entered, then snapshot the record directly from disk as a crashed/restarted app would
+        while (!diskRecordDuringCompose) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+
+        expect(findReceipt(diskRecordDuringCompose, EFFECT_IDS.composeUp)).toMatchObject({
+            outcome   : RECEIPT_OUTCOMES.pending,
+            references: ['compose:neo-interrupted']
+        });
+
+        // Settle the disk snapshot directly from pending -> accepted (and also verify reconcile-required -> accepted)
+        const
+            reconcilePath = path.join(path.dirname(recordPath), 'reconcile-record.json'),
+            settleHost    = createHost({now: () => NOW}),
+            settled       = await settleReceipt({
+                effectId   : EFFECT_IDS.composeUp,
+                observation: {status: 'ok', matchesTarget: true, digest: 'settled-digest', observedAt: new Date(NOW).toISOString()},
+                record     : diskRecordDuringCompose,
+                recordPath : reconcilePath,
+                host       : settleHost
+            });
+
+        expect(settled.settled).toBe(true);
+        expect(settled.receipt).toMatchObject({
+            outcome   : RECEIPT_OUTCOMES.accepted,
+            settledBy : 'observation',
+            references: ['compose:neo-interrupted']
+        });
+
+        // After settling, a settings change (envDigest) runs compose-up even though Docker now reports the volume present
+        const
+            nextCalls = [],
+            nextHost  = createHost({
+                now: () => NOW,
+                run: async (command, args) => {
+                    nextCalls.push({command, args});
+                    if (args[0] === 'volume' && args[1] === 'ls') {
+                        return {stdout: `${baseInput.project}_shared-sqlite-data\n`, stderr: ''};
+                    }
+                    if (args[0] === 'volume' && args[1] === 'inspect') {
+                        return {stdout: JSON.stringify({'com.docker.compose.project': baseInput.project, 'com.docker.compose.volume': 'shared-sqlite-data'}), stderr: ''};
+                    }
+                    if (args[0] === 'compose') {
+                        return {stdout: '', stderr: ''};
+                    }
+                    throw new Error(`unexpected command: ${command} ${args.join(' ')}`);
+                }
+            }),
+            reapplied = await applyEffect({
+                effectId  : EFFECT_IDS.composeUp,
+                input     : {...baseInput, envDigest: 'env-v2'},
+                record    : settled.record,
+                recordPath: reconcilePath,
+                host      : nextHost
+            });
+
+        expect(reapplied.applied).toBe(true);
+        expect(reapplied.receipt).toMatchObject({
+            outcome   : RECEIPT_OUTCOMES.accepted,
+            references: ['compose:neo-interrupted']
+        });
+        expect(nextCalls.some(call => call.args[0] === 'compose')).toBe(true);
+
+        // Also confirm pending -> reconcile-required preserves ownership before settlement
+        const
+            rrPath    = path.join(path.dirname(recordPath), 'reconcile-required-record.json'),
+            rrResult  = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v1'}, record: diskRecordDuringCompose, recordPath: rrPath, host: settleHost}),
+            rrSettled = await settleReceipt({
+                effectId   : EFFECT_IDS.composeUp,
+                observation: {status: 'ok', matchesTarget: true, digest: 'settled-digest-2', observedAt: new Date(NOW).toISOString()},
+                record     : rrResult.record,
+                recordPath : rrPath,
+                host       : settleHost
+            });
+
+        expect(rrResult.receipt).toMatchObject({outcome: RECEIPT_OUTCOMES.reconcileRequired, references: ['compose:neo-interrupted']});
+        expect(rrSettled.receipt).toMatchObject({outcome: RECEIPT_OUTCOMES.accepted, references: ['compose:neo-interrupted']});
+
+        releaseCompose();
+        await inFlight;
+    });
+
     test('register-forge observes first inside the plane\'s Fleet service: an absent store is initialized and the endpoint registered, a bound one adopted, an initialized one only registered; nothing replays, and no credential reaches a command or the receipt', async () => {
         const
             {recordPath, record} = await scratch(),

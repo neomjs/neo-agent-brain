@@ -528,13 +528,16 @@ export const hostEffectHandlers = Object.freeze({
          * project has no existing Memory Core primary store before invoking `docker compose up`,
          * unless this setup run's record already proves it passed that check and dispatched
          * `compose-up` for the same project (for example a failed first start whose health check
-         * aborted after Compose created the volume, or an `envMutated` re-apply). A foreign
-         * existing volume or an unmeasurable Docker state always fails closed so plane mutations
-         * never bypass the activation-gated deploy pipeline.
+         * aborted after Compose created the volume, an interrupted first start settled via
+         * {@link settleReceipt}, or an `envMutated` re-apply). Ownership is persisted onto the
+         * `pending` receipt before Compose runs so failed, interrupted, and accepted runs all read
+         * the same line. A foreign existing volume or an unmeasurable Docker state always fails
+         * closed so plane mutations never bypass the activation-gated deploy pipeline.
          * @param {Object} input `{project, cwd, envFile, composeFiles, envDigest?}` — the compose project, checkout, env carrier, files in order, and optional env content digest.
          * @param {Object} host
          * @param {Object} [context]
-         * @param {Boolean} [context.ownedComposeVolume=false] Whether this setup run already owns a prior `compose-up` attempt for `input.project`.
+         * @param {Boolean}  [context.ownedComposeVolume=false] Whether this setup run already owns a prior `compose-up` attempt for `input.project`.
+         * @param {Function} [context.own] Persists pre-mutation ownership references onto the `pending` receipt before mutating the host.
          * @returns {Promise<{digest: String, references: String[]}>}
          */
         async handler(input, host, context = {}) {
@@ -559,14 +562,8 @@ export const hostEffectHandlers = Object.freeze({
                 );
             }
 
-            try {
-                await host.run('docker', args, {cwd: input.cwd});
-            } catch (error) {
-                const failed = new Error(error?.message ?? String(error), {cause: error});
-
-                failed.references = [composeRef];
-                throw failed;
-            }
+            await context.own?.([composeRef]);
+            await host.run('docker', args, {cwd: input.cwd});
 
             return {digest: composeInvocationDigest(input), references: [composeRef]};
         }
@@ -836,7 +833,14 @@ export async function applyEffect({
     let receipt;
 
     try {
-        const result = await effect.handler(input, host, {ownedComposeVolume});
+        const result = await effect.handler(input, host, {
+            ownedComposeVolume,
+            // Persist ownership on disk before the effect mutates, so an interrupted run still knows what it created.
+            own: async references => {
+                next = withReceipt(next, {...findReceipt(next, effectId), references});
+                await persistSetupRecord(recordPath, next, host);
+            }
+        });
 
         receipt = {
             effectId,
@@ -848,6 +852,8 @@ export async function applyEffect({
             references: result.references
         };
     } catch (error) {
+        const ownedReferences = findReceipt(next, effectId)?.references;
+
         receipt = {
             effectId,
             outcome : RECEIPT_OUTCOMES.failed,
@@ -855,7 +861,7 @@ export async function applyEffect({
             inputKey,
             failedAt: stamp(),
             reason  : error?.message ?? String(error),
-            ...(Array.isArray(error?.references) && error.references.length > 0 ? {references: error.references} : {}),
+            ...(Array.isArray(ownedReferences) && ownedReferences.length > 0 ? {references: ownedReferences} : {}),
             ...expected
         };
     }
