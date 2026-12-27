@@ -13,6 +13,7 @@ import {updateContentIndex}                                                   fr
 import {createContentTrustSummary}                                            from '../shared/conversationTrust.mjs';
 import pruneEmptyDirs                                                         from '../shared/pruneEmptyDirs.mjs';
 import {
+    archiveCorpusItem,
     assertNamedRefetched,
     buildBucketPlans,
     buildSyncContentPath,
@@ -21,9 +22,9 @@ import {
     createSyncIndexEntry,
     deriveClosedAtVersion,
     deriveMilestoneVersion,
+    finishArchivePass,
     isDenylistedItem,
     projectSyncAuthoredNode,
-    reconcileClosedCorpusLocations,
     reconcileCorpusIndex,
     refetchCorpusItemsByNumber,
     relativeSyncPath,
@@ -320,9 +321,11 @@ class IssueSyncer extends Base {
     #planBuckets(metadata, fetchedIssues = [], {inventory = null} = {}) {
         const issueSyncConfig = aiConfig.issueSync;
 
-        return buildBucketPlans(metadata.issues, fetchedIssues, {
+        return buildBucketPlans({
+            cachedEntries: metadata.issues,
+            fetchedItems : fetchedIssues,
             inventory,
-            mapCached: (number, issue) => {
+            mapCached    : (number, issue) => {
                 let oldVersion = null;
 
                 if (issue.state === 'CLOSED' && issue.path) {
@@ -334,7 +337,14 @@ class IssueSyncer extends Base {
                     }
                 }
 
-                return {number, state: issue.state, milestone: issue.milestone ? {title: issue.milestone} : null, closedAt: issue.closedAt, oldVersion, fromFetched: false};
+                return {
+                    number,
+                    state      : issue.state,
+                    milestone  : issue.milestone ? {title: issue.milestone} : null,
+                    closedAt   : issue.closedAt,
+                    oldVersion,
+                    fromFetched: false
+                };
             },
             mapFetched: (issue, existing) => isDroppedIssue(issue) ? null : {
                 number     : issue.number,
@@ -584,7 +594,13 @@ class IssueSyncer extends Base {
                     logger.debug(`✅ Updated #${issueNumber}: ${targetPath}`);
                 }
 
-                if (await removeOtherCorpusCopies(issueNumber, targetPath, inventory, oldAbsolutePath, {itemLabel: 'issue'}) > 0) {
+                if (await removeOtherCorpusCopies({
+                    itemNumber: issueNumber,
+                    targetPath,
+                    inventory,
+                    oldAbsolutePath,
+                    itemLabel : 'issue'
+                }) > 0) {
                     shouldPruneEmptyDirs = true;
                 }
             }
@@ -650,7 +666,11 @@ class IssueSyncer extends Base {
             stats.pulled.count   += refetchStats.refetched.count;
             stats.pulled.updated += refetchStats.refetched.count;
             stats.pulled.issues.push(...refetchStats.refetched.issues);
-            assertNamedRefetched('issues', refetchIssues, refetchStats.refetched.issues);
+            assertNamedRefetched({
+                type           : 'issues',
+                requiredNumbers: refetchIssues,
+                refetchedIds   : refetchStats.refetched.issues
+            });
         }
 
         await pruneEmptyDirs(issueSyncConfig.issuesDir);
@@ -688,7 +708,10 @@ class IssueSyncer extends Base {
     async refetchIssuesByNumber(numbers, metadata, indexMutations = null, {trustByLogin = null} = {}) {
         const issueSyncConfig = aiConfig.issueSync;
 
-        return refetchCorpusItemsByNumber('issues', numbers, indexMutations, {
+        return refetchCorpusItemsByNumber({
+            type     : 'issues',
+            numbers,
+            indexMutations,
             fetchItem: async number => (await GraphqlService.query(FETCH_SINGLE_ISSUE, {
                 owner           : aiConfig.owner,
                 repo            : aiConfig.repo,
@@ -699,12 +722,18 @@ class IssueSyncer extends Base {
                 maxTimelineItems: issueSyncConfig.maxTimelineItemsPerIssue
             }, true)).repository.issue,
             hydrateItem  : issue => this.#exhaustTimelineItems(issue),
-            resolveTarget: (issue, inventory) => ({targetPath: this.#getIssuePath(issue, this.#planBuckets(metadata, [issue], {inventory}))}),
-            renderItem   : issue => this.#formatIssueMarkdown(issue, trustByLogin),
-            afterWrite   : (number, targetPath, inventory) => removeOtherCorpusCopies(
-                number, targetPath, inventory, resolveSyncPath(metadata.issues[number]?.path), {itemLabel: 'issue'}
-            ),
-            recordItem: ({item, number, contentHash, targetPath, indexMutations: mutations}) => {
+            resolveTarget: (issue, inventory) => ({
+                targetPath: this.#getIssuePath(issue, this.#planBuckets(metadata, [issue], {inventory}))
+            }),
+            renderItem: issue => this.#formatIssueMarkdown(issue, trustByLogin),
+            afterWrite: (number, targetPath, inventory) => removeOtherCorpusCopies({
+                itemNumber     : number,
+                targetPath,
+                inventory,
+                oldAbsolutePath: resolveSyncPath(metadata.issues[number]?.path),
+                itemLabel      : 'issue'
+            }),
+            recordItem   : ({item, number, contentHash, targetPath, indexMutations: mutations}) => {
                 metadata.issues[number] = buildIssueMetadata(item, targetPath, contentHash, this.#countTimelineComments(item));
                 mutations?.upsert.push(createSyncIndexEntry('issues', number, resolveSyncPath(relativeSyncPath(targetPath))));
             }
@@ -717,47 +746,76 @@ class IssueSyncer extends Base {
      * @returns {Promise<{count: number, issues: number[], indexed: number, collisions: number[]}>} Stats about reconciled issues
      */
     async reconcileClosedIssueLocations(metadata) {
-        let planBuckets = null;
+        const activeDir = aiConfig.issueSync.issuesDir;
+        const stats     = {count: 0, issues: [], indexed: 0, collisions: []};
 
-        return reconcileClosedCorpusLocations('issues', ReleaseNotesSyncer.sortedReleases, {
-            collectCandidates: (inventory, activeDir) => {
-                const candidates = [];
+        logger.info('🔄 Reconciling closed issue locations...');
 
-                for (const issueNumber in metadata.issues) {
-                    const issueData   = metadata.issues[issueNumber];
-                    const id          = parseInt(issueNumber, 10);
-                    let   currentPath = resolveSyncPath(issueData.path);
+        if (!ReleaseNotesSyncer.sortedReleases?.length) {
+            logger.warn('No releases available for reconciliation, skipping.');
+            return stats;
+        }
 
-                    if (!currentPath || !currentPath.startsWith(activeDir) || issueData.state !== 'CLOSED') continue;
+        const inventory    = await buildSyncInventory('issues');
+        const indexUpserts = [];
+        let   planBuckets  = null;
 
-                    if (!existsSync(currentPath)) {
-                        const activeCopies = (inventory.get(id) || []).filter(copy => !copy.version && !copy.bucket);
-                        if (activeCopies.length === 1) currentPath = activeCopies[0].absPath;
-                    }
+        for (const issueNumber in metadata.issues) {
+            const issueData   = metadata.issues[issueNumber];
+            const id          = parseInt(issueNumber, 10);
+            let   currentPath = resolveSyncPath(issueData.path);
 
-                    candidates.push({
-                        id,
-                        currentPath,
-                        item: {number: id, state: issueData.state, milestone: issueData.milestone ? {title: issueData.milestone} : null, closedAt: issueData.closedAt, updatedAt: issueData.updatedAt}
-                    });
-                }
+            if (!currentPath || !currentPath.startsWith(activeDir) || issueData.state !== 'CLOSED') continue;
 
-                return candidates;
-            },
-            resolveTargetPath: ({item}, inventory) => this.#getIssuePath(item, planBuckets ??= this.#planBuckets(metadata, [], {inventory})),
-            onNullTarget     : ({id}) => logger.warn(`Issue #${id} has null target path during reconciliation, skipping.`),
-            onStillActive    : ({id}) => logger.debug(`Issue #${id} correct path is still in active directory, no move needed.`),
-            beforeMove       : correctPath => {
-                const bucketDir = path.dirname(path.dirname(correctPath));
-                return {bucketDir, bucketWasCut: existsSync(bucketDir)};
-            },
-            onMoved: (id, correctPath) => {
-                metadata.issues[id].path = relativeSyncPath(correctPath);
-                logger.debug(`✅ Archived #${id} to ${path.relative(process.cwd(), correctPath)}`);
-            },
-            afterMove: ({bucketDir, bucketWasCut}) => {
-                if (!bucketWasCut && existsSync(bucketDir)) planBuckets = null;
+            if (!existsSync(currentPath)) {
+                const activeCopies = (inventory.get(id) || []).filter(copy => !copy.version && !copy.bucket);
+                if (activeCopies.length === 1) currentPath = activeCopies[0].absPath;
             }
+
+            planBuckets ??= this.#planBuckets(metadata, [], {inventory});
+
+            const correctPath = this.#getIssuePath({
+                number   : id,
+                state    : issueData.state,
+                milestone: issueData.milestone ? {title: issueData.milestone} : null,
+                closedAt : issueData.closedAt,
+                updatedAt: issueData.updatedAt
+            }, planBuckets);
+
+            if (!correctPath) {
+                logger.warn(`Issue #${id} has null target path during reconciliation, skipping.`);
+                continue;
+            }
+            if (currentPath === correctPath) continue;
+            if (correctPath.startsWith(activeDir)) {
+                logger.debug(`Issue #${id} correct path is still in active directory, no move needed.`);
+                continue;
+            }
+
+            const bucketDir    = path.dirname(path.dirname(correctPath));
+            const bucketWasCut = existsSync(bucketDir);
+
+            if (await archiveCorpusItem({
+                type        : 'issues',
+                id,
+                currentPath,
+                correctPath,
+                stats,
+                indexUpserts
+            })) {
+                issueData.path = relativeSyncPath(correctPath);
+                logger.debug(`✅ Archived #${id} to ${path.relative(process.cwd(), correctPath)}`);
+            }
+
+            // Only replan when a move cuts a new bucket; planning per issue took ~35 minutes on the Engine corpus.
+            if (!bucketWasCut && existsSync(bucketDir)) planBuckets = null;
+        }
+
+        return finishArchivePass({
+            type        : 'issues',
+            activeDir,
+            stats,
+            indexUpserts
         });
     }
 

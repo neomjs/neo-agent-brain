@@ -1,6 +1,7 @@
 import aiConfig                                                   from '../../../mcp/server/github-workflow/config.mjs';
 import Base                                                       from 'neo.mjs/src/core/Base.mjs';
 import {writeFileAtomic}                                          from '../../shared/atomicFileWrite.mjs';
+import {existsSync}                                               from 'fs';
 import fs                                                         from 'fs/promises';
 import logger                                                     from '../../../mcp/server/github-workflow/logger.mjs';
 import matter                                                     from 'gray-matter';
@@ -14,6 +15,7 @@ import {updateContentIndex}                                       from '../share
 import {createContentTrustSummary}                                from '../shared/conversationTrust.mjs';
 import pruneEmptyDirs                                             from '../shared/pruneEmptyDirs.mjs';
 import {
+    archiveCorpusItem,
     assertNamedRefetched,
     buildBucketPlans,
     buildSyncContentPath,
@@ -23,11 +25,11 @@ import {
     createSyncIndexEntry,
     deriveClosedAtVersion,
     deriveMilestoneVersion,
+    finishArchivePass,
     formatAuthoredCommentBlocks,
     getPullFilenamePrefix,
     paginateDeltaConnection,
     projectSyncAuthoredNode,
-    reconcileClosedCorpusLocations,
     reconcileCorpusIndex,
     refetchCorpusItemsByNumber,
     relativeSyncPath,
@@ -114,10 +116,24 @@ class PullRequestSyncer extends Base {
      * @private
      */
     #planBuckets(metadata, fetchedPullRequests = [], inventory = null) {
-        return buildBucketPlans(metadata.pulls, fetchedPullRequests, {
+        return buildBucketPlans({
+            cachedEntries: metadata.pulls,
+            fetchedItems : fetchedPullRequests,
             inventory,
-            mapCached     : (number, pr) => ({number, state: pr.state, milestone: pr.milestone ? {title: pr.milestone} : null, closedAt: pr.closedAt, mergedAt: pr.mergedAt}),
-            mapFetched    : pr => ({number: pr.number, state: pr.state, milestone: pr.milestone, closedAt: pr.closedAt, mergedAt: pr.mergedAt}),
+            mapCached    : (number, pr) => ({
+                number,
+                state    : pr.state,
+                milestone: pr.milestone ? {title: pr.milestone} : null,
+                closedAt : pr.closedAt,
+                mergedAt : pr.mergedAt
+            }),
+            mapFetched   : pr => ({
+                number   : pr.number,
+                state    : pr.state,
+                milestone: pr.milestone,
+                closedAt : pr.closedAt,
+                mergedAt : pr.mergedAt
+            }),
             resolveVersion: pr => (pr.state === 'CLOSED' || pr.state === 'MERGED')
                 ? (deriveClosedAtVersion(pr.mergedAt || pr.closedAt, ReleaseNotesSyncer.sortedReleases) || deriveMilestoneVersion(pr, 'pulls'))
                 : null
@@ -203,37 +219,72 @@ class PullRequestSyncer extends Base {
      *     the ids left in place because an artifact already occupied their destination.
      */
     async reconcileClosedPullRequestLocations(metadata) {
-        let planBuckets = null;
+        const pullsDir = aiConfig.issueSync.pullsDir;
+        const stats    = {count: 0, pullRequests: [], indexed: 0, collisions: []};
 
-        return reconcileClosedCorpusLocations('pulls', ReleaseNotesSyncer.sortedReleases, {
-            requireActiveDirExists: true,
-            collectCandidates     : async (inventory, pullsDir) => {
-                const relFiles = (await fs.readdir(pullsDir, {recursive: true})).filter(rel => /(?:^|[\\/])pr-\d+\.md$/.test(rel));
-                const scanned  = [];
+        logger.info('🔄 Reconciling closed pull request locations...');
 
-                for (const rel of relFiles) {
-                    const absPath = path.join(pullsDir, rel);
+        if (!ReleaseNotesSyncer.sortedReleases?.length) {
+            logger.warn('No releases available for pull-request reconciliation, skipping.');
+            return stats;
+        }
 
-                    try {
-                        const {data} = matter(await fs.readFile(absPath, 'utf-8'));
+        if (!existsSync(pullsDir)) return stats;
 
-                        if (data?.number == null) continue;
-                        scanned.push({absPath, number: data.number, state: data.state, closedAt: data.closedAt, mergedAt: data.mergedAt, milestone: data.milestone ? {title: data.milestone} : null});
-                    } catch (e) {
-                        logger.warn(`Skipping unreadable pull file ${rel}: ${e.message}`);
-                    }
-                }
+        const inventory = await buildSyncInventory('pulls');
+        const relFiles  = (await fs.readdir(pullsDir, {recursive: true}))
+            .filter(rel => /(?:^|[\\/])pr-\d+\.md$/.test(rel));
+        const scanned = [];
 
-                planBuckets = this.#planBuckets(metadata, scanned, inventory);
+        for (const rel of relFiles) {
+            const absPath = path.join(pullsDir, rel);
 
-                return scanned
-                    .filter(pr => pr.state === 'CLOSED' || pr.state === 'MERGED')
-                    .map(pr => ({id: pr.number, currentPath: pr.absPath, item: pr}));
-            },
-            resolveTargetPath: ({id}) => this.#getPullRequestPath({number: id}, planBuckets),
-            onMoved          : (id, correctPath) => {
-                if (metadata.pulls?.[id]) metadata.pulls[id].path = relativeSyncPath(correctPath);
+            try {
+                const {data} = matter(await fs.readFile(absPath, 'utf-8'));
+
+                if (data?.number == null) continue;
+                scanned.push({
+                    absPath,
+                    number   : data.number,
+                    state    : data.state,
+                    closedAt : data.closedAt,
+                    mergedAt : data.mergedAt,
+                    milestone: data.milestone ? {title: data.milestone} : null
+                });
+            } catch (e) {
+                logger.warn(`Skipping unreadable pull file ${rel}: ${e.message}`);
             }
+        }
+
+        const planBuckets  = this.#planBuckets(metadata, scanned, inventory);
+        const indexUpserts = [];
+
+        for (const pr of scanned) {
+            if (pr.state !== 'CLOSED' && pr.state !== 'MERGED') continue;
+
+            const correctPath = this.#getPullRequestPath({number: pr.number}, planBuckets);
+
+            if (!correctPath || pr.absPath === correctPath || correctPath.startsWith(pullsDir)) continue;
+
+            if (await archiveCorpusItem({
+                type       : 'pulls',
+                id         : pr.number,
+                currentPath: pr.absPath,
+                correctPath,
+                stats,
+                indexUpserts
+            })) {
+                if (metadata.pulls?.[pr.number]) {
+                    metadata.pulls[pr.number].path = relativeSyncPath(correctPath);
+                }
+            }
+        }
+
+        return finishArchivePass({
+            type     : 'pulls',
+            activeDir: pullsDir,
+            stats,
+            indexUpserts
         });
     }
 
@@ -263,11 +314,11 @@ class PullRequestSyncer extends Base {
             contentTrust
         };
 
-        let body = (projectedPr.body || '') + formatAuthoredCommentBlocks(
-            pr.comments?.nodes,
+        let body = (projectedPr.body || '') + formatAuthoredCommentBlocks({
+            comments: pr.comments?.nodes,
             contentTrust,
             trustByLogin
-        );
+        });
 
         // Build reviews structure
         if (pr.reviews && pr.reviews.nodes && pr.reviews.nodes.length > 0) {
@@ -318,9 +369,9 @@ class PullRequestSyncer extends Base {
         // Ensure directory exists
         await fs.mkdir(issueSyncConfig.pullsDir, { recursive: true });
 
-        const allPullRequests = await paginateDeltaConnection(
+        const allPullRequests = await paginateDeltaConnection({
             sinceCutoff,
-            async ({cursor}) => (await GraphqlService.query(FETCH_PULL_REQUESTS_FOR_SYNC, {
+            fetchPage: async ({cursor}) => (await GraphqlService.query(FETCH_PULL_REQUESTS_FOR_SYNC, {
                 owner      : aiConfig.owner,
                 repo       : aiConfig.repo,
                 limit      : pullRequestConfig.defaults.limit,
@@ -329,7 +380,7 @@ class PullRequestSyncer extends Base {
                 maxComments: pullRequestConfig.syncMaxComments,
                 maxReviews : 20
             })).repository.pullRequests
-        );
+        });
 
         const stats       = {count: 0, synced: []};
         const cachedPulls = metadata.pulls || {};
@@ -337,7 +388,11 @@ class PullRequestSyncer extends Base {
         const inventory   = await buildSyncInventory('pulls');
         const planBuckets = this.#planBuckets(metadata, allPullRequests, inventory);
 
-        await syncDeltaMarkdownItems('pulls', allPullRequests, cachedPulls, stats, {
+        await syncDeltaMarkdownItems({
+            type             : 'pulls',
+            items            : allPullRequests,
+            cachedMap        : cachedPulls,
+            stats,
             resolveTargetPath: pr => this.#getPullRequestPath(pr, planBuckets, inventory),
             renderItem       : pr => this.#renderPullRequestMarkdown(pr, {trustByLogin}),
             checkUpdatedAt   : true
@@ -380,7 +435,11 @@ class PullRequestSyncer extends Base {
 
             stats.count += refetchStats.refetched.count;
             stats.synced.push(...refetchStats.refetched.pulls);
-            assertNamedRefetched('pulls', refetchPulls, refetchStats.refetched.pulls);
+            assertNamedRefetched({
+                type           : 'pulls',
+                requiredNumbers: refetchPulls,
+                refetchedIds   : refetchStats.refetched.pulls
+            });
         }
 
         await updateContentIndex(issueSyncConfig, indexMutations);
@@ -595,11 +654,16 @@ class PullRequestSyncer extends Base {
      * @returns {Promise<{refetched: {count: Number, pulls: Number[]}, errors: Array<{prNumber: Number, error: String}>}>}
      */
     async refetchPullsByNumber(numbers, metadata, indexMutations = null, {trustByLogin = null} = {}) {
-        return refetchCorpusItemsByNumber('pulls', numbers, indexMutations, {
+        return refetchCorpusItemsByNumber({
+            type         : 'pulls',
+            numbers,
+            indexMutations,
             fetchItem    : fetchSinglePull,
-            resolveTarget: (pr, inventory) => ({targetPath: this.#getPullRequestPath(pr, this.#planBuckets(metadata, [pr], inventory), inventory)}),
-            renderItem   : pr => this.#renderPullRequestMarkdown(pr, {trustByLogin}),
-            recordItem   : ({item, number, contentHash, targetPath, indexMutations: mutations}) => {
+            resolveTarget: (pr, inventory) => ({
+                targetPath: this.#getPullRequestPath(pr, this.#planBuckets(metadata, [pr], inventory), inventory)
+            }),
+            renderItem: pr => this.#renderPullRequestMarkdown(pr, {trustByLogin}),
+            recordItem: ({item, number, contentHash, targetPath, indexMutations: mutations}) => {
                 metadata.pulls[number] = buildPullMetadata(item, contentHash, relativeSyncPath(targetPath));
                 mutations?.upsert.push(createSyncIndexEntry('pulls', number, resolveSyncPath(relativeSyncPath(targetPath))));
             }

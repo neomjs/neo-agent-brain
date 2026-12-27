@@ -169,7 +169,11 @@ class DiscussionSyncer extends Base {
      * @private
      */
     async #removeOtherCopies(discussionNumber, targetPath, inventory, oldAbsolutePath) {
-        return removeOtherCorpusCopies(discussionNumber, targetPath, inventory, oldAbsolutePath, {
+        return removeOtherCorpusCopies({
+            itemNumber    : discussionNumber,
+            targetPath,
+            inventory,
+            oldAbsolutePath,
             isOwnedPath   : absPath => this.#isOwnedDiscussionCopy(absPath, discussionNumber),
             strict        : true,
             scrubInventory: true,
@@ -602,7 +606,9 @@ class DiscussionSyncer extends Base {
      * @private
      */
     #planBuckets(metadata, fetchedDiscussions = [], inventory = null) {
-        return buildBucketPlans(metadata.discussions, fetchedDiscussions, {
+        return buildBucketPlans({
+            cachedEntries : metadata.discussions,
+            fetchedItems  : fetchedDiscussions,
             inventory,
             mapCached     : (number, d) => ({number, closed: d.closed, closedAt: d.closedAt}),
             mapFetched    : d => ({number: d.number, closed: d.closed, closedAt: d.closedAt}),
@@ -834,12 +840,13 @@ class DiscussionSyncer extends Base {
             throw new Error(`Discussion #${discussion.number} cannot be rendered from an incomplete conversation.`)
         }
 
-        let body = (projectedDiscussion.body || '') + formatAuthoredCommentBlocks(
-            discussion.comments?.nodes,
+        let body = (projectedDiscussion.body || '') + formatAuthoredCommentBlocks({
+            comments            : discussion.comments?.nodes,
             contentTrust,
             trustByLogin,
-            {includeReplies: true, includeAnswerCallout: true}
-        );
+            includeReplies      : true,
+            includeAnswerCallout: true
+        });
 
         // Gray-matter serialization
         const content = matter.stringify(body, frontmatter);
@@ -885,9 +892,9 @@ class DiscussionSyncer extends Base {
         // Ensure directory exists
         await fs.mkdir(issueSyncConfig.discussionsDir, { recursive: true });
 
-        let allDiscussions = await paginateDeltaConnection(
+        let allDiscussions = await paginateDeltaConnection({
             sinceCutoff,
-            async ({cursor, pageSize}) => (await GraphqlService.query(FETCH_DISCUSSIONS_FOR_SYNC, {
+            fetchPage      : async ({cursor, pageSize}) => (await GraphqlService.query(FETCH_DISCUSSIONS_FOR_SYNC, {
                 owner      : aiConfig.owner,
                 repo       : aiConfig.repo,
                 limit      : pageSize,
@@ -895,23 +902,21 @@ class DiscussionSyncer extends Base {
                 maxComments: conversationPageSizes.comments,
                 maxReplies : conversationPageSizes.replies
             })).repository.discussions,
-            {
-                initialPageSize,
-                onPageError: ({error, cursor, pageSize}) => {
-                    if (!this.#isResourceLimitError(error) || pageSize === 1) return null;
+            initialPageSize,
+            onPageError    : ({error, cursor, pageSize}) => {
+                if (!this.#isResourceLimitError(error) || pageSize === 1) return null;
 
-                    const nextPageSize = Math.max(1, Math.floor(pageSize / 2));
+                const nextPageSize = Math.max(1, Math.floor(pageSize / 2));
 
-                    logger.warn(
-                        `[DiscussionSyncer] GitHub GraphQL resource limit exceeded; retrying the same ` +
-                        `${cursor === null ? 'initial' : 'continuation'} cursor with outer page size ` +
-                        `${nextPageSize} (was ${pageSize}).`
-                    );
+                logger.warn(
+                    `[DiscussionSyncer] GitHub GraphQL resource limit exceeded; retrying the same ` +
+                    `${cursor === null ? 'initial' : 'continuation'} cursor with outer page size ` +
+                    `${nextPageSize} (was ${pageSize}).`
+                );
 
-                    return nextPageSize;
-                }
+                return nextPageSize;
             }
-        );
+        });
 
         const stats = {
             count  : 0,
@@ -983,7 +988,11 @@ class DiscussionSyncer extends Base {
 
         const planBuckets = this.#planBuckets(metadata, allDiscussions, inventory);
 
-        await syncDeltaMarkdownItems('discussions', allDiscussions, cachedDiscussions, stats, {
+        await syncDeltaMarkdownItems({
+            type              : 'discussions',
+            items             : allDiscussions,
+            cachedMap         : cachedDiscussions,
+            stats,
             resolveTargetPath : discussion => buildSyncContentPath('discussions', discussion.number, planBuckets.get(discussion.number)),
             renderItem        : discussion => this.#renderDiscussionMarkdown(discussion, {trustByLogin}),
             isOwnedOldPath    : (absPath, num) => this.#isOwnedDiscussionCopy(absPath, num),
@@ -1008,7 +1017,11 @@ class DiscussionSyncer extends Base {
 
             stats.count += refetchStats.refetched.count;
             stats.synced.push(...refetchStats.refetched.discussions);
-            assertNamedRefetched('discussions', refetchDiscussions, refetchStats.refetched.discussions);
+            assertNamedRefetched({
+                type           : 'discussions',
+                requiredNumbers: refetchDiscussions,
+                refetchedIds   : refetchStats.refetched.discussions
+            });
         }
 
         await updateContentIndex(issueSyncConfig, indexMutations);
@@ -1047,7 +1060,10 @@ class DiscussionSyncer extends Base {
      * @returns {Promise<{refetched: {count: Number, discussions: Number[]}, errors: Array<{discussionNumber: Number, error: String}>}>}
      */
     async refetchDiscussionsByNumber(numbers, metadata, indexMutations = null, {trustByLogin = null} = {}) {
-        return refetchCorpusItemsByNumber('discussions', numbers, indexMutations, {
+        return refetchCorpusItemsByNumber({
+            type     : 'discussions',
+            numbers,
+            indexMutations,
             fetchItem: async number => (await GraphqlService.query(FETCH_SINGLE_DISCUSSION_FOR_SYNC, {
                 owner      : aiConfig.owner,
                 repo       : aiConfig.repo,
@@ -1064,9 +1080,11 @@ class DiscussionSyncer extends Base {
             afterWrite: (number, targetPath, inventory) => this.#removeOtherCopies(
                 number, targetPath, inventory, resolveSyncPath(metadata.discussions[number]?.path)
             ),
-            recordItem: ({item, contentHash, targetPath, plan, indexMutations: mutations}) => recordDiscussionSyncEntry(
-                metadata, item, contentHash, relativeSyncPath(targetPath), plan, mutations?.upsert || null
-            )
+            recordItem   : ({item, contentHash, targetPath, plan, indexMutations: mutations}) => {
+                recordDiscussionSyncEntry(
+                    metadata, item, contentHash, relativeSyncPath(targetPath), plan, mutations?.upsert || null
+                );
+            }
         });
     }
 }
