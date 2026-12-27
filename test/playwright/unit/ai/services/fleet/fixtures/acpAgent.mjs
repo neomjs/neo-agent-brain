@@ -78,6 +78,22 @@ const turns = {
         const {result} = await permission(id);
         say(id, result.outcome.optionId ?? result.outcome.outcome)
     },
+    async 'ask-json'(id, rawPayload) {
+        const
+            payload  = JSON.parse(rawPayload),
+            {result} = await ask('session/request_permission', {
+                options  : payload.options ?? [
+                    {kind: 'allow_once',  name: 'Allow once',  optionId: 'allow-once'},
+                    {kind: 'allow_always', name: 'Allow always', optionId: 'allow-always'},
+                    {kind: 'reject_once', name: 'Reject once', optionId: 'reject-once'},
+                    {kind: 'reject_always', name: 'Reject always', optionId: 'reject-always'}
+                ],
+                sessionId: id,
+                toolCall : payload.toolCall ?? {}
+            });
+
+        say(id, JSON.stringify(result))
+    },
     async 'ask-wait'(id) {
         const {result} = await permission(id);
         say(id, result.outcome.outcome);
@@ -166,9 +182,9 @@ const methods = {
             mcpCapabilities: {http: !has('--no-http')},
             ...(has('--resume') && {sessionCapabilities: {resume: {}}})
         },
-        agentInfo        : {name: 'acp-agent', title: 'Test agent', version: '1.0.0'},
-        authMethods      : has('--login') ? [{id: 'file', name: 'A file named login'}] : [],
-        protocolVersion  : has('--protocol') ? Number(flags[flags.indexOf('--protocol') + 1]) : 1
+        agentInfo      : {name: 'acp-agent', title: 'Test agent', version: '1.0.0'},
+        authMethods    : has('--login') ? [{id: 'file', name: 'A file named login'}] : [],
+        protocolVersion: has('--protocol') ? Number(flags[flags.indexOf('--protocol') + 1]) : 1
     }),
     'session/load'({sessionId}) {
         for (const {role, value} of read(sessionId).said) {

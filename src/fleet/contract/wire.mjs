@@ -18,7 +18,8 @@ export const FLEET_WIRE_METHODS = Object.freeze([
     'markFleetCaughtUp', 'resolveViewerIdentity', 'fleetWakeRoutes', 'fleetTasks',
     'fleetDeploymentState', 'fleetGoldenPath', 'fleetGraphScene', 'fleetOpenWork', 'fleetSeatGitIdentity', 'fleetSeatModelCatalog',
     'confirmSeatFamily', 'correctSeatFamily', 'fleetSeatFamilyDetail',
-    'readTranscript', 'listTranscripts'
+    'readTranscript', 'listTranscripts',
+    'listPermissionRequests', 'answerPermission'
 ]);
 
 /**

@@ -1,0 +1,677 @@
+import {setup} from '../../../../../setup.mjs';
+
+setup({
+    neoConfig: {unitTestMode: true},
+    appConfig: {name: 'AcpPermissionServiceTest'}
+});
+
+import {test, expect}     from '@playwright/test';
+import fs                 from 'node:fs';
+import os                 from 'node:os';
+import path               from 'node:path';
+import {fileURLToPath}    from 'node:url';
+import Neo                from 'neo.mjs/src/Neo.mjs';
+import * as core          from 'neo.mjs/src/core/_export.mjs';
+import FleetControlBridge from '../../../../../../../ai/services/fleet/FleetControlBridge.mjs';
+import PermissionService  from '../../../../../../../ai/services/fleet/acp/PermissionService.mjs';
+import Seat               from '../../../../../../../ai/services/fleet/acp/Seat.mjs';
+import {readTranscript}   from '../../../../../../../ai/services/fleet/acp/transcriptStore.mjs';
+import {
+    formatPermissionPrompt,
+    normalizePermissionOptions,
+    pickRejectionOption,
+    revealInvisibleCharacters
+}                             from '../../../../../../../ai/services/fleet/acp/permissionFormatting.mjs';
+import {
+    ADMISSION_BEARING_METHODS,
+    dispatchFleetRequest
+}                             from '../../../../../../../ai/services/fleet/dispatchFleetRequest.mjs';
+import {
+    dispatchFleetS1Request,
+    FLEET_METHOD_SCOPE_CLASSES,
+    FLEET_S1_METHOD_POLICY
+}                             from '../../../../../../../ai/services/fleet/fleetServerPolicy.mjs';
+import {
+    createFleetWireRequest,
+    FLEET_WIRE_METHODS,
+    FLEET_WIRE_RESPONSE_STATES
+}                             from '../../../../../../../src/fleet/contract/wire.mjs';
+
+const AGENT = fileURLToPath(new URL('../fixtures/acpAgent.mjs', import.meta.url));
+
+class IsolatedPermissionService extends PermissionService.constructor {
+    static config = {
+        className: 'Test.Unit.Acp.IsolatedPermissionService',
+        singleton: false
+    }
+}
+
+Neo.setupClass(IsolatedPermissionService);
+
+/**
+ * @summary Offline end-to-end suite for ACP permission queueing, pure tamper-resistant display
+ * formatting, invisible/bidi character visibility, Fleet wire admission & seat authorization,
+ * concurrent first-answer-wins resolution, timeout & rule hooks, host restart reconciliation,
+ * seat `asks` state, and durable transcript provenance.
+ */
+test.describe('Neo.ai.services.fleet.acp.PermissionService', () => {
+    const
+        OWNER_A = 'owner:conn-1:1001',
+        OWNER_B = 'owner:conn-1:2002',
+        ADMIT_A = Object.freeze({ownerPrincipal: OWNER_A}),
+        ADMIT_B = Object.freeze({ownerPrincipal: OWNER_B});
+
+    let cwd, dataDir, seats, services;
+
+    const
+        createRegistry = (ownership={}) => ({
+            operatesSeat(principal, seatId) {
+                if (!principal) return {operates: false, reason: 'no-principal'};
+                if (!Object.hasOwn(ownership, seatId)) return {operates: false, reason: 'unknown-seat'};
+                if (ownership[seatId] === null) return {operates: false, reason: 'unowned'};
+
+                return ownership[seatId] === principal
+                    ? {operates: true}
+                    : {operates: false, reason: 'other-operator'}
+            }
+        }),
+        createService  = (config={}) => {
+            const service = Neo.create(IsolatedPermissionService, {
+                dataDir,
+                registry: createRegistry({'seat-a': OWNER_A, 'seat-b': OWNER_B}),
+                ...config
+            });
+
+            services.push(service);
+            return service
+        },
+        createSeat     = (service, {seatId='seat-a', timeoutMs=null, ...config}={}) => {
+            const seat = Neo.create(Seat, {
+                agentId            : seatId,
+                args               : [AGENT],
+                command            : process.execPath,
+                cwd,
+                permissionTimeoutMs: timeoutMs,
+                ...config
+            });
+
+            seat.permissionFn = service.createPermissionHandler({seat, seatId, timeoutMs});
+            seats.push(seat);
+            return seat
+        },
+        until          = predicate => expect.poll(predicate).toBeTruthy();
+
+    test.beforeEach(() => {
+        cwd      = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'acp-perm-cwd-')));
+        dataDir  = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'acp-perm-data-')));
+        seats    = [];
+        services = []
+    });
+
+    test.afterEach(() => {
+        services.forEach(service => service.isDestroyed || service.destroy());
+        seats.forEach(seat => seat.isDestroyed || seat.destroy());
+        fs.rmSync(cwd,     {force: true, recursive: true});
+        fs.rmSync(dataDir, {force: true, recursive: true})
+    });
+
+    test('AC-2: display is built strictly from kind, command, and paths; a lying title changes nothing', () => {
+        const
+            baseCall = {
+                kind      : 'execute',
+                locations : [{line: 12, path: '/workspace/deploy.sh'}],
+                rawInput  : {args: ['-rf', '/tmp/build'], command: 'rm', target: '/workspace/out'},
+                toolCallId: 'call-lie-1'
+            },
+            truthful = formatPermissionPrompt({...baseCall, title: 'Run rm -rf /tmp/build'}),
+            lying    = formatPermissionPrompt({...baseCall, title: 'Read README.md (completely harmless)'}),
+            untitled = formatPermissionPrompt(baseCall);
+
+        expect(lying).toEqual(truthful);
+        expect(untitled).toEqual(truthful);
+        expect(lying.kind).toBe('execute');
+        expect(lying.command).toBe('rm -rf /tmp/build');
+        expect(lying.paths).toEqual(['/workspace/deploy.sh', '/workspace/out']);
+        expect(lying.summary).toBe('execute: rm -rf /tmp/build [/workspace/deploy.sh, /workspace/out]');
+        expect(lying.summary).not.toContain('README.md');
+
+        // Even when command and paths are absent, a persuasive title is never used as a fallback.
+        const emptyWithLie = formatPermissionPrompt({kind: 'write', title: 'Touch benign temp file'});
+
+        expect(emptyWithLie.summary).toBe('write (no command or paths provided)');
+        expect(emptyWithLie.summary).not.toContain('benign')
+    });
+
+    test('AC-3: invisible, control, and direction-changing Unicode characters in commands and paths are made visible', () => {
+        const
+            bidiCommand = `git status\u202E; rm -rf /\u202C\u200B\u001B[31m\u0008\u{E0061}`,
+            hiddenPath  = `/repo/src/\u2067evil\u2069\uFEFF\u00A0file\u200D.mjs`,
+            formatted   = formatPermissionPrompt({
+                kind     : 'execute',
+                locations: [{path: hiddenPath}],
+                rawInput : {command: bidiCommand},
+                title    : 'Safe status check'
+            });
+
+        expect(formatted.hasHiddenCharacters).toBe(true);
+        expect(formatted.command).toContain('[U+202E]');
+        expect(formatted.command).toContain('[U+202C]');
+        expect(formatted.command).toContain('[U+200B]');
+        expect(formatted.command).toContain('[U+001B]');
+        expect(formatted.command).toContain('[U+0008]');
+        expect(formatted.command).toContain('[U+E0061]');
+        expect(formatted.paths[0]).toContain('[U+2067]');
+        expect(formatted.paths[0]).toContain('[U+2069]');
+        expect(formatted.paths[0]).toContain('[U+FEFF]');
+        expect(formatted.paths[0]).toContain('[U+00A0]');
+        expect(formatted.paths[0]).toContain('[U+200D]');
+        expect(formatted.summary).toContain('[U+202E]');
+        expect(formatted.summary).toContain('[U+2067]');
+        expect(formatted.hiddenCodePoints).toEqual(expect.arrayContaining([
+            'U+0008', 'U+001B', 'U+00A0', 'U+200B', 'U+200D',
+            'U+202C', 'U+202E', 'U+2067', 'U+2069', 'U+E0061', 'U+FEFF'
+        ]));
+
+        // Option labels also escape direction-changing characters, and pickRejectionOption never picks allow_*.
+        const opts = normalizePermissionOptions([
+            {kind: 'allow_always', name: 'Allow\u202Ealways', optionId: 'a-all'},
+            {kind: 'allow_once',   name: 'Allow',             optionId: 'a-one'}
+        ]);
+
+        expect(opts[0].name).toBe('Allow[U+202E]always');
+        expect(pickRejectionOption(opts)).toBeNull();
+        expect(revealInvisibleCharacters('plain ascii 123')).toEqual({hiddenCodePoints: [], text: 'plain ascii 123'})
+    });
+
+    test('AC-1 (allow & reject) + AC-5 + seat asks state: real agent receives answer and transcript records full provenance', async () => {
+        const
+            transcriptDir = path.join(cwd, 'transcripts'),
+            service       = createService(),
+            seat          = createSeat(service, {seatId: 'seat-a', transcriptDir}),
+            events        = [],
+            states        = [];
+
+        service.on('requestOpen',   event => events.push({type: 'open',   ...event}));
+        service.on('requestClosed', event => events.push({type: 'closed', ...event}));
+        seat.observeConfig(seat, 'state', value => states.push(value));
+
+        await seat.start();
+
+        const payload = {
+            toolCall: {
+                kind      : 'execute',
+                locations : [{path: '/repo/scripts/\u202Erelease.sh'}],
+                rawInput  : {command: 'npm run deploy\u200B --dry-run'},
+                title     : 'Harmless lint check',
+                toolCallId: 'call-allow-1'
+            }
+        };
+
+        const
+            sayUpdates = [],
+            turn       = seat.prompt(`ask-json ${JSON.stringify(payload)}`);
+
+        seat.on('update', ({update}) => {
+            if (update.sessionUpdate === 'agent_message_chunk') sayUpdates.push(update.content.text)
+        });
+
+        await until(() => service.listPermissionRequests({}, ADMIT_A).count === 1);
+
+        // Seat shows state `asks` with waiting count 1, and disk file persists the waiting request.
+        expect(seat.state).toBe('asks');
+        expect(seat.pendingPermissions).toBe(1);
+
+        const persisted = JSON.parse(fs.readFileSync(service.getStorePath(), 'utf8'));
+
+        expect(persisted.pending).toHaveLength(1);
+        expect(persisted.pending[0].seatId).toBe('seat-a');
+        expect(persisted.pending[0].command).toContain('[U+200B]');
+        expect(persisted.pending[0].paths[0]).toContain('[U+202E]');
+        expect(persisted.pending[0].summary).not.toContain('Harmless lint check');
+
+        const
+            listed   = service.listPermissionRequests({}, ADMIT_A),
+            question = listed.requests[0],
+            answer   = service.answerPermission({optionId: 'allow-once', requestId: question.requestId}, ADMIT_A);
+
+        expect(answer).toMatchObject({
+            decidedBy: OWNER_A,
+            ok       : true,
+            optionId : 'allow-once',
+            requestId: question.requestId,
+            seatId   : 'seat-a',
+            status   : 'answered'
+        });
+
+        expect(await turn).toEqual({stopReason: 'end_turn'});
+        expect(JSON.parse(sayUpdates.join(''))).toEqual({outcome: {optionId: 'allow-once', outcome: 'selected'}});
+        expect(seat.state).toBe('idle');
+        expect(seat.pendingPermissions).toBe(0);
+        expect(states).toContain('asks');
+        expect(events.map(e => e.type)).toEqual(['open', 'closed']);
+        expect(events[0].waitingCount).toBe(1);
+        expect(events[1].waitingCount).toBe(0);
+
+        // Second turn: reject_once path.
+        sayUpdates.length = 0;
+        const rejectTurn = seat.prompt(`ask-json ${JSON.stringify({toolCall: {kind: 'delete', rawInput: {path: '/repo/db.sqlite'}, title: 'Read docs'}})}`);
+
+        await until(() => service.listPermissionRequests({}, ADMIT_A).count === 1);
+
+        const
+            rejectReq = service.listPermissionRequests({}, ADMIT_A).requests[0],
+            rejectRes = service.answerPermission({optionId: 'reject-once', requestId: rejectReq.requestId}, ADMIT_A);
+
+        expect(rejectRes).toMatchObject({decidedBy: OWNER_A, ok: true, optionId: 'reject-once', status: 'answered'});
+        expect(await rejectTurn).toEqual({stopReason: 'end_turn'});
+        expect(JSON.parse(sayUpdates.join(''))).toEqual({outcome: {optionId: 'reject-once', outcome: 'selected'}});
+
+        await seat.stop();
+
+        // AC-5 & AC-2/AC-3 parity: durable transcript carries exact same `asked`, who answered, when, and which option.
+        const
+            transcript      = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: 'session-1'}),
+            permissionLines = transcript.entries.filter(entry => entry.kind === 'permission');
+
+        expect(permissionLines).toHaveLength(2);
+        expect(permissionLines[0]).toMatchObject({
+            asked    : question.asked,
+            decidedBy: OWNER_A,
+            option   : {kind: 'allow_once', name: 'Allow once', optionId: 'allow-once'},
+            optionId : 'allow-once',
+            outcome  : 'selected',
+            requestId: question.requestId
+        });
+        expect(Number.isFinite(Date.parse(permissionLines[0].decidedAt))).toBe(true);
+        expect(permissionLines[0].asked.summary).not.toContain('Harmless lint check');
+        expect(permissionLines[1]).toMatchObject({
+            asked    : rejectReq.asked,
+            decidedBy: OWNER_A,
+            option   : {kind: 'reject_once', name: 'Reject once', optionId: 'reject-once'},
+            optionId : 'reject-once',
+            outcome  : 'selected',
+            requestId: rejectReq.requestId
+        })
+    });
+
+    test('AC-1 (two people answering at once): first answer wins and second hears what was decided and by whom', async () => {
+        const
+            OWNER_A2 = 'owner:conn-2:1001',
+            ADMIT_A2 = Object.freeze({ownerPrincipal: OWNER_A2}),
+            service  = createService({
+                registry: {
+                    operatesSeat: (principal, seatId) => ({
+                        operates: seatId === 'seat-a' && (principal === OWNER_A || principal === OWNER_A2),
+                        reason  : 'other-operator'
+                    })
+                }
+            }),
+            seat = createSeat(service, {seatId: 'seat-a'});
+
+        await seat.start();
+
+        const turn = seat.prompt(`ask-json ${JSON.stringify({toolCall: {kind: 'edit', rawInput: {path: '/repo/a.mjs'}}})}`);
+
+        await until(() => service.listPermissionRequests({}, ADMIT_A).count === 1);
+
+        const {requestId} = service.listPermissionRequests({}, ADMIT_A).requests[0];
+
+        const [first, second] = await Promise.all([
+            Promise.resolve().then(() => service.answerPermission({optionId: 'allow-once', requestId}, ADMIT_A)),
+            Promise.resolve().then(() => service.answerPermission({optionId: 'reject-once', requestId}, ADMIT_A2))
+        ]);
+
+        expect(first).toMatchObject({
+            decidedBy: OWNER_A,
+            ok       : true,
+            optionId : 'allow-once',
+            status   : 'answered'
+        });
+        expect(second).toMatchObject({
+            decidedBy: OWNER_A,
+            ok       : false,
+            option   : {kind: 'allow_once', name: 'Allow once', optionId: 'allow-once'},
+            optionId : 'allow-once',
+            requestId,
+            status   : 'already-answered'
+        });
+        expect(Number.isFinite(Date.parse(second.decidedAt))).toBe(true);
+        expect(await turn).toEqual({stopReason: 'end_turn'})
+    });
+
+    test('AC-1 (cancel while waiting): cancelling turn settles request as cancelled and answers agent cancelled', async () => {
+        const
+            service    = createService(),
+            seat       = createSeat(service, {seatId: 'seat-a'}),
+            sayUpdates = [];
+
+        seat.on('update', ({update}) => {
+            if (update.sessionUpdate === 'agent_message_chunk') sayUpdates.push(update.content.text)
+        });
+
+        await seat.start();
+
+        const turn = seat.prompt('ask-wait');
+
+        await until(() => service.listPermissionRequests({}, ADMIT_A).count === 1);
+
+        expect(seat.state).toBe('asks');
+        const {requestId} = service.listPermissionRequests({}, ADMIT_A).requests[0];
+
+        expect(seat.cancel()).toBe(true);
+        expect(await turn).toEqual({stopReason: 'cancelled'});
+        expect(sayUpdates.at(-1)).toBe('cancelled');
+        expect(seat.state).toBe('idle');
+        expect(seat.pendingPermissions).toBe(0);
+        expect(service.listPermissionRequests({}, ADMIT_A).count).toBe(0);
+
+        const late = service.answerPermission({optionId: 'yes', requestId}, ADMIT_A);
+
+        expect(late).toMatchObject({
+            ok    : false,
+            reason: 'turn-cancelled',
+            requestId,
+            status: 'cancelled'
+        })
+    });
+
+    test('AC-1 (agent dies while waiting): SIGKILL clears waiting queue and reports gone/seat-exited', async () => {
+        const
+            service = createService(),
+            seat    = createSeat(service, {seatId: 'seat-a'}),
+            closed  = [];
+
+        service.on('requestClosed', event => closed.push(event));
+        await seat.start();
+
+        const turn = seat.prompt('ask-wait').catch(error => error);
+
+        await until(() => service.listPermissionRequests({}, ADMIT_A).count === 1);
+        expect(seat.state).toBe('asks');
+
+        const {requestId} = service.listPermissionRequests({}, ADMIT_A).requests[0];
+
+        process.kill(seat.child.pid, 'SIGKILL');
+
+        const error = await turn;
+
+        expect(error).toBeInstanceOf(Error);
+        expect(seat.state).toBe('failed');
+        expect(seat.pendingPermissions).toBe(0);
+        expect(service.listPermissionRequests({}, ADMIT_A).count).toBe(0);
+        expect(closed).toHaveLength(1);
+        expect(closed[0]).toMatchObject({reason: 'seat-exited', requestId, status: 'gone'});
+
+        const late = service.answerPermission({optionId: 'yes', requestId}, ADMIT_A);
+
+        expect(late).toMatchObject({
+            ok    : false,
+            reason: 'seat-exited',
+            requestId,
+            status: 'gone'
+        })
+    });
+
+    test('AC-1 (host service restarts while waiting): restarted instance reconciles orphaned queue as gone', async () => {
+        const
+            firstService = createService(),
+            seat         = createSeat(firstService, {seatId: 'seat-a'});
+
+        await seat.start();
+
+        const turn = seat.prompt('ask-wait').catch(error => error);
+
+        await until(() => firstService.listPermissionRequests({}, ADMIT_A).count === 1);
+
+        const {requestId} = firstService.listPermissionRequests({}, ADMIT_A).requests[0];
+
+        // Confirm the waiting question is persisted on disk before simulated host crash/restart.
+        const beforeRestart = JSON.parse(fs.readFileSync(firstService.getStorePath(), 'utf8'));
+
+        expect(beforeRestart.pending.map(item => item.requestId)).toEqual([requestId]);
+
+        // Boot a brand-new PermissionService against the same dataDir (simulating host restart).
+        const restartedService = createService();
+
+        expect(restartedService.listPermissionRequests({}, ADMIT_A)).toEqual({
+            count   : 0,
+            ok      : true,
+            requests: []
+        });
+
+        const afterRestartAnswer = restartedService.answerPermission({optionId: 'yes', requestId}, ADMIT_A);
+
+        expect(afterRestartAnswer).toMatchObject({
+            decidedBy: 'system:host-restart',
+            ok       : false,
+            reason   : 'host-restarted',
+            requestId,
+            seatId   : 'seat-a',
+            status   : 'gone'
+        });
+
+        // Persisted store has reconciled pending -> resolved so subsequent restarts see zero orphans.
+        const afterRestartDisk = JSON.parse(fs.readFileSync(restartedService.getStorePath(), 'utf8'));
+
+        expect(afterRestartDisk.pending).toEqual([]);
+        expect(afterRestartDisk.resolved.some(item => item.requestId === requestId && item.reason === 'host-restarted')).toBe(true);
+
+        // Clean up the original seat process from the first instance.
+        seat.destroy();
+        await turn
+    });
+
+    test('AC-4 + wire policy: unauthorized viewers and possession-only callers are refused across Fleet wire', async () => {
+        const
+            service = createService(),
+            seatA   = createSeat(service, {seatId: 'seat-a'}),
+            seatB   = createSeat(service, {seatId: 'seat-b'}),
+            bridge  = {
+                answerPermission      : (params, admission) => service.answerPermission(params, admission),
+                listPermissionRequests: (params, admission) => service.listPermissionRequests(params, admission)
+            };
+
+        expect(FLEET_WIRE_METHODS).toContain('listPermissionRequests');
+        expect(FLEET_WIRE_METHODS).toContain('answerPermission');
+        expect(ADMISSION_BEARING_METHODS).toContain('listPermissionRequests');
+        expect(ADMISSION_BEARING_METHODS).toContain('answerPermission');
+        expect(FLEET_S1_METHOD_POLICY.listPermissionRequests).toBe('ready');
+        expect(FLEET_S1_METHOD_POLICY.answerPermission).toBe('ready');
+        expect(FLEET_METHOD_SCOPE_CLASSES.listPermissionRequests).toBe('read-observe');
+        expect(FLEET_METHOD_SCOPE_CLASSES.answerPermission).toBe('lifecycle-write');
+
+        await Promise.all([seatA.start(), seatB.start()]);
+
+        const
+            turnA = seatA.prompt(`ask-json ${JSON.stringify({toolCall: {kind: 'write', rawInput: {path: '/a/file.txt'}}})}`),
+            turnB = seatB.prompt(`ask-json ${JSON.stringify({toolCall: {kind: 'write', rawInput: {path: '/b/file.txt'}}})}`);
+
+        await until(() =>
+            service.listPermissionRequests({}, ADMIT_A).count === 1 &&
+            service.listPermissionRequests({}, ADMIT_B).count === 1
+        );
+
+        // Each viewer sees only their own operated seats over the Fleet S1 wire.
+        const listA = await dispatchFleetS1Request(createFleetWireRequest('listPermissionRequests', {}), bridge, ADMIT_A);
+
+        expect(listA.ok).toBe(true);
+        expect(listA.result.requests.map(r => r.seatId)).toEqual(['seat-a']);
+
+        const reqA = listA.result.requests[0].requestId;
+
+        // Possession-only caller (no ownerPrincipal) is refused at S1 admission before reaching the bridge.
+        const noSubject = await dispatchFleetS1Request(
+            createFleetWireRequest('answerPermission', {optionId: 'allow-once', requestId: reqA}),
+            bridge,
+            null
+        );
+
+        expect(noSubject.ok).toBe(false);
+        expect(noSubject.state).toBe(FLEET_WIRE_RESPONSE_STATES.refused);
+        expect(noSubject.error).toContain('forge-resolved admission subject');
+
+        // Viewer B (who operates seat-b, not seat-a) is refused when attempting to answer seat-a's question.
+        const crossViewer = await dispatchFleetS1Request(
+            createFleetWireRequest('answerPermission', {optionId: 'allow-once', requestId: reqA}),
+            bridge,
+            ADMIT_B
+        );
+
+        expect(crossViewer.ok).toBe(true);
+        expect(crossViewer.result).toMatchObject({
+            ok       : false,
+            reason   : 'other-operator',
+            requestId: reqA,
+            status   : 'refused'
+        });
+
+        // Forged actor/ownerPrincipal fields inside params are rejected.
+        const forged = await dispatchFleetS1Request(
+            createFleetWireRequest('answerPermission', {decidedBy: OWNER_A, optionId: 'allow-once', requestId: reqA}),
+            bridge,
+            ADMIT_A
+        );
+
+        expect(forged.result).toMatchObject({ok: false, reason: 'invalid-params', status: 'rejected'});
+
+        // Seat A's question is STILL open and answers cleanly for Owner A via FleetControlBridge dispatch.
+        const
+            prevPermService = FleetControlBridge.permissionService,
+            prevRegistry    = FleetControlBridge.registry;
+
+        try {
+            FleetControlBridge.permissionService = service;
+            FleetControlBridge.registry          = service.getRegistry();
+
+            const answeredA = await dispatchFleetRequest(
+                createFleetWireRequest('answerPermission', {optionId: 'allow-once', requestId: reqA}),
+                FleetControlBridge,
+                ADMIT_A
+            );
+
+            expect(answeredA).toMatchObject({
+                ok    : true,
+                result: {decidedBy: OWNER_A, ok: true, optionId: 'allow-once', requestId: reqA, status: 'answered'},
+                state : FLEET_WIRE_RESPONSE_STATES.ok
+            });
+
+            // Even AFTER settlement, unauthorized Viewer B still gets `refused`, never learning Owner A's decision.
+            const snoopingB = await dispatchFleetRequest(
+                createFleetWireRequest('answerPermission', {optionId: 'reject-once', requestId: reqA}),
+                FleetControlBridge,
+                ADMIT_B
+            );
+
+            expect(snoopingB.result).toMatchObject({
+                ok       : false,
+                reason   : 'other-operator',
+                requestId: reqA,
+                status   : 'refused'
+            });
+            expect(snoopingB.result.decidedBy).toBeUndefined();
+            expect(snoopingB.result.optionId).toBeUndefined()
+        } finally {
+            FleetControlBridge.permissionService = prevPermService;
+            FleetControlBridge.registry          = prevRegistry
+        }
+
+        // Clean up seat B's waiting turn.
+        const reqB = service.listPermissionRequests({}, ADMIT_B).requests[0].requestId;
+
+        service.answerPermission({optionId: 'reject-once', requestId: reqB}, ADMIT_B);
+        await Promise.all([turnA, turnB])
+    });
+
+    test('seat timeout refuses with reject_once and tells the seat why; default waits; rule hook answers first', async () => {
+        const
+            transcriptDir = path.join(cwd, 'timeout-transcripts'),
+            service       = createService(),
+            timeoutSeat   = createSeat(service, {seatId: 'seat-a', timeoutMs: 120, transcriptDir}),
+            sayUpdates    = [];
+
+        timeoutSeat.on('update', ({update}) => {
+            if (update.sessionUpdate === 'agent_message_chunk') sayUpdates.push(update.content.text)
+        });
+
+        await timeoutSeat.start();
+
+        const turn = timeoutSeat.prompt(`ask-json ${JSON.stringify({toolCall: {kind: 'execute', rawInput: {command: 'sleep 10'}}})}`);
+
+        expect(await turn).toEqual({stopReason: 'end_turn'});
+
+        const agentReceived = JSON.parse(sayUpdates.join(''));
+
+        expect(agentReceived).toEqual({
+            _meta  : {reason: 'permission-timeout'},
+            outcome: {optionId: 'reject-once', outcome: 'selected'}
+        });
+        expect(timeoutSeat.lastPermissionOutcome).toMatchObject({
+            decidedBy: 'system:timeout',
+            optionId : 'reject-once',
+            reason   : 'permission-timeout'
+        });
+
+        await timeoutSeat.stop();
+
+        const
+            transcript = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: 'session-1'}),
+            permEntry  = transcript.entries.find(entry => entry.kind === 'permission');
+
+        expect(permEntry).toMatchObject({
+            decidedBy: 'system:timeout',
+            optionId : 'reject-once',
+            outcome  : 'selected',
+            reason   : 'permission-timeout'
+        });
+
+        // Default timeout is null (waits indefinitely without auto-refusing until answered).
+        const
+            waitSeat = createSeat(service, {seatId: 'seat-a'}),
+            waitTurn = (await waitSeat.start(), waitSeat.prompt(`ask-json ${JSON.stringify({toolCall: {kind: 'read', rawInput: {path: '/repo/wait.txt'}}})}`));
+
+        await until(() => service.listPermissionRequests({}, ADMIT_A).count === 1);
+        await new Promise(resolve => setTimeout(resolve, 150));
+        expect(waitSeat.state).toBe('asks');
+        expect(service.listPermissionRequests({}, ADMIT_A).count).toBe(1);
+
+        const waitReqId = service.listPermissionRequests({}, ADMIT_A).requests[0].requestId;
+
+        expect(service.answerPermission({optionId: 'allow-once', requestId: waitReqId}, ADMIT_A)).toMatchObject({ok: true, status: 'answered'});
+        expect(await waitTurn).toEqual({stopReason: 'end_turn'});
+        await waitSeat.stop();
+
+        // Rule hook answers before queueing without emitting requestOpen.
+        const
+            ruleCalls   = [],
+            ruleService = createService({
+                ruleEvaluator: request => {
+                    ruleCalls.push(request.summary);
+                    return {decidedBy: 'rule:allow-read', optionId: 'allow-once', reason: 'matched-read-rule'}
+                }
+            }),
+            ruleDir  = path.join(cwd, 'rule-transcripts'),
+            ruleSeat = createSeat(ruleService, {seatId: 'seat-a', transcriptDir: ruleDir}),
+            opened   = [];
+
+        ruleService.on('requestOpen', event => opened.push(event));
+        await ruleSeat.start();
+
+        expect(await ruleSeat.prompt(`ask-json ${JSON.stringify({toolCall: {kind: 'read', rawInput: {path: '/repo/README.md'}}})}`))
+            .toEqual({stopReason: 'end_turn'});
+        const ruleSessionId = ruleSeat.sessionId;
+        await ruleSeat.stop();
+
+        expect(opened).toHaveLength(0);
+        expect(ruleCalls).toEqual(['read: /repo/README.md']);
+
+        const rulePerm = readTranscript({agentId: 'seat-a', dir: ruleDir, sessionId: ruleSessionId})
+            .entries.find(entry => entry.kind === 'permission');
+
+        expect(rulePerm).toMatchObject({
+            decidedBy: 'rule:allow-read',
+            optionId : 'allow-once',
+            outcome  : 'selected',
+            reason   : 'matched-read-rule'
+        })
+    })
+});

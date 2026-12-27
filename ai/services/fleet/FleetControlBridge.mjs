@@ -1,6 +1,7 @@
-import crypto   from 'node:crypto';
-import Base     from 'neo.mjs/src/core/Base.mjs';
-import AiConfig from '../../config.mjs';
+import crypto            from 'node:crypto';
+import Base              from 'neo.mjs/src/core/Base.mjs';
+import AiConfig          from '../../config.mjs';
+import PermissionService from './acp/PermissionService.mjs';
 import {listSeatTranscriptsFromHost,
         readSeatTranscriptFromHost}              from './acp/transcriptStore.mjs';
 import boundRosterRead                           from './boundRosterRead.mjs';
@@ -941,6 +942,12 @@ class FleetControlBridge extends Base {
      * @member {Function|null} publishFamilySource=null
      */
     publishFamilySource = null
+    /**
+     * ACP permission-queue collaborator seam. Defaults to the `PermissionService` singleton; inject
+     * a test instance to isolate queue state and disk storage.
+     * @member {Object|null} permissionService=null
+     */
+    permissionService = null
     /**
      * Remote-tenant collaborator seam. Defaults (via {@link getTenantService}) to the
      * `FleetTenantService` singleton; inject a stub in tests. A plain field, mirroring `registry` /
@@ -2416,6 +2423,28 @@ class FleetControlBridge extends Base {
         return typeof this.transcriptSource?.readTranscript === 'function'
             ? this.transcriptSource.readTranscript(params)
             : readSeatTranscriptFromHost(this.getRegistry().getAgentsRoot(), params)
+    }
+
+    /**
+     * @summary READ-OBSERVE: lists waiting ACP permission requests across seats operated by the
+     * admitted viewer, ordered oldest first.
+     * @param {Object}      [params={}]
+     * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
+     * @returns {Object}
+     */
+    listPermissionRequests(params = {}, admission = null) {
+        return (this.permissionService ?? PermissionService).listPermissionRequests(params, admission, {registry: this.getRegistry()})
+    }
+
+    /**
+     * @summary LIFECYCLE-WRITE: answers one waiting ACP permission request under server-stamped
+     * operator admission, refusing any viewer who does not operate the request's seat.
+     * @param {Object}      [params={}]
+     * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
+     * @returns {Object}
+     */
+    answerPermission(params = {}, admission = null) {
+        return (this.permissionService ?? PermissionService).answerPermission(params, admission, {registry: this.getRegistry()})
     }
 }
 
