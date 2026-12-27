@@ -8,7 +8,7 @@
  * Pulses never overlap: a pulse asked for while one runs is that same pulse, so an older read never
  * lands over a newer one. Coverage is honest:
  * - a search answer without its page structure is a failed read, never an empty one;
- * - the open read restarts each pulse and is `partial` when its page budget runs out;
+ * - the open read restarts each pulse and is `partial` when its page budget runs out or searches disagree on a head;
  * - the terminal read is a fixed window of close times that resumes its cursor across pulses and
  *   restarts, so a backlog larger than one budget reaches its tail, and the watermark moves only once
  *   the window completes. It moves to an overlap before the window's end, because GitHub's search
@@ -637,10 +637,11 @@ export function createOpenWorkProducer({
                 };
             })),
             byKey            = rows => [...new Map(rows.map(row => [row.key, row])).values()],
-            rows             = byKey([
+            observations     = [
                 ...answered.flatMap(read => read.nodes.map(node => normalizePullRequest(node, identities, {apiBase: read.apiBase}))),
                 ...enrichedOutside.map(node => normalizePullRequest(node, identities, {apiBase: outsideReader?.apiBase}))
-            ]),
+            ],
+            openByKey        = new Map(),
             terminal         = {rows: byKey(answered.flatMap(read => read.ended.nodes).map(node => normalizeTerminal(node, identities))), complete: !failed.some(read => owes(read.seat)) && answered.every(read => !owes(read.seat) || read.ended.complete)},
             complete         = !unread.some(owes) && !failed.some(read => owes(read.seat)) && answered.every(read => !owes(read.seat) || read.complete),
             // a seat unread or failed this pulse keeps its mark for when it reads again, and one with no mark yet holds
@@ -649,6 +650,17 @@ export function createOpenWorkProducer({
             marks    = Object.fromEntries(seats
                 .map(({login}) => [login, state.readers?.[login] ?? (state.watermark ? {watermark: state.watermark, window: null} : null)])
                 .filter(([login, mark]) => login && mark));
+
+        // The outside read carries richer evidence. It takes precedence only when the heads agree.
+        for (const row of observations) {
+            const prior = openByKey.get(row.key);
+
+            if (prior && prior.head !== row.head) {
+                searches.disputedHeads ??= {};
+                searches.disputedHeads[row.key] = true
+            }
+            openByKey.set(row.key, row)
+        }
 
         for (const {login, mark, window, ended} of answered) {
             const reached = window && shift(window.until, -overlapMs);
@@ -675,8 +687,9 @@ export function createOpenWorkProducer({
             },
             // the earliest seat's watermark bounds what is still closing, and seeds a seat that joins later
             watermark = Object.values(marks).map(mark => mark.watermark).filter(Boolean).sort()[0] ?? null,
+            rows      = [...openByKey.values()],
             next      = reduceOpenWork({previous: state.snapshot, observed: {rows, complete, missed, searches}, terminal, closeout, since: state.watermark ?? null, id: at, identities}),
-            coverage  = complete && outside.complete && closeoutRead.complete && !rows.some(row => row.partial) && terminal.complete ? 'complete' : 'partial',
+            coverage  = !searches.disputedHeads && complete && outside.complete && closeoutRead.complete && !rows.some(row => row.partial) && terminal.complete ? 'complete' : 'partial',
             readerOf  = new Map(seats.filter(seat => seat.query && answered.some(read => read.seat === seat.seat)).map(seat => [seat.seat, seat])),
             retained  = await readUnblocked({
                 transitions: [...state.transitions, ...next.transitions].slice(-transitionWindow),

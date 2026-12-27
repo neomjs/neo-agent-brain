@@ -590,6 +590,100 @@ test.describe('openWorkProducer — each seat reads its own work with its own PA
         }
     };
 
+    /** @summary Restart from the saved producer and wake ledger, with the two searches independently scripted. */
+    const replayHeads = () => {
+        const store = memoryStore(), seat = '@neo-gpt';
+        let ms = Date.parse('2026-12-27T18:00:00Z'), ledger = null;
+
+        return async ({minutes = 1, held = [], ...work} = {}) => {
+            ms += minutes * 60000;
+            const
+                producer = createOpenWorkProducer({
+                    readers: async () => [
+                        {login: 'neo-opus-ada', seat: '@neo-opus-ada', query: asSeat(work).query},
+                        {login: 'neo-gpt', seat, query: asSeat({held}).query}
+                    ],
+                    repos: async () => ['acme/app'], identities, store, now: () => new Date(ms)
+                }),
+                state   = await producer.pulse(),
+                read    = createFleetOpenWorkSource({producer, now: () => ms}).readOpenWork(),
+                plan    = planOpenWorkWakes({state, ledger, now: ms, rotationSeats: ['@neo-opus-ada'], routeOf: () => 'reachable'}),
+                changes = state.transitions.filter(t => t.pulse === state.observedAt).map(t => [t.number, t.kind]);
+
+            ledger = JSON.parse(JSON.stringify(plan.ledger));
+            return {state, read, changes, wakes: plan.wakes.map(w => [w.number, w.kind, w.to]), row: read.seats[seat]?.reviewing[0]}
+        }
+    };
+
+    /** @summary A contributor PR with either a successful, held or failed workflow. */
+    const contribution = (letter, conclusion = 'SUCCESS') => {
+        const head = letter.repeat(40), author = {__typename: 'User', login: 'contributor', databaseId: 99};
+        return {
+            ...pr(), headRefOid: head, author, authorAssociation: 'CONTRIBUTOR', body: '', baseRefOid: '0'.repeat(40),
+            commitMessages: outsideCommitMessages({head, author}),
+            commits: {nodes: [{commit: {oid: head, statusCheckRollup: {state: conclusion === 'FAILURE' ? 'FAILURE' : 'SUCCESS'},
+                checkSuites: {pageInfo: {hasPreviousPage: false}, nodes: [{status: 'COMPLETED', conclusion}]}}}]}
+        }
+    };
+
+    test('disputed heads keep the reviewer episode through restart and expiry, then route a real push once', async () => {
+        const pulse = replayHeads(), review = contribution('c'), held = contribution('b', 'ACTION_REQUIRED');
+        await pulse();
+        const agreed = await pulse({held: [review], outside: [review]});
+        expect(agreed.wakes).toEqual([[7, 'review', '@neo-gpt']]);
+
+        const dispute = async (first, outside, minutes) => {
+            const result = await pulse({held: [first], outside, minutes});
+            expect(result.state.coverage).toBe('partial');
+            expect(result.state.snapshot.rows['acme/app#7']).toMatchObject({head: review.headRefOid, observedAt: agreed.state.observedAt});
+            expect(result.state.pulses.at(-1)).toMatchObject({vanished: [], calls: 8});
+            expect(result.changes).toEqual([]);
+            expect(result.wakes).toEqual([]);
+            return result
+        };
+
+        expect((await dispute(review, [held], 1)).row).toMatchObject({holder: {role: 'unknown', kind: null}, stale: false});
+        expect((await dispute(held, [review], 5)).row).toMatchObject({holder: {role: 'unknown', kind: null}, stale: true});
+        const expired = await dispute(review, [held, review], 55);
+        expect(expired.read.unobserved).toBe(1);
+        expect(expired.row).toBeUndefined();
+        expect(await pulse({held: [review], outside: [review]})).toMatchObject({wakes: [], changes: [], row: {holder: {kind: 'review'}}});
+        const next = contribution('d', 'ACTION_REQUIRED');
+        expect(await pulse({held: [next], outside: [next]})).toMatchObject({changes: [[7, 'head']], wakes: [[7, 'approve-runs', '@neo-opus-ada']]});
+        expect((await pulse({held: [next], outside: [next]})).wakes).toEqual([])
+    });
+
+    test('disputed heads neither admit an overlapping close nor suppress another PR or a later terminal read', async () => {
+        const pulse = replayHeads(), a = pr(), b = pr(), ended = closed(7, '2026-12-27T18:01:30Z');
+        b.headRefOid = b.commits.nodes[0].commit.oid = 'b1';
+        await pulse();
+        const conflict = await pulse({held: [a], authored: [b], closed: [ended]});
+        expect(conflict.state.coverage).toBe('partial');
+        expect(conflict.state.snapshot.rows).toEqual({});
+        expect(conflict.state.snapshot.closed).toEqual({});
+        expect(conflict.changes).toEqual([]);
+        expect(conflict.wakes).toEqual([]);
+
+        const settled = await pulse({held: [a], authored: [a, pr({number: 8})]});
+        expect(settled.changes).toEqual([[7, 'review-requested'], [8, 'opened'], [8, 'review-requested']]);
+        expect(settled.wakes).toEqual([[7, 'review', '@neo-gpt'], [8, 'review', '@neo-gpt']]);
+        const overlap = await pulse({held: [b], authored: [a, pr({number: 9})], closed: [ended, closed(8, ended.closedAt)]});
+        expect(overlap.changes).toEqual([[9, 'opened'], [9, 'review-requested'], [8, 'closed']]);
+        expect(overlap.wakes).toEqual([[9, 'review', '@neo-gpt']]);
+        expect((await pulse({closed: [ended]})).changes).toEqual([[7, 'closed']]);
+        expect((await pulse({closed: [ended]})).changes).toEqual([])
+    });
+
+    test('disputed heads suspend even a red holder while an incomplete list on a known red head still routes', async () => {
+        const pulse = replayHeads(), red = contribution('e', 'FAILURE');
+        red.reviewRequests.pageInfo.hasNextPage = true;
+        await pulse();
+        expect((await pulse({outside: [red]})).wakes).toEqual([[7, 'repair-ci', '@neo-opus-ada']]);
+        const conflict = await pulse({held: [contribution('f')], outside: [red]});
+        expect(conflict.row.holder).toEqual({role: 'unknown', kind: null, ids: []});
+        expect(conflict.wakes).toEqual([])
+    });
+
     test('every seat reads only its own login\'s work, and the rows merge: a PR one seat holds is read once', async () => {
         const
             adaSeat    = asSeat({authored: [pr()]}),
