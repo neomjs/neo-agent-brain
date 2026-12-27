@@ -732,6 +732,29 @@ class ConfigBase extends ConfigProvider {
                  * @type {number}
                  */
                 shutdownBudgetMs: leaf(10000, 'NEO_FLEET_SHUTDOWN_BUDGET_MS', 'number'),
+                /**
+                 * Limits of a seat that speaks the Agent Client Protocol (`acp/Seat.mjs`, `acp/Connection.mjs`).
+                 */
+                acp: {
+                    /**
+                     * The longest line an agent may send, in characters. One message is one line, and a message
+                     * can carry a whole file or a picture. Past it the connection closes.
+                     * @type {number}
+                     */
+                    maxLineLength: leaf(32 * 1024 * 1024, 'NEO_FLEET_ACP_MAX_LINE_LENGTH', 'number'),
+                    /**
+                     * How long an agent has for its hello, and again for opening or loading its session, which
+                     * includes connecting to the session's MCP servers. Milliseconds.
+                     * @type {number}
+                     */
+                    startTimeoutMs: leaf(60000, 'NEO_FLEET_ACP_START_TIMEOUT_MS', 'number'),
+                    /**
+                     * How long an agent has to end after its input closed, and again after `SIGTERM`, before
+                     * the next step follows. Milliseconds.
+                     * @type {number}
+                     */
+                    stopGraceMs: leaf(2000, 'NEO_FLEET_ACP_STOP_GRACE_MS', 'number')
+                },
                 harnessBinaries : {
                     /**
                      * The antigravity harness binary — the app-bundle MAIN binary (a directly
