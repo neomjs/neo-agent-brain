@@ -71,45 +71,22 @@ const PUBLISH_PATCH_IDENTITY_KEYS = new Set([
     'from', 'editedBy', 'createdBy', 'approvedBy', 'actor', 'who', 'sender', 'viewer', 'viewerIdentity'
 ]);
 
-/**
- * @summary Reports whether `value` is a non-null, non-array object.
- * @private
- */
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
+/** @summary Reports whether `value` is a non-null, non-array object. @private */
+const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
-/**
- * @summary Reports whether `value` is a non-blank string.
- * @private
- */
-function isNonEmptyString(value) {
-    return typeof value === 'string' && value.trim().length > 0
-}
+/** @summary Reports whether `value` is a non-blank string. @private */
+const isNonEmptyString = value => typeof value === 'string' && value.trim().length > 0;
 
-/**
- * @summary Reports whether `target` names a concrete remote MCP tenant selection.
- * @private
- */
-function isTenantMcpTarget(target) {
-    return target?.kind === 'tenant' && isNonEmptyString(target.tenantId)
-}
+/** @summary Reports whether `target` names a concrete remote MCP tenant selection. @private */
+const isTenantMcpTarget = target => target?.kind === 'tenant' && isNonEmptyString(target.tenantId);
 
-/**
- * @summary Copies whitelisted properties from `source` matching `predicate`.
- * @private
- */
-function pickKeys(source, keys, predicate = value => value !== undefined) {
-    return Object.fromEntries(keys.filter(key => predicate(source[key], key)).map(key => [key, source[key]]))
-}
+/** @summary Copies whitelisted properties from `source` matching `predicate`. @private */
+const pickKeys = (source, keys, predicate = value => value !== undefined) =>
+    Object.fromEntries(keys.filter(key => predicate(source[key], key)).map(key => [key, source[key]]));
 
-/**
- * @summary Copies whitelisted string properties from `source`, optionally skipping empty strings.
- * @private
- */
-function pickStrings(source, keys, {nonEmpty = false} = {}) {
-    return pickKeys(source, keys, value => typeof value === 'string' && (!nonEmpty || value.length > 0))
-}
+/** @summary Copies whitelisted string properties from `source`, optionally skipping empty strings. @private */
+const pickStrings = (source, keys, {nonEmpty = false} = {}) =>
+    pickKeys(source, keys, value => typeof value === 'string' && (!nonEmpty || value.length > 0));
 
 /**
  * @summary Delegates a read-observe or runtime-write verb to an optional injected source, returning an unavailable or not-wired envelope when absent.
@@ -127,23 +104,15 @@ function delegateReadSource(source, method, params, label, fallback = null) {
         : {capability: {state: 'unavailable', reason}, ...(typeof fallback === 'function' ? fallback() : fallback)}
 }
 
-/**
- * @summary Builds the viewer-scoped paged unavailable fallback body for memory and turn reads.
- * @private
- */
-function unavailablePagedRead(idKey, idValue, page, itemsKey, tail) {
-    return {viewer: null, [idKey]: idValue || null, page, [itemsKey]: [], count: 0, ...tail}
-}
+/** @summary Builds the viewer-scoped paged unavailable fallback body for memory and turn reads. @private */
+const unavailablePagedRead = (idKey, idValue, page, itemsKey, tail) =>
+    ({viewer: null, [idKey]: idValue || null, page, [itemsKey]: [], count: 0, ...tail});
 
-/**
- * @summary Reads the fleet registry's custody directory when `getDataDir` is exposed.
- * @private
- */
-function getCustodyDir(bridge) {
+/** @summary Reads the fleet registry's custody directory when `getDataDir` is exposed. @private */
+const getCustodyDir = bridge => {
     const registry = bridge.getRegistry();
-
     return typeof registry?.getDataDir === 'function' ? registry.getDataDir() : null
-}
+};
 
 /**
  * @summary Memoizes `target[valueKey]` while `deps` match `target[depsKey]` by `===`, rebuilding on mismatch or external reset.
