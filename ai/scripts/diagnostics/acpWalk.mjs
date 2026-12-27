@@ -19,8 +19,8 @@
 
 import 'neo.mjs/src/Neo.mjs';
 import 'neo.mjs/src/core/_export.mjs';
+import {once}                          from 'node:events';
 import fs                              from 'node:fs';
-import {createInterface}               from 'node:readline/promises';
 import {Command, InvalidArgumentError} from 'commander';
 import Walk                            from '../../services/fleet/acp/Walk.mjs';
 
@@ -95,17 +95,16 @@ function parse(argv) {
 async function waitForLogin({authMethods}) {
     if (!process.stdin.isTTY) return false;
 
-    const prompt = createInterface({input: process.stdin, output: process.stdout});
-
     console.log('\nThe agent wants a login. Do it in another terminal, in one of these ways:');
     authMethods.forEach(({description, name}) => console.log(`- ${name}${description ? `: ${description}` : ''}`));
 
-    try {
-        await prompt.question('\nPress Enter when you are logged in. ');
-        return true
-    } finally {
-        prompt.close()
-    }
+    process.stdout.write('\nPress Enter when you are logged in. ');
+
+    // A plain read and no line editor, which would keep Ctrl+C to itself
+    await once(process.stdin.resume(), 'data');
+    process.stdin.pause();
+
+    return true
 }
 
 for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {

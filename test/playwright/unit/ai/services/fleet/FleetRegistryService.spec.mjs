@@ -657,6 +657,7 @@ test.describe('Neo.ai.services.fleet.FleetRegistryService.configureAgent — the
             },
             adapterOwners = new Map([
                 ['ai/services/fleet/FleetLifecycleService.mjs', new Set([codexAdapterToken])],
+                ['ai/services/fleet/acp/WalkServer.mjs', new Set([claudeAdapterToken])], // the protocol's word is the same
                 ['ai/services/fleet/prepareManagedAgentWorkspace.mjs', new Set([claudeAdapterToken])],
                 ['learn/agentos/cloud-deployment/ClientAuthentication.md',
                     new Set([codexAdapterToken, claudeAdapterToken])],
