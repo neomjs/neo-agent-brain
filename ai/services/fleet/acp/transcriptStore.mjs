@@ -20,6 +20,7 @@ const
     DIR_MODE         = 0o700,
     FILE_MODE        = 0o600,
     HEAD_SCAN_BYTES  = 32 * 1024,
+    PROBE_HALF_BYTES = 4 * 1024,
     TAIL_CHUNK_BYTES = 64 * 1024;
 
 /**
@@ -100,21 +101,53 @@ export function ensureTranscriptDir(dir) {
 }
 
 /**
+ * @summary Restores an archived `.jsonl.gz` session back to plain `.jsonl` atomically before a
+ * writer reopens that session, preserving every prior turn and sequence number across rotations.
+ * If both plain and `.gz` copies exist from an interrupted prior rename/unlink, retains the non-empty
+ * plain copy and removes the redundant archive.
+ * @param {String} filePath Path to the plain `.jsonl` file.
+ * @returns {Boolean} `true` when an archived copy was restored or reconciled.
+ */
+export function restoreArchivedSession(filePath) {
+    const gzPath = `${filePath}.gz`;
+
+    if (!fs.existsSync(gzPath)) return false;
+
+    const hasPlainContent = fs.existsSync(filePath) && fs.statSync(filePath).size > 0;
+
+    if (!hasPlainContent) {
+        const
+            tmpPath = `${filePath}.${process.pid}.restore.tmp`,
+            plain   = zlib.gunzipSync(fs.readFileSync(gzPath));
+
+        fs.writeFileSync(tmpPath, plain, {mode: FILE_MODE});
+        fs.chmodSync(tmpPath, FILE_MODE);
+        fs.renameSync(tmpPath, filePath)
+    }
+
+    fs.unlinkSync(gzPath);
+
+    return true
+}
+
+/**
  * @summary Repairs a crash-truncated trailing fragment at the end of an existing `.jsonl` file by
  * truncating back to the last complete valid JSONL line boundary so subsequent appends never fuse
  * onto half-written bytes.
  * @param {String} filePath
- * @returns {{lastSeq: Number, lastTurn: Number}} Monotonic counters restored from the last valid line.
+ * @returns {{lastKind: String|null, lastReplayed: Boolean, lastSeq: Number, lastTurn: Number}} Monotonic counters and state restored from the last valid line.
  */
 export function repairTrailingFragment(filePath) {
-    if (!fs.existsSync(filePath)) return {lastSeq: 0, lastTurn: 0};
+    const empty = {lastKind: null, lastReplayed: false, lastSeq: 0, lastTurn: 0};
+
+    if (!fs.existsSync(filePath)) return empty;
 
     const
         fd   = fs.openSync(filePath, 'r+'),
         size = fs.fstatSync(fd).size;
 
     try {
-        if (size === 0) return {lastSeq: 0, lastTurn: 0};
+        if (size === 0) return empty;
 
         let pos      = size,
             carry    = Buffer.alloc(0),
@@ -140,7 +173,7 @@ export function repairTrailingFragment(filePath) {
                 if (prevNl === -1) {
                     if (readStart === 0) {
                         fs.ftruncateSync(fd, 0);
-                        return {lastSeq: 0, lastTurn: 0}
+                        return empty
                     }
 
                     carry    = combined;
@@ -171,7 +204,12 @@ export function repairTrailingFragment(filePath) {
 
                     if (keepBytes < size) fs.ftruncateSync(fd, keepBytes);
 
-                    return {lastSeq: entry.seq, lastTurn: Number.isInteger(entry.turn) ? entry.turn : 0}
+                    return {
+                        lastKind    : entry.kind ?? null,
+                        lastReplayed: Boolean(entry.replayed),
+                        lastSeq     : entry.seq,
+                        lastTurn    : Number.isInteger(entry.turn) ? entry.turn : 0
+                    }
                 }
 
                 validEnd = basePos + lineStart;
@@ -180,13 +218,13 @@ export function repairTrailingFragment(filePath) {
 
             if (readStart === 0) {
                 if (validEnd < size) fs.ftruncateSync(fd, 0);
-                return {lastSeq: 0, lastTurn: 0}
+                return empty
             }
 
             pos = readStart
         }
 
-        return {lastSeq: 0, lastTurn: 0}
+        return empty
     } finally {
         fs.closeSync(fd)
     }
@@ -268,7 +306,7 @@ function readTailEntries(fd, endOffset, {accept=null, limit, maxBytes}) {
                 return {bytes, entries: entries.reverse(), hasMore, truncatedByBytes}
             }
 
-            if (bytes + entryBytes > maxBytes) {
+            if (entries.length > 0 && bytes + entryBytes > maxBytes) {
                 hasMore          = true;
                 truncatedByBytes = true;
                 return {bytes, entries: entries.reverse(), hasMore, truncatedByBytes}
@@ -285,66 +323,106 @@ function readTailEntries(fd, endOffset, {accept=null, limit, maxBytes}) {
 }
 
 /**
- * @summary Reads the first complete valid JSONL entry at or after `offset` in an open file.
+ * @summary Reads the complete newline-delimited record `[lineStart, lineEnd)` containing byte `mid`
+ * within record-aligned bounds `[low, high]`. Uses a single small centered read for typical lines
+ * and widens in chunks for arbitrarily long records so binary search stays O(log N) on large files
+ * while guaranteeing strict interval shrinkage on long lines.
  * @param {Number} fd
- * @param {Number} size
- * @param {Number} offset
- * @returns {{entry: Object, lineEnd: Number, lineStart: Number}|null}
+ * @param {Number} low   Record-aligned inclusive lower bound.
+ * @param {Number} high  Record-aligned exclusive upper bound.
+ * @param {Number} mid   Byte offset in `[low, high)`.
+ * @returns {{entry: Object|null, lineEnd: Number, lineStart: Number, terminated: Boolean}}
  * @private
  */
-function readEntryAtOrAfter(fd, size, offset) {
-    let pos      = Math.max(0, offset),
-        skipHead = pos > 0,
-        rest     = Buffer.alloc(0);
+function readEntryContaining(fd, low, high, mid) {
+    const
+        probeStart = Math.max(low, mid - PROBE_HALF_BYTES),
+        probeEnd   = Math.min(high, mid + PROBE_HALF_BYTES),
+        probeBuf   = Buffer.allocUnsafe(probeEnd - probeStart),
+        probeRead  = fs.readSync(fd, probeBuf, 0, probeBuf.length, probeStart),
+        relMid     = mid - probeStart;
 
-    while (pos < size) {
-        const
-            readLen  = Math.min(TAIL_CHUNK_BYTES, size - pos),
-            buf      = Buffer.allocUnsafe(readLen),
-            actual   = fs.readSync(fd, buf, 0, readLen, pos),
-            chunk    = actual < readLen ? buf.subarray(0, actual) : buf,
-            combined = rest.length ? Buffer.concat([rest, chunk]) : chunk,
-            basePos  = pos - rest.length;
+    let lineStart = low;
 
-        let cursor = 0;
+    if (mid > low) {
+        const localPrev = relMid > 0 ? probeBuf.lastIndexOf(0x0a, Math.min(relMid - 1, probeRead - 1)) : -1;
 
-        if (skipHead) {
-            const firstNl = combined.indexOf(0x0a);
+        if (localPrev !== -1) {
+            lineStart = probeStart + localPrev + 1
+        } else if (probeStart > low) {
+            let scanEnd = probeStart;
 
-            if (firstNl === -1) {
-                pos += actual;
-                rest = Buffer.alloc(0);
-                continue
+            while (scanEnd > low) {
+                const
+                    scanStart = Math.max(low, scanEnd - TAIL_CHUNK_BYTES),
+                    chunkBuf  = Buffer.allocUnsafe(scanEnd - scanStart),
+                    got       = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, scanStart),
+                    nl        = chunkBuf.lastIndexOf(0x0a, got - 1);
+
+                if (nl !== -1) {
+                    lineStart = scanStart + nl + 1;
+                    break
+                }
+
+                scanEnd = scanStart
             }
-
-            cursor   = firstNl + 1;
-            skipHead = false
         }
-
-        while (cursor < combined.length) {
-            const nl = combined.indexOf(0x0a, cursor);
-
-            if (nl === -1) break;
-
-            const entry = parseTranscriptLine(combined.subarray(cursor, nl).toString('utf8'));
-
-            if (entry) {
-                return {entry, lineEnd: basePos + nl + 1, lineStart: basePos + cursor}
-            }
-
-            cursor = nl + 1
-        }
-
-        rest = combined.subarray(cursor);
-        pos += actual
     }
 
-    return null
+    let lineEnd    = high,
+        terminated = false;
+
+    const localNext = relMid < probeRead ? probeBuf.indexOf(0x0a, relMid) : -1;
+
+    if (localNext !== -1) {
+        lineEnd    = probeStart + localNext + 1;
+        terminated = true
+    } else if (probeEnd < high) {
+        let scanStart = probeEnd;
+
+        while (scanStart < high) {
+            const
+                scanEnd  = Math.min(high, scanStart + TAIL_CHUNK_BYTES),
+                chunkBuf = Buffer.allocUnsafe(scanEnd - scanStart),
+                got      = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, scanStart),
+                nl       = chunkBuf.indexOf(0x0a, 0);
+
+            if (nl !== -1 && nl < got) {
+                lineEnd    = scanStart + nl + 1;
+                terminated = true;
+                break
+            }
+
+            scanStart = scanEnd
+        }
+    }
+
+    const textEnd = terminated ? lineEnd - 1 : lineEnd;
+    let   rawLine;
+
+    if (lineStart >= probeStart && textEnd <= probeStart + probeRead) {
+        rawLine = probeBuf.subarray(lineStart - probeStart, textEnd - probeStart).toString('utf8')
+    } else {
+        const
+            len     = Math.max(0, textEnd - lineStart),
+            lineBuf = Buffer.allocUnsafe(len),
+            got     = len > 0 ? fs.readSync(fd, lineBuf, 0, len, lineStart) : 0;
+
+        rawLine = lineBuf.subarray(0, got).toString('utf8')
+    }
+
+    return {
+        entry: parseTranscriptLine(rawLine),
+        lineEnd,
+        lineStart,
+        terminated
+    }
 }
 
 /**
- * @summary Binary-searches a sorted append-only `.jsonl` file for the byte offset of the first
- * entry whose `keyFn(entry) >= target`. Runs in O(log(fileSize)) reads.
+ * @summary Binary-searches a sorted append-only `.jsonl` file for the exact record-aligned byte
+ * offset of the first entry whose `keyFn(entry) >= target`. Every iteration strictly shrinks
+ * `[low, high)` by at least half regardless of line length, terminating in O(log(fileSize)) steps.
  * @param {Number}   fd
  * @param {Number}   size
  * @param {Number}   target
@@ -353,20 +431,31 @@ function readEntryAtOrAfter(fd, size, offset) {
  * @private
  */
 function lowerBoundByteOffset(fd, size, target, keyFn) {
-    let low  = 0,
-        high = size;
+    const maxSteps = Math.ceil(Math.log2(size + 1)) + 8;
 
-    while (high - low > TAIL_CHUNK_BYTES) {
+    let low   = 0,
+        high  = size,
+        steps = 0;
+
+    while (low < high) {
+        if (++steps > maxSteps) {
+            throw new Error(`lowerBoundByteOffset exceeded O(log N) step bound (${maxSteps}) for size ${size}`)
+        }
+
         const
-            mid   = Math.floor((low + high) / 2),
-            found = readEntryAtOrAfter(fd, size, mid);
+            mid = Math.floor((low + high) / 2),
+            rec = readEntryContaining(fd, low, high, mid);
 
-        if (!found) {
-            high = mid
-        } else if (keyFn(found.entry) < target) {
-            low = found.lineEnd
+        if (!rec.entry) {
+            if (!rec.terminated && rec.lineEnd === high) {
+                high = rec.lineStart
+            } else {
+                low = rec.lineEnd
+            }
+        } else if (keyFn(rec.entry) < target) {
+            low = rec.lineEnd
         } else {
-            high = found.lineStart
+            high = rec.lineStart
         }
     }
 
@@ -449,7 +538,7 @@ function readForwardEntries(fd, size, startOffset, {accept=null, limit, maxBytes
                 return {bytes, entries, hasMore, truncatedByBytes}
             }
 
-            if (bytes + entryBytes > maxBytes) {
+            if (entries.length > 0 && bytes + entryBytes > maxBytes) {
                 hasMore          = true;
                 truncatedByBytes = true;
                 return {bytes, entries, hasMore, truncatedByBytes}
@@ -527,7 +616,7 @@ function sliceEntriesInMemory(allEntries, {after, before, lastTurnFirst, limit, 
             break
         }
 
-        if (bytes + entryBytes > maxBytes) {
+        if (selected.length > 0 && bytes + entryBytes > maxBytes) {
             hasMore          = true;
             truncatedByBytes = true;
             break
@@ -697,11 +786,7 @@ export function readTranscript({
             let endOffset = size;
 
             if (beforeSeq !== null) {
-                const candidate = lowerBoundByteOffset(fd, size, beforeSeq, entry => entry.seq);
-
-                // Include two chunks past the lower bound so backward scanning starts strictly past
-                // the `seq >= beforeSeq` boundary even when a line straddles one chunk boundary.
-                endOffset = Math.min(size, candidate + TAIL_CHUNK_BYTES * 2)
+                endOffset = lowerBoundByteOffset(fd, size, beforeSeq, entry => entry.seq)
             }
 
             page = readTailEntries(fd, endOffset, {
@@ -743,7 +828,10 @@ function summarizeEntry(entry) {
     if (entry.kind === 'message' || entry.kind === 'thought') return clip(entry.text ?? '');
     if (entry.kind === 'tool_call')  return clip(`${entry.title ?? entry.toolCallId ?? 'tool'} (${entry.status ?? 'unknown'})`);
     if (entry.kind === 'permission') return clip(`permission: ${entry.toolCall?.title ?? 'request'} -> ${entry.optionId ?? entry.outcome ?? ''}`);
-    if (entry.kind === 'plan')       return clip(`plan (${Array.isArray(entry.entries) ? entry.entries.length : 0} steps)`);
+    if (entry.kind === 'plan') {
+        const count = Array.isArray(entry.entries) ? entry.entries.length : (entry.count ?? 0);
+        return clip(`plan (${count} steps)`)
+    }
     if (entry.kind === 'turn_end')   return clip(`turn ${entry.turn ?? 0} ended (${entry.stopReason ?? 'end_turn'})`);
     if (entry.kind === 'usage')      return clip('usage update');
 
@@ -809,6 +897,12 @@ function inspectSessionFile(filePath, stem, compressed) {
             if (stat.size > readLen) lines.pop();
 
             headEntries = lines.map(parseTranscriptLine).filter(Boolean).slice(0, 16);
+
+            if (!headEntries.length && stat.size > 0) {
+                const first = readEntryContaining(fd, 0, stat.size, 0);
+
+                if (first.entry) headEntries = [first.entry]
+            }
 
             const tail = readTailEntries(fd, stat.size, {limit: 8, maxBytes: TAIL_CHUNK_BYTES});
 

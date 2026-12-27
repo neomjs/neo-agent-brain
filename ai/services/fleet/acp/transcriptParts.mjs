@@ -233,15 +233,16 @@ function sliceUtf8(text, maxBytes) {
 
 /**
  * @summary Pure large-result cutter: measures a value's serialized UTF-8 byte length and, when it
- * exceeds `maxBytes`, returns a compact preview alongside the full payload to spill beside the
- * transcript file with its exact byte size.
- * @param {*}      value
- * @param {Object} [options={}]
- * @param {Number} [options.maxBytes=16384]
- * @param {Number} [options.previewBytes=1024]
+ * exceeds `maxBytes` (or `force` is set), returns a compact preview alongside the full payload to
+ * spill beside the transcript file with its exact byte size.
+ * @param {*}       value
+ * @param {Object}  [options={}]
+ * @param {Boolean} [options.force=false]
+ * @param {Number}  [options.maxBytes=16384]
+ * @param {Number}  [options.previewBytes=1024]
  * @returns {{bytes: Number, extension: String, payload: String|null, preview: *, truncated: Boolean}}
  */
-export function cutLargeResult(value, {maxBytes=16 * 1024, previewBytes=PREVIEW_MAX_BYTES}={}) {
+export function cutLargeResult(value, {force=false, maxBytes=16 * 1024, previewBytes=PREVIEW_MAX_BYTES}={}) {
     if (value === null || value === undefined) {
         return {bytes: 0, extension: 'txt', payload: null, preview: value, truncated: false}
     }
@@ -251,7 +252,7 @@ export function cutLargeResult(value, {maxBytes=16 * 1024, previewBytes=PREVIEW_
         serialized = isString ? value : JSON.stringify(value),
         bytes      = Buffer.byteLength(serialized, 'utf8');
 
-    if (bytes <= maxBytes) {
+    if (!force && bytes <= maxBytes) {
         return {bytes, extension: isString ? 'txt' : 'json', payload: null, preview: value, truncated: false}
     }
 

@@ -7,6 +7,7 @@ import {
     describeStreamChunk,
     isDroppedUpdateKind,
     joinStreamChunk,
+    MAX_TRANSCRIPT_READ_BYTES,
     mergeToolCallUpdate,
     redactValue,
     sessionFileStem,
@@ -17,10 +18,14 @@ import {
     ensureTranscriptDir,
     listTranscripts,
     readTranscript,
-    repairTrailingFragment
+    repairTrailingFragment,
+    restoreArchivedSession
 } from './transcriptStore.mjs';
 
-const FILE_MODE = 0o600;
+const
+    FILE_MODE           = 0o600,
+    PRESERVED_KEYS      = new Set(['agentId', 'count', 'interrupted', 'kind', 'replayed', 'role', 'seq', 'sessionId', 'status', 'stopReason', 'toolCallId', 'ts', 'turn']),
+    SPILLABLE_FIELDS    = ['content', 'entries', 'rawInput', 'rawOutput', 'result', 'text'];
 
 /**
  * @summary Durable, append-only JSONL transcript writer for one ACP seat.
@@ -96,6 +101,12 @@ class Transcript extends Base {
      */
     hasPriorEntries = false
     /**
+     * Whether open buffers currently hold `session/load` replayed frames rather than live turn events.
+     * @member {Boolean} inReplay=false
+     * @protected
+     */
+    inReplay = false
+    /**
      * Buffered latest `plan` update awaiting flush.
      * @member {Object|null} openPlan=null
      * @protected
@@ -136,6 +147,12 @@ class Transcript extends Base {
      */
     turn = 0
     /**
+     * Whether a live turn started via {@link #onTurnStart} has not yet emitted a `turn_end` record.
+     * @member {Boolean} turnOpen=false
+     * @protected
+     */
+    turnOpen = false
+    /**
      * Unsubscribe hooks registered on {@link #seat} via `observeConfig`.
      * @member {Function[]} unobservers=[]
      * @protected
@@ -151,7 +168,12 @@ class Transcript extends Base {
         let me = this;
 
         if (me.sessionId) {
-            me.flushAll({interrupted})
+            me.flushAll({interrupted});
+
+            if (interrupted && me.turnOpen) {
+                me.turnOpen = false;
+                me.writeEntry({interrupted: true, kind: 'turn_end', stopReason: 'interrupted'})
+            }
         }
 
         if (me.fd !== null) {
@@ -166,9 +188,11 @@ class Transcript extends Base {
 
         me.filePath        = null;
         me.hasPriorEntries = false;
+        me.inReplay        = false;
         me.sessionId       = null;
         me.seq             = 0;
-        me.turn            = 0
+        me.turn            = 0;
+        me.turnOpen        = false
     }
 
     /**
@@ -292,7 +316,12 @@ class Transcript extends Base {
         const plan = me.openPlan;
 
         me.openPlan = null;
-        me.writeEntry({entries: plan.entries, kind: 'plan'})
+
+        const payload = {entries: plan.entries, kind: 'plan'};
+
+        if (plan.replayed) payload.replayed = true;
+
+        me.writeEntry(payload)
     }
 
     /**
@@ -318,9 +347,10 @@ class Transcript extends Base {
             text: stream.text
         };
 
-        if (stream.role)          payload.role   = stream.role;
-        if (stream.blocks.length) payload.blocks = stream.blocks;
+        if (stream.role)          payload.role        = stream.role;
+        if (stream.blocks.length) payload.blocks      = stream.blocks;
         if (interrupted)          payload.interrupted = true;
+        if (stream.replayed)      payload.replayed    = true;
 
         me.writeEntry(payload)
     }
@@ -337,7 +367,12 @@ class Transcript extends Base {
         const usage = me.openUsage;
 
         me.openUsage = null;
-        me.writeEntry({kind: 'usage', usage})
+
+        const payload = {kind: 'usage', usage: usage.payload};
+
+        if (usage.replayed) payload.replayed = true;
+
+        me.writeEntry(payload)
     }
 
     /**
@@ -386,13 +421,24 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Flushes open buffers as interrupted when the seat crashes or stops mid-turn.
+     * @summary Flushes open buffers as interrupted when the seat crashes or stops mid-turn, or
+     * flushes completed replay buffers when the seat settles into `idle`.
      * @param {String} state
      * @protected
      */
     onSeatStateChange(state) {
+        let me = this;
+
         if (state === 'failed' || state === 'stopped') {
-            this.flushAll({interrupted: true})
+            me.flushAll({interrupted: true});
+
+            if (me.turnOpen) {
+                me.turnOpen = false;
+                me.writeEntry({interrupted: true, kind: 'turn_end', stopReason: 'interrupted'})
+            }
+        } else if (state === 'idle' && me.inReplay) {
+            me.flushAll({interrupted: false});
+            me.inReplay = false
         }
     }
 
@@ -417,14 +463,17 @@ class Transcript extends Base {
         if (!me.ensureSession(sessionId)) return;
 
         me.flushAll({interrupted});
+        me.inReplay = false;
+        me.turnOpen = false;
 
         const payload = {
             kind      : 'turn_end',
             stopReason: stopReason ?? 'end_turn'
         };
 
-        if (usage) payload.usage = usage;
-        if (error) payload.error = error;
+        if (usage)       payload.usage       = usage;
+        if (error)       payload.error       = error;
+        if (interrupted) payload.interrupted = true;
 
         me.writeEntry(payload);
         me.enforceRetention()
@@ -441,7 +490,9 @@ class Transcript extends Base {
         if (!me.ensureSession(sessionId)) return;
 
         me.flushAll({interrupted: false});
+        me.inReplay = false;
         me.turn++;
+        me.turnOpen = true;
 
         const
             blocks = Array.isArray(content) ? content : [{text: String(content ?? ''), type: 'text'}],
@@ -460,7 +511,8 @@ class Transcript extends Base {
     /**
      * @summary Handles one `session/update` notification from the seat. Replayed history frames are
      * skipped when this session already has persisted entries on disk so `session/load` never
-     * duplicates a recorded conversation.
+     * duplicates a recorded conversation; into an empty session, alternating user/agent replay
+     * frames restore monotonically numbered turns.
      * @param {Object} data
      * @protected
      */
@@ -475,16 +527,37 @@ class Transcript extends Base {
 
         if (isDroppedUpdateKind(kind)) return;
 
-        if (describeStreamChunk(kind)) {
-            me.flushPlan();
-            me.flushUsage();
+        if (replay) {
+            me.inReplay = true
+        } else if (me.inReplay) {
+            me.flushAll({interrupted: false});
+            me.inReplay = false
+        }
+
+        const descriptor = describeStreamChunk(kind);
+
+        if (descriptor) {
+            const continuingUser = descriptor.kind === 'message' && descriptor.role === 'user' &&
+                me.openStream?.kind === 'message' && me.openStream?.role === 'user';
+
+            if (descriptor.kind === 'message' && descriptor.role === 'user' && !continuingUser) {
+                me.flushAll({interrupted: false});
+                me.turn++
+            } else {
+                if (me.turn === 0) me.turn = 1;
+                me.flushPlan();
+                me.flushUsage()
+            }
 
             const {flushed, open} = joinStreamChunk(me.openStream, update);
 
             if (flushed) me.flushStream({stream: flushed});
+            if (replay)  open.replayed = true;
             me.openStream = open;
             return
         }
+
+        if (me.turn === 0) me.turn = 1;
 
         if (kind === 'tool_call' || kind === 'tool_call_update') {
             me.flushStream();
@@ -494,9 +567,11 @@ class Transcript extends Base {
                 id     = update.toolCallId ?? `call-${me.seq + 1}`,
                 merged = mergeToolCallUpdate(me.openTools.get(id) ?? null, {...update, toolCallId: id});
 
+            if (replay) merged.replayed = true;
+
             if (TERMINAL_TOOL_STATUSES.has(merged.status)) {
                 me.openTools.delete(id);
-                me.writeToolCall(merged, {interrupted: merged.status === 'cancelled'})
+                me.writeToolCall(merged, {interrupted: merged.status === 'cancelled', replayed: Boolean(merged.replayed)})
             } else {
                 me.openTools.set(id, merged)
             }
@@ -506,21 +581,26 @@ class Transcript extends Base {
 
         if (kind === 'plan') {
             me.flushStream();
-            me.openPlan = {entries: update.entries ?? []};
+            me.openPlan = {entries: update.entries ?? [], replayed: Boolean(replay)};
             return
         }
 
         if (kind === 'usage_update') {
             const {sessionUpdate: _ignored, ...rest} = update;
 
-            me.openUsage = rest;
+            me.openUsage = {payload: rest, replayed: Boolean(replay)};
             return
         }
 
         if (kind === 'session_info_update') {
             if (typeof update.title === 'string' && update.title.trim()) {
                 me.flushStream();
-                me.writeEntry({kind: 'session_info', title: update.title.trim()})
+
+                const payload = {kind: 'session_info', title: update.title.trim()};
+
+                if (replay) payload.replayed = true;
+
+                me.writeEntry(payload)
             }
             return
         }
@@ -530,14 +610,20 @@ class Transcript extends Base {
         me.flushPlan();
         me.flushUsage();
 
-        const {sessionUpdate: _kind, ...rest} = update;
+        const
+            {sessionUpdate: _kind, ...rest} = update,
+            payload                         = {kind: kind ?? 'update', ...rest};
 
-        me.writeEntry({kind: kind ?? 'update', ...rest})
+        if (replay) payload.replayed = true;
+
+        me.writeEntry(payload)
     }
 
     /**
-     * @summary Opens (or reopens after a crash/restart) the append-only `.jsonl` file for
-     * `sessionId`, repairing any incomplete trailing fragment first so `seq` stays strictly monotonic.
+     * @summary Opens (or reopens after compression/crash/restart) the append-only `.jsonl` file for
+     * `sessionId`: restores any archived `.jsonl.gz` back to plain storage first, repairs any
+     * incomplete trailing fragment so `seq` stays strictly monotonic, and appends an explicit
+     * interrupted `turn_end` marker if the previous live writer exited mid-turn.
      * @param {String} sessionId
      */
     openSession(sessionId) {
@@ -551,19 +637,33 @@ class Transcript extends Base {
         ensureTranscriptDir(dir);
 
         const
-            stem                = sessionFileStem(sessionId),
-            filePath            = path.join(dir, `${stem}.jsonl`),
-            {lastSeq, lastTurn} = repairTrailingFragment(filePath),
-            fd                  = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND, FILE_MODE);
+            stem     = sessionFileStem(sessionId),
+            filePath = path.join(dir, `${stem}.jsonl`);
+
+        restoreArchivedSession(filePath);
+
+        const
+            {lastKind, lastReplayed, lastSeq, lastTurn} = repairTrailingFragment(filePath),
+            fd                                          = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND, FILE_MODE);
 
         fs.chmodSync(filePath, FILE_MODE);
 
         me.fd              = fd;
         me.filePath        = filePath;
         me.hasPriorEntries = lastSeq > 0;
+        me.inReplay        = false;
         me.sessionId       = sessionId;
         me.seq             = lastSeq;
         me.turn            = lastTurn;
+        me.turnOpen        = false;
+
+        if (lastSeq > 0 && lastTurn > 0 && lastKind !== 'turn_end' && !lastReplayed) {
+            me.writeEntry({
+                interrupted: true,
+                kind       : 'turn_end',
+                stopReason : 'interrupted'
+            })
+        }
 
         me.enforceRetention()
     }
@@ -584,21 +684,24 @@ class Transcript extends Base {
 
     /**
      * @summary Redacts an oversized field and spills its full payload beside the `.jsonl` file when
-     * it exceeds the configured byte bound, returning an inline pointer with exact byte size.
-     * @param {*}      value
-     * @param {Number} seq
-     * @param {String} field
+     * it exceeds the configured byte bound (or when `force` is true), returning an inline pointer
+     * with exact byte size.
+     * @param {*}       value
+     * @param {Number}  seq
+     * @param {String}  field
+     * @param {Object}  [options={}]
+     * @param {Boolean} [options.force=false]
      * @returns {*}
      * @protected
      */
-    spillIfLarge(value, seq, field) {
+    spillIfLarge(value, seq, field, {force=false}={}) {
         let me = this;
 
         if (value === null || value === undefined) return value;
 
         const
             maxBytes = me.resultMaxBytes ?? AiConfig.fleet.acp.transcriptResultMaxBytes,
-            cut      = cutLargeResult(value, {maxBytes});
+            cut      = cutLargeResult(value, {force, maxBytes});
 
         if (!cut.truncated) return value;
 
@@ -619,7 +722,48 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Redacts, bounds, serializes, and appends one complete JSONL line atomically via `O_APPEND`.
+     * @summary Spills oversized `blocks` items (such as base64 images or large embedded resources)
+     * beside the `.jsonl` file while keeping block type metadata and exact byte counts inline.
+     * @param {Array}  blocks
+     * @param {Number} seq
+     * @param {Number} maxBytes
+     * @returns {Array|Object}
+     * @protected
+     */
+    spillLargeBlocks(blocks, seq, maxBytes) {
+        let me = this;
+
+        if (Buffer.byteLength(JSON.stringify(blocks), 'utf8') <= maxBytes) return blocks;
+
+        const bounded = blocks.map((block, index) => {
+            if (block === null || block === undefined) return block;
+
+            if (Buffer.byteLength(JSON.stringify(block), 'utf8') <= Math.floor(maxBytes / 2)) {
+                return block
+            }
+
+            const pointer = me.spillIfLarge(block, seq, `block-${index}`, {force: true});
+
+            return {
+                ...(block && typeof block === 'object' && typeof block.type     === 'string' ? {type    : block.type}     : {}),
+                ...(block && typeof block === 'object' && typeof block.mimeType === 'string' ? {mimeType: block.mimeType} : {}),
+                ...pointer
+            }
+        });
+
+        if (Buffer.byteLength(JSON.stringify(bounded), 'utf8') <= maxBytes) return bounded;
+
+        const pointer = me.spillIfLarge(blocks, seq, 'blocks', {force: true});
+
+        return {
+            count: blocks.length,
+            ...pointer
+        }
+    }
+
+    /**
+     * @summary Redacts, bounds every inline field and total encoded JSONL line size, serializes,
+     * and appends one complete JSONL line atomically via `O_APPEND`.
      * @param {Object} payload
      * @returns {Object|null} The entry written to disk.
      * @protected
@@ -630,25 +774,68 @@ class Transcript extends Base {
         if (me.fd === null) return null;
 
         const
-            seq      = ++me.seq,
-            redacted = redactValue(payload);
+            seq           = ++me.seq,
+            maxBytes      = me.resultMaxBytes ?? AiConfig.fleet.acp.transcriptResultMaxBytes,
+            maxEntryBytes = Math.min(MAX_TRANSCRIPT_READ_BYTES - 1024, Math.max(maxBytes + 4096, 2048)),
+            redacted      = redactValue(payload);
 
-        for (const field of ['content', 'rawInput', 'rawOutput', 'result', 'text']) {
+        for (const field of SPILLABLE_FIELDS) {
             if (Object.hasOwn(redacted, field) && redacted[field] !== null && redacted[field] !== undefined) {
-                redacted[field] = me.spillIfLarge(redacted[field], seq, field)
+                const count = field === 'entries' && Array.isArray(redacted.entries) ? redacted.entries.length : null;
+
+                redacted[field] = me.spillIfLarge(redacted[field], seq, field);
+
+                if (count !== null && redacted[field]?.truncated) {
+                    redacted.count = count
+                }
             }
         }
 
-        const
-            entry = {
-                agentId  : me.agentId ?? null,
-                seq,
-                sessionId: me.sessionId,
-                ts       : new Date().toISOString(),
-                turn     : me.turn,
-                ...redacted
-            },
+        if (Array.isArray(redacted.blocks)) {
+            redacted.blocks = me.spillLargeBlocks(redacted.blocks, seq, maxBytes)
+        }
+
+        const buildEntry = body => ({
+            agentId  : me.agentId ?? null,
+            seq,
+            sessionId: me.sessionId,
+            ts       : new Date().toISOString(),
+            turn     : me.turn,
+            ...body
+        });
+
+        let entry = buildEntry(redacted),
             line  = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
+
+        if (line.length > maxEntryBytes) {
+            const extraKeys = Object.keys(redacted)
+                .filter(key => !PRESERVED_KEYS.has(key) && redacted[key] !== null && redacted[key] !== undefined && !redacted[key]?.truncated)
+                .map(key => ({bytes: Buffer.byteLength(JSON.stringify(redacted[key]), 'utf8'), key}))
+                .sort((a, b) => b.bytes - a.bytes);
+
+            for (const {bytes, key} of extraKeys) {
+                if (line.length <= maxEntryBytes) break;
+                if (bytes <= 256) break;
+
+                redacted[key] = me.spillIfLarge(redacted[key], seq, key, {force: true});
+                entry         = buildEntry(redacted);
+                line          = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8')
+            }
+        }
+
+        if (line.length > maxEntryBytes) {
+            const compact = {
+                kind   : redacted.kind ?? 'entry',
+                payload: me.spillIfLarge(redacted, seq, 'payload', {force: true})
+            };
+
+            if (redacted.role)        compact.role        = redacted.role;
+            if (redacted.interrupted) compact.interrupted = true;
+            if (redacted.replayed)    compact.replayed    = true;
+
+            entry = buildEntry(compact);
+            line  = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8')
+        }
 
         fs.writeSync(me.fd, line);
 
@@ -660,9 +847,10 @@ class Transcript extends Base {
      * @param {Object}  tool
      * @param {Object}  [options={}]
      * @param {Boolean} [options.interrupted=false]
+     * @param {Boolean} [options.replayed=false]
      * @protected
      */
-    writeToolCall(tool, {interrupted=false}={}) {
+    writeToolCall(tool, {interrupted=false, replayed=false}={}) {
         const payload = {
             kind      : 'tool_call',
             status    : tool.status,
@@ -670,12 +858,13 @@ class Transcript extends Base {
             toolCallId: tool.toolCallId
         };
 
-        if (tool.toolKind  !== null) payload.toolKind  = tool.toolKind;
-        if (tool.rawInput  !== null) payload.rawInput  = tool.rawInput;
-        if (tool.rawOutput !== null) payload.rawOutput = tool.rawOutput;
-        if (tool.content   !== null) payload.content   = tool.content;
-        if (tool.locations !== null) payload.locations = tool.locations;
+        if (tool.toolKind  !== null) payload.toolKind    = tool.toolKind;
+        if (tool.rawInput  !== null) payload.rawInput    = tool.rawInput;
+        if (tool.rawOutput !== null) payload.rawOutput   = tool.rawOutput;
+        if (tool.content   !== null) payload.content     = tool.content;
+        if (tool.locations !== null) payload.locations   = tool.locations;
         if (interrupted)             payload.interrupted = true;
+        if (replayed)                payload.replayed    = true;
 
         this.writeEntry(payload)
     }

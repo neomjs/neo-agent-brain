@@ -11,6 +11,7 @@ import fs                     from 'node:fs';
 import os                     from 'node:os';
 import path                   from 'node:path';
 import {fileURLToPath}        from 'node:url';
+import zlib                   from 'node:zlib';
 import Neo                    from 'neo.mjs/src/Neo.mjs';
 import * as core              from 'neo.mjs/src/core/_export.mjs';
 import FleetControlBridge     from '../../../../../../../ai/services/fleet/FleetControlBridge.mjs';
@@ -39,6 +40,7 @@ import {findSecrets}                             from '../../../../../../../node
 
 const
     AGENT            = fileURLToPath(new URL('../fixtures/acpAgent.mjs', import.meta.url)),
+    REPO_ROOT        = fileURLToPath(new URL('../../../../../../../', import.meta.url)),
     TRANSCRIPT_STORE = fileURLToPath(new URL('../../../../../../../ai/services/fleet/acp/transcriptStore.mjs', import.meta.url));
 
 /**
@@ -287,40 +289,30 @@ test.describe('Neo.ai.services.fleet.acp.Transcript', () => {
     test('AC-2: process killed with SIGKILL at 20 random places and 20 mid-byte truncations stays readable, losing at most the open message', async () => {
         const
             dir          = mkDir('ac2-crash'),
-            writerScript = path.join(root, 'crash-writer.mjs'),
-            sessionId    = 'session-crash';
+            sessionId    = 'session-crash',
+            childSource  = `
+import {setup} from './test/playwright/setup.mjs';
+setup({neoConfig: {unitTestMode: true}, appConfig: {name: 'TranscriptKillChild'}});
+import Neo        from 'neo.mjs/src/Neo.mjs';
+import * as core  from 'neo.mjs/src/core/_export.mjs';
+import Transcript from './ai/services/fleet/acp/Transcript.mjs';
 
-        // Standalone child writer that appends completed JSONL entries via O_APPEND and flushes open chunks.
-        fs.writeFileSync(writerScript, `
-import fs from 'node:fs';
-import path from 'node:path';
-import {ensureTranscriptDir, repairTrailingFragment} from ${JSON.stringify(TRANSCRIPT_STORE)};
-
-const [dir, sessionId, targetCommits] = process.argv.slice(2);
-ensureTranscriptDir(dir);
-const filePath = path.join(dir, sessionId + '.jsonl');
-const {lastSeq} = repairTrailingFragment(filePath);
-const fd = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND, 0o600);
-let seq = lastSeq;
+const [dir, sessionId, targetCommits] = process.argv.slice(1);
+const t = Neo.create(Transcript, {agentId: 'neo-crash', dir});
+t.openSession(sessionId);
+const startSeq = t.seq;
 const target = Number(targetCommits);
 
 const tick = () => {
-    for (let i = 0; i < 3; i++) {
-        seq++;
-        const entry = {
-            agentId  : 'neo-crash',
-            kind     : 'message',
-            role     : 'agent',
-            seq,
-            sessionId,
-            text     : 'committed-' + seq + ' ' + 'x'.repeat(256),
-            ts       : new Date().toISOString(),
-            turn     : seq
-        };
-        fs.writeSync(fd, Buffer.from(JSON.stringify(entry) + '\\n', 'utf8'));
-        process.stdout.write(seq + '\\n');
-        if (seq - lastSeq >= target) {
-            // Simulate an open in-flight message buffered while waiting before next flush
+    for (let i = 0; i < 2; i++) {
+        t.onTurnStart({content: 'prompt-' + (t.seq + 1), sessionId});
+        t.onUpdate({sessionId, update: {content: {text: 'committed-' + (t.seq + 1) + ' ' + 'x'.repeat(256), type: 'text'}, sessionUpdate: 'agent_message_chunk'}});
+        t.onTurnEnd({sessionId, stopReason: 'end_turn'});
+        process.stdout.write(t.seq + '\\n');
+        if (t.seq - startSeq >= target) {
+            // Leave an open buffered turn in flight waiting to be killed
+            t.onTurnStart({content: 'in-flight-prompt', sessionId});
+            t.onUpdate({sessionId, update: {content: {text: 'open-unflushed-reply', type: 'text'}, sessionUpdate: 'agent_message_chunk'}});
             setInterval(() => {}, 1000);
             return;
         }
@@ -328,15 +320,16 @@ const tick = () => {
     setImmediate(tick);
 };
 tick();
-`);
+`;
 
-        // Part A: 20 real OS SIGKILL runs at 20 distinct randomized kill points.
+        // Part A: 20 real OS SIGKILL runs against the production Transcript recorder at 20 distinct kill points.
         let prevSeq = 0;
 
         for (let run = 1; run <= 20; run++) {
-            const killAfter = 1 + ((run * 7) % 11); // 20 varied commit counts across runs
+            const killAfter = 1 + ((run * 7) % 11);
 
-            const child = spawn(process.execPath, [writerScript, dir, sessionId, String(killAfter + 20)], {
+            const child = spawn(process.execPath, ['--input-type=module', '-e', childSource, dir, sessionId, String(killAfter + 6)], {
+                cwd  : REPO_ROOT,
                 stdio: ['ignore', 'pipe', 'pipe']
             });
 
@@ -380,7 +373,7 @@ tick();
             const diskLastSeq = afterKill.entries.at(-1).seq;
 
             // Every committed message is readable; at most the open in-flight message is absent
-            expect(diskLastSeq).toBeGreaterThanOrEqual(reportedSeq - 1);
+            expect(diskLastSeq).toBeGreaterThanOrEqual(reportedSeq);
             prevSeq = diskLastSeq
         }
 
@@ -425,17 +418,18 @@ tick();
             expect(readable.entries.length).toBe(beforeCount);
             expect(readable.entries.at(-1).seq).toBe(beforeCount);
 
-            // Reopening repairs the torn fragment cleanly and appends the next monotonic entry.
+            // Reopening repairs the torn fragment cleanly and appends the next monotonic turn cleanly.
             const recovered = trackTranscript({agentId: 'neo-trunc', dir: truncDir});
 
             recovered.openSession('session-trunc');
             recovered.onTurnStart({content: `recovered-${cutIndex}`, sessionId: 'session-trunc'});
+            recovered.onTurnEnd({sessionId: 'session-trunc', stopReason: 'end_turn'});
             recovered.destroy();
 
             const afterRecover = readTranscript({agentId: 'neo-trunc', dir: truncDir, limit: 200, sessionId: 'session-trunc'});
 
-            expect(afterRecover.entries.length).toBe(beforeCount + 1);
-            expect(afterRecover.entries.at(-1).seq).toBe(beforeCount + 1)
+            expect(afterRecover.entries.length).toBe(beforeCount + 2);
+            expect(afterRecover.entries.at(-1).seq).toBe(beforeCount + 2)
         }
     });
 
@@ -898,5 +892,411 @@ loop();
         } finally {
             FleetControlBridge.registry = prevRegistry
         }
+    });
+
+    test('RA-1: resuming an archived session across A -> B -> A -> B preserves monotone turns, sequences, large sidecars, and skips duplicate replay', () => {
+        const
+            dir        = mkDir('ra1-archive-resume'),
+            transcript = trackTranscript({agentId: 'neo-ra1', dir, resultMaxBytes: 1024, seatMaxBytes: 1});
+
+        // Turn 1 in A with a spilled large tool result
+        transcript.openSession('session-A');
+        transcript.onTurnStart({content: 'A turn 1 prompt', sessionId: 'session-A'});
+        transcript.onUpdate({
+            sessionId: 'session-A',
+            update   : {
+                rawOutput    : 'A-large-result-'.repeat(200),
+                sessionUpdate: 'tool_call',
+                status       : 'completed',
+                title        : 'dump',
+                toolCallId   : 'call-a1'
+            }
+        });
+        transcript.onTurnEnd({sessionId: 'session-A', stopReason: 'end_turn'});
+
+        const
+            aAfterTurn1   = readTranscript({agentId: 'neo-ra1', dir, sessionId: 'session-A'}),
+            aToolEntry    = aAfterTurn1.entries.find(e => e.kind === 'tool_call'),
+            aSidecarPath  = path.join(dir, aToolEntry.rawOutput.artifact);
+
+        expect(aAfterTurn1.entries.map(e => e.seq)).toEqual([1, 2, 3]);
+        expect(aAfterTurn1.entries.map(e => e.turn)).toEqual([1, 1, 1]);
+        expect(aToolEntry.rawOutput.truncated).toBe(true);
+        expect(fs.existsSync(aSidecarPath)).toBe(true);
+
+        // Switch to B -> forces A to compress to session-A.jsonl.gz
+        transcript.openSession('session-B');
+        transcript.onTurnStart({content: 'B turn 1 prompt', sessionId: 'session-B'});
+        transcript.onTurnEnd({sessionId: 'session-B', stopReason: 'end_turn'});
+
+        expect(fs.existsSync(path.join(dir, 'session-A.jsonl'))).toBe(false);
+        expect(fs.existsSync(path.join(dir, 'session-A.jsonl.gz'))).toBe(true);
+        expect(readTranscript({agentId: 'neo-ra1', dir, sessionId: 'session-A'}).entries.map(e => e.seq)).toEqual([1, 2, 3]);
+
+        // Reopen A -> must restore earlier entries immediately, reject duplicate replay, and continue monotonically
+        transcript.openSession('session-A');
+
+        expect(fs.existsSync(path.join(dir, 'session-A.jsonl'))).toBe(true);
+        expect(fs.existsSync(path.join(dir, 'session-A.jsonl.gz'))).toBe(false);
+        expect(fs.existsSync(path.join(dir, 'session-B.jsonl.gz'))).toBe(true);
+        expect(readTranscript({agentId: 'neo-ra1', dir, sessionId: 'session-A'}).entries.map(e => e.seq)).toEqual([1, 2, 3]);
+
+        // Replay frames arriving on an already-recorded session must not duplicate history
+        transcript.onUpdate({
+            replay   : true,
+            sessionId: 'session-A',
+            update   : {content: {text: 'A turn 1 prompt', type: 'text'}, sessionUpdate: 'user_message_chunk'}
+        });
+        transcript.onUpdate({
+            replay   : true,
+            sessionId: 'session-A',
+            update   : {content: {text: 'stale replay reply', type: 'text'}, sessionUpdate: 'agent_message_chunk'}
+        });
+
+        // Turn 2 in A
+        transcript.onTurnStart({content: 'A turn 2 prompt', sessionId: 'session-A'});
+        transcript.onUpdate({
+            sessionId: 'session-A',
+            update   : {content: {text: 'A turn 2 reply', type: 'text'}, sessionUpdate: 'agent_message_chunk'}
+        });
+        transcript.onTurnEnd({sessionId: 'session-A', stopReason: 'end_turn'});
+
+        const aAfterTurn2 = readTranscript({agentId: 'neo-ra1', dir, sessionId: 'session-A'});
+
+        expect(aAfterTurn2.entries.map(e => e.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+        expect(aAfterTurn2.entries.map(e => e.turn)).toEqual([1, 1, 1, 2, 2, 2]);
+        expect(aAfterTurn2.entries.some(e => e.text === 'stale replay reply')).toBe(false);
+
+        // Return to B -> A re-compresses with ALL 6 entries intact, B restores turn 1 and records turn 2
+        transcript.openSession('session-B');
+
+        expect(fs.existsSync(path.join(dir, 'session-A.jsonl'))).toBe(false);
+        expect(fs.existsSync(path.join(dir, 'session-A.jsonl.gz'))).toBe(true);
+        expect(fs.existsSync(aSidecarPath)).toBe(true);
+        expect(fs.readFileSync(aSidecarPath, 'utf8')).toBe('A-large-result-'.repeat(200));
+
+        const aArchivedFull = readTranscript({agentId: 'neo-ra1', dir, sessionId: 'session-A'});
+
+        expect(aArchivedFull.entries.map(e => e.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+        expect(aArchivedFull.entries.map(e => e.turn)).toEqual([1, 1, 1, 2, 2, 2]);
+
+        transcript.onTurnStart({content: 'B turn 2 prompt', sessionId: 'session-B'});
+        transcript.onTurnEnd({sessionId: 'session-B', stopReason: 'end_turn'});
+
+        const bAfterTurn2 = readTranscript({agentId: 'neo-ra1', dir, sessionId: 'session-B'});
+
+        expect(bAfterTurn2.entries.map(e => e.seq)).toEqual([1, 2, 3, 4]);
+        expect(bAfterTurn2.entries.map(e => e.turn)).toEqual([1, 1, 2, 2])
+    });
+
+    test('RA-2: binary search guarantees O(log N) progress on records longer than the 64 KiB read chunk across after, before, and turn', () => {
+        const
+            dir       = mkDir('ra2-long-line-search'),
+            sessionId = 'session-long-plan',
+            filePath  = path.join(dir, `${sessionId}.jsonl`),
+            planItems = Array.from({length: 1100}, (_, i) => ({
+                content : `Pending verification step ${i + 1} with detailed audit payload`,
+                priority: 'medium',
+                status  : 'pending'
+            })),
+            rawEntries = [
+                {agentId: 'neo-ra2', kind: 'message', role: 'user', seq: 1, sessionId, text: 'Run full audit', ts: '2026-12-27T00:00:01.000Z', turn: 1},
+                {agentId: 'neo-ra2', entries: planItems, kind: 'plan', seq: 2, sessionId, ts: '2026-12-27T00:00:02.000Z', turn: 1},
+                {agentId: 'neo-ra2', kind: 'turn_end', seq: 3, sessionId, stopReason: 'end_turn', ts: '2026-12-27T00:00:03.000Z', turn: 1},
+                {agentId: 'neo-ra2', kind: 'message', role: 'user', seq: 4, sessionId, text: 'Second turn', ts: '2026-12-27T00:00:04.000Z', turn: 2},
+                {agentId: 'neo-ra2', kind: 'turn_end', seq: 5, sessionId, stopReason: 'end_turn', ts: '2026-12-27T00:00:05.000Z', turn: 2}
+            ];
+
+        fs.mkdirSync(dir, {mode: 0o700, recursive: true});
+        fs.writeFileSync(filePath, rawEntries.map(e => JSON.stringify(e)).join('\n') + '\n', {mode: 0o600});
+
+        const fileSize = fs.statSync(filePath).size;
+
+        expect(fileSize).toBeGreaterThan(100 * 1024);
+
+        const
+            sequential = fs.readFileSync(filePath, 'utf8').trim().split('\n').map(line => JSON.parse(line)),
+            tailPage   = readTranscript({agentId: 'neo-ra2', dir, sessionId}),
+            after1     = readTranscript({after: 1, agentId: 'neo-ra2', dir, sessionId}),
+            before3    = readTranscript({agentId: 'neo-ra2', before: 3, dir, sessionId}),
+            turn1      = readTranscript({agentId: 'neo-ra2', dir, sessionId, turn: 1}),
+            turn2      = readTranscript({agentId: 'neo-ra2', dir, sessionId, turn: 2});
+
+        expect(tailPage.entries.map(e => e.seq)).toEqual(sequential.map(e => e.seq));
+        expect(after1.entries.map(e => e.seq)).toEqual(sequential.filter(e => e.seq > 1).map(e => e.seq));
+        expect(before3.entries.map(e => e.seq)).toEqual(sequential.filter(e => e.seq < 3).map(e => e.seq));
+        expect(turn1.entries.map(e => e.seq)).toEqual(sequential.filter(e => e.turn === 1).map(e => e.seq));
+        expect(turn2.entries.map(e => e.seq)).toEqual(sequential.filter(e => e.turn === 2).map(e => e.seq));
+
+        // Exact 3-entry 100 KB shape (no turn 2) with after: 1, before: 3, turn: 1
+        const threeFile = path.join(dir, 'three-entry.jsonl');
+
+        fs.writeFileSync(threeFile, rawEntries.slice(0, 3).map(e => JSON.stringify(e)).join('\n') + '\n', {mode: 0o600});
+
+        expect(readTranscript({after: 1, agentId: 'neo-ra2', dir, sessionId: 'three-entry'}).entries.map(e => e.seq)).toEqual([2, 3]);
+        expect(readTranscript({agentId: 'neo-ra2', before: 3, dir, sessionId: 'three-entry'}).entries.map(e => e.seq)).toEqual([1, 2]);
+        expect(readTranscript({agentId: 'neo-ra2', dir, sessionId: 'three-entry', turn: 1}).entries.map(e => e.seq)).toEqual([1, 2, 3])
+    });
+
+    test('RA-3: complete encoded entries bound non-text blocks, large plans, and arbitrary payloads, and readers always make progress on oversized records', () => {
+        const
+            dir        = mkDir('ra3-entry-bounds'),
+            transcript = trackTranscript({agentId: 'neo-ra3', dir, resultMaxBytes: 16 * 1024}),
+            imageData  = 'I'.repeat(280000),
+            planItems  = Array.from({length: 1100}, (_, i) => ({
+                content : `Plan item ${i + 1} with long description text for size testing`,
+                priority: 'high',
+                status  : 'pending'
+            }));
+
+        transcript.openSession('session-bounded');
+
+        // 1. User message carrying a 280,000-char synthetic image block
+        transcript.onTurnStart({
+            content: [
+                {text: 'Inspect this screenshot', type: 'text'},
+                {data: imageData, mimeType: 'image/png', type: 'image'}
+            ],
+            sessionId: 'session-bounded'
+        });
+
+        // 2. Plan with 1,100 entries (~100 KB)
+        transcript.onUpdate({
+            sessionId: 'session-bounded',
+            update   : {entries: planItems, sessionUpdate: 'plan'}
+        });
+
+        // 3. Unknown future update kind carrying a 120 KB arbitrary field
+        transcript.onUpdate({
+            sessionId: 'session-bounded',
+            update   : {customPayload: 'Z'.repeat(120000), sessionUpdate: 'future_custom_event'}
+        });
+
+        transcript.onTurnEnd({sessionId: 'session-bounded', stopReason: 'end_turn'});
+
+        const
+            jsonlPath = path.join(dir, 'session-bounded.jsonl'),
+            rawLines  = fs.readFileSync(jsonlPath, 'utf8').trim().split('\n');
+
+        // Every written JSONL line stays tightly bounded well under 24 KiB (and far below 256 KiB page cap)
+        for (const line of rawLines) {
+            expect(Buffer.byteLength(line, 'utf8')).toBeLessThan(24 * 1024)
+        }
+
+        const page = readTranscript({agentId: 'neo-ra3', dir, sessionId: 'session-bounded'});
+
+        expect(page.entries).toHaveLength(4);
+        expect(page.firstSeq).toBe(1);
+        expect(page.lastSeq).toBe(4);
+
+        const
+            userEntry   = page.entries.find(e => e.kind === 'message'),
+            planEntry   = page.entries.find(e => e.kind === 'plan'),
+            customEntry = page.entries.find(e => e.kind === 'future_custom_event');
+
+        expect(userEntry.blocks[0]).toMatchObject({mimeType: 'image/png', truncated: true, type: 'image'});
+        expect(userEntry.blocks[0].bytes).toBeGreaterThan(280000);
+        const restoredBlock = JSON.parse(fs.readFileSync(path.join(dir, userEntry.blocks[0].artifact), 'utf8'));
+        expect(restoredBlock.data).toBe(imageData);
+
+        expect(planEntry.count).toBe(1100);
+        expect(planEntry.entries.truncated).toBe(true);
+        expect(planEntry.entries.bytes).toBeGreaterThan(80000);
+        expect(JSON.parse(fs.readFileSync(path.join(dir, planEntry.entries.artifact), 'utf8'))).toHaveLength(1100);
+
+        expect(customEntry.customPayload.truncated).toBe(true);
+        expect(fs.readFileSync(path.join(dir, customEntry.customPayload.artifact), 'utf8')).toBe('Z'.repeat(120000));
+
+        // Read-side guarantee: even an externally written single 280 KB line > 256 KB read cap returns entry + cursors
+        const
+            oversizedPlain = path.join(dir, 'legacy-huge.jsonl'),
+            oversizedEntry = {
+                agentId  : 'neo-ra3',
+                kind     : 'message',
+                role     : 'user',
+                seq      : 1,
+                sessionId: 'legacy-huge',
+                text     : 'L'.repeat(280000),
+                ts       : '2026-12-27T00:00:01.000Z',
+                turn     : 1
+            },
+            secondEntry = {
+                agentId  : 'neo-ra3',
+                kind     : 'turn_end',
+                seq      : 2,
+                sessionId: 'legacy-huge',
+                stopReason: 'end_turn',
+                ts       : '2026-12-27T00:00:02.000Z',
+                turn     : 1
+            };
+
+        fs.writeFileSync(oversizedPlain, `${JSON.stringify(oversizedEntry)}\n`, {mode: 0o600});
+
+        const singleHugeTail = readTranscript({agentId: 'neo-ra3', dir, sessionId: 'legacy-huge'});
+
+        expect(singleHugeTail.entries).toHaveLength(1);
+        expect(singleHugeTail.firstSeq).toBe(1);
+        expect(singleHugeTail.lastSeq).toBe(1);
+
+        // With a second entry after it, paging backward with before: 2 and forward with after: 0 both make progress
+        fs.appendFileSync(oversizedPlain, `${JSON.stringify(secondEntry)}\n`);
+
+        const
+            hugeBefore = readTranscript({agentId: 'neo-ra3', before: 2, dir, sessionId: 'legacy-huge'}),
+            hugeAfter  = readTranscript({after: 0, agentId: 'neo-ra3', dir, sessionId: 'legacy-huge'});
+
+        expect(hugeBefore.entries.map(e => e.seq)).toEqual([1]);
+        expect(hugeBefore.firstSeq).toBe(1);
+        expect(hugeBefore.lastSeq).toBe(1);
+        expect(hugeAfter.entries.map(e => e.seq)).toEqual([1]);
+        expect(hugeAfter.hasMore).toBe(true);
+        expect(hugeAfter.lastSeq).toBe(1);
+
+        // Same progress guarantee on compressed `.jsonl.gz`
+        const gzPath = path.join(dir, 'legacy-huge-gz.jsonl.gz');
+
+        fs.writeFileSync(gzPath, zlib.gzipSync(`${JSON.stringify({...oversizedEntry, sessionId: 'legacy-huge-gz'})}\n`), {mode: 0o600});
+
+        const gzHugeTail = readTranscript({agentId: 'neo-ra3', dir, sessionId: 'legacy-huge-gz'});
+
+        expect(gzHugeTail.entries).toHaveLength(1);
+        expect(gzHugeTail.firstSeq).toBe(1);
+        expect(gzHugeTail.lastSeq).toBe(1)
+    });
+
+    test('RA-4: replay restores turn boundaries into empty files and writer restart marks unfinished live turns interrupted (real recorder)', async () => {
+        const
+            replayDir = mkDir('ra4-replay'),
+            recorder  = trackTranscript({agentId: 'neo-ra4', dir: replayDir});
+
+        recorder.openSession('replay-turns');
+
+        recorder.onUpdate({
+            replay   : true,
+            sessionId: 'replay-turns',
+            update   : {content: {text: 'First question', type: 'text'}, sessionUpdate: 'user_message_chunk'}
+        });
+        recorder.onUpdate({
+            replay   : true,
+            sessionId: 'replay-turns',
+            update   : {content: {text: 'First answer', type: 'text'}, sessionUpdate: 'agent_message_chunk'}
+        });
+        recorder.onUpdate({
+            replay   : true,
+            sessionId: 'replay-turns',
+            update   : {content: {text: 'Second question', type: 'text'}, sessionUpdate: 'user_message_chunk'}
+        });
+        recorder.onUpdate({
+            replay   : true,
+            sessionId: 'replay-turns',
+            update   : {content: {text: 'Second answer', type: 'text'}, sessionUpdate: 'agent_message_chunk'}
+        });
+
+        // Subsequent live turn must become turn 3 (flushing second replayed answer at turn 2 first)
+        recorder.onTurnStart({content: 'Third live question', sessionId: 'replay-turns'});
+        recorder.onUpdate({
+            sessionId: 'replay-turns',
+            update   : {content: {text: 'Third live answer', type: 'text'}, sessionUpdate: 'agent_message_chunk'}
+        });
+        recorder.onTurnEnd({sessionId: 'replay-turns', stopReason: 'end_turn'});
+
+        const replayed = readTranscript({agentId: 'neo-ra4', dir: replayDir, sessionId: 'replay-turns'});
+
+        expect(replayed.entries.map(e => [e.kind, e.role ?? null, e.turn])).toEqual([
+            ['message',  'user',  1],
+            ['message',  'agent', 1],
+            ['message',  'user',  2],
+            ['message',  'agent', 2],
+            ['message',  'user',  3],
+            ['message',  'agent', 3],
+            ['turn_end', null,    3]
+        ]);
+
+        // Part B: Real production Transcript recorder inside a child process killed mid-turn vs clean-end control
+        const
+            crashDir    = mkDir('ra4-real-recorder-crash'),
+            childSource = `
+import {setup} from './test/playwright/setup.mjs';
+setup({neoConfig: {unitTestMode: true}, appConfig: {name: 'TranscriptCrashChild'}});
+import Neo        from 'neo.mjs/src/Neo.mjs';
+import * as core  from 'neo.mjs/src/core/_export.mjs';
+import Transcript from './ai/services/fleet/acp/Transcript.mjs';
+
+const dir = process.argv[1];
+const t = Neo.create(Transcript, {agentId: 'neo-ra4-child', dir});
+
+// Control session: clean turn end
+t.openSession('clean-control');
+t.onTurnStart({content: 'Clean prompt', sessionId: 'clean-control'});
+t.onUpdate({sessionId: 'clean-control', update: {content: {text: 'Clean answer', type: 'text'}, sessionUpdate: 'agent_message_chunk'}});
+t.onTurnEnd({sessionId: 'clean-control', stopReason: 'end_turn'});
+
+// Crashed session: prompt written + buffered answer chunk, killed with SIGKILL without onTurnEnd or destroy
+t.openSession('crashed-turn');
+t.onTurnStart({content: 'Interrupted prompt', sessionId: 'crashed-turn'});
+t.onUpdate({sessionId: 'crashed-turn', update: {content: {text: 'Buffered partial answer', type: 'text'}, sessionUpdate: 'agent_message_chunk'}});
+process.kill(process.pid, 'SIGKILL');
+`;
+
+        const exitResult = await new Promise(resolve => {
+            const child = spawn(process.execPath, ['--input-type=module', '-e', childSource, crashDir], {
+                cwd  : REPO_ROOT,
+                stdio: ['ignore', 'pipe', 'pipe']
+            });
+            let stderr = '';
+
+            child.stderr.on('data', chunk => {stderr += chunk.toString('utf8')});
+            child.once('exit', (code, signal) => resolve({code, signal, stderr}))
+        });
+
+        expect(exitResult.signal).toBe('SIGKILL');
+
+        // Reopen both sessions with the production Transcript recorder in a fresh process
+        const reopened = trackTranscript({agentId: 'neo-ra4-child', dir: crashDir});
+
+        // 1. Crashed session receives an explicit interrupted turn_end on turn 1 before turn 2 begins
+        reopened.openSession('crashed-turn');
+
+        const crashedAfterReopen = readTranscript({agentId: 'neo-ra4-child', dir: crashDir, sessionId: 'crashed-turn'});
+
+        expect(crashedAfterReopen.entries.map(e => ({interrupted: Boolean(e.interrupted), kind: e.kind, seq: e.seq, stopReason: e.stopReason ?? null, turn: e.turn}))).toEqual([
+            {interrupted: false, kind: 'message',  seq: 1, stopReason: null,          turn: 1},
+            {interrupted: true,  kind: 'turn_end', seq: 2, stopReason: 'interrupted', turn: 1}
+        ]);
+
+        reopened.onTurnStart({content: 'Follow-up after crash', sessionId: 'crashed-turn'});
+        reopened.onUpdate({sessionId: 'crashed-turn', update: {content: {text: 'Recovered reply', type: 'text'}, sessionUpdate: 'agent_message_chunk'}});
+        reopened.onTurnEnd({sessionId: 'crashed-turn', stopReason: 'end_turn'});
+
+        const crashedAfterTurn2 = readTranscript({agentId: 'neo-ra4-child', dir: crashDir, sessionId: 'crashed-turn'});
+
+        expect(crashedAfterTurn2.entries.map(e => [e.seq, e.turn, e.kind, e.stopReason ?? null])).toEqual([
+            [1, 1, 'message',  null],
+            [2, 1, 'turn_end', 'interrupted'],
+            [3, 2, 'message',  null],
+            [4, 2, 'message',  null],
+            [5, 2, 'turn_end', 'end_turn']
+        ]);
+
+        // 2. Clean-end control gets NO spurious interruption marker and starts live turn 2 cleanly
+        reopened.openSession('clean-control');
+
+        const cleanAfterReopen = readTranscript({agentId: 'neo-ra4-child', dir: crashDir, sessionId: 'clean-control'});
+
+        expect(cleanAfterReopen.entries).toHaveLength(3);
+        expect(cleanAfterReopen.entries.some(e => e.interrupted)).toBe(false);
+
+        reopened.onTurnStart({content: 'Clean turn 2', sessionId: 'clean-control'});
+        reopened.onTurnEnd({sessionId: 'clean-control', stopReason: 'end_turn'});
+
+        const cleanAfterTurn2 = readTranscript({agentId: 'neo-ra4-child', dir: crashDir, sessionId: 'clean-control'});
+
+        expect(cleanAfterTurn2.entries.map(e => [e.seq, e.turn, e.kind, e.stopReason ?? null])).toEqual([
+            [1, 1, 'message',  null],
+            [2, 1, 'message',  null],
+            [3, 1, 'turn_end', 'end_turn'],
+            [4, 2, 'message',  null],
+            [5, 2, 'turn_end', 'end_turn']
+        ])
     })
 });
