@@ -114,7 +114,7 @@ function repairJourney() {
                   ledger, now: Date.parse(at), rotationSeats: ['@neo-opus-ada'], routeOf: () => 'reachable'});
         previous = JSON.parse(JSON.stringify(reduced));
         ledger = JSON.parse(JSON.stringify(plan.ledger));
-        return {row: reduced.rows['acme/app#7'], wakes: plan.wakes}
+        return {row: reduced.rows[row.key], wakes: plan.wakes}
     }
 }
 
@@ -617,16 +617,53 @@ test.describe('openWorkReducer — the owner is the body line, never a silent lo
         expect(holderOf(botRow)).toEqual({role: 'none', kind: null, ids: []})
     });
 
+    const outsideNode = (suites, {pageInfo = {hasPreviousPage: false}, authorAssociation = 'FIRST_TIME_CONTRIBUTOR', typename = 'User', rollup = 'PENDING', reviewers = []} = {}) => ({
+        ...node({number: 19, head: 'a'.repeat(40), body: '', login: 'contributor', reviewers}),
+        authorAssociation,
+        author        : {__typename: typename, login: 'contributor'},
+        commitMessages: outsideCommitMessages({head: 'a'.repeat(40), author: {__typename: 'User', login: 'contributor'}}),
+        commits       : {nodes: [{commit: {oid: 'a'.repeat(40), statusCheckRollup: {state: rollup}, checkSuites: {pageInfo, nodes: suites}}}]}
+    });
+
+    test('a newer baseline releases the outside PR to its reviewer without hiding other held runs', () => {
+        const
+            suite = (id, conclusion, event = 'pull_request') => ({
+                status: conclusion ? 'COMPLETED' : 'IN_PROGRESS', conclusion, workflowRun: {event, workflow: {id}}
+            }),
+            held   = suite('baseline', 'ACTION_REQUIRED'),
+            green  = suite('baseline', 'SUCCESS'),
+            input  = (suites, rollup = 'SUCCESS', hasPreviousPage = false) =>
+                outsideNode(suites, {pageInfo: {hasPreviousPage}, reviewers: ['neo-gpt'], rollup}),
+            read   = (...args) => normalizePullRequest(input(...args), identities),
+            suites = Object.freeze([held, suite('build', 'SUCCESS'), green]),
+            step   = repairJourney();
+
+        expect(step(0, input([held])).wakes.map(wake => wake.kind)).toEqual(['approve-runs']);
+        const {row, wakes} = step(1, input(suites));
+        expect(row).toMatchObject({ci: 'green', runApproval: null});
+        expect(holderOf(row)).toEqual({role: 'reviewer', kind: 'review', ids: ['@neo-gpt']});
+        expect(wakes.map(({kind, to}) => [kind, to])).toEqual([['review', '@neo-gpt']]);
+        expect(step(2, input(suites)).wakes).toEqual([]);
+        expect(step(3, input([...suites, held])).wakes.map(wake => wake.kind)).toEqual(['approve-runs']);
+
+        expect(read([held, suite('baseline', null)])).toMatchObject({ci: 'pending', runApproval: null});
+        expect(read([held, suite('baseline', 'FAILURE')], 'FAILURE')).toMatchObject({ci: 'red', runApproval: null});
+
+        for (const current of [
+            [green, held],
+            [held, suite('tests', 'SUCCESS')],
+            [held, suite('baseline', 'SUCCESS', 'pull_request_review')],
+            [suite(null, 'ACTION_REQUIRED'), suite(null, 'SUCCESS')],
+            [held, suite('tests', 'ACTION_REQUIRED'), green]
+        ]) {
+            expect(holderOf(read(current))).toEqual({role: 'rotation', kind: 'approve-runs', ids: []})
+        }
+
+        expect(holderOf(read(suites, 'SUCCESS', true))).toEqual({role: 'unknown', kind: null, ids: []})
+    });
+
     test('outside PR evidence normalizes authorAssociation, bot, and backward-paginated check-suite runApproval while keeping carried outside rows on an outside miss (#1008)', () => {
         expect(OPEN_WORK_SNAPSHOT).toMatch(/checkSuites\(last:\s*100\)\s*\{\s*pageInfo\s*\{\s*hasPreviousPage\s*\}/);
-
-        const outsideNode = (suites, {pageInfo = {hasPreviousPage: false}, authorAssociation = 'FIRST_TIME_CONTRIBUTOR', typename = 'User', rollup = 'PENDING'} = {}) => ({
-            ...node({number: 19, head: 'a'.repeat(40), body: '', login: 'contributor', reviewers: []}),
-            authorAssociation,
-            author        : {__typename: typename, login: 'contributor'},
-            commitMessages: outsideCommitMessages({head: 'a'.repeat(40), author: {__typename: 'User', login: 'contributor'}}),
-            commits       : {nodes: [{commit: {oid: 'a'.repeat(40), statusCheckRollup: {state: rollup}, checkSuites: {pageInfo, nodes: suites}}}]}
-        });
 
         // Complete backward connection (hasPreviousPage: false)
         const completeRow = normalizePullRequest(outsideNode([{conclusion: 'ACTION_REQUIRED', workflowRun: {event: 'pull_request'}}]), identities);

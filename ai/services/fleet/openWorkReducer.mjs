@@ -145,29 +145,8 @@ function reviewAdmissionOf(commit) {
 }
 
 /**
- * @summary Whether `checkSuites` holds multiple non-review runs of the same GitHub Actions `workflow.id`
- * on the head commit (for example when `pull_request: edited`, `reopened`, or `workflow_dispatch` supersedes
- * an earlier failed or cancelled run while `statusCheckRollup.state` retains the older suite).
- * @param {Object[]} nodes
- * @returns {Boolean}
- * @private
- */
-function hasSupersededWorkflowSuite(nodes) {
-    const seen = new Set();
-
-    for (const suite of nodes) {
-        if (!suite || isInformativeReviewSuite(suite)) continue;
-        const workflowId = suite.workflowRun?.workflow?.id;
-        if (!workflowId) continue;
-        if (seen.has(workflowId)) return true;
-        seen.add(workflowId)
-    }
-
-    return false
-}
-
-/**
- * @summary Collapses non-review `CheckSuite` nodes so the newest run per `workflow.id` wins while unkeyed suites stay intact.
+ * @summary Selects the same current runs for CI and approval routing. An older hold cannot outlive
+ * its replacement on the same head. Unkeyed suites stay independent.
  * @param {Object[]} headSuites Non-review `CheckSuite` nodes (oldest first).
  * @returns {Object[]}
  * @private
@@ -201,22 +180,18 @@ function latestNonReviewSuitesOf(headSuites) {
  * `statusCheckRollup.state` when check-suite pagination is incomplete, none of those rollup-divergence conditions is
  * present, or legacy inputs omit `commit.status` / suite `status`.
  * @param {Object|undefined} commit Head commit node.
- * @param {{nodes: Object[], complete: Boolean}} suites Backward-paginated `checkSuites` connection (oldest first).
+ * @param {Object} data Head suite coverage, non-review history and current runs.
  * @returns {'green'|'pending'|'red'|null}
  * @private
  */
-function headCiOf(commit, suites) {
+function headCiOf(commit, {suites, headSuites, latestSuites}) {
     const rollup = CI_STATES[commit?.statusCheckRollup?.state] ?? null;
 
     if (!suites.complete || !commit) {
         return rollup
     }
 
-    const headSuites = suites.nodes.filter(suite => suite && !isInformativeReviewSuite(suite));
-
     if (rollup === 'green') {
-        const latestSuites = latestNonReviewSuitesOf(headSuites);
-
         if (latestSuites.some(suite => typeof suite.status === 'string' && suite.status !== 'COMPLETED')) {
             return 'pending'
         }
@@ -231,7 +206,7 @@ function headCiOf(commit, suites) {
         hasAdmissionStatus = Boolean(statusContexts?.some(isReviewAdmissionContext)),
         hasAdmissionRollup = rollupContexts.complete && rollupContexts.nodes.some(isReviewAdmissionContext);
 
-    if (!(hasStatusField && (suites.nodes.some(isInformativeReviewSuite) || hasAdmissionStatus || hasSupersededWorkflowSuite(suites.nodes))) &&
+    if (!(hasStatusField && (suites.nodes.some(isInformativeReviewSuite) || hasAdmissionStatus || latestSuites.length < headSuites.length)) &&
         !(!hasStatusField && hasAdmissionRollup)) {
         return rollup
     }
@@ -239,8 +214,6 @@ function headCiOf(commit, suites) {
     if (headSuites.some(suite => typeof suite.status !== 'string')) {
         return rollup
     }
-
-    const latestSuites = latestNonReviewSuitesOf(headSuites);
 
     if (latestSuites.length === 0 && rollupContexts.complete) {
         const byRun = new Map();
@@ -255,7 +228,7 @@ function headCiOf(commit, suites) {
             byRun.set(runKey, item);
         }
 
-        latestSuites.push(...byRun.values());
+        latestSuites = [...byRun.values()];
     }
 
     const
@@ -397,6 +370,8 @@ export function normalizePullRequest(node, identities, {apiBase = null} = {}) {
         reviews         = connectionOf(node.latestReviews),
         opinions        = connectionOf(node.latestOpinionatedReviews),
         suites          = commit?.checkSuites === undefined ? {nodes: [], complete: true} : connectionOf(commit.checkSuites, 'hasPreviousPage'),
+        headSuites      = suites.nodes.filter(suite => suite && !isInformativeReviewSuite(suite)),
+        latestSuites    = suites.complete ? latestNonReviewSuitesOf(headSuites) : headSuites,
         messages        = node.commitMessages === undefined ? {nodes: [], complete: true} : connectionOf(node.commitMessages),
         outside         = owner.kind === 'outside',
         requested       = requests.nodes.map(item => reviewerOf(item?.requestedReviewer, identities)),
@@ -424,8 +399,7 @@ export function normalizePullRequest(node, identities, {apiBase = null} = {}) {
         opinionsComplete = opinions.complete && opined.every(opinion => opinion.reviewer),
         targetsComplete  = targets.complete && targets.nodes.every(targetOf),
         blockedTargets   = targets.nodes.filter(issue => targetOf(issue) && issue.issueDependenciesSummary.blockedBy > 0).map(targetOf).sort(),
-        runApproval      = suites.nodes.some(suite => suite?.conclusion === 'ACTION_REQUIRED' && !isInformativeReviewSuite(suite))
-            ? 'action_required' : null,
+        runApproval      = latestSuites.some(suite => suite.conclusion === 'ACTION_REQUIRED') ? 'action_required' : null,
         ciRepair         = outside ? normalizeCiRepair(node, identities, {apiBase}) : null,
         outsideRepair    = outside ? (() => {
             const
@@ -480,7 +454,7 @@ export function normalizePullRequest(node, identities, {apiBase = null} = {}) {
         title            : typeof node.title === 'string' ? node.title.replace(/\s+/g, ' ').trim() || null : null,
         head,
         base             : node.baseRefName ?? null,
-        ci               : headCiOf(commit, suites),
+        ci               : headCiOf(commit, {suites, headSuites, latestSuites}),
         reviewAdmission  : reviewAdmissionOf(commit),
         verdict          : node.reviewDecision ?? null,
         mergeable        : node.mergeable ?? null,
