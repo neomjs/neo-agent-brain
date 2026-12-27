@@ -1,10 +1,10 @@
-import {test, expect}  from '@playwright/test';
-import fs              from 'fs-extra';
-import path            from 'path';
-import {execFile}      from 'node:child_process';
-import {randomUUID}    from 'node:crypto';
-import {promisify}     from 'node:util';
-import {fileURLToPath} from 'url';
+import {test, expect}    from '@playwright/test';
+import fs                from 'fs-extra';
+import path              from 'path';
+import {execFile, spawn} from 'node:child_process';
+import {randomUUID}      from 'node:crypto';
+import {promisify}       from 'node:util';
+import {fileURLToPath}   from 'url';
 
 const execFileAsync = promisify(execFile),
       repoRoot      = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..'),
@@ -39,6 +39,8 @@ const execFileAsync = promisify(execFile),
  * @param {Boolean} [config.failIfGitCalled]  Install a recording `git` stub that fails if the pipeline
  * reaches revision resolution. Used only for missing-composition cases, which must stop first.
  * @param {Boolean} [config.failMaterialize]  Fail the prescription materializer before Docker.
+ * @param {Boolean} [config.failActivationAuthorize] Fail the pre-mutation activation gate before Docker.
+ * @param {Boolean} [config.failActivationVerifyPost] Fail post-mutation container-config verification before delivery receipt.
  * @param {Boolean} [config.failDockerUp]     Fail the health-gated `docker compose up` call.
  * @param {Boolean} [config.holdDeployLock]   Present an existing atomic deploy claim.
  * @param {String}  [config.deploymentRunId]  UUID returned by the recording Node runtime.
@@ -50,6 +52,8 @@ async function runPipeline({
     omitComposeFile,
     failIfGitCalled,
     failMaterialize,
+    failActivationAuthorize,
+    failActivationVerifyPost,
     failDockerUp,
     holdDeployLock,
     deploymentRunId,
@@ -87,6 +91,8 @@ async function runPipeline({
         'printf \'node %s\\n\' "$*" >> "$CALL_LOG"\n' +
         'if [[ "$*" == *"randomUUID"* ]]; then printf \'%s\' "$STUB_DEPLOYMENT_RUN_ID"; exit 0; fi\n' +
         'if [ "${FAIL_MATERIALIZE:-0}" = "1" ] && [[ " $* " == *"materializeDeploymentPrescriptions.mjs materialize "* ]]; then exit 91; fi\n' +
+        'if [ "${FAIL_ACTIVATION_AUTHORIZE:-0}" = "1" ] && [[ " $* " == *"activationGate.mjs authorize "* ]]; then exit 93; fi\n' +
+        'if [ "${FAIL_ACTIVATION_VERIFY_POST:-0}" = "1" ] && [[ " $* " == *"activationGate.mjs verify-post "* ]]; then exit 94; fi\n' +
         'exit 0\n'
     );
     await fs.chmod(nodeStubPath, 0o755);
@@ -112,6 +118,8 @@ async function runPipeline({
         CALL_LOG                             : logPath,
         FAIL_DOCKER_UP                       : failDockerUp ? '1' : '0',
         FAIL_MATERIALIZE                     : failMaterialize ? '1' : '0',
+        FAIL_ACTIVATION_AUTHORIZE            : failActivationAuthorize ? '1' : '0',
+        FAIL_ACTIVATION_VERIFY_POST          : failActivationVerifyPost ? '1' : '0',
         STUB_DEPLOYMENT_RUN_ID               : runId,
         NEO_REPO_URL                         : repoRoot,
         NEO_REF                              : selector,
@@ -133,15 +141,17 @@ async function runPipeline({
         stdout = (error.stdout || '') + (error.stderr || '')
     }
 
-    const calls                = (await fs.readFile(logPath, 'utf8')).split('\n').filter(Boolean),
-          dockerCalls          = calls.filter(line => line.startsWith('docker ')),
-          gitCalls             = calls.filter(line => line.startsWith('git ')),
-          firstUp              = dockerCalls.find(line => line.includes(' up ')) || '',
-          preflightCallIndex   = calls.findIndex(line => line.startsWith('node ') && line.includes('redeployPreflight')),
-          materializeCallIndex = calls.findIndex(line => line.startsWith('node ') && line.includes('materializeDeploymentPrescriptions.mjs materialize ')),
-          firstDockerIndex     = calls.findIndex(line => line.startsWith('docker ')),
-          receiptCallIndex     = calls.findIndex(line => line.startsWith('node ') && line.includes('materializeDeploymentPrescriptions.mjs receipt ')),
-          deployLockExists     = await fs.pathExists(path.join(prescriptionRoot, 'deploy.lock'));
+    const calls                     = (await fs.readFile(logPath, 'utf8')).split('\n').filter(Boolean),
+          dockerCalls               = calls.filter(line => line.startsWith('docker ')),
+          gitCalls                  = calls.filter(line => line.startsWith('git ')),
+          firstUp                   = dockerCalls.find(line => line.includes(' up ')) || '',
+          preflightCallIndex        = calls.findIndex(line => line.startsWith('node ') && line.includes('redeployPreflight')),
+          materializeCallIndex      = calls.findIndex(line => line.startsWith('node ') && line.includes('materializeDeploymentPrescriptions.mjs materialize ')),
+          activationAuthorizeIndex  = calls.findIndex(line => line.startsWith('node ') && line.includes('activationGate.mjs authorize ')),
+          firstDockerIndex          = calls.findIndex(line => line.startsWith('docker ')),
+          activationVerifyPostIndex = calls.findIndex(line => line.startsWith('node ') && line.includes('activationGate.mjs verify-post ')),
+          receiptCallIndex          = calls.findIndex(line => line.startsWith('node ') && line.includes('materializeDeploymentPrescriptions.mjs receipt ')),
+          deployLockExists          = await fs.pathExists(path.join(prescriptionRoot, 'deploy.lock'));
 
     await fs.remove(workDir);
 
@@ -158,7 +168,9 @@ async function runPipeline({
         deploymentRunId: runId,
         preflightCallIndex,
         materializeCallIndex,
+        activationAuthorizeIndex,
         firstDockerIndex,
+        activationVerifyPostIndex,
         receiptCallIndex,
         deployLockExists
     }
@@ -261,11 +273,15 @@ test.describe('deploy-pipeline.sh — ordered Compose-file set', () => {
 
         expect(result.preflightCallIndex).toBeGreaterThan(-1);
         expect(result.materializeCallIndex).toBeGreaterThan(-1);
+        expect(result.activationAuthorizeIndex).toBeGreaterThan(-1);
         expect(result.firstDockerIndex).toBeGreaterThan(-1);
+        expect(result.activationVerifyPostIndex).toBeGreaterThan(-1);
         expect(result.receiptCallIndex).toBeGreaterThan(-1);
         expect(result.preflightCallIndex).toBeLessThan(result.materializeCallIndex);
-        expect(result.materializeCallIndex).toBeLessThan(result.firstDockerIndex);
-        expect(result.firstDockerIndex).toBeLessThan(result.receiptCallIndex);
+        expect(result.materializeCallIndex).toBeLessThan(result.activationAuthorizeIndex);
+        expect(result.activationAuthorizeIndex).toBeLessThan(result.firstDockerIndex);
+        expect(result.firstDockerIndex).toBeLessThan(result.activationVerifyPostIndex);
+        expect(result.activationVerifyPostIndex).toBeLessThan(result.receiptCallIndex);
         expect(result.deployLockExists).toBe(false);
 
         const materializeCall = result.calls[result.materializeCallIndex],
@@ -345,6 +361,32 @@ test.describe('deploy-pipeline.sh — ordered Compose-file set', () => {
         expect(result.dockerCalls[0]).toContain(' up ')
     });
 
+    test('an activation-gate authorization refusal stops before every Docker lifecycle call', async () => {
+        const result = await runPipeline({
+            composeFileValue       : '/tmp/a.yml:/tmp/b.yml',
+            failActivationAuthorize: true
+        });
+
+        expect(result.code).toBe(93);
+        expect(result.activationAuthorizeIndex).toBeGreaterThan(result.materializeCallIndex);
+        expect(result.dockerCalls).toEqual([]);
+        expect(result.activationVerifyPostIndex).toBe(-1);
+        expect(result.receiptCallIndex).toBe(-1);
+        expect(result.deployLockExists).toBe(false)
+    });
+
+    test('a post-activation container-config drift refusal blocks delivery receipt emission', async () => {
+        const result = await runPipeline({
+            composeFileValue        : '/tmp/a.yml:/tmp/b.yml',
+            failActivationVerifyPost: true
+        });
+
+        expect(result.code).toBe(94);
+        expect(result.activationVerifyPostIndex).toBeGreaterThan(result.firstDockerIndex);
+        expect(result.receiptCallIndex).toBe(-1);
+        expect(result.deployLockExists).toBe(false)
+    });
+
     test('the health gate and project pinning are unchanged, and `down` is never issued', async () => {
         const result = await runPipeline({composeFileValue: '/tmp/a.yml:/tmp/b.yml'});
 
@@ -352,6 +394,96 @@ test.describe('deploy-pipeline.sh — ordered Compose-file set', () => {
         expect(result.composeArgs).toContain('-p compose-list-spec');
         expect(result.composeArgs).toContain(`--env-file ${result.prescriptionRoot}/active.env`);
         expect(result.dockerCalls.some(line => line.includes(' down '))).toBe(false)
+    });
+
+    test('SIGTERM and SIGINT during git ls-remote cancel the deploy with 143/130 and never invoke docker compose up', async () => {
+        const cases = [
+            {sig: 'SIGTERM', expectedCode: 143, killGroup: false, gitSleep: '0.4'},
+            {sig: 'SIGINT',  expectedCode: 130, killGroup: true,  gitSleep: '10'}
+        ];
+
+        for (const {sig, expectedCode, killGroup, gitSleep} of cases) {
+            const workDir          = await fs.mkdtemp(path.join(repoRoot, 'test/playwright/test-results/compose-signal-')),
+                  binDir           = path.join(workDir, 'bin'),
+                  logPath          = path.join(workDir, 'calls.log'),
+                  readyPath        = path.join(workDir, 'git-ready'),
+                  prescriptionRoot = path.join(workDir, 'deployment-prescriptions');
+
+            await fs.ensureDir(binDir);
+            await fs.writeFile(logPath, '');
+
+            await fs.writeFile(
+                path.join(binDir, 'git'),
+                '#!/usr/bin/env bash\n' +
+                'if [ "$1" = "ls-remote" ]; then\n' +
+                `    touch ${JSON.stringify(readyPath)}\n` +
+                `    sleep ${gitSleep}\n` +
+                '    printf \'%s\\trefs/heads/dev\\n\' "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n' +
+                '    exit 0\n' +
+                'fi\n' +
+                'exit 0\n',
+                {mode: 0o755}
+            );
+            await fs.writeFile(
+                path.join(binDir, 'docker'),
+                '#!/usr/bin/env bash\n' +
+                'printf \'docker %s\\n\' "$*" >> "$CALL_LOG"\n' +
+                'exit 0\n',
+                {mode: 0o755}
+            );
+            await fs.writeFile(
+                path.join(binDir, 'node'),
+                '#!/usr/bin/env bash\n' +
+                'printf \'node %s\\n\' "$*" >> "$CALL_LOG"\n' +
+                'exit 0\n',
+                {mode: 0o755}
+            );
+
+            try {
+                const child = spawn('bash', [PIPELINE], {
+                    cwd     : repoRoot,
+                    detached: killGroup,
+                    env     : {
+                        ...process.env,
+                        PATH                                 : `${binDir}:${process.env.PATH}`,
+                        CALL_LOG                             : logPath,
+                        NEO_REPO_URL                         : repoRoot,
+                        NEO_REF                              : 'dev',
+                        NEO_DEPLOY_PROJECT_NAME              : 'compose-signal-spec',
+                        NEO_DEPLOY_COMPOSE_FILE              : '/tmp/a.yml',
+                        NEO_HOST_DEPLOYMENT_PRESCRIPTION_ROOT: prescriptionRoot
+                    },
+                    stdio   : ['ignore', 'pipe', 'pipe']
+                });
+
+                const deadline = Date.now() + 5000;
+
+                while (!(await fs.pathExists(readyPath)) && Date.now() < deadline) {
+                    await new Promise(resolve => setTimeout(resolve, 25))
+                }
+
+                expect(await fs.pathExists(readyPath)).toBe(true);
+
+                if (killGroup) {
+                    process.kill(-child.pid, sig)
+                } else {
+                    child.kill(sig)
+                }
+
+                const outcome = await new Promise(resolve => {
+                    child.on('exit', (code, signal) => resolve({code, signal}))
+                });
+
+                expect(outcome.code === expectedCode || outcome.signal === sig).toBe(true);
+                expect(outcome.code).not.toBe(0);
+
+                const calls = (await fs.readFile(logPath, 'utf8')).split('\n').filter(Boolean);
+
+                expect(calls.filter(line => line.startsWith('docker '))).toEqual([])
+            } finally {
+                await fs.remove(workDir)
+            }
+        }
     });
 
 });

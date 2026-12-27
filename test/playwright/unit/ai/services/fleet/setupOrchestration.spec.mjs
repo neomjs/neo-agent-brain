@@ -263,8 +263,11 @@ test.describe('setupOrchestration', () => {
         expect(EFFECT_ORDER).toEqual(RECIPE_STEPS.filter(step => step.kind === STEP_KINDS.effect).map(step => step.effectId));
         expect(EFFECT_ORDER).toEqual([EFFECT_IDS.writeSecrets, EFFECT_IDS.writeEnv, EFFECT_IDS.composeUp, EFFECT_IDS.registerForge, EFFECT_IDS.startWakeReceiver, EFFECT_IDS.verify]);
         expect(receipts(record)).toEqual([['write-secrets', 'accepted'], ['write-env', 'accepted'], ['compose-up', 'accepted'], ['register-forge', 'accepted']]);
-        expect(run.calls.map(call => [call.command, call.args[0], call.cwd])).toEqual(Array(6).fill(['docker', 'compose', run.layout.composeDir]));
-        expect(run.calls[0].args).toContain('up');
+        expect(run.calls.map(call => [call.command, call.args[0], call.cwd])).toEqual([
+            ['docker', 'volume', run.layout.composeDir],
+            ...Array(6).fill(['docker', 'compose', run.layout.composeDir])
+        ]);
+        expect(run.calls[1].args).toContain('up');
         // the forge is read from the plane compose-up brought up, once for the input and once before the handler mutates
         expect(forgeCommands(run.calls)).toEqual([['status'], ['status'], ['init', '--apply'], ['register', '--provider', 'github', '--endpoint', 'https://api.github.com', '--apply'], ['status']]);
         expect(findReceipt(record, EFFECT_IDS.registerForge).references).toEqual(['forge-connection:conn-1']);
@@ -1112,6 +1115,78 @@ test.describe('setupOrchestration', () => {
                 ['compose-up', 'accepted'],
                 ['register-forge', 'accepted']
             ]);
+        } finally {
+            await fs.rm(run.root, {recursive: true, force: true});
+        }
+    });
+
+    test('compose-up first-start failure leaves an owned volume that retry and envMutated re-apply proceed through cleanly', async () => {
+        const run = await consentedRun();
+
+        try {
+            let
+                volumeExists = false,
+                composeTries = 0;
+
+            const
+                baseRun   = run.host.run,
+                retryHost = createHost({
+                    ...run.host,
+                    run: async (command, args, options) => {
+                        if (command === 'docker' && args[0] === 'volume' && args[1] === 'ls') {
+                            return {stdout: volumeExists ? `${run.layout.composeProject}_shared-sqlite-data\n` : '', stderr: ''};
+                        }
+                        if (command === 'docker' && args[0] === 'volume' && args[1] === 'inspect') {
+                            return {stdout: JSON.stringify({'com.docker.compose.project': run.layout.composeProject, 'com.docker.compose.volume': 'shared-sqlite-data'}), stderr: ''};
+                        }
+                        if (command === 'docker' && args[0] === 'compose' && args.includes('up')) {
+                            composeTries++;
+                            volumeExists = true;
+                            if (composeTries === 1) {
+                                throw new Error('dependency failed to start: container mc-server is unhealthy');
+                            }
+                            return {stdout: '', stderr: ''};
+                        }
+
+                        return baseRun(command, args, options);
+                    }
+                }),
+                retryRun  = {...run, host: retryHost};
+
+            // Try 1: volume starts absent; compose up creates the volume then fails healthcheck
+            const first = await perform(retryRun, {
+                evaluation: await evaluate(run.record),
+                effectIds : [EFFECT_IDS.writeSecrets, EFFECT_IDS.writeEnv, EFFECT_IDS.composeUp]
+            });
+
+            expect(volumeExists).toBe(true);
+            expect(findReceipt(first.record, EFFECT_IDS.composeUp)).toMatchObject({
+                outcome   : RECEIPT_OUTCOMES.failed,
+                references: [`compose:${run.layout.composeProject}`]
+            });
+
+            // Try 2: volume is now present, owned by Try 1 -> retry succeeds cleanly
+            const second = await perform(retryRun, {
+                record    : first.record,
+                evaluation: await evaluate(first.record, {[EFFECT_IDS.writeSecrets]: true, [EFFECT_IDS.writeEnv]: true}),
+                effectIds : [EFFECT_IDS.writeSecrets, EFFECT_IDS.writeEnv, EFFECT_IDS.composeUp]
+            });
+
+            expect(findReceipt(second.record, EFFECT_IDS.composeUp)).toMatchObject({
+                outcome   : RECEIPT_OUTCOMES.accepted,
+                references: [`compose:${run.layout.composeProject}`]
+            });
+            expect(composeTries).toBe(2);
+
+            // Try 3: envMutated re-applies write-env and compose-up against the owned volume -> succeeds
+            const third = await perform(retryRun, {
+                record    : second.record,
+                evaluation: await evaluate(second.record, {[EFFECT_IDS.writeSecrets]: true, [EFFECT_IDS.composeUp]: true}),
+                effectIds : [EFFECT_IDS.writeSecrets, EFFECT_IDS.writeEnv, EFFECT_IDS.composeUp]
+            });
+
+            expect(findReceipt(third.record, EFFECT_IDS.composeUp).outcome).toBe(RECEIPT_OUTCOMES.accepted);
+            expect(composeTries).toBe(3);
         } finally {
             await fs.rm(run.root, {recursive: true, force: true});
         }
