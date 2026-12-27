@@ -1,16 +1,29 @@
 {
     "ai/daemons/orchestrator/services/DeploymentStateBridgeService.mjs": 1387,
+
     "ai/daemons/orchestrator/services/TenantRepoSyncService.mjs": 1404,
+
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1381,
+
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
+
     "ai/services/fleet/FleetLifecycleService.mjs": 1438,
+
     "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 1683,
+
     "ai/services/github-workflow/PullRequestService.mjs": 2269,
+
     "ai/services/graph/providerReadinessHelper.mjs": 1354,
+
     "ai/services/knowledge-base/IngestionService.mjs": 1267,
+
     "ai/services/knowledge-base/VectorService.mjs": 1341,
+
     "ai/services/memory-core/GraphService.mjs": 1232,
+
     "ai/services/memory-core/MailboxService.mjs": 2817,
+
     "ai/services/memory-core/MemoryService.mjs": 1469,
+
     "ai/services/memory-core/WakeSubscriptionService.mjs": 1294
 }
