@@ -1,0 +1,308 @@
+/**
+ * @module ai/services/fleet/acp/transcriptParts
+ * @summary Pure transformations for ACP seat transcripts: joining streaming chunks, coalescing
+ * tool-call updates, cutting large results with byte counts, recursive credential redaction,
+ * traversal-proof session stems, and JSONL line parsing. Zero filesystem or I/O side effects.
+ */
+
+import crypto              from 'node:crypto';
+import {redactCredentials} from '../redactCredentials.mjs';
+
+/**
+ * Maximum number of transcript entries returned by one Fleet wire read.
+ * @type {Number}
+ */
+export const MAX_TRANSCRIPT_READ_ENTRIES = 200;
+
+/**
+ * Maximum UTF-8 byte budget for the serialized entries returned by one Fleet wire read (256 KB).
+ * @type {Number}
+ */
+export const MAX_TRANSCRIPT_READ_BYTES = 256 * 1024;
+
+/**
+ * ACP `session/update` kinds intentionally dropped from durable transcripts because they carry
+ * ephemeral capability or UI chrome chatter rather than conversation state.
+ * @type {ReadonlyArray<String>}
+ */
+export const DROPPED_UPDATE_KINDS = Object.freeze([
+    'available_commands_update',
+    'config_option_update',
+    'current_mode_update'
+]);
+
+/**
+ * Terminal tool-call statuses that close an in-flight tool call into one finished JSONL line.
+ * @type {ReadonlySet<String>}
+ */
+export const TERMINAL_TOOL_STATUSES = Object.freeze(new Set(['cancelled', 'completed', 'failed']));
+
+const
+    PREVIEW_MAX_BYTES        = 1024,
+    SAFE_STEM_RE             = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/,
+    SECRET_KEY_RE            = /^(?:(?:proxy-)?authorization|x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|password|passwd|pwd|privateKey|signingKey)$/i,
+    STREAM_CHUNK_DESCRIPTORS = Object.freeze({
+        agent_message_chunk: Object.freeze({kind: 'message', role: 'agent'}),
+        agent_thought_chunk: Object.freeze({kind: 'thought', role: null}),
+        user_message_chunk : Object.freeze({kind: 'message', role: 'user'})
+    });
+
+/**
+ * @summary Reports whether a session update kind is pure protocol chatter dropped from transcripts.
+ * @param {String} sessionUpdate
+ * @returns {Boolean}
+ */
+export function isDroppedUpdateKind(sessionUpdate) {
+    return DROPPED_UPDATE_KINDS.includes(sessionUpdate)
+}
+
+/**
+ * @summary Returns `{kind, role}` for a streaming chunk update, or `null` for non-chunk updates.
+ * @param {String} sessionUpdate
+ * @returns {{kind: String, role: String|null}|null}
+ */
+export function describeStreamChunk(sessionUpdate) {
+    return Object.hasOwn(STREAM_CHUNK_DESCRIPTORS, sessionUpdate)
+        ? STREAM_CHUNK_DESCRIPTORS[sessionUpdate]
+        : null
+}
+
+/**
+ * @summary Pure chunk joiner: appends one `*_chunk` update onto an open stream buffer (or creates a
+ * fresh buffer when `current` is null or belongs to a different kind/role). Preserves every text
+ * fragment and every non-text content block so nothing person-visible is lost while collapsing
+ * thousands of chunk frames into one finished entry.
+ * @param {Object|null} current Existing open stream buffer, or `null`.
+ * @param {Object}      update  ACP `session/update` payload carrying `sessionUpdate` and `content`.
+ * @returns {{flushed: Object|null, open: Object}} Any previous buffer that closed before starting a
+ *     new stream, plus the updated open buffer.
+ */
+export function joinStreamChunk(current, update) {
+    const descriptor = describeStreamChunk(update?.sessionUpdate);
+
+    if (!descriptor) {
+        return {flushed: current ?? null, open: null}
+    }
+
+    const
+        sameStream = Boolean(current && current.kind === descriptor.kind && current.role === descriptor.role),
+        flushed    = sameStream ? null : (current ?? null),
+        base       = sameStream ? current : {
+            blocks    : [],
+            chunkCount: 0,
+            kind      : descriptor.kind,
+            role      : descriptor.role,
+            text      : ''
+        },
+        content    = update.content,
+        nextBlocks = [...base.blocks];
+
+    let nextText = base.text;
+
+    if (typeof content === 'string') {
+        nextText += content
+    } else if (content && typeof content === 'object') {
+        if (content.type === 'text' && typeof content.text === 'string') {
+            nextText += content.text
+        } else {
+            nextBlocks.push(content)
+        }
+    }
+
+    return {
+        flushed,
+        open: {
+            blocks    : nextBlocks,
+            chunkCount: base.chunkCount + 1,
+            kind      : base.kind,
+            role      : base.role,
+            text      : nextText
+        }
+    }
+}
+
+/**
+ * @summary Pure tool-call coalescer: merges an incoming `tool_call` or `tool_call_update` frame into
+ * the accumulated state for that `toolCallId`, collapsing intermediate progress frames into a single
+ * record that emits once the tool call reaches a terminal status or is interrupted.
+ * @param {Object|null} current Existing buffered state for this `toolCallId`, or `null`.
+ * @param {Object}      update  ACP `tool_call` or `tool_call_update` payload.
+ * @returns {Object} New immutable tool-call state.
+ */
+export function mergeToolCallUpdate(current, update) {
+    const base = current ?? {
+        content    : null,
+        locations  : null,
+        rawInput   : null,
+        rawOutput  : null,
+        status     : 'pending',
+        title      : null,
+        toolCallId : update.toolCallId ?? null,
+        toolKind   : null,
+        updateCount: 0
+    };
+
+    let nextContent = base.content;
+
+    if (update.content !== undefined) {
+        if (Array.isArray(update.content)) {
+            nextContent = Array.isArray(base.content) && update.sessionUpdate === 'tool_call_update' && update.append
+                ? [...base.content, ...update.content]
+                : update.content
+        } else if (typeof update.content === 'string') {
+            nextContent = typeof base.content === 'string' && update.sessionUpdate === 'tool_call_update' && update.append
+                ? base.content + update.content
+                : update.content
+        } else {
+            nextContent = update.content
+        }
+    }
+
+    return {
+        content    : nextContent,
+        locations  : update.locations  !== undefined ? update.locations  : base.locations,
+        rawInput   : update.rawInput   !== undefined ? update.rawInput   : base.rawInput,
+        rawOutput  : update.rawOutput  !== undefined ? update.rawOutput  : base.rawOutput,
+        status     : update.status     !== undefined ? update.status     : base.status,
+        title      : update.title      !== undefined ? update.title      : base.title,
+        toolCallId : update.toolCallId !== undefined ? update.toolCallId : base.toolCallId,
+        toolKind   : update.kind       !== undefined ? update.kind       : base.toolKind,
+        updateCount: base.updateCount + 1
+    }
+}
+
+/**
+ * @summary Recursively replaces every known credential shape across strings, arrays, and plain
+ * objects using the repository's shared {@link redactCredentials} authority.
+ * @param {*} value
+ * @returns {*} Redacted deep copy.
+ */
+export function redactValue(value) {
+    if (typeof value === 'string') return redactCredentials(value);
+    if (Array.isArray(value))      return value.map(item => redactValue(item));
+
+    if (value && typeof value === 'object') {
+        const out = {};
+
+        for (const [key, item] of Object.entries(value)) {
+            if (SECRET_KEY_RE.test(key) && typeof item === 'string' && item.length > 0) {
+                out[key] = '[redacted]'
+            } else {
+                out[key] = redactValue(item)
+            }
+        }
+
+        return out
+    }
+
+    return value
+}
+
+/**
+ * @summary Cuts a UTF-8 string cleanly at `maxBytes` without splitting multi-byte characters or
+ * UTF-16 surrogate pairs.
+ * @param {String} text
+ * @param {Number} maxBytes
+ * @returns {String}
+ * @private
+ */
+function sliceUtf8(text, maxBytes) {
+    if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+
+    let low  = 0,
+        high = text.length;
+
+    while (low < high) {
+        const mid = (low + high + 1) >> 1;
+
+        if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) {
+            low = mid
+        } else {
+            high = mid - 1
+        }
+    }
+
+    if (low > 0) {
+        const code = text.charCodeAt(low - 1);
+
+        if (code >= 0xD800 && code <= 0xDBFF) low--
+    }
+
+    return text.slice(0, low)
+}
+
+/**
+ * @summary Pure large-result cutter: measures a value's serialized UTF-8 byte length and, when it
+ * exceeds `maxBytes`, returns a compact preview alongside the full payload to spill beside the
+ * transcript file with its exact byte size.
+ * @param {*}      value
+ * @param {Object} [options={}]
+ * @param {Number} [options.maxBytes=16384]
+ * @param {Number} [options.previewBytes=1024]
+ * @returns {{bytes: Number, extension: String, payload: String|null, preview: *, truncated: Boolean}}
+ */
+export function cutLargeResult(value, {maxBytes=16 * 1024, previewBytes=PREVIEW_MAX_BYTES}={}) {
+    if (value === null || value === undefined) {
+        return {bytes: 0, extension: 'txt', payload: null, preview: value, truncated: false}
+    }
+
+    const
+        isString   = typeof value === 'string',
+        serialized = isString ? value : JSON.stringify(value),
+        bytes      = Buffer.byteLength(serialized, 'utf8');
+
+    if (bytes <= maxBytes) {
+        return {bytes, extension: isString ? 'txt' : 'json', payload: null, preview: value, truncated: false}
+    }
+
+    const bound = Math.max(64, Math.min(previewBytes, maxBytes));
+
+    return {
+        bytes,
+        extension: isString ? 'txt' : 'json',
+        payload  : serialized,
+        preview  : sliceUtf8(serialized, bound),
+        truncated: true
+    }
+}
+
+/**
+ * @summary Derives a traversal-proof, deterministic filename stem for a foreign ACP `sessionId`.
+ * Safe ASCII identifiers pass through directly; anything containing path separators, dots, spaces,
+ * or excessive length gets a sanitized prefix plus a 16-hex SHA-256 suffix.
+ * @param {String} sessionId
+ * @returns {String}
+ */
+export function sessionFileStem(sessionId) {
+    const raw = String(sessionId ?? '').trim();
+
+    if (raw && raw !== '.' && raw !== '..' && SAFE_STEM_RE.test(raw)) {
+        return raw
+    }
+
+    const
+        prefix = raw.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'session',
+        digest = crypto.createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 16);
+
+    return `${prefix}-${digest}`
+}
+
+/**
+ * @summary Parses one JSONL line if and only if it yields a valid plain entry object with an
+ * integer `seq`. Corrupt or truncated crash-tail lines return `null` instead of throwing.
+ * @param {String} line
+ * @returns {Object|null}
+ */
+export function parseTranscriptLine(line) {
+    if (!line || line[0] !== '{') return null;
+
+    try {
+        const entry = JSON.parse(line);
+
+        return entry && typeof entry === 'object' && !Array.isArray(entry) && Number.isInteger(entry.seq)
+            ? entry
+            : null
+    } catch {
+        return null
+    }
+}
