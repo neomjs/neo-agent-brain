@@ -3,6 +3,7 @@ import {
     DEFAULT_PLANE_PROJECT,
     GiB,
     MODEL_SERVER_PATTERNS,
+    UNCERTAINTY_VOCABULARY,
     VM_PROCESS_PATTERNS,
     VM_RESERVATION_POLICY,
     createDefaultReaders,
@@ -593,5 +594,52 @@ test.describe('probePlacement — parsers pinned against lines measured on a rea
         expect(parseLmsPs('[]')).toEqual([]);
         expect(() => parseLmsPs('[{"identifier":"x","status":"idle"}]')).toThrow(/carries no sizeBytes/);
         expect(() => parseLmsPs('[{"identifier":"x","sizeBytes":-1}]')).toThrow(/carries no sizeBytes/)
+    });
+
+    test('without LM Studio (ENOENT), hosted still fits while local presets are refused with lms-missing (#2822)', async () => {
+        const
+            baseRun = (overrides = {}) => async (file, args) => {
+                const key = `${file} ${args[0] ?? ''}`.trim();
+                if (key in overrides) return overrides[key]();
+                if (file === 'ps')     return '1048576 /usr/libexec/trustd\n2097152 /usr/local/bin/ollama serve\n';
+                if (file === 'docker' && args[0] === 'info')    return '34359738368 8 Ubuntu 24.04.4 LTS\n';
+                if (file === 'docker' && args[0] === 'stats')   return '';
+                if (file === 'docker' && args[0] === 'compose') return '[]';
+                if (file === 'sysctl') return 'total = 0.00M  used = 0.00M  free = 0.00M\n';
+                if (file === 'vm_stat') return 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages occupied by compressor: 100.\n';
+                if (file === 'df')     return 'Filesystem 1024-blocks Used Available Capacity\n/dev/disk3 1000 100 900 10%\n';
+                if (file === 'lms')    throw Object.assign(new Error('spawn lms ENOENT'), {code: 'ENOENT'});
+                throw new Error(`unexpected command: ${key}`);
+            },
+            // Machine 2: Docker runs, no LM Studio, Ollama running
+            noLmsProbe = await probePlacement({readers: {...createDefaultReaders({run: baseRun(), hostType: 'Darwin'}), totalmem: () => 128 * GiB}}),
+            // Machine 1: Docker runs, LM Studio installed
+            withLmsProbe = await probePlacement({readers: {...createDefaultReaders({run: baseRun({'lms ps': () => '[]'}), hostType: 'Darwin'}), totalmem: () => 128 * GiB}}),
+            // Machine 3: no Docker, no LM Studio
+            noDockerProbe = await probePlacement({readers: {...createDefaultReaders({run: baseRun({'docker info': () => { throw Object.assign(new Error('spawn docker ENOENT'), {code: 'ENOENT'}) }}), hostType: 'Darwin'}), totalmem: () => 128 * GiB}}),
+            // Installed lms that times out stays unverified for hosted too
+            timeoutProbe = await probePlacement({readers: {...createDefaultReaders({run: baseRun({'lms ps': () => { throw new Error('Command failed: lms ps --json (timed out)') }}), hostType: 'Darwin'}), totalmem: () => 128 * GiB}}),
+            // Installed lms that returns invalid JSON stays unverified for hosted too
+            badJsonProbe = await probePlacement({readers: {...createDefaultReaders({run: baseRun({'lms ps': () => 'not-json'}), hostType: 'Darwin'}), totalmem: () => 128 * GiB}});
+
+        expect(noLmsProbe.lmsInstalled).toBe(false);
+        expect(noLmsProbe.observed.loadedModels).toBe(true);
+        expect(noLmsProbe.host.complete).toBe(true);
+        expect(noLmsProbe.host.consumers.find(row => row.name === 'model-server:ollama')?.bytes).toBe(2 * GiB);
+        expect(fitsPreset(noLmsProbe, HOSTED)).toMatchObject({fits: true, kind: 'observed', cause: null, nextStep: null});
+        expect(fitsPreset(noLmsProbe, LOCAL_FULL)).toMatchObject({
+            fits    : false,
+            kind    : 'observed',
+            cause   : UNCERTAINTY_VOCABULARY['lms-missing'].cause,
+            nextStep: UNCERTAINTY_VOCABULARY['lms-missing'].nextStep
+        });
+
+        expect(withLmsProbe.lmsInstalled).toBe(true);
+        expect(withLmsProbe.host.consumers.find(row => row.name === 'model-server:ollama')?.bytes).toBe(2 * GiB);
+        expect(fitsPreset(withLmsProbe, HOSTED)).toMatchObject({fits: true, kind: 'observed'});
+
+        expect(fitsPreset(noDockerProbe, HOSTED)).toMatchObject({fits: false, kind: 'unverified', cause: 'Docker is not installed', nextStep: 'install Docker Desktop, then re-read'});
+        expect(fitsPreset(timeoutProbe, HOSTED)).toMatchObject({fits: false, kind: 'unverified', cause: 'the loaded models could not be read'});
+        expect(fitsPreset(badJsonProbe, HOSTED)).toMatchObject({fits: false, kind: 'unverified', cause: 'the loaded models could not be read'});
     });
 });

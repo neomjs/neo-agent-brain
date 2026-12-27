@@ -397,7 +397,17 @@ test.describe('firstRunRecipe', () => {
         expect(unknownOnly.reason).toBe(`unverified: ${presets.map(row => row.id).join(', ')} (Docker Desktop is not running; next: start Docker Desktop, then re-read)`);
         expect(ample.status).toBe(STEP_STATUSES.ok);
         expect(ample.reason).toMatch(/^recommended: /);
-        expect(ample.placement.unverified).toEqual([])
+        expect(ample.placement.unverified).toEqual([]);
+
+        // without LM Studio (installed: false), hosted is recommended and both local presets are refused with lms-missing
+        const noLms = await placementOf({loadedModels: () => ({installed: false, inventories: [], models: []})});
+
+        expect(noLms.status).toBe(STEP_STATUSES.ok);
+        expect(noLms.verdict).toBe('recommended');
+        expect(noLms.placement.recommended.map(row => row.id)).toEqual(['hosted']);
+        expect(noLms.placement.unverified).toEqual([]);
+        expect(noLms.placement.refused.map(row => row.id)).toEqual(locals);
+        expect(noLms.placement.refused.every(row => row.kind === 'observed' && row.cause === "LM Studio's command line (lms) is not installed")).toBe(true)
     });
 
     test('a missing observer is unknown, never green, and the step order and kinds are the recipe\'s', async () => {

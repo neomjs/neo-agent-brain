@@ -136,7 +136,7 @@ export function describeUncertainty(reader, reason = '') {
  *                                            subset, the rest default to the production shells.
  * @param {String}   [options.planeProject]   The compose project that counts as the canonical plane.
  * @param {Function} [options.now]            Clock, for `probedAt`.
- * @returns {Promise<Object>} `{host, guest, disk, cores, accelerator, runningPlane, observed, uncertainty, probedAt, target}`
+ * @returns {Promise<Object>} `{host, guest, disk, cores, accelerator, runningPlane, lmsInstalled, observed, uncertainty, probedAt, target}`
  *   — `host.availableBytes = total − Σ consumers` (each consumer once, a cap never among them) or
  *   `null` while `host.complete` is false; `guest.availableBytes = cap − residency` or `guest: null`
  *   when the engine was observed running on the host itself; `host.pressure` one of
@@ -278,6 +278,7 @@ export async function probePlacement({target = {kind: 'local'}, readers = {}, pl
         cores       : cores ?? null,
         accelerator : accelerator ?? null,
         runningPlane: await detectRunningPlane(composeRows ?? [], planeProject, attempt),
+        lmsInstalled: modelInventory ? modelInventory.installed !== false : null,
         observed,
         uncertainty,
         probedAt    : now().toISOString(),
@@ -382,6 +383,11 @@ export function fitsPreset(probe, workload) {
 
     if (local && host.pressure === 'swapping') {
         const words = verdictWords('swapping');
+
+        refuse(observed, words.cause, words)
+    }
+    if (local && probe?.lmsInstalled === false) {
+        const words = UNCERTAINTY_VOCABULARY['lms-missing'];
 
         refuse(observed, words.cause, words)
     }
@@ -747,7 +753,16 @@ export function createDefaultReaders({run: runner = defaultRun, hostType = os.ty
         hostUse       : async () => partitionProcessInventory(await run('ps', ['-axo', 'rss=,comm='])),
         vmInfo        : async () => parseDockerInfo(await run('docker', ['info', '--format', '{{.MemTotal}} {{.NCPU}} {{.OperatingSystem}}']), hostType),
         containerStats: async () => (await run('docker', ['stats', '--no-stream', '--format', '{{json .}}'])).split('\n').filter(Boolean).map(line => parseDockerStatsRow(JSON.parse(line))),
-        loadedModels  : async () => ({inventories: ['lms'], models: parseLmsPs(await run('lms', ['ps', '--json']))}),
+        loadedModels  : async () => {
+            try {
+                return {installed: true, inventories: ['lms'], models: parseLmsPs(await run('lms', ['ps', '--json']))}
+            } catch (error) {
+                if (error?.code === 'ENOENT' || MISSING_BINARY_SIGNAL.test(String(error?.message ?? error))) {
+                    return {installed: false, inventories: [], models: []}
+                }
+                throw error
+            }
+        },
 
         async swap() {
             if (hostType !== 'Darwin') {
