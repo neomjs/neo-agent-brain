@@ -403,7 +403,7 @@ test.describe('firstRunRecipe', () => {
         const noLms = await placementOf({loadedModels: () => ({installed: false, inventories: [], models: []})});
 
         expect(noLms.status).toBe(STEP_STATUSES.ok);
-        expect(noLms.verdict).toBe('recommended');
+        expect(noLms.reason).toBe('recommended: hosted');
         expect(noLms.placement.recommended.map(row => row.id)).toEqual(['hosted']);
         expect(noLms.placement.unverified).toEqual([]);
         expect(noLms.placement.refused.map(row => row.id)).toEqual(locals);
