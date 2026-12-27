@@ -1702,7 +1702,7 @@ test.describe('orchestrator/scheduling/pipeline — heavy-maintenance starvation
             // A task that runs and always fails has no ledger entry. Its own streak travels beside the breaches.
             const failingSince = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
 
-            TaskStateService.getTaskState('tenant-repo-sync').failureStreakStartedAt = failingSince;
+            TaskStateService.getTaskState('tenant-repo-sync').failingSince = failingSince;
             TaskStateService.markFailed('tenant-repo-sync', 1);
             await drive();
 

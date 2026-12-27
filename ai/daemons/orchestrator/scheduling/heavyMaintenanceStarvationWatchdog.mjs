@@ -133,10 +133,9 @@ export function evaluateWaiterStarvation({ledgerReading, now, degradeAfterMs, le
 }
 
 /**
- * @summary Names the tasks whose failures span more than the bound, with no better end since the last one.
+ * @summary Names the tasks whose runs have all failed for longer than the bound.
  *
- * The start of a failure streak is not enough: a skipped run and a service that came up both leave an
- * old streak open. A single failure spans nothing, so it never counts, however long ago it was.
+ * A single failure spans nothing, so it never counts, however long ago it was.
  *
  * @param {Object} options
  * @param {Object<String,Object>} options.taskStates `TaskStateService#getState()`.
@@ -147,12 +146,8 @@ export function findFailingTasks({taskStates, degradeAfterMs}) {
     const failing = [];
 
     if (degradeAfterMs > 0) {
-        for (const [taskName, state] of Object.entries(taskStates)) {
-            const failingSince = state.failureStreakStartedAt,
-                  lastErrorAt  = state.lastErrorAt,
-                  endedBetter  = state.lastCompletionAt > lastErrorAt || state.lastSuccessAt > lastErrorAt;
-
-            if (Date.parse(lastErrorAt) - Date.parse(failingSince) > degradeAfterMs && !endedBetter) {
+        for (const [taskName, {failingSince, lastErrorAt}] of Object.entries(taskStates)) {
+            if (Date.parse(lastErrorAt) - Date.parse(failingSince) > degradeAfterMs) {
                 failing.push({taskName, failingSince, lastErrorAt});
             }
         }

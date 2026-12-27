@@ -18,6 +18,9 @@ export function createInitialTaskState(taskDefinitions) {
             lastReason            : null,
             lastCompletion        : null,
             failureStreakStartedAt: null,
+            // Since when every run has failed. A success, a readiness or a skip ends it; the streak above
+            // outlives the last two, because the backup scheduler's retry window is measured from it.
+            failingSince          : null,
             // The sibling of `failureStreakStartedAt`, for the opposite condition: a task that keeps
             // being DEFERRED rather than keeps failing. Durable because the question it answers — how
             // long has this task been unable to run — outlives the process that measured it, and the
@@ -59,6 +62,7 @@ export function createInitialTaskState(taskDefinitions) {
 export function openFailureStreak(state, timestamp) {
     state.lastErrorAt             = timestamp;
     state.failureStreakStartedAt ??= timestamp;
+    state.failingSince           ??= timestamp;
 }
 
 /**
@@ -322,6 +326,7 @@ export class TaskStateService extends Base {
         state.lastCompletionAt = now;
         // Success closes the streak and clears the interruption marker: the lane is known-good again.
         state.failureStreakStartedAt = null;
+        state.failingSince           = null;
         state.interruptedAt          = null;
         this.writeState();
     }
@@ -335,6 +340,7 @@ export class TaskStateService extends Base {
         const state = this.taskState[taskName];
         state.lastExitCode  = 0;
         state.lastSuccessAt = new Date().toISOString();
+        state.failingSince  = null;
         this.writeState();
     }
 
@@ -352,6 +358,7 @@ export class TaskStateService extends Base {
         state.lastExitCode     = null;
         state.lastCompletion   = lastCompletion;
         state.lastCompletionAt = new Date().toISOString();
+        state.failingSince     = null;
         this.writeState();
     }
 

@@ -483,19 +483,30 @@ test.describe('findFailingTasks — a task that runs and always fails never wait
             expect(find()[1]).toEqual({taskName: 'summary', failingSince, lastErrorAt: service.getTaskState('summary').lastErrorAt});
             expect(findFailingTasks({taskStates: service.getState(), degradeAfterMs: 0}), 'the bound is off').toEqual([]);
 
-            // Neither mark closes the streak, so its start alone would still accuse both tasks.
-            await later();
-            service.markSkipped('summary');
-            service.markReady('backup');
-            expect(service.getTaskState('summary').failureStreakStartedAt).toBe(failingSince);
-            expect(names()).toEqual([]);
+            for (const [taskName, end] of [['backup', 'markReady'], ['summary', 'markSkipped']]) {
+                const
+                    windowOpened = service.getTaskState(taskName).failureStreakStartedAt,
+                    named        = () => find().find(task => task.taskName === taskName);
 
-            await later();
-            service.markFailed('summary', 1);
-            expect(names()).toEqual(['summary']);
+                await later();
+                service[end](taskName);
+                expect(named(), `${end} ends it`).toBeUndefined();
+
+                await later();
+                service.markFailed(taskName, 1);
+                expect(named(), `one failure after ${end} is no streak`).toBeUndefined();
+
+                const {lastErrorAt} = service.getTaskState(taskName);
+
+                await later();
+                service.markFailed(taskName, 1);
+                expect(named(), `counted from the first failure after ${end}`)
+                    .toEqual({taskName, failingSince: lastErrorAt, lastErrorAt: service.getTaskState(taskName).lastErrorAt});
+                expect(service.getTaskState(taskName).failureStreakStartedAt, 'the retry window of the backup keeps its start').toBe(windowOpened)
+            }
 
             service.markCompleted('summary');
-            expect(names()).toEqual([])
+            expect(names()).toEqual(['backup'])
         } finally {
             fs.rmSync(dir, {recursive: true, force: true})
         }
