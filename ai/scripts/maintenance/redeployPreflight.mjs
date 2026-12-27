@@ -305,7 +305,7 @@ export async function runRedeployPreflight({
 
     // Read-only bind-mount check across EVERY container in the Compose project, including services
     // the deploy never recreates (`ingress`, `chroma`). A container whose host bind source vanished
-    // keeps running on a deleted inode and fails on the next reboot — the #1794/#1798 failure mode.
+    // keeps running on a deleted inode and fails on the next reboot — the deleted-inode failure mode.
     // This never mutates a container; findings are surfaced loudly and carried in the result.
     // Only runs when the preflight is proceeding: a refusal must leave Docker untouched, and the
     // refusal itself already stops the deploy before any container is addressed.

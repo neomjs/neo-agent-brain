@@ -113,7 +113,7 @@ test.describe('evaluateBindMountDrift — clean binds', () => {
     });
 });
 
-test.describe('evaluateBindMountDrift — missing host bind source (#1794/#1798 deleted-inode failure mode)', () => {
+test.describe('evaluateBindMountDrift — missing host bind source (deleted-inode failure mode)', () => {
     test('a running container whose host bind source was deleted is flagged with container, source and target', () => {
         const findings = evaluateBindMountDrift({
             containers: [makeContainer({

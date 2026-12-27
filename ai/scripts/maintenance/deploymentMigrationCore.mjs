@@ -267,7 +267,7 @@ export function buildMigrationPlan({
           attributed       = new Set();
 
     // Bind-mount findings are observed on the live plane, not derived from the census. A missing
-    // host source is the #1794/#1798 deleted-inode failure mode; drift on a non-recreated service
+    // host source is the deleted-inode failure mode; drift on a non-recreated service
     // means the running container holds a mount the rendered profile no longer declares. Both block
     // so `apply` cannot report a clean plan while a guaranteed next-reboot outage is present.
     (Array.isArray(bindMountFindings) ? bindMountFindings : []).forEach(finding => {

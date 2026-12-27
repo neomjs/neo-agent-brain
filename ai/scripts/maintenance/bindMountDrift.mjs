@@ -10,7 +10,7 @@ import {promisify}  from 'node:util';
  *
  * ## Why this exists
  *
- * A container keeps running on a deleted host inode after its bind source disappears: `#1798`
+ * A container keeps running on a deleted host inode after its bind source disappears: a deploy
  * moved `deploy/cloud/Caddyfile.local-agent-os` to `deploy/cloud/ingress-local/Caddyfile`, but the
  * ingress container was never recreated, so it kept serving the deleted Nov 15 inode for 19 days
  * while every healthcheck reported green. The next reboot then failed with exit 127.
