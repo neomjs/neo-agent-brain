@@ -3,12 +3,16 @@ import {pickNextCandidate}                                     from './picker.mj
 import {runDatedItemsOverdue}                                  from './datedItemsOverdue.mjs';
 import {evaluateStallAlarm, getEmbedDrainPendingAge}           from './embedDrainLivenessWatchdog.mjs';
 import {evaluateConsolidationStallAlarm, getRemCycleStaleness} from './remConsolidationLivenessWatchdog.mjs';
-import {describeHolderYield, evaluateWaiterStarvation}         from './heavyMaintenanceStarvationWatchdog.mjs';
 import {classifyBootFreshness}                                 from '../services/bootIdentityFreshness.mjs';
 import {listActiveWaitersSync}                                 from '../services/heavyMaintenanceWaiterLedger.mjs';
 import {inspectHeavyMaintenanceLeaseSync}                      from '../services/heavyMaintenanceLeasePrimitives.mjs';
 import {WAITER_ENTRY_STALE_AFTER_MS}                           from '../services/MaintenanceBackpressureService.mjs';
 import {runAsDaemon}                                           from '../../../mcp/server/shared/services/requestContextStorage.mjs';
+import {
+    describeHolderYield,
+    evaluateWaiterStarvation,
+    findFailingTasks
+} from './heavyMaintenanceStarvationWatchdog.mjs';
 
 /**
  * Tasks that win the per-poll pick unconditionally when due. `backup` is data-safety:
@@ -988,6 +992,15 @@ function runHeavyMaintenanceStarvationWatchdogTask({taskName, reason, services, 
         runtime.writeLog?.('WARN', `[Orchestrator] heavy-maintenance-starvation-watchdog: skipped ${evaluation.unreadableCount} unreadable waiter entr${evaluation.unreadableCount === 1 ? 'y' : 'ies'} (fail-open to the readable set).`);
     }
 
+    const failing = findFailingTasks({
+        taskStates    : services.taskStateService.getState(),
+        degradeAfterMs: runtime.heavyMaintenanceStarvationDegradeAfterMs
+    });
+
+    if (failing.length > 0) {
+        runtime.writeLog?.('WARN', `[Orchestrator] heavy-maintenance-starvation-watchdog: failing on every run: ${failing.map(task => `${task.taskName} since ${task.failingSince}`).join(', ')}.`);
+    }
+
     const verdict = {
         posture        : evaluation.posture,
         checkedAt      : new Date(now).toISOString(),
@@ -1006,7 +1019,9 @@ function runHeavyMaintenanceStarvationWatchdogTask({taskName, reason, services, 
         // once this field travels with it.
         leaseStatus: inspection.status,
         holderYield,
-        breaches   : evaluation.breaches
+        breaches   : evaluation.breaches,
+        // Beside the starvation posture, never part of it: its readers count waiters.
+        failing
     };
 
     // Persist the verdict on the lane's durable task-state envelope BEFORE the terminal mark

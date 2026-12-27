@@ -1,3 +1,4 @@
+import fs      from 'node:fs';
 import {setup} from '../../../../setup.mjs';
 
 const appName = 'HealthServiceStarvationFoldTest';
@@ -319,6 +320,43 @@ test.describe('HealthService.foldHeavyMaintenanceStarvation — the consumed agg
         expect(payload.posture).toBe('attention');
         expect(payload.details).not.toContain('All features are operational');
         expect(payload.details).toContain('Connected to the orchestrator-managed ChromaDB instance');
+    });
+
+    test('a failing task raises an advisory of its own at the composed surface, whatever the starvation verdict says', async () => {
+        const {composeMemoryCoreHealthcheck} = await import('../../../../../../ai/mcp/server/memory-core/toolService.mjs'),
+              {parse}                        = await import('yaml'),
+              api                            = parse(fs.readFileSync(new URL('../../../../../../ai/mcp/server/memory-core/openapi.yaml', import.meta.url), 'utf8')),
+              publishedAxes                  = api.components.schemas.HealthCheckResponse.properties.advisories.items.properties.axis.enum,
+              failing                        = [{taskName: 'summary', failingSince: '2026-12-24T18:13:41.453Z', lastErrorAt: '2026-12-27T02:22:16.909Z'}],
+              compose                        = receipt => composeMemoryCoreHealthcheck({
+                  health                : {status: 'healthy', details: ['All features are operational']},
+                  memoryWalDrain        : {state: 'idle'},
+                  plane                 : {id: 'test-plane', dataRoot: '/tmp/test-plane'},
+                  deploymentInspection  : {ok: true, status: 'available', snapshot: {generatedAt: Date.now(), heavyMaintenanceStarvation: receipt}},
+                  starvationStaleAfterMs: STALE_AFTER_MS
+              }),
+              receipt                        = (posture, checkedAgoMs = 0) => ({
+                  ...makeReceipt({posture, breaches: posture === 'degraded' ? undefined : []}),
+                  checkedAt: new Date(Date.now() - checkedAgoMs).toISOString(),
+                  failing
+              });
+
+        for (const posture of ['healthy', 'degraded', 'unknown']) {
+            const response = compose(receipt(posture)),
+                  advisory = response.advisories.find(entry => entry.axis === 'maintenanceTaskFailure');
+
+            expect(response.status, 'the server still serves').toBe('healthy');
+            expect(response.posture).toBe('attention');
+            expect(advisory).toEqual({axis: 'maintenanceTaskFailure', state: 'failing', tasks: failing});
+            expect(publishedAxes, 'a client validates the axis against the published schema').toContain(advisory.axis);
+            expect(response.details).toContain('Maintenance tasks that fail on every run: summary since 2026-12-24T18:13:41.453Z');
+            expect(response.details).not.toContain('All features are operational')
+        }
+
+        const stale = compose(receipt('healthy', STALE_AFTER_MS + 1000));
+
+        expect(stale.posture, 'a stale receipt accuses nobody').toBe('clear');
+        expect(stale.details).toContain('All features are operational')
     });
 
     test('PRODUCTION CHAIN at the composed MCP surface — degraded receipt degrades the response while ensureHealthy() tool admission stays open', async () => {
