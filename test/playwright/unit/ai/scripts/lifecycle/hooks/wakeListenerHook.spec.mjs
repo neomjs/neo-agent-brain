@@ -5,6 +5,7 @@ import fs             from 'node:fs';
 import os             from 'node:os';
 import path           from 'node:path';
 
+import {readHandoverLine} from '../../../../../../../ai/scripts/lifecycle/hooks/claude/contextGaugeHook.mjs';
 import {
     decideClaim,
     failureBackoffMs,
@@ -54,11 +55,13 @@ function writeState(record) {
  * @param {Object} options
  * @param {Object[]} options.answers `poll-digest` answers in order; an `Error` is thrown instead.
  * @param {Object} [options.session=OLDER] The session this listener runs under.
+ * @param {Function} [options.gauge] Replaces the reader of the session's context gauge.
  * @param {Function} [options.onSleep] Runs at each sleep, before the next cycle.
  * @param {Object} [options.refusal] What `connect` answers instead of a client.
+ * @param {String} [options.transcript] The session's transcript file.
  * @returns {Promise<Object>} `{outcome, polls, sleeps, connects}`
  */
-async function listen({answers = [], session = OLDER, sessionId = 'session-older', event = 'Stop', error, pid = LISTENER.pid, procs, onPoll, onSleep, config, refusal} = {}) {
+async function listen({answers = [], session = OLDER, sessionId = 'session-older', event = 'Stop', error, pid = LISTENER.pid, procs, gauge, onPoll, onSleep, config, refusal, transcript} = {}) {
     const
         table    = procs ?? new Map([[OLDER.pid, OLDER], [NEWER.pid, NEWER], [LISTENER.pid, LISTENER]]),
         polls    = [],
@@ -80,7 +83,8 @@ async function listen({answers = [], session = OLDER, sessionId = 'session-older
         };
 
     const outcome = await runListener({
-        payload     : {session_id: sessionId, hook_event_name: event, ...(error ? {error} : {})},
+        payload     : {session_id: sessionId, hook_event_name: event, transcript_path: transcript, ...(error ? {error} : {})},
+        gauge,
         homeDir,
         config      : config ?? {planeBase: SOURCE, planeBearer: 'token', identity: `@${IDENTITY}`},
         connect     : async options => {connects.push(options); return refusal ?? {client, identity: `@${IDENTITY}`}},
@@ -147,6 +151,25 @@ test.describe('AC-2: a digest wakes, the backlog does not', () => {
 
         expect(outcome).toEqual({exit: 2, digest: 'D'});
         expect(sleeps).toEqual([POLL_INTERVAL_MS, 2 * POLL_INTERVAL_MS, POLL_INTERVAL_MS])
+    });
+
+    test('a due handover opens the digest, and a gauge that cannot be read never costs the wake', async () => {
+        const transcript = path.join(homeDir, 'session.jsonl'),
+              gauge      = payload => readHandoverLine(payload, {isAway: async () => false}),
+              wake       = async options => {
+                  writeState({watermark: 50, source: SOURCE});
+
+                  return (await listen({answers: [{pending: 1, digest: '[WAKE] D', watermark: 60}], gauge, transcript, ...options})).outcome.digest
+              };
+
+        fs.writeFileSync(transcript, '{"type":"assistant","message":{"usage":{"input_tokens":749000}}}\n');
+        expect(await wake()).toBe('[WAKE] D');
+
+        fs.writeFileSync(transcript, '{"type":"assistant","message":{"usage":{"input_tokens":760000}}}\n');
+        expect(await wake()).toMatch(/^Context 760,000 tokens · hand over at 750k.+\n\n\[WAKE\] D$/);
+
+        expect(await wake({transcript: path.join(homeDir, 'missing.jsonl')})).toBe('[WAKE] D');
+        expect(await wake({gauge: undefined, transcript: undefined})).toBe('[WAKE] D')
     });
 
     test('a prompted session takes the seat, so an older poll in flight cannot consume its digest', async () => {

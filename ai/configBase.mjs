@@ -318,8 +318,8 @@ class ConfigBase extends ConfigProvider {
                 planeTarget: leaf(null, 'NEO_SEAT_PLANE_TARGET', 'array', {parse: parseSeatPlaneTargetEnv}),
                 /**
                  * The Fleet's host record of the operator's presence (`{mode, since, until, writtenAt}`), which
-                 * the Stop hook reads with one local file read instead of a plane call. Empty: no record, and
-                 * the hook keeps its prompting classifier.
+                 * the seat's hooks read with one local file read instead of a plane call. Empty: no record, and
+                 * the Stop hook keeps its prompting classifier.
                  * @type {string}
                  */
                 operatorPresencePath: leaf('', 'NEO_OPERATOR_PRESENCE_PATH', 'string')

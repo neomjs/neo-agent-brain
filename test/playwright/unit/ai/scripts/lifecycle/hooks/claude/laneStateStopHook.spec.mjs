@@ -9,9 +9,9 @@ import {
     WRAP_UP_TOOL_NAME,
     decideTurnOperatorAway,
     extractLatestHumanUserMessageFromJsonl,
-    extractTurnWrapUpAskFromJsonl,
-    readOperatorPresenceRecord
+    extractTurnWrapUpAskFromJsonl
 } from '../../../../../../../../ai/scripts/lifecycle/hooks/claude/laneStateStopHook.mjs';
+import {readOperatorPresenceRecord} from '../../../../../../../../ai/scripts/lifecycle/hooks/seatConfig.mjs';
 import {
     classifyPromptingContext,
     decideDeferenceStopHookAction,
