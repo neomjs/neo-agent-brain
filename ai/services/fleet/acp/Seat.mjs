@@ -6,6 +6,10 @@ import Base                         from 'neo.mjs/src/core/Base.mjs';
 import Connection                   from './Connection.mjs';
 import Transcript                   from './Transcript.mjs';
 import {ERROR_CODES, protocolError} from './framing.mjs';
+import {
+    formatPermissionPrompt,
+    normalizePermissionOptions
+}                                   from './permissionFormatting.mjs';
 import {pickAmbientEnv}             from '../deriveHarnessLaunchSpec.mjs';
 
 const PROTOCOL_VERSION = 1;
@@ -22,7 +26,7 @@ const PROTOCOL_VERSION = 1;
  * - `stopped`: no process, because nobody started it or somebody stopped it;
  * - `starting`: the process runs, the session is not open yet;
  * - `login`: the agent wants a login first. {@link #openSession} goes on after it;
- * - `idle`, `busy`: between two turns, and in one;
+ * - `idle`, `busy`, `asks`: between two turns, in one, or waiting on a permission answer;
  * - `failed`: the agent ended by itself or did not start. {@link #exitReason} says more.
  *
  * The agent is a foreign program. It gets the ambient variables of `AMBIENT_ENV_ALLOWLIST` and {@link #env}, nothing
@@ -43,11 +47,11 @@ class Seat extends Base {
     static observable = true
     /**
      * Valid values for {@link #state}
-     * @member {String[]} states=['busy', 'failed', 'idle', 'login', 'starting', 'stopped']
+     * @member {String[]} states=['asks', 'busy', 'failed', 'idle', 'login', 'starting', 'stopped']
      * @protected
      * @static
      */
-    static states = ['busy', 'failed', 'idle', 'login', 'starting', 'stopped']
+    static states = ['asks', 'busy', 'failed', 'idle', 'login', 'starting', 'stopped']
 
     static config = {
         /**
@@ -85,12 +89,24 @@ class Seat extends Base {
          */
         mcpServers: null,
         /**
-         * Decides what the agent may do: `(params, {signal}) => optionId`, which may be a promise. `params` has the
-         * `toolCall` and the `options`. Without a decider, or with an answer that is none of the options, the seat
-         * refuses.
+         * Number of open permission questions this seat is currently waiting on.
+         * @member {Number} pendingPermissions_=0
+         * @reactive
+         */
+        pendingPermissions_: 0,
+        /**
+         * Decides what the agent may do: `(params, {seat, signal}) => optionId | decision`, which may be a promise.
+         * `params` has the `toolCall` and the `options`. Without a decider, or with an answer that is none of the
+         * options, the seat refuses.
          * @member {Function|null} permissionFn=null
          */
         permissionFn: null,
+        /**
+         * Optional maximum wait in milliseconds before a pending permission question is automatically refused.
+         * `null` waits indefinitely.
+         * @member {Number|null} permissionTimeoutMs=null
+         */
+        permissionTimeoutMs: null,
         /**
          * The agent's name for the conversation. Set it before {@link #start} to continue one.
          * @member {String|null} sessionId_=null
@@ -149,6 +165,11 @@ class Seat extends Base {
      */
     exitReason = null
     /**
+     * Most recent settled permission outcome and reason observed by this seat.
+     * @member {Object|null} lastPermissionOutcome=null
+     */
+    lastPermissionOutcome = null
+    /**
      * Prompts that wait for their turn, `{content, reject, resolve}`.
      * @member {Object[]} queue=[]
      */
@@ -198,7 +219,7 @@ class Seat extends Base {
     cancel() {
         let me = this;
 
-        if (me.state !== 'busy') return false;
+        if (me.state !== 'busy' && me.state !== 'asks') return false;
 
         me.connection.notify('session/cancel', {sessionId: me.sessionId});
         me.turn.abort();
@@ -371,7 +392,8 @@ class Seat extends Base {
             turn      : null
         });
 
-        me.state = me.endState;
+        me.pendingPermissions = 0;
+        me.state              = me.endState;
 
         // The pipes can outlive the process, so a turn that still waits hears of the end here
         connection.close(new Error(me.exitReason));
@@ -401,8 +423,9 @@ class Seat extends Base {
     }
 
     /**
-     * @summary Answers whether the agent may do something. A turn that is cancelled meanwhile answers `cancelled`,
-     * as the protocol asks for.
+     * @summary Answers whether the agent may do something. Transitions {@link #state} to `asks`
+     * with {@link #pendingPermissions} while awaiting a decision; a turn that is cancelled meanwhile
+     * answers `cancelled`, as the protocol asks for.
      * @param {Object}      params
      * @param {Object}      options
      * @param {AbortSignal} options.signal
@@ -410,25 +433,91 @@ class Seat extends Base {
      * @protected
      */
     async onPermissionRequest(params, {signal}) {
-        let me      = this,
-            options = params?.options ?? [],
-            chosen, optionId;
+        let me         = this,
+            options    = params?.options ?? [],
+            turnSignal = me.turn?.signal ?? null,
+            chosen, decisionObj, optionId, rawResult, reason;
 
-        signal = AbortSignal.any([signal, me.turn?.signal].filter(Boolean));
+        signal = AbortSignal.any([signal, turnSignal].filter(Boolean));
+        me.pendingPermissions++;
 
-        optionId = await Promise.race([
-            me.permissionFn?.(params, {signal}),
-            new Promise(resolve => signal.addEventListener('abort', () => resolve(null), {once: true}))
-        ]);
+        if (me.state === 'busy') {
+            me.state = 'asks'
+        }
+
+        let abortTimer = null,
+            onAbort    = null;
+
+        try {
+            const
+                pending     = me.permissionFn?.(params, {seat: me, signal, turnSignal}),
+                abortResult = new Promise(resolve => {
+                    onAbort = () => {
+                        // Let an abort-aware permissionFn finish resolving its provenance record on
+                        // the microtask queue before falling back to null for opaque callbacks.
+                        abortTimer = setImmediate(() => resolve(null))
+                    };
+
+                    signal.aborted ? onAbort() : signal.addEventListener('abort', onAbort, {once: true})
+                });
+
+            rawResult = await Promise.race([pending, abortResult])
+        } finally {
+            onAbort && signal.removeEventListener('abort', onAbort);
+            abortTimer && clearImmediate(abortTimer);
+
+            if (!me.isDestroyed) {
+                me.pendingPermissions = Math.max(0, me.pendingPermissions - 1);
+
+                if (me.pendingPermissions === 0 && me.state === 'asks' && !me.ending) {
+                    me.state = 'busy'
+                }
+            }
+        }
+
+        decisionObj = rawResult && typeof rawResult === 'object' ? rawResult : null;
+        optionId    = decisionObj ? decisionObj.optionId : rawResult;
 
         chosen = signal.aborted ? null :
             options.find(option => option.optionId === optionId) ?? options.find(option => option.kind === 'reject_once');
 
-        const result = {outcome: chosen ? {optionId: chosen.optionId, outcome: 'selected'} : {outcome: 'cancelled'}};
+        const
+            cancelledByTurn = Boolean(turnSignal?.aborted),
+            seatGone        = !cancelledByTurn && (!me.child || Boolean(me.ending) || Boolean(me.connection?.closeReason) || me.state === 'failed' || me.state === 'stopped');
+
+        reason = signal.aborted
+            ? (decisionObj?.reason ?? (seatGone ? 'seat-exited' : 'turn-cancelled'))
+            : (decisionObj?.reason ?? (chosen ? null : 'cancelled'));
+
+        const
+            asked     = decisionObj?.asked ?? formatPermissionPrompt(params?.toolCall ?? null),
+            decidedAt = decisionObj?.decidedAt ?? new Date().toISOString(),
+            decidedBy = signal.aborted
+                ? (decisionObj?.decidedBy ?? (seatGone ? 'system:seat-exit' : 'system:cancelled'))
+                : (decisionObj?.decidedBy ?? (chosen ? 'seat:default' : 'system:cancelled')),
+            outcome   = chosen ? {optionId: chosen.optionId, outcome: 'selected'} : {outcome: 'cancelled'},
+            result    = reason === 'permission-timeout' ? {_meta: {reason}, outcome} : {outcome};
+
+        me.lastPermissionOutcome = Object.freeze({
+            asked,
+            decidedAt,
+            decidedBy,
+            option   : chosen ?? null,
+            optionId : chosen?.optionId ?? null,
+            outcome  : outcome.outcome,
+            reason,
+            requestId: decisionObj?.requestId ?? null
+        });
 
         me.isDestroyed || me.fire('permission', {
-            decision : result.outcome,
-            options,
+            asked,
+            decidedAt,
+            decidedBy,
+            decision : outcome,
+            option   : chosen ?? null,
+            options  : normalizePermissionOptions(options),
+            reason,
+            requestId: decisionObj?.requestId ?? null,
             seat     : me,
             sessionId: params?.sessionId ?? me.sessionId,
             toolCall : params?.toolCall ?? null
@@ -537,7 +626,7 @@ class Seat extends Base {
         }
 
         // A seat that is ending has no next turn, its agent no longer listens
-        if (!me.isDestroyed && me.state === 'busy' && !me.ending) {
+        if (!me.isDestroyed && (me.state === 'busy' || me.state === 'asks') && !me.ending) {
             me.turn  = null;
             me.state = 'idle'
         }

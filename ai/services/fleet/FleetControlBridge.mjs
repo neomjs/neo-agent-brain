@@ -1,6 +1,7 @@
-import crypto   from 'node:crypto';
-import Base     from 'neo.mjs/src/core/Base.mjs';
-import AiConfig from '../../config.mjs';
+import crypto            from 'node:crypto';
+import Base              from 'neo.mjs/src/core/Base.mjs';
+import AiConfig          from '../../config.mjs';
+import PermissionService from './acp/PermissionService.mjs';
 import {listSeatTranscriptsFromHost,
         readSeatTranscriptFromHost}              from './acp/transcriptStore.mjs';
 import boundRosterRead                           from './boundRosterRead.mjs';
@@ -70,45 +71,22 @@ const PUBLISH_PATCH_IDENTITY_KEYS = new Set([
     'from', 'editedBy', 'createdBy', 'approvedBy', 'actor', 'who', 'sender', 'viewer', 'viewerIdentity'
 ]);
 
-/**
- * @summary Reports whether `value` is a non-null, non-array object.
- * @private
- */
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
+/** @summary Reports whether `value` is a non-null, non-array object. @private */
+const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
-/**
- * @summary Reports whether `value` is a non-blank string.
- * @private
- */
-function isNonEmptyString(value) {
-    return typeof value === 'string' && value.trim().length > 0
-}
+/** @summary Reports whether `value` is a non-blank string. @private */
+const isNonEmptyString = value => typeof value === 'string' && value.trim().length > 0;
 
-/**
- * @summary Reports whether `target` names a concrete remote MCP tenant selection.
- * @private
- */
-function isTenantMcpTarget(target) {
-    return target?.kind === 'tenant' && isNonEmptyString(target.tenantId)
-}
+/** @summary Reports whether `target` names a concrete remote MCP tenant selection. @private */
+const isTenantMcpTarget = target => target?.kind === 'tenant' && isNonEmptyString(target.tenantId);
 
-/**
- * @summary Copies whitelisted properties from `source` matching `predicate`.
- * @private
- */
-function pickKeys(source, keys, predicate = value => value !== undefined) {
-    return Object.fromEntries(keys.filter(key => predicate(source[key], key)).map(key => [key, source[key]]))
-}
+/** @summary Copies whitelisted properties from `source` matching `predicate`. @private */
+const pickKeys = (source, keys, predicate = value => value !== undefined) =>
+    Object.fromEntries(keys.filter(key => predicate(source[key], key)).map(key => [key, source[key]]));
 
-/**
- * @summary Copies whitelisted string properties from `source`, optionally skipping empty strings.
- * @private
- */
-function pickStrings(source, keys, {nonEmpty = false} = {}) {
-    return pickKeys(source, keys, value => typeof value === 'string' && (!nonEmpty || value.length > 0))
-}
+/** @summary Copies whitelisted string properties from `source`, optionally skipping empty strings. @private */
+const pickStrings = (source, keys, {nonEmpty = false} = {}) =>
+    pickKeys(source, keys, value => typeof value === 'string' && (!nonEmpty || value.length > 0));
 
 /**
  * @summary Delegates a read-observe or runtime-write verb to an optional injected source, returning an unavailable or not-wired envelope when absent.
@@ -126,23 +104,15 @@ function delegateReadSource(source, method, params, label, fallback = null) {
         : {capability: {state: 'unavailable', reason}, ...(typeof fallback === 'function' ? fallback() : fallback)}
 }
 
-/**
- * @summary Builds the viewer-scoped paged unavailable fallback body for memory and turn reads.
- * @private
- */
-function unavailablePagedRead(idKey, idValue, page, itemsKey, tail) {
-    return {viewer: null, [idKey]: idValue || null, page, [itemsKey]: [], count: 0, ...tail}
-}
+/** @summary Builds the viewer-scoped paged unavailable fallback body for memory and turn reads. @private */
+const unavailablePagedRead = (idKey, idValue, page, itemsKey, tail) =>
+    ({viewer: null, [idKey]: idValue || null, page, [itemsKey]: [], count: 0, ...tail});
 
-/**
- * @summary Reads the fleet registry's custody directory when `getDataDir` is exposed.
- * @private
- */
-function getCustodyDir(bridge) {
+/** @summary Reads the fleet registry's custody directory when `getDataDir` is exposed. @private */
+const getCustodyDir = bridge => {
     const registry = bridge.getRegistry();
-
     return typeof registry?.getDataDir === 'function' ? registry.getDataDir() : null
-}
+};
 
 /**
  * @summary Memoizes `target[valueKey]` while `deps` match `target[depsKey]` by `===`, rebuilding on mismatch or external reset.
@@ -941,6 +911,12 @@ class FleetControlBridge extends Base {
      * @member {Function|null} publishFamilySource=null
      */
     publishFamilySource = null
+    /**
+     * ACP permission-queue collaborator seam. Defaults to the `PermissionService` singleton; inject
+     * a test instance to isolate queue state and disk storage.
+     * @member {Object|null} permissionService=null
+     */
+    permissionService = null
     /**
      * Remote-tenant collaborator seam. Defaults (via {@link getTenantService}) to the
      * `FleetTenantService` singleton; inject a stub in tests. A plain field, mirroring `registry` /
@@ -2416,6 +2392,28 @@ class FleetControlBridge extends Base {
         return typeof this.transcriptSource?.readTranscript === 'function'
             ? this.transcriptSource.readTranscript(params)
             : readSeatTranscriptFromHost(this.getRegistry().getAgentsRoot(), params)
+    }
+
+    /**
+     * @summary READ-OBSERVE: lists waiting ACP permission requests across seats operated by the
+     * admitted viewer, ordered oldest first.
+     * @param {Object}      [params={}]
+     * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
+     * @returns {Object}
+     */
+    listPermissionRequests(params = {}, admission = null) {
+        return (this.permissionService ?? PermissionService).listPermissionRequests(params, admission, {registry: this.getRegistry()})
+    }
+
+    /**
+     * @summary LIFECYCLE-WRITE: answers one waiting ACP permission request under server-stamped
+     * operator admission, refusing any viewer who does not operate the request's seat.
+     * @param {Object}      [params={}]
+     * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
+     * @returns {Object}
+     */
+    answerPermission(params = {}, admission = null) {
+        return (this.permissionService ?? PermissionService).answerPermission(params, admission, {registry: this.getRegistry()})
     }
 }
 

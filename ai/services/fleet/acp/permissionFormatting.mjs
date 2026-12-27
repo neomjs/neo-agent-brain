@@ -1,0 +1,314 @@
+/**
+ * @module ai/services/fleet/acp/permissionFormatting
+ * @summary Pure display formatter and invisible/direction-changing character revealer for ACP
+ * permission requests. Composes what a person sees strictly from structured `kind`, `command`,
+ * and `paths` (never the agent-authored `title`) so the cockpit and durable transcripts present
+ * identical, tamper-resistant descriptions of the requested act.
+ */
+
+const
+    EXPLICIT_INVISIBLE_CODEPOINTS = new Set([
+        0x00A0, // NO-BREAK SPACE
+        0x00AD, // SOFT HYPHEN
+        0x034F, // COMBINING GRAPHEME JOINER
+        0x061C, // ARABIC LETTER MARK
+        0x115F, // HANGUL CHOSEONG FILLER
+        0x1160, // HANGUL JUNGSEONG FILLER
+        0x1680, // OGHAM SPACE MARK
+        0x17B4, // KHMER VOWEL INHERENT AQ
+        0x17B5, // KHMER VOWEL INHERENT AA
+        0x180B, // MONGOLIAN FREE VARIATION SELECTOR ONE
+        0x180C, // MONGOLIAN FREE VARIATION SELECTOR TWO
+        0x180D, // MONGOLIAN FREE VARIATION SELECTOR THREE
+        0x180E, // MONGOLIAN VOWEL SEPARATOR
+        0x2800, // BRAILLE PATTERN BLANK
+        0x3000, // IDEOGRAPHIC SPACE
+        0x3164, // HANGUL FILLER
+        0xFEFF, // ZERO WIDTH NO-BREAK SPACE / BOM
+        0xFFA0, // HALFWIDTH HANGUL FILLER
+        0x1D159 // MUSICAL SYMBOL NULL NOTEHEAD
+    ]),
+    UNICODE_HIDDEN_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u,
+    COMMAND_KEYS      = Object.freeze(['command', 'cmd', 'script']),
+    PATH_SCALAR_KEYS  = Object.freeze([
+        'path', 'filePath', 'file_path', 'filepath',
+        'target', 'targetPath', 'source', 'sourcePath',
+        'destination', 'dest', 'cwd', 'dir', 'directory'
+    ]),
+    PATH_ARRAY_KEYS   = Object.freeze(['paths', 'files', 'targets']);
+
+/**
+ * @summary Reports whether one Unicode code point is invisible, control, format, direction-changing,
+ * or a non-ASCII whitespace character that must be rendered visibly inside permission prompts.
+ * @param {String} char Single Unicode scalar (may be a surrogate pair for astral code points).
+ * @param {Number} cp   Numeric Unicode code point.
+ * @returns {Boolean}
+ * @private
+ */
+function isHiddenCodePoint(char, cp) {
+    if (cp === 0x20) return false;
+    if (cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)) return true;
+    if (cp >= 0x2000 && cp <= 0x200F) return true;
+    if (cp >= 0x2028 && cp <= 0x202F) return true;
+    if (cp >= 0x205F && cp <= 0x206F) return true;
+    if (cp >= 0xFE00 && cp <= 0xFE0F) return true;
+    if (cp >= 0xFFF0 && cp <= 0xFFFF) return true;
+    if (cp >= 0x1D173 && cp <= 0x1D17A) return true;
+    if (cp >= 0xE0000 && cp <= 0xE01EF) return true;
+    if (EXPLICIT_INVISIBLE_CODEPOINTS.has(cp)) return true;
+
+    return UNICODE_HIDDEN_RE.test(char)
+}
+
+/**
+ * @summary Formats a Unicode code point as `U+XXXX` (minimum 4 uppercase hex digits).
+ * @param {Number} cp
+ * @returns {String}
+ * @private
+ */
+function formatCodePoint(cp) {
+    return `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`
+}
+
+/**
+ * @summary Replaces every invisible, control, format, bidi-override/isolate, and non-ASCII space
+ * character in `input` with an explicit `[U+XXXX]` marker so hidden command/path obfuscation is
+ * immediately visible to a reviewer. Ordinary printable ASCII and standard space (`U+0020`) pass
+ * through unchanged.
+ * @param {*} input
+ * @returns {{hiddenCodePoints: String[], text: String}}
+ */
+export function revealInvisibleCharacters(input) {
+    if (typeof input !== 'string' || !input.length) {
+        return {hiddenCodePoints: [], text: ''}
+    }
+
+    const
+        found = new Set(),
+        parts = [];
+
+    for (const char of input) {
+        const cp = char.codePointAt(0);
+
+        if (isHiddenCodePoint(char, cp)) {
+            const label = formatCodePoint(cp);
+
+            found.add(label);
+            parts.push(`[${label}]`)
+        } else {
+            parts.push(char)
+        }
+    }
+
+    return {
+        hiddenCodePoints: [...found].sort(),
+        text            : parts.join('')
+    }
+}
+
+/**
+ * @summary Extracts a string command from a structured tool-call input object without ever consulting
+ * the untrusted `title` field.
+ * @param {Object|null} toolCall
+ * @returns {String|null}
+ * @private
+ */
+function extractCommand(toolCall) {
+    if (!toolCall || typeof toolCall !== 'object') return null;
+
+    const
+        rawInput = toolCall.rawInput && typeof toolCall.rawInput === 'object' && !Array.isArray(toolCall.rawInput)
+            ? toolCall.rawInput
+            : null,
+        sources  = [toolCall, rawInput].filter(Boolean);
+
+    for (const source of sources) {
+        if (Array.isArray(source.argv) && source.argv.length) {
+            const tokens = source.argv.filter(item => typeof item === 'string' && item.length > 0);
+
+            if (tokens.length) return tokens.join(' ')
+        }
+
+        for (const key of COMMAND_KEYS) {
+            const value = source[key];
+
+            if (typeof value === 'string' && value.length > 0) {
+                if (Array.isArray(source.args) && source.args.length) {
+                    const args = source.args.filter(item => typeof item === 'string' && item.length > 0);
+
+                    if (args.length) return `${value} ${args.join(' ')}`
+                }
+
+                return value
+            }
+
+            if (Array.isArray(value) && value.length) {
+                const tokens = value.filter(item => typeof item === 'string' && item.length > 0);
+
+                if (tokens.length) return tokens.join(' ')
+            }
+        }
+    }
+
+    return null
+}
+
+/**
+ * @summary Extracts deduplicated filesystem or target paths from structured ACP `locations` and
+ * `rawInput` fields without consulting the untrusted `title` field.
+ * @param {Object|null} toolCall
+ * @returns {String[]}
+ * @private
+ */
+function extractPaths(toolCall) {
+    if (!toolCall || typeof toolCall !== 'object') return [];
+
+    const
+        seen   = new Set(),
+        result = [],
+        add    = value => {
+            if (typeof value === 'string' && value.length > 0 && !seen.has(value)) {
+                seen.add(value);
+                result.push(value)
+            }
+        };
+
+    if (Array.isArray(toolCall.locations)) {
+        for (const entry of toolCall.locations) {
+            if (typeof entry === 'string') {
+                add(entry)
+            } else if (entry && typeof entry === 'object') {
+                add(entry.path)
+            }
+        }
+    }
+
+    const
+        rawInput = toolCall.rawInput && typeof toolCall.rawInput === 'object' && !Array.isArray(toolCall.rawInput)
+            ? toolCall.rawInput
+            : null,
+        sources  = [toolCall, rawInput].filter(Boolean);
+
+    for (const source of sources) {
+        for (const key of PATH_SCALAR_KEYS) {
+            add(source[key])
+        }
+
+        for (const key of PATH_ARRAY_KEYS) {
+            if (Array.isArray(source[key])) {
+                for (const item of source[key]) {
+                    if (typeof item === 'string') {
+                        add(item)
+                    } else if (item && typeof item === 'object') {
+                        add(item.path)
+                    }
+                }
+            }
+        }
+    }
+
+    return result
+}
+
+/**
+ * @summary Composes the single canonical human-visible description of an ACP permission request
+ * purely from structured `kind`, `command`, and `paths`. The agent-authored `title` is never read,
+ * so a misleading title cannot alter what the cockpit or transcript displays. Every invisible,
+ * control, format, and bidi-override code point is rendered explicitly as `[U+XXXX]`.
+ * @param {Object|null} toolCall Raw ACP `toolCall` object from `session/request_permission`.
+ * @returns {Readonly<{command: String|null, hasHiddenCharacters: Boolean, hiddenCodePoints: String[], kind: String, paths: String[], summary: String}>}
+ */
+export function formatPermissionPrompt(toolCall) {
+    const
+        rawKind    = typeof toolCall?.kind === 'string' && toolCall.kind.trim().length > 0 ? toolCall.kind.trim() : 'action',
+        rawCommand = extractCommand(toolCall),
+        rawPaths   = extractPaths(toolCall),
+        hidden     = new Set(),
+        kindClean  = revealInvisibleCharacters(rawKind);
+
+    kindClean.hiddenCodePoints.forEach(cp => hidden.add(cp));
+
+    let command = null;
+
+    if (rawCommand !== null) {
+        const commandClean = revealInvisibleCharacters(rawCommand);
+
+        command = commandClean.text;
+        commandClean.hiddenCodePoints.forEach(cp => hidden.add(cp))
+    }
+
+    const paths = rawPaths.map(entry => {
+        const cleaned = revealInvisibleCharacters(entry);
+
+        cleaned.hiddenCodePoints.forEach(cp => hidden.add(cp));
+        return cleaned.text
+    });
+
+    let summary;
+
+    if (command !== null && paths.length > 0) {
+        summary = `${kindClean.text}: ${command} [${paths.join(', ')}]`
+    } else if (command !== null) {
+        summary = `${kindClean.text}: ${command}`
+    } else if (paths.length > 0) {
+        summary = `${kindClean.text}: ${paths.join(', ')}`
+    } else {
+        summary = `${kindClean.text} (no command or paths provided)`
+    }
+
+    const hiddenCodePoints = [...hidden].sort();
+
+    return Object.freeze({
+        command,
+        hasHiddenCharacters: hiddenCodePoints.length > 0,
+        hiddenCodePoints   : Object.freeze(hiddenCodePoints),
+        kind               : kindClean.text,
+        paths              : Object.freeze(paths),
+        summary
+    })
+}
+
+/**
+ * @summary Normalizes offered ACP permission options for wire and transcript persistence, making any
+ * invisible or bidi-control characters in option labels visible.
+ * @param {Object[]|null} options
+ * @returns {ReadonlyArray<{kind: String|null, name: String, optionId: String}>}
+ */
+export function normalizePermissionOptions(options) {
+    if (!Array.isArray(options)) return Object.freeze([]);
+
+    const normalized = [];
+
+    for (const option of options) {
+        if (!option || typeof option !== 'object' || typeof option.optionId !== 'string' || !option.optionId.length) {
+            continue
+        }
+
+        const
+            kind = typeof option.kind === 'string' && option.kind.trim() ? option.kind.trim() : null,
+            name = revealInvisibleCharacters(typeof option.name === 'string' ? option.name : option.optionId).text;
+
+        normalized.push(Object.freeze({
+            kind,
+            name,
+            optionId: option.optionId
+        }))
+    }
+
+    return Object.freeze(normalized)
+}
+
+/**
+ * @summary Selects the safest offered rejection option for automatic denials (such as permission wait
+ * timeouts). Prefers `reject_once`, falls back to `reject_always`, and never chooses an `allow_*`
+ * option — returning `null` when no rejection option was offered so the seat cancels instead.
+ * @param {Object[]|null} options
+ * @returns {Object|null}
+ */
+export function pickRejectionOption(options) {
+    if (!Array.isArray(options)) return null;
+
+    return options.find(option => option?.kind === 'reject_once')
+        ?? options.find(option => option?.kind === 'reject_always')
+        ?? null
+}

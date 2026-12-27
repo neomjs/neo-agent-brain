@@ -1,7 +1,8 @@
-import fs       from 'node:fs';
-import path     from 'node:path';
-import AiConfig from '../../../config.mjs';
-import Base     from 'neo.mjs/src/core/Base.mjs';
+import fs                       from 'node:fs';
+import path                     from 'node:path';
+import AiConfig                 from '../../../config.mjs';
+import Base                     from 'neo.mjs/src/core/Base.mjs';
+import {formatPermissionPrompt} from './permissionFormatting.mjs';
 import {
     cutLargeResult,
     describeStreamChunk,
@@ -23,9 +24,9 @@ import {
 } from './transcriptStore.mjs';
 
 const
-    FILE_MODE           = 0o600,
-    PRESERVED_KEYS      = new Set(['agentId', 'count', 'interrupted', 'kind', 'replayed', 'role', 'seq', 'sessionId', 'status', 'stopReason', 'toolCallId', 'ts', 'turn']),
-    SPILLABLE_FIELDS    = ['content', 'entries', 'rawInput', 'rawOutput', 'result', 'text'];
+    FILE_MODE        = 0o600,
+    PRESERVED_KEYS   = new Set(['agentId', 'count', 'interrupted', 'kind', 'replayed', 'role', 'seq', 'sessionId', 'status', 'stopReason', 'toolCallId', 'ts', 'turn']),
+    SPILLABLE_FIELDS = ['content', 'entries', 'rawInput', 'rawOutput', 'result', 'text'];
 
 /**
  * @summary Durable, append-only JSONL transcript writer for one ACP seat.
@@ -400,23 +401,33 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Records a permission question and its resolved decision.
+     * @summary Records a permission question and its resolved decision with full provenance: who
+     * answered, when, what exactly was asked (via the shared pure formatter), and which option.
      * @param {Object} data
      * @protected
      */
-    onPermission({decision, options, sessionId, toolCall}) {
+    onPermission({asked, decidedAt, decidedBy, decision, option, options, reason, requestId, sessionId, toolCall}) {
         let me = this;
 
         if (!me.ensureSession(sessionId)) return;
 
         me.flushStream();
         me.flushPlan();
+
+        const formatted = asked ?? formatPermissionPrompt(toolCall);
+
         me.writeEntry({
-            kind    : 'permission',
-            optionId: decision?.optionId ?? null,
-            options : (options ?? []).map(({kind, name, optionId}) => ({kind, name, optionId})),
-            outcome : decision?.outcome ?? 'cancelled',
-            toolCall: toolCall ?? null
+            asked    : formatted,
+            decidedAt: decidedAt ?? new Date().toISOString(),
+            decidedBy: decidedBy ?? null,
+            kind     : 'permission',
+            option   : option ? {kind: option.kind ?? null, name: option.name ?? option.optionId, optionId: option.optionId} : null,
+            optionId : decision?.optionId ?? null,
+            options  : (options ?? []).map(({kind, name, optionId}) => ({kind: kind ?? null, name, optionId})),
+            outcome  : decision?.outcome ?? 'cancelled',
+            reason   : reason ?? null,
+            requestId: requestId ?? null,
+            toolCall : toolCall ?? null
         })
     }
 

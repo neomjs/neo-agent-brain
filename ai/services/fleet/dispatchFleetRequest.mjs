@@ -18,7 +18,10 @@ export const SEAT_CREATING_METHODS = Object.freeze(['defineAgent']);
  * provenance or operator authority.
  * @type {String[]}
  */
-export const ADMISSION_BEARING_METHODS = Object.freeze(['defineAgent', 'confirmSeatFamily', 'correctSeatFamily', 'fleetSeatFamilyDetail']);
+export const ADMISSION_BEARING_METHODS = Object.freeze([
+    'defineAgent', 'confirmSeatFamily', 'correctSeatFamily', 'fleetSeatFamilyDetail',
+    'listPermissionRequests', 'answerPermission'
+]);
 
 /**
  * @summary Negotiate one transport-delivered Fleet request, then route it through the
