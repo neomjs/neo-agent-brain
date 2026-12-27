@@ -78,9 +78,9 @@ function createFixture({
 
     fs.writeFileSync(path.join(root, 'learn/tree.json'), JSON.stringify({data: treeData}, null, 4));
     fs.writeFileSync(path.join(root, 'docs/public-manifest.json'), JSON.stringify({
-        schema    : 'public-manifest.v1',
-        spoke     : 'neomjs/neo-agent-brain',
-        treeFile  : 'learn/tree.json',
+        schema  : 'public-manifest.v1',
+        spoke   : 'neomjs/neo-agent-brain',
+        treeFile: 'learn/tree.json',
         ...(excludedDirs !== undefined ? {excludedDirs} : {}),
         treeMounts: [
             {parentId: 'AgentInterfaces', id: 'AgentOS', name: 'Agent OS'}
@@ -98,10 +98,10 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
         }
     });
 
-    test('the live neomjs/neo-agent-brain manifest admits all 107 Stage-1 + Stage-2 docs and excludes measurements and v13-path', () => {
+    test('the live neomjs/neo-agent-brain manifest admits all 108 Stage-1 + Stage-2 docs and excludes measurements and v13-path', () => {
         const result = lintPublicDocs();
 
-        expect(result.entryCount).toBe(107);
+        expect(result.entryCount).toBe(108);
 
         const byPrefix = prefix => result.routes.filter(r => r.startsWith(prefix));
         const subdirs  = ['/learn/agentos/tooling/', '/learn/agentos/cloud-deployment/', '/learn/agentos/decisions/',
@@ -112,7 +112,7 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
 
         expect(byPrefix('/learn/benefits/brain/')).toHaveLength(6);
         expect(coreRoutes).toHaveLength(25);
-        expect(byPrefix('/learn/agentos/decisions/')).toHaveLength(31);
+        expect(byPrefix('/learn/agentos/decisions/')).toHaveLength(32);
         expect(byPrefix('/learn/agentos/process/')).toHaveLength(4);
         expect(byPrefix('/learn/agentos/wake-substrate/')).toHaveLength(3);
         expect(byPrefix('/learn/agentos/incidents/')).toHaveLength(3);
@@ -136,6 +136,7 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
             '/learn/agentos/ModelStats',
             '/learn/agentos/decisions/0019-aiconfig-reactive-provider-ssot',
             '/learn/agentos/decisions/0043-capacity-aware-runway-reviewer-routing-and-fair-claims',
+            '/learn/agentos/decisions/0044-an-acp-agent-takes-a-seat',
             '/learn/agentos/process/contract-ledger',
             '/learn/agentos/wake-substrate/NightShiftLeasedDriver',
             '/learn/agentos/incidents/2026-06-14-agent-identity-drift',
