@@ -23,14 +23,15 @@ const DEFAULT_CHROMA_HEALTH_STARTUP_GRACE_MS  = 60000;
 const DEFAULT_CHROMA_HEALTH_TIMEOUT_MS        = 5000;
 
 /**
- * @summary Probes whether a local TCP port is accepting connections.
+ * @summary Probes whether a TCP port is accepting connections.
  * @probeDisposition observation
- * @param {Object} options
+ * @param {Object} [options={}]
+ * @param {String} [options.host='127.0.0.1'] Host to probe.
  * @param {String|Number} options.port Port to probe.
  * @param {Number} [options.timeoutMs] Optional timeout in milliseconds.
  * @returns {Promise<Boolean>}
  */
-function probeTcpPort({port, timeoutMs}) {
+export function probeTcpPort({host = '127.0.0.1', port, timeoutMs} = {}) {
     const normalizedPort = Number(port);
 
     if (!Number.isFinite(normalizedPort) || normalizedPort <= 0) {
@@ -38,7 +39,7 @@ function probeTcpPort({port, timeoutMs}) {
     }
 
     return new Promise(resolve => {
-        const socket  = net.connect({host: '127.0.0.1', port: normalizedPort});
+        const socket  = net.connect({host, port: normalizedPort});
         let   settled = false;
 
         const finish = result => {

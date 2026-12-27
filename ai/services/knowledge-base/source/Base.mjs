@@ -1,4 +1,6 @@
 import CoreBase from 'neo.mjs/src/core/Base.mjs';
+import fs       from 'fs-extra';
+import path     from 'path';
 
 /**
  * @summary Abstract base class for Knowledge Base data sources.
@@ -79,6 +81,146 @@ class Base extends CoreBase {
      */
     async extractFromRepository(options) {
         throw new Error('extractFromRepository() must be implemented by repository-capable subclasses');
+    }
+
+    /**
+     * @summary Compares two source paths in deterministic ASCII/UTF-16 code-unit order.
+     *
+     * Never uses `localeCompare`: corpus and territory ordering must remain identical across
+     * platforms and locale settings.
+     *
+     * @param {String} left  First source path.
+     * @param {String} right Second source path.
+     * @returns {Number} `-1`, `0`, or `1`.
+     * @protected
+     */
+    compareSourcePaths(left, right) {
+        return left < right ? -1 : left > right ? 1 : 0
+    }
+
+    /**
+     * @summary Returns a shallow copy of `context.territory.assignments` sorted by `entry.sourcePath`.
+     * @param {Object} context Repository-bound invocation context.
+     * @returns {Object[]} Deterministically ordered assignments.
+     * @protected
+     */
+    sortTerritoryAssignments(context) {
+        return [...(context?.territory?.assignments || [])]
+            .sort((left, right) => this.compareSourcePaths(left.entry.sourcePath, right.entry.sourcePath))
+    }
+
+    /**
+     * @summary Validates and returns `context.repositoryReader` for repository-bound extraction.
+     *
+     * Corpus extractors supply `errorCode` to preserve their coded `Error` refusal contract
+     * (`KB_CORPUS_READER_REQUIRED`); all other sources omit `errorCode` and throw an uncoded
+     * `TypeError`.
+     *
+     * @param {Object} context    Repository-bound invocation context.
+     * @param {String} [sourceName] Source name prefix for the error message.
+     * @param {String} [errorCode]  Optional refusal code; when set, throws a coded `Error` instead of `TypeError`.
+     * @returns {Object} Validated repository reader exposing `readText()`.
+     * @protected
+     */
+    requireRepositoryReader(context, sourceName = this.className.split('.').at(-1), errorCode) {
+        const reader = context?.repositoryReader;
+
+        if (!reader || typeof reader.readText !== 'function') {
+            const message = `${sourceName} repository extraction requires context.repositoryReader`;
+            if (errorCode) throw Object.assign(new Error(message), {code: errorCode});
+            throw new TypeError(message)
+        }
+
+        return reader
+    }
+
+    /**
+     * @summary Reads a text blob from a repository revision reader, recording binary skips.
+     *
+     * Returns `{content, skipped}` rather than a `null`/`undefined` sentinel so callers can
+     * distinguish a caught `KB_REVISION_READER_BINARY_BLOB` refusal from a broken reader returning
+     * a non-string value.
+     *
+     * @param {Object}   reader             Route-scoped repository revision reader.
+     * @param {String}   sourcePath         Repository-relative source path to read.
+     * @param {Object[]} skippedSourcePaths Mutable skip receipt array receiving `{sourcePath, reason: 'binary'}`.
+     * @returns {Promise<{content: *, skipped: Boolean}>}
+     * @protected
+     */
+    async readRepositoryText(reader, sourcePath, skippedSourcePaths) {
+        try {
+            return {content: await reader.readText(sourcePath), skipped: false}
+        } catch (error) {
+            if (error?.code === 'KB_REVISION_READER_BINARY_BLOB') {
+                skippedSourcePaths?.push({sourcePath, reason: 'binary'});
+                return {content: null, skipped: true}
+            }
+
+            throw error
+        }
+    }
+
+    /**
+     * @summary Writes chunks to a JSONL stream in caller-provided order, hashing when `createHashFn` is supplied.
+     *
+     * `createHashFn` is optional so pre-hashed (`SkillSource`) and unhashed (`ParserSource`)
+     * extractors share the same writer without mutating or re-hashing chunks.
+     *
+     * @param {Object}           options
+     * @param {Iterable<Object>} options.chunks       Chunks to serialize and write.
+     * @param {Function}         [options.createHashFn] Optional legacy content-hash function.
+     * @param {Object}           options.writeStream  JSONL output stream exposing `write()`.
+     * @returns {Number} Number of chunks written.
+     * @protected
+     */
+    writeChunks({chunks, createHashFn, writeStream}) {
+        let count = 0;
+
+        for (const chunk of chunks) {
+            if (createHashFn) chunk.hash = createHashFn(chunk);
+            writeStream.write(JSON.stringify(chunk) + '\n');
+            count++
+        }
+
+        return count
+    }
+
+    /**
+     * @summary Recursively walks a filesystem directory in deterministic sorted order and sums per-file counts.
+     *
+     * Entry sorting preserves `localeCompare` to match the legacy filesystem extractors byte-for-byte.
+     *
+     * @param {Object}   options
+     * @param {String}   options.directoryPath     Absolute directory path to scan.
+     * @param {Function} options.onFile            Async handler receiving `{absolutePath, entry, relativeEntryPath}` and returning a chunk count.
+     * @param {String}   [options.relativePath=''] Relative path prefix joined onto each entry name.
+     * @param {Function} [options.shouldVisit]     Optional predicate receiving `{absolutePath, entry, relativeEntryPath}`; return `false` to skip.
+     * @returns {Promise<Number>} Sum of counts returned by `onFile`.
+     * @protected
+     */
+    async walkRawDirectory({directoryPath, onFile, relativePath = '', shouldVisit}) {
+        if (!await fs.pathExists(directoryPath)) return 0;
+
+        const entries = (await fs.readdir(directoryPath, {withFileTypes: true}))
+            .sort((a, b) => a.name.localeCompare(b.name));
+
+        let count = 0;
+
+        for (const entry of entries) {
+            const absolutePath      = path.join(directoryPath, entry.name),
+                  relativeEntryPath = path.join(relativePath, entry.name),
+                  item              = {absolutePath, entry, relativeEntryPath};
+
+            if (shouldVisit && !shouldVisit(item)) continue;
+
+            if (entry.isDirectory()) {
+                count += await this.walkRawDirectory({directoryPath: absolutePath, onFile, relativePath: relativeEntryPath, shouldVisit})
+            } else if (entry.isFile()) {
+                count += (await onFile(item)) || 0
+            }
+        }
+
+        return count
     }
 }
 

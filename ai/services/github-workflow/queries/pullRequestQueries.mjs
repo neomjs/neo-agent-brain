@@ -5,6 +5,243 @@
  */
 
 /**
+ * @summary Shared cursor-pagination `pageInfo` selection for pull-request connections.
+ * @type {String}
+ */
+const PAGE_INFO_FIELDS = `
+  pageInfo {
+    hasNextPage
+    endCursor
+  }
+`;
+
+/**
+ * @summary Shared actor login selection reused across PR, comment, review, and history nodes.
+ * @type {String}
+ */
+const AUTHOR_LOGIN_SELECTION = `
+  author {
+    login
+  }
+`;
+
+/**
+ * @summary Shared author login + `authorAssociation` trust-boundary fields.
+ * @type {String}
+ */
+const AUTHOR_WITH_ASSOCIATION = `
+  ${AUTHOR_LOGIN_SELECTION}
+  authorAssociation
+`;
+
+/**
+ * @summary Shared lifecycle status and timestamp fields for pull-request sync and history nodes.
+ * @type {String}
+ */
+const PR_LIFECYCLE_FIELDS = `
+  state
+  createdAt
+  updatedAt
+  closedAt
+  mergedAt
+`;
+
+/**
+ * @summary Shared actor identity fields reused across outside-PR commit author, committer, and signer nodes.
+ * Preserves the exact 6-space indentation required to keep {@link OUTSIDE_COMMIT_FIELDS} byte-identical.
+ * @type {String}
+ */
+const COMMIT_ACTOR_FIELDS = `__typename
+      login
+      databaseId`;
+
+/**
+ * @summary Shared `author` selection carrying GraphQL type, login, and numeric User database ID.
+ * @type {String}
+ */
+const AUTHOR_USER_SELECTION = `
+  author {
+    __typename
+    login
+    ... on User { databaseId }
+  }
+`;
+
+/**
+ * @summary Shared `reviewRequests.nodes` selection for User and Team requested reviewers.
+ * Preserves the exact 12-space indentation required to keep {@link FETCH_PULL_REQUESTS} byte-identical.
+ * @type {String}
+ */
+const REVIEW_REQUEST_NODES = `nodes {
+              requestedReviewer {
+                __typename
+                ... on User {
+                  login
+                }
+                ... on Team {
+                  slug
+                  organization {
+                    login
+                  }
+                }
+              }
+            }`;
+
+/**
+ * @summary Shared node fields common to pull-request history comments and reviews.
+ * @type {String}
+ */
+const HISTORY_ENTRY_FIELDS = `
+  id
+  ${AUTHOR_LOGIN_SELECTION}
+  body
+  createdAt
+  updatedAt
+`;
+
+/**
+ * @summary Shared authored entry fields common to pull-request sync comments and reviews.
+ * @type {String}
+ */
+const PR_SYNC_ENTRY_FIELDS = `
+  createdAt
+  ${AUTHOR_WITH_ASSOCIATION}
+  body
+`;
+
+/**
+ * @summary Shared pull-request node selection for bulk and single-PR synchronization queries.
+ * @type {String}
+ */
+const PR_SYNC_NODE_FIELDS = `
+  number
+  title
+  body
+  ${PR_LIFECYCLE_FIELDS}
+  url
+  headRefName
+  baseRefName
+  ${AUTHOR_WITH_ASSOCIATION}
+  comments(first: $maxComments) {
+    nodes {
+      ${PR_SYNC_ENTRY_FIELDS}
+    }
+  }
+  reviews(first: $maxReviews) {
+    nodes {
+      ${PR_SYNC_ENTRY_FIELDS}
+      state
+    }
+  }
+`;
+
+/**
+ * @summary Wraps a repository-scoped selection in a standard `$owner`/`$repo` GraphQL query document.
+ * @param {String} operationName GraphQL operation name.
+ * @param {String} extraVars Additional variable declarations appended after `$owner` and `$repo`.
+ * @param {String} selection Fields selected inside `repository(owner: $owner, name: $repo)`.
+ * @param {Object} [options]
+ * @param {Boolean} [options.includeViewer=false] Include `viewer { __typename login databaseId }` before `repository`.
+ * @returns {String}
+ */
+function buildRepositoryQuery(operationName, extraVars, selection, {includeViewer = false} = {}) {
+    const vars   = extraVars ? `$owner: String!, $repo: String!, ${extraVars}` : '$owner: String!, $repo: String!';
+    const viewer = includeViewer ? '\n    viewer { __typename login databaseId }' : '';
+
+    return `
+  query ${operationName}(${vars}) {${viewer}
+    repository(owner: $owner, name: $repo) {
+      ${selection}
+    }
+  }
+`;
+}
+
+/**
+ * @summary Wraps a single `pullRequest(number: $prNumber)` selection in a repository-scoped GraphQL query.
+ * @param {String} operationName GraphQL operation name.
+ * @param {String} extraVars Additional variable declarations appended after `$prNumber: Int!`.
+ * @param {String} selection Fields selected inside `pullRequest(number: $prNumber)`.
+ * @param {Object} [options] Forwarded to {@link buildRepositoryQuery}.
+ * @returns {String}
+ */
+function buildPullRequestQuery(operationName, extraVars, selection, options) {
+    const vars = extraVars ? `$prNumber: Int!, ${extraVars}` : '$prNumber: Int!';
+
+    return buildRepositoryQuery(operationName, vars, `
+      pullRequest(number: $prNumber) {
+        ${selection}
+      }
+    `, options);
+}
+
+/**
+ * @summary Builds a bounded `last: 100` connection carrying `pageInfo { hasPreviousPage }` and its `nodes` selection.
+ * @param {String} field GraphQL connection field name (`reviews` or `comments`).
+ * @param {String} nodeFields Fields selected inside `nodes`.
+ * @returns {String}
+ */
+function buildBoundedLastConnection(field, nodeFields) {
+    return `
+      ${field}(last: 100) {
+        pageInfo {
+          hasPreviousPage
+        }
+        nodes {
+          ${nodeFields}
+        }
+      }
+    `;
+}
+
+/**
+ * @summary Builds one pull-request history child connection (`comments` or `reviews`), with optional cursor pagination.
+ * @param {String} field GraphQL connection field name (`comments` or `reviews`).
+ * @param {String|null} cursorVar Cursor variable name without `$`, or `null` for the initial search page.
+ * @param {String} [extraFields=''] Additional fields appended after {@link HISTORY_ENTRY_FIELDS}.
+ * @returns {String}
+ */
+function buildHistoryConnection(field, cursorVar, extraFields = '') {
+    const args = cursorVar ? `first: $childLimit, after: $${cursorVar}` : 'first: $childLimit';
+
+    return `
+      ${field}(${args}) {
+        totalCount
+        ${PAGE_INFO_FIELDS}
+        nodes {
+          ${HISTORY_ENTRY_FIELDS}
+          ${extraFields}
+        }
+      }
+    `;
+}
+
+/**
+ * @summary Wraps a `PullRequest` inline-fragment selection in a paginated resolved-PR history `search` query.
+ * @param {String} operationName GraphQL operation name.
+ * @param {String} extraVars Additional variable declarations appended after `$cursor: String`.
+ * @param {String} pullRequestFields Fields selected inside `... on PullRequest`.
+ * @returns {String}
+ */
+function buildHistorySearchQuery(operationName, extraVars, pullRequestFields) {
+    const vars = extraVars ? `$query: String!, $limit: Int!, $cursor: String, ${extraVars}` : '$query: String!, $limit: Int!, $cursor: String';
+
+    return `
+  query ${operationName}(${vars}) {
+    search(query: $query, type: ISSUE, first: $limit, after: $cursor) {
+      issueCount
+      ${PAGE_INFO_FIELDS}
+      nodes {
+        ... on PullRequest {
+          ${pullRequestFields}
+        }
+      }
+    }
+  }
+`;
+}
+
+/**
  * Query to fetch the full conversation for a pull request.
  *
  * Variables required:
@@ -13,52 +250,40 @@
  * - $prNumber: Int! - The pull request number
  * - $maxComments: Int! - Max comments to fetch
  */
-export const GET_CONVERSATION = `
-  query GetConversation($owner: String!, $repo: String!, $prNumber: Int!, $maxComments: Int!) {
-    repository(owner: $owner, name: $repo) {
-      pullRequest(number: $prNumber) {
-        title
-        body
-        author {
-          login
-        }
-        authorAssociation
-        comments(last: $maxComments) {
-          totalCount
-          nodes {
-            id
-            databaseId
-            author {
-              login
-            }
-            authorAssociation
-            body
-            createdAt
-          }
-        }
-        reviews(last: 5) {
-          totalCount
-          nodes {
-            id
-            databaseId
-            authorAssociation
-            url
-            state
-            submittedAt
-            body
-            author {
-              login
-              ... on User { databaseId }
-            }
-            commit {
-              oid
-            }
-          }
-        }
+export const GET_CONVERSATION = buildPullRequestQuery('GetConversation', '$maxComments: Int!', `
+  title
+  body
+  ${AUTHOR_WITH_ASSOCIATION}
+  comments(last: $maxComments) {
+    totalCount
+    nodes {
+      id
+      databaseId
+      ${AUTHOR_WITH_ASSOCIATION}
+      body
+      createdAt
+    }
+  }
+  reviews(last: 5) {
+    totalCount
+    nodes {
+      id
+      databaseId
+      authorAssociation
+      url
+      state
+      submittedAt
+      body
+      author {
+        login
+        ... on User { databaseId }
+      }
+      commit {
+        oid
       }
     }
   }
-`;
+`);
 
 /**
  * @summary Fetches every source-owned PR field needed for a merge-readiness observation.
@@ -119,27 +344,21 @@ export const OUTSIDE_COMMIT_FIELDS = `
   }
   author {
     user {
-      __typename
-      login
-      databaseId
+      ${COMMIT_ACTOR_FIELDS}
     }
   }
   committer {
     name
     email
     user {
-      __typename
-      login
-      databaseId
+      ${COMMIT_ACTOR_FIELDS}
     }
   }
   signature {
     isValid
     state
     signer {
-      __typename
-      login
-      databaseId
+      ${COMMIT_ACTOR_FIELDS}
     }
   }
 `;
@@ -161,123 +380,94 @@ export const OUTSIDE_COMMITS_CONNECTION = `
   }
 `;
 
-export const GET_MERGE_READINESS = `
-  query GetMergeReadiness($owner: String!, $repo: String!, $prNumber: Int!) {
-    viewer { __typename login databaseId }
-    repository(owner: $owner, name: $repo) {
-      pullRequest(number: $prNumber) {
-        number
+export const GET_MERGE_READINESS = buildPullRequestQuery('GetMergeReadiness', '', `
+  number
+  createdAt
+  state
+  mergedAt
+  baseRefName
+  baseRefOid
+  headRefOid
+  mergeStateStatus
+  reviewDecision
+  body
+  bodyHTML
+  authorAssociation
+  changedFiles
+  baseRepository {
+    defaultBranchRef {
+      name
+    }
+  }
+  timelineItems(last: 1, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
+    nodes {
+      ... on HeadRefForcePushedEvent {
         createdAt
-        state
-        mergedAt
-        baseRefName
-        baseRefOid
-        headRefOid
-        mergeStateStatus
-        reviewDecision
-        body
-        authorAssociation
-        author {
-          __typename
-          login
-          ... on User { databaseId }
+      }
+    }
+  }
+  ${AUTHOR_USER_SELECTION}
+  ${OUTSIDE_COMMITS_CONNECTION}
+  reviewRequests(first: 100) {
+    ${PAGE_INFO_FIELDS}
+    ${REVIEW_REQUEST_NODES}
+  }
+  ${buildBoundedLastConnection('reviews', `
+    state
+    submittedAt
+    bodyHTML
+    ${AUTHOR_USER_SELECTION}
+    commit {
+      oid
+    }
+  `)}
+  ${buildBoundedLastConnection('comments', `
+    databaseId
+    createdAt
+    authorAssociation
+    ${AUTHOR_USER_SELECTION}
+    body
+    bodyHTML
+  `)}
+  commits(last: 1) {
+    nodes {
+      commit {
+        oid
+        checkSuites(first: 1) {
+          totalCount
         }
-        ${OUTSIDE_COMMITS_CONNECTION}
-        reviewRequests(first: 100) {
-          pageInfo {
-            hasNextPage
-            endCursor
-          }
-          nodes {
-            requestedReviewer {
+        statusCheckRollup {
+          contexts(first: 100) {
+            totalCount
+            ${PAGE_INFO_FIELDS}
+            nodes {
               __typename
-              ... on User {
-                login
-              }
-              ... on Team {
-                slug
-                organization {
-                  login
-                }
-              }
-            }
-          }
-        }
-        reviews(last: 100) {
-          pageInfo {
-            hasPreviousPage
-          }
-          nodes {
-            state
-            submittedAt
-            author {
-              __typename
-              login
-              ... on User { databaseId }
-            }
-            commit {
-              oid
-            }
-          }
-        }
-        comments(last: 100) {
-          pageInfo {
-            hasPreviousPage
-          }
-          nodes {
-            databaseId
-            createdAt
-            authorAssociation
-            author {
-              __typename
-              login
-              ... on User { databaseId }
-            }
-            body
-          }
-        }
-        commits(last: 1) {
-          nodes {
-            commit {
-              oid
-              statusCheckRollup {
-                contexts(first: 100) {
-                  totalCount
-                  pageInfo {
-                    hasNextPage
-                    endCursor
+              ... on CheckRun {
+                name
+                status
+                conclusion
+                detailsUrl
+                checkSuite {
+                  app {
+                    databaseId
+                    slug
                   }
-                  nodes {
-                    __typename
-                    ... on CheckRun {
+                  workflowRun {
+                    databaseId
+                    runNumber
+                    runAttempt
+                    workflow {
+                      databaseId
                       name
-                      status
-                      conclusion
-                      detailsUrl
-                      checkSuite {
-                        app {
-                          databaseId
-                          slug
-                        }
-                        workflowRun {
-                          databaseId
-                          runNumber
-                          runAttempt
-                          workflow {
-                            databaseId
-                            name
-                            resourcePath
-                          }
-                        }
-                      }
-                    }
-                    ... on StatusContext {
-                      context
-                      state
-                      targetUrl
+                      resourcePath
                     }
                   }
                 }
+              }
+              ... on StatusContext {
+                context
+                state
+                targetUrl
               }
             }
           }
@@ -285,7 +475,7 @@ export const GET_MERGE_READINESS = `
       }
     }
   }
-`;
+`, {includeViewer: true});
 
 /**
  * Query to fetch open pull requests that close one target issue, so merge readiness can surface
@@ -296,55 +486,67 @@ export const GET_MERGE_READINESS = `
  * - $repo: String! - Repository name
  * - $issueNumber: Int! - Close-target issue number
  */
-export const GET_ISSUE_COMPETING_PULL_REQUESTS = `
-  query GetIssueCompetingPullRequests($owner: String!, $repo: String!, $issueNumber: Int!) {
-    repository(owner: $owner, name: $repo) {
-      issue(number: $issueNumber) {
-        closedByPullRequestsReferences(first: 20, includeClosedPrs: false) {
-          pageInfo {
-            hasNextPage
-          }
-          nodes {
-            number
-            state
-            isDraft
-            createdAt
-            author {
-              login
-            }
-          }
-        }
+export const GET_ISSUE_COMPETING_PULL_REQUESTS = buildRepositoryQuery('GetIssueCompetingPullRequests', '$issueNumber: Int!', `
+  issue(number: $issueNumber) {
+    closedByPullRequestsReferences(first: 20, includeClosedPrs: false) {
+      pageInfo {
+        hasNextPage
+      }
+      nodes {
+        number
+        state
+        isDraft
+        createdAt
+        ${AUTHOR_LOGIN_SELECTION}
       }
     }
   }
-`;
+`);
 
 /**
  * @summary Acquires original actors, chronology and disclosure completeness for one open-PR handoff batch.
  * The source owner binds this query and its viewer to one qualified family observation.
  */
-export const FETCH_FAMILY_REVIEW_SUMMARIES = `
-  query FamilyReviewSummaries($owner: String!, $repo: String!, $limit: Int!) {
-    viewer { __typename login databaseId }
-    repository(owner: $owner, name: $repo) {
-      pullRequests(first: $limit, states: OPEN, orderBy: {field: CREATED_AT, direction: DESC}) {
+export const FETCH_FAMILY_REVIEW_SUMMARIES = buildRepositoryQuery('FamilyReviewSummaries', '$limit: Int!', `
+  pullRequests(first: $limit, states: OPEN, orderBy: {field: CREATED_AT, direction: DESC}) {
+    nodes {
+      number
+      title
+      url
+      body
+      createdAt
+      updatedAt
+      isDraft
+      baseRefOid
+      headRefOid
+      authorAssociation
+      ${AUTHOR_USER_SELECTION}
+      ${OUTSIDE_COMMITS_CONNECTION}
+      reviewRequests(first: 100) {
         nodes {
-          number title url body createdAt updatedAt isDraft baseRefOid headRefOid authorAssociation
-          author { __typename login ... on User { databaseId } }
-          ${OUTSIDE_COMMITS_CONNECTION}
-          reviewRequests(first: 100) {
-            nodes { requestedReviewer { __typename ... on User { login } ... on Team { name slug } } }
+          requestedReviewer {
+            __typename
+            ... on User { login }
+            ... on Team { name slug }
           }
-          reviews(last: 100) {
-            pageInfo { hasPreviousPage }
-            nodes { state submittedAt body commit { oid } author { __typename login ... on User { databaseId } } }
-          }
-          comments(last: 100) { pageInfo { hasPreviousPage } nodes { body createdAt authorAssociation author { __typename login ... on User { databaseId } } } }
         }
       }
+      ${buildBoundedLastConnection('reviews', `
+        state
+        submittedAt
+        body
+        commit { oid }
+        ${AUTHOR_USER_SELECTION}
+      `)}
+      ${buildBoundedLastConnection('comments', `
+        body
+        createdAt
+        authorAssociation
+        ${AUTHOR_USER_SELECTION}
+      `)}
     }
   }
-`;
+`, {includeViewer: true});
 
 /**
  * Query to fetch a list of pull requests.
@@ -377,20 +579,7 @@ export const FETCH_PULL_REQUESTS = `
             pageInfo {
               hasNextPage
             }
-            nodes {
-              requestedReviewer {
-                __typename
-                ... on User {
-                  login
-                }
-                ... on Team {
-                  slug
-                  organization {
-                    login
-                  }
-                }
-              }
-            }
+            ${REVIEW_REQUEST_NODES}
           }
         }
       }
@@ -453,72 +642,16 @@ export function buildPullRequestsWithBeliefQuery(believedOpen) {
  * - $cursor: String - Search-page cursor
  * - $childLimit: Int! - Number of comments and reviews included with each pull request
  */
-export const FETCH_RESOLVED_PULL_REQUESTS_FOR_HISTORY = `
-  query FetchResolvedPullRequestsForHistory(
-    $query: String!
-    $limit: Int!
-    $cursor: String
-    $childLimit: Int!
-  ) {
-    search(query: $query, type: ISSUE, first: $limit, after: $cursor) {
-      issueCount
-      pageInfo {
-        hasNextPage
-        endCursor
-      }
-      nodes {
-        ... on PullRequest {
-          number
-          title
-          body
-          url
-          state
-          createdAt
-          updatedAt
-          closedAt
-          mergedAt
-          author {
-            login
-          }
-          comments(first: $childLimit) {
-            totalCount
-            pageInfo {
-              hasNextPage
-              endCursor
-            }
-            nodes {
-              id
-              author {
-                login
-              }
-              body
-              createdAt
-              updatedAt
-            }
-          }
-          reviews(first: $childLimit) {
-            totalCount
-            pageInfo {
-              hasNextPage
-              endCursor
-            }
-            nodes {
-              id
-              author {
-                login
-              }
-              body
-              createdAt
-              updatedAt
-              submittedAt
-              state
-            }
-          }
-        }
-      }
-    }
-  }
-`;
+export const FETCH_RESOLVED_PULL_REQUESTS_FOR_HISTORY = buildHistorySearchQuery('FetchResolvedPullRequestsForHistory', '$childLimit: Int!', `
+  number
+  title
+  body
+  url
+  ${PR_LIFECYCLE_FIELDS}
+  ${AUTHOR_LOGIN_SELECTION}
+  ${buildHistoryConnection('comments', null)}
+  ${buildHistoryConnection('reviews', null, 'submittedAt\nstate')}
+`);
 
 /**
  * @summary Revalidate a resolved-PR census without re-fetching conversation bodies.
@@ -532,29 +665,12 @@ export const FETCH_RESOLVED_PULL_REQUESTS_FOR_HISTORY = `
  * - $limit: Int! - Number of resolved pull requests per search page
  * - $cursor: String - Search-page cursor
  */
-export const FETCH_RESOLVED_PULL_REQUEST_CENSUS_REVISION = `
-  query FetchResolvedPullRequestCensusRevision(
-    $query: String!
-    $limit: Int!
-    $cursor: String
-  ) {
-    search(query: $query, type: ISSUE, first: $limit, after: $cursor) {
-      issueCount
-      pageInfo {
-        hasNextPage
-        endCursor
-      }
-      nodes {
-        ... on PullRequest {
-          number
-          updatedAt
-          closedAt
-          mergedAt
-        }
-      }
-    }
-  }
-`;
+export const FETCH_RESOLVED_PULL_REQUEST_CENSUS_REVISION = buildHistorySearchQuery('FetchResolvedPullRequestCensusRevision', '', `
+  number
+  updatedAt
+  closedAt
+  mergedAt
+`);
 
 /**
  * @summary Continue the comment and review connections for one pull request.
@@ -571,56 +687,11 @@ export const FETCH_RESOLVED_PULL_REQUEST_CENSUS_REVISION = `
  * - $commentsCursor: String - Comment-page cursor
  * - $reviewsCursor: String - Review-page cursor
  */
-export const FETCH_PULL_REQUEST_HISTORY_CHILDREN = `
-  query FetchPullRequestHistoryChildren(
-    $owner: String!
-    $repo: String!
-    $prNumber: Int!
-    $childLimit: Int!
-    $commentsCursor: String
-    $reviewsCursor: String
-  ) {
-    repository(owner: $owner, name: $repo) {
-      pullRequest(number: $prNumber) {
-        updatedAt
-        comments(first: $childLimit, after: $commentsCursor) {
-          totalCount
-          pageInfo {
-            hasNextPage
-            endCursor
-          }
-          nodes {
-            id
-            author {
-              login
-            }
-            body
-            createdAt
-            updatedAt
-          }
-        }
-        reviews(first: $childLimit, after: $reviewsCursor) {
-          totalCount
-          pageInfo {
-            hasNextPage
-            endCursor
-          }
-          nodes {
-            id
-            author {
-              login
-            }
-            body
-            createdAt
-            updatedAt
-            submittedAt
-            state
-          }
-        }
-      }
-    }
-  }
-`;
+export const FETCH_PULL_REQUEST_HISTORY_CHILDREN = buildPullRequestQuery('FetchPullRequestHistoryChildren', '$childLimit: Int!, $commentsCursor: String, $reviewsCursor: String', `
+  updatedAt
+  ${buildHistoryConnection('comments', 'commentsCursor')}
+  ${buildHistoryConnection('reviews', 'reviewsCursor', 'submittedAt\nstate')}
+`);
 
 /**
  * @summary Fetch release cuts used to resolve release-relative history windows.
@@ -631,31 +702,19 @@ export const FETCH_PULL_REQUEST_HISTORY_CHILDREN = `
  * - $limit: Int! - Number of releases per page
  * - $cursor: String - Release-page cursor
  */
-export const FETCH_RELEASES_FOR_HISTORY = `
-  query FetchReleasesForHistory(
-    $owner: String!
-    $repo: String!
-    $limit: Int!
-    $cursor: String
-  ) {
-    repository(owner: $owner, name: $repo) {
-      releases(first: $limit, after: $cursor, orderBy: {field: CREATED_AT, direction: DESC}) {
-        totalCount
-        pageInfo {
-          hasNextPage
-          endCursor
-        }
-        nodes {
-          tagName
-          publishedAt
-          createdAt
-          isDraft
-          isPrerelease
-        }
-      }
+export const FETCH_RELEASES_FOR_HISTORY = buildRepositoryQuery('FetchReleasesForHistory', '$limit: Int!, $cursor: String', `
+  releases(first: $limit, after: $cursor, orderBy: {field: CREATED_AT, direction: DESC}) {
+    totalCount
+    ${PAGE_INFO_FIELDS}
+    nodes {
+      tagName
+      publishedAt
+      createdAt
+      isDraft
+      isPrerelease
     }
   }
-`;
+`);
 
 /**
  * Query to fetch pull requests for synchronization, including reviews and comments.
@@ -669,72 +728,14 @@ export const FETCH_RELEASES_FOR_HISTORY = `
  * - $maxComments: Int!
  * - $maxReviews: Int!
  */
-export const FETCH_PULL_REQUESTS_FOR_SYNC = `
-  query FetchPullRequestsForSync(
-    $owner: String!
-    $repo: String!
-    $limit: Int!
-    $cursor: String
-    $states: [PullRequestState!]
-    $maxComments: Int!
-    $maxReviews: Int!
-  ) {
-    repository(owner: $owner, name: $repo) {
-      pullRequests(
-        first: $limit
-        after: $cursor
-        states: $states
-        orderBy: {field: UPDATED_AT, direction: DESC}
-      ) {
-        pageInfo {
-          hasNextPage
-          endCursor
-        }
-        nodes {
-          number
-          title
-          body
-          state
-          createdAt
-          updatedAt
-          closedAt
-          mergedAt
-          url
-          headRefName
-          baseRefName
-
-          author {
-            login
-          }
-          authorAssociation
-
-          comments(first: $maxComments) {
-            nodes {
-              createdAt
-              author {
-                login
-              }
-              authorAssociation
-              body
-            }
-          }
-
-          reviews(first: $maxReviews) {
-            nodes {
-              createdAt
-              author {
-                login
-              }
-              authorAssociation
-              body
-              state
-            }
-          }
-        }
-      }
+export const FETCH_PULL_REQUESTS_FOR_SYNC = buildRepositoryQuery('FetchPullRequestsForSync', '$limit: Int!, $cursor: String, $states: [PullRequestState!], $maxComments: Int!, $maxReviews: Int!', `
+  pullRequests(first: $limit, after: $cursor, states: $states, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    ${PAGE_INFO_FIELDS}
+    nodes {
+      ${PR_SYNC_NODE_FIELDS}
     }
   }
-`;
+`);
 
 /**
  * @summary Single-PR variant of {@link FETCH_PULL_REQUESTS_FOR_SYNC} for the force-refetch path.
@@ -750,56 +751,17 @@ export const FETCH_PULL_REQUESTS_FOR_SYNC = `
  * - $maxComments: Int!
  * - $maxReviews: Int!
  */
-export const FETCH_SINGLE_PULL_FOR_SYNC = `
-  query FetchSinglePullForSync(
-    $owner: String!
-    $repo: String!
-    $prNumber: Int!
-    $maxComments: Int!
-    $maxReviews: Int!
-  ) {
-    repository(owner: $owner, name: $repo) {
-      pullRequest(number: $prNumber) {
-        number
-        title
-        body
-        state
-        createdAt
-        updatedAt
-        closedAt
-        mergedAt
-        url
-        headRefName
-        baseRefName
+export const FETCH_SINGLE_PULL_FOR_SYNC = buildPullRequestQuery('FetchSinglePullForSync', '$maxComments: Int!, $maxReviews: Int!', PR_SYNC_NODE_FIELDS);
 
-        author {
-          login
-        }
-        authorAssociation
-
-        comments(first: $maxComments) {
-          nodes {
-            createdAt
-            author {
-              login
-            }
-            authorAssociation
-            body
-          }
-        }
-
-        reviews(first: $maxReviews) {
-          nodes {
-            createdAt
-            author {
-              login
-            }
-            authorAssociation
-            body
-            state
-          }
-        }
-      }
+/**
+ * @summary Fetches the authenticated GitHub User viewer for bound identity and approver checks.
+ */
+export const GET_AUTHENTICATED_VIEWER = `
+  query GetAuthenticatedViewer {
+    viewer {
+      __typename
+      login
+      databaseId
     }
   }
 `;
@@ -812,15 +774,9 @@ export const FETCH_SINGLE_PULL_FOR_SYNC = `
  * - $repo: String! - Repository name
  * - $prNumber: Int! - The pull request number
  */
-export const GET_PULL_REQUEST_ID = `
-  query GetPullRequestId($owner: String!, $repo: String!, $prNumber: Int!) {
-    repository(owner: $owner, name: $repo) {
-      pullRequest(number: $prNumber) {
-        id
-        comments {
-          totalCount
-        }
-      }
-    }
+export const GET_PULL_REQUEST_ID = buildPullRequestQuery('GetPullRequestId', '', `
+  id
+  comments {
+    totalCount
   }
-`;
+`);

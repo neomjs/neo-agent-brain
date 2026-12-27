@@ -26,19 +26,14 @@ const
      * Complete production census of every module under `ai/` that constructs `new AbortController()`
      * or arms `AbortSignal.timeout()`.
      *
-     * Keying on one spelling misses the other. Every module in this 31-module population is
+     * Keying on one spelling misses the other. Every module in this 32-module population is
      * accounted for here and partitioned into:
      * - `probeSurface: true` (13 modules): modules carrying probe / canary / liveness / readiness
      *   entry points that must declare `@probeDisposition` in `PROBE_POPULATION_CENSUS`.
-     * - `probeSurface: false` (18 modules): workload request transports, OAuth/PAT verification,
+     * - `probeSurface: false` (19 modules): workload request transports, OAuth/PAT verification,
      *   daemon lifecycle shutdown signals, or outbound delivery clients that are not probes.
      */
     ABORT_DEADLINE_MODULE_CENSUS = Object.freeze({
-        'daemons/orchestrator/Orchestrator.mjs': {
-            probeSurface     : true,
-            deadlineSpellings: ['new AbortController()'],
-            role             : 'Orchestrator freeze re-probe embedding canary (`probeFrozenCollectionHealth`).'
-        },
         'daemons/orchestrator/services/ProcessSupervisorService.mjs': {
             probeSurface     : true,
             deadlineSpellings: ['new AbortController()'],
@@ -134,15 +129,10 @@ const
             deadlineSpellings: ['new AbortController()'],
             role             : 'Long-lived SSE stream consumer connection lifecycle.'
         },
-        'services/fleet/gitlabLaneReader.mjs': {
-            probeSurface     : false,
-            deadlineSpellings: ['AbortSignal.timeout()'],
-            role             : 'GitLab GraphQL and REST issue-lane query reader for Fleet Manager.'
-        },
         'services/fleet/gitlabOpenWorkProducer.mjs': {
             probeSurface     : false,
             deadlineSpellings: ['AbortSignal.timeout()'],
-            role             : 'GitLab GraphQL open-work and activity query reader for Fleet Manager.'
+            role             : 'GitLab GraphQL open-work, lane, and activity query reader for Fleet Manager.'
         },
         'services/fleet/opencodeWakeEnvelopePlugin.mjs': {
             probeSurface     : true,
@@ -206,6 +196,7 @@ const
      * and `postSpawn` residency hooks without directly constructing `AbortController`.
      */
     NON_ABORT_RESIDENCY_AND_PROBE_HOOK_MODULES = Object.freeze([
+        'daemons/orchestrator/Orchestrator.mjs',
         'daemons/orchestrator/services/ConfiguredTaskDefinitionsService.mjs'
     ]),
 
@@ -367,8 +358,8 @@ const
             symbol           : 'probeFrozenCollectionHealth',
             disposition      : 'intervention',
             effects          : ['abort-in-flight', 'occupy-slot', 'advance-state'],
-            armsDeadlineAbort: true,
-            note             : 'Dispatches `embedTexts([\'__freeze-reprobe-health-canary__\'])` and aborts `controller` on `timeoutMs`.'
+            armsDeadlineAbort: false,
+            note             : 'Delegates `embedTexts([\'__freeze-reprobe-health-canary__\'])` to `buildEmbeddingProbeBlock`, inheriting its deadline abort.'
         },
         {
             module           : 'daemons/orchestrator/taskDefinitions.mjs',
@@ -1222,7 +1213,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(33);
+        expect(liveModules.length).toBe(31);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];

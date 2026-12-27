@@ -53,8 +53,26 @@ import {
 const
     MANAGE_ACTIONS                      = ['bootstrap', 'fleet-identities', 'subscribe', 'unsubscribe', 'update', 'list', 'poll-digest', 'resync', 'resume', 'rotate-key'],
     PUSH_HARNESS_TARGETS                = ['mcp-notifications', 'a2a-webhook'],
+    SUBSCRIPTION_OWNER_WHERE_SQL        = `json_extract(data, '$.properties.agentIdentity') = ?`,
     SUBSCRIPTION_UPDATED_AT_ORDER_SQL   = `COALESCE(json_extract(data, '$.properties.updatedAt'), json_extract(data, '$.properties.createdAt'), '')`,
     SUBSCRIPTION_ACTIVE_FIRST_ORDER_SQL = `CASE WHEN ${activeWakeSubscriptionStatusSql()} THEN 0 ELSE 1 END ASC, ${SUBSCRIPTION_UPDATED_AT_ORDER_SQL} DESC`;
+
+/**
+ * @summary Projects an iterable of `[identity, value]` pairs into a sparse object, omitting entries where `project` returns `undefined`.
+ * @param {Iterable<[String, *]>} entries
+ * @param {Function} project
+ * @returns {Object}
+ */
+function projectSparseIdentityMap(entries, project) {
+    const out = {};
+
+    for (const [identity, value] of entries) {
+        const projected = project(value, identity);
+        if (projected !== undefined) out[identity] = projected;
+    }
+
+    return out;
+}
 
 /**
  * @summary Renders a millisecond window as the coarsest unit that divides it evenly, for the
@@ -229,43 +247,10 @@ class WakeSubscriptionService extends Base {
     _pendingSettlements = new Map()
 
     /**
-     * @member {String[]} validHarnessPresenceStates
-     * @protected
-     */
-    validHarnessPresenceStates = ['unknown', 'idle', 'active', 'waitingOnApproval', 'userTyping']
-
-    /**
-     * @member {String[]} validWakePolicies
-     * @protected
-     */
-    validWakePolicies = ['silent', 'next_turn', 'immediate']
-
-    /**
      * @member {String[]} validAddressTypes
      * @protected
      */
     validAddressTypes = ['userDataDir', 'pid', 'tmuxSession', 'webhookUrl']
-
-    /**
-     * @member {Number} harnessPresenceFreshMs
-     * Presence older than one heartbeat is not fresh enough for immediate targeted delivery.
-     * @protected
-     */
-    harnessPresenceFreshMs = 5 * 60 * 1000
-
-    /**
-     * @member {Number} harnessPresenceTtlMs
-     * TTL backstop for stale HarnessPresence records, approximately 2x swarm heartbeat.
-     * @protected
-     */
-    harnessPresenceTtlMs = 10 * 60 * 1000
-
-    /**
-     * @member {String} bootId
-     * Per-process boot identity used to supersede stale HarnessPresence rows.
-     * @protected
-     */
-    bootId = crypto.randomUUID()
 
     /**
      * @member {Number} liveCursor=0
@@ -579,6 +564,36 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
+     * @summary Applies a partial property patch to an existing `WAKE_SUBSCRIPTION` node,
+     * optionally clears degraded state, and evicts the stale cache entry.
+     * @param {String} subscriptionId Target subscription node id.
+     * @param {Object} properties Partial properties merged by `GraphService.upsertNode`.
+     * @param {Object} [opts]
+     * @param {Boolean} [opts.clearDegraded=false] Clear process-local degraded markers in `WebhookDeliveryService`.
+     * @protected
+     */
+    _patchSubscription(subscriptionId, properties, {clearDegraded = false} = {}) {
+        GraphService.upsertNode({id: subscriptionId, properties});
+        if (clearDegraded) WebhookDeliveryService.clearDegraded(subscriptionId);
+        this.subscriptionCache.delete(subscriptionId);
+    }
+
+    /**
+     * @summary Reuses and refreshes an existing active/degraded route matching `routeRequest`, or returns `null`.
+     * @param {String} owner AgentIdentity node id.
+     * @param {Object} routeRequest `{trigger, filters, harnessTarget, harnessTargetMetadata}`.
+     * @returns {Object|null}
+     * @protected
+     */
+    _reuseExistingRoute(owner, routeRequest) {
+        const existing = this._findActiveSubscriptionByRoute({owner, ...routeRequest});
+        if (!existing) return null;
+
+        const refreshed = this._refreshExistingSubscriptionRoute(existing, routeRequest);
+        return {subscriptionId: refreshed.id, harnessTarget: refreshed.harnessTarget, status: 'existing'};
+    }
+
+    /**
      * @summary Idempotently bootstraps a wake subscription from the bound AgentIdentity template.
      *
      * This restart-boundary action bridges the Memory Core AgentIdentity graph and the Shape C
@@ -588,14 +603,9 @@ class WakeSubscriptionService extends Base {
      *
      * @param {Object} [opts]
      * @param {Object} [opts.overrideMetadata] Optional metadata to override template defaults.
-     * @param {Object} [opts.presence] Optional HarnessPresence state override, used by tests and
-     *     future native-control-plane adapters.
-     * @param {String} [opts.bootId] Optional boot id override for deterministic tests.
-     * @param {Number} [opts.pid] Optional process id override for deterministic tests.
-     * @param {Date|String|Number} [opts.now] Optional clock override for deterministic tests.
      * @returns {Promise<Object>} {subscriptionId, harnessTarget, status: 'existing'|'created'}
      */
-    async bootstrap({overrideMetadata, presence = {}, bootId = this.bootId, pid = process.pid, now = new Date()} = {}) {
+    async bootstrap({overrideMetadata} = {}) {
         const owner = this._requireBoundIdentity('bootstrap subscription');
 
         // Cross-session duplicate-accumulation defense.
@@ -637,146 +647,13 @@ class WakeSubscriptionService extends Base {
         };
 
         // Bootstrap and public subscribe must share the same durable route-idempotency contract.
-        const existing = this._findActiveSubscriptionByRoute({owner, ...routeRequest});
-        let outcome;
+        const reused = this._reuseExistingRoute(owner, routeRequest);
+        if (reused) return reused;
 
-        if (existing) {
-            const refreshed = this._refreshExistingSubscriptionRoute(existing, routeRequest);
-            outcome         = {subscriptionId: refreshed.id, harnessTarget: refreshed.harnessTarget, status: 'existing'};
-        } else {
-            // Create new subscription from template. `subscribe()` mints the signing key on this
-            // target's branch — the step the template can never perform for itself.
-            const result = await this.subscribe(routeRequest);
-            outcome      = {...result, status: result.status === 'existing' ? 'existing' : 'created'};
-        }
-
-        this.upsertHarnessPresence({owner, subscriptionId: outcome.subscriptionId, metadata: mergedMetadata, presence, bootId, pid, now});
-
-        return outcome;
-    }
-
-    /**
-     * @summary Upserts the volatile HarnessPresence overlay for a bootstrapped wake route.
-     *
-     * The durable WAKE_SUBSCRIPTION node records interest in a wake channel. HarnessPresence records
-     * the currently booted receiver's live routing input: receiver state vocabulary plus the
-     * boot-envelope address tuple. Presence is intentionally separate from subscription metadata so
-     * stale receiver state can retire without deleting the durable subscription.
-     *
-     * @param {Object} opts
-     * @param {String} opts.owner AgentIdentity node id.
-     * @param {String} opts.subscriptionId Durable WAKE_SUBSCRIPTION id this presence overlays.
-     * @param {Object} [opts.metadata={}] Merged harnessTargetMetadata.
-     * @param {Object} [opts.presence={}] Presence state overrides.
-     * @param {String} [opts.bootId=this.bootId] Per-process boot id.
-     * @param {Number} [opts.pid=process.pid] Process id used for stale-pid probes.
-     * @param {Date|String|Number} [opts.now=new Date()] Clock source.
-     * @returns {Object} Persisted HarnessPresence properties.
-     */
-    upsertHarnessPresence({
-        owner,
-        subscriptionId,
-        metadata = {},
-        presence = {},
-        bootId = this.bootId,
-        pid = process.pid,
-        now = new Date()
-    } = {}) {
-        if (!owner || !subscriptionId) return null;
-
-        const nowDate = this._coerceDate(now),
-              nowIso  = nowDate.toISOString();
-
-        this.retireStaleHarnessPresence({owner, bootId, now: nowDate});
-
-        const {instanceAddress, addressType} = this._resolvePresenceAddress(metadata);
-        const presencePid                    = this._normalizePresencePid(presence.pid ?? (addressType === 'pid' ? instanceAddress : pid));
-        const state                          = this.validHarnessPresenceStates.includes(presence.state) ? presence.state : 'unknown';
-        const wakePolicy                     = this.validWakePolicies.includes(presence.wakePolicy) ? presence.wakePolicy : 'next_turn';
-
-        const properties = {
-            agentIdentity  : owner,
-            subscriptionId,
-            state,
-            activeTurnId   : presence.activeTurnId || null,
-            wakePolicy,
-            source         : presence.source || 'mcp-client',
-            instanceAddress: instanceAddress || null,
-            addressType    : addressType || null,
-            pid            : presencePid,
-            bootId,
-            lastSeenAt     : nowIso,
-            capabilities   : Array.isArray(presence.capabilities) ? presence.capabilities : [],
-            freshUntil     : new Date(nowDate.getTime() + this.harnessPresenceFreshMs).toISOString(),
-            expiresAt      : new Date(nowDate.getTime() + this.harnessPresenceTtlMs).toISOString(),
-            updatedAt      : nowIso,
-            status         : 'active',
-            userId         : normalizeUserId(owner),
-            sharedEntity   : false
-        };
-
-        GraphService.upsertNode({
-            id         : this._buildHarnessPresenceId(owner, bootId),
-            type       : 'HARNESS_PRESENCE',
-            name       : `HarnessPresence ${owner}`,
-            description: 'Volatile wake-routing presence overlay for a booted harness instance.',
-            properties
-        });
-
-        return properties;
-    }
-
-    /**
-     * @summary Retires stale HarnessPresence rows for an identity.
-     *
-     * Primary stale signal: a prior boot id plus a dead pid. TTL is a backstop for harnesses whose
-     * pid cannot be trusted or was never recorded.
-     *
-     * @param {Object} opts
-     * @param {String} opts.owner AgentIdentity node id.
-     * @param {String} opts.bootId Current boot id.
-     * @param {Date|String|Number} [opts.now=new Date()] Clock source.
-     * @returns {Number} Count of retired rows.
-     */
-    retireStaleHarnessPresence({owner, bootId, now = new Date()} = {}) {
-        const sqlite = GraphService.db?.storage?.db;
-        if (!sqlite || !owner) return 0;
-
-        const nowMs = this._coerceDate(now).getTime();
-        const rows  = sqlite.prepare(`
-            SELECT id, data FROM Nodes
-            WHERE json_extract(data, '$.label') = 'HARNESS_PRESENCE'
-              AND json_extract(data, '$.properties.agentIdentity') = ?
-              AND COALESCE(json_extract(data, '$.properties.status'), 'active') = 'active'
-        `).all(owner);
-
-        let retired = 0;
-
-        for (const row of rows) {
-            const node = this._parseJsonRow(row.data, `Failed to parse HarnessPresence row ${row.id}`);
-            if (!node) continue;
-
-            const props        = node.properties || {};
-            const bootMismatch = props.bootId && props.bootId !== bootId;
-            const ttlExpired   = this._isPresenceTtlExpired(props, nowMs);
-            const pidDead      = props.pid ? !this._isPidAlive(props.pid) : false;
-
-            if (!ttlExpired && !(bootMismatch && pidDead)) continue;
-
-            GraphService.upsertNode({
-                id        : row.id || node.id,
-                type      : 'HARNESS_PRESENCE',
-                properties: {
-                    ...props,
-                    status      : 'retired',
-                    retiredAt   : new Date(nowMs).toISOString(),
-                    retireReason: ttlExpired ? 'ttl-expired' : 'boot-mismatch-pid-dead'
-                }
-            });
-            retired++;
-        }
-
-        return retired;
+        // Create new subscription from template. `subscribe()` mints the signing key on this
+        // target's branch — the step the template can never perform for itself.
+        const result = await this.subscribe(routeRequest);
+        return {...result, status: result.status === 'existing' ? 'existing' : 'created'};
     }
 
     /**
@@ -859,127 +736,66 @@ class WakeSubscriptionService extends Base {
         const nowMs          = this._coerceDate(now).getTime(),
               familyResolver = this._resolveFamilyResolver(family, nowMs);
 
-        const validationByLogin               = new Map(),
-              generatedAt                     = new Date(nowMs).toISOString(),
+        const generatedAt                     = new Date(nowMs).toISOString(),
               operatorPresence                = OperatorPresenceService.getOperatorPresence(nowMs),
               {asleep, details: sleepDetails} = this._sleepingSeats(nowMs) || {},
               reviewTrail                     = this._readReviewLifecycleLoad(nowMs),
               wake                            = await this._readWakeReachability({now: nowMs}),
               seatsAxes                       = readHostSeatsAxes({now: nowMs, ttlMs: AiConfig.whoIsOnline.hostAxesTtlMs}),
-              axes                            = buildComposedAxesEnvelope(generatedAt, reviewTrail, wake, seatsAxes);
+              axes                            = buildComposedAxesEnvelope(generatedAt, reviewTrail, wake, seatsAxes),
+              validationByLogin               = new Map(
+                  [...getAuthValidationStaleness().values()].map(entry => [normalizeGithubLogin(entry?.user), entry]).filter(([login]) => login)
+              );
 
-        // Snapshot once per projection. The registry is request-live and deletes its entry on fresh
-        // provider validation, so every who_is_online build is naturally latch-free. Values are keyed
-        // onto the roster's operational GitHub login; graph nodes are never mutated with transient auth.
-        for (const entry of getAuthValidationStaleness().values()) {
-            const login = normalizeGithubLogin(entry?.user);
-
-            login && validationByLogin.set(login, entry)
-        }
-
-        const nodes     = this._listAgentIdentityNodes(family, familyResolver),
-              projected = nodes.map(node => this._projectAgentLiveness(node, nowMs, validationByLogin, familyResolver));
-
-        // Both roster shapes use the exact same capacity/pool verdict as the
-        // Fleet open-work rotation. The terse answer reveals only a sparse map.
-        const capacityByIdentity       = new Map(projected.map(row => [row.identity, TurnPresenceService.getCapacity(row.identity, nowMs)])),
-              {pools, quotaProjection} = projectCapacityRoster(capacityByIdentity, nowMs);
+        const nodes                    = this._listAgentIdentityNodes(family, familyResolver),
+              projected                = nodes.map(node => this._projectAgentLiveness(node, nowMs, validationByLogin, familyResolver)),
+              capacityByIdentity       = new Map(projected.map(row => [row.identity, TurnPresenceService.getCapacity(row.identity, nowMs)])),
+              {pools, quotaProjection} = projectCapacityRoster(capacityByIdentity, nowMs),
+              baseHeader               = {generatedAt, operatorPresence, asleep, ...quotaProjection};
 
         if (verbose) {
             return {
-                generatedAt,
-                operatorPresence,
-                asleep,
+                ...baseHeader,
                 axes,
                 pools,
-                ...quotaProjection,
                 signalStatus: 'Precedence: (1) participationStatus hard gate; (2) a fresh turn-presence beacon, ' +
                               'which decides online before any absence verdict — add_memory lands at turn ' +
                               'boundaries, so a first or long turn is present without a recent write; (3) ' +
                               'add_memory-recency, the deployment-agnostic fallback where no beacon is emitted, ' +
                               'roster-scoped and graph-backed (survives an embed-drain). Advisory, not a hard ' +
                               'routing gate.',
-                // Per-row `unknown` axes are verbose diagnostics — allocated only on this path, so
-                // the default answer never pays for objects its buckets discard. The tool never
-                // fabricates a host-originated verdict from its container-side primitive.
-                // `reviewLoad` rides the same rows: open re-review loops counted from the
-                // review-lifecycle trail, `{open: 0, returned: 0, loops: []}` when the trail holds
-                // nothing for the seat — a counted zero, never an unknown.
-                agents: projected.map((row, index) => ({
-                    ...row,
-                    ...identityLoginFieldsOf(nodes[index]),
-                    trustTier: trustTierOf(nodes[index]),
-                    axes     : unobservedComposedAxes(),
-                    seats    : hostSeatsForIdentity(seatsAxes, row.identity),
-                    // an unreadable trail serves honest absence (null), never a fabricated zero —
-                    // the load envelope above carries the degraded reason
-                    reviewLoad: reviewTrail.available
-                        ? (reviewTrail.byReviewer.get(row.identity) ?? {loops: [], open: 0, returned: 0})
-                        : null,
-                    // unreadable records read `unknown` unless the seat's pull routes alone concluded it; the
-                    // wake envelope names why
-                    wake: wake.available
-                        ? (wake.byIdentity.get(row.identity) ?? {state: 'unsubscribed'})
-                        : (wake.byIdentity?.get(row.identity)?.state ?? 'unknown') !== 'unknown'
-                            ? wake.byIdentity.get(row.identity)
-                            : {state: 'unknown', reason: wake.reason},
-                    capacity: capacityByIdentity.get(row.identity),
-                    sleep   : sleepDetails?.get(row.identity) ?? null
-                }))
+                agents: projected.map((row, index) => {
+                    const wakeSeat = wake.byIdentity?.get(row.identity);
+                    return {
+                        ...row,
+                        ...identityLoginFieldsOf(nodes[index]),
+                        trustTier : trustTierOf(nodes[index]),
+                        axes      : unobservedComposedAxes(),
+                        seats     : hostSeatsForIdentity(seatsAxes, row.identity),
+                        reviewLoad: reviewTrail.available ? (reviewTrail.byReviewer.get(row.identity) ?? {loops: [], open: 0, returned: 0}) : null,
+                        wake      : wake.available ? (wakeSeat ?? {state: 'unsubscribed'})
+                            : (wakeSeat?.state ?? 'unknown') !== 'unknown' ? wakeSeat : {state: 'unknown', reason: wake.reason},
+                        capacity: capacityByIdentity.get(row.identity),
+                        sleep   : sleepDetails?.get(row.identity) ?? null
+                    };
+                })
             };
         }
 
-        // Terse default — a "who is online?" answer, not a diagnostics book. The signalStatus essay
-        // and the per-agent reason/signals live behind verbose:true so the per-call token cost stays
-        // proportional to the question. Buckets are keyed off the projected state so the wire shape
-        // and the per-agent verdict can never disagree, and they are DERIVED from the Fleet's
-        // exported taxonomy — the tool's state vocabulary is imported, never re-declared.
-        const inState = state => projected.filter(agent => agent.state === state).map(agent => agent.identity),
-              buckets = Object.fromEntries(PRESENCE_STATES.map(state => [state, inState(state)])),
-              windows = {
-                  activityFreshMs: AiConfig.whoIsOnline.activityFreshMs,
-                  idleCutoffMs   : AiConfig.whoIsOnline.idleCutoffMs
-              };
+        const buckets     = Object.fromEntries(PRESENCE_STATES.map(state => [state, projected.filter(agent => agent.state === state).map(agent => agent.identity)])),
+              windows     = {activityFreshMs: AiConfig.whoIsOnline.activityFreshMs, idleCutoffMs: AiConfig.whoIsOnline.idleCutoffMs},
+              wakeEntries = wake.available ? projected.map(row => [row.identity, wake.byIdentity.get(row.identity)]) : null;
 
         return {
-            generatedAt,
-            operatorPresence,
-            asleep,
-            ...quotaProjection,
-            // The presence envelope is the default answer's honesty (the plane declaration), so it
-            // stays terse-side; the three host-originated envelopes would repeat byte-identical
-            // "nothing published" on every call — diagnostics by definition — so terse DECLARES
-            // their axes unobserved and verbose serves the full envelopes. The load envelope is
-            // the second owned axis: wired, container-plane, its trail named in the reason.
-            axes: {presence: axes.presence, load: axes.load, wake: axes.wake, seats: axes.seats, unobserved: [...COMPOSED_HOST_AXES]},
-            // The summary states the windows it applied: the same counts mean different things under
-            // a 15-minute and a 4-hour window, so a bare number is not interpretable without them.
-            // Counts and labels derive from the same imported taxonomy as the buckets — a rename at
-            // the vocabulary's exporting home renames both, never a cross-module TypeError here.
-            summary: PRESENCE_STATES.map(state =>
-                         `${buckets[state].length} ${state === 'neverConnected' ? 'never-connected' : state}`
-                     ).join(' · ') +
-                     ` (online ≤ ${formatWindow(windows.activityFreshMs)}, idle ≤ ${formatWindow(windows.idleCutoffMs)})`,
+            ...baseHeader,
+            axes   : {presence: axes.presence, load: axes.load, wake: axes.wake, seats: axes.seats, unobserved: [...COMPOSED_HOST_AXES]},
+            summary: `${PRESENCE_STATES.map(state => `${buckets[state].length} ${state === 'neverConnected' ? 'never-connected' : state}`).join(' · ')} (online ≤ ${formatWindow(windows.activityFreshMs)}, idle ≤ ${formatWindow(windows.idleCutoffMs)})`,
             windows,
-            // Sparse by construction: only identities holding open re-review loops appear, so the
-            // routing question ("who can take one more?") reads the default answer — and an absent
-            // entry IS the counted zero. The whole key is OMITTED when the trail is unreadable:
-            // a present-but-empty map would read as "everyone is zero" over absence of observation.
-            ...(reviewTrail.available ? {
-                reviewLoad: Object.fromEntries(
-                    [...reviewTrail.byReviewer].filter(([, load]) => load.open > 0).map(([identity, load]) => [identity, load.open])
-                )
+            ...(reviewTrail.available ? {reviewLoad: projectSparseIdentityMap(reviewTrail.byReviewer, load => load.open > 0 ? load.open : undefined)} : {}),
+            ...(wakeEntries ? {
+                undeliverable: projectSparseIdentityMap(wakeEntries, seat => seat?.state === 'undeliverable' ? (seat.reason ?? null) : undefined),
+                withdrawn    : projectSparseIdentityMap(wakeEntries, seat => seat?.state === 'withdrawn'     ? (seat.reason ?? null) : undefined)
             } : {}),
-            // Sparse like reviewLoad: a rostered seat no wake reaches, with the receiver's own last
-            // reason, and one whose every route the sender withdrew, with the refusal they share.
-            // Omitted whole when the records are unreadable, so absence never reads reachable; the verbose rows
-            // still carry what a seat's pull routes alone concluded.
-            ...(wake.available ? Object.fromEntries(['undeliverable', 'withdrawn'].map(state => [state, Object.fromEntries(
-                projected
-                    .map(row => [row.identity, wake.byIdentity.get(row.identity)])
-                    .filter(([, seat]) => seat?.state === state)
-                    .map(([identity, seat]) => [identity, seat.reason ?? null])
-            )])) : {}),
             ...buckets
         };
     }
@@ -995,7 +811,7 @@ class WakeSubscriptionService extends Base {
      * @returns {Promise<{deliveryReadable: Boolean, deliveryReadReason: String, messages: Object, messageStages?: Object}>}
      */
     async readMessageDelivery(messageIds, {includeStages = false, now = null} = {}) {
-        const result = await (this.wakeDeliveryReadFn || readWakeDelivery)({
+        const {deliveryReadable, deliveryReadReason, messages, messageStages} = await (this.wakeDeliveryReadFn || readWakeDelivery)({
             messageIds,
             ...(includeStages ? {
                 includeStages: true,
@@ -1003,14 +819,8 @@ class WakeSubscriptionService extends Base {
                 ...(now !== null ? {now} : {})
             } : {})
         });
-        const {deliveryReadable, deliveryReadReason, messages} = result;
 
-        return {
-            deliveryReadable,
-            deliveryReadReason,
-            messages,
-            ...(includeStages ? {messageStages: result.messageStages} : {})
-        }
+        return {deliveryReadable, deliveryReadReason, messages, ...(includeStages ? {messageStages} : {})};
     }
 
     /**
@@ -1370,22 +1180,14 @@ class WakeSubscriptionService extends Base {
      */
     loadIdentitySubscriptionTemplate(owner) {
         // Access GraphService.db.nodes.get directly because GraphService.getNode filters out custom properties
-        const identityNode  = GraphService.db?.nodes?.get(owner);
-        const cacheTemplate = identityNode?.properties?.subscriptionTemplate;
-
+        const cacheTemplate = GraphService.db?.nodes?.get(owner)?.properties?.subscriptionTemplate;
         if (cacheTemplate) return cacheTemplate;
 
-        const sqlite = GraphService.db?.storage?.db;
-        if (!sqlite) return null;
-
-        const row         = sqlite.prepare('SELECT data FROM Nodes WHERE id = ? LIMIT 1').get(owner),
-              durableNode = this._parseJsonRow(row?.data, `Failed to parse durable AgentIdentity row for ${owner}`);
-
-        const durableTemplate = durableNode?.properties?.subscriptionTemplate;
+        const durableNode     = this._readSingleNodeRow(owner, `Failed to parse durable AgentIdentity row for ${owner}`),
+              durableTemplate = durableNode?.properties?.subscriptionTemplate;
         if (!durableTemplate) return null;
 
         this.hydrateIdentityCacheFromDurableNode(owner, durableNode);
-
         return durableTemplate;
     }
 
@@ -1447,18 +1249,8 @@ class WakeSubscriptionService extends Base {
 
         this._reconcileDuplicateSubscriptions(owner);
 
-        const existing = this._findActiveSubscriptionByRoute({
-            owner,
-            trigger,
-            filters,
-            harnessTarget,
-            harnessTargetMetadata: finalMetadata
-        });
-
-        if (existing) {
-            const refreshed = this._refreshExistingSubscriptionRoute(existing, {filters, harnessTargetMetadata: finalMetadata});
-            return {subscriptionId: refreshed.id, harnessTarget: refreshed.harnessTarget, status: 'existing'};
-        }
+        const reused = this._reuseExistingRoute(owner, {trigger, filters, harnessTarget, harnessTargetMetadata: finalMetadata});
+        if (reused) return reused;
 
         const subscriptionId = `WAKE_SUB:${crypto.randomUUID()}`;
         const now            = new Date().toISOString();
@@ -1556,16 +1348,7 @@ class WakeSubscriptionService extends Base {
         const {caller, subscription} = this._requireOwnedSubscription(subscriptionId, 'resume'),
               wasDegraded            = subscription.status === 'degraded';
 
-        // Durable half. `upsertNode` merges onto the stored properties, so this moves `status` only.
-        GraphService.upsertNode({id: subscriptionId, properties: {status: 'active'}});
-
-        // In-flight half: the process-local degraded marker plus the failure streak, so the route
-        // does not re-degrade on the very next failure from a stale count.
-        WebhookDeliveryService.clearDegraded(subscriptionId);
-
-        // The cache holds the pre-resume record; a stale read here would re-skip the route.
-        this.subscriptionCache.delete(subscriptionId);
-
+        this._patchSubscription(subscriptionId, {status: 'active'}, {clearDegraded: true});
         logger.info(`[WakeSubscription] resumed ${subscriptionId} for ${caller} (wasDegraded: ${wasDegraded})`);
 
         return {subscriptionId, status: 'active', wasDegraded};
@@ -1614,19 +1397,10 @@ class WakeSubscriptionService extends Base {
             hadKey           = Boolean(existingMetadata.signingKey),
             signingKey       = crypto.randomBytes(32).toString('hex');
 
-        // Spread the stored metadata: `upsertNode` merges top-level properties, so replacing
-        // `harnessTargetMetadata` wholesale without the spread would drop `url` and the adapter tuple.
-        GraphService.upsertNode({
-            id        : subscriptionId,
-            properties: {harnessTargetMetadata: {...existingMetadata, signingKey}}
-        });
-
-        // The cache holds the pre-rotation record; a stale read would keep serving the old key.
-        this.subscriptionCache.delete(subscriptionId);
-
+        // Spread stored metadata so top-level `upsertNode` merge preserves `url` and adapter coordinates.
+        this._patchSubscription(subscriptionId, {harnessTargetMetadata: {...existingMetadata, signingKey}});
         logger.info(`[WakeSubscription] rotated signing key for ${subscriptionId} (owner ${caller}, hadKey: ${hadKey})`);
 
-        // `hadKey` distinguishes repair from rotation for the caller, without logging either key.
         return {subscriptionId, signingKey, status: 'rotated', hadKey};
     }
 
@@ -1798,12 +1572,9 @@ class WakeSubscriptionService extends Base {
      * @returns {Object[]} The same rows, each carrying its route-delivery annotation.
      */
     _withRouteDelivery(subscriptions) {
-        return subscriptions.map(subscription => ({
-            ...subscription,
-            ...this.constructor.routeDeliveryAnnotationFor({
-                status       : subscription.status,
-                harnessTarget: subscription.harnessTarget
-            })
+        return subscriptions.map(sub => ({
+            ...sub,
+            ...this.constructor.routeDeliveryAnnotationFor({status: sub.status, harnessTarget: sub.harnessTarget})
         }));
     }
 
@@ -1829,14 +1600,10 @@ class WakeSubscriptionService extends Base {
     async fleetIdentities() {
         this._requireBoundIdentity('list fleet wake identities');
 
-        const observations = await readActiveWakeSubscriptionObservations({graphService: GraphService});
+        const observations = (await readActiveWakeSubscriptionObservations({graphService: GraphService}))
+            .sort((a, b) => a.identity.localeCompare(b.identity));
 
-        observations.sort((a, b) => a.identity.localeCompare(b.identity));
-
-        return {
-            identities: observations.map(observation => observation.identity),
-            observations
-        }
+        return {identities: observations.map(observation => observation.identity), observations};
     }
 
     /**
@@ -1900,12 +1667,7 @@ class WakeSubscriptionService extends Base {
         const {subscription}      = this._requireOwnedSubscription(subscriptionId, 'resync'),
               {events, lastLogId} = this._collectSubscriptionEvents(subscription, sinceLogId);
 
-        return {
-            subscriptionId,
-            events,
-            lastLogId,
-            eventsReplayed: events.length
-        };
+        return {subscriptionId, events, lastLogId, eventsReplayed: events.length};
     }
 
     /**
@@ -2350,26 +2112,11 @@ class WakeSubscriptionService extends Base {
      * @returns {Object|null} Wrapped wake-event payload or null when no match
      */
     _matchEdge(edge, subscription, logIdAnchor, message = null) {
-        // Delegate all edge triggers (SENT_TO_ME / PERMISSION_GRANTED) to the shared `match()`
-        // evaluator — the single source of truth also consumed by the standalone wake-daemon, so the
-        // two call-sites cannot drift. This service owns only its GraphService-backed data accessors
-        // and the notification envelope (`_wrapEvent`).
-        const result = match(subscription, {
+        return this._wrapMatchResult(match(subscription, {
             entity             : edge,
             getNode            : id    => message ?? GraphService.db.nodes.get(id) ?? this._readStoredRow('Nodes', id),
             hasDeliveryReceipts: msgId => this._messageHasDeliveryReceipts(msgId)
-        }, {entity_type: 'edges', entity_id: edge.id, log_id: logIdAnchor});
-
-        if (!result) return null;
-
-        // The `wake/permission_granted` payload carries `grantedAt` — a delivery-time stamp, distinct
-        // from the envelope's `emittedAt`. The shared evaluator stays pure / Date-free, so the service
-        // restores this documented wire-contract field in its own delivery path.
-        if (result.type === 'permission_granted') {
-            result.payload.grantedAt = new Date().toISOString();
-        }
-
-        return this._wrapEvent('wake/' + result.type, subscription, result.payload, result.logId);
+        }, {entity_type: 'edges', entity_id: edge.id, log_id: logIdAnchor}), subscription);
     }
 
     /**
@@ -2401,13 +2148,9 @@ class WakeSubscriptionService extends Base {
      */
     _evaluateNodeAgainstSubscription(nodeId, subscription, logIdAnchor) {
         const node = GraphService.db.nodes.get(nodeId);
-        if (!node) return null;
-
-        // Generic nodes remain cache-invalidation inputs. The shared evaluator rejects them for
-        // TASK_STATE_CHANGED, preventing a mutable MESSAGE snapshot from manufacturing history.
-        const result = match(subscription, {entity: node}, {entity_type: 'nodes', entity_id: nodeId, log_id: logIdAnchor});
-
-        return result ? this._wrapEvent('wake/' + result.type, subscription, result.payload, result.logId) : null;
+        return node
+            ? this._wrapMatchResult(match(subscription, {entity: node}, {entity_type: 'nodes', entity_id: nodeId, log_id: logIdAnchor}), subscription)
+            : null;
     }
 
     /**
@@ -2418,11 +2161,21 @@ class WakeSubscriptionService extends Base {
      * @returns {Object|null} Wrapped wake event preserving the source event id.
      */
     _evaluateTypedEventAgainstSubscription(trace, subscription) {
-        const result = match(subscription, {entity: null}, trace);
+        return this._wrapMatchResult(match(subscription, {entity: null}, trace), subscription);
+    }
 
-        return result
-            ? this._wrapEvent('wake/' + result.type, subscription, result.payload, result.logId, result.sourceEventId)
-            : null
+    /**
+     * @summary Wraps a shared `match()` result into a wake notification envelope, stamping
+     * `grantedAt` on `permission_granted` payloads and forwarding `sourceEventId` when present.
+     * @param {Object|null} result Match result from {@link match}.
+     * @param {Object} subscription Cached WAKE_SUBSCRIPTION entry.
+     * @returns {Object|null}
+     * @protected
+     */
+    _wrapMatchResult(result, subscription) {
+        if (!result) return null;
+        if (result.type === 'permission_granted') result.payload.grantedAt = new Date().toISOString();
+        return this._wrapEvent(`wake/${result.type}`, subscription, result.payload, result.logId, result.sourceEventId);
     }
 
     /**
@@ -2464,13 +2217,13 @@ class WakeSubscriptionService extends Base {
      * @param {String} [sourceEventId] Durable source event id; omitted for legacy edge/pulse events.
      * @returns {Object} Full notification envelope (`schemaVersion`, `eventType`, `eventId`, optional `sourceEventId`, `logId`, `agentIdentity`, `subscriptionId`, `payload`, `emittedAt`)
      */
-    _wrapEvent(eventType, subscription, payload, logIdAnchor, sourceEventId) {
+    _wrapEvent(eventType, subscription, payload, logIdAnchor, sourceEventId, {eventId, omitLogId = false} = {}) {
         return {
             schemaVersion: '1.0',
             eventType,
-            eventId      : `01H${crypto.randomBytes(10).toString('hex').toUpperCase()}`,
+            eventId      : eventId ?? `01H${crypto.randomBytes(10).toString('hex').toUpperCase()}`,
             ...(sourceEventId ? {sourceEventId} : {}),
-            logId         : logIdAnchor,
+            ...(omitLogId ? {} : {logId: logIdAnchor}),
             agentIdentity : subscription.agentIdentity,
             subscriptionId: subscription.id,
             payload,
@@ -2570,9 +2323,8 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _reconcileDuplicateSubscriptions(owner) {
-        const parsed = this._queryDurableSubscriptions({
-            where  : [`json_extract(data, '$.properties.agentIdentity') = ?`, reusableWakeSubscriptionStatusSql()],
-            params : [owner],
+        const parsed = this._queryOwnerSubscriptions(owner, {
+            where  : [reusableWakeSubscriptionStatusSql()],
             orderBy: SUBSCRIPTION_ACTIVE_FIRST_ORDER_SQL,
             hydrate: false
         });
@@ -2618,13 +2370,9 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _retireSubscription(subscriptionId) {
-        const subscription = this._loadSubscription(subscriptionId);
-        if (!subscription) return false;
+        if (!this._loadSubscription(subscriptionId)) return false;
 
-        this._persistSubscription(subscriptionId, {...subscription, status: 'retired', retiredAt: new Date().toISOString()}, {
-            cache        : false,
-            clearDegraded: true
-        });
+        this._patchSubscription(subscriptionId, {status: 'retired', retiredAt: new Date().toISOString()}, {clearDegraded: true});
         return true;
     }
 
@@ -2641,18 +2389,15 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _getCandidateSubscriptions(owner, trigger, harnessTarget) {
-        const durable = this._queryDurableSubscriptions({
+        return this._queryOwnerSubscriptions(owner, {
             where  : [
-                `json_extract(data, '$.properties.agentIdentity') = ?`,
                 `json_extract(data, '$.properties.trigger') = ?`,
                 `json_extract(data, '$.properties.harnessTarget') = ?`,
                 reusableWakeSubscriptionStatusSql()
             ],
-            params : [owner, trigger, harnessTarget],
+            params : [trigger, harnessTarget],
             orderBy: SUBSCRIPTION_ACTIVE_FIRST_ORDER_SQL
-        });
-
-        return durable ?? this._getCandidateSubscriptionsFromMemory(owner, sub => sub.trigger === trigger && sub.harnessTarget === harnessTarget);
+        }) ?? this._getCandidateSubscriptionsFromMemory(owner, sub => sub.trigger === trigger && sub.harnessTarget === harnessTarget);
     }
 
     /**
@@ -2665,22 +2410,17 @@ class WakeSubscriptionService extends Base {
     _getActiveWebhookWakeSubscriptions(owner) {
         if (typeof owner !== 'string' || !owner) return [];
 
-        const durable = this._queryDurableSubscriptions({
+        return this._queryOwnerSubscriptions(owner, {
             where  : [
-                `json_extract(data, '$.properties.agentIdentity') = ?`,
                 `json_extract(data, '$.properties.harnessTarget') = 'a2a-webhook'`,
                 `COALESCE(json_extract(data, '$.properties.trigger'), '') != ?`,
                 activeWakeSubscriptionStatusSql()
             ],
-            params : [owner, SESSION_ROTATE_TRIGGER],
+            params : [SESSION_ROTATE_TRIGGER],
             orderBy: `${SUBSCRIPTION_UPDATED_AT_ORDER_SQL} DESC`
-        });
-
-        return durable ?? this._getCandidateSubscriptionsFromMemory(
+        }) ?? this._getCandidateSubscriptionsFromMemory(
             owner,
-            sub => isActiveWakeSubscriptionStatus(sub.status) &&
-                sub.harnessTarget === 'a2a-webhook' &&
-                sub.trigger !== SESSION_ROTATE_TRIGGER
+            sub => isActiveWakeSubscriptionStatus(sub.status) && sub.harnessTarget === 'a2a-webhook' && sub.trigger !== SESSION_ROTATE_TRIGGER
         );
     }
 
@@ -2726,17 +2466,11 @@ class WakeSubscriptionService extends Base {
      * @returns {Promise<{settledRoutes: Number}>}
      */
     async settleHandledSources(owner, settledSourceEventIds = []) {
-        const validIds = [...new Set(
-            (Array.isArray(settledSourceEventIds) ? settledSourceEventIds : [])
-                .filter(isSettleableSourceEventId)
-        )];
-
+        const validIds = [...new Set((Array.isArray(settledSourceEventIds) ? settledSourceEventIds : []).filter(isSettleableSourceEventId))];
         if (validIds.length === 0) return {settledRoutes: 0};
 
         const batches = [];
-        for (let i = 0; i < validIds.length; i += MAX_SETTLEMENT_IDS) {
-            batches.push(validIds.slice(i, i + MAX_SETTLEMENT_IDS));
-        }
+        for (let i = 0; i < validIds.length; i += MAX_SETTLEMENT_IDS) batches.push(validIds.slice(i, i + MAX_SETTLEMENT_IDS));
         return this._deliverSettlements(owner, batches);
     }
 
@@ -2748,31 +2482,18 @@ class WakeSubscriptionService extends Base {
      * @private
      */
     async _deliverSettlements(owner, batches) {
-        const subscriptions = this._getActiveWebhookWakeSubscriptions(owner);
-        let   settledRoutes = 0;
+        let settledRoutes = 0;
 
-        for (const subscription of subscriptions) {
-            const deliveryTarget = {
-                id        : subscription.id,
-                properties: {
-                    status               : subscription.status,
-                    harnessTargetMetadata: subscription.harnessTargetMetadata || {}
-                }
-            };
-            let routeSettled = false;
+        for (const subscription of this._getActiveWebhookWakeSubscriptions(owner)) {
+            const target       = {id: subscription.id, properties: {status: subscription.status, harnessTargetMetadata: subscription.harnessTargetMetadata || {}}};
+            let   routeSettled = false;
 
-            for (const chunk of batches) {
-                const envelope = {
-                    schemaVersion : '1.0',
-                    eventType     : WAKE_SETTLE_EVENT_TYPE,
-                    eventId       : `wake-settle:${crypto.randomUUID()}`,
-                    agentIdentity : subscription.agentIdentity,
-                    subscriptionId: subscription.id,
-                    payload       : {settledSourceEventIds: chunk},
-                    emittedAt     : new Date().toISOString()
-                };
-                const outcome = await WebhookDeliveryService.deliverSettle(deliveryTarget, envelope);
-                if (outcome === 'delivered') routeSettled = true;
+            for (const settledSourceEventIds of batches) {
+                const envelope = this._wrapEvent(
+                    WAKE_SETTLE_EVENT_TYPE, subscription, {settledSourceEventIds}, undefined, undefined,
+                    {eventId: `wake-settle:${crypto.randomUUID()}`, omitLogId: true}
+                );
+                if (await WebhookDeliveryService.deliverSettle(target, envelope) === 'delivered') routeSettled = true;
             }
 
             if (routeSettled) settledRoutes++;
@@ -2857,6 +2578,33 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
+     * @summary Queries durable `WAKE_SUBSCRIPTION` rows owned by `owner`.
+     * @param {String} owner AgentIdentity node id.
+     * @param {Object} [opts]
+     * @param {String[]} [opts.where=[]] Additional SQL WHERE predicates.
+     * @param {Array} [opts.params=[]] Additional SQL bind parameters after `owner`.
+     * @param {String} [opts.orderBy=''] Optional SQL ORDER BY clause.
+     * @param {Boolean} [opts.hydrate=true] Hydrate rows into caches when true.
+     * @returns {Object[]|null}
+     * @protected
+     */
+    _queryOwnerSubscriptions(owner, {where = [], params = [], orderBy = '', hydrate = true} = {}) {
+        return this._queryDurableSubscriptions({where: [SUBSCRIPTION_OWNER_WHERE_SQL, ...where], params: [owner, ...params], orderBy, hydrate});
+    }
+
+    /**
+     * @summary Reads and parses one durable `Nodes` row by id, returning `null` if unavailable, absent, or malformed.
+     * @param {String} id Durable node identifier.
+     * @param {String} warnContext Warning prefix logged on JSON parse error.
+     * @returns {Object|null}
+     * @protected
+     */
+    _readSingleNodeRow(id, warnContext) {
+        const sqlite = GraphService.db?.storage?.db;
+        return sqlite ? this._parseJsonRow(sqlite.prepare('SELECT data FROM Nodes WHERE id = ? LIMIT 1').get(id)?.data, warnContext) : null;
+    }
+
+    /**
      * @summary Queries durable `WAKE_SUBSCRIPTION` rows from SQLite, parsing and optionally hydrating them.
      * @param {Object} [opts]
      * @param {String[]} [opts.where=[]] Additional SQL WHERE predicates combined with `AND`.
@@ -2936,11 +2684,7 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _listDurableSubscriptionsForOwner(owner) {
-        return this._queryDurableSubscriptions({
-            where  : [`json_extract(data, '$.properties.agentIdentity') = ?`],
-            params : [owner],
-            orderBy: `${SUBSCRIPTION_UPDATED_AT_ORDER_SQL} ASC`
-        });
+        return this._queryOwnerSubscriptions(owner, {orderBy: `${SUBSCRIPTION_UPDATED_AT_ORDER_SQL} ASC`});
     }
 
     /**
@@ -2951,12 +2695,8 @@ class WakeSubscriptionService extends Base {
      * @protected
      */
     _loadDurableSubscription(subscriptionId) {
-        const sqlite = GraphService.db?.storage?.db;
-        if (!sqlite) return null;
-
-        const row    = sqlite.prepare('SELECT id, data FROM Nodes WHERE id = ? LIMIT 1').get(subscriptionId);
-        const parsed = this._parseDurableSubscriptionRow(row);
-        return parsed?.node || null;
+        const node = this._readSingleNodeRow(subscriptionId, `Failed to parse durable subscription row ${subscriptionId}`);
+        return node?.label === 'WAKE_SUBSCRIPTION' ? {...node, id: node.id || subscriptionId} : null;
     }
 
     /**
@@ -3091,45 +2831,16 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
-     * @summary Builds a deterministic HarnessPresence node id for one identity boot.
-     * @param {String} owner AgentIdentity node id.
-     * @param {String} bootId Per-process boot id.
-     * @returns {String}
-     * @protected
-     */
-    _buildHarnessPresenceId(owner, bootId) {
-        return `HARNESS_PRESENCE:${owner}:${bootId}`;
-    }
-
-    /**
      * @summary Resolves generic and legacy route metadata into a presence address tuple.
      * @param {Object} metadata Merged harnessTargetMetadata.
      * @returns {{instanceAddress: (String|null), addressType: (String|null)}}
      * @protected
      */
     _resolvePresenceAddress(metadata = {}) {
-        const addressType = metadata.addressType
-            || (metadata.userDataDir ? 'userDataDir' : null);
+        const addressType     = metadata.addressType || (metadata.userDataDir ? 'userDataDir' : null),
+              instanceAddress = metadata.instanceAddress || (addressType === 'userDataDir' ? metadata.userDataDir : null);
 
-        const instanceAddress = metadata.instanceAddress
-            || (addressType === 'userDataDir' ? metadata.userDataDir : null);
-
-        return {
-            instanceAddress: instanceAddress || null,
-            addressType    : addressType || null
-        };
-    }
-
-    /**
-     * @summary Normalizes a process id candidate for HarnessPresence storage.
-     * @param {*} pid Process id candidate.
-     * @returns {Number|null}
-     * @protected
-     */
-    _normalizePresencePid(pid) {
-        const numericPid = Number(pid);
-
-        return Number.isInteger(numericPid) && numericPid > 0 ? numericPid : null;
+        return {instanceAddress: instanceAddress || null, addressType: addressType || null};
     }
 
     /**
@@ -3142,39 +2853,6 @@ class WakeSubscriptionService extends Base {
         const date = value instanceof Date ? value : new Date(value);
 
         return Number.isNaN(date.getTime()) ? new Date() : date;
-    }
-
-    /**
-     * @summary Tests whether a HarnessPresence row has exceeded its TTL backstop.
-     * @param {Object} props HarnessPresence properties.
-     * @param {Number} nowMs Current timestamp in milliseconds.
-     * @returns {Boolean}
-     * @protected
-     */
-    _isPresenceTtlExpired(props, nowMs) {
-        const expiresAt = props.expiresAt ? new Date(props.expiresAt).getTime() : NaN;
-        if (Number.isFinite(expiresAt)) return expiresAt <= nowMs;
-
-        const lastSeenAt = props.lastSeenAt ? new Date(props.lastSeenAt).getTime() : NaN;
-        return Number.isFinite(lastSeenAt) && nowMs - lastSeenAt > this.harnessPresenceTtlMs;
-    }
-
-    /**
-     * @summary Checks pid liveness for stale HarnessPresence retirement.
-     * @param {Number|String} pid Process id candidate.
-     * @returns {Boolean}
-     * @protected
-     */
-    _isPidAlive(pid) {
-        const numericPid = this._normalizePresencePid(pid);
-        if (!numericPid) return false;
-
-        try {
-            process.kill(numericPid, 0);
-            return true;
-        } catch (error) {
-            return error.code === 'EPERM';
-        }
     }
 
     /**

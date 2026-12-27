@@ -1,4 +1,4 @@
-import {OWES_MINI_SUMMARY} from '../../../services/memory-core/helpers/miniSummaryBacklog.mjs';
+import {OWES_MINI_SUMMARY, queryPendingMiniSummaryIds} from '../../../services/memory-core/helpers/miniSummaryBacklog.mjs';
 
 /**
  * Backoff window after a `memory-summary-backfill` run drains none of the rows it attempted.
@@ -20,21 +20,10 @@ export const NO_PROGRESS_BACKOFF_MS = 10 * 60 * 1000;
  * @returns {String[]}
  */
 export function getPendingMemorySummaryBackfillJobs(db, {limit = 50} = {}) {
-    if (!db?.prepare) {
-        return [];
-    }
-
     const numericLimit = Number.isInteger(limit) && limit > 0 ? limit : 50;
 
     try {
-        return db.prepare(`
-            SELECT memory.id AS id
-            FROM Nodes memory
-            WHERE json_extract(memory.data, '$.label') = 'AGENT_MEMORY'
-              AND ${OWES_MINI_SUMMARY}
-            ORDER BY json_extract(memory.data, '$.properties.timestamp') DESC, memory.id DESC
-            LIMIT ?
-        `).all(numericLimit).map(row => row.id).filter(Boolean);
+        return queryPendingMiniSummaryIds(db, {direction: 'DESC', limit: numericLimit});
     } catch {
         return [];
     }

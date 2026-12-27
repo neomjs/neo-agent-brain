@@ -90,16 +90,18 @@ function createMinimalOrchestrator() {
     });
 }
 
+const cloneConfigSubtree = value => JSON.parse(JSON.stringify(value));
+
 test.beforeEach(() => {
-    savedIntervals      = {...AiConfig.orchestrator.intervals};
-    savedLocalOnly      = {...AiConfig.orchestrator.localOnly};
-    savedCloudOnly      = AiConfig.orchestrator.cloudOnly ? {...AiConfig.orchestrator.cloudOnly} : null;
+    savedIntervals      = cloneConfigSubtree(AiConfig.orchestrator.intervals);
+    savedLocalOnly      = cloneConfigSubtree(AiConfig.orchestrator.localOnly);
+    savedCloudOnly      = AiConfig.orchestrator.cloudOnly ? cloneConfigSubtree(AiConfig.orchestrator.cloudOnly) : null;
     savedDeploymentMode = AiConfig.orchestrator.deploymentMode;
-    savedMlxConfig      = AiConfig.orchestrator.mlx ? {...AiConfig.orchestrator.mlx} : undefined;
-    savedLmsConfig      = AiConfig.orchestrator.lms ? {...AiConfig.orchestrator.lms} : undefined;
-    savedOrchestratorOllamaConfig = AiConfig.orchestrator.ollama ? {...AiConfig.orchestrator.ollama} : undefined;
-    savedProviderOllamaConfig     = AiConfig.ollama ? {...AiConfig.ollama} : undefined;
-    savedOpenAiCompatibleConfig = AiConfig.openAiCompatible ? {...AiConfig.openAiCompatible} : undefined;
+    savedMlxConfig      = AiConfig.orchestrator.mlx ? cloneConfigSubtree(AiConfig.orchestrator.mlx) : undefined;
+    savedLmsConfig      = AiConfig.orchestrator.lms ? cloneConfigSubtree(AiConfig.orchestrator.lms) : undefined;
+    savedOrchestratorOllamaConfig = AiConfig.orchestrator.ollama ? cloneConfigSubtree(AiConfig.orchestrator.ollama) : undefined;
+    savedProviderOllamaConfig     = AiConfig.ollama ? cloneConfigSubtree(AiConfig.ollama) : undefined;
+    savedOpenAiCompatibleConfig = AiConfig.openAiCompatible ? cloneConfigSubtree(AiConfig.openAiCompatible) : undefined;
     savedModelProvider          = AiConfig.modelProvider;
     savedGraphProvider          = AiConfig.graphProvider;
     savedEmbeddingProvider      = AiConfig.embeddingProvider;

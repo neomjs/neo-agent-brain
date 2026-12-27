@@ -1,7 +1,7 @@
 import fs                                    from 'fs';
 import matter                                from 'gray-matter';
 import path                                  from 'path';
-import {qualifyOriginId}                     from './corpusProjectionContract.mjs';
+import {CORPUS_GRAPH_ORIGIN, qualifyOriginId} from './corpusProjectionContract.mjs';
 import {Memory_Config as aiConfig}           from '../../services.mjs';
 import {Memory_GraphService as GraphService} from '../../services.mjs';
 import logger                                from '../../mcp/server/memory-core/logger.mjs';
@@ -295,6 +295,7 @@ export function findLastQualifyingAssignmentActivity(issue, maintainers = []) {
  *
  * @param {Object} options
  * @param {String} options.issuesDir Local synced issue directory.
+ * @param {Object[]} [options.issueRecords] Parsed issues shared by one handoff pass.
  * @param {Date} [options.now=new Date()] Current clock for deterministic tests.
  * @param {Number} options.thresholdMs Stale threshold.
  * @param {String[]} [options.maintainers] Maintainer logins; read from the plane's identity nodes when omitted.
@@ -303,6 +304,7 @@ export function findLastQualifyingAssignmentActivity(issue, maintainers = []) {
  */
 export function buildStaleAssignmentCandidates({
     issuesDir,
+    issueRecords = readWorkGraphIssueRecords(issuesDir),
     now = new Date(),
     thresholdMs,
     maintainers = null,
@@ -321,18 +323,8 @@ export function buildStaleAssignmentCandidates({
         }
     }
 
-    for (const filePath of collectIssueMarkdownFiles(issuesDir)) {
-        let parsed;
-        try {
-            parsed = matter(fs.readFileSync(filePath, 'utf-8'));
-        } catch (error) {
-            logger.warn(`[GoldenPathSynthesizer] Failed to parse issue markdown for stale-assignment detector: ${filePath}`, error);
-            continue;
-        }
-
-        const meta      = parsed.data || {};
-        const labels    = Array.isArray(meta.labels) ? meta.labels : [];
-        const assignees = Array.isArray(meta.assignees) ? meta.assignees.filter(Boolean) : [];
+    for (const {assignees, content, filePath, meta} of issueRecords) {
+        const labels = Array.isArray(meta.labels) ? meta.labels : [];
 
         if (meta.state !== 'OPEN' ||
             assignees.length === 0 ||
@@ -343,7 +335,7 @@ export function buildStaleAssignmentCandidates({
         const lastActivity = findLastQualifyingAssignmentActivity({
             assignees,
             author   : meta.author,
-            content  : parsed.content,
+            content,
             createdAt: meta.createdAt
         }, maintainers);
 
@@ -517,6 +509,7 @@ export function hasOpenIssueBlocker({issueId, issue, graphService = GraphService
  *
  * @param {Object} options
  * @param {String} options.issuesDir Local synced issue directory.
+ * @param {Object[]} [options.issueRecords] Parsed issues shared by one handoff pass.
  * @param {Date} [options.now=new Date()] Current clock for deterministic tests.
  * @param {Set<String>} [options.goldenIds=new Set()] Current Computed Golden Path issue ids.
  * @param {Number} options.thresholdMs Idle threshold.
@@ -527,6 +520,7 @@ export function hasOpenIssueBlocker({issueId, issue, graphService = GraphService
  */
 export function buildSilentThreadCandidates({
     issuesDir,
+    issueRecords = readWorkGraphIssueRecords(issuesDir),
     now = new Date(),
     goldenIds = new Set(),
     thresholdMs,
@@ -547,18 +541,8 @@ export function buildSilentThreadCandidates({
         'wont fix'
     ]);
 
-    for (const filePath of collectIssueMarkdownFiles(issuesDir)) {
-        let parsed;
-        try {
-            parsed = matter(fs.readFileSync(filePath, 'utf-8'));
-        } catch (error) {
-            logger.warn(`[GoldenPathSynthesizer] Failed to parse issue markdown for Silent Threads: ${filePath}`, error);
-            continue;
-        }
-
-        const meta      = parsed.data || {};
+    for (const {assignees, content, filePath, meta} of issueRecords) {
         const labels    = Array.isArray(meta.labels) ? meta.labels.map(label => String(label).toLowerCase()) : [];
-        const assignees = Array.isArray(meta.assignees) ? meta.assignees.filter(Boolean) : [];
         const fileId    = path.basename(filePath, '.md');
         const rawId     = meta.id || fileId.replace(/^issue-/, '');
         const issueId   = String(rawId).startsWith('issue-') ? String(rawId) : `issue-${rawId}`;
@@ -576,7 +560,7 @@ export function buildSilentThreadCandidates({
 
         const lastActivity = findLatestIssueActivity({
             author   : meta.author,
-            content  : parsed.content,
+            content,
             createdAt: meta.createdAt,
             updatedAt: meta.updatedAt
         });
@@ -678,7 +662,7 @@ export function readWorkGraphIssueRecords(issuesDir, {origin} = {}) {
         try {
             parsed = matter(fs.readFileSync(filePath, 'utf-8'));
         } catch (error) {
-            logger.warn(`[GoldenPathSynthesizer] Failed to parse issue markdown for Stall Inference: ${filePath}`, error);
+            logger.warn(`[GoldenPathSynthesizer] Failed to parse issue markdown: ${filePath}`, error);
             continue;
         }
 
@@ -701,6 +685,44 @@ export function readWorkGraphIssueRecords(issuesDir, {origin} = {}) {
     }
 
     return records
+}
+
+/**
+ * @summary Renders up to five recent open issues missing from the computed handoff route.
+ * @param {Object[]} issueRecords Parsed records from the admitted graph repository.
+ * @param {String[]} routedIds Selected graph ids and any substituted current focus ids.
+ * @returns {String} Markdown for the fallback queue, empty when no issues qualify.
+ */
+export function renderPriorityBacklogSection(issueRecords, routedIds) {
+    const excluded = new Set(routedIds),
+          open     = new Map();
+
+    for (const issue of issueRecords) {
+        const {issueId, filePath, meta, labels, url} = issue,
+              number = Number(issueId.slice(6));
+
+        if (!Number.isSafeInteger(number) || number < 1 || issueId !== `issue-${number}` ||
+            path.basename(filePath, '.md') !== issueId || excluded.has(issueId) ||
+            url && url !== `https://github.com/${CORPUS_GRAPH_ORIGIN}/issues/${number}`) continue;
+
+        // A stale open duplicate must not revive an excluded issue, in either layout order.
+        if (meta.state !== 'OPEN' || labels.includes('needs-re-triage')) {
+            excluded.add(issueId);
+            open.delete(number);
+        } else {
+            open.set(number, issue);
+        }
+    }
+    if (!open.size) return '';
+
+    let section = '\n## 📋 Latest Priority Backlog\n\nThe following open tickets represent the most recently created structural objectives.\n\n';
+    [...open.keys()].sort((a, b) => b - a).slice(0, 5).forEach((number, idx) => {
+        const {issueId, labels, title} = open.get(number);
+        const tags = labels.length ? ' [`' + labels.join('`, `') + '`]' : '';
+
+        section += `${idx + 1}. **${issueId}**${tags}\n   - *${title}*\n`;
+    });
+    return section
 }
 
 // Only formal dispositions transition the human-gate; COMMENTED (and any unknown state) is neutral —
@@ -1148,6 +1170,7 @@ function resolutionOwnerEvidence(owners, unread, counters) {
  *
  * @param {Object} options
  * @param {String} options.issuesDir Local synced issue directory.
+ * @param {Object[]} [options.issueRecords] Parsed issues shared by one handoff pass.
  * @param {Object[]} [options.prs=[]] Open PR payloads from GitHub.
  * @param {Date} [options.now=new Date()] Capture timestamp.
  * @param {Object[]} [options.identities] AgentIdentity node records; read from `graphService`'s store when omitted.
@@ -1156,6 +1179,7 @@ function resolutionOwnerEvidence(owners, unread, counters) {
  */
 export function buildWorkGraphStallFindings({
     issuesDir,
+    issueRecords = issuesDir ? readWorkGraphIssueRecords(issuesDir) : [],
     prs = [],
     now = new Date(),
     identities = null,
@@ -1179,7 +1203,6 @@ export function buildWorkGraphStallFindings({
 
     const
         findings      = [],
-        issueRecords  = readWorkGraphIssueRecords(issuesDir),
         statusByLogin = getParticipationStatusByLogin(nodes);
 
     for (const issue of issueRecords) {
@@ -1472,36 +1495,23 @@ export function scoreCurrentFocusIssue({
  *
  * @param {Object} options
  * @param {String} options.issuesDir Local synced issue directory.
+ * @param {Object[]} [options.issueRecords] Parsed issues shared by one handoff pass.
  * @param {Date} [options.now=new Date()] Current clock for deterministic tests.
  * @param {Number} [options.windowMs=CURRENT_FOCUS_WINDOW_MS] Freshness window.
  * @returns {Array<Object>} Candidates sorted by score, freshness, then issue number.
  */
 export function buildCurrentFocusCandidates({
     issuesDir,
+    issueRecords = readWorkGraphIssueRecords(issuesDir),
     now = new Date(),
     windowMs = CURRENT_FOCUS_WINDOW_MS
 }) {
     const candidates = [];
 
-    for (const filePath of collectIssueMarkdownFiles(issuesDir)) {
-        let parsed;
-        try {
-            parsed = matter(fs.readFileSync(filePath, 'utf-8'));
-        } catch (error) {
-            logger.warn(`[GoldenPathSynthesizer] Failed to parse issue markdown for Current Focus: ${filePath}`, error);
-            continue;
-        }
+    for (const {meta, content} of issueRecords) {
+        const candidate = scoreCurrentFocusIssue({meta, content, now, windowMs});
 
-        const candidate = scoreCurrentFocusIssue({
-            meta   : parsed.data || {},
-            content: parsed.content,
-            now,
-            windowMs
-        });
-
-        if (candidate) {
-            candidates.push(candidate);
-        }
+        if (candidate) candidates.push(candidate);
     }
 
     candidates.sort((a, b) =>

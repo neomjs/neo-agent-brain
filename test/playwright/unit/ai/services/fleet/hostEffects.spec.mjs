@@ -305,29 +305,264 @@ test.describe('hostEffects', () => {
         expect(empty.receipt.reason).toMatch(/has no content/);
     });
 
-    test('compose-up runs the canonical invocation in the checkout and records it; a failed command is a failed receipt', async () => {
+    test('compose-up checks primary-store volume absence before running compose up, and refuses when a primary-store volume exists or cannot be observed', async () => {
         const
             {recordPath, host, record, calls} = await scratch(),
             input                             = {project: 'neo-local-agent-os', cwd: '/srv/brain/deploy/cloud', envFile: '/home/op/.neo-ai/config/local-agent-os.env', composeFiles: ['docker-compose.yml', 'docker-compose.local-agent-os.yml']},
             up                                = await applyEffect({effectId: EFFECT_IDS.composeUp, input, record, recordPath, host});
 
-        expect(calls).toEqual([{
-            command: 'docker',
-            args   : ['compose', '-p', 'neo-local-agent-os', '--env-file', '/home/op/.neo-ai/config/local-agent-os.env', '-f', 'docker-compose.yml', '-f', 'docker-compose.local-agent-os.yml', 'up', '-d', '--wait'],
-            options: {cwd: '/srv/brain/deploy/cloud'}
-        }]);
+        expect(calls).toEqual([
+            {
+                command: 'docker',
+                args   : ['volume', 'ls', '--quiet', '--filter', 'label=com.docker.compose.project=neo-local-agent-os', '--filter', 'label=com.docker.compose.volume=shared-sqlite-data'],
+                options: {cwd: '/srv/brain/deploy/cloud', encoding: 'utf8', maxBuffer: 64 * 1024, timeout: 5000}
+            },
+            {
+                command: 'docker',
+                args   : ['compose', '-p', 'neo-local-agent-os', '--env-file', '/home/op/.neo-ai/config/local-agent-os.env', '-f', 'docker-compose.yml', '-f', 'docker-compose.local-agent-os.yml', 'up', '-d', '--wait'],
+                options: {cwd: '/srv/brain/deploy/cloud'}
+            }
+        ]);
         expect(up.receipt).toMatchObject({outcome: RECEIPT_OUTCOMES.accepted, references: ['compose:neo-local-agent-os']});
         expect(hostEffectHandlers[EFFECT_IDS.composeUp].describe(input)).toBe('docker compose -p neo-local-agent-os up -d --wait');
+
+        // Existing primary-store volume -> fails closed BEFORE calling `docker compose up`
+        const
+            existingCalls = [],
+            existingHost  = createHost({
+                now: () => NOW,
+                run: async (command, args) => {
+                    existingCalls.push({command, args});
+                    if (args[0] === 'volume' && args[1] === 'ls') return {stdout: 'neo-local-agent-os_shared-sqlite-data\n', stderr: ''};
+                    if (args[0] === 'volume' && args[1] === 'inspect') {
+                        return {stdout: JSON.stringify({'com.docker.compose.project': 'existing-plane', 'com.docker.compose.volume': 'shared-sqlite-data'}), stderr: ''};
+                    }
+                    throw new Error(`unexpected compose call: ${args.join(' ')}`);
+                }
+            }),
+            existing      = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...input, project: 'existing-plane'}, record: up.record, recordPath, host: existingHost});
+
+        expect(existing.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(existing.receipt.reason).toContain('already has primary-store volume');
+        expect(existingCalls.some(call => call.args[0] === 'compose')).toBe(false);
 
         const
             broken = createHost({run: async () => { throw new Error('docker: command not found') }, now: () => NOW}),
             down   = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...input, project: 'other'}, record: up.record, recordPath, host: broken});
 
-        expect(down.receipt).toMatchObject({outcome: RECEIPT_OUTCOMES.failed, reason: 'docker: command not found'});
+        expect(down.receipt).toMatchObject({outcome: RECEIPT_OUTCOMES.failed});
+        expect(down.receipt.reason).toContain('primary-store volume absence');
 
         const partial = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {project: 'p'}, record, recordPath, host});
 
         expect(partial.receipt.reason).toMatch(/needs project, cwd, envFile and composeFiles/);
+    });
+
+    test('compose-up allows retrying a project whose volume this setup run created, while still refusing foreign volumes, rebound targets, and unknown volume state', async () => {
+        const
+            {recordPath, record} = await scratch(),
+            baseInput            = {project: 'neo-first-run', cwd: '/srv/brain/deploy/cloud', envFile: '/home/op/.neo-ai/config/local-agent-os.env', composeFiles: ['docker-compose.yml', 'docker-compose.local-agent-os.yml']},
+            volumeHost           = ({volumePresent, failCompose = false, volumeError = null}) => {
+                const calls = [];
+
+                return {
+                    calls,
+                    host: createHost({
+                        now: () => NOW,
+                        run: async (command, args) => {
+                            calls.push({command, args});
+                            if (args[0] === 'volume' && args[1] === 'ls') {
+                                if (volumeError) throw new Error(volumeError);
+                                return {stdout: volumePresent ? `${baseInput.project}_shared-sqlite-data\n` : '', stderr: ''};
+                            }
+                            if (args[0] === 'volume' && args[1] === 'inspect') {
+                                return {stdout: JSON.stringify({'com.docker.compose.project': baseInput.project, 'com.docker.compose.volume': 'shared-sqlite-data'}), stderr: ''};
+                            }
+                            if (args[0] === 'compose') {
+                                if (failCompose) throw new Error('dependency failed to start: container mc-server is unhealthy');
+                                return {stdout: '', stderr: ''};
+                            }
+                            throw new Error(`unexpected command: ${command} ${args.join(' ')}`);
+                        }
+                    })
+                };
+            };
+
+        // 1) Try 1 on a fresh host: volume ABSENT -> compose up runs, creates volume, then fails healthcheck
+        const
+            try1Host = volumeHost({volumePresent: false, failCompose: true}),
+            try1     = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v1'}, record, recordPath, host: try1Host.host});
+
+        expect(try1.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(try1.receipt.reason).toContain('mc-server is unhealthy');
+        expect(try1.receipt.references).toEqual(['compose:neo-first-run']);
+        expect(try1Host.calls.some(call => call.args[0] === 'compose')).toBe(true);
+
+        // 2) Try 2 after operator fixes setting (envDigest changed) while Try 1's volume now exists -> ALLOWED
+        const
+            try2Host = volumeHost({volumePresent: true, failCompose: false}),
+            try2     = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v2'}, record: try1.record, recordPath, host: try2Host.host});
+
+        expect(try2.applied).toBe(true);
+        expect(try2.receipt.outcome).toBe(RECEIPT_OUTCOMES.accepted);
+        expect(try2.receipt.references).toEqual(['compose:neo-first-run']);
+        expect(try2Host.calls.some(call => call.args[0] === 'compose')).toBe(true);
+
+        // 3) Re-applying accepted compose-up on envMutated while volume exists -> ALLOWED
+        const
+            envMutatedHost = volumeHost({volumePresent: true, failCompose: false}),
+            envMutated     = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v3'}, record: try2.record, recordPath, host: envMutatedHost.host, reapplyAccepted: true});
+
+        expect(envMutated.applied).toBe(true);
+        expect(envMutated.receipt.outcome).toBe(RECEIPT_OUTCOMES.accepted);
+
+        // 4) Unmeasurable Docker volume state STILL fails closed even on an owned run
+        const
+            unknownHost = volumeHost({volumePresent: true, volumeError: 'Cannot connect to the Docker daemon'}),
+            unknownRes  = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v4'}, record: envMutated.record, recordPath, host: unknownHost.host, reapplyAccepted: true});
+
+        expect(unknownRes.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(unknownRes.receipt.reason).toContain('primary-store volume absence');
+        expect(unknownHost.calls.some(call => call.args[0] === 'compose')).toBe(false);
+
+        // 5) After a transient UNKNOWN failure, the prior input-changed history still keeps volume ownership on recovery
+        const
+            recoveredHost = volumeHost({volumePresent: true, failCompose: false}),
+            recovered     = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v4'}, record: unknownRes.record, recordPath, host: recoveredHost.host});
+
+        expect(recovered.applied).toBe(true);
+        expect(recovered.receipt.outcome).toBe(RECEIPT_OUTCOMES.accepted);
+
+        // 6) Foreign pre-existing volume: Try 1 refused WITHOUT ownership references, so Try 2 STILL refuses!
+        const
+            foreign1Host = volumeHost({volumePresent: true}),
+            foreign1     = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v1'}, record, recordPath, host: foreign1Host.host}),
+            foreign2Host = volumeHost({volumePresent: true}),
+            foreign2     = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v2'}, record: foreign1.record, recordPath, host: foreign2Host.host});
+
+        expect(foreign1.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(foreign1.receipt.references).toBeUndefined();
+        expect(foreign1Host.calls.some(call => call.args[0] === 'compose')).toBe(false);
+        expect(foreign2.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(foreign2.receipt.reason).toContain('already has primary-store volume');
+        expect(foreign2Host.calls.some(call => call.args[0] === 'compose')).toBe(false);
+
+        // 7) Rebinding to a new target (target-changed) retires volume ownership -> refuses existing volume
+        const
+            rebound     = retireCurrentProof(try2.record, {target: {...target, planeId: 'plane-b'}, recipeVersion: RECIPE_VERSION, reason: RETIRE_REASONS.targetChanged, now: () => NOW}),
+            reboundHost = volumeHost({volumePresent: true}),
+            reboundRes  = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v5'}, record: rebound, recordPath, host: reboundHost.host});
+
+        expect(reboundRes.receipt.outcome).toBe(RECEIPT_OUTCOMES.failed);
+        expect(reboundRes.receipt.reason).toContain('already has primary-store volume');
+        expect(reboundHost.calls.some(call => call.args[0] === 'compose')).toBe(false);
+    });
+
+    test('compose-up persists ownership onto the pending receipt before invoking docker compose, so an interrupted first start settled via settleReceipt can re-apply after an envDigest change', async () => {
+        const
+            {recordPath, record} = await scratch(),
+            baseInput            = {project: 'neo-interrupted', cwd: '/srv/brain/deploy/cloud', envFile: '/home/op/.neo-ai/config/local-agent-os.env', composeFiles: ['docker-compose.yml', 'docker-compose.local-agent-os.yml']};
+
+        let diskRecordDuringCompose = null;
+        let releaseCompose;
+
+        const
+            interruptedHost = createHost({
+                now: () => NOW,
+                run: async (command, args) => {
+                    if (args[0] === 'volume' && args[1] === 'ls') {
+                        return {stdout: '', stderr: ''};
+                    }
+                    if (args[0] === 'compose') {
+                        diskRecordDuringCompose = (await readSetupRecord(recordPath, {fsModule: fs})).record;
+                        await new Promise(resolve => { releaseCompose = resolve });
+                        return {stdout: '', stderr: ''};
+                    }
+                    throw new Error(`unexpected command: ${command} ${args.join(' ')}`);
+                }
+            }),
+            inFlight        = applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v1'}, record, recordPath, host: interruptedHost});
+
+        // Wait until docker compose has been entered, then snapshot the record directly from disk as a crashed/restarted app would
+        while (!diskRecordDuringCompose) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+
+        expect(findReceipt(diskRecordDuringCompose, EFFECT_IDS.composeUp)).toMatchObject({
+            outcome   : RECEIPT_OUTCOMES.pending,
+            references: ['compose:neo-interrupted']
+        });
+
+        // Settle the disk snapshot directly from pending -> accepted (and also verify reconcile-required -> accepted)
+        const
+            reconcilePath = path.join(path.dirname(recordPath), 'reconcile-record.json'),
+            settleHost    = createHost({now: () => NOW}),
+            settled       = await settleReceipt({
+                effectId   : EFFECT_IDS.composeUp,
+                observation: {status: 'ok', matchesTarget: true, digest: 'settled-digest', observedAt: new Date(NOW).toISOString()},
+                record     : diskRecordDuringCompose,
+                recordPath : reconcilePath,
+                host       : settleHost
+            });
+
+        expect(settled.settled).toBe(true);
+        expect(settled.receipt).toMatchObject({
+            outcome   : RECEIPT_OUTCOMES.accepted,
+            settledBy : 'observation',
+            references: ['compose:neo-interrupted']
+        });
+
+        // After settling, a settings change (envDigest) runs compose-up even though Docker now reports the volume present
+        const
+            nextCalls = [],
+            nextHost  = createHost({
+                now: () => NOW,
+                run: async (command, args) => {
+                    nextCalls.push({command, args});
+                    if (args[0] === 'volume' && args[1] === 'ls') {
+                        return {stdout: `${baseInput.project}_shared-sqlite-data\n`, stderr: ''};
+                    }
+                    if (args[0] === 'volume' && args[1] === 'inspect') {
+                        return {stdout: JSON.stringify({'com.docker.compose.project': baseInput.project, 'com.docker.compose.volume': 'shared-sqlite-data'}), stderr: ''};
+                    }
+                    if (args[0] === 'compose') {
+                        return {stdout: '', stderr: ''};
+                    }
+                    throw new Error(`unexpected command: ${command} ${args.join(' ')}`);
+                }
+            }),
+            reapplied = await applyEffect({
+                effectId  : EFFECT_IDS.composeUp,
+                input     : {...baseInput, envDigest: 'env-v2'},
+                record    : settled.record,
+                recordPath: reconcilePath,
+                host      : nextHost
+            });
+
+        expect(reapplied.applied).toBe(true);
+        expect(reapplied.receipt).toMatchObject({
+            outcome   : RECEIPT_OUTCOMES.accepted,
+            references: ['compose:neo-interrupted']
+        });
+        expect(nextCalls.some(call => call.args[0] === 'compose')).toBe(true);
+
+        // Also confirm pending -> reconcile-required preserves ownership before settlement
+        const
+            rrPath    = path.join(path.dirname(recordPath), 'reconcile-required-record.json'),
+            rrResult  = await applyEffect({effectId: EFFECT_IDS.composeUp, input: {...baseInput, envDigest: 'env-v1'}, record: diskRecordDuringCompose, recordPath: rrPath, host: settleHost}),
+            rrSettled = await settleReceipt({
+                effectId   : EFFECT_IDS.composeUp,
+                observation: {status: 'ok', matchesTarget: true, digest: 'settled-digest-2', observedAt: new Date(NOW).toISOString()},
+                record     : rrResult.record,
+                recordPath : rrPath,
+                host       : settleHost
+            });
+
+        expect(rrResult.receipt).toMatchObject({outcome: RECEIPT_OUTCOMES.reconcileRequired, references: ['compose:neo-interrupted']});
+        expect(rrSettled.receipt).toMatchObject({outcome: RECEIPT_OUTCOMES.accepted, references: ['compose:neo-interrupted']});
+
+        releaseCompose();
+        await inFlight;
     });
 
     test('register-forge observes first inside the plane\'s Fleet service: an absent store is initialized and the endpoint registered, a bound one adopted, an initialized one only registered; nothing replays, and no credential reaches a command or the receipt', async () => {

@@ -4,7 +4,7 @@ import {
     FULL_NAMESPACE_REGEX,
     KNOWN_CUT_REPOSITORIES,
     createCodedError,
-     parseCanonicalAdrKey,
+    parseCanonicalAdrKey,
     validateAdrIdentityFields
 } from '../shared/adrIdentityCodec.mjs';
 import {
@@ -435,6 +435,44 @@ export function isAdrReaderAuthorized(record, context = {}) {
 }
 
 /**
+ * @summary Upserts a single alias binding and its matching reservation on an admitted ADR record,
+ * updating the optional repository reservation bucket.
+ * @param {Object} record
+ * @param {Object|null} bucket
+ * @param {Object} binding
+ * @returns {void}
+ */
+export function addSharedAdrAliasBinding(record, bucket, binding) {
+    const
+        normalizedNs = binding.namespace.toLowerCase(),
+        matches      = item => item.kind === binding.kind && item.value === binding.value &&
+                               item.forge === binding.forge && item.repositoryId === binding.repositoryId &&
+                               item.namespace.toLowerCase() === normalizedNs,
+        existing     = record.aliasBindings.find(matches);
+
+    if (existing) {
+        existing.current = Boolean(binding.current);
+    } else {
+        record.aliasBindings.push({...binding});
+    }
+
+    if (!record.reservations.some(matches)) {
+        record.reservations.push({
+            kind        : binding.kind,
+            value       : binding.value,
+            forge       : binding.forge,
+            repositoryId: binding.repositoryId,
+            namespace   : binding.namespace,
+            targetKey   : record.canonicalKey
+        });
+    }
+
+    if (bucket) {
+        bucket.aliases.set(`${binding.kind}:${normalizedNs}:${binding.value}`, {...binding, targetKey: record.canonicalKey});
+    }
+}
+
+/**
  * @summary Binds current slug, historical aliases, and legacy-number reservations on an admitted record
  * and in the shared repository reservation buckets. Fails with `ADR_MISSING_SOURCE_NAMESPACE` if a
  * record arrives without an explicit `<organization>/<repository>` source namespace.
@@ -442,8 +480,11 @@ export function isAdrReaderAuthorized(record, context = {}) {
  * @param {Object|null} specRepo
  * @param {Object} adr
  * @param {Boolean} [isCustodyMove=false]
+ * @param {Object} [options={}]
+ * @param {Boolean} [options.bindOriginAliases=true] When false, reserves the origin repository's ADR number without adding extra origin alias bindings.
+ * @returns {void}
  */
-export function bindSharedAdrRecordAliases(record, specRepo, adr, isCustodyMove = false) {
+export function bindSharedAdrRecordAliases(record, specRepo, adr, isCustodyMove = false, {bindOriginAliases = true} = {}) {
     const
         forge        = specRepo?.forge || record?.sourceTuple?.forge || record?.assignmentEvidence?.forge || 'github.com',
         sourceRepoId = specRepo?.repositoryId || record?.sourceTuple?.repositoryId || record?.assignmentEvidence?.repositoryId || null,
@@ -456,36 +497,6 @@ export function bindSharedAdrRecordAliases(record, specRepo, adr, isCustodyMove 
         );
     }
 
-    const addBinding = (bucket, binding) => {
-        const
-            normalizedNs = binding.namespace.toLowerCase(),
-            matches      = item => item.kind === binding.kind && item.value === binding.value &&
-                                   item.forge === binding.forge && item.repositoryId === binding.repositoryId &&
-                                   item.namespace.toLowerCase() === normalizedNs,
-            existing     = record.aliasBindings.find(matches);
-
-        if (existing) {
-            existing.current = Boolean(binding.current);
-        } else {
-            record.aliasBindings.push({...binding});
-        }
-
-        if (!record.reservations.some(matches)) {
-            record.reservations.push({
-                kind        : binding.kind,
-                value       : binding.value,
-                forge       : binding.forge,
-                repositoryId: binding.repositoryId,
-                namespace   : binding.namespace,
-                targetKey   : record.canonicalKey
-            });
-        }
-
-        if (bucket) {
-            bucket.aliases.set(`${binding.kind}:${normalizedNs}:${binding.value}`, {...binding, targetKey: record.canonicalKey});
-        }
-    };
-
     const bucket = sourceRepoId ? ensureSharedReservationBucket(forge, sourceRepoId) : null;
     if (bucket) {
         bucket.numbers.add(adr.adrNumber);
@@ -497,13 +508,13 @@ export function bindSharedAdrRecordAliases(record, specRepo, adr, isCustodyMove 
         }
     }
 
-    addBinding(bucket, {kind: 'slug', value: adr.currentSlug, forge, repositoryId: sourceRepoId, namespace: sourceNs, targetKey: adr.canonicalKey, current: true});
-    addBinding(bucket, {kind: 'legacy-number', value: adr.adrNumber, forge, repositoryId: sourceRepoId, namespace: sourceNs, targetKey: adr.canonicalKey, current: true});
+    addSharedAdrAliasBinding(record, bucket, {kind: 'slug', value: adr.currentSlug, forge, repositoryId: sourceRepoId, namespace: sourceNs, targetKey: adr.canonicalKey, current: true});
+    addSharedAdrAliasBinding(record, bucket, {kind: 'legacy-number', value: adr.adrNumber, forge, repositoryId: sourceRepoId, namespace: sourceNs, targetKey: adr.canonicalKey, current: true});
 
     for (const histSlug of adr.historicalAliases || []) {
         const alreadyAdmitted = record.aliasBindings.some(b => b.kind === 'slug' && b.value === histSlug);
         if (!alreadyAdmitted && !isCustodyMove) {
-            addBinding(bucket, {kind: 'slug', value: histSlug, forge, repositoryId: sourceRepoId, namespace: sourceNs, targetKey: adr.canonicalKey, current: false});
+            addSharedAdrAliasBinding(record, bucket, {kind: 'slug', value: histSlug, forge, repositoryId: sourceRepoId, namespace: sourceNs, targetKey: adr.canonicalKey, current: false});
         }
     }
 
@@ -513,10 +524,10 @@ export function bindSharedAdrRecordAliases(record, specRepo, adr, isCustodyMove 
             originRepoId = record.assignmentEvidence.repositoryId,
             originBucket = ensureSharedReservationBucket(originForge, originRepoId);
         originBucket.numbers.add(adr.adrNumber);
-        if (record.assignmentEvidence.namespace) {
+        if (bindOriginAliases && record.assignmentEvidence.namespace) {
             const originNs = record.assignmentEvidence.namespace;
-            addBinding(originBucket, {kind: 'slug', value: adr.currentSlug, forge: originForge, repositoryId: originRepoId, namespace: originNs, targetKey: adr.canonicalKey, current: false});
-            addBinding(originBucket, {kind: 'legacy-number', value: adr.adrNumber, forge: originForge, repositoryId: originRepoId, namespace: originNs, targetKey: adr.canonicalKey, current: false});
+            addSharedAdrAliasBinding(record, originBucket, {kind: 'slug', value: adr.currentSlug, forge: originForge, repositoryId: originRepoId, namespace: originNs, targetKey: adr.canonicalKey, current: false});
+            addSharedAdrAliasBinding(record, originBucket, {kind: 'legacy-number', value: adr.adrNumber, forge: originForge, repositoryId: originRepoId, namespace: originNs, targetKey: adr.canonicalKey, current: false});
         }
     }
 }

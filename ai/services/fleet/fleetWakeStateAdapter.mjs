@@ -1,5 +1,5 @@
-import {isDeepStrictEqual} from 'node:util'
-import {redactCredentials} from './redactCredentials.mjs'
+import {isDeepStrictEqual} from 'node:util';
+import * as ReadModel      from './fleetReadModelPrimitives.mjs';
 import {
     CODEX_HOOK_DIAGNOSTIC_REASONS,
     primaryWakeSpoolPath,
@@ -50,8 +50,9 @@ export const CODEX_HOOK_WAKE_REASONS = Object.freeze({
     'codex-hook-inventory-unavailable': 'Codex wake hook trust inventory could not be read'
 })
 
-const WAKE_RECORD_KEY_PATTERN = /^[a-f0-9]{64}$/
-const WAKE_PRINCIPAL_PATTERN  = /^@[a-z0-9][a-z0-9-]*$/
+const WAKE_RECORD_KEY_PATTERN = /^[a-f0-9]{64}$/;
+const WAKE_PRINCIPAL_PATTERN  = /^@[a-z0-9][a-z0-9-]*$/;
+const redactWakeReason        = error => ReadModel.redactReason(error, {emptyFallback: 'source unavailable'});
 
 /**
  * @summary Read terminal delivery-failure receipts once per Fleet snapshot.
@@ -89,7 +90,7 @@ function readTerminalDeliveryFailures({
             state : 'unknown',
             reason: error instanceof SyntaxError
                 ? 'malformed wake delivery failure receipt file'
-                : redactReason(error),
+                : redactWakeReason(error),
             byIdentity
         }
     }
@@ -329,7 +330,7 @@ export async function readFleetWakeStateSnapshot({
 
             resolveSubscriptionState = agent => identities.has(wakeIdentityFor(agent)) ? 'active' : 'none'
         } catch (error) {
-            const reason = redactReason(error)
+            const reason = redactWakeReason(error)
 
             // A wholesale scan failure yields a reader that can only throw. It is a row-reason
             // carrier, NOT a source of truth — `bulkScanFailed` keeps the capability envelope from
@@ -342,7 +343,7 @@ export async function readFleetWakeStateSnapshot({
         ? await resolveInjectedLiveness(resolveDeliveryLiveness)
         : {alive: 'unknown', reason: 'delivery liveness resolver not configured'}
     const failures = resolveTerminalDeliveryFailures
-        ? await resolveInjectedFailures(resolveTerminalDeliveryFailures)
+        ? await ReadModel.resolveObservedMapAxis(resolveTerminalDeliveryFailures, {label: 'terminal delivery', redact: false})
         : readTerminalDeliveryFailures({
             deliveryFailureFilePath,
             ...(readDeliveryFailureFile && {readDeliveryFailureFile})
@@ -364,41 +365,23 @@ export async function readFleetWakeStateSnapshot({
     }
 
     const hasReader = Boolean(resolveSubscriptionState),
-          states    = []
+          states    = [],
+          counters  = {failedRows: 0, invalidRows: 0};
 
-    let failedRows  = 0,
-        invalidRows = 0
-
-    for (const agent of asArray(agents)) {
+    for (const agent of ReadModel.asArray(agents)) {
         const agentId = agent?.id
 
         if (!agentId) continue
 
         // Diagnostics are ROW-LOCAL by contract: one agent's reader failure names only its own
         // row — sibling rows keep their own truth and their own reasons (no shared-state bleed).
-        let subscriptionState = 'unknown',
-            rowReason         = hasReader ? null : 'subscription read path unavailable'
-
-        if (hasReader) {
-            try {
-                const answer = await resolveSubscriptionState(agent)
-
-                if (answer === 'active' || answer === 'none') {
-                    subscriptionState = answer
-                } else if (answer === 'unknown') {
-                    rowReason = 'truth source answered unknown'
-                } else {
-                    // An out-of-contract answer is an INVALID result, not a quiet unknown — it
-                    // degrades the capability below so a broken reader cannot hide under
-                    // wired/observed.
-                    invalidRows++
-                    rowReason = 'truth source returned an out-of-contract value'
-                }
-            } catch (error) {
-                failedRows++
-                rowReason = redactReason(error)
-            }
-        }
+        // An out-of-contract answer is an INVALID result, not a quiet unknown — it degrades the
+        // capability below so a broken reader cannot hide under wired/observed.
+        const {value: subscriptionState, reason: rowReason} = await ReadModel.readAgentAxisValue(
+            agent,
+            resolveSubscriptionState,
+            {allowedStates: ['active', 'none'], noReaderReason: 'subscription read path unavailable', counters}
+        );
 
         const
             wakeIdentity        = wakeIdentityFor(agent),
@@ -435,8 +418,8 @@ export async function readFleetWakeStateSnapshot({
             row.reason = subscriptionState === 'unknown'
                 ? (rowReason || 'subscription state unreadable')
                 : liveness.alive === 'unknown'
-                    ? (redactReason(liveness.reason) || 'wake daemon liveness unknown')
-                    : (redactReason(failures.reason) || 'terminal delivery state unreadable')
+                    ? (redactWakeReason(liveness.reason) || 'wake daemon liveness unknown')
+                    : (redactWakeReason(failures.reason) || 'terminal delivery state unreadable')
         } else if (wake === 'suppressed' && lastDeliveryFailure) {
             row.reason              = `terminal wake delivery failure: ${lastDeliveryFailure.errorClass}`
             row.lastDeliveryFailure = lastDeliveryFailure
@@ -451,27 +434,28 @@ export async function readFleetWakeStateSnapshot({
     // `hasReader` proves a function exists; `readerUsable` proves it can answer. Only the latter
     // counts as truth — otherwise a throwing scan plus an unreadable daemon reports `partial`
     // visibility while observing exactly nothing.
-    const livenessSourceOk = liveness.alive !== 'unknown',
-          failureSourceOk  = failures.state === 'observed',
-          readerUsable     = hasReader && !bulkScanFailed,
-          readerClean      = readerUsable && failedRows === 0 && invalidRows === 0,
-          fullyOk          = livenessSourceOk && failureSourceOk && readerClean,
-          anyTruth         = livenessSourceOk || failureSourceOk || readerUsable
+    const {failedRows, invalidRows} = counters,
+          livenessSourceOk          = liveness.alive !== 'unknown',
+          failureSourceOk           = failures.state === 'observed',
+          readerUsable              = hasReader && !bulkScanFailed,
+          readerClean               = readerUsable && failedRows === 0 && invalidRows === 0,
+          fullyOk                   = livenessSourceOk && failureSourceOk && readerClean,
+          anyTruth                  = livenessSourceOk || failureSourceOk || readerUsable
 
     return {
-        capability: {
+        capability: ReadModel.createCapabilityEnvelope({
             source    : WAKE_SOURCE_LABEL,
             state     : fullyOk ? 'wired' : 'degraded',
             confidence: fullyOk ? 'observed' : (anyTruth ? 'partial' : 'none'),
-            capturedAt: toIsoString(capturedAt),
+            capturedAt: ReadModel.toIsoString(capturedAt),
             reason    : fullyOk ? null : [
-                livenessSourceOk ? null : (redactReason(liveness.reason) || 'daemon liveness unknown'),
-                failureSourceOk ? null : (redactReason(failures.reason) || 'terminal delivery state unreadable'),
+                livenessSourceOk ? null : (redactWakeReason(liveness.reason) || 'daemon liveness unknown'),
+                failureSourceOk ? null : (redactWakeReason(failures.reason) || 'terminal delivery state unreadable'),
                 hasReader ? null : 'subscription read path unavailable',
                 failedRows > 0 ? `subscription reader failed for ${failedRows} agent(s)` : null,
                 invalidRows > 0 ? `subscription reader returned out-of-contract values for ${invalidRows} agent(s)` : null
             ].filter(Boolean).join('; ') || null
-        },
+        }),
         states
     }
 }
@@ -491,7 +475,7 @@ async function resolveInjectedLiveness(resolver) {
     try {
         answer = await resolver()
     } catch (error) {
-        return {alive: 'unknown', reason: normalizeReason(error)}
+        return {alive: 'unknown', reason: ReadModel.normalizeError(error)}
     }
 
     const alive = answer?.alive
@@ -506,65 +490,4 @@ async function resolveInjectedLiveness(resolver) {
         alive,
         reason: answer.reason ?? (alive === 'unknown' ? 'delivery liveness resolver answered unknown' : null)
     }
-}
-
-/**
- * @summary Runs an injected terminal-failure resolver under the axis contract: `state` must be
- * `'observed'` or `'unknown'` and `byIdentity` a Map — anything else degrades to `'unknown'` with
- * an empty map, mirroring the file source's malformed-receipt handling.
- * @param {Function} resolver
- * @returns {Promise<{state: 'observed'|'unknown', reason: String|null, byIdentity: Map<String,Object[]>}>}
- * @private
- */
-async function resolveInjectedFailures(resolver) {
-    let answer
-
-    try {
-        answer = await resolver()
-    } catch (error) {
-        return {state: 'unknown', reason: normalizeReason(error), byIdentity: new Map()}
-    }
-
-    const state = answer?.state
-
-    if ((state !== 'observed' && state !== 'unknown') || !(answer.byIdentity instanceof Map)) {
-        return {
-            state     : 'unknown',
-            reason    : 'terminal delivery resolver returned an out-of-contract value',
-            byIdentity: new Map()
-        }
-    }
-
-    return {
-        state,
-        reason    : answer.reason ?? (state === 'unknown' ? 'terminal delivery resolver answered unknown' : null),
-        byIdentity: answer.byIdentity
-    }
-}
-
-function normalizeReason(error) {
-    return String(error?.message || error || 'source unavailable').replace(/\s+/g, ' ').slice(0, 240)
-}
-
-/**
- * @summary Bounds AND redacts a diagnostic before it can reach a Body-side projection: secret
- * vocabulary and token shapes are masked (the `fleetA2AActivityAdapter` discipline), whitespace
- * collapsed, length capped — a throwing transport's dump can never leak internals into a row reason.
- * @param {*} error
- * @returns {String|null}
- */
-function redactReason(error) {
-    if (error == null) return null
-
-    return redactCredentials(normalizeReason(error))
-}
-
-function toIsoString(value) {
-    const date = value instanceof Date ? value : new Date(value)
-
-    return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString()
-}
-
-function asArray(value) {
-    return Array.isArray(value) ? value : []
 }

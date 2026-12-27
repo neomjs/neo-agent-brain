@@ -46,6 +46,7 @@ const REPOSITORY_TARGET_TOOLS = Object.freeze(new Set([
     'manage_issue_assignees',
     'manage_pr_review',
     'manage_pr_reviewers',
+    'merge_approved_pull_request',
     'list_issues',
     'create_issue',
     'manage_issue_projects',
@@ -89,6 +90,7 @@ const GITHUB_TOOL_ACCESS = Object.freeze({
     manage_issue_state         : PUBLIC_GITHUB_WRITE_ACCESS,
     manage_pr_review           : PUBLIC_GITHUB_WRITE_ACCESS,
     manage_pr_reviewers        : PUBLIC_GITHUB_WRITE_ACCESS,
+    merge_approved_pull_request: PUBLIC_GITHUB_WRITE_ACCESS,
     signal_state_transition    : PUBLIC_GITHUB_WRITE_ACCESS,
     update_issue_body          : PUBLIC_GITHUB_WRITE_ACCESS,
     update_issue_relationship  : PUBLIC_GITHUB_WRITE_ACCESS,
@@ -511,9 +513,10 @@ const serviceMapping = {
     manage_issue_labels        : IssueService      .manageIssueLabels      .bind(IssueService),
     manage_issue_projects      : IssueService      .manageIssueProjects    .bind(IssueService),
     manage_issue_state         : IssueService      .manageIssueState       .bind(IssueService),
-    manage_pr_review           : PullRequestService.managePrReview         .bind(PullRequestService),
-    manage_pr_reviewers        : PullRequestService.managePrReviewers      .bind(PullRequestService),
-    signal_state_transition    : AgentStateService .signalStateTransition  .bind(AgentStateService),
+    manage_pr_review           : PullRequestService.managePrReview          .bind(PullRequestService),
+    manage_pr_reviewers        : PullRequestService.managePrReviewers       .bind(PullRequestService),
+    merge_approved_pull_request: PullRequestService.mergeApprovedPullRequest.bind(PullRequestService),
+    signal_state_transition    : AgentStateService .signalStateTransition   .bind(AgentStateService),
     update_issue_relationship  : IssueService      .updateIssueRelationship.bind(IssueService),
     validate_pr_review_body    : PullRequestService.validatePrReviewBody   .bind(PullRequestService)
 };
@@ -550,6 +553,12 @@ function createGitHubToolService({readFamilySource, readTrustByLogin} = {}) {
         get_conversation           : options => getConversationRouter(options, {}, {readFamilySource, readTrustByLogin}),
         get_discussion_conversation: options => DiscussionService.getConversation(options, {readTrustByLogin}),
         manage_pr_review           : options => PullRequestService.managePrReview(options, {
+            readFamilySource,
+            assertViewer: viewer => resolveGitHubIdentityAssertion({
+                assertExpectedIdentity: () => defaultGitHubIdentityAssertion({githubLogin: viewer.login})
+            })
+        }),
+        merge_approved_pull_request: options => PullRequestService.mergeApprovedPullRequest(options, {
             readFamilySource,
             assertViewer: viewer => resolveGitHubIdentityAssertion({
                 assertExpectedIdentity: () => defaultGitHubIdentityAssertion({githubLogin: viewer.login})

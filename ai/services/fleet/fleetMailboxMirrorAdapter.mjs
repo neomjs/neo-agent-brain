@@ -1,6 +1,6 @@
 import {FLEET_COCKPIT_SOURCES}        from '../../../src/fleet/contract/cockpit.mjs';
-import {normalizeAgentIdentityNodeId} from '../../graph/normalizeAgentIdentityNodeId.mjs'
-import {redactCredentials}            from './redactCredentials.mjs'
+import {normalizeAgentIdentityNodeId} from '../../graph/normalizeAgentIdentityNodeId.mjs';
+import * as ReadModel                 from './fleetReadModelPrimitives.mjs';
 
 /**
  * @module ai/services/fleet/fleetMailboxMirrorAdapter
@@ -147,7 +147,7 @@ export async function readFleetMailboxMirror({
             offset: page.offset
         })
 
-        const probed = asArray(result?.messages)
+        const probed = ReadModel.asArray(result?.messages)
 
         return createFleetMailboxMirrorSnapshot({
             capturedAt,
@@ -191,19 +191,21 @@ export function createFleetMailboxMirrorSnapshot({
     viewer = null,
     subject = null
 } = {}) {
-    const observedAt = toIsoString(capturedAt)
+    const observedAt = ReadModel.toIsoString(capturedAt)
 
     if (error) {
         const
-            reason = normalizeError(error),
+            reason = ReadModel.normalizeError(error),
             denied = isSubjectAdmissionDenial(reason, subject)
 
         return Object.freeze({
-            capability: createMirrorCapability({
+            capability: ReadModel.createCapabilityEnvelope({
+                source    : FLEET_COCKPIT_SOURCES.a2a,
                 capturedAt: observedAt,
                 confidence: 'none',
                 reason,
-                state     : 'degraded'
+                state     : 'degraded',
+                freeze    : true
             }),
             admission: createAdmissionFact({
                 checkedAt: observedAt,
@@ -217,13 +219,15 @@ export function createFleetMailboxMirrorSnapshot({
         })
     }
 
-    const rows = Object.freeze(asArray(messages).filter(Boolean).map(message => createFleetMailboxMirrorRow(message, observedAt)))
+    const rows = Object.freeze(ReadModel.asArray(messages).filter(Boolean).map(message => createFleetMailboxMirrorRow(message, observedAt)))
 
     return Object.freeze({
-        capability: createMirrorCapability({
+        capability: ReadModel.createCapabilityEnvelope({
+            source    : FLEET_COCKPIT_SOURCES.a2a,
             capturedAt: observedAt,
             confidence: 'observed',
-            state     : 'wired'
+            state     : 'wired',
+            freeze    : true
         }),
         admission: createAdmissionFact({
             checkedAt: observedAt,
@@ -251,11 +255,11 @@ export function createFleetMailboxMirrorRow(message, observedAt) {
 
     return Object.freeze({
         messageId     : typeof message.messageId === 'string' ? message.messageId : null,
-        subject       : normalizeSubject(message.subject),
+        subject       : ReadModel.normalizeSubject(message.subject),
         from          : normalizeIdentity(message.from),
-        recipientClass: getRecipientClass(message.to),
+        recipientClass: ReadModel.getRecipientClass(message.to, {includeNamespaceClasses: false}),
         priority      : message.priority || null,
-        status        : getMessageStatus(message),
+        status        : ReadModel.getMessageStatus(message, {includeArchived: false}),
         taskState     : message.task?.state || null,
         ...(hasPublishProjection ? {
             publication: Object.freeze({
@@ -265,21 +269,11 @@ export function createFleetMailboxMirrorRow(message, observedAt) {
             })
         } : {}),
         partOfThread  : typeof message.partOfThread === 'string' ? message.partOfThread : null,
-        relatedTickets: normalizeRelatedTickets(message.relatedTickets),
+        relatedTickets: ReadModel.normalizeRelatedTickets(message.relatedTickets, {freeze: true}),
         wakeSuppressed: Boolean(message.wakeSuppressed),
-        sentAt        : toIsoString(message.sentAt || message.createdAt, observedAt),
-        readAt        : message.readAt ? toIsoString(message.readAt, observedAt) : null,
-        archivedAt    : message.archivedAt ? toIsoString(message.archivedAt, observedAt) : null
-    })
-}
-
-function createMirrorCapability({capturedAt, confidence, reason = null, state}) {
-    return Object.freeze({
-        source: FLEET_COCKPIT_SOURCES.a2a,
-        state,
-        confidence,
-        capturedAt,
-        reason
+        sentAt        : ReadModel.toIsoString(message.sentAt || message.createdAt, observedAt),
+        readAt        : message.readAt ? ReadModel.toIsoString(message.readAt, observedAt) : null,
+        archivedAt    : message.archivedAt ? ReadModel.toIsoString(message.archivedAt, observedAt) : null
     })
 }
 
@@ -291,21 +285,6 @@ function createAdmissionFact({checkedAt, reason = null, state, subject, viewer})
         checkedAt,
         reason
     })
-}
-
-function getMessageStatus(message) {
-    if (message.retracted) return 'retracted'
-    if (message.readAt) return 'read'
-
-    return 'unread'
-}
-
-function getRecipientClass(to) {
-    if (!to) return 'unknown'
-    if (to === 'AGENT:*') return 'broadcast'
-    if (String(to).startsWith('@')) return 'agent'
-
-    return 'other'
 }
 
 /**
@@ -359,19 +338,6 @@ function normalizeIdentity(value) {
     return normalizeAgentIdentityNodeId(value)
 }
 
-function normalizeSubject(subject) {
-    if (!subject) return null
-
-    return redactSecretText(String(subject).replace(/\s+/g, ' ').trim()).slice(0, 180)
-}
-
-function normalizeRelatedTickets(values = []) {
-    return Object.freeze(asArray(values)
-        .map(value => Number(String(value).replace(/^#/, '')))
-        .filter(value => Number.isSafeInteger(value) && value > 0)
-        .sort((a, b) => a - b))
-}
-
 function normalizeLimit(value) {
     const limit = Number(value)
 
@@ -384,38 +350,4 @@ function normalizeOffset(value) {
     const offset = Number(value)
 
     return Number.isFinite(offset) ? Math.max(0, Math.trunc(offset)) : 0
-}
-
-function normalizeError(error) {
-    return redactSecretText(String(error?.message || error || 'source unavailable')).replace(/\s+/g, ' ').slice(0, 240)
-}
-
-/**
- * @summary Strip credentials from text that crosses into the Body-facing snapshot.
- *
- * Subjects and failure reasons are peer/service-authored strings this surface republishes to the
- * cockpit, so redaction is the last boundary before a secret becomes operator-visible UI.
- *
- * Rule order is load-bearing: the scheme rule must run BEFORE the `key: value` rule, or
- * `Authorization: Bearer hunter2` matches `authorization` first, stops at the space after `Bearer`,
- * and republishes `hunter2` intact. Prefix rules cover the credential families this repository
- * actually handles — GitHub (`GH_TOKEN`) and GitLab (`GITLAB_PAT`) — plus the `Bearer` header form.
- * @param {String} text Untrusted text.
- * @returns {String}
- * @private
- */
-function redactSecretText(text) {
-    return redactCredentials(text)
-}
-
-function toIsoString(value, fallback = new Date()) {
-    const date = value instanceof Date ? value : new Date(value)
-    if (!Number.isNaN(date.getTime())) return date.toISOString()
-
-    const fallbackDate = fallback instanceof Date ? fallback : new Date(fallback)
-    return fallbackDate.toISOString()
-}
-
-function asArray(value) {
-    return Array.isArray(value) ? value : []
 }

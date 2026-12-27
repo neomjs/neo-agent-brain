@@ -631,6 +631,7 @@ export function createTenantFamilyResolver({
             authorLogin              : selfSeat ? selfSeat.login : opener.login,
             disclosureTruncated      : outside && Boolean(pr.disclosureTruncated),
             approvingFamilies        : [],
+            headApprovals            : [],
             excludedApprovers        : [],
             repairAuthorIds          : [],
             repairAuthorLogins       : [],
@@ -704,7 +705,7 @@ export function createTenantFamilyResolver({
 
         const approvals = pr.reviews
             .filter(review => review?.state === 'APPROVED')
-            .map(review => ({...classifyReviewer(review), commit: review?.commit, oid: review?.oid}));
+            .map(review => ({...classifyReviewer(review), commit: review?.commit, oid: review?.oid, submittedAt: review?.submittedAt}));
 
         if (approvals.length === 0) {
             return result.approvalsTruncated
@@ -730,6 +731,10 @@ export function createTenantFamilyResolver({
 
         result.approvingFamilies     = [...new Set(eligibleApprovals.filter(review => review.classified).map(review => review.family))].sort();
         result.unclassifiedApprovers = eligibleApprovals.filter(review => !review.classified).map(review => review.login).filter(Boolean);
+        // Who acts on an approval needs the one that counts: of another family, and given for the current head.
+        result.headApprovals = eligibleApprovals
+            .filter(review => review.classified && !result.authorFamilies.includes(review.family) && (review.oid ?? review.commit?.oid) === pr.headRefOid)
+            .map(({login, family, submittedAt}) => ({login, family, submittedAt}));
         if (!result.approvingFamilies.length) return refuse('approval-family-unclassified');
 
         const crossFamily = resolveOutsideCrossFamilyBoolean({

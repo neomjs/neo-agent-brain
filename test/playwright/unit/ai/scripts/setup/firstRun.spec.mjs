@@ -154,10 +154,13 @@ test.describe('firstRun CLI', () => {
         expect((await fs.stat(path.join(layout.secretsDir, 'mcp-auth-token'))).mode & 0o777).toBe(0o600);
         await expect(fs.access(path.join(layout.secretsDir, 'gemini-api-key'))).rejects.toThrow();
 
-        // the compose invocation went through the recording runner, in the checkout's deploy folder
+        // the compose invocation verified primary-store absence and went through the recording runner, in the checkout's deploy folder
         const calls = JSON.parse(await fs.readFile(path.join(setupRoot, 'fake-run.json'), 'utf8'));
 
-        expect(calls).toEqual([{command: 'docker', args: ['compose', '-p', 'neo-local-agent-os', '--env-file', layout.envFile, '-f', 'docker-compose.yml', '-f', 'docker-compose.local-agent-os.yml', '--profile', 'cloud', '--profile', 'fleet', '--profile', 'ingress', 'up', '-d', '--wait'], cwd: path.join(brainRoot, 'deploy', 'cloud')}]);
+        expect(calls).toEqual([
+            {command: 'docker', args: ['volume', 'ls', '--quiet', '--filter', 'label=com.docker.compose.project=neo-local-agent-os', '--filter', 'label=com.docker.compose.volume=shared-sqlite-data'], cwd: path.join(brainRoot, 'deploy', 'cloud')},
+            {command: 'docker', args: ['compose', '-p', 'neo-local-agent-os', '--env-file', layout.envFile, '-f', 'docker-compose.yml', '-f', 'docker-compose.local-agent-os.yml', '--profile', 'cloud', '--profile', 'fleet', '--profile', 'ingress', 'up', '-d', '--wait'], cwd: path.join(brainRoot, 'deploy', 'cloud')}
+        ]);
 
         // a resumed run discovers the receiver cleanly, bootstraps zero extra listeners, and exits 0
         const
@@ -165,7 +168,7 @@ test.describe('firstRun CLI', () => {
             launchdHistory = JSON.parse(await fs.readFile(path.join(setupRoot, 'fake-launchd.json'), 'utf8')).calls;
 
         expect(resumed.code).toBe(0);
-        expect(JSON.parse(await fs.readFile(path.join(setupRoot, 'fake-run.json'), 'utf8'))).toHaveLength(1);
+        expect(JSON.parse(await fs.readFile(path.join(setupRoot, 'fake-run.json'), 'utf8'))).toHaveLength(2);
         expect(launchdHistory.filter(entry => entry.args[0] === 'bootstrap')).toHaveLength(1);
         expect(JSON.parse(resumed.stdout).steps.find(step => step.id === 'write-env').reason).toBe('observed; matches the accepted receipt');
         expect(JSON.parse(resumed.stdout).steps.find(step => step.id === 'start-wake-receiver').reason).toBe('observed; matches the accepted receipt');
@@ -292,14 +295,14 @@ test.describe('firstRun CLI', () => {
         expect(JSON.parse(wrong.stdout).steps.find(step => step.id === 'compose-up')).toMatchObject({status: 'reconcile-required', effectId: 'compose-up', receipt: 'reconcile-required'});
         expect(await receiptOf('compose-up')).toMatchObject({outcome: 'reconcile-required', reason: expect.stringMatching(/may have run before its receipt was written/)});
         expect(wrong.stderr).toContain('\'compose-up\' was interrupted and is not settled, so nothing runs past it: the served plane does not match the target yet, or the result is not observable');
-        expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(1);
+        expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(1);
 
         const settled = await runCli({setupRoot, stateRoot, fake: greenFake({patPath})});
 
         expect(settled.code).toBe(0);
         expect(JSON.parse(settled.stdout).steps.find(step => step.id === 'compose-up')).toMatchObject({status: 'ok', reason: 'observed; matches the accepted receipt'});
         expect(await receiptOf('compose-up')).toMatchObject({outcome: 'accepted', settledBy: 'observation'});
-        expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(1);
+        expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(1);
 
         // a pending receipt whose first resume already matches settles directly
         await park('compose-up');
@@ -308,7 +311,7 @@ test.describe('firstRun CLI', () => {
 
         expect(direct.code).toBe(0);
         expect(await receiptOf('compose-up')).toMatchObject({outcome: 'accepted', settledBy: 'observation'});
-        expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(1);
+        expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(1);
 
         // the carrier is a host file: its own observation settles it while another plane answers
         await park('write-env');
@@ -318,7 +321,7 @@ test.describe('firstRun CLI', () => {
         expect(file.code, 'the served plane still fails the run').toBe(1);
         expect(JSON.parse(file.stdout).steps.find(step => step.id === 'write-env')).toMatchObject({status: 'ok', reason: 'observed; matches the accepted receipt'});
         expect(await receiptOf('write-env')).toMatchObject({outcome: 'accepted', settledBy: 'observation'});
-        expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(1);
+        expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(1);
     });
 
     test('an interrupted hosted secret write that left one of its two files stays unsettled and names the missing file; the complete set settles it', async () => {
@@ -724,7 +727,7 @@ test.describe('firstRun CLI', () => {
         expect(env).toContain(`NEO_PLANE_ID=${profile.planeId}\n`);
         expect(env).toContain(`NEO_PLANE_DATA_ROOT=${profile.dataRoot}\n`);
         // the whole plane is asked for: the orchestrator, the Fleet service and the ingress, by their profiles
-        expect(JSON.parse(await fs.readFile(path.join(setupRoot, 'fake-run.json'), 'utf8'))[0].args.join(' ')).toContain('--profile cloud --profile fleet --profile ingress up -d --wait');
+        expect(JSON.parse(await fs.readFile(path.join(setupRoot, 'fake-run.json'), 'utf8')).find(c => c.args[0] === 'compose').args.join(' ')).toContain('--profile cloud --profile fleet --profile ingress up -d --wait');
 
         // the same host with the flags: the named plane, nothing of the profile's
         const other = await scratch();
@@ -812,13 +815,13 @@ test.describe('firstRun CLI', () => {
 
         expect(declined.code, declined.stderr).toBe(0);
         expect(await fs.readFile(layout.envFile, 'utf8')).toContain(`NEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${disabledRecords}\n`);
-        expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(1);
+        expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(1);
 
         // 2. Unchanged declined resume -> compose count stays 1, bootstrap count 0
         const pausedResume = await runCli({homeDir, setupRoot, stateRoot, fake: greenFake({patPath, answers: false})});
 
         expect(pausedResume.code, pausedResume.stderr).toBe(0);
-        expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(1);
+        expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(1);
 
         // 3. Flip declined -> enabled on the same run -> .env switches to wake-receiver/records, Compose re-applies, receiver bootstraps
         const enabled = await runCli({
@@ -832,14 +835,14 @@ test.describe('firstRun CLI', () => {
         expect(enabled.code, enabled.stderr).toBe(0);
         expect(await fs.readFile(layout.envFile, 'utf8')).toContain(`NEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${enabledRecords}\n`);
         expect((await fs.stat(enabledRecords)).mode & 0o777).toBe(0o700);
-        expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(2);
+        expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(2);
         expect(JSON.parse(await fs.readFile(launchdPath, 'utf8')).calls.filter(c => c.args[0] === 'bootstrap')).toHaveLength(1);
 
         // 4. Unchanged enabled resume -> compose stays 2, bootstrap stays 1
         const enabledResume = await runCli({homeDir, setupRoot, stateRoot, fake: greenFake({patPath, answers: false})});
 
         expect(enabledResume.code, enabledResume.stderr).toBe(0);
-        expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(2);
+        expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(2);
         expect(JSON.parse(await fs.readFile(launchdPath, 'utf8')).calls.filter(c => c.args[0] === 'bootstrap')).toHaveLength(1);
 
         // 5. While enabled, absent, pending-upgrade, or unknown receiver evidence prevents exit 0 even with green witness
@@ -875,7 +878,7 @@ test.describe('firstRun CLI', () => {
         expect(JSON.parse(reversed.stdout).steps.find(step => step.id === 'desktop-wake')).toMatchObject({status: 'ok', skipped: true, answer: 'declined'});
         expect(JSON.parse(reversed.stdout).steps.find(step => step.id === 'start-wake-receiver')).toMatchObject({status: 'ok', skipped: true});
         expect(await fs.readFile(layout.envFile, 'utf8')).toContain(`NEO_WAKE_RECEIVER_RECORDS_HOST_DIR=${disabledRecords}\n`);
-        expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(3);
+        expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(3);
     });
 
     test('CLI recovers interrupted install, waits through 250ms delayed readiness, restarts stopped receiver, upgrades runtime generation, preserves queued records, and places LaunchAgent under user HOME independently of --state-root', async () => {
@@ -1109,7 +1112,7 @@ test.describe('firstRun CLI', () => {
             });
 
             expect(replayNoReceipt.code, replayNoReceipt.stderr).toBe(0);
-            expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(2);
+            expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(2);
             expect(JSON.parse(await fs.readFile(composePath, 'utf8')).mountedRecordsDir).toBe(path.resolve(enabledRecords));
 
             // B2. Pending compose-up receipt written before Docker ran while container still holds old mount -> refuses settlement and exits non-0
@@ -1137,7 +1140,7 @@ test.describe('firstRun CLI', () => {
             expect(blockedPendingCompose.code).toBe(1);
             expect(blockedPendingCompose.stderr).toContain("'compose-up' was interrupted and is not settled");
             expect(findReceipt(JSON.parse(await fs.readFile(recordPath, 'utf8')), 'compose-up').outcome).toBe(RECEIPT_OUTCOMES.reconcileRequired);
-            expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(2);
+            expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(2);
 
             // Positive control: once live container holds the updated mount matching env + expectedDigest, ordinary resume settles to ok
             await fs.writeFile(composePath, `${JSON.stringify({running: true, mountedRecordsDir: enabledRecords}, null, 2)}\n`, {mode: 0o600});
@@ -1276,7 +1279,7 @@ test.describe('firstRun CLI', () => {
             expect(localFull.code, localFull.stderr).toBe(0);
             expect(await fs.readFile(layout.envFile, 'utf8')).toContain('NEO_VECTOR_DIMENSION=4096\n');
             expect((await fs.readdir(layout.secretsDir)).sort()).toEqual(['mcp-auth-token']);
-            expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(2);
+            expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(2);
 
             // 3. Switch to hosted via --preset hosted --provider-key <file>: writes gemini-api-key, rewrites carrier, restarts Compose
             const hosted = await runCli({
@@ -1297,7 +1300,7 @@ test.describe('firstRun CLI', () => {
             expect(await fs.readFile(layout.envFile, 'utf8')).toContain('NEO_VECTOR_DIMENSION=3072\n');
             expect(await fs.readFile(layout.envFile, 'utf8')).toContain(`NEO_GEMINI_API_KEY_FILE=${layout.secretsDir}/gemini-api-key\n`);
             expect((await fs.readdir(layout.secretsDir)).sort()).toEqual(['gemini-api-key', 'mcp-auth-token']);
-            expect(JSON.parse(await fs.readFile(callsPath, 'utf8'))).toHaveLength(3);
+            expect(JSON.parse(await fs.readFile(callsPath, 'utf8')).filter(c => c.args[0] === 'compose')).toHaveLength(3);
 
             const savedRecord = JSON.parse(await fs.readFile(recordPath, 'utf8'));
 

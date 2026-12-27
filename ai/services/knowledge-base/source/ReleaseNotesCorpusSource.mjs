@@ -73,21 +73,10 @@ class ReleaseNotesCorpusSource extends Base {
      * @returns {Promise<{count: Number, yieldedSourcePaths: String[], skippedSourcePaths: Object[]}>}
      */
     async extractFromRepository({context, options = {}, writeStream, createHashFn} = {}) {
-        const reader = context?.repositoryReader;
-
-        if (!reader || typeof reader.readText !== 'function') {
-            const error = new Error('ReleaseNotesCorpusSource repository extraction requires context.repositoryReader');
-
-            error.code = RELEASE_NOTES_CORPUS_ERROR_CODES.readerRequired;
-            throw error
-        }
-
         const
-            origins     = Array.isArray(options.origins) && options.origins.length ? new Set(options.origins) : null,
-            assignments = [...(context?.territory?.assignments || [])]
-                .sort((left, right) => left.entry.sourcePath === right.entry.sourcePath
-                    ? 0
-                    : left.entry.sourcePath < right.entry.sourcePath ? -1 : 1),
+            reader             = this.requireRepositoryReader(context, 'ReleaseNotesCorpusSource', RELEASE_NOTES_CORPUS_ERROR_CODES.readerRequired),
+            origins            = Array.isArray(options.origins) && options.origins.length ? new Set(options.origins) : null,
+            assignments        = this.sortTerritoryAssignments(context),
             indexes            = new Map(),
             yieldedSourcePaths = [],
             skippedSourcePaths = [];
@@ -125,25 +114,12 @@ class ReleaseNotesCorpusSource extends Base {
                 continue
             }
 
-            let content;
-
-            try {
-                content = await reader.readText(sourcePath)
-            } catch (error) {
-                if (error.code === 'KB_REVISION_READER_BINARY_BLOB') {
-                    skippedSourcePaths.push({sourcePath, reason: 'binary'});
-                    continue
-                }
-
-                throw error
-            }
+            const {content, skipped} = await this.readRepositoryText(reader, sourcePath, skippedSourcePaths);
+            if (skipped) continue;
 
             const chunk = this.createChunk({content, origin, sourcePath, tag});
 
-            chunk.hash = createHashFn(chunk);
-            writeStream.write(JSON.stringify(chunk) + '\n');
-            count++;
-
+            count += this.writeChunks({chunks: [chunk], createHashFn, writeStream});
             yieldedSourcePaths.push(sourcePath)
         }
 

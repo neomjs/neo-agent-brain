@@ -1695,8 +1695,21 @@ test.describe('orchestrator/scheduling/pipeline — heavy-maintenance starvation
                 posture    : 'degraded',
                 leaseStatus: 'active',
                 leaseHolder: 'tenant-repo-sync:scheduler',
-                holderYield: {taskName: 'tenant-repo-sync', leaseYielded: true, observedYieldCause: 'lease', cycleAt: afterHeld['tenant-repo-sync'].lastCompletionAt}
+                holderYield: {taskName: 'tenant-repo-sync', leaseYielded: true, observedYieldCause: 'lease', cycleAt: afterHeld['tenant-repo-sync'].lastCompletionAt},
+                failing    : []
             });
+
+            // A task that runs and always fails has no ledger entry. Its own streak travels beside the breaches.
+            const failingSince = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+
+            TaskStateService.getTaskState('tenant-repo-sync').failingSince = failingSince;
+            TaskStateService.markFailed('tenant-repo-sync', 1);
+            await drive();
+
+            const afterFailure = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+
+            expect(afterFailure['heavy-maintenance-starvation-watchdog'].starvation.failing)
+                .toEqual([{taskName: 'tenant-repo-sync', failingSince, lastErrorAt: afterFailure['tenant-repo-sync'].lastErrorAt}]);
         } finally {
             TaskStateService.stateFile       = originals.stateFile;
             TaskStateService.taskDefinitions = originals.taskDefinitions;
@@ -1745,6 +1758,7 @@ test.describe('orchestrator/scheduling/pipeline — heavy-maintenance starvation
                     acquireLeaseAndExecute({taskName}) { leased.push(taskName); }
                 },
                 taskStateService: {
+                    getState     : () => ({}),
                     getTaskState : () => ({}),
                     markCompleted() {},
                     markFailed() {},

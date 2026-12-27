@@ -288,7 +288,7 @@ test.describe('embed failure classification — production path', () => {
             summary = {errors: [], embeddingsGenerated: 0},
             tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-embed-witness-')),
             harness = {
-                createError            : IngestionService.createError.bind(IngestionService),
+                pushSummaryError       : IngestionService.pushSummaryError.bind(IngestionService),
                 updateIngestionProgress: () => {},
                 vectorService          : {embed},
                 writeTempJsonl         : async () => path.join(tempDir, 'chunks.jsonl')

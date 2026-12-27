@@ -27,7 +27,7 @@ import {
     startChromaProcess,
     stopDetachedProcess
 } from '../../../../../chromaProcess.mjs';
-import {resolveFreePortSync}           from '../../../../../resolveFreePort.mjs';
+import {resolveFreePortSync}            from '../../../../../resolveFreePort.mjs';
 import {registerRunOwnedChromaEndpoint} from '../../../../../runtimeStorageIsolationGuard.mjs';
 
 setup({
@@ -64,6 +64,19 @@ function createReceiptDb() {
     `);
 
     return db;
+}
+
+/**
+ * @summary Stores a raw envelope as a completed job, so a test can hold what today's issuance refuses.
+ * @param {Database} db
+ * @param {String} sessionId
+ * @param {Buffer} envelope
+ */
+function insertEnvelope(db, sessionId, envelope) {
+    db.prepare(`
+        INSERT INTO SummarizationJobs (session_id, status, result_envelope, result_encoding, result_staged_at)
+        VALUES (?, 'completed', ?, ?, 100)
+    `).run(sessionId, envelope, SESSION_SUMMARY_RECEIPT_ENCODING);
 }
 
 /**
@@ -462,190 +475,97 @@ test.describe('sessionSummaryReceiptStore (#16105, #16114, #16115)', () => {
         }
     });
 
-    for (const batchSize of [1, 100]) {
-        test(`clears a retained provenance count once without rewriting receipts (batch ${batchSize})`, async () => {
+    for (const version of [1, 2]) {
+        test(`ignores a key that only the row carries (version ${version})`, async () => {
             const db         = createReceiptDb();
             const collection = createFakeCollection();
-            const receipt    = createReceipt('legacy-zero-count');
-            const sibling    = createReceipt('healthy-count-sibling');
+            const receipt    = createReceipt('owner-added-later');
+            const liveRow    = {document: receipt.document, metadata: {...receipt.metadata, userId: 'shared'}};
 
-            delete receipt.metadata.unclassifiedSourceCount;
-
-            try {
-                stageSessionSummaryReceipt({db, ...receipt, now: 100});
-                acknowledgeSessionSummaryReceipt({db, sessionId: receipt.sessionId, now: 101});
-                stageSessionSummaryReceipt({db, ...sibling, now: 102});
-
-                const envelope = db.prepare('SELECT result_envelope FROM SummarizationJobs WHERE session_id = ?')
-                    .get(receipt.sessionId).result_envelope;
-
-                collection.rows.set(receipt.summaryId, {
-                    document: receipt.document,
-                    metadata: {...receipt.metadata, unclassifiedSourceCount: 7, graphDigested: true}
-                });
-
-                const first = await recoverSessionSummaryReceipts({db, collection, batchSize, now: 200});
-
-                expect(first).toMatchObject({replayed: 2, completed: 2});
-                expect(collection.rows.get(receipt.summaryId)).toEqual({
-                    document: receipt.document,
-                    metadata: {...receipt.metadata, unclassifiedSourceCount: 0, graphDigested: true}
-                });
-                expect(db.prepare('SELECT status FROM SummarizationJobs WHERE session_id = ?')
-                    .get(sibling.sessionId).status).toBe('completed');
-                expect(db.prepare('SELECT result_envelope FROM SummarizationJobs WHERE session_id = ?')
-                    .get(receipt.sessionId).result_envelope).toEqual(envelope);
-
-                const calls  = collection.upsertCalls;
-                const second = await recoverSessionSummaryReceipts({db, collection, batchSize, now: 300});
-
-                expect(second).toMatchObject({present: 2, replayed: 0});
-                expect(collection.upsertCalls).toBe(calls);
-            } finally {
-                db.close();
-            }
-        });
-    }
-
-    for (const count of [undefined, 0]) {
-        test(`does not replay a legacy zero count already represented by ${String(count)}`, async () => {
-            const db         = createReceiptDb();
-            const collection = createFakeCollection();
-            const receipt    = createReceipt('represented-zero-count');
-
-            delete receipt.metadata.unclassifiedSourceCount;
+            insertEnvelope(db, receipt.sessionId, gzipSync(Buffer.from(JSON.stringify({version, ...receipt}))));
+            collection.rows.set(receipt.summaryId, structuredClone(liveRow));
 
             try {
-                stageSessionSummaryReceipt({db, ...receipt, now: 100});
-                collection.rows.set(receipt.summaryId, {
-                    document: receipt.document,
-                    metadata: {...receipt.metadata, ...(count === undefined ? {} : {unclassifiedSourceCount: count})}
-                });
-
-                const result = await recoverSessionSummaryReceipts({db, collection, now: 200});
-
-                expect(result).toMatchObject({present: 1, replayed: 0});
+                expect(await recoverSessionSummaryReceipts({db, collection, now: 200}))
+                    .toMatchObject({completed: 1, present: 1, replayed: 0});
                 expect(collection.upsertCalls).toBe(0);
+                expect(collection.rows.get(receipt.summaryId)).toEqual(liveRow);
             } finally {
                 db.close();
             }
         });
     }
 
-    for (const count of ['0', false, null]) {
-        test(`restores numeric zero instead of coercing ${JSON.stringify(count)}`, async () => {
+    for (const batchSize of [1, 100]) {
+        test(`goes on past receipts it cannot restore and keeps them (batch ${batchSize})`, async () => {
             const db         = createReceiptDb();
             const collection = createFakeCollection();
-            const receipt    = createReceipt('typed-zero-count');
+            const owned      = createReceipt('row-owned-by-another');
+            const healthy    = createReceipt('healthy');
+            const changed    = createReceipt('changed-on-write');
+            const ownedRow   = {document: 'Another text', metadata: {...owned.metadata, userId: 'another-owner'}};
+            const errors     = [];
+            const readJobs   = () => db.prepare('SELECT session_id, status, result_envelope FROM SummarizationJobs ORDER BY rowid').all();
+            const {upsert}   = collection;
 
-            delete receipt.metadata.unclassifiedSourceCount;
+            // The write succeeds, but this title never reads back the way it was sent.
+            collection.upsert = async args => {
+                await upsert.call(collection, args);
+                if (collection.rows.has(changed.summaryId)) {
+                    collection.rows.get(changed.summaryId).metadata.title = 'Another title';
+                }
+            };
+
+            collection.rows.set(owned.summaryId, structuredClone(ownedRow));
+            insertEnvelope(db, 'corrupt', Buffer.from('not-gzip'));
+            [owned, healthy, changed].forEach(receipt => stageSessionSummaryReceipt({db, ...receipt, now: 100}));
 
             try {
-                stageSessionSummaryReceipt({db, ...receipt, now: 100});
-                collection.rows.set(receipt.summaryId, {
-                    document: receipt.document,
-                    metadata: {...receipt.metadata, unclassifiedSourceCount: count}
-                });
+                const [corruptJob, ownedJob, healthyJob, changedJob] = readJobs();
 
-                const result = await recoverSessionSummaryReceipts({db, collection, now: 200});
+                expect(await recoverSessionSummaryReceipts({
+                    db,
+                    collection,
+                    batchSize,
+                    log: {error: message => errors.push(message)},
+                    now: 200
+                })).toMatchObject({scanned: 4, completed: 1, replayed: 1, unverified: 3});
 
-                expect(result.replayed).toBe(1);
-                expect(collection.rows.get(receipt.summaryId).metadata.unclassifiedSourceCount).toBe(0);
+                expect(collection.rows.get(healthy.summaryId))
+                    .toEqual({document: healthy.document, metadata: healthy.metadata});
+                expect(collection.rows.get(owned.summaryId), 'no text lands under an owner its receipt does not name')
+                    .toEqual(ownedRow);
+                expect(readJobs()).toEqual([corruptJob, ownedJob, {...healthyJob, status: 'completed'}, changedJob]);
+                expect(errors).toEqual(['corrupt', owned.sessionId, changed.sessionId].map(id => expect.stringContaining(id)));
             } finally {
                 db.close();
             }
         });
     }
 
-    test('keeps explicit provenance counts strict', async () => {
-        const db         = createReceiptDb();
-        const collection = createFakeCollection();
-        const receipt    = createReceipt('explicit-count');
+    for (const [method, failingCall] of [['get', 1], ['upsert', 1], ['get', 2]]) {
+        test(`fails and acknowledges nothing when Chroma rejects ${method} call ${failingCall}`, async () => {
+            const db         = createReceiptDb();
+            const collection = createFakeCollection();
+            const receipt    = createReceipt('chroma-away');
+            const original   = collection[method];
+            let   calls      = 0;
 
-        try {
-            receipt.metadata.unclassifiedSourceCount = 3;
+            collection[method] = async args => {
+                if (++calls === failingCall) throw new Error('Chroma is away');
+                return original.call(collection, args);
+            };
             stageSessionSummaryReceipt({db, ...receipt, now: 100});
-            collection.rows.set(receipt.summaryId, {
-                document: receipt.document,
-                metadata: {...receipt.metadata, unclassifiedSourceCount: 0}
-            });
 
-            expect((await recoverSessionSummaryReceipts({db, collection, now: 200})).replayed).toBe(1);
-            expect(collection.rows.get(receipt.summaryId).metadata.unclassifiedSourceCount).toBe(3);
-
-            receipt.metadata.unclassifiedSourceCount = 0;
-            stageSessionSummaryReceipt({db, ...receipt, now: 300});
-            delete collection.rows.get(receipt.summaryId).metadata.unclassifiedSourceCount;
-
-            expect((await recoverSessionSummaryReceipts({db, collection, now: 400})).replayed).toBe(1);
-            expect(collection.rows.get(receipt.summaryId).metadata.unclassifiedSourceCount).toBe(0);
-        } finally {
-            db.close();
-        }
-    });
-
-    test('keeps an absent v1 count outside its frozen write set', async () => {
-        const db         = createReceiptDb();
-        const collection = createFakeCollection();
-        const receipt    = createReceipt('v1-count-overlay');
-
-        delete receipt.metadata.unclassifiedSourceCount;
-        db.prepare(`
-            INSERT INTO SummarizationJobs (session_id, status, result_envelope, result_encoding)
-            VALUES (?, 'completed', ?, ?)
-        `).run(receipt.sessionId, gzipSync(Buffer.from(JSON.stringify({version: 1, ...receipt}))), SESSION_SUMMARY_RECEIPT_ENCODING);
-
-        try {
-            collection.rows.set(receipt.summaryId, {
-                document: receipt.document,
-                metadata: {...receipt.metadata, unclassifiedSourceCount: 7}
-            });
-
-            expect((await recoverSessionSummaryReceipts({db, collection, now: 200})).present).toBe(1);
-            expect(collection.upsertCalls).toBe(0);
-
-            collection.rows.get(receipt.summaryId).document = 'Changed document';
-            expect((await recoverSessionSummaryReceipts({db, collection, now: 300})).replayed).toBe(1);
-            expect(collection.rows.get(receipt.summaryId).metadata.unclassifiedSourceCount).toBe(7);
-        } finally {
-            db.close();
-        }
-    });
-
-    test('attests absence for conditional keys inside the synthesis-owned boundary', async () => {
-        const db         = createReceiptDb();
-        const collection = createFakeCollection();
-        const receipt    = createReceipt('conditional-absence');
-
-        try {
-            stageSessionSummaryReceipt({db, ...receipt, now: 100});
-            acknowledgeSessionSummaryReceipt({db, sessionId: receipt.sessionId, now: 101});
-
-            collection.rows.set(receipt.summaryId, {
-                document: receipt.document,
-                metadata: {
-                    ...receipt.metadata,
-                    digestState  : 'digested',
-                    graphDigested: true,
-                    userId       : 'unauthorized-live-owner'
-                }
-            });
-
-            await expect(recoverSessionSummaryReceipts({
-                db,
-                collection,
-                expectedDimension: 3,
-                now              : 200
-            })).rejects.toThrow(
-                `Session-summary receipt replay verification failed for ${receipt.summaryId}.`
-            );
-            expect(collection.upsertCalls).toBe(1);
-            expect(collection.rows.get(receipt.summaryId).metadata.userId)
-                .toBe('unauthorized-live-owner');
-        } finally {
-            db.close();
-        }
-    });
+            try {
+                await expect(recoverSessionSummaryReceipts({db, collection, now: 200})).rejects.toThrow('Chroma is away');
+                expect(db.prepare('SELECT status FROM SummarizationJobs WHERE session_id = ?').pluck().get(receipt.sessionId))
+                    .toBe('pending');
+            } finally {
+                db.close();
+            }
+        });
+    }
 
     test('finalizes a staged direct result but skips a still-live writer lease', async () => {
         const db         = createReceiptDb();
@@ -691,42 +611,6 @@ test.describe('sessionSummaryReceiptStore (#16105, #16114, #16115)', () => {
         }
     });
 
-    test('retains a corrupt envelope and refuses to replace it through model-free recovery', async () => {
-        const db         = createReceiptDb();
-        const collection = createFakeCollection();
-
-        db.prepare(`
-            INSERT INTO SummarizationJobs (
-                session_id,
-                status,
-                result_envelope,
-                result_encoding,
-                result_staged_at
-            )
-            VALUES (?, 'completed', ?, ?, ?)
-        `).run('corrupt', Buffer.from('not-gzip'), SESSION_SUMMARY_RECEIPT_ENCODING, 100);
-
-        try {
-            await expect(recoverSessionSummaryReceipts({
-                db,
-                collection,
-                now: 200
-            })).rejects.toThrow(/envelope is corrupt/);
-
-            const row = db.prepare(`
-                SELECT status, result_envelope
-                FROM SummarizationJobs
-                WHERE session_id = 'corrupt'
-            `).get();
-
-            expect(row.status).toBe('completed');
-            expect(Buffer.from(row.result_envelope).toString()).toBe('not-gzip');
-            expect(collection.upsertCalls).toBe(0);
-        } finally {
-            db.close();
-        }
-    });
-
     test('recovers a shape-drifted historical envelope without weakening current issuance', async () => {
         const db                      = createReceiptDb();
         const collection              = createFakeCollection();
@@ -737,21 +621,7 @@ test.describe('sessionSummaryReceiptStore (#16105, #16114, #16115)', () => {
         delete receipt.metadata.dreamInputRevision;
         receipt.metadata.retiredSynthesisField = 'historical-value';
 
-        db.prepare(`
-            INSERT INTO SummarizationJobs (
-                session_id,
-                status,
-                result_envelope,
-                result_encoding,
-                result_staged_at
-            )
-            VALUES (?, 'completed', ?, ?, ?)
-        `).run(
-            receipt.sessionId,
-            gzipSync(Buffer.from(JSON.stringify({version: 1, ...receipt}), 'utf8')),
-            SESSION_SUMMARY_RECEIPT_ENCODING,
-            100
-        );
+        insertEnvelope(db, receipt.sessionId, gzipSync(Buffer.from(JSON.stringify({version: 1, ...receipt}))));
 
         try {
             collection.rows.set(receipt.summaryId, {
@@ -943,58 +813,22 @@ test.describe('sessionSummaryReceiptStore (#16105, #16114, #16115)', () => {
                 ...dreamState
             }]);
 
-            const legacy = createReceipt('legacy-count-real-sdk');
-            delete legacy.metadata.unclassifiedSourceCount;
-
-            await collection.upsert({
-                ids      : [legacy.summaryId],
-                documents: [legacy.document],
-                metadatas: [{...legacy.metadata, ...dreamState, unclassifiedSourceCount: 7}]
+            await collection.update({
+                ids      : [receipt.summaryId],
+                metadatas: [{userId: 'shared'}]
             });
-            stageSessionSummaryReceipt({db, ...legacy, now: 500});
 
-            const envelope = db.prepare('SELECT result_envelope FROM SummarizationJobs WHERE session_id = ?')
-                .get(legacy.sessionId).result_envelope;
-            let   replays           = 0;
-            const countedCollection = {
-                get   : args => collection.get(args),
-                upsert: args => {
-                    replays++;
-                    return collection.upsert(args);
-                }
-            };
-
-            const zeroRepaired = await recoverSessionSummaryReceipts({
+            expect(await recoverSessionSummaryReceipts({
                 db,
-                collection       : countedCollection,
-                sessionId        : legacy.sessionId,
+                collection,
                 expectedDimension: 3,
-                now              : 600
+                now              : 500
+            })).toMatchObject({
+                completed : 1,
+                present   : 1,
+                replayed  : 0,
+                unverified: 0
             });
-            const zeroExact = await collection.get({
-                ids    : [legacy.summaryId],
-                include: ['documents', 'metadatas']
-            });
-
-            expect(zeroRepaired).toMatchObject({replayed: 1, completed: 1});
-            expect(zeroExact.documents).toEqual([legacy.document]);
-            expect(zeroExact.metadatas).toEqual([{
-                ...legacy.metadata,
-                ...dreamState,
-                unclassifiedSourceCount: 0
-            }]);
-            expect(db.prepare('SELECT result_envelope FROM SummarizationJobs WHERE session_id = ?')
-                .get(legacy.sessionId).result_envelope).toEqual(envelope);
-
-            const zeroSettled = await recoverSessionSummaryReceipts({
-                db,
-                collection: countedCollection,
-                sessionId : legacy.sessionId,
-                now       : 700
-            });
-
-            expect(zeroSettled).toMatchObject({present: 1, replayed: 0});
-            expect(replays).toBe(1);
         } finally {
             disposeEndpoint();
             if (chromaPid) {

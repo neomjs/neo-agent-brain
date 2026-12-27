@@ -106,10 +106,9 @@ const ROOT_DIR   = path.resolve(__dirname, '../../..');
  */
 export const PARITY_BASELINE = Object.freeze({
     // PERMANENT — correct as designed, and declaring it would be a regression. `now` is an injected
-    // clock with a working default (`now = new Date()`), used identically across `bootstrap`,
-    // `retireStaleHarnessPresence` and `whoIsOnline`. Exposing it in the contract would let a caller
-    // supply an arbitrary "current time" to a liveness computation — i.e. lie about whether a peer is
-    // online. Do not "fix" this by widening the schema.
+    // clock with a working default (`now = new Date()`) on `whoIsOnline`. Exposing it in the contract
+    // would let a caller supply an arbitrary "current time" to a liveness computation — i.e. lie
+    // about whether a peer is online. Do not "fix" this by widening the schema.
     'memory-core.who_is_online.now': 'Injected clock (test seam) with a working default; agent-settable time would let a caller falsify peer liveness. Deliberately internal.',
 
     // PERMANENT — the same clock-seam class as `who_is_online.now` above, and the same refusal for the

@@ -87,20 +87,6 @@
             "witness": "`for (let attempt = 1; attempt <= attempts; attempt++)` is bounded by `REVIEW_ADMISSION_MERGEABILITY_ATTEMPTS = 4`; PullRequestServiceReviewers.spec.mjs asserts exactly three delays and terminal unavailable on the fourth read.",
             "note": "Only GitHub's documented `mergeable: null` state advances the exponential delay; true/false terminate and malformed source fails immediately."
         },
-        "ai/services/github-workflow/GraphqlService.mjs##getRetryDelay:626883e2": {
-            "kind": "retry-growth",
-            "lifetime": "process-local",
-            "boundCarrier": "max-delay",
-            "witness": "`Math.min(this.retryMaxDelayMs, ...)` in the same expression",
-            "note": "GitHub GraphQL transport retry."
-        },
-        "ai/services/gitlab-workflow/GitLabClient.mjs##getRetryDelay:626883e2": {
-            "kind": "retry-growth",
-            "lifetime": "process-local",
-            "boundCarrier": "max-delay",
-            "witness": "`Math.min(this.retryMaxDelayMs, ...)` in the same expression",
-            "note": "GitLab transport retry; mirrors GraphqlService."
-        },
         "ai/services/knowledge-base/ChromaManager.mjs##getCollectionResolveRetryDelay:247f4675": {
             "kind": "retry-growth",
             "lifetime": "process-local",
@@ -163,6 +149,13 @@
             "boundCarrier": "max-delay",
             "witness": "`Math.min(failureTtlMaxMs, ...)` in the same expression",
             "note": "The shared flight gate; #16307 records why it is NOT the right mechanism for persisted cadence state."
+        },
+        "ai/services/shared/forgeGraphqlTransport.mjs#getRetryDelay:0c4001f0": {
+            "kind": "retry-growth",
+            "lifetime": "process-local",
+            "boundCarrier": "max-delay",
+            "witness": "`Math.min(retryConfig.retryMaxDelayMs, ...)` in the same expression; test/playwright/unit/ai/services/github-workflow/GraphqlService.spec.mjs and test/playwright/unit/ai/services/gitlab-workflow/GitLabClient.spec.mjs",
+            "note": "Shared GitHub and GitLab forge GraphQL/REST transport retry delay."
         }
     }
 }

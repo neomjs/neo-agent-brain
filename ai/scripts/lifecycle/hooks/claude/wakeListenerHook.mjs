@@ -8,6 +8,7 @@ import {connectSeatPlane, resolvePullRoute, seatPlaneGap} from '../../../../daem
 import {toBareIdentity}                                   from '../../../../daemons/wake/armSeatWakeRoute.mjs';
 import {withOutboxLock}                                   from '../../../../daemons/wake/outboxLock.mjs';
 import {readHookPayload}                                  from '../../../../mcp/server/memory-core/helpers/TurnPresenceHookWriter.mjs';
+import {readHandoverLine}                                 from './contextGaugeHook.mjs';
 import {readSeatConfig}                                   from '../seatConfig.mjs';
 import {isEntryModule}                                    from '../../../../services/shared/isEntryModule.mjs';
 import {writeFileAtomic}                                  from '../../../../services/shared/atomicFileWrite.mjs';
@@ -280,6 +281,7 @@ async function writeRecord(statePath, record, fs) {
  * @param {Function} [options.findSession=findSessionProcess]
  * @param {Function} [options.read=readProcess]
  * @param {Function} [options.lock=withOutboxLock]
+ * @param {Function} [options.gauge=readHandoverLine] The line a digest opens with while the session's handover is due.
  * @param {Object} [options.fs=fsPromises]
  * @param {Function} [options.sleep]
  * @param {Number} [options.pid=process.pid] This listener.
@@ -297,6 +299,7 @@ export async function runListener({
     findSession           = findSessionProcess,
     read                  = readProcess,
     lock                  = withOutboxLock,
+    gauge                 = readHandoverLine,
     fs                    = fsPromises,
     sleep                 = ms => new Promise(resolve => setTimeout(resolve, ms)),
     pid                   = process.pid,
@@ -393,7 +396,9 @@ export async function runListener({
                           sinceLogId: baseline ? 0 : record.watermark,
                           subscriptionId
                       }),
-                      wake     = !baseline && answer.pending > 0 && typeof answer.digest === 'string';
+                      wake     = !baseline && answer.pending > 0 && typeof answer.digest === 'string',
+                      // Read before the watermark moves: past that write, only the delivery may follow
+                      line     = wake ? await gauge(payload).catch(() => null) : null;
 
                 // Re-read before writing: a newer session that claimed during the poll keeps the old
                 // watermark, and so receives these events itself.
@@ -413,7 +418,7 @@ export async function runListener({
                 });
 
                 if (!kept) return {exit: 0, reason: 'superseded'};
-                if (wake)  return {exit: 2, digest: answer.digest};
+                if (wake)  return {exit: 2, digest: line ? `${line}\n\n${answer.digest}` : answer.digest};
 
                 backoff = 0;
                 await sleep(pollIntervalMs)

@@ -17,6 +17,7 @@ import {
     ROTATION_MAX_SYSTEM_EVENTS_DEFERS,
     ROTATION_SUPERSEDED,
     SESSION_ROTATE_EVENT_TYPE,
+    SYSTEM_EVENTS_RECYCLED,
     SYSTEM_EVENTS_UNAVAILABLE,
     SYSTEM_EVENTS_UNAVAILABLE_BEFORE_ACTIVATION,
     buildRotationEnvelope,
@@ -48,7 +49,7 @@ const wakeRecord = (overrides = {}) => ({
             addressType    : 'userDataDir',
             instanceAddress: '/seats/maryam/opencode'
         },
-        adapterConfig: {attemptTimeoutMs: 5_000, dialogProbe: false}
+        adapterConfig: {attemptTimeoutMs: 5_000}
     },
     ...overrides
 });
@@ -79,7 +80,7 @@ const rotationRecord = (overrides = {}) => ({
             instanceAddress: '/seats/grace/claude',
             ...overrides.meta
         },
-        adapterConfig: {attemptTimeoutMs: 5_000, dialogProbe: false, ...overrides.adapterConfig}
+        adapterConfig: {attemptTimeoutMs: 5_000, ...overrides.adapterConfig}
     },
     ...(overrides.acceptedAt ? {acceptedAt: overrides.acceptedAt} : {})
 });
@@ -375,7 +376,7 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
                         addressType    : 'userDataDir',
                         instanceAddress: '/seats/grace/claude'
                     },
-                    adapterConfig: {attemptTimeoutMs: 5_000, dialogProbe: false}
+                    adapterConfig: {attemptTimeoutMs: 5_000}
                 }
             }
         };
@@ -475,6 +476,38 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
         expect(killed).toHaveLength(2);
     });
 
+    test('a wake deferred after a recycle is asked again by itself, with its envelope unchanged, and fails after 20 deferrals', async () => {
+        const state = new WakeReceiverState({stateDir});
+        await state.init();
+
+        const {envelope, route, subscriptionId} = wakeRecord(),
+              asked                             = [],
+              receiver                          = createWakeReceiver({
+                  manifest       : {schemaVersion: 1, routes: {[subscriptionId]: {...route, signingKey: 'f'.repeat(64)}}},
+                  state,
+                  rotationRetryMs: 1,
+                  logger         : {log() {}, warn() {}, error() {}},
+                  dispatch       : async record => {
+                      asked.push(record);
+                      return {outcome: 'deferred', outcomeReason: SYSTEM_EVENTS_RECYCLED}
+                  }
+              });
+
+        await state.accept({subscriptionId, eventId: envelope.eventId, envelope});
+        await receiver.drain();
+
+        const read = () => state.read(getWakeRecordKey({subscriptionId, eventId: envelope.eventId}));
+        await expect.poll(async () => (await read()).state, {timeout: 5_000, intervals: [10]}).toBe('failed');
+
+        expect(await read()).toMatchObject({
+            deferCount   : 21,
+            deferReason  : SYSTEM_EVENTS_RECYCLED,
+            outcomeReason: `defer-bound-exhausted:${SYSTEM_EVENTS_RECYCLED}`
+        });
+        expect(asked).toHaveLength(21);
+        for (const record of asked) expect(record.envelope).toEqual(envelope);
+    });
+
     test('receiver bounds repeated non-stuck system-events-unavailable rotation defers instead of spinning until holdUntil', async () => {
         const state = new WakeReceiverState({stateDir});
         await state.init();
@@ -493,7 +526,7 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
                         addressType    : 'userDataDir',
                         instanceAddress: '/seats/grace/claude'
                     },
-                    adapterConfig: {attemptTimeoutMs: 5_000, dialogProbe: false}
+                    adapterConfig: {attemptTimeoutMs: 5_000}
                 }
             }
         };

@@ -294,6 +294,8 @@ delivery intent separate from transport capability and message priority.
 
 #### 5.2.1 `HarnessPresence`
 
+> **Status note (#2555, #2729):** The graph `HARNESS_PRESENCE` node projection is retired; nothing writes or reads `HARNESS_PRESENCE` since `#2555` and `#2729`.
+
 `HarnessPresence` describes the receiving harness state independently from the
 wake event's semantic importance. It is a routing input, not a new transport.
 

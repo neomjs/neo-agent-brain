@@ -1,4 +1,5 @@
 import FleetControlBridge             from './FleetControlBridge.mjs';
+import {wireFleetBridgeSource}        from './fleetReadModelPrimitives.mjs';
 import {createFleetRecentTurnsSource} from './fleetRecentTurnsSource.mjs';
 
 /**
@@ -18,24 +19,14 @@ import {createFleetRecentTurnsSource} from './fleetRecentTurnsSource.mjs';
  * @param {Function} [options.createSource=createFleetRecentTurnsSource]
  * @returns {Object|null}
  */
-export function wireFleetRecentTurnsSource({
-    queryRecentTurns,
-    resolveViewerIdentity,
-    now,
-    bridge       = FleetControlBridge,
-    createSource = createFleetRecentTurnsSource
-} = {}) {
-    if (typeof queryRecentTurns !== 'function' || typeof resolveViewerIdentity !== 'function') {
-        return null
-    }
-
-    bridge.recentTurnsSource = createSource({
-        queryRecentTurns,
-        resolveViewerIdentity,
-        ...(now ? {now} : {})
-    });
-
-    return bridge.recentTurnsSource
+export function wireFleetRecentTurnsSource(options = {}) {
+    return wireFleetBridgeSource(options, {
+        bridge      : FleetControlBridge,
+        createSource: createFleetRecentTurnsSource,
+        slot        : 'recentTurnsSource',
+        required    : ['queryRecentTurns', 'resolveViewerIdentity'],
+        passthrough : ['now']
+    })
 }
 
 export default wireFleetRecentTurnsSource;

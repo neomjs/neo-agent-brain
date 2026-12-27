@@ -28,20 +28,57 @@ import {
 import {writeFileAtomicSync} from '../../../services/shared/atomicFileWrite.mjs';
 import {
     classifyDirectProbeOutcome,
-    resolveBridgeProbeDisposition
+    resolveBridgeProbeDisposition,
+    runDirectBridgeProbe,
+    summarizeProbeReliability
 } from './deploymentDirectProbe.mjs';
-
-export {classifyDirectProbeOutcome};
 import {
-    isTenantRepoAccessReadinessOutcome
+    isNodeCommand,
+    parseDeclaredHeapCeilingMb,
+    selectUndeclaredHeapCeilingServices
+} from './containerHealthEvaluators.mjs';
+import {
+    isTenantRepoDisabled,
+    summarizeTenantRepoAccessReadiness,
+    summarizeTenantRepoAccessState,
+    summarizeTenantRepoConfig
 } from '../../../services/knowledge-base/helpers/tenantRepoAccessContract.mjs';
-
 import {
     boundUtf8Head,
-    boundUtf8Tail,
+    buildBridgeHints,
+    buildServiceStateSignature,
+    copyArray,
+    countBy,
+    countLines,
+    createDiagnosticError,
     createDeploymentStateSnapshot,
+    foldDockerDeathEvents,
+    hasLookupFailure,
+    hasPositiveRestartSettlementEvidence,
+    isAppliedRestartSettlementCandidate,
+    isSafeServiceKey,
+    normalizeRecoveryRunRead,
+    numberOrNull,
+    PLANNED_RESTART_ACTIONS,
+    positiveIsoOrNull,
+    positiveNumberOrNull,
+    summarizeDiagnosticError,
+    summarizeInspect,
+    summarizeLogs,
+    summarizeRuntimeAccessError,
+    summarizeStats,
+    unique,
     writeDeploymentStateSnapshot
 } from '../../../services/memory-core/helpers/deploymentStateBridgeStore.mjs';
+
+export {
+    classifyDirectProbeOutcome,
+    foldDockerDeathEvents,
+    isNodeCommand,
+    parseDeclaredHeapCeilingMb,
+    selectUndeclaredHeapCeilingServices,
+    summarizeProbeReliability
+};
 import {
     readBackupReceipt,
     validateOffHostSyncConfig
@@ -65,11 +102,6 @@ import {
     summarizeHealLedger
 } from '../../../services/memory-core/helpers/healEventLedgerStore.mjs';
 import {
-    calculateDockerCpuPercent,
-    calculateDockerMemoryInUseBytes,
-    calculateDockerMemoryPercent
-} from './ContainerHealthDiagnosisService.mjs';
-import {
     buildTenantRepoSyncTrigger,
     classifyEmbeddingRecoveryState,
     isRepoDue,
@@ -81,75 +113,12 @@ import {
     TENANT_REPO_INGEST_CONTRACT_VERSION
 } from './tenantRepoCheckpointValidity.mjs';
 
-const KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS = Object.freeze({
-    missing        : {errorCode: null, messageClass: null},
-    empty          : {errorCode: null, messageClass: null},
-    loaded         : {errorCode: null, messageClass: null},
-    'read-failed'  : {errorCode: 'KB_CONFIG_BOOTSTRAP_READ_FAILED', messageClass: 'filesystem-read'},
-    'parse-failed' : {errorCode: 'KB_CONFIG_BOOTSTRAP_PARSE_FAILED', messageClass: 'yaml-parse'},
-    'invalid-shape': {errorCode: 'KB_CONFIG_BOOTSTRAP_INVALID_SHAPE', messageClass: 'document-shape'}
-});
-/**
- * Restart-bearing recovery actions whose positive settlement moves Docker's restart count.
- * @member {Set<String>} PLANNED_RESTART_ACTIONS
- */
-const PLANNED_RESTART_ACTIONS = new Set(['reconfigure', 'restart']);
-
-/**
- * @summary Identifies a terminal that claims an uncertain restart settled as applied.
- * @param {Object} entry Recovery-run entry.
- * @param {String} serviceKey Compose service whose count is being projected.
- * @returns {Boolean}
- */
-function isAppliedRestartSettlementCandidate(entry, serviceKey) {
-    const details = entry?.details;
-
-    return details?.reasonCode === 'restart-effect-observed-applied' &&
-        details?.effectDisposition === 'applied' &&
-        details?.serviceKey === serviceKey &&
-        PLANNED_RESTART_ACTIONS.has(details?.action) &&
-        entry?.targetIdentity?.kind === 'compose-service' &&
-        entry.targetIdentity.id === serviceKey;
-}
-
-/**
- * @summary Verifies the same-container StartedAt movement behind an applied settlement claim.
- * @param {Object} entry Recovery-run entry.
- * @param {String} serviceKey Compose service whose count is being projected.
- * @returns {Boolean}
- */
-function hasPositiveRestartSettlementEvidence(entry, serviceKey) {
-    if (!isAppliedRestartSettlementCandidate(entry, serviceKey)) return false;
-    if (
-        entry.status !== 'actioned' ||
-        entry.reobserveRequest !== null ||
-        entry.details?.status !== 'actioned' ||
-        !Number.isFinite(entry.completedAt)
-    ) return false;
-
-    const baseline      = entry.details?.reobservation?.baseline,
-          observed      = entry.details?.reobservation?.observed,
-          baselineAt    = Date.parse(baseline?.startedAt || ''),
-          observedAt    = Date.parse(observed?.startedAt || ''),
-          sameContainer = typeof baseline?.containerId === 'string' &&
-              baseline.containerId.length > 0 &&
-              baseline.containerId === observed?.containerId;
-
-    return sameContainer && Number.isFinite(baselineAt) && Number.isFinite(observedAt) && observedAt > baselineAt;
-}
-
 const EMBEDDING_RECOVERY_PROBE_STATUSES = new Set(['never-started', 'pending', 'healthy', 'failed', 'terminal']);
-const EMPTY_PROVIDER_ACTIVITY_FIELDS = Object.freeze(Object.fromEntries([
+const EMPTY_PROVIDER_ACTIVITY_FIELDS    = Object.freeze(Object.fromEntries([
     'totalActivities', 'totalInFlight', 'totalRecentCompletions', 'totalReaped',
     'inFlightTruncated', 'recentCompletionsTruncated', 'reapedTruncated',
     'reapedThisRead', 'inFlight', 'recentCompletions', 'reaped'
 ].map(key => [key, null])));
-const LOOKUP_FAILURE_REASONS = new Set([
-    'compose-service-no-match', 'compose-service-ambiguous', 'docker-socket-forbidden',
-    'docker-socket-unavailable', 'docker-container-list-failed', 'docker-container-list-invalid-json',
-    'docker-container-list-invalid-shape', 'runtime-access-disabled', 'runtime-mechanism-unsupported',
-    'runtime-sidecar-unimplemented', 'runtime-service-not-allowlisted'
-]);
 
 /**
  * @summary Writes a bounded, graph-independent deployment-state snapshot for KB/MC tools.
@@ -422,10 +391,10 @@ export class DeploymentStateBridgeService extends Base {
         return createDeploymentStateSnapshot({
             generatedAt,
             services,
-            recoveryRuns              : await this.collectRecoveryRunSnapshot(),
-            selfHeal                  : await this.collectSelfHealSnapshot(),
-            tenantRepoSync            : await this.collectTenantRepoSyncSnapshot({observedAt: generatedAt}),
-            bridgeDiagnostics         : this.collectBridgeDiagnostics({services, observedAt: generatedAt}),
+            recoveryRuns     : await this.collectRecoveryRunSnapshot(),
+            selfHeal         : await this.collectSelfHealSnapshot(),
+            tenantRepoSync   : await this.collectTenantRepoSyncSnapshot({observedAt: generatedAt}),
+            bridgeDiagnostics: this.collectBridgeDiagnostics({services, observedAt: generatedAt}),
             // The backup retry phase is read HERE rather than inside the projection: instance state is
             // legitimate at this call site, and `collectMaintenanceSnapshot` is contractually detached
             // (a spec invokes it via `.call({})`), so it takes the task state as an argument instead.
@@ -569,50 +538,25 @@ export class DeploymentStateBridgeService extends Base {
         serviceKey,
         acknowledgeIntervention = this.acknowledgeDirectProbeIntervention
     }) {
-        const bridgeConfig = AiConfig.orchestrator.deploymentStateBridge,
-              // The URL's hostname IS the compose service key, so the declared list is self-describing
-              // and cannot drift out of step with a parallel key list.
-              url          = copyArray(bridgeConfig.directProbeUrls).find(candidate => {
-                  try {
-                      return new URL(candidate).hostname === serviceKey
-                  } catch {
-                      return false
-                  }
-              });
-
-        if (!url) {
-            return null;
-        }
-
-        const probe       = this.directProbeFn || runHealthcheck,
-              disposition = resolveBridgeProbeDisposition(null, probe, RUN_HEALTHCHECK_PROBE_DISPOSITION);
-
-        // The probe targets reject unauthenticated healthchecks. A configured-but-unreadable
-        // token file is a loud, NAMED warn — evidence that cannot authenticate must not render
-        // identically to a transport failure downstream, and the file's contents never reach the log.
-        let bearerToken = null;
-        if (bridgeConfig.bearerTokenFile) {
-            try {
-                bearerToken = (await fs.readFile(bridgeConfig.bearerTokenFile, 'utf8')).trim();
-                if (!bearerToken) throw new Error('bearer-token file contains no credential');
-            } catch (error) {
-                this.writeLog?.('WARN', `[DeploymentStateBridge] bearer-token file '${bridgeConfig.bearerTokenFile}' unusable for ${serviceKey}: ${error.message}`);
-            }
-        }
+        const probe                 = this.directProbeFn || runHealthcheck,
+              disposition           = resolveBridgeProbeDisposition(null, probe, RUN_HEALTHCHECK_PROBE_DISPOSITION),
+              isMemoryCore          = serviceKey === 'mc-server',
+              reportRuntimeRevision = isMemoryCore || serviceKey === 'kb-server';
 
         try {
-            const isMemoryCore          = serviceKey === 'mc-server',
-                  reportRuntimeRevision = isMemoryCore || serviceKey === 'kb-server',
-                  probeResult           = await probe({
-                      url,
-                      clientName       : 'neo-orchestrator-direct-probe',
-                      expectedStatus   : bridgeConfig.directProbeExpectedStatus,
-                      identity         : 'neo-orchestrator-direct-probe',
-                      timeoutMs        : bridgeConfig.directProbeTimeoutMs,
-                      bearerToken,
-                      reportServedPlane: isMemoryCore,
-                      reportRuntimeRevision
-                  });
+            const {probed, result: probeResult} = await runDirectBridgeProbe({
+                serviceKey,
+                clientName     : 'neo-orchestrator-direct-probe',
+                logPrefix      : '[DeploymentStateBridge]',
+                requireNonEmpty: true,
+                probeFn        : probe,
+                probeOptions   : {reportServedPlane: isMemoryCore, reportRuntimeRevision},
+                writeLog       : (level, message) => this.writeLog?.(level, message)
+            });
+
+            if (!probed) {
+                return null;
+            }
 
             return {
                 ok     : true,
@@ -888,7 +832,7 @@ export class DeploymentStateBridgeService extends Base {
         // reads — so diagnosis consumes them rather than re-deriving, and there stays exactly one
         // place that decides what "a Node service" and "the log tail" mean.
         const
-            inspectSummary       = summarizeInspect(inspect),
+            inspectSummary       = summarizeInspect(inspect, summarizeProbeReliability),
             nodeCommand          = inspectSummary?.nodeCommand ?? null,
             incarnationStartedAt = inspectSummary?.currentRun?.startedAt ?? null,
             inspectContainerId   = proofByOperation.inspect?.target?.containerId,
@@ -1460,7 +1404,7 @@ export class DeploymentStateBridgeService extends Base {
      * @returns {Promise<Object>}
      */
     async collectProviderActivity({observedAt}) {
-        const base        = {
+        const base = {
                   schemaVersion: 1,
                   recordType   : 'deployment-provider-activity',
                   source       : 'provider-activity-ledger',
@@ -1688,7 +1632,7 @@ export class DeploymentStateBridgeService extends Base {
      * @returns {Promise<Object>} Always an envelope; `text` is `null` whenever `status` is `unavailable`.
      */
     async readStartupLogHead({serviceKey, incarnationStartedAt, config = AiConfig.orchestrator.deploymentStateBridge}) {
-        const makeRecord  = (status, unavailableReason, fields) => ({
+        const makeRecord = (status, unavailableReason, fields) => ({
                   schemaVersion       : 1,
                   recordType          : 'deployment-startup-log-head',
                   serviceKey,
@@ -2373,469 +2317,6 @@ function resolveConfiguredDurabilityPosture() {
     })
 }
 
-/**
- * @summary Reads the V8 old-space ceiling a container was STARTED with, from its command.
- *
- * Three states, and the third is the point. `Config.Cmd` records the argument the container was
- * launched with; when a command has several `node` invocations (the overlay/no-overlay branches the
- * MCP servers carry) it does NOT say which branch is executing. So a divergent pair is not a
- * value to choose between — reporting either one would be a guess with a number attached. It
- * reports `'unknown'` instead, and the caller treats that as "not observable", never as a reading.
- *
- * This is what the container was TOLD, never what V8 enforces. No V8-scoped metric exists for a
- * sibling container anywhere in `ai/`, so the field name says `declared` and means it.
- *
- * @param {String[]|String} cmd `Config.Cmd`, as Docker returns it.
- * @returns {Number|String|null} the agreed ceiling in MB · `'unknown'` when declarations diverge ·
- * `null` when none is declared.
- */
-export function parseDeclaredHeapCeilingMb(cmd) {
-    const
-        text     = commandText(cmd),
-        declared = [...text.matchAll(/--max-old-space-size=(\d+)/g)].map(match => Number(match[1]));
-
-    if (declared.length === 0)               return null;
-    if (new Set(declared).size > 1)          return 'unknown';
-
-    return declared[0]
-}
-
-/**
- * @summary Flattens `Config.Cmd` to searchable text, tolerating the array and string forms Docker uses.
- * @param {String[]|String} cmd
- * @returns {String}
- */
-function commandText(cmd) {
-    return Array.isArray(cmd) ? cmd.join(' ') : typeof cmd === 'string' ? cmd : ''
-}
-
-/**
- * @summary Whether a container's command launches Node at all.
- *
- * A missing heap ceiling only means something for a **Node** service — `chroma` runs
- * `["run", "/config.yaml"]` and has no V8 to bound, so an undeclared-ceiling finding against it
- * would be noise the reader has to learn to ignore.
- *
- * Derived from the command rather than inferred from the image name. The image is a **proxy** for
- * runtime — it holds until someone adds a Node service on a different base or a non-Node entrypoint
- * to the shared image, and then it holds silently and wrongly. The command is the direct
- * observation.
- *
- * @param {String[]|String} cmd `Config.Cmd`, as Docker returns it.
- * @returns {Boolean}
- */
-export function isNodeCommand(cmd) {
-    return /(^|[\s;&|"'`(])node(\s|$)/.test(commandText(cmd))
-}
-
-/**
- * @summary Names the Node services that were started with no declared heap ceiling.
- *
- * Pure on purpose — the enclosing `collectBridgeDiagnostics` reads `AiConfig` and runtime-holder
- * state, so folding this inline would make the rule testable only through a live service. The rule
- * is the part worth guarding.
- *
- * Three populations are deliberately NOT findings:
- * - **non-Node** services — nothing with a V8 heap to bound.
- * - **`'unknown'`** — divergent declarations mean the ceiling could not be OBSERVED. Listing it
- *   would publish *observed an absence* where the truth is *could not observe*.
- * - an **unreadable `inspect`** — a failed read is already reported as a degraded service.
- *
- * @param {Object[]} services Per-service snapshots carrying `summarizeInspect()` output.
- * @returns {String[]} service keys, in input order.
- */
-export function selectUndeclaredHeapCeilingServices(services) {
-    return (Array.isArray(services) ? services : [])
-        .filter(service => service?.inspect?.nodeCommand === true &&
-                           service?.inspect?.declaredHeapCeilingMb === null)
-        .map(service => service.serviceKey)
-}
-
-function summarizeInspect(inspect) {
-    if (!inspect || typeof inspect !== 'object') return null;
-
-    const state = inspect.State || {};
-
-    return {
-        name        : inspect.Name || null,
-        image       : inspect.Config?.Image || inspect.Image || null,
-        restartCount: numberOrNull(inspect.RestartCount),
-        // Admitted by this ticket's Contract Ledger. Paired with `stats.memoryLimitBytes`, which is
-        // already published, it lets a reader see a ceiling declared BELOW the container's own
-        // allowance — the shape that aborts Node while the cgroup still looks half-idle.
-        //
-        // `nodeCommand` travels WITH it because the two are only meaningful together: a null ceiling
-        // is a finding on a Node service and a non-event on anything else. Publishing the ceiling
-        // alone would make every reader re-derive the qualifier, and re-derivation is where the
-        // image-name proxy gets invented.
-        declaredHeapCeilingMb: parseDeclaredHeapCeilingMb(inspect.Config?.Cmd),
-        nodeCommand          : isNodeCommand(inspect.Config?.Cmd),
-        // Named `currentRun`, not `state`. A
-        // container runtime's `State` block describes the run that is happening NOW, so after an OOM
-        // kill and restart it reports the NEW run's `ExitCode: 0` and `OOMKilled: false` — which is
-        // how seven hours of work got built on "the process exited cleanly" for a container that had
-        // been killed. A reader who sees an unqualified `exitCode` under a service has no way to know
-        // which run it describes, and the wrong default assumption is the dangerous one.
-        //
-        // The cause of a restart is in `deaths[]` beside this, and it is the only place it is
-        // trustworthy. These fields stay, because a current run's own exit status is real
-        // information; they are named so it cannot be mistaken for the death that preceded it.
-        currentRun: {
-            status    : state.Status || null,
-            health    : state.Health?.Status || null,
-            startedAt : state.StartedAt || null,
-            finishedAt: state.FinishedAt || null,
-            exitCode  : numberOrNull(state.ExitCode),
-            oomKilled : typeof state.OOMKilled === 'boolean' ? state.OOMKilled : null,
-            error     : state.Error || null,
-            // Published BESIDE `health`, never folded into it. `health` remains the runtime's own
-            // verdict — consumers and the recovery lane depend on that meaning being untouched —
-            // while this carries the rate that verdict cannot express.
-            probeReliability: summarizeProbeReliability(state.Health)
-        }
-    };
-}
-
-/**
- * @summary Derives a probe FAILURE RATE from the health-check ring, so degraded-but-serving is sayable.
- *
- * **A container runtime flips to `unhealthy` only after `retries` CONSECUTIVE failures.** At
- * `retries: 12` that is two unbroken minutes, so a service failing a third of its probes
- * indefinitely resets the streak on every success and is *structurally incapable* of ever being
- * marked unhealthy. The layer can say **dead** and it can say **healthy**; it has no way to say
- * **degraded-but-serving**, which is the state a saturated or contended plane actually occupies.
- *
- * A binary derived from consecutiveness cannot express a rate, and degradation is a rate. The
- * evidence was already being fetched and thrown away: `State.Health.Log` is a ring of recent probe
- * results carrying each `ExitCode`. Nothing here probes anything new — it reads what the existing
- * `inspect` already returned.
- *
- * Observed on the canonical plane while every surface reported `healthy`: four failures and one
- * success in the ring, with `FailingStreak` oscillating 4 → 0. Both numbers were true; neither was
- * reportable as degradation, and two maintainer seats worked in that state for hours.
- *
- * `failingStreak` travels alongside deliberately — the streak measures PHASE (how far into the
- * current run of failures we are), the rate measures HEALTH. Publishing the streak alone is what
- * made an oscillating service look recovered every time it happened to be observed after a pass.
- *
- * @param {Object} [health] The `State.Health` object from a container inspect.
- * @returns {Object|null} `{sampleCount, failureCount, failureRate, failingStreak, disposition}`,
- *     or `null` when the container declares no healthcheck at all.
- */
-export function summarizeProbeReliability(health) {
-    // NOT-APPLICABLE and UNAVAILABLE are different facts and must not collapse. A container that
-    // declares no healthcheck has nothing to report; one that declares a healthcheck and has not
-    // been sampled yet has something to report and does not know it. Returning the same value for
-    // both makes an unsampled service read as an unprobeable one — which is how "no data" gets
-    // mistaken for "no concern".
-    if (!health || typeof health !== 'object') {
-        return {status: 'not-applicable', reason: 'no-healthcheck-declared'};
-    }
-
-    const log = copyArray(health.Log);
-
-    if (log.length === 0) {
-        return {status: 'unavailable', reason: 'no-samples-yet'};
-    }
-
-    // A probe passes on exit 0 and fails on anything else, INCLUDING -1 — which is how a runtime
-    // reports "the check exceeded its own timeout". Treating a non-finite or negative code as
-    // "not a failure" would discard exactly the timeouts this summary exists to count.
-    const sampleCount  = log.length,
-          failureCount = log.filter(entry => entry?.ExitCode !== 0).length;
-
-    // RAW FACTS ONLY — deliberately no verdict. An earlier revision published a `disposition`
-    // naming the service `nominal` / `degraded-but-serving` / `failing`, and that was an unlicensed
-    // classification: a bounded observation of probe outcomes cannot decide whether a service is
-    // serving. It also produced wrong answers — an already-unhealthy container with one pass and one
-    // failure read as "degraded-but-serving", and a single old failure followed by four passes read
-    // identically to an actively-degrading one, because a flat ring carries no recency.
-    //
-    // The rate is the fact the healthy/unhealthy binary cannot express; who is serving is the
-    // consumer's decision, made with the runtime's own verdict alongside.
-    return {
-        status       : 'available',
-        sampleCount,
-        failureCount,
-        // Rounded to three places: this is read by humans and compared across polls, and an
-        // unrounded ratio invites a false precision the 5-entry ring cannot support.
-        failureRate  : Math.round((failureCount / sampleCount) * 1000) / 1000,
-        failingStreak: numberOrNull(health.FailingStreak)
-    };
-}
-
-/**
- * Counts the lines of a published text, treating a trailing terminator as ending the last line
- * rather than starting a new empty one.
- *
- * `'a\nb\n'.split('\n')` is three segments and two lines — the third is what follows the final
- * terminator, which is nothing. Reporting three would put the record at odds with anyone who counts
- * what they were given, and the count is the field that gets used.
- *
- * @summary Lines in a text, where a trailing newline terminates rather than opens a line.
- * @param {String} text
- * @returns {Number}
- * @protected
- */
-function countLines(text) {
-    if (!text) return 0;
-
-    const segments = text.split('\n').length;
-
-    return text.endsWith('\n') ? segments - 1 : segments
-}
-
-function summarizeStats(stats) {
-    if (!stats || typeof stats !== 'object') return null;
-
-    return {
-        cpuPercent      : calculateDockerCpuPercent(stats),
-        memoryPercent   : calculateDockerMemoryPercent(stats),
-        memoryUsageBytes: numberOrNull(Number(stats.memory_stats?.usage)),
-        // what the percent counts: usage without the file cache the kernel reclaims first
-        memoryInUseBytes: calculateDockerMemoryInUseBytes(stats),
-        memoryLimitBytes: numberOrNull(Number(stats.memory_stats?.limit)),
-        pidsCurrent     : numberOrNull(Number(stats.pids_stats?.current))
-    };
-}
-
-function summarizeLogs(logs, maxBytes, {sameTarget = false, startup = null} = {}) {
-    // A missing tail read must not suppress the startup head: the two come from separate reads and
-    // fail independently, so collapsing them would hide a head that was successfully captured behind
-    // an unrelated tail failure.
-    if (!logs || typeof logs !== 'object') return startup ? {startup} : null;
-
-    const bounded = boundUtf8Tail(logs.logs, maxBytes);
-
-    return {
-        // The head of THIS incarnation, where the process reported what it decided. Always an
-        // envelope, never a bare string — every unavailable arm carries its own reason, so an absent
-        // head is never read as "this service printed nothing at startup".
-        startup,
-        // `incarnationBounded` is set ONLY from the producer's echoed receipt — never from a
-        // caller-supplied flag and never inferred here. A consumer that attributes a death to this
-        // slice is trusting that the daemon actually applied the interval, so the claim has to
-        // originate where it was applied rather than where it is wanted.
-        appliedSince: typeof logs.appliedSince === 'string' ? logs.appliedSince : null,
-        appliedUntil: typeof logs.appliedUntil === 'string' ? logs.appliedUntil : null,
-        // BOTH proofs or nothing: the producer applied a real interval, AND it applied it to the
-        // same container the stopped fact describes.
-        incarnationBounded: logs.bounded === true && sameTarget === true,
-        maxBytes          : bounded.maxBytes,
-        tail              : numberOrNull(logs.tail),
-        text              : bounded.text,
-        truncated         : bounded.truncated
-    };
-}
-
-function summarizeRuntimeAccessError(error, {operation}) {
-    return {
-        operation,
-        message: error.message,
-        reason : error.reason || 'runtime-access-error',
-        code   : error.code || null,
-        details: sanitizeRuntimeAccessDetails(error.details)
-    };
-}
-
-function sanitizeRuntimeAccessDetails(details) {
-    if (!details || typeof details !== 'object') return null;
-
-    return {
-        enabled             : Boolean(details.enabled),
-        mechanism           : details.mechanism || null,
-        composeProject      : details.composeProject || null,
-        allowedServices     : copyArray(details.allowedServices),
-        readOperations      : copyArray(details.readOperations),
-        lifecycleOperations : copyArray(details.lifecycleOperations),
-        auditMode           : details.auditMode || null,
-        socketPathConfigured: Boolean(details.socketPathConfigured),
-        serviceKey          : details.serviceKey || null,
-        filters             : details.filters || null,
-        matchCount          : numberOrNull(details.matchCount),
-        hints               : unique(copyArray(details.hints).filter(Boolean))
-    };
-}
-
-function hasLookupFailure(service) {
-    return (service.errors || []).some(error => LOOKUP_FAILURE_REASONS.has(error.reason));
-}
-
-function buildBridgeHints({reason, failureReasonCounts}) {
-    const hints = [];
-
-    if (reason === 'broad-service-lookup-failure') {
-        hints.push('All observed services failed runtime lookup; verify the orchestrator Docker socket mount and Compose project/service labels before investigating individual services.');
-    }
-
-    if (failureReasonCounts['compose-service-no-match']) {
-        hints.push('If the stack uses a non-default Compose project, set NEO_ORCHESTRATOR_RUNTIME_ACCESS_COMPOSE_PROJECT to the project label shown by Docker Compose.');
-        hints.push('Ensure NEO_ORCHESTRATOR_RUNTIME_ACCESS_ALLOWED_SERVICES and NEO_DEPLOYMENT_STATE_BRIDGE_ALLOWED_SERVICES name Docker com.docker.compose.service labels, not container names.');
-    }
-
-    if (failureReasonCounts['compose-service-ambiguous']) {
-        hints.push('Multiple containers matched a service label; configure NEO_ORCHESTRATOR_RUNTIME_ACCESS_COMPOSE_PROJECT to disambiguate.');
-    }
-
-    if (failureReasonCounts['docker-socket-unavailable'] || failureReasonCounts['docker-socket-forbidden']) {
-        hints.push('Mount /var/run/docker.sock into the orchestrator with sufficient read permissions when B1 runtime diagnostics are intended, or disable runtime access explicitly.');
-    }
-
-    return unique(hints);
-}
-
-function countBy(values, getKey = value => value) {
-    return values.reduce((acc, value) => {
-        const key = getKey(value);
-        acc[key] = (acc[key] || 0) + 1;
-        return acc;
-    }, {});
-}
-
-function unique(values) {
-    return [...new Set(values)];
-}
-
-function isSafeServiceKey(value) {
-    return typeof value === 'string' && /^[a-zA-Z0-9_.-]+$/.test(value);
-}
-
-/**
- * @summary Folds Docker OOM/die events into a bounded newest-first death history.
- * @param {Object[]} events Normalized Docker events.
- * @param {Object[]} [previous=[]] Previously published death records.
- * @param {Number} [limit=10] Maximum records to retain.
- * @returns {Object[]}
- */
-export function foldDockerDeathEvents(events, previous = [], limit = 10) {
-    if (!Number.isInteger(limit) || limit < 0) {
-        throw new TypeError('foldDockerDeathEvents: limit must be a non-negative integer');
-    }
-
-    const merged      = new Map(),
-          recordDeath = (atMs, exitCode, oomKilled) => {
-              if (!Number.isFinite(atMs)) return;
-
-              const normalized = {at: new Date(atMs).toISOString(), exitCode: numberOrNull(exitCode), oomKilled: oomKilled === true},
-                    key        = `${normalized.at}|${normalized.exitCode ?? 'null'}`,
-                    prior      = merged.get(key);
-
-              merged.set(key, prior?.oomKilled ? prior : normalized);
-          };
-
-    for (const record of copyArray(previous)) {
-        recordDeath(Date.parse(record?.at || ''), record?.exitCode, record?.oomKilled);
-    }
-
-    const grouped = new Map();
-
-    for (const event of copyArray(events)) {
-        const action = String(event?.action || '').toLowerCase();
-
-        if (!event || typeof event.containerId !== 'string' || !event.containerId ||
-            positiveNumberOrNull(event.atMs) === null || (action !== 'oom' && action !== 'die')) {
-            continue;
-        }
-
-        const list = grouped.get(event.containerId) || [];
-        list.push({atMs: event.atMs, action, exitCode: event.exitCode});
-        grouped.set(event.containerId, list);
-    }
-
-    for (const list of grouped.values()) {
-        let oomSeen = false;
-
-        list.sort((left, right) => left.atMs - right.atMs);
-
-        for (const event of list) {
-            if (event.action === 'oom') {
-                oomSeen = true;
-                continue;
-            }
-
-            recordDeath(event.atMs, event.exitCode, oomSeen);
-            oomSeen = false;
-        }
-    }
-
-    return [...merged.values()]
-        .sort((left, right) => Date.parse(right.at) - Date.parse(left.at))
-        .slice(0, limit);
-}
-
-/**
- * Builds a stable, order-independent signature of the snapshot's per-service status. Used to
- * edge-trigger the success log: an unchanged signature means a healthy steady-state write whose
- * log line carries no new information and is therefore suppressed.
- * @param {Object[]} services Collected per-service snapshot envelopes.
- * @returns {String}
- */
-function buildServiceStateSignature(services) {
-    return (Array.isArray(services) ? services : [])
-        .map(service => `${service.serviceKey}:${service.status}`)
-        .sort()
-        .join(',');
-}
-
-function createDiagnosticError(code) {
-    return Object.assign(new Error(code), {code});
-}
-
-function summarizeDiagnosticError(error, reason) {
-    return {reason, code: error.code || null, messageClass: error.name || 'Error'};
-}
-
-/**
- * @summary Summarizes effective tenant-repo config and projects bounded bootstrap provenance.
- *
- * Bootstrap document content never crosses this public diagnostic boundary. Failure fields are
- * derived from the allowlisted status rather than copied from the upstream payload, preventing a
- * malformed diagnostic from carrying paths, YAML, tenant identities, credentials, or raw messages.
- *
- * @param {Object[]} repos Effective tenant repository entries.
- * @param {Object} [configDiagnostics] Resolver-owned bounded config diagnostics.
- * @returns {Object}
- */
-function summarizeTenantRepoConfig(repos, configDiagnostics) {
-    const
-        tierCounts    = countBy(repos, repo => repo.configTier || 'unreported'),
-        disabledCount = repos.filter(isTenantRepoDisabled).length,
-        bootstrap     = summarizeKbConfigBootstrapDiagnostic(configDiagnostics?.bootstrap),
-        errors        = bootstrap?.errorCode
-            ? [{reason: `kb-config-bootstrap-${bootstrap.status}`, code: bootstrap.errorCode, messageClass: bootstrap.messageClass}]
-            : [];
-
-    return {
-        status   : errors.length > 0 ? 'degraded' : 'available',
-        repoCount: repos.length,
-        disabledCount,
-        tierCounts,
-        bootstrap,
-        errors
-    };
-}
-
-/**
- * @summary Reduces an internal bootstrap diagnostic to the public allowlisted projection.
- * @param {*} diagnostic Candidate resolver diagnostic.
- * @returns {Object|null} Safe bootstrap state, or `null` for a legacy absent diagnostic.
- */
-function summarizeKbConfigBootstrapDiagnostic(diagnostic) {
-    if (diagnostic === null || diagnostic === undefined) return null;
-
-    const
-        candidateStatus = typeof diagnostic === 'object' ? diagnostic.status : null,
-        status          = Object.hasOwn(KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS, candidateStatus) ? candidateStatus : 'invalid-shape',
-        projection      = KB_CONFIG_BOOTSTRAP_PROJECTION_BY_STATUS[status],
-        tenantCount     = status === 'missing' || status === 'empty'
-            ? 0
-            : status === 'loaded' && Number.isInteger(diagnostic.tenantCount) && diagnostic.tenantCount >= 0
-                ? diagnostic.tenantCount
-                : null;
-
-    return {status, tenantCount, errorCode: projection.errorCode, messageClass: projection.messageClass};
-}
-
 function summarizeTenantRepoTaskState(taskState) {
     if (!taskState || typeof taskState !== 'object') return null;
 
@@ -3019,58 +2500,6 @@ function annotateEmbeddingProbeSweepDisagreement({probeSnapshot, repos, persiste
 }
 
 /**
- * @summary Reduces one cached access result to its strict public allowlist.
- * @param {Object|null} candidate Process-local readiness candidate.
- * @param {Boolean} disabled Whether the repository is disabled.
- * @returns {{status: String, code: String|null, checkedAt: String|null}}
- */
-function summarizeTenantRepoAccessState(candidate, disabled) {
-    if (disabled) return {status: 'not-required', code: null, checkedAt: null};
-
-    const
-        status    = candidate?.status,
-        code      = typeof candidate?.code === 'string' ? candidate.code : null,
-        checkedAt = typeof candidate?.checkedAt === 'string' && Number.isFinite(Date.parse(candidate.checkedAt))
-            ? new Date(candidate.checkedAt).toISOString()
-            : null;
-
-    return checkedAt && isTenantRepoAccessReadinessOutcome(status, code)
-        ? {status, code, checkedAt}
-        : {status: 'unknown', code: null, checkedAt: null};
-}
-
-/**
- * @summary Builds aggregate access-readiness counts without exposing repository identities.
- * @param {Object[]} repoStates Redacted per-repo diagnostic rows.
- * @param {Boolean} stateAvailable Whether effective repo enumeration succeeded.
- * @returns {Object}
- */
-function summarizeTenantRepoAccessReadiness(repoStates, stateAvailable) {
-    if (!stateAvailable) {
-        return {status: 'unknown', requiredCount: null, readyCount: null, degradedCount: null, unknownCount: null, checkedCount: null};
-    }
-
-    const required = repoStates.filter(repo => !repo.disabled),
-          summary  = {status: 'not-required', requiredCount: required.length, readyCount: 0, degradedCount: 0, unknownCount: 0, checkedCount: 0};
-
-    for (const repo of required) {
-        const status = repo.accessReadiness.status;
-
-        if (status === 'ready')         summary.readyCount++;
-        else if (status === 'degraded') summary.degradedCount++;
-        else                            summary.unknownCount++;
-
-        if (repo.accessReadiness.checkedAt) summary.checkedCount++;
-    }
-
-    summary.status = summary.degradedCount > 0
-        ? 'degraded'
-        : summary.unknownCount > 0 ? 'unknown' : summary.readyCount > 0 ? 'ready' : 'not-required';
-
-    return summary;
-}
-
-/**
  * @summary Projects one configured repository into a redacted scheduler and
  * checkpoint-revalidation diagnostic row.
  * @param {Object} options
@@ -3231,10 +2660,6 @@ function safeKnowledgeBaseErrorCode(value) {
     return (typeof value === 'string' && /^KB_[A-Z0-9_]{1,120}$/.test(value)) ? value : null;
 }
 
-function isTenantRepoDisabled(repo) {
-    return repo.disabled === true || repo.enabled === false;
-}
-
 /**
  * @summary Shared fail-closed file gate and envelope assembly for self-reported Node service files.
  * @param {Object}       options
@@ -3298,57 +2723,6 @@ function assertNonNegativeFiniteLimit(name, limit) {
     if (!Number.isFinite(limit)) throw new TypeError(`DeploymentStateBridgeService: ${name} must be a finite number, got ${limit}`);
     if (limit < 0)               throw new RangeError(`DeploymentStateBridgeService: ${name} must be >= 0, got ${limit}`);
     return limit;
-}
-
-/**
- * @summary Shallow-copies an array value or returns an empty array for non-arrays.
- * @param {*} value Candidate array.
- * @returns {Array}
- */
-function copyArray(value) {
-    return Array.isArray(value) ? [...value] : [];
-}
-
-/**
- * @summary Normalizes legacy array and completeness-bearing recovery-run reader results.
- * @param {Array|Object} readResult            Raw recovery-run reader result.
- * @param {Boolean}      [includeActive=false] Whether to extract active retention-class entries.
- * @returns {{entries: Array|undefined, activeEntries?: Array|undefined, completeness: Object|undefined}}
- */
-function normalizeRecoveryRunRead(readResult, includeActive = false) {
-    const isArray = Array.isArray(readResult),
-          entries = isArray ? readResult : readResult?.entries,
-          result  = {entries, completeness: isArray ? {status: 'complete'} : readResult?.completeness};
-
-    if (includeActive) {
-        result.activeEntries = Array.isArray(readResult?.activeEntries)
-            ? readResult.activeEntries
-            : entries?.filter(entry => entry?.details?.retentionClass === ACTIVE_RECOVERY_RUN_RETENTION_CLASS);
-    }
-
-    return result;
-}
-
-/**
- * @summary Formats a positive finite epoch timestamp as an ISO string, or `null`.
- * @param {*} value Candidate epoch ms.
- * @returns {String|null}
- */
-function positiveIsoOrNull(value) {
-    return positiveNumberOrNull(value) !== null ? new Date(value).toISOString() : null;
-}
-
-/**
- * @summary Returns a positive finite number or `null`.
- * @param {*} value Candidate number.
- * @returns {Number|null}
- */
-function positiveNumberOrNull(value) {
-    return Number.isFinite(value) && value > 0 ? value : null;
-}
-
-function numberOrNull(value) {
-    return Number.isFinite(value) ? value : null;
 }
 
 export default Neo.setupClass(DeploymentStateBridgeService);

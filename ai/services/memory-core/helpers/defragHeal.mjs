@@ -72,9 +72,45 @@ export function isUnverifiedDefragAttemptState(state) {
 
 const PER_ROW_NON_VECTOR_OVERHEAD_BYTES = 2048;
 const FLOAT32_EMBEDDING_TOLERANCE       = 1e-3;
+const NO_POLL_ERROR                     = Symbol('no-poll-error');
+const NOOP_ASYNC                        = async () => {};
+const NULL_ASYNC                        = async () => null;
 
+/**
+ * @summary Waits for a non-negative delay in milliseconds.
+ * @param {Number} ms Delay duration in milliseconds.
+ * @returns {Promise<void>}
+ */
 function defaultSleep(ms) {
     return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
+}
+
+/**
+ * @summary Reports whether a value is a non-empty string.
+ * @param {*} value Candidate value.
+ * @returns {Boolean}
+ */
+function isNonEmptyString(value) {
+    return typeof value === 'string' && value.length > 0;
+}
+
+/**
+ * @summary Formats an Error instance or thrown value into a string message.
+ * @param {*} error Error object or arbitrary thrown value.
+ * @returns {String}
+ */
+function formatErrorMessage(error) {
+    return error?.message ?? String(error);
+}
+
+/**
+ * @summary Returns a fallback value only when the candidate is strictly `undefined`.
+ * @param {*} value Candidate value.
+ * @param {*} fallback Default value used when `value === undefined`.
+ * @returns {*}
+ */
+function orDefault(value, fallback) {
+    return value === undefined ? fallback : value;
 }
 
 /**
@@ -126,6 +162,126 @@ async function updateHashWithFile(hash, filePath, fsModule = fs) {
 }
 
 /**
+ * @summary Builds the canonical failure envelope for a non-restorable or KB-failing bundle meta check.
+ * @param {{restorable: Boolean, kbCheck: Object|null}} verdict Evaluated meta integrity verdict.
+ * @returns {{ok: Boolean, reason: String, restorable: Boolean, kbIntegrity: Object|null}}
+ */
+function buildBundleIntegrityFailure({restorable, kbCheck}) {
+    return {
+        ok         : false,
+        reason     : 'bundle-integrity-check-failed',
+        restorable,
+        kbIntegrity: kbCheck
+    };
+}
+
+/**
+ * @summary Lists sorted KB bundle payload filenames and resolved file paths inside `<bundleRoot>/kb`.
+ * @param {String} kbDir Directory holding `.jsonl` / `.jsonl.br` / `.jsonl.gz` payloads.
+ * @param {Object} [fsModule=fs] Filesystem seam.
+ * @returns {Promise<{payloadNames: String[], payloadFiles: String[]}>}
+ */
+async function listKbPayloadFiles(kbDir, fsModule = fs) {
+    const entries      = await fsModule.readdir(kbDir),
+          payloadNames = entries.filter(isBundlePayload).sort(),
+          payloadFiles = payloadNames.map(name => path.join(kbDir, name));
+
+    return {payloadNames, payloadFiles};
+}
+
+/**
+ * @summary Streams parsed non-empty JSONL rows across KB payload files with guaranteed reader cleanup.
+ * @param {String[]} payloadFiles Ordered payload file paths to read.
+ * @param {Function} onRow Callback `(row, filePath) => *`; returning any defined value aborts all remaining files and returns it.
+ * @param {Function|null} [onFileEnd=null] Optional callback invoked after each file's final row before closing its reader.
+ * @returns {Promise<*>} Early-abort value returned by `onRow`, or `undefined` when every file completes.
+ */
+async function forEachKbBundleRow(payloadFiles, onRow, onFileEnd = null) {
+    for (const filePath of payloadFiles) {
+        const reader = openBundlePayload(filePath);
+
+        try {
+            for await (const line of reader) {
+                if (!line.trim()) {
+                    continue;
+                }
+
+                const earlyResult = await onRow(JSON.parse(line), filePath);
+                if (earlyResult !== undefined) {
+                    return earlyResult;
+                }
+            }
+
+            if (onFileEnd) {
+                await onFileEnd(filePath);
+            }
+        } finally {
+            closeBundlePayload(reader);
+        }
+    }
+
+    return undefined;
+}
+
+/**
+ * @summary Polls an async step on a fixed interval until it returns a defined terminal value or the deadline elapses.
+ * @param {Function} step Async probe returning a defined terminal value when ready or `undefined` to retry.
+ * @param {Function} onTimeout Callback `(lastError) => *` invoked once `clock() - startedAt >= timeoutMs`.
+ * @param {Object} timing Timing and sleep seams (`timeoutMs`, `pollIntervalMs`, `clock`, `sleep`).
+ * @returns {Promise<*>}
+ */
+async function pollUntilDeadline(step, onTimeout, {
+    timeoutMs,
+    pollIntervalMs,
+    clock = Date.now,
+    sleep = defaultSleep
+}) {
+    const startedAt = clock();
+    let   lastError = NO_POLL_ERROR;
+
+    while (true) {
+        try {
+            const value = await step();
+            if (value !== undefined) {
+                return value;
+            }
+            lastError = NO_POLL_ERROR;
+        } catch (error) {
+            lastError = error;
+        }
+
+        if (clock() - startedAt >= timeoutMs) {
+            return onTimeout(lastError);
+        }
+
+        await sleep(pollIntervalMs);
+    }
+}
+
+/**
+ * @summary Wraps a status and detail object in the canonical heal-operation outcome envelope.
+ * @param {'healed'|'deferred'|'failed'|'unsafe-input'} status Outcome status identifier.
+ * @param {Object} detail Structured outcome detail payload.
+ * @returns {{status: String, detail: Object}}
+ */
+function buildOutcome(status, detail) {
+    return {status, detail};
+}
+
+/**
+ * @summary Builds a `failed` outcome envelope while omitting falsy `kbRestartError` keys.
+ * @param {Object} options Failure detail fields plus optional `kbRestartError`.
+ * @param {String|null} [options.kbRestartError=null] Optional `kb-server` restart error; omitted when falsy.
+ * @returns {{status: 'failed', detail: Object}}
+ */
+function buildFailedOutcome({kbRestartError = null, ...detail}) {
+    return buildOutcome('failed', {
+        ...detail,
+        ...(kbRestartError ? {kbRestartError} : {})
+    });
+}
+
+/**
  * @summary Verifies bundle survivability, computes a SHA-256 digest over `bundle-meta.json` and `<bundleRoot>/kb`
  * payloads, and streams the KB JSONL payload once to collect expected IDs and one sampled embedding.
  *
@@ -142,6 +298,8 @@ export async function inspectAndHashKbBundle({
     expectedDimension = null,
     fsModule          = fs
 } = {}) {
+    const fail = (reason, extra = {}) => ({ok: false, reason, ...extra});
+
     const checkMeta = candidateMeta => {
         const restorable = isBundleRestorable(candidateMeta?.integrity),
               kbCheck    = Array.isArray(candidateMeta?.integrity)
@@ -159,56 +317,35 @@ export async function inspectAndHashKbBundle({
         return {valid, restorable, kbCheck};
     };
 
-    if (meta !== undefined) {
-        const {valid, restorable, kbCheck} = checkMeta(meta);
-        if (!valid) {
-            return {
-                ok         : false,
-                reason     : 'bundle-integrity-check-failed',
-                restorable,
-                kbIntegrity: kbCheck
-            };
-        }
+    let metaCheck = meta !== undefined ? checkMeta(meta) : null;
+
+    if (metaCheck && !metaCheck.valid) {
+        return buildBundleIntegrityFailure(metaCheck);
     }
 
-    if (typeof bundleRoot !== 'string' || bundleRoot.length === 0) {
-        return {
-            ok    : false,
-            reason: 'bundle-root-missing'
-        };
+    if (!isNonEmptyString(bundleRoot)) {
+        return fail('bundle-root-missing');
     }
 
     const metaPath = path.join(bundleRoot, 'bundle-meta.json'),
           kbDir    = path.join(bundleRoot, 'kb');
 
     if (!await fsModule.pathExists(metaPath) || !await fsModule.pathExists(kbDir)) {
-        return {
-            ok    : false,
-            reason: 'bundle-kb-files-missing'
-        };
+        return fail('bundle-kb-files-missing');
     }
 
-    const resolvedMeta                 = meta !== undefined ? meta : await fsModule.readJson(metaPath),
-          {valid, restorable, kbCheck} = checkMeta(resolvedMeta);
-
-    if (!valid) {
-        return {
-            ok         : false,
-            reason     : 'bundle-integrity-check-failed',
-            restorable,
-            kbIntegrity: kbCheck
-        };
+    if (!metaCheck) {
+        metaCheck = checkMeta(await fsModule.readJson(metaPath));
+        if (!metaCheck.valid) {
+            return buildBundleIntegrityFailure(metaCheck);
+        }
     }
 
-    const entries      = await fsModule.readdir(kbDir),
-          payloadNames = entries.filter(isBundlePayload).sort(),
-          payloadFiles = payloadNames.map(name => path.join(kbDir, name));
+    const {kbCheck}                    = metaCheck,
+          {payloadNames, payloadFiles} = await listKbPayloadFiles(kbDir, fsModule);
 
     if (payloadFiles.length === 0) {
-        return {
-            ok    : false,
-            reason: 'bundle-kb-payload-missing'
-        };
+        return fail('bundle-kb-payload-missing');
     }
 
     const hash = crypto.createHash('sha256');
@@ -225,66 +362,40 @@ export async function inspectAndHashKbBundle({
           seenIds   = new Set();
     let   sampleRow = null;
 
-    for (const filePath of payloadFiles) {
-        const reader = openBundlePayload(filePath);
-
-        try {
-            for await (const line of reader) {
-                if (!line.trim()) {
-                    continue;
-                }
-
-                const row = JSON.parse(line);
-
-                if (typeof row?.id !== 'string' || row.id.length === 0) {
-                    return {
-                        ok    : false,
-                        reason: 'bundle-row-missing-id',
-                        bundleSha
-                    };
-                }
-
-                if (seenIds.has(row.id)) {
-                    return {
-                        ok         : false,
-                        reason     : 'bundle-duplicate-row-id',
-                        duplicateId: row.id,
-                        bundleSha
-                    };
-                }
-
-                if (!isValidVector(row.embedding, expectedDimension)) {
-                    return {
-                        ok    : false,
-                        reason: 'bundle-row-invalid-embedding',
-                        rowId : row.id,
-                        bundleSha
-                    };
-                }
-
-                seenIds.add(row.id);
-                sourceIds.push(row.id);
-
-                if (!sampleRow) {
-                    sampleRow = {
-                        id       : row.id,
-                        embedding: Array.from(row.embedding)
-                    };
-                }
-            }
-        } finally {
-            closeBundlePayload(reader);
+    const rowFailure = await forEachKbBundleRow(payloadFiles, row => {
+        if (!isNonEmptyString(row?.id)) {
+            return fail('bundle-row-missing-id', {bundleSha});
         }
+
+        if (seenIds.has(row.id)) {
+            return fail('bundle-duplicate-row-id', {duplicateId: row.id, bundleSha});
+        }
+
+        if (!isValidVector(row.embedding, expectedDimension)) {
+            return fail('bundle-row-invalid-embedding', {rowId: row.id, bundleSha});
+        }
+
+        seenIds.add(row.id);
+        sourceIds.push(row.id);
+
+        if (!sampleRow) {
+            sampleRow = {
+                id       : row.id,
+                embedding: Array.from(row.embedding)
+            };
+        }
+    });
+
+    if (rowFailure) {
+        return rowFailure;
     }
 
     if (sourceIds.length !== kbCheck.bundleCount) {
-        return {
-            ok           : false,
-            reason       : 'bundle-row-count-mismatch',
+        return fail('bundle-row-count-mismatch', {
             expectedCount: kbCheck.bundleCount,
             observedCount: sourceIds.length,
             bundleSha
-        };
+        });
     }
 
     return {
@@ -316,8 +427,7 @@ export async function streamKbBundleIntoCollection({
     batchSize         = DEFAULT_SHADOW_BATCH_SIZE,
     fsModule          = fs
 } = {}) {
-    const entries      = await fsModule.readdir(kbDir),
-          payloadFiles = entries.filter(isBundlePayload).sort().map(name => path.join(kbDir, name));
+    const {payloadFiles} = await listKbPayloadFiles(kbDir, fsModule);
 
     let batch       = [],
         loadedCount = 0;
@@ -349,38 +459,26 @@ export async function streamKbBundleIntoCollection({
         loadedCount += current.length;
     };
 
-    for (const filePath of payloadFiles) {
-        const reader = openBundlePayload(filePath);
-
-        try {
-            for await (const line of reader) {
-                if (!line.trim()) {
-                    continue;
-                }
-
-                const row = JSON.parse(line);
-
-                if (typeof row?.id !== 'string' || row.id.length === 0 || !isValidVector(row.embedding, expectedDimension)) {
-                    throw new Error(`streamKbBundleIntoCollection: invalid row '${row?.id ?? 'unknown'}' in ${filePath}`);
-                }
-
-                batch.push({
-                    id       : row.id,
-                    embedding: row.embedding,
-                    metadata : row.metadata ?? {},
-                    document : row.document ?? null
-                });
-
-                if (batch.length >= batchSize) {
-                    await flushBatch();
-                }
+    await forEachKbBundleRow(
+        payloadFiles,
+        async (row, filePath) => {
+            if (!isNonEmptyString(row?.id) || !isValidVector(row.embedding, expectedDimension)) {
+                throw new Error(`streamKbBundleIntoCollection: invalid row '${row?.id ?? 'unknown'}' in ${filePath}`);
             }
 
-            await flushBatch();
-        } finally {
-            closeBundlePayload(reader);
-        }
-    }
+            batch.push({
+                id       : row.id,
+                embedding: row.embedding,
+                metadata : row.metadata ?? {},
+                document : row.document ?? null
+            });
+
+            if (batch.length >= batchSize) {
+                await flushBatch();
+            }
+        },
+        flushBatch
+    );
 
     return {loadedCount};
 }
@@ -437,9 +535,9 @@ export async function measureChromaDiskHeadroom({
 } = {}) {
     let liveSegmentBytes = 0;
 
-    if (typeof dataDir === 'string' && dataDir.length > 0 && Array.isArray(vectorSegmentIds)) {
+    if (isNonEmptyString(dataDir) && Array.isArray(vectorSegmentIds)) {
         for (const segmentId of vectorSegmentIds) {
-            if (typeof segmentId !== 'string' || segmentId.length === 0) {
+            if (!isNonEmptyString(segmentId)) {
                 continue;
             }
             const segmentDir = path.join(dataDir, segmentId);
@@ -463,14 +561,10 @@ export async function measureChromaDiskHeadroom({
         liveSegmentBytes,
         hnswOccupancy
     });
+    const fail = (reason, freeBytes = null) => ({ok: false, freeBytes, requiredBytes, reason});
 
-    if (typeof dataDir !== 'string' || dataDir.length === 0 || typeof fsModule?.statfs !== 'function') {
-        return {
-            ok       : false,
-            freeBytes: null,
-            requiredBytes,
-            reason   : 'chroma-statfs-unavailable'
-        };
+    if (!isNonEmptyString(dataDir) || typeof fsModule?.statfs !== 'function') {
+        return fail('chroma-statfs-unavailable');
     }
 
     let freeBytes;
@@ -478,21 +572,11 @@ export async function measureChromaDiskHeadroom({
         const stats = await fsModule.statfs(dataDir);
         freeBytes = Number(BigInt(stats.bavail) * BigInt(stats.bsize));
     } catch (error) {
-        return {
-            ok       : false,
-            freeBytes: null,
-            requiredBytes,
-            reason   : `chroma-statfs-failed: ${error?.message ?? String(error)}`
-        };
+        return fail(`chroma-statfs-failed: ${formatErrorMessage(error)}`);
     }
 
     if (!Number.isFinite(freeBytes) || freeBytes < requiredBytes) {
-        return {
-            ok       : false,
-            freeBytes: Number.isFinite(freeBytes) ? freeBytes : null,
-            requiredBytes,
-            reason   : 'insufficient-free-disk-for-shadow'
-        };
+        return fail('insufficient-free-disk-for-shadow', Number.isFinite(freeBytes) ? freeBytes : null);
     }
 
     return {
@@ -520,25 +604,19 @@ export async function waitForChromaHeartbeat({
     clock          = Date.now,
     sleep          = defaultSleep
 } = {}) {
-    const startedAt = clock();
-    let   lastError = null;
-
-    while (true) {
-        try {
+    await pollUntilDeadline(
+        async () => {
             await heartbeatFn();
-            return;
-        } catch (error) {
-            lastError = error;
-        }
-
-        if (clock() - startedAt >= timeoutMs) {
+            return true;
+        },
+        lastError => {
+            const resolved = lastError === NO_POLL_ERROR ? null : lastError;
             throw new Error(
-                `Chroma did not become ready within ${timeoutMs}ms after restart: ${lastError?.message ?? String(lastError)}`
+                `Chroma did not become ready within ${timeoutMs}ms after restart: ${formatErrorMessage(resolved)}`
             );
-        }
-
-        await sleep(pollIntervalMs);
-    }
+        },
+        {timeoutMs, pollIntervalMs, clock, sleep}
+    );
 }
 
 /**
@@ -618,16 +696,13 @@ export async function validateCanonicalCollectionAgainstBundle({
         extraIds.length === 0 &&
         sampleValid;
 
-    let reason = null;
-    if (!valid) {
-        if (observedCount !== expectedCount) {
-            reason = 'post-restart-count-mismatch';
-        } else if (missingCount > 0 || extraIds.length > 0 || observedSet.size !== expectedSet.size) {
-            reason = 'post-restart-id-set-mismatch';
-        } else {
-            reason = 'post-restart-sample-embedding-mismatch';
-        }
-    }
+    const reason = valid
+        ? null
+        : (observedCount !== expectedCount
+            ? 'post-restart-count-mismatch'
+            : (missingCount > 0 || extraIds.length > 0 || observedSet.size !== expectedSet.size
+                ? 'post-restart-id-set-mismatch'
+                : 'post-restart-sample-embedding-mismatch'));
 
     return {
         valid,
@@ -661,41 +736,28 @@ export async function waitForKbWriteDrainAck({
     clock          = Date.now,
     sleep          = defaultSleep
 } = {}) {
-    const startedAt = clock();
-    let   lastGate  = null,
-          lastErrorMsg = null;
+    let lastGate = null;
 
-    while (true) {
-        try {
+    return pollUntilDeadline(
+        async () => {
             const writeGate = await probeKbWriteGate();
-            lastGate     = writeGate ?? null;
-            lastErrorMsg = null;
+            lastGate = writeGate ?? null;
 
             if (
                 writeGate?.gate === 'closed' &&
                 writeGate?.leaseId === leaseId &&
                 writeGate?.inFlightWrites === 0
             ) {
-                return {
-                    acknowledged  : true,
-                    writeGate,
-                    lastProbeError: null
-                };
+                return {acknowledged: true, writeGate, lastProbeError: null};
             }
-        } catch (error) {
-            lastErrorMsg = error?.message ?? String(error);
-        }
-
-        if (clock() - startedAt >= timeoutMs) {
-            return {
-                acknowledged  : false,
-                writeGate     : lastGate,
-                lastProbeError: lastErrorMsg
-            };
-        }
-
-        await sleep(pollIntervalMs);
-    }
+        },
+        lastError => ({
+            acknowledged  : false,
+            writeGate     : lastGate,
+            lastProbeError: lastError === NO_POLL_ERROR ? null : formatErrorMessage(lastError)
+        }),
+        {timeoutMs, pollIntervalMs, clock, sleep}
+    );
 }
 
 /**
@@ -732,48 +794,32 @@ export async function waitForKbWriteDrainAck({
  */
 export function createDefragHealOperation({
     getExpectedCollection,
-    readDeadElements,
-    withWriterFence,
-    probeKbWriteGate,
-    writeBackupBundle,
-    inspectBundle        = inspectAndHashKbBundle,
-    checkFreeDisk,
-    promoteShadow,
-    restartService,
-    waitForChromaReady   = async () => {},
-    revalidateCanonical,
-    restoreFromBundle,
-    readAttemptState     = async () => null,
-    writeAttemptState    = async () => {},
-    clearAttemptState    = async () => {},
-    discardAbortedShadow = async () => {},
-    drainTimeoutMs       = DEFAULT_DRAIN_ACK_TIMEOUT_MS,
-    drainPollIntervalMs  = DEFAULT_DRAIN_ACK_POLL_INTERVAL_MS,
-    clock                = Date.now,
-    sleep                = defaultSleep
+    drainTimeoutMs      = DEFAULT_DRAIN_ACK_TIMEOUT_MS,
+    drainPollIntervalMs = DEFAULT_DRAIN_ACK_POLL_INTERVAL_MS,
+    ...options
 } = {}) {
-    const required = {
+    const fns = {
         getExpectedCollection,
-        readDeadElements,
-        withWriterFence,
-        probeKbWriteGate,
-        writeBackupBundle,
-        inspectBundle,
-        checkFreeDisk,
-        promoteShadow,
-        restartService,
-        waitForChromaReady,
-        revalidateCanonical,
-        restoreFromBundle,
-        readAttemptState,
-        writeAttemptState,
-        clearAttemptState,
-        discardAbortedShadow,
-        clock,
-        sleep
+        readDeadElements    : options.readDeadElements,
+        withWriterFence     : options.withWriterFence,
+        probeKbWriteGate    : options.probeKbWriteGate,
+        writeBackupBundle   : options.writeBackupBundle,
+        inspectBundle       : orDefault(options.inspectBundle, inspectAndHashKbBundle),
+        checkFreeDisk       : options.checkFreeDisk,
+        promoteShadow       : options.promoteShadow,
+        restartService      : options.restartService,
+        waitForChromaReady  : orDefault(options.waitForChromaReady, NOOP_ASYNC),
+        revalidateCanonical : options.revalidateCanonical,
+        restoreFromBundle   : options.restoreFromBundle,
+        readAttemptState    : orDefault(options.readAttemptState, NULL_ASYNC),
+        writeAttemptState   : orDefault(options.writeAttemptState, NOOP_ASYNC),
+        clearAttemptState   : orDefault(options.clearAttemptState, NOOP_ASYNC),
+        discardAbortedShadow: orDefault(options.discardAbortedShadow, NOOP_ASYNC),
+        clock               : orDefault(options.clock, Date.now),
+        sleep               : orDefault(options.sleep, defaultSleep)
     };
 
-    for (const [name, value] of Object.entries(required)) {
+    for (const [name, value] of Object.entries(fns)) {
         if (typeof value !== 'function') {
             throw new TypeError(`createDefragHealOperation: ${name} must be a function`);
         }
@@ -781,42 +827,95 @@ export function createDefragHealOperation({
 
     const refreshKbServerSafely = async () => {
         try {
-            await restartService('kb-server');
+            await fns.restartService('kb-server');
             return {kbServerRestarted: true, kbRestartError: null};
         } catch (kbError) {
             return {
                 kbServerRestarted: false,
-                kbRestartError   : kbError?.message ?? String(kbError)
+                kbRestartError   : formatErrorMessage(kbError)
             };
         }
     };
 
     const readAttemptStateSafely = async () => {
         try {
-            return await readAttemptState();
+            return await fns.readAttemptState();
         } catch {
             return null;
         }
     };
 
-    return async function defragHealOperation({collection, now} = {}) {
-        const expectedCollection = getExpectedCollection();
+    const withDrainedWriterFence = task => fns.withWriterFence(async ({lease} = {}) => {
+        const leaseId = isNonEmptyString(lease?.leaseId) ? lease.leaseId : null;
 
-        if (
-            typeof expectedCollection !== 'string' ||
-            expectedCollection.length === 0 ||
-            typeof collection !== 'string' ||
-            collection !== expectedCollection
-        ) {
-            return {
-                status: 'unsafe-input',
-                detail: {
-                    reason            : 'unsupported-defrag-target',
-                    collection        : collection ?? null,
-                    expectedCollection: expectedCollection ?? null
-                }
-            };
+        if (!leaseId) {
+            return buildOutcome('deferred', {reason: 'writer-fence-missing-lease-id'});
         }
+
+        const drainAck = await waitForKbWriteDrainAck({
+            leaseId,
+            probeKbWriteGate: fns.probeKbWriteGate,
+            timeoutMs       : drainTimeoutMs,
+            pollIntervalMs  : drainPollIntervalMs,
+            clock           : fns.clock,
+            sleep           : fns.sleep
+        });
+
+        if (!drainAck.acknowledged) {
+            return buildOutcome('deferred', {
+                reason        : 'kb-write-drain-unacknowledged',
+                leaseId,
+                timeoutMs     : drainTimeoutMs,
+                lastWriteGate : drainAck.writeGate,
+                lastProbeError: drainAck.lastProbeError
+            });
+        }
+
+        return task();
+    });
+
+    return async function defragHealOperation({collection, now} = {}) {
+        const expectedCollection = fns.getExpectedCollection();
+
+        if (!isNonEmptyString(expectedCollection) || typeof collection !== 'string' || collection !== expectedCollection) {
+            return buildOutcome('unsafe-input', {
+                reason            : 'unsupported-defrag-target',
+                collection        : collection ?? null,
+                expectedCollection: expectedCollection ?? null
+            });
+        }
+
+        /**
+         * @summary Persists best-effort durable defrag attempt state, swallowing write failures.
+         * @param {Object} options State fields (`bundleRoot`, `bundleInfo`, `phase`, `failedStep`, optional `baseState`/`expectedDimension`/extras).
+         * @returns {Promise<void>}
+         */
+        const persistAttemptState = async ({
+            baseState         = null,
+            bundleRoot,
+            bundleInfo,
+            expectedDimension = null,
+            phase,
+            failedStep,
+            ...extra
+        }) => {
+            try {
+                await fns.writeAttemptState({
+                    ...(baseState ?? {}),
+                    targetName       : 'knowledge-base',
+                    collectionName   : expectedCollection,
+                    bundleRoot,
+                    bundleSha        : bundleInfo.bundleSha,
+                    expectedCount    : bundleInfo.expectedCount,
+                    expectedDimension: expectedDimension ?? null,
+                    phase,
+                    failedStep,
+                    ...extra
+                });
+            } catch {
+                // Best-effort durable state write; structured failed outcome still carries bundleSha/bundleRoot.
+            }
+        };
 
         const completePostPromotionVerification = async ({
             bundleRoot,
@@ -828,30 +927,30 @@ export function createDefragHealOperation({
             observationBefore            = null,
             promotion                    = null
         }) => {
-            const persistUnverifiedState = async (phase, failedStep, lastError = null) => {
-                try {
-                    await writeAttemptState({
-                        targetName       : 'knowledge-base',
-                        collectionName   : expectedCollection,
-                        bundleRoot,
-                        bundleSha        : bundleInfo.bundleSha,
-                        expectedCount    : bundleInfo.expectedCount,
-                        expectedDimension: expectedDimension ?? null,
-                        shadowName       : promotion?.shadowName ?? null,
-                        parkingName      : promotion?.parkingName ?? null,
-                        parkingDeleted   : promotion?.parkingDeleted ?? null,
-                        phase,
-                        failedStep,
-                        ...(lastError ? {lastError} : {})
-                    });
-                } catch {
-                    // Best-effort durable state write; structured failed outcome still carries bundleSha/bundleRoot.
-                }
+            const promotionFields = {
+                shadowName    : promotion?.shadowName ?? null,
+                parkingName   : promotion?.parkingName ?? null,
+                parkingDeleted: promotion?.parkingDeleted ?? null
             };
 
-            const reconcileMeta = reconciledInterruptedAttempt
-                ? {reconciledInterruptedAttempt: true, resumedFromPhase: initialPhase}
-                : {};
+            const persistUnverifiedState = (phase, failedStep, lastError = null) => persistAttemptState({
+                bundleRoot,
+                bundleInfo,
+                expectedDimension,
+                phase,
+                failedStep,
+                ...promotionFields,
+                ...(lastError ? {lastError} : {})
+            });
+
+            const baseDetail = {
+                collection: expectedCollection,
+                bundleSha : bundleInfo.bundleSha,
+                bundleRoot,
+                ...(reconciledInterruptedAttempt
+                    ? {reconciledInterruptedAttempt: true, resumedFromPhase: initialPhase}
+                    : {})
+            };
 
             if (initialPhase !== 'kb-server-refresh-pending') {
                 const needsChromaRestart = (
@@ -866,39 +965,33 @@ export function createDefragHealOperation({
                 try {
                     if (needsChromaRestart) {
                         await persistUnverifiedState('chroma-restarting', null);
-                        await restartService('chroma');
+                        await fns.restartService('chroma');
                     }
 
                     currentStep = 'chroma-readiness';
-                    await waitForChromaReady();
+                    await fns.waitForChromaReady();
 
                     currentStep = 'post-restart-revalidation';
-                    validation = await revalidateCanonical({
+                    validation = await fns.revalidateCanonical({
                         collectionName: expectedCollection,
                         expectedIds   : bundleInfo.sourceIds,
                         sampleRow     : bundleInfo.sampleRow
                     });
                 } catch (stepError) {
-                    const errorMsg = stepError?.message ?? String(stepError);
+                    const errorMsg = formatErrorMessage(stepError);
                     await persistUnverifiedState('post-promotion-unverified', currentStep, errorMsg);
                     const {kbServerRestarted, kbRestartError} = await refreshKbServerSafely();
 
-                    return {
-                        status: 'failed',
-                        detail: {
-                            reason              : `${currentStep}-failed`,
-                            failedStep          : currentStep,
-                            error               : errorMsg,
-                            collection          : expectedCollection,
-                            expectedCount       : bundleInfo.expectedCount,
-                            bundleSha           : bundleInfo.bundleSha,
-                            bundleRoot,
-                            postRestartValidated: false,
-                            kbServerRestarted,
-                            ...reconcileMeta,
-                            ...(kbRestartError ? {kbRestartError} : {})
-                        }
-                    };
+                    return buildFailedOutcome({
+                        ...baseDetail,
+                        reason              : `${currentStep}-failed`,
+                        failedStep          : currentStep,
+                        error               : errorMsg,
+                        expectedCount       : bundleInfo.expectedCount,
+                        postRestartValidated: false,
+                        kbServerRestarted,
+                        kbRestartError
+                    });
                 }
 
                 if (!validation?.valid) {
@@ -906,7 +999,7 @@ export function createDefragHealOperation({
                         restoreError = null;
 
                     try {
-                        await restoreFromBundle({
+                        await fns.restoreFromBundle({
                             bundleRoot,
                             kbDir      : bundleInfo.kbDir,
                             expectedIds: bundleInfo.sourceIds,
@@ -914,7 +1007,7 @@ export function createDefragHealOperation({
                         });
                         restored = true;
                     } catch (error) {
-                        restoreError = error?.message ?? String(error);
+                        restoreError = formatErrorMessage(error);
                     }
 
                     const {kbServerRestarted, kbRestartError} = await refreshKbServerSafely(),
@@ -927,7 +1020,7 @@ export function createDefragHealOperation({
                           ].filter(Boolean).join('; ') || null;
 
                     if (restored && kbServerRestarted) {
-                        await clearAttemptState();
+                        await fns.clearAttemptState();
                     } else {
                         await persistUnverifiedState(
                             restored ? 'kb-server-refresh-pending' : 'post-promotion-unverified',
@@ -936,25 +1029,19 @@ export function createDefragHealOperation({
                         );
                     }
 
-                    return {
-                        status: 'failed',
-                        detail: {
-                            reason        : validation?.reason || 'post-restart-validation-mismatch',
-                            failedStep,
-                            collection    : expectedCollection,
-                            expectedCount : validation?.expectedCount ?? bundleInfo.expectedCount,
-                            observedCount : validation?.observedCount ?? null,
-                            missingIdCount: validation?.missingIdCount ?? null,
-                            extraIdCount  : validation?.extraIdCount ?? null,
-                            sampleValid   : validation?.sampleValid ?? false,
-                            bundleSha     : bundleInfo.bundleSha,
-                            bundleRoot,
-                            restored,
-                            kbServerRestarted,
-                            ...reconcileMeta,
-                            ...(combinedRestoreError ? {restoreError: combinedRestoreError} : {})
-                        }
-                    };
+                    return buildFailedOutcome({
+                        ...baseDetail,
+                        reason        : validation?.reason || 'post-restart-validation-mismatch',
+                        failedStep,
+                        expectedCount : validation?.expectedCount ?? bundleInfo.expectedCount,
+                        observedCount : validation?.observedCount ?? null,
+                        missingIdCount: validation?.missingIdCount ?? null,
+                        extraIdCount  : validation?.extraIdCount ?? null,
+                        sampleValid   : validation?.sampleValid ?? false,
+                        restored,
+                        kbServerRestarted,
+                        ...(combinedRestoreError ? {restoreError: combinedRestoreError} : {})
+                    });
                 }
             }
 
@@ -962,126 +1049,60 @@ export function createDefragHealOperation({
 
             if (!kbServerRestarted) {
                 await persistUnverifiedState('kb-server-refresh-pending', 'kb-server-restart', kbRestartError);
-                return {
-                    status: 'failed',
-                    detail: {
-                        reason              : 'kb-server-restart-failed',
-                        failedStep          : 'kb-server-restart',
-                        error               : kbRestartError,
-                        collection          : expectedCollection,
-                        expectedCount       : bundleInfo.expectedCount,
-                        observedCount       : bundleInfo.expectedCount,
-                        bundleSha           : bundleInfo.bundleSha,
-                        bundleRoot,
-                        postRestartValidated: true,
-                        kbServerRestarted   : false,
-                        ...reconcileMeta
-                    }
-                };
+                return buildFailedOutcome({
+                    ...baseDetail,
+                    reason              : 'kb-server-restart-failed',
+                    failedStep          : 'kb-server-restart',
+                    error               : kbRestartError,
+                    expectedCount       : bundleInfo.expectedCount,
+                    observedCount       : bundleInfo.expectedCount,
+                    postRestartValidated: true,
+                    kbServerRestarted   : false
+                });
             }
 
-            await clearAttemptState();
+            await fns.clearAttemptState();
 
-            return {
-                status: 'healed',
-                detail: {
-                    collection         : expectedCollection,
-                    bundleSha          : bundleInfo.bundleSha,
-                    bundleRoot,
-                    expectedCount      : bundleInfo.expectedCount,
-                    observedCount      : bundleInfo.expectedCount,
-                    deadFractionBefore : observationBefore?.deadFraction ?? null,
-                    hnswOccupancyBefore: observationBefore?.hnswOccupancy ?? null,
-                    liveCountBefore    : observationBefore?.liveCount ?? null,
-                    shadowName         : promotion?.shadowName ?? null,
-                    parkingName        : promotion?.parkingName ?? null,
-                    parkingDeleted     : promotion?.parkingDeleted ?? null,
-                    ...reconcileMeta
-                }
-            };
-        };
-
-        const acquireAndDrainOrDefer = async lease => {
-            const leaseId = typeof lease?.leaseId === 'string' && lease.leaseId.length > 0
-                ? lease.leaseId
-                : null;
-
-            if (!leaseId) {
-                return {
-                    deferred: {
-                        status: 'deferred',
-                        detail: {reason: 'writer-fence-missing-lease-id'}
-                    }
-                };
-            }
-
-            const drainAck = await waitForKbWriteDrainAck({
-                leaseId,
-                probeKbWriteGate,
-                timeoutMs     : drainTimeoutMs,
-                pollIntervalMs: drainPollIntervalMs,
-                clock,
-                sleep
+            return buildOutcome('healed', {
+                ...baseDetail,
+                expectedCount      : bundleInfo.expectedCount,
+                observedCount      : bundleInfo.expectedCount,
+                deadFractionBefore : observationBefore?.deadFraction ?? null,
+                hnswOccupancyBefore: observationBefore?.hnswOccupancy ?? null,
+                liveCountBefore    : observationBefore?.liveCount ?? null,
+                ...promotionFields
             });
-
-            if (!drainAck.acknowledged) {
-                return {
-                    deferred: {
-                        status: 'deferred',
-                        detail: {
-                            reason        : 'kb-write-drain-unacknowledged',
-                            leaseId,
-                            timeoutMs     : drainTimeoutMs,
-                            lastWriteGate : drainAck.writeGate,
-                            lastProbeError: drainAck.lastProbeError
-                        }
-                    }
-                };
-            }
-
-            return {deferred: null};
         };
 
         const initialAttemptState = await readAttemptStateSafely();
 
         if (isUnverifiedDefragAttemptState(initialAttemptState)) {
-            return withWriterFence(async ({lease} = {}) => {
-                const {deferred} = await acquireAndDrainOrDefer(lease);
-                if (deferred) {
-                    return deferred;
-                }
-
+            return withDrainedWriterFence(async () => {
                 const priorAttempt = await readAttemptStateSafely();
                 if (!isUnverifiedDefragAttemptState(priorAttempt)) {
-                    return {
-                        status: 'deferred',
-                        detail: {reason: 'prior-attempt-already-reconciled'}
-                    };
+                    return buildOutcome('deferred', {reason: 'prior-attempt-already-reconciled'});
                 }
 
-                const bundleInfo = await inspectBundle({
+                const bundleInfo = await fns.inspectBundle({
                     bundleRoot       : priorAttempt.bundleRoot,
                     expectedDimension: priorAttempt.expectedDimension ?? null
                 });
 
                 if (!bundleInfo?.ok || (priorAttempt.bundleSha && bundleInfo.bundleSha !== priorAttempt.bundleSha)) {
                     const {kbServerRestarted, kbRestartError} = await refreshKbServerSafely();
-                    return {
-                        status: 'failed',
-                        detail: {
-                            reason                      : bundleInfo?.ok ? 'reconcile-bundle-sha-mismatch' : (bundleInfo?.reason || 'reconcile-bundle-unavailable'),
-                            failedStep                  : 'reconcile-bundle',
-                            collection                  : expectedCollection,
-                            bundleRoot                  : priorAttempt.bundleRoot ?? null,
-                            bundleSha                   : priorAttempt.bundleSha ?? bundleInfo?.bundleSha ?? null,
-                            observedBundleSha           : bundleInfo?.bundleSha ?? null,
-                            postRestartValidated        : false,
-                            kbServerRestarted,
-                            reconciledInterruptedAttempt: true,
-                            resumedFromPhase            : priorAttempt.phase,
-                            ...(kbRestartError ? {kbRestartError} : {})
-                        }
-                    };
+                    return buildFailedOutcome({
+                        reason                      : bundleInfo?.ok ? 'reconcile-bundle-sha-mismatch' : (bundleInfo?.reason || 'reconcile-bundle-unavailable'),
+                        failedStep                  : 'reconcile-bundle',
+                        collection                  : expectedCollection,
+                        bundleRoot                  : priorAttempt.bundleRoot ?? null,
+                        bundleSha                   : priorAttempt.bundleSha ?? bundleInfo?.bundleSha ?? null,
+                        observedBundleSha           : bundleInfo?.bundleSha ?? null,
+                        postRestartValidated        : false,
+                        kbServerRestarted,
+                        reconciledInterruptedAttempt: true,
+                        resumedFromPhase            : priorAttempt.phase,
+                        kbRestartError
+                    });
                 }
 
                 return completePostPromotionVerification({
@@ -1091,91 +1112,67 @@ export function createDefragHealOperation({
                     initialPhase                : priorAttempt.phase,
                     reconciledInterruptedAttempt: true,
                     priorFailedStep             : priorAttempt.failedStep ?? null,
-                    promotion                   : {
-                        shadowName    : priorAttempt.shadowName ?? null,
-                        parkingName   : priorAttempt.parkingName ?? null,
-                        parkingDeleted: priorAttempt.parkingDeleted ?? null
-                    }
+                    promotion                   : priorAttempt
                 });
             });
         }
 
-        const {observation, gcDefragThreshold} = await readDeadElements();
+        const {observation, gcDefragThreshold} = await fns.readDeadElements();
 
         if (!Number.isFinite(gcDefragThreshold) || gcDefragThreshold <= 0 || gcDefragThreshold >= 1) {
-            return {
-                status: 'unsafe-input',
-                detail: {
-                    reason           : 'invalid-defrag-threshold',
-                    gcDefragThreshold: gcDefragThreshold ?? null
-                }
-            };
+            return buildOutcome('unsafe-input', {
+                reason           : 'invalid-defrag-threshold',
+                gcDefragThreshold: gcDefragThreshold ?? null
+            });
         }
 
         if (!observation || observation.status !== 'ok') {
-            return {
-                status: 'deferred',
-                detail: {
-                    reason           : 'dead-element-observation-unavailable',
-                    observationStatus: observation?.status ?? 'missing',
-                    observationReason: observation?.reason ?? null
-                }
-            };
+            return buildOutcome('deferred', {
+                reason           : 'dead-element-observation-unavailable',
+                observationStatus: observation?.status ?? 'missing',
+                observationReason: observation?.reason ?? null
+            });
         }
 
         if (!Number.isSafeInteger(observation.liveCount) || observation.liveCount <= 0) {
-            return {
-                status: 'deferred',
-                detail: {
-                    reason   : 'empty-live-collection',
-                    liveCount: observation.liveCount ?? null
-                }
-            };
+            return buildOutcome('deferred', {
+                reason   : 'empty-live-collection',
+                liveCount: observation.liveCount ?? null
+            });
         }
 
         if (!Number.isFinite(observation.deadFraction) || observation.deadFraction <= gcDefragThreshold) {
-            return {
-                status: 'deferred',
-                detail: {
-                    reason       : 'below-defrag-threshold',
-                    deadFraction : observation.deadFraction ?? null,
-                    gcDefragThreshold,
-                    liveCount    : observation.liveCount,
-                    hnswOccupancy: observation.hnswOccupancy ?? null
-                }
-            };
+            return buildOutcome('deferred', {
+                reason       : 'below-defrag-threshold',
+                deadFraction : observation.deadFraction ?? null,
+                gcDefragThreshold,
+                liveCount    : observation.liveCount,
+                hnswOccupancy: observation.hnswOccupancy ?? null
+            });
         }
 
-        return withWriterFence(async ({lease} = {}) => {
-            const {deferred} = await acquireAndDrainOrDefer(lease);
-            if (deferred) {
-                return deferred;
-            }
+        return withDrainedWriterFence(async () => {
+            await fns.discardAbortedShadow();
 
-            await discardAbortedShadow();
-
-            const backupResult = await writeBackupBundle(),
-                  bundleInfo   = await inspectBundle({
+            const backupResult = await fns.writeBackupBundle(),
+                  bundleInfo   = await fns.inspectBundle({
                       bundleRoot       : backupResult?.bundleRoot,
                       meta             : backupResult?.meta,
                       expectedDimension: observation.dimension ?? null
                   });
 
             if (!bundleInfo?.ok) {
-                return {
-                    status: 'failed',
-                    detail: {
-                        reason     : bundleInfo?.reason || 'bundle-integrity-check-failed',
-                        failedStep : 'bundle-integrity',
-                        bundleRoot : backupResult?.bundleRoot ?? null,
-                        bundleSha  : bundleInfo?.bundleSha ?? null,
-                        restorable : bundleInfo?.restorable ?? null,
-                        kbIntegrity: bundleInfo?.kbIntegrity ?? null
-                    }
-                };
+                return buildFailedOutcome({
+                    reason     : bundleInfo?.reason || 'bundle-integrity-check-failed',
+                    failedStep : 'bundle-integrity',
+                    bundleRoot : backupResult?.bundleRoot ?? null,
+                    bundleSha  : bundleInfo?.bundleSha ?? null,
+                    restorable : bundleInfo?.restorable ?? null,
+                    kbIntegrity: bundleInfo?.kbIntegrity ?? null
+                });
             }
 
-            const diskPreflight = await checkFreeDisk({
+            const diskPreflight = await fns.checkFreeDisk({
                 liveCount       : bundleInfo.expectedCount,
                 dimension       : observation.dimension ?? 4096,
                 hnswOccupancy   : observation.hnswOccupancy ?? 0,
@@ -1183,86 +1180,62 @@ export function createDefragHealOperation({
             });
 
             if (!diskPreflight?.ok) {
-                return {
-                    status: 'deferred',
-                    detail: {
-                        reason       : diskPreflight?.reason || 'insufficient-free-disk-for-shadow',
-                        freeBytes    : diskPreflight?.freeBytes ?? null,
-                        requiredBytes: diskPreflight?.requiredBytes ?? null,
-                        bundleSha    : bundleInfo.bundleSha,
-                        bundleRoot   : backupResult.bundleRoot
-                    }
-                };
+                return buildOutcome('deferred', {
+                    reason       : diskPreflight?.reason || 'insufficient-free-disk-for-shadow',
+                    freeBytes    : diskPreflight?.freeBytes ?? null,
+                    requiredBytes: diskPreflight?.requiredBytes ?? null,
+                    bundleSha    : bundleInfo.bundleSha,
+                    bundleRoot   : backupResult.bundleRoot
+                });
             }
 
             let promotion;
             try {
-                promotion = await promoteShadow({
+                promotion = await fns.promoteShadow({
                     collectionName   : expectedCollection,
                     bundleRoot       : backupResult.bundleRoot,
                     kbDir            : bundleInfo.kbDir,
                     sourceIds        : bundleInfo.sourceIds,
                     bundleSha        : bundleInfo.bundleSha,
                     expectedDimension: observation.dimension ?? null,
-                    now              : Number.isFinite(now) ? now : clock()
+                    now              : Number.isFinite(now) ? now : fns.clock()
                 });
             } catch (promoError) {
-                const errorMsg               = promoError?.message ?? String(promoError),
-                      stateAfterPromoFailure = await readAttemptStateSafely();
+                const errorMsg               = formatErrorMessage(promoError),
+                      stateAfterPromoFailure = await readAttemptStateSafely(),
+                      afterRename            = isUnverifiedDefragAttemptState(stateAfterPromoFailure);
 
-                if (isUnverifiedDefragAttemptState(stateAfterPromoFailure)) {
-                    try {
-                        await writeAttemptState({
-                            ...stateAfterPromoFailure,
-                            targetName       : 'knowledge-base',
-                            collectionName   : expectedCollection,
-                            bundleRoot       : backupResult.bundleRoot,
-                            bundleSha        : bundleInfo.bundleSha,
-                            expectedCount    : bundleInfo.expectedCount,
-                            expectedDimension: observation.dimension ?? null,
-                            phase            : 'post-promotion-unverified',
-                            failedStep       : 'shadow-promotion',
-                            lastError        : errorMsg
-                        });
-                    } catch {
-                        // Best-effort durable state write.
-                    }
-                    const {kbServerRestarted, kbRestartError} = await refreshKbServerSafely();
-                    return {
-                        status: 'failed',
-                        detail: {
-                            reason              : 'shadow-promotion-failed-after-rename',
-                            failedStep          : 'shadow-promotion',
-                            error               : errorMsg,
-                            collection          : expectedCollection,
-                            expectedCount       : bundleInfo.expectedCount,
-                            bundleSha           : bundleInfo.bundleSha,
-                            bundleRoot          : backupResult.bundleRoot,
-                            postRestartValidated: false,
-                            kbServerRestarted,
-                            ...(kbRestartError ? {kbRestartError} : {})
-                        }
-                    };
+                let kbServerRestarted = false,
+                    kbRestartError    = null;
+
+                if (afterRename) {
+                    await persistAttemptState({
+                        baseState        : stateAfterPromoFailure,
+                        bundleRoot       : backupResult.bundleRoot,
+                        bundleInfo,
+                        expectedDimension: observation.dimension ?? null,
+                        phase            : 'post-promotion-unverified',
+                        failedStep       : 'shadow-promotion',
+                        lastError        : errorMsg
+                    });
+                    ({kbServerRestarted, kbRestartError} = await refreshKbServerSafely());
+                } else if (!stateAfterPromoFailure) {
+                    // A marker that can still be read names a shadow Chroma refused to delete: the next run needs it.
+                    await fns.clearAttemptState();
                 }
 
-                // A marker that can still be read names a shadow Chroma refused to delete: the next run needs it.
-                if (!stateAfterPromoFailure) {
-                    await clearAttemptState();
-                }
-                return {
-                    status: 'failed',
-                    detail: {
-                        reason              : 'shadow-promotion-failed',
-                        failedStep          : 'shadow-promotion',
-                        error               : errorMsg,
-                        collection          : expectedCollection,
-                        expectedCount       : bundleInfo.expectedCount,
-                        bundleSha           : bundleInfo.bundleSha,
-                        bundleRoot          : backupResult.bundleRoot,
-                        postRestartValidated: false,
-                        kbServerRestarted   : false
-                    }
-                };
+                return buildFailedOutcome({
+                    reason              : afterRename ? 'shadow-promotion-failed-after-rename' : 'shadow-promotion-failed',
+                    failedStep          : 'shadow-promotion',
+                    error               : errorMsg,
+                    collection          : expectedCollection,
+                    expectedCount       : bundleInfo.expectedCount,
+                    bundleSha           : bundleInfo.bundleSha,
+                    bundleRoot          : backupResult.bundleRoot,
+                    postRestartValidated: false,
+                    kbServerRestarted,
+                    kbRestartError
+                });
             }
 
             return completePostPromotionVerification({

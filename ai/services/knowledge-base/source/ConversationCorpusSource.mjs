@@ -146,22 +146,11 @@ class ConversationCorpusSource extends Base {
      * @returns {Promise<{count: Number, yieldedSourcePaths: String[], skippedSourcePaths: Object[]}>}
      */
     async extractFromRepository({context, options = {}, writeStream, createHashFn} = {}) {
-        const reader = context?.repositoryReader;
-
-        if (!reader || typeof reader.readText !== 'function') {
-            throw refuse(
-                CONVERSATION_CORPUS_ERROR_CODES.readerRequired,
-                'ConversationCorpusSource repository extraction requires context.repositoryReader'
-            )
-        }
-
         const
-            origins     = Array.isArray(options.origins) && options.origins.length ? new Set(options.origins) : null,
-            index       = await this.loadIndex(reader),
-            assignments = [...(context?.territory?.assignments || [])]
-                .sort((left, right) => left.entry.sourcePath === right.entry.sourcePath
-                    ? 0
-                    : left.entry.sourcePath < right.entry.sourcePath ? -1 : 1),
+            reader             = this.requireRepositoryReader(context, 'ConversationCorpusSource', CONVERSATION_CORPUS_ERROR_CODES.readerRequired),
+            origins            = Array.isArray(options.origins) && options.origins.length ? new Set(options.origins) : null,
+            index              = await this.loadIndex(reader),
+            assignments        = this.sortTerritoryAssignments(context),
             seen               = new Map(),
             yieldedSourcePaths = [],
             skippedSourcePaths = [];
@@ -205,28 +194,13 @@ class ConversationCorpusSource extends Base {
 
             seen.set(identity, sourcePath);
 
-            let content;
+            const {content, skipped} = await this.readRepositoryText(reader, sourcePath, skippedSourcePaths);
+            if (skipped) continue;
 
-            try {
-                content = await reader.readText(sourcePath)
-            } catch (error) {
-                if (error.code === 'KB_REVISION_READER_BINARY_BLOB') {
-                    skippedSourcePaths.push({sourcePath, reason: 'binary'});
-                    continue
-                }
+            const facet  = FACETS[row.type],
+                  chunks = conversationElements(content, facet).map(element => this.createChunk({element, facet, row, sourcePath}));
 
-                throw error
-            }
-
-            const facet = FACETS[row.type];
-
-            for (const element of conversationElements(content, facet)) {
-                const chunk = this.createChunk({element, facet, row, sourcePath});
-
-                chunk.hash = createHashFn(chunk);
-                writeStream.write(JSON.stringify(chunk) + '\n');
-                count++
-            }
+            count += this.writeChunks({chunks, createHashFn, writeStream});
 
             yieldedSourcePaths.push(sourcePath)
         }

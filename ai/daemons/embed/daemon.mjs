@@ -32,15 +32,12 @@ import * as core        from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager  from 'neo.mjs/src/manager/Instance.mjs';
 import memoryCoreConfig from '../../mcp/server/memory-core/config.mjs';
 
-import fs   from 'fs-extra';
-import path from 'path';
-
-import StorageRouter                                       from '../../services/memory-core/managers/StorageRouter.mjs';
-import {enforceDaemonSingleton, installDaemonExitHandlers} from '../shared/daemonSingleton.mjs';
-import {startEmbedDrainLoops}              from './drainCycle.mjs';
-import {acquireDrainLock}                  from './drainLock.mjs';
-import {getMissingMemoryWalLeaves}         from '../../services/memory-core/helpers/memoryWalStore.mjs';
-import {getMissingMessageWalLeaves}        from '../../services/memory-core/helpers/messageWalStore.mjs';
+import StorageRouter                                                                from '../../services/memory-core/managers/StorageRouter.mjs';
+import {createDaemonDailyLogger, enforceDaemonSingleton, installDaemonExitHandlers} from '../shared/daemonSingleton.mjs';
+import {startEmbedDrainLoops}                                                       from './drainCycle.mjs';
+import {acquireDrainLock}                                                           from './drainLock.mjs';
+import {getMissingMemoryWalLeaves}                                                  from '../../services/memory-core/helpers/memoryWalStore.mjs';
+import {getMissingMessageWalLeaves}                                                 from '../../services/memory-core/helpers/messageWalStore.mjs';
 
 // Stale-config boot guard: the gitignored config.mjs is a MATERIALIZED template copy — on a
 // deployment whose overlay predates the memoryWal daemon leaves they resolve undefined, and
@@ -62,133 +59,19 @@ if (missingLeaves.length > 0) {
     process.exit(1);
 }
 
-const LOG_RETENTION_DAYS = 30;
+const {ensureDataDir, getPidFile, pruneOldLogs, writeLog} = createDaemonDailyLogger({
+    getDataDir: () => memoryCoreConfig.memoryWal.daemonDataDir,
+    filePrefix: 'embed-daemon',
+    logPrefix : '[Embed Daemon]'
+});
 
-/**
- * @summary Reads the live daemon data directory from AiConfig at use time.
- * @returns {String}
- */
-function getDaemonDataDir() {
-    return memoryCoreConfig.memoryWal.daemonDataDir;
-}
-
-/**
- * @summary Ensures the live daemon data directory exists and returns it.
- * @returns {String}
- */
-function ensureDaemonDataDir() {
-    const dir = getDaemonDataDir();
-
-    fs.ensureDirSync(dir);
-    return dir;
-}
-
-/**
- * @summary Resolves the live embed daemon log file path.
- * @returns {String}
- */
-function getLogFile() {
-    return path.join(ensureDaemonDataDir(), 'embed-daemon.log');
-}
-
-/**
- * @summary Resolves the live embed daemon PID file path.
- * @returns {String}
- */
-function getPidFile() {
-    return path.join(ensureDaemonDataDir(), 'embed-daemon.pid');
-}
-
-// Ensure daemon data dir exists
-ensureDaemonDataDir();
-
-/**
- * Rotates `embed-daemon.log` if its mtime falls on a calendar day different from today's.
- * Renames the previous-day file to `embed-daemon.log.YYYY-MM-DD` so the active file always
- * holds the current day's lines. Best-effort: failures surface to stderr and the daemon
- * continues (log integrity is not allowed to gate daemon liveness).
- * @protected
- */
-function rotateLogIfNewDay() {
-    const logFile = getLogFile();
-
-    if (!fs.existsSync(logFile)) return;
-    try {
-        const stats    = fs.statSync(logFile);
-        const fileDay  = stats.mtime.toISOString().split('T')[0];
-        const todayDay = new Date().toISOString().split('T')[0];
-        if (fileDay !== todayDay) {
-            fs.renameSync(logFile, `${logFile}.${fileDay}`);
-        }
-    } catch (e) {
-        process.stderr.write(`[Embed Daemon] Log rotation failed: ${e.message}\n`);
-    }
-}
-
-/**
- * Prunes archived log files (`embed-daemon.log.*`) older than `LOG_RETENTION_DAYS` from
- * `DAEMON_DATA_DIR`. Runs once at daemon startup. Best-effort: per-file unlink failures
- * are silently swallowed (better to keep a stale archive than gate startup).
- * @protected
- */
-function pruneOldLogs() {
-    const cutoff        = Date.now() - LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000,
-          daemonDataDir = getDaemonDataDir();
-    try {
-        for (const entry of fs.readdirSync(daemonDataDir)) {
-            if (!entry.startsWith('embed-daemon.log.') || entry === 'embed-daemon.log') continue;
-            const fullPath = path.join(daemonDataDir, entry);
-            try {
-                if (fs.statSync(fullPath).mtime.getTime() < cutoff) {
-                    fs.unlinkSync(fullPath);
-                }
-            } catch (e) {
-                // Per-entry failure is non-fatal
-            }
-        }
-    } catch (e) {
-        // Directory listing failure is non-fatal
-    }
-}
-
-/**
- * Persistent + console log writer. Writes a single line to BOTH stdout (live terminal
- * observability) AND the persistent `embed-daemon.log` file (post-hoc audit trail).
- * Format: `[ISO-timestamp] [PID:NNN] [LEVEL] message`. Daily rotation is checked on every call.
- *
- * Failures on file-write are silently swallowed — daemon liveness MUST NOT depend on log
- * integrity. Failures on console-write propagate naturally.
- *
- * @param {String} level   One of 'INFO' | 'ERROR'.
- * @param {String} message Message body without trailing newline — `writeLog` appends one.
- * @protected
- */
-function writeLog(level, message) {
-    rotateLogIfNewDay();
-    const line    = `[${new Date().toISOString()}] [PID:${process.pid}] [${level}] ${message}`,
-          logFile = getLogFile();
-
-    try {
-        fs.appendFileSync(logFile, line + '\n', 'utf8');
-    } catch (e) {
-        // Best-effort; daemon must stay alive even if file-write fails
-    }
-
-    if (level === 'ERROR') {
-        console.error(line);
-    } else {
-        console.log(line);
-    }
-}
-
-// One-shot prune at startup; reaper for archived logs older than retention window
+// Ensure daemon data dir exists and reap archived logs older than the retention window at startup
+ensureDataDir();
 pruneOldLogs();
 
-/**
- * Enforces the one-instance-per-data-dir singleton contract and installs exit/signal cleanup.
- * @protected
- */
-async function enforceSingleton() {
+// Start loop
+async function main() {
+    // Enforces the one-instance-per-data-dir singleton contract and installs exit/signal cleanup.
     const {releasePidFile} = await enforceDaemonSingleton({
         pidFile     : getPidFile(),
         logPrefix   : '[Embed Daemon]',
@@ -201,11 +84,7 @@ async function enforceSingleton() {
         writeLog,
         logPrefix: '[Embed Daemon]'
     });
-}
 
-// Start loop
-async function main() {
-    await enforceSingleton();
     await StorageRouter.ready();
 
     // Sole-drainer guard: claim the per-WAL-directory drain lock BEFORE the loop. enforceSingleton
@@ -223,7 +102,7 @@ async function main() {
         throw err;
     }
 
-    // Release on every clean exit path: enforceSingleton's cleanup() calls process.exit(), so the
+    // Release on every clean exit path: installDaemonExitHandlers' cleanup() calls process.exit(), so the
     // 'exit' listener fires for SIGINT/SIGTERM/uncaughtException too. A SIGKILL leaves the lock for
     // the next daemon to reclaim as stale.
     process.on('exit', () => drainLock.release());

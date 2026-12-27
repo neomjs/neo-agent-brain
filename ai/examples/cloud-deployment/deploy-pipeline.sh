@@ -75,6 +75,19 @@ prescription_environment="$prescription_root/active.env"
 prescription_deploy_lock="$prescription_root/deploy.lock"
 project_environment="$compose_project_dir/.env"
 prescription_cli="$SCRIPT_DIR/../../scripts/maintenance/materializeDeploymentPrescriptions.mjs"
+activation_gate_cli="$SCRIPT_DIR/../../scripts/maintenance/activationGate.mjs"
+
+# Shared parent-shell temp cleanup so neither revision probing nor preflight activation receipts
+# clobber the other's EXIT trap.
+probe_dir=""
+preflight_activation_dir=""
+cleanup_pipeline_temps() {
+    if [ -n "$probe_dir" ]; then rm -rf "$probe_dir"; fi
+    if [ -n "$preflight_activation_dir" ]; then rm -rf "$preflight_activation_dir"; fi
+}
+trap cleanup_pipeline_temps EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # A stable project name pins named-volume identity across redeploys. Export the
 # same value consumed by docker-compose.yml for its top-level project name and
@@ -137,7 +150,6 @@ if [[ "$NEO_SELECTOR" =~ ^[0-9a-f]{40}$ ]]; then
     # peel; a tag object resolves to its commit, a tree or blob fails, and an absent id fails
     # at fetch. Shallow + a throwaway dir keeps it cheap; the pipeline already hits the network.
     probe_dir="$(mktemp -d)"
-    trap 'rm -rf "$probe_dir"' EXIT INT TERM
 
     if ! git -C "$probe_dir" init --quiet >/dev/null 2>&1 \
        || ! git -C "$probe_dir" fetch --quiet --depth=1 "$NEO_REPO_URL" "$NEO_SELECTOR" >/dev/null 2>&1; then
@@ -204,9 +216,12 @@ fi
 
 unset NEO_REF
 export NEO_REVISION="$resolved_revision"
+SELECTED_STAGE_RECEIPT_ID="${NEO_STAGE_RECEIPT_ID:-pre-cohort:${NEO_REVISION}}"
+ACTIVATION_MAX_RECEIPT_AGE_MS="${NEO_ACTIVATION_MAX_RECEIPT_AGE_MS:-900000}"
 
 echo "[deploy] selector:     $NEO_SELECTOR"
 echo "[deploy] revision:     $resolved_revision   <- built into the images"
+echo "[deploy] stage-id:     $SELECTED_STAGE_RECEIPT_ID"
 echo "[deploy] host-checkout: $(git -C "$SCRIPT_DIR" describe --tags --always 2>/dev/null || echo unknown)   (this host only; NOT what is deployed)"
 echo "[deploy] compose:  ${compose_file_args[*]}   ($compose_file_count file(s), merge order left to right)"
 echo "[deploy] project:  $PROJECT_NAME"
@@ -241,12 +256,18 @@ echo "[deploy] profiles: ${profile_args[*]}"
 # hosted CI stayed green on it. Two explicit invocations are clearer than the `${arr[@]+...}`
 # incantation that works around it, and they cannot regress the same way.
 PREFLIGHT="$SCRIPT_DIR/../../scripts/maintenance/redeployPreflight.mjs"
+preflight_activation_receipt=""
 
 echo "[deploy] running redeploy survivability preflight..."
 if [ "${NEO_DEPLOY_INITIALIZE:-0}" = "1" ]; then
     node "$PREFLIGHT" --initialize --compose-project "$DECLARED_PROJECT_NAME"
 else
-    node "$PREFLIGHT" --compose-project "$PROJECT_NAME"
+    preflight_activation_dir="$(mktemp -d)"
+    preflight_activation_receipt="$preflight_activation_dir/activation-receipt.json"
+    node "$PREFLIGHT" \
+        --compose-project "$PROJECT_NAME" \
+        --activation-receipt "$preflight_activation_receipt" \
+        --stage-receipt-id "$SELECTED_STAGE_RECEIPT_ID"
 fi
 
 # One host may receive overlapping deploy jobs. The materialized environment and state manifest are a
@@ -266,6 +287,8 @@ fi
         rmdir "$prescription_deploy_lock" 2>/dev/null || true
     }
     trap release_prescription_deploy_lock EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     # Bind state and receipt to this exact deployment transaction. The lock serializes the shared
     # active environment; the UUID prevents a later run from ever satisfying this run's receipt
@@ -275,6 +298,7 @@ fi
     prescription_run_root="$prescription_root/runs/$deployment_run_id"
     prescription_state="$prescription_run_root/materialized-state.json"
     prescription_receipt="$prescription_run_root/delivery-receipt.json"
+    prescription_activation_receipt="$prescription_run_root/activation-receipt.json"
 
     # Materialize admitted host prescriptions before the first Docker mutation. A refusal exits through
     # `set -e`, leaving the currently running plane untouched. `--adopt-existing-env` is explicit here:
@@ -289,11 +313,40 @@ fi
         --run-id "$deployment_run_id" \
         --adopt-existing-env
 
+    # ACTIVATION KERNEL GATE — on every existing-plane redeploy, require a durable pre-mutation
+    # RESTORABLE activation receipt bound to the exact stageReceiptId and live `docker inspect`
+    # container-config digest before the first Docker mutation. Refusal exits non-zero; Docker is
+    # never invoked. (Genuine first installs with NEO_DEPLOY_INITIALIZE=1 already passed the
+    # marker + primary-store volume absence check above and carry no pre-existing plane to restore.)
+    if [ "${NEO_DEPLOY_INITIALIZE:-0}" != "1" ]; then
+        node "$activation_gate_cli" authorize \
+            --receipt "$preflight_activation_receipt" \
+            --out "$prescription_activation_receipt" \
+            --stage-receipt-id "$SELECTED_STAGE_RECEIPT_ID" \
+            --compose-project "$PROJECT_NAME" \
+            --run-id "$deployment_run_id" \
+            --max-age-ms "$ACTIVATION_MAX_RECEIPT_AGE_MS"
+    fi
+
     # Build + recreate containers, KEEPING named volumes and the backup bind-mount.
     # `--wait` blocks until every service with a healthcheck reports healthy and
     # exits non-zero if one does not — this is the deploy health gate. `set -e`
     # then fails the job, so a broken redeploy is never reported as success.
     compose up -d --build --wait
+
+    # POST-MUTATION CONTAINER-CONTRACT CHECK — assert via `docker inspect` + `docker image inspect`
+    # that every active service container was recreated to match both the pinned Compose contract
+    # (`config --hash=*`) and the current built/resolved image ID. Rebuilding images without
+    # recreating containers fails closed before delivery receipt emission.
+    if [ "${NEO_DEPLOY_INITIALIZE:-0}" != "1" ]; then
+        node "$activation_gate_cli" verify-post \
+            --receipt "$prescription_activation_receipt" \
+            --compose-project "$PROJECT_NAME" \
+            --compose-file "$COMPOSE_FILE" \
+            --env-file "$prescription_environment" \
+            "${profile_args[@]}" \
+            --run-id "$deployment_run_id"
+    fi
 
     # The receipt is a delivery claim, not an observation claim: reaching it proves the exact revision
     # passed Compose's health gate with the admitted environment. A failed `up --wait` exits before this

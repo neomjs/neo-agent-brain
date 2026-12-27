@@ -1,5 +1,6 @@
 import FleetControlBridge            from './FleetControlBridge.mjs';
 import {createFleetGoldenPathSource} from './fleetGoldenPathSource.mjs';
+import {wireFleetBridgeSource}       from './fleetReadModelPrimitives.mjs';
 
 /**
  * @module ai/services/fleet/wireFleetGoldenPathSource
@@ -25,26 +26,15 @@ import {createFleetGoldenPathSource} from './fleetGoldenPathSource.mjs';
  * @param {Function} [options.createSource=createFleetGoldenPathSource]
  * @returns {Object|null}
  */
-export function wireFleetGoldenPathSource({
-    getComputedRoute,
-    getRemPipelineState,
-    getSandmanHandoff,
-    now,
-    bridge       = FleetControlBridge,
-    createSource = createFleetGoldenPathSource
-} = {}) {
-    if (typeof getComputedRoute !== 'function' || typeof getRemPipelineState !== 'function') {
-        return null
-    }
-
-    bridge.goldenPathSource = createSource({
-        getComputedRoute,
-        getRemPipelineState,
-        ...(typeof getSandmanHandoff === 'function' ? {getSandmanHandoff} : {}),
-        ...(now ? {now} : {})
-    });
-
-    return bridge.goldenPathSource
+export function wireFleetGoldenPathSource(options = {}) {
+    return wireFleetBridgeSource(options, {
+        bridge           : FleetControlBridge,
+        createSource     : createFleetGoldenPathSource,
+        slot             : 'goldenPathSource',
+        required         : ['getComputedRoute', 'getRemPipelineState'],
+        optionalFunctions: ['getSandmanHandoff'],
+        passthrough      : ['now']
+    })
 }
 
 export default wireFleetGoldenPathSource;

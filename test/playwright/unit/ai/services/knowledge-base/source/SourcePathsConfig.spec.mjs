@@ -87,28 +87,22 @@ test.describe('aiConfig.sourcePaths config-driven path resolution (#11660)', () 
     });
 
     test.afterAll(() => {
+        // Only restore pre-existing singletons; never delete freshly imported ESM singletons
+        // whose modules stay cached in this worker for subsequent specs.
         if (originalTier1Config !== undefined) {
             Neo.ai.Config = originalTier1Config;
-        } else if (Neo.ai?.Config) {
-            delete Neo.ai.Config;
         }
 
         if (originalTier1ClassHierarchy !== undefined) {
             Neo.classHierarchyMap['Neo.ai.Config'] = originalTier1ClassHierarchy;
-        } else if (Neo.classHierarchyMap?.['Neo.ai.Config']) {
-            delete Neo.classHierarchyMap['Neo.ai.Config'];
         }
 
         if (originalConfig !== undefined) {
             Neo.ai.mcp.server['knowledge-base'].Config = originalConfig;
-        } else if (Neo.ai?.mcp?.server?.['knowledge-base']?.Config) {
-            delete Neo.ai.mcp.server['knowledge-base'].Config;
         }
 
         if (originalClassHierarchy !== undefined) {
             Neo.classHierarchyMap['Neo.ai.mcp.server.knowledge-base.Config'] = originalClassHierarchy;
-        } else if (Neo.classHierarchyMap?.['Neo.ai.mcp.server.knowledge-base.Config']) {
-            delete Neo.classHierarchyMap['Neo.ai.mcp.server.knowledge-base.Config'];
         }
     });
 

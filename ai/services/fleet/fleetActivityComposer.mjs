@@ -1,5 +1,5 @@
 import {DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT} from './fleetPrLaneActivityAdapter.mjs';
-import {redactCredentials}                  from './redactCredentials.mjs';
+import * as ReadModel                       from './fleetReadModelPrimitives.mjs';
 import {FLEET_COCKPIT_SOURCES}              from '../../../src/fleet/contract/cockpit.mjs';
 
 /**
@@ -163,7 +163,7 @@ function capText(raw, max) {
 function redactReason(failure) {
     const raw = `${failure?.message ?? failure ?? 'unknown failure'}`.replace(/\s+/g, ' ').trim();
 
-    return capText(redactCredentials(raw), FLEET_ACTIVITY_REASON_MAX)
+    return capText(ReadModel.redactSecretText(raw), FLEET_ACTIVITY_REASON_MAX)
 }
 
 /**
@@ -191,9 +191,16 @@ async function readSlot(read, slot, params, capturedAt) {
     // read `capability.slot` as undefined and attributed a named failure to `unknown slot`, on top of
     // the prefix it adds itself. The two return paths of one function disagreed about the contract.
     const degraded = reason => ({
-        capability: {source: FLEET_COCKPIT_SOURCES.activity, state: 'degraded', confidence: 'none', capturedAt, slot, reason: redactReason(reason)},
-        counts    : [],
-        events    : []
+        capability: ReadModel.createCapabilityEnvelope({
+            source    : FLEET_COCKPIT_SOURCES.activity,
+            state     : 'degraded',
+            confidence: 'none',
+            capturedAt,
+            reason    : redactReason(reason),
+            extra     : {slot}
+        }),
+        counts: [],
+        events: []
     });
 
     let snapshot;
@@ -217,8 +224,8 @@ async function readSlot(read, slot, params, capturedAt) {
         // composite reason built from it lets a broken contributor name a healthy slot.
         capability: {...snapshot.capability, slot},
         scanned   : Number.isInteger(snapshot.scanned) && snapshot.scanned >= 0 ? snapshot.scanned : null,
-        counts    : Array.isArray(snapshot.counts) ? snapshot.counts : [],
-        events    : Array.isArray(snapshot.events) ? snapshot.events : [],
+        counts    : ReadModel.asArray(snapshot.counts),
+        events    : ReadModel.asArray(snapshot.events),
         ...(slot === FLEET_ACTIVITY_SLOTS.a2a && snapshot.a2a ? {a2a: structuredClone(snapshot.a2a)} : {}),
         ...(slot === FLEET_ACTIVITY_SLOTS.prLane && snapshot.lanes ? {lanes: structuredClone(snapshot.lanes)} : {})
     }
@@ -312,14 +319,13 @@ function composeCapability(capabilities, capturedAt) {
         slots = Object.fromEntries(capabilities.filter(capability => capability?.slot).map(capability => [capability.slot, capability]));
 
     if (blind.length === 0) {
-        return {
+        return ReadModel.createCapabilityEnvelope({
             source    : FLEET_COCKPIT_SOURCES.activity,
             state     : 'wired',
             confidence: 'observed',
             capturedAt,
-            reason    : null,
-            slots
-        }
+            extra     : {slots}
+        })
     }
 
     // Name every blind contributor, not just the first: an operator debugging a partial feed needs to
@@ -341,16 +347,37 @@ function composeCapability(capabilities, capturedAt) {
         FLEET_ACTIVITY_REASON_MAX
     );
 
-    return {
+    // `not-wired` only when NOTHING could be read — otherwise the feed genuinely carries partial
+    // truth and `degraded` is the honest word for it. Collapsing both into one state would tell a
+    // caller with half a feed the same thing it tells one with none.
+    return ReadModel.createCapabilityEnvelope({
         source    : FLEET_COCKPIT_SOURCES.activity,
-        // `not-wired` only when NOTHING could be read — otherwise the feed genuinely carries partial
-        // truth and `degraded` is the honest word for it. Collapsing both into one state would tell a
-        // caller with half a feed the same thing it tells one with none.
         state     : blind.length === capabilities.length ? 'not-wired' : 'degraded',
         confidence: 'none',
         capturedAt,
         reason,
-        slots
+        extra     : {slots}
+    })
+}
+
+function normalizeLaneCapability(source, capability, fallbackCapturedAt) {
+    const wired = capability?.state === 'wired',
+          state = wired || capability?.state === 'degraded' ? capability.state : 'degraded';
+
+    return ReadModel.createCapabilityEnvelope({
+        source,
+        state,
+        confidence: wired ? 'observed' : 'none',
+        capturedAt: capability?.capturedAt ?? fallbackCapturedAt,
+        reason    : wired ? null : redactReason(capability?.reason ?? 'partial read')
+    })
+}
+
+function degradedLaneState(source, capturedAt, reason) {
+    return {
+        assignments: [],
+        capability : ReadModel.createCapabilityEnvelope({source, state: 'degraded', confidence: 'none', capturedAt, reason}),
+        claims     : []
     }
 }
 
@@ -367,15 +394,23 @@ function composeCapability(capabilities, capturedAt) {
 function laneObservationCapability({a2a, capability, scanned}, capturedAt) {
     const
         policy = capability.state === 'wired' ? a2a?.observation?.policy ?? null : null,
-        base   = {source: FLEET_COCKPIT_SOURCES.a2a, capturedAt: capability.capturedAt ?? capturedAt, policy, scanned: scanned ?? null};
+        extra  = {policy, scanned: scanned ?? null},
+        stamp  = capability.capturedAt ?? capturedAt,
+        wired  = policy === 'team',
+        reason = !policy
+            ? capText(`the lane observer read failed: ${redactReason(capability.reason ?? capability.state)}`, FLEET_ACTIVITY_REASON_MAX)
+            : wired
+                ? null
+                : `the '${policy}' sharing policy shows other seats' broadcasts only through inbox grants`;
 
-    if (!policy) {
-        return {...base, state: 'degraded', confidence: 'none', reason: capText(`the lane observer read failed: ${redactReason(capability.reason ?? capability.state)}`, FLEET_ACTIVITY_REASON_MAX)}
-    }
-
-    return policy === 'team'
-        ? {...base, state: 'wired', confidence: 'observed', reason: null}
-        : {...base, state: 'degraded', confidence: 'none', reason: `the '${policy}' sharing policy shows other seats' broadcasts only through inbox grants`}
+    return ReadModel.createCapabilityEnvelope({
+        source    : FLEET_COCKPIT_SOURCES.a2a,
+        state     : wired ? 'wired' : 'degraded',
+        confidence: wired ? 'observed' : 'none',
+        capturedAt: stamp,
+        reason,
+        extra
+    })
 }
 
 /**
@@ -390,22 +425,17 @@ function laneObservationCapability({a2a, capability, scanned}, capturedAt) {
 function forgeLaneState({capability, lanes}, capturedAt) {
     const
         valid = (lanes?.state === 'wired' || lanes?.state === 'degraded') && Array.isArray(lanes.claims) && Array.isArray(lanes.assignments),
-        base  = {source: FLEET_COCKPIT_SOURCES.commentLane, capturedAt: capability.capturedAt ?? capturedAt};
+        stamp = capability.capturedAt ?? capturedAt;
 
     if (!valid) {
-        return {
-            assignments: [],
-            capability : {...base, state: 'degraded', confidence: 'none', reason: capability.state === 'wired'
-                ? 'the PR/lane read answered no lane facts'
-                : capText(`the PR/lane read is ${capability.state}: ${redactReason(capability.reason ?? capability.state)}`, FLEET_ACTIVITY_REASON_MAX)},
-            claims     : []
-        }
+        return degradedLaneState(FLEET_COCKPIT_SOURCES.commentLane, stamp, capability.state === 'wired'
+            ? 'the PR/lane read answered no lane facts'
+            : capText(`the PR/lane read is ${capability.state}: ${redactReason(capability.reason ?? capability.state)}`, FLEET_ACTIVITY_REASON_MAX))
     }
 
     return {
         assignments: lanes.assignments,
-        capability : {...base, state: lanes.state, confidence: lanes.state === 'wired' ? 'observed' : 'none',
-            reason: lanes.state === 'wired' ? null : redactReason(lanes.reason ?? 'partial read')},
+        capability : normalizeLaneCapability(FLEET_COCKPIT_SOURCES.commentLane, {state: lanes.state, reason: lanes.reason}, stamp),
         claims     : lanes.claims
     }
 }
@@ -419,67 +449,34 @@ function forgeLaneState({capability, lanes}, capturedAt) {
  * @private
  */
 async function readGitLabSlot(readGitLabLanes, capturedAt) {
-    let result;
+    const source = FLEET_COCKPIT_SOURCES.gitlabCommentLane;
+    let   result;
 
     try {
         result = await readGitLabLanes()
     } catch (error) {
-        return {
-            assignments: [],
-            capability : {
-                source    : FLEET_COCKPIT_SOURCES.gitlabCommentLane,
-                state     : 'degraded',
-                confidence: 'none',
-                capturedAt,
-                reason    : capText(`the GitLab lane read failed: ${redactReason(error)}`, FLEET_ACTIVITY_REASON_MAX)
-            },
-            claims: []
-        }
+        return degradedLaneState(source, capturedAt, capText(`the GitLab lane read failed: ${redactReason(error)}`, FLEET_ACTIVITY_REASON_MAX))
     }
 
-    if (result === null || result === undefined) {
-        return null
-    }
+    if (result === null || result === undefined) return null;
 
     const
         valid = (result?.capability?.state === 'wired' || result?.capability?.state === 'degraded') &&
             Array.isArray(result.claims) && Array.isArray(result.assignments),
-        base  = {source: FLEET_COCKPIT_SOURCES.gitlabCommentLane, capturedAt: result?.capability?.capturedAt ?? capturedAt};
+        stamp = result?.capability?.capturedAt ?? capturedAt;
 
     if (!valid) {
-        return {
-            assignments: [],
-            capability : {...base, state: 'degraded', confidence: 'none', reason: 'the GitLab lane read answered no lane facts'},
-            claims     : []
-        }
+        return degradedLaneState(source, stamp, 'the GitLab lane read answered no lane facts')
     }
 
-    const
-        state     = result.capability.state,
-        boundSeat = capability => {
-            const seatValid = capability?.state === 'wired' || capability?.state === 'degraded';
-
-            return {
-                source    : FLEET_COCKPIT_SOURCES.gitlabCommentLane,
-                state     : seatValid ? capability.state : 'degraded',
-                confidence: capability?.state === 'wired' ? 'observed' : 'none',
-                capturedAt: capability?.capturedAt ?? base.capturedAt,
-                reason    : capability?.state === 'wired' ? null : redactReason(capability?.reason ?? 'partial read')
-            }
-        },
-        seats = result.seats && typeof result.seats === 'object' && !Array.isArray(result.seats)
-            ? Object.fromEntries(Object.entries(result.seats).map(([id, cap]) => [id, boundSeat(cap)]))
-            : null;
+    const seats = result.seats && typeof result.seats === 'object' && !Array.isArray(result.seats)
+        ? Object.fromEntries(Object.entries(result.seats).map(([id, cap]) => [id, normalizeLaneCapability(source, cap, stamp)]))
+        : null;
 
     return {
         assignments: result.assignments,
-        capability : {
-            ...base,
-            state,
-            confidence: state === 'wired' ? 'observed' : 'none',
-            reason    : state === 'wired' ? null : redactReason(result.capability.reason ?? 'partial read')
-        },
-        claims: result.claims,
+        capability : normalizeLaneCapability(source, result.capability, capturedAt),
+        claims     : result.claims,
         ...(seats ? {seats} : {})
     }
 }
@@ -541,7 +538,7 @@ function createLaneRecord(store, source) {
                 seats     = new Map()
             }
 
-            for (const {agentId, occurredAt, payload} of (Array.isArray(events) ? events : []).filter(Boolean)) {
+            for (const {agentId, occurredAt, payload} of ReadModel.asArray(events).filter(Boolean)) {
                 const collisionTag = payload?.collisionTag,
                       at           = Date.parse(occurredAt),
                       previous     = seats.get(agentId);
@@ -608,9 +605,10 @@ function createLaneRecord(store, source) {
  *   the result the fleet's activity — or when a lane store arrives without its source.
  */
 export function createFleetActivityReadSource({readA2ASnapshot, readPrLaneSnapshot, readRotationSnapshot = null, readGitLabLanes = null, readGitLabActivitySnapshot = null, resolveViewerIdentity = () => null, limit = DEFAULT_FLEET_ACTIVITY_EVENT_LIMIT, laneClaimStore = null, laneClaimSource = null, now = () => Date.now()} = {}) {
-    if (typeof readA2ASnapshot !== 'function' || typeof readPrLaneSnapshot !== 'function') {
-        throw new TypeError('[fleetActivityComposer] readA2ASnapshot and readPrLaneSnapshot must be injected')
-    }
+    ReadModel.assertFunctions(
+        [readA2ASnapshot, readPrLaneSnapshot],
+        '[fleetActivityComposer] readA2ASnapshot and readPrLaneSnapshot must be injected'
+    );
 
     if (laneClaimStore && (typeof laneClaimSource !== 'string' || !laneClaimSource)) {
         throw new TypeError('[fleetActivityComposer] a laneClaimStore needs the laneClaimSource its record belongs to')

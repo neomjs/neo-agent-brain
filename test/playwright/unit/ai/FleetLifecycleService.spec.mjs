@@ -4232,6 +4232,28 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
         expect(await retire()).toEqual({retired: [b], kept: [e, d, c]})
     });
 
+    test('harnessGenerationLaunch dispatches Codex Desktop CLI re-rooting through receiver harnessGenerationBinaryPath', () => {
+        installSeat('codex-desktop');
+        FleetLifecycleService.harnessBinaryPaths = {codex: '/Applications/Codex.app/Contents/Resources/codex'};
+        const
+            gen      = {family: 'codex-desktop', id: 'a'.repeat(64), appBundle: '/store/codex-desktop/aaa/Codex.app',
+                        binaryPath: '/store/codex-desktop/aaa/Codex.app/Contents/MacOS/Codex', shortVersion: '1.2.3', buildVersion: '123'},
+            expected = '/store/codex-desktop/aaa/Codex.app/Contents/Resources/codex',
+            calls    = [], receiver = Object.create(FleetLifecycleService);
+
+        expect(FleetLifecycleService.harnessGenerationBinaryPath(gen, 'codex')).toBe(expected);
+        expect(FleetLifecycleService.harnessGenerationLaunch('codex-desktop', gen)).toEqual({
+            harnessType: 'codex-desktop', binaryPath: expected, launchBinaryPath: gen.binaryPath,
+            harnessGeneration: {family: 'codex-desktop', generationId: gen.id, shortVersion: '1.2.3', buildVersion: '123'}
+        });
+        receiver.harnessGenerationBinaryPath = (g, family) => (calls.push([g, family]), '/override/codex');
+        expect(receiver.harnessGenerationLaunch('codex-desktop', gen).binaryPath).toBe('/override/codex');
+        expect(receiver.harnessGenerationLaunch('antigravity', gen).binaryPath).toBe(gen.binaryPath);
+        expect(calls).toEqual([[gen, 'codex']]);
+        FleetLifecycleService.harnessBinaryPaths = {codex: '/usr/local/bin/codex'};
+        expect(() => FleetLifecycleService.harnessGenerationBinaryPath(gen, 'codex')).toThrow(/not inside the installed Codex\.app/)
+    });
+
     test('a fresh Fleet server re-adopts a seat running from its leased generation, opted in or not; an id the ledger has not admitted voids the lease', () => {
         for (const [name, leasedId] of [['admitted', 'a'.repeat(64)], ['unknown', 'c'.repeat(64)]]) {
             const {home, profile} = installSeat('claude-desktop'), binary = claudeGenerationCopies().admit('a'.repeat(64));

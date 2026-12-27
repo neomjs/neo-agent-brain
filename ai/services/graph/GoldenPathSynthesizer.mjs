@@ -70,7 +70,9 @@ import {
     getIssueStructuralWeight               as getIssueFocusStructuralWeight,
     getStaleAssignmentMaintainers          as getIssueFocusStaleAssignmentMaintainers,
     hasOpenIssueBlocker                    as hasIssueFocusOpenBlocker,
+    readWorkGraphIssueRecords,
     renderCurrentFocusCandidatesSection,
+    renderPriorityBacklogSection,
     renderSilentThreadCandidatesSection    as renderIssueFocusSilentThreadCandidatesSection,
     renderStaleAssignmentCandidatesSection as renderIssueFocusStaleAssignmentCandidatesSection,
     renderWorkGraphStallFindingsSection    as renderIssueFocusWorkGraphStallFindingsSection
@@ -1104,11 +1106,19 @@ class GoldenPathSynthesizer extends Base {
         // Remove mathematically rejected targets (Negative ROI), then slice
         const topNodes = routeFailure ? [] : scoredNodes.filter(n => n.score > -5000).slice(0, admissionTarget);
 
-        let   resolvedIssuesDir;
+        // Reuse the admitted Markdown snapshot even when the graph's node cache is cold.
+        let snapshot;
+        const issues = () => {
+            if (!snapshot) {
+                const dir = Synthesizer.resolveIssuesDir(issuesDir);
+                snapshot = {issuesDir: dir, issueRecords: readWorkGraphIssueRecords(dir)};
+            }
+            return snapshot
+        };
         const runRepoSection = (label, fn, fallback = '') => {
             if (!repoEnrichmentEnabled) return fallback;
             try {
-                return fn(fn.length > 0 ? (resolvedIssuesDir ??= Synthesizer.resolveIssuesDir(issuesDir)) : undefined);
+                return fn();
             } catch (e) {
                 logger.warn(`[GoldenPathSynthesizer] Failed to generate ${label}`, e);
                 return fallback;
@@ -1117,7 +1127,7 @@ class GoldenPathSynthesizer extends Base {
 
         const currentFocusCandidates = runRepoSection(
             'Current Release / Incident Focus',
-            dir => buildCurrentFocusCandidates({issuesDir: dir, now}),
+            () => buildCurrentFocusCandidates({...issues(), now}),
             []
         );
 
@@ -1459,8 +1469,8 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
         // --- Stale Assignment Candidates ---
         const staleAssignmentAppend = runRepoSection(
             'Stale Assignment Candidates',
-            dir => Synthesizer.renderStaleAssignmentCandidatesSection(
-                Synthesizer.buildStaleAssignmentCandidates({issuesDir: dir, now}),
+            () => Synthesizer.renderStaleAssignmentCandidatesSection(
+                Synthesizer.buildStaleAssignmentCandidates({...issues(), now}),
                 {capturedAt}
             )
         );
@@ -1468,8 +1478,8 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
         // --- Silent Threads ---
         const silentThreadsAppend = runRepoSection(
             'Silent Threads',
-            dir => Synthesizer.renderSilentThreadCandidatesSection(
-                Synthesizer.buildSilentThreadCandidates({issuesDir: dir, now, goldenIds}),
+            () => Synthesizer.renderSilentThreadCandidatesSection(
+                Synthesizer.buildSilentThreadCandidates({...issues(), now, goldenIds}),
                 {capturedAt}
             )
         );
@@ -1498,38 +1508,16 @@ DO NOT output markdown, \`\`\`json blocks, or any other explanations. Provide pu
         // --- Work-Graph Stall Inference ---
         const stallFindingsAppend = runRepoSection(
             'Work-Graph Stall Inference',
-            dir => Synthesizer.renderWorkGraphStallFindingsSection(
-                Synthesizer.buildWorkGraphStallFindings({issuesDir: dir, now: capturedAt, prs: openPrs}),
+            () => Synthesizer.renderWorkGraphStallFindingsSection(
+                Synthesizer.buildWorkGraphStallFindings({...issues(), now: capturedAt, prs: openPrs}),
                 {capturedAt}
             )
         );
 
         // --- Executive Priority Backlog ---
-        const backlogAppend = runRepoSection('Latest Priority Backlog', dir => {
-            const openIssuesData = [];
-            for (const file of fs.readdirSync(dir)) {
-                if (!file.endsWith('.md')) continue;
-                const issueId = file.replace(/\\.md$/, '');
-                if (goldenIds.has(issueId)) continue; // Skip if already in Golden Path
-
-                // Query SQLite GraphService natively instead of reading the filesystem content again
-                const dbNode = GraphService.db.nodes.get(issueId);
-                if (dbNode && (dbNode.state === 'OPEN' || dbNode.properties?.state === 'OPEN') && !dbNode.properties?.labels?.includes('needs-re-triage')) {
-                    openIssuesData.push({id: issueId, numericId: parseInt(issueId.replace('issue-', ''), 10) || 0, node: dbNode});
-                }
-            }
-
-            const latest5 = openIssuesData.sort((a, b) => b.numericId - a.numericId).slice(0, 5);
-            if (latest5.length === 0) return '';
-
-            let section = `\n## 📋 Latest Priority Backlog\n\nThe following open tickets represent the most recently created structural objectives.\n\n`;
-            latest5.forEach((item, idx) => {
-                const labels    = item.node.properties?.labels || [],
-                      labelTags = labels.length > 0 ? ' [\\`' + labels.join('\\`, \\`') + '\\`]' : '';
-                section += `${idx + 1}. **${item.id}**${labelTags}\n   - *${getNodeTitle(item.node)}*\n`;
-            });
-            return section;
-        });
+        const backlogAppend = runRepoSection('Latest Priority Backlog', () => renderPriorityBacklogSection(
+            issues().issueRecords, [...goldenIds, ...(computedRoute?.route?.items ?? []).map(item => item.id)]
+        ));
 
         handoffContent += `${currentFocusAppend}${staleAssignmentAppend}${silentThreadsAppend}${prStateAppend}${stallFindingsAppend}${backlogAppend}${markdownAppend}`;
 

@@ -22,6 +22,11 @@ import {writeFileAtomic}                     from '../shared/atomicFileWrite.mjs
 import {normalizeAmbientPath, setupToolDirs} from './ambientPath.mjs';
 import {ANY_FORGE_NAME, forgeProviderName}   from './forgeProviders.mjs';
 import {
+    observePrimaryStoreVolume,
+    PRIMARY_STORE_VOLUME_NAME,
+    PRIMARY_VOLUME_STATE
+} from './primaryStoreVolume.mjs';
+import {
     RECEIPT_OUTCOMES,
     RETIRE_REASONS,
     archiveReplacedReceipt,
@@ -519,16 +524,48 @@ export const hostEffectHandlers = Object.freeze({
         describe: input => `docker compose -p ${input?.project} up -d --wait`,
         expects : input => composeInvocationDigest(input),
         /**
+         * First-run-only Compose channel: confirms via read-only Docker volume metadata that the
+         * project has no existing Memory Core primary store before invoking `docker compose up`,
+         * unless this setup run's record already proves it passed that check and dispatched
+         * `compose-up` for the same project (for example a failed first start whose health check
+         * aborted after Compose created the volume, an interrupted first start settled via
+         * {@link settleReceipt}, or an `envMutated` re-apply). Ownership is persisted onto the
+         * `pending` receipt before Compose runs so failed, interrupted, and accepted runs all read
+         * the same line. A foreign existing volume or an unmeasurable Docker state always fails
+         * closed so plane mutations never bypass the activation-gated deploy pipeline.
          * @param {Object} input `{project, cwd, envFile, composeFiles, envDigest?}` — the compose project, checkout, env carrier, files in order, and optional env content digest.
          * @param {Object} host
+         * @param {Object} [context]
+         * @param {Boolean}  [context.ownedComposeVolume=false] Whether this setup run already owns a prior `compose-up` attempt for `input.project`.
+         * @param {Function} [context.own] Persists pre-mutation ownership references onto the `pending` receipt before mutating the host.
          * @returns {Promise<{digest: String, references: String[]}>}
          */
-        async handler(input, host) {
-            const args = composeInvocationArgs(input);
+        async handler(input, host, context = {}) {
+            const
+                args        = composeInvocationArgs(input),
+                composeRef  = `compose:${input.project}`,
+                ownedVolume = context?.ownedComposeVolume === true,
+                volume      = await observePrimaryStoreVolume({
+                    composeProject: input.project,
+                    execFileFn    : (command, cmdArgs, options) => host.run(command, cmdArgs, {...options, cwd: input.cwd})
+                });
 
+            if (volume.state === PRIMARY_VOLUME_STATE.UNKNOWN) {
+                throw new Error(
+                    `compose-up: refused because primary-store volume absence for compose project '${input.project}' could not be proven (${volume.reason ?? 'unknown'}).`
+                );
+            }
+
+            if (volume.state === PRIMARY_VOLUME_STATE.PRESENT && !ownedVolume) {
+                throw new Error(
+                    `compose-up: refused because compose project '${input.project}' already has primary-store volume '${volume.volumeName ?? PRIMARY_STORE_VOLUME_NAME}'. First-run setup cannot mutate an existing plane; use the activation-gated deploy pipeline.`
+                );
+            }
+
+            await context.own?.([composeRef]);
             await host.run('docker', args, {cwd: input.cwd});
 
-            return {digest: composeInvocationDigest(input), references: [`compose:${input.project}`]};
+            return {digest: composeInvocationDigest(input), references: [composeRef]};
         }
     }),
     [EFFECT_IDS.registerForge]: Object.freeze({
@@ -648,6 +685,55 @@ export async function persistSetupRecord(recordPath, record, host) {
 }
 
 /**
+ * @summary Whether this setup run already passed the primary-store absence check and invoked
+ * `docker compose up` for `project` under the current target binding — either on a prior accepted
+ * attempt (such as before an `envMutated` re-apply) or on a failed first start whose health check
+ * failed after Compose created the volume. Receipts from a foreign-volume refusal carry no
+ * `compose:<project>` reference, and `retireCurrentProof` (`target-changed` / `recipe-version-changed`)
+ * history entries never grant ownership to a rebound target.
+ * @param {Object|null} record
+ * @param {String}      project
+ * @returns {Boolean}
+ */
+function composeRunOwnsProjectVolume(record, project) {
+    if (!record || typeof project !== 'string' || project.length === 0) {
+        return false;
+    }
+
+    const
+        expectedRef = `compose:${project}`,
+        owns        = receipt => Boolean(
+            receipt &&
+            receipt.effectId === EFFECT_IDS.composeUp &&
+            [RECEIPT_OUTCOMES.accepted, RECEIPT_OUTCOMES.failed].includes(receipt.outcome) &&
+            Array.isArray(receipt.references) &&
+            receipt.references.includes(expectedRef)
+        );
+
+    if (owns(findReceipt(record, EFFECT_IDS.composeUp))) {
+        return true;
+    }
+
+    if (Array.isArray(record.history)) {
+        for (let i = record.history.length - 1; i >= 0; i--) {
+            const entry = record.history[i];
+
+            if ([RETIRE_REASONS.targetChanged, RETIRE_REASONS.versionChanged, RETIRE_REASONS.operator].includes(entry?.reason)) {
+                break;
+            }
+
+            if (entry?.effectId === EFFECT_IDS.composeUp &&
+                [RETIRE_REASONS.inputChanged, RETIRE_REASONS.reapplied].includes(entry.reason) &&
+                owns(entry.receipt)) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+/**
  * @summary Applies one effect under the replay guard. Returns the receipt the record now holds and the
  * record itself (a fresh object; the input record is never mutated):
  *
@@ -737,15 +823,24 @@ export async function applyEffect({
         return {record: next, receipt, applied: false};
     }
 
-    const expected = expectedContent(effect, input);
-    let   next     = withReceipt(baseRecord, {effectId, outcome: RECEIPT_OUTCOMES.pending, inputDigest, inputKey, startedAt: stamp(), ...expected});
+    const
+        expected           = expectedContent(effect, input),
+        ownedComposeVolume = effectId === EFFECT_IDS.composeUp && composeRunOwnsProjectVolume(record, input?.project);
+    let next = withReceipt(baseRecord, {effectId, outcome: RECEIPT_OUTCOMES.pending, inputDigest, inputKey, startedAt: stamp(), ...expected});
 
     await persistSetupRecord(recordPath, next, host);
 
     let receipt;
 
     try {
-        const result = await effect.handler(input, host);
+        const result = await effect.handler(input, host, {
+            ownedComposeVolume,
+            // Persist ownership on disk before the effect mutates, so an interrupted run still knows what it created.
+            own: async references => {
+                next = withReceipt(next, {...findReceipt(next, effectId), references});
+                await persistSetupRecord(recordPath, next, host);
+            }
+        });
 
         receipt = {
             effectId,
@@ -757,7 +852,18 @@ export async function applyEffect({
             references: result.references
         };
     } catch (error) {
-        receipt = {effectId, outcome: RECEIPT_OUTCOMES.failed, inputDigest, inputKey, failedAt: stamp(), reason: error?.message ?? String(error), ...expected};
+        const ownedReferences = findReceipt(next, effectId)?.references;
+
+        receipt = {
+            effectId,
+            outcome : RECEIPT_OUTCOMES.failed,
+            inputDigest,
+            inputKey,
+            failedAt: stamp(),
+            reason  : error?.message ?? String(error),
+            ...(Array.isArray(ownedReferences) && ownedReferences.length > 0 ? {references: ownedReferences} : {}),
+            ...expected
+        };
     }
 
     next = withReceipt(next, receipt);

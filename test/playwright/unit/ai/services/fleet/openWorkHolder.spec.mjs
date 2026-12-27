@@ -1,6 +1,6 @@
-import {expect, test}                                                                                                                       from '@playwright/test';
-import {DEFAULT_RESERVED_ROUTINE_SEATS, holderOf, isReservedRoutineSeat, isSelfRequestedRoutineFable, mergeLineOf, operatorMergeVisibility, responderOf} from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
-import {completeOutsideRepair}                                                                                                              from '../../helpers/outsideRepairFixtures.mjs';
+import {expect, test}                                                                                                                                                        from '@playwright/test';
+import {DEFAULT_RESERVED_ROUTINE_SEATS, holderOf, isGithubRoutedSeat, isReservedRoutineSeat, isSelfRequestedRoutineFable, mergeLineOf, operatorMergeVisibility, responderOf} from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
+import {completeOutsideRepair}                                                                                                                                               from '../../helpers/outsideRepairFixtures.mjs';
 
 const CI_HEAD          = 'a'.repeat(40), CI_KEY = '1'.repeat(64);
 const ciEvidence       = (extra = {}) => ({head: CI_HEAD, key: CI_KEY, failedChecks: ['unit'], ...extra});
@@ -787,10 +787,10 @@ test.describe('openWorkHolder — an already-requested review on an unapproved h
 
 test.describe('openWorkHolder — Fable reservation, single owner, and early formal RC during pending CI (#2576)', () => {
     const
-        CLIO    = '@neo-fable-clio',
-        MNEMO   = '@neo-fable-mnemosyne',
-        DOROTHY = '@neo-dot-dorothy',
-        ADA     = '@neo-opus-ada',
+        CLIO     = '@neo-fable-clio',
+        MNEMO    = '@neo-fable-mnemosyne',
+        DOROTHY  = '@neo-dot-dorothy',
+        ADA      = '@neo-opus-ada',
         reqEvent = (reviewerLogin, actorLogin, at = '2026-12-26T10:00:00Z', id = `REQ_${reviewerLogin}_${actorLogin}`) => ({
             kind    : 'requested',
             id,
@@ -946,5 +946,109 @@ test.describe('openWorkHolder — Fable reservation, single owner, and early for
         // Exact-head green APPROVED unlocks operator merge
         expect(holderOf(row({owner: outside, ci: 'green', reviews: [dorothyApproved], opinions: [dorothyApproved]})))
             .toEqual({role: 'operator', kind: 'merge', ids: []})
+    });
+
+    test('responderOf keeps reserved Fable seats off routine outside replies while preserving explicit maintainer-named second reads and team PRs (#2810)', () => {
+        const
+            turnAt          = (minute, by, member) => ({at: `2026-12-26T20:${String(minute).padStart(2, '0')}:00Z`, by, member}),
+            selfReq         = records([reqEvent('neo-fable-clio', 'neo-fable-clio')]),
+            namedSecondRead = records([reqEvent('neo-fable-clio', 'neo-opus-ada')]);
+
+        // Unrequested Fable comment followed by contributor reply -> falls through to rotation
+        expect(responderOf(row({
+            owner: outside,
+            turns: [turnAt(1, CLIO, true), turnAt(2, 'login:contributor', false)]
+        }))).toEqual({role: 'rotation', kind: 'respond-comment', ids: [], episode: '2026-12-26T20:02:00Z'});
+
+        // Unrequested Fable comment after an earlier non-Fable participant -> falls through to the non-Fable seat
+        expect(responderOf(row({
+            owner: outside,
+            turns: [turnAt(1, ADA, true), turnAt(2, CLIO, true), turnAt(3, 'login:contributor', false)]
+        }))).toEqual({role: 'reviewer', kind: 'respond-comment', ids: [ADA], episode: '2026-12-26T20:03:00Z'});
+
+        // Self-requested Fable seat with contributor reply -> falls through to rotation
+        expect(responderOf(row({
+            owner        : outside,
+            requested    : [CLIO],
+            reviewRecords: selfReq,
+            turns        : [turnAt(2, 'login:contributor', false)]
+        }))).toEqual({role: 'rotation', kind: 'respond-comment', ids: [], episode: '2026-12-26T20:02:00Z'});
+
+        // Explicit maintainer-named Fable second read (actor !== reviewer) -> preserved
+        expect(responderOf(row({
+            owner        : outside,
+            requested    : [CLIO],
+            reviewRecords: namedSecondRead,
+            turns        : [turnAt(1, CLIO, true), turnAt(2, 'login:contributor', false)]
+        }))).toEqual({role: 'reviewer', kind: 'respond-comment', ids: [CLIO], episode: '2026-12-26T20:02:00Z'});
+
+        // Seat-owned/team PR where Fable is the author or reviewer -> preserved
+        expect(responderOf(row({
+            owner: {kind: 'seat', seat: CLIO, login: 'neo-fable-clio'},
+            turns: [turnAt(2, 'login:contributor', false)]
+        }))).toEqual({role: 'author', kind: 'respond-comment', ids: [CLIO], episode: '2026-12-26T20:02:00Z'});
+        expect(responderOf(row({
+            owner: {kind: 'unowned', seat: null, login: 'team-member'},
+            turns: [turnAt(1, CLIO, true), turnAt(2, 'login:contributor', false)]
+        }))).toEqual({role: 'reviewer', kind: 'respond-comment', ids: [CLIO], episode: '2026-12-26T20:02:00Z'});
+
+        // Explicit reservedSeats: [] opts out of Fable exclusion
+        expect(responderOf(row({
+            owner: outside,
+            turns: [turnAt(1, CLIO, true), turnAt(2, 'login:contributor', false)]
+        }), {reservedSeats: []})).toEqual({role: 'reviewer', kind: 'respond-comment', ids: [CLIO], episode: '2026-12-26T20:02:00Z'});
+
+        // Configured GitHub-only identities (e.g. @neo-dot-dorothy) are excluded from direct outside reply fallbacks
+        expect(isGithubRoutedSeat(DOROTHY)).toBe(true);
+        expect(isGithubRoutedSeat('@NEO-DOT-DOROTHY')).toBe(true);
+        expect(isGithubRoutedSeat(DOROTHY, {})).toBe(false);
+        expect(isGithubRoutedSeat(ADA)).toBe(false);
+        expect(isGithubRoutedSeat('login:neo-dot-dorothy')).toBe(false);
+
+        // Last commenter fallback: Dorothy skipped -> rotation (or earlier eligible plane seat)
+        expect(responderOf(row({
+            owner: outside,
+            turns: [turnAt(1, DOROTHY, true), turnAt(2, 'login:contributor', false)]
+        }))).toEqual({role: 'rotation', kind: 'respond-comment', ids: [], episode: '2026-12-26T20:02:00Z'});
+        expect(responderOf(row({
+            owner: outside,
+            turns: [turnAt(1, ADA, true), turnAt(2, DOROTHY, true), turnAt(3, 'login:contributor', false)]
+        }))).toEqual({role: 'reviewer', kind: 'respond-comment', ids: [ADA], episode: '2026-12-26T20:03:00Z'});
+
+        // Requested, opinion, and review fallbacks: Dorothy skipped -> rotation
+        expect(responderOf(row({
+            owner    : outside,
+            requested: [DOROTHY],
+            turns    : [turnAt(2, 'login:contributor', false)]
+        }))).toEqual({role: 'rotation', kind: 'respond-comment', ids: [], episode: '2026-12-26T20:02:00Z'});
+        expect(responderOf(row({
+            owner   : outside,
+            opinions: [{reviewer: DOROTHY, state: 'COMMENTED', onHead: true, bot: false}],
+            turns   : [turnAt(2, 'login:contributor', false)]
+        }))).toEqual({role: 'rotation', kind: 'respond-comment', ids: [], episode: '2026-12-26T20:02:00Z'});
+        expect(responderOf(row({
+            owner  : outside,
+            reviews: [{reviewer: DOROTHY, onHead: true, bot: false}],
+            turns  : [turnAt(2, 'login:contributor', false)]
+        }))).toEqual({role: 'rotation', kind: 'respond-comment', ids: [], episode: '2026-12-26T20:02:00Z'});
+
+        // Explicit named second read survives even if Dorothy commented later
+        expect(responderOf(row({
+            owner        : outside,
+            requested    : [CLIO],
+            reviewRecords: namedSecondRead,
+            turns        : [turnAt(1, DOROTHY, true), turnAt(2, 'login:contributor', false)]
+        }))).toEqual({role: 'reviewer', kind: 'respond-comment', ids: [CLIO], episode: '2026-12-26T20:02:00Z'});
+
+        // Team PRs and explicit githubRoutedSeats: {} opt-out remain direct
+        expect(responderOf(row({
+            owner            : outside,
+            authorAssociation: 'MEMBER',
+            turns            : [turnAt(1, DOROTHY, true), turnAt(2, 'login:contributor', false)]
+        }))).toEqual({role: 'reviewer', kind: 'respond-comment', ids: [DOROTHY], episode: '2026-12-26T20:02:00Z'});
+        expect(responderOf(row({
+            owner: outside,
+            turns: [turnAt(1, DOROTHY, true), turnAt(2, 'login:contributor', false)]
+        }), {githubRoutedSeats: {}})).toEqual({role: 'reviewer', kind: 'respond-comment', ids: [DOROTHY], episode: '2026-12-26T20:02:00Z'})
     })
 });

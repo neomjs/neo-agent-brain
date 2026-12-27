@@ -61,11 +61,7 @@ class LearningSource extends Base {
                         // still uses the absolute path internally.
                         const chunks = DocumentationParser.parse(item, content, path.relative(aiConfig.neoRootDir, filePath));
 
-                        chunks.forEach(chunk => {
-                            chunk.hash = createHashFn(chunk);
-                            writeStream.write(JSON.stringify(chunk) + '\n');
-                            count++;
-                        });
+                        count += this.writeChunks({chunks, createHashFn, writeStream});
                     }
                 }
             }
@@ -87,12 +83,9 @@ class LearningSource extends Base {
      */
     async extractFromRepository({context, options = {}, writeStream, createHashFn} = {}) {
         const
-            reader   = context?.repositoryReader,
+            reader   = this.requireRepositoryReader(context, 'LearningSource'),
             treePath = options.treePath;
 
-        if (!reader || typeof reader.readText !== 'function') {
-            throw new TypeError('LearningSource repository extraction requires context.repositoryReader')
-        }
         if (options.mode === 'files') {
             return await this.extractAssignedFilesFromRepository({context, writeStream, createHashFn})
         }
@@ -140,22 +133,13 @@ class LearningSource extends Base {
                 continue
             }
 
-            let content;
+            const {content, skipped} = await this.readRepositoryText(reader, sourcePath, skippedSourcePaths);
+            if (skipped) continue;
 
-            try {
-                content = await reader.readText(sourcePath);
-            } catch (error) {
-                if (error.code === 'KB_REVISION_READER_BINARY_BLOB') {
-                    skippedSourcePaths.push({sourcePath, reason: 'binary'});
-                    continue
-                }
-                throw error
-            }
+            const chunks = DocumentationParser.parse(item, content, sourcePath);
 
-            for (const chunk of DocumentationParser.parse(item, content, sourcePath)) {
-                chunk.hash = createHashFn(chunk);
-                writeStream.write(JSON.stringify(chunk) + '\n');
-                count++;
+            if (chunks.length) {
+                count += this.writeChunks({chunks, createHashFn, writeStream});
                 yieldedSourcePaths.add(sourcePath);
             }
         }
@@ -182,11 +166,8 @@ class LearningSource extends Base {
      */
     async extractAssignedFilesFromRepository({context, writeStream, createHashFn}) {
         const
-            reader      = context.repositoryReader,
-            assignments = [...(context?.territory?.assignments || [])]
-                .sort((left, right) => left.entry.sourcePath === right.entry.sourcePath
-                    ? 0
-                    : left.entry.sourcePath < right.entry.sourcePath ? -1 : 1),
+            reader             = context.repositoryReader,
+            assignments        = this.sortTerritoryAssignments(context),
             yieldedSourcePaths = [],
             skippedSourcePaths = [];
 
@@ -202,17 +183,8 @@ class LearningSource extends Base {
                 continue
             }
 
-            let content;
-
-            try {
-                content = await reader.readText(sourcePath);
-            } catch (error) {
-                if (error.code === 'KB_REVISION_READER_BINARY_BLOB') {
-                    skippedSourcePaths.push({sourcePath, reason: 'binary'});
-                    continue
-                }
-                throw error
-            }
+            const {content, skipped} = await this.readRepositoryText(reader, sourcePath, skippedSourcePaths);
+            if (skipped) continue;
 
             const item = {
                 id      : relativePath.slice(0, -3),
@@ -220,11 +192,7 @@ class LearningSource extends Base {
                 parentId: sourcePath.split('/').includes('blog') ? 'Blog' : null
             };
 
-            for (const chunk of DocumentationParser.parse(item, content, sourcePath)) {
-                chunk.hash = createHashFn(chunk);
-                writeStream.write(JSON.stringify(chunk) + '\n');
-                count++;
-            }
+            count += this.writeChunks({chunks: DocumentationParser.parse(item, content, sourcePath), createHashFn, writeStream});
 
             yieldedSourcePaths.push(sourcePath);
         }

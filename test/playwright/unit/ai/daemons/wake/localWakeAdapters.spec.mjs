@@ -215,7 +215,7 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
             route: {
                 agentIdentity,
                 harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude', addressType: 'pid', instanceAddress: '44567'},
-                adapterConfig        : {attemptTimeoutMs: 10, dialogProbe: false}
+                adapterConfig        : {attemptTimeoutMs: 10}
             }
         });
 
@@ -246,7 +246,7 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
             route: {
                 agentIdentity,
                 harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude', addressType: 'pid', instanceAddress: '44567'},
-                adapterConfig        : {attemptTimeoutMs: 1000, dialogProbe: false}
+                adapterConfig        : {attemptTimeoutMs: 1000}
             }
         });
 
@@ -475,23 +475,19 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
             }
         })).toBe('delivered');
 
-        expect(scripts).toHaveLength(2);
-        const [dialog, delivery] = scripts;
-        for (const script of scripts) {
-            expect(script).toContain(`set targetProcessId to "${targetPid}"`);
-            expect(script).toContain('repeat with candidate in application processes');
-            expect(script).toContain('if ((unix id of candidate) as string) is targetProcessId then');
-            expect(script).toContain('set targetAutomationId to id of candidate');
-            expect(script).toContain('if targetAutomationId is "" then error "Exact target process missing"');
-            expect(script).toContain('if ((unix id of application process id targetAutomationId) as string) is not targetProcessId then error "Exact target process changed"');
-            expect(script).toContain('tell application process id targetAutomationId');
-            expect(script).not.toContain('first application process whose unix id is');
-            expect(script).not.toContain('first process whose unix id is');
-            expect(script).not.toContain('tell application "Claude" to activate');
-            expect(script).not.toContain('id of application "Claude"');
-            expect(script).not.toContain('tell targetProcess');
-        }
-        expect(dialog).toContain('interactiveDialogProbe');
+        expect(scripts, 'one rotation starts osascript once').toHaveLength(1);
+        const [delivery] = scripts;
+        expect(delivery).toContain(`set targetProcessId to "${targetPid}"`);
+        expect(delivery).toContain('repeat with candidate in application processes');
+        expect(delivery).toContain('if ((unix id of candidate) as string) is targetProcessId then');
+        expect(delivery).toContain('set targetAutomationId to id of candidate');
+        expect(delivery).toContain('if targetAutomationId is "" then error "Exact target process missing"');
+        expect(delivery).toContain('if ((unix id of application process id targetAutomationId) as string) is not targetProcessId then error "Exact target process changed"');
+        expect(delivery).not.toContain('first application process whose unix id is');
+        expect(delivery).not.toContain('first process whose unix id is');
+        expect(delivery).not.toContain('tell application "Claude" to activate');
+        expect(delivery).not.toContain('id of application "Claude"');
+        expect(delivery).not.toContain('tell targetProcess');
         const guard = delivery.slice(delivery.indexOf('on assertTargetFrontmost'), delivery.indexOf('end assertTargetFrontmost'));
         expect(guard).toContain('if ((unix id of application process id targetAutomationId) as string) is not targetProcessId then error "Exact target process changed " & phase');
         expect(guard).toContain('set currentPid to (unix id of (first application process whose frontmost is true)) as string');
@@ -620,9 +616,8 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
     });
 
     test('a post-submit draft-restore focus race is delivered and never retried', async () => {
-        let   probeAttempts    = 0;
-        let   deliveryAttempts = 0;
-        const uiRecord         = record('osascript', {
+        let   starts   = 0;
+        const uiRecord = record('osascript', {
             route: {
                 agentIdentity,
                 harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
@@ -633,19 +628,12 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
         expect(await dispatchLocalWake(uiRecord, {
             platform        : 'darwin',
             getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'OpenCode'}),
-            // The dialog-gate probe is read-only and runs once before delivery; its own
-            // failure must fail OPEN without consuming the delivery retry budget.
-            spawnAsync      : async (command, args) => {
-                if (args.some(a => String(a).includes('interactiveDialogProbe'))) {
-                    probeAttempts++;
-                    throw new Error('AX tree unavailable for dialog probe');
-                }
-                deliveryAttempts++;
+            spawnAsync      : async () => {
+                starts++;
                 throw new Error('Target app lost frontmost status before user input restore paste (-2700)');
             }
         })).toBe('delivered');
-        expect(deliveryAttempts).toBe(1);
-        expect(probeAttempts).toBe(1);
+        expect(starts, 'one wake starts osascript once').toBe(1);
     });
 
     // The counterpart the previous arm needs: `-2700` is the sentinel the SCRIPT raises once `key code 36`
@@ -665,13 +653,8 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
         const outcome = await dispatchLocalWake(uiRecord, {
             platform        : 'darwin',
             getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'OpenCode'}),
-            spawnAsync      : async (command, args) => {
-                if (args.some(a => String(a).includes('interactiveDialogProbe'))) {
-                    throw new Error('AX tree unavailable for dialog probe')
-                }
-                // no `-2700`: the script aborts at the frontmost guard, before the submit keystroke
-                throw new Error('Target app is not frontmost (-2700 pre-submit)')
-            }
+            // no `-2700`: the script aborts at the frontmost guard, before the submit keystroke
+            spawnAsync      : async () => { throw new Error('Target app is not frontmost (-2700 pre-submit)') }
         });
 
         expect(outcome).toMatchObject({outcome: 'failed'});

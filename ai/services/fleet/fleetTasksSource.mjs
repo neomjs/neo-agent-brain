@@ -17,46 +17,20 @@
  * construction; nor do paths, bundle names, durability prose or residue figures.
  */
 
+import * as ReadModel      from './fleetReadModelPrimitives.mjs';
 import {redactReadFailure} from './redactReadFailure.mjs';
 
 const
-    CANONICAL_IDENTITY = /^@[A-Za-z0-9][A-Za-z0-9._-]*$/,
     /** @summary Rows per section; a section beyond it is a search problem, not a glance. */
-    MAX_ROWS           = 12,
+    MAX_ROWS        = 12,
     /**
      * @summary The deployment reader's envelope statuses under which a retained snapshot is still a
      * measurement: `available` (ok) is wired; `stale` and `degraded` are `ok:false` envelopes that
      * KEEP the snapshot (the reader's own contract), so their rows render under their own word.
      */
-    SNAPSHOT_STATES    = Object.freeze({available: 'wired', stale: 'stale', degraded: 'degraded'}),
+    SNAPSHOT_STATES = Object.freeze({available: 'wired', stale: 'stale', degraded: 'degraded'}),
     /** @summary Axis states that count as "the source answered" in the envelope fold. */
-    ANSWERED_STATES    = new Set(['wired', 'stale', 'degraded']);
-
-/**
- * @summary Coerce one supported time value to finite epoch milliseconds, or `null`.
- * @param {Date|String|Number|null|undefined} value
- * @returns {Number|null}
- * @private
- */
-function toMsOrNull(value) {
-    if (value === null || value === undefined || value === '') return null;
-
-    const ms = value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Date.parse(value);
-
-    return Number.isFinite(ms) ? ms : null
-}
-
-/**
- * @summary Render one epoch/ISO value as an ISO instant, or `null` when it is not a time.
- * @param {*} value
- * @returns {String|null}
- * @private
- */
-function toIso(value) {
-    const ms = toMsOrNull(value);
-
-    return ms === null ? null : new Date(ms).toISOString()
-}
+    ANSWERED_STATES = new Set(['wired', 'stale', 'degraded']);
 
 /**
  * @summary A finite, non-negative integer or `null` — counts that are not counts do not render.
@@ -66,16 +40,6 @@ function toIso(value) {
  */
 function toCount(value) {
     return Number.isInteger(value) && value >= 0 ? value : null
-}
-
-/**
- * @summary A non-empty string as the wire sent it, or `null` — a word is never invented.
- * @param {*} value
- * @returns {String|null}
- * @private
- */
-function toWord(value) {
-    return typeof value === 'string' && value ? value : null
 }
 
 /**
@@ -160,17 +124,17 @@ export function extractDeploymentRows(payload) {
     }
 
     const
-        observedAt  = toIso(snapshot.generatedAt),
+        observedAt  = ReadModel.toIsoOrNull(snapshot.generatedAt),
         sync        = snapshot.tenantRepoSync && typeof snapshot.tenantRepoSync === 'object' ? snapshot.tenantRepoSync : null,
         task        = sync?.task && typeof sync.task === 'object' ? sync.task : null,
-        repos       = Array.isArray(sync?.repos) ? sync.repos : [],
+        repos       = ReadModel.asArray(sync?.repos),
         maintenance = snapshot.maintenance && typeof snapshot.maintenance === 'object' ? snapshot.maintenance : null,
         retry       = maintenance?.retry && typeof maintenance.retry === 'object' ? maintenance.retry : null,
         health      = maintenance?.health && typeof maintenance.health === 'object' ? maintenance.health : null,
         lastBackup  = maintenance?.lastBackup && typeof maintenance.lastBackup === 'object' ? maintenance.lastBackup : null,
         starvation  = snapshot.heavyMaintenanceStarvation && typeof snapshot.heavyMaintenanceStarvation === 'object' ? snapshot.heavyMaintenanceStarvation : null,
-        recoveries  = Array.isArray(snapshot.recoveryRuns?.entries) ? snapshot.recoveryRuns.entries : [],
-        frozen      = Array.isArray(snapshot.selfHeal?.summary?.currentlyFrozen) ? snapshot.selfHeal.summary.currentlyFrozen : [],
+        recoveries  = ReadModel.asArray(snapshot.recoveryRuns?.entries),
+        frozen      = ReadModel.asArray(snapshot.selfHeal?.summary?.currentlyFrozen),
         rows        = [];
 
     if (task) {
@@ -181,13 +145,13 @@ export function extractDeploymentRows(payload) {
                 name   : 'Tenant repo sync',
                 source : 'orchestrator',
                 state  : 'in progress',
-                at     : toIso(task.lastRunAt),
+                at     : ReadModel.toIsoOrNull(task.lastRunAt),
                 detail : typeof task.lastReason === 'string' ? task.lastReason : null
             }))
         } else if (task.lastCompletion && typeof task.lastCompletion === 'object') {
             const
                 done   = task.lastCompletion,
-                status = typeof done.status === 'string' && done.status ? done.status : 'completed',
+                status = ReadModel.toNonEmptyString(done.status) ?? 'completed',
                 counts = [
                     toCount(done.completedCount) !== null ? `${done.completedCount} synced` : null,
                     toCount(done.notDueCount)    !== null ? `${done.notDueCount} not due`   : null,
@@ -198,10 +162,10 @@ export function extractDeploymentRows(payload) {
                 // itself. The producer preserves `lastSuccessAt` across later failures, so it can
                 // only stamp the run it belongs to.
                 at     = status === 'completed'
-                    ? toIso(task.lastSuccessAt ?? task.lastRunAt)
+                    ? ReadModel.toIsoOrNull(task.lastSuccessAt ?? task.lastRunAt)
                     : status === 'failed'
-                        ? toIso(task.lastErrorAt ?? task.lastRunAt)
-                        : toIso(task.lastRunAt);
+                        ? ReadModel.toIsoOrNull(task.lastErrorAt ?? task.lastRunAt)
+                        : ReadModel.toIsoOrNull(task.lastRunAt);
 
             rows.push(makeRow({
                 id     : 'orchestrator:tenant-sync:last',
@@ -219,13 +183,13 @@ export function extractDeploymentRows(payload) {
         if (!repo || typeof repo !== 'object' || typeof repo.identityHash !== 'string' || repo.disabled === true) continue;
 
         const
-            at          = toIso(repo.nextDueAt),
+            at          = ReadModel.toIsoOrNull(repo.nextDueAt),
             outstanding = repo.corpusOutstanding && typeof repo.corpusOutstanding === 'object' ? repo.corpusOutstanding : null,
             settled     = toCount(outstanding?.settled),
             remaining   = toCount(outstanding?.remaining),
             failures    = toCount(repo.consecutiveFailures),
             detailBits  = [
-                typeof repo.lastIngestedRev === 'string' && repo.lastIngestedRev ? `rev ${repo.lastIngestedRev.slice(0, 7)}` : null,
+                ReadModel.toNonEmptyString(repo.lastIngestedRev) ? `rev ${repo.lastIngestedRev.slice(0, 7)}` : null,
                 failures > 0 ? `${failures} consecutive failures` : null
             ].filter(Boolean);
 
@@ -252,11 +216,11 @@ export function extractDeploymentRows(payload) {
     // the bundle name or the staging residue
     if (retry || health || lastBackup) {
         const
-            nextAttempt      = toIso(retry?.nextAttemptAtMs),
-            finishedAt       = toIso(lastBackup?.finishedAt),
-            receipt          = toWord(lastBackup?.status) ?? toWord(lastBackup?.backup?.status),
+            nextAttempt      = ReadModel.toIsoOrNull(retry?.nextAttemptAtMs),
+            finishedAt       = ReadModel.toIsoOrNull(lastBackup?.finishedAt),
+            receipt          = ReadModel.toNonEmptyString(lastBackup?.status) ?? ReadModel.toNonEmptyString(lastBackup?.backup?.status),
             remainingRetries = toCount(retry?.retriesRemaining),
-            codes            = Array.isArray(health?.reasonCodes) ? health.reasonCodes.filter(code => typeof code === 'string' && code) : [],
+            codes            = ReadModel.asArray(health?.reasonCodes).filter(ReadModel.toNonEmptyString),
             detailBits       = [
                 codes.length > 0 ? codes.map(code => code.replaceAll('-', ' ')).join(' · ') : null,
                 remainingRetries !== null ? `${remainingRetries} retries remaining` : null
@@ -267,7 +231,7 @@ export function extractDeploymentRows(payload) {
             section: !nextAttempt && finishedAt ? 'recent' : 'queued',
             name   : 'Backup lane',
             source : 'orchestrator',
-            state  : toWord(retry?.phase) ?? toWord(health?.status) ?? receipt ?? 'observed',
+            state  : ReadModel.toNonEmptyString(retry?.phase) ?? ReadModel.toNonEmptyString(health?.status) ?? receipt ?? 'observed',
             at     : nextAttempt ?? finishedAt ?? null,
             detail : detailBits.length > 0 ? detailBits.join(' · ') : null
         }))
@@ -279,7 +243,7 @@ export function extractDeploymentRows(payload) {
         const
             target   = entry.targetIdentity && typeof entry.targetIdentity === 'object' ? entry.targetIdentity : null,
             label    = target && typeof target.id === 'string' ? `${typeof target.kind === 'string' ? target.kind + ' ' : ''}${target.id}` : 'unnamed target',
-            finished = toIso(entry.completedAt),
+            finished = ReadModel.toIsoOrNull(entry.completedAt),
             reason   = typeof entry.details?.reasonCode === 'string' ? entry.details.reasonCode : null;
 
         rows.push(makeRow({
@@ -287,14 +251,14 @@ export function extractDeploymentRows(payload) {
             section: finished ? 'recent' : 'running',
             name   : `Recovery · ${label}`,
             source : 'orchestrator',
-            state  : typeof entry.status === 'string' && entry.status ? entry.status : (finished ? 'completed' : 'in progress'),
-            at     : finished ?? toIso(entry.updatedAt ?? entry.startedAt),
+            state  : ReadModel.toNonEmptyString(entry.status) ?? (finished ? 'completed' : 'in progress'),
+            at     : finished ?? ReadModel.toIsoOrNull(entry.updatedAt ?? entry.startedAt),
             detail : reason
         }))
     }
 
     for (const collection of frozen) {
-        if (typeof collection !== 'string' || !collection) continue;
+        if (!ReadModel.toNonEmptyString(collection)) continue;
 
         rows.push(makeRow({
             id     : `orchestrator:self-heal:frozen:${collection}`,
@@ -314,16 +278,16 @@ export function extractDeploymentRows(payload) {
 
     if (starvation && starvation.posture !== 'disabled') {
         const
-            breaches       = (Array.isArray(starvation.breaches) ? starvation.breaches : [])
-                .filter(breach => breach && typeof breach === 'object' && typeof breach.taskName === 'string' && breach.taskName),
-            checkedAt      = toIso(starvation.checkedAt),
+            breaches       = ReadModel.asArray(starvation.breaches)
+                .filter(breach => breach && typeof breach === 'object' && ReadModel.toNonEmptyString(breach.taskName)),
+            checkedAt      = ReadModel.toIsoOrNull(starvation.checkedAt),
             degradeAfterMs = toCount(starvation.degradeAfterMs);
 
         for (const breach of breaches) {
             const
-                reasonCode       = toWord(breach.reasonCode),
-                blockingTaskName = toWord(breach.blockingTaskName),
-                leaseOwner       = toWord(breach.leaseOwner),
+                reasonCode       = ReadModel.toNonEmptyString(breach.reasonCode),
+                blockingTaskName = ReadModel.toNonEmptyString(breach.blockingTaskName),
+                leaseOwner       = ReadModel.toNonEmptyString(breach.leaseOwner),
                 cause            = reasonCode === null
                     ? null
                     : [reasonCode, leaseOwner ? `lease owner ${leaseOwner}` : null, blockingTaskName ? `behind ${blockingTaskName}` : null].filter(Boolean).join(' · '),
@@ -339,7 +303,7 @@ export function extractDeploymentRows(payload) {
                 name    : breach.taskName,
                 source  : 'orchestrator',
                 state   : 'starved',
-                at      : toIso(breach.deferredSince),
+                at      : ReadModel.toIsoOrNull(breach.deferredSince),
                 progress: null,
                 detail  : detailBits.length > 0 ? detailBits.join(' · ') : null,
                 // additive facts: the wait is text in the pane, never a clamped progress track
@@ -355,11 +319,11 @@ export function extractDeploymentRows(payload) {
         }
 
         scheduler = {
-            leaseHolder    : toWord(starvation.leaseHolder),
-            leaseStatus    : toWord(starvation.leaseStatus),
+            leaseHolder    : ReadModel.toNonEmptyString(starvation.leaseHolder),
+            leaseStatus    : ReadModel.toNonEmptyString(starvation.leaseStatus),
             checkedAt,
             degradeAfterMs,
-            posture        : toWord(starvation.posture),
+            posture        : ReadModel.toNonEmptyString(starvation.posture),
             starvedTotal   : breaches.length,
             unreadableCount: toCount(starvation.unreadableCount)
         }
@@ -400,8 +364,8 @@ export function extractRemRows(state) {
     }
 
     const
-        cycles  = Array.isArray(state.recentCycles) ? state.recentCycles : [],
-        outcome = typeof cycles[0]?.outcome === 'string' && cycles[0].outcome ? cycles[0].outcome : null,
+        cycles  = ReadModel.asArray(state.recentCycles),
+        outcome = ReadModel.toNonEmptyString(cycles[0]?.outcome),
         bits    = [`${undigested} undigested · ${digested} digested`, outcome ? `last cycle ${outcome}` : null].filter(Boolean);
 
     return {
@@ -444,8 +408,8 @@ export function extractIngestionRows(progress) {
             section : 'running',
             name    : 'KB ingestion',
             source  : 'kb',
-            state   : progress.stalled === true ? 'stalled' : (typeof progress.phase === 'string' && progress.phase ? progress.phase : 'in progress'),
-            at      : toIso(progress.startedAt),
+            state   : progress.stalled === true ? 'stalled' : (ReadModel.toNonEmptyString(progress.phase) ?? 'in progress'),
+            at      : ReadModel.toIsoOrNull(progress.startedAt),
             progress: makeProgress('determinate', progress.embeddedChunks, progress.totalChunks),
             detail  : scope
         }))
@@ -465,8 +429,8 @@ export function extractIngestionRows(progress) {
             section: 'recent',
             name   : 'KB ingestion',
             source : 'kb',
-            state  : typeof last.status === 'string' && last.status ? last.status : 'completed',
-            at     : toIso(last.completedAt ?? progress.completedAt),
+            state  : ReadModel.toNonEmptyString(last.status) ?? 'completed',
+            at     : ReadModel.toIsoOrNull(last.completedAt ?? progress.completedAt),
             detail : bits.length > 0 ? bits.join(' · ') : null
         }))
     }
@@ -497,8 +461,8 @@ function orderSection(rows, section) {
             if (aBlocked !== bBlocked) return aBlocked ? -1 : 1;
             if (aBlocked) return ((b.waitMs ?? -1) - (a.waitMs ?? -1)) || a.name.localeCompare(b.name);
 
-            const am = toMsOrNull(a.at),
-                  bm = toMsOrNull(b.at);
+            const am = ReadModel.toMsOrNull(a.at),
+                  bm = ReadModel.toMsOrNull(b.at);
 
             if (am === null && bm === null) return a.name.localeCompare(b.name);
             if (am === null) return 1;
@@ -535,24 +499,16 @@ export function createFleetTasksSource({
     resolveViewerIdentity,
     now = () => new Date()
 } = {}) {
-    if (typeof getDeploymentStateSnapshot !== 'function' || typeof getRemPipelineState !== 'function' ||
-        typeof resolveViewerIdentity !== 'function' || typeof now !== 'function') {
-        throw new TypeError('createFleetTasksSource: getDeploymentStateSnapshot, getRemPipelineState, resolveViewerIdentity, and now are required')
-    }
+    ReadModel.assertFunctions(
+        [getDeploymentStateSnapshot, getRemPipelineState, resolveViewerIdentity, now],
+        'createFleetTasksSource: getDeploymentStateSnapshot, getRemPipelineState, resolveViewerIdentity, and now are required'
+    );
 
     if (getIngestionProgress !== null && typeof getIngestionProgress !== 'function') {
         throw new TypeError('createFleetTasksSource: getIngestionProgress must be a function when supplied')
     }
 
-    const resolveViewer = async () => {
-        const viewer = await resolveViewerIdentity();
-
-        if (typeof viewer !== 'string' || !CANONICAL_IDENTITY.test(viewer)) {
-            throw new Error('fleet tasks: authenticated ingress did not bind a canonical viewer identity')
-        }
-
-        return viewer
-    };
+    const resolveViewer = ReadModel.createCanonicalViewerResolver(resolveViewerIdentity, 'fleet tasks');
 
     /**
      * @summary Run one operation and reduce its result; a throw becomes the typed `unavailable`
@@ -566,11 +522,12 @@ export function createFleetTasksSource({
         try {
             return reduce(await operation({}))
         } catch (error) {
-            const detail = redactReadFailure(error);
-
-            console.warn(`[fleet] tasks ${label} read failed: ${detail ?? 'no legible error'}`);
-
-            return {rows: [], state: 'unavailable', reason: `${label}-read-failed`, ...(detail ? {detail} : {})}
+            return ReadModel.logAndFormatReadFailure({
+                error,
+                logPrefix: `tasks ${label} read failed`,
+                reason   : `${label}-read-failed`,
+                extra    : {rows: []}
+            })
         }
     };
 
@@ -590,12 +547,7 @@ export function createFleetTasksSource({
         async readTasks(params = {}) {
             const
                 viewer     = await resolveViewer(),
-                nowMs      = toMsOrNull(now()),
-                capturedAt = new Date(nowMs ?? Date.now()).toISOString();
-
-            if (nowMs === null) {
-                throw new TypeError('fleet tasks: now must be a finite timestamp')
-            }
+                capturedAt = new Date(ReadModel.toMs(now(), 'now', 'fleet tasks')).toISOString();
 
             const [deployment, rem, ingestion] = await Promise.all([
                 readAxis('deployment', getDeploymentStateSnapshot, extractDeploymentRows),
@@ -606,10 +558,10 @@ export function createFleetTasksSource({
             ]);
 
             const
-                axes     = [deployment, rem, ingestion],
-                answered = axes.filter(axis => ANSWERED_STATES.has(axis.state)).length,
-                wiredAxes= axes.filter(axis => axis.state !== 'unwired').length,
-                state    = answered === 0 ? 'unavailable' : answered === wiredAxes ? 'wired' : 'partial',
+                axes        = [deployment, rem, ingestion],
+                answered    = axes.filter(axis => ANSWERED_STATES.has(axis.state)).length,
+                wiredAxes   = axes.filter(axis => axis.state !== 'unwired').length,
+                state       = answered === 0 ? 'unavailable' : answered === wiredAxes ? 'wired' : 'partial',
                 rows        = [...deployment.rows, ...rem.rows, ...ingestion.rows],
                 running     = orderSection(rows, 'running'),
                 queued      = orderSection(rows, 'queued'),

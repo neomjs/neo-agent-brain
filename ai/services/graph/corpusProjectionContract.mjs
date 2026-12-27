@@ -471,3 +471,36 @@ export function createCorpusProjectionAdmissionFingerprint(receipt) {
         projectionStateByFacet  : value.projectionStateByFacet
     })
 }
+
+/**
+ * @summary Reads one projection receipt and evaluates consumer admission alongside its pre/post-read fingerprint.
+ * @param {Object} options `{enabled, consumer, receiptPath, sourceRepository, sourceRef, readReceipt, onReadError, now}`.
+ * @returns {Promise<{admission: Object, fingerprint: String|null}>}
+ */
+export async function resolveCorpusProjectionAdmission({enabled, consumer, receiptPath, sourceRepository = null, sourceRef = null, readReceipt, onReadError, now = Date.now()} = {}) {
+    if (!enabled) {
+        return {
+            admission: {
+                admitted      : true,
+                fallback      : 'current',
+                reasonCode    : 'projection-gate-disabled',
+                requiredFacets: [...(CORPUS_PROJECTION_CONSUMER_FACETS[consumer] || [])],
+                staleFacets   : []
+            },
+            fingerprint: 'projection-gate-disabled'
+        }
+    }
+
+    let receipt = null;
+
+    try {
+        receipt = await readReceipt(receiptPath)
+    } catch (error) {
+        onReadError?.(error)
+    }
+
+    return {
+        admission  : evaluateCorpusProjectionAdmission({consumer, receipt, expectedSourceRepository: sourceRepository, expectedSourceRef: sourceRef, now}),
+        fingerprint: createCorpusProjectionAdmissionFingerprint(receipt)
+    }
+}

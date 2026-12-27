@@ -1,23 +1,35 @@
-import aiConfig from '../../mcp/server/gitlab-workflow/config.mjs';
-import Base     from 'neo.mjs/src/core/Base.mjs';
-import logger   from '../../mcp/server/gitlab-workflow/logger.mjs';
+import aiConfig                               from '../../mcp/server/gitlab-workflow/config.mjs';
+import Base                                   from 'neo.mjs/src/core/Base.mjs';
+import logger                                 from '../../mcp/server/gitlab-workflow/logger.mjs';
+import {executeGraphqlRequest}                from '../shared/forgeGraphqlTransport.mjs';
+import {GET_ISSUE_GID, GET_PROJECT_LABEL_IDS} from './queries/issueQueries.mjs';
+import {GET_MERGE_REQUEST_GID}                from './queries/mrQueries.mjs';
+import {CREATE_NOTE, UPDATE_NOTE}             from './queries/mutations.mjs';
+
+const RESOURCES = {
+    issue: {
+        gidQuery      : GET_ISSUE_GID,
+        label         : 'issue',
+        notFoundCode  : 'ISSUE_NOT_FOUND',
+        notFoundPrefix: 'Issue',
+        sigil         : '#'
+    },
+    mergeRequest: {
+        gidQuery      : GET_MERGE_REQUEST_GID,
+        label         : 'merge request',
+        notFoundCode  : 'MERGE_REQUEST_NOT_FOUND',
+        notFoundPrefix: 'Merge request',
+        sigil         : '!'
+    }
+};
 
 /**
- * @summary Centralized singleton client for the GitLab GraphQL API.
+ * @summary Centralized singleton client and shared workflow helpers for the GitLab GraphQL API.
  *
- * The GitLab analog of github-workflow's `GraphqlService`: it issues authenticated GraphQL
- * queries/mutations and centralizes auth, retry, and error handling so the gitlab-workflow
- * services never re-implement transport. Two deliberate divergences from the GitHub client:
- *
- * 1. **Endpoint is config-derived, not static** — GitLab is commonly self-hosted, so the API
- *    URL is built per call from `aiConfig.gitlab.hostUrl` (`NEO_GITLAB_HOST`), not a constant.
- * 2. **Auth is a config PAT, not a CLI token** — the token comes from `aiConfig.gitlab.token`
- *    (`NEO_GITLAB_PAT`); there is no `glab`-CLI dependency (the GitHub client shells
- *    `gh auth token`, but adding a second CLI install requirement for GitLab is avoided here).
- *
- * The retry/backoff machinery (transient HTTP 429/5xx + network errors, jittered exponential
- * delay honoring `retry-after`) and the partial-data GraphQL error handling mirror the GitHub
- * `GraphqlService` so behavior stays consistent across both workflow servers.
+ * Issues authenticated GitLab GraphQL queries/mutations through the shared forge transport retry
+ * loop (resolving `aiConfig.gitlab.hostUrl` and `aiConfig.gitlab.token` inline per call) and owns
+ * the shared issue/MR workflow primitives (error envelopes, node mapping, label-id resolution,
+ * notes, labels, and `MutationOperationMode` participant updates) routed through `this.query(...)`.
  *
  * @class Neo.ai.services.gitlab-workflow.GitLabClient
  * @extends Neo.core.Base
@@ -75,13 +87,12 @@ class GitLabClient extends Base {
     }
 
     /**
-     * Resolves the GitLab GraphQL endpoint from config. GitLab is frequently self-hosted,
-     * so the endpoint is `${hostUrl}/api/graphql` rather than a constant.
+     * @summary Resolves the GitLab GraphQL endpoint from config (`${hostUrl}/api/graphql`).
      * @returns {String}
      * @throws {Error} If no host URL is configured.
-     * @private
+     * @protected
      */
-    #getApiUrl() {
+    getApiUrl() {
         const hostUrl = aiConfig.gitlab.hostUrl;
 
         if (!hostUrl) {
@@ -92,13 +103,12 @@ class GitLabClient extends Base {
     }
 
     /**
-     * Resolves the GitLab Personal Access Token from config (or the test override). Unlike the
-     * GitHub client, this reads a config PAT rather than shelling out to a CLI.
+     * @summary Resolves the GitLab Personal Access Token from override or config.
      * @returns {String}
      * @throws {Error} If no token is configured.
-     * @private
+     * @protected
      */
-    #getAuthToken() {
+    getAuthToken() {
         if (this.authTokenOverride) {
             return String(this.authTokenOverride).trim();
         }
@@ -114,130 +124,7 @@ class GitLabClient extends Base {
     }
 
     /**
-     * Calculates the retry delay for a transient GitLab failure (honors `retry-after`).
-     * @param {Number} attempt The 1-based retry attempt.
-     * @param {Response|null} response The failed response, if one exists.
-     * @returns {Number} Delay in milliseconds.
-     * @private
-     */
-    #getRetryDelay(attempt, response=null) {
-        const retryAfter = response?.headers?.get?.('retry-after');
-
-        if (retryAfter) {
-            const seconds = Number(retryAfter);
-
-            if (Number.isFinite(seconds)) {
-                return Math.max(0, seconds * 1000);
-            }
-
-            const retryAt = Date.parse(retryAfter);
-
-            if (Number.isFinite(retryAt)) {
-                return Math.max(0, retryAt - Date.now());
-            }
-        }
-
-        const baseDelay = Math.min(this.retryMaxDelayMs, this.retryBaseDelayMs * 2 ** (attempt - 1));
-        const jitter    = baseDelay * this.retryJitterRatio * Math.random();
-
-        return Math.round(baseDelay + jitter);
-    }
-
-    /**
-     * Determines whether a transport error is likely transient.
-     * @param {Error|*} error The thrown fetch error.
-     * @returns {Boolean}
-     * @private
-     */
-    #isRetryableNetworkError(error) {
-        const message = [
-            error?.message,
-            error?.cause?.message,
-            error?.cause?.code,
-            error?.code,
-            String(error)
-        ].filter(Boolean).join(' ').toLowerCase();
-
-        return [
-            'fetch failed',
-            'network',
-            'terminated',
-            'timeout',
-            'econnreset',
-            'etimedout',
-            'enotfound',
-            'eai_again',
-            'socket hang up'
-        ].some(pattern => message.includes(pattern));
-    }
-
-    /**
-     * @param {Number} status The HTTP response status.
-     * @returns {Boolean}
-     * @private
-     */
-    #isRetryableHttpStatus(status) {
-        return this.retryableHttpStatuses.includes(status);
-    }
-
-    /**
-     * Waits before a retry attempt.
-     * @param {Number} delay Delay in milliseconds.
-     * @returns {Promise<void>}
-     * @private
-     */
-    async #sleep(delay) {
-        if (delay <= 0) {
-            return;
-        }
-
-        await new Promise(resolve => setTimeout(resolve, delay));
-    }
-
-    /**
-     * Logs and waits for a transient retry.
-     * @param {String} reason Safe retry reason for logs.
-     * @param {Number} attempt The 1-based retry attempt.
-     * @param {Response|null} response The failed response, if one exists.
-     * @returns {Promise<void>}
-     * @private
-     */
-    async #waitForRetry(reason, attempt, response=null) {
-        const delay = this.#getRetryDelay(attempt, response);
-
-        logger.warn(`[GitLabClient] ${reason}; retrying in ${delay}ms (attempt ${attempt}/${this.maxRetryAttempts})`);
-        await this.#sleep(delay);
-    }
-
-    /**
-     * @summary Detects whether a GraphQL response contains usable partial data.
-     *
-     * GitLab can return `{data, errors}` when only one aliased field fails. A top-level `data`
-     * object with at least one non-null field is useful partial data; `null`/empty/all-null data
-     * still represents a hard semantic failure.
-     *
-     * @param {*} data The GraphQL `data` payload.
-     * @returns {Boolean}
-     * @private
-     */
-    #hasPartialData(data) {
-        if (data == null) {
-            return false;
-        }
-
-        if (Array.isArray(data)) {
-            return data.some(item => item != null);
-        }
-
-        if (typeof data === 'object') {
-            return Object.values(data).some(value => value != null);
-        }
-
-        return true;
-    }
-
-    /**
-     * Executes a GraphQL query or mutation against the GitLab API.
+     * @summary Executes a GraphQL query or mutation against the GitLab API.
      * @param {String}  query                 The GraphQL query/mutation string.
      * @param {Object}  [variables={}]        Optional variables for the query.
      * @param {Object}  [options={}]          Behavior options.
@@ -247,62 +134,249 @@ class GitLabClient extends Base {
      */
     async query(query, variables={}, options={}) {
         const strict = options?.strict !== false;
-        const apiUrl = this.#getApiUrl();
-        const token  = this.#getAuthToken();
+        const apiUrl = this.getApiUrl();
+        const token  = this.getAuthToken();
 
-        const headers = {
-            'Content-Type' : 'application/json',
-            'Authorization': `Bearer ${token}`
+        return executeGraphqlRequest({
+            url                : apiUrl,
+            headers            : {'Content-Type': 'application/json', Authorization: `Bearer ${token}`},
+            query,
+            variables,
+            strict,
+            attachGraphqlErrors: false,
+            bound              : false,
+            forgeName          : 'GitLab',
+            logPrefix          : 'GitLabClient',
+            logger,
+            retryConfig        : this
+        });
+    }
+
+    /**
+     * @summary Builds the structured error response for a GitLab API/transport failure.
+     * @param {Error}  error
+     * @param {String} context Human-readable description of the attempted operation.
+     * @returns {Object}
+     * @protected
+     */
+    apiErrorResponse(error, context) {
+        logger.error(`Error ${context} via GitLab GraphQL:`, error);
+        return {error: 'GitLab API request failed', message: error.message, code: 'GITLAB_API_ERROR'};
+    }
+
+    /**
+     * @summary Builds the structured error response for a GitLab mutation that returned
+     * user-facing validation errors in its `errors` payload.
+     * @param {String[]} errors
+     * @param {String}   context Human-readable description of the attempted operation.
+     * @returns {Object}
+     * @protected
+     */
+    mutationErrorResponse(errors, context) {
+        const message = `GitLab rejected ${context}: ${errors.join('; ')}`;
+        logger.warn(message);
+        return {error: 'GitLab API error', message, code: 'GITLAB_MUTATION_ERROR'};
+    }
+
+    /**
+     * @summary Returns a GitLab mutation payload's user-facing `errors` array if non-empty.
+     * @param {Object} payload The named mutation payload.
+     * @returns {String[]|null}
+     * @protected
+     */
+    userErrors(payload) {
+        const errors = payload?.errors;
+        return Array.isArray(errors) && errors.length > 0 ? errors : null;
+    }
+
+    /**
+     * @summary Maps shared GitLab issue/merge-request node fields to the flat MCP item shape.
+     * @param {Object} node GraphQL issue or merge-request node.
+     * @returns {Object}
+     * @protected
+     */
+    mapIssuable(node) {
+        return {
+            iid      : node.iid,
+            title    : node.title,
+            state    : node.state,
+            webUrl   : node.webUrl,
+            createdAt: node.createdAt,
+            updatedAt: node.updatedAt,
+            labels   : (node.labels?.nodes    || []).map(label => label.title),
+            assignees: (node.assignees?.nodes || []).map(user  => user.username)
         };
+    }
 
-        let response;
+    /**
+     * @summary Resolves project label names to their opaque global ids (drops unknown names).
+     * @param {String[]} labelNames
+     * @returns {Promise<String[]>}
+     * @protected
+     */
+    async resolveLabelIds(labelNames) {
+        if (!labelNames?.length) return [];
 
-        for (let attempt = 0; attempt <= this.maxRetryAttempts; attempt++) {
-            try {
-                response = await fetch(apiUrl, {
-                    method: 'POST',
-                    headers,
-                    body  : JSON.stringify({query, variables})
-                });
-            } catch (e) {
-                if (attempt < this.maxRetryAttempts && this.#isRetryableNetworkError(e)) {
-                    await this.#waitForRetry(`Transient GitLab GraphQL transport failure (${e.message})`, attempt + 1);
-                    continue;
+        const data          = await this.query(GET_PROJECT_LABEL_IDS, {fullPath: aiConfig.gitlab.projectPath}),
+              projectLabels = data?.project?.labels?.nodes || [];
+
+        return labelNames.map(name => projectLabels.find(label => label.title === name)?.id).filter(Boolean);
+    }
+
+    /**
+     * @summary Creates or updates a comment (GitLab "note") on an issue or merge request.
+     * @param {String}        resource        Resource key (`'issue'` | `'mergeRequest'`).
+     * @param {Object}        options
+     * @param {String}        options.action  `create` | `update`.
+     * @param {Number|String} [options.iid]   Resource `iid` (required for `create`).
+     * @param {Number|String} [options.noteId] Numeric note id (required for `update`).
+     * @param {String}        options.body    Comment body.
+     * @returns {Promise<Object>} `{message, noteId}` or a structured error.
+     * @protected
+     */
+    async manageNote(resource, {action, iid, noteId, body}) {
+        if (!['create', 'update'].includes(action)) {
+            return {error: 'Bad Request', message: "Invalid action. Must be 'create' or 'update'.", code: 'INVALID_ARGUMENTS'};
+        }
+
+        const meta        = RESOURCES[resource],
+              targetLabel = `${meta.label} ${meta.sigil}${iid}`;
+
+        try {
+            if (action === 'create') {
+                const gidData    = await this.query(meta.gidQuery, {fullPath: aiConfig.gitlab.projectPath, iid: String(iid)}),
+                      noteableId = gidData?.project?.[resource]?.id || null;
+
+                if (!noteableId) {
+                    return {error: 'Not Found', message: `${meta.notFoundPrefix} ${meta.sigil}${iid} not found in project '${aiConfig.gitlab.projectPath}'.`, code: meta.notFoundCode};
                 }
 
-                throw e;
+                const data    = await this.query(CREATE_NOTE, {noteableId, body}),
+                      payload = data?.createNote,
+                      errors  = this.userErrors(payload);
+
+                if (errors) return this.mutationErrorResponse(errors, `commenting on ${targetLabel}`);
+
+                return {message: `Successfully created comment on ${targetLabel}`, noteId: payload?.note?.id};
             }
 
-            if (response.ok) {
-                break;
+            if (!noteId) {
+                return {error: 'Bad Request', message: "Missing required argument: 'note_id' is required for updating comments.", code: 'MISSING_ARGUMENTS'};
             }
 
-            const errorMessage = `GitLab API request failed: ${response.status} ${response.statusText}`;
+            const data    = await this.query(UPDATE_NOTE, {id: `gid://gitlab/Note/${noteId}`, body}),
+                  payload = data?.updateNote,
+                  errors  = this.userErrors(payload);
 
-            if (attempt < this.maxRetryAttempts && this.#isRetryableHttpStatus(response.status)) {
-                await this.#waitForRetry(errorMessage, attempt + 1, response);
-                continue;
-            }
+            if (errors) return this.mutationErrorResponse(errors, `updating comment ${noteId}`);
 
-            throw new Error(errorMessage);
+            return {message: `Successfully updated comment ${noteId}`, noteId: payload?.note?.id};
+        } catch (error) {
+            return this.apiErrorResponse(error, `managing comment on ${targetLabel}`);
+        }
+    }
+
+    /**
+     * @summary Adds or removes labels on an issue or merge request after resolving names to global ids.
+     * @param {String}        resource               Resource key (`'issue'` | `'mergeRequest'`).
+     * @param {Object}        options
+     * @param {Number|String} options.iid            Resource `iid`.
+     * @param {String}        options.action         `add` | `remove`.
+     * @param {String[]}      options.labels         Label names to add or remove.
+     * @param {String}        options.mutation       GraphQL mutation document.
+     * @param {String}        options.mutationField  Mutation payload key on `data`.
+     * @param {Function}      options.buildVariables `(labelIds, action) => Object` mutation-specific variables.
+     * @returns {Promise<Object>} `{message, labels}` or a structured error.
+     * @protected
+     */
+    async manageLabels(resource, {iid, action, labels, mutation, mutationField, buildVariables}) {
+        if (!['add', 'remove'].includes(action)) {
+            return {error: 'Bad Request', message: "Invalid action. Must be 'add' or 'remove'.", code: 'INVALID_ARGUMENTS'};
         }
 
-        const json = await response.json();
+        const meta        = RESOURCES[resource],
+              targetLabel = `${meta.label} ${meta.sigil}${iid}`;
 
-        if (json.errors) {
-            if (!strict && this.#hasPartialData(json.data)) {
-                logger.warn('GitLab API returned partial data with GraphQL errors:', json.errors);
-                return {
-                    data  : json.data,
-                    errors: json.errors
-                };
+        try {
+            const labelIds = await this.resolveLabelIds(labels);
+
+            if (labelIds.length !== (labels?.length || 0)) {
+                return {error: 'Not Found', message: `One or more labels not found in project '${aiConfig.gitlab.projectPath}': ${labels.join(', ')}`, code: 'LABEL_NOT_FOUND'};
             }
 
-            logger.error('GitLab API returned errors:', json.errors);
-            throw new Error(`GitLab API error: ${json.errors.map(e => e.message).join(', ')}`);
+            const data = await this.query(mutation, {
+                projectPath: aiConfig.gitlab.projectPath,
+                iid        : String(iid),
+                ...buildVariables(labelIds, action)
+            });
+            const payload = data?.[mutationField],
+                  errors  = this.userErrors(payload);
+
+            if (errors) return this.mutationErrorResponse(errors, `${action === 'add' ? 'adding labels to' : 'removing labels from'} ${targetLabel}`);
+
+            return {
+                message: `Successfully ${action === 'add' ? 'added labels to' : 'removed labels from'} ${targetLabel}`,
+                labels : (payload?.[resource]?.labels?.nodes || []).map(label => label.title)
+            };
+        } catch (error) {
+            return this.apiErrorResponse(error, `managing labels on ${targetLabel}`);
+        }
+    }
+
+    /**
+     * @summary Runs a username-native `MutationOperationMode` participant mutation (`assignees` / `reviewers`).
+     * @param {String}        resource              Resource key (`'issue'` | `'mergeRequest'`).
+     * @param {String}        participantField      Connection/result key (`'assignees'` | `'reviewers'`).
+     * @param {Object}        options
+     * @param {String}        options.mutation      GraphQL mutation document.
+     * @param {Number|String} options.iid           Resource `iid`.
+     * @param {String[]}      options.usernames     GitLab usernames.
+     * @param {String}        options.operationMode `APPEND` | `REMOVE` | `REPLACE`.
+     * @returns {Promise<Object>} `{message, [participantField]}` on success, or a structured error.
+     * @protected
+     */
+    async setParticipants(resource, participantField, {mutation, iid, usernames, operationMode}) {
+        const meta          = RESOURCES[resource],
+              targetLabel   = `${meta.label} ${meta.sigil}${iid}`,
+              context       = `setting ${participantField} on ${targetLabel}`,
+              mutationField = `${resource}Set${participantField[0].toUpperCase()}${participantField.slice(1)}`,
+              inputField    = `${participantField.slice(0, -1)}Usernames`;
+
+        try {
+            const data = await this.query(mutation, {
+                projectPath : aiConfig.gitlab.projectPath,
+                iid         : String(iid),
+                [inputField]: usernames,
+                operationMode
+            });
+            const payload = data?.[mutationField],
+                  errors  = this.userErrors(payload);
+
+            if (errors) return this.mutationErrorResponse(errors, context);
+
+            return {
+                message           : `Successfully updated ${participantField} on ${targetLabel}`,
+                [participantField]: (payload?.[resource]?.[participantField]?.nodes || []).map(user => user.username)
+            };
+        } catch (error) {
+            return this.apiErrorResponse(error, context);
+        }
+    }
+
+    /**
+     * @summary Validates an `add` | `remove` action and delegates to {@link #setParticipants}.
+     * @param {String} resource         Resource key (`'issue'` | `'mergeRequest'`).
+     * @param {String} participantField Connection/result key (`'assignees'` | `'reviewers'`).
+     * @param {Object} options          Parameters forwarded to {@link #setParticipants}, plus `action`.
+     * @returns {Promise<Object>}
+     * @protected
+     */
+    async manageParticipants(resource, participantField, {action, ...rest}) {
+        if (!['add', 'remove'].includes(action)) {
+            return {error: 'Bad Request', message: "Invalid action. Must be 'add' or 'remove'.", code: 'INVALID_ARGUMENTS'};
         }
 
-        return json.data;
+        return this.setParticipants(resource, participantField, {...rest, operationMode: action === 'add' ? 'APPEND' : 'REMOVE'});
     }
 }
 

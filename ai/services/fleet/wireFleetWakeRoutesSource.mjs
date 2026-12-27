@@ -1,4 +1,5 @@
 import FleetControlBridge            from './FleetControlBridge.mjs';
+import {wireFleetBridgeSource}       from './fleetReadModelPrimitives.mjs';
 import {createFleetWakeRoutesSource} from './fleetWakeRoutesSource.mjs';
 
 /**
@@ -30,40 +31,23 @@ import {createFleetWakeRoutesSource} from './fleetWakeRoutesSource.mjs';
  * @param {Function} [options.createSource=createFleetWakeRoutesSource]
  * @returns {Object|null}
  */
-export function wireFleetWakeRoutesSource({
-    listAgents,
-    resolveViewerIdentity,
-    listActiveSubscriptionObservations = null,
-    resolveDeliveryLiveness = null,
-    resolveTerminalDeliveryFailures = null,
-    resolveSeatArming = null,
-    wakeReceiverManifestPath = null,
-    readPresence = null,
-    readFleetArming = null,
-    wakeIdentityFor,
-    now,
-    bridge       = FleetControlBridge,
-    createSource = createFleetWakeRoutesSource
-} = {}) {
-    if (typeof listAgents !== 'function' || typeof resolveViewerIdentity !== 'function') {
-        return null
-    }
-
-    bridge.wakeRoutesSource = createSource({
-        listAgents,
-        resolveViewerIdentity,
-        listActiveSubscriptionObservations,
-        resolveDeliveryLiveness,
-        resolveTerminalDeliveryFailures,
-        resolveSeatArming,
-        wakeReceiverManifestPath,
-        readPresence,
-        readFleetArming,
-        ...(wakeIdentityFor ? {wakeIdentityFor} : {}),
-        ...(now ? {now} : {})
-    });
-
-    return bridge.wakeRoutesSource
+export function wireFleetWakeRoutesSource(options = {}) {
+    return wireFleetBridgeSource(options, {
+        bridge      : FleetControlBridge,
+        createSource: createFleetWakeRoutesSource,
+        slot        : 'wakeRoutesSource',
+        required    : ['listAgents', 'resolveViewerIdentity'],
+        nullable    : [
+            'listActiveSubscriptionObservations',
+            'resolveDeliveryLiveness',
+            'resolveTerminalDeliveryFailures',
+            'resolveSeatArming',
+            'wakeReceiverManifestPath',
+            'readPresence',
+            'readFleetArming'
+        ],
+        passthrough: ['wakeIdentityFor', 'now']
+    })
 }
 
 export default wireFleetWakeRoutesSource;

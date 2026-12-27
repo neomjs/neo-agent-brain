@@ -134,7 +134,7 @@ function resolveUndeliverableEvidence(generationId) {
 }
 
 /**
- * @summary Resolves which dispatched chunks were inside the provider request that failed.
+ * @summary Resolves which dispatched chunks were inside the failed provider request, plus conservative members and single suspect.
  *
  * A logical KB chunk and a provider request are DIFFERENT attribution units whenever the transport
  * batches more than one text per request: a request failure names the request, never a member. Two
@@ -147,29 +147,36 @@ function resolveUndeliverableEvidence(generationId) {
  *    on every request failure — attempt-scoped indices into what was sent, translated here into the
  *    post-carry-shrink coordinates of `batchToEmbed`.
  *
- * An empty result means the member set is UNKNOWN, and the caller must treat the whole dispatch as
- * the unit — suspicion at worst, never a strike.
+ * When neither source resolves an exact slice, `members` falls back to `batchToEmbed` (suspicion at
+ * worst) and `suspect` stays `null` (never a strike).
  *
  * @param {Object} options
  * @param {*} options.error The provider failure, possibly producer-decorated.
  * @param {Object[]} options.batchToEmbed The dispatched chunks, after any carry shrink.
+ * @param {String[]} options.textsToEmbed Dispatched input strings aligned positionally with `batchToEmbed`.
  * @param {Number} [options.persistedCount=0] How many leading chunks the carry shrink removed.
- * @returns {Object[]} The failed request's member chunks, or `[]` when unknown.
+ * @returns {{members: Object[], suspect: Object|null, suspectTokens: Number}}
  */
-function resolveFailedRequestChunks({error, batchToEmbed, persistedCount = 0}) {
-    if (batchToEmbed.length === 1) {
-        return [batchToEmbed[0]]
-    }
+function resolveFailedRequestScope({error, batchToEmbed, textsToEmbed, persistedCount = 0}) {
+    let chunks = [];
 
-    if (Number.isInteger(error?.failedTextOffset) && Number.isInteger(error?.failedTextCount) && error.failedTextCount > 0) {
+    if (batchToEmbed.length === 1) {
+        chunks = [batchToEmbed[0]];
+    } else if (Number.isInteger(error?.failedTextOffset) && Number.isInteger(error?.failedTextCount) && error.failedTextCount > 0) {
         const start = error.failedTextOffset - persistedCount;
 
         if (start >= 0 && start + error.failedTextCount <= batchToEmbed.length) {
-            return batchToEmbed.slice(start, start + error.failedTextCount)
+            chunks = batchToEmbed.slice(start, start + error.failedTextCount);
         }
     }
 
-    return []
+    const suspect = chunks.length === 1 ? chunks[0] : null;
+
+    return {
+        members      : chunks.length > 0 ? chunks : batchToEmbed,
+        suspect,
+        suspectTokens: suspect ? bytesToTokens(Buffer.byteLength(textsToEmbed[batchToEmbed.indexOf(suspect)] || '', 'utf8')) : 0
+    }
 }
 
 /**
@@ -184,28 +191,6 @@ function resetUndeliverableEvidence(evidence, chunks) {
         evidence.suspects.delete(chunk.id);
         evidence.deaths.delete(chunk.id);
     }
-}
-
-/**
- * @summary Issues one KB ingestion embedding request through TextEmbeddingService with shared attribution metadata.
- * @param {String[]} texts Provider input strings.
- * @param {Object} options
- * @param {String} options.operationLabel Provider activity operation label.
- * @param {Function} [options.shouldYield] Cooperative work-yield predicate.
- * @param {AbortSignal} [options.signal] Shared provider-circuit signal.
- * @param {Function} [options.onProviderTimeout] Synchronous native-provider timeout hook.
- * @returns {Promise<Array<Array<Number>>>}
- */
-function embedKbTexts(texts, {operationLabel, shouldYield, signal, onProviderTimeout}) {
-    return TextEmbeddingService.embedTexts(texts, mcConfig.embeddingProvider, {
-        operationLabel,
-        operationStage          : 'kb-tenant-ingestion-embedding',
-        providerActivityRecorder: KBRecorderService,
-        service                 : 'knowledge-base',
-        shouldYield,
-        signal,
-        onProviderTimeout
-    })
 }
 
 /**
@@ -227,16 +212,22 @@ function upsertChunkRows({writeGate, operation, collection, chunks, embeddings})
 }
 
 /**
- * @summary Persists one undeliverable-at-geometry poison disposition fail-open and clears transient evidence.
+ * @summary Persists one undeliverable-at-geometry poison disposition once attempts reach threshold, fail-open on write error.
  * @param {Object} options
  * @param {Function} options.onPoisonEntries Durable poison-state writer.
  * @param {Object} options.evidence Module-level undeliverable evidence state.
  * @param {Map} options.evidenceMap Transient strike or death map to clear on persistence.
  * @param {String} options.chunkId Chunk identifier being fenced.
+ * @param {Number} options.attempts Recorded consecutive strikes for `chunkId`.
+ * @param {Number} options.threshold Graduation threshold (`undeliverableTimeoutStrikes`).
  * @param {String} options.warningMessage Graduation warning emitted once persisted.
- * @returns {Promise<Boolean>} True when durably persisted; false on fail-open write error.
+ * @returns {Promise<Boolean>} True when durably persisted; false below threshold or on fail-open write error.
  */
-async function persistUndeliverableDisposition({onPoisonEntries, evidence, evidenceMap, chunkId, warningMessage}) {
+async function persistUndeliverableDisposition({onPoisonEntries, evidence, evidenceMap, chunkId, attempts, threshold, warningMessage}) {
+    if (attempts < threshold || typeof onPoisonEntries !== 'function') {
+        return false
+    }
+
     try {
         await onPoisonEntries([{chunkId, reasonCode: KB_VECTOR_EMBED_UNDELIVERABLE_AT_GEOMETRY}]);
         evidenceMap.delete(chunkId);
@@ -251,9 +242,17 @@ async function persistUndeliverableDisposition({onPoisonEntries, evidence, evide
     }
 }
 
-const TENANT_GUARDED_FIELDS = ['tenantId', 'repoSlug', 'visibility', 'originAgentIdentity', 'tenantConfigVersion', 'ingestedAt'];
-const STALE_STRATEGIES      = Object.freeze(new Set(['delete-upfront', 'shadow-swap']));
-const STALE_STRATEGY_SKIP   = 'skip';
+const TENANT_GUARDED_FIELDS  = ['tenantId', 'repoSlug', 'visibility', 'originAgentIdentity', 'tenantConfigVersion', 'ingestedAt'];
+const STALE_STRATEGIES       = Object.freeze(new Set(['delete-upfront', 'shadow-swap']));
+const STALE_STRATEGY_SKIP    = 'skip';
+const EXTRACTION_IDENTITY_RE = /^[a-f0-9]{64}$/u;
+
+/**
+ * @summary Shallow-clones durable poison entry receipts so callers cannot mutate shared state.
+ * @param {Object[]} [entries=[]] Poison entry receipts.
+ * @returns {Object[]}
+ */
+const clonePoisonEntries = (entries = []) => entries.map(entry => ({...entry}));
 /**
  * Family prefix for the embedding input-strategy coordinate.
  *
@@ -517,33 +516,28 @@ class VectorService extends Base {
      * @returns {void}
      */
     validateTenantStamp(chunk, stamp, chunkId) {
-        const config = this.getTenantIsolationConfig();
-        const mode   = config.spoofRejectionMode ?? 'overwrite';
+        const mode = this.getTenantIsolationConfig().spoofRejectionMode ?? 'overwrite';
 
         for (const field of TENANT_GUARDED_FIELDS) {
-            const hasClientValue = Object.prototype.hasOwnProperty.call(chunk, field);
-            const serverValue    = stamp[field];
-            const clientValue    = chunk[field];
-
-            if (!hasClientValue || clientValue === serverValue) {
+            if (!Object.prototype.hasOwnProperty.call(chunk, field) || chunk[field] === stamp[field]) {
                 continue;
             }
 
             const warning = {
                 field,
                 chunkId,
-                clientValue,
-                serverValue        : serverValue ?? null,
+                clientValue        : chunk[field],
+                serverValue        : stamp[field] ?? null,
                 tenantId           : stamp.tenantId,
                 repoSlug           : stamp.repoSlug,
                 originAgentIdentity: stamp.originAgentIdentity ?? null
             };
 
             if (mode === 'reject') {
-                const error = new Error(`KB_TENANT_SPOOF_REJECTED: client-supplied ${field} does not match the server-derived value.`);
-                error.code  = 'KB_TENANT_SPOOF_REJECTED';
-                error.details = warning;
-                throw error;
+                throw Object.assign(
+                    new Error(`KB_TENANT_SPOOF_REJECTED: client-supplied ${field} does not match the server-derived value.`),
+                    {code: 'KB_TENANT_SPOOF_REJECTED', details: warning}
+                );
             }
 
             logger.warn('[VectorService] Overwriting client-supplied tenant metadata field.', warning);
@@ -815,7 +809,7 @@ class VectorService extends Base {
                       oversizedSplitCharEnd  : charEnd
                   };
 
-            const hash = createHash
+            child.hash = child.id = createHash
                 ? createHash(child)
                 : this.createSplitChunkHash({
                     chunk,
@@ -825,19 +819,16 @@ class VectorService extends Base {
                     charStart,
                     charEnd
                 });
-
-            child.hash = hash;
-            child.id   = hash;
             charStart = charEnd;
             return child;
         });
     }
 
     /**
-     * Splits text on stable line boundaries, falling back to character slices for huge lines.
-     * Tracks each line's byte size once: re-measuring the growing output prefix makes a large
-     * minified/generated source file quadratic and can starve every writer on the shared
-     * orchestrator event loop.
+     * @summary Splits text on stable line boundaries, falling back to code-point slices for huge lines.
+     *
+     * Delegates linear UTF-8 byte-budget packing to `splitLongStringByByteBudget` so both split
+     * seams share one accumulator and remain self-contained for AST-extracted unit specs.
      *
      * @param {String} text Source text.
      * @param {Number} maxBytes Maximum byte size per returned part.
@@ -848,74 +839,55 @@ class VectorService extends Base {
             return [text];
         }
 
-        const parts        = [];
-        let   currentLines = [],
-              currentBytes = 0;
-
-        const flushCurrent = () => {
-            if (currentLines.length === 0) return;
-
-            parts.push(currentLines.join(''));
-            currentLines = [];
-            currentBytes = 0
-        };
-
-        for (const line of text.match(/[^\n]*\n?|[^\n]+$/g).filter(Boolean)) {
-            const lineBytes = Buffer.byteLength(line, 'utf8');
-
-            if (lineBytes > maxBytes) {
-                flushCurrent();
-                parts.push(...this.splitLongStringByByteBudget(line, maxBytes));
-                continue;
-            }
-
-            if (currentLines.length > 0 && currentBytes + lineBytes > maxBytes) {
-                flushCurrent()
-            }
-
-            currentLines.push(line);
-            currentBytes += lineBytes
-        }
-
-        flushCurrent();
-
-        return parts.filter(part => part.length > 0);
+        return this.splitLongStringByByteBudget(
+            text.match(/[^\n]*\n?|[^\n]+$/g).filter(Boolean),
+            maxBytes,
+            line => this.splitLongStringByByteBudget(line, maxBytes)
+        ).filter(part => part.length > 0);
     }
 
     /**
-     * Splits one oversized line without breaking JavaScript surrogate pairs.
-     * The byte accumulator is linear in code points; each character is measured exactly once.
+     * @summary Linearly packs UTF-8 units (code points of a string, or lines with an oversized-unit splitter) within `maxBytes`.
      *
-     * @param {String} value Source string.
+     * Iterating a string with `for..of` preserves JavaScript surrogate pairs verbatim and measures
+     * each unit's UTF-8 byte length exactly once.
+     *
+     * @param {Iterable<String>} value Source string (iterated by code point) or pre-split string units.
      * @param {Number} maxBytes Maximum byte size per part.
+     * @param {Function} [onOversized] Optional splitter for a single unit exceeding `maxBytes`.
      * @returns {String[]} Split text parts.
      */
-    splitLongStringByByteBudget(value, maxBytes) {
-        const parts        = [];
-        let   currentChars = [],
-              currentBytes = 0;
+    splitLongStringByByteBudget(value, maxBytes, onOversized) {
+        const parts   = [];
+        let   current = [],
+              bytes   = 0;
 
-        const flushCurrent = () => {
-            if (currentChars.length === 0) return;
+        const flush = () => {
+            if (current.length === 0) return;
 
-            parts.push(currentChars.join(''));
-            currentChars = [];
-            currentBytes = 0
+            parts.push(current.join(''));
+            current = [];
+            bytes   = 0
         };
 
-        for (const char of value) {
-            const charBytes = Buffer.byteLength(char, 'utf8');
+        for (const unit of value) {
+            const unitBytes = Buffer.byteLength(unit, 'utf8');
 
-            if (currentChars.length > 0 && currentBytes + charBytes > maxBytes) {
-                flushCurrent()
+            if (typeof onOversized === 'function' && unitBytes > maxBytes) {
+                flush();
+                parts.push(...onOversized(unit));
+                continue
             }
 
-            currentChars.push(char);
-            currentBytes += charBytes
+            if (current.length > 0 && bytes + unitBytes > maxBytes) {
+                flush()
+            }
+
+            current.push(unit);
+            bytes += unitBytes
         }
 
-        flushCurrent();
-
+        flush();
         return parts;
     }
 
@@ -1066,8 +1038,11 @@ class VectorService extends Base {
      * @returns {Promise<Array<Array<Number>>>}
      */
     generateIsolationEmbeddings({inputs, shouldYield, signal, onProviderTimeout}) {
-        return embedKbTexts(inputs.map(input => input.text), {
-            operationLabel: 'knowledge base tenant ingestion poison isolation',
+        return TextEmbeddingService.embedTexts(inputs.map(input => input.text), mcConfig.embeddingProvider, {
+            operationLabel          : 'knowledge base tenant ingestion poison isolation',
+            operationStage          : 'kb-tenant-ingestion-embedding',
+            providerActivityRecorder: KBRecorderService,
+            service                 : 'knowledge-base',
             shouldYield,
             signal,
             onProviderTimeout
@@ -1149,23 +1124,28 @@ class VectorService extends Base {
             embedded += inputs.length
         };
 
-        const retryOrPoisonSingleton = async inputs => {
-            let candidateRetry;
+        const tryEmbedAndPersist = async (inputs, onProviderFailure) => {
+            let embeddings;
 
             try {
-                candidateRetry = await embed(inputs);
-            } catch (candidateRetryError) {
-                if (this.isPoisonIsolationForbidden(candidateRetryError, signal)) throw candidateRetryError;
-                poisonEntries.push({
-                    chunkId   : inputs[0].chunk.id,
-                    reasonCode: candidateRetryError === undefined ? reasonCode : classifyEmbedFailureError(candidateRetryError),
-                    observedAt: new Date(now()).toISOString()
-                });
-                return
+                embeddings = await embed(inputs);
+            } catch (error) {
+                if (this.isPoisonIsolationForbidden(error, signal)) throw error;
+                return onProviderFailure(error)
             }
 
-            await persistAndMark(inputs, candidateRetry)
+            // Persistence is intentionally outside the provider-failure catch. A Chroma write error
+            // proves nothing about content and must never be bisected into a poison disposition.
+            await persistAndMark(inputs, embeddings)
         };
+
+        const retryOrPoisonSingleton = inputs => tryEmbedAndPersist(inputs, error => {
+            poisonEntries.push({
+                chunkId   : inputs[0].chunk.id,
+                reasonCode: error === undefined ? reasonCode : classifyEmbedFailureError(error),
+                observedAt: new Date(now()).toISOString()
+            });
+        });
 
         const bisect = async inputs => {
             const middle = Math.ceil(inputs.length / 2);
@@ -1173,26 +1153,15 @@ class VectorService extends Base {
             await isolate(inputs.slice(middle))
         };
 
-        const isolate = async inputs => {
-            let embeddings;
+        const isolate = inputs => tryEmbedAndPersist(inputs, async () => {
+            if (inputs.length > 1) return bisect(inputs);
 
-            try {
-                embeddings = await embed(inputs);
-            } catch (error) {
-                if (this.isPoisonIsolationForbidden(error, signal)) throw error;
-                if (inputs.length > 1) return bisect(inputs);
-
-                // Paired evidence at the decision boundary. The earlier control success is not enough:
-                // a provider can die during the split walk, and quarantining everything after that point
-                // would turn a transient outage into durable content loss.
-                await embed([control]);
-                return retryOrPoisonSingleton(inputs)
-            }
-
-            // Persistence is intentionally outside the provider-failure catch. A Chroma write error
-            // proves nothing about content and must never be bisected into a poison disposition.
-            await persistAndMark(inputs, embeddings)
-        };
+            // Paired evidence at the decision boundary. The earlier control success is not enough:
+            // a provider can die during the split walk, and quarantining everything after that point
+            // would turn a transient outage into durable content loss.
+            await embed([control]);
+            return retryOrPoisonSingleton(inputs)
+        });
 
         if (failedInputs.length === 1) {
             await retryOrPoisonSingleton(failedInputs)
@@ -1295,64 +1264,44 @@ class VectorService extends Base {
 
             return knownPoisonEntries.length === 0
                 ? base
-                : {...base, failedBatches: [], poisonedChunks: knownPoisonEntries.map(entry => ({...entry}))};
+                : {...base, failedBatches: [], poisonedChunks: clonePoisonEntries(knownPoisonEntries)};
         }
 
         logger.log(`Using TextEmbeddingService with provider: ${mcConfig.embeddingProvider}.`);
         logger.log('Embedding chunks...');
 
-        const {backoffBaseMs, batchSize, batchDelay, maxRetries, undeliverableTimeoutStrikes} = aiConfig;
-        const guardrail                                                                       = this.resolveEmbeddingGuardrail();
-        const failedBatches                                                                   = [];
-        // Death-class graduation receipts for this sweep. Separate from
-        // `poisonedChunks`, which reports what was ALREADY fenced when the sweep started: this reports
-        // what this sweep fenced and on what evidence, so convergence is visible in the summary instead
-        // of only as a repo-level failure count climbing with no stated reason.
-        const deathGraduations = [];
-        const poisonedChunks   = knownPoisonEntries.map(entry => ({...entry}));
-        const poisonIds        = new Set(poisonedChunks.map(entry => entry.chunkId));
-        const preEmbeddedIds   = new Set();
-        const landedIds        = new Set();
-        const skippedIds       = new Set();
-        let   embeddedCount    = 0;
-        let   skippedCount     = 0;
-        let   yielded          = false;
-
-        // The undeliverable automaton's coordinates, resolved ONCE per sweep. Transient strike and
-        // suspicion evidence must live under the same generation as the durable disposition it can
-        // mint — a strike gathered under one ceiling is not "consecutive" with one gathered under
-        // another. Callers that already resolved the poison coordinates pass the generation through
-        // so one sweep cannot straddle two resolutions.
-        const generation           = this.resolveEmbeddingPoisonGeneration();
-        const evidenceGenerationId = poisonGenerationId ?? createEmbeddingGenerationId(generation);
-        const evidence             = resolveUndeliverableEvidence(evidenceGenerationId);
-
-        // A cursor rather than a fixed stride: the isolation dispatch below may consume a single
-        // chunk from the front of a stride, and the remainder must be re-offered THIS sweep instead
-        // of silently skipping to the next stride boundary.
-        let cursor = 0;
+        const {backoffBaseMs, batchSize, batchDelay, maxRetries, undeliverableTimeoutStrikes} = aiConfig,
+              guardrail        = this.resolveEmbeddingGuardrail(),
+              failedBatches    = [],
+              // Death-class graduation receipts for this sweep, separate from `poisonedChunks`
+              // (which reports what was ALREADY fenced when the sweep started).
+              deathGraduations = [],
+              poisonedChunks   = clonePoisonEntries(knownPoisonEntries),
+              poisonIds        = new Set(poisonedChunks.map(entry => entry.chunkId)),
+              preEmbeddedIds   = new Set(),
+              landedIds        = new Set(),
+              skippedIds       = new Set(),
+              // Resolved ONCE per sweep so transient strikes/suspicions share the durable
+              // poison-generation coordinate even across an overlay or ceiling change.
+              generation       = this.resolveEmbeddingPoisonGeneration(),
+              evidence         = resolveUndeliverableEvidence(poisonGenerationId ?? createEmbeddingGenerationId(generation));
+        let   embeddedCount    = 0,
+              skippedCount     = 0,
+              yielded          = false,
+              // A cursor rather than a fixed stride so isolation dispatch consumes one suspect
+              // and re-offers the rest of the stride within this same sweep.
+              cursor           = 0;
 
         /**
-         * Mints one death-class geometry disposition, and it is a closure rather than inline code
-         * because it now fires from BOTH provider outcomes. The success path converts a pending
-         * observation once the provider answers again; the failure path graduates directly when the
-         * failure itself proved liveness (`isAcceptedThenDiedError`). Inlining it twice would let the
-         * two sites drift on the receipt shape, which is the artifact an operator reads.
-         *
-         * Fail-open on a persistence error, matching the timeout path: a disposition that cannot
-         * persist must never suppress provider work.
+         * Mints one death-class geometry disposition from either the recovery path or the
+         * accepted-then-died failure path, fail-open on persistence error.
          *
          * @param {String} suspectId
          * @param {Object} deathEntry
-         * @param {Number} recoveredTokenEstimate Tokens the provider demonstrably served — the
-         *     suspect's own size on the failure path, since accepting the request IS the evidence.
-         * @returns {Promise<Boolean>} Whether a disposition was minted.
+         * @param {Number} recoveredTokenEstimate
+         * @returns {Promise<void>}
          */
         const graduateDeathSuspect = async (suspectId, deathEntry, recoveredTokenEstimate) => {
-            if (deathEntry.strikes < undeliverableTimeoutStrikes || typeof onPoisonEntries !== 'function') {
-                return false
-            }
-
             const deathReceipt = {
                 chunkId      : suspectId,
                 tokenEstimate: deathEntry.tokenEstimate,
@@ -1361,16 +1310,17 @@ class VectorService extends Base {
                 failureCode  : deathEntry.failureCode
             };
 
-            const persisted = await persistUndeliverableDisposition({
+            if (await persistUndeliverableDisposition({
                 onPoisonEntries,
                 evidence,
                 evidenceMap   : evidence.deaths,
                 chunkId       : suspectId,
+                attempts      : deathEntry.strikes,
+                threshold     : undeliverableTimeoutStrikes,
                 warningMessage: `[VectorService] Chunk ${suspectId} graduated to undeliverable-at-geometry after ${deathReceipt.attempts} single-input dispatches that killed the provider (${deathReceipt.failureCode}, ~${deathReceipt.tokenEstimate} tokens); it stops being offered until the embedding generation changes. The provider accepted each request before dying, which is what attributes the death to this input rather than to an outage — it does not prove the lane can serve an input this size.`
-            });
-
-            if (persisted) deathGraduations.push(deathReceipt);
-            return persisted
+            })) {
+                deathGraduations.push(deathReceipt);
+            }
         };
 
         while (cursor < chunksToProcess.length) {
@@ -1378,9 +1328,7 @@ class VectorService extends Base {
             // least one batch lands per embedding invocation — a forward-progress guarantee, never
             // a livelock). When the caller's bound fires, stop embedding. The completed batches are
             // already durably upserted into the shadow and indexed by the write-ahead resume marker,
-            // so the next sweep resumes here
-            // (decideResume -> selectResumableChunks). The caller retains the cause separately: a
-            // slice yield rotates repos, while an outer-lease yield ends the sweep so its wrapper releases.
+            // so the next sweep resumes here (decideResume -> selectResumableChunks).
             let yieldRequested = cursor > 0 && shouldYield();
 
             if (!yieldRequested && cursor > 0 && batchDelay) {
@@ -1396,11 +1344,10 @@ class VectorService extends Base {
                 break;
             }
 
-            const stride        = chunksToProcess.slice(cursor, cursor + batchSize);
-            const batchNumber   = Math.floor(cursor / batchSize) + 1;
+            const stride        = chunksToProcess.slice(cursor, cursor + batchSize),
+                  batchNumber   = Math.floor(cursor / batchSize) + 1,
+                  batch         = stride.filter(chunk => !poisonIds.has(chunk.id) && !preEmbeddedIds.has(chunk.id));
             let   cursorAdvance = stride.length;
-            const batch         = stride
-                .filter(chunk => !poisonIds.has(chunk.id) && !preEmbeddedIds.has(chunk.id));
 
             if (batch.length === 0) {
                 cursor += cursorAdvance;
@@ -1428,8 +1375,8 @@ class VectorService extends Base {
 
             // `let`, not `const`: the failure-carry arm below persists a completed prefix and shrinks
             // both arrays to the un-persisted remainder, so a retry cannot re-purchase carried vectors.
-            let batchToEmbed = embeddable.map(input => input.chunk);
-            let textsToEmbed = embeddable.map(input => input.text);
+            let batchToEmbed = embeddable.map(input => input.chunk),
+                textsToEmbed = embeddable.map(input => input.text);
 
             // Captured from the guardrail evaluation, before the isolation truncation and any
             // failure-carry shrink: after either, deriving this from `batchToEmbed.length` would
@@ -1449,30 +1396,27 @@ class VectorService extends Base {
                 logger.log(`[VectorService] Isolation dispatch for suspect chunk ${batchToEmbed[0].id}: offering it as a single-input request to attribute the earlier multi-input timeout exactly.`);
             }
 
-            let retries   = 0;
-            let success   = false;
-            let lastError = null;
+            let retries    = 0,
+                success    = false,
+                lastError  = null,
+                // Held ACROSS retries: the provider call and upsert share one `try`, so a
+                // persistence failure retries the upsert with the already-paid vectors in hand
+                // instead of re-entering the provider and re-purchasing identical embeddings.
+                embeddings = null;
 
-            // Held ACROSS retries, and that is the point: the provider call and the upsert share one
-            // `try`, so a PERSISTENCE failure used to send the retry back through the provider and buy
-            // the identical vectors again. Same texts, same model, same result — the second purchase
-            // cannot differ, it can only be charged.
-            //
-            // The yield arm below already refuses to discard paid work ("Persist what the yield already
-            // paid for"). This is the same principle on the ordinary failure path, which never had it:
-            // a batch that embeds fine but cannot write kept re-embedding on every attempt, and on
-            // every later sweep, producing continuous provider load against a collection that never
-            // grows — indistinguishable from progress from the outside.
-            let embeddings = null;
+            // One contract for EVERY carried prefix across both yield and failure arms: reset
+            // automaton entries for the provider-succeeded prefix, validate positional binding
+            // against producer count, write under the batch's shared retry budget without
+            // re-entering the provider, and optionally shrink the batch to the un-persisted remainder.
+            const persistCarriedPrefix = async (err, arm, {shrink = false} = {}) => {
+                const carried  = err.embeddings || [],
+                      expected = err.completedTextCount;
 
-            // One persistence contract for EVERY carried prefix — the yield arm and the failure arm
-            // alike: validate positional binding against the count the PRODUCER states (a short
-            // payload sliced positionally shifts every later vector onto its neighbour's id with no
-            // length mismatch to catch it), then write under the batch's shared retry budget — the
-            // write retries with the vectors in hand, never re-entering the provider. Budget
-            // exhaustion rethrows the storage error so a carry is never silently dropped; an
-            // un-persisted prefix is re-selected by a later sweep.
-            const persistCarriedPrefix = async (carried, expected, arm) => {
+                // The carried prefix is a dispatched provider SUCCESS for those inputs, so their
+                // automaton entries reset here (including pending deaths) regardless of whether the
+                // write succeeds; graduation of other pending deaths stays on ordinary success.
+                resetUndeliverableEvidence(evidence, batchToEmbed.slice(0, expected || 0));
+
                 if (carried.length !== expected) {
                     throw new Error(`${arm} batch ${batchNumber} carried ${carried.length} embedding(s) for ${expected} completed input(s); refusing to bind vectors to chunk ids by position.`);
                 }
@@ -1501,6 +1445,11 @@ class VectorService extends Base {
                 embeddedCount += partialChunks.length;
                 partialChunks.forEach(chunk => landedIds.add(chunk.id));
 
+                if (shrink) {
+                    batchToEmbed = batchToEmbed.slice(partialChunks.length);
+                    textsToEmbed = textsToEmbed.slice(partialChunks.length);
+                }
+
                 return partialChunks.length
             };
 
@@ -1525,31 +1474,14 @@ class VectorService extends Base {
                         onProviderTimeout
                     });
 
-                    // A dispatched non-timeout provider outcome resets the automaton for every input
-                    // it covered — BEFORE the upsert, deliberately: a provider success followed by a
-                    // storage failure is still a non-timeout outcome for the chunk, so the
-                    // consecutive-timeout chain breaks here regardless of what the write does next.
-                    // A chunk that embeds is not a killer, so its own death evidence clears too.
+                    // A dispatched non-timeout provider outcome resets the automaton BEFORE upsert:
+                    // a provider success followed by a storage failure still breaks the timeout chain
+                    // and clears the chunk's own death evidence.
                     resetUndeliverableEvidence(evidence, batchToEmbed);
 
-                    // The RECOVERY half of the death-class automaton, and the half that makes
-                    // the evidence attributable at all. This dispatch succeeded, so the provider is
-                    // answering again — which is what turns a pending death from "the provider was
-                    // down" into "that input took it down". A death whose provider never comes back
-                    // stays pending forever and never fences anything, which is today's behaviour.
-                    //
-                    // Only observations pending from BEFORE this dispatch convert: `pendingSeq <=
-                    // dispatchSeq` is the same overlap guard the timeout path uses, and it matters more
-                    // here, because a death recorded by a request that overlapped this success would be
-                    // "confirmed" by a success that was already in flight when the provider died.
-                    //
-                    // The recovering input's token estimate is recorded beside the suspect's rather
-                    // than asserted away: this success may be a much smaller chunk, so it proves the
-                    // provider is LIVE, not that it can serve an input the suspect's size. That is
-                    // sufficient for a disposition that says *geometry* — and only because the poison
-                    // generation derives from the resolved admission band, so repairing the geometry
-                    // moves the band, changes the generation, and re-offers everything fenced under the
-                    // old one. Without that reversibility this graduation would be a one-way door.
+                    // Recovery half of the death-class automaton: this dispatch succeeded, proving
+                    // the provider is answering again and turning prior pending observations
+                    // (`pendingSeq <= dispatchSeq`) into confirmed strikes.
                     const recoveredTokenEstimate = bytesToTokens(
                         textsToEmbed.reduce((total, text) => total + Buffer.byteLength(text || '', 'utf8'), 0)
                     );
@@ -1559,9 +1491,9 @@ class VectorService extends Base {
                             continue
                         }
 
-                        deathEntry.strikes                 += 1;
-                        deathEntry.pendingSeq               = null;
-                        deathEntry.recoveredTokenEstimate   = recoveredTokenEstimate;
+                        deathEntry.strikes               += 1;
+                        deathEntry.pendingSeq             = null;
+                        deathEntry.recoveredTokenEstimate = recoveredTokenEstimate;
 
                         await graduateDeathSuspect(suspectId, deathEntry, recoveredTokenEstimate);
                     }
@@ -1576,167 +1508,81 @@ class VectorService extends Base {
                     if (isKbMaintenanceInProgressError(err)) {
                         throw err;
                     }
-                    // A cooperative yield is a DECISION, not a failure. Falling through to the retry arm would
-                    // spend every `maxRetries` attempt re-issuing work the lease holder deliberately stopped —
-                    // turning the fairness fix into a maxRetries-fold amplifier of the hold it exists to bound.
+
+                    // A cooperative yield is a DECISION, not a failure: persist any carried prefix
+                    // under the shared contract and exit the retry loop without amplifying the hold.
                     if (isEmbeddingBatchYieldError(err)) {
                         yielded = true;
+                        const persistedCount = await persistCarriedPrefix(err, 'Yielded');
 
-                        // Persist what the yield already paid for. Without this the acquisition completes
-                        // provider chunks, stores zero ids, and the next sweep re-selects the identical
-                        // prefix — so a holder that yields at the same chunk every time never advances.
-                        // A reached checkpoint is not a durable one — and durable includes surviving a
-                        // TRANSIENT write failure, which is why the shared carry contract (positional
-                        // guard + budgeted write retry) applies here exactly as on the failure arm.
-                        const carried = err.embeddings || [];
-
-                        // The carried prefix is a dispatched provider SUCCESS for those inputs, so
-                        // their automaton entries reset here on the same provider-outcome rule as the
-                        // ordinary success path — INCLUDING a pending death, which an input that just
-                        // embedded has disproven about itself.
-                        //
-                        // Deliberately narrower than the ordinary success path in one respect: that
-                        // path also GRADUATES every other pending death, because a success proves the
-                        // provider was alive. A carried prefix proves the same thing, but graduating
-                        // here would convert deaths to strikes on a path that is mid-abort, so this arm
-                        // only clears what it disproves and leaves graduation to the next ordinary
-                        // success. Evidence is deferred, never dropped.
-                        resetUndeliverableEvidence(evidence, batchToEmbed.slice(0, err.completedTextCount || 0));
-
-                        await persistCarriedPrefix(carried, err.completedTextCount, 'Yielded');
-
-                        logger.log(`Cooperative embedding yield inside batch ${batchNumber} after ${err.completedChunkCount}/${err.totalChunkCount} provider chunk(s); ${carried.length} partial embedding(s) persisted (${embeddedCount} embedded total). This batch is not retried; the next sweep resumes after the persisted prefix.`);
+                        logger.log(`Cooperative embedding yield inside batch ${batchNumber} after ${err.completedChunkCount}/${err.totalChunkCount} provider chunk(s); ${persistedCount} partial embedding(s) persisted (${embeddedCount} embedded total). This batch is not retried; the next sweep resumes after the persisted prefix.`);
                         break;
                     }
 
-                    // Work conservation on the failure path: a mid-batch provider failure may
-                    // carry the completed prefix under the same contract the yield error declares —
-                    // positional binding validated by the producer, count derived from what was SENT.
-                    // Persist it BEFORE the timeout classification ends the sweep and BEFORE the retry
-                    // arm re-runs the batch: a carried prefix the sweep discards is re-purchased on every
-                    // later attempt, which on a slow lane is the difference between a corpus that grows
-                    // and one that burns full compute forever at a constant count. The batch then shrinks
-                    // to the un-persisted remainder so a retry buys only what is actually missing. Same
-                    // refuse-loudly guard as the yield arm: a payload disagreeing with its stated count
-                    // would bind vectors to wrong ids if sliced positionally.
-                    let carryShrunkCount = 0;
+                    // Work conservation on the failure path: persist any completed prefix and shrink
+                    // the batch to the un-persisted remainder BEFORE timeout/retry handling so retries
+                    // buy only what is still missing.
+                    const carryShrunkCount = embeddings === null && Number.isInteger(err?.completedTextCount) && err.completedTextCount > 0
+                        ? await persistCarriedPrefix(err, 'Failed', {shrink: true})
+                        : 0;
 
-                    if (embeddings === null && Number.isInteger(err?.completedTextCount) && err.completedTextCount > 0) {
-                        // Same provider-outcome reset as the yield arm, deaths included: the completed
-                        // prefix is a dispatched provider success for those inputs, whatever the write
-                        // does next, and an input that embedded has disproven its own pending death.
-                        // Graduation of OTHER pending deaths is likewise left to the next ordinary
-                        // success, for the reason stated on the yield arm.
-                        resetUndeliverableEvidence(evidence, batchToEmbed.slice(0, err.completedTextCount));
-
-                        const persistedCount = await persistCarriedPrefix(err.embeddings || [], err.completedTextCount, 'Failed');
-
-                        if (persistedCount > 0) {
-                            batchToEmbed     = batchToEmbed.slice(persistedCount);
-                            textsToEmbed     = textsToEmbed.slice(persistedCount);
-                            carryShrunkCount = persistedCount;
-
-                            logger.log(`Persisted ${persistedCount} carried embedding(s) from failed batch ${batchNumber} (${err.completedChunkCount}/${err.totalChunkCount} provider chunk(s) completed before the failure); ${batchToEmbed.length} chunk(s) remain for the retry or a later sweep.`);
-                        }
+                    if (carryShrunkCount > 0) {
+                        logger.log(`Persisted ${carryShrunkCount} carried embedding(s) from failed batch ${batchNumber} (${err.completedChunkCount}/${err.totalChunkCount} provider chunk(s) completed before the failure); ${batchToEmbed.length} chunk(s) remain for the retry or a later sweep.`);
                     }
 
-                    // A provider timeout is evidence that OUR wait ended, not that the provider work did.
-                    // The affected plane returned one abandoned request after 66 minutes against a 30-minute
-                    // client budget. Re-offering batch 7 — or merely continuing with batch 8 — can therefore
-                    // queue new work behind a still-running predecessor. End the whole sweep after the first
-                    // provider-phase timeout; the outer tenant-sync scheduler owns the later retry and the
-                    // already-persisted prefix remains the next sweep's resume boundary.
-                    //
-                    // The phase guard is load-bearing. This catch also covers `collection.upsert()`: a write
-                    // error carrying a foreign timeout-shaped code must retry the write with the cached vectors,
-                    // never be misclassified as provider work that might still be running.
-                    const
-                        providerCircuitOpen = embeddings === null && err?.code === KB_VECTOR_EMBED_PROVIDER_CIRCUIT_OPEN,
-                        providerTimedOut    = embeddings === null && isProviderTimeoutCode(err?.code),
-                        // Death is classified through the cause chain, not `err.code`, because a
-                        // transport death routinely arrives wrapped by a stage-naming error. The
-                        // `embeddings === null` guard carries the same phase meaning as its siblings:
-                        // a write error with a death-shaped code is storage work, not provider work.
-                        providerDied        = embeddings === null && isProviderDeathError(err);
+                    // The `embeddings === null` phase guard is load-bearing: a storage write error
+                    // carrying a timeout- or death-shaped code must retry with cached vectors, never
+                    // be misclassified as provider work.
+                    const providerCircuitOpen = embeddings === null && err?.code === KB_VECTOR_EMBED_PROVIDER_CIRCUIT_OPEN,
+                          providerTimedOut    = embeddings === null && isProviderTimeoutCode(err?.code),
+                          providerDied        = embeddings === null && isProviderDeathError(err),
+                          failedScope         = embeddings === null && !providerCircuitOpen
+                              ? resolveFailedRequestScope({
+                                  error         : err,
+                                  batchToEmbed,
+                                  textsToEmbed,
+                                  persistedCount: carryShrunkCount
+                              })
+                              : null;
 
                     if (providerCircuitOpen || providerTimedOut) {
-                        // Deterministic-undeliverable classification, on EXACT attribution only. One
-                        // timeout is lane evidence; the SAME chunk expiring its call ceiling on
-                        // consecutive single-input attempts is an intrinsic cost above the ceiling —
-                        // every further offer buys a full ceiling of head-of-line blocking for each
-                        // chunk and repository queued behind it. On the strike limit the chunk
-                        // graduates to a durable poison-store disposition (generation-keyed, so a
-                        // raised ceiling or changed geometry re-offers it automatically) and is never
-                        // dispatched again.
-                        //
-                        // A timeout from a MULTI-input request names the request, not a member: the
-                        // provider abandoned the POST as a unit, and blaming its first member would
-                        // let an innocent neighbour inherit a monster's strikes and be durably fenced.
-                        // Multi-input evidence therefore only marks the request's members as
-                        // isolation SUSPECTS — the dispatch site above offers a suspect alone, where
-                        // the next timeout is exact. A circuit-open never dispatched, so it neither
-                        // strikes nor resets.
-                        //
-                        // The graduating sweep STILL ends below: the provider is grinding the
-                        // just-abandoned attempt headless, and dispatching the remainder now would
-                        // queue fresh work behind it — the exact hazard the end-sweep rule exists to
-                        // prevent. The NEXT sweep proceeds past the excised chunk on an idle engine.
+                        // End the sweep after one provider-phase timeout so the outer scheduler owns
+                        // the retry and fresh work never queues behind a headless abandoned request.
+                        // Exact single-input attribution earns strikes; multi-input marks suspects.
                         if (providerTimedOut && batchToEmbed.length > 0) {
-                            const failedRequestChunks = resolveFailedRequestChunks({
-                                error         : err,
-                                batchToEmbed,
-                                persistedCount: carryShrunkCount
-                            });
+                            const {members, suspect, suspectTokens} = failedScope;
 
-                            if (failedRequestChunks.length === 1) {
-                                const suspect = failedRequestChunks[0];
-                                const entry   = evidence.strikes.get(suspect.id) ?? {count: 0, lastStrikeSeq: 0};
+                            members.forEach(chunk => evidence.suspects.add(chunk.id));
 
-                                // A single-input timeout CONFIRMS suspicion rather than consuming it:
-                                // the chunk keeps being dispatched alone until a non-timeout outcome
-                                // clears it or graduation fences it — releasing it here would let a
-                                // striking monster rejoin multi-input requests between strikes.
-                                evidence.suspects.add(suspect.id);
+                            if (suspect) {
+                                const entry = evidence.strikes.get(suspect.id) ?? {count: 0, lastStrikeSeq: 0};
 
-                                // The overlap guard: an entry whose last strike landed AFTER this
-                                // attempt dispatched observed the same failure window — counting both
-                                // would let two overlapping attempts fabricate a "consecutive" pair.
+                                // Overlap guard: only strikes whose request dispatched AFTER the
+                                // previous strike count as consecutive evidence.
                                 if (entry.lastStrikeSeq <= dispatchSeq) {
                                     entry.count        += 1;
                                     entry.lastStrikeSeq = ++evidence.seq;
                                     evidence.strikes.set(suspect.id, entry);
                                 }
 
-                                if (entry.count >= undeliverableTimeoutStrikes && typeof onPoisonEntries === 'function') {
-                                    // The AC-1 receipt: bounded numbers and a hash, surfaced beside
-                                    // the disposition without replacing the original timeout — the
-                                    // sweep below still throws `err`, decorated, so the ingest
-                                    // summary carries both the cause and the graduation evidence.
-                                    const receipt = {
-                                        chunkId           : suspect.id,
-                                        tokenEstimate     : bytesToTokens(Buffer.byteLength(textsToEmbed[batchToEmbed.indexOf(suspect)] || '', 'utf8')),
-                                        attempts          : entry.count,
-                                        effectiveCeilingMs: generation.embedCallCeilingMs
-                                    };
+                                const receipt = {
+                                    chunkId           : suspect.id,
+                                    tokenEstimate     : suspectTokens,
+                                    attempts          : entry.count,
+                                    effectiveCeilingMs: generation.embedCallCeilingMs
+                                };
 
-                                    if (await persistUndeliverableDisposition({
-                                        onPoisonEntries,
-                                        evidence,
-                                        evidenceMap   : evidence.strikes,
-                                        chunkId       : suspect.id,
-                                        warningMessage: `[VectorService] Chunk ${suspect.id} graduated to undeliverable-at-geometry after ${receipt.attempts} consecutive single-input call-ceiling expiries (~${receipt.tokenEstimate} tokens against a ${receipt.effectiveCeilingMs}ms ceiling); it stops being offered until the embedding generation (provider, model, dimension, call ceiling) changes.`
-                                    })) {
-                                        err.undeliverableGraduation = receipt;
-                                    }
+                                if (await persistUndeliverableDisposition({
+                                    onPoisonEntries,
+                                    evidence,
+                                    evidenceMap   : evidence.strikes,
+                                    chunkId       : suspect.id,
+                                    attempts      : entry.count,
+                                    threshold     : undeliverableTimeoutStrikes,
+                                    warningMessage: `[VectorService] Chunk ${suspect.id} graduated to undeliverable-at-geometry after ${receipt.attempts} consecutive single-input call-ceiling expiries (~${receipt.tokenEstimate} tokens against a ${receipt.effectiveCeilingMs}ms ceiling); it stops being offered until the embedding generation (provider, model, dimension, call ceiling) changes.`
+                                })) {
+                                    err.undeliverableGraduation = receipt;
                                 }
-                            } else {
-                                // Multi-input or unattributable request: suspicion only. An empty
-                                // resolution (no producer span — e.g. the native-ollama batch, which
-                                // posts one opaque multi-input request) conservatively suspects every
-                                // dispatched member; suspicion costs one isolation offer, never a fence.
-                                const members = failedRequestChunks.length > 0 ? failedRequestChunks : batchToEmbed;
-
-                                members.forEach(chunk => evidence.suspects.add(chunk.id));
                             }
                         }
 
@@ -1748,130 +1594,46 @@ class VectorService extends Base {
                         throw err
                     }
 
-                    // A dispatched non-timeout provider failure breaks the consecutive-timeout chain
-                    // for the inputs it covered: reset their automaton entries (never their durable
-                    // dispositions). Storage failures skip this — `embeddings !== null` means the
-                    // provider half succeeded and the success path already reset.
-                    if (embeddings === null) {
-                        const failedRequestChunks = resolveFailedRequestChunks({
-                            error         : err,
-                            batchToEmbed,
-                            persistedCount: carryShrunkCount
-                        });
+                    // Dispatched non-timeout provider failure: break consecutive-timeout chains,
+                    // record single-input death evidence, and retain suspicion for death members so
+                    // the next dispatch isolates each candidate instead of re-batching them.
+                    if (failedScope) {
+                        const {members, suspect, suspectTokens} = failedScope;
 
-                        // Death-class RECORDING, and this is the only path a death reaches: the
-                        // end-sweep branch above fires on circuit-open and timeout, so a death falls
-                        // through to here.
-                        //
-                        // The timeout path graduates on its own evidence, because a fired deadline
-                        // proves itself. A death splits in two, and the failure code is what tells
-                        // them apart. An ACCEPTED-then-died failure carries its own liveness proof and
-                        // graduates below. A REFUSED connection proves only that nothing was listening,
-                        // so it records a PENDING observation and fences nothing — the isolation
-                        // contract is explicit that a dead provider "proves nothing about content and
-                        // must never be bisected into a poison disposition", and a refusal cannot
-                        // distinguish a killer input from an unrelated outage.
-                        //
-                        // Single-input only, for the same reason the timeout path is: a death on a
-                        // multi-input request cannot name which member caused it.
-                        const deathSuspect = providerDied && failedRequestChunks.length === 1
-                            ? failedRequestChunks[0]
-                            : null;
+                        if (providerDied && suspect) {
+                            const entry    = evidence.deaths.get(suspect.id) ?? {strikes: 0, pendingSeq: null, tokenEstimate: 0, recoveredTokenEstimate: null, failureCode: null},
+                                  accepted = isAcceptedThenDiedError(err);
 
-                        // Suspicion for the MULTI-input death, and without it the whole automaton is
-                        // unreachable — found by instrumenting a fixture rather than by reading the
-                        // code. A death only becomes attributable once the suspect is dispatched ALONE,
-                        // and the thing that isolates it is suspicion; the timeout path adds it in its
-                        // own `else` branch, but that branch lives inside the end-sweep block a death
-                        // never enters. Without this the sweep re-dispatched the same three-input batch
-                        // three times and aborted, so no single-input death could ever be recorded.
-                        //
-                        // Same semantics the timeout path documents: suspicion costs one isolation
-                        // offer and never a fence, so suspecting every member of an unattributable
-                        // death is the conservative move rather than a widening.
-                        const deathMembers = providerDied
-                            ? (failedRequestChunks.length > 0 ? failedRequestChunks : batchToEmbed)
-                            : [];
-                        const deathMemberIds = new Set(deathMembers.map(chunk => chunk.id));
-
-                        if (deathSuspect) {
-                            const entry         = evidence.deaths.get(deathSuspect.id) ?? {strikes: 0, pendingSeq: null, tokenEstimate: 0, recoveredTokenEstimate: null, failureCode: null},
-                                  suspectTokens = bytesToTokens(Buffer.byteLength(textsToEmbed[batchToEmbed.indexOf(deathSuspect)] || '', 'utf8'));
-
-                            // The liveness half of attribution comes from the FAILURE CODE, not from a
-                            // recovery probe — see `isAcceptedThenDiedError`. A reset / EPIPE / socket-end
-                            // needs an established connection, so the provider was answering when this
-                            // input left and this input is the one that was in flight. That is the whole
-                            // "provider was alive AND this killed it" pair, at zero extra provider cost.
-                            if (isAcceptedThenDiedError(err)) {
+                            // Accepted-then-died (reset / EPIPE / socket-end) carries its own
+                            // liveness proof and earns a strike immediately; refused stays pending
+                            // (one observation at a time) until a later dispatch succeeds.
+                            if (accepted || entry.pendingSeq === null) {
                                 Object.assign(entry, {
-                                    strikes               : entry.strikes + 1,
-                                    pendingSeq            : null,
-                                    tokenEstimate         : suspectTokens,
-                                    recoveredTokenEstimate: suspectTokens,
-                                    failureCode           : classifyEmbedFailureError(err)
-                                });
-                                evidence.deaths.set(deathSuspect.id, entry);
-
-                                // Graduating here and not only on the success path: once the suspect is
-                                // the only chunk left, no later dispatch succeeds, so a success-gated
-                                // graduation is unreachable exactly when it is needed.
-                                await graduateDeathSuspect(deathSuspect.id, entry, suspectTokens);
-                            }
-                            // A REFUSED connection proves the provider was already dead, so it says nothing
-                            // about this input. It stays a pending observation exactly as before: one at a
-                            // time, because a second refusal while the first is unconfirmed is the same
-                            // unproven fact rather than a second strike.
-                            else if (entry.pendingSeq === null) {
-                                Object.assign(entry, {
-                                    pendingSeq   : ++evidence.seq,
                                     tokenEstimate: suspectTokens,
-                                    failureCode  : classifyEmbedFailureError(err)
+                                    failureCode  : classifyEmbedFailureError(err),
+                                    ...(accepted
+                                        ? {strikes: entry.strikes + 1, pendingSeq: null, recoveredTokenEstimate: suspectTokens}
+                                        : {pendingSeq: ++evidence.seq})
                                 });
-                                evidence.deaths.set(deathSuspect.id, entry);
+                                evidence.deaths.set(suspect.id, entry);
+
+                                if (accepted) {
+                                    await graduateDeathSuspect(suspect.id, entry, suspectTokens);
+                                }
                             }
                         }
 
-                        (failedRequestChunks.length > 0 ? failedRequestChunks : batchToEmbed).forEach(chunk => {
+                        for (const chunk of members) {
                             evidence.strikes.delete(chunk.id);
-
-                            // Death members keep their suspicion, and that exemption is the point:
-                            // suspicion is what dispatches a candidate ALONE next time, which is the
-                            // only way its next death is attributable to it rather than to its
-                            // neighbours. Clearing it here — as the timeout automaton's reset does for
-                            // everyone else — would re-batch the suspect and make the observation
-                            // unconfirmable, which is precisely the state the fixture caught.
-                            if (!deathMemberIds.has(chunk.id)) evidence.suspects.delete(chunk.id);
-                        });
-
-                        deathMembers.forEach(chunk => evidence.suspects.add(chunk.id));
+                            evidence.suspects[providerDied ? 'add' : 'delete'](chunk.id);
+                        }
                     }
 
                     lastError = err;
 
-                    // A rejected-class refusal is futile to re-issue BY DEFINITION, and the authority
-                    // for that is not local: `REJECTED_EMBED_ERROR_CODES` already documents membership
-                    // as "a later attempt is either futile or unsafe, never merely unlucky: an input
-                    // over the embedding budget is over it on every retry". The classifier, the KB
-                    // translation and the set all existed — this dispatch site simply never asked, so a
-                    // deterministic provider refusal spent the whole retry budget proving a verdict the
-                    // first response already carried. Measured in production: an 18,832-token input
-                    // against a 16,384-token ceiling, re-dispatched five times per batch, 47 such
-                    // batches in one repository.
-                    //
-                    // The budget is ENDED, not the aftermath: retry exhaustion below is reached exactly
-                    // as it would be after the last attempt, so first-batch abort, poison isolation and
-                    // the carried-prefix contract are untouched. The isolation dispatch in particular
-                    // is deliberately preserved — it is the one re-offer that graduates the durable
-                    // fence, and it is a single call rather than a budget.
-                    //
-                    // The contrast case is a RETRY-ELIGIBLE failure — an unclassified provider error is
-                    // the clean example — which keeps every attempt, because only our own deliberate
-                    // refusals are futile and inference about another process is never a basis for
-                    // discarding a corpus. Timeout and circuit-open are deliberately NOT that contrast:
-                    // both leave this loop through earlier mechanisms of their own and never spend the
-                    // full budget either, so citing them here would describe a behaviour the code does
-                    // not have.
+                    // A rejected-class refusal is futile to re-issue by definition (`REJECTED_EMBED_ERROR_CODES`):
+                    // end the retry budget immediately so retry exhaustion handles first-batch isolation
+                    // or skip-and-continue without re-charging futile attempts.
                     const failureCode = classifyEmbedFailureError(err);
 
                     if (classifyEmbedDisposition(failureCode) === EMBED_DISPOSITION.rejected) {
@@ -1891,31 +1653,18 @@ class VectorService extends Base {
                 }
             }
 
-            // Retry exhaustion, and the whole reason this branch is not a bare `throw`.
-            //
-            // Aborting the sweep here strands every LATER batch permanently, not temporarily: `embed()`
-            // rebuilds `chunksToProcess` by walking the corpus IN ORDER and keeping what the collection does
-            // not already hold, so succeeded batches drop out while the failed one stays first in line. A
-            // batch that fails deterministically — one rejected chunk, one payload past the guardrail — is
-            // therefore re-attempted, re-charged its full retry cost, and re-aborted at the identical index on
-            // every future sweep. Nothing after it is ever attempted again.
-            //
-            // The yield arm one block up was hardened against exactly this shape ("a holder that yields at the
-            // same chunk every time never advances"); this arm had no equivalent. Same loop, same hazard, one
-            // guarantee.
-            //
-            // Prior success remains the continuation signal for later batches. Batch 1 is different: it has
-            // no earlier success by construction, so the only safe route is a bounded paired control. The
-            // control is offered before any split; if it fails, the provider-wide case stops at a fixed ceiling.
+            // Retry exhaustion: skip-and-continue after prior progress so later batches are never
+            // stranded behind one deterministic failure; batch 1 uses bounded paired isolation so
+            // a provider-wide outage still aborts rather than laundering outage as poison.
             if (!success && !yielded) {
                 if (embeddedCount === 0) {
                     const abort = this.createFirstBatchAbort({batchIndex: batchNumber, maxRetries, lastError});
 
                     // A non-null embedding payload means the provider succeeded and persistence
                     // exhausted its retries. Storage failure is never content evidence.
-                    if (embeddings !== null) throw abort;
-
-                    if (this.isPoisonIsolationForbidden(lastError, signal)) throw abort;
+                    if (embeddings !== null || this.isPoisonIsolationForbidden(lastError, signal)) {
+                        throw abort;
+                    }
 
                     // A lease handoff is never evidence about content. It is checked before the first
                     // isolation dispatch so the cooperative-yield path retains its dispatch ceiling.
@@ -1948,7 +1697,7 @@ class VectorService extends Base {
                         // The marker is the retry fence. If its durable write fails, fail the run even though
                         // some isolation vectors may already have landed: reporting a partial success without
                         // the fence would re-buy the same poison indefinitely on later sweeps.
-                        await onPoisonEntries(isolation.poisonEntries.map(entry => ({...entry})));
+                        await onPoisonEntries(clonePoisonEntries(isolation.poisonEntries));
 
                         for (const entry of isolation.poisonEntries) {
                             poisonIds.add(entry.chunkId);
@@ -1968,27 +1717,17 @@ class VectorService extends Base {
                     reason    : lastError?.message || 'unknown embedding failure'
                 });
 
-                // At least one batch has landed, so continuing is worth attempting. This is a CONTINUATION
-                // POLICY, not a diagnosis: an earlier success does not prove the batch is at fault — a
-                // provider can die after embedding fine for an hour, and this branch cannot tell that from
-                // one poisoned payload. It only decides that the remaining work is worth trying rather than
-                // abandoning, and records what failed so the caller can decide what the hole means. Skip it and keep going;
-                // the remainder is recoverable work and the failure travels back in `failedBatches`.
                 logger.warn(`[VectorService] Batch ${batchNumber} failed after ${maxRetries} retries; skipping it and continuing (${embeddedCount} embedded so far). Reason: ${lastError?.message}`);
             }
 
-            // The retry loop exits on success, on exhaustion (handled directly above), or on a yield — only the
-            // last one leaves the outer sweep to stop, so it is named explicitly rather than relying on the next
-            // between-batch checkpoint observing a predicate that may already have flipped back.
-            if (yielded) break;
+            if (yielded) {
+                break;
+            }
 
             cursor += cursorAdvance;
         }
 
-        // Death-class strike PROGRESS, not just its terminal receipts. The ticket's complaint was that
-        // an operator watched `consecutiveFailures` climb with no explanation; a chunk that has struck
-        // once and is waiting on a recovery to confirm a second is exactly the state that was invisible.
-        // `pending` distinguishes "recorded, unproven" from "proven" so the two are never summed.
+        // Death-class strike progress: `pending` distinguishes recorded-unproven from confirmed strikes.
         const deathStrikeProgress = [...evidence.deaths].map(([chunkId, entry]) => ({
             chunkId,
             strikes: entry.strikes,
@@ -2061,47 +1800,40 @@ class VectorService extends Base {
         liveCollection,
         knowledgeBase,
         idsToDeleteCount,
-        shouldYield = () => false,
-        signal,
-        onProviderTimeout,
         knownPoisonEntries = [],
-        onPoisonEntries,
-        poisonGenerationId
+        ...embedOptions
     }) {
-        const acceptedIds = new Set(knowledgeBase.map(chunk => chunk.id));
-        const stateDir    = this.getResumeStateDir();
-        const fingerprint = computeCorpusFingerprint(knowledgeBase);
-        const resumeState = await readResumeState({dir: stateDir});
-        const decision    = decideResume({resumeState, currentFingerprint: fingerprint});
-        // Captured BEFORE any shadow work: the election fence compares this view at the promote
-        // moment, so a generation commit or rollback landing mid-build fences this writer out
-        // instead of letting a corpus built under the old view advertise into the new generation.
-        const electionDir = resolveVectorGenerationElectionDir({planeDataRoot: aiConfig.plane.dataRoot});
-        const promoteView = await captureVectorPromoteView({dir: electionDir});
+        const acceptedIds = new Set(knowledgeBase.map(chunk => chunk.id)),
+              stateDir    = this.getResumeStateDir(),
+              fingerprint = computeCorpusFingerprint(knowledgeBase),
+              resumeState = await readResumeState({dir: stateDir}),
+              decision    = decideResume({resumeState, currentFingerprint: fingerprint}),
+              // Captured BEFORE any shadow work: the election fence compares this view at promote time.
+              electionDir = resolveVectorGenerationElectionDir({planeDataRoot: aiConfig.plane.dataRoot}),
+              promoteView = await captureVectorPromoteView({dir: electionDir});
 
-        let shadowCollection  = null;
-        let shadowName        = null;
-        let chunksToEmbed     = knowledgeBase;
-        let attempts          = 1;
-        let alreadyEmbedded   = 0;
-        let shadowExistingIds = new Set();
+        let shadowCollection  = null,
+            shadowName        = null,
+            chunksToEmbed     = knowledgeBase,
+            attempts          = 1,
+            shadowExistingIds = new Set();
 
         // Resume into the preserved shadow (it holds the completed batches), skipping already-embedded chunks.
         if (decision.resume) {
             try {
-                shadowName       = resumeState.shadowName;
-                attempts         = decision.attempts;
-                shadowCollection = await this.getShadowCollection(shadowName);
+                const resumedName       = resumeState.shadowName,
+                      resumedCollection = await this.getShadowCollection(resumedName),
+                      resumedIds        = await this.readCollectionIds(resumedCollection),
+                      selection         = selectResumableChunks({chunks: knowledgeBase, existingIds: resumedIds});
 
-                shadowExistingIds = await this.readCollectionIds(shadowCollection);
-                const selection = selectResumableChunks({chunks: knowledgeBase, existingIds: shadowExistingIds});
-
-                chunksToEmbed   = selection.remaining;
-                alreadyEmbedded = selection.alreadyEmbedded;
-                logger.log(`Resuming KB embedding into '${shadowName}' — ${alreadyEmbedded} already embedded, ${chunksToEmbed.length} remaining (attempt ${attempts}).`);
+                shadowName        = resumedName;
+                attempts          = decision.attempts;
+                shadowCollection  = resumedCollection;
+                shadowExistingIds = resumedIds;
+                chunksToEmbed     = selection.remaining;
+                logger.log(`Resuming KB embedding into '${shadowName}' — ${selection.alreadyEmbedded} already embedded, ${chunksToEmbed.length} remaining (attempt ${attempts}).`);
             } catch (resumeError) {
-                logger.warn(`[VectorService] Could not resume into preserved shadow '${shadowName}' (${resumeError.message}); rebuilding fresh.`);
-                shadowCollection = null;
+                logger.warn(`[VectorService] Could not resume into preserved shadow '${resumeState.shadowName}' (${resumeError.message}); rebuilding fresh.`);
             }
         }
 
@@ -2114,18 +1846,11 @@ class VectorService extends Base {
             }
             await clearResumeState({dir: stateDir});
 
-            shadowName      = this.createSwapCollectionName('shadow');
-            attempts        = 1;
-            chunksToEmbed   = knowledgeBase;
-            alreadyEmbedded = 0;
-            shadowExistingIds = new Set();
+            shadowName = this.createSwapCollectionName('shadow');
             logger.log(`Building shadow knowledge-base collection '${shadowName}' (${decision.reason}).`);
 
-            // Write-ahead resume marker: record the shadow BEFORE creating + embedding it, so a non-promoted
-            // shadow is ALWAYS indexed by a marker. Otherwise a transient embed failure whose catch-path
-            // marker-write ALSO fails strands the shadow with no marker — the next fresh-build's
-            // discardResumeShadow(resumeState?.shadowName) then no-ops and the shadow orphans permanently. A
-            // failure here throws before createCollection, so no shadow is ever created without its marker.
+            // Write-ahead resume marker: record the shadow BEFORE creating + embedding it so a failed
+            // build can never leave an unindexed orphan shadow behind.
             await writeResumeState({dir: stateDir, fingerprint, shadowName, attempts});
             shadowCollection = await this.writeGate.runWrite(
                 'create-shadow-collection',
@@ -2133,30 +1858,17 @@ class VectorService extends Base {
             );
         }
 
-        const parkingName = this.createSwapCollectionName('parking');
-
-        let liveParked     = false;
-        let shadowPromoted = false;
+        const parkingName    = this.createSwapCollectionName('parking');
+        let   liveParked     = false,
+              shadowPromoted = false;
 
         try {
-            // The outer read filters markers against the live collection. A resumed shadow has its own
-            // durable target-local truth: if a formerly poisoned id is already present there, the hole is
-            // repaired for this transaction and must not keep blocking promotion.
-            const unresolvedPoisonEntries = knownPoisonEntries
-                .filter(entry => !shadowExistingIds.has(entry.chunkId));
             const embedResult = await this.embedChunks({
+                ...embedOptions,
                 collection        : shadowCollection,
                 chunksToProcess   : chunksToEmbed,
-                shouldYield,
-                signal,
-                onProviderTimeout,
-                knownPoisonEntries: unresolvedPoisonEntries,
-                controlCandidates : knowledgeBase.map(chunk => ({
-                    chunk,
-                    alreadyLanded: shadowExistingIds.has(chunk.id)
-                })),
-                onPoisonEntries,
-                poisonGenerationId
+                knownPoisonEntries: knownPoisonEntries.filter(entry => !shadowExistingIds.has(entry.chunkId)),
+                controlCandidates : knowledgeBase.map(chunk => ({chunk, alreadyLanded: shadowExistingIds.has(chunk.id)}))
             });
 
             const buildSwapResult = (message, {remaining = embedResult.remaining, ...extra} = {}) => ({
@@ -2171,12 +1883,6 @@ class VectorService extends Base {
             });
 
             if (embedResult.yielded) {
-                // Cooperative embedding yield: the shadow holds the completed batches and the write-ahead
-                // resume marker already indexes it, so DO NOT promote and DO NOT clear the marker — the next
-                // sweep resumes (decideResume -> selectResumableChunks). The live collection is untouched
-                // (preserved-not-promoted), so core-corpus-projection can read resources/content/ freely while we
-                // are yielded; the resumed run re-reads the updated corpus. Torn-read-free by the same shadow
-                // isolation that protects a normal run.
                 const settled = acceptedIds.size - embedResult.remaining;
 
                 logger.log(`Yielded embedding work mid shadow-swap; preserving shadow '${shadowName}' for resume (${settled} settled, ${embedResult.remaining} remaining).`);
@@ -2190,18 +1896,6 @@ class VectorService extends Base {
                 throw new Error(`KB_EMBEDDING_INPUT_SIZE_EXCEEDED: shadow-swap refused to promote an incomplete corpus after skipping ${embedResult.skipped} over-budget embedding chunk(s).`);
             }
 
-            // `embedChunks` is shared by BOTH stale strategies, and a hole means opposite things to
-            // them. On the incremental path a skipped batch is recoverable — the canonical collection
-            // keeps everything that did land and the next sweep re-selects the rest. Here the shadow is
-            // about to REPLACE a complete live corpus, so the same hole is permanent data loss with a
-            // success-shaped receipt: the live collection would be parked and an incomplete shadow
-            // promoted over it.
-            //
-            // Refusing here rather than teaching `embedChunks` about strategies is deliberate: the
-            // batch loop reports what happened, and the transaction boundary decides what that means
-            // for its own commit semantics. Complete-or-preserve stays the shadow's invariant, in the
-            // same shape the over-budget guard above already uses, and the throw precedes both renames
-            // so the live corpus is untouched.
             if (embedResult.failedBatches?.length > 0) {
                 throw new Error(`KB_EMBEDDING_BATCH_FAILED: shadow-swap refused to promote an incomplete corpus after ${embedResult.failedBatches.length} batch(es) exhausted their retries.`);
             }
@@ -2210,7 +1904,7 @@ class VectorService extends Base {
                 const message = `Shadow-swap preserved without promotion; ${embedResult.poisonedChunks.length} proven poison chunk(s) remain fenced for explicit replay or changed content.`;
 
                 logger.warn(`[VectorService] ${message}`);
-                return buildSwapResult(message, {poisonedChunks: embedResult.poisonedChunks.map(entry => ({...entry}))})
+                return buildSwapResult(message, {poisonedChunks: clonePoisonEntries(embedResult.poisonedChunks)})
             }
 
             // The stale-writer fence, immediately before the renames: refuses unless the view this
@@ -2435,10 +2129,10 @@ class VectorService extends Base {
             throw new Error(`Knowledge base file not found at ${knowledgeBasePath}.`);
         }
 
-        const knowledgeBase = [];
-        // `JSON.stringify` leaves U+2028/U+2029 raw and readline breaks a line at each; the shared
-        // reader hands them over as their JSON escapes, so a record quoting either stays one line.
-        const rl = openBundlePayload(knowledgeBasePath);
+        const knowledgeBase = [],
+              // `JSON.stringify` leaves U+2028/U+2029 raw and readline breaks a line at each; the
+              // shared reader hands them over escaped so records quoting either stay one line.
+              rl            = openBundlePayload(knowledgeBasePath);
 
         try {
             for await (const line of rl) {
@@ -2449,73 +2143,65 @@ class VectorService extends Base {
         }
         logger.log(`Loaded ${knowledgeBase.length} knowledge chunks from file.`);
 
-        const tenantStamp           = this.resolveTenantStamp(tenantContext);
-        const ancestry              = onYieldedInputIds ? new Map() : null;
-        const expandedKnowledgeBase = ancestry ? knowledgeBase.flatMap(input => {
-                const children = this.expandOversizedEmbeddingChunks([input]);
-                for (const child of children) {
-                    const stampedId = this.createTenantAwareChunkId(child, tenantStamp);
-                    if (!ancestry.has(stampedId)) ancestry.set(stampedId, new Set());
-                    ancestry.get(stampedId).add(input.id);
-                }
-                return children;
-            }) : this.expandOversizedEmbeddingChunks(knowledgeBase);
-        const poisonStateDir          = this.getResumeStateDir(),
+        const tenantStamp           = this.resolveTenantStamp(tenantContext),
+              ancestry              = onYieldedInputIds ? new Map() : null,
+              expandedKnowledgeBase = ancestry ? knowledgeBase.flatMap(input => {
+                  const children = this.expandOversizedEmbeddingChunks([input]);
+
+                  for (const child of children) {
+                      const stampedId = this.createTenantAwareChunkId(child, tenantStamp);
+
+                      (ancestry.get(stampedId) ?? ancestry.set(stampedId, new Set()).get(stampedId)).add(input.id);
+                  }
+
+                  return children
+              }) : this.expandOversizedEmbeddingChunks(knowledgeBase),
+              poisonStateDir          = this.getResumeStateDir(),
               {scopeId, generationId} = this.resolveEmbeddingPoisonCoordinates(tenantStamp);
 
         if (replayEmbeddingPoison) {
             await clearEmbeddingPoisonState({dir: poisonStateDir, scopeId});
         }
 
-        const poisonState = await readEmbeddingPoisonState({dir: poisonStateDir, scopeId, generationId});
+        const poisonState        = await readEmbeddingPoisonState({dir: poisonStateDir, scopeId, generationId}),
+              classNameToDataMap = {};
 
         for (let i = 0; i < expandedKnowledgeBase.length; i++) {
-            expandedKnowledgeBase[i] = this.applyTenantStamp(expandedKnowledgeBase[i], tenantStamp);
-        }
+            const chunk = expandedKnowledgeBase[i] = this.applyTenantStamp(expandedKnowledgeBase[i], tenantStamp);
 
-        // Enrich with inheritance chains
-        const classNameToDataMap = {};
-        for (const chunk of expandedKnowledgeBase) {
             if (chunk.kind === 'module-context' && chunk.className) {
                 classNameToDataMap[chunk.className] = {source: chunk.source, parent: chunk.extends || null};
             }
         }
 
         for (const chunk of expandedKnowledgeBase) {
-            if (!chunk.className) continue; // Metadata is now on every chunk; non-class files skip
+            if (!chunk.className) continue;
 
-            const inheritanceChain = [],
-                  visited          = new Set();
+            const chain = [], visited = new Set();
 
-            let currentClass = chunk.className;
-
-            while (currentClass && classNameToDataMap[currentClass]?.parent && !visited.has(currentClass)) {
-                visited.add(currentClass);
-                const parentClassName = classNameToDataMap[currentClass].parent,
-                      parentData      = classNameToDataMap[parentClassName];
-
-                if (parentData) inheritanceChain.push({className: parentClassName, source: parentData.source});
-                currentClass = parentClassName;
+            for (let cur = chunk.className, parent; cur && (parent = classNameToDataMap[cur]?.parent) && !visited.has(cur); cur = parent) {
+                visited.add(cur);
+                if (classNameToDataMap[parent]) chain.push({className: parent, source: classNameToDataMap[parent].source});
             }
-            chunk.inheritanceChain = inheritanceChain;
+
+            chunk.inheritanceChain = chain;
         }
 
         const collection = await ChromaManager.getKnowledgeBaseCollection();
         logger.log(`Using collection: ${collection.name}`);
 
-        // Tenant and repository both enter the ID. The same ownership boundary must
-        // constrain stale detection or one corpus's sweep could erase another's rows.
-        const ownedScope  = this.buildOwnedScopeFilter(tenantStamp);
-        const existingIds = await this.readCollectionIds(collection, ownedScope);
-
-        const replace = replaceSourceRevisions && resolvedStaleStrategy === STALE_STRATEGY_SKIP;
-        const version = tenantStamp.tenantConfigVersion, profile = tenantContext.activeProfile;
-        const renew   = replace && Number.isSafeInteger(version) && version > 0 && profile &&
-            profile.repoSlug === tenantStamp.repoSlug && /^[a-f0-9]{64}$/u.test(profile.extractionIdentity);
+        // Tenant and repository both enter the ID; constrain stale detection to the same boundary.
+        const ownedScope  = this.buildOwnedScopeFilter(tenantStamp),
+              existingIds = await this.readCollectionIds(collection, ownedScope),
+              replace     = replaceSourceRevisions && resolvedStaleStrategy === STALE_STRATEGY_SKIP,
+              version     = tenantStamp.tenantConfigVersion,
+              profile     = tenantContext.activeProfile,
+              renew       = replace && Number.isSafeInteger(version) && version > 0 && profile &&
+                  profile.repoSlug === tenantStamp.repoSlug && EXTRACTION_IDENTITY_RE.test(profile.extractionIdentity);
 
         // Partition each final ID once. Provider controls still see the full ordered input.
         const allIds = new Set(), replayed = [], controlCandidates = [];
-        let chunksToProcess = [];
+        let   chunksToProcess = [];
 
         for (const chunk of expandedKnowledgeBase) {
             const alreadyLanded = existingIds.has(chunk.id);
@@ -2537,27 +2223,24 @@ class VectorService extends Base {
             const poisonIds = new Set(knownPoisonEntries.map(entry => entry.chunkId));
             chunksToProcess = chunksToProcess.filter(chunk => !poisonIds.has(chunk.id));
         }
-        const persistPoisonEntries = entries => upsertEmbeddingPoisonEntries({dir: poisonStateDir, scopeId, generationId, entries});
 
-        const idsToDelete  = resolvedStaleStrategy === STALE_STRATEGY_SKIP ? [] : [...existingIds].filter(id => !allIds.has(id));
-        const idsToReplace = replace
-            ? await this.getSupersededSourceIds({collection, chunks: expandedKnowledgeBase, ownedScope, allIds})
-            : [];
-
-        // Only examine submitted, landed IDs. A one-file replay must not page through
-        // every stale row in the repository. Never hydrate document bodies for renewal.
-        const idsToRefresh = [], refreshLimit = 1000;
-        const matching = async (ids, tenantConfigVersion) => (await collection.get({
-            ids, include: [], limit: ids.length,
-            where: {$and: [ownedScope, {extractionIdentity: profile.extractionIdentity}, {tenantConfigVersion}]}
-        })).ids;
+        const idsToDelete  = resolvedStaleStrategy === STALE_STRATEGY_SKIP ? [] : [...existingIds].filter(id => !allIds.has(id)),
+              idsToReplace = replace
+                  ? await this.getSupersededSourceIds({collection, chunks: expandedKnowledgeBase, ownedScope, allIds})
+                  : [],
+              idsToRefresh = [],
+              refreshLimit = 1000,
+              matching     = async (ids, tenantConfigVersion) => (await collection.get({
+                  ids, include: [], limit: ids.length,
+                  where: {$and: [ownedScope, {extractionIdentity: profile.extractionIdentity}, {tenantConfigVersion}]}
+              })).ids;
 
         for (let start = 0; start < replayed.length; start += refreshLimit) {
             idsToRefresh.push(...await matching(replayed.slice(start, start + refreshLimit), {$lt: version}));
         }
 
-        const shouldShadowSwap = resolvedStaleStrategy === 'shadow-swap' && (chunksToProcess.length > 0 || idsToDelete.length > 0);
-        const workVolume       = shouldShadowSwap ? expandedKnowledgeBase.length : chunksToProcess.length;
+        const shouldShadowSwap = resolvedStaleStrategy === 'shadow-swap' && (chunksToProcess.length > 0 || idsToDelete.length > 0),
+              workVolume       = shouldShadowSwap ? expandedKnowledgeBase.length : chunksToProcess.length;
 
         logger.log(`${workVolume} chunks to add or update.`);
         logger.log(`${idsToDelete.length} chunks to delete.`);
@@ -2566,13 +2249,10 @@ class VectorService extends Base {
         // on a pass with no new content. Only bulk callers explicitly opt out of this gate.
         const mcpThreshold = aiConfig.mcpSyncMaxChunks;
         if (viaMcp && Math.max(workVolume + idsToRefresh.length, idsToDelete.length + idsToReplace.length) > mcpThreshold) {
-            // `logPath` is a Provider-owned leaf; read it directly so malformed config
-            // shape fails loud instead of silently re-deriving a local default.
             const errorPayload = {
                 error  : `KB sync work volume exceeds MCP-callable threshold`,
                 message: `${workVolume} chunks need re-embedding, ${idsToRefresh.length} need a config refresh ` +
-                         `and ${idsToDelete.length + idsToReplace.length} need deleting ` +
-                         `(threshold: ${mcpThreshold}). ` +
+                         `and ${idsToDelete.length + idsToReplace.length} need deleting (threshold: ${mcpThreshold}). ` +
                          `Synchronous work at this volume risks agent freeze. ` +
                          `Run via CLI: \`npm run ai:sync-kb\`. ` +
                          `Tail progress: \`tail -f ${aiConfig.logPath}/kb-server-$(date +%Y-%m-%d).log\`.`,
@@ -2599,46 +2279,40 @@ class VectorService extends Base {
                 remaining     : 0,
                 deleted       : 0,
                 yielded       : false,
-                poisonedChunks: knownPoisonEntries.map(entry => ({...entry}))
+                poisonedChunks: clonePoisonEntries(knownPoisonEntries)
             };
         }
 
+        const sharedEmbedOptions = {
+            shouldYield,
+            signal,
+            onProviderTimeout,
+            knownPoisonEntries,
+            onPoisonEntries   : entries => upsertEmbeddingPoisonEntries({dir: poisonStateDir, scopeId, generationId, entries}),
+            poisonGenerationId: generationId
+        };
+
         if (shouldShadowSwap) {
             const result = await this.embedViaShadowSwap({
-                liveCollection    : collection,
-                knowledgeBase     : expandedKnowledgeBase,
-                idsToDeleteCount  : idsToDelete.length,
-                shouldYield,
-                signal,
-                onProviderTimeout,
-                knownPoisonEntries,
-                onPoisonEntries   : persistPoisonEntries,
-                poisonGenerationId: generationId
+                ...sharedEmbedOptions,
+                liveCollection  : collection,
+                knowledgeBase   : expandedKnowledgeBase,
+                idsToDeleteCount: idsToDelete.length
             });
             return {...result, accepted: allIds.size};
         }
 
         if (idsToDelete.length > 0) {
-            await this.writeGate.runWrite('delete-stale', () => collection.delete({ ids: idsToDelete }));
+            await this.writeGate.runWrite('delete-stale', () => collection.delete({ids: idsToDelete}));
             logger.log(`Deleted ${idsToDelete.length} stale chunks.`);
         }
 
         const embedResult = await this.embedChunks({
+            ...sharedEmbedOptions,
             collection,
             chunksToProcess,
-            // The shadow-swap branch has forwarded this since it was introduced; the incremental
-            // branch did not, so the whole cooperative-yield contract was live on one path and
-            // absent on the other — and the tenant lane runs incrementally. Without it a caller
-            // supplying a budget gets no yielding at all, silently, because a missing predicate is
-            // indistinguishable from one that never votes to stop.
-            shouldYield,
-            signal,
-            onProviderTimeout,
-            knownPoisonEntries,
             controlCandidates,
-            onPoisonEntries   : persistPoisonEntries,
-            poisonGenerationId: generationId,
-            onUnsettledIds    : onYieldedInputIds && (ids => {
+            onUnsettledIds: onYieldedInputIds && (ids => {
                 const inputs = new Set();
                 for (const id of ids) {
                     if (!ancestry.has(id)) throw new Error('Unsettled chunk lacks input ancestry');
@@ -2648,12 +2322,10 @@ class VectorService extends Base {
             })
         });
 
-        const failedBatches  = embedResult.failedBatches || [];
-        const poisonedChunks = embedResult.poisonedChunks || [];
-        // A durable fence can settle the checkpoint for healthy siblings. It cannot
-        // authorize retiring a previous revision. A failed or yielded slice does neither.
-        const settled     = embedResult.remaining === 0 && !embedResult.yielded && !failedBatches.length && !embedResult.skipped;
-        const replacedIds = settled && !poisonedChunks.length && !knownPoisonEntries.length ? idsToReplace : [];
+        const failedBatches  = embedResult.failedBatches  || [],
+              poisonedChunks = embedResult.poisonedChunks || [],
+              settled        = embedResult.remaining === 0 && !embedResult.yielded && !failedBatches.length && !embedResult.skipped,
+              replacedIds    = settled && !poisonedChunks.length && !knownPoisonEntries.length ? idsToReplace : [];
 
         for (let start = 0; settled && start < idsToRefresh.length; start += refreshLimit) {
             const ids = idsToRefresh.slice(start, start + refreshLimit);
@@ -2675,45 +2347,24 @@ class VectorService extends Base {
             await this.writeGate.runWrite('delete-replaced', () => collection.delete({ids: replacedIds}));
         }
 
-        const count   = await collection.count();
-        const message = failedBatches.length > 0
-            ? `Embedding complete with ${failedBatches.length} skipped batch(es). Collection now contains ${count} items.`
-            : poisonedChunks.length > 0
-                ? `Embedding complete with ${poisonedChunks.length} proven poison chunk(s) fenced. Collection now contains ${count} items.`
-            : `Embedding complete. Collection now contains ${count} items.`;
+        const count   = await collection.count(),
+              message = failedBatches.length > 0
+                  ? `Embedding complete with ${failedBatches.length} skipped batch(es). Collection now contains ${count} items.`
+                  : poisonedChunks.length > 0
+                      ? `Embedding complete with ${poisonedChunks.length} proven poison chunk(s) fenced. Collection now contains ${count} items.`
+                  : `Embedding complete. Collection now contains ${count} items.`;
         logger.log(message);
 
-        // Surfaced rather than swallowed: a skipped batch is recoverable work that did NOT land, and a caller
-        // that cannot see it reports a clean sync over a corpus with a hole in it.
         return {
             message,
-            embedded: embedResult.embedded,
-            accepted: allIds.size,
-            // `embedded` is this call's newly landed delta. These two are the cumulative corpus
-            // partition: rows already in Chroma and durable poison fences were removed from
-            // `chunksToProcess` before the provider call, but still count as settled here.
-            settled  : allIds.size - embedResult.remaining,
-            remaining: embedResult.remaining,
-            deleted  : idsToDelete.length + replacedIds.length,
+            embedded           : embedResult.embedded,
+            accepted           : allIds.size,
+            settled            : allIds.size - embedResult.remaining,
+            remaining          : embedResult.remaining,
+            deleted            : idsToDelete.length + replacedIds.length,
             failedBatches,
             poisonedChunks,
-            // The discriminator between "this corpus is done" and "this slice stopped early". Dropping
-            // it made the two indistinguishable to every caller, so a bounded slice reported the same
-            // shape as a complete run — the caller then persists a checkpoint over work that never
-            // landed. Absent predicate ⇒ `embedChunks` never yields ⇒ `false`, so this is additive and
-            // every existing caller keeps today's semantics.
-            yielded : embedResult.yielded === true,
-            // Death-class evidence forwarded rather than assumed to travel. This census picks
-            // fields explicitly, so anything `embedChunks` returns and this does not name is silently
-            // dropped — which is exactly what happened on the first attempt: the fields existed on the
-            // inner return, arrived `undefined` at the caller, and the AC that asks for them in the
-            // ingestion summary read as satisfied from the producer's side alone.
-            //
-            // `deathGraduations` is what THIS sweep fenced and on what evidence; `deathStrikeProgress`
-            // is the unfinished half, with `pending` separating a recorded-but-unproven observation
-            // from a confirmed strike so a reader never sums the two. Defaulted to `[]` in the same
-            // shape as `failedBatches` and `poisonedChunks` above, so a caller cannot tell a sweep with
-            // no death evidence from an older producer that never reported any.
+            yielded            : embedResult.yielded === true,
             deathGraduations   : embedResult.deathGraduations    || [],
             deathStrikeProgress: embedResult.deathStrikeProgress || []
         };
@@ -2731,7 +2382,7 @@ class VectorService extends Base {
      */
     async getSupersededSourceIds({collection, chunks, ownedScope, allIds}) {
         const paths = [...new Set(chunks
-            .filter(chunk => /^[a-f0-9]{64}$/u.test(chunk.extractionIdentity) && chunk.sourcePath)
+            .filter(chunk => EXTRACTION_IDENTITY_RE.test(chunk.extractionIdentity) && chunk.sourcePath)
             .map(chunk => chunk.sourcePath))];
         const ids   = [];
         const limit = 2000;
@@ -2749,7 +2400,7 @@ class VectorService extends Base {
                 for (let cursor = 0; cursor < candidates.length; cursor += 50) {
                     const prior = await collection.get({ids: candidates.slice(cursor, cursor + 50), include: ['metadatas'], limit: 50});
                     prior.ids.forEach((id, index) => {
-                        if (/^[a-f0-9]{64}$/u.test(prior.metadatas[index]?.extractionIdentity)) ids.push(id);
+                        if (EXTRACTION_IDENTITY_RE.test(prior.metadatas[index]?.extractionIdentity)) ids.push(id);
                     });
                 }
             }

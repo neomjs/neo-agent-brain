@@ -12,7 +12,7 @@ import {
     createRemRunStateEntry
 } from '../../ai/services/memory-core/helpers/remRunStateStore.mjs';
 import {bytesToTokens}           from '../../ai/services/memory-core/helpers/consumerFrictionHelper.mjs';
-import {resolveSessionTimestamp} from '../../ai/services/memory-core/helpers/resolveRowTimestamp.mjs';
+import {resolveSessionTimestamp} from '../../ai/services/memory-core/helpers/memoryReadProjection.mjs';
 import {
     canonicalizeSessionTurnInput,
     computeSessionTurnInputRevision,

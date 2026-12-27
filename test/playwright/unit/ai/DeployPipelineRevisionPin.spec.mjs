@@ -355,6 +355,7 @@ test.describe('deploy-pipeline.sh revision pinning (#15792)', () => {
         // reintroduction of an implicit Compose path changes this contract loudly.
         expect(unique).toEqual([
             '../../scripts/maintenance/materializeDeploymentPrescriptions.mjs',
+            '../../scripts/maintenance/activationGate.mjs',
             '../../scripts/maintenance/redeployPreflight.mjs'
         ]);
 

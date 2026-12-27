@@ -1,6 +1,6 @@
 import {readAgentIdentityNodes}        from './agentIdentityParticipation.mjs';
 import {normalizeAgentIdentityNodeId}  from './normalizeAgentIdentityNodeId.mjs';
-import {TRUST_TIERS, TRUST_TIER_ORDER} from './trustTiers.mjs';
+import {TRUST_TIERS, TRUST_TIER_RANKS} from './trustTiers.mjs';
 
 /**
  * @module Neo.ai.graph.agentIdentityTrust
@@ -12,10 +12,10 @@ import {TRUST_TIERS, TRUST_TIER_ORDER} from './trustTiers.mjs';
  */
 
 /**
- * @summary Trust-tier rank lookup ordered from highest (`0`) to lowest (`unclassified`).
+ * @summary Re-exported trust-tier rank lookup ordered from highest (`0`) to lowest (`unclassified`).
  * @type {Map<String, Number>}
  */
-export const TRUST_TIER_RANKS = new Map(TRUST_TIER_ORDER.map((tier, index) => [tier, index]));
+export {TRUST_TIER_RANKS};
 
 /**
  * @summary Normalizes a GitHub login for trust-map lookup (trims, strips leading `@`, lowercases).

@@ -1,4 +1,4 @@
-import {redactReadFailure} from './redactReadFailure.mjs';
+import * as ReadModel from './fleetReadModelPrimitives.mjs';
 
 /**
  * @module ai/services/fleet/fleetSessionMemoriesSource
@@ -12,68 +12,10 @@ import {redactReadFailure} from './redactReadFailure.mjs';
  * surfaces as an honest capability state, never a fabricated empty history.
  */
 
-const
-    // MC session ids are UUID-shaped; the pane passes back exactly what a summary card carried.
-    // The pattern admits UUIDs and close cousins while refusing anything wire-injection-shaped —
-    // a mismatch is a caller bug worth surfacing, never something to coerce.
-    SESSION_ID   = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/,
-    MAX_LIMIT    = 50,
-    DEFAULT_LIMIT = 20;
-
-/**
- * @summary Coerce one supported time value to finite epoch milliseconds.
- * @param {Date|String|Number} value
- * @param {String} name
- * @returns {Number}
- * @private
- */
-function toMs(value, name) {
-    const ms = value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Date.parse(value);
-
-    if (!Number.isFinite(ms)) {
-        throw new TypeError(`fleet session memories: ${name} must be a finite timestamp`)
-    }
-
-    return ms
-}
-
-/**
- * @summary Validate the paging offset. Absent resolves to 0; anything but a non-negative integer
- * is rejected rather than coerced, so a caller bug stays visible.
- * @param {Number|undefined} offset
- * @returns {Number}
- * @private
- */
-function validateOffset(offset) {
-    if (offset === undefined) {
-        return 0
-    }
-
-    if (!Number.isInteger(offset) || offset < 0) {
-        throw new TypeError('fleet session memories: offset must be a non-negative integer')
-    }
-
-    return offset
-}
-
-/**
- * @summary Validate the page size. Absent resolves to the default; anything outside the closed
- * integer range is rejected rather than clamped.
- * @param {Number|undefined} limit
- * @returns {Number}
- * @private
- */
-function validateLimit(limit) {
-    if (limit === undefined) {
-        return DEFAULT_LIMIT
-    }
-
-    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
-        throw new TypeError(`fleet session memories: limit must be an integer between 1 and ${MAX_LIMIT}`)
-    }
-
-    return limit
-}
+// MC session ids are UUID-shaped; the pane passes back exactly what a summary card carried.
+// The pattern admits UUIDs and close cousins while refusing anything wire-injection-shaped —
+// a mismatch is a caller bug worth surfacing, never something to coerce.
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
 
 /**
  * @summary Create the process-lifetime Fleet session-memories source.
@@ -95,20 +37,12 @@ export function createFleetSessionMemoriesSource({
     resolveViewerIdentity,
     now = () => new Date()
 } = {}) {
-    if (typeof getSessionMemories !== 'function' || typeof resolveViewerIdentity !== 'function' ||
-        typeof now !== 'function') {
-        throw new TypeError('createFleetSessionMemoriesSource: getSessionMemories, resolveViewerIdentity, and now are required')
-    }
+    ReadModel.assertFunctions(
+        [getSessionMemories, resolveViewerIdentity, now],
+        'createFleetSessionMemoriesSource: getSessionMemories, resolveViewerIdentity, and now are required'
+    );
 
-    const resolveViewer = async () => {
-        const viewer = await resolveViewerIdentity();
-
-        if (typeof viewer !== 'string' || !/^@[A-Za-z0-9][A-Za-z0-9._-]*$/.test(viewer)) {
-            throw new Error('fleet session memories: authenticated ingress did not bind a canonical viewer identity')
-        }
-
-        return viewer
-    };
+    const resolveViewer = ReadModel.createCanonicalViewerResolver(resolveViewerIdentity, 'fleet session memories');
 
     return {
         /**
@@ -135,54 +69,24 @@ export function createFleetSessionMemoriesSource({
             }
 
             const
-                offset     = validateOffset(params?.offset),
-                limit      = validateLimit(params?.limit),
-                capturedAt = new Date(toMs(now(), 'now')).toISOString(),
-                page       = {offset, limit},
-                shared     = {viewer, sessionId, page};
+                offset     = ReadModel.validateOffset(params?.offset, 'fleet session memories'),
+                limit      = ReadModel.validateLimit(params?.limit, 'fleet session memories'),
+                capturedAt = new Date(ReadModel.toMs(now(), 'now', 'fleet session memories')).toISOString(),
+                page       = {offset, limit};
 
-            let result;
-
-            try {
-                result = await getSessionMemories({
-                    sessionId,
-                    limit,
-                    ...(offset > 0 ? {offset} : {})
-                })
-            } catch (error) {
-                const detail = redactReadFailure(error);
-
-                // one fact, two consumers: the envelope carries it to the operator surface, the
-                // warn is the fleet child's own server-side copy — the memories sibling's proven
-                // diagnosability contract, applied from birth here
-                console.warn(`[fleet] session memories read failed (${sessionId}): ${detail ?? 'no legible error'}`);
-
-                return {
-                    capability: {state: 'unavailable', reason: 'session-memories-read-failed', capturedAt, ...(detail ? {detail} : {})},
-                    ...shared,
-                    turns: [],
-                    count: 0,
-                    total: null
-                }
-            }
-
-            if (!result || typeof result !== 'object' || !Array.isArray(result.memories)) {
-                return {
-                    capability: {state: 'unavailable', reason: 'session-memories-payload-unrecognized', capturedAt},
-                    ...shared,
-                    turns: [],
-                    count: 0,
-                    total: null
-                }
-            }
-
-            return {
-                capability: {state: 'wired', capturedAt},
-                ...shared,
-                turns: result.memories,
-                count: Number.isFinite(result.count) ? result.count : result.memories.length,
-                total: Number.isFinite(result.total) ? result.total : result.memories.length
-            }
+            // one fact, two consumers: the envelope carries it to the operator surface, the
+            // warn is the fleet child's own server-side copy — the memories sibling's proven
+            // diagnosability contract, applied from birth here
+            return ReadModel.readPagedSourceOperation({
+                operation   : getSessionMemories,
+                request     : {sessionId, limit, ...(offset > 0 ? {offset} : {})},
+                capturedAt,
+                shared      : {viewer, sessionId, page},
+                logPrefix   : `session memories read failed (${sessionId})`,
+                reasonPrefix: 'session-memories',
+                resultKey   : 'memories',
+                outputKey   : 'turns'
+            })
         }
     }
 }

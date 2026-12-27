@@ -7,8 +7,9 @@
  * `wx` atomic creation vs overwrite, wait/poll timings, `SIGKILL` escalation, or `ps`-error
  * fallback. Uses `execFileSync` with an argv array so PID inspection never touches a shell.
  */
-import {execFileSync}                     from 'node:child_process';
-import fs                                 from 'fs-extra';
+import {execFileSync}                      from 'node:child_process';
+import path                                from 'node:path';
+import fs                                  from 'fs-extra';
 import {DAEMON_EXIT_CRASH, DAEMON_EXIT_OK} from './daemonExit.mjs';
 
 /**
@@ -86,6 +87,15 @@ export async function enforceDaemonSingleton({
         throw new Error('enforceDaemonSingleton requires options.pidFile');
     }
 
+    const sendSignal = (targetPid, sig) => {
+        try {
+            kill(targetPid, sig);
+            return true
+        } catch {
+            return false
+        }
+    };
+
     if (fsImpl.existsSync(pidFile)) {
         try {
             const raw    = fsImpl.readFileSync(pidFile, 'utf8');
@@ -97,13 +107,7 @@ export async function enforceDaemonSingleton({
                     safeUnlink(fsImpl, pidFile);
                 }
             } else {
-                let isAlive = false;
-                try {
-                    kill(oldPid, 0);
-                    isAlive = true;
-                } catch {
-                    // Prior PID is no longer alive
-                }
+                const isAlive = sendSignal(oldPid, 0);
 
                 if (isAlive) {
                     let shouldWait = false;
@@ -118,23 +122,13 @@ export async function enforceDaemonSingleton({
                         }
                         psFailed = true;
                         writeLog?.('WARN', `${logPrefix} Could not verify process name for PID ${oldPid}. Sending SIGTERM to be safe...`);
-                        try {
-                            kill(oldPid, 'SIGTERM');
-                            shouldWait = true;
-                        } catch {
-                            // Process exited before SIGTERM
-                        }
+                        shouldWait = sendSignal(oldPid, 'SIGTERM');
                     }
 
                     if (!psFailed) {
                         if (isOwnCommand(cmd)) {
                             writeLog?.('INFO', `${logPrefix} Found existing instance (PID: ${oldPid}). Sending SIGTERM...`);
-                            try {
-                                kill(oldPid, 'SIGTERM');
-                                shouldWait = true;
-                            } catch {
-                                // Process exited before SIGTERM
-                            }
+                            shouldWait = sendSignal(oldPid, 'SIGTERM');
                         } else {
                             writeLog?.('INFO', `${logPrefix} Stale PID file found. PID ${oldPid} used by a different process. Proceeding.`);
                         }
@@ -146,9 +140,7 @@ export async function enforceDaemonSingleton({
 
                         for (let i = 0; i < maxPolls; i++) {
                             await sleep(pollIntervalMs);
-                            try {
-                                kill(oldPid, 0);
-                            } catch {
+                            if (!sendSignal(oldPid, 0)) {
                                 alive = false;
                                 break;
                             }
@@ -157,11 +149,7 @@ export async function enforceDaemonSingleton({
                         if (alive) {
                             if (escalateSigkill) {
                                 writeLog?.('WARN', `${logPrefix} PID ${oldPid} did not exit after ${waitTimeoutMs}ms. Escalating to SIGKILL...`);
-                                try {
-                                    kill(oldPid, 'SIGKILL');
-                                } catch {
-                                    // Process exited before SIGKILL
-                                }
+                                sendSignal(oldPid, 'SIGKILL');
                             } else {
                                 throw new Error(`Existing daemon process ${oldPid} did not exit within ${waitTimeoutMs}ms`);
                             }
@@ -257,4 +245,93 @@ export function installDaemonExitHandlers({
     });
 
     return {cleanup};
+}
+
+const LOG_RETENTION_DAYS = 30;
+
+/**
+ * @summary Creates a lazy-dir daily-rotating dual-sink (file + console) daemon logger and path helper.
+ *
+ * `getDataDir` is invoked lazily on every operation (never cached at construction) so runtime
+ * reads stay aligned with the live config provider while keeping this shared leaf config-free.
+ * All filesystem log operations are best-effort so log integrity never gates daemon liveness.
+ *
+ * @param {Object}   options
+ * @param {Function} options.getDataDir Lazy resolver returning the daemon data directory.
+ * @param {String}   options.filePrefix Stem for `<filePrefix>.log` and `<filePrefix>.pid`.
+ * @param {String}   options.logPrefix  Prefix for rotation-failure stderr diagnostics.
+ * @returns {{ensureDataDir: Function, getPidFile: Function, pruneOldLogs: Function, writeLog: Function}}
+ */
+export function createDaemonDailyLogger({getDataDir, filePrefix, logPrefix}) {
+    const logFileName   = `${filePrefix}.log`,
+          archivePrefix = `${logFileName}.`,
+          pidFileName   = `${filePrefix}.pid`;
+
+    const ensureDataDir = () => {
+        const dir = getDataDir();
+
+        fs.ensureDirSync(dir);
+        return dir
+    };
+
+    const getLogFile = () => path.join(ensureDataDir(), logFileName);
+    const getPidFile = () => path.join(ensureDataDir(), pidFileName);
+
+    const rotateLogIfNewDay = () => {
+        const logFile = getLogFile();
+
+        if (!fs.existsSync(logFile)) return;
+        try {
+            const fileDay  = fs.statSync(logFile).mtime.toISOString().split('T')[0],
+                  todayDay = new Date().toISOString().split('T')[0];
+
+            if (fileDay !== todayDay) {
+                fs.renameSync(logFile, `${logFile}.${fileDay}`)
+            }
+        } catch (e) {
+            process.stderr.write(`${logPrefix} Log rotation failed: ${e.message}\n`)
+        }
+    };
+
+    const pruneOldLogs = () => {
+        const cutoff        = Date.now() - LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000,
+              daemonDataDir = getDataDir();
+
+        try {
+            for (const entry of fs.readdirSync(daemonDataDir)) {
+                if (!entry.startsWith(archivePrefix) || entry === logFileName) continue;
+                const fullPath = path.join(daemonDataDir, entry);
+
+                try {
+                    if (fs.statSync(fullPath).mtime.getTime() < cutoff) {
+                        fs.unlinkSync(fullPath)
+                    }
+                } catch {
+                    // Per-entry failure is non-fatal
+                }
+            }
+        } catch {
+            // Directory listing failure is non-fatal
+        }
+    };
+
+    const writeLog = (level, message) => {
+        rotateLogIfNewDay();
+        const line    = `[${new Date().toISOString()}] [PID:${process.pid}] [${level}] ${message}`,
+              logFile = getLogFile();
+
+        try {
+            fs.appendFileSync(logFile, line + '\n', 'utf8')
+        } catch {
+            // Best-effort; daemon must stay alive even if file-write fails
+        }
+
+        if (level === 'ERROR') {
+            console.error(line)
+        } else {
+            console.log(line)
+        }
+    };
+
+    return {ensureDataDir, getPidFile, pruneOldLogs, writeLog}
 }

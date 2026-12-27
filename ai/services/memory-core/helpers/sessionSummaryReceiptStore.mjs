@@ -12,6 +12,9 @@ import {verifyPersistedVector} from './verifyPersistedVector.mjs';
  * retains exactly one compressed result envelope per session: new synthesis overwrites
  * the prior envelope, and `purgeSession()` removes it with the coordinator row. This is
  * deliberately not an append-only journal.
+ *
+ * Recovery restores the receipt over the row. A migration that changes summary rows has to
+ * change their receipts too, or the next sweep undoes it.
  */
 
 /**
@@ -272,55 +275,28 @@ export function acknowledgeSessionSummaryReceipt({db, sessionId, now = Date.now(
 }
 
 /**
- * @summary Compares one Chroma row with the synthesis-owned fields in its durable receipt.
+ * @summary Whether a Chroma row still holds everything its receipt carries.
  *
- * DreamService legitimately adds graph-digestion lifecycle fields to the same metadata
- * object after synthesis. Those downstream-owned overlays do not make the acknowledged
- * synthesis result stale. The receipt remains exact for its document and the metadata key set
- * owned by its envelope version: version 1 uses its frozen issuance-era keys, while current
- * envelopes enforce the full declared synthesis-owned key set. A missing or changed
- * receipt-owned value still requires replay. The producer's historical v2 omission of a zero
- * source count accepts either absence or numeric zero, without relaxing any ownership field.
+ * Keys that only the row has are ignored. Dream or a migration added them after the synthesis, and
+ * a replay cannot remove them: Chroma merges the metadata of an upsert and keeps a key sent as `null`.
  *
  * @param {Object|undefined} row
  * @param {Object} receipt
  * @returns {Boolean}
  */
 function matchesSessionSummaryReceipt(row, receipt) {
-    if (row?.document !== receipt.document || !row.metadata) {
-        return false;
-    }
-
-    // Version 1 is a closed issuance schema, so its own frozen metadata keys are authoritative.
-    // Applying the current declared set would require dreamInputRevision, which v1 cannot carry:
-    // recovery would replay, Chroma would preserve that newer overlay, and the next sweep would
-    // mismatch again without ever converging the retained v1 receipt.
-    const ownedKeys = receipt.version === 1
-        ? Object.keys(receipt.metadata)
-        : SESSION_SUMMARY_RECEIPT_METADATA_KEYS;
-
-    return ownedKeys.every(key => {
-        const receiptHasKey = Object.hasOwn(receipt.metadata, key),
-              rowHasKey     = Object.hasOwn(row.metadata, key);
-
-        if (receipt.version === 2 && key === 'unclassifiedSourceCount' && !receiptHasKey) {
-            return !rowHasKey || row.metadata[key] === 0;
-        }
-
-        return receiptHasKey === rowHasKey &&
-            (!receiptHasKey || isDeepStrictEqual(row.metadata[key], receipt.metadata[key]));
-    });
+    return row?.document === receipt.document && Object.entries(receipt.metadata)
+        .every(([key, value]) => isDeepStrictEqual(row.metadata?.[key], value));
 }
 
 /**
- * @summary Materializes a historical v2 zero count for Chroma's merging metadata upsert.
- * @param {Object} receipt Decoded durable receipt, which remains unchanged.
- * @returns {Object} Projection metadata with a numeric zero when the v2 count was omitted.
+ * @summary Whether a replay would put the receipt's text under an owner the receipt does not name.
+ * @param {Object|undefined} row
+ * @param {Object} receipt
+ * @returns {Boolean}
  */
-function receiptReplayMetadata(receipt) {
-    return receipt.version === 2 && !Object.hasOwn(receipt.metadata, 'unclassifiedSourceCount')
-        ? {...receipt.metadata, unclassifiedSourceCount: 0}
-        : receipt.metadata;
+function hasUnnamedOwner(row, receipt) {
+    return Boolean(row?.metadata?.userId) && !Object.hasOwn(receipt.metadata, 'userId');
 }
 
 /**
@@ -381,7 +357,9 @@ function finalizeRecoveredReceipt({db, row, replayed, now}) {
  * Recovery skips a still-live `in_progress` lease to avoid racing the writer between
  * staging and its immediate acknowledgement. Completed, pending, failed, and expired
  * staged receipts are exact-replayed as needed, strictly read back, and finalized.
- * Corrupt envelopes or failed read-backs throw while retaining the only replay copy.
+ * A receipt is logged, counted as `unverified` and kept if it is corrupt, if its row still differs
+ * after the replay, or if a replay would put its text under an owner it does not name. The others
+ * go on. A rejected Chroma or SQLite call throws; only the vector check of a replayed row is advisory.
  *
  * @param {Object} options
  * @param {Object} options.db Open better-sqlite3 connection.
@@ -392,7 +370,7 @@ function finalizeRecoveredReceipt({db, row, replayed, now}) {
  * @param {Object} [options.log]
  * @param {Number} [options.now=Date.now()]
  * @param {Number} [options.batchSize=100]
- * @returns {Promise<{scanned:Number,present:Number,replayed:Number,completed:Number,skippedActive:Number,superseded:Number}>}
+ * @returns {Promise<{scanned:Number,present:Number,replayed:Number,completed:Number,skippedActive:Number,superseded:Number,unverified:Number}>}
  */
 export async function recoverSessionSummaryReceipts({
     db,
@@ -419,7 +397,12 @@ export async function recoverSessionSummaryReceipts({
         replayed     : 0,
         completed    : 0,
         skippedActive: 0,
-        superseded   : 0
+        superseded   : 0,
+        unverified   : 0
+    };
+    const skipUnverified = (id, reason) => {
+        stats.unverified++;
+        log?.error?.(`[sessionSummaryReceiptStore] Receipt of session ${id} is kept but not restored: ${reason}`);
     };
     let afterRowId = 0;
 
@@ -453,13 +436,17 @@ export async function recoverSessionSummaryReceipts({
                 continue;
             }
 
-            const receipt = decodeSessionSummaryReceipt(row.result_envelope, row.result_encoding);
+            try {
+                const receipt = decodeSessionSummaryReceipt(row.result_envelope, row.result_encoding);
 
-            if (receipt.sessionId !== row.session_id) {
-                throw new Error(`Session-summary receipt row ${row.session_id} contains payload for ${receipt.sessionId}.`);
+                if (receipt.sessionId !== row.session_id) {
+                    throw new Error(`Its envelope belongs to session ${receipt.sessionId}.`);
+                }
+
+                recoverable.push({row, receipt});
+            } catch (error) {
+                skipUnverified(row.session_id, error.message);
             }
-
-            recoverable.push({row, receipt});
         }
 
         if (recoverable.length > 0) {
@@ -467,57 +454,53 @@ export async function recoverSessionSummaryReceipts({
                 ids    : recoverable.map(item => item.receipt.summaryId),
                 include: ['documents', 'metadatas']
             });
-            let liveRows = mapSummaryRows(liveResult);
+            const liveRows = mapSummaryRows(liveResult);
+            const toReplay = recoverable.filter(({receipt}) => {
+                const liveRow = liveRows.get(receipt.summaryId);
 
-            const toReplay = recoverable.filter(item =>
-                !matchesSessionSummaryReceipt(liveRows.get(item.receipt.summaryId), item.receipt)
-            );
+                return !matchesSessionSummaryReceipt(liveRow, receipt) && !hasUnnamedOwner(liveRow, receipt);
+            });
 
             if (toReplay.length > 0) {
                 await collection.upsert({
                     ids      : toReplay.map(item => item.receipt.summaryId),
                     documents: toReplay.map(item => item.receipt.document),
-                    metadatas: toReplay.map(item => receiptReplayMetadata(item.receipt))
+                    metadatas: toReplay.map(item => item.receipt.metadata)
                 });
 
                 const readBack = await collection.get({
                     ids    : toReplay.map(item => item.receipt.summaryId),
                     include: ['documents', 'metadatas']
                 });
-                liveRows = mapSummaryRows(readBack);
-
-                for (const item of toReplay) {
-                    if (!matchesSessionSummaryReceipt(liveRows.get(item.receipt.summaryId), item.receipt)) {
-                        throw new Error(`Session-summary receipt replay verification failed for ${item.receipt.summaryId}.`);
-                    }
-
-                    await verifyPersistedVector(
-                        collection,
-                        item.receipt.summaryId,
-                        expectedDimension,
-                        log,
-                        'replayed session summary'
-                    );
-                }
+                mapSummaryRows(readBack).forEach((liveRow, id) => liveRows.set(id, liveRow));
             }
 
             const replayedIds = new Set(toReplay.map(item => item.receipt.summaryId));
 
-            for (const item of recoverable) {
-                const replayed = replayedIds.has(item.receipt.summaryId);
+            for (const {receipt, row} of recoverable) {
+                const {summaryId} = receipt,
+                      replayed    = replayedIds.has(summaryId);
+
+                if (!matchesSessionSummaryReceipt(liveRows.get(summaryId), receipt)) {
+                    skipUnverified(row.session_id, replayed
+                        ? 'Its row still differs after the replay.'
+                        : 'Its row differs and has an owner the receipt does not name.');
+                    continue;
+                }
 
                 if (replayed) {
+                    await verifyPersistedVector(collection, summaryId, expectedDimension, log, 'replayed session summary');
                     stats.replayed++;
-                    log?.info?.(`[sessionSummaryReceiptStore] Replayed durable session summary ${item.receipt.summaryId}.`);
+                    log?.info?.(`[sessionSummaryReceiptStore] Replayed durable session summary ${summaryId}.`);
                 } else {
                     stats.present++;
                 }
 
-                if (finalizeRecoveredReceipt({db, row: item.row, replayed, now: Number(now)})) {
+                if (finalizeRecoveredReceipt({db, row, replayed, now: Number(now)})) {
                     stats.completed++;
                 } else {
                     stats.superseded++;
-                    log?.warn?.(`[sessionSummaryReceiptStore] Receipt ${item.receipt.summaryId} was superseded during recovery; left for the next pass.`);
+                    log?.warn?.(`[sessionSummaryReceiptStore] Receipt ${summaryId} was superseded during recovery; left for the next pass.`);
                 }
             }
         }

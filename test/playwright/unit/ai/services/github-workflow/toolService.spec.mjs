@@ -443,6 +443,7 @@ test.describe('Neo.ai.services.github-workflow.toolService — write identity gu
             'manage_issue_assignees',
             'manage_pr_review',
             'manage_pr_reviewers',
+            'merge_approved_pull_request',
             'list_issues',
             'create_issue',
             'manage_issue_projects',
@@ -472,12 +473,12 @@ test.describe('Neo.ai.services.github-workflow.toolService — write identity gu
             expect(tools.get(toolName)?.inputSchema?.properties?.repo, toolName).toBeUndefined();
         }
 
-        expect(targeted).toHaveLength(21);
+        expect(targeted).toHaveLength(22);
         expect([...REPOSITORY_TARGET_TOOLS].sort()).toEqual([...targeted].sort());
         const openApiSource = readFileSync('ai/mcp/server/github-workflow/openapi.yaml', 'utf8'),
               sharedRefs    = openApiSource.match(/\$ref: '#\/components\/schemas\/RepositoryTarget'/g) || [];
 
-        expect(sharedRefs).toHaveLength(21);
+        expect(sharedRefs).toHaveLength(22);
     });
 
     test('classifies the public GitHub write boundary explicitly', () => {
@@ -493,6 +494,7 @@ test.describe('Neo.ai.services.github-workflow.toolService — write identity gu
             'manage_issue_state',
             'manage_pr_review',
             'manage_pr_reviewers',
+            'merge_approved_pull_request',
             'signal_state_transition',
             'update_issue_body',
             'update_issue_relationship'

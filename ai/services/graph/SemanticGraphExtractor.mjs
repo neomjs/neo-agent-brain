@@ -14,7 +14,7 @@ import {
     clearActiveRemCallState,
     writeActiveRemCallState
 } from '../../services/memory-core/helpers/remRunStateStore.mjs';
-import {resolveSessionTimestamp}                       from '../memory-core/helpers/resolveRowTimestamp.mjs';
+import {resolveSessionTimestamp}                       from '../memory-core/helpers/memoryReadProjection.mjs';
 import Json                                            from 'neo.mjs/src/util/Json.mjs';
 import logger                                          from '../../mcp/server/memory-core/logger.mjs';
 import {canonicalizeSemanticGraphNodeId}               from './conceptSpineCanonicalization.mjs';

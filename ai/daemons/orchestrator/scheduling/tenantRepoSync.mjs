@@ -1,10 +1,17 @@
+import {BOUNDED_KB_ERROR_CODE_PATTERN, EMBED_DISPOSITION, classifyEmbedDisposition, isDurableFenceRow, isEmbedFailureCode} from '../../../services/knowledge-base/helpers/embedFailureClassification.mjs';
 import {
+    KB_TENANT_REPO_SYNC_CONCURRENCY_GATE_TIMEOUT,
     KB_TENANT_REPO_SYNC_INVALID_CONCURRENCY_GATE_TIMEOUT,
     KB_TENANT_REPO_SYNC_INVALID_CONCURRENCY_LIMIT,
     KB_TENANT_REPO_SYNC_INVALID_SLICE_BUDGET,
     KB_TENANT_REPO_SYNC_REPO_NOT_CONFIGURED,
+    isStoppedForCurrentInput,
     TenantRepoSyncError
 } from '../services/TenantRepoSyncErrors.mjs';
+
+const
+    ACCESS_READINESS_MIN_TTL_MS = 15 * 60 * 1000,
+    IDENTITIES_PER_WARN_GROUP   = 3;
 
 /**
  * @summary Returns the stable key shared by the tenant-repo revision manifest and access-readiness cache.
@@ -65,67 +72,46 @@ export function resolveUnknownRepoSelectorFailure({onlyRepoSlugs, knownSlugs = [
 }
 
 /**
- * @summary Rejects a `tenantRepoSync.sliceBudgetMs` that cannot bound anything.
- *
- * Positive integer, nothing else. Historically this THREW where the concurrency knobs' class-config
- * hooks substituted a working value — a deliberate asymmetry while those hooks existed, because a
- * bad slice budget removes the only bound on how long one repo may hold a slot. Since the
- * concurrency knobs' own move onto AiConfig leaves the asymmetry is gone: all three resolve with no
- * construction-time hook, and every consumption assert in this family throws, because a
- * consumption-site substitute is a hidden default (the SSOT ADR's antipattern catalog) — an
- * operator who mistuned a knob would believe it took effect while the shipped guarantee was
- * something else.
- *
- * `0` is rejected like any other invalid value rather than read as a disable. A disable sentinel
- * would mean "unlimited slot hold", spelled as though it were an off switch.
- *
- * Lives here rather than beside its caller because the caller imports Neo: a validator that cannot
- * be exercised without booting the class system is a validator whose own contract goes untested.
- * The service reads the leaf at its use site and passes the resolved value in — never the leaf,
- * never a re-derivation.
- * @param {*} value Resolved `AiConfig.data.orchestrator.tenantRepoSync.sliceBudgetMs`.
- * @returns {Number} The validated budget in ms.
- * @throws {TenantRepoSyncError} `KB_TENANT_REPO_SYNC_INVALID_SLICE_BUDGET` when not a positive integer.
+ * @summary Rejects a positive-integer scheduling knob that cannot bound work safely.
+ * @param {*} value Resolved knob value.
+ * @param {String} code Bounded TenantRepoSyncError code.
+ * @param {String} message Diagnostic failure message.
+ * @returns {Number}
+ * @throws {TenantRepoSyncError}
+ * @private
  */
-export function assertSliceBudgetMs(value) {
+function assertPositiveIntegerKnob(value, code, message) {
     if (!Number.isInteger(value) || value < 1) {
-        throw new TenantRepoSyncError(
-            KB_TENANT_REPO_SYNC_INVALID_SLICE_BUDGET,
-            `tenantRepoSync.sliceBudgetMs must be a positive integer in ms; received ${JSON.stringify(value)}. There is no disable value — express effectively-unbounded as a large number.`,
-            {phase: 'config-validation', received: value}
-        )
+        throw new TenantRepoSyncError(code, message, {phase: 'config-validation', received: value})
     }
 
     return value
 }
 
 /**
+ * @summary Rejects a `tenantRepoSync.sliceBudgetMs` that cannot bound anything.
+ *
+ * Positive integer, nothing else. `0` is rejected rather than read as a disable sentinel.
+ * The service reads the leaf at its use site and passes the resolved value in.
+ * @param {*} value Resolved `AiConfig.data.orchestrator.tenantRepoSync.sliceBudgetMs`.
+ * @returns {Number} The validated budget in ms.
+ * @throws {TenantRepoSyncError} `KB_TENANT_REPO_SYNC_INVALID_SLICE_BUDGET` when not a positive integer.
+ */
+export function assertSliceBudgetMs(value) {
+    return assertPositiveIntegerKnob(value, KB_TENANT_REPO_SYNC_INVALID_SLICE_BUDGET, `tenantRepoSync.sliceBudgetMs must be a positive integer in ms; received ${JSON.stringify(value)}. There is no disable value — express effectively-unbounded as a large number.`)
+}
+
+/**
  * @summary Rejects a `tenantRepoSync.concurrencyLimit` that cannot admit work correctly.
  *
- * Positive integer, nothing else — the same bounds the retired `beforeSetConcurrencyLimit`
- * class-config hook enforced, relocated here because the value now resolves from an
- * AiConfig leaf and the consumption site is the only gate every layer passes through: env, operator
- * overlay, and per-call injection alike. `0` is rejected rather than read as "unlimited" — it would
- * size a semaphore no acquirer can enter, hanging the sweep on its first repo. Fractional values
- * produce ambiguous `active < limit` semantics (1.5 admits two slots).
- *
- * Lives beside {@link assertSliceBudgetMs} for the same reason it does: a validator that cannot be
- * exercised without booting the class system is a validator whose own contract goes untested. The
- * service reads the leaf at its use site and passes the resolved value in.
+ * Positive integer, nothing else. `0` is rejected rather than read as unlimited, and fractional
+ * values are rejected to avoid ambiguous semaphore capacity.
  * @param {*} value Resolved `AiConfig.data.orchestrator.tenantRepoSync.concurrencyLimit` or an explicit per-call override.
  * @returns {Number} The validated limit.
  * @throws {TenantRepoSyncError} `KB_TENANT_REPO_SYNC_INVALID_CONCURRENCY_LIMIT` when not a positive integer.
  */
 export function assertConcurrencyLimit(value) {
-    if (!Number.isInteger(value) || value < 1) {
-        throw new TenantRepoSyncError(
-            KB_TENANT_REPO_SYNC_INVALID_CONCURRENCY_LIMIT,
-            `tenantRepoSync.concurrencyLimit must be a positive integer; received ${JSON.stringify(value)}. 0 is not "unlimited" — it sizes a semaphore no acquirer can enter. Express effectively-unbounded as a large number.`,
-            {phase: 'config-validation', received: value}
-        )
-    }
-
-    return value
+    return assertPositiveIntegerKnob(value, KB_TENANT_REPO_SYNC_INVALID_CONCURRENCY_LIMIT, `tenantRepoSync.concurrencyLimit must be a positive integer; received ${JSON.stringify(value)}. 0 is not "unlimited" — it sizes a semaphore no acquirer can enter. Express effectively-unbounded as a large number.`)
 }
 
 /**
@@ -160,24 +146,30 @@ export function assertConcurrencyGateTimeoutMs(value) {
  * `onProviderTimeout` is built once and shared by every repo in the sweep, but a budget shared that
  * way would be consumed by the first admitted repo and every later one would be born already
  * expired — a fairness fix that starves the tail it exists to serve. Each repo therefore gets its
- * own predicate anchored at the moment IT was admitted.
+ * own predicate.
  *
- * `startedMs` is the admission instant, not the moment the repo joined the FIFO. A repo that waited
- * legitimately for a slot must not have that wait charged against the work it is finally allowed to
- * do; anchoring at queue-join would hand the most-starved repo the smallest slice.
+ * Its clock starts with the first vote, so it measures embedding only. Neither the wait for a slot
+ * nor the preparation of the corpus counts: a large one takes minutes to prepare, as long for one
+ * batch as for a hundred, and a budget that paid for it had nothing left to embed with.
  *
  * The predicate only votes. `embedChunks` checks it between batches and never before the first, so
- * the actual occupancy is this budget plus one batch envelope, and a repo admitted with an already
- * exhausted budget still lands one batch. That is the forward-progress guarantee, not a rounding
- * error — see the `sliceBudgetMs` leaf for why it bounds occupancy only from above.
+ * a slice embeds for one batch, this budget, and at most one batch more. That is the
+ * forward-progress guarantee, not a rounding error — see the `sliceBudgetMs` leaf for why it bounds
+ * occupancy only from above.
  * @param {Object} options
- * @param {Number} options.startedMs Epoch ms at which this repo was admitted to its slot.
  * @param {Number} options.sliceBudgetMs Validated budget from {@link assertSliceBudgetMs}.
  * @param {Function} [options.now=Date.now] Clock seam.
  * @returns {Function} `() => Boolean` — true once the slice has outlived its budget.
  */
-export function createSliceBudgetPredicate({startedMs, sliceBudgetMs, now = Date.now}) {
-    return () => now() - startedMs >= sliceBudgetMs
+export function createSliceBudgetPredicate({sliceBudgetMs, now = Date.now}) {
+    let startedMs = null;
+
+    return () => {
+        const at = now();
+
+        startedMs ??= at;
+        return at - startedMs >= sliceBudgetMs
+    }
 }
 
 /**
@@ -640,4 +632,256 @@ export function resolveMinimumBackoffCapMs({baseCadenceMs, jitterRatio = 0}) {
     const ratio = Number.isFinite(jitterRatio) && jitterRatio > 0 ? jitterRatio : 0;
 
     return baseCadenceMs + Math.floor(baseCadenceMs * ratio)
+}
+
+/**
+ * @summary In-memory async FIFO semaphore with optional slot-acquisition timeout.
+ * @param {Object} options
+ * @param {Number} options.limit Maximum concurrent acquirers.
+ * @param {Number} [options.timeoutMs=0] Per-acquire slot-wait timeout; `0` waits indefinitely.
+ * @returns {{acquire: Function, release: Function}}
+ */
+export function createConcurrencySemaphore({limit, timeoutMs = 0}) {
+    let   active  = 0;
+    const waiters = [];
+
+    return {
+        async acquire() {
+            if (active < limit) {
+                active++;
+                return;
+            }
+            return new Promise((resolve, reject) => {
+                const waiter = {resolve, reject, timeoutId: null};
+                if (timeoutMs > 0) {
+                    waiter.timeoutId = setTimeout(() => {
+                        const idx = waiters.indexOf(waiter);
+                        if (idx !== -1) {
+                            waiters.splice(idx, 1);
+                            reject(new TenantRepoSyncError(
+                                KB_TENANT_REPO_SYNC_CONCURRENCY_GATE_TIMEOUT,
+                                `Concurrency gate timeout after ${timeoutMs}ms (limit=${limit})`,
+                                {limit, timeoutMs, phase: 'concurrency-gate'}
+                            ));
+                        }
+                    }, timeoutMs);
+                }
+                waiters.push(waiter);
+            });
+        },
+        release() {
+            if (active > 0) active--;
+            while (active < limit && waiters.length > 0) {
+                const waiter = waiters.shift();
+                if (waiter.timeoutId) clearTimeout(waiter.timeoutId);
+                active++;
+                waiter.resolve();
+            }
+        }
+    };
+}
+
+/**
+ * @summary Returns true when a configured tenant repository is disabled (parked).
+ * @param {Object} repo Effective tenant-repo entry.
+ * @returns {Boolean}
+ */
+export function isTenantRepoDisabled(repo) {
+    return repo.disabled === true || repo.enabled === false;
+}
+
+/**
+ * @summary Normalizes a readiness timestamp without copying arbitrary upstream data.
+ * @param {*} value Candidate ISO timestamp.
+ * @param {String} fallback Current observation timestamp.
+ * @returns {String}
+ */
+export function safeAccessReadinessTimestamp(value, fallback) {
+    return typeof value === 'string' && Number.isFinite(Date.parse(value))
+        ? new Date(value).toISOString()
+        : fallback;
+}
+
+/**
+ * @summary Derives a bounded readiness evidence lifetime from the repo's acquisition cadence.
+ * @param {Object} repo Effective tenant-repo entry.
+ * @param {Number} globalCadenceMs Global per-repo cadence fallback.
+ * @returns {Number}
+ */
+export function getAccessReadinessMaxAgeMs(repo, globalCadenceMs) {
+    const cadenceMs = resolveRepoBaseCadenceMs({repo, globalCadenceMs});
+
+    return Math.max(
+        Number.isFinite(cadenceMs) && cadenceMs > 0 ? cadenceMs * 2 : 0,
+        ACCESS_READINESS_MIN_TTL_MS
+    );
+}
+
+/**
+ * @summary Classifies a Knowledge Base ingestion summary as `complete`, `deferred`,
+ * `partial-progress`, or throws on invalid or non-deferrable error-bearing summaries.
+ *
+ * A run defers only when every summary error is a deferrable embed failure and at least one row
+ * is live (non-fence); fence-only runs complete so checkpoints advance and persisted censuses carry
+ * the operator signal. Error messages and details are never copied onto thrown errors.
+ *
+ * @param {Object} summary Returned KB ingestion summary.
+ * @returns {{outcome: 'complete'|'deferred'|'partial-progress', summary: Object, deferredCodes: String[]}}
+ * @throws {Error} When the summary is invalid or contains any non-deferrable error.
+ */
+export function classifyIngestionOutcome(summary) {
+    if (!summary || typeof summary !== 'object' || Array.isArray(summary) || !Array.isArray(summary.errors)) {
+        throw new Error('Knowledge Base ingestion returned an invalid summary.')
+    }
+
+    if (summary.errors.length > 0) {
+        const deferrable = summary.errors.every(item =>
+            isEmbedFailureCode(item?.code) &&
+            classifyEmbedDisposition(item.code) === EMBED_DISPOSITION.deferrable
+        );
+
+        if (deferrable) {
+            const liveRows = summary.errors.filter(item => !isDurableFenceRow(item));
+
+            if (liveRows.length > 0) {
+                return {
+                    outcome      : 'deferred',
+                    summary,
+                    deferredCodes: [...new Set(liveRows.map(item => item.code))]
+                }
+            }
+
+            return {outcome: 'complete', summary, deferredCodes: []}
+        }
+
+        const
+            error       = new Error('Knowledge Base ingestion returned an error-bearing summary.'),
+            sourceCodes = [...new Set(
+                summary.errors
+                    .map(item => item?.code)
+                    .filter(code => typeof code === 'string' && BOUNDED_KB_ERROR_CODE_PATTERN.test(code))
+            )];
+
+        if (sourceCodes.length > 0) {
+            error.sourceErrorCode  = sourceCodes[0];
+            error.sourceErrorCodes = sourceCodes
+        }
+
+        error.sourceErrorCount = summary.errors.length;
+
+        throw error
+    }
+
+    if (summary.yielded === true) {
+        return {outcome: 'partial-progress', summary, deferredCodes: []}
+    }
+
+    return {outcome: 'complete', summary, deferredCodes: []}
+}
+
+/**
+ * @summary Builds the once-per-process warning when `backoffCapMs` collapses the jittered
+ * base-cadence margin for one or more configured repos, or `null` when every repo has margin.
+ * @param {Object} options
+ * @param {Object[]} options.repos All configured tenant repos.
+ * @param {Number} options.backoffCapMs Failure-backoff ceiling.
+ * @param {Number} options.globalCadenceMs Global cadence fallback.
+ * @param {Number} [options.jitterRatio=0] Deterministic jitter ceiling ratio.
+ * @returns {String|null}
+ */
+export function formatCollapsedBackoffMarginWarning({repos, backoffCapMs, globalCadenceMs, jitterRatio = 0}) {
+    const groups         = new Map();
+    let   collapsedCount = 0,
+          highestMinimum = -Infinity;
+
+    for (const repo of repos) {
+        const baseCadenceMs = resolveRepoBaseCadenceMs({repo, globalCadenceMs});
+
+        if (!isBackoffMarginCollapsed({backoffCapMs, baseCadenceMs, jitterRatio})) continue;
+
+        const
+            minimumCapMs = resolveMinimumBackoffCapMs({baseCadenceMs, jitterRatio}),
+            key          = `${minimumCapMs}/${baseCadenceMs}`;
+
+        if (!groups.has(key)) groups.set(key, {minimumCapMs, baseCadenceMs, labels: []});
+        groups.get(key).labels.push(tenantRepoKey(repo));
+        collapsedCount++;
+        highestMinimum = Math.max(highestMinimum, minimumCapMs);
+    }
+
+    if (collapsedCount === 0) {
+        return null
+    }
+
+    const detail = [...groups.values()].map(({minimumCapMs, baseCadenceMs, labels}) => {
+        const shown  = labels.slice(0, IDENTITIES_PER_WARN_GROUP),
+              elided = labels.length - shown.length;
+
+        return `needs >= ${minimumCapMs} for base ${baseCadenceMs} (${shown.join(', ')}${elided > 0 ? `, +${elided} more` : ''})`;
+    }).join('; ');
+
+    return `[TenantRepoSync] tenantRepoSync.backoffCapMs (${backoffCapMs}) is below the minimum that binds only on failure streaks, for ${collapsedCount}/${repos.length} repo(s): ${detail}. At this cap those repos are capped at consecutiveFailures=0, so failure backoff never becomes a delay and backoffCapped reads true for a healthy repo. Raise backoffCapMs to at least ${highestMinimum}, or lower those repos' cadenceMs. jitterRatio=${jitterRatio}.`
+}
+
+/**
+ * @summary Selects up to one concurrency window of due, runnable repos requiring null-base replay.
+ *
+ * A matching terminal stop still reports in the sweep but cannot reserve a replay slot.
+ * Oldest attempts go first and label ordering breaks ties deterministically across restarts.
+ * @param {Object} options
+ * @param {Object[]} options.repos Enabled tenant repos in the sweep.
+ * @param {Object} options.persistedRevisions Persisted per-repo checkpoint map.
+ * @param {Function} options.needsReplay Predicate `(repo, priorState) => Boolean`.
+ * @param {Number} options.now Observation epoch ms.
+ * @param {Number} options.globalCadenceMs Global cadence fallback.
+ * @param {Number} [options.jitterRatio=0] Deterministic jitter ratio.
+ * @param {Number} [options.backoffCapMs=0] Backoff ceiling in ms.
+ * @param {Number} options.concurrencyLimit Maximum admitted replays per sweep.
+ * @returns {Set<String>}
+ */
+export function selectRevalidationAdmissionLabels({
+    repos, persistedRevisions, needsReplay, now, globalCadenceMs, jitterRatio = 0, backoffCapMs = 0, concurrencyLimit
+}) {
+    return new Set(
+        repos
+            .map(repo => {
+                const repoLabel = tenantRepoKey(repo);
+                return {repo, repoLabel, priorState: persistedRevisions[repoLabel]};
+            })
+            .filter(({repo, priorState}) =>
+                needsReplay(repo, priorState)
+                && !isStoppedForCurrentInput({terminalStop: priorState?.terminalStop, currentRef: repo.branchRef || 'HEAD'})
+                && isRepoDue({repo, persistedRepoState: priorState, now, globalCadenceMs, jitterRatio, backoffCapMs}).due
+            )
+            .sort((a, b) => (a.priorState?.lastRunAttemptAt ?? 0) - (b.priorState?.lastRunAttemptAt ?? 0) || a.repoLabel.localeCompare(b.repoLabel))
+            .slice(0, concurrencyLimit)
+            .map(({repoLabel}) => repoLabel)
+    )
+}
+
+/**
+ * @summary Resolves the outer tenant-repo-sync sweep outcome status from per-repo tallies,
+ * starved-lane detection, and outer-lease yield state.
+ * @param {Object} options
+ * @param {Boolean} options.starved Whether `detectStarvedTenantSync` classified the sweep as starved.
+ * @param {Object} options.counts Per-repo outcome counters.
+ * @param {Boolean} [options.leaseYielded=false] Whether the active cohort observed an outer lease yield.
+ * @returns {'completed'|'deferred'|'failed'|'starved'|'stopped'|'yielded'}
+ */
+export function resolveSweepOutcomeStatus({starved, counts, leaseYielded = false}) {
+    const
+        {completedCount = 0, deferredCount = 0, stoppedCount = 0, failedCount = 0, partialProgressCount = 0, leaseDeferredCount = 0} = counts,
+        attemptedCount = completedCount + failedCount,
+        ordinaryStatus = starved
+            ? 'starved'
+            : attemptedCount === 0 && deferredCount === 0 && stoppedCount > 0
+                ? 'stopped'
+                : attemptedCount === 0 && deferredCount > 0
+                    ? 'deferred'
+                    : failedCount > 0 && completedCount === 0 ? 'failed' : 'completed',
+        cleanLeaseYieldWithRemainder = leaseYielded && failedCount === 0 && (partialProgressCount > 0 || leaseDeferredCount > 0);
+
+    return leaseYielded && failedCount > 0
+        ? 'failed'
+        : (leaseYielded && deferredCount > 0 ? 'deferred' : (cleanLeaseYieldWithRemainder ? 'yielded' : ordinaryStatus))
 }

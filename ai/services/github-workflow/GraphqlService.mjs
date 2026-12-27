@@ -1,7 +1,8 @@
-import {exec}      from 'child_process';
-import {promisify} from 'util';
-import Base        from 'neo.mjs/src/core/Base.mjs';
-import logger      from '../../mcp/server/github-workflow/logger.mjs';
+import {exec}                                  from 'child_process';
+import {promisify}                             from 'util';
+import Base                                    from 'neo.mjs/src/core/Base.mjs';
+import logger                                  from '../../mcp/server/github-workflow/logger.mjs';
+import {executeGraphqlRequest, fetchWithRetry} from '../shared/forgeGraphqlTransport.mjs';
 
 const execAsync = promisify(exec);
 
@@ -118,7 +119,7 @@ class GraphqlService extends Base {
         return Object.freeze({
             source: Object.freeze({authProvider: 'github', providerBaseUrl: restApiUrl}),
             query : (query, variables = {}, options = false) => this.#queryAt(apiUrl, token, query, variables, options, true),
-            rest  : (method, requestPath, body = null) => this.#restAt(restApiUrl, token, method, requestPath, body, true)
+            rest  : (method, requestPath, body = null, options = {}) => this.#restAt(restApiUrl, token, method, requestPath, body, true, options)
         });
     }
 
@@ -194,129 +195,6 @@ class GraphqlService extends Base {
     }
 
     /**
-     * Calculates the retry delay for a transient GitHub failure.
-     * @param {Number} attempt The 1-based retry attempt.
-     * @param {Response|null} response The failed response, if one exists.
-     * @returns {Number} Delay in milliseconds.
-     * @private
-     */
-    #getRetryDelay(attempt, response=null) {
-        const retryAfter = response?.headers?.get?.('retry-after');
-
-        if (retryAfter) {
-            const seconds = Number(retryAfter);
-
-            if (Number.isFinite(seconds)) {
-                return Math.max(0, seconds * 1000);
-            }
-
-            const retryAt = Date.parse(retryAfter);
-
-            if (Number.isFinite(retryAt)) {
-                return Math.max(0, retryAt - Date.now());
-            }
-        }
-
-        const baseDelay = Math.min(this.retryMaxDelayMs, this.retryBaseDelayMs * 2 ** (attempt - 1));
-        const jitter    = baseDelay * this.retryJitterRatio * Math.random();
-
-        return Math.round(baseDelay + jitter);
-    }
-
-    /**
-     * Determines whether a transport error is likely transient.
-     * @param {Error|*} error The thrown fetch error.
-     * @returns {Boolean}
-     * @private
-     */
-    #isRetryableNetworkError(error) {
-        const message = [
-            error?.message,
-            error?.cause?.message,
-            error?.cause?.code,
-            error?.code,
-            String(error)
-        ].filter(Boolean).join(' ').toLowerCase();
-
-        return [
-            'fetch failed',
-            'network',
-            'terminated',
-            'timeout',
-            'econnreset',
-            'etimedout',
-            'enotfound',
-            'eai_again',
-            'socket hang up'
-        ].some(pattern => message.includes(pattern));
-    }
-
-    /**
-     * @param {Number} status The HTTP response status.
-     * @returns {Boolean}
-     * @private
-     */
-    #isRetryableHttpStatus(status) {
-        return this.retryableHttpStatuses.includes(status);
-    }
-
-    /**
-     * Waits before a retry attempt.
-     * @param {Number} delay Delay in milliseconds.
-     * @returns {Promise<void>}
-     * @private
-     */
-    async #sleep(delay) {
-        if (delay <= 0) {
-            return;
-        }
-
-        await new Promise(resolve => setTimeout(resolve, delay));
-    }
-
-    /**
-     * Logs and waits for a transient retry.
-     * @param {String} reason Safe retry reason for logs.
-     * @param {Number} attempt The 1-based retry attempt.
-     * @param {Response|null} response The failed response, if one exists.
-     * @returns {Promise<void>}
-     * @private
-     */
-    async #waitForRetry(reason, attempt, response=null) {
-        const delay = this.#getRetryDelay(attempt, response);
-
-        logger.warn(`[GraphqlService] ${reason}; retrying in ${delay}ms (attempt ${attempt}/${this.maxRetryAttempts})`);
-        await this.#sleep(delay);
-    }
-
-    /**
-     * @summary Detects whether a GraphQL response contains usable partial data.
-     *
-     * GitHub can return `{data, errors}` when only one aliased field fails. A top-level `data`
-     * object with at least one non-null field is useful partial data; `null`/empty/all-null data
-     * still represents a hard semantic failure.
-     *
-     * @param {*} data The GraphQL `data` payload.
-     * @returns {Boolean}
-     * @private
-     */
-    #hasPartialData(data) {
-        if (data == null) {
-            return false;
-        }
-
-        if (Array.isArray(data)) {
-            return data.some(item => item != null);
-        }
-
-        if (typeof data === 'object') {
-            return Object.values(data).some(value => value != null);
-        }
-
-        return true;
-    }
-
-    /**
      * Executes a GraphQL query or mutation against the GitHub API.
      * @param {string}         query                         The GraphQL query string.
      * @param {object}         [variables={}]                Optional variables for the query.
@@ -349,62 +227,19 @@ class GraphqlService extends Base {
             headers['GraphQL-Features'] = 'sub_issues';
         }
 
-        let response;
-
-        for (let attempt = 0; attempt <= this.maxRetryAttempts; attempt++) {
-            try {
-                response = await fetch(bound ? apiUrl : this.apiUrl, {
-                    method: 'POST',
-                    headers,
-                    ...(bound ? {redirect: 'error'} : {}),
-                    body  : JSON.stringify({query, variables})
-                });
-            } catch (e) {
-                if (attempt < this.maxRetryAttempts && this.#isRetryableNetworkError(e)) {
-                    await this.#waitForRetry(`Transient GitHub GraphQL transport failure (${e.message})`, attempt + 1);
-                    continue;
-                }
-
-                throw e;
-            }
-
-            if (response.ok) {
-                break;
-            }
-
-            const errorMessage = `GitHub API request failed: ${response.status} ${response.statusText}`;
-
-            if (attempt < this.maxRetryAttempts && this.#isRetryableHttpStatus(response.status)) {
-                await this.#waitForRetry(errorMessage, attempt + 1, response);
-                continue;
-            }
-
-            throw new Error(errorMessage);
-        }
-
-        const json = await response.json();
-
-        if (json.errors) {
-            if (!strict && this.#hasPartialData(json.data)) {
-                logger.warn('GitHub API returned partial data with GraphQL errors:', json.errors);
-                return {
-                    data  : json.data,
-                    errors: json.errors
-                };
-            }
-
-            logger.error('GitHub API returned errors:', json.errors);
-            const error = new Error(`GitHub API error: ${json.errors.map(e => e.message).join(', ')}`);
-
-            // Preserve GitHub's typed error payload so bounded callers can react to a specific
-            // provider condition without parsing human-readable messages. Strict mode still throws,
-            // so partial response data never crosses this boundary.
-            error.graphqlErrors = json.errors;
-
-            throw error;
-        }
-
-        return json.data;
+        return executeGraphqlRequest({
+            url                : bound ? apiUrl : () => this.apiUrl,
+            headers,
+            query,
+            variables,
+            strict,
+            attachGraphqlErrors: true,
+            bound,
+            forgeName          : 'GitHub',
+            logPrefix          : 'GraphqlService',
+            logger,
+            retryConfig        : this
+        });
     }
 
     /**
@@ -420,28 +255,28 @@ class GraphqlService extends Base {
      * resolution a GraphQL mutation would require, and preserving the exact semantics of the
      * `gh` command it replaces.
      *
-     * @param {String} method      HTTP method, e.g. 'GET', 'POST', 'PATCH', 'DELETE'.
-     * @param {String} path        REST path beginning with '/', e.g. '/repos/owner/name/issues'.
-     * @param {Object} [body=null] Optional JSON request body; omitted for bodyless methods.
+     * @param {String} method         HTTP method, e.g. 'GET', 'POST', 'PATCH', 'DELETE'.
+     * @param {String} path           REST path beginning with '/', e.g. '/repos/owner/name/issues'.
+     * @param {Object} [body=null]    Optional JSON request body; omitted for bodyless methods.
+     * @param {Object} [options={}]   Optional request behavior (`{retry: false}` disables transient retries for non-idempotent writes).
      * @returns {Promise<Object|null>} The parsed JSON response, or `null` for an empty `204` response.
      * @throws {Error} If authentication fails, or the request fails after exhausting transient retries.
      */
-    async rest(method, path, body=null) {
+    async rest(method, path, body=null, options={}) {
         const token = await this.#getAuthToken();
 
-        return this.#restAt(null, token, method, path, body);
+        return this.#restAt(null, token, method, path, body, false, options);
     }
 
     /** @summary Runs shared REST handling; ordinary calls capture their base at request construction as before. */
-    async #restAt(restApiUrl, token, method, path, body, bound = false) {
-
+    async #restAt(restApiUrl, token, method, path, body, bound = false, options = {}) {
         const headers = {
             'Accept'              : 'application/vnd.github+json',
             'Authorization'       : `bearer ${token}`,
             'X-GitHub-Api-Version': '2022-11-28'
         };
 
-        const init = {method, headers, ...(bound ? {redirect: 'error'} : {})};
+        const init = {method, headers};
 
         if (body != null) {
             headers['Content-Type'] = 'application/json';
@@ -460,40 +295,32 @@ class GraphqlService extends Base {
                 !target.pathname.startsWith(`${base.pathname.replace(/\/$/, '')}/`)) throw unbound();
         }
 
-        let response;
+        const retryConfig = options?.retry === false
+            ? {maxRetryAttempts: 0, retryableHttpStatuses: []}
+            : this;
 
-        for (let attempt = 0; attempt <= this.maxRetryAttempts; attempt++) {
-            try {
-                response = await fetch(url, init);
-            } catch (e) {
-                if (attempt < this.maxRetryAttempts && this.#isRetryableNetworkError(e)) {
-                    await this.#waitForRetry(`Transient GitHub REST transport failure (${e.message})`, attempt + 1);
-                    continue;
+        const response = await fetchWithRetry({
+            url,
+            init,
+            retryConfig,
+            logger,
+            logPrefix          : 'GraphqlService',
+            bound,
+            formatNetworkReason: e   => `Transient GitHub REST transport failure (${e.message})`,
+            formatHttpError    : res => `GitHub REST ${method} ${path} -> ${res.status} ${res.statusText}`,
+            createHttpError    : async res => {
+                let detail = '';
+
+                try {
+                    const errorBody = await res.json();
+                    detail = errorBody?.message ? ` - ${errorBody.message}` : '';
+                } catch (ignore) {
+                    // Non-JSON error body; the status line is the best available detail.
                 }
 
-                throw e;
+                return new Error(`GitHub REST request failed: ${method} ${path} -> ${res.status} ${res.statusText}${detail}`);
             }
-
-            if (response.ok) {
-                break;
-            }
-
-            if (attempt < this.maxRetryAttempts && this.#isRetryableHttpStatus(response.status)) {
-                await this.#waitForRetry(`GitHub REST ${method} ${path} -> ${response.status} ${response.statusText}`, attempt + 1, response);
-                continue;
-            }
-
-            let detail = '';
-
-            try {
-                const errorBody = await response.json();
-                detail = errorBody?.message ? ` - ${errorBody.message}` : '';
-            } catch (ignore) {
-                // Non-JSON error body; the status line is the best available detail.
-            }
-
-            throw new Error(`GitHub REST request failed: ${method} ${path} -> ${response.status} ${response.statusText}${detail}`);
-        }
+        });
 
         if (response.status === 204) {
             return null;

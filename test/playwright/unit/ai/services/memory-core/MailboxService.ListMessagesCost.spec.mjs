@@ -222,7 +222,7 @@ test.describe('MailboxService.listMessages — the cost of a page is bounded by 
         for (const view of [
             {box: 'all',    status: 'all',    target: RECIPIENT},
             {box: 'outbox', status: 'all',    target: SENDER},
-            {box: 'all',    status: 'unread', target: RECIPIENT, statusOnOutbox: false},
+            {box: 'all',    status: 'unread', target: RECIPIENT},
             {
                 box                : 'all',
                 status             : 'all',
@@ -385,15 +385,12 @@ test.describe('MailboxService.listMessages — the cost of a page is bounded by 
             expect(pastEnd.totalCount).toBe(4);
             expect(pastEnd.truncated).toBe(false);
 
-            // status: 'unread' on listMessages applies to outbox too (`outboxReadMsg` excluded => 3 unread),
-            // whereas countMessages({box: 'outbox', status: 'unread'}) sets statusOnOutbox: false (`outboxReadMsg` included => 1)
-            const listUnread  = await asPeerA(() => MailboxService.listMessages({box: 'all', status: 'unread', limit: 10})),
-                  countOutbox = await asPeerA(() => MailboxService.countMessages({box: 'outbox', status: 'unread'})),
-                  countsProj  = await asPeerA(() => MailboxService.listMessages({box: 'inbox', status: 'unread', projection: 'counts'}));
+            // status: 'unread' on listMessages applies to outbox too (`outboxReadMsg` excluded => 3 unread)
+            const listUnread = await asPeerA(() => MailboxService.listMessages({box: 'all', status: 'unread', limit: 10})),
+                  countsProj = await asPeerA(() => MailboxService.listMessages({box: 'inbox', status: 'unread', projection: 'counts'}));
 
             expect(listUnread.totalCount).toBe(3);
             expect(listUnread.messages.map(m => m.messageId)).toEqual([legacyId, cohortMsg.messageId, directMsg.messageId]);
-            expect(countOutbox.count).toBe(1);
             expect(countsProj.unreadCount).toBe(3);
         } finally {
             sqlite.prepare('DELETE FROM Edges WHERE source = ?').run(legacyId);

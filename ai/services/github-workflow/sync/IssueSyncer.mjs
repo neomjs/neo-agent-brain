@@ -1,22 +1,108 @@
-import aiConfig                                                                from '../../../mcp/server/github-workflow/config.mjs';
-import Base                                                                    from 'neo.mjs/src/core/Base.mjs';
-import crypto                                                                  from 'crypto';
-import {existsSync}                                                            from 'fs';
-import fs                                                                      from 'fs/promises';
-import logger                                                                  from '../../../mcp/server/github-workflow/logger.mjs';
-import matter                                                                  from 'gray-matter';
-import path                                                                    from 'path';
-import semver                                                                  from 'semver';
-import GraphqlService                                                          from '../GraphqlService.mjs';
-import ReleaseNotesSyncer                                                      from './ReleaseNotesSyncer.mjs';
-import {FETCH_ISSUE_TIMELINE_PAGE, FETCH_ISSUES_FOR_SYNC, FETCH_SINGLE_ISSUE}  from '../queries/issueQueries.mjs';
-import contentPath                                                             from '../shared/contentPath.mjs';
-import {buildContentInventory}                                                 from '../shared/contentInventory.mjs';
-import {createContentIndexEntryFromPath, readContentIndex, updateContentIndex} from '../shared/contentIndex.mjs';
-import {createContentTrustSummary, projectAuthoredNodeTrust}                   from '../shared/conversationTrust.mjs';
-import pruneEmptyDirs                                                          from '../shared/pruneEmptyDirs.mjs';
+import aiConfig                                                               from '../../../mcp/server/github-workflow/config.mjs';
+import Base                                                                   from 'neo.mjs/src/core/Base.mjs';
+import {existsSync}                                                           from 'fs';
+import fs                                                                     from 'fs/promises';
+import logger                                                                 from '../../../mcp/server/github-workflow/logger.mjs';
+import matter                                                                 from 'gray-matter';
+import path                                                                   from 'path';
+import semver                                                                 from 'semver';
+import GraphqlService                                                         from '../GraphqlService.mjs';
+import ReleaseNotesSyncer                                                     from './ReleaseNotesSyncer.mjs';
+import {FETCH_ISSUE_TIMELINE_PAGE, FETCH_ISSUES_FOR_SYNC, FETCH_SINGLE_ISSUE} from '../queries/issueQueries.mjs';
+import {updateContentIndex}                                                   from '../shared/contentIndex.mjs';
+import {createContentTrustSummary}                                            from '../shared/conversationTrust.mjs';
+import pruneEmptyDirs                                                         from '../shared/pruneEmptyDirs.mjs';
+import {
+    archiveCorpusItem,
+    assertNamedRefetched,
+    buildBucketPlans,
+    buildSyncContentPath,
+    buildSyncInventory,
+    calculateContentHash,
+    createSyncIndexEntry,
+    deriveClosedAtVersion,
+    deriveMilestoneVersion,
+    finishArchivePass,
+    isDenylistedItem,
+    projectSyncAuthoredNode,
+    reconcileCorpusIndex,
+    refetchCorpusItemsByNumber,
+    relativeSyncPath,
+    removeOtherCorpusCopies,
+    resolveSyncPath
+} from './syncCorpusHelpers.mjs';
 
 const lineBreaksRegex = /[\r\n]+/g;
+
+const TIMELINE_EVENT_FORMATTERS = Object.freeze({
+    LabeledEvent           : e => `added the \`${e.label?.name || '(deleted label)'}\` label`,
+    UnlabeledEvent         : e => `removed the \`${e.label?.name || '(deleted label)'}\` label`,
+    AssignedEvent          : e => `assigned to @${e.assignee?.login || 'Ghost'}`,
+    UnassignedEvent        : e => `unassigned from @${e.assignee?.login || 'Ghost'}`,
+    ClosedEvent            : () => 'closed this issue',
+    ReopenedEvent          : () => 'reopened this issue',
+    RenamedTitleEvent      : e => `changed title from **${e.previousTitle}** to **${e.currentTitle}**`,
+    MilestonedEvent        : e => `added this to the **${e.milestoneTitle}** milestone`,
+    DemilestonedEvent      : e => `removed this from the **${e.milestoneTitle}** milestone`,
+    ReferencedEvent        : e => `referenced in commit \`${e.commit?.oid?.substring(0, 7) || '(deleted commit)'}\` - "${e.commit?.message?.split('\\n')[0] || '(no message)'}"`,
+    CrossReferencedEvent   : e => `cross-referenced by ${e.source ? (e.source.__typename === 'Issue' ? `#${e.source.number}` : `PR #${e.source.number}`) : '(deleted)'}`,
+    SubIssueAddedEvent     : e => `added sub-issue #${e.subIssue?.number ?? '?'}`,
+    SubIssueRemovedEvent   : e => `removed sub-issue #${e.subIssue?.number ?? '?'}`,
+    ParentIssueAddedEvent  : e => `added parent issue #${e.parent?.number ?? '?'}`,
+    ParentIssueRemovedEvent: e => `removed parent issue #${e.parent?.number ?? '?'}`,
+    BlockedByAddedEvent    : e => `marked this issue as being blocked by #${e.blockingIssue?.number ?? '?'}`,
+    BlockingAddedEvent     : e => `marked this issue as blocking #${e.blockedIssue?.number ?? '?'}`,
+    BlockedByRemovedEvent  : e => `removed the block by #${e.blockingIssue?.number ?? '?'}`,
+    BlockingRemovedEvent   : e => `removed the block on #${e.blockedIssue?.number ?? '?'}`
+});
+
+const RELATIONSHIP_EVENT_FIELDS = Object.freeze({
+    SubIssueAddedEvent     : 'subIssue',
+    SubIssueRemovedEvent   : 'subIssue',
+    ParentIssueAddedEvent  : 'parent',
+    ParentIssueRemovedEvent: 'parent',
+    BlockedByAddedEvent    : 'blockingIssue',
+    BlockedByRemovedEvent  : 'blockingIssue',
+    BlockingAddedEvent     : 'blockedIssue',
+    BlockingRemovedEvent   : 'blockedIssue'
+});
+
+/**
+ * @summary Checks whether an issue carries any configured dropped label.
+ *
+ * Handles both GraphQL (`issue.labels.nodes`) and direct array shapes while filtering
+ * null nodes and missing names left behind by deleted labels.
+ * @param {Object} issue GitHub issue node.
+ * @returns {Boolean}
+ */
+function isDroppedIssue(issue) {
+    const labels = issue.labels?.nodes
+        ? issue.labels.nodes.map(l => l?.name?.toLowerCase()).filter(Boolean)
+        : issue.labels?.map(l => l?.name?.toLowerCase() || (typeof l === 'string' ? l.toLowerCase() : null)).filter(Boolean) || [];
+
+    return aiConfig.issueSync.droppedLabels.some(label => labels.includes(label));
+}
+
+/**
+ * @summary Builds a persisted metadata row for one synced issue.
+ * @param {Object} issue GitHub issue node.
+ * @param {String} targetPath Absolute written Markdown path.
+ * @param {String} contentHash Rendered Markdown SHA-256 digest.
+ * @param {Number} commentsTotal Timeline-derived comment count.
+ * @returns {Object}
+ */
+function buildIssueMetadata(issue, targetPath, contentHash, commentsTotal) {
+    return {
+        state    : issue.state,
+        path     : relativeSyncPath(targetPath),
+        updatedAt: issue.updatedAt,
+        closedAt : issue.closedAt || null,
+        milestone: issue.milestone?.title || null,
+        title    : issue.title,
+        contentHash,
+        commentsTotal
+    };
+}
 
 /**
  * @summary Handles fetching, creating, and updating local issue files from GitHub.
@@ -56,56 +142,6 @@ class IssueSyncer extends Base {
      * @private
      */
     #warnedAnomalies = new Set();
-
-    /**
-     * Calculates a SHA-256 hash of the given content for change detection.
-     * @param {string} content The content to hash.
-     * @returns {string} The hex-encoded hash.
-     * @private
-     */
-    #calculateContentHash(content) {
-        return crypto.createHash('sha256').update(content).digest('hex');
-    }
-
-    /**
-     * @summary Resolves a closed issue's release-date bucket.
-     * @param {String} closedAt GitHub close timestamp.
-     * @returns {String|null} Version bucket, or null when no cut release follows the close date.
-     * @private
-     */
-    #deriveClosedAtVersion(closedAt) {
-        const issueSyncConfig = aiConfig.issueSync;
-        const closed          = new Date(closedAt);
-        const release         = (ReleaseNotesSyncer.sortedReleases || []).find(r => new Date(r.publishedAt) > closed);
-
-        if (!release) return null;
-
-        return release.tagName.startsWith(issueSyncConfig.versionDirectoryPrefix)
-            ? release.tagName
-            : issueSyncConfig.versionDirectoryPrefix + release.tagName;
-    }
-
-    /**
-     * @summary Resolves an opt-in milestone archive bucket without pre-staging future releases.
-     * @param {Object} issue GitHub issue node or cached issue entry.
-     * @returns {String|null} Existing milestone bucket, or null when disabled, invalid, or uncut.
-     * @private
-     */
-    #deriveMilestoneVersion(issue) {
-        const issueSyncConfig = aiConfig.issueSync;
-        const title           = issue.milestone?.title;
-
-        if (!issueSyncConfig.routeByMilestone || !title || !semver.valid(semver.clean(title))) {
-            return null;
-        }
-
-        const candidate = title.startsWith(issueSyncConfig.versionDirectoryPrefix)
-            ? title
-            : issueSyncConfig.versionDirectoryPrefix + title;
-        const archiveDir = path.join(issueSyncConfig.archiveRoot, 'issues', candidate);
-
-        return existsSync(archiveDir) ? candidate : null;
-    }
 
     /**
      * @summary Continuation-fetches remaining timelineItems pages for an issue until exhausted.
@@ -179,25 +215,6 @@ class IssueSyncer extends Base {
     }
 
     /**
-     * @summary Projects one GitHub-authored issue-sync node through the shared content-trust policy.
-     * @param {Object} node GitHub authored node carrying optional `author.login` and `body`.
-     * @param {Object} summary Machine-readable content-trust summary accumulator.
-     * @param {String} signalPath Stable path label for sanitizer signal metadata.
-     * @returns {Object} Projected node with sanitized body for untrusted authors.
-     * @private
-     */
-    #projectAuthoredNode(node, summary, signalPath, trustByLogin = null) {
-        const issueSyncConfig = aiConfig.issueSync;
-
-        return projectAuthoredNodeTrust(node, {
-            trustByLogin,
-            summary,
-            path               : signalPath,
-            productNameDenylist: issueSyncConfig.productNameDenylist || []
-        }).node;
-    }
-
-    /**
      * Formats a GitHub issue and its comments into a single Markdown string with YAML frontmatter.
      * @param {object}   issue    The GitHub issue object.
      * @param {Map|Object|null} [trustByLogin=null] Optional graph-backed login → trustTier map.
@@ -206,7 +223,7 @@ class IssueSyncer extends Base {
      */
     #formatIssueMarkdown(issue, trustByLogin = null) {
         const contentTrust   = createContentTrustSummary();
-        const projectedIssue = this.#projectAuthoredNode(issue, contentTrust, 'body', trustByLogin);
+        const projectedIssue = projectSyncAuthoredNode(issue, contentTrust, 'body', trustByLogin);
         // GitHub GraphQL may return null authors or relationship nodes after users, labels, or
         // linked issues are deleted. Each dereference site uses optional chaining plus stable
         // fallback conventions: `Ghost` for users, `(no title)` for missing titles, and filtering
@@ -273,7 +290,7 @@ class IssueSyncer extends Base {
         const actor = event.actor?.login || event.author?.login || 'Ghost';
 
         if (event.__typename === 'IssueComment') {
-            const projected = this.#projectAuthoredNode(
+            const projected = projectSyncAuthoredNode(
                 event,
                 contentTrust,
                 `timeline:${event.id || event.createdAt || 'unknown'}`,
@@ -283,79 +300,11 @@ class IssueSyncer extends Base {
             return `### @${actor} - ${event.createdAt}\n\n${projected.body}\n\n`;
         }
 
-        let details = '';
-
         // GitHub GraphQL can null out referenced entities after deletion. Optional chaining plus
         // stable fallback markers keep a single missing user, label, issue, commit, or source from
         // aborting a long sync run after thousands of issues have already been processed.
-        switch (event.__typename) {
-            case 'LabeledEvent':
-                details = `added the \`${event.label?.name || '(deleted label)'}\` label`;
-                break;
-            case 'UnlabeledEvent':
-                details = `removed the \`${event.label?.name || '(deleted label)'}\` label`;
-                break;
-            case 'AssignedEvent':
-                details = `assigned to @${event.assignee?.login || 'Ghost'}`;
-                break;
-            case 'UnassignedEvent':
-                details = `unassigned from @${event.assignee?.login || 'Ghost'}`;
-                break;
-            case 'ClosedEvent':
-                details = `closed this issue`;
-                break;
-            case 'ReopenedEvent':
-                details = `reopened this issue`;
-                break;
-            case 'RenamedTitleEvent':
-                details = `changed title from **${event.previousTitle}** to **${event.currentTitle}**`;
-                break;
-            case 'MilestonedEvent':
-                details = `added this to the **${event.milestoneTitle}** milestone`;
-                break;
-            case 'DemilestonedEvent':
-                details = `removed this from the **${event.milestoneTitle}** milestone`;
-                break;
-            case 'ReferencedEvent':
-                const commitMessage = event.commit?.message?.split('\\n')[0] || '(no message)';
-                const commitOid     = event.commit?.oid?.substring(0, 7) || '(deleted commit)';
-                details = `referenced in commit \`${commitOid}\` - "${commitMessage}"`;
-                break;
-            case 'CrossReferencedEvent':
-                if (event.source) {
-                    const sourceRef = event.source.__typename === 'Issue' ? `#${event.source.number}` : `PR #${event.source.number}`;
-                    details = `cross-referenced by ${sourceRef}`;
-                } else {
-                    details = `cross-referenced by (deleted)`;
-                }
-                break;
-            case 'SubIssueAddedEvent':
-                details = `added sub-issue #${event.subIssue?.number ?? '?'}`;
-                break;
-            case 'SubIssueRemovedEvent':
-                details = `removed sub-issue #${event.subIssue?.number ?? '?'}`;
-                break;
-            case 'ParentIssueAddedEvent':
-                details = `added parent issue #${event.parent?.number ?? '?'}`;
-                break;
-            case 'ParentIssueRemovedEvent':
-                details = `removed parent issue #${event.parent?.number ?? '?'}`;
-                break;
-            case 'BlockedByAddedEvent':
-                details = `marked this issue as being blocked by #${event.blockingIssue?.number ?? '?'}`;
-                break;
-            case 'BlockingAddedEvent':
-                details = `marked this issue as blocking #${event.blockedIssue?.number ?? '?'}`;
-                break;
-            case 'BlockedByRemovedEvent':
-                details = `removed the block by #${event.blockingIssue?.number ?? '?'}`;
-                break;
-            case 'BlockingRemovedEvent':
-                details = `removed the block on #${event.blockedIssue?.number ?? '?'}`;
-                break;
-            default:
-                details = `performed a "${event.__typename}" event`;
-        }
+        const formatter = TIMELINE_EVENT_FORMATTERS[event.__typename];
+        const details   = formatter ? formatter(event) : `performed a "${event.__typename}" event`;
 
         return `- ${event.createdAt} @${actor} ${details}\n`;
     }
@@ -371,204 +320,82 @@ class IssueSyncer extends Base {
      */
     #planBuckets(metadata, fetchedIssues = [], {inventory = null} = {}) {
         const issueSyncConfig = aiConfig.issueSync;
-        const combined        = new Map();
 
-        for (const [idStr, issue] of Object.entries(metadata.issues || {})) {
-            let oldVersion = null;
-            if (issue.state === 'CLOSED' && issue.path) {
-                const absPath = path.resolve(issueSyncConfig.metadataBaseRoot, issue.path);
-                if (absPath.startsWith(issueSyncConfig.archiveRoot)) {
-                    const relativeToArchive = path.relative(issueSyncConfig.archiveRoot, absPath);
-                    const parts             = relativeToArchive.split(path.sep);
-                    if (parts.length >= 2 && parts[0] === 'issues') {
-                        oldVersion = parts[1];
+        return buildBucketPlans({
+            cachedEntries: metadata.issues,
+            fetchedItems : fetchedIssues,
+            inventory,
+            mapCached    : (number, issue) => {
+                let oldVersion = null;
+
+                if (issue.state === 'CLOSED' && issue.path) {
+                    const absPath = path.resolve(issueSyncConfig.metadataBaseRoot, issue.path);
+
+                    if (absPath.startsWith(issueSyncConfig.archiveRoot)) {
+                        const parts = path.relative(issueSyncConfig.archiveRoot, absPath).split(path.sep);
+                        if (parts.length >= 2 && parts[0] === 'issues') oldVersion = parts[1];
                     }
                 }
-            }
 
-            combined.set(parseInt(idStr, 10), {
-                number     : parseInt(idStr, 10),
-                state      : issue.state,
-                milestone  : issue.milestone ? { title: issue.milestone } : null,
-                closedAt   : issue.closedAt,
-                oldVersion,
-                fromFetched: false
-            });
-        }
-
-        for (const issue of fetchedIssues) {
-            // GitHub may return null label nodes or null name fields after labels are deleted.
-            // Filter null/empty entries so droppedLabels matching operates on the valid subset.
-            const labels = issue.labels?.nodes
-                ? issue.labels.nodes.map(l => l?.name?.toLowerCase()).filter(Boolean)
-                : issue.labels?.map(l => l?.name?.toLowerCase() || (typeof l === 'string' ? l.toLowerCase() : null)).filter(Boolean) || [];
-
-            const isDropped = issueSyncConfig.droppedLabels.some(label => labels.includes(label));
-
-            if (isDropped) {
-                combined.delete(issue.number);
-                continue;
-            }
-
-            if (combined.has(issue.number)) {
-                const existing = combined.get(issue.number);
-                existing.state = issue.state;
-                existing.milestone = issue.milestone;
-                existing.closedAt = issue.closedAt;
-                existing.fromFetched = true;
-            } else {
-                combined.set(issue.number, {
-                    number     : issue.number,
+                return {
+                    number,
                     state      : issue.state,
-                    milestone  : issue.milestone,
+                    milestone  : issue.milestone ? {title: issue.milestone} : null,
                     closedAt   : issue.closedAt,
-                    oldVersion : null,
-                    fromFetched: true
-                });
-            }
-        }
+                    oldVersion,
+                    fromFetched: false
+                };
+            },
+            mapFetched: (issue, existing) => isDroppedIssue(issue) ? null : {
+                number     : issue.number,
+                state      : issue.state,
+                milestone  : issue.milestone,
+                closedAt   : issue.closedAt,
+                oldVersion : existing?.oldVersion ?? null,
+                fromFetched: true
+            },
+            resolveVersion: issue => {
+                if (issue.state !== 'CLOSED') return null;
 
-        const buckets     = new Map();
-        const activeItems = [];
+                let   version  = null;
+                const oldValid = Boolean(issue.oldVersion && semver.valid(semver.clean(issue.oldVersion)) !== null);
 
-        for (const issue of combined.values()) {
-            let version = null;
-            if (issue.state === 'CLOSED') {
-                if (!issue.fromFetched && issue.oldVersion && semver.valid(semver.clean(issue.oldVersion)) !== null) {
-                    // Use cached path-derived version when present and valid semver. Unchanged closed
-                    // issues seeded from existing serialized metadata may lack milestone data but still
-                    // have a known on-disk bucket via oldVersion. Skipping closedAt timestamp inference
-                    // here prevents false-positive bucket-shift WARN on unchanged archived issues: the
-                    // path is the canonical bucket when no milestone data exists.
+                if (!issue.fromFetched && oldValid) {
                     version = issue.oldVersion;
                 } else if (issue.closedAt) {
-                    version = this.#deriveClosedAtVersion(issue.closedAt);
+                    version = deriveClosedAtVersion(issue.closedAt, ReleaseNotesSyncer.sortedReleases);
                 }
 
-                if (!version) {
-                    version = this.#deriveMilestoneVersion(issue);
-                }
+                version ||= deriveMilestoneVersion(issue, 'issues');
+                if (!version && oldValid) version = issue.oldVersion;
+                if (!version) return null;
 
-                if (!version && issue.oldVersion && semver.valid(semver.clean(issue.oldVersion)) !== null) {
-                    version = issue.oldVersion;
-                }
-            }
+                if (issue.oldVersion && issue.oldVersion !== version) {
+                    const newValid = semver.valid(semver.clean(version)) !== null;
 
-            if (issue.state !== 'CLOSED' || !version) {
-                activeItems.push(issue);
-                continue;
-            }
-
-            if (issue.oldVersion && issue.oldVersion !== version) {
-                // Suppress false-positive WARN volume during archive topology migrations. `oldVersion`
-                // derives from the cached path directory and can contain pre-cut title-derived strings
-                // that fail semver validation. Sealed-chunk enforcement already prevents those
-                // non-semver buckets from causing actual moves, so only release-boundary recalculations where both
-                // sides are valid semver remain WARN-worthy.
-                const oldIsValidTag = semver.valid(semver.clean(issue.oldVersion)) !== null;
-                const newIsValidTag = semver.valid(semver.clean(version))            !== null;
-
-                if (oldIsValidTag && newIsValidTag) {
-                    // Dedupe across multiple `#planBuckets` call sites within one sync cycle.
-                    if (!this.#warnedAnomalies.has(issue.number)) {
-                        this.#warnedAnomalies.add(issue.number);
-                        logger.warn(`🚨 [ARCHIVE ANOMALY] Issue #${issue.number} closedAt shift detected: moving from bucket '${issue.oldVersion}' to '${version}'. Dry-run review required.`);
+                    if (oldValid && newValid) {
+                        if (!this.#warnedAnomalies.has(issue.number)) {
+                            this.#warnedAnomalies.add(issue.number);
+                            logger.warn(`🚨 [ARCHIVE ANOMALY] Issue #${issue.number} closedAt shift detected: moving from bucket '${issue.oldVersion}' to '${version}'. Dry-run review required.`);
+                        }
+                    } else {
+                        logger.debug(`[ARCHIVE MIGRATION] Issue #${issue.number}: oldBucket='${issue.oldVersion}' → newBucket='${version}' (sealed-chunk enforcement preserves location)`);
                     }
-                } else {
-                    // Migration-state mismatch (one side is not a valid semver tag) — quiet observability only.
-                    logger.debug(`[ARCHIVE MIGRATION] Issue #${issue.number}: oldBucket='${issue.oldVersion}' → newBucket='${version}' (sealed-chunk enforcement preserves location)`);
                 }
+
+                return version;
             }
-
-            if (!buckets.has(version)) buckets.set(version, []);
-            buckets.get(version).push(issue);
-        }
-
-        // Seed marooned on-disk ids AFTER classification — membership is inherited from the corpus only
-        // for ids this run has no live opinion about (the whole marooned backlog), so `itemIndex` is
-        // computed over COMPLETE membership, not the metadata+delta fraction that misplaces them. BOTH
-        // tiers: an active file is a member of the active collection exactly as an archived file is a
-        // member of its bucket; both ordinals are defined over complete membership.
-        if (inventory) {
-            const classified = new Set(activeItems.map(issue => issue.number));
-
-            for (const issues of buckets.values()) {
-                for (const issue of issues) classified.add(issue.number);
-            }
-
-            for (const [id, copies] of inventory) {
-                if (classified.has(id)) continue;
-
-                const archived = copies.find(copy => copy.version);
-
-                if (archived) {
-                    if (!buckets.has(archived.version)) buckets.set(archived.version, []);
-                    buckets.get(archived.version).push({number: id});
-                } else {
-                    activeItems.push({number: id})
-                }
-            }
-        }
-
-        const plans = new Map();
-
-        activeItems.sort((a, b) => a.number - b.number);
-        const activeItemCount = activeItems.length;
-        activeItems.forEach((issue, index) => {
-            plans.set(issue.number, {
-                version  : null,
-                itemCount: activeItemCount,
-                itemIndex: index
-            });
         });
-
-        for (const [version, issues] of buckets.entries()) {
-            issues.sort((a, b) => a.number - b.number);
-            const itemCount = issues.length;
-            issues.forEach((issue, index) => {
-                plans.set(issue.number, {
-                    version,
-                    itemCount,
-                    itemIndex: index
-                });
-            });
-        }
-
-        return plans;
-    }
-
-    /**
-     * Containment gate: is this issue on the sync denylist (by number or author)?
-     *
-     * Mirrors `DiscussionSyncer#isDenylisted`, and like it carries no `|| {}` fallback: `issueDenylist`
-     * is an AiConfig leaf with an object default, so the SSOT guarantees the subtree and a defensive
-     * fallback would only hide a broken config tree.
-     * Authority: ADR 0019 [not-ticket-ref: decision record] §3 B3.
-     *
-     * The two legs have different reach, and the difference is structural rather than incidental.
-     * `number` is present at every `#getIssuePath` call site, including the reconciliation paths that
-     * pass a partial `{number, ...}` object, so a number match contains an issue everywhere — which is
-     * what lets an already-synced copy fall into the existing quarantine branch. `author` is only
-     * present when the caller holds the fetched GitHub node; the reconciliation paths read
-     * `metadata.issues`, which persists `number` and not author login, so author matching is
-     * fetch-time exclusion only. That is the same bound the discussion sibling documents, for the same
-     * reason, and it is why an author entry stops future syncs but does not retroactively evict a
-     * cached copy — use the number leg for that.
-     *
-     * @param {Object} issue A GitHub issue node, or a partial `{number}` from a reconciliation path.
-     * @returns {Boolean}
-     * @private
-     */
-    #isDenylisted(issue) {
-        const denylist = aiConfig.issueSync.issueDenylist;
-
-        return denylist.numbers.includes(issue.number) ||
-               denylist.authors.includes(issue.author?.login)
     }
 
     /**
      * Determines the correct local file path for a given issue based on its state (OPEN/CLOSED),
      * the containment denylist, labels (dropped), and milestone or closed date (for archiving).
+     *
+     * Containment denylist reach differs by leg: `number` is present at every call site (including
+     * reconciliation paths) so a number match quarantines already-synced copies; `author` is only
+     * present on fetched GitHub nodes because `metadata.issues` persists `number` and not login,
+     * so author matching is fetch-time exclusion only.
      * @param {object} issue The GitHub issue object.
      * @param {Map<number, object>} planBuckets Precomputed bucket distribution.
      * @returns {string|null} The absolute file path for the issue's Markdown file, or null if the issue should be dropped.
@@ -577,100 +404,11 @@ class IssueSyncer extends Base {
     #getIssuePath(issue, planBuckets = new Map()) {
         // Containment precedes disposition: a denylisted issue is excluded regardless of its labels,
         // and returning null here routes it into the same quarantine branch `droppedLabels` uses.
-        if (this.#isDenylisted(issue)) {
-            return null
+        if (isDenylistedItem(issue, 'issueDenylist') || isDroppedIssue(issue)) {
+            return null;
         }
 
-        const issueSyncConfig = aiConfig.issueSync;
-        const filename        = `${issueSyncConfig.issueFilenamePrefix}${issue.number}.md`;
-
-        // Handle both GraphQL (issue.labels.nodes) and potential direct array.
-        // Filter null nodes and missing label names left behind by deleted labels.
-        const labels = issue.labels?.nodes
-            ? issue.labels.nodes.map(l => l?.name?.toLowerCase()).filter(Boolean)
-            : issue.labels?.map(l => l?.name?.toLowerCase() || (typeof l === 'string' ? l.toLowerCase() : null)).filter(Boolean) || [];
-
-        const isDropped = issueSyncConfig.droppedLabels.some(label => labels.includes(label));
-        if (isDropped) {
-            return null; // Dropped issues are not stored locally.
-        }
-
-        const plan = planBuckets.get(issue.number);
-
-        const pathConfig = {
-            contentRoot  : issueSyncConfig.contentRoot,
-            repoSlug     : aiConfig.repo,
-            originRoot   : issueSyncConfig.originRoot,
-            type         : 'issues',
-            filename,
-            itemIndex    : plan?.itemIndex || 0,
-            itemsPerChunk: issueSyncConfig.archiveChunkThreshold,
-            chunkPrefix  : issueSyncConfig.archiveChunkPrefix
-        };
-
-        if (plan?.version) {
-            pathConfig.version = plan.version;
-        }
-
-        return contentPath(pathConfig);
-    }
-
-    /**
-     * Resolves a path to an absolute path against the project root.
-     * @param {string} p The path to resolve.
-     * @returns {string} The absolute path.
-     * @private
-     */
-    #resolvePath(p) {
-        if (!p) return null;
-        if (path.isAbsolute(p)) return p;
-        return path.resolve(aiConfig.issueSync.metadataBaseRoot, p);
-    }
-
-    /**
-     * Converts an absolute path to a path relative to the project root.
-     * @param {string} p The absolute path.
-     * @returns {string} The relative path.
-     * @private
-     */
-    #relativePath(p) {
-        if (!p) return null;
-        return path.relative(aiConfig.issueSync.metadataBaseRoot, p);
-    }
-
-    /**
-     * @summary Removes every copy of an issue except the rendering just written to `targetPath`.
-     *
-     * The metadata path alone cannot find them: historical sync metadata may still point at a
-     * pre-rechunk folder, and an earlier release bucket can still hold a copy. The inventory names
-     * both. Sealing decides where an issue is written, never that a second file stays:
-     * `SyncService#emitConversationCorpus` refuses to publish a number that has two in the archive.
-     * @param {Number} issueNumber
-     * @param {String} targetPath The fresh rendering
-     * @param {Map<Number, Array<{absPath: String}>>} inventory Output of `buildContentInventory`
-     * @param {String|null} oldAbsolutePath The metadata path
-     * @returns {Promise<Number>} The count of removed files
-     * @private
-     */
-    async #removeOtherCopies(issueNumber, targetPath, inventory, oldAbsolutePath) {
-        // Compared resolved: an absolute metadata path may spell the target differently (`..`)
-        const candidates = new Set((inventory.get(issueNumber) || []).map(copy => path.resolve(copy.absPath)));
-
-        if (oldAbsolutePath) candidates.add(path.resolve(oldAbsolutePath));
-        candidates.delete(path.resolve(targetPath));
-
-        let removed = 0;
-
-        for (const absPath of candidates) {
-            try {
-                await fs.unlink(absPath);
-                removed++;
-            } catch (e) {
-                if (e.code !== 'ENOENT') logger.warn(`Could not remove a stale copy of #${issueNumber} at ${absPath}: ${e.message}`);
-            }
-        }
-
-        return removed;
+        return buildSyncContentPath('issues', issue.number, planBuckets.get(issue.number));
     }
 
     /**
@@ -752,7 +490,7 @@ class IssueSyncer extends Base {
         const indexMutations       = {upsert: [], remove: []};
         let   shouldPruneEmptyDirs = false;
 
-        const inventory   = await buildContentInventory(issueSyncConfig, {repoSlug: aiConfig.repo, type: 'issues', filePrefix: issueSyncConfig.issueFilenamePrefix});
+        const inventory   = await buildSyncInventory('issues');
         const planBuckets = this.#planBuckets(metadata, allIssues, {inventory});
 
         // Process each issue
@@ -762,7 +500,7 @@ class IssueSyncer extends Base {
 
             const oldIssue        = metadata.issues[issueNumber];
             const oldPathRelative = oldIssue?.path;
-            const oldAbsolutePath = oldIssue ? this.#resolvePath(oldPathRelative) : null;
+            const oldAbsolutePath = oldIssue ? resolveSyncPath(oldPathRelative) : null;
 
             // --- EVICTION, AND WHY IT RUNS BEFORE SEALED-CHUNK ENFORCEMENT ---
             // A null targetPath means "this issue must not exist on disk" — denylisted, or dropped by
@@ -840,7 +578,7 @@ class IssueSyncer extends Base {
                 await this.#exhaustTimelineItems(issue);
 
                 const markdown = this.#formatIssueMarkdown(issue, trustByLogin);
-                contentHash = this.#calculateContentHash(markdown);
+                contentHash = calculateContentHash(markdown);
 
                 await fs.mkdir(path.dirname(targetPath), { recursive: true });
                 await fs.writeFile(targetPath, markdown, 'utf-8');
@@ -856,29 +594,27 @@ class IssueSyncer extends Base {
                     logger.debug(`✅ Updated #${issueNumber}: ${targetPath}`);
                 }
 
-                if (await this.#removeOtherCopies(issueNumber, targetPath, inventory, oldAbsolutePath) > 0) {
+                if (await removeOtherCorpusCopies({
+                    itemNumber: issueNumber,
+                    targetPath,
+                    inventory,
+                    oldAbsolutePath,
+                    itemLabel : 'issue'
+                }) > 0) {
                     shouldPruneEmptyDirs = true;
                 }
             }
 
-            newMetadata.issues[issueNumber] = {
-                state    : issue.state,
-                path     : this.#relativePath(targetPath), // Store relative path
-                updatedAt: issue.updatedAt,
-                closedAt : issue.closedAt || null,
-                milestone: issue.milestone?.title || null,
-                title    : issue.title,
-                contentHash,                                    // Hash of the rendered Markdown
-                commentsTotal: this.#countTimelineComments(issue) // Derived from the exhausted timeline.
-            };
+            newMetadata.issues[issueNumber] = buildIssueMetadata(
+                issue,
+                targetPath,
+                contentHash,
+                this.#countTimelineComments(issue)
+            );
 
-            indexMutations.upsert.push(createContentIndexEntryFromPath({
-                issueSyncConfig,
-                repoSlug: aiConfig.repo,
-                type    : 'issues',
-                id      : issueNumber,
-                filePath: this.#resolvePath(this.#relativePath(targetPath))
-            }));
+            indexMutations.upsert.push(
+                createSyncIndexEntry('issues', issueNumber, resolveSyncPath(relativeSyncPath(targetPath)))
+            );
         }
 
         /*
@@ -908,30 +644,11 @@ class IssueSyncer extends Base {
             }
 
             // 2. Timeline Scan for Relationship Events
-            if (issue.timelineItems?.nodes) {
-                issue.timelineItems.nodes.forEach(event => {
-                    // Only care about events that happened AFTER the last sync
-                    if (new Date(event.createdAt) <= lastSyncDate) return;
+            for (const event of issue.timelineItems?.nodes || []) {
+                if (new Date(event.createdAt) <= lastSyncDate) continue;
 
-                    switch (event.__typename) {
-                        case 'SubIssueAddedEvent':
-                        case 'SubIssueRemovedEvent':
-                            if (event.subIssue) relatedIssuesToUpdate.add(event.subIssue.number);
-                            break;
-                        case 'ParentIssueAddedEvent':
-                        case 'ParentIssueRemovedEvent':
-                            if (event.parent) relatedIssuesToUpdate.add(event.parent.number);
-                            break;
-                        case 'BlockedByAddedEvent':
-                        case 'BlockedByRemovedEvent':
-                            if (event.blockingIssue) relatedIssuesToUpdate.add(event.blockingIssue.number);
-                            break;
-                        case 'BlockingAddedEvent':
-                        case 'BlockingRemovedEvent':
-                            if (event.blockedIssue) relatedIssuesToUpdate.add(event.blockedIssue.number);
-                            break;
-                    }
-                });
+                const relatedField = RELATIONSHIP_EVENT_FIELDS[event.__typename];
+                if (relatedField && event[relatedField]) relatedIssuesToUpdate.add(event[relatedField].number);
             }
         });
 
@@ -945,14 +662,15 @@ class IssueSyncer extends Base {
         if (relatedIssuesToUpdate.size > 0) {
             logger.info(`🔄 Force-updating ${relatedIssuesToUpdate.size} issues: relationship activity, plus ${refetchIssues.length} named...`);
             const refetchStats = await this.refetchIssuesByNumber([...relatedIssuesToUpdate], newMetadata, indexMutations, {trustByLogin});
+
             stats.pulled.count   += refetchStats.refetched.count;
             stats.pulled.updated += refetchStats.refetched.count;
             stats.pulled.issues.push(...refetchStats.refetched.issues);
-
-            const missing = refetchIssues.filter(issueNumber => !refetchStats.refetched.issues.includes(issueNumber));
-            if (missing.length > 0) {
-                throw new Error(`Named issues were not refetched: #${missing.join(', #')}`);
-            }
+            assertNamedRefetched({
+                type           : 'issues',
+                requiredNumbers: refetchIssues,
+                refetchedIds   : refetchStats.refetched.issues
+            });
         }
 
         await pruneEmptyDirs(issueSyncConfig.issuesDir);
@@ -989,86 +707,37 @@ class IssueSyncer extends Base {
      */
     async refetchIssuesByNumber(numbers, metadata, indexMutations = null, {trustByLogin = null} = {}) {
         const issueSyncConfig = aiConfig.issueSync;
-        const stats           = {refetched: {count: 0, issues: []}, errors: []};
-        const list            = [...numbers];
 
-        // Build the complete-membership inventory ONCE for the whole refetch batch — a full corpus scan
-        // per issue would be pathological; every planned ordinal reads the same complete membership.
-        const inventory = await buildContentInventory(issueSyncConfig, {repoSlug: aiConfig.repo, type: 'issues', filePrefix: issueSyncConfig.issueFilenamePrefix});
-
-        for (const issueNumber of list) {
-            try {
-                const data = await GraphqlService.query(
-                    FETCH_SINGLE_ISSUE,
-                    {
-                        owner           : aiConfig.owner,
-                        repo            : aiConfig.repo,
-                        number          : issueNumber,
-                        maxLabels       : issueSyncConfig.maxLabelsPerIssue,
-                        maxAssignees    : issueSyncConfig.maxAssigneesPerIssue,
-                        maxSubIssues    : issueSyncConfig.maxSubIssuesPerIssue,
-                        maxTimelineItems: issueSyncConfig.maxTimelineItemsPerIssue
-                    },
-                    true
-                );
-
-                const issue = data.repository.issue;
-                if (!issue) {
-                    logger.warn(`Issue #${issueNumber} not found on GitHub, skipping refetch`);
-                    continue;
-                }
-
-                await this.#exhaustTimelineItems(issue);
-
-                const planBuckets = this.#planBuckets(metadata, [issue], {inventory});
-                const targetPath  = this.#getIssuePath(issue, planBuckets);
-                if (!targetPath) {
-                    if (indexMutations) {
-                        indexMutations.remove.push({ repoSlug: aiConfig.repo, type: 'issues', id: issueNumber });
-                    }
-                    continue;
-                }
-
-                const markdown    = this.#formatIssueMarkdown(issue, trustByLogin);
-                const contentHash = this.#calculateContentHash(markdown);
-
-                const oldAbsolutePath = this.#resolvePath(metadata.issues[issueNumber]?.path);
-
-                await fs.mkdir(path.dirname(targetPath), {recursive: true});
-                await fs.writeFile(targetPath, markdown, 'utf-8');
-                await this.#removeOtherCopies(issueNumber, targetPath, inventory, oldAbsolutePath);
-
-                stats.refetched.count++;
-                stats.refetched.issues.push(issueNumber);
-                logger.debug(`✅ Refetched issue #${issueNumber}`);
-
-                metadata.issues[issueNumber] = {
-                    state        : issue.state,
-                    path         : this.#relativePath(targetPath),
-                    updatedAt    : issue.updatedAt,
-                    closedAt     : issue.closedAt || null,
-                    milestone    : issue.milestone?.title || null,
-                    title        : issue.title,
-                    contentHash,
-                    commentsTotal: this.#countTimelineComments(issue) // Derived from the exhausted timeline.
-                };
-
-                if (indexMutations) {
-                    indexMutations.upsert.push(createContentIndexEntryFromPath({
-                        issueSyncConfig,
-                        repoSlug: aiConfig.repo,
-                        type    : 'issues',
-                        id      : issueNumber,
-                        filePath: this.#resolvePath(this.#relativePath(targetPath))
-                    }));
-                }
-            } catch (e) {
-                logger.error(`Failed to refetch issue #${issueNumber}: ${e.message}`);
-                stats.errors.push({issueNumber, error: e.message});
+        return refetchCorpusItemsByNumber({
+            type     : 'issues',
+            numbers,
+            indexMutations,
+            fetchItem: async number => (await GraphqlService.query(FETCH_SINGLE_ISSUE, {
+                owner           : aiConfig.owner,
+                repo            : aiConfig.repo,
+                number,
+                maxLabels       : issueSyncConfig.maxLabelsPerIssue,
+                maxAssignees    : issueSyncConfig.maxAssigneesPerIssue,
+                maxSubIssues    : issueSyncConfig.maxSubIssuesPerIssue,
+                maxTimelineItems: issueSyncConfig.maxTimelineItemsPerIssue
+            }, true)).repository.issue,
+            hydrateItem  : issue => this.#exhaustTimelineItems(issue),
+            resolveTarget: (issue, inventory) => ({
+                targetPath: this.#getIssuePath(issue, this.#planBuckets(metadata, [issue], {inventory}))
+            }),
+            renderItem: issue => this.#formatIssueMarkdown(issue, trustByLogin),
+            afterWrite: (number, targetPath, inventory) => removeOtherCorpusCopies({
+                itemNumber     : number,
+                targetPath,
+                inventory,
+                oldAbsolutePath: resolveSyncPath(metadata.issues[number]?.path),
+                itemLabel      : 'issue'
+            }),
+            recordItem   : ({item, number, contentHash, targetPath, indexMutations: mutations}) => {
+                metadata.issues[number] = buildIssueMetadata(item, targetPath, contentHash, this.#countTimelineComments(item));
+                mutations?.upsert.push(createSyncIndexEntry('issues', number, resolveSyncPath(relativeSyncPath(targetPath))));
             }
-        }
-
-        return stats;
+        });
     }
 
     /**
@@ -1077,147 +746,77 @@ class IssueSyncer extends Base {
      * @returns {Promise<{count: number, issues: number[], indexed: number, collisions: number[]}>} Stats about reconciled issues
      */
     async reconcileClosedIssueLocations(metadata) {
-        const issueSyncConfig = aiConfig.issueSync;
+        const activeDir = aiConfig.issueSync.issuesDir;
+        const stats     = {count: 0, issues: [], indexed: 0, collisions: []};
 
         logger.info('🔄 Reconciling closed issue locations...');
 
-        const stats                = { count: 0, issues: [], indexed: 0, collisions: [] };
-        const indexUpserts         = [];
-        let   shouldPruneEmptyDirs = false;
-
-        // Ensure releases are loaded
-        if (!ReleaseNotesSyncer.sortedReleases || ReleaseNotesSyncer.sortedReleases.length === 0) {
+        if (!ReleaseNotesSyncer.sortedReleases?.length) {
             logger.warn('No releases available for reconciliation, skipping.');
             return stats;
         }
 
-        // Build the complete-membership inventory ONCE for the reconcile pass (not per closed issue) —
-        // every "where SHOULD this land" ordinal reads the same complete membership.
-        const inventory = await buildContentInventory(issueSyncConfig, {repoSlug: aiConfig.repo, type: 'issues', filePrefix: issueSyncConfig.issueFilenamePrefix});
-
-        // One bucket plan per pass as well, re-planned only when a move CUTS an archive bucket that did
-        // not exist before it. That is the one planner input this pass mutates: `#deriveMilestoneVersion`
-        // routes a milestone issue only into an already-cut bucket (`existsSync`), so a bucket cut by an
-        // earlier move in the same pass must be visible to the issues planned after it. A move's other
-        // effect — the issue's path — resolves to the same release either way. Re-planning per NEW bucket
-        // is bounded by the release count, not the closed backlog; planning per closed active issue made
-        // this pass quadratic — ~35 minutes for zero moves on the Engine corpus.
-        let planBuckets = null;
-
-        const plan = () => planBuckets ??= this.#planBuckets(metadata, [], {inventory});
+        const inventory    = await buildSyncInventory('issues');
+        const indexUpserts = [];
+        let   planBuckets  = null;
 
         for (const issueNumber in metadata.issues) {
-            const issueData            = metadata.issues[issueNumber];
-            const id                   = parseInt(issueNumber, 10);
-            const metadataAbsolutePath = this.#resolvePath(issueData.path);
+            const issueData   = metadata.issues[issueNumber];
+            const id          = parseInt(issueNumber, 10);
+            let   currentPath = resolveSyncPath(issueData.path);
 
-            if (!metadataAbsolutePath || !metadataAbsolutePath.startsWith(issueSyncConfig.issuesDir)) {
-                continue; // Already archived, skip it
-            }
+            if (!currentPath || !currentPath.startsWith(activeDir) || issueData.state !== 'CLOSED') continue;
 
-            // Only process CLOSED issues
-            if (issueData.state !== 'CLOSED') {
-                continue;
-            }
-
-            let currentAbsolutePath = metadataAbsolutePath;
-            if (!existsSync(currentAbsolutePath)) {
+            if (!existsSync(currentPath)) {
                 const activeCopies = (inventory.get(id) || []).filter(copy => !copy.version && !copy.bucket);
-                if (activeCopies.length === 1) {
-                    currentAbsolutePath = activeCopies[0].absPath;
-                }
+                if (activeCopies.length === 1) currentPath = activeCopies[0].absPath;
             }
 
-            // Calculate where this closed issue SHOULD be
+            planBuckets ??= this.#planBuckets(metadata, [], {inventory});
+
             const correctPath = this.#getIssuePath({
                 number   : id,
                 state    : issueData.state,
-                milestone: issueData.milestone ? { title: issueData.milestone } : null,
+                milestone: issueData.milestone ? {title: issueData.milestone} : null,
                 closedAt : issueData.closedAt,
                 updatedAt: issueData.updatedAt
-            }, plan());
+            }, planBuckets);
 
-            // If the correct path is null, the issue should be dropped (shouldn't happen here)
             if (!correctPath) {
-                logger.warn(`Issue #${issueNumber} has null target path during reconciliation, skipping.`);
+                logger.warn(`Issue #${id} has null target path during reconciliation, skipping.`);
+                continue;
+            }
+            if (currentPath === correctPath) continue;
+            if (correctPath.startsWith(activeDir)) {
+                logger.debug(`Issue #${id} correct path is still in active directory, no move needed.`);
                 continue;
             }
 
-            // Check if the issue needs to be moved to an archive
-            if (currentAbsolutePath !== correctPath) {
-                // Verify the correct path is actually in an archive, not back to active directory
-                if (correctPath.startsWith(issueSyncConfig.issuesDir)) {
-                    logger.debug(`Issue #${issueNumber} correct path is still in active directory, no move needed.`);
-                    continue;
-                }
+            const bucketDir    = path.dirname(path.dirname(correctPath));
+            const bucketWasCut = existsSync(bucketDir);
 
-                if (existsSync(correctPath)) {
-                    logger.warn(`⚠️ Issue #${id} already has an artifact at ${correctPath} — leaving both in place rather than renaming over it.`);
-                    stats.collisions.push(id);
-                    continue;
-                }
-
-                logger.debug(`📦 Archiving closed issue #${issueNumber}: ${currentAbsolutePath} → ${correctPath}`);
-
-                // `archive/issues/<version>` — the bucket this move lands in. Its existence is a planner
-                // input (`#deriveMilestoneVersion`), so the plan is refreshed whenever THIS move changes
-                // it — keyed on the directory state, not on the rename succeeding: `mkdir` can cut the
-                // bucket and the rename still fail, and that failure is caught below.
-                const bucketDir    = path.dirname(path.dirname(correctPath)),
-                      bucketWasCut = existsSync(bucketDir);
-
-                try {
-                    // Ensure target directory exists
-                    await fs.mkdir(path.dirname(correctPath), { recursive: true });
-
-                    // Move the file
-                    await fs.rename(currentAbsolutePath, correctPath);
-                    shouldPruneEmptyDirs = true;
-
-                    indexUpserts.push(createContentIndexEntryFromPath({
-                        issueSyncConfig,
-                        repoSlug: aiConfig.repo,
-                        type    : 'issues',
-                        id,
-                        filePath: correctPath
-                    }));
-
-                    // Update metadata with relative path
-                    metadata.issues[issueNumber].path = this.#relativePath(correctPath);
-
-                    stats.count++;
-                    stats.issues.push(id);
-
-                    logger.debug(`✅ Archived #${issueNumber} to ${path.relative(process.cwd(), correctPath)}`);
-                } catch (e) {
-                    logger.error(`❌ Failed to archive #${issueNumber}: ${e.message}`);
-                } finally {
-                    if (!bucketWasCut && existsSync(bucketDir)) {
-                        planBuckets = null; // the bucket exists now — see the comment above the loop
-                    }
-                }
+            if (await archiveCorpusItem({
+                type        : 'issues',
+                id,
+                currentPath,
+                correctPath,
+                stats,
+                indexUpserts
+            })) {
+                issueData.path = relativeSyncPath(correctPath);
+                logger.debug(`✅ Archived #${id} to ${path.relative(process.cwd(), correctPath)}`);
             }
+
+            // Only replan when a move cuts a new bucket; planning per issue took ~35 minutes on the Engine corpus.
+            if (!bucketWasCut && existsSync(bucketDir)) planBuckets = null;
         }
 
-        if (indexUpserts.length > 0) {
-            try {
-                await updateContentIndex(issueSyncConfig, {upsert: indexUpserts});
-                stats.indexed = indexUpserts.length;
-            } catch (e) {
-                logger.error(`❌ Archived ${indexUpserts.length} issue(s) but could not update _index.json: ${e.message}`);
-                throw e;
-            }
-        }
-
-        await pruneEmptyDirs(issueSyncConfig.issuesDir);
-
-        if (stats.count > 0) {
-            logger.info(`📦 Archived ${stats.count} closed issue(s) (${stats.indexed} index entr${stats.indexed === 1 ? 'y' : 'ies'} realigned)`);
-        } else {
-            logger.info('✓ No closed issues need archiving');
-        }
-
-        return stats;
+        return finishArchivePass({
+            type        : 'issues',
+            activeDir,
+            stats,
+            indexUpserts
+        });
     }
 
     /**
@@ -1226,93 +825,13 @@ class IssueSyncer extends Base {
      * @returns {Promise<{reindexed: number, unchanged: number, removed: number, skippedAmbiguous: number[]}>}
      */
     async reconcileIssueIndex(inventory = null) {
-        const issueSyncConfig = aiConfig.issueSync;
-        const contentRoot     = path.resolve(issueSyncConfig.contentRoot);
-        const corpus          = inventory || await buildContentInventory(issueSyncConfig, {
-            repoSlug  : aiConfig.repo,
-            type      : 'issues',
-            filePrefix: issueSyncConfig.issueFilenamePrefix
+        return reconcileCorpusIndex({
+            type           : 'issues',
+            inventory,
+            ambiguousPolicy: 'preserve-matching',
+            compareBucket  : true,
+            indexLabel     : 'issue'
         });
-
-        const existing = new Map(
-            (await readContentIndex(issueSyncConfig))
-                .filter(entry => entry.repoSlug === aiConfig.repo && entry.type === 'issues')
-                .map(entry => [Number(entry.id), entry])
-        );
-
-        const upsert           = [],
-              remove           = [],
-              skippedAmbiguous = [];
-
-        let unchanged = 0;
-
-        for (const [id, copies] of corpus) {
-            const previous = existing.get(id);
-
-            if (copies.length > 1) {
-                skippedAmbiguous.push(id);
-
-                const matchingCopy = previous
-                    ? copies.find(copy => path.relative(contentRoot, copy.absPath) === previous.path)
-                    : null;
-
-                if (!matchingCopy) {
-                    if (previous) remove.push({repoSlug: aiConfig.repo, type: 'issues', id});
-                    continue;
-                }
-
-                const entry = createContentIndexEntryFromPath({
-                    issueSyncConfig,
-                    repoSlug: aiConfig.repo,
-                    type    : 'issues',
-                    id,
-                    filePath: matchingCopy.absPath
-                });
-
-                if (previous.path        === entry.path &&
-                    previous.chunkNumber === entry.chunkNumber &&
-                    (previous.version ?? null) === (entry.version ?? null) &&
-                    (previous.bucket  ?? null) === (entry.bucket  ?? null)
-                ) {
-                    unchanged++;
-                } else {
-                    upsert.push(entry);
-                }
-
-                continue;
-            }
-
-            const entry = createContentIndexEntryFromPath({
-                issueSyncConfig,
-                repoSlug: aiConfig.repo,
-                type    : 'issues',
-                id,
-                filePath: copies[0].absPath
-            });
-
-            if (previous &&
-                previous.path        === entry.path &&
-                previous.chunkNumber === entry.chunkNumber &&
-                (previous.version ?? null) === (entry.version ?? null) &&
-                (previous.bucket  ?? null) === (entry.bucket  ?? null)
-            ) {
-                unchanged++;
-                continue;
-            }
-
-            upsert.push(entry);
-        }
-
-        for (const id of existing.keys()) {
-            if (!corpus.has(id)) remove.push({repoSlug: aiConfig.repo, type: 'issues', id});
-        }
-
-        if (upsert.length > 0 || remove.length > 0) {
-            await updateContentIndex(issueSyncConfig, {upsert, remove});
-            logger.info(`🧭 Realigned the issue index with the corpus: ${upsert.length} written, ${remove.length} removed, ${unchanged} already correct.`);
-        }
-
-        return {reindexed: upsert.length, unchanged, removed: remove.length, skippedAmbiguous};
     }
 }
 

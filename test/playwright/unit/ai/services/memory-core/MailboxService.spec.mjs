@@ -1634,7 +1634,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             inboxIds     = identity => RequestContextService.run({agentIdentityNodeId: identity}, async () =>
                 (await MailboxService.listMessages({box: 'inbox', status: 'all'})).messages.map(message => message.messageId)),
             inboxCount   = identity => RequestContextService.run({agentIdentityNodeId: identity}, async () =>
-                (await MailboxService.countMessages({box: 'inbox', status: 'all'})).count);
+                (await MailboxService.listMessages({box: 'inbox', status: 'all'})).totalCount);
 
         expect(routingStamp(), 'the routing edge carries the send-time cohort').toMatchObject({broadcastCohort: 'known', intendedRecipientCount: 2});
         expect(await inboxIds('@bob')).toContain(res.messageId);
@@ -1707,7 +1707,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             inboxIds     = identity => RequestContextService.run({agentIdentityNodeId: identity}, async () =>
                 (await MailboxService.listMessages({box: 'inbox', status: 'all'})).messages.map(message => message.messageId)),
             inboxCount   = identity => RequestContextService.run({agentIdentityNodeId: identity}, async () =>
-                (await MailboxService.countMessages({box: 'inbox', status: 'all'})).count),
+                (await MailboxService.listMessages({box: 'inbox', status: 'all'})).totalCount),
             // A projection from before the stamp existed: strip it from storage and the cache.
             stripStamp   = () => {
                 sqlite.prepare("UPDATE Edges SET data = json_remove(data, '$.properties.broadcastCohort', '$.properties.intendedRecipientCount') WHERE source = ? AND type = 'SENT_TO' AND target = 'AGENT:*'").run(res.messageId);
@@ -2602,11 +2602,7 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
                 return await MailboxService.listMessages({status: 'all'});
             });
             expect(healthyInbox.messages.map(message => message.messageId)).toContain(res.messageId);
-
-            const healthyCount = await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-                return await MailboxService.countMessages({status: 'all'});
-            });
-            expect(healthyCount.count).toBe(1);
+            expect(healthyInbox.totalCount).toBe(1);
 
             GraphService.db.storage.db.prepare('DELETE FROM Nodes WHERE id = ?').run(res.messageId);
             clearGraphCacheWithoutStorageMutation();
@@ -2638,12 +2634,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
 
         // Neither reader repairs; the drain host's pass rebuilds the projection from the WAL.
         expect(await MailboxService.repairMessageGraphIntegrity()).toMatchObject({repaired: 1, failed: 0});
-
-        const count = await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-            return await MailboxService.countMessages({status: 'unread'});
-        });
-
-        expect(count.count).toBe(1);
 
         const inbox = await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
             return await MailboxService.listMessages({status: 'unread'});
@@ -3309,9 +3299,9 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         });
 
         const remaining = await RequestContextService.run({agentIdentityNodeId: '@bob'}, () =>
-            MailboxService.countMessages({box: 'inbox', status: 'unread'})
+            MailboxService.listMessages({box: 'inbox', status: 'unread', projection: 'counts'})
         );
-        expect(remaining.count).toBe(0);
+        expect(remaining.unreadCount).toBe(0);
     });
 
     test('#15913 markRead all mode excludes post-snapshot arrivals and reports only exceptional rows', async () => {
@@ -4085,11 +4075,10 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         fs.removeSync(messageWalDir);
 
         await RequestContextService.run({agentIdentityNodeId: '@@bob'}, async () => {
-            const listed  = await MailboxService.listMessages({to: 'bob', fromIdentity: '@@alice'});
-            const counted = await MailboxService.countMessages({to: 'bob', fromIdentity: '@@alice'});
+            const listed = await MailboxService.listMessages({to: 'bob', fromIdentity: '@@alice'});
 
             expect(listed.messages.map(message => message.messageId)).toEqual([messageId]);
-            expect(counted.count).toBe(1);
+            expect(listed.totalCount).toBe(1);
         });
     });
 
@@ -5643,113 +5632,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
         });
     });
 
-    test('#10180 AC4: countMessages matches listMessages.length for small inbox', async () => {
-        // Pin equivalence between the direct-SQL count and the in-memory listMessages
-        // length so future drift between the two paths surfaces as a test failure.
-        await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-            await PermissionService.grantPermission({ to: '@alice', scope: 'CAN_REPLY_TO' });
-        });
-
-        await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-            await MailboxService.addMessage({ to: '@bob', subject: 'count-1', body: '...' });
-            await MailboxService.addMessage({ to: '@bob', subject: 'count-2', body: '...' });
-            await MailboxService.addMessage({ to: '@bob', subject: 'count-3', body: '...' });
-        });
-
-        await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-            const list  = await MailboxService.listMessages({ box: 'inbox', status: 'unread' });
-            const count = await MailboxService.countMessages({ box: 'inbox', status: 'unread' });
-
-            expect(count.count).toBe(list.messages.length);
-            expect(count.count).toBe(3);
-
-            const allList  = await MailboxService.listMessages({ box: 'inbox', status: 'all' });
-            const allCount = await MailboxService.countMessages({ box: 'inbox', status: 'all' });
-            expect(allCount.count).toBe(allList.messages.length);
-        });
-    });
-
-    test('#10180 AC3: countMessages returns correct value for inbox depth > 100 (no silent cap)', async () => {
-        // Regression for the original 100-cap proxy pattern: getHealthcheckPreview
-        // previously fetched `listMessages({limit: 100})` and counted unreads. An inbox
-        // with > 100 unread messages would silently under-report. countMessages must
-        // return the true value via direct SQL.
-        const RECIPIENT    = '@countmany-bob';
-        const SENDER       = '@countmany-alice';
-        const TARGET_DEPTH = 150;
-
-        // Seed agent identities matching the production convention.
-        GraphService.upsertNode({ id: RECIPIENT, type: 'AgentIdentity', name: 'CountManyBob',   properties: { accountType: 'agent' } });
-        GraphService.upsertNode({ id: SENDER,    type: 'AgentIdentity', name: 'CountManyAlice', properties: { accountType: 'agent' } });
-
-        await RequestContextService.run({ agentIdentityNodeId: RECIPIENT }, async () => {
-            await PermissionService.grantPermission({ to: SENDER, scope: 'CAN_REPLY_TO' });
-        });
-
-        await RequestContextService.run({ agentIdentityNodeId: SENDER }, async () => {
-            for (let i = 0; i < TARGET_DEPTH; i++) {
-                await MailboxService.addMessage({ to: RECIPIENT, subject: `bulk-${i}`, body: '...' });
-            }
-        });
-
-        await RequestContextService.run({ agentIdentityNodeId: RECIPIENT }, async () => {
-            const result = await MailboxService.countMessages({ box: 'inbox', status: 'unread' });
-            expect(result.count).toBe(TARGET_DEPTH);
-            expect(result.count).toBeGreaterThan(100); // explicit anti-regression assertion vs old proxy
-
-            // getHealthcheckPreview now uses countMessages — should also be uncapped.
-            const preview = await MailboxService.getHealthcheckPreview();
-            expect(preview.unreadCount).toBe(TARGET_DEPTH);
-            expect(preview.inbox.length).toBe(3); // preview-surface limit unchanged
-        });
-    });
-
-    test('#10180 AC1: countMessages outbox counts SENT_BY edges from caller', async () => {
-        await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-            await PermissionService.grantPermission({ to: '@alice', scope: 'CAN_REPLY_TO' });
-        });
-
-        await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-            await MailboxService.addMessage({ to: '@bob', subject: 'out-1', body: '...' });
-            await MailboxService.addMessage({ to: '@bob', subject: 'out-2', body: '...' });
-        });
-
-        await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-            const outbox = await MailboxService.countMessages({ box: 'outbox' });
-            expect(outbox.count).toBe(2);
-        });
-
-        await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-            const outbox = await MailboxService.countMessages({ box: 'outbox' });
-            expect(outbox.count).toBe(0); // Bob hasn't sent any
-        });
-    });
-
-    test('#10180 AC1: countMessages throws on unbound identity', async () => {
-        await expect(MailboxService.countMessages({ box: 'inbox', status: 'unread' }))
-            .rejects.toThrow(/no agent identity context bound/);
-    });
-
-    test('#10180 cycle-1 hardening: countMessages rejects unsupported box values explicitly', async () => {
-        // Per review feedback: previously, `if (box === 'outbox') ... else ...`
-        // silently aliased `box='all'` (deferred per PR body) AND any typo to the inbox query —
-        // returning a plausible but partial-result count. This regression pins fail-fast semantics
-        // on unsupported enums so callers see the deferred-vs-implemented boundary at call-time
-        // rather than receiving silent partial-results.
-        await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-            await expect(MailboxService.countMessages({ box: 'all' }))
-                .rejects.toThrow(/unsupported box value 'all'/);
-            await expect(MailboxService.countMessages({ box: 'unknown-typo' }))
-                .rejects.toThrow(/unsupported box value 'unknown-typo'/);
-            await expect(MailboxService.countMessages({ box: '' }))
-                .rejects.toThrow(/unsupported box value/);
-
-            // Sanity: supported values still work after the guard
-            await expect(MailboxService.countMessages({ box: 'inbox' })).resolves.toMatchObject({ count: expect.any(Number) });
-            await expect(MailboxService.countMessages({ box: 'outbox' })).resolves.toMatchObject({ count: expect.any(Number) });
-        });
-    });
-
     test('#10148 AC1+AC4: archiveMessage hides direct-DM from default listMessages; includeArchived surfaces', async () => {
         await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
             await PermissionService.grantPermission({ to: '@alice', scope: 'CAN_REPLY_TO' });
@@ -5781,80 +5663,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             const archived     = withArchived.messages.find(m => m.messageId === messageId);
             expect(archived).toBeDefined();
             expect(archived.archivedAt).toBe(archiveResult.archivedAt);
-        });
-    });
-
-    test('#13091: countMessages excludes archived direct-DMs by default', async () => {
-        await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-            await PermissionService.grantPermission({ to: '@alice', scope: 'CAN_REPLY_TO' });
-        });
-
-        let archivedId;
-
-        await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-            archivedId = (await MailboxService.addMessage({ to: '@bob', subject: 'done', body: 'body' })).messageId;
-            await MailboxService.addMessage({ to: '@bob', subject: 'still-open', body: 'body' });
-        });
-
-        await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-            await MailboxService.archiveMessage({ messageId: archivedId });
-
-            const list = await MailboxService.listMessages({ box: 'inbox', status: 'unread' });
-            expect(list.messages.map(msg => msg.messageId)).not.toContain(archivedId);
-
-            const count = await MailboxService.countMessages({ box: 'inbox', status: 'unread' });
-            expect(count.count).toBe(list.messages.length);
-            expect(count.count).toBe(1);
-
-            const withArchived = await MailboxService.countMessages({
-                box            : 'inbox',
-                status         : 'unread',
-                includeArchived: true
-            });
-            expect(withArchived.count).toBe(2);
-
-            const preview = await MailboxService.getHealthcheckPreview();
-            expect(preview.unreadCount).toBe(1);
-            expect(preview.inbox.map(msg => msg.id)).not.toContain(archivedId);
-        });
-    });
-
-    test('#13091: countMessages excludes archived per-recipient broadcasts by default', async () => {
-        const
-            senderIdentity   = '@neo-mailbox-archive-broadcast-sender',
-            archivedIdentity = '@neo-mailbox-archive-broadcast-recipient',
-            unreadIdentity   = '@neo-mailbox-archive-broadcast-unread';
-
-        GraphService.upsertNode({ id: senderIdentity,   type: 'AgentIdentity', name: 'ArchiveBroadcastSender',    properties: { accountType: 'agent' } });
-        GraphService.upsertNode({ id: archivedIdentity, type: 'AgentIdentity', name: 'ArchiveBroadcastRecipient', properties: { accountType: 'agent' } });
-        GraphService.upsertNode({ id: unreadIdentity,   type: 'AgentIdentity', name: 'ArchiveBroadcastUnread',    properties: { accountType: 'agent' } });
-
-        let messageId;
-
-        await RequestContextService.run({ agentIdentityNodeId: senderIdentity }, async () => {
-            messageId = (await MailboxService.addMessage({ to: 'AGENT:*', subject: 'broadcast done', body: 'body' })).messageId;
-        });
-
-        await RequestContextService.run({ agentIdentityNodeId: archivedIdentity }, async () => {
-            await MailboxService.archiveMessage({ messageId });
-
-            const list = await MailboxService.listMessages({ box: 'inbox', status: 'unread' });
-            expect(list.messages.map(msg => msg.messageId)).not.toContain(messageId);
-
-            const count = await MailboxService.countMessages({ box: 'inbox', status: 'unread' });
-            expect(count.count).toBe(0);
-
-            const withArchived = await MailboxService.countMessages({
-                box            : 'inbox',
-                status         : 'unread',
-                includeArchived: true
-            });
-            expect(withArchived.count).toBe(1);
-        });
-
-        await RequestContextService.run({ agentIdentityNodeId: unreadIdentity }, async () => {
-            const count = await MailboxService.countMessages({ box: 'inbox', status: 'unread' });
-            expect(count.count).toBe(1);
         });
     });
 
@@ -5978,43 +5786,6 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             const res = await MailboxService.deleteMessage({ messageId });
             expect(res.status).toBe('retracted');
         });
-    });
-
-    test('getHealthcheckPreview returns formatted mailbox metrics', async () => {
-        await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-            await PermissionService.grantPermission({ to: '@alice', scope: 'CAN_REPLY_TO' });
-        });
-
-        await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-            const m1 = await MailboxService.addMessage({ to: '@bob', subject: 'Msg 1', body: '...' });
-            const m2 = await MailboxService.addMessage({ to: '@bob', subject: 'Msg 2', body: '...' });
-
-            // artificially space them to ensure predictable sorting
-            GraphService.db.nodes.get(m1.messageId).properties.sentAt = new Date(1000).toISOString();
-            GraphService.db.nodes.get(m2.messageId).properties.sentAt = new Date(2000).toISOString();
-        });
-
-        // Test from Bob's perspective (Inbox)
-        await RequestContextService.run({ agentIdentityNodeId: '@bob' }, async () => {
-            const preview = await MailboxService.getHealthcheckPreview();
-            expect(preview.unreadCount).toBe(2);
-            expect(preview.inbox.length).toBe(2);
-            expect(preview.inbox[0].subject).toBe('Msg 2');
-            expect(preview.outboxRecent.length).toBe(0);
-        });
-
-        // Test from Alice's perspective (Outbox)
-        await RequestContextService.run({ agentIdentityNodeId: '@alice' }, async () => {
-            const preview = await MailboxService.getHealthcheckPreview();
-            expect(preview.unreadCount).toBe(0);
-            expect(preview.inbox.length).toBe(0);
-            expect(preview.outboxRecent.length).toBe(2);
-            expect(preview.outboxRecent[0].subject).toBe('Msg 2');
-        });
-
-        // Test no identity returns null
-        const noIdentityPreview = await MailboxService.getHealthcheckPreview();
-        expect(noIdentityPreview).toBeNull();
     });
 
     // ------------------------------------------------------------------
@@ -9297,6 +9068,26 @@ test.describe('Neo.ai.services.memory-core.MailboxService — TTL Sweeper (#1033
             });
             expect(linkedinReply.messageId).toMatch(/^MESSAGE:/);
             expect(linkedinReply.revisionDigest).toMatch(/^[0-9a-f]{64}$/);
+
+            // Empty subject and empty body compose defaults from the requestPublish payload
+            const defaultComposed = await RequestContextService.run({agentIdentityNodeId: '@neo-gemini-maryam'}, async () => {
+                return await MailboxService.addMessage({
+                    to            : '@tobiu',
+                    subject       : '',
+                    body          : '',
+                    taggedConcepts: ['requestPublish'],
+                    task          : {
+                        state         : 'Submitted',
+                        requestPublish: payload
+                    }
+                });
+            });
+            expect(defaultComposed.messageId).toMatch(/^MESSAGE:/);
+            const composedDetail = await RequestContextService.run({agentIdentityNodeId: '@tobiu'}, async () => {
+                return await MailboxService.getMessage({messageId: defaultComposed.messageId});
+            });
+            expect(composedDetail.subject).toBe(`[requestPublish · ${payload.channel}/${payload.format}] ${payload.account}`);
+            expect(composedDetail.body).toBe(payload.text);
 
             // Missing required field arms
             const requiredFieldCases = [

@@ -1,7 +1,7 @@
 import {createFleetCockpitEvent, createFleetCockpitEventId} from './fleetCockpitStatus.mjs';
 import {FLEET_COCKPIT_SOURCES}                              from '../../../src/fleet/contract/cockpit.mjs';
-import {collisionPreventionTag}                             from '../shared/a2aCollisionTags.mjs'
-import {redactCredentials}                                  from './redactCredentials.mjs'
+import {collisionPreventionTag}                             from '../shared/a2aCollisionTags.mjs';
+import * as ReadModel                                       from './fleetReadModelPrimitives.mjs';
 
 /**
  * @module ai/services/fleet/fleetA2AActivityAdapter
@@ -149,13 +149,14 @@ export function createFleetA2AActivitySnapshot({
     since = null,
     until = null
 } = {}) {
-    const observedAt = toIsoString(capturedAt)
+    const observedAt = ReadModel.toIsoString(capturedAt)
 
     if (error) {
-        const reason = normalizeError(error)
+        const reason = ReadModel.normalizeError(error)
 
         return {
-            capability: createA2AActivityCapability({
+            capability: ReadModel.createCapabilityEnvelope({
+                source    : FLEET_COCKPIT_SOURCES.activity,
                 capturedAt: observedAt,
                 confidence: 'none',
                 reason,
@@ -183,7 +184,8 @@ export function createFleetA2AActivitySnapshot({
         .slice(0, normalizeLimit(limit))
 
     return {
-        capability: createA2AActivityCapability({
+        capability: ReadModel.createCapabilityEnvelope({
+            source    : FLEET_COCKPIT_SOURCES.activity,
             capturedAt: observedAt,
             confidence: 'observed',
             state     : 'wired'
@@ -219,7 +221,7 @@ export function createA2AActivityCounts({
         return []
     }
 
-    const capturedAtIso = toIsoString(capturedAt),
+    const capturedAtIso = ReadModel.toIsoString(capturedAt),
           counts        = [{
               source    : FLEET_COCKPIT_SOURCES.a2a,
               scope     : 'total',
@@ -232,8 +234,8 @@ export function createA2AActivityCounts({
         return counts
     }
 
-    const capturedTime = toTime(capturedAtIso),
-          messageTimes = messages.map(message => toTime(message?.sentAt || message?.createdAt));
+    const capturedTime = ReadModel.toTime(capturedAtIso),
+          messageTimes = messages.map(message => ReadModel.toTime(message?.sentAt || message?.createdAt));
 
     if (capturedTime === null || messageTimes.some(time => time === null)) {
         return counts
@@ -263,10 +265,10 @@ export function createA2AActivityCounts({
  */
 export function createA2AMessageActivityEvents(messages = [], {capturedAt = new Date(), since = null, until = null} = {}) {
     const
-        sinceTime = toTime(since),
-        untilTime = toTime(until)
+        sinceTime = ReadModel.toTime(since),
+        untilTime = ReadModel.toTime(until)
 
-    return asArray(messages)
+    return ReadModel.asArray(messages)
         .filter(Boolean)
         .map(message => normalizeA2AMessage(message, capturedAt))
         .filter(message => message.messageId)
@@ -298,23 +300,23 @@ export function createA2AMessageActivityEvents(messages = [], {capturedAt = new 
 }
 
 function normalizeA2AMessage(message, capturedAt) {
-    const subject = normalizeSubject(message.subject)
+    const subject = ReadModel.normalizeSubject(message.subject)
 
     return {
         messageId: typeof message.messageId === 'string' ? message.messageId : null,
         subject,
-        from     : normalizeAgentId(message.from),
+        from     : ReadModel.normalizeAgentLogin(message.from),
         // the raw recipient rides beside its class: the class answers "what kind of send", the
         // identity answers "to whom" — the operator surface renders sender→recipient from it
-        to                 : typeof message.to === 'string' && message.to !== '' ? message.to : null,
+        to                 : ReadModel.toNonEmptyString(message.to),
         priority           : message.priority || null,
-        recipientClass     : getRecipientClass(message.to),
-        relatedTickets     : normalizeRelatedTickets(message.relatedTickets),
+        recipientClass     : ReadModel.getRecipientClass(message.to, {includeNamespaceClasses: true}),
+        relatedTickets     : ReadModel.normalizeRelatedTickets(message.relatedTickets),
         relatedPullRequests: normalizeRelatedPullRequests(message.relatedPullRequests),
-        status             : getMessageStatus(message),
+        status             : ReadModel.getMessageStatus(message, {includeArchived: true}),
         taskState          : message.task?.state || null,
         wakeSuppressed     : Boolean(message.wakeSuppressed),
-        occurredAt         : toIsoString(message.sentAt || message.createdAt, capturedAt),
+        occurredAt         : ReadModel.toIsoString(message.sentAt || message.createdAt, capturedAt),
         // Classify the RAW subject: the display form above is whitespace-collapsed and truncated,
         // and the reader's grammar is segments and length — normalizing the evidence first can
         // erase a claim that opens a later line or lands past the display boundary.
@@ -322,63 +324,15 @@ function normalizeA2AMessage(message, capturedAt) {
     }
 }
 
-function createA2AActivityCapability({capturedAt, confidence, reason = null, state}) {
-    return {
-        source: FLEET_COCKPIT_SOURCES.activity,
-        state,
-        confidence,
-        capturedAt,
-        reason
-    }
-}
-
-function getMessageStatus(message) {
-    if (message.retracted) return 'retracted'
-    if (message.archivedAt) return 'archived'
-    if (message.readAt) return 'read'
-
-    return 'unread'
-}
-
-function getRecipientClass(to) {
-    if (!to) return 'unknown'
-    if (to === 'AGENT:*') return 'broadcast'
-    if (String(to).startsWith('@')) return 'agent'
-    if (String(to).startsWith('role:')) return 'role'
-    if (String(to).startsWith('human:')) return 'human'
-
-    return 'other'
-}
-
-function normalizeAgentId(value) {
-    if (!value) return null
-    if (typeof value === 'string') return value.replace(/^@/, '')
-
-    return value.login || value.name || null
-}
-
-function normalizeSubject(subject) {
-    if (!subject) return null
-
-    return redactSecretText(String(subject).replace(/\s+/g, ' ').trim()).slice(0, 180)
-}
-
-function normalizeRelatedTickets(values = []) {
-    return asArray(values)
-        .map(value => Number(String(value).replace(/^#/, '')))
-        .filter(value => Number.isSafeInteger(value) && value > 0)
-        .sort((a, b) => a - b)
-}
-
 function normalizeRelatedPullRequests(values = []) {
-    return asArray(values)
+    return ReadModel.asArray(values)
         .map(value => typeof value === 'number' ? value : Number(value?.number || value?.ticket?.replace?.(/^#/, '')))
         .filter(value => Number.isSafeInteger(value) && value > 0)
         .sort((a, b) => a - b)
 }
 
 function isWithinBounds(value, sinceTime, untilTime) {
-    const time = toTime(value)
+    const time = ReadModel.toTime(value)
 
     if (sinceTime !== null && time < sinceTime) return false
     if (untilTime !== null && time > untilTime) return false
@@ -390,32 +344,4 @@ function normalizeLimit(value) {
     const limit = Number(value)
 
     return Number.isFinite(limit) ? Math.max(0, limit) : DEFAULT_FLEET_A2A_ACTIVITY_EVENT_LIMIT
-}
-
-function normalizeError(error) {
-    return redactSecretText(String(error?.message || error || 'source unavailable')).replace(/\s+/g, ' ').slice(0, 240)
-}
-
-function redactSecretText(text) {
-    return redactCredentials(text)
-}
-
-function toIsoString(value, fallback = new Date()) {
-    const date = value instanceof Date ? value : new Date(value)
-    if (!Number.isNaN(date.getTime())) return date.toISOString()
-
-    const fallbackDate = fallback instanceof Date ? fallback : new Date(fallback)
-    return fallbackDate.toISOString()
-}
-
-function toTime(value) {
-    if (!value) return null
-
-    const date = value instanceof Date ? value : new Date(value)
-
-    return Number.isNaN(date.getTime()) ? null : date.getTime()
-}
-
-function asArray(value) {
-    return Array.isArray(value) ? value : []
 }

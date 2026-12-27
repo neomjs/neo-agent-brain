@@ -96,6 +96,7 @@ export function openWorkPublicationOf(state, {now}) {
         reason    : projection.reason,
         unobserved: projection.unobserved,
         tracked   : Object.keys(projection.seats),
+        ...(projection.runway ? {runway: projection.runway} : {}),
         seats     : Object.fromEntries(Object.entries(projection.seats).map(([seat, work]) =>
             [seat, {
                 authoredComplete: seatAuthoredComplete(state, projection, seat),
