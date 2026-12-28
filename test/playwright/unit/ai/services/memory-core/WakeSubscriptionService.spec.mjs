@@ -3987,11 +3987,10 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                     trigger              : 'SENT_TO_ME',
                     harnessTarget        : 'a2a-webhook',
                     harnessTargetMetadata: {
-                        adapter  : 'acp-session',
-                        hostUrl  : 'http://127.0.0.1:8083/wake/acp',
-                        seatId   : 'neo-wake-acp',
-                        sessionId: 'session-1',
-                        url      : 'http://127.0.0.1:18790/wake'
+                        adapter: 'acp-session',
+                        hostUrl: 'http://127.0.0.1:8083/wake/acp',
+                        seatId : 'neo-wake-acp',
+                        url    : 'http://127.0.0.1:18790/wake'
                     }
                 }));
 

@@ -74,13 +74,11 @@ export function acpSessionRouteAssertions(route, metadata, loopbackHosts = LOOPB
         hostUrl   = acpConfig.hostUrl ?? metadata?.hostUrl,
         parsedUrl = isNonEmptyString(hostUrl) ? URL.parse(hostUrl) : null,
         hostClean = parsedUrl ? String(parsedUrl.hostname || '').toLowerCase().replace(/^\[|\]$/g, '') : '',
-        seatId    = acpConfig.seatId ?? metadata?.seatId,
-        sessionId = acpConfig.sessionId !== undefined ? acpConfig.sessionId : metadata?.sessionId;
+        seatId    = acpConfig.seatId ?? metadata?.seatId;
 
     return [
         [!isNonEmptyString(seatId), 'acp-session requires a non-empty seatId'],
-        [!parsedUrl || parsedUrl.protocol !== 'http:' || !loopbackHosts.has(hostClean), 'acp-session requires a loopback http hostUrl'],
-        [sessionId !== undefined && sessionId !== null && !isNonEmptyString(sessionId), 'acp-session sessionId must be a non-empty string when provided']
+        [!parsedUrl || parsedUrl.protocol !== 'http:' || !loopbackHosts.has(hostClean), 'acp-session requires a loopback http hostUrl']
     ];
 }
 
@@ -122,7 +120,7 @@ export function acpSessionRetryDelayMs(deferCount, baseDelayMs, outcomeReason = 
 }
 
 /**
- * @summary Hands a formatted wake digest, seat, and session over loopback to the Fleet host service
+ * @summary Hands a formatted wake digest and target seat over loopback to the Fleet host service
  * with the receiver's exact-body HMAC-SHA256 signature.
  *
  * Maps host outcomes directly into the receiver's durable vocabulary: `200 delivered` resolves as
@@ -145,8 +143,7 @@ export async function deliverAcpSession({adapterConfig, digest, effects, meta, r
     const
         acpConfig = adapterConfig?.acpSession && typeof adapterConfig.acpSession === 'object' ? adapterConfig.acpSession : {},
         hostUrl   = acpConfig.hostUrl ?? meta.hostUrl,
-        seatId    = acpConfig.seatId ?? meta.seatId,
-        sessionId = acpConfig.sessionId !== undefined ? acpConfig.sessionId : (meta.sessionId ?? null);
+        seatId    = acpConfig.seatId ?? meta.seatId;
 
     if (!isNonEmptyString(hostUrl)) {
         return skipped('acp-session-host-url-missing');
@@ -187,8 +184,7 @@ export async function deliverAcpSession({adapterConfig, digest, effects, meta, r
                 }
             } : {}),
             eventId,
-            seatId   : seatId.trim(),
-            sessionId: isNonEmptyString(sessionId) ? sessionId.trim() : null,
+            seatId: seatId.trim(),
             sourceEventIds,
             subscriptionId
         },

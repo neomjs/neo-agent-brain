@@ -38,7 +38,7 @@ const AGENT = fileURLToPath(new URL('../fixtures/acpAgent.mjs', import.meta.url)
 
 /**
  * @summary End-to-end and unit verification of ACP seat wake delivery: all four seat
- * states, 10-digest coalescing during a running turn, wake during stop, stale-session refusal,
+ * states, 10-digest coalescing during a running turn, wake during stop, session-rotation delivery,
  * timeout-retry deduplication, fail-closed HMAC admission, manifest validation, and host restart
  * survival via the wake receiver's durable store.
  */
@@ -116,7 +116,7 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
                 service: svc
             }
         },
-        createReceiverStack = async ({attemptTimeoutMs = 2000, hostUrl, rotationRetryMs = 30, sessionId = 'session-1'} = {}) => {
+        createReceiverStack = async ({attemptTimeoutMs = 2000, hostUrl, rotationRetryMs = 30} = {}) => {
             const
                 state    = new WakeReceiverState({stateDir}),
                 manifest = {
@@ -126,10 +126,9 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
                             agentIdentity,
                             signingKey,
                             harnessTargetMetadata: {
-                                adapter  : 'acp-session',
+                                adapter: 'acp-session',
                                 hostUrl,
-                                seatId,
-                                sessionId
+                                seatId
                             },
                             adapterConfig: {attemptTimeoutMs}
                         }
@@ -431,31 +430,28 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
         expect(seat.child).toBeNull()
     });
 
-    test('AC-2: a wake for an old session is refused as stale-session, named in the receiver record, and starts no new session', async () => {
+    test('AC-2: a wake delivers cleanly to the active session after session rotation without route changes or extra sessions', async () => {
         const first = createSeat();
 
         expect(await first.start()).toBe('idle');
         const oldSessionId = first.sessionId;
         await first.stop();
 
-        // Seat continues under a new session (session-2)
+        // Seat continues under a rotated session (session-2) while the route carries only seatId + hostUrl
         const second = createSeat(['--no-load'], {sessionId: oldSessionId});
 
         expect(await second.start()).toBe('idle');
         expect(second.sessionId).not.toBe(oldSessionId);
 
         const host     = await createHostService({seat: second});
-        const receiver = await createReceiverStack({hostUrl: host.hostUrl, sessionId: oldSessionId});
+        const receiver = await createReceiverStack({hostUrl: host.hostUrl});
 
         await receiver.postWake(buildEnvelope(41));
-        await until(async () => (await receiver.state.list('failed')).length === 1);
+        await until(async () => (await receiver.state.list('delivered')).length === 1);
 
-        const [failed] = await receiver.state.list('failed');
-
-        expect(failed.outcomeReason).toBe('acp-session:stale-session');
         expect(second.sessionId).toBe('session-2');
         expect(fs.existsSync(path.join(cwd, 'session-3.session.json'))).toBe(false);
-        expect(readSessionHistory('session-2').said).toEqual([])
+        expect(readSessionHistory('session-2').said[0].value).toContain('digest-item-41')
     });
 
     test('AC-3: a digest is delivered once even when the receiver times out and retries', async () => {
@@ -636,12 +632,11 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
                 trigger              : 'SENT_TO_ME',
                 harnessTarget        : 'a2a-webhook',
                 harnessTargetMetadata: {
-                    adapter  : 'acp-session',
-                    hostUrl  : 'http://127.0.0.1:8083/wake/acp',
+                    adapter: 'acp-session',
+                    hostUrl: 'http://127.0.0.1:8083/wake/acp',
                     seatId,
-                    sessionId: 'session-1',
                     signingKey,
-                    url      : 'http://127.0.0.1:18790/wake'
+                    url    : 'http://127.0.0.1:18790/wake'
                 }
             }]
         });
@@ -652,10 +647,9 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
         const resolver = createManifestAcpRouteResolver({manifestPath, logger: {warn() {}}});
 
         expect(loaded.routes[subscriptionId].harnessTargetMetadata).toEqual({
-            adapter  : 'acp-session',
-            hostUrl  : 'http://127.0.0.1:8083/wake/acp',
-            seatId,
-            sessionId: 'session-1'
+            adapter: 'acp-session',
+            hostUrl: 'http://127.0.0.1:8083/wake/acp',
+            seatId
         });
         expect(await resolver(subscriptionId)).toEqual({
             agentIdentity,
@@ -683,7 +677,7 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
             route   : {
                 agentIdentity,
                 adapterConfig        : {attemptTimeoutMs: 1000},
-                harnessTargetMetadata: {adapter: 'acp-session', hostUrl: 'http://127.0.0.1:8083/wake/acp', seatId, sessionId: 'session-1'}
+                harnessTargetMetadata: {adapter: 'acp-session', hostUrl: 'http://127.0.0.1:8083/wake/acp', seatId}
             },
             sourceEventIds: ['MESSAGE:acp-81'],
             subscriptionId
@@ -698,7 +692,7 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
         expect(recovered.outcomeReason).toBe('receiver-restarted-acp-reconciliation')
     });
 
-    test('bridge survives // paths, enforces Host before /wake/acp, accepts null sessionId and [::1] manifest URLs', async () => {
+    test('bridge survives // paths, enforces Host before /wake/acp, and accepts seat-only routes and [::1] manifest URLs', async () => {
         const seat = createSeat();
 
         expect(await seat.start()).toBe('idle');
@@ -710,8 +704,8 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
 
         expect(slashRes.status).toBe(401);
 
-        // Route with sessionId: null delivers cleanly to an idle seat
-        const receiver = await createReceiverStack({hostUrl: host.hostUrl, rotationRetryMs: 30, sessionId: null});
+        // Route carrying only seatId + hostUrl (no sessionId) delivers cleanly to an idle seat
+        const receiver = await createReceiverStack({hostUrl: host.hostUrl, rotationRetryMs: 30});
 
         expect((await receiver.postWake(buildEnvelope(90))).status).toBe(202);
         await until(async () => (await receiver.state.list('delivered')).length === 1);
@@ -727,7 +721,7 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
                     agentIdentity,
                     signingKey,
                     adapterConfig        : {attemptTimeoutMs: 1000},
-                    harnessTargetMetadata: {adapter: 'acp-session', hostUrl: 'http://[::1]:8083/wake/acp', seatId, sessionId: 'session-1'}
+                    harnessTargetMetadata: {adapter: 'acp-session', hostUrl: 'http://[::1]:8083/wake/acp', seatId}
                 }
             }
         }), {mode: 0o600});
@@ -781,7 +775,7 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
                     agentIdentity,
                     signingKey,
                     adapterConfig        : {attemptTimeoutMs: 1000},
-                    harnessTargetMetadata: {adapter: 'acp-session', hostUrl: host2.hostUrl, seatId, sessionId}
+                    harnessTargetMetadata: {adapter: 'acp-session', hostUrl: host2.hostUrl, seatId}
                 },
                 'WAKE_SUB:other': {
                     agentIdentity        : '@other',
@@ -802,7 +796,7 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
                     agentIdentity,
                     signingKey,
                     adapterConfig        : {attemptTimeoutMs: 1000},
-                    harnessTargetMetadata: {adapter: 'acp-session', hostUrl: host2.hostUrl, seatId, sessionId}
+                    harnessTargetMetadata: {adapter: 'acp-session', hostUrl: host2.hostUrl, seatId}
                 },
                 'WAKE_SUB:other': {
                     agentIdentity        : '@other',

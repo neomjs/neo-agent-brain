@@ -553,33 +553,26 @@ class Seat extends Base {
      * genuine turn progress (a non-replay progress `session/update`, `session/request_permission`, or
      * turn completion). While the seat is `busy`, `asks`, `login`, or `starting`, incoming digests
      * accumulate in memory in {@link #wakeQueue} without cancelling any running turn and coalesce into
-     * one bounded prompt once the seat becomes `idle`. Digests for a stopped, ending, failed, or
-     * mismatched session are refused with an explicit reason and never start a second session.
+     * one bounded prompt once the seat becomes `idle`. Digests for a stopped, ending, or failed seat
+     * are refused with an explicit reason and never start a second session.
      * @param {Object}        options
      * @param {String|null}   [options.deliveryId=null]     Stable wake delivery identifier (`recordKey`) used for retry deduplication.
      * @param {String}        options.digest                Formatted wake digest text (`formatLocalWakeDigest`).
      * @param {Object|null}   [options.envelope=null]       Structured wake envelope for bounded batch coalescing via `formatPrimaryWakeBatch`.
-     * @param {String|null}   [options.sessionId=null]      Optional target ACP session identifier; refused when both target and active session are set and differ.
      * @param {String[]|null} [options.sourceEventIds=null] Source event identifiers belonging to this digest.
      * @returns {Promise<Object>} Immediate non-blocking outcome `{accepted, status, ...}`.
      */
-    deliverWake({deliveryId=null, digest, envelope=null, sessionId=null, sourceEventIds=null}={}) {
+    deliverWake({deliveryId=null, digest, envelope=null, sourceEventIds=null}={}) {
         let me = this;
 
         if (typeof digest !== 'string' || digest.trim().length === 0) {
             return Promise.resolve({accepted: false, reason: 'invalid-digest', state: me.state, status: 'refused'})
         }
 
-        const
-            id     = typeof deliveryId === 'string' && deliveryId.trim() ? deliveryId.trim() : null,
-            target = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null;
+        const id = typeof deliveryId === 'string' && deliveryId.trim() ? deliveryId.trim() : null;
 
         if (id && me.deliveredWakes.has(id)) {
             const prior = me.deliveredWakes.get(id);
-
-            if (target && prior.sessionId && target !== prior.sessionId) {
-                return Promise.resolve({accepted: false, reason: 'stale-session', state: me.state, status: 'refused'})
-            }
 
             return Promise.resolve({
                 accepted      : true,
@@ -593,10 +586,6 @@ class Seat extends Base {
 
         if (id && me.activeWakeTurn?.deliveryIds.includes(id)) {
             const batch = me.activeWakeTurn;
-
-            if (target && batch.sessionId && target !== batch.sessionId) {
-                return Promise.resolve({accepted: false, reason: 'stale-session', state: me.state, status: 'refused'})
-            }
 
             if (batch.settled) {
                 return Promise.resolve({
@@ -631,10 +620,6 @@ class Seat extends Base {
             return Promise.resolve({accepted: false, reason: 'seat-stopped', state: me.state, status: 'refused'})
         }
 
-        if (target && me.sessionId && target !== me.sessionId) {
-            return Promise.resolve({accepted: false, reason: 'stale-session', state: me.state, status: 'refused'})
-        }
-
         if (id && me.wakeQueue.some(item => item.deliveryId === id)) {
             return Promise.resolve({
                 accepted    : false,
@@ -650,7 +635,7 @@ class Seat extends Base {
             sources = Array.isArray(sourceEventIds) && sourceEventIds.length > 0
                 ? sourceEventIds
                 : (Array.isArray(envelope?.payload?.sourceEventIds) ? envelope.payload.sourceEventIds : []),
-            entry   = {deliveryId: id, digest, envelope, sessionId: target, sourceEventIds: sources};
+            entry   = {deliveryId: id, digest, envelope, sourceEventIds: sources};
 
         me.wakeQueue.push(entry);
         me.updateWakeState();
@@ -793,8 +778,7 @@ class Seat extends Base {
     /**
      * @summary Drains queued wake digests in {@link #wakeQueue} into one bounded coalesced `session/prompt`
      * turn when the seat is idle, using `formatPrimaryWakeBatch` capped at `MAX_PRIMARY_WAKE_BATCH_EVENTS`
-     * events and `MAX_WAKE_BATCH_BYTES` bytes. Overflow entries remain queued for the next idle boundary,
-     * and entries whose pinned `sessionId` no longer matches are dropped.
+     * events and `MAX_WAKE_BATCH_BYTES` bytes. Overflow entries remain queued for the next idle boundary.
      * @protected
      */
     flushWakeQueue() {
@@ -804,14 +788,9 @@ class Seat extends Base {
             return
         }
 
-        const eligible = me.wakeQueue.filter(item => !item.sessionId || item.sessionId === me.sessionId);
+        const eligible = me.wakeQueue;
 
         me.wakeQueue = [];
-
-        if (!eligible.length) {
-            me.updateWakeState();
-            return
-        }
 
         const
             selected = [],

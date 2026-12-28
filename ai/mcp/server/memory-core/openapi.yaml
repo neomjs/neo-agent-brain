@@ -4181,7 +4181,6 @@ paths:
                     appName:          {type: string}
                     hostUrl:          {type: string}
                     seatId:           {type: string}
-                    sessionId:        {type: string, nullable: true}
                     envelopePath:     {type: string}
                     lockPath:         {type: string}
                     tokenPath:        {type: string}

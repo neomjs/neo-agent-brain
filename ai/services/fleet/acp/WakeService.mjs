@@ -288,7 +288,6 @@ class WakeService extends Base {
                     digest        : body.digest,
                     envelope      : body.envelope ?? null,
                     seatId        : body.seatId,
-                    sessionId     : body.sessionId ?? null,
                     sourceEventIds: Array.isArray(body.sourceEventIds) ? body.sourceEventIds : null,
                     subscriptionId
                 });
@@ -319,7 +318,6 @@ class WakeService extends Base {
      * @param {String}        options.digest
      * @param {Object|null}   [options.envelope=null]
      * @param {String}        options.seatId
-     * @param {String|null}   [options.sessionId=null]
      * @param {String[]|null} [options.sourceEventIds=null]
      * @param {String|null}   [options.subscriptionId=null]
      * @returns {Promise<Object>}
@@ -329,7 +327,6 @@ class WakeService extends Base {
         digest,
         envelope       = null,
         seatId,
-        sessionId      = null,
         sourceEventIds = null,
         subscriptionId = null
     }={}) {
@@ -353,7 +350,6 @@ class WakeService extends Base {
             deliveryId,
             digest,
             envelope,
-            sessionId,
             sourceEventIds
         })
     }
