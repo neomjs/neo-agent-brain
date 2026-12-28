@@ -66,6 +66,7 @@ import {describeOperatorSeatConflation, operatorSeatConflationWarning} from './o
 import {dispatchFleetRequest}                                          from './dispatchFleetRequest.mjs';
 import {startFleetBridgeServer}                                        from './fleetBridgeServer.mjs';
 import {createFleetWakeFanout}                                         from './fleetWakeFanout.mjs';
+import SeatStreamHub                                                   from './acp/SeatStreamHub.mjs';
 import {probeExistingFleetServer, resolveFleetBearer, resolveFleetViewer,
         resolveFleetViewerClaim}                                          from './fleetLaunchContract.mjs';
 import {FORGE_PAT_BEARER_CLASSES,
@@ -368,6 +369,7 @@ async function boot() {
 
     const
         eventFanout    = createFleetWakeFanout(),
+        seatStreamHub  = Neo.create(SeatStreamHub),
         emitFleetTopic = (topic, observedAt = null) => viewer?.agentIdentityNodeId
             ? eventFanout.publishTopic(viewer.agentIdentityNodeId, {topic, observedAt})
             : null,
@@ -1001,6 +1003,7 @@ async function boot() {
             bearerToken,
             dispatch      : bridgeDispatch,
             eventFanout,
+            seatStreamHub,
             viewerContext : viewer,
             allowedOrigins: origins,
             // The launcher's custody decision, resolved at the use site: Agent Institution arms
@@ -1266,6 +1269,7 @@ async function boot() {
             await closeObservedWorkAndPlane();
         } finally {
             eventFanout.dispose();
+            seatStreamHub.destroy();
             ownedServer?.close();
         }
         if (error?.code !== 'EADDRINUSE' || ownedServer) {

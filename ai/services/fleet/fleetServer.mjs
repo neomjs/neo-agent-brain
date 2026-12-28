@@ -36,6 +36,11 @@ import {isEntryModule}                                      from '../shared/isEn
 import {resolveFleetViewerClaim}                            from './fleetLaunchContract.mjs';
 import {dispatchFleetS1Request, FLEET_METHOD_SCOPE_CLASSES} from './fleetServerPolicy.mjs';
 import {wireDeploymentStateReadSource}                      from './wireDeploymentStateReadSource.mjs';
+import SeatStreamHub, {
+    parseSeatStreamAfter,
+    SAFE_SEAT_ID_RE,
+    SEAT_STREAM_REFUSED_ERROR
+}                                                           from './acp/SeatStreamHub.mjs';
 import {
     createFleetWireResponse,
     FLEET_WIRE_RESPONSE_STATES,
@@ -291,18 +296,25 @@ function adaptFleetWireErrorResponse(req, res, next) {
  * @param {Object} [options.wakeFanout] Wake fan-out registry override (tests); defaults to a
  *     fresh {@link createFleetWakeFanout} instance, exposed on the returned app as
  *     `app.fleetWakeFanout` for the boot entry's arming step.
+ * @param {Neo.ai.services.fleet.acp.SeatStreamHub|null} [options.seatStreamHub=null] Optional
+ *     ACP seat stream hub override (tests); defaults to a fresh {@link SeatStreamHub} instance,
+ *     exposed as `app.seatStreamHub`.
+ * @param {Function|null} [options.authorizeSeatStream=null] Optional `(fleetRequestContext, seatId) => Boolean`
+ *     seat authorization predicate override (tests); defaults to `FleetRegistryService.operatesSeat`.
  * @returns {Promise<Object>} Configured Express application.
  */
 export async function createFleetServerApp({
-    aiConfig          = AiConfig,
-    authService       = AuthService,
-    transportService  = TransportService,
-    logger            = defaultLogger,
-    dispatch          = (request, requestContext) => dispatchFleetS1Request(request, FleetControlBridge, requestContext),
-    runInContext      = (context, callback) => RequestContextService.run(context, callback),
-    planeGuard        = assertFleetPlaneReady,
-    maxBodyBytes      = 1024 * 1024,
-    wakeFanout        = null
+    aiConfig            = AiConfig,
+    authService         = AuthService,
+    transportService    = TransportService,
+    logger              = defaultLogger,
+    dispatch            = (request, requestContext) => dispatchFleetS1Request(request, FleetControlBridge, requestContext),
+    runInContext        = (context, callback) => RequestContextService.run(context, callback),
+    planeGuard          = assertFleetPlaneReady,
+    maxBodyBytes        = 1024 * 1024,
+    wakeFanout          = null,
+    seatStreamHub       = null,
+    authorizeSeatStream = null
 }={}) {
     const observedPlane = planeGuard({aiConfig});
 
@@ -324,6 +336,12 @@ export async function createFleetServerApp({
     const fanout = wakeFanout ?? createFleetWakeFanout({logger});
 
     app.fleetWakeFanout = fanout;
+
+    const seatHub = seatStreamHub ?? Neo.create(SeatStreamHub, {
+        ...(aiConfig !== AiConfig && aiConfig?.fleet?.agentsRoot ? {agentsRoot: aiConfig.fleet.agentsRoot} : {})
+    });
+
+    app.seatStreamHub = seatHub;
 
     // Rate bound for the signature-admitted receiver: per KNOWN subscription (their population
     // bounds the store), while every unknown-id request shares ONE bucket — an id-rotating
@@ -553,6 +571,76 @@ export async function createFleetServerApp({
         }
 
         res.status(200).json(createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.ok, {result: outcome.result}))
+    });
+
+    // Live per-seat ACP transcript SSE stream: rides the exact same admission chain as `/fleet/events`
+    // while staying off `/fleet/events` so a loud agent never delays other seats' invalidations.
+    // Non-enumerating authorization runs BEFORE any seat-existence or cap check so unauthorized
+    // viewers receive the exact same 403 refusal whether the seat exists or not.
+    const
+        seatStreamLimiter = rateLimit({
+            windowMs       : 60_000,
+            limit          : 120,
+            standardHeaders: false,
+            legacyHeaders  : false,
+            validate       : {xForwardedForHeader: false},
+            keyGenerator   : req => resolveViewerStreamKey(req.fleetRequestContext, app.fleetWakeArming?.provenIdentity?.() ?? null)
+                ?? 'unidentified',
+            handler        : (req, res) => res.status(429).json(createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {
+                error: 'fleet: too many seat stream attempts'
+            }))
+        }),
+        isSeatAuthorized  = (context, seatId) => {
+            if (typeof seatId !== 'string' || !SAFE_SEAT_ID_RE.test(seatId)) return false;
+
+            if (typeof authorizeSeatStream === 'function') {
+                return authorizeSeatStream(context, seatId) === true
+            }
+
+            return FleetRegistryService.operatesSeat(context?.ownerPrincipal ?? null, seatId)?.operates === true
+        };
+
+    app.get('/fleet/seats/:id/stream', seatStreamLimiter, (req, res) => {
+        const
+            proven    = app.fleetWakeArming?.provenIdentity?.() ?? null,
+            viewerKey = resolveViewerStreamKey(req.fleetRequestContext, proven),
+            seatId    = req.params.id;
+
+        if (!viewerKey || !isSeatAuthorized(req.fleetRequestContext, seatId)) {
+            res.status(403).json(createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {
+                error: SEAT_STREAM_REFUSED_ERROR
+            }));
+            return
+        }
+
+        const parsedAfter = parseSeatStreamAfter({
+            lastEventId: req.headers['last-event-id'],
+            queryAfter : req.query?.after
+        });
+
+        if (!parsedAfter.ok) {
+            res.status(400).json(createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {
+                error: parsedAfter.error
+            }));
+            return
+        }
+
+        const
+            sessionId = typeof req.query?.sessionId === 'string' ? req.query.sessionId : null,
+            admitted  = seatHub.openStream({
+                after    : parsedAfter.after,
+                req,
+                res,
+                seatId,
+                sessionId,
+                viewerKey
+            });
+
+        if (!admitted.accepted && !res.headersSent && !res.destroyed) {
+            res.status(admitted.status ?? 429).json(createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {
+                error: `fleet: ${admitted.reason}`
+            }))
+        }
     });
 
     app.post('/fleet', async (req, res) => {
@@ -1447,6 +1535,7 @@ export async function startFleetServer(options={}) {
                 manualBridge.manualFamilyActHandler = null;
             }
             app.fleetWakeFanout.dispose();
+            app.seatStreamHub?.destroy();
             app.fleetWakeArming.close().catch(() => {/* session teardown is best-effort on shutdown */});
             return originalClose(callback)
         };

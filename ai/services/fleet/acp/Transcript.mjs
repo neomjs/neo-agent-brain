@@ -46,6 +46,12 @@ const
  * @extends Neo.core.Base
  */
 class Transcript extends Base {
+    /**
+     * @member {Boolean} observable=true
+     * @static
+     */
+    static observable = true
+
     static config = {
         /**
          * @member {String} className='Neo.ai.services.fleet.acp.Transcript'
@@ -393,6 +399,36 @@ class Transcript extends Base {
     }
 
     /**
+     * @summary Returns a redacted shallow snapshot of any currently open in-flight streaming buffers
+     * (`openStream`, `openTools`, `openPlan`) so a newly attached live SSE stream can sync immediately.
+     * @returns {{baseSeq: Number, openPlan: Object|null, openStream: Object|null, openTools: Object[], sessionId: String|null, turn: Number}}
+     */
+    getOpenSnapshot() {
+        let me = this;
+
+        return {
+            baseSeq   : me.seq,
+            openPlan  : me.openPlan ? me.redactLive(me.openPlan) : null,
+            openStream: me.openStream ? me.redactLive(me.openStream) : null,
+            openTools : [...me.openTools.values()].map(tool => me.redactLive(tool)),
+            sessionId : me.sessionId,
+            turn      : me.turn
+        }
+    }
+
+    /**
+     * @summary Redacts one live payload through the shared credential redactor and any active seat redactor.
+     * @param {*} value
+     * @returns {*}
+     * @protected
+     */
+    redactLive(value) {
+        const base = redactValue(value);
+
+        return this.seat?.redact ? this.seat.redact(base) : base
+    }
+
+    /**
      * @summary Lists all recorded sessions for this seat.
      * @returns {{agentId: String|null, sessions: Object[]}}
      */
@@ -565,6 +601,37 @@ class Transcript extends Base {
             if (flushed) me.flushStream({stream: flushed});
             if (replay)  open.replayed = true;
             me.openStream = open;
+
+            const
+                content   = update.content,
+                rawText   = typeof content === 'string'
+                    ? content
+                    : (content && typeof content === 'object' && content.type === 'text' && typeof content.text === 'string'
+                        ? content.text
+                        : ''),
+                rawBlock  = content && typeof content === 'object' && !(content.type === 'text' && typeof content.text === 'string')
+                    ? content
+                    : null,
+                chunkText = rawText ? me.redactLive(rawText) : '',
+                block     = rawBlock ? me.redactLive(rawBlock) : null;
+
+            if (chunkText || block) {
+                me.fire('chunk', {
+                    agentId   : me.agentId ?? null,
+                    baseSeq   : me.seq,
+                    block,
+                    kind      : open.kind,
+                    offset    : open.text.length - rawText.length,
+                    replayed  : Boolean(replay),
+                    role      : open.role,
+                    sessionId : me.sessionId,
+                    text      : chunkText,
+                    totalLen  : open.text.length,
+                    transcript: me,
+                    turn      : me.turn
+                })
+            }
+
             return
         }
 
@@ -584,7 +651,16 @@ class Transcript extends Base {
                 me.openTools.delete(id);
                 me.writeToolCall(merged, {interrupted: merged.status === 'cancelled', replayed: Boolean(merged.replayed)})
             } else {
-                me.openTools.set(id, merged)
+                me.openTools.set(id, merged);
+                me.fire('toolProgress', {
+                    agentId   : me.agentId ?? null,
+                    baseSeq   : me.seq,
+                    replayed  : Boolean(replay),
+                    sessionId : me.sessionId,
+                    tool      : me.redactLive(merged),
+                    transcript: me,
+                    turn      : me.turn
+                })
             }
 
             return
@@ -593,6 +669,15 @@ class Transcript extends Base {
         if (kind === 'plan') {
             me.flushStream();
             me.openPlan = {entries: update.entries ?? [], replayed: Boolean(replay)};
+            me.fire('planProgress', {
+                agentId   : me.agentId ?? null,
+                baseSeq   : me.seq,
+                entries   : me.redactLive(me.openPlan.entries),
+                replayed  : Boolean(replay),
+                sessionId : me.sessionId,
+                transcript: me,
+                turn      : me.turn
+            });
             return
         }
 
@@ -850,6 +935,13 @@ class Transcript extends Base {
         }
 
         fs.writeSync(me.fd, line);
+
+        me.fire('entry', {
+            agentId   : me.agentId ?? null,
+            entry,
+            sessionId : me.sessionId,
+            transcript: me
+        });
 
         return entry
     }

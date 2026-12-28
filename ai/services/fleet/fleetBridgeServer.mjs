@@ -6,6 +6,11 @@ import {
     createFleetWireResponse,
     FLEET_WIRE_RESPONSE_STATES
 } from '../../../src/fleet/contract/wire.mjs';
+import {
+    parseSeatStreamAfter,
+    SAFE_SEAT_ID_RE,
+    SEAT_STREAM_REFUSED_ERROR
+} from './acp/SeatStreamHub.mjs';
 import {isLocalBearerToken}         from '../../mcp/server/shared/helpers/localBearer.mjs';
 
 /**
@@ -68,6 +73,10 @@ import {isLocalBearerToken}         from '../../mcp/server/shared/helpers/localB
  *     audiences. `null`/empty is the honest not-armed state.
  * @param {Object|null} [opts.eventFanout=null] Optional `{registerStream, dispose}` SSE fan-out
  *     serving `GET /fleet/events` behind the ingress guard and disposed on `drainFleetRequests`.
+ * @param {Object|null} [opts.seatStreamHub=null] Optional `{openStream, destroy}` hub serving
+ *     `GET /fleet/seats/:id/stream` behind the ingress guard and destroyed on `drainFleetRequests`.
+ * @param {Function|null} [opts.authorizeSeatStream=null] Optional `(viewerContext, seatId) => Boolean`
+ *     seat authorization predicate for `GET /fleet/seats/:id/stream`.
  * @param {Function|null} [opts.readPlaneAdmission=null] Optional `() => Promise<{ok, identity, fleetDataDir}|null>`
  *     hook forwarding the attached plane's admission identity (`ownerPrincipal` or `ownerResolution`)
  *     and `fleetDataDir` onto `GET /fleet/probe` without altering the local `200 OK` launch receipt on absence or failure.
@@ -85,10 +94,12 @@ export function startFleetBridgeServer({
     runInContext       = null,
     allowedOrigins     = ['http://localhost:8080', 'http://127.0.0.1:8080'],
     extraAllowedHosts  = [],
-    bearerHandshake    = false,
-    mcAuthorization    = null,
-    eventFanout        = null,
-    readPlaneAdmission = null
+    bearerHandshake     = false,
+    mcAuthorization     = null,
+    eventFanout         = null,
+    seatStreamHub       = null,
+    authorizeSeatStream = null,
+    readPlaneAdmission  = null
 } = {}) {
     if (!isLocalBearerToken(bearerToken)) {
         throw new TypeError('[fleet] startup refused: a canonical 32-byte unpadded-base64url bearerToken is required (fail-closed ingress)')
@@ -96,6 +107,14 @@ export function startFleetBridgeServer({
 
     if (eventFanout !== null && (typeof eventFanout?.registerStream !== 'function' || typeof eventFanout?.dispose !== 'function')) {
         throw new TypeError('[fleet] startup refused: eventFanout must be null or expose registerStream + dispose')
+    }
+
+    if (seatStreamHub !== null && (typeof seatStreamHub?.openStream !== 'function' || typeof seatStreamHub?.destroy !== 'function')) {
+        throw new TypeError('[fleet] startup refused: seatStreamHub must be null or expose openStream + destroy')
+    }
+
+    if (authorizeSeatStream !== null && typeof authorizeSeatStream !== 'function') {
+        throw new TypeError('[fleet] startup refused: authorizeSeatStream must be null or a function')
     }
 
     if (readPlaneAdmission !== null && typeof readPlaneAdmission !== 'function') {
@@ -211,7 +230,21 @@ export function startFleetBridgeServer({
         }
 
         // Exact-path match — a sibling path like /fleetx must fail closed, never reach dispatch.
-        const {pathname} = new URL(req.url, 'http://127.0.0.1');
+        let parsedUrl;
+
+        try {
+            parsedUrl = new URL(req.url, 'http://127.0.0.1')
+        } catch {
+            res.setHeader('Connection', 'close');
+            return respond(
+                res,
+                400,
+                createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: 'fleet: malformed request URL'}),
+                decision.corsOrigin
+            )
+        }
+
+        const {pathname} = parsedUrl;
 
         // The boot/probe contract: an authenticated relauncher proves "same token, same viewer"
         // before reusing this process. Carries identity facts only — never the bearer itself.
@@ -279,6 +312,72 @@ export function startFleetBridgeServer({
                 respond(
                     res,
                     admitted.reason === 'stream registry disposed' ? 503 : 429,
+                    createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: `fleet: ${admitted.reason}`}),
+                    decision.corsOrigin
+                )
+            }
+            return
+        }
+
+        const seatStreamMatch = req.method === 'GET' && seatStreamHub
+            ? pathname.match(/^\/fleet\/seats\/([^/]+)\/stream$/)
+            : null;
+
+        if (seatStreamMatch) {
+            let seatId = null;
+
+            try {
+                seatId = decodeURIComponent(seatStreamMatch[1])
+            } catch {
+                seatId = null
+            }
+
+            const permitted = Boolean(seatId && SAFE_SEAT_ID_RE.test(seatId)) && (
+                authorizeSeatStream ? authorizeSeatStream(viewerContext, seatId) === true : true
+            );
+
+            if (!permitted) {
+                res.setHeader('Connection', 'close');
+                return respond(
+                    res,
+                    403,
+                    createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: SEAT_STREAM_REFUSED_ERROR}),
+                    decision.corsOrigin
+                )
+            }
+
+            const parsedAfter = parseSeatStreamAfter({
+                lastEventId: req.headers['last-event-id'],
+                queryAfter : parsedUrl.searchParams.get('after')
+            });
+
+            if (!parsedAfter.ok) {
+                res.setHeader('Connection', 'close');
+                return respond(
+                    res,
+                    400,
+                    createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: parsedAfter.error}),
+                    decision.corsOrigin
+                )
+            }
+
+            const
+                sessionId = parsedUrl.searchParams.get('sessionId'),
+                admitted  = seatStreamHub.openStream({
+                    after     : parsedAfter.after,
+                    corsOrigin: decision.corsOrigin,
+                    req,
+                    res,
+                    seatId,
+                    sessionId,
+                    viewerKey : viewerContext.agentIdentityNodeId
+                });
+
+            if (!admitted.accepted && !res.headersSent && !res.destroyed) {
+                res.setHeader('Connection', 'close');
+                respond(
+                    res,
+                    admitted.status ?? 429,
                     createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: `fleet: ${admitted.reason}`}),
                     decision.corsOrigin
                 )
@@ -361,6 +460,7 @@ export function startFleetBridgeServer({
         if (drain) return drain;
         accepting = false;
         eventFanout?.dispose();
+        seatStreamHub?.destroy();
         drain = new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 server.closeAllConnections();
