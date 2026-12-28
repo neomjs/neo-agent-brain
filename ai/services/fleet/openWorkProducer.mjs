@@ -33,11 +33,13 @@ import {
 import {
     enrichOutsideAssistanceReceipts,
     enrichPullRequestOutsideCommits,
-    extractPullRequestCommits
+    extractPullRequestCommits,
+    outsideCommentReader
 } from '../github-workflow/outsideRepairEvidence.mjs';
 import {
     normalizePullRequest, normalizeTerminal, normalizeCloseout, normalizeUnblocked, reduceOpenWork
 } from './openWorkReducer.mjs';
+import OpenWorkAdmission                                    from './openWorkAdmission.mjs';
 import {DEFAULT_RUNWAY_REPOS, evaluateColdReadyRunway}      from './openWorkRunway.mjs';
 import {redactReadFailure}                                  from './redactReadFailure.mjs';
 import {classifyHttpCredentialRefusal, credentialRefusalOf} from './seatGitIdentity.mjs';
@@ -360,6 +362,7 @@ function classifySeatReadFailure(error, reason) {
  * @param {Number} [options.intervalMs] The existing producer cadence, recorded for gap assessment.
  * @param {Number}   [options.overlapMs]
  * @param {Number}   [options.concurrency] Maximum distinct seat-reader lanes executing concurrently per pulse.
+ * @param {Object} [options.contributorPolicy] Engine module for isolated policy replays.
  * @param {Function|null} [options.readRunway] Optional read-only hook `({slugs, reader, at, previous}) => Promise<Object|undefined>`
  *     evaluating the canonical Engine cold-ready contributor runway within the existing pulse.
  * @returns {{pulse: Function, getState: Function}}
@@ -376,7 +379,8 @@ export function createOpenWorkProducer({
     intervalMs       = 60000,
     overlapMs        = OVERLAP_MS,
     concurrency      = SEAT_CONCURRENCY,
-    readRunway       = null
+    readRunway       = null,
+    contributorPolicy
 }) {
     let state = FRESH, loadFailure = null, running = null;
 
@@ -595,6 +599,13 @@ export function createOpenWorkProducer({
                 .map(seat => seat.login)
                 .filter(Boolean))],
             searches         = {seatLogins, authoredLogins, outsideComplete: outside.complete, missedReviewers, ...(terminalIncompleteLogins.length ? {terminalIncompleteLogins} : {})},
+            threads          = new Map(),
+            commentsFor      = node => {
+                const [owner, repo] = (node.repository?.nameWithOwner ?? '').split('/'),
+                      key           = node.repository?.nameWithOwner + '#' + node.number;
+                if (!threads.has(key)) threads.set(key, outsideCommentReader({rest: outsideReader?.rest, owner, repo, number: node.number}));
+                return threads.get(key)
+            },
             enrichedOutside  = await Promise.all(outsideNodes.map(async node => {
                 const
                     repoSlug = node?.repository?.nameWithOwner,
@@ -619,6 +630,7 @@ export function createOpenWorkProducer({
                         authorAssociation: node?.authorAssociation,
                         comments         : node?.comments?.nodes ?? [],
                         commentsTruncated: node?.comments?.pageInfo?.hasPreviousPage === true,
+                        readComments     : commentsFor(node),
                         commits          : parsed.commits,
                         commitsComplete  : parsed.commitsComplete,
                         mode,
@@ -637,9 +649,10 @@ export function createOpenWorkProducer({
                 };
             })),
             byKey            = rows => [...new Map(rows.map(row => [row.key, row])).values()],
+            observe          = (node, apiBase) => ({node, apiBase, row: normalizePullRequest(node, identities, {apiBase})}),
             observations     = [
-                ...answered.flatMap(read => read.nodes.map(node => normalizePullRequest(node, identities, {apiBase: read.apiBase}))),
-                ...enrichedOutside.map(node => normalizePullRequest(node, identities, {apiBase: outsideReader?.apiBase}))
+                ...answered.flatMap(read => read.nodes.map(node => observe(node, read.apiBase))),
+                ...enrichedOutside.map(node => observe(node, outsideReader?.apiBase))
             ],
             openByKey        = new Map(),
             terminal         = {rows: byKey(answered.flatMap(read => read.ended.nodes).map(node => normalizeTerminal(node, identities))), complete: !failed.some(read => owes(read.seat)) && answered.every(read => !owes(read.seat) || read.ended.complete)},
@@ -652,15 +665,19 @@ export function createOpenWorkProducer({
                 .filter(([login, mark]) => login && mark));
 
         // The outside read carries richer evidence. It takes precedence only when the heads agree.
-        for (const row of observations) {
-            const prior = openByKey.get(row.key);
+        for (const entry of observations) {
+            const row = entry.row, prior = openByKey.get(row.key);
 
-            if (prior && prior.head !== row.head) {
+            if (prior && prior.row.head !== row.head) {
                 searches.disputedHeads ??= {};
                 searches.disputedHeads[row.key] = true
             }
-            openByKey.set(row.key, row)
+            openByKey.set(row.key, entry)
         }
+
+        await OpenWorkAdmission.apply([...openByKey.values()]
+            .filter(({row, apiBase}) => !searches.disputedHeads?.[row.key] && apiBase === outsideReader?.apiBase)
+            .map(({node, row}) => ({node, row, readComments: commentsFor(node)})), outsideReader, at, contributorPolicy);
 
         for (const {login, mark, window, ended} of answered) {
             const reached = window && shift(window.until, -overlapMs);
@@ -687,7 +704,7 @@ export function createOpenWorkProducer({
             },
             // the earliest seat's watermark bounds what is still closing, and seeds a seat that joins later
             watermark = Object.values(marks).map(mark => mark.watermark).filter(Boolean).sort()[0] ?? null,
-            rows      = [...openByKey.values()],
+            rows      = [...openByKey.values()].map(entry => entry.row),
             next      = reduceOpenWork({previous: state.snapshot, observed: {rows, complete, missed, searches}, terminal, closeout, since: state.watermark ?? null, id: at, identities}),
             coverage  = !searches.disputedHeads && complete && outside.complete && closeoutRead.complete && !rows.some(row => row.partial) && terminal.complete ? 'complete' : 'partial',
             readerOf  = new Map(seats.filter(seat => seat.query && answered.some(read => read.seat === seat.seat)).map(seat => [seat.seat, seat])),
