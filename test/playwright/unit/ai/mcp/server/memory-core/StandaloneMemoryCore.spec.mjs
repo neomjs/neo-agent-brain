@@ -830,14 +830,14 @@ test.describe('Standalone Memory Core MCP Server', () => {
         }
     });
 
-    test('AC-5 (#2835): stamps normalized MCP initialize clientInfo.name as default agent, preserves explicit agent and unknown client names, keeps malformed initialize distinct from direct-fixture null fallback', async () => {
-        // 1. Harness normalization matrix: well-known aliases normalize; unknown non-empty names stay verbatim; blanks return null.
-        expect(normalizeStandaloneHarnessName('Claude Code')).toBe('claude-code');
-        expect(normalizeStandaloneHarnessName('claude-cli')).toBe('claude-code');
-        expect(normalizeStandaloneHarnessName('codex-cli')).toBe('codex');
-        expect(normalizeStandaloneHarnessName('Cursor IDE')).toBe('cursor');
-        expect(normalizeStandaloneHarnessName('Google-Antigravity')).toBe('antigravity');
-        expect(normalizeStandaloneHarnessName('Windsurf')).toBe('windsurf');
+    test('AC-5 (#2835): stamps metadata.harness from MCP initialize clientInfo.name on every turn, uses it as agent fallback, preserves explicit agent and unknown client names, and groups cleanly in getExplorerStats()', async () => {
+        // 1. Harness normalization matrix: real MCP clientInfo.name values normalize; unknown non-empty names stay verbatim; blanks return null.
+        expect(normalizeStandaloneHarnessName('claude-code')).toBe('claude-code');
+        expect(normalizeStandaloneHarnessName('codex-mcp-client')).toBe('codex');
+        expect(normalizeStandaloneHarnessName('antigravity-client')).toBe('antigravity');
+        expect(normalizeStandaloneHarnessName('gemini-cli-mcp-client')).toBe('gemini-cli');
+        expect(normalizeStandaloneHarnessName('cursor-vscode')).toBe('cursor');
+        expect(normalizeStandaloneHarnessName('opencode')).toBe('opencode');
         expect(normalizeStandaloneHarnessName('  custom-ide-harness  ')).toBe('custom-ide-harness');
         expect(normalizeStandaloneHarnessName('   ')).toBeNull();
         expect(normalizeStandaloneHarnessName(null)).toBeNull();
@@ -900,19 +900,24 @@ test.describe('Standalone Memory Core MCP Server', () => {
             expect(malformedResponse.error?.code).toBe(-32603);
             expect(malformedResponse.error?.message).toMatch(/clientInfo/i);
 
-            // 3. Two distinct real stdio MCP clients against the same workspace:
-            //    - Client A ('Claude Code' -> normalized 'claude-code'): omitted agent, blank agent, and explicit agent.
-            //    - Client B ('custom-ide-harness' -> preserved verbatim): omitted agent.
+            // 3. Real stdio MCP clients against the same workspace using actual clientInfo.name values:
+            //    - claude-code: omitted agent, blank agent, and explicit agent ('@neo-gemini-julia')
+            //    - codex-mcp-client -> 'codex': omitted agent and explicit agent ('assistant')
+            //    - antigravity-client -> 'antigravity': omitted agent
+            //    - custom-ide-harness -> preserved verbatim: omitted agent
             let claudeOmittedId;
             let claudeBlankId;
             let claudeExplicitId;
+            let codexOmittedId;
+            let codexExplicitId;
+            let antigravityId;
             let customClientId;
 
             const clientA = await connectStandaloneStdioClient({
                 dataRoot,
                 workspace : 'org/harness-stamp',
                 sessionId : 'session-harness-shared',
-                clientInfo: {name: 'Claude Code', version: '2.1.0'}
+                clientInfo: {name: 'claude-code', version: '2.1.212'}
             });
 
             try {
@@ -920,7 +925,7 @@ test.describe('Standalone Memory Core MCP Server', () => {
                     name     : 'add_memory',
                     arguments: {
                         prompt         : 'Harness stamp probe alpha omitted agent.',
-                        decisionContext: 'Verify handshake clientInfo.name stamps default agent.',
+                        decisionContext: 'Verify handshake clientInfo.name stamps default agent and metadata.harness.',
                         response       : 'Persisted with normalized claude-code stamp.'
                     }
                 });
@@ -943,8 +948,8 @@ test.describe('Standalone Memory Core MCP Server', () => {
                     name     : 'add_memory',
                     arguments: {
                         prompt         : 'Harness stamp probe gamma explicit caller agent.',
-                        decisionContext: 'Verify explicit agent takes precedence over MCP clientInfo.',
-                        response       : 'Persisted with explicit @neo-gemini-julia stamp.',
+                        decisionContext: 'Verify explicit agent stays verbatim while metadata.harness records claude-code.',
+                        response       : 'Persisted with explicit @neo-gemini-julia agent and claude-code harness.',
                         agent          : '@neo-gemini-julia'
                     }
                 });
@@ -952,6 +957,62 @@ test.describe('Standalone Memory Core MCP Server', () => {
                 claudeExplicitId = r3.structuredContent.id;
             } finally {
                 await clientA.close();
+            }
+
+            const clientCodex = await connectStandaloneStdioClient({
+                dataRoot,
+                workspace : 'org/harness-stamp',
+                sessionId : 'session-harness-shared',
+                clientInfo: {name: 'codex-mcp-client', version: '0.180.0'}
+            });
+
+            try {
+                const rc1 = await clientCodex.client.callTool({
+                    name     : 'add_memory',
+                    arguments: {
+                        prompt         : 'Harness stamp probe codex omitted agent.',
+                        decisionContext: 'Verify codex-mcp-client normalizes to codex.',
+                        response       : 'Persisted with codex harness.'
+                    }
+                });
+                expect(rc1.isError).toBeFalsy();
+                codexOmittedId = rc1.structuredContent.id;
+
+                const rc2 = await clientCodex.client.callTool({
+                    name     : 'add_memory',
+                    arguments: {
+                        prompt         : 'Harness stamp probe codex explicit agent.',
+                        decisionContext: 'Verify explicit assistant agent still groups under codex harness.',
+                        response       : 'Persisted with assistant agent and codex harness.',
+                        agent          : 'assistant'
+                    }
+                });
+                expect(rc2.isError).toBeFalsy();
+                codexExplicitId = rc2.structuredContent.id;
+            } finally {
+                await clientCodex.close();
+            }
+
+            const clientAntigravity = await connectStandaloneStdioClient({
+                dataRoot,
+                workspace : 'org/harness-stamp',
+                sessionId : 'session-harness-shared',
+                clientInfo: {name: 'antigravity-client', version: '1.0.0'}
+            });
+
+            try {
+                const ra1 = await clientAntigravity.client.callTool({
+                    name     : 'add_memory',
+                    arguments: {
+                        prompt         : 'Harness stamp probe antigravity omitted agent.',
+                        decisionContext: 'Verify antigravity-client normalizes to antigravity.',
+                        response       : 'Persisted with antigravity harness.'
+                    }
+                });
+                expect(ra1.isError).toBeFalsy();
+                antigravityId = ra1.structuredContent.id;
+            } finally {
+                await clientAntigravity.close();
             }
 
             const clientB = await connectStandaloneStdioClient({
@@ -978,7 +1039,7 @@ test.describe('Standalone Memory Core MCP Server', () => {
                     name     : 'query_recent_turns',
                     arguments: {limit: 10, detail: 'summary'}
                 })).structuredContent;
-                expect(recentSummary.count).toBe(4);
+                expect(recentSummary.count).toBe(7);
                 expect(recentSummary.turns.every(turn => !('agent' in turn))).toBe(true);
 
                 const recentFull = (await clientB.client.callTool({
@@ -989,21 +1050,31 @@ test.describe('Standalone Memory Core MCP Server', () => {
                 expect(recentById.get(claudeOmittedId)?.agent).toBe('claude-code');
                 expect(recentById.get(claudeBlankId)?.agent).toBe('claude-code');
                 expect(recentById.get(claudeExplicitId)?.agent).toBe('@neo-gemini-julia');
+                expect(recentById.get(codexOmittedId)?.agent).toBe('codex');
+                expect(recentById.get(codexExplicitId)?.agent).toBe('assistant');
+                expect(recentById.get(antigravityId)?.agent).toBe('antigravity');
                 expect(recentById.get(customClientId)?.agent).toBe('custom-ide-harness');
 
-                // Readback check 2: query_raw_memories returns stamped agent directly.
+                // Readback check 2: query_raw_memories returns stamped agent and metadata.harness without clientVersion.
                 const rawHits = (await clientB.client.callTool({
                     name     : 'query_raw_memories',
                     arguments: {query: 'Harness stamp probe', nResults: 10, detail: 'full'}
                 })).structuredContent;
                 const rawById = new Map(rawHits.results.map(item => [item.id, item]));
                 expect(rawById.get(claudeOmittedId)?.agent).toBe('claude-code');
-                expect(rawById.get(claudeOmittedId)?.metadata?.clientVersion).toBe('2.1.0');
+                expect(rawById.get(claudeOmittedId)?.metadata?.harness).toBe('claude-code');
+                expect(rawById.get(claudeOmittedId)?.metadata?.clientVersion).toBeUndefined();
                 expect(rawById.get(claudeBlankId)?.agent).toBe('claude-code');
+                expect(rawById.get(claudeBlankId)?.metadata?.harness).toBe('claude-code');
                 expect(rawById.get(claudeExplicitId)?.agent).toBe('@neo-gemini-julia');
-                expect(rawById.get(claudeExplicitId)?.metadata?.clientVersion).toBeUndefined();
+                expect(rawById.get(claudeExplicitId)?.metadata?.harness).toBe('claude-code');
+                expect(rawById.get(codexExplicitId)?.agent).toBe('assistant');
+                expect(rawById.get(codexExplicitId)?.metadata?.harness).toBe('codex');
+                expect(rawById.get(antigravityId)?.agent).toBe('antigravity');
+                expect(rawById.get(antigravityId)?.metadata?.harness).toBe('antigravity');
                 expect(rawById.get(customClientId)?.agent).toBe('custom-ide-harness');
-                expect(rawById.get(customClientId)?.metadata?.clientVersion).toBe('0.9.4');
+                expect(rawById.get(customClientId)?.metadata?.harness).toBe('custom-ide-harness');
+                expect(rawById.get(customClientId)?.metadata?.clientVersion).toBeUndefined();
 
                 // Readback check 3: get_session_memories returns stamped agent directly.
                 const sessionMem = (await clientB.client.callTool({
@@ -1012,11 +1083,29 @@ test.describe('Standalone Memory Core MCP Server', () => {
                 })).structuredContent;
                 const sessionById = new Map(sessionMem.memories.map(item => [item.id, item]));
                 expect(sessionById.get(claudeOmittedId)?.agent).toBe('claude-code');
-                expect(sessionById.get(claudeBlankId)?.agent).toBe('claude-code');
                 expect(sessionById.get(claudeExplicitId)?.agent).toBe('@neo-gemini-julia');
+                expect(sessionById.get(claudeExplicitId)?.metadata?.harness).toBe('claude-code');
                 expect(sessionById.get(customClientId)?.agent).toBe('custom-ide-harness');
             } finally {
                 await clientB.close();
+            }
+
+            // Readback check 4: Explorer stats group explicit-agent turns under their handshake harness!
+            const explorerIdx = new StandaloneSqliteIndex({
+                indexPath: path.join(dataRoot, 'index.sqlite'),
+                walDir   : path.join(dataRoot, 'wal')
+            });
+            try {
+                const stats = explorerIdx.getExplorerStats({workspace: 'org/harness-stamp'});
+                expect(stats.totalTurns).toBe(7);
+                expect(stats.byHarness).toEqual({
+                    'antigravity'       : 1,
+                    'claude-code'       : 3,
+                    'codex'             : 2,
+                    'custom-ide-harness': 1
+                });
+            } finally {
+                explorerIdx.close();
             }
 
             // 4. Direct tool fixture without a captured clientInfo (and with blank clientInfo.name)

@@ -22,47 +22,18 @@ export const STANDALONE_APPROVED_TOOLS = Object.freeze([
 ]);
 
 /**
- * Canonical harness slugs for well-known MCP `clientInfo.name` aliases (lowercased, single-spaced).
+ * Canonical harness slugs for observed MCP `clientInfo.name` values (lowercased).
  * Unrecognized non-empty client names are preserved verbatim rather than dropped.
  * @type {Readonly<Record<String, String>>}
  */
 export const WELL_KNOWN_HARNESS_NAMES = Object.freeze({
-    'antigravity'       : 'antigravity',
-    'antigravity-ide'   : 'antigravity',
-    'claude'            : 'claude-code',
-    'claude code'       : 'claude-code',
-    'claude desktop'    : 'claude-desktop',
-    'claude-cli'        : 'claude-code',
-    'claude-code'       : 'claude-code',
-    'claude-desktop'    : 'claude-desktop',
-    'codeium-windsurf'  : 'windsurf',
-    'codex'             : 'codex',
-    'codex cli'         : 'codex',
-    'codex desktop'     : 'codex',
-    'codex-cli'         : 'codex',
-    'codex-desktop'     : 'codex',
-    'codex-mcp-client'  : 'codex',
-    'copilot'           : 'github-copilot',
-    'cursor'            : 'cursor',
-    'cursor ide'        : 'cursor',
-    'cursor-ide'        : 'cursor',
-    'cursor-vscode'     : 'cursor',
-    'gemini cli'        : 'gemini-cli',
-    'gemini-cli'        : 'gemini-cli',
-    'github copilot'    : 'github-copilot',
-    'github-copilot'    : 'github-copilot',
-    'google-antigravity': 'antigravity',
-    'kimi code'         : 'kimi-code',
-    'kimi-cli'          : 'kimi-code',
-    'kimi-code'         : 'kimi-code',
-    'open-code'         : 'opencode',
-    'openai-codex'      : 'codex',
-    'opencode'          : 'opencode',
-    'visual studio code': 'vscode',
-    'visual-studio-code': 'vscode',
-    'vscode'            : 'vscode',
-    'windsurf'          : 'windsurf',
-    'windsurf-ide'      : 'windsurf'
+    'antigravity-client'   : 'antigravity',
+    'claude-code'          : 'claude-code',
+    'claude-desktop'       : 'claude-desktop',
+    'codex-mcp-client'     : 'codex',
+    'cursor-vscode'        : 'cursor',
+    'gemini-cli-mcp-client': 'gemini-cli',
+    'opencode'             : 'opencode'
 });
 
 /**
@@ -80,31 +51,24 @@ export function normalizeStandaloneHarnessName(clientName) {
         return null;
     }
 
-    const key = trimmed.toLowerCase().replace(/\s+/g, ' ');
+    const key = trimmed.toLowerCase();
     return WELL_KNOWN_HARNESS_NAMES[key] ?? trimmed;
 }
 
 /**
- * @summary Resolves the effective turn `agent` stamp: explicit non-blank caller `agent` wins verbatim, else normalized MCP client name, else `null`.
+ * @summary Resolves both turn `harness` (always from MCP handshake `clientInfo.name` when present) and `agent`
+ * (explicit non-blank caller `agent` verbatim, falling back to `harness`, else `null`).
  * @param {*} explicitAgent Caller-supplied `add_memory` `agent` argument.
- * @param {{name?: String, version?: String}|null} [clientInfo=null] Captured MCP `clientInfo` metadata.
- * @returns {{agent: String|null, clientVersion: String|null}}
+ * @param {{name?: String}|null} [clientInfo=null] MCP `clientInfo` returned by `server.getClientVersion()`.
+ * @returns {{agent: String|null, harness: String|null}}
  */
-function resolveStandaloneAgentStamp(explicitAgent, clientInfo = null) {
-    if (typeof explicitAgent === 'string' && explicitAgent.trim().length > 0) {
-        return {agent: explicitAgent, clientVersion: null};
-    }
+function resolveStandaloneTurnIdentity(explicitAgent, clientInfo = null) {
+    const harness = normalizeStandaloneHarnessName(clientInfo?.name);
+    const agent   = typeof explicitAgent === 'string' && explicitAgent.trim().length > 0
+        ? explicitAgent
+        : harness;
 
-    const normalizedAgent = normalizeStandaloneHarnessName(clientInfo?.name);
-    if (!normalizedAgent) {
-        return {agent: null, clientVersion: null};
-    }
-
-    const clientVersion = typeof clientInfo?.version === 'string' && clientInfo.version.trim().length > 0
-        ? clientInfo.version.trim()
-        : null;
-
-    return {agent: normalizedAgent, clientVersion};
+    return {agent, harness};
 }
 
 /**
@@ -187,8 +151,8 @@ export function createStandaloneToolService({
             const config                 = getConfig();
             const sqliteIndex            = getSqliteIndex();
             const workspaceInfo          = getWorkspaceInfo();
-            const clientInfo             = typeof getClientInfo === 'function' ? getClientInfo() : null;
-            const {agent, clientVersion} = resolveStandaloneAgentStamp(args.agent, clientInfo);
+            const clientInfo       = typeof getClientInfo === 'function' ? getClientInfo() : null;
+            const {agent, harness} = resolveStandaloneTurnIdentity(args.agent, clientInfo);
             const sessionId              = (typeof args.sessionId === 'string' && args.sessionId.trim().length > 0)
                 ? args.sessionId.trim()
                 : ((typeof config.sessionId === 'string' && config.sessionId.trim().length > 0)
@@ -219,7 +183,7 @@ export function createStandaloneToolService({
                     workspace      : workspaceInfo.workspace,
                     workspaceSource: workspaceInfo.workspaceSource,
                     ...(agent ? {agent} : {}),
-                    ...(clientVersion ? {clientVersion} : {}),
+                    ...(harness ? {harness} : {}),
                     ...(args.model ? {model: args.model} : {}),
                     ...(args.amountToolCalls !== undefined ? {amountToolCalls: args.amountToolCalls} : {}),
                     ...(args.toolsUsed !== undefined ? {

@@ -27,7 +27,6 @@ class StandaloneServer extends BaseServer {
     }
 
     autoBoot           = true
-    clientInfo         = null
     connectOnBoot      = true
     cwd                = null
     defaultSessionId   = null
@@ -87,59 +86,6 @@ class StandaloneServer extends BaseServer {
      */
     getToolService() {
         return this.#toolFacade;
-    }
-
-    /**
-     * @summary Reads and caches the initialized MCP client identity (`clientInfo`) from the protocol server.
-     * @returns {{name: String, version?: String}|null}
-     * @protected
-     */
-    captureClientInfo() {
-        const raw = this.mcpServer?.server?.getClientVersion?.();
-        if (!raw || typeof raw !== 'object') {
-            return null;
-        }
-
-        const name = typeof raw.name === 'string' ? raw.name.trim() : '';
-        if (!name) {
-            return null;
-        }
-
-        const version = typeof raw.version === 'string' && raw.version.trim().length > 0
-            ? raw.version.trim()
-            : undefined;
-
-        this.clientInfo = version ? {name, version} : {name};
-        return this.clientInfo;
-    }
-
-    /**
-     * @summary Returns the captured MCP client identity after `initialize`, resolving lazily when needed.
-     * @returns {{name: String, version?: String}|null}
-     * @protected
-     */
-    getCapturedClientInfo() {
-        return this.clientInfo ?? this.captureClientInfo();
-    }
-
-    /**
-     * @summary Wires MCP request handlers and captures client identity on the `initialized` notification.
-     * @param {McpServer} mcpServer Target MCP server instance.
-     * @override
-     * @protected
-     */
-    setupRequestHandlers(mcpServer) {
-        super.setupRequestHandlers(mcpServer);
-
-        if (!mcpServer?.server) {
-            return;
-        }
-
-        const previousOnInitialized = mcpServer.server.oninitialized;
-        mcpServer.server.oninitialized = () => {
-            this.captureClientInfo();
-            previousOnInitialized?.();
-        };
     }
 
     /**
@@ -264,7 +210,7 @@ class StandaloneServer extends BaseServer {
         };
 
         this.#toolFacade = createStandaloneToolService({
-            getClientInfo   : () => this.getCapturedClientInfo(),
+            getClientInfo   : () => this.mcpServer?.server?.getClientVersion?.() ?? null,
             getConfig       : () => this.aiConfig,
             getSqliteIndex  : () => this.sqliteIndex,
             getWorkspaceInfo: () => this.workspaceInfo,
@@ -322,7 +268,6 @@ class StandaloneServer extends BaseServer {
      * @override
      */
     destroy() {
-        this.clientInfo = null;
         if (this.sqliteIndex) {
             this.sqliteIndex.close();
             this.sqliteIndex = null;
