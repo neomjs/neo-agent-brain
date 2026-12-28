@@ -381,7 +381,7 @@ export function activeCiRepairClassification(row) {
  *     ids: String[], targets?: String[], ahead?: String}} `targets` names the still-blocked issues an `await-prerequisite`
  *     PR closes; `ahead`, the PR an `await-merge-turn` PR waits for.
  */
-export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = null, draft, owner, authorAssociation = null, bot = false, authorType = null, runApproval = null, partial = false, requested = [], reviews = [], opinions, reviewRecords = null, disclosedFamilies = [], outsideRepair = null, blockedTargets = [], targetsComplete = false,
+export function holderOf({ci, contribution, reviewAdmission = null, mergeable, mergeState = null, draft, owner, authorAssociation = null, bot = false, authorType = null, runApproval = null, partial = false, requested = [], reviews = [], opinions, reviewRecords = null, disclosedFamilies = [], outsideRepair = null, blockedTargets = [], targetsComplete = false,
     repo, number, head, headDisputed = false, ciRepairEvidence = null, ciRepairClassification = null, ciRepairRead = null}, {seatFamilies = null, line = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
     if (headDisputed) return {role: 'unknown', kind: null, ids: []};
 
@@ -428,13 +428,15 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         counts                = outsideEligibility.counts,
         approvesHead          = opinion => opinion.onHead && opinion.state === 'APPROVED' && counts(opinion),
         approved              = outsideEligibility.approved,
+        waiting               = eligible && (contribution?.held || contribution?.paused)
+            ? {role: 'none', kind: null, ids: [], waiting: true, reviewAfter: contribution.reviewAfter ?? null} : null,
         // A close target with an open blocker holds the merge for the author; an unread target cannot certify it
         merge                 = blockedTargets.length ? {role: 'author', kind: 'await-prerequisite', ids: owner?.seat ? [owner.seat] : [], targets: [...blockedTargets]}
             : targetsComplete ? {role: 'operator', kind: 'merge', ids: []} : {role: 'unknown', kind: null, ids: []};
 
     // "untouched" and run-approval completeness require a complete read before handing an outside PR to the rotation
     if (eligible && !incomplete && (runApproval === 'action_required' || finished && untouched)) {
-        return {role: 'rotation', kind: runApproval === 'action_required' ? 'approve-runs' : 'triage-outside', ids: []}
+        return waiting ?? {role: 'rotation', kind: runApproval === 'action_required' ? 'approve-runs' : 'triage-outside', ids: []}
     }
 
     // Preserve the author's established action packet (including early formal RC during pending CI); this does not classify CI failure itself.
@@ -527,7 +529,7 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
         return merge
     }
 
-    return {role: 'none', kind: null, ids: []}
+    return waiting ?? {role: 'none', kind: null, ids: []}
 }
 
 /**
@@ -590,6 +592,18 @@ export function operatorMergeVisibility(row, {holder = null, seatFamilies = null
 }
 
 /**
+ * @summary Ignore only the bot-handled issue comment by this PR's author. A review shares
+ * neither its identifier space nor its disposition, even at the exact same instant.
+ * @param {Object} row Current conversation and verified account evidence.
+ * @returns {Object[]} Remaining turns in conversation order.
+ */
+export function replyTurns({turns, authorId, contribution}) {
+    return turns.filter(turn => !turn.bot && Number.isFinite(Date.parse(turn.at)) && (turn.member ||
+        !(turn.commentId && turn.commentId === contribution?.handledCommandId && turn.speakerId === authorId) &&
+        !contribution?.pausedSpeakers?.includes(turn.speakerId)))
+}
+
+/**
  * @summary The reply an outside comment is owed, and the seat that owes it. The owed turn is the earliest outside
  * comment or review after the conversation's latest member turn; its time is the episode, so a member's reply ends
  * it and the next outside turn opens another. An outside turn needs an author GitHub still names: a bot's turn, or
@@ -611,11 +625,11 @@ export function operatorMergeVisibility(row, {holder = null, seatFamilies = null
  *     Configured GitHub-routed reviewer seats excluded from direct plane reply custody on eligible outside PRs.
  * @returns {{role: 'author'|'reviewer'|'rotation', kind: 'respond-comment', ids: String[], episode: String}|null}
  */
-export function responderOf({draft, owner, bot = false, authorType = null, authorAssociation = null, requested = [], reviews = [], opinions = [], reviewRecords = null, turns}, {held = null, since = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
-    if (draft || bot || authorType === 'Bot' || !Array.isArray(turns)) return null;
+export function responderOf({draft, owner, authorId, contribution, bot = false, authorType = null, authorAssociation = null, requested = [], reviews = [], opinions = [], reviewRecords = null, turns}, {held = null, since = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
+    if (draft || bot || authorType === 'Bot' || !Array.isArray(turns) || contribution?.held || contribution?.paused) return null;
 
     const
-        people = turns.filter(turn => !turn.bot && Number.isFinite(Date.parse(turn.at))),
+        people = replyTurns({turns, authorId, contribution}),
         last   = people.findLast(turn => turn.member),
         after  = Math.max(last ? Date.parse(last.at) : -Infinity, since ? Date.parse(since) : -Infinity),
         owed   = people.find(turn => !turn.member && turn.by && Date.parse(turn.at) > after);

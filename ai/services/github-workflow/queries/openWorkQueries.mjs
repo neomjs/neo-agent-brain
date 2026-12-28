@@ -48,6 +48,7 @@ function snapshotQuery(name, includeOutside = false) {
           number
           title
           isDraft
+          createdAt
           headRefOid
           baseRefName
           ${includeOutside ? 'baseRefOid' : ''}
@@ -63,6 +64,7 @@ function snapshotQuery(name, includeOutside = false) {
           }
           repository {
             nameWithOwner
+            visibility
           }
           closingIssuesReferences(first: 10) {
             pageInfo {
