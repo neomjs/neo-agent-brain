@@ -26,11 +26,11 @@ const
      * Complete production census of every module under `ai/` that constructs `new AbortController()`
      * or arms `AbortSignal.timeout()`.
      *
-     * Keying on one spelling misses the other. Every module in this 34-module population is
+     * Keying on one spelling misses the other. Every module in this 35-module population is
      * accounted for here and partitioned into:
      * - `probeSurface: true` (12 modules): modules carrying probe / canary / liveness / readiness
      *   entry points that must declare `@probeDisposition` in `PROBE_POPULATION_CENSUS`.
-     * - `probeSurface: false` (22 modules): workload request transports, OAuth/PAT verification,
+     * - `probeSurface: false` (23 modules): workload request transports, OAuth/PAT verification,
      *   daemon lifecycle shutdown signals, or outbound delivery clients that are not probes.
      */
     ABORT_DEADLINE_MODULE_CENSUS = Object.freeze({
@@ -123,6 +123,11 @@ const
             probeSurface     : false,
             deadlineSpellings: ['new AbortController()', 'AbortSignal.timeout()'],
             role             : 'Cancels the running turn of an ACP agent, and bounds its hello, the opening of its session and the end of its process.'
+        },
+        'services/fleet/acp/WakeService.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['new AbortController()'],
+            role             : 'Cancels pending ACP wake-acceptance waits when the HTTP wake client disconnects or the Fleet host begins shutdown.'
         },
         'services/fleet/acp/Walk.mjs': {
             probeSurface     : false,

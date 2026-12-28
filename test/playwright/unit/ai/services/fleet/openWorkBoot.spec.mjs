@@ -22,6 +22,7 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null, st
     let wakeOptions, replyOptions, hostDiskOptions, acquireOptions, onPulse;
     const events = [], pulses = [], topics = [], round = state => { pulses.push(['wake', state]) },
         seams    = {
+            AcpWakeService        : {beginShutdown() {}, createHttpHandler: () => null, resolveRoute: null, stopping: false},
             startFleetBridgeServer: async options => { events.push('listen'); return start?.(options) ?? {close() {}} },
             settleFleetBridge     : async () => ({state: 'ready', port: 1, action: 'verified', publicKeySha256: '0123456789abcdef'}),
             superviseFleetBridge  : () => ({stop() {}}),
@@ -270,6 +271,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             drains    = [],
             deadlines = [],
             shutdown  = shutdownSlice({
+                AcpWakeService    : {beginShutdown() {}},
                 AiConfig          : {fleet: {shutdownBudgetMs: 300}},
                 bridgeSupervisor  : {stop() { events.push('bridge-stop') }},
                 harnessAcquisition: {stop() { events.push('acquisition-stop') }},
@@ -328,6 +330,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             fastErrors   = [],
             fastEvents   = [],
             fastShutdown = shutdownSlice({
+                AcpWakeService    : {beginShutdown() {}},
                 AiConfig          : {fleet: {shutdownBudgetMs: 300}},
                 bridgeSupervisor  : {stop() {}},
                 harnessAcquisition: null,
@@ -409,6 +412,8 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                   })
               },
               seams = {
+                  AcpWakeService                : {beginShutdown() {}, createHttpHandler: () => null, resolveRoute: null, stopping: false},
+                  createManifestAcpRouteResolver: () => () => null,
                   runtime,
                   lifecycle,
                   runtimeGenerationPin         : gen => gen,
