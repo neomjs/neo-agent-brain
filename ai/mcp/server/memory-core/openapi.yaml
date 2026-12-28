@@ -136,6 +136,12 @@ x-neo-exact-tool-profiles:
                 enum: [public, private]
                 default: private
                 description: "'public' omits decisionContext/thought on detail='full'; 'private' preserves it."
+              facets:
+                type: array
+                description: "Optional hard-inclusion filter returning only turns with at least one non-empty value in any requested facet (OR union). Omitted or empty [] leaves queries unfiltered."
+                items:
+                  type: string
+                  enum: [decisions, failures, artifacts]
         get_session_memories:
           inputSchema:
             type: object
@@ -5900,6 +5906,24 @@ components:
           items:
             type: string
           example: ["view_file", "replace"]
+        decisions:
+          type: array
+          description: "Optional architectural or implementation decisions recorded in this turn (trimmed strings, max 32)."
+          items:
+            type: string
+          example: ["Use node:sqlite FTS5 instead of native better-sqlite3"]
+        failures:
+          type: array
+          description: "Optional failed attempts, regressions, or dead ends observed in this turn (trimmed strings, max 32)."
+          items:
+            type: string
+          example: ["Chroma metadata rejects non-scalar array values"]
+        artifacts:
+          type: array
+          description: "Optional file paths, PRs, commits, or produced artifact references for this turn (trimmed strings, max 32)."
+          items:
+            type: string
+          example: ["ai/services/memory-core/helpers/memoryFacets.mjs"]
         writerKey:
           type: string
           description: "Writer key the seat's harness hook stamps (a hash of seat and harness session). Never set by hand."
@@ -6387,6 +6411,21 @@ components:
           type: string
           enum: [system, repo-trusted, owner, self, peer-trusted, internal-authored, external, unclassified]
           description: "#10292 content-provenance trust tier resolved from the memory's AgentIdentity."
+        decisions:
+          type: array
+          description: Optional recorded decisions for this turn.
+          items:
+            type: string
+        failures:
+          type: array
+          description: Optional recorded failures or dead ends for this turn.
+          items:
+            type: string
+        artifacts:
+          type: array
+          description: Optional recorded artifact references for this turn.
+          items:
+            type: string
 
     QueryMemoriesRequest:
       type: object
@@ -6431,6 +6470,13 @@ components:
           type: string
           enum: [public, private]
           description: "'public' omits the private decisionContext field (concise decisions and deciding facts) on detail='full'; 'private' preserves it."
+        facets:
+          type: array
+          description: "Optional hard-inclusion filter returning only turns with at least one non-empty value in any requested facet (OR union). Omitted or empty [] leaves queries unfiltered."
+          items:
+            type: string
+            enum: [decisions, failures, artifacts]
+          example: ["decisions", "failures"]
 
     QueryMemoriesResponse:
       type: object

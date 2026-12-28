@@ -1,0 +1,230 @@
+/**
+ * @module ai/services/memory-core/helpers/memoryFacets
+ * @summary Shared pure helpers for optional structured turn facets (`decisions`, `failures`, `artifacts`):
+ * input normalization/bounds, scalar Chroma metadata serialization/deserialization, FTS5 search text
+ * composition, and strict hard-inclusion OR-union filter evaluation across standalone and plane stores.
+ */
+
+/**
+ * Canonical optional structured facet names supported across standalone and plane Memory Core.
+ * @type {ReadonlyArray<String>}
+ */
+export const MEMORY_FACET_KEYS = Object.freeze(['decisions', 'failures', 'artifacts']);
+
+/**
+ * Maximum number of items retained per facet array on a single turn.
+ * @type {Number}
+ */
+export const MAX_FACET_ITEMS = 32;
+
+/**
+ * Maximum character length retained per individual facet item.
+ * @type {Number}
+ */
+export const MAX_FACET_ITEM_CHARS = 1000;
+
+const CHROMA_FACET_FIELDS = Object.freeze({
+    decisions: Object.freeze({flag: 'hasDecisions', json: 'decisionsJson'}),
+    failures : Object.freeze({flag: 'hasFailures',  json: 'failuresJson'}),
+    artifacts: Object.freeze({flag: 'hasArtifacts', json: 'artifactsJson'})
+});
+
+/**
+ * @summary Safely parses a JSON string into an array when valid; returns `null` otherwise.
+ * @param {*} value Candidate JSON string.
+ * @returns {Array|null}
+ */
+function parseJsonArray(value) {
+    if (typeof value !== 'string' || value.trim().length === 0) {
+        return null;
+    }
+
+    try {
+        const parsed = JSON.parse(value);
+        return Array.isArray(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * @summary Normalizes a candidate facet list into deduplicated, trimmed, bounded non-empty strings.
+ * @param {*} value Candidate facet array or JSON-serialized array string.
+ * @returns {String[]}
+ */
+export function normalizeFacetItems(value) {
+    const rawItems = Array.isArray(value) ? value : parseJsonArray(value);
+    if (!rawItems) {
+        return [];
+    }
+
+    const seen   = new Set();
+    const result = [];
+
+    for (const item of rawItems) {
+        if (typeof item !== 'string') {
+            continue;
+        }
+        const trimmed = item.trim();
+        if (!trimmed) {
+            continue;
+        }
+        const bounded = trimmed.length > MAX_FACET_ITEM_CHARS
+            ? trimmed.slice(0, MAX_FACET_ITEM_CHARS)
+            : trimmed;
+        if (!seen.has(bounded)) {
+            seen.add(bounded);
+            result.push(bounded);
+            if (result.length >= MAX_FACET_ITEMS) {
+                break;
+            }
+        }
+    }
+
+    return result;
+}
+
+/**
+ * @summary Normalizes the three optional structured facet arrays from an input payload.
+ * @param {Object} [input={}]
+ * @param {String[]} [input.decisions]
+ * @param {String[]} [input.failures]
+ * @param {String[]} [input.artifacts]
+ * @returns {{decisions: String[], failures: String[], artifacts: String[]}}
+ */
+export function normalizeMemoryFacets({decisions, failures, artifacts} = {}) {
+    return {
+        decisions: normalizeFacetItems(decisions),
+        failures : normalizeFacetItems(failures),
+        artifacts: normalizeFacetItems(artifacts)
+    };
+}
+
+/**
+ * @summary Extracts structured `decisions`, `failures`, and `artifacts` arrays from standalone, WAL, or Chroma metadata.
+ * @param {Object|null|undefined} metadata Raw turn metadata or row object.
+ * @returns {{decisions: String[], failures: String[], artifacts: String[]}}
+ */
+export function extractMemoryFacets(metadata) {
+    const source = metadata && typeof metadata === 'object' ? metadata : {};
+    const nested = source.facets && typeof source.facets === 'object' ? source.facets : {};
+
+    return {
+        decisions: normalizeFacetItems(source.decisions ?? source.decisionsJson ?? source.decisions_json ?? nested.decisions),
+        failures : normalizeFacetItems(source.failures  ?? source.failuresJson  ?? source.failures_json  ?? nested.failures),
+        artifacts: normalizeFacetItems(source.artifacts ?? source.artifactsJson ?? source.artifacts_json ?? nested.artifacts)
+    };
+}
+
+/**
+ * @summary Serializes non-empty facets into Chroma-safe scalar metadata fields (`*Json` + boolean `has*` flags).
+ * Returns `{}` when all facets are empty so non-faceted writes remain byte-identical.
+ * @param {Object} [input={}]
+ * @returns {Object}
+ */
+export function buildChromaFacetMetadata(input = {}) {
+    const facets = normalizeMemoryFacets(input);
+    const patch  = {};
+
+    for (const key of MEMORY_FACET_KEYS) {
+        if (facets[key].length > 0) {
+            const {flag, json} = CHROMA_FACET_FIELDS[key];
+            patch[json] = JSON.stringify(facets[key]);
+            patch[flag] = true;
+        }
+    }
+
+    return patch;
+}
+
+/**
+ * @summary Applies non-empty scalar Chroma facet metadata fields onto `targetMetadata` in place.
+ * @param {Object} targetMetadata Mutable metadata object for WAL/Chroma persistence.
+ * @param {Object} [input={}] Candidate `{decisions, failures, artifacts}` payload.
+ * @returns {Object} The mutated `targetMetadata`.
+ */
+export function applyChromaFacetMetadata(targetMetadata, input = {}) {
+    const patch = buildChromaFacetMetadata(input);
+    return Object.assign(targetMetadata, patch);
+}
+
+/**
+ * @summary Validates and normalizes the optional `facets` filter argument for `query_raw_memories`.
+ *
+ * Omitted (`undefined`/`null`) and empty (`[]`) both resolve to `null` (unfiltered). Non-empty arrays
+ * validate each entry against {@link MEMORY_FACET_KEYS} and return deduplicated facet names.
+ *
+ * @param {String[]|null|undefined} facets Requested facet filter list.
+ * @returns {String[]|null}
+ */
+export function normalizeFacetFilter(facets) {
+    if (facets === undefined || facets === null) {
+        return null;
+    }
+
+    if (!Array.isArray(facets)) {
+        throw new TypeError(`Invalid facets filter: expected an array of (${MEMORY_FACET_KEYS.join(', ')}).`);
+    }
+
+    if (facets.length === 0) {
+        return null;
+    }
+
+    const seen   = new Set();
+    const result = [];
+
+    for (const entry of facets) {
+        if (typeof entry !== 'string' || !MEMORY_FACET_KEYS.includes(entry)) {
+            throw new TypeError(`Invalid facet "${entry}". Expected one of: ${MEMORY_FACET_KEYS.join(', ')}.`);
+        }
+        if (!seen.has(entry)) {
+            seen.add(entry);
+            result.push(entry);
+        }
+    }
+
+    return result.length > 0 ? result : null;
+}
+
+/**
+ * @summary Builds a Chroma `where` clause for a normalized non-empty `facets` filter (OR union across requested facets).
+ * @param {String[]|null} facetFilter Normalized facet list from {@link normalizeFacetFilter}.
+ * @returns {Object|null}
+ */
+export function buildFacetChromaWhere(facetFilter) {
+    if (!Array.isArray(facetFilter) || facetFilter.length === 0) {
+        return null;
+    }
+
+    const clauses = facetFilter.map(key => ({[CHROMA_FACET_FIELDS[key].flag]: true}));
+    return clauses.length === 1 ? clauses[0] : {$or: clauses};
+}
+
+/**
+ * @summary Evaluates strict hard-inclusion OR-union matching against extracted turn facets.
+ * @param {Object|null|undefined} metadataOrFacets Raw metadata, SQLite row, or extracted facet object.
+ * @param {String[]|null} facetFilter Normalized facet list from {@link normalizeFacetFilter}.
+ * @returns {Boolean}
+ */
+export function matchesRequestedFacets(metadataOrFacets, facetFilter) {
+    if (!Array.isArray(facetFilter) || facetFilter.length === 0) {
+        return true;
+    }
+
+    const extracted = extractMemoryFacets(metadataOrFacets);
+    return facetFilter.some(key => extracted[key].length > 0);
+}
+
+/**
+ * @summary Joins non-empty structured facet values into plain text for SQLite FTS5 indexing.
+ * @param {{decisions?: String[], failures?: String[], artifacts?: String[]}} [facets={}]
+ * @returns {String}
+ */
+export function composeFacetSearchText(facets = {}) {
+    const normalized = normalizeMemoryFacets(facets);
+    return [
+        ...normalized.decisions,
+        ...normalized.failures,
+        ...normalized.artifacts
+    ].join('\n');
+}

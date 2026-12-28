@@ -1,4 +1,5 @@
-import {projectBaseMemoryRow} from './helpers/memoryReadProjection.mjs';
+import {matchesRequestedFacets} from './helpers/memoryFacets.mjs';
+import {projectBaseMemoryRow}   from './helpers/memoryReadProjection.mjs';
 
 /**
  * @module ai/services/memory-core/conceptWalkMemoryGate
@@ -43,6 +44,7 @@ const AGENT_MEMORY_LABEL = 'AGENT_MEMORY';
  * @param {String|null} [options.sessionId] Optional session pin — mirrors the flat query's `sessionId`
  *     `where` filter (which the direct `get` bypasses); a walk-reached record from another session is rejected.
  * @param {String|null} [options.minTrustTier] Optional minimum trust tier.
+ * @param {String[]|null} [options.facets=null] Optional normalized hard-inclusion facet filter.
  * @param {String} options.sharedUserId The shared-commons sentinel userId.
  * @param {Function} options.resolveTrustTier `(metadata) => tier` — the flat path's tier resolver.
  * @param {Function} options.matchesMinTrustTier `(metadata, minTier) => Boolean` — the flat matcher.
@@ -54,6 +56,7 @@ export function buildMemoryResolveCandidate({
     policy,
     sessionId = null,
     minTrustTier = null,
+    facets = null,
     sharedUserId,
     resolveTrustTier,
     matchesMinTrustTier
@@ -102,6 +105,10 @@ export function buildMemoryResolveCandidate({
         }
 
         if (minTrustTier && !matchesMinTrustTier(metadata, minTrustTier)) {
+            return null
+        }
+
+        if (facets && !matchesRequestedFacets(metadata, facets)) {
             return null
         }
 

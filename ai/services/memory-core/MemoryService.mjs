@@ -1,18 +1,19 @@
-import Base                   from 'neo.mjs/src/core/Base.mjs';
-import StorageRouter          from './managers/StorageRouter.mjs';
-import {CHANNEL_SEPARATION_NOTICE, buildDegradedQueryResponse, buildInvalidTrustTierResponse, projectBaseMemoryRow, projectQueryScores} from './helpers/memoryReadProjection.mjs';
-import {matchesLegacyTenant, resolveSharingPolicy} from './helpers/resolveSharingPolicy.mjs';
-import {canonicalRawMemoryGraphId, RAW_MEMORY_NODE_LABEL} from './helpers/rawMemoryGraphIdentity.mjs';
-import {queryMiniSummariesMap, queryPendingMiniSummaryIds, restoreTimedOutArchives} from './helpers/miniSummaryBacklog.mjs';
-import crypto                         from 'crypto';
-import GraphService                   from './GraphService.mjs';
-import logger                         from '../../mcp/server/memory-core/logger.mjs';
-import SessionService                 from './SessionService.mjs';
-import {readTenantFamilyRosterSource} from '../graph/tenantFamilyRoster.mjs';
-import SummaryService                 from './SummaryService.mjs';
-import TurnPresenceService            from './TurnPresenceService.mjs';
-import {withTimeout, WITH_TIMEOUT_CODE} from './helpers/withTimeout.mjs';
-import {OPENAI_COMPATIBLE_REQUEST_TIMEOUT_CODE, PROVIDER_TIMEOUT_CODE} from '../../provider/createTimeoutError.mjs';
+import Base                                                                                                                                                                                                                    from 'neo.mjs/src/core/Base.mjs';
+import StorageRouter                                                                                                                                                                                                           from './managers/StorageRouter.mjs';
+import {CHANNEL_SEPARATION_NOTICE, assertOneOf, buildDegradedQueryResponse, buildInvalidTrustTierResponse, buildLeaseYieldFields, buildUnavailableWriteVisibility, parsePositiveInt, projectBaseMemoryRow, projectQueryScores} from './helpers/memoryReadProjection.mjs';
+import {applyChromaFacetMetadata, buildFacetChromaWhere, extractMemoryFacets, matchesRequestedFacets, normalizeFacetFilter}                                                                                                    from './helpers/memoryFacets.mjs';
+import {matchesLegacyTenant, resolveSharingPolicy}                                                                                                                                                                             from './helpers/resolveSharingPolicy.mjs';
+import {canonicalRawMemoryGraphId, RAW_MEMORY_NODE_LABEL}                                                                                                                                                                      from './helpers/rawMemoryGraphIdentity.mjs';
+import {queryMiniSummariesMap, queryPendingMiniSummaryIds, restoreTimedOutArchives}                                                                                                                                            from './helpers/miniSummaryBacklog.mjs';
+import crypto                                                                                                                                                                                                                  from 'crypto';
+import GraphService                                                                                                                                                                                                            from './GraphService.mjs';
+import logger                                                                                                                                                                                                                  from '../../mcp/server/memory-core/logger.mjs';
+import SessionService                                                                                                                                                                                                          from './SessionService.mjs';
+import {readTenantFamilyRosterSource}                                                                                                                                                                                          from '../graph/tenantFamilyRoster.mjs';
+import SummaryService                                                                                                                                                                                                          from './SummaryService.mjs';
+import TurnPresenceService                                                                                                                                                                                                     from './TurnPresenceService.mjs';
+import {withTimeout, WITH_TIMEOUT_CODE}                                                                                                                                                                                        from './helpers/withTimeout.mjs';
+import {OPENAI_COMPATIBLE_REQUEST_TIMEOUT_CODE, PROVIDER_TIMEOUT_CODE}                                                                                                                                                         from '../../provider/createTimeoutError.mjs';
 
 import {
     appendWalGraphProjectionMarker,
@@ -25,23 +26,23 @@ import {
     readWalMarkedIds
 } from './helpers/memoryWalStore.mjs';
 
-import {composeTurnDocumentText, formatTurnDocumentForRead, resolveTurnDocumentForRead} from './helpers/turnDocumentText.mjs';
-import {isCollectionQuarantined}                                from './helpers/quarantineStore.mjs';
-import {buildChatModel}                                         from '../../provider/buildChatModel.mjs';
-import aiConfig                                                 from '../../mcp/server/memory-core/config.mjs';
-import {readSecretCarrier}                                      from '../shared/secretCarrier.mjs';
-import RequestContextService, {SHARED_USER_ID, normalizeUserId} from '../../mcp/server/shared/services/RequestContextService.mjs';
+import {composeTurnDocumentText, formatTurnDocumentForRead, resolveTurnDocumentForRead}               from './helpers/turnDocumentText.mjs';
+import {isCollectionQuarantined}                                                                      from './helpers/quarantineStore.mjs';
+import {buildChatModel}                                                                               from '../../provider/buildChatModel.mjs';
+import aiConfig                                                                                       from '../../mcp/server/memory-core/config.mjs';
+import {readSecretCarrier}                                                                            from '../shared/secretCarrier.mjs';
+import RequestContextService, {SHARED_USER_ID, normalizeUserId}                                       from '../../mcp/server/shared/services/RequestContextService.mjs';
 import {TRUST_TIERS, TRUST_TIER_ORDER, TRUST_TIER_RANKS, isTrustTierAtLeast, resolveSummaryTrustTier} from '../../graph/trustTiers.mjs';
-import {readSafeAgentIdentityNodes, resolveGraphNodeTrustTier}  from '../../graph/agentIdentityTrust.mjs';
-import {normalizeAgentIdentityNodeId}                           from '../../graph/normalizeAgentIdentityNodeId.mjs';
+import {readSafeAgentIdentityNodes, resolveGraphNodeTrustTier}                                        from '../../graph/agentIdentityTrust.mjs';
+import {normalizeAgentIdentityNodeId}                                                                 from '../../graph/normalizeAgentIdentityNodeId.mjs';
 
 import {CONCEPT_EXPANSION_EDGE_TYPES, MEMORY_TERMINAL_EDGE_TYPES, enrichWithConceptWalk} from '../graph/conceptAnchoredRetrieval.mjs';
 import {buildMemoryResolveCandidate}                                                     from './conceptWalkMemoryGate.mjs';
 import MemoryCoreRecorderService                                                         from './MemoryCoreRecorderService.mjs';
 import {redactReadFailure}                                                               from '../fleet/redactReadFailure.mjs';
-import {CORPUS_PROJECTION_CONSUMER, resolveCorpusProjectionAdmission} from '../graph/corpusProjectionContract.mjs';
-import {readCorpusProjectionReceipt}                                  from '../graph/corpusProjectionReceiptStore.mjs';
-import {writerStamp}                                                  from '../../daemons/wake/sunsetReceipt.mjs';
+import {CORPUS_PROJECTION_CONSUMER, resolveCorpusProjectionAdmission}                    from '../graph/corpusProjectionContract.mjs';
+import {readCorpusProjectionReceipt}                                                     from '../graph/corpusProjectionReceiptStore.mjs';
+import {writerStamp}                                                                     from '../../daemons/wake/sunsetReceipt.mjs';
 
 const CONTEXT_FRONTIER_PROJECTION_CACHE_MAX = 64;
 const contextFrontierProjectionCache        = new Map();
@@ -60,59 +61,6 @@ const SQL_CLEAR_ARCHIVE                     = "json_remove(data, '$.properties.a
 function buildLoggedErrorResponse(logContext, errorSummary, code, error) {
     logger.error(`[MemoryService] ${logContext}:`, error);
     return {error: errorSummary, message: error.message, code}
-}
-
-/**
- * @summary Builds the degraded write-visibility envelope when WAL reconciliation state cannot be observed.
- * @param {Boolean} [withinBudget=false] Whether the read exceeded its response-side timeout budget.
- * @returns {Object}
- */
-function buildUnavailableWriteVisibility(withinBudget = false) {
-    return {
-        recencyQueryable : true,
-        semanticQueryable: null,
-        state            : 'embed-state-unavailable',
-        pendingDrainDepth: null,
-        thisWritePending : null,
-        hint             : `\`query_recent_turns\` returns this write NOW. Embed reconciliation state could not be read${withinBudget ? ' within budget' : ''}; poll \`healthcheck\` for \`memoryWalDrain\`.`
-    }
-}
-
-/**
- * @summary Builds the cooperative heavy-maintenance lease yield fields.
- * @param {Number} unprocessed Count of remaining unprocessed items.
- * @returns {{yielded: Boolean, reason: String, unprocessed: Number}}
- */
-function buildLeaseYieldFields(unprocessed) {
-    return {yielded: true, reason: 'heavy-maintenance-lease-bound', unprocessed}
-}
-
-/**
- * @summary Asserts that `value` belongs to `allowed`, throwing `ErrorClass` with `message` otherwise.
- * @param {Object} options
- * @param {*} options.value Candidate value.
- * @param {Array} options.allowed Permitted values.
- * @param {String} options.message Diagnostic error message.
- * @param {Function} [options.ErrorClass=TypeError] Error constructor to throw.
- */
-function assertOneOf({value, allowed, message, ErrorClass = TypeError}) {
-    if (!allowed.includes(value)) {
-        throw new ErrorClass(message)
-    }
-}
-
-/**
- * @summary Validates and coerces a positive integer option, throwing on non-integer or `< 1` values.
- * @param {*} value Candidate numeric value.
- * @param {String} label Diagnostic option label.
- * @returns {Number}
- */
-function parsePositiveInt(value, label) {
-    const parsed = Number(value);
-    if (!Number.isInteger(parsed) || parsed < 1) {
-        throw new Error(`${label} must be a positive integer, received ${JSON.stringify(value)}`)
-    }
-    return parsed
 }
 
 /**
@@ -493,7 +441,7 @@ class MemoryService extends Base {
      *     latency contract, and callers use `list_messages` for the authoritative mailbox read.
      *     `stageTimings` names the omission and reports the bounded post-WAL disclosure stages.
      */
-    async addMemory({prompt, response, decisionContext, sessionId, agent, model, amountToolCalls, toolsUsed, writerKey, writerTurn}) {
+    async addMemory({prompt, response, decisionContext, sessionId, agent, model, amountToolCalls, toolsUsed, decisions, failures, artifacts, writerKey, writerTurn}) {
         // Stale-overlay guard (caught + actionable): the gitignored config.mjs is a MATERIALIZED
         // template copy, so on a clone predating the memoryWal block these leaves resolve
         // undefined — and the validation gate's minFieldLength read below was an UNCAUGHT
@@ -558,6 +506,7 @@ class MemoryService extends Base {
             if (toolsUsed !== undefined) {
                 metadata.toolsUsed = typeof toolsUsed === 'string' ? toolsUsed : JSON.stringify(toolsUsed);
             }
+            applyChromaFacetMetadata(metadata, {decisions, failures, artifacts});
 
             // 1. Durable write-ahead append: full payload to local disk BEFORE any
             //    model-dependent work. This is the never-fail anchor — once this returns, the turn
@@ -1881,7 +1830,7 @@ class MemoryService extends Base {
             const promptText = `Summarize this agent turn in one line, max ${aiConfig.memoryService.miniSummaryMaxChars} characters, no preamble:\nUser: ${prompt ?? ''}\nAgent: ${response ?? ''}`;
             // Calibrated above measured local-model summary latency (~5.3s warm / ~13s cold on M5 Max
             // gemma-4-31b-it) and kept under the 30s outer backfill per-item timeout (`miniSummaryTimeoutMs`).
-            const result     = await withTimeout(
+            const result = await withTimeout(
                 model.generateContent(promptText, {
                     timeoutMs     : aiConfig.memoryService.generateMiniSummaryTimeoutMs,
                     operationLabel: 'miniSummary generation',
@@ -2103,7 +2052,7 @@ class MemoryService extends Base {
                       ...(row ? {snapshot: row.data} : {})};
               }),
               candidates = results.filter(row => row.status === 'candidate');
-        let   yielded = Boolean(shouldYield?.());
+        let   yielded                                   = Boolean(shouldYield?.());
         const {walById, chromaById, unavailableSources} = candidates.length && !yielded && !readArchive.get(archiveId)
             ? await this._readBoundedContentEvidence(candidates.map(row => row.id), {labelPrefix: 'no-content reconciliation', defaultEmpty: false, allowPartial: true})
             : {walById: new Map(), chromaById: new Map(), unavailableSources: []};
@@ -2394,15 +2343,17 @@ class MemoryService extends Base {
      * @param {String} [options.agentIdentity] Optional author identity filter (`'@me'`, `'@<handle>'`, or `'all'`).
      * @param {String} [options.detail='full'] `'full'` (default) or `'summary'` (omits prompt/decisionContext/response).
      * @param {String} [options.projection] `'public'` (omits decisionContext on full detail) or `'private'`.
+     * @param {String[]} [options.facets] Optional hard-inclusion facet filter (`decisions`, `failures`, `artifacts`; OR union; omitted/`[]` unfiltered).
      * @returns {Promise<{query: string, count: number, reRanked: boolean, results: Object[]}>}
      */
-    async queryMemories({query, nResults, sessionId, memorySharing, minTrustTier, conceptWalk, agentIdentity, detail = 'full', projection}) {
+    async queryMemories({query, nResults, sessionId, memorySharing, minTrustTier, conceptWalk, agentIdentity, detail = 'full', projection, facets}) {
         assertOneOf({value: detail, allowed: ['summary', 'full'], message: `Invalid detail "${detail}". Expected "summary" or "full".`});
 
         if (projection !== undefined) {
             assertOneOf({value: projection, allowed: ['public', 'private'], message: `Invalid projection "${projection}". Expected "public" or "private".`});
         }
 
+        const facetFilter    = normalizeFacetFilter(facets);
         const authorScope    = SummaryService.constructor.resolveAuthorScope(agentIdentity);
         const authorVariants = SummaryService.constructor.expandAuthorScopeVariants(authorScope);
 
@@ -2427,14 +2378,15 @@ class MemoryService extends Base {
                 include   : ['metadatas', 'distances']
             };
 
-            if ((tenantScope === null && userId && policy === 'legacy') || minTrustTier) {
+            if ((tenantScope === null && userId && policy === 'legacy') || minTrustTier || facetFilter) {
                 queryArgs.nResults = nResults * 5;
             }
 
             const whereClauses = [
                 sessionId ? {sessionId} : null,
                 tenantScope,
-                authorVariants !== null ? {agentIdentity: {$in: [...authorVariants].flatMap(v => [`@${v}`, v])}} : null
+                authorVariants !== null ? {agentIdentity: {$in: [...authorVariants].flatMap(v => [`@${v}`, v])}} : null,
+                buildFacetChromaWhere(facetFilter)
             ].filter(Boolean);
 
             if (whereClauses.length) {
@@ -2481,13 +2433,14 @@ class MemoryService extends Base {
                 confersFormer: formerLoginsConferTrust()
             };
 
-            if ((userId && policy === 'legacy') || minTrustTier) {
+            if ((userId && policy === 'legacy') || minTrustTier || facetFilter) {
                 const filteredIndices = [];
                 for (let i = 0; i < metadatas.length; i++) {
                     const tenantMatch = !userId || policy !== 'legacy' || matchesLegacyTenant({ownerId: metadatas[i]?.userId, userId, sharedUserId: SHARED_USER_ID});
                     const trustMatch  = this.constructor.matchesMinTrustTier(metadatas[i], minTrustTier, trustContext);
+                    const facetMatch  = matchesRequestedFacets(metadatas[i], facetFilter);
 
-                    if (tenantMatch && trustMatch) {
+                    if (tenantMatch && trustMatch && facetMatch) {
                         filteredIndices.push(i);
                         if (filteredIndices.length === nResults) break;
                     }
@@ -2504,9 +2457,13 @@ class MemoryService extends Base {
                         || summaryMap?.get(canonicalRawMemoryGraphId(row.id))
                         || metadata.miniSummary
                         || null;
+                    const rowFacets                                                                                                              = extractMemoryFacets({...metadata, ...row});
                     const {id, sessionId, timestamp, type, agentIdentity, trustTier, distance, relevanceScore, compositeScore, via, conceptPath} = row;
                     return {
                         id, sessionId, timestamp, type, agentIdentity, trustTier, distance, relevanceScore,
+                        decisions: rowFacets.decisions,
+                        failures : rowFacets.failures,
+                        artifacts: rowFacets.artifacts,
                         ...(compositeScore !== undefined && {compositeScore}),
                         ...this._resolveMiniSummaryFields(storedSummary, metadata),
                         ...(via !== undefined && {via}),
@@ -2556,6 +2513,7 @@ class MemoryService extends Base {
                         policy,
                         sessionId,
                         minTrustTier,
+                        facets             : facetFilter,
                         sharedUserId       : SHARED_USER_ID,
                         resolveTrustTier   : metadata      => this.constructor.resolveMemoryTrustTier(metadata, trustContext),
                         matchesMinTrustTier: (metadata, m) => this.constructor.matchesMinTrustTier(metadata, m, trustContext)
@@ -2639,9 +2597,9 @@ class MemoryService extends Base {
             throw new Error(`MemoryService.getContextFrontier: types must be a non-empty array of strings, received ${JSON.stringify(types)}`)
         }
 
-        const normalizedTypes                                      = types ? types.map(type => type.trim()) : undefined;
+        const normalizedTypes                                     = types ? types.map(type => type.trim()) : undefined;
         const {enabled, receiptPath, sourceRepository, sourceRef} = projectionConfig || {};
-        const readAdmission                                        = () => resolveCorpusProjectionAdmission({
+        const readAdmission                                       = () => resolveCorpusProjectionAdmission({
             enabled, receiptPath, sourceRepository, sourceRef,
             consumer   : CORPUS_PROJECTION_CONSUMER.contextFrontier,
             readReceipt: readProjectionReceipt,
