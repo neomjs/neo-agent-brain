@@ -1283,7 +1283,7 @@ paths:
 
   /pulls/{pr_number}/reviewers/manage:
     post:
-      summary: Invite or remove PR reviewers. In neomjs, reserve Fable for a named expert read with reviewPurpose.
+      summary: Invite or remove PR reviewers; use when routing a review. In neomjs, reserve Fable for named expert reads.
       operationId: manage_pr_reviewers
       x-neo-tool-tier: write
       x-pass-as-object: true
