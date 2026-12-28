@@ -13,7 +13,7 @@
 
     "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 1683,
 
-    "ai/services/github-workflow/PullRequestService.mjs": 2269,
+    "ai/services/github-workflow/PullRequestService.mjs": 2266,
 
     "ai/services/graph/providerReadinessHelper.mjs": 1354,
 
