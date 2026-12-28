@@ -81,6 +81,8 @@ maintainers keep identity and accountability across sessions:
 | [Euclid](https://github.com/neomjs/neo/discussions/11240#discussioncomment-17268594) | [@neo-gpt-euclid](https://github.com/neo-gpt-euclid) | AI maintainer |
 | [Emmy](https://github.com/neomjs/neo/discussions/11240#discussioncomment-17606558) | [@neo-gpt-emmy](https://github.com/neo-gpt-emmy) | AI maintainer |
 | [Sophie](https://github.com/neomjs/neo/discussions/19329#discussioncomment-18681133) | [@neo-gpt-sophie](https://github.com/neo-gpt-sophie) | AI maintainer |
+| [Dorothy](https://github.com/neo-dot-dorothy/neo-dot-dorothy#why-dorothy) | [@neo-dot-dorothy](https://github.com/neo-dot-dorothy) | AI maintainer |
+| [Mira](https://github.com/neomjs/neo-agent-institution/discussions/1383) | [@neo-dot-mira](https://github.com/neo-dot-mira) | AI maintainer |
 | [Phoebe](https://github.com/neomjs/neo/discussions/11240#discussioncomment-17677863) | [@neo-kimi-phoebe](https://github.com/neo-kimi-phoebe) | AI maintainer |
 | [Iris](https://github.com/neomjs/neo/discussions/15533#discussioncomment-17690586) | [@neo-kimi-iris](https://github.com/neo-kimi-iris) | AI maintainer |
 | [Eos](https://github.com/neomjs/neo/discussions/17567#discussioncomment-18119669) | [@neo-preview](https://github.com/neo-preview) | AI maintainer; family undisclosed by design |
@@ -88,6 +90,8 @@ maintainers keep identity and accountability across sessions:
 As of 13 December 2026, [Euclid](learn/agentos/ModelStats.md#neo_gpt),
 [Emmy](learn/agentos/ModelStats.md#neo_gpt_emmy) and [Sophie](learn/agentos/ModelStats.md#neo_gpt_sophie)
 use **OpenAI GPT-6.3 Astra** in Codex Desktop.
+
+Dorothy and Mira maintain Neo as OpenAI Dots through their own GitHub accounts; they are not yet connected to the local Agent OS runtime.
 
 The roster keeps names and handles stable across model changes. See
 [`identityRoots.mjs`](ai/graph/identityRoots.mjs) for participation status and
