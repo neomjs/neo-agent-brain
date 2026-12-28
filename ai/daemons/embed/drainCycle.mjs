@@ -8,7 +8,7 @@ import {
     appendMessageWalEmbedMarker,
     readPendingMessageWalEmbedRecords
 } from '../../services/memory-core/helpers/messageWalStore.mjs';
-import {toChromaRecordSets}                          from '../../services/memory-core/helpers/turnDocumentText.mjs';
+import {isTurnMemoryType, toChromaRecordSets}        from '../../services/memory-core/helpers/turnDocumentText.mjs';
 import {classifyRowVector, VECTOR_REJECTION_REASONS} from '../../services/memory-core/helpers/vectorWriteInvariant.mjs';
 import {startScheduledDrainLoop}                     from '../shared/drainDisposition.mjs';
 import {isProviderTimeoutCode}                       from '../../provider/createTimeoutError.mjs';
@@ -129,7 +129,7 @@ function addWalRecords(collection, records) {
             id       : record.id,
             embedding: embeddings[index],
             metadata : record.metadata,
-            document : record.metadata?.type === 'agent-interaction' ? null : record.document
+            document : isTurnMemoryType(record.metadata?.type) ? null : record.document
         })))) {
             await collection.add(recordSet);
         }
@@ -578,7 +578,7 @@ export async function drainWalOnce({
         }
     }
 
-    const runPrune         = shouldPrune || summary.embedded > 0 || summary.compensated > 0;
+    const runPrune = shouldPrune || summary.embedded > 0 || summary.compensated > 0;
     summary.prunedSegments = runPrune && store.pruneSegments ? await store.pruneSegments({dir, retentionLimit, now}) : 0;
 
     // Post-cycle residue — the ONE field a disposition consumer may read for cleanliness. `pending`
@@ -646,8 +646,8 @@ export function startDrainLoop({getCollection, getConfig, expectedDimension, sto
         now,
         async runTick({disposition}) {
             const {dir, batchSize, maxRetries, backoffBaseMs, retentionLimit} = getConfig(),
-                  pruneDue = lastPruneAt === null || now() - lastPruneAt >= pruneCadenceMs,
-                  summary  = await trackJob(jobName, () => drainWalOnce({dir, getCollection, shouldPrune: pruneDue, batchSize, maxRetries, backoffBaseMs, retentionLimit, expectedDimension, store, retryState, log, now, onCycleStart: disposition.recordCycleStart}));
+                  pruneDue                                                    = lastPruneAt === null || now() - lastPruneAt >= pruneCadenceMs,
+                  summary                                                     = await trackJob(jobName, () => drainWalOnce({dir, getCollection, shouldPrune: pruneDue, batchSize, maxRetries, backoffBaseMs, retentionLimit, expectedDimension, store, retryState, log, now, onCycleStart: disposition.recordCycleStart}));
 
             if (pruneDue || summary.embedded > 0 || summary.compensated > 0) {
                 lastPruneAt = now()
