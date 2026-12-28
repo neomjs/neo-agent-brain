@@ -254,7 +254,8 @@ const PRODUCTION_ADAPTERS      = new Set([
     'opencode-server',
     'kimi-server',
     'kimi-pull-bridge',
-    'primary-session'
+    'primary-session',
+    'acp-session'
 ]);
 /**
  * How long one receiver step may stay unsettled before the process counts as stuck. A promise that
@@ -333,11 +334,16 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs, log
             continue;
         }
 
-        const timeoutMs = route.adapterConfig?.attemptTimeoutMs;
-        const gate      = route.adapterConfig?.contextGate;
-        const isWebhook = metadata.addressType === 'webhookUrl';
-        const tmuxName  = metadata.addressType === 'tmuxSession' ? metadata.instanceAddress : metadata.tmuxSession;
-        const webhook   = isWebhook ? URL.parse(metadata.instanceAddress) : null;
+        const timeoutMs    = route.adapterConfig?.attemptTimeoutMs;
+        const gate         = route.adapterConfig?.contextGate;
+        const isWebhook    = metadata.addressType === 'webhookUrl';
+        const tmuxName     = metadata.addressType === 'tmuxSession' ? metadata.instanceAddress : metadata.tmuxSession;
+        const webhook      = isWebhook ? URL.parse(metadata.instanceAddress) : null;
+        const acpConfig    = route.adapterConfig?.acpSession || {};
+        const acpHostUrl   = acpConfig.hostUrl ?? metadata.hostUrl;
+        const acpParsedUrl = adapter === 'acp-session' && isNonEmptyString(acpHostUrl) ? URL.parse(acpHostUrl) : null;
+        const acpSeatId    = acpConfig.seatId ?? metadata.seatId;
+        const acpSessionId = acpConfig.sessionId !== undefined ? acpConfig.sessionId : metadata.sessionId;
         // A rotation opens a fresh session for one seat: either on an instance-addressed Claude osascript
         // route or on a host-admitted Antigravity primary-session route validated above.
         const validRotateRoute = adapter === 'primary-session' ||
@@ -354,6 +360,11 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs, log
             [adapter === 'codex-app-server' && (metadata.appName !== 'Codex' || !isNonEmptyString(route.adapterConfig?.codexBinary)),
                 'requires Codex app metadata and adapterConfig.codexBinary'],
             [adapter === 'primary-session' && !isValidPrimarySessionRoute(route, metadata), 'has invalid primary-session admission'],
+            [adapter === 'acp-session' && !isNonEmptyString(acpSeatId), 'acp-session requires a non-empty seatId'],
+            [adapter === 'acp-session' && (!acpParsedUrl || acpParsedUrl.protocol !== 'http:' || !LOOPBACK_HOSTS.has(acpParsedUrl.hostname)),
+                'acp-session requires a loopback http hostUrl'],
+            [adapter === 'acp-session' && acpSessionId !== undefined && acpSessionId !== null && !isNonEmptyString(acpSessionId),
+                'acp-session sessionId must be a non-empty string when provided'],
             [adapter === 'tmux' && !isWebhook && !isNonEmptyString(tmuxName), 'requires an explicit tmux session'],
             [isWebhook && !webhook, 'requires a valid webhookUrl instanceAddress'],
             [isWebhook && webhook && !LOOPBACK_HOSTS.has(webhook.hostname), 'webhookUrl must stay loopback-only'],
@@ -363,6 +374,20 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs, log
     }
 
     return manifest;
+}
+
+/**
+ * @summary Computes the hexadecimal HMAC-SHA256 Shape-B signature over exact raw body bytes.
+ * @param {Buffer|String} rawBody
+ * @param {String}        signingKey
+ * @returns {String}
+ */
+export function signWakePayload(rawBody, signingKey) {
+    if ((!Buffer.isBuffer(rawBody) && typeof rawBody !== 'string') || typeof signingKey !== 'string' || signingKey.length === 0) {
+        throw new Error('signWakePayload requires a body and non-empty signingKey');
+    }
+
+    return crypto.createHmac('sha256', signingKey).update(rawBody).digest('hex');
 }
 
 /**
@@ -865,9 +890,15 @@ export function createWakeReceiver({
                     // throwing would change the retry semantics, and the cause belongs on the record
                     // regardless of how the adapter chose to end.
                     const native         = isPrimarySessionRoute(dispatching.route),
-                          nativeRotation = native && isSessionRotation(dispatching.envelope);
+                          nativeRotation = native && isSessionRotation(dispatching.envelope),
+                          isAcpRoute     = dispatching.route?.harnessTargetMetadata?.adapter === 'acp-session';
                     // the adapters write their lines through the receiver's logger, so each one carries its time
-                    const result = await track('dispatch', native ? dispatchPrimary(dispatching, {state, stateDir: state.stateDir, manifestPath, now: clock}) : dispatch(dispatching, {log: logger, stateDir: state.stateDir, ...(rotationGuard ? {rotationGuard, rotationHolder} : {})}),
+                    const result = await track('dispatch', native ? dispatchPrimary(dispatching, {state, stateDir: state.stateDir, manifestPath, now: clock}) : dispatch(dispatching, {
+                        log     : logger,
+                        stateDir: state.stateDir,
+                        ...(isAcpRoute && current?.signingKey ? {signPayload: rawBody => signWakePayload(rawBody, current.signingKey)} : {}),
+                        ...(rotationGuard ? {rotationGuard, rotationHolder} : {})
+                    }),
                         (dispatching.route?.adapterConfig?.attemptTimeoutMs || 0) + stepBoundsMs.dispatch, record.subscriptionId);
 
                     outcome = typeof result === 'string' ? result : native ? result?.status : result?.outcome;
@@ -956,6 +987,22 @@ export function createWakeReceiver({
 
                     if (outcome === 'deferred') {
                         const deferCount = (dispatching.deferCount || 0) + 1;
+
+                        // ACP seats legitimately wait across multi-minute coding turns, login prompts, and
+                        // host-service restarts; keep the record durable in `pending` without failing at
+                        // the GUI `DEFER_BOUND` cap.
+                        if (isAcpRoute) {
+                            const retryDelayMs = Math.min(rotationRetryMs * Math.min(deferCount, 5), 5000);
+
+                            await watched.transition(record.recordKey, 'dispatching', 'pending', {
+                                deferCount,
+                                deferredAt : new Date().toISOString(),
+                                deferReason: outcomeReason || 'acp-session:deferred',
+                                ...pendingGatePatch
+                            });
+                            scheduleRotationRetry(retryDelayMs);
+                            continue;
+                        }
 
                         if (deferCount > DEFER_BOUND) {
                             await watched.transition(record.recordKey, 'dispatching', 'failed', {

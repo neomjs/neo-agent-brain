@@ -3977,6 +3977,42 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                 expect((await verboseRow('@neo-wake-fine')).wake).toEqual({state: 'reachable'});
             });
 
+            test('AC-5 (#2849): an acp-session subscription passes validation and shows as reachable in who_is_online once a wake lands', async () => {
+                const identity = '@neo-wake-acp';
+
+                seedAgent(identity);
+                seedActivity(identity);
+
+                const sub = await RequestContextService.run({agentIdentityNodeId: identity}, () => WakeSubscriptionService.subscribe({
+                    trigger              : 'SENT_TO_ME',
+                    harnessTarget        : 'a2a-webhook',
+                    harnessTargetMetadata: {
+                        adapter  : 'acp-session',
+                        hostUrl  : 'http://127.0.0.1:8083/wake/acp',
+                        seatId   : 'neo-wake-acp',
+                        sessionId: 'session-1',
+                        url      : 'http://127.0.0.1:18790/wake'
+                    }
+                }));
+
+                expect(sub.subscriptionId).toMatch(/^WAKE_SUB:/);
+
+                const listed = await RequestContextService.run(
+                    {agentIdentityNodeId: identity},
+                    () => WakeSubscriptionService.list({subscriptionId: sub.subscriptionId})
+                );
+
+                expect(listed.subscriptions[0].harnessTargetMetadata.adapter).toBe('acp-session');
+
+                await record(sub.subscriptionId, 'delivered', 4);
+
+                const terse = await WakeSubscriptionService.whoIsOnline({now: new Date(T0)});
+
+                expect(terse.online).toContain(identity);
+                expect(terse.undeliverable).not.toHaveProperty(identity);
+                expect((await verboseRow(identity)).wake).toEqual({state: 'reachable'});
+            });
+
             test('a pull seat whose listener went silent reads undeliverable; a recent poll or a turn in progress reads reachable', async () => {
                 // A pull route has no receiver record: a seat that lost its listener read `unknown` while the
                 // Fleet kept routing work to it.

@@ -7,6 +7,7 @@
  * closure. Unknown/missing/stale local authority fails closed and leaves the mailbox authoritative.
  * Container Memory Core remains the owner of graph-resident presence and wake-policy decisions.
  */
+import crypto             from 'node:crypto';
 import fs                 from 'fs-extra';
 import os                 from 'node:os';
 import path               from 'node:path';
@@ -60,6 +61,7 @@ function isLoopbackHost(hostname) {
     return LOOPBACK_HOSTS.has(String(hostname || '').toLowerCase().replace(/^\[|\]$/g, ''));
 }
 const ABORTABLE_ADAPTERS = new Set([
+    'acp-session',
     'opencode-server',
     'kimi-server',
     'webhook',
@@ -236,6 +238,10 @@ export async function dispatchLocalWake(record, dependencies = {}) {
     const timeout = new Promise(resolve => {
         timer = setTimeout(() => {
             controller.abort();
+            if (adapter === 'acp-session') {
+                resolve({outcome: 'deferred', outcomeReason: 'acp-session:attempt-timeout'});
+                return;
+            }
             resolve(abortable ? 'failed' : (rotation ? {
                 outcome      : 'unknown',
                 outcomeReason: ROTATION_ATTEMPT_TIMED_OUT,
@@ -334,6 +340,9 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
         await effects.spawnAsync(adapterConfig.codexBinary, ['debug', 'app-server', 'send-message-v2', digest]);
         return 'delivered';
     }
+    if (adapter === 'acp-session') {
+        return deliverAcpSession({adapterConfig, digest, effects, meta, record, signal});
+    }
     if (adapter === 'opencode-server') {
         await deliverOpenCode({digest, effects, meta, record, signal});
         return 'delivered';
@@ -369,6 +378,133 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
     }
 
     return skipped(`unknown-adapter:${adapter}`);
+}
+
+/**
+ * @summary Hands a formatted wake digest, seat, and session over loopback to the Fleet host service
+ * with the receiver's exact-body HMAC-SHA256 signature.
+ *
+ * Maps host outcomes directly into the receiver's durable vocabulary: `200 delivered` resolves as
+ * `'delivered'` (only after the agent accepted the prompt); `202`/`503` deferred outcomes and
+ * transient transport or timeout faults return `{outcome: 'deferred', outcomeReason}` so the
+ * receiver retains the waiting digest in `pending` across long turns, login waits, timeouts, and
+ * host-service restarts; `401` and `409` refusals return `{outcome: 'failed', outcomeReason}` with
+ * the host's explicit reason recorded on the receiver state.
+ * @param {Object} options
+ * @param {Object} options.adapterConfig
+ * @param {String} options.digest
+ * @param {Object} options.effects
+ * @param {Object} options.meta
+ * @param {Object} options.record
+ * @param {AbortSignal} options.signal
+ * @returns {Promise<'delivered'|{outcome: 'deferred'|'failed'|'skipped', outcomeReason: String}>}
+ * @private
+ */
+async function deliverAcpSession({adapterConfig, digest, effects, meta, record, signal}) {
+    const
+        acpConfig = adapterConfig?.acpSession && typeof adapterConfig.acpSession === 'object' ? adapterConfig.acpSession : {},
+        hostUrl   = acpConfig.hostUrl ?? meta.hostUrl,
+        seatId    = acpConfig.seatId ?? meta.seatId,
+        sessionId = acpConfig.sessionId !== undefined ? acpConfig.sessionId : (meta.sessionId ?? null);
+
+    if (typeof hostUrl !== 'string' || hostUrl.trim().length === 0) {
+        return skipped('acp-session-host-url-missing');
+    }
+
+    let url;
+
+    try {
+        url = new URL(hostUrl);
+    } catch {
+        return {outcome: 'failed', outcomeReason: 'acp-session:invalid-host-url'};
+    }
+
+    if (url.protocol !== 'http:' || !isLoopbackHost(url.hostname)) {
+        return {outcome: 'failed', outcomeReason: 'acp-session:non-loopback-host-url'};
+    }
+
+    if (typeof seatId !== 'string' || seatId.trim().length === 0) {
+        return skipped('acp-session-seat-id-missing');
+    }
+
+    const
+        subscriptionId = record?.subscriptionId || record?.envelope?.subscriptionId || '',
+        deliveryId     = record?.recordKey || record?.envelope?.eventId || '',
+        eventId        = record?.envelope?.eventId || deliveryId,
+        payload        = {
+            agentIdentity    : record?.route?.agentIdentity ?? record?.envelope?.agentIdentity ?? null,
+            deliveryId,
+            digest,
+            eventId,
+            seatId           : seatId.trim(),
+            sessionId        : typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null,
+            subscriptionId,
+            waitForAcceptance: acpConfig.waitForAcceptance === true,
+            ...(Number.isFinite(acpConfig.waitMs) && acpConfig.waitMs >= 0 ? {waitMs: acpConfig.waitMs} : {})
+        },
+        rawBody = Buffer.from(JSON.stringify(payload), 'utf8');
+
+    let signature = '';
+
+    if (typeof effects.signPayload === 'function') {
+        signature = String(effects.signPayload(rawBody) || '');
+    } else if (typeof effects.signingKey === 'string' && effects.signingKey.length > 0) {
+        signature = crypto.createHmac('sha256', effects.signingKey).update(rawBody).digest('hex');
+    }
+
+    if (!signature) {
+        return {outcome: 'failed', outcomeReason: 'acp-session:missing-signing-key'};
+    }
+
+    let response;
+
+    try {
+        response = await effects.fetch(url.href, {
+            method : 'POST',
+            headers: {
+                'content-type'              : 'application/json',
+                'x-neo-wake-delivery-id'    : deliveryId,
+                'x-neo-wake-event-id'       : eventId,
+                'x-neo-wake-schema-version' : '1.0',
+                'x-neo-wake-signature'      : signature,
+                'x-neo-wake-subscription-id': subscriptionId
+            },
+            body    : rawBody,
+            redirect: 'error',
+            signal
+        });
+    } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') {
+            return {outcome: 'deferred', outcomeReason: 'acp-session:attempt-timeout'};
+        }
+        return {outcome: 'deferred', outcomeReason: 'acp-session:host-unavailable'};
+    }
+
+    let body = null;
+
+    try {
+        body = await response.json();
+    } catch {
+        body = null;
+    }
+
+    if (response.status === 200 && body?.status === 'delivered') {
+        return 'delivered';
+    }
+
+    if (response.status === 202 || response.status === 503 || body?.status === 'deferred') {
+        return {outcome: 'deferred', outcomeReason: `acp-session:${body?.reason || `http-${response.status}`}`};
+    }
+
+    if (response.status === 401) {
+        return {outcome: 'failed', outcomeReason: `acp-session:${body?.error || 'invalid-signature'}`};
+    }
+
+    if (response.status === 409) {
+        return {outcome: 'failed', outcomeReason: `acp-session:${body?.reason || 'refused'}`};
+    }
+
+    return {outcome: 'failed', outcomeReason: `acp-session:${body?.reason || body?.error || `http-${response.status}`}`};
 }
 
 /**

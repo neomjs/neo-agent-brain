@@ -71,6 +71,9 @@ import {isLocalBearerToken}         from '../../mcp/server/shared/helpers/localB
  *     bearer by contract — a byte-identical pair refuses startup (fail-closed), because both
  *     surfaces can share a verifier and byte-identity is exactly how one mint silently serves two
  *     audiences. `null`/empty is the honest not-armed state.
+ * @param {Function|null} [opts.acpWakeHandler=null] Optional signed loopback `POST /wake/acp` handler
+ *     mounted ahead of cockpit bearer auth so the graphless wake receiver authenticates strictly via
+ *     per-subscription HMAC-SHA256 signature over exact raw bytes.
  * @param {Object|null} [opts.eventFanout=null] Optional `{registerStream, dispose}` SSE fan-out
  *     serving `GET /fleet/events` behind the ingress guard and disposed on `drainFleetRequests`.
  * @param {Object|null} [opts.seatStreamHub=null] Optional `{openStream, destroy}` hub serving
@@ -96,6 +99,7 @@ export function startFleetBridgeServer({
     extraAllowedHosts  = [],
     bearerHandshake     = false,
     mcAuthorization     = null,
+    acpWakeHandler      = null,
     eventFanout         = null,
     seatStreamHub       = null,
     authorizeSeatStream = null,
@@ -103,6 +107,10 @@ export function startFleetBridgeServer({
 } = {}) {
     if (!isLocalBearerToken(bearerToken)) {
         throw new TypeError('[fleet] startup refused: a canonical 32-byte unpadded-base64url bearerToken is required (fail-closed ingress)')
+    }
+
+    if (acpWakeHandler !== null && typeof acpWakeHandler !== 'function') {
+        throw new TypeError('[fleet] startup refused: acpWakeHandler must be null or a function')
     }
 
     if (eventFanout !== null && (typeof eventFanout?.registerStream !== 'function' || typeof eventFanout?.dispose !== 'function')) {
@@ -175,12 +183,32 @@ export function startFleetBridgeServer({
         req.resume();
     };
     const server = http.createServer((req, res) => {
-        const {socket} = req, decision = admit(req);
+        const {socket} = req;
 
         // Answers leave in the order of their requests, so the `newest` one is a connection's last.
         // Once that is out, a quit closes the connection: a kept one would stay open for seconds.
         newest.set(socket, req);
         res.once('close', () => accepting || newest.get(socket) !== req || socket.destroySoon());
+
+        // Signed ACP seat wake endpoint mounts ahead of cockpit bearer auth — its admission is
+        // exclusively the per-subscription HMAC-SHA256 signature over exact raw body bytes.
+        if (acpWakeHandler && req.method === 'POST' && new URL(req.url, 'http://127.0.0.1').pathname === '/wake/acp') {
+            if (!accepting) {
+                respond(res, 503, {ok: false, reason: 'host-stopping', status: 'deferred'}, null);
+                return req.resume()
+            }
+
+            const work = Promise.resolve().then(() => acpWakeHandler(req, res));
+
+            pending.add(work);
+            work.catch(error => {
+                console.error('[fleet] ACP wake handler threw:', error);
+                res.writableEnded || respond(res, 500, {ok: false, reason: 'wake-service-error', status: 'refused'}, null)
+            }).finally(() => pending.delete(work));
+            return
+        }
+
+        const decision = admit(req);
 
         // Refusal path: the body is never parsed or accumulated — the data listeners below are
         // never attached; `resume()` discards the stream at the socket layer so the refusal

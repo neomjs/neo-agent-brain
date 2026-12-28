@@ -329,9 +329,14 @@ export class WakeReceiverState {
         let   recovered   = 0;
 
         for (const record of interrupted) {
-            const native  = record.route?.harnessTargetMetadata?.adapter === 'primary-session';
-            const updated = await this.transition(record.recordKey, 'dispatching', native ? 'pending' : 'unknown', {
-                outcomeReason: native ? 'receiver-restarted-native-reconciliation' : 'receiver-restarted-during-non-idempotent-dispatch'
+            const adapter    = record.route?.harnessTargetMetadata?.adapter;
+            const idempotent = adapter === 'primary-session' || adapter === 'acp-session';
+            const updated    = await this.transition(record.recordKey, 'dispatching', idempotent ? 'pending' : 'unknown', {
+                outcomeReason: adapter === 'primary-session'
+                    ? 'receiver-restarted-native-reconciliation'
+                    : (adapter === 'acp-session'
+                        ? 'receiver-restarted-acp-reconciliation'
+                        : 'receiver-restarted-during-non-idempotent-dispatch')
             });
             if (updated) recovered++;
         }

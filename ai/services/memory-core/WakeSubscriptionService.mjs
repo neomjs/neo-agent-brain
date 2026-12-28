@@ -224,7 +224,7 @@ class WakeSubscriptionService extends Base {
      *
      * @protected
      */
-    validAdapters = ['osascript', 'tmux', 'claude-courier', 'codex-app-server', 'opencode-server', 'kimi-server', 'kimi-pull-bridge', 'primary-session']
+    validAdapters = ['osascript', 'tmux', 'claude-courier', 'codex-app-server', 'opencode-server', 'kimi-server', 'kimi-pull-bridge', 'primary-session', 'acp-session']
 
     /**
      * In-memory write-through cache for sub-millisecond trigger evaluation.
@@ -1480,7 +1480,7 @@ class WakeSubscriptionService extends Base {
         // The osascript-style bridge-daemon routes need an appName target; the opencode-server and
         // kimi-server adapters route by seat envelope instead and are exempt (their authority is
         // the envelope file); kimi-pull-bridge shares the envelope authority (same exemption).
-        if (harnessTarget === 'bridge-daemon' && !['opencode-server', 'kimi-server', 'kimi-pull-bridge'].includes(metadata.adapter) && !metadata.appName) {
+        if (harnessTarget === 'bridge-daemon' && !['opencode-server', 'kimi-server', 'kimi-pull-bridge', 'acp-session'].includes(metadata.adapter) && !metadata.appName) {
             throw new Error('Shape C (bridge-daemon) requires harnessTargetMetadata.appName.');
         }
         for (const field of ['envelopePath', 'outboxPath']) {

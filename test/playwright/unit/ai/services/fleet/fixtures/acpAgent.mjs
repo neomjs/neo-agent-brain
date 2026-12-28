@@ -22,6 +22,8 @@
  * | `die` | ends in the middle of a message, with code 3 |
  * | `escape` | leaves a process behind in a group of its own that holds its output, and ends with code 7 |
  * | `last` | ends the turn once its input closes, and lives on for a moment |
+ * | `hold <file>` | finishes naturally with `end_turn` once `<file>` exists in cwd |
+ * | `[WAKE]...` | acknowledges a formatted wake digest after optional `--wake-delay <ms>` |
  *
  * It also understands the sentences of `Neo.ai.services.fleet.acp.Walk`, and with `--fails <step>` it fails exactly
  * one step of that walk.
@@ -38,7 +40,7 @@
  * `state_update` after each v2 turn, `--resume` continues without repeating (v1), `--retry-v1` rejects a v2
  * `initialize` so the client sends a v1 hello on the same connection, `--stubborn` ends only when it is killed,
  * `--user-before-response` sends v2 `user_message` before the `session/prompt` `{messageId}` response,
- * `--user-chunks` streams v2 user messages as `user_message_chunk` frames.
+ * `--user-chunks` streams v2 user messages as `user_message_chunk` frames, `--wake-delay <ms>` delays wake handling.
  */
 
 import {spawn}  from 'node:child_process';
@@ -149,7 +151,8 @@ const sentences = [
     [/^Write a story/,                                              'wait'],
     [/^Remember this word for later: (\w+)/,                        'remember'],
     [/^Which word/,                                                 'recall'],
-    [/^Answer with the single word (\w+)/,                          'say']
+    [/^Answer with the single word (\w+)/,                          'say'],
+    [/^\[WAKE\]([\s\S]*)/,                                          'wake']
 ];
 
 const turns = {
@@ -427,6 +430,15 @@ const turns = {
 
         say(id, 'ready.', {append: true, id: messageId})
     },
+    async hold(id, filename) {
+        say(id, 'working');
+
+        while (!fs.existsSync(filename.trim())) {
+            await new Promise(resolve => setTimeout(resolve, 10))
+        }
+
+        say(id, 'done')
+    },
     tool(id) {
         if (activeProtocol === 2) {
             update(id, {kind: 'read', sessionUpdate: 'tool_call_update', status: 'pending', title: 'Read notes.txt', toolCallId: 'call-1'});
@@ -465,6 +477,15 @@ const turns = {
         await new Promise(resolve => cancels.set(id, resolve));
         fails('cancel') && await new Promise(resolve => setTimeout(resolve, 5000));
         return 'cancelled'
+    },
+    async wake(id) {
+        const delayMs = has('--wake-delay') ? Number(flags[flags.indexOf('--wake-delay') + 1]) : 0;
+
+        if (Number.isFinite(delayMs) && delayMs > 0) {
+            await new Promise(resolve => setTimeout(resolve, delayMs))
+        }
+
+        say(id, 'wake-ack')
     },
     async write(id, word) {
         const {result} = fails('permission') ? {} : await permission(id);
