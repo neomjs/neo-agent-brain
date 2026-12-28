@@ -9,28 +9,30 @@ setup({
     }
 });
 
-import {test, expect}                    from '@playwright/test';
-import {EventEmitter}                    from 'node:events';
-import http                              from 'node:http';
-import {mkdtemp, rm}                     from 'node:fs/promises';
-import os                                from 'node:os';
-import path                              from 'node:path';
-import Neo                               from 'neo.mjs/src/Neo.mjs';
-import * as core                         from 'neo.mjs/src/core/_export.mjs';
-import Base                              from 'neo.mjs/src/core/Base.mjs';
-import Transcript                        from '../../../../../../../ai/services/fleet/acp/Transcript.mjs';
-import SeatStream                        from '../../../../../../../ai/services/fleet/acp/SeatStream.mjs';
+import {test, expect} from '@playwright/test';
+import {EventEmitter} from 'node:events';
+import http           from 'node:http';
+import {mkdtemp, rm}  from 'node:fs/promises';
+import os             from 'node:os';
+import path           from 'node:path';
+import v8             from 'node:v8';
+import vm             from 'node:vm';
+import Neo            from 'neo.mjs/src/Neo.mjs';
+import * as core      from 'neo.mjs/src/core/_export.mjs';
+import Base           from 'neo.mjs/src/core/Base.mjs';
+import Transcript     from '../../../../../../../ai/services/fleet/acp/Transcript.mjs';
+import SeatStream     from '../../../../../../../ai/services/fleet/acp/SeatStream.mjs';
 import SeatStreamHub, {
     parseSeatStreamAfter,
     SEAT_STREAM_REFUSED_ERROR
 }                                        from '../../../../../../../ai/services/fleet/acp/SeatStreamHub.mjs';
-import {createFleetServerApp}            from '../../../../../../../ai/services/fleet/fleetServer.mjs';
-import {startFleetBridgeServer}          from '../../../../../../../ai/services/fleet/fleetBridgeServer.mjs';
-import FleetRegistryService              from '../../../../../../../ai/services/fleet/FleetRegistryService.mjs';
-import ForgeConnectionRegistryService    from '../../../../../../../ai/services/fleet/ForgeConnectionRegistryService.mjs';
-import SeatOperatorRegistryService       from '../../../../../../../ai/services/fleet/SeatOperatorRegistryService.mjs';
-import {generateLocalBearerToken}        from '../../../../../../../ai/mcp/server/shared/helpers/localBearer.mjs';
-import {readTranscript}                  from '../../../../../../../ai/services/fleet/acp/transcriptStore.mjs';
+import {createFleetServerApp}         from '../../../../../../../ai/services/fleet/fleetServer.mjs';
+import {startFleetBridgeServer}       from '../../../../../../../ai/services/fleet/fleetBridgeServer.mjs';
+import FleetRegistryService           from '../../../../../../../ai/services/fleet/FleetRegistryService.mjs';
+import ForgeConnectionRegistryService from '../../../../../../../ai/services/fleet/ForgeConnectionRegistryService.mjs';
+import SeatOperatorRegistryService    from '../../../../../../../ai/services/fleet/SeatOperatorRegistryService.mjs';
+import {generateLocalBearerToken}     from '../../../../../../../ai/mcp/server/shared/helpers/localBearer.mjs';
+import {readTranscript}               from '../../../../../../../ai/services/fleet/acp/transcriptStore.mjs';
 
 /**
  * Lightweight observable stand-in for `Seat` so offline specs drive `Transcript` without spawning a child process.
@@ -116,7 +118,7 @@ function openSseClient(url, headers={}) {
             const frames = [];
             let   buffer = '';
             let   doneResolve;
-            const ended  = new Promise(r => { doneResolve = r });
+            const ended = new Promise(r => { doneResolve = r });
 
             res.setEncoding('utf8');
             res.on('data', chunk => {
@@ -197,8 +199,8 @@ function createSeededRandom(seed) {
 
 function createServerConfig(agentsRoot, authMiddleware) {
     return {
-        allowedHosts : null,
-        auth         : {
+        allowedHosts: null,
+        auth        : {
             allowedUsers           : [],
             githubApiBaseUrl       : 'https://api.github.test',
             host                   : null,
@@ -325,8 +327,8 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
         test.setTimeout((soakSeconds + 25) * 1000);
 
         const
-            seat        = Neo.create(SeatStreamMockSeat, {sessionId: 'sess-ac1'}),
-            transcript  = Neo.create(Transcript, {
+            seat       = Neo.create(SeatStreamMockSeat, {sessionId: 'sess-ac1'}),
+            transcript = Neo.create(Transcript, {
                 agentId: 'seat-ac1',
                 dir    : path.join(tempDir, 'seat-ac1', 'transcripts'),
                 seat
@@ -349,13 +351,13 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
                 await expect.poll(() => client.frames.some(f => f.event === 'ready')).toBe(true);
 
                 const
-                    ratePerSec   = 200,
-                    totalUpdates = Math.round(soakSeconds * ratePerSec),
-                    sentAtByIdx  = new Array(totalUpdates),
+                    ratePerSec    = 200,
+                    totalUpdates  = Math.round(soakSeconds * ratePerSec),
+                    sentAtByIdx   = new Array(totalUpdates),
                     expectedParts = [];
 
-                let receivedText = '';
-                const latencies  = [];
+                let   receivedText = '';
+                const latencies    = [];
 
                 seat.fire('turnStart', {content: 'stream fast', sessionId: 'sess-ac1'});
 
@@ -600,7 +602,7 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
             await new Promise(resolve => setImmediate(resolve));
 
             const
-                payload     = 'x'.repeat(2048),
+                payload       = 'x'.repeat(2048),
                 fastLatencies = [];
 
             let maxPendingBytesObserved = 0;
@@ -1049,7 +1051,16 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
 
             await expect.poll(() => turnEndsSeen, {timeout: 5000}).toBe(20);
 
-            globalThis.gc?.();
+            // Trigger full V8 GC so heapUsed reflects retained service memory rather than uncollected nursery garbage
+            // when Playwright runs without CLI --expose-gc (as in hosted Linux CI).
+            const collectGarbage = (() => {
+                if (typeof globalThis.gc === 'function') return globalThis.gc;
+                v8.setFlagsFromString('--expose_gc');
+                return vm.runInNewContext('gc')
+            })();
+
+            collectGarbage();
+            collectGarbage();
             const baselineHeap = process.memoryUsage().heapUsed;
 
             for (let t = 1; t <= 1000; t++) {
@@ -1078,12 +1089,14 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
 
             await expect.poll(() => turnEndsSeen, {timeout: 15_000}).toBe(1020);
 
-            globalThis.gc?.();
+            collectGarbage();
+            collectGarbage();
             const
                 afterHeap   = process.memoryUsage().heapUsed,
                 growthBytes = Math.max(0, afterHeap - baselineHeap);
 
             expect(lastSeqSeen).toBe(3060);
+            expect(fleet.hub.getStats()).toEqual({activeStreams: 1, attachedSeats: 1, viewers: 1});
             expect(growthBytes, `1,000-turn memory growth was ${(growthBytes / (1024 * 1024)).toFixed(2)} MB (limit 20 MB)`).toBeLessThan(20 * 1024 * 1024);
 
             client.req.destroy()
