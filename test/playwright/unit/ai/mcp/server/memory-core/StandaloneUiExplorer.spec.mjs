@@ -422,7 +422,7 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             const searchField = controller.getReference('searchField');
             const inspector   = controller.getReference('inspector');
 
-            // RA-4: Provider alone owns filters; controller holds no duplicate filter configs or test seams
+            // Provider alone owns filters; controller holds no duplicate filter configs or test seams
             for (const removedProp of [
                 'activeFacet', 'activeHarness', 'searchQuery', 'selectedSessionId',
                 'selectedTurnId', 'batchingFilterReset', 'turnsRevision', 'requestSeqs',
@@ -460,7 +460,7 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             expect(detailNode.hidden).toBe(false);
             expect(collectVdomText(detailNode.vdom)).toContain('Ship zero-build Neo.mjs Timeline and Search Explorer app.');
 
-            // RA-1 (a): Select sess-alpha (newest-first: turn-2 then turn-1), then add Decisions facet -> keeps sess-alpha
+            // Select sess-alpha (newest-first: turn-2 then turn-1), then add Decisions facet -> keeps sess-alpha
             const alphaSession = sessionList.store.items.find(row => row.sessionId === 'sess-alpha');
             controller.onSessionSelect({record: alphaSession});
             await expect.poll(() => turnList.store.items.map(t => t.id)).toEqual(['turn-2', 'turn-1']);
@@ -471,7 +471,7 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             expect(provider.getData('selectedSessionId')).toBe('sess-alpha');
             expect(provider.getData('activeFacet')).toBe('decisions');
 
-            // RA-1 (b): Same sess-alpha + FTS5 search -> keeps sess-alpha (never leaks sess-beta's 'explorer')
+            // Same sess-alpha + FTS5 search -> keeps sess-alpha (never leaks sess-beta's 'explorer')
             searchField.value = 'explorer';
             await expect.poll(() => turnList.store.getCount()).toBe(0);
             expect(provider.getData('selectedSessionId')).toBe('sess-alpha');
@@ -489,7 +489,7 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             expect(provider.getData('activeHarness')).toBe('all');
             expect(provider.getData('selectedSessionId')).toBeNull();
 
-            // RA-1 (c): session + harness AND harness + session both preserve the chosen session
+            // Session + harness AND harness + session both preserve the chosen session
             controller.onSessionSelect({record: alphaSession});
             await expect.poll(() => turnList.store.items.map(t => t.id)).toEqual(['turn-2', 'turn-1']);
             controller.onHarnessFilter({component: {harnessKey: 'codex-cli'}});
@@ -505,7 +505,7 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             expect(provider.getData('selectedSessionId')).toBe('sess-alpha');
             expect(provider.getData('activeHarness')).toBe('claude-code');
 
-            // RA-4: TurnInspector refreshes same-ID turn automatically via store's native `load` event
+            // TurnInspector refreshes same-ID turn automatically via store's native `load` event
             const turnsStore = provider.getStore('turns');
             const activeTurn = turnsStore.getAt(0);
             turnsStore.data = [{
@@ -521,7 +521,7 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             }];
             expect(collectVdomText(detailNode.vdom)).toContain('Refreshed same-ID turn via native store load event');
 
-            // RA-3: 120-turn session renders newest 100 first (long-120..long-021) and displays "100 of 120 turns"
+            // 120-turn session renders newest 100 first (long-120..long-021) and displays "100 of 120 turns"
             activeBaseUrl  = longHandle.baseUrl;
             Neo.config.url = {search: `?token=${longHandle.token}`};
             Neo.main.addon.AuthToken = {
