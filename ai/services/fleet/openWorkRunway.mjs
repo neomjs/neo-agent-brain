@@ -34,9 +34,6 @@ export {
 /** @summary Repositories whose stock ceilings are measured and governed by the canonical runway read. */
 export const DEFAULT_RUNWAY_REPOS = Object.freeze(['neomjs/neo']);
 
-/** @summary Non-red open-issue warning threshold distinguishing green from orange capacity bands. */
-export const RUNWAY_ORANGE_ISSUE_THRESHOLD = 40;
-
 /** @summary Non-red open-PR warning threshold distinguishing green from orange capacity bands. */
 export const RUNWAY_ORANGE_PR_THRESHOLD = 20;
 
@@ -86,12 +83,9 @@ export function classifyRunwayBand({complete, stock, runner} = {}) {
     if (!complete || stock?.state !== 'non-red' || runner?.state === 'unknown') return 'unknown';
     if (runner?.state === 'red') return 'orange';
 
-    const
-        issues = stock.openIssues,
-        prs    = stock.openPullRequests;
+    const prs = stock.openPullRequests;
 
-    if ((Number.isInteger(issues) && issues >= RUNWAY_ORANGE_ISSUE_THRESHOLD) ||
-        (Number.isInteger(prs) && prs >= RUNWAY_ORANGE_PR_THRESHOLD)) {
+    if (Number.isInteger(prs) && prs >= RUNWAY_ORANGE_PR_THRESHOLD) {
         return 'orange'
     }
 
@@ -287,12 +281,9 @@ function failClosedSummary({
         shelf     = COLD_READY_EVIDENCE_SHELF,
         uniq      = [...new Set(reasons.filter(r => typeof r === 'string' && r.length > 0))].slice(0, MAX_REASONS),
         stockView = stock ?? {
-            headroomIssues           : 0,
-            maxOpenIssues            : COLD_READY_RUNWAY_POLICY.maxOpenIssues,
             maxOpenPullRequests      : COLD_READY_RUNWAY_POLICY.maxOpenPullRequests,
             openIssues               : null,
             openPullRequests         : null,
-            projectedOpenIssues      : null,
             projectedOpenPullRequests: null,
             redReasons               : ['stock-telemetry-unavailable'],
             state                    : 'unknown'
@@ -438,14 +429,6 @@ function verifyRunwayCoherence(raw) {
 
     if (stockRaw.state !== expected.stock.state) {
         return {expected, band: expectedBand, error: `runway.stock.state '${stockRaw.state}' contradicts observed stock counts (expected '${expected.stock.state}')`}
-    }
-
-    if (stockRaw.headroomIssues !== undefined && stockRaw.headroomIssues !== expected.stock.headroomIssues) {
-        return {expected, band: expectedBand, error: `runway.stock.headroomIssues (${stockRaw.headroomIssues}) contradicts Engine stock guard (${expected.stock.headroomIssues})`}
-    }
-
-    if (stockRaw.projectedOpenIssues !== undefined && stockRaw.projectedOpenIssues !== expected.stock.projectedOpenIssues) {
-        return {expected, band: expectedBand, error: `runway.stock.projectedOpenIssues (${stockRaw.projectedOpenIssues}) contradicts Engine stock guard (${expected.stock.projectedOpenIssues})`}
     }
 
     if (stockRaw.projectedOpenPullRequests !== undefined && stockRaw.projectedOpenPullRequests !== expected.stock.projectedOpenPullRequests) {
@@ -703,7 +686,7 @@ export function sanitizeRunwayForCopy(raw) {
     }
 
     if (raw.contractVersion !== COLD_READY_CONTRACT_VERSION) {
-        return {error: `runway.contractVersion must be ${COLD_READY_CONTRACT_VERSION}`}
+        return {error: `runway.contractVersion ${raw.contractVersion} does not match expected contract version ${COLD_READY_CONTRACT_VERSION}`}
     }
 
     if (typeof raw.repository !== 'string' || !REPO_SLUG.test(raw.repository)) {

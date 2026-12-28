@@ -304,7 +304,7 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(summary.runway.evidenceShelfFirst).toBe(true);
         expect(summary.runway.evidenceShelf).toEqual(COLD_READY_EVIDENCE_SHELF);
         expect(summary.runway.isQuota).toBe(false);
-        expect(summary.runway.recommendedRefillRange).toEqual({min: 1, max: 3});
+        expect(summary.runway.recommendedRefillRange).toEqual({min: 3, max: 6});
     });
 
     test('AC-1: missing page, incomplete_results, missing reader, and stock read failure fail closed to unknown (never 0 or refill)', async () => {
@@ -345,7 +345,7 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(missingReader.runway.needsRefill).toBe(false);
     });
 
-    test('AC-2: exposes <3 low-water only on green/orange non-red; red (>50 projected issues or >25 PRs) and stale force drain/hold', async () => {
+    test('AC-1/AC-2: accepts 300 open issues as non-red; <5 low-water refills to 5-8; >25 PRs and stale force drain/hold', async () => {
         const makeRaw = ({openIssues, openPullRequests, readyNumbers, runner}) => {
             const issues = readyNumbers.map(number => ({
                 assignees       : [],
@@ -375,36 +375,34 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
             })
         };
 
-        // Orange non-red (46 issues, 18 PRs, 1 ready -> low-water, headroom-bounded refill [2..4])
-        const orange = projectRunwaySummary(makeRaw({openIssues: 46, openPullRequests: 18, readyNumbers: [25201]}), {now: NOW_MS});
-        expect(orange.band).toBe('orange');
-        expect(orange.runway.signal).toBe('low-water');
-        expect(orange.runway.needsRefill).toBe(true);
-        expect(orange.runway.evidenceShelfFirst).toBe(true);
-        expect(orange.runway.recommendedRefillRange).toEqual({min: 2, max: 4});
+        // AC-1: 300 open issues and 10 open PRs is non-red green (no open-issue ceiling)
+        const highIssues = projectRunwaySummary(makeRaw({openIssues: 300, openPullRequests: 10, readyNumbers: [25201]}), {now: NOW_MS});
+        expect(highIssues.band).toBe('green');
+        expect(highIssues.stock.state).toBe('non-red');
+        expect(highIssues.runway.signal).toBe('low-water');
+        expect(highIssues.runway.needsRefill).toBe(true);
+        expect(highIssues.runway.evidenceShelfFirst).toBe(true);
+        expect(highIssues.runway.recommendedRefillRange).toEqual({min: 4, max: 7});
+        expect(sanitizeRunwayForCopy(highIssues).error).toBeUndefined();
 
-        // Healthy non-red (30 issues, 10 PRs, 3 ready -> no refill)
-        const healthy = projectRunwaySummary(makeRaw({openIssues: 30, openPullRequests: 10, readyNumbers: [25201, 25202, 25203]}), {now: NOW_MS});
+        // Orange non-red by open PR warning (>=20 PRs)
+        const orange = projectRunwaySummary(makeRaw({openIssues: 300, openPullRequests: 20, readyNumbers: [25201]}), {now: NOW_MS});
+        expect(orange.band).toBe('orange');
+
+        // Healthy non-red (300 issues, 10 PRs, 5 ready -> no refill)
+        const healthy = projectRunwaySummary(makeRaw({openIssues: 300, openPullRequests: 10, readyNumbers: [25201, 25202, 25203, 25204, 25205]}), {now: NOW_MS});
         expect(healthy.band).toBe('green');
         expect(healthy.runway.signal).toBe('healthy');
         expect(healthy.runway.needsRefill).toBe(false);
         expect(healthy.runway.lowWater).toBe(false);
 
-        // Red by projected issues (50 existing -> projected 51 > 50, 0 ready -> drain, NEVER refill)
-        const redIssues = projectRunwaySummary(makeRaw({openIssues: 50, openPullRequests: 12, readyNumbers: []}), {now: NOW_MS});
-        expect(redIssues.band).toBe('red');
-        expect(redIssues.runway.signal).toBe('drain-red');
-        expect(redIssues.runway.action).toBe('drain');
-        expect(redIssues.runway.needsRefill).toBe(false);
-        expect(redIssues.runway.lowWater).toBe(false);
-        expect(redIssues.runway.captureShelfOnRed).toEqual(COLD_READY_EVIDENCE_SHELF);
-
-        // Red by open PRs (26 > 25, 0 ready -> drain, NEVER refill)
+        // AC-2: Red by open PRs (26 > 25, 0 ready -> drain, NEVER refill)
         const redPrs = projectRunwaySummary(makeRaw({openIssues: 30, openPullRequests: 26, readyNumbers: []}), {now: NOW_MS});
         expect(redPrs.band).toBe('red');
         expect(redPrs.runway.signal).toBe('drain-red');
         expect(redPrs.runway.action).toBe('drain');
         expect(redPrs.runway.needsRefill).toBe(false);
+        expect(redPrs.runway.captureShelfOnRed).toEqual(COLD_READY_EVIDENCE_SHELF);
 
         // Runner pressure (>30 min median -> hold-runner-pressure, no refill)
         const runnerRed = projectRunwaySummary(
@@ -429,9 +427,9 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(staleNonRed.runway.lowWater).toBeNull();
         expect(staleNonRed.unknownReasons).toContain('runway-observation-stale');
 
-        // Stale red still directs drain
+        // Stale red still directs drain (26 open PRs)
         const staleRed = projectRunwaySummary(
-            makeRaw({openIssues: 55, openPullRequests: 10, readyNumbers: []}),
+            makeRaw({openIssues: 30, openPullRequests: 26, readyNumbers: []}),
             {now: Date.parse(POST_CUT_AT) + 6 * 60_000}
         );
         expect(staleRed.state).toBe('stale');
@@ -501,7 +499,7 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
                     pub        = openWorkPublicationOf(state, {now: () => readNow});
 
                 expect(fleetView.state).toBe('ok');
-                expect(fleetView.runway.contractVersion).toBe(1);
+                expect(fleetView.runway.contractVersion).toBe(2);
                 expect(fleetView.runway.repository).toBe(REPO_FULL);
                 expect(fleetView.runway.state).toBe('complete');
                 expect(fleetView.runway.band).toBe('green');
@@ -580,16 +578,24 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(incompleteObs.observation.status).toBe('unknown');
         expect(incompleteObs.observation.adjust).toBeNull();
 
-        // Malformed runway payloads are rejected by sanitizeRunwayForCopy and writeOpenWorkCopy
-        expect(sanitizeRunwayForCopy({contractVersion: 99}).error).toMatch(/contractVersion/);
+        // AC-3: contract version 1 summary is refused with a sentence naming both versions (1 and 2); OpenAPI advertises the accepted version
+        const v1Error = sanitizeRunwayForCopy({contractVersion: 1}).error;
+        expect(v1Error).toMatch(/\b1\b.*\b2\b/);
         expect(sanitizeRunwayForCopy({...invalidExceeded, readyNumbers: [-1]}).error).toMatch(/readyNumbers/);
         expect(() => writeOpenWorkCopy('@operator', {
             observedAt: POST_CUT_AT,
             coverage  : 'complete',
             tracked   : ['@ada'],
             seats     : {'@ada': {authored: [], reviewing: []}},
-            runway    : {contractVersion: 2}
-        }, {isAgent: () => true, now: NOW_MS})).toThrow(/contractVersion/);
+            runway    : {contractVersion: 1}
+        }, {isAgent: () => true, now: NOW_MS})).toThrow(/contractVersion 1.*2/);
+        const advertised = Number(fs.readFileSync(path.resolve('ai/mcp/server/memory-core/openapi.yaml'), 'utf8').match(/runway:[\s\S]{0,200}contractVersion:\s*(\d+)/)?.[1]);
+        expect(advertised).toBe(COLD_READY_CONTRACT_VERSION);
+        writeOpenWorkCopy('@operator', {
+            observedAt: POST_CUT_AT, coverage: 'complete', tracked: ['@ada'],
+            seats: {'@ada': {authored: [], reviewing: []}}, runway: {...projectRunwaySummary(baseRaw, {now: NOW_MS}), contractVersion: advertised}
+        }, {isAgent: () => true, now: NOW_MS});
+        expect(ownOpenWorkOf('@ada', {now: NOW_MS}).runway.contractVersion).toBe(COLD_READY_CONTRACT_VERSION);
 
         // Pulse reader ignores non-governed repositories without issuing any reads
         const pulseReader = createRunwayPulseReader({repos: [REPO_FULL]});
@@ -650,7 +656,7 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
                 complete  : true,
                 issues    : [],
                 repository: REPO_FULL,
-                stock     : {openIssues: 50, openPullRequests: 16}
+                stock     : {openIssues: 300, openPullRequests: 26}
             }),
             redRunnerResult = evaluateColdReadyRunway({
                 at        : POST_CUT_AT,
@@ -658,14 +664,14 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
                 issues    : [],
                 repository: REPO_FULL,
                 runner    : {medianMinutes: 35, sampleSize: 10},
-                stock     : {openIssues: 49, openPullRequests: 16}
+                stock     : {openIssues: 300, openPullRequests: 16}
             }),
-            healthyFourResult = evaluateColdReadyRunway({
+            healthyFiveResult = evaluateColdReadyRunway({
                 at        : POST_CUT_AT,
                 complete  : true,
-                issues    : [25401, 25402, 25403, 25404].map(makeReadyIssue),
+                issues    : [25401, 25402, 25403, 25404, 25405].map(makeReadyIssue),
                 repository: REPO_FULL,
-                stock     : {openIssues: 49, openPullRequests: 16}
+                stock     : {openIssues: 300, openPullRequests: 16}
             }),
             envelope = runway => ({
                 observedAt: POST_CUT_AT,
@@ -721,8 +727,8 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
                 expectedBand  : 'unknown'
             },
             {
-                name          : 'ready count at or above threshold (4) with retained refill',
-                payload       : {...validLowWater, readyCount: healthyFourResult.readyCount, readyNumbers: [...healthyFourResult.readyNumbers]},
+                name          : 'ready count at or above threshold (5) with retained refill',
+                payload       : {...validLowWater, readyCount: healthyFiveResult.readyCount, readyNumbers: [...healthyFiveResult.readyNumbers]},
                 expectedAction: 'hold',
                 expectedSignal: 'hold-unknown',
                 expectedBand  : 'unknown'

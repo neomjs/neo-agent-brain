@@ -114,7 +114,7 @@
         "js-yaml": "^5.6.1",
         "micromatch": "4.0.8",
         "neo-agent-skills": "^2.37.4",
-        "neo.mjs": "https://github.com/neomjs/neo/archive/79dd3ce065c8f1fe9d44854ed3756a6a2cb8080e.tar.gz",
+        "neo.mjs": "https://github.com/neomjs/neo/archive/345978c8eac931dd842f788eed9227a39d69aa3c.tar.gz",
         "playwright": "1.66.1",
         "postcss": "^8.5.35",
         "protobufjs": "8.8.1",
