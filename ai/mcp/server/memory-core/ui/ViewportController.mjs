@@ -139,7 +139,8 @@ class ViewportController extends ComponentController {
 
     /**
      * @summary Executes an authenticated `GET` JSON request on `lane`, aborting any prior in-flight
-     * request on that lane and dropping late or post-destroy responses via `signal.aborted`.
+     * request on that lane, dropping late or post-destroy responses via `signal.aborted`, and scoping
+     * error state to `laneErrors.<lane>` so one lane's success never clears another lane's failure.
      * @param {String}   lane
      * @param {String}   endpoint
      * @param {Object}   [params={}]
@@ -185,13 +186,15 @@ class ViewportController extends ComponentController {
                 return null
             }
 
+            me.setState({[`laneErrors.${lane}`]: null});
+
             return payload
         } catch (error) {
             if (controller.signal.aborted || error?.name === 'AbortError' || me.isDestroyed || me.component?.isDestroyed) {
                 return null
             }
 
-            me.setState({errorMessage: error?.message || String(error)});
+            me.setState({[`laneErrors.${lane}`]: error?.message || String(error)});
 
             if (!me.isDestroyed && !me.component?.isDestroyed && me.inFlight?.[lane] === controller) {
                 options.onError?.(error)
@@ -326,10 +329,14 @@ class ViewportController extends ComponentController {
         }
 
         me.setState({
-            errorMessage         : null,
             isLoading            : true,
             isLoadingMoreSessions: false,
-            isLoadingMoreTurns   : false
+            isLoadingMoreTurns   : false,
+            laneErrors           : {
+                sessions: null,
+                stats   : null,
+                turns   : null
+            }
         });
 
         await Promise.all([
@@ -394,7 +401,6 @@ class ViewportController extends ComponentController {
                 matched = visible === offset ? visible : Math.max(Number(payload.total) || 0, visible);
 
             me.setState({
-                errorMessage       : null,
                 matchedSessionCount: matched,
                 visibleSessionCount: visible
             });
@@ -448,7 +454,6 @@ class ViewportController extends ComponentController {
                 matched = visible === offset ? visible : Math.max(Number(payload.total) || 0, visible);
 
             me.setState({
-                errorMessage    : null,
                 matchedTurnCount: matched,
                 visibleTurnCount: visible
             });
@@ -505,7 +510,6 @@ class ViewportController extends ComponentController {
         }
 
         me.setState({
-            errorMessage       : null,
             matchedSessionCount: Number(payload.total) || rows.length,
             visibleSessionCount: rows.length
         });
@@ -586,7 +590,6 @@ class ViewportController extends ComponentController {
         }
 
         me.setState({
-            errorMessage    : null,
             matchedTurnCount: Number(payload.total) || rows.length,
             retrievalMode   : payload.retrievalMode || (searchQuery ? 'lexical-fts5' : 'chronological'),
             visibleTurnCount: rows.length

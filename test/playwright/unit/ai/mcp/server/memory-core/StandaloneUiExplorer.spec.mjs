@@ -1507,4 +1507,112 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             Neo.main.addon.AuthToken = origAddon;
         }
     });
+
+    test('keeps the sessions failure banner visible when onHarnessFilter turns load succeeds and clears it once sessions recover', async () => {
+        const requests  = [];
+        const origFetch = globalThis.fetch;
+        const origAddon = Neo.main.addon.AuthToken;
+
+        Neo.main.addon.AuthToken = {
+            readSessionToken: async () => 'harness-err-token',
+            stripUrlToken   : async () => ({stripped: false, token: 'harness-err-token'})
+        };
+        globalThis.fetch = (url, options = {}) => {
+            const deferred = createDeferred();
+            requests.push({url: String(url), signal: options.signal ?? null, deferred});
+            return deferred.promise;
+        };
+
+        let viewport;
+        try {
+            viewport = Neo.create(Viewport, {
+                appName,
+                autoMount : false,
+                controller: {module: ViewportController, authToken: 'harness-err-token', autoLoad: false},
+                windowId  : 1
+            });
+
+            const controller = viewport.getController();
+            const provider   = viewport.getStateProvider();
+            const sessStore  = provider.getStore('sessions');
+            const turnsStore = provider.getStore('turns');
+            const banner     = viewport.items[1];
+
+            sessStore.data = [{
+                id           : 'org/old\0sess-old-1',
+                sessionId    : 'sess-old-1',
+                workspace    : 'org/old',
+                harness      : 'claude-code',
+                turnCount    : 1,
+                lastTimestamp: '2026-12-28T12:00:00.000Z',
+                summary      : 'Old session'
+            }];
+            provider.setData({
+                isLoading          : false,
+                matchedSessionCount: 10,
+                matchedTurnCount   : 10,
+                visibleSessionCount: 1,
+                visibleTurnCount   : 1
+            });
+
+            // Trigger harness filter: fires both /api/sessions and buffered /api/search
+            controller.onHarnessFilter({component: {harnessKey: 'codex-cli'}});
+            await expect.poll(() => requests.length).toBe(2);
+
+            const sessReq  = requests.find(r => r.url.includes('/api/sessions'));
+            const turnsReq = requests.find(r => r.url.includes('/api/search'));
+            expect(sessReq.url).toContain('harness=codex-cli');
+            expect(turnsReq.url).toContain('harness=codex-cli');
+
+            // Sessions fails with 500 first, then turns succeeds with 200
+            sessReq.deferred.resolve(createJsonResponse({error: 'sessions down'}, 500));
+            await expect.poll(() => provider.getData('errorMessage')).toContain('500');
+
+            turnsReq.deferred.resolve(createJsonResponse({
+                total  : 1,
+                results: [{
+                    id             : 'turn-codex-ok',
+                    sessionId      : 'sess-codex-ok',
+                    timestamp      : '2026-12-28T13:10:00.000Z',
+                    workspace      : 'org/codex',
+                    harness        : 'codex-cli',
+                    prompt         : 'Codex turn',
+                    decisionContext: 'Codex ctx',
+                    response       : 'Codex resp',
+                    facets         : {decisions: [], failures: [], artifacts: []}
+                }]
+            }));
+
+            await expect.poll(() => turnsStore.getCount()).toBe(1);
+            expect(sessStore.getCount()).toBe(0);
+            expect(provider.getData('sessionsCountLabel')).toBe('0 sessions');
+            expect(provider.getData('hasMoreSessions')).toBe(false);
+            expect(provider.getData('errorMessage')).toContain('500');
+            expect(provider.getData('errorMessage')).toContain('/api/sessions');
+            expect(banner.hidden).toBe(false);
+
+            // Recovery on sessions lane clears the banner once /api/sessions succeeds
+            const recoverSessions = controller.loadSessions();
+            const recSessReq      = requests.at(-1);
+            recSessReq.deferred.resolve(createJsonResponse({
+                total   : 1,
+                sessions: [{
+                    sessionId    : 'sess-codex-ok',
+                    workspace    : 'org/codex',
+                    harness      : 'codex-cli',
+                    turnCount    : 1,
+                    lastTimestamp: '2026-12-28T13:10:00.000Z',
+                    summary      : 'Recovered codex session'
+                }]
+            }));
+            await recoverSessions;
+            expect(sessStore.getCount()).toBe(1);
+            expect(provider.getData('errorMessage')).toBeNull();
+            expect(banner.hidden).toBe(true);
+        } finally {
+            viewport?.destroy();
+            globalThis.fetch         = origFetch;
+            Neo.main.addon.AuthToken = origAddon;
+        }
+    });
 });
