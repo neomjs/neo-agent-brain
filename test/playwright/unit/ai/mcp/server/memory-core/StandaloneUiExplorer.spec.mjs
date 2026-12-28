@@ -1,11 +1,11 @@
-import {test, expect}         from '@playwright/test';
-import fs                     from 'node:fs';
-import http                   from 'node:http';
-import os                     from 'node:os';
-import path                   from 'node:path';
-import {fileURLToPath}        from 'node:url';
-import Neo                    from 'neo.mjs/src/Neo.mjs';
-import {setup}                from '../../../../../setup.mjs';
+import {test, expect}  from '@playwright/test';
+import fs              from 'node:fs';
+import http            from 'node:http';
+import os              from 'node:os';
+import path            from 'node:path';
+import {fileURLToPath} from 'node:url';
+import Neo             from 'neo.mjs/src/Neo.mjs';
+import {setup}         from '../../../../../setup.mjs';
 
 const appName = 'MemoryCoreExplorerTest';
 
@@ -66,10 +66,10 @@ function makeTempDir(prefix) {
 function rawLoopbackRequest({port, path: reqPath = '/', headers = {}}) {
     return new Promise((resolve, reject) => {
         const req = http.request({
-            host: LOOPBACK_HOST,
+            host  : LOOPBACK_HOST,
             port,
             method: 'GET',
-            path: reqPath,
+            path  : reqPath,
             headers
         }, res => {
             const chunks = [];
@@ -189,9 +189,9 @@ function createDeferred() {
  */
 function createJsonResponse(payload, status = 200) {
     return {
-        ok    : status >= 200 && status < 300,
+        ok  : status >= 200 && status < 300,
         status,
-        json  : async () => payload
+        json: async () => payload
     };
 }
 
@@ -377,7 +377,7 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             walDir         : path.join(emptyRoot, 'wal'),
             nodeModulesRoot: NODE_MODULES_ROOT
         });
-        const longHandle  = await startStandaloneUiServer({
+        const longHandle = await startStandaloneUiServer({
             indexPath      : path.join(longRoot, 'index.sqlite'),
             walDir         : longWal,
             nodeModulesRoot: NODE_MODULES_ROOT
@@ -763,8 +763,8 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             expect(reqInFlight.signal?.aborted).toBe(false);
 
             searchField.value = 'buffered-before-destroy';
-            const turnsStoreRef   = provider.getStore('turns');
-            let   mutationCount   = 0;
+            const turnsStoreRef = provider.getStore('turns');
+            let   mutationCount = 0;
             turnsStoreRef.on('load', () => { mutationCount++; });
 
             viewport.destroy();
@@ -794,7 +794,7 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
     test('satisfies two-operation consumer check ([mergeFrom] subclass customization + batched reactive set) and Neo.setupClass structural contract', () => {
         class CustomExplorerViewport extends Viewport {
             static config = {
-                className: 'MemoryCoreExplorerTest.CustomExplorerViewport',
+                className      : 'MemoryCoreExplorerTest.CustomExplorerViewport',
                 inspectorConfig: {
                     headerConfig: {
                         cls: ['mc-pane-header', 'custom-inspector-header']
@@ -871,6 +871,281 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             if (rel !== 'app.mjs') {
                 expect(src, `${rel} must register its class with Neo.setupClass(...)`).toMatch(/export default Neo\.setupClass\(/);
             }
+        }
+    });
+
+    test('paginates >200 sessions and >100 turns via Load More while preserving active filters, selection, and inspector content (#2901)', async () => {
+        const tempRoot  = makeTempDir('mc-ui-page-');
+        const walDir    = path.join(tempRoot, 'wal');
+        const indexPath = path.join(tempRoot, 'index.sqlite');
+        const baseTs    = Date.UTC(2026, 11, 28, 1, 0, 0);
+
+        // Seed 215 distinct sessions (205 claude-code + 10 codex-cli) plus 115 extra turns in sess-001
+        for (let i = 1; i <= 215; i++) {
+            const harness = i <= 205 ? 'claude-code' : 'codex-cli';
+            await appendWalMemory({
+                id             : `ps-${String(i).padStart(3, '0')}-t1`,
+                timestamp      : baseTs + i * 1000,
+                workspace      : 'org/paged',
+                workspaceSource: 'explicit-slug',
+                metadata       : {
+                    sessionId: `sess-${String(i).padStart(3, '0')}`,
+                    agent    : harness,
+                    harness,
+                    prompt   : `Session ${i} opening turn`,
+                    thought  : `Thought ${i}`,
+                    response : `Response ${i}`
+                },
+                document              : `Session ${i} opening turn`,
+                graphProjectionVersion: 1
+            }, {dir: walDir, planeId: DEFAULT_STANDALONE_PLANE_ID});
+        }
+
+        for (let t = 2; t <= 115; t++) {
+            await appendWalMemory({
+                id             : `ps-001-t${String(t).padStart(3, '0')}`,
+                timestamp      : baseTs + 300_000 + t * 1000,
+                workspace      : 'org/paged',
+                workspaceSource: 'explicit-slug',
+                metadata       : {
+                    sessionId: 'sess-001',
+                    agent    : 'claude-code',
+                    harness  : 'claude-code',
+                    prompt   : `Paged session 1 turn ${t}`,
+                    thought  : `Paged thought ${t}`,
+                    response : `Paged response ${t}`,
+                    decisions: t % 2 === 0 ? [`Decision ${t}`] : []
+                },
+                document              : `Paged session 1 turn ${t}`,
+                graphProjectionVersion: 1
+            }, {dir: walDir, planeId: DEFAULT_STANDALONE_PLANE_ID});
+        }
+
+        const handle    = await startStandaloneUiServer({indexPath, walDir, nodeModulesRoot: NODE_MODULES_ROOT});
+        const origFetch = globalThis.fetch;
+        const origUrl   = Neo.config.url;
+        const origAddon = Neo.main.addon.AuthToken;
+        const seenUrls  = [];
+
+        globalThis.fetch = async (url, options = {}) => {
+            seenUrls.push(String(url));
+            const targetUrl = String(url).startsWith('/') ? `${handle.baseUrl}${url}` : url;
+            return origFetch(targetUrl, options);
+        };
+        Neo.config.url = {search: `?token=${handle.token}`};
+        Neo.main.addon.AuthToken = {
+            readSessionToken: async () => handle.token,
+            stripUrlToken   : async () => ({stripped: true, token: handle.token})
+        };
+
+        let viewport;
+        try {
+            viewport = Neo.create(Viewport, {
+                appName,
+                autoMount : false,
+                controller: {module: ViewportController, autoLoad: false},
+                windowId  : 1
+            });
+
+            const controller          = viewport.getController();
+            const provider            = viewport.getStateProvider();
+            const sessionsStore       = provider.getStore('sessions');
+            const turnsStore          = provider.getStore('turns');
+            const loadMoreSessionsBtn = controller.getReference('loadMoreSessions');
+            const loadMoreTurnsBtn    = controller.getReference('loadMoreTurns');
+            const inspectorDetail     = controller.getReference('inspector').down({reference: 'detail'});
+
+            await controller.loadInitialData();
+
+            // AC-1: >200 sessions -> initial 200 loaded, Load More visible, offset=200 appends remaining 15 with zero duplicates
+            expect(sessionsStore.getCount()).toBe(200);
+            expect(provider.getData('sessionsCountLabel')).toBe('200 of 215 sessions');
+            expect(provider.getData('hasMoreSessions')).toBe(true);
+            expect(loadMoreSessionsBtn.hidden).toBe(false);
+
+            await controller.loadMoreSessions();
+            expect(seenUrls.some(url => url.includes('/api/sessions?') && url.includes('limit=200') && url.includes('offset=200'))).toBe(true);
+            expect(sessionsStore.getCount()).toBe(215);
+            expect(new Set(sessionsStore.items.map(item => item.id)).size).toBe(215);
+            expect(provider.getData('sessionsCountLabel')).toBe('215 sessions');
+            expect(provider.getData('hasMoreSessions')).toBe(false);
+            expect(loadMoreSessionsBtn.hidden).toBe(true);
+
+            // AC-1 with active harness filter (205 claude-code sessions -> 200 then +5)
+            controller.onHarnessFilter({component: {harnessKey: 'claude-code'}});
+            await expect.poll(() => sessionsStore.getCount()).toBe(200);
+            expect(provider.getData('sessionsCountLabel')).toBe('200 of 205 sessions');
+            expect(provider.getData('hasMoreSessions')).toBe(true);
+
+            await controller.loadMoreSessions();
+            expect(seenUrls.some(url => url.includes('/api/sessions?') && url.includes('harness=claude-code') && url.includes('offset=200'))).toBe(true);
+            expect(sessionsStore.getCount()).toBe(205);
+            expect(provider.getData('sessionsCountLabel')).toBe('205 sessions');
+            expect(provider.getData('hasMoreSessions')).toBe(false);
+
+            // AC-2: >100 turns in sess-001 -> select ps-001-t110, load more appends remaining 15 in order, preserves selectedTurnId & inspector
+            const sess001 = sessionsStore.items.find(row => row.sessionId === 'sess-001');
+            controller.onSessionSelect({record: sess001});
+            await expect.poll(() => provider.getData('turnsCountLabel')).toBe('100 of 115 turns');
+            expect(turnsStore.getCount()).toBe(100);
+            expect(turnsStore.getAt(0).id).toBe('ps-001-t115');
+            expect(provider.getData('hasMoreTurns')).toBe(true);
+            expect(loadMoreTurnsBtn.hidden).toBe(false);
+
+            const selectedTurn = turnsStore.get('ps-001-t110');
+            controller.onTurnSelect({record: selectedTurn});
+            expect(provider.getData('selectedTurnId')).toBe('ps-001-t110');
+            expect(collectVdomText(inspectorDetail.vdom)).toContain('Paged session 1 turn 110');
+
+            await controller.loadMoreTurns();
+            expect(seenUrls.some(url =>
+                url.includes('/api/search?')
+                && url.includes('limit=100')
+                && url.includes('offset=100')
+                && url.includes('session=sess-001')
+                && url.includes('harness=claude-code')
+            )).toBe(true);
+            expect(turnsStore.getCount()).toBe(115);
+            expect(turnsStore.getAt(100).id).toBe('ps-001-t015');
+            expect(turnsStore.getAt(114).id).toBe('ps-001-t1');
+            expect(provider.getData('turnsCountLabel')).toBe('115 turns');
+            expect(provider.getData('hasMoreTurns')).toBe(false);
+            expect(loadMoreTurnsBtn.hidden).toBe(true);
+            expect(provider.getData('selectedTurnId')).toBe('ps-001-t110');
+            expect(collectVdomText(inspectorDetail.vdom)).toContain('Paged session 1 turn 110');
+        } finally {
+            viewport?.destroy();
+            globalThis.fetch         = origFetch;
+            Neo.config.url           = origUrl;
+            Neo.main.addon.AuthToken = origAddon;
+            await handle.close();
+            fs.rmSync(tempRoot, {force: true, recursive: true});
+        }
+    });
+
+    test('aborts in-flight load-more requests immediately on filter change and prevents duplicate concurrent page fetches (#2901)', async () => {
+        const requests  = [];
+        const origFetch = globalThis.fetch;
+        const origAddon = Neo.main.addon.AuthToken;
+
+        Neo.main.addon.AuthToken = {
+            readSessionToken: async () => 'page-race-token',
+            stripUrlToken   : async () => ({stripped: false, token: 'page-race-token'})
+        };
+        globalThis.fetch = (url, options = {}) => {
+            const deferred = createDeferred();
+            requests.push({url: String(url), signal: options.signal ?? null, deferred});
+            return deferred.promise;
+        };
+
+        let viewport;
+        try {
+            viewport = Neo.create(Viewport, {
+                appName,
+                autoMount : false,
+                controller: {module: ViewportController, authToken: 'page-race-token', autoLoad: false},
+                windowId  : 1
+            });
+
+            const controller = viewport.getController();
+            const provider   = viewport.getStateProvider();
+            const turnsStore = provider.getStore('turns');
+            const sessStore  = provider.getStore('sessions');
+
+            turnsStore.data = [{
+                id             : 'init-turn-1',
+                sessionId      : 'sess-init',
+                timestamp      : '2026-12-28T12:00:00.000Z',
+                workspace      : 'org/init',
+                harness        : 'claude-code',
+                prompt         : 'Initial turn 1',
+                decisionContext: 'Initial ctx',
+                response       : 'Initial resp',
+                facets         : {decisions: [], failures: [], artifacts: []}
+            }];
+            sessStore.data = [{
+                id           : 'org/init\0sess-init',
+                sessionId    : 'sess-init',
+                workspace    : 'org/init',
+                harness      : 'claude-code',
+                turnCount    : 1,
+                lastTimestamp: '2026-12-28T12:00:00.000Z',
+                summary      : 'Initial session'
+            }];
+            provider.setData({
+                isLoading          : false,
+                matchedSessionCount: 250,
+                matchedTurnCount   : 150,
+                selectedTurnId     : 'init-turn-1',
+                visibleSessionCount: 1,
+                visibleTurnCount   : 1
+            });
+
+            // 1. Trigger loadMoreTurns -> duplicate concurrent call is ignored
+            const pendingTurnsAppend = controller.loadMoreTurns();
+            expect(provider.getData('isLoadingMoreTurns')).toBe(true);
+            expect(requests).toHaveLength(1);
+            expect(requests[0].url).toContain('offset=1');
+
+            const duplicateResult = await controller.loadMoreTurns();
+            expect(duplicateResult).toBeNull();
+            expect(requests).toHaveLength(1);
+
+            // 2. Changing facet filter synchronously aborts in-flight loadMoreTurns before the 120ms buffer fires
+            const staleTurnReq = requests[0];
+            controller.onFacetFilter({component: {facetKey: 'decisions'}});
+            expect(staleTurnReq.signal?.aborted).toBe(true);
+            expect(provider.getData('isLoadingMoreTurns')).toBe(false);
+
+            // Late resolution of stale append must never mix into the filtered view
+            staleTurnReq.deferred.resolve(createJsonResponse({
+                total  : 150,
+                results: [{id: 'stale-appended-turn', prompt: 'STALE APPEND MUST NOT APPEAR'}]
+            }));
+            await pendingTurnsAppend;
+            expect(turnsStore.items.map(t => t.id)).toEqual(['init-turn-1']);
+
+            await expect.poll(() => requests.length).toBe(2);
+            const filteredReq = requests[1];
+            expect(filteredReq.url).toContain('facet=decisions');
+            expect(filteredReq.url).not.toContain('offset=');
+            filteredReq.deferred.resolve(createJsonResponse({
+                total  : 1,
+                results: [{
+                    id             : 'decision-only-turn',
+                    sessionId      : 'sess-dec',
+                    timestamp      : '2026-12-28T12:05:00.000Z',
+                    workspace      : 'org/dec',
+                    harness        : 'claude-code',
+                    prompt         : 'Filtered decision turn',
+                    decisionContext: 'Decision ctx',
+                    response       : 'Decision resp',
+                    facets         : {decisions: ['D1'], failures: [], artifacts: []}
+                }]
+            }));
+            await expect.poll(() => turnsStore.items.map(t => t.id)).toEqual(['decision-only-turn']);
+
+            // 3. In-flight loadMoreSessions aborts cleanly when Reset Filters fires
+            const pendingSessionsAppend = controller.loadMoreSessions();
+            expect(provider.getData('isLoadingMoreSessions')).toBe(true);
+            const staleSessionsReq = requests.at(-1);
+            expect(staleSessionsReq.url).toContain('/api/sessions?');
+            expect(staleSessionsReq.url).toContain('offset=1');
+
+            controller.onResetFilters();
+            expect(staleSessionsReq.signal?.aborted).toBe(true);
+            expect(provider.getData('isLoadingMoreSessions')).toBe(false);
+
+            staleSessionsReq.deferred.resolve(createJsonResponse({
+                total   : 250,
+                sessions: [{sessionId: 'stale-sess', workspace: 'org/stale', harness: 'claude-code'}]
+            }));
+            await pendingSessionsAppend;
+            expect(sessStore.items.some(s => s.sessionId === 'stale-sess')).toBe(false);
+        } finally {
+            viewport?.destroy();
+            globalThis.fetch         = origFetch;
+            Neo.main.addon.AuthToken = origAddon;
         }
     });
 });

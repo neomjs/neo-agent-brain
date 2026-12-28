@@ -590,6 +590,18 @@ html, body {
     padding         : 8px 16px;
 }
 
+.mc-load-more-btn {
+    border-radius  : 0;
+    border-bottom  : 0;
+    border-left    : 0;
+    border-right   : 0;
+    border-top     : 1px solid var(--mc-border);
+    flex           : 0 0 auto;
+    justify-content: center;
+    padding        : 9px 14px;
+    width          : 100%;
+}
+
 .mc-hidden {
     display: none !important;
 }

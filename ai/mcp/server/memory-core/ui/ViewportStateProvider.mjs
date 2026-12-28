@@ -29,6 +29,8 @@ class ViewportStateProvider extends Provider {
             byHarness               : {},
             errorMessage            : null,
             isLoading               : true,
+            isLoadingMoreSessions   : false,
+            isLoadingMoreTurns      : false,
             matchedSessionCount     : 0,
             matchedTurnCount        : 0,
             retrievalMode           : 'chronological',
@@ -52,7 +54,21 @@ class ViewportStateProvider extends Provider {
                 || data.activeFacet !== 'all'
                 || data.selectedSessionId
             ),
-            isEmptyStore: data => !data.isLoading && data.totalTurns === 0,
+            hasMoreSessions: data => !data.isLoading
+                && (Number(data.visibleSessionCount) || 0) < (Number(data.matchedSessionCount) || 0),
+            hasMoreTurns: data => !data.isLoading
+                && (Number(data.visibleTurnCount) || 0) < (Number(data.matchedTurnCount) || 0),
+            isEmptyStore         : data => !data.isLoading && data.totalTurns === 0,
+            loadMoreSessionsLabel: data => {
+                let remaining = Math.max(0, (Number(data.matchedSessionCount) || 0) - (Number(data.visibleSessionCount) || 0));
+
+                return remaining > 0 ? `Load more sessions (${remaining} remaining)` : 'Load more sessions'
+            },
+            loadMoreTurnsLabel: data => {
+                let remaining = Math.max(0, (Number(data.matchedTurnCount) || 0) - (Number(data.visibleTurnCount) || 0));
+
+                return remaining > 0 ? `Load more turns (${remaining} remaining)` : 'Load more turns'
+            },
             sessionsCountLabel: data => {
                 if (data.isLoading) {
                     return ''
