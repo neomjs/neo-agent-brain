@@ -753,8 +753,8 @@ async function boot() {
     // singleton leaves activitySource unwired.
     // Each seat's lane outlives the held page and this process: its record lives beside the registry,
     // saved for the mailbox it was read from, so a restart against another plane never shows this one's.
-    const laneClaimStore  = fileStore(path.join(FleetRegistryService.getDataDir(), 'lane-claims.json')),
-          laneClaimSource = planeClient ? `plane:${planeBase.replace(/\/+$/, '')}` : 'host',
+    const laneClaimStore     = fileStore(path.join(FleetRegistryService.getDataDir(), 'lane-claims.json')),
+          laneClaimSource    = planeClient ? `plane:${planeBase.replace(/\/+$/, '')}` : 'host',
           // the rotation slot reads only the subscription-backed rotation rows from wake-routes,
           // keeping one projection without pulling `who_is_online` into every `fleetActivity` read
           readWakeRoutes     = wakeRoutes ? () => (wakeRoutes.readRotationRoutes ?? wakeRoutes.readWakeRoutes)() : null,

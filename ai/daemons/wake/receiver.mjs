@@ -15,7 +15,7 @@ import path                  from 'node:path';
 import {readFileSync, watch} from 'node:fs';
 import {format}              from 'node:util';
 
-import {ACP_SESSION_ADAPTER, acpSessionRetryDelayMs, acpSessionRouteAssertions, signWakePayload, verifyWakeSignature} from './acpSessionWake.mjs';
+import {ACP_SESSION_ADAPTER, acpSessionRouteAssertions, createAcpWakeScheduler, signWakePayload, verifyWakeSignature} from './acpSessionWake.mjs';
 import {WakeReceiverState}                                                                                            from './receiverState.mjs';
 import {createReceiverLiveness}                                                                                       from './receiverLiveness.mjs';
 import {evaluateContextGate, isIdleOnlyEnvelope}                                                                      from './contextGatePolicy.mjs';
@@ -428,8 +428,6 @@ export function createWakeReceiver({
     // first wake, and the only remedy was the restart an incident is most likely to forbid.
     let activeManifest = manifest;
     let stateMutex     = Promise.resolve();
-    let runningDrain   = null;
-    let queuedDrain    = null;
     let rotationRetry  = null;
     let rotationDueAt  = 0;
 
@@ -602,13 +600,22 @@ export function createWakeReceiver({
         return Object.keys(next.routes).length
     };
 
-    const runDrainPass = async () => {
+    const acpWake = createAcpWakeScheduler({
+        buildDeliveredPatch, clock, dispatch, finishRecord, logger, nowIso, parkPending, rotationRetryMs,
+        stateDir  : state.stateDir, stepBoundsMs, toPublicRoute, track, watched,
+        onDrainDue: due => { void drain({onlySubscriptionIds: due}); }
+    });
+
+    const runDrainPass = async ({onlySubscriptionIds = null} = {}) => {
             const rawList          = await watched.list('pending'),
+                  filteredRaw      = onlySubscriptionIds ? rawList.filter(item => onlySubscriptionIds.has(item.subscriptionId)) : rawList,
                   isSpoolContended = item => SPOOL_CONTENTION_REASONS.includes(item.deferReason),
                   pending          = [
-                      ...rawList.filter(item => isUrgentWakeRecord(item)),
-                      ...rawList.filter(item => !isUrgentWakeRecord(item))
-                  ];
+                      ...filteredRaw.filter(item => isUrgentWakeRecord(item)),
+                      ...filteredRaw.filter(item => !isUrgentWakeRecord(item))
+                  ],
+                  acpDeferredSubs  = new Set(),
+                  acpInFlightSubs  = new Set();
 
             const batchReceipts                   = new Map(),
                   urgentBlockerBySeat             = new Map(),
@@ -716,6 +723,13 @@ export function createWakeReceiver({
                       parkedRetryMs     = osascriptRotation ? await getParkedRotationRetryMs(record, lateEntry) : null;
                 if (parkedRetryMs !== null) {
                     scheduleRotationRetry(parkedRetryMs);
+                    continue;
+                }
+
+                // Already-queued ACP records poll in-memory without redundant disk transitions while waiting on a
+                // long turn, login, or host restart, and skip sibling records while a seat stays deferred.
+                if (record.route?.harnessTargetMetadata?.adapter === ACP_SESSION_ADAPTER && !isRot && acpWake.isQueued(record.recordKey)) {
+                    await acpWake.probeQueuedRecord({current, deferredSubs: acpDeferredSubs, inFlightSubs: acpInFlightSubs, record});
                     continue;
                 }
 
@@ -949,8 +963,9 @@ export function createWakeReceiver({
 
                         // ACP seats wait across multi-minute turns, login prompts, and host-service restarts.
                         if (isAcpRoute) {
-                            await parkPending(record.recordKey, 'dispatching', outcomeReason || 'acp-session:deferred', {deferCount, deferredAt: new Date().toISOString(), ...pendingGatePatch});
-                            scheduleRotationRetry(acpSessionRetryDelayMs(deferCount, rotationRetryMs));
+                            const reason = outcomeReason || 'acp-session:deferred';
+                            await parkPending(record.recordKey, 'dispatching', reason, {deferCount, deferredAt: new Date().toISOString(), ...pendingGatePatch});
+                            acpWake.recordInitialDefer(record, reason, acpInFlightSubs);
                             continue;
                         }
 
@@ -995,6 +1010,10 @@ export function createWakeReceiver({
                     ...(outcome === 'delivered' ? buildDeliveredPatch(dispatching, finishedAt, isPrimarySessionRoute(dispatching.route), nativeReceipt) : {})
                 }, finishedAt);
 
+                if (dispatching.route?.harnessTargetMetadata?.adapter === ACP_SESSION_ADAPTER) {
+                    acpWake.deleteQueuedKey(record.recordKey);
+                }
+
                 // A rotation decides whether a seat goes dark, so its end is one line beside its record.
                 if (isSessionRotation(dispatching.envelope)) {
                     logger[outcome === 'delivered' ? 'log' : 'warn']?.(
@@ -1002,32 +1021,13 @@ export function createWakeReceiver({
                     );
                 }
             }
+
+            acpWake.pruneCompleted(rawList);
     };
 
     // Coalesce concurrent drain triggers (incoming POST /wake bursts, rotation retries, periodic timer)
     // to at most one trailing pass behind the pass currently running.
-    const drain = () => {
-        if (!runningDrain) {
-            const current = withStateMutex(() => runDrainPass())
-                .catch(error => {
-                    logger.error?.(`[Wake Receiver] drain failed: ${error.message}`);
-                })
-                .finally(() => {
-                    runningDrain = null;
-                });
-            runningDrain = current;
-            return current;
-        }
-
-        if (!queuedDrain) {
-            queuedDrain = runningDrain.then(() => {
-                queuedDrain = null;
-                return drain();
-            });
-        }
-
-        return queuedDrain;
-    };
+    const drain = acpWake.createDrainRunner(runDrainPass, withStateMutex);
 
     /**
      * @summary Retires terminal records past the retention window under the state mutex, so a move
@@ -1070,16 +1070,18 @@ export function createWakeReceiver({
             candidates.some(record => isPrimarySessionRoute(record.route));
 
         const applyTransitions = async protectedKeys => {
-            let skippedCount = 0;
+            const skippedKeys = [];
 
             for (const candidate of candidates) {
                 if (protectedKeys?.has(candidate.recordKey)) continue;
                 if (await finishRecord(candidate.recordKey, 'pending', 'skipped', {outcomeReason: SOURCE_EVENTS_HANDLED_REASON})) {
-                    skippedCount++;
+                    skippedKeys.push(candidate.recordKey);
                 }
             }
 
-            return skippedCount;
+            await acpWake.onSettled(skippedKeys, route, subscriptionId);
+
+            return skippedKeys.length;
         };
 
         if (!needsPrimaryFence) {
@@ -1185,6 +1187,7 @@ export function createWakeReceiver({
     server.on('close', () => {
         clearInterval(watchdog);
         clearTimeout(rotationRetry);
+        acpWake.dispose();
         lateRotations.clear()
     });
 

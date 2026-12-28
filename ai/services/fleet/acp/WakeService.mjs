@@ -81,16 +81,17 @@ function writeJson(res, statusCode, payload) {
 /**
  * @summary Builds a manifest-backed route resolver for the Fleet host process (`devFleetServer.mjs`),
  * reading the receiver manifest lazily and caching by `(mtimeMs, size, ino)` so manifest reloads take
- * effect without restarting the Fleet host service.
+ * effect without restarting the Fleet host service. Retains the last valid route table if a transient
+ * edit makes the manifest unreadable so valid seats keep serving instead of rejecting wakes.
  * @param {Object}   options
  * @param {String}   options.manifestPath Absolute path to the 0600 wake receiver manifest.
  * @param {Object}   [options.fsModule=fs] Injectable filesystem seam.
  * @param {Object}   [options.logger=console]
- * @returns {Function} `async (subscriptionId) => {agentIdentity, seatId, signingKey}|null`
+ * @returns {Function} `async (subscriptionId) => {agentIdentity, seatId, signingKey}|{unavailable: true}|null`
  */
 export function createManifestAcpRouteResolver({manifestPath, fsModule=fs, logger=console}={}) {
     let cachedRevision = null,
-        cachedRoutes   = {};
+        cachedRoutes   = null;
 
     return async function resolveManifestRoute(subscriptionId) {
         if (!isNonEmptyString(manifestPath) || !isNonEmptyString(subscriptionId)) return null;
@@ -101,23 +102,32 @@ export function createManifestAcpRouteResolver({manifestPath, fsModule=fs, logge
                 revision = `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
 
             if (revision !== cachedRevision) {
-                const manifest = await loadWakeReceiverManifest(manifestPath, {fsModule, logger});
+                try {
+                    const manifest = await loadWakeReceiverManifest(manifestPath, {fsModule, logger});
 
-                cachedRoutes   = manifest?.routes ?? {};
-                cachedRevision = revision
-            }
-
-            const route = cachedRoutes[subscriptionId];
-
-            if (!route || route.harnessTargetMetadata?.adapter !== 'acp-session') return null;
-
-            return {
-                agentIdentity: route.agentIdentity,
-                seatId       : route.adapterConfig?.acpSession?.seatId ?? route.harnessTargetMetadata?.seatId ?? null,
-                signingKey   : route.signingKey
+                    cachedRoutes   = manifest?.routes ?? {};
+                    cachedRevision = revision
+                } catch (error) {
+                    logger.warn?.(`[AcpWakeService] retaining last valid wake manifest after reload error: ${error?.message ?? error}`);
+                    if (cachedRoutes === null) {
+                        return {unavailable: true}
+                    }
+                }
             }
         } catch {
-            return null
+            if (cachedRoutes === null) {
+                return {unavailable: true}
+            }
+        }
+
+        const route = cachedRoutes?.[subscriptionId];
+
+        if (!route || route.harnessTargetMetadata?.adapter !== 'acp-session') return null;
+
+        return {
+            agentIdentity: route.agentIdentity,
+            seatId       : route.adapterConfig?.acpSession?.seatId ?? route.harnessTargetMetadata?.seatId ?? null,
+            signingKey   : route.signingKey
         }
     }
 }
@@ -129,30 +139,21 @@ export function createManifestAcpRouteResolver({manifestPath, fsModule=fs, logge
  * to live in-process {@link Neo.ai.services.fleet.acp.Seat} instances held by the Fleet host service.
  *
  * Security and durability invariants:
- * - **Admission is the HMAC signature exclusively (AC-4):** every request is verified over exact raw
- *   body bytes with constant-time {@link verifyWakeSignature} before looking up any seat or disclosing
- *   any seat name, state, or subscription existence. Missing, unknown, or invalid signatures always
- *   answer `401 {error: 'invalid-signature'}`.
- * - **Memory-only queue:** the coalescing wake queue lives on each `Seat` instance and
- *   ends with the seat; no second disk queue exists on the host service.
- * - **Accept-before-ACK:** the endpoint answers `200 delivered` only once the agent
- *   has accepted `session/prompt`. When a seat is busy, at login, starting, or the host service is
- *   restarting, the endpoint answers `202` / `503` `deferred` so the wake receiver retains every
- *   unaccepted digest durably in `WakeReceiverState` across host restarts.
- *
- * Events:
- * - `wakeOutcome`: `{deliveryId, duplicate, outcome, reason, seatId, sessionId, subscriptionId}`
+ * - **Signature-only admission:** every request is verified over exact raw body bytes with constant-time
+ *   {@link verifyWakeSignature} before looking up any seat or disclosing any seat name, state, or
+ *   subscription existence. Missing, unknown, or invalid signatures always answer `401 {error: 'invalid-signature'}`.
+ * - **Memory-only queue:** the coalescing wake queue lives on each `Seat` instance and ends with the
+ *   seat; no second disk queue exists on the host service.
+ * - **Non-blocking accept-before-ACK:** the endpoint never holds an HTTP connection open waiting for an
+ *   agent's first token. Starting a prompt answers `202 deferred (in-flight)` immediately, and `200 delivered`
+ *   returns on the follow-up check only once the agent has accepted the prompt with genuine turn progress.
+ *   Unregistered seats during host startup answer `202 deferred` rather than failing waiting digests;
+ *   explicitly stopped or failed seats answer `409 refused`.
  * @class Neo.ai.services.fleet.acp.WakeService
  * @extends Neo.core.Base
  * @singleton
  */
 class WakeService extends Base {
-    /**
-     * @member {Boolean} observable=true
-     * @static
-     */
-    static observable = true
-
     static config = {
         /**
          * @member {String} className='Neo.ai.services.fleet.acp.WakeService'
@@ -170,19 +171,13 @@ class WakeService extends Base {
          */
         maxBodyBytes: DEFAULT_MAX_BODY_BYTES,
         /**
-         * Optional async/sync route resolver `(subscriptionId) => {agentIdentity?, seatId?, signingKey}|null`
+         * Optional async/sync route resolver `(subscriptionId) => {agentIdentity?, seatId?, signingKey}|{unavailable: true}|null`
          * consulted when `subscriptionId` is not explicitly registered via {@link #registerRoute}.
          * @member {Function|null} resolveRoute=null
          */
         resolveRoute: null
     }
 
-    /**
-     * Open HTTP responses currently awaiting seat prompt acceptance, flushed as `503 deferred` on shutdown.
-     * @member {Set<Function>} activeAbortors
-     * @protected
-     */
-    activeAbortors = new Set()
     /**
      * Explicitly registered signed routes keyed by `subscriptionId`.
      * @member {Map<String, Object>} routes
@@ -202,27 +197,15 @@ class WakeService extends Base {
     stopping = false
 
     /**
-     * @summary Enters shutdown mode so any held or incoming wake requests receive `503 deferred`
-     * (`host-stopping`) instead of falsely reporting delivery across a host-service restart.
+     * @summary Enters shutdown mode so incoming wake requests receive `503 deferred` (`host-stopping`)
+     * instead of falsely reporting delivery across a host-service restart.
      */
     beginShutdown() {
-        let me = this;
-
-        me.stopping = true;
-
-        for (const abort of [...me.activeAbortors]) {
-            try {
-                abort()
-            } catch {
-                // Response already ended
-            }
-        }
-
-        me.activeAbortors.clear()
+        this.stopping = true
     }
 
     /**
-     * @summary Creates the `POST /wake/acp` HTTP handler mounted on the Fleet host service ahead of
+     * @summary Creates the `POST /wake/acp` HTTP handler mounted behind Host validation and ahead of
      * browser-cockpit bearer auth. Admission is strictly the per-subscription HMAC-SHA256 signature.
      * @param {Object} [options={}]
      * @param {Object} [options.logger=console]
@@ -257,8 +240,12 @@ class WakeService extends Base {
 
             const route = subscriptionId ? await me.resolveWakeRoute(subscriptionId) : null;
 
-            // AC-4 fail-closed boundary: unknown route, missing signature, and wrong signature all return
-            // the identical 401 envelope with zero seat name, state, or existence disclosure.
+            if (route?.unavailable) {
+                return writeJson(res, 503, {ok: false, reason: 'manifest-unavailable', status: 'deferred'})
+            }
+
+            // Fail-closed signature boundary: unknown route, missing signature, and wrong signature all
+            // return the identical 401 envelope with zero seat name, state, or existence disclosure.
             if (!route || !isNonEmptyString(route.signingKey) || !verifyWakeSignature(rawBody, route.signingKey, signature)) {
                 return writeJson(res, 401, {error: 'invalid-signature'})
             }
@@ -273,40 +260,38 @@ class WakeService extends Base {
 
             if (!body || typeof body !== 'object' || Array.isArray(body) ||
                 body.subscriptionId !== subscriptionId ||
-                body.deliveryId !== deliveryId ||
                 body.eventId !== eventId ||
                 schemaVersion !== '1.0' ||
                 !isNonEmptyString(body.seatId) ||
-                !isNonEmptyString(body.digest) ||
                 (isNonEmptyString(route.seatId) && body.seatId !== route.seatId) ||
                 (isNonEmptyString(route.agentIdentity) && isNonEmptyString(body.agentIdentity) && body.agentIdentity !== route.agentIdentity)
             ) {
                 return writeJson(res, 409, {ok: false, reason: 'signed-route-mismatch', status: 'refused'})
             }
 
-            const abortController = new AbortController();
-            const onShutdown      = () => {
-                abortController.abort(new Error('host-stopping'));
-                writeJson(res, 503, {ok: false, reason: 'host-stopping', status: 'deferred'})
-            };
-            const onClose = () => abortController.abort(new Error('client-closed'));
+            if (body.action === 'settle') {
+                const
+                    ids     = Array.isArray(body.deliveryIds) ? body.deliveryIds.filter(isNonEmptyString) : [],
+                    seat    = me.getSeat(body.seatId),
+                    cleared = seat && !seat.isDestroyed ? seat.cancelPendingWakes(ids) : 0;
 
-            me.activeAbortors.add(onShutdown);
-            req.once?.('close', onClose);
+                return writeJson(res, 200, {cleared, ok: true, status: 'settled'})
+            }
+
+            if (body.deliveryId !== deliveryId || !isNonEmptyString(body.digest)) {
+                return writeJson(res, 409, {ok: false, reason: 'signed-route-mismatch', status: 'refused'})
+            }
 
             try {
                 const outcome = await me.deliverWake({
                     deliveryId,
-                    digest           : body.digest,
-                    seatId           : body.seatId,
-                    sessionId        : body.sessionId ?? null,
-                    signal           : abortController.signal,
-                    subscriptionId,
-                    waitForAcceptance: body.waitForAcceptance === true,
-                    waitMs           : Number.isFinite(body.waitMs) && body.waitMs >= 0 ? body.waitMs : null
+                    digest        : body.digest,
+                    envelope      : body.envelope ?? null,
+                    seatId        : body.seatId,
+                    sessionId     : body.sessionId ?? null,
+                    sourceEventIds: Array.isArray(body.sourceEventIds) ? body.sourceEventIds : null,
+                    subscriptionId
                 });
-
-                if (abortController.signal.aborted) return;
 
                 const statusCode = outcome.status === 'delivered'
                     ? 200
@@ -321,35 +306,32 @@ class WakeService extends Base {
             } catch (error) {
                 logger.error?.(`[AcpWakeService] wake dispatch failed for ${subscriptionId}: ${error?.message ?? error}`);
                 writeJson(res, 500, {ok: false, reason: 'wake-service-error', status: 'refused'})
-            } finally {
-                me.activeAbortors.delete(onShutdown);
-                req.off?.('close', onClose)
             }
         }
     }
 
     /**
      * @summary Delivers or queues a verified wake digest onto a registered live ACP seat.
-     * @param {Object}           options
-     * @param {String|null}      [options.deliveryId=null]
-     * @param {String}           options.digest
-     * @param {String}           options.seatId
-     * @param {String|null}      [options.sessionId=null]
-     * @param {AbortSignal|null} [options.signal=null]
-     * @param {String|null}      [options.subscriptionId=null]
-     * @param {Boolean}          [options.waitForAcceptance=false]
-     * @param {Number|null}      [options.waitMs=null] Optional bounded wait when `waitForAcceptance` is true.
+     * Unregistered seats during host startup return `deferred` (`seat-not-registered`) so the receiver
+     * retains waiting digests across a restart; registered `stopped` or `failed` seats return `refused`.
+     * @param {Object}        options
+     * @param {String|null}   [options.deliveryId=null]
+     * @param {String}        options.digest
+     * @param {Object|null}   [options.envelope=null]
+     * @param {String}        options.seatId
+     * @param {String|null}   [options.sessionId=null]
+     * @param {String[]|null} [options.sourceEventIds=null]
+     * @param {String|null}   [options.subscriptionId=null]
      * @returns {Promise<Object>}
      */
     async deliverWake({
-        deliveryId        = null,
+        deliveryId     = null,
         digest,
+        envelope       = null,
         seatId,
-        sessionId         = null,
-        signal            = null,
-        subscriptionId    = null,
-        waitForAcceptance = false,
-        waitMs            = null
+        sessionId      = null,
+        sourceEventIds = null,
+        subscriptionId = null
     }={}) {
         let me = this;
 
@@ -359,72 +341,25 @@ class WakeService extends Base {
 
         const seat = isNonEmptyString(seatId) ? me.seats.get(seatId.trim()) : null;
 
-        if (!seat || seat.isDestroyed) {
-            const refused = {accepted: false, reason: 'seat-not-found', state: 'stopped', status: 'refused'};
-
-            me.emitOutcome({deliveryId, outcome: refused, seatId, sessionId, subscriptionId});
-            return refused
+        if (!seat) {
+            return {accepted: false, reason: 'seat-not-registered', state: 'starting', status: 'deferred'}
         }
 
-        const wakePromise = seat.deliverWake({
+        if (seat.isDestroyed) {
+            return {accepted: false, reason: 'seat-stopped', state: 'stopped', status: 'refused'}
+        }
+
+        return seat.deliverWake({
             deliveryId,
             digest,
+            envelope,
             sessionId,
-            waitForAcceptance
-        });
-
-        let outcome;
-
-        if (waitForAcceptance && (signal || (Number.isFinite(waitMs) && waitMs > 0))) {
-            let timer   = null,
-                onAbort = null;
-
-            const guard = new Promise(resolve => {
-                if (signal) {
-                    onAbort = () => resolve({
-                        accepted    : false,
-                        pendingWakes: seat.pendingWakes,
-                        reason      : me.stopping ? 'host-stopping' : 'caller-aborted',
-                        state       : seat.state,
-                        status      : 'deferred'
-                    });
-
-                    if (signal.aborted) {
-                        onAbort();
-                        return
-                    }
-
-                    signal.addEventListener('abort', onAbort, {once: true})
-                }
-
-                if (Number.isFinite(waitMs) && waitMs > 0) {
-                    timer = setTimeout(() => resolve({
-                        accepted    : false,
-                        pendingWakes: seat.pendingWakes,
-                        reason      : `seat-${seat.state}`,
-                        state       : seat.state,
-                        status      : 'deferred'
-                    }), waitMs);
-                    timer.unref?.()
-                }
-            });
-
-            try {
-                outcome = await Promise.race([wakePromise, guard])
-            } finally {
-                timer && clearTimeout(timer);
-                onAbort && signal?.removeEventListener('abort', onAbort)
-            }
-        } else {
-            outcome = await wakePromise
-        }
-
-        me.emitOutcome({deliveryId, outcome, seatId: seatId.trim(), sessionId: outcome.sessionId ?? sessionId, subscriptionId});
-        return outcome
+            sourceEventIds
+        })
     }
 
     /**
-     * @summary Cleans up active shutdown abortors and in-memory registries on destroy.
+     * @summary Cleans up in-memory registries on destroy.
      * @param {...*} args
      */
     destroy(...args) {
@@ -435,47 +370,12 @@ class WakeService extends Base {
     }
 
     /**
-     * @summary Fires the observable `wakeOutcome` event for telemetry and UI subscribers.
-     * @param {Object} data
-     * @protected
-     */
-    emitOutcome({deliveryId, outcome, seatId, sessionId, subscriptionId}) {
-        this.isDestroyed || this.fire('wakeOutcome', {
-            deliveryId    : deliveryId ?? null,
-            duplicate     : Boolean(outcome.duplicate),
-            outcome       : outcome.status,
-            reason        : outcome.reason ?? null,
-            seatId        : seatId ?? null,
-            sessionId     : sessionId ?? null,
-            subscriptionId: subscriptionId ?? null
-        })
-    }
-
-    /**
      * @summary Returns the live registered seat for `seatId`, or `null`.
      * @param {String} seatId
      * @returns {Neo.ai.services.fleet.acp.Seat|null}
      */
     getSeat(seatId) {
         return isNonEmptyString(seatId) ? (this.seats.get(seatId.trim()) ?? null) : null
-    }
-
-    /**
-     * @summary Returns the card-ready wake summary for one registered ACP seat (including login wait count).
-     * @param {String} seatId
-     * @returns {Object|null}
-     */
-    getSeatWakeStatus(seatId) {
-        const seat = this.getSeat(seatId);
-
-        if (!seat || seat.isDestroyed) return null;
-
-        return Object.freeze({
-            ...(seat.wakeState ?? {deliveredCount: 0, label: null, pendingCount: 0, waitingForLogin: false}),
-            seatId   : seatId.trim(),
-            sessionId: seat.sessionId,
-            state    : seat.state
-        })
     }
 
     /**
@@ -538,15 +438,6 @@ class WakeService extends Base {
         if (this.routes.has(key)) return this.routes.get(key);
 
         return typeof this.resolveRoute === 'function' ? await this.resolveRoute(key) : null
-    }
-
-    /**
-     * @summary Removes a previously registered route.
-     * @param {String} subscriptionId
-     * @returns {Boolean}
-     */
-    unregisterRoute(subscriptionId) {
-        return isNonEmptyString(subscriptionId) ? this.routes.delete(subscriptionId.trim()) : false
     }
 
     /**

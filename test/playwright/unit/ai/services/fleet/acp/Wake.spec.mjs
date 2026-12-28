@@ -284,9 +284,10 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
         const wakePrompts = history.said.filter(entry => entry.value.startsWith('[WAKE]'));
 
         expect(wakePrompts).toHaveLength(1);
-        for (let i = 1; i <= 10; i++) {
-            expect(wakePrompts[0].value).toContain(`digest-item-${i}`)
-        }
+        expect(wakePrompts[0].value.match(/\[WAKE\]/g)).toHaveLength(1);
+        expect(wakePrompts[0].value).toContain('10 events');
+        expect(wakePrompts[0].value).toContain('10 message events');
+        expect(wakePrompts[0].value).toContain('digest-item-10')
     });
 
     test('AC-1: asks state queues digests while waiting on permission without cancelling the turn', async () => {
@@ -336,11 +337,8 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
             pendingCount   : 1,
             waitingForLogin: true
         });
-        expect(seat.wakeState.label).toContain('Login required');
-        expect(host.service.getSeatWakeStatus(seatId)).toMatchObject({
+        expect(host.service.getSeat(seatId)?.wakeState).toMatchObject({
             pendingCount   : 1,
-            seatId,
-            state          : 'login',
             waitingForLogin: true
         });
         expect(await receiver.state.list('delivered')).toEqual([]);
@@ -370,12 +368,19 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
 
         await until(() => seat.state === 'busy');
 
-        const queuedDuringStop = seat.deliverWake({
-            deliveryId       : 'queued-before-stop',
-            digest           : formatLocalWakeDigest(buildEnvelope(30)),
-            sessionId        : seat.sessionId,
-            waitForAcceptance: true
+        const queuedDuringStop = await seat.deliverWake({
+            deliveryId: 'queued-before-stop',
+            digest    : formatLocalWakeDigest(buildEnvelope(30)),
+            sessionId : seat.sessionId
         });
+
+        expect(queuedDuringStop).toMatchObject({
+            accepted: false,
+            reason  : 'seat-busy',
+            state   : 'busy',
+            status  : 'deferred'
+        });
+
         const stopping = seat.stop();
 
         // A new wake arriving while seat.ending is active is immediately refused as seat-ending
@@ -388,8 +393,13 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
         await lastTurn;
         await stopping;
 
-        // The wake queued before stop settles AFTER state === 'stopped'
-        expect(await queuedDuringStop).toMatchObject({
+        // Once stopped, the queued queue is cleared and a retry is refused as seat-stopped
+        expect(seat.pendingWakes).toBe(0);
+        expect(await seat.deliverWake({
+            deliveryId: 'queued-before-stop',
+            digest    : formatLocalWakeDigest(buildEnvelope(30)),
+            sessionId : seat.sessionId
+        })).toMatchObject({
             accepted: false,
             reason  : 'seat-stopped',
             state   : 'stopped',
@@ -686,5 +696,237 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
 
         expect(recovered.state).toBe('pending');
         expect(recovered.outcomeReason).toBe('receiver-restarted-acp-reconciliation')
+    });
+
+    test('bridge survives // paths, enforces Host before /wake/acp, accepts null sessionId and [::1] manifest URLs', async () => {
+        const seat = createSeat();
+
+        expect(await seat.start()).toBe('idle');
+
+        const host = await createHostService({seat});
+
+        // Malformed // path without bearer returns 401 and keeps server alive
+        const slashRes = await fetch(`http://127.0.0.1:${host.port}//`, {method: 'POST'});
+
+        expect(slashRes.status).toBe(401);
+
+        // Route with sessionId: null delivers cleanly to an idle seat
+        const receiver = await createReceiverStack({hostUrl: host.hostUrl, rotationRetryMs: 30, sessionId: null});
+
+        expect((await receiver.postWake(buildEnvelope(90))).status).toBe(202);
+        await until(async () => (await receiver.state.list('delivered')).length === 1);
+        expect(readSessionHistory(seat.sessionId).said[0].value).toContain('digest-item-90');
+
+        // IPv6 loopback hostUrl [::1] loads cleanly in manifest loader
+        const v6Path = path.join(stateDir, 'v6-routes.json');
+
+        await fsPromises.writeFile(v6Path, JSON.stringify({
+            schemaVersion: 1,
+            routes       : {
+                [subscriptionId]: {
+                    agentIdentity,
+                    signingKey,
+                    adapterConfig        : {attemptTimeoutMs: 1000},
+                    harnessTargetMetadata: {adapter: 'acp-session', hostUrl: 'http://[::1]:8083/wake/acp', seatId, sessionId: 'session-1'}
+                }
+            }
+        }), {mode: 0o600});
+
+        const v6Loaded = await loadWakeReceiverManifest(v6Path, {logger: {warn() {}}});
+
+        expect(v6Loaded.routes[subscriptionId].harnessTargetMetadata.hostUrl).toBe('http://[::1]:8083/wake/acp')
+    });
+
+    test('unregistered seat on host restart defers until registered, and manifest resolver retains last good routes on transient reload fault', async () => {
+        const seat1 = createSeat();
+
+        expect(await seat1.start()).toBe('idle');
+        const sessionId = seat1.sessionId;
+        const host1     = await createHostService({seat: seat1});
+        const receiver  = await createReceiverStack({hostUrl: host1.hostUrl, rotationRetryMs: 40, sessionId});
+
+        seat1.prompt('wait').catch(() => {});
+        await until(() => seat1.state === 'busy');
+        await receiver.postWake(buildEnvelope(91));
+        await until(() => seat1.pendingWakes === 1);
+
+        host1.service.beginShutdown();
+        await host1.server.drainFleetRequests(1000);
+        seat1.destroy();
+
+        // New host starts listening BEFORE the seat registers — wakes defer (202), never fail (409)
+        const host2 = await createHostService({port: host1.port});
+
+        await new Promise(resolve => setTimeout(resolve, 150));
+        expect(await receiver.state.list('failed')).toEqual([]);
+
+        const seat2 = createSeat([], {sessionId});
+
+        expect(await seat2.start()).toBe('idle');
+        host2.service.registerSeat(seatId, seat2);
+
+        await until(async () => (await receiver.state.list('delivered')).length === 1);
+        expect(readSessionHistory(sessionId).said.at(-1).value).toContain('digest-item-91');
+
+        // Manifest resolver retains last valid routes if a later reload encounters a malformed sibling route
+        const manifestPath = path.join(stateDir, 'reload-routes.json');
+        const resolver     = createManifestAcpRouteResolver({logger: {warn() {}}, manifestPath});
+
+        expect(await resolver(subscriptionId)).toEqual({unavailable: true});
+
+        await fsPromises.writeFile(manifestPath, JSON.stringify({
+            schemaVersion: 1,
+            routes       : {
+                [subscriptionId]: {
+                    agentIdentity,
+                    signingKey,
+                    adapterConfig        : {attemptTimeoutMs: 1000},
+                    harnessTargetMetadata: {adapter: 'acp-session', hostUrl: host2.hostUrl, seatId, sessionId}
+                },
+                'WAKE_SUB:other': {
+                    agentIdentity        : '@other',
+                    signingKey,
+                    adapterConfig        : {attemptTimeoutMs: 1000},
+                    harnessTargetMetadata: {adapter: 'tmux', tmuxSession: 'other'}
+                }
+            }
+        }), {mode: 0o600});
+
+        expect((await resolver(subscriptionId))?.signingKey).toBe(signingKey);
+
+        // Break sibling route (missing tmuxSession) so loadWakeReceiverManifest throws
+        await fsPromises.writeFile(manifestPath, JSON.stringify({
+            schemaVersion: 1,
+            routes       : {
+                [subscriptionId]: {
+                    agentIdentity,
+                    signingKey,
+                    adapterConfig        : {attemptTimeoutMs: 1000},
+                    harnessTargetMetadata: {adapter: 'acp-session', hostUrl: host2.hostUrl, seatId, sessionId}
+                },
+                'WAKE_SUB:other': {
+                    agentIdentity        : '@other',
+                    signingKey,
+                    adapterConfig        : {attemptTimeoutMs: 1000},
+                    harnessTargetMetadata: {adapter: 'tmux'}
+                }
+            }
+        }), {mode: 0o600});
+
+        expect((await resolver(subscriptionId))?.signingKey).toBe(signingKey)
+    });
+
+    test('available_commands_update never accepts a wake, and authRequired on session/prompt transitions seat to login and re-queues', async () => {
+        const authAgentPath = path.join(cwd, 'auth-expired-agent.mjs');
+
+        fs.writeFileSync(authAgentPath, `
+            import readline from 'node:readline';
+            const send = m => process.stdout.write(JSON.stringify({jsonrpc: '2.0', ...m}) + '\\n');
+            readline.createInterface({input: process.stdin}).on('line', line => {
+                const {id, method} = JSON.parse(line);
+                if (method === 'initialize') {
+                    send({id, result: {agentCapabilities: {loadSession: true}, authMethods: [{id: 'x', name: 'x'}], protocolVersion: 1}});
+                } else if (method === 'session/new') {
+                    send({id, result: {sessionId: 'session-1'}});
+                    setTimeout(() => send({method: 'session/update', params: {sessionId: 'session-1', update: {availableCommands: [], sessionUpdate: 'available_commands_update'}}}), 20);
+                } else if (method === 'session/prompt') {
+                    setTimeout(() => send({id, error: {code: -32000, message: 'Authentication required'}}), 80);
+                }
+            });
+        `);
+
+        const seat  = createSeat([], {args: [authAgentPath]});
+        const host  = await createHostService({seat});
+        const turns = [];
+
+        seat.on('turnEnd', ({error}) => turns.push(error ?? 'ok'));
+
+        const receiver = await createReceiverStack({hostUrl: host.hostUrl, rotationRetryMs: 40, sessionId: 'session-1'});
+        const starting = seat.start();
+
+        await until(() => seat.state === 'starting');
+        await receiver.postWake(buildEnvelope(92));
+        await starting;
+
+        await until(() => seat.state === 'login');
+        expect(seat.pendingWakes).toBe(1);
+        expect(turns).toHaveLength(1);
+        expect(await receiver.state.list('delivered')).toEqual([]);
+
+        await until(async () => (await receiver.state.list('pending'))[0]?.deferReason === 'acp-session:seat-login')
+    });
+
+    test('non-blocking host drain, /wake/settle clears seat queue, and >48 events split into bounded batches', async () => {
+        const seat = createSeat();
+
+        expect(await seat.start()).toBe('idle');
+
+        const host     = await createHostService({seat});
+        const receiver = await createReceiverStack({hostUrl: host.hostUrl, rotationRetryMs: 40, sessionId: seat.sessionId});
+
+        // Settling during a long turn clears seat.pendingWakes so 0 wake prompts fire after turn end
+        const releaseFile = path.join(cwd, 'release-settle');
+        const longTurn    = seat.prompt('hold release-settle');
+
+        await until(() => seat.state === 'busy');
+        await receiver.postWake(buildEnvelope(93));
+        await until(() => seat.pendingWakes === 1);
+
+        const settleEnvelope = {
+            ...buildEnvelope(93),
+            eventId  : 'wake-settle:acp-93',
+            eventType: 'wake/settle',
+            payload  : {settledSourceEventIds: ['MESSAGE:acp-93']}
+        };
+        const settleBody = JSON.stringify(settleEnvelope);
+        const settleRes  = await fetch(`${receiver.baseUrl}/wake/settle`, {
+            body   : settleBody,
+            headers: {
+                'content-type'              : 'application/json',
+                'x-neo-wake-event-id'       : settleEnvelope.eventId,
+                'x-neo-wake-schema-version' : '1.0',
+                'x-neo-wake-signature'      : signWakePayload(settleBody, signingKey),
+                'x-neo-wake-subscription-id': subscriptionId
+            },
+            method: 'POST'
+        });
+
+        expect(settleRes.status).toBe(200);
+        expect(seat.pendingWakes).toBe(0);
+
+        fs.writeFileSync(releaseFile, 'go');
+        await longTurn;
+        await new Promise(resolve => setTimeout(resolve, 150));
+
+        expect(readSessionHistory(seat.sessionId).said.filter(e => e.value.startsWith('[WAKE]'))).toHaveLength(0);
+
+        // 55 digests queued during a turn split cleanly into two bounded batches (48 + 7)
+        const releaseOverflow = path.join(cwd, 'release-overflow');
+        const overflowTurn    = seat.prompt('hold release-overflow');
+
+        await until(() => seat.state === 'busy');
+
+        for (let i = 100; i < 155; i++) {
+            const env = buildEnvelope(i);
+            await seat.deliverWake({
+                deliveryId    : `overflow-${i}`,
+                digest        : formatLocalWakeDigest(env),
+                envelope      : env,
+                sessionId     : seat.sessionId,
+                sourceEventIds: env.payload.sourceEventIds
+            })
+        }
+
+        expect(seat.pendingWakes).toBe(55);
+        fs.writeFileSync(releaseOverflow, 'go');
+        await overflowTurn;
+
+        await until(() => seat.state === 'idle' && seat.pendingWakes === 0 && seat.deliveredWakes.size >= 55);
+
+        const wakePrompts = readSessionHistory(seat.sessionId).said.filter(e => e.value.startsWith('[WAKE]'));
+
+        expect(wakePrompts).toHaveLength(2);
+        expect(wakePrompts[0].value).toContain('48 events');
+        expect(wakePrompts[1].value).toContain('7 events')
     })
 });

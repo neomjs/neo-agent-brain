@@ -1,6 +1,22 @@
 import {isLocalBearerToken, matchesLocalBearerToken} from '../../mcp/server/shared/helpers/localBearer.mjs';
 
 /**
+ * @summary Parses the pathname of a raw HTTP request target without ever throwing on malformed or
+ * protocol-relative (`//`) targets. Returns `null` when the target cannot be parsed safely.
+ * @param {*} rawUrl Raw `req.url` string from Node's HTTP server.
+ * @returns {String|null}
+ */
+export function parseRequestPathname(rawUrl) {
+    if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.startsWith('//')) {
+        return null
+    }
+
+    const parsed = URL.parse(rawUrl, 'http://127.0.0.1');
+
+    return parsed ? parsed.pathname : null
+}
+
+/**
  * @module ai/services/fleet/fleetIngressAuth
  * @summary The Fleet HTTP ingress trust decision — one pure guard every request must pass BEFORE the
  * server reads a body byte or names a dispatch method.
@@ -101,7 +117,7 @@ export function createFleetIngressGuard({bearerToken, allowedOrigins, resolveAll
         // browser page this path serves). Unarmed, the path falls through to step 4 and refuses
         // 401 like any other bearer-less request — the default surface is unchanged.
         if (bearerHandshake && req.method === 'GET' &&
-            new URL(req.url, 'http://127.0.0.1').pathname === '/fleet/handshake') {
+            parseRequestPathname(req.url) === '/fleet/handshake') {
             return corsOrigin === null
                 ? {admitted: false, status: 403, error: 'fleet: handshake requires an allowlisted browser origin', corsOrigin: null}
                 : {admitted: true, handshake: true, corsOrigin}

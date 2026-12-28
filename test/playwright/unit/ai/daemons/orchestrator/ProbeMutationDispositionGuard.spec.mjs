@@ -49,6 +49,11 @@ const
             deadlineSpellings: ['new AbortController()'],
             role             : 'Chroma HTTP heartbeat health probe (`probeChromaHttpHealth`) + TCP port observation (`probeTcpPort`).'
         },
+        'daemons/wake/acpSessionWake.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['AbortSignal.timeout()'],
+            role             : 'Outbound signed wake-settlement POST timeout to live ACP seats (`sendAcpSessionSettle`).'
+        },
         'daemons/wake/antigravitySessionRotation.mjs': {
             probeSurface     : false,
             deadlineSpellings: ['new AbortController()'],
@@ -123,11 +128,6 @@ const
             probeSurface     : false,
             deadlineSpellings: ['new AbortController()', 'AbortSignal.timeout()'],
             role             : 'Cancels the running turn of an ACP agent, and bounds its hello, the opening of its session and the end of its process.'
-        },
-        'services/fleet/acp/WakeService.mjs': {
-            probeSurface     : false,
-            deadlineSpellings: ['new AbortController()'],
-            role             : 'Cancels pending ACP wake-acceptance waits when the HTTP wake client disconnects or the Fleet host begins shutdown.'
         },
         'services/fleet/acp/Walk.mjs': {
             probeSurface     : false,

@@ -1,7 +1,7 @@
-import http                         from 'http';
-import {dispatchFleetRequest}       from './dispatchFleetRequest.mjs';
-import {createFleetIngressGuard}    from './fleetIngressAuth.mjs';
-import {FLEET_METHOD_SCOPE_CLASSES} from './fleetServerPolicy.mjs';
+import http                                            from 'http';
+import {dispatchFleetRequest}                          from './dispatchFleetRequest.mjs';
+import {createFleetIngressGuard, parseRequestPathname} from './fleetIngressAuth.mjs';
+import {FLEET_METHOD_SCOPE_CLASSES}                    from './fleetServerPolicy.mjs';
 import {
     createFleetWireResponse,
     FLEET_WIRE_RESPONSE_STATES
@@ -150,17 +150,19 @@ export function startFleetBridgeServer({
     // The bound port is only known after listen (ephemeral 0 in tests) — resolve Host values late.
     let boundPort = null;
 
+    const resolveAllowedHosts = () => {
+        const hosts = ['127.0.0.1', 'localhost', '[::1]']
+            .map(name => boundPort === null ? null : `${name}:${boundPort}`)
+            .filter(Boolean);
+
+        return [...hosts, ...extraAllowedHosts]
+    };
+
     const admit = createFleetIngressGuard({
         bearerToken,
         allowedOrigins,
         bearerHandshake,
-        resolveAllowedHosts() {
-            const hosts = ['127.0.0.1', 'localhost', '[::1]']
-                .map(name => boundPort === null ? null : `${name}:${boundPort}`)
-                .filter(Boolean);
-
-            return [...hosts, ...extraAllowedHosts]
-        }
+        resolveAllowedHosts
     });
 
     const respond = (res, status, payload, corsOrigin) => {
@@ -190,9 +192,25 @@ export function startFleetBridgeServer({
         newest.set(socket, req);
         res.once('close', () => accepting || newest.get(socket) !== req || socket.destroySoon());
 
-        // Signed ACP seat wake endpoint mounts ahead of cockpit bearer auth — its admission is
-        // exclusively the per-subscription HMAC-SHA256 signature over exact raw body bytes.
-        if (acpWakeHandler && req.method === 'POST' && new URL(req.url, 'http://127.0.0.1').pathname === '/wake/acp') {
+        // Signed ACP seat wake endpoint mounts behind Host validation and ahead of cockpit bearer
+        // auth — its admission is the Host allowlist plus the per-subscription HMAC-SHA256 signature.
+        const requestPathname = parseRequestPathname(req.url);
+
+        if (acpWakeHandler && req.method === 'POST' && requestPathname === '/wake/acp') {
+            const hostHeader   = req.headers?.host,
+                  allowedHosts = new Set(resolveAllowedHosts());
+
+            if (!hostHeader || !allowedHosts.has(hostHeader)) {
+                res.setHeader('Connection', 'close');
+                respond(
+                    res,
+                    403,
+                    createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: 'fleet: host not admitted'}),
+                    null
+                );
+                return req.resume()
+            }
+
             if (!accepting) {
                 respond(res, 503, {ok: false, reason: 'host-stopping', status: 'deferred'}, null);
                 return req.resume()
@@ -258,11 +276,9 @@ export function startFleetBridgeServer({
         }
 
         // Exact-path match — a sibling path like /fleetx must fail closed, never reach dispatch.
-        let parsedUrl;
+        const pathname = requestPathname;
 
-        try {
-            parsedUrl = new URL(req.url, 'http://127.0.0.1')
-        } catch {
+        if (!pathname) {
             res.setHeader('Connection', 'close');
             return respond(
                 res,
@@ -271,8 +287,6 @@ export function startFleetBridgeServer({
                 decision.corsOrigin
             )
         }
-
-        const {pathname} = parsedUrl;
 
         // The boot/probe contract: an authenticated relauncher proves "same token, same viewer"
         // before reusing this process. Carries identity facts only — never the bearer itself.
@@ -374,10 +388,13 @@ export function startFleetBridgeServer({
                 )
             }
 
-            const parsedAfter = parseSeatStreamAfter({
-                lastEventId: req.headers['last-event-id'],
-                queryAfter : parsedUrl.searchParams.get('after')
-            });
+            const
+                queryIndex   = typeof req.url === 'string' ? req.url.indexOf('?') : -1,
+                searchParams = new URLSearchParams(queryIndex === -1 ? '' : req.url.slice(queryIndex + 1)),
+                parsedAfter  = parseSeatStreamAfter({
+                    lastEventId: req.headers['last-event-id'],
+                    queryAfter : searchParams.get('after')
+                });
 
             if (!parsedAfter.ok) {
                 res.setHeader('Connection', 'close');
@@ -390,7 +407,7 @@ export function startFleetBridgeServer({
             }
 
             const
-                sessionId = parsedUrl.searchParams.get('sessionId'),
+                sessionId = searchParams.get('sessionId'),
                 admitted  = seatStreamHub.openStream({
                     after          : parsedAfter.after,
                     corsOrigin     : decision.corsOrigin,
