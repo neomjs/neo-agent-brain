@@ -25,13 +25,18 @@ export const DEFAULT_FILESYSTEM_IGNORE_SEGMENTS = Object.freeze([
 ]);
 
 /**
- * Directory segments excluded at any nesting depth (for example host wake-receiver state trees
- * containing `records/` and `archive/` JSON envelopes, without blocking tracked test files such as
- * `test/wake-receiver.spec.mjs`).
+ * Contiguous directory-segment sequences excluded at any nesting depth (identified host/container
+ * wake-receiver record and archive trees from `WakeReceiverState` and `mc-server` bind mounts,
+ * while preserving ordinary source/documentation directories such as `src/wake-receiver/README.md`
+ * and tracked test files such as `test/wake-receiver.spec.mjs`).
  * @type {ReadonlyArray<String>}
  */
-export const DEFAULT_FILESYSTEM_IGNORE_DIR_SEGMENTS = Object.freeze([
-    'wake-receiver', 'wake-receiver-disabled'
+export const DEFAULT_FILESYSTEM_IGNORE_DIR_SEQUENCES = Object.freeze([
+    'wake-receiver/records',
+    'wake-receiver/archive',
+    'wake-receiver-disabled/records',
+    'wake-receiver-disabled/archive',
+    'wake-receiver-records'
 ]);
 
 export const DEFAULT_FILESYSTEM_IGNORE_EXTS = Object.freeze([
@@ -137,12 +142,45 @@ export function getRepositoryNodeId(relativePath) {
 }
 
 /**
+ * @summary Tests whether `dirSegments` contains the slash-delimited `sequence` as a contiguous slice.
+ * @param {String[]} dirSegments Normalized directory path segments.
+ * @param {String} sequence Slash-delimited directory segment sequence (e.g. `'wake-receiver/records'`).
+ * @returns {Boolean}
+ */
+function hasContiguousDirSequence(dirSegments, sequence) {
+    const target = String(sequence || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+
+    if (target.length === 0 || target.length > dirSegments.length) {
+        return false;
+    }
+
+    for (let start = 0; start <= dirSegments.length - target.length; start++) {
+        let matched = true;
+
+        for (let offset = 0; offset < target.length; offset++) {
+            if (dirSegments[start + offset] !== target[offset]) {
+                matched = false;
+                break;
+            }
+        }
+
+        if (matched) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
  * @summary Checks whether a normalized repository-relative path is excluded from filesystem projection.
  *
  * Enforces root-anchored `ignorePatterns`, any-depth `ignoreSegments` (such as nested `.git`
- * internals and `.neo-ai` runtime dirs), any-depth directory-only `ignoreDirSegments` (such as
- * `wake-receiver` / `wake-receiver-disabled` record trees while preserving files like
- * `test/wake-receiver.spec.mjs`), and binary `ignoreExts`.
+ * internals and `.neo-ai` runtime dirs), any-depth contiguous directory-only `ignoreDirSequences`
+ * (such as `wake-receiver/records`, `wake-receiver/archive`, `wake-receiver-disabled/records`,
+ * `wake-receiver-disabled/archive`, and `wake-receiver-records` bind mounts while preserving
+ * ordinary directories like `src/wake-receiver/README.md` and files like `test/wake-receiver.spec.mjs`),
+ * and binary `ignoreExts`.
  * @param {String} relativePath
  * @param {Boolean} [isDirectory=false]
  * @param {Object} [options={}]
@@ -152,10 +190,10 @@ export function isIgnoredRepositoryPath(
     relativePath,
     isDirectory = false,
     {
-        ignorePatterns    = DEFAULT_FILESYSTEM_IGNORE_PATTERNS,
-        ignoreSegments    = DEFAULT_FILESYSTEM_IGNORE_SEGMENTS,
-        ignoreDirSegments = DEFAULT_FILESYSTEM_IGNORE_DIR_SEGMENTS,
-        ignoreExts        = DEFAULT_FILESYSTEM_IGNORE_EXTS
+        ignorePatterns     = DEFAULT_FILESYSTEM_IGNORE_PATTERNS,
+        ignoreSegments     = DEFAULT_FILESYSTEM_IGNORE_SEGMENTS,
+        ignoreDirSequences = DEFAULT_FILESYSTEM_IGNORE_DIR_SEQUENCES,
+        ignoreExts         = DEFAULT_FILESYSTEM_IGNORE_EXTS
     } = {}
 ) {
     const normalized  = String(relativePath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
@@ -170,7 +208,7 @@ export function isIgnoredRepositoryPath(
         return true;
     }
 
-    if (dirSegments.some(segment => ignoreDirSegments.includes(segment))) {
+    if (ignoreDirSequences.some(sequence => hasContiguousDirSequence(dirSegments, sequence))) {
         return true;
     }
 

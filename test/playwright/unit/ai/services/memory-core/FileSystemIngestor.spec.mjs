@@ -13,14 +13,15 @@ setup({
     }
 });
 
-import {test, expect}  from '@playwright/test';
-import Neo             from 'neo.mjs/src/Neo.mjs';
-import * as core       from 'neo.mjs/src/core/_export.mjs';
-import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
-import fs              from 'fs-extra';
-import path            from 'path';
-import os              from 'os';
-import {createRequire} from 'module';
+import {test, expect}                from '@playwright/test';
+import Neo                           from 'neo.mjs/src/Neo.mjs';
+import * as core                     from 'neo.mjs/src/core/_export.mjs';
+import InstanceManager               from 'neo.mjs/src/manager/Instance.mjs';
+import fs                            from 'fs-extra';
+import path                          from 'path';
+import os                            from 'os';
+import {createRequire}               from 'module';
+import {validateTenantFileReference} from '../../../../../../ai/services/shared/conceptIdentity.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -321,24 +322,30 @@ test.describe('Neo.ai.services.memory-core.FileSystemIngestor', () => {
         }
     });
 
-    test('excludes root/nested .git internals and wake-receiver record trees consistently across walk, single-root, and split-tree admission', async () => {
+    test('excludes root/nested .git internals and wake-receiver record trees consistently across walk, single-root, split-tree, and tenant-reference admission while preserving ordinary same-name source directories', async () => {
         const root       = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-filesystem-noise-gate-'));
         const hexRecordA = 'a'.repeat(64) + '.json';
         const hexRecordB = 'b'.repeat(64) + '.json';
         const hexRecordC = 'c'.repeat(64) + '.json';
+        const hexRecordD = 'd'.repeat(64) + '.json';
         const excluded   = [
             '.git/HEAD',
             'pkg/.git/HEAD',
             'sub/.git',
             `state/wake-receiver/records/${hexRecordA}`,
+            'state/wake-receiver/records/retired.ndjson',
             `state/wake-receiver/archive/${hexRecordB}`,
             `state/wake-receiver-disabled/records/${hexRecordC}`,
+            `wake-receiver-records/${hexRecordD}`,
             'nested/.neo-ai/memory-core/index.sqlite'
         ];
         const preserved = [
             'pkg/.github/a.mjs',
             'pkg/.gitignore',
             'pkg/.git-data/a.mjs',
+            'src/wake-receiver/README.md',
+            'docs/wake-receiver/Guide.md',
+            'src/wake-receiver-disabled/README.md',
             'test/wake-receiver.spec.mjs',
             'src/core/App.mjs'
         ];
@@ -369,10 +376,25 @@ test.describe('Neo.ai.services.memory-core.FileSystemIngestor', () => {
                     valid: false,
                     code : 'IGNORED_FILE'
                 });
+                expect(
+                    validateTenantFileReference(rel, {tenantId: 'tenant-alpha', repoSlug: 'acme/app'}),
+                    `tenant reference consumer must exclude ${rel}`
+                ).toMatchObject({
+                    valid: false,
+                    code : 'IGNORED_FILE'
+                });
             }
 
-            // Directory boundaries for .git and wake-receiver must not enter graph either
-            for (const dirRel of ['.git', 'pkg/.git', 'state/wake-receiver', 'state/wake-receiver-disabled', 'nested/.neo-ai']) {
+            // Receiver data subtrees and .git/.neo-ai directories must not enter the graph either
+            for (const dirRel of [
+                '.git',
+                'pkg/.git',
+                'state/wake-receiver/records',
+                'state/wake-receiver/archive',
+                'state/wake-receiver-disabled/records',
+                'wake-receiver-records',
+                'nested/.neo-ai'
+            ]) {
                 const dirNodeId = FileSystemIngestor.getRepositoryNodeId(dirRel);
                 expect(persistedIds.has(dirNodeId), `walk must skip ignored directory ${dirRel}`).toBe(false);
             }
@@ -392,7 +414,20 @@ test.describe('Neo.ai.services.memory-core.FileSystemIngestor', () => {
                     relativePath: rel,
                     root        : 'disposable'
                 });
+                expect(
+                    validateTenantFileReference(rel, {tenantId: 'tenant-alpha', repoSlug: 'acme/app'}),
+                    `tenant reference consumer must preserve ${rel}`
+                ).toMatchObject({
+                    valid       : true,
+                    relativePath: rel
+                });
             }
+
+            // Explicit parent -> child CONTAINS edge check for ordinary same-name source directory
+            expect(containsEdges).toContainEqual({
+                source: 'file-src/wake-receiver',
+                target: 'file-src/wake-receiver/README.md'
+            });
         } finally {
             fs.removeSync(root)
         }
