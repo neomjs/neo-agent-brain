@@ -54,7 +54,7 @@ import path            from 'path';
 test.describe.configure({mode: 'serial'});
 
 test.describe('restore.mjs filters + hooks (#11141)', () => {
-    let parseArgs, prepareFilteredGraphDir, dispatchPostRestoreHook;
+    let parseArgs, prepareFilteredGraphDir, dispatchPostRestoreHook, FileSystemIngestor;
     let workRoot;
 
     const silentLogger = {log: () => {}, warn: () => {}, error: () => {}};
@@ -64,6 +64,9 @@ test.describe('restore.mjs filters + hooks (#11141)', () => {
         parseArgs               = mod.parseArgs;
         prepareFilteredGraphDir = mod.prepareFilteredGraphDir;
         dispatchPostRestoreHook = mod.dispatchPostRestoreHook;
+        // Same module instance the dispatcher lazy-imports, so stubbing its sync method
+        // isolates the hook without mounting a graph.
+        FileSystemIngestor      = (await import('../../../../../../ai/services/memory-core/FileSystemIngestor.mjs')).default;
 
         workRoot = await fsExtra.mkdtemp(path.join(os.tmpdir(), 'restore-filters-spec-'));
     });
@@ -308,6 +311,197 @@ test.describe('restore.mjs filters + hooks (#11141)', () => {
     test('hook: unknown name rejected with allowlist hint', async () => {
         await expect(dispatchPostRestoreHook({hook: 'mystery-hook', logger: silentLogger}))
             .rejects.toThrow(/Unknown post-restore hook.*Allowlist: filesystem-ingestor/);
+    });
+
+    // ─────────────────────────────────────────────────────────────────────
+    // dispatchPostRestoreHook — status-aware acknowledgement
+    //
+    // The dispatcher must acknowledge ONLY a fully completed walk. These tests stub
+    // the ingestor singleton's sync method (the dispatcher lazy-imports the same
+    // module instance) and restore it in teardown; no live graph is touched.
+    // ─────────────────────────────────────────────────────────────────────
+
+    /**
+     * Runs `fn` with `FileSystemIngestor.syncWorkspaceToGraph` replaced by `stubImpl`,
+     * restoring the real method in teardown. `fn` receives the recorded call args.
+     */
+    async function withStubbedSync(stubImpl, fn) {
+        const original = FileSystemIngestor.syncWorkspaceToGraph,
+              calls    = [];
+
+        FileSystemIngestor.syncWorkspaceToGraph = async (...args) => {
+            calls.push(args);
+            return stubImpl(...args);
+        };
+
+        try {
+            return await fn(calls);
+        } finally {
+            FileSystemIngestor.syncWorkspaceToGraph = original;
+        }
+    }
+
+    const syncReceipt = overrides => ({
+        status           : 'completed',
+        pathNodesUpserted: 0,
+        edgesCreated     : 0,
+        edgesVerified    : 0,
+        edgesDrifted     : 0,
+        edgesCulled      : 0,
+        edgesUnavailable : 0,
+        coverageFailures : 0,
+        ...overrides
+    });
+
+    test('hook: an unavailable ingestor result cannot report success', async () => {
+        // FALSE-POSITIVE REPRO: the dispatcher used to discard the returned status and
+        // resolve {ok: true} unconditionally, so an unmounted graph still produced a
+        // completed acknowledgement and a zero CLI exit code.
+        await withStubbedSync(
+            async () => syncReceipt({status: 'unavailable'}),
+            async calls => {
+                const promise = dispatchPostRestoreHook({hook: 'filesystem-ingestor', logger: silentLogger});
+
+                await expect(promise).rejects.toThrow(/Post-restore hook 'filesystem-ingestor' failed/);
+                await expect(promise).rejects.toThrow(/unavailable/);
+                expect(calls).toHaveLength(1); // the allowed hook ran exactly once
+            }
+        );
+    });
+
+    test('hook: an incomplete walk cannot report success even when some siblings succeeded', async () => {
+        await withStubbedSync(
+            async () => syncReceipt({status: 'incomplete', pathNodesUpserted: 2, edgesCreated: 1, edgesUnavailable: 1, coverageFailures: 1}),
+            async calls => {
+                const promise = dispatchPostRestoreHook({hook: 'filesystem-ingestor', logger: silentLogger});
+
+                await expect(promise).rejects.toThrow(/Post-restore hook 'filesystem-ingestor' failed/);
+                await expect(promise).rejects.toThrow(/incomplete/);
+                expect(calls).toHaveLength(1);
+            }
+        );
+    });
+
+    test('hook: a missing ingestor result cannot report success', async () => {
+        await withStubbedSync(
+            async () => undefined,
+            async calls => {
+                const promise = dispatchPostRestoreHook({hook: 'filesystem-ingestor', logger: silentLogger});
+
+                await expect(promise).rejects.toThrow(/Post-restore hook 'filesystem-ingestor' failed/);
+                await expect(promise).rejects.toThrow(/missing/);
+                expect(calls).toHaveLength(1);
+            }
+        );
+    });
+
+    test('hook: an unrecognized status cannot report success', async () => {
+        await withStubbedSync(
+            async () => syncReceipt({status: 'banana'}),
+            async calls => {
+                const promise = dispatchPostRestoreHook({hook: 'filesystem-ingestor', logger: silentLogger});
+
+                await expect(promise).rejects.toThrow(/Post-restore hook 'filesystem-ingestor' failed/);
+                await expect(promise).rejects.toThrow(/banana/);
+                expect(calls).toHaveLength(1);
+            }
+        );
+    });
+
+    test('hook: a thrown ingestor failure stays observable', async () => {
+        // Guard: the fix must not swallow hook errors into a resolved envelope, and must
+        // not wrap them either — the rejection keeps the original error's identity, so
+        // callers can still inspect its code and message.
+        const boom = Object.assign(new Error('EACCES: permission denied, scandir'), {code: 'EACCES'});
+
+        await withStubbedSync(
+            async () => { throw boom; },
+            async calls => {
+                const promise = dispatchPostRestoreHook({hook: 'filesystem-ingestor', logger: silentLogger});
+
+                await expect(promise).rejects.toBe(boom); // identity, not just message
+                await expect(promise).rejects.toThrow(/EACCES: permission denied/);
+                expect(calls).toHaveLength(1);
+            }
+        );
+    });
+
+    test('hook: a completed zero-change sync succeeds and keeps its counters', async () => {
+        await withStubbedSync(
+            async () => syncReceipt({edgesVerified: 4}),
+            async calls => {
+                const result = await dispatchPostRestoreHook({hook: 'filesystem-ingestor', logger: silentLogger});
+
+                expect(result.hook).toBe('filesystem-ingestor');
+                expect(result.result.ok).toBe(true);
+                expect(result.result.message).toBe('FileSystemIngestor.syncWorkspaceToGraph() completed');
+                expect(result.result.status).toBe('completed');
+                // Zero-change is a valid completion; the verification counters survive dispatch.
+                expect(result.result.pathNodesUpserted).toBe(0);
+                expect(result.result.edgesVerified).toBe(4);
+                expect(calls).toHaveLength(1);
+            }
+        );
+    });
+
+    test('hook: a completed sync with nonzero counters retains them', async () => {
+        await withStubbedSync(
+            async () => syncReceipt({pathNodesUpserted: 3, edgesCreated: 2, edgesVerified: 1}),
+            async calls => {
+                const result = await dispatchPostRestoreHook({hook: 'filesystem-ingestor', logger: silentLogger});
+
+                expect(result.result.ok).toBe(true);
+                expect(result.result.status).toBe('completed');
+                expect(result.result.pathNodesUpserted).toBe(3);
+                expect(result.result.edgesCreated).toBe(2);
+                expect(result.result.edgesVerified).toBe(1);
+                expect(calls).toHaveLength(1);
+            }
+        );
+    });
+
+    test('hook: dispatch-owned ok/message win over same-named ingestor fields', async () => {
+        // Guard for the receipt spread order: the ingestor's counters ride through, but
+        // a future ingestor field named `ok` or `message` must never override the
+        // dispatch-owned acknowledgement values.
+        await withStubbedSync(
+            async () => syncReceipt({ok: false, message: 'ingestor-spoofed', edgesVerified: 2}),
+            async calls => {
+                const result = await dispatchPostRestoreHook({hook: 'filesystem-ingestor', logger: silentLogger});
+
+                expect(result.result.ok).toBe(true);
+                expect(result.result.message).toBe('FileSystemIngestor.syncWorkspaceToGraph() completed');
+                expect(result.result.status).toBe('completed');
+                expect(result.result.edgesVerified).toBe(2);
+                expect(calls).toHaveLength(1);
+            }
+        );
+    });
+
+    test('hook: a real unmounted graph cannot report success through the real ingestor', async () => {
+        // Integration witness with NO ingestor stub: the real dispatcher, its real
+        // lazy import and the real sync method. The worker's background service boot
+        // may already have mounted the :memory: test graph, so the graph-detached
+        // state is forced explicitly (plain config member) and restored in teardown.
+        const GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default,
+              originalDb   = GraphService.db;
+
+        GraphService.db = null;
+
+        try {
+            let error;
+            try {
+                await dispatchPostRestoreHook({hook: 'filesystem-ingestor', logger: silentLogger});
+            } catch (e) {
+                error = e;
+            }
+
+            expect(error).toBeInstanceOf(Error);
+            expect(error.message).toMatch(/Post-restore hook 'filesystem-ingestor' failed/);
+            expect(error.message).toMatch(/unavailable/);
+        } finally {
+            GraphService.db = originalDb;
+        }
     });
 
     // ─────────────────────────────────────────────────────────────────────

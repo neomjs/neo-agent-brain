@@ -118,7 +118,30 @@ export function getRepositoryNodeId(relativePath) {
 }
 
 /**
+ * @summary Checks whether a normalized repository-relative path matches an ignore pattern.
+ *
+ * Path-only and type-independent: pattern membership never depends on the entry's
+ * filesystem type, so callers can decide it before any metadata read. This is the
+ * single source of truth for pattern exclusion; {@link #isIgnoredRepositoryPath}
+ * builds on it.
+ * @param {String} relativePath
+ * @param {Object} [options={}]
+ * @param {String[]} [options.ignorePatterns=DEFAULT_FILESYSTEM_IGNORE_PATTERNS]
+ * @returns {Boolean}
+ */
+export function isIgnoredRepositoryPattern(
+    relativePath,
+    {ignorePatterns = DEFAULT_FILESYSTEM_IGNORE_PATTERNS} = {}
+) {
+    return ignorePatterns.some(pattern => relativePath === pattern || relativePath.startsWith(pattern + '/'));
+}
+
+/**
  * @summary Checks whether a normalized repository-relative path is excluded from filesystem projection.
+ *
+ * Two clauses: ignore-pattern membership (path-only, type-independent — see
+ * {@link #isIgnoredRepositoryPattern}) and the extension check (directory-aware: only
+ * non-directories whose extension is in `ignoreExts`).
  * @param {String} relativePath
  * @param {Boolean} [isDirectory=false]
  * @param {Object} [options={}]
@@ -132,7 +155,7 @@ export function isIgnoredRepositoryPath(
         ignoreExts     = DEFAULT_FILESYSTEM_IGNORE_EXTS
     } = {}
 ) {
-    if (ignorePatterns.some(pattern => relativePath === pattern || relativePath.startsWith(pattern + '/'))) {
+    if (isIgnoredRepositoryPattern(relativePath, {ignorePatterns})) {
         return true;
     }
 
