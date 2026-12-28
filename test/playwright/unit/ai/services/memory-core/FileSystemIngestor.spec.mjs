@@ -13,15 +13,16 @@ setup({
     }
 });
 
-import {test, expect}  from '@playwright/test';
-import Neo             from 'neo.mjs/src/Neo.mjs';
-import * as core       from 'neo.mjs/src/core/_export.mjs';
-import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
-import fs              from 'fs-extra';
-import {promises as fsPromises} from 'fs';
-import path            from 'path';
-import os              from 'os';
-import {createRequire} from 'module';
+import {test, expect}                from '@playwright/test';
+import Neo                           from 'neo.mjs/src/Neo.mjs';
+import * as core                     from 'neo.mjs/src/core/_export.mjs';
+import InstanceManager               from 'neo.mjs/src/manager/Instance.mjs';
+import fs                            from 'fs-extra';
+import {promises as fsPromises}      from 'fs';
+import path                          from 'path';
+import os                            from 'os';
+import {createRequire}               from 'module';
+import {validateTenantFileReference} from '../../../../../../ai/services/shared/conceptIdentity.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -321,6 +322,118 @@ test.describe('Neo.ai.services.memory-core.FileSystemIngestor', () => {
                 expect.objectContaining({entity_id: addedEdge.id, entity_type: 'edges'})
             ]);
             expect(afterAdd.filter(edge => beforeAdd.some(before => before.id === edge.id))).toEqual(beforeAdd);
+        } finally {
+            fs.removeSync(root)
+        }
+    });
+
+    test('excludes root/nested .git internals and wake-receiver record trees consistently across walk, single-root, split-tree, and tenant-reference admission while preserving ordinary same-name source directories', async () => {
+        const root       = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-filesystem-noise-gate-'));
+        const hexRecordA = 'a'.repeat(64) + '.json';
+        const hexRecordB = 'b'.repeat(64) + '.json';
+        const hexRecordC = 'c'.repeat(64) + '.json';
+        const hexRecordD = 'd'.repeat(64) + '.json';
+        const excluded   = [
+            '.git/HEAD',
+            'pkg/.git/HEAD',
+            'sub/.git',
+            `state/wake-receiver/records/${hexRecordA}`,
+            'state/wake-receiver/records/retired.ndjson',
+            `state/wake-receiver/archive/${hexRecordB}`,
+            `state/wake-receiver-disabled/records/${hexRecordC}`,
+            `wake-receiver-records/${hexRecordD}`,
+            'nested/.neo-ai/memory-core/index.sqlite'
+        ];
+        const preserved = [
+            'pkg/.github/a.mjs',
+            'pkg/.gitignore',
+            'pkg/.git-data/a.mjs',
+            'src/wake-receiver/README.md',
+            'docs/wake-receiver/Guide.md',
+            'src/wake-receiver-disabled/README.md',
+            'test/wake-receiver.spec.mjs',
+            'src/core/App.mjs'
+        ];
+        const splitRoots = [{name: 'disposable', dir: root}];
+
+        try {
+            for (const rel of [...excluded, ...preserved]) {
+                fs.outputFileSync(path.join(root, rel), `// fixture: ${rel}\n`);
+            }
+
+            const stats = await FileSystemIngestor.syncWorkspaceToGraph({rootDir: root});
+            expect(stats.status).toBe('completed');
+            expect(stats.coverageFailures).toBe(0);
+
+            const sqlite        = GraphService.db.storage.db;
+            const persistedIds  = new Set(sqlite.prepare("SELECT id FROM Nodes WHERE id LIKE 'file-%'").all().map(r => r.id));
+            const containsEdges = sqlite.prepare("SELECT source, target FROM Edges WHERE type = 'CONTAINS'").all();
+            const edgeTargets   = new Set(containsEdges.map(e => e.target));
+
+            for (const rel of excluded) {
+                const nodeId = FileSystemIngestor.getRepositoryNodeId(rel);
+                expect(persistedIds.has(nodeId), `walk must exclude ${rel}`).toBe(false);
+                expect(edgeTargets.has(nodeId), `walk CONTAINS must exclude ${rel}`).toBe(false);
+                expect(FileSystemIngestor.resolveFileReference(rel, root), `single resolver must exclude ${rel}`).toMatchObject({
+                    valid: false,
+                    code : 'IGNORED_FILE'
+                });
+                expect(FileSystemIngestor.resolveSplitTreeReference(rel, splitRoots), `split resolver must exclude ${rel}`).toMatchObject({
+                    valid: false,
+                    code : 'IGNORED_FILE'
+                });
+                expect(
+                    validateTenantFileReference(rel, {tenantId: 'tenant-alpha', repoSlug: 'acme/app'}),
+                    `tenant reference consumer must exclude ${rel}`
+                ).toMatchObject({
+                    valid: false,
+                    code : 'IGNORED_FILE'
+                });
+            }
+
+            // Receiver data subtrees and .git/.neo-ai directories must not enter the graph either
+            for (const dirRel of [
+                '.git',
+                'pkg/.git',
+                'state/wake-receiver/records',
+                'state/wake-receiver/archive',
+                'state/wake-receiver-disabled/records',
+                'wake-receiver-records',
+                'nested/.neo-ai'
+            ]) {
+                const dirNodeId = FileSystemIngestor.getRepositoryNodeId(dirRel);
+                expect(persistedIds.has(dirNodeId), `walk must skip ignored directory ${dirRel}`).toBe(false);
+            }
+
+            for (const rel of preserved) {
+                const nodeId = FileSystemIngestor.getRepositoryNodeId(rel);
+                expect(persistedIds.has(nodeId), `walk must preserve ${rel}`).toBe(true);
+                expect(edgeTargets.has(nodeId), `walk CONTAINS must preserve ${rel}`).toBe(true);
+                expect(FileSystemIngestor.resolveFileReference(rel, root), `single resolver must preserve ${rel}`).toMatchObject({
+                    valid       : true,
+                    nodeId,
+                    relativePath: rel
+                });
+                expect(FileSystemIngestor.resolveSplitTreeReference(rel, splitRoots), `split resolver must preserve ${rel}`).toMatchObject({
+                    valid       : true,
+                    nodeId,
+                    relativePath: rel,
+                    root        : 'disposable'
+                });
+                expect(
+                    validateTenantFileReference(rel, {tenantId: 'tenant-alpha', repoSlug: 'acme/app'}),
+                    `tenant reference consumer must preserve ${rel}`
+                ).toMatchObject({
+                    valid       : true,
+                    relativePath: rel
+                });
+            }
+
+            // Explicit parent -> child CONTAINS edge check for ordinary same-name source directory
+            expect(containsEdges).toContainEqual({
+                source: 'file-src/wake-receiver',
+                target: 'file-src/wake-receiver/README.md'
+            });
         } finally {
             fs.removeSync(root)
         }

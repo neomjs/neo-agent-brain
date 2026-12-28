@@ -6,8 +6,10 @@ import crypto          from 'crypto';
 import GraphService    from './GraphService.mjs';
 import logger          from '../../mcp/server/memory-core/logger.mjs';
 import {
+    DEFAULT_FILESYSTEM_IGNORE_DIR_SEQUENCES,
     DEFAULT_FILESYSTEM_IGNORE_EXTS,
     DEFAULT_FILESYSTEM_IGNORE_PATTERNS,
+    DEFAULT_FILESYSTEM_IGNORE_SEGMENTS,
     SPLIT_TREE_ROOTS,
     getRepositoryNodeId,
     isIgnoredRepositoryPath,
@@ -40,6 +42,14 @@ class FileSystemIngestor extends Base {
          */
         ignorePatterns_: [...DEFAULT_FILESYSTEM_IGNORE_PATTERNS],
         /**
+         * Path segments excluded at any nesting depth (nested `.git` internals, `.neo-ai` state).
+         */
+        ignoreSegments_: [...DEFAULT_FILESYSTEM_IGNORE_SEGMENTS],
+        /**
+         * Contiguous directory-segment sequences excluded at any nesting depth (identified wake-receiver record/archive trees).
+         */
+        ignoreDirSequences_: [...DEFAULT_FILESYSTEM_IGNORE_DIR_SEQUENCES],
+        /**
          * Extensions to explicitly ignore (images, fonts, raw binaries)
          */
         ignoreExts_: [...DEFAULT_FILESYSTEM_IGNORE_EXTS]
@@ -67,8 +77,10 @@ class FileSystemIngestor extends Base {
      */
     isIgnoredPath(relativePath, isDirectory=false) {
         return isIgnoredRepositoryPath(relativePath, isDirectory, {
-            ignorePatterns: this.ignorePatterns,
-            ignoreExts    : this.ignoreExts
+            ignorePatterns    : this.ignorePatterns,
+            ignoreSegments    : this.ignoreSegments,
+            ignoreDirSequences: this.ignoreDirSequences,
+            ignoreExts        : this.ignoreExts
         });
     }
 
@@ -86,8 +98,10 @@ class FileSystemIngestor extends Base {
      */
     resolveSplitTreeReference(relativePath, roots=SPLIT_TREE_ROOTS) {
         return resolveSplitTreeFileReference(relativePath, roots, {
-            ignorePatterns: this.ignorePatterns,
-            ignoreExts    : this.ignoreExts
+            ignorePatterns    : this.ignorePatterns,
+            ignoreSegments    : this.ignoreSegments,
+            ignoreDirSequences: this.ignoreDirSequences,
+            ignoreExts        : this.ignoreExts
         });
     }
 
@@ -103,8 +117,10 @@ class FileSystemIngestor extends Base {
      */
     resolveFileReference(relativePath, rootDir=neoRootDir) {
         return resolveRepositoryFileReference(relativePath, rootDir, {
-            ignorePatterns: this.ignorePatterns,
-            ignoreExts    : this.ignoreExts
+            ignorePatterns    : this.ignorePatterns,
+            ignoreSegments    : this.ignoreSegments,
+            ignoreDirSequences: this.ignoreDirSequences,
+            ignoreExts        : this.ignoreExts
         });
     }
 
@@ -234,11 +250,14 @@ class FileSystemIngestor extends Base {
             const fullPath     = path.join(dir, file);
             const relativePath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
 
-            // Ignore-pattern exclusion is path-only and type-independent, so it is decided
-            // before any metadata read: a pattern-excluded entry is deliberately outside
-            // the graph and never counts as a coverage gap, even when its metadata is
-            // unreadable.
-            if (isIgnoredRepositoryPattern(relativePath, {ignorePatterns: this.ignorePatterns})) {
+            // Ignore-pattern and ignore-segment exclusion is path-only and type-independent,
+            // so it is decided before any metadata read: an excluded entry is deliberately
+            // outside the graph and never counts as a coverage gap, even when its metadata
+            // is unreadable.
+            if (isIgnoredRepositoryPattern(relativePath, {
+                ignorePatterns: this.ignorePatterns,
+                ignoreSegments: this.ignoreSegments
+            })) {
                 continue;
             }
 
