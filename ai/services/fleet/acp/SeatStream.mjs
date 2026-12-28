@@ -463,8 +463,9 @@ class SeatStream extends Base {
                     baseSeq   : item.baseSeq,
                     ...(item.blocks.length ? {blocks: item.blocks} : {}),
                     chunkCount: item.chunkCount,
-                    kind      : item.kind,
-                    offset    : item.offset,
+                    ...(item.id != null ? {id: item.id} : {}),
+                    kind  : item.kind,
+                    offset: item.offset,
                     ...(item.replayed ? {replayed: true} : {}),
                     ...(item.reset    ? {reset: true}    : {}),
                     role     : item.role,
@@ -486,7 +487,14 @@ class SeatStream extends Base {
             } else if (item.type === 'planProgress') {
                 me.sendEvent('plan', {
                     baseSeq: item.baseSeq,
-                    entries: item.entries,
+                    ...(item.planType === 'markdown'
+                        ? {
+                            content : item.content ?? '',
+                            ...(item.path != null ? {path: item.path} : {}),
+                            planType: 'markdown'
+                        }
+                        : {entries: item.entries ?? []}),
+                    ...(item.planId != null ? {planId: item.planId} : {}),
                     ...(item.replayed ? {replayed: true} : {}),
                     seatId   : me.seatId,
                     sessionId: item.sessionId,
@@ -597,12 +605,15 @@ class SeatStream extends Base {
         const
             chunkSession = data.sessionId ?? me.activeSessionId,
             chunkBaseSeq = data.baseSeq ?? me.getLastSentSeq(chunkSession),
+            chunkId      = data.id ?? null,
+            dataBlocks   = Array.isArray(data.blocks) ? data.blocks : (data.block ? [data.block] : []),
             text         = typeof data.text === 'string' ? data.text : '',
             last         = me.coalescedItems.at(-1);
 
         if (
             last &&
             last.type      === 'chunk' &&
+            last.id        === chunkId &&
             last.kind      === data.kind &&
             last.role      === (data.role ?? null) &&
             last.sessionId === chunkSession &&
@@ -614,12 +625,13 @@ class SeatStream extends Base {
             last.text       += text;
             last.totalLen    = data.totalLen ?? (last.offset + last.text.length);
             last.chunkCount += 1;
-            if (data.block) last.blocks.push(data.block)
+            if (dataBlocks.length) last.blocks.push(...dataBlocks)
         } else {
             me.coalescedItems.push({
                 baseSeq   : chunkBaseSeq,
-                blocks    : data.block ? [data.block] : [],
+                blocks    : [...dataBlocks],
                 chunkCount: 1,
+                id        : chunkId,
                 kind      : data.kind ?? 'message',
                 offset    : data.offset ?? 0,
                 replayed  : Boolean(data.replayed),
@@ -633,7 +645,7 @@ class SeatStream extends Base {
             })
         }
 
-        me.coalescedBytes += Buffer.byteLength(text, 'utf8') + (data.block ? 256 : 32);
+        me.coalescedBytes += Buffer.byteLength(text, 'utf8') + (dataBlocks.length ? dataBlocks.length * 256 : 32);
 
         if (me.coalescedBytes >= me.maxCoalesceBytes) {
             me.flushCoalesced()
@@ -706,7 +718,12 @@ class SeatStream extends Base {
 
         const
             targetSession = data.sessionId ?? me.activeSessionId,
-            existingIndex = me.coalescedItems.findIndex(item => item.type === 'planProgress' && item.sessionId === targetSession);
+            planKey       = data.planId ?? '__default__',
+            existingIndex = me.coalescedItems.findIndex(item =>
+                item.type === 'planProgress' &&
+                item.sessionId === targetSession &&
+                (item.planId ?? '__default__') === planKey
+            );
 
         if (existingIndex !== -1) {
             me.coalescedItems.splice(existingIndex, 1)
@@ -714,7 +731,14 @@ class SeatStream extends Base {
 
         me.coalescedItems.push({
             baseSeq  : data.baseSeq ?? me.getLastSentSeq(targetSession),
-            entries  : data.entries ?? [],
+            ...(data.planType === 'markdown'
+                ? {
+                    content : data.content ?? '',
+                    ...(data.path != null ? {path: data.path} : {}),
+                    planType: 'markdown'
+                }
+                : {entries: data.entries ?? [], planType: data.planType ?? 'items'}),
+            ...(data.planId != null ? {planId: data.planId} : {}),
             replayed : Boolean(data.replayed),
             sessionId: targetSession,
             turn     : data.turn ?? 0,
@@ -865,8 +889,15 @@ class SeatStream extends Base {
                                 committedToolMaxSeq.set(key, entry.seq)
                             }
                         }
-                        if (entry.kind === 'plan' && entry.seq > (committedPlanMaxSeq.get(sessionId) ?? 0)) {
-                            committedPlanMaxSeq.set(sessionId, entry.seq)
+                        if (entry.kind === 'plan') {
+                            const planKey = `${sessionId}:${entry.planId ?? '__default__'}`;
+
+                            if (entry.seq > (committedPlanMaxSeq.get(planKey) ?? 0)) {
+                                committedPlanMaxSeq.set(planKey, entry.seq)
+                            }
+                            if (entry.seq > (committedPlanMaxSeq.get(`${sessionId}:__any__`) ?? 0)) {
+                                committedPlanMaxSeq.set(`${sessionId}:__any__`, entry.seq)
+                            }
                         }
                     }
                 };
@@ -889,24 +920,24 @@ class SeatStream extends Base {
             me.liveCatchupBytes  = 0;
             me.catchingUp        = false;
 
-            // Reconcile open in-flight buffers (text stream, pending tools, pending plan) for the
+            // Reconcile open in-flight buffers (text streams, pending tools, pending plans) for the
             // session captured at join, letting durable commits or newer queued progress win.
             if (openSnapshot && snapshotSession && snapshotSession === initialSession) {
                 const
-                    committedPlanAfter = (committedPlanMaxSeq.get(snapshotSession) ?? 0) > snapshotBaseSeq,
-                    supersededStream   = me.getLastSentSeq(snapshotSession) > snapshotBaseSeq ||
+                    supersededStream = me.getLastSentSeq(snapshotSession) > snapshotBaseSeq ||
                         queued.some(item =>
                             item.type === 'entry' &&
                             (item.entry.sessionId ?? snapshotSession) === snapshotSession &&
                             item.entry.seq > snapshotBaseSeq
                         ),
-                    queuedToolIds      = new Set(),
-                    queuedPlanNewer    = committedPlanAfter || queued.some(item => {
-                        if (item.type === 'planProgress' && (item.data.sessionId ?? snapshotSession) === snapshotSession) return true;
-                        if (item.type === 'entry' && (item.entry.sessionId ?? snapshotSession) === snapshotSession &&
-                            item.entry.kind === 'plan' && item.entry.seq > snapshotBaseSeq) return true;
-                        return false
-                    });
+                    queuedPlanKeys   = new Set(),
+                    queuedToolIds    = new Set(),
+                    openStreams      = Array.isArray(openSnapshot.openStreams)
+                        ? openSnapshot.openStreams
+                        : (openSnapshot.openStream ? [openSnapshot.openStream] : []),
+                    openPlans        = Array.isArray(openSnapshot.openPlans)
+                        ? openSnapshot.openPlans
+                        : (openSnapshot.openPlan ? [openSnapshot.openPlan] : []);
 
                 for (const item of queued) {
                     if (item.type === 'toolProgress' && (item.data.sessionId ?? snapshotSession) === snapshotSession && item.data.tool?.toolCallId) {
@@ -914,25 +945,36 @@ class SeatStream extends Base {
                     } else if (item.type === 'entry' && (item.entry.sessionId ?? snapshotSession) === snapshotSession &&
                         item.entry.kind === 'tool_call' && item.entry.toolCallId) {
                         queuedToolIds.add(item.entry.toolCallId)
+                    } else if (item.type === 'planProgress' && (item.data.sessionId ?? snapshotSession) === snapshotSession) {
+                        queuedPlanKeys.add(item.data.planId ?? '__default__')
+                    } else if (item.type === 'entry' && (item.entry.sessionId ?? snapshotSession) === snapshotSession &&
+                        item.entry.kind === 'plan' && item.entry.seq > snapshotBaseSeq) {
+                        queuedPlanKeys.add(item.entry.planId ?? '__default__')
                     }
                 }
 
-                if (openSnapshot.openStream && (openSnapshot.openStream.text || openSnapshot.openStream.blocks?.length) && !supersededStream) {
-                    me.sendEvent('chunk', {
-                        baseSeq   : snapshotBaseSeq,
-                        ...(openSnapshot.openStream.blocks?.length ? {blocks: openSnapshot.openStream.blocks} : {}),
-                        chunkCount: openSnapshot.openStream.chunkCount ?? 1,
-                        kind      : openSnapshot.openStream.kind,
-                        offset    : 0,
-                        ...(openSnapshot.openStream.replayed ? {replayed: true} : {}),
-                        reset    : true,
-                        role     : openSnapshot.openStream.role ?? null,
-                        seatId   : me.seatId,
-                        sessionId: snapshotSession,
-                        text     : openSnapshot.openStream.text ?? '',
-                        totalLen : (openSnapshot.openStream.text ?? '').length,
-                        turn     : openSnapshot.turn ?? 0
-                    }, null, me.getLastSentSeq(snapshotSession) + 1)
+                if (!supersededStream) {
+                    for (const stream of openStreams) {
+                        if (me.isDestroyed || me.overflowed) return;
+                        if (!stream || (!stream.text && !stream.blocks?.length)) continue;
+
+                        me.sendEvent('chunk', {
+                            baseSeq   : snapshotBaseSeq,
+                            ...(stream.blocks?.length ? {blocks: stream.blocks} : {}),
+                            chunkCount: stream.chunkCount ?? 1,
+                            ...(stream.id != null ? {id: stream.id} : {}),
+                            kind  : stream.kind,
+                            offset: 0,
+                            ...(stream.replayed ? {replayed: true} : {}),
+                            reset    : true,
+                            role     : stream.role ?? null,
+                            seatId   : me.seatId,
+                            sessionId: snapshotSession,
+                            text     : stream.text ?? '',
+                            totalLen : (stream.text ?? '').length,
+                            turn     : openSnapshot.turn ?? 0
+                        }, null, me.getLastSentSeq(snapshotSession) + 1)
+                    }
                 }
 
                 for (const tool of openSnapshot.openTools ?? []) {
@@ -949,11 +991,27 @@ class SeatStream extends Base {
                     }, null, me.getLastSentSeq(snapshotSession) + 1)
                 }
 
-                if (openSnapshot.openPlan && !queuedPlanNewer) {
+                for (const plan of openPlans) {
+                    if (me.isDestroyed || me.overflowed) return;
+                    if (!plan) continue;
+
+                    const
+                        planKey        = plan.planId ?? '__default__',
+                        committedAfter = (committedPlanMaxSeq.get(`${snapshotSession}:${planKey}`) ?? 0) > snapshotBaseSeq;
+
+                    if (committedAfter || queuedPlanKeys.has(planKey)) continue;
+
                     me.sendEvent('plan', {
                         baseSeq: snapshotBaseSeq,
-                        entries: openSnapshot.openPlan.entries ?? [],
-                        ...(openSnapshot.openPlan.replayed ? {replayed: true} : {}),
+                        ...(plan.planType === 'markdown'
+                            ? {
+                                content : plan.content ?? '',
+                                ...(plan.path != null ? {path: plan.path} : {}),
+                                planType: 'markdown'
+                            }
+                            : {entries: plan.entries ?? []}),
+                        ...(plan.planId != null ? {planId: plan.planId} : {}),
+                        ...(plan.replayed ? {replayed: true} : {}),
                         seatId   : me.seatId,
                         sessionId: snapshotSession,
                         turn     : openSnapshot.turn ?? 0
@@ -994,9 +1052,10 @@ class SeatStream extends Base {
                 } else if (item.type === 'planProgress') {
                     const
                         itemSession = item.data.sessionId ?? me.activeSessionId,
-                        itemBaseSeq = item.data.baseSeq ?? 0;
+                        itemBaseSeq = item.data.baseSeq ?? 0,
+                        planKey     = item.data.planId ?? '__default__';
 
-                    if ((committedPlanMaxSeq.get(itemSession) ?? 0) > itemBaseSeq) continue;
+                    if ((committedPlanMaxSeq.get(`${itemSession}:${planKey}`) ?? 0) > itemBaseSeq) continue;
 
                     me.pushPlanProgress(item.data)
                 }

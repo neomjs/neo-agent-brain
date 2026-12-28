@@ -6,6 +6,7 @@ setup({
 });
 
 import {test, expect}  from '@playwright/test';
+import {EventEmitter}  from 'node:events';
 import {execFile}      from 'node:child_process';
 import fs              from 'node:fs';
 import os              from 'node:os';
@@ -16,6 +17,7 @@ import Neo             from 'neo.mjs/src/Neo.mjs';
 import * as core       from 'neo.mjs/src/core/_export.mjs';
 import Connection      from '../../../../../../../ai/services/fleet/acp/Connection.mjs';
 import Seat            from '../../../../../../../ai/services/fleet/acp/Seat.mjs';
+import SeatStreamHub   from '../../../../../../../ai/services/fleet/acp/SeatStreamHub.mjs';
 import Transcript      from '../../../../../../../ai/services/fleet/acp/Transcript.mjs';
 import Walk            from '../../../../../../../ai/services/fleet/acp/Walk.mjs';
 import {
@@ -543,6 +545,158 @@ test.describe('ACP protocol version 2', () => {
         expect(e2eUsers[0].text).toBe('corrected after agent!');
         expect(e2eAgents.map(e => e.text)).toEqual(['CD', 'B']);
         expect(e2eAgents[0].blocks).toEqual([{name: 'note', type: 'resource_link', uri: 'file:///note.md'}])
+    });
+
+    test('SeatStream integration: control viewer and mid-flight joining viewer both preserve every interleaved message ID, user revision, and live plan', async () => {
+        const
+            dir        = path.join(cwd, 'transcripts-sse-join'),
+            transcript = Neo.create(Transcript, {agentId: 'seat-sse-join', dir}),
+            hub        = Neo.create(SeatStreamHub, {coalesceMs: 10}),
+            state      = createState(),
+            feed       = update => {
+                for (const event of translateNotification({method: 'session/update', params: {sessionId: 's-join', update}}, state)) {
+                    transcript.onUpdate({event, sessionId: 's-join', update: event.wireUpdate})
+                }
+            },
+            openMockViewer = viewerKey => {
+                const
+                    req    = new EventEmitter(),
+                    res    = new EventEmitter(),
+                    frames = [];
+
+                let buf = '';
+
+                res.writeHead    = () => {};
+                res.flushHeaders = () => {};
+                res.end          = () => {res.writableEnded = true};
+                res.write        = chunk => {
+                    buf += String(chunk);
+                    const blocks = buf.split('\n\n');
+
+                    buf = blocks.pop() ?? '';
+
+                    for (const block of blocks) {
+                        if (!block || block.startsWith(':')) continue;
+
+                        let event = 'message',
+                            data  = '';
+
+                        for (const line of block.split('\n')) {
+                            if (line.startsWith('event: ')) event = line.slice(7);
+                            else if (line.startsWith('data: ')) data += line.slice(6)
+                        }
+
+                        if (data) frames.push({event, json: JSON.parse(data)})
+                    }
+
+                    return true
+                };
+
+                const stream = hub.openStream({after: 0, req, res, seatId: 'seat-sse-join', viewerKey});
+
+                return {frames, req, res, stream}
+            },
+            reduceLive = frames => {
+                const
+                    liveStreams = new Map(),
+                    livePlans   = new Map(),
+                    entries     = [];
+
+                for (const {event, json} of frames) {
+                    if (event === 'chunk') {
+                        const key = `${json.kind}:${json.role ?? 'none'}:${json.id ?? ''}`;
+
+                        if (json.reset || !liveStreams.has(key)) {
+                            liveStreams.set(key, json.text ?? '')
+                        } else {
+                            liveStreams.set(key, liveStreams.get(key) + (json.text ?? ''))
+                        }
+                    } else if (event === 'plan') {
+                        livePlans.set(json.planId ?? '__default__', json)
+                    } else if (event === 'entries') {
+                        entries.push(...(json.entries ?? []))
+                    }
+                }
+
+                return {entries, livePlans, liveStreams}
+            };
+
+        try {
+            transcript.openSession('s-join');
+            hub.attachSeat('seat-sse-join', {transcript, transcriptDir: dir});
+
+            // Control viewer connects BEFORE the interleaved turn starts
+            const control = openMockViewer('viewer-control');
+
+            await expect.poll(() => control.frames.some(f => f.event === 'ready')).toBe(true);
+
+            // Emit interleaved messages (u1, a, b) AND two live plans without ending the turn
+            feed({content: [{text: 'initial prompt', type: 'text'}], messageId: 'u1', sessionUpdate: 'user_message'});
+            feed({content: [{text: 'A', type: 'text'}],              messageId: 'a',  sessionUpdate: 'agent_message'});
+            feed({content: {text: 'B', type: 'text'},                messageId: 'b',  sessionUpdate: 'agent_message_chunk'});
+            feed({
+                plan         : {entries: [{content: 'Step 1', priority: 'high', status: 'in_progress'}], planId: 'plan-items', type: 'items'},
+                sessionUpdate: 'plan_update'
+            });
+            feed({
+                plan         : {content: '# Notes', path: '/workspace/plan.md', planId: 'plan-md', type: 'markdown'},
+                sessionUpdate: 'plan_update'
+            });
+
+            // Verify Transcript#getOpenSnapshot exposes every in-flight message ID and plan
+            const snap = transcript.getOpenSnapshot();
+
+            expect(snap.openStreams.map(s => [s.id, s.text])).toEqual([['u1', 'initial prompt'], ['a', 'A'], ['b', 'B']]);
+            expect(snap.openPlans.map(p => p.planId)).toEqual(['plan-items', 'plan-md']);
+
+            // Joining viewer attaches mid-flight while u1, a, b, and both plans are open
+            const joining = openMockViewer('viewer-joining');
+
+            await expect.poll(() => {
+                const stateJoin = reduceLive(joining.frames);
+
+                return {
+                    a    : stateJoin.liveStreams.get('message:agent:a'),
+                    b    : stateJoin.liveStreams.get('message:agent:b'),
+                    plans: [...stateJoin.livePlans.keys()].sort(),
+                    u1   : stateJoin.liveStreams.get('message:user:u1')
+                }
+            }).toEqual({
+                a    : 'A',
+                b    : 'B',
+                plans: ['plan-items', 'plan-md'],
+                u1   : 'initial prompt'
+            });
+
+            // Now replace a -> C, append D -> CD, revise u1 after agent output, advance plan-items, and finish the turn
+            feed({content: [{text: 'C', type: 'text'}],              messageId: 'a',  sessionUpdate: 'agent_message'});
+            feed({content: {text: 'D', type: 'text'},                messageId: 'a',  sessionUpdate: 'agent_message_chunk'});
+            feed({content: [{text: 'revised prompt', type: 'text'}], messageId: 'u1', sessionUpdate: 'user_message'});
+            feed({
+                plan         : {entries: [{content: 'Step 1', priority: 'high', status: 'completed'}], planId: 'plan-items', type: 'items'},
+                sessionUpdate: 'plan_update'
+            });
+            transcript.onTurnEnd({sessionId: 's-join', stopReason: 'end_turn'});
+
+            for (const viewer of [control, joining]) {
+                await expect.poll(() => reduceLive(viewer.frames).entries.some(e => e.kind === 'turn_end')).toBe(true);
+
+                const reduced = reduceLive(viewer.frames);
+
+                expect(reduced.liveStreams.get('message:user:u1')).toBe('revised prompt');
+                expect(reduced.liveStreams.get('message:agent:a')).toBe('CD');
+                expect(reduced.liveStreams.get('message:agent:b')).toBe('B');
+                expect(reduced.livePlans.get('plan-items')?.entries?.[0]?.status).toBe('completed');
+                expect(reduced.livePlans.get('plan-md')?.content).toBe('# Notes');
+
+                expect(reduced.entries.filter(e => e.kind === 'message' && e.role === 'user').map(e => e.text)).toEqual(['revised prompt']);
+                expect(reduced.entries.filter(e => e.kind === 'message' && e.role === 'agent').map(e => e.text)).toEqual(['CD', 'B']);
+                expect(reduced.entries.map(e => e.seq)).toEqual(reduced.entries.map((_, i) => i + 1))
+            }
+        } finally {
+            hub.destroy();
+            transcript.destroy()
+        }
     });
 
     test('RA-3: foreground state_update is idempotent, handles background:[], requires_action, error stopReason, and is session-scoped', async () => {
