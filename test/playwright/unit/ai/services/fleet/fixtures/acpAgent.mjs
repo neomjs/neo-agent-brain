@@ -247,6 +247,39 @@ const turns = {
         fs.writeFileSync('escaped', String(left.pid));
         process.exit(7)
     },
+    'interleave-msg'(id, _rest, {messageId}) {
+        // Interleave two agent message IDs (a, b, a replace, a chunk) plus a same-ID user correction AFTER agent output
+        update(id, {
+            content      : [text('A'), {data: 'AAAA', mimeType: 'image/png', type: 'image'}],
+            messageId    : 'msg_a',
+            sessionUpdate: 'agent_message'
+        });
+        update(id, {
+            content      : text('B'),
+            messageId    : 'msg_b',
+            sessionUpdate: 'agent_message_chunk'
+        });
+        update(id, {
+            content      : [text('C'), {name: 'note', type: 'resource_link', uri: 'file:///note.md'}],
+            messageId    : 'msg_a',
+            sessionUpdate: 'agent_message'
+        });
+        update(id, {
+            content      : text('D'),
+            messageId    : 'msg_a',
+            sessionUpdate: 'agent_message_chunk'
+        });
+        update(id, {
+            content      : [text('corrected after agent')],
+            messageId,
+            sessionUpdate: 'user_message'
+        });
+        update(id, {
+            content      : text('!'),
+            messageId,
+            sessionUpdate: 'user_message_chunk'
+        })
+    },
     async last() {
         await new Promise(resolve => process.stdin.once('end', resolve));
         setTimeout(() => {}, 300)

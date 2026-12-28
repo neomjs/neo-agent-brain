@@ -16,6 +16,7 @@ import Neo             from 'neo.mjs/src/Neo.mjs';
 import * as core       from 'neo.mjs/src/core/_export.mjs';
 import Connection      from '../../../../../../../ai/services/fleet/acp/Connection.mjs';
 import Seat            from '../../../../../../../ai/services/fleet/acp/Seat.mjs';
+import Transcript      from '../../../../../../../ai/services/fleet/acp/Transcript.mjs';
 import Walk            from '../../../../../../../ai/services/fleet/acp/Walk.mjs';
 import {
     applyPatch,
@@ -449,6 +450,99 @@ test.describe('ACP protocol version 2', () => {
             toolKind  : 'read'
         });
         expect(tools[0].rawInput).toBeUndefined()
+    });
+
+    test('RA-2: interleaved message updates and post-agent same-ID user corrections survive active-ID changes', async () => {
+        // 1. Isolated translator -> Transcript -> readTranscript: agent_message(a,[A]), chunk(b,B),
+        //    agent_message(a,[C]), chunk(a,D) -> turnEnd produces ONLY [a: CD, b: B] (never A, B, CD)
+        const
+            isoDir     = path.join(cwd, 'transcripts-interleave-iso'),
+            transcript = Neo.create(Transcript, {agentId: 'seat-interleave-iso', dir: isoDir}),
+            state      = createState(),
+            feed       = update => {
+                for (const event of translateNotification({method: 'session/update', params: {sessionId: 's-iso', update}}, state)) {
+                    transcript.onUpdate({event, sessionId: 's-iso', update: event.wireUpdate})
+                }
+            };
+
+        try {
+            transcript.openSession('s-iso');
+
+            // Turn 1: isolated user + interleaved agent messages (a -> b -> a replace -> a chunk) + post-agent user correction
+            feed({content: [{text: 'initial prompt', type: 'text'}], messageId: 'u1', sessionUpdate: 'user_message'});
+            feed({content: [{text: 'thought v1', type: 'text'}],     messageId: 't1', sessionUpdate: 'agent_thought'});
+            feed({content: [{text: 'A', type: 'text'}, {data: 'AAAA', mimeType: 'image/png', type: 'image'}], messageId: 'a', sessionUpdate: 'agent_message'});
+            feed({content: {text: 'B', type: 'text'},                messageId: 'b',  sessionUpdate: 'agent_message_chunk'});
+            feed({content: [{text: 'C', type: 'text'}, {name: 'doc', type: 'resource_link', uri: 'file:///doc.md'}], messageId: 'a', sessionUpdate: 'agent_message'});
+            feed({content: {text: 'D', type: 'text'},                messageId: 'a',  sessionUpdate: 'agent_message_chunk'});
+            feed({content: [{text: 'thought v2', type: 'text'}],     messageId: 't1', sessionUpdate: 'agent_thought'});
+            feed({content: [{text: 'corrected prompt', type: 'text'}], messageId: 'u1', sessionUpdate: 'user_message'});
+            feed({content: {text: '!', type: 'text'},                messageId: 'u1', sessionUpdate: 'user_message_chunk'});
+            transcript.onTurnEnd({sessionId: 's-iso', stopReason: 'end_turn'});
+
+            // Turn 2: onTurnStart + promptAccepted WITHOUT initial user_message before agent output, then late user correction
+            transcript.onTurnStart({content: 'draft prompt', sessionId: 's-iso'});
+            transcript.onPromptAccepted({messageId: 'u2', sessionId: 's-iso'});
+            feed({content: [{text: 'reply 2', type: 'text'}],        messageId: 'a2', sessionUpdate: 'agent_message'});
+            feed({content: [{text: 'edited prompt 2', type: 'text'}], messageId: 'u2', sessionUpdate: 'user_message'});
+            transcript.onTurnEnd({sessionId: 's-iso', stopReason: 'end_turn'});
+
+            // Turn 3: cleared interleaved message (content: null) leaves no stale draft row
+            transcript.onTurnStart({content: 'turn 3', sessionId: 's-iso'});
+            transcript.onPromptAccepted({messageId: 'u3', sessionId: 's-iso'});
+            feed({content: [{text: 'ephemeral', type: 'text'}],      messageId: 'a3', sessionUpdate: 'agent_message'});
+            feed({content: {text: 'kept', type: 'text'},             messageId: 'b3', sessionUpdate: 'agent_message_chunk'});
+            feed({content: null,                                     messageId: 'a3', sessionUpdate: 'agent_message'});
+            transcript.onTurnEnd({sessionId: 's-iso', stopReason: 'end_turn'})
+        } finally {
+            transcript.destroy()
+        }
+
+        const isoEntries = readTranscript({agentId: 'seat-interleave-iso', dir: isoDir, sessionId: 's-iso'}).entries;
+
+        const
+            turn1      = isoEntries.filter(e => e.turn === 1),
+            turn1Users = turn1.filter(e => e.kind === 'message' && e.role === 'user'),
+            turn1Agent = turn1.filter(e => e.kind === 'message' && e.role === 'agent'),
+            turn1Think = turn1.filter(e => e.kind === 'thought');
+
+        expect(turn1Users).toHaveLength(1);
+        expect(turn1Users[0].text).toBe('corrected prompt!');
+        expect(turn1Think.map(e => e.text)).toEqual(['thought v2']);
+        expect(turn1Agent.map(e => e.text)).toEqual(['CD', 'B']);
+        expect(turn1Agent[0].blocks).toEqual([{name: 'doc', type: 'resource_link', uri: 'file:///doc.md'}]);
+
+        const
+            turn2      = isoEntries.filter(e => e.turn === 2),
+            turn2Users = turn2.filter(e => e.kind === 'message' && e.role === 'user'),
+            turn2Agent = turn2.filter(e => e.kind === 'message' && e.role === 'agent');
+
+        expect(turn2Users).toHaveLength(1);
+        expect(turn2Users[0].text).toBe('edited prompt 2');
+        expect(turn2Agent.map(e => e.text)).toEqual(['reply 2']);
+
+        const turn3Agent = isoEntries.filter(e => e.turn === 3 && e.kind === 'message' && e.role === 'agent');
+
+        expect(turn3Agent.map(e => e.text)).toEqual(['kept']);
+
+        // 2. End-to-end Seat + strict v2 subprocess fixture: interleaved a/b + same-ID user correction after agent output
+        const
+            e2eDir = path.join(cwd, 'transcripts-interleave-e2e'),
+            seat   = createSeat(['--protocol', '2'], {agentId: 'seat-interleave-e2e', allowProtocolV2: true, transcriptDir: e2eDir});
+
+        expect(await seat.start()).toBe('idle');
+        await seat.prompt('interleave-msg');
+        await seat.stop();
+
+        const
+            e2eEntries = readTranscript({agentId: 'seat-interleave-e2e', dir: e2eDir, sessionId: 'session-1'}).entries,
+            e2eUsers   = e2eEntries.filter(e => e.kind === 'message' && e.role === 'user'),
+            e2eAgents  = e2eEntries.filter(e => e.kind === 'message' && e.role === 'agent');
+
+        expect(e2eUsers).toHaveLength(1);
+        expect(e2eUsers[0].text).toBe('corrected after agent!');
+        expect(e2eAgents.map(e => e.text)).toEqual(['CD', 'B']);
+        expect(e2eAgents[0].blocks).toEqual([{name: 'note', type: 'resource_link', uri: 'file:///note.md'}])
     });
 
     test('RA-3: foreground state_update is idempotent, handles background:[], requires_action, error stopReason, and is session-scoped', async () => {

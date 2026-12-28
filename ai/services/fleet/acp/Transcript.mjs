@@ -107,12 +107,13 @@ class Transcript extends Base {
      */
     filePath = null
     /**
-     * Agent-assigned `messageId` of a user prompt already flushed in the current turn so late
-     * duplicate acknowledgments do not write a second user entry.
-     * @member {String|null} flushedPromptMessageId=null
+     * Snapshot of a turn user prompt flushed early by a structural barrier (`tool_call`, `plan`,
+     * `permission`) so identical late echoes do not duplicate it while genuine post-barrier
+     * content corrections are still preserved in the same turn.
+     * @member {Object|null} flushedPrompt=null
      * @protected
      */
-    flushedPromptMessageId = null
+    flushedPrompt = null
     /**
      * Whether the active session file already had recorded entries when opened, so `session/load`
      * replays skip without duplicating persisted history.
@@ -133,11 +134,13 @@ class Transcript extends Base {
      */
     openPlans = new Map()
     /**
-     * Buffered streaming message or thought awaiting completion.
-     * @member {Object|null} openStream=null
+     * Insertion-ordered open streaming messages and thoughts awaiting flush. Id-keyed entries
+     * remain open across interleaved updates to other message IDs so replacement and chunk
+     * appends survive active-message switches.
+     * @member {Object[]} openStreams=[]
      * @protected
      */
-    openStream = null
+    openStreams = []
     /**
      * In-flight tool calls keyed by `toolCallId`, coalescing intermediate progress frames.
      * @member {Map<String, Object>} openTools
@@ -206,13 +209,14 @@ class Transcript extends Base {
             me.fd = null
         }
 
-        me.activePromptMessageId  = null;
-        me.filePath               = null;
-        me.flushedPromptMessageId = null;
-        me.hasPriorEntries        = false;
-        me.inReplay               = false;
+        me.activePromptMessageId = null;
+        me.filePath              = null;
+        me.flushedPrompt         = null;
+        me.hasPriorEntries       = false;
+        me.inReplay              = false;
         me.openPlans.clear();
-        me.sessionId              = null;
+        me.openStreams           = [];
+        me.sessionId             = null;
         me.seq                    = 0;
         me.turn                   = 0;
         me.turnOpen               = false
@@ -305,7 +309,40 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Flushes every open buffer (stream, plan, usage, and optionally open tool calls).
+     * @summary Finds an open buffered stream matching an id-keyed `(kind, role, id)` tuple or, for
+     * un-id'd streaming protocols, the active trailing un-id'd stream of the same `(kind, role)`.
+     * @param {Object}      criteria
+     * @param {String|null} [criteria.id=null]
+     * @param {String}      criteria.kind
+     * @param {String|null} [criteria.role=null]
+     * @returns {Object|null}
+     * @protected
+     */
+    findOpenStream({id=null, kind, role=null}) {
+        const normalizedRole = role ?? null;
+
+        if (id !== null) {
+            return this.openStreams.find(
+                stream => stream.id === id && stream.kind === kind && stream.role === normalizedRole
+            ) ?? null
+        }
+
+        const tail = this.openStreams.at(-1);
+
+        return tail && tail.id === null && tail.kind === kind && tail.role === normalizedRole ? tail : null
+    }
+
+    /**
+     * @summary Returns the open user prompt stream for the current turn, if not yet flushed.
+     * @returns {Object|null}
+     * @protected
+     */
+    findTurnPromptStream() {
+        return this.openStreams.find(stream => stream.turnPrompt) ?? null
+    }
+
+    /**
+     * @summary Flushes every open buffer (streams, plan, usage, and optionally open tool calls).
      * @param {Object}  [options={}]
      * @param {Boolean} [options.includeTools=true]
      * @param {Boolean} [options.interrupted=false]
@@ -314,7 +351,7 @@ class Transcript extends Base {
     flushAll({includeTools=true, interrupted=false}={}) {
         let me = this;
 
-        me.flushStream({interrupted});
+        me.flushStreams({interrupted});
         me.flushPlan();
         me.flushUsage();
 
@@ -363,38 +400,47 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Flushes the currently open streaming message or thought into one JSONL line.
+     * @summary Flushes one specified stream or every open stream in insertion order.
      * @param {Object}  [options={}]
      * @param {Boolean} [options.interrupted=false]
-     * @param {Object}  [options.stream=this.openStream]
+     * @param {Object}  [options.stream=null]
      * @protected
      */
-    flushStream({interrupted=false, stream=this.openStream}={}) {
+    flushStream({interrupted=false, stream=null}={}) {
         let me = this;
 
-        if (!stream) return;
-
-        if (stream === me.openStream) {
-            me.openStream = null
+        if (!stream) {
+            me.flushStreams({interrupted});
+            return
         }
 
-        if (stream.turnPrompt && stream.id != null) {
-            me.flushedPromptMessageId = stream.id
+        const index = me.openStreams.indexOf(stream);
+
+        if (index !== -1) {
+            me.openStreams.splice(index, 1)
         }
 
-        if (!stream.text && !stream.blocks.length) return;
+        me.writeStream(stream, {interrupted})
+    }
 
-        const payload = {
-            kind: stream.kind,
-            text: stream.text
-        };
+    /**
+     * @summary Flushes all open streaming messages and thoughts in their insertion order.
+     * @param {Object}  [options={}]
+     * @param {Boolean} [options.interrupted=false]
+     * @protected
+     */
+    flushStreams({interrupted=false}={}) {
+        let me = this;
 
-        if (stream.role)                            payload.role        = stream.role;
-        if (stream.blocks.length)                   payload.blocks      = stream.blocks;
-        if (interrupted && !stream.turnPrompt)      payload.interrupted = true;
-        if (stream.replayed)                        payload.replayed    = true;
+        if (!me.openStreams.length) return;
 
-        me.writeEntry(payload)
+        const streams = me.openStreams;
+
+        me.openStreams = [];
+
+        for (const stream of streams) {
+            me.writeStream(stream, {interrupted})
+        }
     }
 
     /**
@@ -576,8 +622,12 @@ class Transcript extends Base {
 
         me.activePromptMessageId = messageId;
 
-        if (me.openStream?.turnPrompt && me.openStream.id === null) {
-            me.openStream.id = messageId
+        const promptStream = me.findTurnPromptStream();
+
+        if (promptStream && promptStream.id === null) {
+            promptStream.id = messageId
+        } else if (!promptStream && me.flushedPrompt && me.flushedPrompt.id === null) {
+            me.flushedPrompt.id = messageId
         }
     }
 
@@ -593,11 +643,11 @@ class Transcript extends Base {
         if (!me.ensureSession(sessionId)) return;
 
         me.flushAll({interrupted: false});
-        me.activePromptMessageId  = null;
-        me.flushedPromptMessageId = null;
-        me.inReplay               = false;
+        me.activePromptMessageId = null;
+        me.flushedPrompt         = null;
+        me.inReplay              = false;
         me.turn++;
-        me.turnOpen               = true;
+        me.turnOpen              = true;
 
         const
             blocks = Array.isArray(content) ? content : [{text: String(content ?? ''), type: 'text'}],
@@ -605,7 +655,7 @@ class Transcript extends Base {
             extras = blocks.filter(block => block?.type !== 'text');
 
         if (text || extras.length) {
-            me.openStream = {
+            me.openStreams.push({
                 blocks       : extras,
                 chunkCount   : 1,
                 fromTurnStart: true,
@@ -615,7 +665,7 @@ class Transcript extends Base {
                 role         : 'user',
                 text,
                 turnPrompt   : true
-            }
+            })
         }
     }
 
@@ -672,80 +722,108 @@ class Transcript extends Base {
 
             if (event.itemKind === 'message' || event.itemKind === 'thought') {
                 const
-                    isUser         = event.itemKind === 'message' && event.role === 'user',
-                    adoptingPrompt = isUser && !replay && Boolean(me.openStream?.fromTurnStart) &&
-                        (me.openStream.id === null || event.id == null || me.openStream.id === event.id),
-                    sameKindAndRole = Boolean(me.openStream && me.openStream.kind === event.itemKind && me.openStream.role === event.role),
-                    sameId          = event.id == null || me.openStream?.id == null || me.openStream.id === event.id,
-                    continuing      = sameKindAndRole && sameId;
+                    eventId      = event.id ?? null,
+                    eventRole    = event.role ?? null,
+                    isUser       = event.itemKind === 'message' && eventRole === 'user',
+                    promptStream = isUser && !replay ? me.findTurnPromptStream() : null,
+                    adopting     = Boolean(
+                        promptStream?.fromTurnStart &&
+                        (promptStream.id === null || eventId === null || promptStream.id === eventId)
+                    );
 
-                if (adoptingPrompt) {
-                    me.openStream.fromTurnStart = false;
+                if (adopting) {
+                    promptStream.fromTurnStart = false;
 
-                    if (event.id != null) {
-                        me.openStream.id         = event.id;
-                        me.activePromptMessageId = event.id
+                    if (eventId !== null) {
+                        promptStream.id          = eventId;
+                        me.activePromptMessageId = eventId
                     }
 
                     if (event.contentChanged !== false) {
-                        me.openStream.text   = event.item?.text ?? event.deltaText ?? '';
-                        me.openStream.blocks = [...(event.item?.blocks ?? event.blocks ?? [])]
+                        promptStream.text   = event.item?.text ?? event.deltaText ?? '';
+                        promptStream.blocks = [...(event.item?.blocks ?? event.blocks ?? [])]
                     }
 
                     return
                 }
 
-                if (isUser && !replay && event.id != null && event.id === me.flushedPromptMessageId) {
+                const existing = me.findOpenStream({id: eventId, kind: event.itemKind, role: eventRole});
+
+                if (existing) {
+                    if (event.replace) {
+                        existing.text   = event.item?.text ?? '';
+                        existing.blocks = [...(event.item?.blocks ?? [])]
+                    } else if (event.contentChanged !== false) {
+                        existing.text += event.deltaText ?? '';
+                        if (event.blocks?.length) existing.blocks.push(...event.blocks)
+                    }
+
+                    if (eventId !== null) existing.id = eventId;
+                    if (replay) existing.replayed = true;
                     return
                 }
 
-                if (isUser && !continuing) {
+                if (isUser && !replay && eventId !== null && me.flushedPrompt && eventId === me.flushedPrompt.id) {
+                    const
+                        nextText   = event.item?.text ?? event.deltaText ?? '',
+                        nextBlocks = event.item?.blocks ?? event.blocks ?? [],
+                        unchanged  = event.contentChanged === false || (
+                            nextText === me.flushedPrompt.text &&
+                            JSON.stringify(nextBlocks) === JSON.stringify(me.flushedPrompt.blocks)
+                        );
+
+                    if (unchanged) return;
+
+                    me.flushedPrompt = {blocks: [...nextBlocks], id: eventId, text: nextText};
+                    me.openStreams.push({
+                        blocks       : [...nextBlocks],
+                        chunkCount   : 1,
+                        fromTurnStart: false,
+                        id           : eventId,
+                        kind         : event.itemKind,
+                        replayed     : false,
+                        role         : eventRole,
+                        text         : nextText,
+                        turnPrompt   : true
+                    });
+                    return
+                }
+
+                if (isUser) {
                     me.flushAll({interrupted: false});
+                    me.activePromptMessageId = eventId;
+                    me.flushedPrompt         = null;
                     me.turn++
                 } else {
                     if (me.turn === 0) me.turn = 1;
-                    me.flushPlan();
-                    me.flushUsage()
-                }
 
-                if (me.openStream && !continuing) {
-                    me.flushStream()
-                }
-
-                if (continuing && me.openStream) {
-                    if (event.replace) {
-                        me.openStream.text   = event.item?.text ?? '';
-                        me.openStream.blocks = [...(event.item?.blocks ?? [])]
-                    } else if (event.contentChanged !== false) {
-                        me.openStream.text += event.deltaText ?? '';
-                        if (event.blocks?.length) me.openStream.blocks.push(...event.blocks)
+                    if (eventId === null && me.openStreams.length) {
+                        me.flushStreams()
                     }
 
-                    if (event.id != null) me.openStream.id = event.id;
-                    if (replay) me.openStream.replayed = true;
-                    return
+                    if (!me.openStreams.length) {
+                        me.flushPlan();
+                        me.flushUsage()
+                    }
                 }
 
-                me.openStream = {
+                me.openStreams.push({
                     blocks       : [...(event.replace ? (event.item?.blocks ?? []) : (event.blocks ?? []))],
                     chunkCount   : 1,
                     fromTurnStart: false,
-                    id           : event.id ?? null,
+                    id           : eventId,
                     kind         : event.itemKind,
                     replayed     : Boolean(replay),
-                    role         : event.role ?? null,
+                    role         : eventRole,
                     text         : event.replace ? (event.item?.text ?? '') : (event.deltaText ?? ''),
-                    turnPrompt   : false
-                };
+                    turnPrompt   : isUser && !replay
+                });
                 return
             }
 
             if (me.turn === 0) me.turn = 1;
 
             if (event.itemKind === 'tool_call') {
-                me.flushStream();
-                me.flushPlan();
-
                 const
                     id     = event.id ?? event.wireUpdate?.toolCallId ?? `call-${me.seq + 1}`,
                     merged = event.replace
@@ -764,9 +842,15 @@ class Transcript extends Base {
                 if (replay) merged.replayed = true;
 
                 if (TERMINAL_TOOL_STATUSES.has(merged.status)) {
+                    me.flushStreams();
+                    me.flushPlan();
                     me.openTools.delete(id);
                     me.writeToolCall(merged, {interrupted: merged.status === 'cancelled', replayed: Boolean(merged.replayed)})
                 } else {
+                    if (me.openStreams.length && me.openStreams.every(stream => stream.id === null && !stream.turnPrompt)) {
+                        me.flushStreams()
+                    }
+
                     me.openTools.set(id, merged)
                 }
 
@@ -832,23 +916,33 @@ class Transcript extends Base {
         const descriptor = describeStreamChunk(kind);
 
         if (descriptor) {
-            const continuingUser = descriptor.kind === 'message' && descriptor.role === 'user' &&
-                me.openStream?.kind === 'message' && me.openStream?.role === 'user';
+            const
+                tail           = me.openStreams.at(-1) ?? null,
+                continuingUser = descriptor.kind === 'message' && descriptor.role === 'user' &&
+                    tail?.kind === 'message' && tail?.role === 'user' && tail?.id === null;
 
             if (descriptor.kind === 'message' && descriptor.role === 'user' && !continuingUser) {
                 me.flushAll({interrupted: false});
+                me.activePromptMessageId = null;
+                me.flushedPrompt         = null;
                 me.turn++
             } else {
                 if (me.turn === 0) me.turn = 1;
-                me.flushPlan();
-                me.flushUsage()
+
+                if (!me.openStreams.length) {
+                    me.flushPlan();
+                    me.flushUsage()
+                }
             }
 
-            const {flushed, open} = joinStreamChunk(me.openStream, update);
+            const
+                current         = tail && tail.id === null ? me.openStreams.pop() : null,
+                {flushed, open} = joinStreamChunk(current, update);
 
-            if (flushed) me.flushStream({stream: flushed});
+            if (flushed) me.writeStream(flushed);
             if (replay)  open.replayed = true;
-            me.openStream = open;
+            open.id = null;
+            me.openStreams.push(open);
 
             const
                 content   = update.content,
@@ -879,7 +973,6 @@ class Transcript extends Base {
                     turn      : me.turn
                 })
             }
-
             return
         }
 
@@ -1195,6 +1288,42 @@ class Transcript extends Base {
         });
 
         return entry
+    }
+
+    /**
+     * @summary Serializes one completed streaming message or thought into a JSONL line and records
+     * a snapshot when flushing the current turn's user prompt.
+     * @param {Object}  stream
+     * @param {Object}  [options={}]
+     * @param {Boolean} [options.interrupted=false]
+     * @protected
+     */
+    writeStream(stream, {interrupted=false}={}) {
+        let me = this;
+
+        if (!stream) return;
+
+        if (stream.turnPrompt) {
+            me.flushedPrompt = {
+                blocks: [...stream.blocks],
+                id    : stream.id ?? null,
+                text  : stream.text
+            }
+        }
+
+        if (!stream.text && !stream.blocks.length) return;
+
+        const payload = {
+            kind: stream.kind,
+            text: stream.text
+        };
+
+        if (stream.role)                       payload.role        = stream.role;
+        if (stream.blocks.length)              payload.blocks      = stream.blocks;
+        if (interrupted && !stream.turnPrompt) payload.interrupted = true;
+        if (stream.replayed)                   payload.replayed    = true;
+
+        me.writeEntry(payload)
     }
 
     /**
