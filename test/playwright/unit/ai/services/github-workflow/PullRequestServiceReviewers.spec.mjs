@@ -105,6 +105,132 @@ test.describe('PullRequestService.managePrReviewers — REST requested_reviewers
         PullRequestService = (await import('../../../../../../ai/services/github-workflow/PullRequestService.mjs')).default;
     });
 
+    test('a routine replacement cannot interrupt a reserved reviewer, even as one target in a batch', async () => {
+        for (const [repo, reviewers] of [
+            ['neo-agent-brain', ['neo-fable-mnemosyne']],
+            ['neomjs/neo', ['@Neo-Fable-Clio']],
+            ['NeoMJS/neo', ['neo-gpt-emmy', 'NEO-FABLE-MNEMOSYNE']]
+        ]) {
+            const writes = [], reads = [];
+            const answer = await PullRequestService.managePrReviewers(
+                {action: 'add', pr_number: 42, repo, reviewers, reviewPurpose: '   ', team_reviewers: ['core']},
+                {execFn: async command => {
+                    if (command.includes('/requested_reviewers')) {
+                        writes.push(command);
+                        return reviewerResponse(reviewers, ['core'])
+                    }
+                    reads.push(command);
+                    return command.includes('/reviews') ? {stdout: ''} : mergeabilityResponse(true)
+                }}
+            );
+
+            expect(writes).toEqual([]);
+            expect(answer).toMatchObject({code: 'REVIEWER_RESERVED', pr_number: 42});
+            expect(answer.message).toContain('reviewPurpose');
+            expect(reads.some(cmd => cmd.includes('/pulls/42/reviews') && cmd.includes('--paginate'))).toBe(true)
+        }
+    });
+
+    test('a routine handback cannot turn an ordinary removal into a new Fable request', async () => {
+        const writes = [], repo = 'neomjs/neo-agent-brain',
+              call = (action, reviewer) => PullRequestService.managePrReviewers(
+                  {action, pr_number: 42, repo, reviewers: [reviewer]},
+                  {execFn: async command => {
+                      if (command.includes('/reviews')) return {stdout: 'another-reviewer\n'};
+                      if (!command.includes('/requested_reviewers')) return mergeabilityResponse(true);
+
+                      writes.push(command);
+                      return reviewerResponse()
+                  }}
+              );
+
+        expect((await call('remove', 'neo-gpt-sophie')).verifiedReviewers).toEqual([]);
+        expect((await call('add', 'neo-fable-mnemosyne')).code).toBe('REVIEWER_RESERVED');
+        expect(writes).toHaveLength(1);
+        expect(writes[0]).toContain('-X DELETE')
+    });
+
+    test('unavailable review history does not send an invitation', async () => {
+        const writes = [];
+        const result = await PullRequestService.managePrReviewers(
+            {repo: 'neomjs/neo', action: 'add', reviewers: ['neo-fable-clio'], pr_number: 42},
+            {execFn: async command => {
+                if (command.includes('/reviews')) throw new Error('Review history unavailable');
+                if (!command.includes('/requested_reviewers')) return mergeabilityResponse(true);
+
+                writes.push(command);
+                return reviewerResponse()
+            }}
+        );
+
+        expect(result.code).toBe('GH_API_ERROR');
+        expect(writes).toEqual([])
+    });
+
+    test('the MCP tool exposes the exception when the author is choosing a reviewer', async () => {
+        const {listTools} = await import('../../../../../../ai/mcp/server/github-workflow/toolService.mjs'),
+              tool = listTools().tools.find(item => item.name === 'manage_pr_reviewers');
+
+        expect(tool.inputSchema.properties.reviewPurpose.type).toBe('string');
+        expect(tool.inputSchema.required).not.toContain('reviewPurpose');
+        expect(tool.description).toContain('Fable')
+    });
+
+    test('a reserved reviewer who has already reviewed this PR keeps the next round', async () => {
+        const name = 'neo-fable-clio', mutations = [];
+        const answer = await PullRequestService.managePrReviewers(
+            {repo: 'neomjs/neo', action: 'add', reviewers: [name], pr_number: 42},
+            {execFn: async command => {
+                if (command.includes('/reviews')) return {stdout: 'someone-else\nNeo-Fable-Clio\n'};
+                if (!command.includes('/requested_reviewers')) return mergeabilityResponse(true);
+
+                mutations.push(command);
+                return reviewerResponse([name])
+            }}
+        );
+
+        expect(answer.verifiedReviewers).toEqual([name]);
+        expect(mutations).toHaveLength(1)
+    });
+
+    test('a named expert read preserves mergeability and seat verification, without forwarding the purpose', async () => {
+        const name = 'neo-fable-mnemosyne',
+              options = {repo: 'neomjs/neo', action: 'add', reviewers: [name], pr_number: 42,
+                  reviewPurpose: 'Independently verify the two-window rendering result.'};
+
+        const calls = [];
+        const approved = await managePrReviewers(options, {execFn: async cmd => {
+            calls.push(cmd);
+            return reviewerResponse([name])
+        }});
+
+        expect(approved.verifiedReviewers).toEqual([name]);
+        expect(calls).toHaveLength(1);
+        expect(calls[0]).not.toContain(options.reviewPurpose);
+        expect((await managePrReviewers(options)).code).toBe('REVIEWER_NOT_SEATED');
+        expect((await managePrReviewers(options, {mergeabilityResponses: [mergeabilityResponse(false)]})).code)
+            .toBe('PR_MERGE_CONFLICT')
+    });
+
+    test('withdrawal, a team slug and an unrelated owner do not consult review history', async () => {
+        const name = 'neo-fable-clio';
+        for (const options of [
+            {repo: 'neomjs/neo', action: 'remove', reviewers: [name]},
+            {repo: 'neomjs/neo', action: 'add', team_reviewers: [name]},
+            {repo: 'other/neo', action: 'add', reviewers: [name]}
+        ]) {
+            const reads = [];
+            const result = await managePrReviewers({pr_number: 42, ...options}, {
+                onMergeabilityRead: command => reads.push(command),
+                execFn: async () => options.action === 'remove' ? reviewerResponse() :
+                    reviewerResponse(options.reviewers, options.team_reviewers)
+            });
+            expect(result.error).toBeUndefined();
+            expect(reads).toHaveLength(options.action === 'remove' ? 0 : 1);
+            expect(reads.some(command => command.includes('/reviews'))).toBe(false)
+        }
+    });
+
     test('add → REST POST requested_reviewers (not gh pr edit), login @-stripped', async () => {
         let captured;
         const res = await managePrReviewers(
@@ -403,6 +529,8 @@ test.describe('PullRequestService.managePrReviewers — REST requested_reviewers
               op      = Object.values(doc.paths).flatMap(p => Object.values(p)).find(o => o?.operationId === 'manage_pr_reviewers');
 
         expect(op, 'manage_pr_reviewers operation must exist').toBeTruthy();
+        expect(op.requestBody.content['application/json'].schema.properties.reviewPurpose.type).toBe('string');
+        expect(op.description).toContain('REVIEWER_RESERVED');
         expect(op.description.length, 'modified MCP operation description stays within the 1024-byte budget')
             .toBeLessThanOrEqual(1024);
 

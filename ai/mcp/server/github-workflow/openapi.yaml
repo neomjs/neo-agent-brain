@@ -1283,18 +1283,18 @@ paths:
 
   /pulls/{pr_number}/reviewers/manage:
     post:
-      summary: Invite or remove requested reviewers on a mergeable GitHub PR; use when routing a green PR or clearing seats.
+      summary: Invite or remove PR reviewers. In neomjs, reserve Fable for a named expert read with reviewPurpose.
       operationId: manage_pr_reviewers
       x-neo-tool-tier: write
       x-pass-as-object: true
       x-annotations:
         readOnlyHint: false
       description: |
-        Adds/removes PR reviewer requests through REST `requested_reviewers` (repo scope; no `read:org`). This is invitation, not approval.
+        Invite or remove PR reviewers via REST. An invitation is not an approval. Supply users or team slugs. A leading @ is stripped.
 
-        `add` polls the live PR and mutates only on `mergeable: true`; false returns `PR_MERGE_CONFLICT`, while exhausted null/malformed source returns `PR_MERGEABILITY_UNAVAILABLE`. Positive mergeability remains admissible with `BLOCKED`, `BEHIND`, or `UNSTABLE`. `remove` bypasses mergeability so stale requests can always be withdrawn.
+        In neomjs, keep Fable seats off routine work, including replacements and self-requests. A new named expert read needs a sentence in reviewPurpose. Otherwise REVIEWER_RESERVED refuses the entire add. A prior submitted reviewer can continue. Choose another eligible reviewer or wait.
 
-        At least one user/team is required; leading `@` is stripped. Results verify GitHub's returned reviewer arrays, never echo the request: an absent add target returns `REVIEWER_NOT_SEATED`, a still-present remove target returns `REVIEWER_STILL_REQUESTED`, and an unreadable result returns `REVIEWER_STATE_UNVERIFIABLE`. Trust `verifiedReviewers` / `verifiedTeamReviewers`. Source/mutation transport failures return `GH_API_ERROR`.
+        Adds require mergeable: true. A conflict returns PR_MERGE_CONFLICT and an inconclusive poll PR_MERGEABILITY_UNAVAILABLE. Removal skips both checks. Trust verifiedReviewers / verifiedTeamReviewers read from GitHub. Missing additions return REVIEWER_NOT_SEATED, retained removals REVIEWER_STILL_REQUESTED, missing state REVIEWER_STATE_UNVERIFIABLE, transport failure GH_API_ERROR.
       tags: [Pull Requests]
       parameters:
         - name: pr_number
@@ -1325,6 +1325,9 @@ paths:
                     type: string
                   description: An array of GitHub user logins to add or remove as reviewers.
                   example: ["neo-gemini-pro"]
+                reviewPurpose:
+                  type: string
+                  description: State the concrete reason for a new named Fable expert read in neomjs. Omit for routine review, continuation or removal.
                 team_reviewers:
                   type: array
                   items:
@@ -1345,7 +1348,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '422':
-          description: Reviewer admission or mutation did not complete. Before `add`, `PR_MERGE_CONFLICT` means the live head conflicts with its current base and `PR_MERGEABILITY_UNAVAILABLE` means GitHub did not produce a usable verdict after the bounded poll; neither reaches the mutation. After a mutation, `REVIEWER_NOT_SEATED`, `REVIEWER_STILL_REQUESTED`, and `REVIEWER_STATE_UNVERIFIABLE` retain their existing effect-verification meanings. Never reported as success.
+          description: A reserved routine invitation (REVIEWER_RESERVED), a mergeability refusal or an unverified mutation. A refused invitation changes no requests.
           content:
             application/json:
               schema:
@@ -2883,7 +2886,7 @@ components:
           example: "neo-gpt remain requested reviewers on PR #123: the removal was not applied."
         code:
           type: string
-          enum: [PR_MERGE_CONFLICT, PR_MERGEABILITY_UNAVAILABLE, REVIEWER_NOT_SEATED, REVIEWER_STILL_REQUESTED, REVIEWER_STATE_UNVERIFIABLE]
+          enum: [PR_MERGE_CONFLICT, PR_MERGEABILITY_UNAVAILABLE, REVIEWER_RESERVED, REVIEWER_NOT_SEATED, REVIEWER_STILL_REQUESTED, REVIEWER_STATE_UNVERIFIABLE]
           description: Which admission/postcondition failed. `PR_MERGE_CONFLICT` — live head/base conflict. `PR_MERGEABILITY_UNAVAILABLE` — no usable verdict after bounded reads. `REVIEWER_NOT_SEATED` — an `add` target is absent. `REVIEWER_STILL_REQUESTED` — a `remove` target is still present. `REVIEWER_STATE_UNVERIFIABLE` — the mutation response carried no reviewer arrays.
           example: "PR_MERGE_CONFLICT"
         pr_number:
