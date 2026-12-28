@@ -12,19 +12,12 @@ setup({
 });
 
 import {test, expect}                from '@playwright/test';
-import fs                            from 'node:fs';
-import os                            from 'node:os';
 import path                          from 'node:path';
 import {fileURLToPath}               from 'node:url';
 import Neo                           from 'neo.mjs/src/Neo.mjs';
 import * as core                     from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager               from 'neo.mjs/src/manager/Instance.mjs';
 import ToolService                   from '../../../../../../ai/mcp/ToolService.mjs';
-import {createStandaloneConfig}      from '../../../../../../ai/mcp/server/memory-core/standaloneConfigBase.mjs';
-import {standalonePlacement}         from '../../../../../../ai/mcp/server/memory-core/standalone.mjs';
-import {createStandaloneToolService} from '../../../../../../ai/mcp/server/memory-core/standaloneToolService.mjs';
-import StandaloneSqliteIndex         from '../../../../../../ai/services/memory-core/helpers/standaloneSqliteIndex.mjs';
-import {appendWalMemory}             from '../../../../../../ai/services/memory-core/helpers/memoryWalStore.mjs';
 import {
     AGENT_INTERACTION_TURN_TYPE,
     SESSION_INIT_TURN_TYPE,
@@ -86,7 +79,7 @@ test.describe('Memory Core Session-Init Query Exclusion (#2839)', () => {
             .toBe(composeTurnDocumentText(initMeta));
     });
 
-    test('AC-2: includeBoilerplate is declared on both plane and standalone query_raw_memories OpenAPI validators, listings, and handbooks', async () => {
+    test('AC-2: includeBoilerplate is declared on the plane query_raw_memories OpenAPI validator, listing, and handbook (and omitted from standalone projection)', async () => {
         const captured = [];
         const ts       = Neo.create(ToolService, {
             compactToolDescriptions     : true,
@@ -102,39 +95,39 @@ test.describe('Memory Core Session-Init Query Exclusion (#2839)', () => {
         try {
             ts.initializeToolMapping();
 
-            for (const mode of [null, {mode: 'standalone'}]) {
-                captured.length = 0;
+            await ts.callTool('query_raw_memories', {
+                query            : 'structured recall',
+                undeclaredControl: 'strip-me'
+            });
 
-                await ts.callTool('query_raw_memories', {
-                    query            : 'structured recall',
-                    undeclaredControl: 'strip-me'
-                }, mode ? {toolProjection: mode} : {});
+            await ts.callTool('query_raw_memories', {
+                query             : 'structured recall',
+                includeBoilerplate: true,
+                undeclaredControl : 'strip-me'
+            });
 
-                await ts.callTool('query_raw_memories', {
-                    query             : 'structured recall',
-                    includeBoilerplate: true,
-                    undeclaredControl : 'strip-me'
-                }, mode ? {toolProjection: mode} : {});
+            await ts.callTool('query_raw_memories', {
+                query             : 'structured recall',
+                includeBoilerplate: false
+            });
 
-                await ts.callTool('query_raw_memories', {
-                    query             : 'structured recall',
-                    includeBoilerplate: false
-                }, mode ? {toolProjection: mode} : {});
+            expect(captured).toHaveLength(3);
+            expect(captured[0].includeBoilerplate).toBe(false);
+            expect(captured[1].includeBoilerplate).toBe(true);
+            expect(captured[2].includeBoilerplate).toBe(false);
+            expect(captured.every(entry => !('undeclaredControl' in entry))).toBe(true);
 
-                expect(captured).toHaveLength(3);
-                expect(captured[0].includeBoilerplate).toBe(false);
-                expect(captured[1].includeBoilerplate).toBe(true);
-                expect(captured[2].includeBoilerplate).toBe(false);
-                expect(captured.every(entry => !('undeclaredControl' in entry))).toBe(true);
+            await expect(
+                ts.callTool('query_raw_memories', {query: 'structured recall', includeBoilerplate: 'yes'})
+            ).rejects.toThrow();
 
-                await expect(
-                    ts.callTool('query_raw_memories', {query: 'structured recall', includeBoilerplate: 'yes'}, mode ? {toolProjection: mode} : {})
-                ).rejects.toThrow();
+            const planeListed = ts.listTools().tools;
+            const planeTool   = planeListed.find(item => item.name === 'query_raw_memories');
+            expect(planeTool.inputSchema.properties.includeBoilerplate.type).toBe('boolean');
 
-                const listed    = ts.listTools(mode ? {toolProjection: mode} : {}).tools;
-                const queryTool = listed.find(item => item.name === 'query_raw_memories');
-                expect(queryTool.inputSchema.properties.includeBoilerplate.type).toBe('boolean');
-            }
+            const standaloneListed = ts.listTools({toolProjection: {mode: 'standalone'}}).tools;
+            const standaloneTool   = standaloneListed.find(item => item.name === 'query_raw_memories');
+            expect(standaloneTool.inputSchema.properties.includeBoilerplate).toBeUndefined();
 
             const handbook = ts.getToolHandbook('query_raw_memories');
             expect(handbook.inputSchema.properties.includeBoilerplate.type).toBe('boolean');
@@ -269,118 +262,6 @@ test.describe('Memory Core Session-Init Query Exclusion (#2839)', () => {
             expect(await optInGate('archived-top', {neighborLabel: 'AGENT_MEMORY'})).toBeNull();
         } finally {
             StorageRouter.getMemoryCollection = originalGetColl;
-        }
-    });
-
-    test('AC-3: standalone SQLite excludes marked session-init rows inside SQL WHERE before LIMIT across open, reopen, and WAL rebuild while preserving identical-excerpt substantive turns and Explorer visibility', async () => {
-        const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-session-init-sqlite-'));
-        const cfg      = createStandaloneConfig({
-            envOverrides: standalonePlacement({dataRoot, workspace: 'org/session-init-app'})
-        });
-
-        const walDir    = cfg.memoryWal.dirProd;
-        const indexPath = cfg.standaloneIndexPath;
-        const fixedTs   = Date.UTC(2026, 2, 15, 12, 0, 0);
-
-        const writeTurn = async ({id, sessionId, type, thought}) => {
-            await appendWalMemory({
-                id,
-                timestamp      : fixedTs,
-                workspace      : 'org/session-init-app',
-                workspaceSource: 'explicit-slug',
-                metadata       : {
-                    prompt         : 'Session Initialization',
-                    response       : 'Session initialized',
-                    thought,
-                    sessionId,
-                    timestamp      : fixedTs,
-                    type,
-                    workspace      : 'org/session-init-app',
-                    workspaceSource: 'explicit-slug'
-                }
-            }, {dir: walDir, planeId: cfg.plane.id});
-        };
-
-        // 5 marked session-init turns + 2 substantive turns sharing the exact identical visible prompt/response excerpt.
-        for (let i = 1; i <= 5; i++) {
-            await writeTurn({
-                id       : `turn-init-${i}`,
-                sessionId: 'sess-sophie-control',
-                type     : SESSION_INIT_TURN_TYPE,
-                thought  : `Initialization acknowledgement ${i} following AGENTS_STARTUP.md.`
-            });
-        }
-        await writeTurn({
-            id       : 'turn-substantive-decision',
-            sessionId: 'sess-sophie-control',
-            type     : AGENT_INTERACTION_TURN_TYPE,
-            thought  : 'Decision to retain the prior index pending validation before re-keying.'
-        });
-        await writeTurn({
-            id       : 'turn-substantive-outcome',
-            sessionId: 'sess-sophie-control',
-            type     : AGENT_INTERACTION_TURN_TYPE,
-            thought  : 'Recovery outcome verified with zero lost WAL segments.'
-        });
-
-        const verifyPhase = async (index, label) => {
-            const facade = createStandaloneToolService({
-                getConfig       : () => cfg,
-                getSqliteIndex  : () => index,
-                getWorkspaceInfo: () => ({workspace: 'org/session-init-app', workspaceSource: 'explicit-slug'}),
-                runHealthcheck  : async () => ({status: 'healthy'})
-            });
-
-            // Default query_raw_memories excludes all 5 session-init rows inside SQL before LIMIT 5 -> 0 under-fill, both substantive turns returned!
-            const filtered = await facade.callTool('query_raw_memories', {
-                query   : 'Session Initialization',
-                nResults: 5
-            });
-            expect(filtered.count, `${label}: default count`).toBe(2);
-            expect(new Set(filtered.results.map(r => r.id)), `${label}: full expected substantive set`)
-                .toEqual(new Set(['turn-substantive-decision', 'turn-substantive-outcome']));
-
-            // includeBoilerplate: true restores full BM25 recall including marked session-init rows.
-            const unfiltered = await facade.callTool('query_raw_memories', {
-                query             : 'Session Initialization',
-                nResults          : 10,
-                includeBoilerplate: true
-            });
-            expect(unfiltered.count, `${label}: opt-in count`).toBe(7);
-
-            // Chronological session reads and Explorer search retain all 7 turns intact.
-            const sessionView = await facade.callTool('get_session_memories', {
-                sessionId: 'sess-sophie-control',
-                limit    : 20
-            });
-            expect(sessionView.count, `${label}: chronological session count`).toBe(7);
-
-            const uiSearch = index.searchUiMemories({
-                query    : 'Session Initialization',
-                workspace: 'org/session-init-app',
-                limit    : 20
-            });
-            expect(uiSearch.count, `${label}: Explorer search retains all turns`).toBe(7);
-        };
-
-        try {
-            // 1. Initial open
-            let index = new StandaloneSqliteIndex({indexPath, walDir});
-            await verifyPhase(index, 'initial-open');
-            index.close();
-
-            // 2. Reopen existing SQLite file
-            index = new StandaloneSqliteIndex({indexPath, walDir});
-            await verifyPhase(index, 'reopen');
-            index.close();
-
-            // 3. Fresh WAL rebuild after deleting index.sqlite
-            fs.rmSync(indexPath, {force: true});
-            index = new StandaloneSqliteIndex({indexPath, walDir});
-            await verifyPhase(index, 'wal-rebuild');
-            index.close();
-        } finally {
-            fs.rmSync(dataRoot, {recursive: true, force: true});
         }
     });
 });

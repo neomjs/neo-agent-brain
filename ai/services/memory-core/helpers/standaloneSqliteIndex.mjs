@@ -12,8 +12,6 @@ import {
     serializeFacetsToSqliteColumns
 } from './memoryFacets.mjs';
 
-import {SESSION_INIT_TURN_TYPE} from './turnDocumentText.mjs';
-
 export {MEMORY_FACET_KEYS, extractMemoryFacets as extractMetadataFacets};
 
 const WAL_SEGMENT_FILE_RE = /^wal-(\d{4}-\d{2}-\d{2})\.jsonl$/;
@@ -363,7 +361,6 @@ export class StandaloneSqliteIndex {
             WHERE memories_fts MATCH ?
               AND (? = '*' OR m.workspace = ?)
               AND (? IS NULL OR m.session_id = ?)
-              AND (? = 1 OR m.type IS NOT '${SESSION_INIT_TURN_TYPE}')
             ORDER BY bm25_score ASC, m.timestamp DESC, m.id DESC
             LIMIT ?
         `);
@@ -396,7 +393,6 @@ export class StandaloneSqliteIndex {
             JOIN memories m ON m.id = memories_fts.id
             WHERE memories_fts MATCH ?
               AND (? = '*' OR m.workspace = ?)
-              AND (? = 1 OR m.type IS NOT '${SESSION_INIT_TURN_TYPE}')
             ORDER BY bm25_score ASC, m.timestamp DESC, m.id DESC
         `);
     }
@@ -758,18 +754,16 @@ export class StandaloneSqliteIndex {
      * @param {('summary'|'full')} [options.detail='full'] Output detail level.
      * @param {('public'|'private')} [options.projection='private'] Field projection policy.
      * @param {String[]} [options.facets] Optional hard-inclusion facet filter (`decisions`, `failures`, `artifacts`; OR union; omitted/`[]` unfiltered).
-     * @param {Boolean} [options.includeBoilerplate=false] Opt-in: when true, includes marked `'session-init'` rows.
      * @returns {Object}
      */
     queryRawMemories({
         query,
-        workspace          = '*',
-        nResults           = 10,
+        workspace  = '*',
+        nResults   = 10,
         sessionId,
-        detail             = 'full',
-        projection         = 'private',
-        facets,
-        includeBoilerplate = false
+        detail     = 'full',
+        projection = 'private',
+        facets
     } = {}) {
         const facetFilter = normalizeFacetFilter(facets);
 
@@ -792,12 +786,11 @@ export class StandaloneSqliteIndex {
         const sessionFilter = typeof sessionId === 'string' && sessionId.trim().length > 0
             ? sessionId.trim()
             : null;
-        const includeInitFlag = includeBoilerplate ? 1 : 0;
 
         let rows;
         if (facetFilter) {
             rows = this.#queryFtsAllStmt
-                .all(matchExpr, effectiveWorkspace, effectiveWorkspace, includeInitFlag)
+                .all(matchExpr, effectiveWorkspace, effectiveWorkspace)
                 .filter(row => {
                     if (sessionFilter && row.session_id !== sessionFilter) {
                         return false;
@@ -812,7 +805,6 @@ export class StandaloneSqliteIndex {
                 effectiveWorkspace,
                 sessionFilter,
                 sessionFilter,
-                includeInitFlag,
                 clampedResults
             );
         }
@@ -1094,7 +1086,7 @@ export class StandaloneSqliteIndex {
                     results      : []
                 };
             }
-            rows = this.#queryFtsAllStmt.all(matchExpr, effectiveWorkspace, effectiveWorkspace, 1);
+            rows = this.#queryFtsAllStmt.all(matchExpr, effectiveWorkspace, effectiveWorkspace);
         } else {
             rows = this.#allWorkspaceStmt.all(effectiveWorkspace, effectiveWorkspace);
         }

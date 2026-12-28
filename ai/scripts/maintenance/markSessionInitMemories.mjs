@@ -2,25 +2,26 @@
 /**
  * @module ai/scripts/maintenance/markSessionInitMemories
  * @summary One-shot dry-run census, peer-auditable manifest builder, drift-guarded reversible marker,
- * and lossless rollback for historical `AGENTS_STARTUP.md` / Gemini CLI session-initialization turns
- * in Chroma `neo-agent-memory` (one-shot maintenance script scheduled for post-apply retirement).
+ * and Chroma-compatible rollback for historical `AGENTS_STARTUP.md` / Gemini CLI session-initialization
+ * turns in Chroma `neo-agent-memory` (one-shot maintenance script scheduled for post-apply retirement).
  *
  * Dry-run by default: scans every row of `neo-agent-memory`, reports the exact `metadata.type` census
- * (failing closed if unexpected non-turn types exist), classifies pure session-init turns via
- * {@link classifySessionInitTurn}, and computes a deterministic SHA-256 `selectionFingerprint`.
+ * (listing non-turn rows such as `implementation_plan` while leaving them untouched), classifies pure
+ * session-init turns via {@link classifySessionInitTurn}, and computes a deterministic SHA-256
+ * `selectionFingerprint`.
  *
  * `--apply --expected-fingerprint <sha256>`: re-scans, verifies fingerprint parity (failing closed on
  * drift), and reversibly updates matched rows' Chroma metadata to `type: 'session-init'` while journaling
  * `sessionInitPriorType` and `sessionInitMarkRule` on each row (zero WAL or Chroma deletions).
- * When `--backfill-missing-type` is also passed after auditing a dry-run census with missing-type
- * non-init rows, those non-init rows receive `type: 'agent-interaction'` with `sessionInitTypeBackfilled: true`.
  *
- * `--rollback`: restores every row marked or type-backfilled by this script back to its exact prior
- * `metadata.type` (or removes `type` when `sessionInitPriorType === '__missing__'`) and clears journal keys.
+ * `--rollback`: restores every row marked by this script back to its recorded `sessionInitPriorType`
+ * (or `''` when originally absent, matching Chroma's merge-and-drop-`null` update contract) and clears
+ * journal keys (`sessionInitPriorType`, `sessionInitMarkRule`) to `''` so rolled-back rows immediately
+ * return to default recall and dry-run fingerprint parity holds.
  *
  * Usage:
  *   node ai/scripts/maintenance/markSessionInitMemories.mjs [--manifest <path>] [--sample <n>]
- *   node ai/scripts/maintenance/markSessionInitMemories.mjs --apply --expected-fingerprint <sha256> [--backfill-missing-type]
+ *   node ai/scripts/maintenance/markSessionInitMemories.mjs --apply --expected-fingerprint <sha256>
  *   node ai/scripts/maintenance/markSessionInitMemories.mjs --rollback
  */
 
@@ -44,8 +45,7 @@ const
 Options:
   --apply                          Reversibly mark matched rows as type='session-init'
   --expected-fingerprint <sha256>  Required with --apply; aborts if live selection drifted since dry-run
-  --backfill-missing-type          With --apply, backfill non-init rows missing metadata.type to 'agent-interaction'
-  --rollback                       Restore every row marked/backfilled by this script to its exact prior type
+  --rollback                       Restore every row marked by this script to its recorded prior type
   --manifest <path>                Write full peer-reviewable candidate manifest JSON to <path>
   --sample <n>                     Number of sample entries in stdout summary (default 20)
   --help                           Show this help`;
@@ -53,13 +53,12 @@ Options:
 /**
  * @summary Parses CLI flags for `markSessionInitMemories.mjs`.
  * @param {String[]} [argv=[]] Command-line arguments after script path.
- * @returns {{apply: Boolean, backfillMissingType: Boolean, expectedFingerprint: (String|null), help: Boolean, manifest: (String|null), rollback: Boolean, sample: Number}}
+ * @returns {{apply: Boolean, expectedFingerprint: (String|null), help: Boolean, manifest: (String|null), rollback: Boolean, sample: Number}}
  */
 export function parseArgs(argv = []) {
     const
         options = {
             apply              : false,
-            backfillMissingType: false,
             expectedFingerprint: null,
             help               : false,
             manifest           : null,
@@ -79,8 +78,6 @@ export function parseArgs(argv = []) {
 
         if (arg === '--apply') {
             options.apply = true;
-        } else if (arg === '--backfill-missing-type') {
-            options.backfillMissingType = true;
         } else if (arg === '--rollback') {
             options.rollback = true;
         } else if (arg === '--expected-fingerprint') {
@@ -114,24 +111,19 @@ export function assertOptions(options) {
     if (options.apply && !options.expectedFingerprint) {
         throw new Error('--apply requires --expected-fingerprint <sha256> from a reviewed dry-run');
     }
-    if (options.backfillMissingType && !options.apply) {
-        throw new Error('--backfill-missing-type is only valid with --apply');
-    }
 }
 
 /**
- * @summary Computes a deterministic SHA-256 fingerprint over sorted mark and missing-type backfill IDs.
+ * @summary Computes a deterministic SHA-256 fingerprint over sorted candidate mark IDs.
  * @param {Object} selection
  * @param {String[]} selection.markIds Row IDs planned for `type = 'session-init'`.
- * @param {String[]} [selection.backfillMissingTypeIds=[]] Non-init missing-type row IDs planned for `'agent-interaction'`.
  * @returns {String} Hex SHA-256 digest.
  */
-export function computeSelectionFingerprint({markIds, backfillMissingTypeIds = []}) {
+export function computeSelectionFingerprint({markIds}) {
     return crypto
         .createHash('sha256')
         .update(JSON.stringify({
-            markIds               : [...markIds].sort(),
-            backfillMissingTypeIds: [...backfillMissingTypeIds].sort()
+            markIds: [...markIds].sort()
         }))
         .digest('hex');
 }
@@ -179,22 +171,19 @@ export async function scanChromaRows(collection) {
 }
 
 /**
- * @summary Pure planner: censuses `metadata.type` across all rows, classifies pure session-init candidates,
- * flags unexpected types (fail-closed), and produces a peer-reviewable manifest with `selectionFingerprint`.
+ * @summary Pure planner: censuses `metadata.type` across all rows, lists non-turn types while leaving them
+ * untouched, classifies pure session-init candidates, and produces a deterministic `selectionFingerprint`.
  * @param {Array<{id: String, metadata: Object}>} rows Full scanned Chroma rows.
- * @param {Object} [options={}]
- * @param {Boolean} [options.backfillMissingType=false] Whether non-init missing-type rows enter the write plan.
  * @returns {Object} Deterministic plan object.
  */
-export function planSessionInitMarking(rows, {backfillMissingType = false} = {}) {
-    const typeCounts         = {};
-    const byRule             = {};
-    const unexpectedTypeRows = [];
-    const missingTypeNonInit = [];
-    const markRows           = [];
-    let   alreadyMarked      = 0;
-    let   archivedSkipped    = 0;
-    let   substantiveKept    = 0;
+export function planSessionInitMarking(rows) {
+    const typeCounts       = {};
+    const byRule           = {};
+    const otherTypeRows    = [];
+    const markRows         = [];
+    let   alreadyMarked    = 0;
+    let   archivedSkipped  = 0;
+    let   substantiveKept  = 0;
 
     for (const row of rows) {
         const metadata = row?.metadata && typeof row.metadata === 'object' ? row.metadata : {};
@@ -205,7 +194,7 @@ export function planSessionInitMarking(rows, {backfillMissingType = false} = {})
         typeCounts[rawType] = (typeCounts[rawType] || 0) + 1;
 
         if (rawType !== MISSING_TYPE_SENTINEL && !KNOWN_TURN_TYPES.has(rawType)) {
-            unexpectedTypeRows.push({id: row.id, type: rawType});
+            otherTypeRows.push({id: row.id, type: rawType});
             continue;
         }
 
@@ -237,34 +226,26 @@ export function planSessionInitMarking(rows, {backfillMissingType = false} = {})
             });
         } else {
             substantiveKept++;
-            if (rawType === MISSING_TYPE_SENTINEL) {
-                missingTypeNonInit.push({id: row.id, metadata});
-            }
         }
     }
 
     markRows.sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || '') || a.id.localeCompare(b.id));
-    missingTypeNonInit.sort((a, b) => a.id.localeCompare(b.id));
-    unexpectedTypeRows.sort((a, b) => a.id.localeCompare(b.id));
+    otherTypeRows.sort((a, b) => a.id.localeCompare(b.id));
 
-    const backfillPlan         = backfillMissingType ? missingTypeNonInit : [];
     const timestamps           = markRows.map(entry => entry.timestamp).filter(Boolean).sort();
     const selectionFingerprint = computeSelectionFingerprint({
-        markIds               : markRows.map(entry => entry.id),
-        backfillMissingTypeIds: backfillPlan.map(entry => entry.id)
+        markIds: markRows.map(entry => entry.id)
     });
 
     return {
         selectionFingerprint,
         counts: {
-            totalRows          : rows.length,
-            plannedMark        : markRows.length,
+            totalRows      : rows.length,
+            plannedMark    : markRows.length,
             alreadyMarked,
             archivedSkipped,
             substantiveKept,
-            missingTypeNonInit : missingTypeNonInit.length,
-            plannedTypeBackfill: backfillPlan.length,
-            unexpectedTypes    : unexpectedTypeRows.length
+            otherTypes     : otherTypeRows.length
         },
         dateRange: {
             oldest: timestamps[0] ?? null,
@@ -272,14 +253,13 @@ export function planSessionInitMarking(rows, {backfillMissingType = false} = {})
         },
         typeCounts,
         byRule,
-        unexpectedTypeRows,
-        markRows,
-        backfillRows: backfillPlan
+        otherTypeRows,
+        markRows
     };
 }
 
 /**
- * @summary Strips Chroma metadata keys set to `undefined` and updates rows in bounded batches.
+ * @summary Updates Chroma row metadata in bounded batches.
  * @param {Object} collection Chroma collection supporting `update({ids, metadatas})`.
  * @param {Array<{id: String, metadata: Object}>} updates
  * @param {Number} [batchSize=200]
@@ -296,91 +276,77 @@ async function updateChromaBatches(collection, updates, batchSize = BATCH_SIZE) 
 }
 
 /**
- * @summary Applies a planned reversible session-init marking with strict unexpected-type and drift guards.
+ * @summary Applies a planned reversible session-init marking with strict fingerprint drift guarding.
+ * Non-turn rows listed in `plan.otherTypeRows` are left untouched.
  * @param {Object} options
  * @param {Object} options.collection Chroma collection handle.
  * @param {Object} options.plan Output of {@link planSessionInitMarking}.
  * @param {String} options.expectedFingerprint Dry-run SHA-256 `selectionFingerprint`.
  * @param {Number} [options.batchSize=200]
- * @returns {Promise<{marked: Number, typeBackfilled: Number, selectionFingerprint: String}>}
+ * @returns {Promise<{marked: Number, selectionFingerprint: String}>}
  */
 export async function applySessionInitMarking({collection, plan, expectedFingerprint, batchSize = BATCH_SIZE}) {
-    if (plan.unexpectedTypeRows.length > 0) {
-        throw new Error(`Refusing apply: found ${plan.unexpectedTypeRows.length} row(s) with unexpected metadata.type values (${plan.unexpectedTypeRows.slice(0, 5).map(r => `${r.id}:${r.type}`).join(', ')})`);
-    }
-
     if (plan.selectionFingerprint !== expectedFingerprint) {
         throw new Error(`Selection drift detected: expected fingerprint ${expectedFingerprint}, observed ${plan.selectionFingerprint}`);
     }
 
-    const updates = [
-        ...plan.markRows.map(entry => ({
-            id      : entry.id,
-            metadata: {
-                ...entry.metadata,
-                type                : SESSION_INIT_TURN_TYPE,
-                sessionInitPriorType: entry.priorType,
-                sessionInitMarkRule : entry.rule
-            }
-        })),
-        ...plan.backfillRows.map(entry => ({
-            id      : entry.id,
-            metadata: {
-                ...entry.metadata,
-                type                     : AGENT_INTERACTION_TURN_TYPE,
-                sessionInitPriorType     : MISSING_TYPE_SENTINEL,
-                sessionInitTypeBackfilled: true
-            }
-        }))
-    ];
+    const updates = plan.markRows.map(entry => ({
+        id      : entry.id,
+        metadata: {
+            ...entry.metadata,
+            type                : SESSION_INIT_TURN_TYPE,
+            sessionInitPriorType: entry.priorType,
+            sessionInitMarkRule : entry.rule
+        }
+    }));
 
     await updateChromaBatches(collection, updates, batchSize);
 
     return {
         marked              : plan.markRows.length,
-        typeBackfilled      : plan.backfillRows.length,
         selectionFingerprint: plan.selectionFingerprint
     };
 }
 
 /**
- * @summary Reversibly restores every Chroma row marked or type-backfilled by this script to its exact prior state.
+ * @summary Reversibly restores every Chroma row marked by this script using Chroma-compatible empty-string
+ * metadata resets (`''`), since the shipped Chroma client drops `null` and `collection.update` merges keys.
+ * Restores `metadata.type` (`''` when originally absent) and clears `sessionInitPriorType` / `sessionInitMarkRule`
+ * to `''` so rolled-back rows immediately return to default recall and dry-run fingerprint parity holds.
  * @param {Object} options
  * @param {Object} options.collection Chroma collection handle.
  * @param {Array<{id: String, metadata: Object}>} options.rows Full scanned Chroma rows.
  * @param {Number} [options.batchSize=200]
- * @returns {Promise<{restoredMarked: Number, restoredTypeBackfill: Number}>}
+ * @returns {Promise<{restoredMarked: Number}>}
  */
 export async function rollbackSessionInitMarking({collection, rows, batchSize = BATCH_SIZE}) {
-    const updates          = [];
-    let   restoredMarked   = 0;
-    let   restoredBackfill = 0;
+    const updates        = [];
+    let   restoredMarked = 0;
 
     for (const row of rows) {
-        const metadata     = row?.metadata && typeof row.metadata === 'object' ? row.metadata : {};
-        const isMarked     = metadata.type === SESSION_INIT_TURN_TYPE && typeof metadata.sessionInitPriorType === 'string';
-        const isBackfilled = metadata.sessionInitTypeBackfilled === true && metadata.sessionInitPriorType === MISSING_TYPE_SENTINEL;
+        const metadata = row?.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+        const isMarked = metadata.type === SESSION_INIT_TURN_TYPE
+            && typeof metadata.sessionInitPriorType === 'string'
+            && metadata.sessionInitPriorType.length > 0;
 
-        if (!isMarked && !isBackfilled) {
+        if (!isMarked) {
             continue;
         }
 
         const nextMetadata = {
             ...metadata,
-            type                     : metadata.sessionInitPriorType === MISSING_TYPE_SENTINEL ? null : metadata.sessionInitPriorType,
-            sessionInitPriorType     : null,
-            sessionInitMarkRule      : null,
-            sessionInitTypeBackfilled: null
+            type                : metadata.sessionInitPriorType === MISSING_TYPE_SENTINEL ? '' : metadata.sessionInitPriorType,
+            sessionInitPriorType: '',
+            sessionInitMarkRule : ''
         };
 
         updates.push({id: row.id, metadata: nextMetadata});
-        if (isMarked) restoredMarked++;
-        if (isBackfilled) restoredBackfill++;
+        restoredMarked++;
     }
 
     await updateChromaBatches(collection, updates, batchSize);
 
-    return {restoredMarked, restoredTypeBackfill: restoredBackfill};
+    return {restoredMarked};
 }
 
 /**
@@ -395,7 +361,7 @@ export function buildAuditManifest(plan) {
         dateRange           : plan.dateRange,
         typeCounts          : plan.typeCounts,
         byRule              : plan.byRule,
-        unexpectedTypeRows  : plan.unexpectedTypeRows,
+        otherTypeRows       : plan.otherTypeRows,
         candidates          : plan.markRows.map(({metadata, ...publicEntry}) => publicEntry)
     };
 }
@@ -467,7 +433,7 @@ export async function runCli(argv = process.argv.slice(2), {
             return 0;
         }
 
-        const plan = planSessionInitMarking(rows, {backfillMissingType: options.backfillMissingType});
+        const plan = planSessionInitMarking(rows);
 
         if (options.manifest) {
             fs.mkdirSync(path.dirname(options.manifest), {recursive: true});
@@ -482,11 +448,11 @@ export async function runCli(argv = process.argv.slice(2), {
                 dateRange           : plan.dateRange,
                 typeCounts          : plan.typeCounts,
                 byRule              : plan.byRule,
-                unexpectedTypeRows  : plan.unexpectedTypeRows.slice(0, options.sample),
+                otherTypeRows       : plan.otherTypeRows.slice(0, options.sample),
                 sample              : plan.markRows.slice(0, options.sample).map(({metadata, ...entry}) => entry),
                 ...(options.manifest ? {manifestPath: options.manifest} : {})
             }, null, 2));
-            return plan.unexpectedTypeRows.length > 0 ? 1 : 0;
+            return 0;
         }
 
         const receipt = await applySessionInitMarking({

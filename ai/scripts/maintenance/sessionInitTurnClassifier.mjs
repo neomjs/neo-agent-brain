@@ -21,16 +21,19 @@ const PROMPT_ENVELOPE_RULES = [
     },
     {
         rule: 'short-init-label',
-        test: prompt => /^(?:\((?:session|system)\s+initialization\)|(?:\((?:implicit|system)\)\s*|\[system\]\s*)?(?:session\s+start\s*\/\s*)?(?:session|system)?\s*initialization(?:\s+(?:request|and\s+startup\s+instructions))?|initialize\s+(?:the\s+|agent\s+)?session(?:\s+(?:context|and\s+(?:read\s+(?:startup\s+guide|(?:the\s+)?(?:required\s+)?(?:core\s+)?(?:documentation|context\s+files))|setup\s+context|load\s+core\s+context|context)|(?:based\s+on|according\s+to)\s+@?`?AGENTS_STARTUP\.md`?(?:\s+instructions)?))?|session\s+initialization:\s*read\s+core\s+documentation\s+and\s+source\s+files\s*\([^)]+\)(?:\s+and\s+checked\s+memory\s+core\s+health)?)\.?$/i.test(prompt)
+        test: prompt => /^(?:\((?:session|system)\s+initialization\)|(?:(?:\((?:implicit|system)\)|\[system\]|system:)\s*)?(?:session\s+start\s*\/\s*)?(?:session|system)?\s*initialization(?:\s*\(retry\)|\s+(?:request|requested\s+by\s+system\s+context|and\s+startup\s+instructions))?|initialize\s+(?:the\s+|agent\s+)?session(?:\.\s*read\s+codebase\s+overview,\s*core\s+files,\s*and\s+load\s+memory\s+context|\s+(?:context|and\s+(?:read\s+(?:startup\s+guide|(?:the\s+)?(?:required\s+)?(?:core\s+)?(?:documentation|context\s+files))|setup\s+context|load\s+core\s+context|context)|(?:based\s+on|according\s+to)\s+@?`?AGENTS_STARTUP\.md`?(?:\s+instructions)?))?|session\s+initialization:\s*read\s+core\s+documentation\s+and\s+source\s+files\s*\([^)]+\)(?:\s+and\s+checked\s+memory\s+core\s+health)?)\.?$/i.test(prompt)
     },
     {
         rule: 'agents-startup-command',
         test: prompt => {
             const stripped = prompt
-                .replace(/^(?:\(session initialization\)|session initialization\.?)\s*/i, '')
+                .replace(/^(?:\(session initialization\)|session initialization[:.]?)\s*/i, '')
                 .replace(/^please\s+initialize\s+the\s+session\s+by\s+reading\s+the\s+required\s+files\s+from\s+AGENTS_STARTUP\.md\s+and\s+checking\s+the\s+memory\s+core\s+health\.?$/i, '__MATCH__');
             if (stripped === '__MATCH__') return true;
-            return /^read\s+and\s+follow\s+all\s+instructions\s+inside\s*@?(?:\[[^\]]*AGENTS_STARTUP\.md\]|`?[^\s`]*AGENTS_STARTUP\.md`?)\.?$/i.test(stripped);
+            if (/^\[system\s+startup\]\s+read\s+and\s+follow\b[\s\S]{0,200}\bto\s+initialize\s+the\s+session\.?$/i.test(stripped)) {
+                return true;
+            }
+            return /^(?:hi\s+(?:gemini|claude|agent|there)[,!]?\s+)?(?:please\s+)?(?:read\s+and\s+)?follow\s+(?:all\s+)?(?:the\s+)?instructions\s+(?:inside|in)\s+@?(?:\[[^\]]*AGENTS(?:_STARTUP)?\.md\]|`?[^\s`]*AGENTS(?:_STARTUP)?\.md`?)(?:\s+first)?[.!]?$/i.test(stripped);
         }
     },
     {
@@ -65,7 +68,7 @@ const RESPONSE_INIT_ACK_RE = /^(?:i am (?:ready|fully initialized)\b|session ini
 
 const RESPONSE_INIT_TOPIC_RE = /\b(?:session\s+initializ\w*|initialized\s+(?:the\s+|my\s+)?(?:session|context)|initialization\s+(?:complete|process|sequence|steps|protocols|summary)|i am ready|ready\s+(?:to\s+(?:assist|begin|work|receive|accept)|for\s+(?:your\s+)?(?:instructions|commands))|codebase\s+(?:overview|context|grounding)|agents_startup\.md|core\s+(?:documentation|concepts|architecture|framework|files))\b/i;
 
-const THOUGHT_INIT_SIGNAL_RE = /\b(?:agents_startup\.md|session\s+initializ\w*|initializ(?:ed|ing|ation)\s+(?:the\s+|my\s+)?(?:session|steps|sequence|protocol|process|phase|context|guide|turn|files)|complet(?:ed|ing)\s+the\s+initialization|initial\s+session\s+setup|standard\s+startup\s+protocol|mandatory\s+(?:initialization|startup|documentation|files)|codebase\s+overview|codebaseoverview(?:\.md)?|describingtheui(?:\.md)?|coding_guidelines(?:\.md)?|read\s+(?:all\s+)?(?:the\s+)?(?:required|key|requested|mandatory|core|critical)\s+(?:setup\s+|initialization\s+)?(?:files|documentation)|load\s+the\s+summaries\s+of\s+the\s+last\s+\d+\s+sessions\s+to\s+establish\s+context)\b/i;
+const THOUGHT_INIT_SIGNAL_RE = /\b(?:agents_startup\.md|(?:followed|following|executed|executing|read|reading)\s+(?:the\s+)?(?:instructions\s+(?:inside|in)\s+)?@?agents\.md|session\s+initializ\w*|initializ(?:ed|ing|ation)\s+(?:the\s+|my\s+)?(?:session|steps|sequence|protocol|process|phase|context|guide|turn|files)|complet(?:ed|ing)\s+the\s+initialization|initial\s+session\s+setup|standard\s+startup\s+protocol|mandatory\s+(?:initialization|startup|documentation|files)|codebase\s+overview|codebaseoverview(?:\.md)?|describingtheui(?:\.md)?|coding_guidelines(?:\.md)?|read\s+(?:all\s+)?(?:the\s+)?(?:required|key|requested|mandatory|core|critical)\s+(?:setup\s+|initialization\s+)?(?:files|documentation)|load\s+the\s+summaries\s+of\s+the\s+last\s+\d+\s+sessions\s+to\s+establish\s+context)\b/i;
 
 // Substantive work disqualifiers: fail closed if thought or response records real engineering changes,
 // reviews, proposals, tickets/PRs authored, or non-init architectural decisions / recovery outcomes.
