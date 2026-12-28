@@ -154,7 +154,7 @@ class TurnPresenceService extends Base {
         // not a new successful turn. The recovery only retires seat-local quota
         // evidence, not measured pool percentages or the operator's sleep record.
         if (action === 'terminal' && terminalState === 'completed' &&
-            (source === 'add_memory' || targetTurnId && current.status === 'active')) {
+            (source === 'add_memory' || source === 'acp' || targetTurnId && current.status === 'active')) {
             this._recoverSeatQuota(agentIdentity, nowDate);
         }
 
@@ -273,7 +273,7 @@ class TurnPresenceService extends Base {
      */
     getCapacity(agentIdentity, now = new Date()) {
         const props = agentIdentity ? this._findCapacity(agentIdentity) : null;
-        if (!props?.windows?.length) return {state: 'unobserved'};
+        if (!props?.windows?.length && !props?.context) return {state: 'unobserved'};
 
         const nowMs   = this._coerceDate(now).getTime(),
               staleMs = aiConfig.turnPresence.capacityStaleMs,
@@ -281,21 +281,26 @@ class TurnPresenceService extends Base {
               // A hard rejection with an explicit future boundary is a bounded
               // hold, not a sampled percentage that needs refreshing every six
               // hours. Unknown end times still age under the ordinary policy.
-              windows = props.windows.filter(window =>
+              windows = (props.windows ?? []).filter(window =>
                   window.kind !== 'seat-quota' || !window.resetsAt || Date.parse(window.resetsAt) > nowMs
               ).map(window => ({
                   ...window,
                   stale: !(window.kind === 'seat-quota' && window.resetsAt && Date.parse(window.resetsAt) > nowMs) &&
                       isStale(window.observedAt)
-              }));
+              })),
+              context = props.context
+                  ? {...props.context, stale: isStale(props.context.observedAt ?? props.observedAt)}
+                  : null;
 
-        if (!windows.length) return {state: 'unobserved'};
+        if (!windows.length && !context) return {state: 'unobserved'};
+        const observed = windows.some(window => !window.stale) || Boolean(context && !context.stale);
         return {
-            state     : windows.some(window => !window.stale) ? 'observed' : 'stale',
+            state     : observed ? 'observed' : 'stale',
             observedAt: props.observedAt,
             source    : props.source,
             model     : props.model   ?? null,
             poolKey   : props.poolKey ?? null,
+            ...(context ? {context} : {}),
             ...(props.quotaRecoveredAt ? {quotaRecoveredAt: props.quotaRecoveredAt} : {}),
             windows
         };
@@ -327,14 +332,50 @@ class TurnPresenceService extends Base {
             throw new Error('Invalid capacity: must be an object.');
         }
 
-        const {model, poolKey = null, source = 'unknown', windows} = capacity,
+        const {context: rawContext, model, poolKey = null, source = 'unknown', windows: rawWindows} = capacity,
               observedAt = this._coerceDate(capacity.observedAt ?? nowDate).toISOString();
 
         if (poolKey !== null && !this.capacityPoolKeyPattern.test(String(poolKey))) {
             throw new Error('Invalid capacity.poolKey: must be an opaque lowercase hex hash of 16 to 64 characters, never a raw account key.');
         }
 
-        if (!Array.isArray(windows) || windows.length < 1 || windows.length > 8) {
+        let context = null;
+
+        if (rawContext !== undefined && rawContext !== null) {
+            if (typeof rawContext !== 'object' || Array.isArray(rawContext)) {
+                throw new Error('Invalid capacity.context: must be an object with used and size.');
+            }
+
+            const used = Number(rawContext.used),
+                  size = Number(rawContext.size);
+
+            if (!Number.isFinite(used) || used < 0) {
+                throw new Error(`Invalid capacity.context.used '${rawContext.used}': must be a finite number >= 0.`);
+            }
+            if (!Number.isFinite(size) || size <= 0) {
+                throw new Error(`Invalid capacity.context.size '${rawContext.size}': must be a finite number > 0.`);
+            }
+
+            const rawPct      = rawContext.percentUsed !== undefined && rawContext.percentUsed !== null
+                      ? Number(rawContext.percentUsed)
+                      : Math.round((used / size) * 1000) / 10,
+                  percentUsed = Number.isFinite(rawPct) && rawPct >= 0 ? Math.min(100, rawPct) : null;
+
+            if (percentUsed === null) {
+                throw new Error(`Invalid capacity.context.percentUsed '${rawContext.percentUsed}': must be a finite number >= 0.`);
+            }
+
+            context = {
+                observedAt,
+                percentUsed,
+                size,
+                used
+            };
+        }
+
+        const windows = rawWindows === undefined && context ? [] : rawWindows;
+
+        if (!Array.isArray(windows) || (!context && windows.length < 1) || windows.length > 8) {
             throw new Error('Invalid capacity.windows: must hold 1 to 8 windows.');
         }
 
@@ -343,6 +384,7 @@ class TurnPresenceService extends Base {
             source : String(source).slice(0, 64),
             model  : typeof model === 'string' && model.trim() ? model.trim() : null,
             poolKey,
+            ...(context ? {context} : {}),
             windows: windows.map(window => {
                 const percentUsed = Number(window?.percentUsed);
 
@@ -419,8 +461,21 @@ class TurnPresenceService extends Base {
 
         // A delayed rejection from before a successful turn must not recreate
         // the retired window or refresh the capacity observation.
-        if (reading.windows.every(window => window.kind === 'seat-quota' && current.quotaRecoveredAt &&
-            Date.parse(window.observedAt) <= Date.parse(current.quotaRecoveredAt))) return;
+        if (!reading.context && reading.windows.length > 0 &&
+            reading.windows.every(window => window.kind === 'seat-quota' && current.quotaRecoveredAt &&
+                Date.parse(window.observedAt) <= Date.parse(current.quotaRecoveredAt))) return;
+
+        const mergedContext = (() => {
+            const incoming = reading.context ?? null,
+                  existing = samePool ? (current.context ?? null) : null;
+
+            if (!incoming) return existing;
+            if (!existing) return incoming;
+
+            return Date.parse(incoming.observedAt) >= Date.parse(existing.observedAt ?? current.observedAt)
+                ? incoming
+                : existing;
+        })();
 
         GraphService.upsertNode({
             id         : this._buildCapacityId(agentIdentity),
@@ -433,6 +488,7 @@ class TurnPresenceService extends Base {
                 source    : newest.source,
                 model     : newest.model   ?? older.model   ?? null,
                 poolKey   : newest.poolKey ?? older.poolKey ?? null,
+                ...(mergedContext ? {context: mergedContext} : {}),
                 windows   : [...merged.values()],
                 ...(current.quotaRecoveredAt ? {quotaRecoveredAt: current.quotaRecoveredAt} : {}),
                 updatedAt   : nowDate.toISOString(),

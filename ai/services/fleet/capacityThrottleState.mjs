@@ -123,6 +123,34 @@ export function withPoolWindows(capacity, pool) {
 }
 
 /**
+ * @summary Extracts a fresh observed context-window fill reading from a seat's capacity record, or `null`
+ * when the seat reported no context or its reading is stale.
+ * @param {Object|undefined} capacity A `who_is_online` row's `capacity`.
+ * @returns {{observedAt: String|null, percentUsed: Number, size: Number, used: Number}|null}
+ */
+export function contextFromCapacity(capacity) {
+    const context = capacity?.state === 'observed' ? capacity.context : null;
+
+    if (!context || context.stale) return null;
+
+    const used = Number(context.used),
+          size = Number(context.size);
+
+    if (!Number.isFinite(used) || used < 0 || !Number.isFinite(size) || size <= 0) return null;
+
+    const percentUsed = Number.isFinite(Number(context.percentUsed))
+        ? Math.min(100, Math.max(0, Number(context.percentUsed)))
+        : Math.min(100, Math.round((used / size) * 1000) / 10);
+
+    return {
+        observedAt : typeof context.observedAt === 'string' ? context.observedAt : (typeof capacity.observedAt === 'string' ? capacity.observedAt : null),
+        percentUsed,
+        size,
+        used
+    }
+}
+
+/**
  * @summary Builds the `resolveThrottleState` reader the throttle adapter injects, over the Fleet's
  * presence reader.
  *
@@ -134,6 +162,19 @@ export function withPoolWindows(capacity, pool) {
  * @returns {Function} `(agent) => Promise<'rate-limited'|'none'|'unknown'>`
  */
 export function createCapacityThrottleReader(readPresence) {
+    return createCapacityThrottleOptions(readPresence).resolveThrottleState
+}
+
+/**
+ * @summary Builds the shared snapshot readers (`resolveThrottleState`, `resolveContext`, `resolveResetsAt`)
+ * backed by one `readPresence` call per roster snapshot, so context fill and plan limits flow identically
+ * for ACP and existing seats without extra plane reads.
+ * @param {Function} readPresence `() => Promise<Object>` resolving to a verbose `who_is_online` answer.
+ * @param {Object}   [options={}]
+ * @param {Function} [options.now=Date.now] Clock function returning epoch ms or Date.
+ * @returns {{resolveContext: Function, resolveResetsAt: Function, resolveThrottleState: Function}}
+ */
+export function createCapacityThrottleOptions(readPresence, {now = Date.now} = {}) {
     let rows = null;
 
     const read = () => rows ??= readPresence()
@@ -143,7 +184,15 @@ export function createCapacityThrottleReader(readPresence) {
         ])))
         .finally(() => setTimeout(() => { rows = null }, 0));
 
-    return async agent => throttleStateFromCapacity((await read()).get(presenceIdentityForAgent(agent)))
+    return {
+        resolveThrottleState: async agent => throttleStateFromCapacity((await read()).get(presenceIdentityForAgent(agent)), now()),
+        resolveContext      : async agent => contextFromCapacity((await read()).get(presenceIdentityForAgent(agent))),
+        resolveResetsAt     : async agent => {
+            const until = exhaustedUntil((await read()).get(presenceIdentityForAgent(agent)), now());
+
+            return until === null ? null : new Date(until).toISOString()
+        }
+    }
 }
 
 export default throttleStateFromCapacity;
