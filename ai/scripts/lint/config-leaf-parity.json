@@ -220,6 +220,8 @@
         "engines.chroma.useUnitTestDatabase",
         "fleet",
         "fleet.acp",
+        "fleet.acp.downloadTimeoutMs",
+        "fleet.acp.installRoot",
         "fleet.acp.maxLineLength",
         "fleet.acp.registryMaxAgeMs",
         "fleet.acp.registryTimeoutMs",
