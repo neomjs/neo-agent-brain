@@ -785,3 +785,21 @@ test.describe('decideStopHookAction — the material-artifact key (the autonomou
         expect(out).toEqual({action: 'allow', reason: 'live operator dialogue — yielding for the human turn'})
     })
 });
+
+test.describe('decideDeferenceStopHookAction — completed headed-run stop confirmation', () => {
+    const
+        done       = '**All my headed runs are stopped.** I’ll use headless testing exclusively unless you explicitly request otherwise.',
+        doneScreen = done.replace('headed runs', 'headed runs on your screen'),
+        pending    = 'The fix is authorized. I’ll stop here unless you tell me to apply it.';
+
+    test('allows completed headed-run stop variants in both modes while blocking pending work and mixed turns', () => {
+        for (const operatorInLoop of [true, false]) {
+            expect(decideDeferenceStopHookAction(done, {enforcing: true, operatorInLoop}), `done (${operatorInLoop})`).toBeNull();
+            expect(decideDeferenceStopHookAction(doneScreen, {enforcing: true, operatorInLoop}), `doneScreen (${operatorInLoop})`).toBeNull();
+            expect(decideDeferenceStopHookAction(pending, {enforcing: true, operatorInLoop})?.phrase, `pending (${operatorInLoop})`).toBe('unless you');
+            expect(decideDeferenceStopHookAction(`${done} ${pending}`, {enforcing: true, operatorInLoop})?.phrase, `mixed same paragraph (${operatorInLoop})`).toBe('unless you');
+            expect(decideDeferenceStopHookAction(`${done}\n\n${pending}`, {enforcing: true, operatorInLoop})?.phrase, `mixed next paragraph (${operatorInLoop})`).toBe('unless you');
+            expect(decideDeferenceStopHookAction(`${done} Want me to apply it?`, {enforcing: true, operatorInLoop})?.phrase, `distinct later phrase (${operatorInLoop})`).toBe('want me to');
+        }
+    });
+});

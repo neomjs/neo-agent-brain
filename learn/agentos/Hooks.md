@@ -49,6 +49,7 @@ The deference mirror scans the final assistant text for registered phrases in
 - Code spans and quoted or reported phrases
 - Cited prior operator decisions (e.g., `"per your call"`; bare `"your call"` still matches unless attributed)
 - Negated or contrasted phrases (e.g., `"this is not your call to make"`)
+- Future-override `unless you` clauses directly anchored to a completed standing-policy action in the same paragraph: either a just-saved preference, or a completed stop of visible/headed runs paired with a commitment to continue headlessly (mere intention to switch, permission requests to continue testing, or pending work in the same or following paragraph still fire)
 
 Wrap-up question boxes (`wrapUpAsk`) are **not** skipped — they are read through
 `matchWrapUpAskDeference` and trigger the mirror when they hand back a decision
