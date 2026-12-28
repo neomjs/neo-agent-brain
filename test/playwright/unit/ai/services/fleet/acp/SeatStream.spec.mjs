@@ -1451,11 +1451,25 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
 
             expect(raceOpen.accepted).toBe(true);
 
-            // Commit tool + advance plan synchronously before runCatchup's microtask executes.
+            // Commit progress + completion + turnEnd synchronously before runCatchup's microtask executes:
+            // disk catch-up delivers the durable completion & turn_end, and queued earlier progress MUST NOT
+            // emit afterward to undo completion.
             seat.fire('update', {
                 replay   : false,
                 seat,
                 seq      : 7,
+                sessionId: 'sess-join',
+                update   : {
+                    sessionUpdate: 'tool_call_update',
+                    status       : 'in_progress',
+                    title        : 'half',
+                    toolCallId   : 'tc-race'
+                }
+            });
+            seat.fire('update', {
+                replay   : false,
+                seat,
+                seq      : 8,
                 sessionId: 'sess-join',
                 update   : {
                     sessionUpdate: 'tool_call_update',
@@ -1466,24 +1480,80 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
             seat.fire('update', {
                 replay   : false,
                 seat,
-                seq      : 8,
+                seq      : 9,
                 sessionId: 'sess-join',
                 update   : {
                     entries      : [{content: 'Build step', priority: 'high', status: 'completed'}],
                     sessionUpdate: 'plan'
                 }
             });
+            seat.fire('turnEnd', {sessionId: 'sess-join', stopReason: 'end_turn'});
 
             await new Promise(resolve => setTimeout(resolve, 60));
             raceOpen.stream.flushCoalesced();
 
             const raceFrames = parseSseBuffer(raceRes.chunks.join('')).frames;
 
-            // Stale `in_progress` tool snapshot was suppressed because `tc-race` committed durably during catch-up.
+            // Both the stale snapshot AND the queued in_progress(title='half') update were suppressed
+            // because tc-race and the plan committed durably during disk catch-up.
             expect(raceFrames.filter(f => f.event === 'tool')).toEqual([]);
-            // Stale `in_progress` plan snapshot was suppressed; only the newer `completed` plan progress emitted.
-            expect(raceFrames.filter(f => f.event === 'plan').map(f => JSON.parse(f.data).entries?.[0]?.status)).toEqual(['completed']);
+            expect(raceFrames.filter(f => f.event === 'plan')).toEqual([]);
 
+            const raceCommitted = raceFrames
+                .filter(f => f.event === 'entries')
+                .flatMap(f => JSON.parse(f.data).entries);
+
+            expect(raceCommitted.find(e => e.kind === 'tool_call' && e.toolCallId === 'tc-race')?.status).toBe('completed');
+            expect(raceCommitted.at(-1)?.kind).toBe('turn_end');
+
+            // Control: when a tool stays in_progress (not committed during catch-up), its newer queued
+            // progress update DOES supersede the initial snapshot and emit.
+            seat.fire('turnStart', {content: 'still running turn', sessionId: 'sess-join'});
+            seat.fire('update', {
+                replay   : false,
+                seat,
+                seq      : 10,
+                sessionId: 'sess-join',
+                update   : {
+                    kind         : 'execute',
+                    sessionUpdate: 'tool_call',
+                    status       : 'in_progress',
+                    title        : 'Start',
+                    toolCallId   : 'tc-live'
+                }
+            });
+
+            const liveRes  = new BackpressureResponse({pauseOnWrite: false}),
+                  liveOpen = fleet.hub.openStream({
+                      after    : 0,
+                      res      : liveRes,
+                      seatId   : 'seat-join',
+                      viewerKey: 'viewer-live'
+                  });
+
+            expect(liveOpen.accepted).toBe(true);
+
+            seat.fire('update', {
+                replay   : false,
+                seat,
+                seq      : 11,
+                sessionId: 'sess-join',
+                update   : {
+                    sessionUpdate: 'tool_call_update',
+                    status       : 'in_progress',
+                    title        : 'Halfway',
+                    toolCallId   : 'tc-live'
+                }
+            });
+
+            await new Promise(resolve => setTimeout(resolve, 60));
+            liveOpen.stream.flushCoalesced();
+
+            const liveToolFrames = parseSseBuffer(liveRes.chunks.join('')).frames.filter(f => f.event === 'tool');
+
+            expect(liveToolFrames.map(f => JSON.parse(f.data).tool?.title)).toEqual(['Halfway']);
+
+            liveOpen.stream.destroy();
             raceOpen.stream.destroy();
             client.close()
         } finally {

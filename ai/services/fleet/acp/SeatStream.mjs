@@ -851,31 +851,35 @@ class SeatStream extends Base {
 
         try {
             const
-                initialSession   = me.activeSessionId,
-                committedToolIds = new Set(),
-                snapshotSession  = openSnapshot?.sessionId ?? null,
-                snapshotBaseSeq  = openSnapshot?.baseSeq ?? 0;
-            let committedPlanAfter = false;
+                initialSession      = me.activeSessionId,
+                committedPlanMaxSeq = new Map(),
+                committedToolMaxSeq = new Map(),
+                snapshotSession     = openSnapshot?.sessionId ?? null,
+                snapshotBaseSeq     = openSnapshot?.baseSeq ?? 0,
+                recordDiskBatch     = (sessionId, fresh) => {
+                    for (const entry of fresh) {
+                        if (entry.kind === 'tool_call' && entry.toolCallId) {
+                            const key = `${sessionId}:${entry.toolCallId}`;
+
+                            if (entry.seq > (committedToolMaxSeq.get(key) ?? 0)) {
+                                committedToolMaxSeq.set(key, entry.seq)
+                            }
+                        }
+                        if (entry.kind === 'plan' && entry.seq > (committedPlanMaxSeq.get(sessionId) ?? 0)) {
+                            committedPlanMaxSeq.set(sessionId, entry.seq)
+                        }
+                    }
+                };
 
             // If an unpinned reader reconnected with a cursor from an earlier session A after the seat
             // rotated to B, finish A's unread tail first so rotation while disconnected loses zero rows.
             if (!me.sessionId && me.cursorSessionId && initialSession && me.cursorSessionId !== initialSession) {
-                await me.catchupSessionFromDisk(me.cursorSessionId);
+                await me.catchupSessionFromDisk(me.cursorSessionId, fresh => recordDiskBatch(me.cursorSessionId, fresh));
                 if (me.isDestroyed || me.overflowed) return
             }
 
             if (initialSession) {
-                await me.catchupSessionFromDisk(initialSession, fresh => {
-                    if (initialSession !== snapshotSession) return;
-                    for (const entry of fresh) {
-                        if (entry.kind === 'tool_call' && entry.toolCallId) {
-                            committedToolIds.add(entry.toolCallId)
-                        }
-                        if (entry.kind === 'plan' && entry.seq > snapshotBaseSeq) {
-                            committedPlanAfter = true
-                        }
-                    }
-                });
+                await me.catchupSessionFromDisk(initialSession, fresh => recordDiskBatch(initialSession, fresh));
                 if (me.isDestroyed || me.overflowed) return
             }
 
@@ -889,14 +893,15 @@ class SeatStream extends Base {
             // session captured at join, letting durable commits or newer queued progress win.
             if (openSnapshot && snapshotSession && snapshotSession === initialSession) {
                 const
-                    supersededStream = me.getLastSentSeq(snapshotSession) > snapshotBaseSeq ||
+                    committedPlanAfter = (committedPlanMaxSeq.get(snapshotSession) ?? 0) > snapshotBaseSeq,
+                    supersededStream   = me.getLastSentSeq(snapshotSession) > snapshotBaseSeq ||
                         queued.some(item =>
                             item.type === 'entry' &&
                             (item.entry.sessionId ?? snapshotSession) === snapshotSession &&
                             item.entry.seq > snapshotBaseSeq
                         ),
-                    queuedToolIds    = new Set(),
-                    queuedPlanNewer  = committedPlanAfter || queued.some(item => {
+                    queuedToolIds      = new Set(),
+                    queuedPlanNewer    = committedPlanAfter || queued.some(item => {
                         if (item.type === 'planProgress' && (item.data.sessionId ?? snapshotSession) === snapshotSession) return true;
                         if (item.type === 'entry' && (item.entry.sessionId ?? snapshotSession) === snapshotSession &&
                             item.entry.kind === 'plan' && item.entry.seq > snapshotBaseSeq) return true;
@@ -932,7 +937,7 @@ class SeatStream extends Base {
 
                 for (const tool of openSnapshot.openTools ?? []) {
                     if (me.isDestroyed || me.overflowed) return;
-                    if (tool?.toolCallId && (committedToolIds.has(tool.toolCallId) || queuedToolIds.has(tool.toolCallId))) continue;
+                    if (tool?.toolCallId && (committedToolMaxSeq.has(`${snapshotSession}:${tool.toolCallId}`) || queuedToolIds.has(tool.toolCallId))) continue;
 
                     me.sendEvent('tool', {
                         baseSeq  : snapshotBaseSeq,
@@ -964,16 +969,35 @@ class SeatStream extends Base {
 
                     if (entrySession && entrySession !== initialSession && item.entry.seq > me.getLastSentSeq(entrySession) + 1) {
                         me.flushCoalesced();
-                        await me.catchupSessionFromDisk(entrySession);
+                        await me.catchupSessionFromDisk(entrySession, fresh => recordDiskBatch(entrySession, fresh));
                         if (me.isDestroyed || me.overflowed) return
                     }
 
                     me.pushEntry(item.entry)
                 } else if (item.type === 'chunk') {
+                    const
+                        itemSession = item.data.sessionId ?? me.activeSessionId,
+                        itemBaseSeq = item.data.baseSeq ?? 0;
+
+                    if (me.getLastSentSeq(itemSession) > itemBaseSeq) continue;
+
                     me.pushChunk(item.data)
                 } else if (item.type === 'toolProgress') {
+                    const
+                        itemSession = item.data.sessionId ?? me.activeSessionId,
+                        itemBaseSeq = item.data.baseSeq ?? 0,
+                        toolCallId  = item.data.tool?.toolCallId;
+
+                    if (toolCallId && (committedToolMaxSeq.get(`${itemSession}:${toolCallId}`) ?? 0) > itemBaseSeq) continue;
+
                     me.pushToolProgress(item.data)
                 } else if (item.type === 'planProgress') {
+                    const
+                        itemSession = item.data.sessionId ?? me.activeSessionId,
+                        itemBaseSeq = item.data.baseSeq ?? 0;
+
+                    if ((committedPlanMaxSeq.get(itemSession) ?? 0) > itemBaseSeq) continue;
+
                     me.pushPlanProgress(item.data)
                 }
             }
