@@ -338,7 +338,7 @@ export async function createFleetServerApp({
     app.fleetWakeFanout = fanout;
 
     const seatHub = seatStreamHub ?? Neo.create(SeatStreamHub, {
-        ...(aiConfig !== AiConfig && aiConfig?.fleet?.agentsRoot ? {agentsRoot: aiConfig.fleet.agentsRoot} : {})
+        ...(aiConfig !== AiConfig && aiConfig.fleet.agentsRoot ? {agentsRoot: aiConfig.fleet.agentsRoot} : {})
     });
 
     app.seatStreamHub = seatHub;
