@@ -428,6 +428,9 @@ class MemoryService extends Base {
      * @param {String} [options.model]   The model name (e.g. 'gemini-3.1-pro').
      * @param {Number} [options.amountToolCalls] The number of tool calls executed during the turn.
      * @param {Array|String} [options.toolsUsed] Descriptions or array of tools used.
+     * @param {String[]} [options.decisions] Optional list of structured decisions made in this turn.
+     * @param {String[]} [options.failures] Optional list of structured failures or dead ends encountered.
+     * @param {String[]} [options.artifacts] Optional list of file paths, ticket IDs, or artifacts touched.
      * @param {String} [options.writerKey] The writer key the seat's harness hook stamps, stored on the node.
      * @param {String} [options.writerTurn] The turn id the same hook stamps. Stored on the node, and named
      *   by the turn-presence terminal, so the save closes its own turn rather than the seat's newest interval.

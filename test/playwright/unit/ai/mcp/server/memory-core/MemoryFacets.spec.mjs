@@ -30,8 +30,10 @@ import {
     buildChromaFacetMetadata,
     buildFacetChromaWhere,
     extractMemoryFacets,
+    migrateSqliteFacetSchema,
     normalizeFacetFilter
 }                                    from '../../../../../../../ai/services/memory-core/helpers/memoryFacets.mjs';
+import {appendWalMemory}             from '../../../../../../../ai/services/memory-core/helpers/memoryWalStore.mjs';
 import {buildMemoryResolveCandidate} from '../../../../../../../ai/services/memory-core/conceptWalkMemoryGate.mjs';
 import MemoryService                 from '../../../../../../../ai/services/memory-core/MemoryService.mjs';
 import StorageRouter                 from '../../../../../../../ai/services/memory-core/managers/StorageRouter.mjs';
@@ -419,6 +421,179 @@ test.describe('Memory Core Structured Facets (#2837)', () => {
         }
 
         fs.rmSync(dataRoot, {recursive: true, force: true});
+    });
+
+    test('AC-2 concurrent upgrade: overlapping legacy writer before BEGIN IMMEDIATE preserves both turns in ordinary FTS5 search after reopen', async () => {
+        const dataRoot  = makeTempDir('mc-facets-concurrent-upgrade-');
+        const indexPath = path.join(dataRoot, 'index.sqlite');
+        const walDir    = path.join(dataRoot, 'wal');
+
+        fs.mkdirSync(walDir, {recursive: true});
+
+        const baseTs = Date.UTC(2026, 11, 28, 9, 0, 0);
+        const turnA  = {
+            id             : 'concurrent-turn-A',
+            timestamp      : baseTs,
+            workspace      : 'org/overlap',
+            workspaceSource: 'explicit-slug',
+            metadata       : {
+                sessionId: 'sess-overlap',
+                agent    : 'claude-code',
+                prompt   : 'First nectarine turn committed before upgrade begins.',
+                thought  : 'Seeded on legacy connection.',
+                response : 'Saved turn A.',
+                decisions: ['nectarine-decision-A']
+            },
+            document              : 'First nectarine turn committed before upgrade begins.',
+            graphProjectionVersion: 1
+        };
+        const turnB = {
+            id             : 'concurrent-turn-B',
+            timestamp      : baseTs + 1000,
+            workspace      : 'org/overlap',
+            workspaceSource: 'explicit-slug',
+            metadata       : {
+                sessionId: 'sess-overlap',
+                agent    : 'codex-cli',
+                prompt   : 'Second nectarine turn committed right before migration acquires BEGIN IMMEDIATE.',
+                thought  : 'Interleaving legacy writer commits while upgrader starts.',
+                response : 'Saved turn B.',
+                failures : ['nectarine-failure-B']
+            },
+            document              : 'Second nectarine turn committed right before migration acquires BEGIN IMMEDIATE.',
+            graphProjectionVersion: 1
+        };
+
+        await appendWalMemory(turnA, {dir: walDir, planeId: 'neo-standalone-memory-core'});
+        await appendWalMemory(turnB, {dir: walDir, planeId: 'neo-standalone-memory-core'});
+
+        const walFiles = fs.readdirSync(walDir).filter(name => name.endsWith('.jsonl')).sort();
+        const walSizes = Object.fromEntries(
+            walFiles.map(name => [name, fs.statSync(path.join(walDir, name)).size])
+        );
+
+        const legacyConn  = new DatabaseSync(indexPath);
+        const upgradeConn = new DatabaseSync(indexPath);
+
+        try {
+            legacyConn.exec(`
+                PRAGMA journal_mode = WAL;
+                PRAGMA busy_timeout = 5000;
+                CREATE TABLE memories (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    iso_timestamp TEXT NOT NULL,
+                    workspace TEXT NOT NULL,
+                    workspace_source TEXT NOT NULL,
+                    agent TEXT,
+                    model TEXT,
+                    prompt TEXT NOT NULL,
+                    thought TEXT NOT NULL,
+                    response TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    tools_used_json TEXT,
+                    amount_tool_calls INTEGER,
+                    segment_key TEXT,
+                    plane_id TEXT,
+                    metadata_json TEXT NOT NULL
+                );
+                CREATE VIRTUAL TABLE memories_fts USING fts5(
+                    id UNINDEXED,
+                    workspace UNINDEXED,
+                    session_id UNINDEXED,
+                    prompt,
+                    thought,
+                    response,
+                    tokenize = 'unicode61'
+                );
+                CREATE TABLE index_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+            `);
+            upgradeConn.exec('PRAGMA busy_timeout = 5000');
+
+            const insertLegacyRow = turn => {
+                legacyConn.exec('BEGIN IMMEDIATE');
+                try {
+                    legacyConn.prepare(`
+                        INSERT OR REPLACE INTO memories (
+                            id, session_id, timestamp, iso_timestamp, workspace, workspace_source,
+                            agent, model, prompt, thought, response, type,
+                            tools_used_json, amount_tool_calls, segment_key, plane_id, metadata_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    `).run(
+                        turn.id, turn.metadata.sessionId, turn.timestamp, new Date(turn.timestamp).toISOString(),
+                        turn.workspace, turn.workspaceSource, turn.metadata.agent, null,
+                        turn.metadata.prompt, turn.metadata.thought, turn.metadata.response, 'agent-interaction',
+                        null, null, '2026-12-28', 'neo-standalone-memory-core', JSON.stringify(turn.metadata)
+                    );
+                    legacyConn.prepare(
+                        'INSERT INTO memories_fts (id, workspace, session_id, prompt, thought, response) VALUES (?, ?, ?, ?, ?, ?)'
+                    ).run(
+                        turn.id, turn.workspace, turn.metadata.sessionId,
+                        turn.metadata.prompt, turn.metadata.thought, turn.metadata.response
+                    );
+                    legacyConn.prepare('INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)').run(
+                        'walFileSizesJson', JSON.stringify(walSizes)
+                    );
+                    legacyConn.exec('COMMIT');
+                } catch (err) {
+                    legacyConn.exec('ROLLBACK');
+                    throw err;
+                }
+            };
+
+            insertLegacyRow(turnA);
+
+            let interleaved = false;
+            const origExec  = upgradeConn.exec.bind(upgradeConn);
+            const hookedDb  = {
+                prepare: sql => upgradeConn.prepare(sql),
+                exec   : sql => {
+                    if (!interleaved && typeof sql === 'string' && sql.trim() === 'BEGIN IMMEDIATE') {
+                        interleaved = true;
+                        insertLegacyRow(turnB);
+                    }
+                    return origExec(sql);
+                }
+            };
+
+            migrateSqliteFacetSchema(hookedDb);
+            expect(interleaved).toBe(true);
+        } finally {
+            legacyConn.close();
+            upgradeConn.close();
+        }
+
+        try {
+            for (let reopenPass = 0; reopenPass < 2; reopenPass++) {
+                const reopened = new StandaloneSqliteIndex({indexPath, walDir});
+                try {
+                    expect(reopened.syncFromWalWatermark().replayedRecords).toBe(0);
+
+                    const recent = reopened.queryRecentTurns({workspace: 'org/overlap', limit: 10, detail: 'full'});
+                    expect(new Set(recent.turns.map(t => t.id))).toEqual(new Set(['concurrent-turn-A', 'concurrent-turn-B']));
+
+                    const search = reopened.queryRawMemories({query: 'nectarine', workspace: 'org/overlap', nResults: 10});
+                    expect(new Set(search.results.map(r => r.id))).toEqual(new Set(['concurrent-turn-A', 'concurrent-turn-B']));
+
+                    const failureOnly = reopened.queryRawMemories({
+                        query    : 'nectarine',
+                        workspace: 'org/overlap',
+                        nResults : 10,
+                        facets   : ['failures']
+                    });
+                    expect(failureOnly.results.map(r => r.id)).toEqual(['concurrent-turn-B']);
+                    expect(failureOnly.results[0].failures).toEqual(['nectarine-failure-B']);
+                } finally {
+                    reopened.close();
+                }
+            }
+        } finally {
+            fs.rmSync(dataRoot, {recursive: true, force: true});
+        }
     });
 
     test('AC-1 & AC-3: plane MemoryService stores Chroma-safe scalar facet metadata, enforces hard-inclusion facets on full/summary/concept-walk recall, and preserves non-faceted writes', async () => {

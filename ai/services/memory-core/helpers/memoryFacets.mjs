@@ -267,33 +267,52 @@ export function extractSqliteRowFacets(row, metadata = null) {
 }
 
 /**
- * @summary Idempotently upgrades pre-facet SQLite databases (`memories` columns + `memories_fts` `facets_text`) without data loss.
+ * @summary Inspects whether `memories` and `memories_fts` already carry the structured facet schema.
+ * @param {Object} db Open `node:sqlite` `DatabaseSync` instance.
+ * @returns {{missingMemoryColumns: String[], needsFtsUpgrade: Boolean}}
+ */
+function inspectSqliteFacetSchema(db) {
+    const memoryColumns        = new Set(db.prepare('PRAGMA table_info(memories)').all().map(col => col.name));
+    const missingMemoryColumns = ['decisions_json', 'failures_json', 'artifacts_json'].filter(col => !memoryColumns.has(col));
+    const ftsColumns           = new Set(db.prepare('PRAGMA table_info(memories_fts)').all().map(col => col.name));
+    const needsFtsUpgrade      = !ftsColumns.has('facets_text');
+
+    return {missingMemoryColumns, needsFtsUpgrade};
+}
+
+/**
+ * @summary Atomically upgrades pre-facet SQLite databases (`memories` columns + `memories_fts` `facets_text`) without data loss.
+ *
+ * Performs a lock-free fast-path check for already-upgraded databases, then acquires `BEGIN IMMEDIATE`
+ * before re-checking schema state, adding missing columns, snapshotting `memories`, replacing `memories_fts`,
+ * and backfilling every row inside one transaction so concurrent legacy writers cannot commit rows between
+ * snapshot and FTS rebuild.
  * @param {Object} db Open `node:sqlite` `DatabaseSync` instance.
  */
 export function migrateSqliteFacetSchema(db) {
-    const memoryColumns = new Set(db.prepare('PRAGMA table_info(memories)').all().map(col => col.name));
-    let addedMemoryColumn = false;
-
-    for (const colName of ['decisions_json', 'failures_json', 'artifacts_json']) {
-        if (!memoryColumns.has(colName)) {
-            db.exec(`ALTER TABLE memories ADD COLUMN ${colName} TEXT`);
-            addedMemoryColumn = true;
-        }
-    }
-
-    const ftsColumns      = new Set(db.prepare('PRAGMA table_info(memories_fts)').all().map(col => col.name));
-    const needsFtsUpgrade = !ftsColumns.has('facets_text');
-
-    if (!addedMemoryColumn && !needsFtsUpgrade) {
+    const preCheck = inspectSqliteFacetSchema(db);
+    if (preCheck.missingMemoryColumns.length === 0 && !preCheck.needsFtsUpgrade) {
         return;
     }
 
-    const existingRows = db.prepare(
-        'SELECT id, workspace, session_id, prompt, thought, response, metadata_json, decisions_json, failures_json, artifacts_json FROM memories'
-    ).all();
-
     db.exec('BEGIN IMMEDIATE');
     try {
+        // Re-inspect under the exclusive write lock so schema checks, ALTERs, snapshot, and FTS rebuild are atomic.
+        const {missingMemoryColumns, needsFtsUpgrade} = inspectSqliteFacetSchema(db);
+
+        if (missingMemoryColumns.length === 0 && !needsFtsUpgrade) {
+            db.exec('COMMIT');
+            return;
+        }
+
+        for (const colName of missingMemoryColumns) {
+            db.exec(`ALTER TABLE memories ADD COLUMN ${colName} TEXT`);
+        }
+
+        const existingRows = db.prepare(
+            'SELECT id, workspace, session_id, prompt, thought, response, metadata_json, decisions_json, failures_json, artifacts_json FROM memories'
+        ).all();
+
         if (needsFtsUpgrade) {
             db.exec(`
                 DROP TABLE memories_fts;
