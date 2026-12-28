@@ -4,6 +4,7 @@ import {fileURLToPath}           from 'node:url';
 import Neo                       from 'neo.mjs/src/Neo.mjs';
 import ToolService               from '../../ToolService.mjs';
 import {appendWalMemory}         from '../../../services/memory-core/helpers/memoryWalStore.mjs';
+import {normalizeMemoryFacets}   from '../../../services/memory-core/helpers/memoryFacets.mjs';
 import {composeTurnDocumentText} from '../../../services/memory-core/helpers/turnDocumentText.mjs';
 
 const __filename      = fileURLToPath(import.meta.url);
@@ -108,6 +109,11 @@ export function createStandaloneToolService({
             const now          = Date.now();
             const isoTimestamp = new Date(now).toISOString();
             const memoryId     = crypto.randomUUID();
+            const facets       = normalizeMemoryFacets({
+                decisions: args.decisions,
+                failures : args.failures,
+                artifacts: args.artifacts
+            });
             const combinedText = composeTurnDocumentText({
                 prompt,
                 thought: decisionContext,
@@ -135,7 +141,10 @@ export function createStandaloneToolService({
                         toolsUsed: typeof args.toolsUsed === 'string'
                             ? args.toolsUsed
                             : JSON.stringify(args.toolsUsed)
-                    } : {})
+                    } : {}),
+                    ...(facets.decisions.length > 0 ? {decisions: facets.decisions} : {}),
+                    ...(facets.failures.length  > 0 ? {failures:  facets.failures}  : {}),
+                    ...(facets.artifacts.length > 0 ? {artifacts: facets.artifacts} : {})
                 },
                 document              : combinedText,
                 graphProjectionVersion: 1,

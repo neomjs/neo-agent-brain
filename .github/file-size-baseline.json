@@ -5,6 +5,8 @@
 
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1381,
 
+    "ai/scripts/maintenance/restore.mjs": 1004,
+
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
 
     "ai/services/fleet/FleetLifecycleService.mjs": 1438,
@@ -23,7 +25,7 @@
 
     "ai/services/memory-core/MailboxService.mjs": 2817,
 
-    "ai/services/memory-core/MemoryService.mjs": 1469,
+    "ai/services/memory-core/MemoryService.mjs": 1454,
 
     "ai/services/memory-core/WakeSubscriptionService.mjs": 1294
 }

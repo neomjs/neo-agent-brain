@@ -1,46 +1,20 @@
 import fs             from 'node:fs';
 import path           from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
+import {
+    MEMORY_FACET_KEYS,
+    composeFacetSearchText,
+    extractMemoryFacets,
+    extractSqliteRowFacets,
+    matchesRequestedFacets,
+    migrateSqliteFacetSchema,
+    normalizeFacetFilter,
+    serializeFacetsToSqliteColumns
+} from './memoryFacets.mjs';
+
+export {MEMORY_FACET_KEYS, extractMemoryFacets as extractMetadataFacets};
 
 const WAL_SEGMENT_FILE_RE = /^wal-(\d{4}-\d{2}-\d{2})\.jsonl$/;
-
-/**
- * Canonical optional structured facet names supported by explorer search and stats routes.
- * @type {ReadonlyArray<String>}
- */
-export const MEMORY_FACET_KEYS = Object.freeze(['decisions', 'failures', 'artifacts']);
-
-/**
- * @summary Normalizes an optional facet list value into trimmed non-empty strings.
- * @param {*} value Candidate facet array.
- * @returns {String[]}
- */
-function normalizeFacetArray(value) {
-    if (!Array.isArray(value)) {
-        return [];
-    }
-
-    return value
-        .filter(item => typeof item === 'string')
-        .map(item => item.trim())
-        .filter(Boolean);
-}
-
-/**
- * @summary Extracts structured `decisions`, `failures`, and `artifacts` arrays from parsed turn metadata.
- * @param {Object|null|undefined} metadata Parsed `metadata_json` object.
- * @returns {{artifacts: String[], decisions: String[], failures: String[]}}
- */
-export function extractMetadataFacets(metadata) {
-    const source = metadata && typeof metadata === 'object' ? metadata : {};
-    const nested = source.facets && typeof source.facets === 'object' ? source.facets : {};
-
-    return {
-        decisions: normalizeFacetArray(source.decisions ?? nested.decisions),
-        failures : normalizeFacetArray(source.failures  ?? nested.failures),
-        artifacts: normalizeFacetArray(source.artifacts ?? nested.artifacts)
-    };
-}
 
 /**
  * @summary Resolves the display harness identifier for a stored standalone turn row.
@@ -83,18 +57,9 @@ function matchesExplorerFilters(row, metadata, facets, {agent, harness, facet} =
     }
 
     if (typeof facet === 'string' && facet.trim().length > 0) {
-        const requested = facet
-            .split(',')
-            .map(token => token.trim().toLowerCase())
-            .filter(Boolean);
-
-        if (requested.length > 0) {
-            const matchedAny = requested.some(
-                key => MEMORY_FACET_KEYS.includes(key) && facets[key].length > 0
-            );
-            if (!matchedAny) {
-                return false;
-            }
+        const requested = facet.split(',').map(token => token.trim().toLowerCase()).filter(Boolean);
+        if (requested.length > 0 && !requested.some(key => MEMORY_FACET_KEYS.includes(key) && facets[key].length > 0)) {
+            return false;
         }
     }
 
@@ -288,7 +253,10 @@ export class StandaloneSqliteIndex {
                 amount_tool_calls INTEGER,
                 segment_key TEXT,
                 plane_id TEXT,
-                metadata_json TEXT NOT NULL
+                metadata_json TEXT NOT NULL,
+                decisions_json TEXT,
+                failures_json TEXT,
+                artifacts_json TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_memories_workspace_ts
@@ -304,6 +272,7 @@ export class StandaloneSqliteIndex {
                 prompt,
                 thought,
                 response,
+                facets_text,
                 tokenize = 'unicode61'
             );
 
@@ -312,6 +281,8 @@ export class StandaloneSqliteIndex {
                 value TEXT
             );
         `);
+
+        migrateSqliteFacetSchema(this.db);
     }
 
     /**
@@ -322,8 +293,9 @@ export class StandaloneSqliteIndex {
             INSERT INTO memories (
                 id, session_id, timestamp, iso_timestamp, workspace, workspace_source,
                 agent, model, prompt, thought, response, type,
-                tools_used_json, amount_tool_calls, segment_key, plane_id, metadata_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                tools_used_json, amount_tool_calls, segment_key, plane_id, metadata_json,
+                decisions_json, failures_json, artifacts_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 session_id        = excluded.session_id,
                 timestamp         = excluded.timestamp,
@@ -340,13 +312,16 @@ export class StandaloneSqliteIndex {
                 amount_tool_calls = excluded.amount_tool_calls,
                 segment_key       = COALESCE(excluded.segment_key, memories.segment_key),
                 plane_id          = COALESCE(excluded.plane_id, memories.plane_id),
-                metadata_json     = excluded.metadata_json
+                metadata_json     = excluded.metadata_json,
+                decisions_json    = excluded.decisions_json,
+                failures_json     = excluded.failures_json,
+                artifacts_json    = excluded.artifacts_json
         `);
 
         this.#deleteFtsStmt = this.db.prepare('DELETE FROM memories_fts WHERE id = ?');
         this.#insertFtsStmt = this.db.prepare(`
-            INSERT INTO memories_fts (id, workspace, session_id, prompt, thought, response)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO memories_fts (id, workspace, session_id, prompt, thought, response, facets_text)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         `);
 
         this.#countMemoriesStmt = this.db.prepare('SELECT COUNT(*) AS cnt FROM memories');
@@ -446,6 +421,8 @@ export class StandaloneSqliteIndex {
         const amountToolCalls         = Number.isInteger(rawAmount) ? rawAmount : null;
         const segmentKey              = record.segmentKey ?? fallbackSegmentKey ?? isoTimestamp.slice(0, 10);
         const planeId                 = record.planeId ?? null;
+        const facets = extractMemoryFacets({...record, ...metadata});
+        const {decisionsJson, failuresJson, artifactsJson} = serializeFacetsToSqliteColumns(facets);
 
         return {
             id             : record.id.trim(),
@@ -464,7 +441,11 @@ export class StandaloneSqliteIndex {
             amountToolCalls,
             segmentKey     : segmentKey ? String(segmentKey) : null,
             planeId        : planeId ? String(planeId) : null,
-            metadataJson   : JSON.stringify(metadata)
+            metadataJson   : JSON.stringify(metadata),
+            decisionsJson,
+            failuresJson,
+            artifactsJson,
+            facetsText     : composeFacetSearchText(facets)
         };
     }
 
@@ -490,7 +471,10 @@ export class StandaloneSqliteIndex {
             row.amountToolCalls,
             row.segmentKey,
             row.planeId,
-            row.metadataJson
+            row.metadataJson,
+            row.decisionsJson,
+            row.failuresJson,
+            row.artifactsJson
         );
         this.#deleteFtsStmt.run(row.id);
         this.#insertFtsStmt.run(
@@ -499,7 +483,8 @@ export class StandaloneSqliteIndex {
             row.sessionId,
             row.prompt,
             row.thought,
-            row.response
+            row.response,
+            row.facetsText
         );
     }
 
@@ -720,6 +705,7 @@ export class StandaloneSqliteIndex {
 
             if (detail === 'full') {
                 const toolsUsed = parseToolsUsed(row.tools_used_json);
+                const facets    = extractSqliteRowFacets(row);
                 return {
                     ...base,
                     prompt         : row.prompt,
@@ -727,6 +713,9 @@ export class StandaloneSqliteIndex {
                     response       : row.response,
                     agent          : row.agent,
                     model          : row.model,
+                    decisions      : facets.decisions,
+                    failures       : facets.failures,
+                    artifacts      : facets.artifacts,
                     ...(toolsUsed ? {toolsUsed} : {}),
                     ...(row.amount_tool_calls != null ? {amountToolCalls: row.amount_tool_calls} : {})
                 };
@@ -759,6 +748,7 @@ export class StandaloneSqliteIndex {
      * @param {String} [options.sessionId] Optional session filter.
      * @param {('summary'|'full')} [options.detail='full'] Output detail level.
      * @param {('public'|'private')} [options.projection='private'] Field projection policy.
+     * @param {String[]} [options.facets] Optional hard-inclusion facet filter (`decisions`, `failures`, `artifacts`; OR union; omitted/`[]` unfiltered).
      * @returns {Object}
      */
     queryRawMemories({
@@ -767,8 +757,11 @@ export class StandaloneSqliteIndex {
         nResults   = 10,
         sessionId,
         detail     = 'full',
-        projection = 'private'
+        projection = 'private',
+        facets
     } = {}) {
+        const facetFilter = normalizeFacetFilter(facets);
+
         this.syncFromWalWatermark();
 
         const effectiveWorkspace = typeof workspace === 'string' && workspace.trim() ? workspace.trim() : '*';
@@ -789,14 +782,27 @@ export class StandaloneSqliteIndex {
             ? sessionId.trim()
             : null;
 
-        const rows = this.#queryFtsStmt.all(
-            matchExpr,
-            effectiveWorkspace,
-            effectiveWorkspace,
-            sessionFilter,
-            sessionFilter,
-            clampedResults
-        );
+        let rows;
+        if (facetFilter) {
+            rows = this.#queryFtsAllStmt
+                .all(matchExpr, effectiveWorkspace, effectiveWorkspace)
+                .filter(row => {
+                    if (sessionFilter && row.session_id !== sessionFilter) {
+                        return false;
+                    }
+                    return matchesRequestedFacets(extractSqliteRowFacets(row), facetFilter);
+                })
+                .slice(0, clampedResults);
+        } else {
+            rows = this.#queryFtsStmt.all(
+                matchExpr,
+                effectiveWorkspace,
+                effectiveWorkspace,
+                sessionFilter,
+                sessionFilter,
+                clampedResults
+            );
+        }
 
         const results = rows.map(row => {
             const rawBm25          = Number(row.bm25_score);
@@ -806,6 +812,8 @@ export class StandaloneSqliteIndex {
                 ? Number((absBm25 / (1 + absBm25)).toFixed(6))
                 : 0;
             const excerpt          = buildDeterministicSummary({prompt: row.prompt, response: row.response});
+            const metadata         = safeParseJson(row.metadata_json, {});
+            const rowFacets        = extractSqliteRowFacets(row, metadata);
 
             const item = {
                 id             : row.id,
@@ -816,6 +824,9 @@ export class StandaloneSqliteIndex {
                 type           : row.type,
                 agent          : row.agent,
                 model          : row.model,
+                decisions      : rowFacets.decisions,
+                failures       : rowFacets.failures,
+                artifacts      : rowFacets.artifacts,
                 bm25Score,
                 lexicalRankScore,
                 miniSummary    : excerpt,
@@ -825,7 +836,7 @@ export class StandaloneSqliteIndex {
             if (detail !== 'summary') {
                 item.prompt   = row.prompt;
                 item.response = row.response;
-                item.metadata = safeParseJson(row.metadata_json, {});
+                item.metadata = metadata;
                 if (projection !== 'public') {
                     item.decisionContext = row.thought;
                     item.thought         = row.thought;
@@ -890,7 +901,9 @@ export class StandaloneSqliteIndex {
         );
 
         const memories = rows.map(row => {
-            const excerpt = buildDeterministicSummary({prompt: row.prompt, response: row.response});
+            const excerpt  = buildDeterministicSummary({prompt: row.prompt, response: row.response});
+            const metadata = safeParseJson(row.metadata_json, {});
+            const facets   = extractSqliteRowFacets(row, metadata);
             return {
                 id             : row.id,
                 sessionId      : row.session_id,
@@ -904,9 +917,12 @@ export class StandaloneSqliteIndex {
                 decisionContext: row.thought,
                 thought        : row.thought,
                 response       : row.response,
+                decisions      : facets.decisions,
+                failures       : facets.failures,
+                artifacts      : facets.artifacts,
                 miniSummary    : excerpt,
                 summaryFallback: true,
-                metadata       : safeParseJson(row.metadata_json, {})
+                metadata
             };
         });
 
@@ -948,7 +964,7 @@ export class StandaloneSqliteIndex {
 
         for (const row of rows) {
             const metadata = safeParseJson(row.metadata_json, {});
-            const facets   = extractMetadataFacets(metadata);
+            const facets   = extractSqliteRowFacets(row, metadata);
 
             if (!matchesExplorerFilters(row, metadata, facets, {agent, harness})) {
                 continue;
@@ -1072,7 +1088,7 @@ export class StandaloneSqliteIndex {
 
         for (const row of rows) {
             const metadata = safeParseJson(row.metadata_json, {});
-            const facets   = extractMetadataFacets(metadata);
+            const facets   = extractSqliteRowFacets(row, metadata);
 
             if (!matchesExplorerFilters(row, metadata, facets, {agent, harness, facet})) {
                 continue;
@@ -1144,7 +1160,7 @@ export class StandaloneSqliteIndex {
 
         for (const row of rows) {
             const metadata = safeParseJson(row.metadata_json, {});
-            const facets   = extractMetadataFacets(metadata);
+            const facets   = extractSqliteRowFacets(row, metadata);
             const harness  = resolveTurnHarness(row, metadata);
             const agentKey = typeof row.agent === 'string' && row.agent.trim() ? row.agent.trim() : 'unknown';
 

@@ -151,6 +151,9 @@ test.describe('Neo.ai.services.memory-core.conceptWalkMemoryGate (#14504)', () =
             decisionContext: 'T',
             response       : 'R',
             type           : 'agent-interaction',
+            decisions      : [],
+            failures       : [],
+            artifacts      : [],
             agentIdentity  : '@neo-opus-vega',
             trustTier      : 'self'
         });
