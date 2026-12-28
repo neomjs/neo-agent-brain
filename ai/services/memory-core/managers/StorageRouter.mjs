@@ -176,7 +176,8 @@ class StorageRouter extends Base {
      * @summary Injects the Dual-Pass Re-Ranking Middleware into the CollectionProxy.
      *
      * Pass 1: Uses ChromaDB\'s ANN search to fetch top K candidates.
-     * Pass 2: Re-ranks based on topological weighting via the SQLite Native Edge Graph.
+     * Pass 2: Drops tombstoned (`metadata.archivedAt`) rows before topological re-ranking and the top-K
+     * slice, so archived entries in the expanded candidate pool never starve surviving eligible results.
      *
      * **Degraded-result contract:** if the Pass-1 ChromaDB query throws (e.g. a desynced HNSW
      * segment raising "Error finding id"), the middleware stays non-throwing but returns a
@@ -251,21 +252,30 @@ class StorageRouter extends Base {
             const metadatas = searchResult.metadatas?.[0] || [];
             const documents = searchResult.documents?.[0] || null;
 
-            // Compute composite scores
-            const rankedResults = pass1Ids.map((id, index) => {
-                const distance = Number(distances[index] ?? 0),
+            // Exclude tombstoned rows before scoring and slicing to top K
+            const rankedResults = [];
+
+            for (let index = 0; index < pass1Ids.length; index++) {
+                const metadata = metadatas[index];
+
+                if (metadata?.archivedAt) {
+                    continue;
+                }
+
+                const id       = pass1Ids[index],
+                      distance = Number(distances[index] ?? 0),
                       gravity  = GraphService.getNodeGravity(id),
                       // How well the record is linked: its weight at the frontier, and how many edges it has
                       links    = (graphWeights.get(id) ?? 0) + Math.log10(1 + (gravity?.in_degree ?? 0) + (gravity?.out_degree ?? 0)) * 0.1;
 
-                return {
+                rankedResults.push({
                     id,
                     distance,
-                    metadata      : metadatas[index],
+                    metadata,
                     document      : documents ? documents[index] : null,
                     compositeScore: 1 / (1 + distance - LINK_BONUS * Math.min(links, 1))
-                };
-            });
+                });
+            }
 
             // Sort by composite score descending
             rankedResults.sort((a, b) => b.compositeScore - a.compositeScore);
