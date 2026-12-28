@@ -8,8 +8,11 @@
  * @module Neo.ai.services.fleet.acp.registrySchema
  */
 
+import {isHiddenCodePoint} from './permissionFormatting.mjs';
+
 /**
  * Timestamp of the bundled initial registry snapshot shipped alongside this module.
+ * Bundled from `agentclientprotocol/registry` (Apache-2.0).
  * @type {String}
  */
 export const BUNDLED_SNAPSHOT_DATE = '2026-12-28T01:09:00.000Z';
@@ -21,36 +24,37 @@ export const BUNDLED_SNAPSHOT_DATE = '2026-12-28T01:09:00.000Z';
 export const SUPPORTED_SCHEMA_MAJOR = 1;
 
 /**
- * Maximum lengths and collection ceilings applied to foreign registry strings and maps.
+ * Maximum lengths and collection ceilings applied to foreign registry strings and executable fields.
+ * Display strings (`name`, `description`, `author`, `license`) are sanitized and bounded;
+ * executable strings (`cmd`, `package`, `arg`, `envKey`, `envValue`) are preserved verbatim or
+ * refused when over the ceiling.
  * @type {Object}
  */
 export const FOREIGN_TEXT_LIMITS = Object.freeze({
-    arg          : 512,
+    arg          : 4096,
     author       : 160,
-    cmd          : 256,
+    cmd          : 512,
     description  : 500,
     envKey       : 128,
-    envValue     : 512,
+    envValue     : 16384,
     id           : 128,
     license      : 120,
     maxArgs      : 64,
     maxAuthors   : 16,
     maxEnvEntries: 64,
     name         : 120,
-    package      : 256,
+    package      : 512,
     url          : 512,
     version      : 64
 });
 
 const
-    // ASCII C0/DEL, C1 controls, and Unicode bidirectional override / isolate formatting characters.
-    CONTROL_CHAR_RE  = /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g,
-    WHITESPACE_RE    = /\s+/g,
-    AGENT_ID_RE      = /^[a-z0-9][a-z0-9._-]{0,127}$/i,
+    WHITESPACE_RE     = /\s+/g,
+    AGENT_ID_RE       = /^[a-z0-9][a-z0-9._-]{0,127}$/i,
     SCHEMA_VERSION_RE = /^(\d+)(?:\.\d+\.\d+)?$/,
-    SHA256_HEX_RE    = /^[0-9a-f]{64}$/i,
-    PLATFORM_KEY_RE  = /^[a-z0-9][a-z0-9._-]{1,63}$/i,
-    PLATFORM_ALIASES = Object.freeze({
+    SHA256_HEX_RE     = /^[0-9a-f]{64}$/i,
+    PLATFORM_KEY_RE   = /^[a-z0-9][a-z0-9._-]{1,63}$/i,
+    PLATFORM_ALIASES  = Object.freeze({
         darwin : 'darwin',
         linux  : 'linux',
         macos  : 'darwin',
@@ -67,6 +71,19 @@ const
     });
 
 /**
+ * @summary Checks whether `cp` is a whitespace/line-separator code point that should collapse to
+ * a single ASCII space when sanitizing display text.
+ * @param {Number} cp
+ * @returns {Boolean}
+ */
+function isWhitespaceSeparatorCodePoint(cp) {
+    return cp === 0x09 || cp === 0x0A || cp === 0x0B || cp === 0x0C || cp === 0x0D ||
+        cp === 0x85 || cp === 0xA0 || cp === 0x1680 ||
+        (cp >= 0x2000 && cp <= 0x200A) ||
+        cp === 0x2028 || cp === 0x2029 || cp === 0x202F || cp === 0x205F || cp === 0x3000
+}
+
+/**
  * @summary Checks whether `value` is a plain JSON object (not null, not an array).
  * @param {*} value
  * @returns {Boolean}
@@ -76,8 +93,9 @@ function isPlainObject(value) {
 }
 
 /**
- * @summary Sanitizes a foreign string into plain bounded single-line text with all ASCII/Unicode
- * control and bidirectional override characters stripped.
+ * @summary Sanitizes a foreign display string into plain bounded single-line text using the shared
+ * `isHiddenCodePoint()` classifier so all control, format, invisible, tag, filler, and bidirectional
+ * characters are removed consistently.
  * @param {*} value
  * @param {Number} maxLength
  * @returns {String|null} Sanitized string, or `null` when `value` is not a string.
@@ -87,16 +105,58 @@ export function sanitizeForeignText(value, maxLength) {
         return null
     }
 
-    const cleaned = value
-        .replace(CONTROL_CHAR_RE, ' ')
-        .replace(WHITESPACE_RE, ' ')
-        .trim();
+    let stripped = '';
+
+    for (const char of value) {
+        const cp = char.codePointAt(0);
+
+        if (isHiddenCodePoint(char, cp)) {
+            if (isWhitespaceSeparatorCodePoint(cp)) {
+                stripped += ' '
+            }
+        } else {
+            stripped += char
+        }
+    }
+
+    const cleaned = stripped.replace(WHITESPACE_RE, ' ').trim();
 
     return cleaned.length > maxLength ? cleaned.slice(0, maxLength).trimEnd() : cleaned
 }
 
 /**
- * @summary Sanitizes a foreign URL string (stripping control chars, enforcing max length) and
+ * @summary Validates an executable string (`cmd`, `package`, `args[i]`, or `env` value) without
+ * modifying whitespace, line breaks, or truncating content. Refuses non-strings, NUL bytes,
+ * disallowed empty strings, and strings exceeding `maxLength`.
+ * @param {*} value
+ * @param {Object} options
+ * @param {Boolean} [options.allowEmpty=false]
+ * @param {String} options.fieldName
+ * @param {Number} options.maxLength
+ * @returns {{ok: Boolean, value?: String, reason?: String}}
+ */
+function validateExecutableString(value, {allowEmpty = false, fieldName, maxLength}) {
+    if (typeof value !== 'string') {
+        return {ok: false, reason: `${fieldName} must be a string`}
+    }
+
+    if (value.includes('\u0000')) {
+        return {ok: false, reason: `${fieldName} must not contain NUL bytes`}
+    }
+
+    if (!allowEmpty && value.trim().length === 0) {
+        return {ok: false, reason: `${fieldName} must be a non-empty string`}
+    }
+
+    if (value.length > maxLength) {
+        return {ok: false, reason: `${fieldName} exceeds ${maxLength} characters`}
+    }
+
+    return {ok: true, value}
+}
+
+/**
+ * @summary Strips hidden/control characters from a foreign URL string, enforces max length, and
  * verifies it is a well-formed `https:` URL.
  * @param {*} value
  * @param {String} fieldName
@@ -107,8 +167,15 @@ export function validateHttpsUrl(value, fieldName = 'url') {
         return {ok: false, reason: `${fieldName} must be a string`}
     }
 
-    // Reject control chars embedded inside a URL after stripping whitespace/controls into a clean string
-    const cleaned = value.replace(CONTROL_CHAR_RE, '').trim();
+    let stripped = '';
+
+    for (const char of value) {
+        if (!isHiddenCodePoint(char, char.codePointAt(0))) {
+            stripped += char
+        }
+    }
+
+    const cleaned = stripped.trim();
 
     if (!cleaned) {
         return {ok: false, reason: `${fieldName} must be a non-empty https URL`}
@@ -134,7 +201,8 @@ export function validateHttpsUrl(value, fieldName = 'url') {
 }
 
 /**
- * @summary Validates an optional array of command-line arguments as bounded plain strings.
+ * @summary Validates an optional array of command-line arguments verbatim (no whitespace collapsing
+ * or truncation; over-limit entries are refused with a reason).
  * @param {*} args
  * @param {String} label
  * @returns {{ok: Boolean, value?: String[], reason?: String}}
@@ -155,20 +223,25 @@ function validateArgs(args, label) {
     const out = [];
 
     for (let i = 0; i < args.length; i++) {
-        const cleaned = sanitizeForeignText(args[i], FOREIGN_TEXT_LIMITS.arg);
+        const result = validateExecutableString(args[i], {
+            allowEmpty: true,
+            fieldName : `${label}.args[${i}]`,
+            maxLength : FOREIGN_TEXT_LIMITS.arg
+        });
 
-        if (cleaned === null) {
-            return {ok: false, reason: `${label}.args[${i}] must be a string`}
+        if (!result.ok) {
+            return result
         }
 
-        out.push(cleaned)
+        out.push(result.value)
     }
 
     return {ok: true, value: out}
 }
 
 /**
- * @summary Validates an optional string-to-string environment map for a distribution descriptor.
+ * @summary Validates an optional string-to-string environment map verbatim (preserving spaces, line
+ * breaks, and long JSON configs up to `FOREIGN_TEXT_LIMITS.envValue`; refusing over-limit entries).
  * @param {*} env
  * @param {String} label
  * @returns {{ok: Boolean, value?: Object, reason?: String}}
@@ -191,26 +264,34 @@ function validateEnvMap(env, label) {
     const out = {};
 
     for (const [rawKey, rawVal] of entries) {
-        const
-            key = sanitizeForeignText(rawKey, FOREIGN_TEXT_LIMITS.envKey),
-            val = sanitizeForeignText(rawVal, FOREIGN_TEXT_LIMITS.envValue);
+        const keyResult = validateExecutableString(rawKey, {
+            allowEmpty: false,
+            fieldName : `${label}.env key`,
+            maxLength : FOREIGN_TEXT_LIMITS.envKey
+        });
 
-        if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') {
-            return {ok: false, reason: `${label}.env has an invalid key`}
+        if (!keyResult.ok || rawKey.includes('=') || rawKey === '__proto__' || rawKey === 'constructor' || rawKey === 'prototype') {
+            return {ok: false, reason: keyResult.ok ? `${label}.env has an invalid key` : keyResult.reason}
         }
 
-        if (val === null) {
-            return {ok: false, reason: `${label}.env.${key} must be a string`}
+        const valResult = validateExecutableString(rawVal, {
+            allowEmpty: true,
+            fieldName : `${label}.env.${rawKey}`,
+            maxLength : FOREIGN_TEXT_LIMITS.envValue
+        });
+
+        if (!valResult.ok) {
+            return valResult
         }
 
-        out[key] = val
+        out[keyResult.value] = valResult.value
     }
 
     return {ok: true, value: out}
 }
 
 /**
- * @summary Validates an `npx` or `uvx` package distribution descriptor.
+ * @summary Validates an `npx` or `uvx` package distribution descriptor preserving executable fields verbatim.
  * @param {*} spec
  * @param {String} kind `'npx'` or `'uvx'`
  * @returns {{ok: Boolean, value?: Object, reason?: String}}
@@ -220,10 +301,14 @@ function validatePackageDistribution(spec, kind) {
         return {ok: false, reason: `distribution.${kind} must be an object`}
     }
 
-    const pkg = sanitizeForeignText(spec.package, FOREIGN_TEXT_LIMITS.package);
+    const pkgResult = validateExecutableString(spec.package, {
+        allowEmpty: false,
+        fieldName : `distribution.${kind}.package`,
+        maxLength : FOREIGN_TEXT_LIMITS.package
+    });
 
-    if (!pkg) {
-        return {ok: false, reason: `distribution.${kind}.package must be a non-empty string`}
+    if (!pkgResult.ok) {
+        return pkgResult
     }
 
     const argsResult = validateArgs(spec.args, `distribution.${kind}`);
@@ -234,7 +319,7 @@ function validatePackageDistribution(spec, kind) {
 
     if (!envResult.ok) return envResult;
 
-    const result = {package: pkg};
+    const result = {package: pkgResult.value};
 
     if (argsResult.value.length > 0) result.args = argsResult.value;
     if (Object.keys(envResult.value).length > 0) result.env = envResult.value;
@@ -244,7 +329,7 @@ function validatePackageDistribution(spec, kind) {
 
 /**
  * @summary Validates a `binary` distribution map, enforcing that every target's `archive` uses
- * `https:` and carries a non-empty `cmd` plus optional valid `sha256`, `args`, and `env`.
+ * `https:` and carries an exact non-empty `cmd` plus optional valid `sha256`, `args`, and `env`.
  * @param {*} binary
  * @returns {{ok: Boolean, value?: Object, reason?: String}}
  */
@@ -274,10 +359,14 @@ function validateBinaryDistribution(binary) {
 
         if (!archiveResult.ok) return archiveResult;
 
-        const cmd = sanitizeForeignText(spec.cmd, FOREIGN_TEXT_LIMITS.cmd);
+        const cmdResult = validateExecutableString(spec.cmd, {
+            allowEmpty: false,
+            fieldName : `distribution.binary.${platformKey}.cmd`,
+            maxLength : FOREIGN_TEXT_LIMITS.cmd
+        });
 
-        if (!cmd) {
-            return {ok: false, reason: `distribution.binary.${platformKey}.cmd must be a non-empty string`}
+        if (!cmdResult.ok) {
+            return cmdResult
         }
 
         if (spec.sha256 !== undefined) {
@@ -296,7 +385,7 @@ function validateBinaryDistribution(binary) {
 
         const target = {
             archive: archiveResult.value,
-            cmd
+            cmd    : cmdResult.value
         };
 
         if (spec.sha256 !== undefined) target.sha256 = spec.sha256.trim().toLowerCase();
@@ -400,7 +489,7 @@ export function validateRegistryEntry(rawEntry) {
         if (siteResult.ok) website = siteResult.value
     }
 
-    let licenseUrl = null;
+    let   licenseUrl    = null;
     const rawLicenseUrl = rawEntry.licenseUrl ?? rawEntry.license_url;
 
     if (rawLicenseUrl !== undefined && rawLicenseUrl !== null && rawLicenseUrl !== '') {
@@ -569,6 +658,15 @@ export function evaluateAgentRunnability(entry, {
     availableCommands = null,
     platform          = process.platform
 } = {}) {
+    if (entry.privateOverrideError) {
+        return {
+            method  : null,
+            reason  : `private override refused: ${entry.privateOverrideError}`,
+            runnable: false,
+            target  : null
+        }
+    }
+
     const
         {label, targets} = resolvePlatformTargets(platform, arch),
         dist             = entry.distribution,
@@ -617,13 +715,17 @@ export function evaluateAgentRunnability(entry, {
 
 /**
  * @summary Merges public and private agent entries so private entries win by `id`, records whether
- * each private entry overrides a public entry, and returns records sorted deterministically by name.
+ * each private entry overrides a public entry, prevents refused private overrides from silently
+ * falling back to a matching public entry, and returns records sorted deterministically by name.
  * @param {Object[]} publicAgents
  * @param {Object[]} [privateAgents=[]]
+ * @param {Object[]} [privateRejected=[]]
  * @returns {Object[]}
  */
-export function mergeRegistryEntries(publicAgents, privateAgents = []) {
-    const byId = Object.create(null);
+export function mergeRegistryEntries(publicAgents, privateAgents = [], privateRejected = []) {
+    const
+        byId            = Object.create(null),
+        validPrivateIds = new Set();
 
     for (const agent of publicAgents) {
         byId[agent.id] = {
@@ -636,10 +738,22 @@ export function mergeRegistryEntries(publicAgents, privateAgents = []) {
     for (const agent of privateAgents) {
         const hadPublic = Object.prototype.hasOwnProperty.call(byId, agent.id);
 
+        validPrivateIds.add(agent.id);
         byId[agent.id] = {
             ...agent,
             overridesPublic: hadPublic,
             source         : 'private'
+        }
+    }
+
+    for (const rejected of privateRejected) {
+        if (rejected?.id && !validPrivateIds.has(rejected.id) && Object.prototype.hasOwnProperty.call(byId, rejected.id)) {
+            byId[rejected.id] = {
+                ...byId[rejected.id],
+                overridesPublic     : true,
+                privateOverrideError: rejected.reason || 'invalid private entry',
+                source              : 'private'
+            }
         }
     }
 

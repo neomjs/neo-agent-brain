@@ -185,7 +185,109 @@ test.describe('ACP registrySchema — pure validation, sanitization, and runnabi
         }
 
         expect(sanitizeForeignText('  hello\x00\tworld  ', 10)).toBe('hello worl');
-        expect(validateHttpsUrl(`https://example.com/${'a'.repeat(600)}`, 'icon').ok).toBe(false)
+        expect(validateHttpsUrl(`https://example.com/${'a'.repeat(600)}`, 'icon').ok).toBe(false);
+
+        // Shared isHiddenCodePoint() strips zero-width space, word joiner, soft hyphen, tag chars, and Hangul filler
+        const hiddenCases = [
+            {expected: 'AlphaBeta', input: 'Alpha\u200BBeta', label: 'zero-width space'},
+            {expected: 'WordJoin', input: 'Word\u2060Join', label: 'word joiner'},
+            {expected: 'SoftHyphen', input: 'Soft\u00ADHyphen', label: 'soft hyphen'},
+            {expected: 'TagClean', input: 'Tag\u{E0061}\u{E0062}Clean', label: 'tag characters'}
+        ];
+
+        for (const {expected, input, label} of hiddenCases) {
+            const res = validateRegistryEntry(makeEntry({
+                description: `Desc ${input}`,
+                id         : 'hidden-char-agent',
+                name       : input
+            }));
+
+            expect(res.ok, `${label} entry remains valid after stripping`).toBe(true);
+            expect(res.entry.name, `${label} stripped from name`).toBe(expected);
+            expect(res.entry.description, `${label} stripped from description`).toBe(`Desc ${expected}`)
+        }
+
+        // A name consisting solely of Hangul filler collapses to empty and is refused.
+        const hangulOnly = validateRegistryEntry(makeEntry({id: 'hangul-filler', name: '\u3164\u3164'}));
+        expect(hangulOnly.ok).toBe(false);
+        expect(hangulOnly.reason).toContain('name')
+    });
+
+    test('executable fields (cmd, package, args, env values) arrive verbatim or are refused when past the limit', () => {
+        const
+            longArg     = 'a'.repeat(600),
+            longJsonEnv = JSON.stringify({
+                featureFlags: {multiWindow: true, telemetry: false},
+                nestedConfig: 'x'.repeat(800)
+            }),
+            rawEntry    = makeEntry({
+                distribution: {
+                    binary: {
+                        'darwin-aarch64': {
+                            archive: 'https://example.com/agent.tar.gz',
+                            args   : ['keep  two  spaces', 'line1\nline2', longArg],
+                            cmd    : './my  agent  bin',
+                            env    : {
+                                JSON_CFG : longJsonEnv,
+                                MULTILINE: 'first\nsecond  spaced'
+                            }
+                        }
+                    },
+                    npx: {
+                        args   : ['keep  two  spaces', 'row1\nrow2', longArg],
+                        env    : {JSON_CFG: longJsonEnv},
+                        package: '@scope/my-agent@1.2.3'
+                    }
+                },
+                id: 'verbatim-exec'
+            });
+
+        expect(longJsonEnv.length).toBeGreaterThan(800);
+
+        const validated = validateRegistryEntry(rawEntry);
+
+        expect(validated.ok).toBe(true);
+        expect(validated.entry.distribution.binary['darwin-aarch64'].cmd).toBe('./my  agent  bin');
+        expect(validated.entry.distribution.binary['darwin-aarch64'].args).toEqual(['keep  two  spaces', 'line1\nline2', longArg]);
+        expect(validated.entry.distribution.binary['darwin-aarch64'].env).toEqual({
+            JSON_CFG : longJsonEnv,
+            MULTILINE: 'first\nsecond  spaced'
+        });
+        expect(validated.entry.distribution.npx.package).toBe('@scope/my-agent@1.2.3');
+        expect(validated.entry.distribution.npx.args).toEqual(['keep  two  spaces', 'row1\nrow2', longArg]);
+        expect(validated.entry.distribution.npx.env.JSON_CFG).toBe(longJsonEnv);
+
+        // One character past each executable limit is refused with an explicit reason (never silently truncated).
+        const overArg = validateRegistryEntry(makeEntry({
+            distribution: {npx: {args: ['x'.repeat(FOREIGN_TEXT_LIMITS.arg + 1)], package: '@example/a'}}
+        }));
+        expect(overArg.ok).toBe(false);
+        expect(overArg.reason).toContain('exceeds');
+
+        const overEnv = validateRegistryEntry(makeEntry({
+            distribution: {npx: {env: {BIG: 'x'.repeat(FOREIGN_TEXT_LIMITS.envValue + 1)}, package: '@example/a'}}
+        }));
+        expect(overEnv.ok).toBe(false);
+        expect(overEnv.reason).toContain('exceeds');
+
+        const overCmd = validateRegistryEntry(makeEntry({
+            distribution: {
+                binary: {
+                    'darwin-aarch64': {
+                        archive: 'https://example.com/a.tar.gz',
+                        cmd    : 'x'.repeat(FOREIGN_TEXT_LIMITS.cmd + 1)
+                    }
+                }
+            }
+        }));
+        expect(overCmd.ok).toBe(false);
+        expect(overCmd.reason).toContain('exceeds');
+
+        const overPkg = validateRegistryEntry(makeEntry({
+            distribution: {npx: {package: 'x'.repeat(FOREIGN_TEXT_LIMITS.package + 1)}}
+        }));
+        expect(overPkg.ok).toBe(false);
+        expect(overPkg.reason).toContain('exceeds')
     });
 
     test('rejects unsupported schema versions, invalid sha256 digests, and duplicate ids', () => {

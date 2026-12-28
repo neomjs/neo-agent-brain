@@ -5,15 +5,15 @@ setup({
     appConfig: {name: 'AcpRegistryServiceTest', isMounted: () => true, vnodeInitialising: false}
 });
 
-import {test, expect} from '@playwright/test';
-import fs             from 'node:fs';
-import os             from 'node:os';
-import path           from 'node:path';
-import process        from 'node:process';
-import Neo            from 'neo.mjs/src/Neo.mjs';
-import * as core      from 'neo.mjs/src/core/_export.mjs';
-import AiConfig        from '../../../../../../../ai/config.template.mjs';
-import RegistryService from '../../../../../../../ai/services/fleet/acp/RegistryService.mjs';
+import {test, expect}          from '@playwright/test';
+import fs                      from 'node:fs';
+import os                      from 'node:os';
+import path                    from 'node:path';
+import process                 from 'node:process';
+import Neo                     from 'neo.mjs/src/Neo.mjs';
+import * as core               from 'neo.mjs/src/core/_export.mjs';
+import AiConfig                from '../../../../../../../ai/config.template.mjs';
+import RegistryService         from '../../../../../../../ai/services/fleet/acp/RegistryService.mjs';
 import {BUNDLED_SNAPSHOT_DATE} from '../../../../../../../ai/services/fleet/acp/registrySchema.mjs';
 
 const SNAPSHOT_PATH = path.resolve(process.cwd(), 'ai/services/fleet/acp/registrySnapshot.json');
@@ -37,13 +37,15 @@ function makeTempDataDir() {
 }
 
 /**
- * @summary Creates an isolated non-singleton `RegistryService` instance for one test.
+ * @summary Creates an isolated non-singleton `RegistryService` instance for one test with an
+ * offline default `fetchImpl` so background refreshes never touch the real network.
  * @param {Object} [config]
  * @returns {Neo.ai.services.fleet.acp.RegistryService}
  */
 function createService(config = {}) {
     return Neo.create(IsolatedRegistryService, {
         commandChecker: () => true,
+        fetchImpl     : async () => { throw new Error('offline test default') },
         ...config
     })
 }
@@ -83,7 +85,7 @@ test.describe('Neo.ai.services.fleet.acp.RegistryService', () => {
             expect(list.lastError).toBeNull();
 
             // Sorted alphabetically by name
-            const names = list.agents.map(agent => agent.name);
+            const names  = list.agents.map(agent => agent.name);
             const sorted = [...names].sort((a, b) => a.localeCompare(b, 'en', {sensitivity: 'base'}));
             expect(names).toEqual(sorted);
 
@@ -216,9 +218,9 @@ test.describe('Neo.ai.services.fleet.acp.RegistryService', () => {
     });
 
     test('AC-2: no network, slow timeout, half a file, and wrong schema version all keep the last good list and report its date', async () => {
-        const dataDir = makeTempDataDir();
-        const rawDoc  = JSON.parse(fs.readFileSync(SNAPSHOT_PATH, 'utf8'));
-        let   clockMs = Date.parse('2026-12-28T08:00:00.000Z');
+        const dataDir  = makeTempDataDir();
+        const rawDoc   = JSON.parse(fs.readFileSync(SNAPSHOT_PATH, 'utf8'));
+        let   clockMs  = Date.parse('2026-12-28T08:00:00.000Z');
         let   scenario = 'seed';
 
         const fetchImpl = async (url, init) => {
@@ -254,6 +256,26 @@ test.describe('Neo.ai.services.fleet.acp.RegistryService', () => {
                 })
             }
 
+            if (scenario === 'empty-agents') {
+                return mockResponse({
+                    body  : JSON.stringify({agents: [], version: '1.0.0'}),
+                    status: 200
+                })
+            }
+
+            if (scenario === 'all-broken') {
+                return mockResponse({
+                    body  : JSON.stringify({
+                        agents : [
+                            {id: 'broken-1', name: 123},
+                            {distribution: {binary: {'darwin-aarch64': {archive: 'http://insecure.invalid/a.tgz', cmd: './a'}}}, id: 'broken-2', name: 'Bad', version: '1.0.0'}
+                        ],
+                        version: '1.0.0'
+                    }),
+                    status: 200
+                })
+            }
+
             return mockResponse({status: 503})
         };
 
@@ -267,7 +289,7 @@ test.describe('Neo.ai.services.fleet.acp.RegistryService', () => {
             const seedDate = seeded.fetchedAt;
             expect(events).toHaveLength(1);
 
-            for (const nextScenario of ['no-network', 'slow-timeout', 'half-file', 'wrong-schema']) {
+            for (const nextScenario of ['no-network', 'slow-timeout', 'half-file', 'wrong-schema', 'empty-agents', 'all-broken']) {
                 scenario = nextScenario;
                 clockMs += 25 * 60 * 60 * 1000;
 
@@ -284,7 +306,11 @@ test.describe('Neo.ai.services.fleet.acp.RegistryService', () => {
                 expect(list.fetchedAt).toBe(seedDate);
                 expect(list.stale).toBe(true);
                 expect(list.lastError).toBe(res.error);
-                expect(events).toHaveLength(1)
+                expect(events).toHaveLength(1);
+
+                // Disk cache must still hold the 5 seeded agents (empty/broken answers never overwrite it).
+                const disk = JSON.parse(fs.readFileSync(service.getCacheFilePath(), 'utf8'));
+                expect(disk.agents, `${nextScenario} keeps disk cache intact`).toHaveLength(5)
             }
 
             // Corrupt disk cache on cold start falls back cleanly to the bundled 46-entry snapshot
@@ -404,19 +430,197 @@ test.describe('Neo.ai.services.fleet.acp.RegistryService', () => {
                 reason  : 'no build for windows-x86_64',
                 runnable: false,
                 target  : null
-            })
+            });
+
+            // A trailing comma (unparseable JSON) keeps the last good private override in memory instead of reverting to public.
+            const privatePath = service.getPrivateFilePath();
+            const priorStat   = fs.statSync(privatePath);
+
+            fs.writeFileSync(privatePath, '{"agents":[{"id":"broken",}]}', 'utf8');
+            fs.utimesSync(privatePath, new Date(priorStat.mtimeMs + 2000), new Date(priorStat.mtimeMs + 2000));
+
+            const duringSyntaxError = service.getAgent(targetId, {arch: 'arm64', platform: 'darwin'});
+            expect(duringSyntaxError).toMatchObject({
+                id             : targetId,
+                name           : `${origName} (Private)`,
+                overridesPublic: true,
+                runnable       : true,
+                source         : 'private',
+                version        : '9.9.9-local'
+            });
+            expect(service.listAgents({arch: 'arm64', platform: 'darwin'}).rejected.some(
+                item => item.source === 'private' && item.reason.includes('invalid private registry JSON')
+            )).toBe(true);
+
+            // A parseable private file with one broken field on a public id marks that id runnable:false with the reason instead of returning the public entry.
+            const syntaxStat = fs.statSync(privatePath);
+
+            fs.writeFileSync(privatePath, JSON.stringify({
+                agents: [{
+                    description : 'Broken private override for public id',
+                    distribution: {
+                        binary: {
+                            'darwin-aarch64': {
+                                archive: 'http://insecure.local/bad.tar.gz',
+                                cmd    : './bad'
+                            }
+                        }
+                    },
+                    id     : targetId,
+                    name   : `${origName} (Broken Private)`,
+                    version: '9.9.9-broken'
+                }]
+            }, null, 2), 'utf8');
+            fs.utimesSync(privatePath, new Date(syntaxStat.mtimeMs + 2000), new Date(syntaxStat.mtimeMs + 2000));
+
+            const refusedOverride = service.getAgent(targetId, {arch: 'arm64', platform: 'darwin'});
+            expect(refusedOverride).toMatchObject({
+                id             : targetId,
+                method         : null,
+                overridesPublic: true,
+                runnable       : false,
+                source         : 'private',
+                target         : null
+            });
+            expect(refusedOverride.reason).toContain('private override refused');
+            expect(refusedOverride.reason).toContain('https')
         } finally {
             service.destroy();
             fs.rmSync(dataDir, {force: true, recursive: true})
         }
     });
 
-    test('singleton export is an observable Neo.core.Base instance', () => {
+    test('stale reads trigger one background refresh, pause after failure, and treat cache from another registryUrl as stale', async () => {
+        const dataDir = makeTempDataDir();
+        const rawDoc  = JSON.parse(fs.readFileSync(SNAPSHOT_PATH, 'utf8'));
+        let   clockMs = Date.parse('2026-12-28T10:00:00.000Z');
+
+        // 1. Old list + read gives exactly one background request and emits change when updated.
+        {
+            let   requests = 0;
+            const events   = [];
+
+            const service = createService({
+                dataDir,
+                fetchImpl: async () => {
+                    requests++;
+                    return mockResponse({
+                        body   : JSON.stringify({agents: rawDoc.agents.slice(0, 4), version: '1.0.0'}),
+                        headers: {ETag: '"bg-v1"'},
+                        status : 200
+                    })
+                },
+                now: () => clockMs
+            });
+            service.on('change', payload => events.push(payload));
+
+            try {
+                const immediate = service.listAgents({arch: 'arm64', platform: 'darwin'});
+                expect(immediate.source).toBe('bundled');
+                expect(immediate.agents).toHaveLength(46);
+
+                // Second read while in-flight shares the single request.
+                service.getAgent(rawDoc.agents[0].id, {arch: 'arm64', platform: 'darwin'});
+
+                await expect.poll(() => events.length).toBe(1);
+                expect(requests).toBe(1);
+                expect(service.listAgents({arch: 'arm64', platform: 'darwin'}).agents).toHaveLength(4);
+                expect(requests).toBe(1)
+            } finally {
+                service.destroy()
+            }
+        }
+
+        // 2. Offline failure triggers once and pauses subsequent reads/refreshes instead of hammering.
+        {
+            const offlineDir = makeTempDataDir();
+            let   requests   = 0;
+
+            const service = createService({
+                dataDir  : offlineDir,
+                fetchImpl: async () => {
+                    requests++;
+                    throw new Error('ENETUNREACH')
+                },
+                now: () => clockMs
+            });
+
+            try {
+                service.listAgents({arch: 'arm64', platform: 'darwin'});
+                await expect.poll(() => service.lastError !== null).toBe(true);
+                expect(requests).toBe(1);
+
+                for (let i = 0; i < 20; i++) {
+                    service.listAgents({arch: 'arm64', platform: 'darwin'});
+                    const res = await service.refresh();
+                    expect(res.status).toBe('backoff')
+                }
+
+                expect(requests).toBe(1);
+
+                // After the failure pause elapses, one retry runs.
+                clockMs += 6 * 60 * 1000;
+                const retried = await service.refresh();
+                expect(retried.status).toBe('fallback');
+                expect(requests).toBe(2)
+            } finally {
+                service.destroy();
+                fs.rmSync(offlineDir, {force: true, recursive: true})
+            }
+        }
+
+        // 3. A disk cache written for a different registryUrl counts as stale and fetches without sending the old ETag.
+        {
+            const otherUrlDir = makeTempDataDir();
+            const seenHeaders = [];
+
+            fs.writeFileSync(path.join(otherUrlDir, 'acp-registry-cache.json'), JSON.stringify({
+                agents       : rawDoc.agents.slice(0, 2),
+                etag         : '"other-url-etag"',
+                fetchedAt    : new Date(clockMs).toISOString(),
+                lastCheckedAt: clockMs,
+                registryUrl  : 'https://other-registry.example.com/registry.json',
+                schemaVersion: 1,
+                version      : '1.0.0'
+            }, null, 2), 'utf8');
+
+            const service = createService({
+                dataDir  : otherUrlDir,
+                fetchImpl: async (_url, init) => {
+                    seenHeaders.push(init.headers);
+                    return mockResponse({
+                        body   : JSON.stringify({agents: rawDoc.agents.slice(0, 6), version: '1.0.0'}),
+                        headers: {ETag: '"new-url-etag"'},
+                        status : 200
+                    })
+                },
+                now: () => clockMs
+            });
+
+            try {
+                const firstRead = service.listAgents({arch: 'arm64', platform: 'darwin'});
+                expect(firstRead.stale).toBe(true);
+                expect(firstRead.agents).toHaveLength(2);
+
+                await expect.poll(() => seenHeaders.length).toBe(1);
+                expect(seenHeaders[0]['If-None-Match']).toBeUndefined();
+                await expect.poll(() => service.listAgents({arch: 'arm64', platform: 'darwin'}).agents.length).toBe(6)
+            } finally {
+                service.destroy();
+                fs.rmSync(otherUrlDir, {force: true, recursive: true})
+            }
+        }
+
+        fs.rmSync(dataDir, {force: true, recursive: true})
+    });
+
+    test('singleton export is an observable Neo.core.Base instance without dead reset() helper', () => {
         expect(RegistryService.className).toBe('Neo.ai.services.fleet.acp.RegistryService');
         expect(typeof RegistryService.on).toBe('function');
         expect(typeof RegistryService.fire).toBe('function');
         expect(typeof RegistryService.listAgents).toBe('function');
         expect(typeof RegistryService.getAgent).toBe('function');
-        expect(typeof RegistryService.refresh).toBe('function')
+        expect(typeof RegistryService.refresh).toBe('function');
+        expect(RegistryService.reset).toBeUndefined()
     })
 });

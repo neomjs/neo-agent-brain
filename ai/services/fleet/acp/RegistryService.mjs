@@ -13,11 +13,12 @@ import {
 }                            from './registrySchema.mjs';
 
 const
-    CACHE_FILE     = 'acp-registry-cache.json',
-    PRIVATE_FILE   = 'acp-registry-private.json',
-    SNAPSHOT_URL   = new URL('./registrySnapshot.json', import.meta.url),
-    CACHE_SCHEMA   = 1,
-    FILE_MODE      = 0o600;
+    CACHE_FILE             = 'acp-registry-cache.json',
+    PRIVATE_FILE           = 'acp-registry-private.json',
+    SNAPSHOT_URL           = new URL('./registrySnapshot.json', import.meta.url),
+    CACHE_SCHEMA           = 1,
+    FAILURE_RETRY_PAUSE_MS = 5 * 60 * 1000,
+    FILE_MODE              = 0o600;
 
 /**
  * @summary Checks whether an executable command exists on the host's `PATH`.
@@ -171,6 +172,18 @@ class RegistryService extends Base {
      */
     lastCheckedAt = null
     /**
+     * Epoch ms of the most recent network refresh attempt (success or failure) for failure backoff.
+     * @member {Number|null} lastAttemptAt=null
+     * @protected
+     */
+    lastAttemptAt = null
+    /**
+     * Public registry URL from which the currently held cached/live list was fetched, or `null` for bundled.
+     * @member {String|null} registryUrl=null
+     * @protected
+     */
+    registryUrl = null
+    /**
      * Last HTTP `ETag` returned by the public registry endpoint, if any.
      * @member {String|null} etag=null
      * @protected
@@ -255,30 +268,6 @@ class RegistryService extends Base {
     }
 
     /**
-     * @summary Resets in-memory state so the next read reloads cleanly from disk/bundled snapshot.
-     * Intended for isolated tests.
-     * @protected
-     */
-    reset() {
-        this.set({
-            catalogDigest   : null,
-            etag            : null,
-            fetchedAt       : BUNDLED_SNAPSHOT_DATE,
-            inFlightRefresh : null,
-            lastCheckedAt   : null,
-            lastError       : null,
-            loaded          : false,
-            privateAgents   : [],
-            privateFileStamp: null,
-            privateRejected : [],
-            publicAgents    : [],
-            publicRejected  : [],
-            source          : 'bundled',
-            version         : '1.0.0'
-        })
-    }
-
-    /**
      * @summary Loads the bundled initial snapshot shipped with the Brain package.
      * @returns {{agents: Object[], fetchedAt: String, rejected: Object[], version: String}}
      * @protected
@@ -324,7 +313,7 @@ class RegistryService extends Base {
                 version: payload.version
             });
 
-            if (!parsed.ok) {
+            if (!parsed.ok || parsed.agents.length === 0) {
                 return null
             }
 
@@ -341,6 +330,7 @@ class RegistryService extends Base {
                 etag         : typeof payload.etag === 'string' && payload.etag ? payload.etag : null,
                 fetchedAt,
                 lastCheckedAt: Number.isFinite(lastCheckedAt) ? lastCheckedAt : null,
+                registryUrl  : typeof payload.registryUrl === 'string' && payload.registryUrl ? payload.registryUrl : null,
                 rejected     : parsed.rejected.map(item => ({...item, source: 'cache'})),
                 version      : parsed.version
             }
@@ -360,6 +350,7 @@ class RegistryService extends Base {
             etag         : this.etag,
             fetchedAt    : this.fetchedAt,
             lastCheckedAt: this.lastCheckedAt,
+            registryUrl  : this.registryUrl,
             schemaVersion: CACHE_SCHEMA,
             version      : this.version
         };
@@ -369,13 +360,15 @@ class RegistryService extends Base {
 
     /**
      * @summary Reads and validates `acp-registry-private.json` beside the cache when its file
-     * signature changed. Emits `change` when loaded private overrides modify the effective catalog.
+     * signature changed. While the file cannot be parsed, the last good private entries stay in
+     * memory so a syntax typo never silently reverts an overridden id back to the public entry.
+     * Emits `change` when loaded private overrides modify the effective catalog.
      * @param {Boolean} [emitChange=true]
      * @protected
      */
     syncPrivateFile(emitChange = true) {
         const privatePath = this.getPrivateFilePath();
-        let nextStamp = 'absent';
+        let   nextStamp   = 'absent';
 
         try {
             const stat = fs.statSync(privatePath);
@@ -383,8 +376,7 @@ class RegistryService extends Base {
             nextStamp = `${stat.mtimeMs}:${stat.size}`
         } catch (error) {
             if (error?.code !== 'ENOENT') {
-                this.privateAgents   = [];
-                this.privateRejected = [{id: null, reason: `failed to stat private registry: ${error.message}`, source: 'private'}];
+                this.privateRejected  = [{id: null, reason: `failed to stat private registry: ${error.message}`, source: 'private'}];
                 this.privateFileStamp = null;
                 return
             }
@@ -408,11 +400,11 @@ class RegistryService extends Base {
                     this.privateAgents   = parsed.agents;
                     this.privateRejected = parsed.rejected.map(item => ({...item, source: 'private'}))
                 } else {
-                    this.privateAgents   = [];
+                    // Keep the last good private entries while the file shape is invalid.
                     this.privateRejected = [{id: null, reason: parsed.reason, source: 'private'}]
                 }
             } catch (error) {
-                this.privateAgents   = [];
+                // Keep the last good private entries while the file cannot be parsed.
                 this.privateRejected = [{id: null, reason: `invalid private registry JSON: ${error.message}`, source: 'private'}]
             }
         }
@@ -435,6 +427,7 @@ class RegistryService extends Base {
                 this.etag           = cached.etag;
                 this.fetchedAt      = cached.fetchedAt;
                 this.lastCheckedAt  = cached.lastCheckedAt;
+                this.registryUrl    = cached.registryUrl;
                 this.version        = cached.version;
                 this.source         = 'cache'
             } else {
@@ -445,13 +438,14 @@ class RegistryService extends Base {
                 this.etag           = null;
                 this.fetchedAt      = bundled.fetchedAt;
                 this.lastCheckedAt  = null;
+                this.registryUrl    = null;
                 this.version        = bundled.version;
                 this.source         = 'bundled'
             }
 
             this.loaded = true;
             this.syncPrivateFile(false);
-            this.catalogDigest = computeCatalogDigest(mergeRegistryEntries(this.publicAgents, this.privateAgents));
+            this.catalogDigest = computeCatalogDigest(mergeRegistryEntries(this.publicAgents, this.privateAgents, this.privateRejected));
             return
         }
 
@@ -466,7 +460,7 @@ class RegistryService extends Base {
      * @protected
      */
     reconcileCatalogDigest(emitChange) {
-        const merged     = mergeRegistryEntries(this.publicAgents, this.privateAgents);
+        const merged     = mergeRegistryEntries(this.publicAgents, this.privateAgents, this.privateRejected);
         const nextDigest = computeCatalogDigest(merged);
         const changed    = this.catalogDigest !== null && nextDigest !== this.catalogDigest;
 
@@ -485,12 +479,25 @@ class RegistryService extends Base {
     }
 
     /**
-     * @summary Returns whether the kept public registry is stale (either its last refresh failed or
-     * its last check/fetch is older than `AiConfig.fleet.acp.registryMaxAgeMs`).
+     * @summary Reports whether the currently kept list came from a different `AiConfig.fleet.acp.registryUrl`.
+     * @returns {Boolean}
+     * @protected
+     */
+    hasRegistryUrlChanged() {
+        return this.registryUrl !== null && this.registryUrl !== AiConfig.fleet.acp.registryUrl
+    }
+
+    /**
+     * @summary Returns whether the kept public registry is stale (from another `registryUrl`,
+     * last refresh failed, or older than `AiConfig.fleet.acp.registryMaxAgeMs`).
      * @returns {Boolean}
      * @protected
      */
     isStale() {
+        if (this.hasRegistryUrlChanged()) {
+            return true
+        }
+
         if (this.lastError) {
             return true
         }
@@ -506,12 +513,42 @@ class RegistryService extends Base {
     }
 
     /**
+     * @summary Triggers an unawaited background `refresh()` on read when the kept list is stale or
+     * came from another `registryUrl`, bounded by the daily interval and failure backoff pause.
+     * @protected
+     */
+    maybeTriggerRefresh() {
+        if (this.isDestroyed || this.inFlightRefresh) {
+            return
+        }
+
+        const
+            nowMs        = this.currentTimeMs(),
+            maxAgeMs     = AiConfig.fleet.acp.registryMaxAgeMs,
+            retryPauseMs = Math.min(FAILURE_RETRY_PAUSE_MS, maxAgeMs),
+            urlChanged   = this.hasRegistryUrlChanged();
+
+        if (!urlChanged) {
+            if (this.lastCheckedAt !== null && nowMs - this.lastCheckedAt < maxAgeMs) {
+                return
+            }
+
+            if (this.lastError && this.lastAttemptAt !== null && nowMs - this.lastAttemptAt < retryPauseMs) {
+                return
+            }
+        }
+
+        this.refresh().catch(() => {})
+    }
+
+    /**
      * @summary Fetches the public ACP agent registry with conditional `ETag` (`If-None-Match`) and
-     * a bounded timeout, at most once per `AiConfig.fleet.acp.registryMaxAgeMs` unless `force` is
-     * true. Any network, timeout, truncated-file, or schema error leaves the kept list untouched
-     * and records `lastError`.
+     * a bounded timeout, at most once per `AiConfig.fleet.acp.registryMaxAgeMs` (with a retry pause
+     * after failed attempts) unless `force` is true or `AiConfig.fleet.acp.registryUrl` changed.
+     * Any network, timeout, truncated-file, unknown-schema, or zero-usable-agent response leaves
+     * the kept list untouched in memory and on disk and records `lastError`.
      * @param {Object} [options]
-     * @param {Boolean} [options.force=false] Bypass the daily freshness interval.
+     * @param {Boolean} [options.force=false] Bypass the daily freshness interval and failure pause.
      * @returns {Promise<{changed: Boolean, error: String|null, fetchedAt: String, source: String, stale: Boolean, status: String}>}
      */
     async refresh({force = false} = {}) {
@@ -521,21 +558,37 @@ class RegistryService extends Base {
             return this.inFlightRefresh
         }
 
-        const nowMs    = this.currentTimeMs();
-        const maxAgeMs = AiConfig.fleet.acp.registryMaxAgeMs;
+        const
+            nowMs        = this.currentTimeMs(),
+            maxAgeMs     = AiConfig.fleet.acp.registryMaxAgeMs,
+            retryPauseMs = Math.min(FAILURE_RETRY_PAUSE_MS, maxAgeMs),
+            urlChanged   = this.hasRegistryUrlChanged();
 
-        if (!force && this.lastCheckedAt !== null && nowMs - this.lastCheckedAt < maxAgeMs) {
-            return {
-                changed  : false,
-                error    : this.lastError,
-                fetchedAt: this.fetchedAt,
-                source   : this.source,
-                stale    : this.isStale(),
-                status   : 'fresh'
+        if (!force && !urlChanged) {
+            if (this.lastCheckedAt !== null && nowMs - this.lastCheckedAt < maxAgeMs) {
+                return {
+                    changed  : false,
+                    error    : this.lastError,
+                    fetchedAt: this.fetchedAt,
+                    source   : this.source,
+                    stale    : this.isStale(),
+                    status   : 'fresh'
+                }
+            }
+
+            if (this.lastError && this.lastAttemptAt !== null && nowMs - this.lastAttemptAt < retryPauseMs) {
+                return {
+                    changed  : false,
+                    error    : this.lastError,
+                    fetchedAt: this.fetchedAt,
+                    source   : this.source,
+                    stale    : true,
+                    status   : 'backoff'
+                }
             }
         }
 
-        const run = this.performRefresh(nowMs);
+        const run = this.performRefresh(nowMs, {urlChanged});
 
         this.inFlightRefresh = run;
 
@@ -550,24 +603,31 @@ class RegistryService extends Base {
 
     /**
      * @summary Executes one bounded HTTP fetch against `AiConfig.fleet.acp.registryUrl`, validates
-     * the payload, persists valid updates atomically, and emits `change` if the merged catalog moved.
+     * the payload, refuses answers containing zero usable agents, persists valid updates atomically,
+     * and emits `change` if the merged catalog moved.
      * @param {Number} startedAtMs
+     * @param {Object} [options]
+     * @param {Boolean} [options.urlChanged=false]
      * @returns {Promise<{changed: Boolean, error: String|null, fetchedAt: String, source: String, stale: Boolean, status: String}>}
      * @protected
      */
-    async performRefresh(startedAtMs) {
+    async performRefresh(startedAtMs, {urlChanged = false} = {}) {
         const
             url       = AiConfig.fleet.acp.registryUrl,
             timeoutMs = AiConfig.fleet.acp.registryTimeoutMs,
             fetcher   = this.fetchImpl ?? globalThis.fetch,
             headers   = {Accept: 'application/json'};
 
-        if (this.etag) {
+        this.lastAttemptAt = startedAtMs;
+
+        if (this.etag && !urlChanged) {
             headers['If-None-Match'] = this.etag
         }
 
         const fallback = reason => {
-            this.lastError = reason;
+            if (!this.isDestroyed) {
+                this.lastError = reason
+            }
 
             return {
                 changed  : false,
@@ -594,12 +654,17 @@ class RegistryService extends Base {
             return fallback(error?.message || 'network request failed')
         }
 
+        if (this.isDestroyed) {
+            return fallback('service destroyed')
+        }
+
         if (response.status === 304) {
             const responseEtag = response.headers?.get?.('etag');
 
             if (responseEtag) this.etag = responseEtag;
 
             this.lastCheckedAt = startedAtMs;
+            this.registryUrl   = url;
             this.lastError     = null;
 
             if (this.source === 'bundled') {
@@ -635,10 +700,18 @@ class RegistryService extends Base {
             return fallback(`invalid registry JSON: ${error?.message || 'parse error'}`)
         }
 
+        if (this.isDestroyed) {
+            return fallback('service destroyed')
+        }
+
         const parsed = parseRegistryDocument(raw);
 
         if (!parsed.ok) {
             return fallback(parsed.reason)
+        }
+
+        if (parsed.agents.length === 0) {
+            return fallback('registry response contained no usable agents')
         }
 
         const responseEtag = response.headers?.get?.('etag') || null;
@@ -650,6 +723,7 @@ class RegistryService extends Base {
         this.etag           = responseEtag;
         this.fetchedAt      = isoNow;
         this.lastCheckedAt  = startedAtMs;
+        this.registryUrl    = url;
         this.source         = 'live';
         this.lastError      = null;
 
@@ -672,23 +746,12 @@ class RegistryService extends Base {
     }
 
     /**
-     * @summary Builds the command-availability lookup function for runnability evaluation.
-     * @param {Object|Function|undefined} availableCommands
+     * @summary Builds a per-read cached host-command availability lookup backed by `probeHostCommand()`.
      * @param {String} platform
      * @returns {Function}
      * @protected
      */
-    buildCommandProbe(availableCommands, platform) {
-        if (typeof availableCommands === 'function') {
-            return availableCommands
-        }
-
-        if (availableCommands && typeof availableCommands === 'object') {
-            return cmd => Object.prototype.hasOwnProperty.call(availableCommands, cmd)
-                ? Boolean(availableCommands[cmd])
-                : this.probeHostCommand(cmd, platform)
-        }
-
+    createCommandProbe(platform) {
         const cache = Object.create(null);
 
         return cmd => {
@@ -722,13 +785,13 @@ class RegistryService extends Base {
      * @param {Object} entry
      * @param {Object} options
      * @param {String} options.arch
-     * @param {Function} options.availableCommands
+     * @param {Function} options.commandProbe
      * @param {String} options.platform
      * @returns {Object}
      * @protected
      */
-    projectAgentRecord(entry, {arch, availableCommands, platform}) {
-        const runnability = evaluateAgentRunnability(entry, {arch, availableCommands, platform});
+    projectAgentRecord(entry, {arch, commandProbe, platform}) {
+        const runnability = evaluateAgentRunnability(entry, {arch, availableCommands: commandProbe, platform});
 
         return structuredClone({
             ...entry,
@@ -743,50 +806,50 @@ class RegistryService extends Base {
     /**
      * @summary Returns caller-owned agent records sorted by name, each annotated with `runnable`,
      * `method`, `target`, `reason`, `source`, and `overridesPublic`, alongside the kept list's
-     * provenance (`fetchedAt`, `source`, `stale`, `version`, `rejected`, `lastError`).
+     * provenance (`fetchedAt`, `source`, `stale`, `version`, `rejected`, `lastError`). Starts an
+     * unawaited background `refresh()` when the kept list is stale or came from another `registryUrl`.
      * @param {Object} [options]
      * @param {String} [options.platform=process.platform]
      * @param {String} [options.arch=process.arch]
-     * @param {Object|Function} [options.availableCommands] Optional override for `npx`/`uvx` availability.
      * @returns {{agents: Object[], fetchedAt: String, lastError: String|null, rejected: Object[], source: String, stale: Boolean, version: String}}
      */
     listAgents({
-        arch              = process.arch,
-        availableCommands,
-        platform          = process.platform
+        arch     = process.arch,
+        platform = process.platform
     } = {}) {
         this.ensureLoaded();
 
         const
-            probe  = this.buildCommandProbe(availableCommands, platform),
-            merged = mergeRegistryEntries(this.publicAgents, this.privateAgents),
-            agents = merged.map(entry => this.projectAgentRecord(entry, {arch, availableCommands: probe, platform}));
+            probe  = this.createCommandProbe(platform),
+            merged = mergeRegistryEntries(this.publicAgents, this.privateAgents, this.privateRejected),
+            agents = merged.map(entry => this.projectAgentRecord(entry, {arch, commandProbe: probe, platform})),
+            result = {
+                agents,
+                fetchedAt: this.fetchedAt,
+                lastError: this.lastError,
+                rejected : structuredClone([...this.publicRejected, ...this.privateRejected]),
+                source   : this.source,
+                stale    : this.isStale(),
+                version  : this.version
+            };
 
-        return {
-            agents,
-            fetchedAt: this.fetchedAt,
-            lastError: this.lastError,
-            rejected : structuredClone([...this.publicRejected, ...this.privateRejected]),
-            source   : this.source,
-            stale    : this.isStale(),
-            version  : this.version
-        }
+        this.maybeTriggerRefresh();
+        return result
     }
 
     /**
      * @summary Returns one caller-owned agent record by `id` (with runnability and provenance),
-     * or `null` when absent.
+     * or `null` when absent. Starts an unawaited background `refresh()` when the kept list is stale
+     * or came from another `registryUrl`.
      * @param {String} id
      * @param {Object} [options]
      * @param {String} [options.platform=process.platform]
      * @param {String} [options.arch=process.arch]
-     * @param {Object|Function} [options.availableCommands]
      * @returns {Object|null}
      */
     getAgent(id, {
-        arch              = process.arch,
-        availableCommands,
-        platform          = process.platform
+        arch     = process.arch,
+        platform = process.platform
     } = {}) {
         if (typeof id !== 'string' || !id.trim()) {
             return null
@@ -795,16 +858,14 @@ class RegistryService extends Base {
         this.ensureLoaded();
 
         const
-            merged = mergeRegistryEntries(this.publicAgents, this.privateAgents),
-            entry  = merged.find(item => item.id === id);
+            merged = mergeRegistryEntries(this.publicAgents, this.privateAgents, this.privateRejected),
+            entry  = merged.find(item => item.id === id),
+            record = entry
+                ? this.projectAgentRecord(entry, {arch, commandProbe: this.createCommandProbe(platform), platform})
+                : null;
 
-        if (!entry) {
-            return null
-        }
-
-        const probe = this.buildCommandProbe(availableCommands, platform);
-
-        return this.projectAgentRecord(entry, {arch, availableCommands: probe, platform})
+        this.maybeTriggerRefresh();
+        return record
     }
 }
 
