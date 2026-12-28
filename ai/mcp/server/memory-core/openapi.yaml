@@ -3949,7 +3949,7 @@ paths:
                 runway:
                   type: object
                   nullable: true
-                  description: "Optional canonical Engine cold-ready contributor runway summary (`contractVersion: 1`), preserving complete/unknown/stale/red stock and evidence-shelf-first low-water cues."
+                  description: "Optional canonical Engine cold-ready contributor runway summary (`contractVersion: 2`), preserving complete/unknown/stale/red stock and evidence-shelf-first low-water cues."
       responses:
         '200':
           description: "`{publishedAt, tracked, refused}`: the entries written, and each refused identity with its reason."

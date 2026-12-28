@@ -578,7 +578,7 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(incompleteObs.observation.status).toBe('unknown');
         expect(incompleteObs.observation.adjust).toBeNull();
 
-        // AC-3: contract version 1 summary is refused with a sentence naming both versions (1 and 2)
+        // AC-3: contract version 1 summary is refused with a sentence naming both versions (1 and 2); OpenAPI advertises the accepted version
         const v1Error = sanitizeRunwayForCopy({contractVersion: 1}).error;
         expect(v1Error).toMatch(/\b1\b.*\b2\b/);
         expect(sanitizeRunwayForCopy({...invalidExceeded, readyNumbers: [-1]}).error).toMatch(/readyNumbers/);
@@ -589,6 +589,13 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
             seats     : {'@ada': {authored: [], reviewing: []}},
             runway    : {contractVersion: 1}
         }, {isAgent: () => true, now: NOW_MS})).toThrow(/contractVersion 1.*2/);
+        const advertised = Number(fs.readFileSync(path.resolve('ai/mcp/server/memory-core/openapi.yaml'), 'utf8').match(/runway:[\s\S]{0,200}contractVersion:\s*(\d+)/)?.[1]);
+        expect(advertised).toBe(COLD_READY_CONTRACT_VERSION);
+        writeOpenWorkCopy('@operator', {
+            observedAt: POST_CUT_AT, coverage: 'complete', tracked: ['@ada'],
+            seats: {'@ada': {authored: [], reviewing: []}}, runway: {...projectRunwaySummary(baseRaw, {now: NOW_MS}), contractVersion: advertised}
+        }, {isAgent: () => true, now: NOW_MS});
+        expect(ownOpenWorkOf('@ada', {now: NOW_MS}).runway.contractVersion).toBe(COLD_READY_CONTRACT_VERSION);
 
         // Pulse reader ignores non-governed repositories without issuing any reads
         const pulseReader = createRunwayPulseReader({repos: [REPO_FULL]});
