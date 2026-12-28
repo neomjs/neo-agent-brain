@@ -1775,6 +1775,40 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
             expect(calls4).toHaveLength(2);
             expect(await state.read(k4)).toMatchObject({state: 'failed', outcomeReason: ROTATION_SESSION_NOT_STARTED});
 
+            // Postponed retry arm: clean-exit attempt 1 misses 60s, attempt 2 defers (`human-input-active`),
+            // then a new session takes the seat -> resolves `delivered` rather than `failed` (`session-rotate-superseded`).
+            await writeHolder('old-6');
+            let   now6   = Date.now(), step6 = 0;
+            const k6     = getWakeRecordKey({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c6'}),
+                  calls6 = [];
+            const r6 = rotationReceiver([], {
+                listenerStateDir,
+                clock                : () => now6,
+                rotationRetryMs      : 60_000,
+                rotationConfirmWaitMs: 60_000,
+                dispatch             : async record => {
+                    calls6.push(record);
+                    return ++step6 === 1 ? 'delivered' : {outcome: 'deferred', outcomeReason: 'human-input-active'}
+                }
+            });
+            await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c6', envelope: rotationEnvelope({eventId: 'session-rotate:MESSAGE:c6', payload: {...heldEnvelope().payload, receiptMessageId: 'MESSAGE:c6'}})});
+            await r6.drain();
+            expect(calls6).toHaveLength(1);
+            expect(await state.read(k6)).toMatchObject({state: 'pending', deferReason: ROTATION_AWAITING_SESSION_START});
+
+            now6 += 60_000;
+            await r6.drain();
+            expect(calls6).toHaveLength(2);
+            expect(await state.read(k6)).toMatchObject({state: 'pending', deferReason: 'human-input-active', sessionStartMissCount: 1});
+
+            await writeHolder('new-6', 11);
+            now6 += 5_000;
+            await r6.drain();
+            expect(calls6).toHaveLength(2);
+            const lateDelivered = await state.read(k6);
+            expect(lateDelivered).toMatchObject({state: 'delivered', outcomeReason: ROTATION_SESSION_CONFIRMED_DELIVERED});
+            expect(readReceiverAnswer(lateDelivered)).toMatchObject({answer: 'delivered', state: 'delivered'});
+
             // Arm 4 (AC-4): no holder record -> clean exit finishes delivered immediately (ends as today).
             await fs.unlink(listenerFile);
             const k5     = getWakeRecordKey({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c5'}),

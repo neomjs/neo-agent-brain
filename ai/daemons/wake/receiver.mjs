@@ -386,6 +386,7 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs, log
  *   headroom over the route's `attemptTimeoutMs`.
  * @param {Number} [options.watchdogIntervalMs=STEP_WATCHDOG_INTERVAL_MS]
  * @param {Number} [options.rotationRetryMs=ROTATION_RETRY_MS] How soon a deferred rotation is asked again.
+ * @param {Number} [options.rotationConfirmWaitMs=ROTATION_CONFIRM_WAIT_MS] How long a clean-exit rotation waits for a new seat session before re-asking.
  * @param {Function} [options.clock=Date.now] The clock a rotation's deadline is read against.
  * @param {Function} [options.readScreenLocked] `() => Boolean|null`, the host's lock state; a locked screen
  *   parks a rotation without an activation (`sessionRotation.mjs`).
@@ -400,24 +401,24 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs, log
 export function createWakeReceiver({
     manifest,
     state,
-    dispatch           = dispatchLocalWake,
-    dispatchPrimary    = stagePrimaryWake,
-    readSpoolPointer   = readPrivateWakeJson,
-    manifestPath       = null,
-    contextProbe       = probeSessionContext,
-    logger             = console,
-    maxBodyBytes       = DEFAULT_MAX_BODY_BYTES,
-    onAccepted         = null,
-    onStuck            = null,
-    stepBoundsMs       = STEP_BOUNDS_MS,
+    dispatch              = dispatchLocalWake,
+    dispatchPrimary       = stagePrimaryWake,
+    readSpoolPointer      = readPrivateWakeJson,
+    manifestPath          = null,
+    contextProbe          = probeSessionContext,
+    logger                = console,
+    maxBodyBytes          = DEFAULT_MAX_BODY_BYTES,
+    onAccepted            = null,
+    onStuck               = null,
+    stepBoundsMs          = STEP_BOUNDS_MS,
     watchdogIntervalMs    = STEP_WATCHDOG_INTERVAL_MS,
     rotationRetryMs       = ROTATION_RETRY_MS,
     rotationConfirmWaitMs = ROTATION_CONFIRM_WAIT_MS,
     clock                 = Date.now,
-    readScreenLocked   = readHostScreenLocked,
-    findSeatApp        = findRotationApp,
-    appRetryMs         = ROTATION_APP_RETRY_MS,
-    listenerStateDir   = manifestPath ? path.join(path.dirname(manifestPath), 'listeners') : null
+    readScreenLocked      = readHostScreenLocked,
+    findSeatApp           = findRotationApp,
+    appRetryMs            = ROTATION_APP_RETRY_MS,
+    listenerStateDir      = manifestPath ? path.join(path.dirname(manifestPath), 'listeners') : null
 } = {}) {
     if (!manifest?.routes || !(state instanceof WakeReceiverState)) {
         throw new Error('createWakeReceiver requires a loaded manifest and WakeReceiverState');

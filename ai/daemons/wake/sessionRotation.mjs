@@ -534,21 +534,24 @@ export function evaluateGuiRotationDispatch({record, holder, now, screenLocked, 
 
     const postTimeout = (record.attemptTimeoutCount || 0) > 0 || sessionStartMissCount > 0;
 
-    if ((record.attemptTimeoutCount || 0) > 0) {
+    if (postTimeout) {
+        const hadTimeout = (record.attemptTimeoutCount || 0) > 0;
         if (isDeliveredOutcome(lateOutcome) || isNewSeatSession(baseline, holder)) {
+            const outcomeReason = hadTimeout ? ROTATION_TIMEOUT_CONFIRMED_DELIVERED : ROTATION_SESSION_CONFIRMED_DELIVERED;
             return end('delivered', {
-                outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED, holdStartedAt: null, lastTranscriptGrowthAt: null,
-                waitStage    : 'delivered', recipientObservedAt: nowIso, dispatchFinishedAt: nowIso
-            }, 'log', `[Wake Receiver] rotation delivered ${sub} (${ROTATION_TIMEOUT_CONFIRMED_DELIVERED})`)
+                outcomeReason, holdStartedAt: null, lastTranscriptGrowthAt: null,
+                waitStage: 'delivered', recipientObservedAt: nowIso, dispatchFinishedAt: nowIso
+            }, 'log', `[Wake Receiver] rotation delivered ${sub} (${outcomeReason})`)
         }
-        if (latePending && !isRotationExpired(record, now)) {
+        if (hadTimeout && latePending && !isRotationExpired(record, now)) {
             return end('pending', {deferredAt: nowIso, deferReason: ROTATION_ATTEMPT_TIMED_OUT, seatHolder: baseline ?? null},
                 null, null, 'defer', {retryKind: 'app'})
         }
         if (!extractHolderSessionId(baseline) || !extractHolderSessionId(holder)) {
-            return end('unknown', {
-                outcomeReason: ROTATION_ATTEMPT_TIMED_OUT, holdStartedAt: null, lastTranscriptGrowthAt: null, dispatchFinishedAt: nowIso
-            }, 'warn', `[Wake Receiver] rotation unknown ${sub} (${ROTATION_ATTEMPT_TIMED_OUT})`)
+            const reason = hadTimeout ? ROTATION_ATTEMPT_TIMED_OUT : ROTATION_SESSION_NOT_STARTED;
+            return end(hadTimeout ? 'unknown' : 'failed', {
+                outcomeReason: reason, holdStartedAt: null, lastTranscriptGrowthAt: null, dispatchFinishedAt: nowIso
+            }, hadTimeout ? 'warn' : 'error', `[Wake Receiver] rotation ${hadTimeout ? 'unknown' : 'FAILED'} ${sub} (${reason})`)
         }
     }
 
@@ -680,8 +683,8 @@ export const RECEIVER_ENDED_STATES = Object.freeze(['failed', 'skipped', 'unknow
  *   stays the bound.
  * - `waiting`: `pending`, which includes a deferral (`deferReason`, a locked screen or a closed app among
  *   them), or `dispatching`.
- * - `delivered`: the prompt was typed at `at`. That proves the keystrokes ran, not that a session started:
- *   the fresh session's marker completes the receipt.
+ * - `delivered`: the rotation succeeded at `at` — confirmed by a new seat session when the seat has a holder
+ *   record, or by the clean dispatch exit when none exists. The fresh session's marker completes the receipt.
  * - `ended`: one of {@link RECEIVER_ENDED_STATES}; nothing more happens on the host. An expired rotation's
  *   reason names what it waited for.
  *
