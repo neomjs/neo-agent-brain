@@ -60,6 +60,7 @@ import RequestContextService                                           from '../
 import FleetControlBridge                                              from './FleetControlBridge.mjs';
 import FleetManager                                                    from './FleetManager.mjs';
 import FleetRegistryService                                            from './FleetRegistryService.mjs';
+import AcpWakeService, {createManifestAcpRouteResolver}                from './acp/WakeService.mjs';
 import {FLEET_BRIDGE_STATES, settleFleetBridge, superviseFleetBridge}  from './settleFleetBridge.mjs';
 import {detectMemoryCandidates}                                        from './seatMemoryImport.mjs';
 import {describeOperatorSeatConflation, operatorSeatConflationWarning} from './operatorSeatConflation.mjs';
@@ -996,11 +997,17 @@ async function boot() {
 
         const transportStartedAt = Date.now();
 
+        AcpWakeService.stopping     = false;
+        AcpWakeService.resolveRoute = AiConfig.fleet.wakeReceiverManifestPath
+            ? createManifestAcpRouteResolver({manifestPath: AiConfig.fleet.wakeReceiverManifestPath})
+            : null;
+
         // Claim the transport before starting an observer that can persist or send. A rejected
         // second boot must never compete with the incumbent's ledger or automatic wake path.
         server = await startFleetBridgeServer({
             port,
             bearerToken,
+            acpWakeHandler: AcpWakeService.createHttpHandler(),
             dispatch      : bridgeDispatch,
             eventFanout,
             seatStreamHub,
@@ -1136,6 +1143,7 @@ async function boot() {
                 budgetMs       = AiConfig.fleet.shutdownBudgetMs > 0 ? AiConfig.fleet.shutdownBudgetMs : proofTimeoutMs,
                 remaining      = () => Math.max(0, budgetMs - elapsed());
             console.log(`[fleet] received ${signal}; stopping.`);
+            AcpWakeService.beginShutdown();
             bridgeSupervisor?.stop();
             // no new harness run starts; one in flight dies with the process, and its family's next run sweeps its staging
             harnessAcquisition?.stop();

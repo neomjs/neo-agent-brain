@@ -23,6 +23,15 @@ import {
     redactSecrets,
     summarizeServerUsage
 }                                                      from './servers.mjs';
+import {
+    buildWakeStateSnapshot,
+    cancelQueuedWakes,
+    evaluateWakeDelivery,
+    isWakeProgressEvent,
+    partitionWakeBatch,
+    recordDeliveredWakeReceipt,
+    requeueAuthRequiredWakeBatch
+}                                                      from './seatWake.mjs';
 import {pickAmbientEnv}                                from '../deriveHarnessLaunchSpec.mjs';
 import {normalizeSecureMcpEndpoint, planeMcpResources} from '../mcpWireParsing.mjs';
 
@@ -49,7 +58,8 @@ const DEFAULT_PROTOCOL_VERSION = 1;
  * Events: `update` `{replay, seat, seq, sessionId, update}` for each `session/update` as it arrived, `replay` being
  * `true` while the agent repeats an old conversation; `log` `{seat, text}` for what it writes to its error output;
  * `permission` `{decision, options, seat, sessionId, toolCall}` when a permission request settles; `turnStart`
- * `{content, seat, sessionId}` and `turnEnd` `{answer, error, seat, sessionId, stopReason, usage}` around each prompt.
+ * `{content, seat, sessionId}` and `turnEnd` `{answer, error, seat, sessionId, stopReason, usage}` around each prompt;
+ * `wake` `{coalescedCount, deliveryIds, promptId, seat, sessionId}` once the agent accepts a coalesced wake prompt.
  * @class Neo.ai.services.fleet.acp.Seat
  * @extends Neo.core.Base
  */
@@ -109,6 +119,11 @@ class Seat extends Base {
          */
         env: null,
         /**
+         * Maximum recently delivered wake IDs kept in memory for retry deduplication on this seat.
+         * @member {Number} maxDeliveredWakes=512
+         */
+        maxDeliveredWakes: 512,
+        /**
          * The MCP servers of the session, in the protocol's own form. Used directly when {@link #serverPlan} is null.
          * @member {Object[]|null} mcpServers=null
          */
@@ -124,6 +139,12 @@ class Seat extends Base {
          * @reactive
          */
         pendingPermissions_: 0,
+        /**
+         * Number of wake digests currently queued in memory waiting for this seat's turn or login.
+         * @member {Number} pendingWakes_=0
+         * @reactive
+         */
+        pendingWakes_: 0,
         /**
          * Decides what the agent may do: `(params, {seat, signal}) => optionId | decision`, which may be a promise.
          * `params` has the `toolCall` and the `options`. Without a decider, or with an answer that is none of the
@@ -195,6 +216,12 @@ class Seat extends Base {
          */
         usageNow: null,
         /**
+         * Secret-free summary of queued wake digests and login-wait status for cards and observers.
+         * @member {Object|null} wakeState_=null
+         * @reactive
+         */
+        wakeState_: null,
+        /**
          * Institutional working rules delivered once in the first prompt's embedded context for each session.
          * @member {String|null} workingRules=null
          */
@@ -207,6 +234,12 @@ class Seat extends Base {
      * @protected
      */
     activeSecrets = new Set()
+    /**
+     * Currently running coalesced wake prompt batch awaiting agent acceptance, or `null` between wake turns.
+     * @member {Object|null} activeWakeTurn=null
+     * @protected
+     */
+    activeWakeTurn = null
     /**
      * What the agent said about itself: `{authMethods, capabilities, info, protocolVersion}`, `null` before its first hello.
      * @member {Object|null} agent=null
@@ -228,6 +261,12 @@ class Seat extends Base {
      * @protected
      */
     connection = null
+    /**
+     * Bounded in-memory index of wake `deliveryId`s already accepted by this seat's agent.
+     * @member {Map<String, Object>} deliveredWakes
+     * @protected
+     */
+    deliveredWakes = new Map()
     /**
      * The state the end of the process leads to. Only {@link #stop} makes it `stopped`.
      * @member {String} endState='failed'
@@ -337,6 +376,19 @@ class Seat extends Base {
      * @member {Neo.ai.services.fleet.acp.Usage|null} usage=null
      */
     usage = null
+    /**
+     * Monotonic counter used to identify coalesced wake prompts accepted by this seat.
+     * @member {Number} wakePromptSeq=0
+     * @protected
+     */
+    wakePromptSeq = 0
+    /**
+     * In-memory coalescing queue of wake digests waiting for this seat's turn or login to finish.
+     * Ends with the seat; durable work remains in the wake receiver and mailbox.
+     * @member {Object[]} wakeQueue=[]
+     * @protected
+     */
+    wakeQueue = []
 
     /**
      * @summary Runs the negotiated protocol's authentication RPC (`authenticate` or `auth/login`).
@@ -360,17 +412,21 @@ class Seat extends Base {
     }
 
     /**
-     * An idle seat flushes any deferred server reload first, then takes the next queued prompt.
+     * An idle seat flushes any deferred server reload first, then queued prompts, then coalesced wake digests.
      * @param {String} value
      * @param {String} oldValue
      * @protected
      */
     afterSetState(value, oldValue) {
+        this.updateWakeState();
+
         if (value === 'idle' && !this.reloading) {
             if (this.pendingReload) {
                 this.flushPendingReload().catch(Neo.emptyFn)
             } else if (this.queue.length) {
                 this.runTurn(this.queue.shift())
+            } else if (this.wakeQueue.length) {
+                this.flushWakeQueue()
             }
         }
     }
@@ -436,6 +492,25 @@ class Seat extends Base {
     }
 
     /**
+     * @summary Removes already-settled wake digests from {@link #wakeQueue} before the next idle turn
+     * so messages handled during an active turn never trigger a redundant wake prompt.
+     * @param {String[]} deliveryIds
+     * @returns {Number} Count of queued wake entries removed.
+     */
+    cancelPendingWakes(deliveryIds=[]) {
+        let me = this;
+
+        const {cleared, queue} = cancelQueuedWakes(me.wakeQueue, deliveryIds);
+
+        if (cleared > 0) {
+            me.wakeQueue = queue;
+            me.updateWakeState()
+        }
+
+        return cleared
+    }
+
+    /**
      * @param {Object} config
      */
     construct(config) {
@@ -443,6 +518,7 @@ class Seat extends Base {
 
         this.rememberSecrets(this.mcpServers);
         this.serverState = this.buildServerState();
+        this.updateWakeState();
 
         if (this.transcriptDir) {
             this.transcript = Neo.create(Transcript, {
@@ -463,14 +539,61 @@ class Seat extends Base {
     }
 
     /**
+     * @summary Delivers or queues a wake digest for this seat with optional session scoping and
+     * `deliveryId` idempotency, returning immediately without blocking the caller on agent turn work.
+     *
+     * When the seat is `idle`, the digest kicks off `session/prompt` immediately and answers
+     * `deferred (in-flight)`; a follow-up check returns `delivered` only once the agent has produced
+     * genuine turn progress (a non-replay progress `session/update`, `session/request_permission`, or
+     * turn completion). While the seat is `busy`, `asks`, `login`, or `starting`, incoming digests
+     * accumulate in memory in {@link #wakeQueue} without cancelling any running turn and coalesce into
+     * one bounded prompt once the seat becomes `idle`. Digests for a stopped, ending, or failed seat
+     * are refused with an explicit reason and never start a second session.
+     * @param {Object}        options
+     * @param {String|null}   [options.deliveryId=null]     Stable wake delivery identifier (`recordKey`) used for retry deduplication.
+     * @param {String}        options.digest                Formatted wake digest text (`formatLocalWakeDigest`).
+     * @param {Object|null}   [options.envelope=null]       Structured wake envelope for bounded batch coalescing via `formatPrimaryWakeBatch`.
+     * @param {String[]|null} [options.sourceEventIds=null] Source event identifiers belonging to this digest.
+     * @returns {Promise<Object>} Immediate non-blocking outcome `{accepted, status, ...}`.
+     */
+    deliverWake(options={}) {
+        let me = this;
+
+        const {entry, immediate} = evaluateWakeDelivery(me, options);
+
+        if (immediate) return Promise.resolve(immediate);
+
+        me.wakeQueue.push(entry);
+        me.updateWakeState();
+
+        const startedNow = me.state === 'idle' && !me.reloading && !me.pendingReload;
+
+        if (startedNow) {
+            me.flushWakeQueue()
+        }
+
+        return Promise.resolve({
+            accepted    : false,
+            duplicate   : false,
+            pendingWakes: me.pendingWakes,
+            reason      : startedNow ? 'in-flight' : `seat-${me.state}`,
+            state       : me.state,
+            status      : 'deferred'
+        })
+    }
+
+    /**
      * Kills the agent. {@link #stop} is the gentle way.
      * @param {...*} args
      */
     destroy(...args) {
+        this.activeWakeTurn = null;
+        this.deliveredWakes.clear();
         this.pendingReload  = null;
         this.pendingServers = null;
         this.stderrRedactor = null;
         this.updateStream   = null;
+        this.wakeQueue      = [];
         this.signal('SIGKILL');
         this.connection?.destroy();
         this.transcript?.destroy();
@@ -561,10 +684,50 @@ class Seat extends Base {
             me.reloading = null;
             resolveRun();
 
-            if (!me.isDestroyed && !me.ending && me.state === 'idle' && !me.pendingReload && me.queue.length) {
-                me.runTurn(me.queue.shift())
+            if (!me.isDestroyed && !me.ending && me.state === 'idle' && !me.pendingReload) {
+                if (me.queue.length) {
+                    me.runTurn(me.queue.shift())
+                } else if (me.wakeQueue.length) {
+                    me.flushWakeQueue()
+                }
             }
         }
+    }
+
+    /**
+     * @summary Drains queued wake digests in {@link #wakeQueue} into one bounded coalesced `session/prompt`
+     * turn when the seat is idle, using `formatPrimaryWakeBatch` capped at `MAX_PRIMARY_WAKE_BATCH_EVENTS`
+     * events and `MAX_WAKE_BATCH_BYTES` bytes. Overflow entries remain queued for the next idle boundary.
+     * @protected
+     */
+    flushWakeQueue() {
+        let me = this;
+
+        if (!me.wakeQueue.length || me.isDestroyed || me.ending || !me.child || me.state !== 'idle' || me.reloading || me.pendingReload) {
+            return
+        }
+
+        const {overflow, selected, text} = partitionWakeBatch(me.wakeQueue);
+
+        me.wakeQueue = overflow;
+        me.updateWakeState();
+
+        const batch = {
+            coalescedCount: selected.length,
+            deliveryIds   : selected.map(item => item.deliveryId).filter(Boolean),
+            items         : selected,
+            promptId      : `wake-prompt-${++me.wakePromptSeq}`,
+            sessionId     : me.sessionId,
+            settled       : false
+        };
+
+        me.activeWakeTurn = batch;
+        me.runTurn({
+            content  : [{type: 'text', text}],
+            reject   : Neo.emptyFn,
+            resolve  : Neo.emptyFn,
+            wakeBatch: batch
+        })
     }
 
     /**
@@ -728,7 +891,7 @@ class Seat extends Base {
     }
 
     /**
-     * @summary The process is gone. The state says so first, then the waiting prompts are rejected.
+     * @summary The process is gone. The state says so first, then the waiting prompts and wake digests are rejected.
      * @param {String} message
      * @protected
      */
@@ -748,11 +911,13 @@ class Seat extends Base {
             stderrRedactor: null,
             turn          : null,
             turnDone      : null,
-            updateStream  : null
+            updateStream  : null,
+            wakeQueue     : []
         });
 
         me.pendingPermissions = 0;
         me.state              = me.endState;
+        me.updateWakeState();
 
         // The pipes can outlive the process, so a turn that still waits hears of the end here
         connection.close(new Error(me.exitReason));
@@ -787,6 +952,16 @@ class Seat extends Base {
             }
 
             return
+        }
+
+        if (
+            !replay &&
+            me.activeWakeTurn &&
+            !me.activeWakeTurn.settled &&
+            sessionId === me.activeWakeTurn.sessionId &&
+            isWakeProgressEvent(event)
+        ) {
+            me.markActiveWakeAccepted(me.activeWakeTurn)
         }
 
         if (event.type === 'foreground_state') {
@@ -925,6 +1100,14 @@ class Seat extends Base {
             chosen, decisionObj, optionId, rawResult, reason;
 
         me.flushUpdateStream();
+
+        if (
+            me.activeWakeTurn &&
+            !me.activeWakeTurn.settled &&
+            (!params?.sessionId || params.sessionId === me.activeWakeTurn.sessionId)
+        ) {
+            me.markActiveWakeAccepted(me.activeWakeTurn)
+        }
 
         const
             scrubbedToolCall   = me.redact(toolCall),
@@ -1121,6 +1304,67 @@ class Seat extends Base {
     }
 
     /**
+     * @summary Marks the currently executing coalesced wake prompt as accepted by the agent, records all
+     * its `deliveryId`s in {@link #deliveredWakes} for idempotent retry handling, and emits `wake`.
+     * @param {Object} batch Active wake batch created by {@link #flushWakeQueue}.
+     * @protected
+     */
+    markActiveWakeAccepted(batch) {
+        let me = this;
+
+        if (!batch || batch.settled) return;
+
+        batch.settled = true;
+
+        const acceptedAt = new Date().toISOString();
+
+        for (const deliveryId of batch.deliveryIds) {
+            me.recordDeliveredWake(deliveryId, {
+                acceptedAt,
+                coalescedCount: batch.coalescedCount,
+                promptId      : batch.promptId,
+                sessionId     : batch.sessionId
+            })
+        }
+
+        me.updateWakeState();
+        me.isDestroyed || me.fire('wake', {
+            coalescedCount: batch.coalescedCount,
+            deliveryIds   : [...batch.deliveryIds],
+            promptId      : batch.promptId,
+            seat          : me,
+            sessionId     : batch.sessionId
+        })
+    }
+
+    /**
+     * @summary Records an accepted wake delivery id in the bounded in-memory deduplication map.
+     * @param {String} deliveryId
+     * @param {Object} receipt
+     * @protected
+     */
+    recordDeliveredWake(deliveryId, receipt) {
+        recordDeliveredWakeReceipt(this.deliveredWakes, deliveryId, receipt, this.maxDeliveredWakes)
+    }
+
+    /**
+     * @summary Refreshes reactive {@link #pendingWakes} and {@link #wakeState} from the seat's current
+     * state and in-memory wake queue.
+     * @protected
+     */
+    updateWakeState() {
+        let me           = this,
+            pendingCount = me.wakeQueue.length;
+
+        me.pendingWakes = pendingCount;
+        me.wakeState    = buildWakeStateSnapshot({
+            deliveredCount: me.deliveredWakes.size,
+            pendingCount,
+            seatState     : me.state
+        })
+    }
+
+    /**
      * @summary Record a verified call to one handed-over MCP server and refresh {@link #serverState}.
      * @param {String} serverName Handed-over server name or canonical catalog key.
      */
@@ -1259,14 +1503,15 @@ class Seat extends Base {
     }
 
     /**
-     * @param {Object}   turn
-     * @param {Object[]} turn.content
-     * @param {Function} turn.reject
-     * @param {Function} turn.resolve
+     * @param {Object}      turn
+     * @param {Object[]}    turn.content
+     * @param {Function}    turn.reject
+     * @param {Function}    turn.resolve
+     * @param {Object|null} [turn.wakeBatch=null]
      * @returns {Promise<void>}
      * @protected
      */
-    async runTurn({content, reject, resolve}) {
+    async runTurn({content, reject, resolve, wakeBatch=null}) {
         let me           = this,
             promptBlocks = content,
             deliverRules = Boolean(me.workingRules && me.rulesDeliveredSessionId !== me.sessionId),
@@ -1327,6 +1572,10 @@ class Seat extends Base {
                 me.rulesDeliveredSessionId = me.sessionId
             }
 
+            if (wakeBatch && !wakeBatch.settled) {
+                me.markActiveWakeAccepted(wakeBatch)
+            }
+
             me.isDestroyed || me.fire('turnEnd', {
                 answer    : me.redact(answer),
                 background: Boolean(answer?.background),
@@ -1352,7 +1601,20 @@ class Seat extends Base {
                 error = protocolError('session/prompt', {message: me.exitReason})
             }
 
-            const scrubbed = me.redactError(error);
+            const
+                scrubbed     = me.redactError(error),
+                authRequired = scrubbed?.code === ERROR_CODES.authRequired;
+
+            if (authRequired) {
+                requeueAuthRequiredWakeBatch(me.wakeQueue, wakeBatch);
+
+                if (!me.isDestroyed && !me.ending && me.child) {
+                    me.turn  = null;
+                    me.state = 'login'
+                }
+            } else if (wakeBatch && !wakeBatch.settled) {
+                wakeBatch.settled = true
+            }
 
             me.isDestroyed || me.fire('turnEnd', {
                 answer    : null,
@@ -1368,6 +1630,10 @@ class Seat extends Base {
             });
 
             reject(scrubbed)
+        } finally {
+            if (wakeBatch && me.activeWakeTurn === wakeBatch) {
+                me.activeWakeTurn = null
+            }
         }
 
         // A seat that is ending has no next turn, its agent no longer listens

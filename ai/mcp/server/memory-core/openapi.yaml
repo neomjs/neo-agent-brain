@@ -4177,8 +4177,10 @@ paths:
                     url:              {type: string}
                     coalesceWindow:   {type: integer, minimum: 0, maximum: 600}
                     daemonSocketPath: {type: string}
-                    adapter:          {type: string, enum: [osascript, tmux, claude-courier, codex-app-server, opencode-server, kimi-server, kimi-pull-bridge, primary-session]}
+                    adapter:          {type: string, enum: [osascript, tmux, claude-courier, codex-app-server, opencode-server, kimi-server, kimi-pull-bridge, primary-session, acp-session]}
                     appName:          {type: string}
+                    hostUrl:          {type: string}
+                    seatId:           {type: string}
                     envelopePath:     {type: string}
                     lockPath:         {type: string}
                     tokenPath:        {type: string}

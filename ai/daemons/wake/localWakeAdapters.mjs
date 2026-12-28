@@ -12,8 +12,9 @@ import os                 from 'node:os';
 import path               from 'node:path';
 import {spawn, spawnSync} from 'node:child_process';
 
-import {applyHarnessMetadataDefaults}          from './hostHarnessMetadata.mjs';
-import {COURIER_ADAPTER, deliverClaudeCourier} from './claudeCourierTransport.mjs';
+import {ACP_SESSION_ADAPTER, deliverAcpSession} from './acpSessionWake.mjs';
+import {applyHarnessMetadataDefaults}           from './hostHarnessMetadata.mjs';
+import {COURIER_ADAPTER, deliverClaudeCourier}  from './claudeCourierTransport.mjs';
 import {
     INSTANCE_NOT_RUNNING,
     getDefaultInstanceTarget,
@@ -60,6 +61,7 @@ function isLoopbackHost(hostname) {
     return LOOPBACK_HOSTS.has(String(hostname || '').toLowerCase().replace(/^\[|\]$/g, ''));
 }
 const ABORTABLE_ADAPTERS = new Set([
+    'acp-session',
     'opencode-server',
     'kimi-server',
     'webhook',
@@ -236,6 +238,10 @@ export async function dispatchLocalWake(record, dependencies = {}) {
     const timeout = new Promise(resolve => {
         timer = setTimeout(() => {
             controller.abort();
+            if (adapter === 'acp-session') {
+                resolve({outcome: 'deferred', outcomeReason: 'acp-session:attempt-timeout'});
+                return;
+            }
             resolve(abortable ? 'failed' : (rotation ? {
                 outcome      : 'unknown',
                 outcomeReason: ROTATION_ATTEMPT_TIMED_OUT,
@@ -333,6 +339,9 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
         if (meta.appName !== 'Codex' || typeof adapterConfig.codexBinary !== 'string') return skipped('codex-app-server-unconfigured');
         await effects.spawnAsync(adapterConfig.codexBinary, ['debug', 'app-server', 'send-message-v2', digest]);
         return 'delivered';
+    }
+    if (adapter === ACP_SESSION_ADAPTER) {
+        return deliverAcpSession({adapterConfig, digest, effects, meta, record, signal, skipped});
     }
     if (adapter === 'opencode-server') {
         await deliverOpenCode({digest, effects, meta, record, signal});
