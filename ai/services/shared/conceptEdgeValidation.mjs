@@ -15,6 +15,25 @@ export const DEFAULT_FILESYSTEM_IGNORE_PATTERNS = Object.freeze([
     'resources/images', 'resources/fonts'
 ]);
 
+/**
+ * Path segments excluded at any nesting depth (both directories and files, such as git worktree
+ * `.git` pointer files or nested `.neo-ai` runtime state).
+ * @type {ReadonlyArray<String>}
+ */
+export const DEFAULT_FILESYSTEM_IGNORE_SEGMENTS = Object.freeze([
+    '.git', '.neo-ai', '.neo-ai-data'
+]);
+
+/**
+ * Directory segments excluded at any nesting depth (for example host wake-receiver state trees
+ * containing `records/` and `archive/` JSON envelopes, without blocking tracked test files such as
+ * `test/wake-receiver.spec.mjs`).
+ * @type {ReadonlyArray<String>}
+ */
+export const DEFAULT_FILESYSTEM_IGNORE_DIR_SEGMENTS = Object.freeze([
+    'wake-receiver', 'wake-receiver-disabled'
+]);
+
 export const DEFAULT_FILESYSTEM_IGNORE_EXTS = Object.freeze([
     '.jpg', '.jpeg', '.png', '.gif', '.svg', '.webp', '.ico',
     '.woff', '.woff2', '.ttf', '.eot', '.mp3', '.mp4', '.avi',
@@ -119,6 +138,11 @@ export function getRepositoryNodeId(relativePath) {
 
 /**
  * @summary Checks whether a normalized repository-relative path is excluded from filesystem projection.
+ *
+ * Enforces root-anchored `ignorePatterns`, any-depth `ignoreSegments` (such as nested `.git`
+ * internals and `.neo-ai` runtime dirs), any-depth directory-only `ignoreDirSegments` (such as
+ * `wake-receiver` / `wake-receiver-disabled` record trees while preserving files like
+ * `test/wake-receiver.spec.mjs`), and binary `ignoreExts`.
  * @param {String} relativePath
  * @param {Boolean} [isDirectory=false]
  * @param {Object} [options={}]
@@ -128,15 +152,29 @@ export function isIgnoredRepositoryPath(
     relativePath,
     isDirectory = false,
     {
-        ignorePatterns = DEFAULT_FILESYSTEM_IGNORE_PATTERNS,
-        ignoreExts     = DEFAULT_FILESYSTEM_IGNORE_EXTS
+        ignorePatterns    = DEFAULT_FILESYSTEM_IGNORE_PATTERNS,
+        ignoreSegments    = DEFAULT_FILESYSTEM_IGNORE_SEGMENTS,
+        ignoreDirSegments = DEFAULT_FILESYSTEM_IGNORE_DIR_SEGMENTS,
+        ignoreExts        = DEFAULT_FILESYSTEM_IGNORE_EXTS
     } = {}
 ) {
-    if (ignorePatterns.some(pattern => relativePath === pattern || relativePath.startsWith(pattern + '/'))) {
+    const normalized  = String(relativePath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const segments    = normalized ? normalized.split('/') : [];
+    const dirSegments = isDirectory ? segments : segments.slice(0, -1);
+
+    if (ignorePatterns.some(pattern => normalized === pattern || normalized.startsWith(pattern + '/'))) {
         return true;
     }
 
-    return !isDirectory && ignoreExts.includes(path.extname(relativePath).toLowerCase());
+    if (segments.some(segment => ignoreSegments.includes(segment))) {
+        return true;
+    }
+
+    if (dirSegments.some(segment => ignoreDirSegments.includes(segment))) {
+        return true;
+    }
+
+    return !isDirectory && ignoreExts.includes(path.extname(normalized).toLowerCase());
 }
 
 /**

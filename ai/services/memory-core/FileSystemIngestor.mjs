@@ -6,8 +6,10 @@ import crypto          from 'crypto';
 import GraphService    from './GraphService.mjs';
 import logger          from '../../mcp/server/memory-core/logger.mjs';
 import {
+    DEFAULT_FILESYSTEM_IGNORE_DIR_SEGMENTS,
     DEFAULT_FILESYSTEM_IGNORE_EXTS,
     DEFAULT_FILESYSTEM_IGNORE_PATTERNS,
+    DEFAULT_FILESYSTEM_IGNORE_SEGMENTS,
     SPLIT_TREE_ROOTS,
     getRepositoryNodeId,
     isIgnoredRepositoryPath,
@@ -39,6 +41,14 @@ class FileSystemIngestor extends Base {
          */
         ignorePatterns_: [...DEFAULT_FILESYSTEM_IGNORE_PATTERNS],
         /**
+         * Path segments excluded at any nesting depth (nested `.git` internals, `.neo-ai` state).
+         */
+        ignoreSegments_: [...DEFAULT_FILESYSTEM_IGNORE_SEGMENTS],
+        /**
+         * Directory segments excluded at any nesting depth (wake-receiver record/archive trees).
+         */
+        ignoreDirSegments_: [...DEFAULT_FILESYSTEM_IGNORE_DIR_SEGMENTS],
+        /**
          * Extensions to explicitly ignore (images, fonts, raw binaries)
          */
         ignoreExts_: [...DEFAULT_FILESYSTEM_IGNORE_EXTS]
@@ -66,8 +76,10 @@ class FileSystemIngestor extends Base {
      */
     isIgnoredPath(relativePath, isDirectory=false) {
         return isIgnoredRepositoryPath(relativePath, isDirectory, {
-            ignorePatterns: this.ignorePatterns,
-            ignoreExts    : this.ignoreExts
+            ignorePatterns   : this.ignorePatterns,
+            ignoreSegments   : this.ignoreSegments,
+            ignoreDirSegments: this.ignoreDirSegments,
+            ignoreExts       : this.ignoreExts
         });
     }
 
@@ -85,8 +97,10 @@ class FileSystemIngestor extends Base {
      */
     resolveSplitTreeReference(relativePath, roots=SPLIT_TREE_ROOTS) {
         return resolveSplitTreeFileReference(relativePath, roots, {
-            ignorePatterns: this.ignorePatterns,
-            ignoreExts    : this.ignoreExts
+            ignorePatterns   : this.ignorePatterns,
+            ignoreSegments   : this.ignoreSegments,
+            ignoreDirSegments: this.ignoreDirSegments,
+            ignoreExts       : this.ignoreExts
         });
     }
 
@@ -102,8 +116,10 @@ class FileSystemIngestor extends Base {
      */
     resolveFileReference(relativePath, rootDir=neoRootDir) {
         return resolveRepositoryFileReference(relativePath, rootDir, {
-            ignorePatterns: this.ignorePatterns,
-            ignoreExts    : this.ignoreExts
+            ignorePatterns   : this.ignorePatterns,
+            ignoreSegments   : this.ignoreSegments,
+            ignoreDirSegments: this.ignoreDirSegments,
+            ignoreExts       : this.ignoreExts
         });
     }
 

@@ -320,4 +320,81 @@ test.describe('Neo.ai.services.memory-core.FileSystemIngestor', () => {
             fs.removeSync(root)
         }
     });
+
+    test('excludes root/nested .git internals and wake-receiver record trees consistently across walk, single-root, and split-tree admission', async () => {
+        const root       = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-filesystem-noise-gate-'));
+        const hexRecordA = 'a'.repeat(64) + '.json';
+        const hexRecordB = 'b'.repeat(64) + '.json';
+        const hexRecordC = 'c'.repeat(64) + '.json';
+        const excluded   = [
+            '.git/HEAD',
+            'pkg/.git/HEAD',
+            'sub/.git',
+            `state/wake-receiver/records/${hexRecordA}`,
+            `state/wake-receiver/archive/${hexRecordB}`,
+            `state/wake-receiver-disabled/records/${hexRecordC}`,
+            'nested/.neo-ai/memory-core/index.sqlite'
+        ];
+        const preserved = [
+            'pkg/.github/a.mjs',
+            'pkg/.gitignore',
+            'pkg/.git-data/a.mjs',
+            'test/wake-receiver.spec.mjs',
+            'src/core/App.mjs'
+        ];
+        const splitRoots = [{name: 'disposable', dir: root}];
+
+        try {
+            for (const rel of [...excluded, ...preserved]) {
+                fs.outputFileSync(path.join(root, rel), `// fixture: ${rel}\n`);
+            }
+
+            const stats = await FileSystemIngestor.syncWorkspaceToGraph({rootDir: root});
+            expect(stats.status).toBe('completed');
+
+            const sqlite        = GraphService.db.storage.db;
+            const persistedIds  = new Set(sqlite.prepare("SELECT id FROM Nodes WHERE id LIKE 'file-%'").all().map(r => r.id));
+            const containsEdges = sqlite.prepare("SELECT source, target FROM Edges WHERE type = 'CONTAINS'").all();
+            const edgeTargets   = new Set(containsEdges.map(e => e.target));
+
+            for (const rel of excluded) {
+                const nodeId = FileSystemIngestor.getRepositoryNodeId(rel);
+                expect(persistedIds.has(nodeId), `walk must exclude ${rel}`).toBe(false);
+                expect(edgeTargets.has(nodeId), `walk CONTAINS must exclude ${rel}`).toBe(false);
+                expect(FileSystemIngestor.resolveFileReference(rel, root), `single resolver must exclude ${rel}`).toMatchObject({
+                    valid: false,
+                    code : 'IGNORED_FILE'
+                });
+                expect(FileSystemIngestor.resolveSplitTreeReference(rel, splitRoots), `split resolver must exclude ${rel}`).toMatchObject({
+                    valid: false,
+                    code : 'IGNORED_FILE'
+                });
+            }
+
+            // Directory boundaries for .git and wake-receiver must not enter graph either
+            for (const dirRel of ['.git', 'pkg/.git', 'state/wake-receiver', 'state/wake-receiver-disabled', 'nested/.neo-ai']) {
+                const dirNodeId = FileSystemIngestor.getRepositoryNodeId(dirRel);
+                expect(persistedIds.has(dirNodeId), `walk must skip ignored directory ${dirRel}`).toBe(false);
+            }
+
+            for (const rel of preserved) {
+                const nodeId = FileSystemIngestor.getRepositoryNodeId(rel);
+                expect(persistedIds.has(nodeId), `walk must preserve ${rel}`).toBe(true);
+                expect(edgeTargets.has(nodeId), `walk CONTAINS must preserve ${rel}`).toBe(true);
+                expect(FileSystemIngestor.resolveFileReference(rel, root), `single resolver must preserve ${rel}`).toMatchObject({
+                    valid       : true,
+                    nodeId,
+                    relativePath: rel
+                });
+                expect(FileSystemIngestor.resolveSplitTreeReference(rel, splitRoots), `split resolver must preserve ${rel}`).toMatchObject({
+                    valid       : true,
+                    nodeId,
+                    relativePath: rel,
+                    root        : 'disposable'
+                });
+            }
+        } finally {
+            fs.removeSync(root)
+        }
+    });
 });
