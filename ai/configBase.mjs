@@ -744,6 +744,17 @@ class ConfigBase extends ConfigProvider {
                      */
                     maxLineLength: leaf(32 * 1024 * 1024, 'NEO_FLEET_ACP_MAX_LINE_LENGTH', 'number'),
                     /**
+                     * Maximum age in milliseconds before the cached ACP agent registry is fetched again
+                     * (at most once a day by default).
+                     * @type {number}
+                     */
+                    registryMaxAgeMs: leaf(24 * 60 * 60 * 1000, 'NEO_FLEET_ACP_REGISTRY_MAX_AGE_MS', 'number'),
+                    /**
+                     * Request timeout in milliseconds when fetching the public ACP agent registry.
+                     * @type {number}
+                     */
+                    registryTimeoutMs: leaf(10000, 'NEO_FLEET_ACP_REGISTRY_TIMEOUT_MS', 'number'),
+                    /**
                      * The public list of agents, with how to get and start each of them.
                      * @type {string}
                      */
