@@ -199,7 +199,7 @@ const OPTIONAL_BUNDLE_SUBDIRS = ['mailbox', 'ledgers'];
  * @param {String[]}[options.filterEdgeTypes=[]]           Per-incident customization: drop graph edges with these types. Example today's-incident set: `['CONTAINS', 'DISCOVERED_IN', 'EVALUATED_BY']`.
  * @param {String[]}[options.onlySubstrate=null]           If provided, restore ONLY these substrates (subset of `['kb','mc','graph','concepts','trajectories','mailbox','ledgers']`). Null = all (existing behavior).
  * @param {String}  [options.targetCollection=null]        **Disposable KB target.** Null (default) restores the KB substrate into the CANONICAL collection resolved from config — the production corpus. A name redirects it into a disposable collection instead, which is what makes a restore observable without writing to live data. The name is guarded: canonical collections are UNREACHABLE through it, with no confirmation token, because a bypass would rebuild the hazard the override removes. Redirects the `kb` substrate ONLY, so `parseArgs` requires `--only-substrate=kb` alongside it and refuses `--mode replace` (replace truncates the canonical collection). **Do not assume a wider capability than this line states** — assuming a target override already existed, when none did, is what made a restore defect unreproducible without writing to production.
- * @param {String}  [options.postRestoreHook=null]         Post-restore hook name. Currently supported: `'filesystem-ingestor'` (regenerates FILE/DIRECTORY/CONTAINS deterministically from current filesystem). Null = none.
+ * @param {String}  [options.postRestoreHook=null]         Post-restore hook name. Currently supported: `'filesystem-ingestor'` (regenerates FILE/DIRECTORY/CONTAINS deterministically from current filesystem). Null = none. A hook whose walk does not fully complete throws, failing the run before the completion line.
  * @param {Boolean} [options.preserveReadState=false]      Selects the read-state policy for a `'replace'` graph restore, because the two operations that share this CLI need opposite ones. `false` (default) is DISASTER RECOVERY: the bundle is reproduced exactly, and mailbox read receipts committed after the bundle was captured are discarded with everything else. `true` is an OPERATIONAL RE-SEED: committed `DELIVERED_TO` `readAt`/`archivedAt` are captured inside the truncate transaction and re-applied wherever the bundle left them null, so acknowledged `mark_read` writes survive rebuilding the graph from a lagged snapshot. Only null-in-bundle rows are touched, so a fresher bundle is never regressed. No-op under `'merge'`, which never truncates. Forwarded as `preserveDeliveryReadState`.
  * @param {Object}  [options.logger=console]               Log sink; useful for tests.
  * @returns {Promise<{bundleRoot: String, mode: String, subsystems: Object, meta: Object|null, topology: Object, postRestoreHook: Object|null}>}
@@ -424,7 +424,9 @@ export async function runRestore({
     //   - 'filesystem-ingestor': regenerates FILE/DIRECTORY/CONTAINS substrate from
     //     current filesystem state. Idempotent + deterministic. Recommended after a
     //     graph restore that filtered out FILE/DIRECTORY (avoids stale-path nodes
-    //     for files that no longer exist).
+    //     for files that no longer exist). A walk that did not fully complete throws
+    //     here, before the completion line below, so the CLI cannot exit 0 having
+    //     rebuilt nothing; earlier phases stay completed (no retry, no rollback).
     let postRestoreHookResult = null;
     if (postRestoreHook) {
         postRestoreHookResult = await dispatchPostRestoreHook({hook: postRestoreHook, logger});
@@ -1713,8 +1715,9 @@ export async function collectLiveGraphNodeIds({dbPath}) {
 }
 
 /**
- * Post-restore hook dispatch. **Narrow allowlist**: only deterministic,
- * idempotent, recovery-safe hooks are accepted.
+ * @summary Post-restore hook dispatch. **Narrow allowlist**: only deterministic,
+ * idempotent, recovery-safe hooks are accepted, and only a fully completed walk
+ * is acknowledged.
  *
  * **ALLOWED:**
  *   - `'filesystem-ingestor'`: regenerates FILE/DIRECTORY nodes + CONTAINS edges from
@@ -1722,6 +1725,15 @@ export async function collectLiveGraphNodeIds({dbPath}) {
  *     Idempotent + deterministic. Recommended after restoring a graph backup with
  *     FILE/DIRECTORY filtered out (avoids stale-path nodes for files that no longer
  *     exist post-refactor).
+ *
+ * **Acknowledgement contract:** the ingestor's returned `status` is honored, not
+ * discarded. Only a `'completed'` walk — including a valid zero-change sync — resolves
+ * `{ok: true}`; the envelope carries the ingestor's `status` and walk counters through,
+ * and its `ok`/`message` fields are dispatch-owned — a same-named ingestor field can
+ * never override them. An `'incomplete'`, `'unavailable'`, missing or unrecognized result
+ * throws an error naming the failed phase, so `runRestore` never logs its completion
+ * line and the CLI exits non-zero. Errors thrown by the hook itself propagate
+ * unchanged. Earlier restore phases are never retried or rolled back.
  *
  * **EXPLICITLY DISALLOWED (per peer-review):**
  *   - `'dream-service'`: performs higher-order graph mutation/inference via REM cycle.
@@ -1734,14 +1746,30 @@ export async function collectLiveGraphNodeIds({dbPath}) {
  * @param {Object} options
  * @param {String} options.hook   Hook name (must be in allowlist).
  * @param {Object} [options.logger=console]
- * @returns {Promise<{hook: String, result: Object}>}
+ * @returns {Promise<{hook: String, result: {ok: Boolean, message: String, status: String, pathNodesUpserted: Number, edgesCreated: Number, edgesVerified: Number, edgesDrifted: Number, edgesCulled: Number, edgesUnavailable: Number, coverageFailures: Number}}>} Resolves only for a completed walk; throws for any other outcome. The receipt carries the ingestor's `status` and walk counters; `ok` and `message` are dispatch-owned and always win over same-named ingestor fields.
  */
 export async function dispatchPostRestoreHook({hook, logger = console}) {
     if (hook === 'filesystem-ingestor') {
         logger.log(`[Restore] Triggering post-restore hook: filesystem-ingestor (regenerates FILE/DIRECTORY/CONTAINS)...`);
         const FileSystemIngestor = (await import('../../services/memory-core/FileSystemIngestor.mjs')).default;
-        await FileSystemIngestor.syncWorkspaceToGraph();
-        return {hook, result: {ok: true, message: 'FileSystemIngestor.syncWorkspaceToGraph() completed'}};
+        const syncResult = await FileSystemIngestor.syncWorkspaceToGraph();
+
+        // A resolved promise is not an acknowledgement. Only a fully covered walk earns
+        // one; every other outcome fails the requested phase by name.
+        if (syncResult?.status !== 'completed') {
+            const detail = syncResult
+                ? `status: ${syncResult.status}, coverageFailures=${syncResult.coverageFailures ?? 0}, edgesCulled=${syncResult.edgesCulled ?? 0}, edgesUnavailable=${syncResult.edgesUnavailable ?? 0}`
+                : 'status: missing';
+
+            throw new Error(
+                `Post-restore hook 'filesystem-ingestor' failed: the filesystem-graph rebuild did not complete (${detail}). ` +
+                `Earlier restore phases may already have completed; this failure does not roll them back.`
+            );
+        }
+
+        // Dispatch-owned fields come last: a future ingestor field named `ok` or
+        // `message` can never override the acknowledgement values.
+        return {hook, result: {...syncResult, ok: true, message: 'FileSystemIngestor.syncWorkspaceToGraph() completed'}};
     }
     if (hook === 'dream-service') {
         throw new Error(`Post-restore hook 'dream-service' is intentionally not supported (per #11141 peer-review): REM cycle does graph mutation + inference and can blur recovery validation. File a follow-up ticket if needed.`);

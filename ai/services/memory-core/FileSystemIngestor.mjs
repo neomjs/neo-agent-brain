@@ -11,6 +11,7 @@ import {
     SPLIT_TREE_ROOTS,
     getRepositoryNodeId,
     isIgnoredRepositoryPath,
+    isIgnoredRepositoryPattern,
     resolveRepositoryFileReference,
     resolveSplitTreeFileReference
 } from '../shared/conceptEdgeValidation.mjs';
@@ -108,13 +109,28 @@ class FileSystemIngestor extends Base {
     }
 
     /**
-     * Executes the recursive file system sync into the Native Edge Graph and returns a truthful
-     * mutation/verification receipt. `rootDir` is injectable for the real-SQLite unit fixture;
+     * @summary Executes the recursive filesystem-to-graph sync and returns a truthful
+     * mutation/verification receipt whose `status` states whether the walk actually
+     * covered the workspace.
+     *
+     * `status` is a coverage verdict, not a resolution verdict:
+     * - `'completed'` — every non-excluded entry was listed and its metadata read, and
+     *   every required CONTAINS edge came back `created`, `verified` or `drifted`.
+     *   A zero-change walk (nothing upserted, edges only verified) is a valid
+     *   `'completed'` result.
+     * - `'incomplete'` — the walk ran but coverage gaps occurred: denied directory
+     *   listings or metadata reads (`coverageFailures`), or required edges that came
+     *   back `culled` or `unavailable`. Intentional ignore-pattern exclusions, symlink
+     *   skips and optional content-hash read failures are normal walk outcomes and
+     *   never make a walk incomplete.
+     * - `'unavailable'` — the graph database is not mounted; no walk was attempted.
+     *
+     * `rootDir` is injectable for the real-SQLite unit fixture;
      * production callers retain the no-argument Neo-repository default.
      *
      * @param {Object} [options={}]
      * @param {String} [options.rootDir=neoRootDir] Filesystem root to project.
-     * @returns {Promise<{status: String, pathNodesUpserted: Number, edgesCreated: Number, edgesVerified: Number, edgesDrifted: Number, edgesCulled: Number, edgesUnavailable: Number}>}
+     * @returns {Promise<{status: String, pathNodesUpserted: Number, edgesCreated: Number, edgesVerified: Number, edgesDrifted: Number, edgesCulled: Number, edgesUnavailable: Number, coverageFailures: Number}>} `status` is `'completed'`, `'incomplete'` or `'unavailable'`; the remaining fields are the walk counters.
      */
     async syncWorkspaceToGraph({rootDir = neoRootDir} = {}) {
         logger.info('[FileSystemIngestor] Initiating dynamic filesystem-to-graph sync...');
@@ -125,7 +141,8 @@ class FileSystemIngestor extends Base {
             edgesVerified    : 0,
             edgesDrifted     : 0,
             edgesCulled      : 0,
-            edgesUnavailable : 0
+            edgesUnavailable : 0,
+            coverageFailures : 0
         };
 
         if (!GraphService.db?.nodes || !GraphService.db?.storage?.db) {
@@ -165,21 +182,41 @@ class FileSystemIngestor extends Base {
 
         await this.walkDirectory(rootDir, rootDir, rootNodeId, stats, mtimeMap, hashMap);
 
+        // The verdict derives from the walk's recorded failure events, never from
+        // work-volume counters: a zero-change walk is complete, a denied listing is not.
+        const status = stats.coverageFailures === 0 && stats.edgesCulled === 0 && stats.edgesUnavailable === 0
+            ? 'completed'
+            : 'incomplete';
+
         logger.info(
-            `[FileSystemIngestor] Workspace Sync Complete. Upserted ${stats.pathNodesUpserted} path nodes; ` +
+            `[FileSystemIngestor] Workspace Sync finished with status '${status}'. Upserted ${stats.pathNodesUpserted} path nodes; ` +
             `CONTAINS edges created=${stats.edgesCreated}, verified=${stats.edgesVerified}, ` +
-            `drifted=${stats.edgesDrifted}, culled=${stats.edgesCulled}, unavailable=${stats.edgesUnavailable}.`
+            `drifted=${stats.edgesDrifted}, culled=${stats.edgesCulled}, unavailable=${stats.edgesUnavailable}, ` +
+            `coverageFailures=${stats.coverageFailures}.`
         );
 
-        return {status: 'completed', ...stats}
+        return {status, ...stats}
     }
 
     /**
-     * Recursive folder iteration mapping directly to GraphService endpoints.
+     * @summary Recursive folder iteration mapping directly to GraphService endpoints,
+     * recording coverage failures on `stats` so the caller can withhold a clean verdict.
+     *
+     * A directory whose listing cannot be read, or an entry whose metadata cannot be
+     * read, is a coverage gap (`stats.coverageFailures`), not an empty result: the walk
+     * never saw what those reads would have returned. Required CONTAINS edges that come
+     * back `culled` or `unavailable` are likewise recorded via `edgesCulled` /
+     * `edgesUnavailable`. Intentional ignore-pattern exclusions, symlink skips and
+     * optional content-hash read failures are normal outcomes and are never recorded.
+     * Pattern exclusion is path-only and type-independent, so it runs before the metadata
+     * read: a pattern-excluded entry never counts as a coverage gap, even when its
+     * metadata is unreadable. Extension exclusion is type-dependent, so an entry whose
+     * metadata is unreadable (type unknown) still counts as a coverage gap.
+     *
      * @param {String} dir Current directory path
      * @param {String} rootDir The base root path determining relative node ids natively
      * @param {String|null} parentId Graph ID of the parent directory Node
-     * @param {{pathNodesUpserted: Number, edgesCreated: Number, edgesVerified: Number, edgesDrifted: Number, edgesCulled: Number, edgesUnavailable: Number}} stats Mutation/verification counters.
+     * @param {{pathNodesUpserted: Number, edgesCreated: Number, edgesVerified: Number, edgesDrifted: Number, edgesCulled: Number, edgesUnavailable: Number, coverageFailures: Number}} stats Mutation/verification counters plus the coverage-failure record.
      * @param {Map} mtimeMap Precaching SQLite map
      * @param {Map} hashMap Precaching SQLite hash map
      */
@@ -187,11 +224,25 @@ class FileSystemIngestor extends Base {
         let files;
         try {
             files = await fs.promises.readdir(dir);
-        } catch(e) { return; }
+        } catch(e) {
+            // An unreadable listing is a coverage gap, not an empty directory.
+            stats.coverageFailures++;
+            return;
+        }
 
         for (const file of files) {
-            const fullPath = path.join(dir, file);
-            let   isDir    = false;
+            const fullPath     = path.join(dir, file);
+            const relativePath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+
+            // Ignore-pattern exclusion is path-only and type-independent, so it is decided
+            // before any metadata read: a pattern-excluded entry is deliberately outside
+            // the graph and never counts as a coverage gap, even when its metadata is
+            // unreadable.
+            if (isIgnoredRepositoryPattern(relativePath, {ignorePatterns: this.ignorePatterns})) {
+                continue;
+            }
+
+            let   isDir = false;
             let stat;
 
             try {
@@ -202,11 +253,17 @@ class FileSystemIngestor extends Base {
                 if (stat.isSymbolicLink()) continue;
 
                 isDir = stat.isDirectory();
-            } catch(e) { continue; }
+            } catch(e) {
+                // Unreadable metadata means the entry was never projected. Entries not
+                // excluded by an ignore pattern are coverage gaps: extension exclusion is
+                // type-dependent, so an entry of unknown type cannot be excused by it.
+                stats.coverageFailures++;
+                continue;
+            }
 
-            const relativePath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
-
-            // Keep every graph producer on the same projectability boundary.
+            // Keep every graph producer on the same projectability boundary. This re-checks
+            // the pattern clause (harmless) and applies the directory-aware extension clause
+            // now that the entry type is known.
             if (this.isIgnoredPath(relativePath, isDir)) {
                 continue;
             }

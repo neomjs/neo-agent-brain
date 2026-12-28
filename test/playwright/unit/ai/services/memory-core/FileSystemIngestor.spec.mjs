@@ -18,6 +18,7 @@ import Neo             from 'neo.mjs/src/Neo.mjs';
 import * as core       from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
 import fs              from 'fs-extra';
+import {promises as fsPromises} from 'fs';
 import path            from 'path';
 import os              from 'os';
 import {createRequire} from 'module';
@@ -198,7 +199,8 @@ test.describe('Neo.ai.services.memory-core.FileSystemIngestor', () => {
             edgesVerified    : 0,
             edgesDrifted     : 0,
             edgesCulled      : 0,
-            edgesUnavailable : 0
+            edgesUnavailable : 0,
+            coverageFailures : 0
         };
 
         // Override walk logic root physically mimicking neoRootDir logic natively
@@ -271,7 +273,8 @@ test.describe('Neo.ai.services.memory-core.FileSystemIngestor', () => {
                 edgesVerified    : 0,
                 edgesDrifted     : 0,
                 edgesCulled      : 0,
-                edgesUnavailable : 0
+                edgesUnavailable : 0,
+                coverageFailures : 0
             });
             expect(firstEdges).toHaveLength(4);
 
@@ -286,7 +289,8 @@ test.describe('Neo.ai.services.memory-core.FileSystemIngestor', () => {
                 edgesVerified    : 4,
                 edgesDrifted     : 0,
                 edgesCulled      : 0,
-                edgesUnavailable : 0
+                edgesUnavailable : 0,
+                coverageFailures : 0
             });
             expect(readEdges()).toEqual(firstEdges);
             expect(readEdgeLogs()).toEqual([]);
@@ -309,7 +313,8 @@ test.describe('Neo.ai.services.memory-core.FileSystemIngestor', () => {
                 edgesVerified    : 4,
                 edgesDrifted     : 0,
                 edgesCulled      : 0,
-                edgesUnavailable : 0
+                edgesUnavailable : 0,
+                coverageFailures : 0
             });
             expect(afterAdd).toHaveLength(5);
             expect(readEdgeLogs()).toEqual([
@@ -318,6 +323,239 @@ test.describe('Neo.ai.services.memory-core.FileSystemIngestor', () => {
             expect(afterAdd.filter(edge => beforeAdd.some(before => before.id === edge.id))).toEqual(beforeAdd);
         } finally {
             fs.removeSync(root)
+        }
+    });
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Walk-coverage verdicts (mounted SQLite, injected failures)
+    //
+    // Each test builds an isolated tree, injects exactly one fault at the fs or
+    // GraphService seam, and restores the double in teardown. Node/edge assertions
+    // read the persisted SQLite rows directly, so a status can never pass while the
+    // graph disagrees with it.
+    // ─────────────────────────────────────────────────────────────────────
+
+    const readGraphRows = () => {
+        const sqlite = GraphService.db.storage.db;
+        return {
+            fileNodeIds  : sqlite.prepare("SELECT id FROM Nodes WHERE id LIKE 'file-%' ORDER BY id").all().map(row => row.id),
+            containsEdges: sqlite.prepare("SELECT source, target FROM Edges WHERE type = 'CONTAINS' ORDER BY source, target").all()
+        };
+    };
+
+    const eacces = () => Object.assign(new Error('EACCES: permission denied'), {code: 'EACCES'});
+
+    test('syncWorkspaceToGraph: a denied root listing reports an incomplete walk, not a completed one', async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-fs-denied-root-'));
+        fs.writeFileSync(path.join(root, 'keep.mjs'), 'export const keep = true');
+
+        const originalReaddir = fsPromises.readdir;
+        fsPromises.readdir = async (dir, ...args) => {
+            if (path.resolve(String(dir)) === path.resolve(root)) throw eacces();
+            return originalReaddir.call(fsPromises, dir, ...args);
+        };
+
+        try {
+            const result = await FileSystemIngestor.syncWorkspaceToGraph({rootDir: root}),
+                  rows   = readGraphRows();
+
+            expect(result.status).toBe('incomplete');
+            expect(result.coverageFailures).toBe(1);
+            expect(result.pathNodesUpserted).toBe(0);
+            // The denied listing means the walk never saw keep.mjs: nothing was projected.
+            expect(rows.fileNodeIds).toEqual([]);
+            expect(rows.containsEdges).toEqual([]);
+        } finally {
+            fsPromises.readdir = originalReaddir;
+            fs.removeSync(root);
+        }
+    });
+
+    test('syncWorkspaceToGraph: a denied file metadata read reports incomplete while sibling nodes persist', async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-fs-denied-lstat-'));
+        fs.writeFileSync(path.join(root, 'a.mjs'), 'export const a = true');
+        fs.writeFileSync(path.join(root, 'b.mjs'), 'export const b = true');
+
+        const originalLstat = fsPromises.lstat,
+              deniedFile    = path.join(root, 'a.mjs');
+        fsPromises.lstat = async (target, ...args) => {
+            if (path.resolve(String(target)) === path.resolve(deniedFile)) throw eacces();
+            return originalLstat.call(fsPromises, target, ...args);
+        };
+
+        try {
+            const result = await FileSystemIngestor.syncWorkspaceToGraph({rootDir: root}),
+                  rows   = readGraphRows();
+
+            expect(result.status).toBe('incomplete');
+            expect(result.coverageFailures).toBe(1);
+            // The readable sibling was still projected and linked; the denied entry was not.
+            expect(rows.fileNodeIds).toEqual(['file-b.mjs']);
+            expect(rows.containsEdges).toEqual([{source: 'project-root', target: 'file-b.mjs'}]);
+        } finally {
+            fsPromises.lstat = originalLstat;
+            fs.removeSync(root);
+        }
+    });
+
+    test('syncWorkspaceToGraph: a denied subdirectory listing leaves partial coverage observable', async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-fs-denied-subdir-'));
+        fs.writeFileSync(path.join(root, 'keep.mjs'), 'export const keep = true');
+        fs.ensureDirSync(path.join(root, 'docs'));
+        fs.writeFileSync(path.join(root, 'docs', 'page.md'), '# page');
+
+        const originalReaddir = fsPromises.readdir,
+              deniedDir       = path.join(root, 'docs');
+        fsPromises.readdir = async (dir, ...args) => {
+            if (path.resolve(String(dir)) === path.resolve(deniedDir)) throw eacces();
+            return originalReaddir.call(fsPromises, dir, ...args);
+        };
+
+        try {
+            const result = await FileSystemIngestor.syncWorkspaceToGraph({rootDir: root}),
+                  rows   = readGraphRows();
+
+            expect(result.status).toBe('incomplete');
+            expect(result.coverageFailures).toBe(1);
+            // Siblings succeeded: keep.mjs and the docs DIRECTORY node are present and
+            // linked, but everything below the denied listing is missing.
+            expect(rows.fileNodeIds).toEqual(['file-docs', 'file-keep.mjs']);
+            expect(rows.containsEdges).toEqual([
+                {source: 'project-root', target: 'file-docs'},
+                {source: 'project-root', target: 'file-keep.mjs'}
+            ]);
+        } finally {
+            fsPromises.readdir = originalReaddir;
+            fs.removeSync(root);
+        }
+    });
+
+    test('syncWorkspaceToGraph: an unavailable required edge reports incomplete', async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-fs-edge-unavailable-'));
+        fs.writeFileSync(path.join(root, 'keep.mjs'), 'export const keep = true');
+
+        const originalEnsure = GraphService.ensureStructuralEdge;
+        GraphService.ensureStructuralEdge = () => ({status: 'unavailable'});
+
+        try {
+            const result = await FileSystemIngestor.syncWorkspaceToGraph({rootDir: root}),
+                  rows   = readGraphRows();
+
+            expect(result.status).toBe('incomplete');
+            expect(result.edgesUnavailable).toBe(1);
+            // The node write succeeded; only the required CONTAINS edge is missing.
+            expect(rows.fileNodeIds).toEqual(['file-keep.mjs']);
+            expect(rows.containsEdges).toEqual([]);
+        } finally {
+            GraphService.ensureStructuralEdge = originalEnsure;
+            fs.removeSync(root);
+        }
+    });
+
+    test('syncWorkspaceToGraph: a culled required edge reports incomplete', async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-fs-edge-culled-'));
+        fs.writeFileSync(path.join(root, 'keep.mjs'), 'export const keep = true');
+
+        const originalEnsure = GraphService.ensureStructuralEdge;
+        GraphService.ensureStructuralEdge = () => ({status: 'culled'});
+
+        try {
+            const result = await FileSystemIngestor.syncWorkspaceToGraph({rootDir: root}),
+                  rows   = readGraphRows();
+
+            expect(result.status).toBe('incomplete');
+            expect(result.edgesCulled).toBe(1);
+            expect(rows.fileNodeIds).toEqual(['file-keep.mjs']);
+            expect(rows.containsEdges).toEqual([]);
+        } finally {
+            GraphService.ensureStructuralEdge = originalEnsure;
+            fs.removeSync(root);
+        }
+    });
+
+    test('syncWorkspaceToGraph: intentional exclusions and symlink skips keep a completed status', async () => {
+        // Positive control against overcorrection: ignored paths and symlinks are normal
+        // walk outcomes, not coverage failures.
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-fs-exclusions-'));
+        fs.writeFileSync(path.join(root, 'real.mjs'), 'export const real = true');
+        fs.writeFileSync(path.join(root, '.env'), 'SECRET=123');
+        fs.ensureDirSync(path.join(root, 'node_modules', 'dep'));
+        fs.writeFileSync(path.join(root, 'node_modules', 'dep', 'index.js'), 'foo');
+        fs.symlinkSync(path.join(root, 'real.mjs'), path.join(root, 'link.mjs'));
+
+        try {
+            const result = await FileSystemIngestor.syncWorkspaceToGraph({rootDir: root}),
+                  rows   = readGraphRows();
+
+            expect(result.status).toBe('completed');
+            expect(result.coverageFailures).toBe(0);
+            expect(result.edgesCulled).toBe(0);
+            expect(result.edgesUnavailable).toBe(0);
+            expect(rows.fileNodeIds).toEqual(['file-real.mjs']);
+            expect(rows.containsEdges).toEqual([{source: 'project-root', target: 'file-real.mjs'}]);
+        } finally {
+            fs.removeSync(root);
+        }
+    });
+
+    test('syncWorkspaceToGraph: a pattern-excluded entry with unreadable metadata is not a coverage gap', async () => {
+        // Regression witness: the walk used to lstat before the ignore check, so an
+        // ignore-PATTERN-excluded entry whose metadata read failed was counted as a
+        // coverage failure and failed the restore — although the path is deliberately
+        // outside the graph. Pattern exclusion is path-only and type-independent, so
+        // it must be decided before the lstat.
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-fs-ignored-pattern-eacces-'));
+        fs.writeFileSync(path.join(root, 'real.mjs'), 'export const real = true');
+        fs.writeFileSync(path.join(root, '.env'), 'SECRET=123');
+
+        const originalLstat = fsPromises.lstat,
+              deniedFile    = path.join(root, '.env');
+        fsPromises.lstat = async (target, ...args) => {
+            if (path.resolve(String(target)) === path.resolve(deniedFile)) throw eacces();
+            return originalLstat.call(fsPromises, target, ...args);
+        };
+
+        try {
+            const result = await FileSystemIngestor.syncWorkspaceToGraph({rootDir: root}),
+                  rows   = readGraphRows();
+
+            expect(result.status).toBe('completed');
+            expect(result.coverageFailures).toBe(0);
+            expect(rows.fileNodeIds).toEqual(['file-real.mjs']);
+            expect(rows.containsEdges).toEqual([{source: 'project-root', target: 'file-real.mjs'}]);
+        } finally {
+            fsPromises.lstat = originalLstat;
+            fs.removeSync(root);
+        }
+    });
+
+    test('syncWorkspaceToGraph: an extension-excluded entry with unreadable metadata still counts as a coverage gap', async () => {
+        // Deliberate asymmetry, guarded against overcorrection: extension exclusion is
+        // type-dependent, so an entry whose metadata is unreadable (type unknown) cannot
+        // be excused by it and remains a coverage gap. Only pattern exclusion is decided
+        // before the metadata read.
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-fs-ignored-ext-eacces-'));
+        fs.writeFileSync(path.join(root, 'real.mjs'), 'export const real = true');
+        fs.writeFileSync(path.join(root, 'logo.png'), 'binary');
+
+        const originalLstat = fsPromises.lstat,
+              deniedFile    = path.join(root, 'logo.png');
+        fsPromises.lstat = async (target, ...args) => {
+            if (path.resolve(String(target)) === path.resolve(deniedFile)) throw eacces();
+            return originalLstat.call(fsPromises, target, ...args);
+        };
+
+        try {
+            const result = await FileSystemIngestor.syncWorkspaceToGraph({rootDir: root}),
+                  rows   = readGraphRows();
+
+            expect(result.status).toBe('incomplete');
+            expect(result.coverageFailures).toBe(1);
+            expect(rows.fileNodeIds).toEqual(['file-real.mjs']);
+            expect(rows.containsEdges).toEqual([{source: 'project-root', target: 'file-real.mjs'}]);
+        } finally {
+            fsPromises.lstat = originalLstat;
+            fs.removeSync(root);
         }
     });
 });
