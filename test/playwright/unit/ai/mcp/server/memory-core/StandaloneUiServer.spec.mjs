@@ -18,6 +18,7 @@ import {
 import {
     LOOPBACK_HOST,
     StandaloneUiServer,
+    UI_SESSION_COOKIE_NAME,
     extractRequestToken,
     isValidLoopbackHostHeader,
     startStandaloneUiServer
@@ -288,6 +289,51 @@ test.describe('Standalone Memory Core UI Server', () => {
             expect(staticJs.headers['referrer-policy']).toBe('no-referrer');
             expect(staticJs.headers['access-control-allow-origin']).toBeUndefined();
             expect(staticJs.body).toContain('export const loaded = true;');
+
+            // 7. Static-asset cookie carries its own separate random secret and is refused as Bearer or ?token=
+            expect(handle.cookieToken).toBeTruthy();
+            expect(handle.cookieToken).not.toBe(handle.token);
+
+            const bootHtml = await rawLoopbackRequest({
+                port   : handle.port,
+                path   : `/?token=${handle.token}`,
+                headers: {Host: `127.0.0.1:${handle.port}`}
+            });
+            expect(bootHtml.statusCode).toBe(200);
+            const setCookie = String(bootHtml.headers['set-cookie']?.[0] || '');
+            expect(setCookie).toContain(`${UI_SESSION_COOKIE_NAME}=${handle.cookieToken}`);
+            expect(setCookie).not.toContain(handle.token);
+
+            const staticWithCookie = await rawLoopbackRequest({
+                port   : handle.port,
+                path   : '/app.mjs',
+                headers: {
+                    Host  : `127.0.0.1:${handle.port}`,
+                    Cookie: `${UI_SESSION_COOKIE_NAME}=${handle.cookieToken}`
+                }
+            });
+            expect(staticWithCookie.statusCode).toBe(200);
+
+            for (const apiPath of ['/api/search', '/api/sessions', '/api/stats']) {
+                const cookieAsBearer = await rawLoopbackRequest({
+                    port   : handle.port,
+                    path   : apiPath,
+                    headers: {
+                        Host         : `127.0.0.1:${handle.port}`,
+                        Authorization: `Bearer ${handle.cookieToken}`
+                    }
+                });
+                expect(cookieAsBearer.statusCode, `${apiPath} must refuse cookie secret as Bearer`).toBe(401);
+                expect(cookieAsBearer.body).toBe('');
+
+                const cookieAsQuery = await rawLoopbackRequest({
+                    port   : handle.port,
+                    path   : `${apiPath}?token=${handle.cookieToken}`,
+                    headers: {Host: `127.0.0.1:${handle.port}`}
+                });
+                expect(cookieAsQuery.statusCode, `${apiPath} must refuse cookie secret as ?token=`).toBe(401);
+                expect(cookieAsQuery.body).toBe('');
+            }
         } finally {
             await handle.close();
             fs.rmSync(tempRoot, {force: true, recursive: true});
@@ -374,6 +420,49 @@ test.describe('Standalone Memory Core UI Server', () => {
             const failureFacetJson = JSON.parse(failureFacetRes.body);
             expect(failureFacetJson.retrievalMode).toBe('chronological');
             expect(failureFacetJson.results.map(r => r.id)).toEqual(['turn-2']);
+
+            // GET /api/search?session=... keeps reverse-chronological order and composes with facet, harness, and q
+            const sessionNewestFirst = JSON.parse((await rawLoopbackRequest({
+                port   : populated.port,
+                path   : '/api/search?session=sess-alpha',
+                headers: authHeaders
+            })).body);
+            expect(sessionNewestFirst.retrievalMode).toBe('chronological');
+            expect(sessionNewestFirst.total).toBe(2);
+            expect(sessionNewestFirst.results.map(r => r.id)).toEqual(['turn-2', 'turn-1']);
+
+            const sessionPlusFacet = JSON.parse((await rawLoopbackRequest({
+                port   : populated.port,
+                path   : '/api/search?session=sess-alpha&facet=decisions',
+                headers: authHeaders
+            })).body);
+            expect(sessionPlusFacet.total).toBe(1);
+            expect(sessionPlusFacet.results.map(r => r.id)).toEqual(['turn-1']);
+
+            const sessionPlusHarness = JSON.parse((await rawLoopbackRequest({
+                port   : populated.port,
+                path   : '/api/search?session=sess-alpha&harness=codex-cli',
+                headers: authHeaders
+            })).body);
+            expect(sessionPlusHarness.total).toBe(1);
+            expect(sessionPlusHarness.results.map(r => r.id)).toEqual(['turn-2']);
+
+            const sessionPlusSearchHit = JSON.parse((await rawLoopbackRequest({
+                port   : populated.port,
+                path   : '/api/search?session=sess-alpha&q=watermark',
+                headers: authHeaders
+            })).body);
+            expect(sessionPlusSearchHit.retrievalMode).toBe('lexical-fts5');
+            expect(sessionPlusSearchHit.total).toBe(1);
+            expect(sessionPlusSearchHit.results.map(r => r.id)).toEqual(['turn-1']);
+
+            const sessionPlusSearchMiss = JSON.parse((await rawLoopbackRequest({
+                port   : populated.port,
+                path   : '/api/search?session=sess-beta&q=watermark',
+                headers: authHeaders
+            })).body);
+            expect(sessionPlusSearchMiss.total).toBe(0);
+            expect(sessionPlusSearchMiss.results).toEqual([]);
 
             // GET /api/stats
             const statsRes = await rawLoopbackRequest({port: populated.port, path: '/api/stats', headers: authHeaders});

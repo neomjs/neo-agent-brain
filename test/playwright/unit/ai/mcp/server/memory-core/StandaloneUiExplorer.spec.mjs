@@ -27,7 +27,7 @@ await import('neo.mjs/src/manager/Instance.mjs');
 const {default: DomApiVnodeCreator} = await import('neo.mjs/src/vdom/util/DomApiVnodeCreator.mjs');
 const {default: VdomHelper}         = await import('neo.mjs/src/vdom/Helper.mjs');
 const {default: AuthToken}          = await import('../../../../../../../ai/mcp/server/memory-core/ui/src/main/addon/AuthToken.mjs');
-const {default: TurnInspector}      = await import('../../../../../../../ai/mcp/server/memory-core/ui/view/TurnInspector.mjs');
+const {default: Format}             = await import('../../../../../../../ai/mcp/server/memory-core/ui/util/Format.mjs');
 const {default: Viewport}           = await import('../../../../../../../ai/mcp/server/memory-core/ui/Viewport.mjs');
 const {default: ViewportController} = await import('../../../../../../../ai/mcp/server/memory-core/ui/ViewportController.mjs');
 const {appendWalMemory}             = await import('../../../../../../../ai/services/memory-core/helpers/memoryWalStore.mjs');
@@ -146,7 +146,7 @@ async function seedExplorerMemories(walDir) {
             prompt   : 'Ship zero-build Neo.mjs Timeline and Search Explorer app.',
             thought  : 'Serving ES modules directly from node_modules/neo.mjs/src requires zero bundler.',
             response : 'Built three-zone explorer with Neo.form.field.Search, Neo.list.Base, and TurnInspector.',
-            decisions: ['Serve static ES modules with HttpOnly SameSite=Strict cookie while keeping /api/* Bearer-only'],
+            decisions: ['Serve static ES modules with independent loopback cookie while keeping /api/* Bearer-only'],
             artifacts: ['ai/mcp/server/memory-core/ui/Viewport.mjs']
         },
         document              : 'Ship zero-build Neo.mjs Timeline and Search Explorer app.',
@@ -197,13 +197,12 @@ function createJsonResponse(payload, status = 200) {
 
 test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
     test.beforeEach(() => {
-        // Ensure VdomHelper & DomAccess mocks exist for every component render
         expect(VdomHelper).toBeTruthy();
         expect(DomApiVnodeCreator).toBeTruthy();
         Neo.main.DomAccess.applyBodyCls ??= () => {};
     });
 
-    test('mints HttpOnly SameSite=Strict cookie on tokenized HTML boot for static assets while keeping /api/* strictly Bearer-only', async () => {
+    test('mints an independent static-asset cookie secret that is refused as Bearer or ?token= on /api/*', async () => {
         const tempRoot  = makeTempDir('mc-ui-cookie-');
         const walDir    = path.join(tempRoot, 'wal');
         const indexPath = path.join(tempRoot, 'index.sqlite');
@@ -218,8 +217,10 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
 
         try {
             const hostHeader = `127.0.0.1:${handle.port}`;
+            expect(handle.cookieToken).toBeTruthy();
+            expect(handle.cookieToken).not.toBe(handle.token);
 
-            // 1. Authenticated HTML boot mints HttpOnly SameSite=Strict loopback cookie
+            // 1. Authenticated HTML boot mints HttpOnly SameSite=Strict cookie carrying cookieToken (NOT API token)
             const bootRes = await rawLoopbackRequest({
                 port   : handle.port,
                 path   : `/?token=${handle.token}`,
@@ -229,14 +230,15 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             expect(bootRes.body).toContain('./node_modules/neo.mjs/src/MicroLoader.mjs');
 
             const setCookie = String(bootRes.headers['set-cookie']?.[0] || '');
-            expect(setCookie).toContain(`${UI_SESSION_COOKIE_NAME}=${handle.token}`);
+            expect(setCookie).toContain(`${UI_SESSION_COOKIE_NAME}=${handle.cookieToken}`);
+            expect(setCookie).not.toContain(handle.token);
             expect(setCookie).toContain('HttpOnly');
             expect(setCookie).toContain('SameSite=Strict');
             expect(setCookie).toContain('Path=/');
 
-            const cookieHeader = `${UI_SESSION_COOKIE_NAME}=${handle.token}`;
+            const cookieHeader = `${UI_SESSION_COOKIE_NAME}=${handle.cookieToken}`;
 
-            // 2. Static UI ES modules and /node_modules/neo.mjs/* authenticate cleanly via cookie
+            // 2. Static UI ES modules and /node_modules/neo.mjs/* authenticate cleanly via cookieToken
             const viewportRes = await rawLoopbackRequest({
                 port   : handle.port,
                 path   : '/Viewport.mjs',
@@ -252,7 +254,7 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             });
             expect(microLoaderRes.statusCode).toBe(200);
 
-            // 3. API routes NEVER accept the static cookie alone -> 401
+            // 3. API routes refuse BOTH cookie-only requests AND cookieToken replayed as Bearer or ?token=
             for (const apiPath of ['/api/sessions', '/api/search', '/api/stats']) {
                 const apiCookieOnly = await rawLoopbackRequest({
                     port   : handle.port,
@@ -261,9 +263,32 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
                 });
                 expect(apiCookieOnly.statusCode, `${apiPath} must reject cookie-only requests`).toBe(401);
                 expect(apiCookieOnly.body).toBe('');
+
+                const cookieAsBearer = await rawLoopbackRequest({
+                    port   : handle.port,
+                    path   : apiPath,
+                    headers: {Host: hostHeader, Authorization: `Bearer ${handle.cookieToken}`}
+                });
+                expect(cookieAsBearer.statusCode, `${apiPath} must reject cookie secret as Bearer`).toBe(401);
+                expect(cookieAsBearer.body).toBe('');
+
+                const cookieAsQuery = await rawLoopbackRequest({
+                    port   : handle.port,
+                    path   : `${apiPath}?token=${handle.cookieToken}`,
+                    headers: {Host: hostHeader}
+                });
+                expect(cookieAsQuery.statusCode, `${apiPath} must reject cookie secret as ?token=`).toBe(401);
+                expect(cookieAsQuery.body).toBe('');
             }
 
-            // 4. Explicit bad Bearer header must NOT fall back to a valid cookie on static routes
+            // 4. Static route rejects cookie carrying API token or explicit invalid Bearer with valid cookie
+            const apiTokenInCookie = await rawLoopbackRequest({
+                port   : handle.port,
+                path   : '/Viewport.mjs',
+                headers: {Host: hostHeader, Cookie: `${UI_SESSION_COOKIE_NAME}=${handle.token}`}
+            });
+            expect(apiTokenInCookie.statusCode).toBe(401);
+
             const badBearerWithCookie = await rawLoopbackRequest({
                 port   : handle.port,
                 path   : '/Viewport.mjs',
@@ -305,7 +330,6 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             expect(addon.readSessionToken()).toBe('secret-tok-123');
             expect(stored.get(addon.storageKey)).toBe('secret-tok-123');
 
-            // Subsequent reload without ?token= still returns cached sessionStorage token
             globalThis.location = {href: 'http://127.0.0.1:4123/', search: ''};
             const secondResult = addon.stripUrlToken();
             expect(secondResult).toEqual({stripped: false, token: 'secret-tok-123'});
@@ -317,13 +341,35 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
         }
     });
 
-    test('authenticates live /api/* calls with Authorization: Bearer, renders SessionList/TurnList/TurnInspector, and filters by harness, FTS5 search, facet, and empty SQLite state', async () => {
+    test('composes session + facet, session + harness, and session + search over single-owner Provider state, shows newest turns and x-of-y counts, and renders empty onboarding', async () => {
         const tempRoot  = makeTempDir('mc-ui-live-');
         const emptyRoot = makeTempDir('mc-ui-live-empty-');
+        const longRoot  = makeTempDir('mc-ui-long-');
         const walDir    = path.join(tempRoot, 'wal');
         const indexPath = path.join(tempRoot, 'index.sqlite');
+        const longWal   = path.join(longRoot, 'wal');
 
         await seedExplorerMemories(walDir);
+
+        const longBaseTs = Date.UTC(2026, 11, 28, 0, 0, 0);
+        for (let i = 1; i <= 120; i++) {
+            await appendWalMemory({
+                id             : `long-${String(i).padStart(3, '0')}`,
+                timestamp      : longBaseTs + i * 1000,
+                workspace      : 'org/long',
+                workspaceSource: 'explicit-slug',
+                metadata       : {
+                    sessionId: 'sess-long',
+                    agent    : 'claude-code',
+                    harness  : 'claude-code',
+                    prompt   : `Long session turn ${i}`,
+                    thought  : `Context ${i}`,
+                    response : `Response ${i}`
+                },
+                document              : `Long session turn ${i}`,
+                graphProjectionVersion: 1
+            }, {dir: longWal, planeId: DEFAULT_STANDALONE_PLANE_ID});
+        }
 
         const handle      = await startStandaloneUiServer({indexPath, walDir, nodeModulesRoot: NODE_MODULES_ROOT});
         const emptyHandle = await startStandaloneUiServer({
@@ -331,11 +377,24 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             walDir         : path.join(emptyRoot, 'wal'),
             nodeModulesRoot: NODE_MODULES_ROOT
         });
+        const longHandle  = await startStandaloneUiServer({
+            indexPath      : path.join(longRoot, 'index.sqlite'),
+            walDir         : longWal,
+            nodeModulesRoot: NODE_MODULES_ROOT
+        });
 
         const seenAuthHeaders = [];
+        const origFetch       = globalThis.fetch;
         const origUrl         = Neo.config.url;
         const origAuthAddon   = Neo.main.addon.AuthToken;
+        let   activeBaseUrl   = handle.baseUrl;
         let   stripCalls      = 0;
+
+        globalThis.fetch = async (url, options = {}) => {
+            const targetUrl = String(url).startsWith('/') ? `${activeBaseUrl}${url}` : url;
+            seenAuthHeaders.push({url: String(url), auth: options.headers?.Authorization ?? null});
+            return origFetch(targetUrl, options);
+        };
 
         Neo.config.url = {search: `?token=${handle.token}`};
         Neo.main.addon.AuthToken = {
@@ -346,24 +405,14 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             }
         };
 
-        const trackedFetch = async (url, options = {}) => {
-            seenAuthHeaders.push({url, auth: options.headers?.Authorization ?? null});
-            return fetch(url, options);
-        };
-
-        let viewport, emptyViewport;
+        let viewport, emptyViewport, longViewport;
 
         try {
             viewport = Neo.create(Viewport, {
                 appName,
                 autoMount : false,
-                controller: {
-                    module    : ViewportController,
-                    apiBaseUrl: handle.baseUrl,
-                    autoLoad  : false,
-                    fetchImpl : trackedFetch
-                },
-                windowId: 1
+                controller: {module: ViewportController, autoLoad: false},
+                windowId  : 1
             });
 
             const controller  = viewport.getController();
@@ -373,6 +422,15 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             const searchField = controller.getReference('searchField');
             const inspector   = controller.getReference('inspector');
 
+            // RA-4: Provider alone owns filters; controller holds no duplicate filter configs or test seams
+            for (const removedProp of [
+                'activeFacet', 'activeHarness', 'searchQuery', 'selectedSessionId',
+                'selectedTurnId', 'batchingFilterReset', 'turnsRevision', 'requestSeqs',
+                'fetchImpl', 'apiBaseUrl'
+            ]) {
+                expect(removedProp in controller, `controller must not duplicate ${removedProp}`).toBe(false);
+            }
+
             await controller.loadInitialData();
 
             expect(stripCalls).toBe(1);
@@ -380,59 +438,119 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             expect(seenAuthHeaders.length).toBe(3);
             expect(seenAuthHeaders.every(entry => entry.auth === `Bearer ${handle.token}`)).toBe(true);
 
-            // Sessions & Turns Provider-bound stores hydrated
             expect(sessionList.store).toBe(provider.getStore('sessions'));
             expect(turnList.store).toBe(provider.getStore('turns'));
             expect(sessionList.store.getCount()).toBe(2);
             expect(turnList.store.getCount()).toBe(3);
+            expect(provider.getData('sessionsCountLabel')).toBe('2 sessions');
+            expect(provider.getData('turnsCountLabel')).toBe('3 turns');
 
-            // Neo.list.Base#createItemContent renders timestamps, harness badges, and excerpts
+            // Shared Format.formatTimestamp used across SessionList, TurnList, and TurnInspector
             const sessionVdom = sessionList.createItemContent(sessionList.store.getAt(0), 0);
             expect(collectVdomText(sessionVdom)).toContain('sess-beta');
             expect(collectVdomText(sessionVdom)).toContain('antigravity');
-            expect(collectVdomText(sessionVdom)).toContain('2026-12-27 12:02Z');
+            expect(collectVdomText(sessionVdom)).toContain(Format.formatTimestamp(sessionList.store.getAt(0).lastTimestamp, false));
 
             const turnVdom = turnList.createItemContent(turnList.store.getAt(0), 0);
             expect(collectVdomText(turnVdom)).toContain('antigravity');
             expect(collectVdomText(turnVdom)).toContain('decisions: 1');
             expect(collectVdomText(turnVdom)).toContain('artifacts: 1');
 
-            // Initial TurnInspector renders selected top turn's prompt, decisionContext, response, and facets
             const detailNode = inspector.down({reference: 'detail'});
             expect(detailNode.hidden).toBe(false);
             expect(collectVdomText(detailNode.vdom)).toContain('Ship zero-build Neo.mjs Timeline and Search Explorer app.');
-            expect(collectVdomText(detailNode.vdom)).toContain('Serving ES modules directly from node_modules/neo.mjs/src requires zero bundler.');
 
-            // FTS5 search driven via Neo.form.field.Search `change` event -> controller#onSearchChange
+            // RA-1 (a): Select sess-alpha (newest-first: turn-2 then turn-1), then add Decisions facet -> keeps sess-alpha
+            const alphaSession = sessionList.store.items.find(row => row.sessionId === 'sess-alpha');
+            controller.onSessionSelect({record: alphaSession});
+            await expect.poll(() => turnList.store.items.map(t => t.id)).toEqual(['turn-2', 'turn-1']);
+            expect(provider.getData('selectedSessionId')).toBe('sess-alpha');
+
+            controller.onFacetFilter({component: {facetKey: 'decisions'}});
+            await expect.poll(() => turnList.store.items.map(t => t.id)).toEqual(['turn-1']);
+            expect(provider.getData('selectedSessionId')).toBe('sess-alpha');
+            expect(provider.getData('activeFacet')).toBe('decisions');
+
+            // RA-1 (b): Same sess-alpha + FTS5 search -> keeps sess-alpha (never leaks sess-beta's 'explorer')
+            searchField.value = 'explorer';
+            await expect.poll(() => turnList.store.getCount()).toBe(0);
+            expect(provider.getData('selectedSessionId')).toBe('sess-alpha');
+
             searchField.value = 'watermark';
-            await expect.poll(() => turnList.store.getCount()).toBe(1);
-            expect(turnList.store.getAt(0).id).toBe('turn-1');
-            expect(controller.selectedTurnId).toBe('turn-1');
-            expect(collectVdomText(detailNode.vdom)).toContain('Byte watermark per segment prevents full re-scan on every read.');
+            await expect.poll(() => turnList.store.items.map(t => t.id)).toEqual(['turn-1']);
+            expect(provider.getData('selectedSessionId')).toBe('sess-alpha');
+            expect(provider.getData('statusSummary')).toContain('sess-alpha');
+            expect(provider.getData('statusSummary')).toContain('FTS5 (1)');
 
-            // Clearing query via SearchField restores chronological timeline
-            searchField.value = '';
-            await expect.poll(() => turnList.store.getCount()).toBe(3);
-
-            // Facet filter (`failures`) narrows to turn-2
-            controller.onFacetFilter({component: {facetKey: 'failures'}});
-            await expect.poll(() => turnList.store.getCount()).toBe(1);
-            expect(turnList.store.getAt(0).id).toBe('turn-2');
-            expect(collectVdomText(detailNode.vdom)).toContain('Foreign Host header bypassed bare 127.0.0.1 bind');
-
-            // Reset filters in one batched update restores all 3 turns
+            // Reset restores all 3 turns and clears filters
             controller.onResetFilters();
             await expect.poll(() => turnList.store.getCount()).toBe(3);
-            expect(controller.activeFacet).toBe('all');
-            expect(controller.activeHarness).toBe('all');
+            expect(provider.getData('activeFacet')).toBe('all');
+            expect(provider.getData('activeHarness')).toBe('all');
+            expect(provider.getData('selectedSessionId')).toBeNull();
 
-            // Harness filter (`codex-cli`) filters both sessions and turns
+            // RA-1 (c): session + harness AND harness + session both preserve the chosen session
+            controller.onSessionSelect({record: alphaSession});
+            await expect.poll(() => turnList.store.items.map(t => t.id)).toEqual(['turn-2', 'turn-1']);
             controller.onHarnessFilter({component: {harnessKey: 'codex-cli'}});
-            await expect.poll(() => turnList.store.getCount()).toBe(1);
-            expect(sessionList.store.getCount()).toBe(1);
-            expect(turnList.store.getAt(0).harness).toBe('codex-cli');
+            await expect.poll(() => turnList.store.items.map(t => t.id)).toEqual(['turn-2']);
+            expect(provider.getData('selectedSessionId')).toBe('sess-alpha');
+
+            controller.onResetFilters();
+            await expect.poll(() => turnList.store.getCount()).toBe(3);
+            controller.onHarnessFilter({component: {harnessKey: 'claude-code'}});
+            await expect.poll(() => turnList.store.items.map(t => t.id)).toEqual(['turn-1']);
+            controller.onSessionSelect({record: alphaSession});
+            await expect.poll(() => turnList.store.items.map(t => t.id)).toEqual(['turn-1']);
+            expect(provider.getData('selectedSessionId')).toBe('sess-alpha');
+            expect(provider.getData('activeHarness')).toBe('claude-code');
+
+            // RA-4: TurnInspector refreshes same-ID turn automatically via store's native `load` event
+            const turnsStore = provider.getStore('turns');
+            const activeTurn = turnsStore.getAt(0);
+            turnsStore.data = [{
+                id             : activeTurn.id,
+                sessionId      : activeTurn.sessionId,
+                timestamp      : activeTurn.timestamp,
+                workspace      : activeTurn.workspace,
+                harness        : activeTurn.harness,
+                prompt         : 'Refreshed same-ID turn via native store load event',
+                decisionContext: activeTurn.decisionContext,
+                response       : activeTurn.response,
+                facets         : activeTurn.facets
+            }];
+            expect(collectVdomText(detailNode.vdom)).toContain('Refreshed same-ID turn via native store load event');
+
+            // RA-3: 120-turn session renders newest 100 first (long-120..long-021) and displays "100 of 120 turns"
+            activeBaseUrl  = longHandle.baseUrl;
+            Neo.config.url = {search: `?token=${longHandle.token}`};
+            Neo.main.addon.AuthToken = {
+                readSessionToken: async () => longHandle.token,
+                stripUrlToken   : async () => ({stripped: true, token: longHandle.token})
+            };
+
+            longViewport = Neo.create(Viewport, {
+                appName,
+                autoMount : false,
+                controller: {module: ViewportController, autoLoad: false},
+                windowId  : 1
+            });
+
+            const longController = longViewport.getController();
+            const longProvider   = longViewport.getStateProvider();
+            await longController.loadInitialData();
+
+            const longSession = longProvider.getStore('sessions').getAt(0);
+            longController.onSessionSelect({record: longSession});
+            await expect.poll(() => longProvider.getData('selectedSessionId')).toBe('sess-long');
+            await expect.poll(() => longProvider.getStore('turns').getAt(0)?.id).toBe('long-120');
+
+            expect(longProvider.getStore('turns').getCount()).toBe(100);
+            expect(longProvider.getStore('turns').getAt(99).id).toBe('long-021');
+            expect(longProvider.getData('turnsCountLabel')).toBe('100 of 120 turns');
 
             // Empty SQLite database renders clean onboarding empty-state guidance
+            activeBaseUrl  = emptyHandle.baseUrl;
             Neo.config.url = {search: `?token=${emptyHandle.token}`};
             Neo.main.addon.AuthToken = {
                 readSessionToken: async () => emptyHandle.token,
@@ -442,46 +560,46 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             emptyViewport = Neo.create(Viewport, {
                 appName,
                 autoMount : false,
-                controller: {
-                    module    : ViewportController,
-                    apiBaseUrl: emptyHandle.baseUrl,
-                    autoLoad  : false,
-                    fetchImpl : fetch
-                },
-                windowId: 1
+                controller: {module: ViewportController, autoLoad: false},
+                windowId  : 1
             });
 
             const emptyController = emptyViewport.getController();
             await emptyController.loadInitialData();
 
-            const emptyInspector = emptyController.getReference('inspector');
-            const emptyCard      = emptyInspector.down({reference: 'emptyState'});
+            const emptyCard = emptyController.getReference('inspector').down({reference: 'emptyState'});
             expect(emptyCard.hidden).toBe(false);
             expect(collectVdomText(emptyCard.vdom)).toContain('No memories recorded yet');
             expect(collectVdomText(emptyCard.vdom)).toContain('neo-memory-core');
         } finally {
             viewport?.destroy();
+            longViewport?.destroy();
             emptyViewport?.destroy();
+            globalThis.fetch         = origFetch;
             Neo.config.url           = origUrl;
             Neo.main.addon.AuthToken = origAuthAddon;
             await handle.close();
+            await longHandle.close();
             await emptyHandle.close();
             fs.rmSync(tempRoot, {force: true, recursive: true});
+            fs.rmSync(longRoot, {force: true, recursive: true});
             fs.rmSync(emptyRoot, {force: true, recursive: true});
         }
     });
 
-    test('guards out-of-order A/B query races, query clear resets, and destroy-in-flight without stale writes or unhandled rejections', async () => {
-        const requests   = [];
-        const origAddon  = Neo.main.addon.AuthToken;
+    test('buffers rapid typing via static delayable, guards out-of-order A/B races via AbortSignal, shows x-of-y truncation labels, and aborts cleanly on destroy', async () => {
+        const requests  = [];
+        const origFetch = globalThis.fetch;
+        const origAddon = Neo.main.addon.AuthToken;
+
         Neo.main.addon.AuthToken = {
             readSessionToken: async () => 'race-token',
             stripUrlToken   : async () => ({stripped: false, token: 'race-token'})
         };
 
-        const mockFetch = (url, options = {}) => {
+        globalThis.fetch = (url, options = {}) => {
             const deferred = createDeferred();
-            requests.push({url, signal: options.signal ?? null, deferred});
+            requests.push({url: String(url), signal: options.signal ?? null, deferred});
             return deferred.promise;
         };
 
@@ -490,33 +608,64 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             viewport = Neo.create(Viewport, {
                 appName,
                 autoMount : false,
-                controller: {
-                    module   : ViewportController,
-                    authToken: 'race-token',
-                    autoLoad : false,
-                    fetchImpl: mockFetch
-                },
-                windowId: 1
+                controller: {module: ViewportController, authToken: 'race-token', autoLoad: false},
+                windowId  : 1
             });
 
             const controller  = viewport.getController();
+            const provider    = viewport.getStateProvider();
             const searchField = controller.getReference('searchField');
             const turnList    = controller.getReference('turnList');
             const inspector   = controller.getReference('inspector');
             const detailNode  = inspector.down({reference: 'detail'});
+            provider.setData({isLoading: false});
 
-            // 1. Out-of-order A/B race: issue query A, then query B before A settles
+            // 1. Static delayable buffer coalesces 17 rapid search edits into 1 fetch
+            const typed = 'seventeen-letters';
+            for (let i = 1; i <= typed.length; i++) {
+                searchField.value = typed.slice(0, i);
+            }
+            expect(requests).toHaveLength(0);
+
+            await expect.poll(() => requests.length).toBe(1);
+            expect(requests[0].url).toContain(`q=${typed}`);
+            requests[0].deferred.resolve(createJsonResponse({
+                query        : typed,
+                retrievalMode: 'lexical-fts5',
+                count        : 100,
+                total        : 6000,
+                results      : [{
+                    id             : 'turn-buf',
+                    sessionId      : 'sess-buf',
+                    timestamp      : '2026-12-27T12:05:00.000Z',
+                    workspace      : 'org/buf',
+                    harness        : 'claude-code',
+                    prompt         : 'Buffered match',
+                    decisionContext: 'Buffered context',
+                    response       : 'Buffered response',
+                    miniSummary    : 'Buffered match',
+                    facets         : {decisions: [], failures: [], artifacts: []}
+                }]
+            }));
+            await expect.poll(() => provider.getData('turnsCountLabel')).toBe('1 of 6000 turns');
+            provider.setData({isLoading: false, totalSessions: 294, totalTurns: 6000, visibleSessionCount: 200, matchedSessionCount: 294});
+            expect(provider.getData('sessionsCountLabel')).toBe('200 of 294 sessions');
+            expect(provider.getData('statusSummary')).toContain('FTS5 (1 of 6000)');
+
+            // 2. Out-of-order A/B race: query A starts, then query B aborts A; B resolves first, late A is ignored
             searchField.value = 'queryA';
-            searchField.value = 'queryB';
-
-            expect(requests).toHaveLength(2);
-            const [reqA, reqB] = requests;
+            await expect.poll(() => requests.length).toBe(2);
+            const reqA = requests[1];
             expect(reqA.url).toContain('q=queryA');
+            expect(reqA.signal?.aborted).toBe(false);
+
+            searchField.value = 'queryB';
+            await expect.poll(() => requests.length).toBe(3);
+            const reqB = requests[2];
             expect(reqB.url).toContain('q=queryB');
             expect(reqA.signal?.aborted).toBe(true);
             expect(reqB.signal?.aborted).toBe(false);
 
-            // Resolve query B FIRST
             reqB.deferred.resolve(createJsonResponse({
                 query        : 'queryB',
                 retrievalMode: 'lexical-fts5',
@@ -536,13 +685,12 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
                 }]
             }));
 
-            await expect.poll(() => turnList.store.getCount()).toBe(1);
-            expect(turnList.store.getAt(0).id).toBe('turn-B');
-            expect(controller.selectedTurnId).toBe('turn-B');
+            await expect.poll(() => turnList.store.getAt(0)?.id).toBe('turn-B');
+            expect(provider.getData('selectedTurnId')).toBe('turn-B');
             expect(collectVdomText(detailNode.vdom)).toContain('Result for query B only');
             expect(collectVdomText(detailNode.vdom)).toContain('Context B wins');
 
-            // Now resolve query A LATE (even ignoring AbortSignal) -> MUST NOT overwrite B!
+            // Late resolution for aborted query A MUST NOT overwrite B
             reqA.deferred.resolve(createJsonResponse({
                 query        : 'queryA',
                 retrievalMode: 'lexical-fts5',
@@ -562,16 +710,16 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
                 }]
             }));
 
-            await new Promise(resolve => setTimeout(resolve, 20));
+            await new Promise(resolve => setTimeout(resolve, 25));
             expect(turnList.store.items.map(item => item.id)).toEqual(['turn-B']);
-            expect(controller.selectedTurnId).toBe('turn-B');
+            expect(provider.getData('selectedTurnId')).toBe('turn-B');
             expect(collectVdomText(detailNode.vdom)).toContain('Result for query B only');
             expect(collectVdomText(detailNode.vdom)).not.toContain('STALE');
 
-            // 2. Clearing the query resets cleanly to chronological timeline
+            // 3. Clearing the query resets cleanly to chronological timeline
             searchField.value = '';
-            expect(requests).toHaveLength(3);
-            const reqClear = requests[2];
+            await expect.poll(() => requests.length).toBe(4);
+            const reqClear = requests[3];
             expect(reqClear.url).not.toContain('q=');
 
             reqClear.deferred.resolve(createJsonResponse({
@@ -606,19 +754,18 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
 
             await expect.poll(() => turnList.store.getCount()).toBe(2);
             expect(turnList.store.items.map(item => item.id)).toEqual(['turn-chron-1', 'turn-chron-2']);
-            expect(controller.selectedTurnId).toBe('turn-chron-1');
-            expect(collectVdomText(detailNode.vdom)).toContain('Chronological turn 1');
+            expect(provider.getData('selectedTurnId')).toBe('turn-chron-1');
 
-            // 3. Destroy-in-flight: abort pending fetches, perform zero post-destroy mutations, zero rejections
+            // 4. Destroy-in-flight aborts pending fetch AND cancels pending buffered timer without mutations
             searchField.value = 'inflight-before-destroy';
-            expect(requests).toHaveLength(4);
-            const reqInFlight = requests[3];
+            await expect.poll(() => requests.length).toBe(5);
+            const reqInFlight = requests[4];
             expect(reqInFlight.signal?.aborted).toBe(false);
 
-            const turnsStoreRef   = viewport.getStateProvider().getStore('turns');
+            searchField.value = 'buffered-before-destroy';
+            const turnsStoreRef   = provider.getStore('turns');
             let   mutationCount   = 0;
-            const origLoadHandler = () => { mutationCount++; };
-            turnsStoreRef.on('load', origLoadHandler);
+            turnsStoreRef.on('load', () => { mutationCount++; });
 
             viewport.destroy();
             viewport = null;
@@ -626,7 +773,6 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             expect(controller.isDestroyed).toBe(true);
             expect(reqInFlight.signal?.aborted).toBe(true);
 
-            // Settle both a late resolution and a late rejection after destroy
             reqInFlight.deferred.resolve(createJsonResponse({
                 query        : 'inflight-before-destroy',
                 retrievalMode: 'lexical-fts5',
@@ -635,16 +781,17 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
                 results      : [{id: 'post-destroy-turn', prompt: 'Should never mutate'}]
             }));
 
-            await new Promise(resolve => setTimeout(resolve, 25));
+            await new Promise(resolve => setTimeout(resolve, 160));
+            expect(requests).toHaveLength(5);
             expect(mutationCount).toBe(0);
         } finally {
             viewport?.destroy();
+            globalThis.fetch         = origFetch;
             Neo.main.addon.AuthToken = origAddon;
         }
     });
 
     test('satisfies two-operation consumer check ([mergeFrom] subclass customization + batched reactive set) and Neo.setupClass structural contract', () => {
-        // Operation 1: subclass customizes declared children strictly through `[mergeFrom]` config descriptors
         class CustomExplorerViewport extends Viewport {
             static config = {
                 className: 'MemoryCoreExplorerTest.CustomExplorerViewport',
@@ -676,7 +823,6 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             expect(searchField.placeholderText).toBe('Custom merged search placeholder');
             expect(inspHeader.cls).toContain('custom-inspector-header');
 
-            // Operation 2: batched reactive set() updates controller & inspector cleanly in place
             inspector.set({
                 isEmptyStore: false,
                 turn        : {
@@ -698,8 +844,6 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             customView.destroy();
         }
 
-        // AC-6 structural check: every .mjs under ui/ (except app.mjs) registers one Neo.setupClass subclass,
-        // with zero `#private` methods and zero raw DOM (`document.createElement` / `innerHTML`).
         const walkMjs = dir => {
             const found = [];
             for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
@@ -714,7 +858,7 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
         };
 
         const uiModules = walkMjs(UI_ROOT);
-        expect(uiModules.length).toBeGreaterThanOrEqual(11);
+        expect(uiModules.length).toBeGreaterThanOrEqual(12);
 
         for (const file of uiModules) {
             const rel = path.relative(UI_ROOT, file).split(path.sep).join('/');

@@ -1,5 +1,6 @@
-import List from '../../../../../../node_modules/neo.mjs/src/list/Base.mjs';
-import Neo  from '../../../../../../node_modules/neo.mjs/src/Neo.mjs';
+import Format from '../util/Format.mjs';
+import List   from '../../../../../../node_modules/neo.mjs/src/list/Base.mjs';
+import Neo    from '../../../../../../node_modules/neo.mjs/src/Neo.mjs';
 
 /**
  * @summary Timeline and FTS5 result list rendering each turn's harness, timestamp, session,
@@ -108,7 +109,7 @@ class TurnList extends List {
                 }, {
                     tag : 'span',
                     cls : ['mc-timestamp'],
-                    text: me.formatTimestamp(record.timestamp)
+                    text: Format.formatTimestamp(record.timestamp)
                 }]
             }, {
                 cls : ['mc-turn-excerpt'],
@@ -118,25 +119,6 @@ class TurnList extends List {
                 cn : facetBadges
             }] : [])]
         }
-    }
-
-    /**
-     * @summary Formats an ISO-8601 timestamp into a compact UTC display string.
-     * @param {String} isoTimestamp
-     * @returns {String}
-     * @protected
-     */
-    formatTimestamp(isoTimestamp) {
-        if (typeof isoTimestamp !== 'string' || isoTimestamp.length === 0) {
-            return ''
-        }
-
-        let date = new Date(isoTimestamp);
-        if (Number.isNaN(date.getTime())) {
-            return isoTimestamp
-        }
-
-        return date.toISOString().replace('T', ' ').slice(0, 19) + 'Z'
     }
 }
 

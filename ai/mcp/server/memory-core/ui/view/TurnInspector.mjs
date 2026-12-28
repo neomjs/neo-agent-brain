@@ -1,6 +1,7 @@
 import {isDescriptor, mergeFrom} from '../../../../../../node_modules/neo.mjs/src/core/ConfigSymbols.mjs';
 import Component                 from '../../../../../../node_modules/neo.mjs/src/component/Base.mjs';
 import Container                 from '../../../../../../node_modules/neo.mjs/src/container/Base.mjs';
+import Format                    from '../util/Format.mjs';
 import Neo                       from '../../../../../../node_modules/neo.mjs/src/Neo.mjs';
 
 /**
@@ -130,13 +131,7 @@ class TurnInspector extends Container {
          * @member {String|null} turnId_=null
          * @reactive
          */
-        turnId_: null,
-        /**
-         * Monotone revision counter bumped on store reloads so same-ID refreshed records re-render.
-         * @member {Number} turnsRevision_=0
-         * @reactive
-         */
-        turnsRevision_: 0
+        turnId_: null
     }
 
     /**
@@ -152,14 +147,19 @@ class TurnInspector extends Container {
     }
 
     /**
-     * @summary Re-renders detail sections when the bound turns store changes.
+     * @summary Subscribes to the bound store's native `load` event and re-renders detail sections on swap.
      * @param {Neo.data.Store|null} value
      * @param {Neo.data.Store|null} oldValue
      * @protected
      */
     afterSetStore(value, oldValue) {
+        let me = this;
+
+        oldValue?.un('load', me.onStoreLoad, me);
+        value?.on('load', me.onStoreLoad, me);
+
         if (oldValue !== undefined) {
-            this.syncInspectorContent()
+            me.syncInspectorContent()
         }
     }
 
@@ -188,15 +188,13 @@ class TurnInspector extends Container {
     }
 
     /**
-     * @summary Re-renders detail sections when the bound turns store reloads.
-     * @param {Number} value
-     * @param {Number} oldValue
-     * @protected
+     * @summary Detaches the bound store's `load` listener before teardown.
+     * @param {...*} args
+     * @override
      */
-    afterSetTurnsRevision(value, oldValue) {
-        if (oldValue !== undefined) {
-            this.syncInspectorContent()
-        }
+    destroy(...args) {
+        this.store?.un('load', this.onStoreLoad, this);
+        super.destroy(...args)
     }
 
     /**
@@ -270,25 +268,6 @@ class TurnInspector extends Container {
     }
 
     /**
-     * @summary Formats an ISO-8601 timestamp into a compact UTC display string.
-     * @param {String} isoTimestamp
-     * @returns {String}
-     * @protected
-     */
-    formatTimestamp(isoTimestamp) {
-        if (typeof isoTimestamp !== 'string' || isoTimestamp.length === 0) {
-            return ''
-        }
-
-        let date = new Date(isoTimestamp);
-        if (Number.isNaN(date.getTime())) {
-            return isoTimestamp
-        }
-
-        return date.toISOString().replace('T', ' ').slice(0, 19) + 'Z'
-    }
-
-    /**
      * @summary Resolves the active turn record from {@link #turn_} or {@link #store_} + {@link #turnId_}.
      * @returns {Object|null}
      */
@@ -315,6 +294,14 @@ class TurnInspector extends Container {
     }
 
     /**
+     * @summary Refreshes the active turn detail whenever the bound store finishes loading.
+     * @protected
+     */
+    onStoreLoad() {
+        this.syncInspectorContent()
+    }
+
+    /**
      * @summary Synchronizes header timestamp, empty-state card, and turn detail VDOM children.
      * @protected
      */
@@ -331,7 +318,7 @@ class TurnInspector extends Container {
 
         let headerSubtitle = header.vdom?.cn?.[0]?.cn?.[1];
         if (headerSubtitle) {
-            headerSubtitle.text = turn?.timestamp ? me.formatTimestamp(turn.timestamp) : '';
+            headerSubtitle.text = turn?.timestamp ? Format.formatTimestamp(turn.timestamp) : '';
             header.update()
         }
 

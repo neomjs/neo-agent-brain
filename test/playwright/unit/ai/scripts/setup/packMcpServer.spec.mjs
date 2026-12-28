@@ -195,6 +195,7 @@ test.describe('ai/scripts/setup/packMcpServer', () => {
                 'package/ai/mcp/server/memory-core/ui/Viewport.mjs',
                 'package/ai/mcp/server/memory-core/ui/ViewportController.mjs',
                 'package/ai/mcp/server/memory-core/ui/ViewportStateProvider.mjs',
+                'package/ai/mcp/server/memory-core/ui/util/Format.mjs',
                 'package/ai/mcp/server/memory-core/ui/resources/css/explorer.css'
             ]) {
                 expect(tarballEntries, `packed neo-memory-core tarball must include ${uiEntry}`).toContain(uiEntry);

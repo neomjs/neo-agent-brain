@@ -4,8 +4,9 @@ import SessionsStore from './store/Sessions.mjs';
 import TurnsStore    from './store/Turns.mjs';
 
 /**
- * @summary Root state provider owning shared explorer filters, counts, selection snapshots,
- * and the `sessions` and `turns` stores bound by `SessionList` and `TurnList`.
+ * @summary Root state provider owning shared explorer filters, truncation counts, selection
+ * snapshots, and the `sessions` and `turns` stores bound by `SessionList`, `TurnList`, and
+ * `TurnInspector`.
  *
  * @class MemoryCoreExplorer.ViewportStateProvider
  * @extends Neo.state.Provider
@@ -28,6 +29,8 @@ class ViewportStateProvider extends Provider {
             byHarness               : {},
             errorMessage            : null,
             isLoading               : true,
+            matchedSessionCount     : 0,
+            matchedTurnCount        : 0,
             retrievalMode           : 'chronological',
             searchQuery             : '',
             selectedSessionId       : null,
@@ -35,7 +38,7 @@ class ViewportStateProvider extends Provider {
             selectedTurnId          : null,
             totalSessions           : 0,
             totalTurns              : 0,
-            turnsRevision           : 0,
+            visibleSessionCount     : 0,
             visibleTurnCount        : 0
         },
         /**
@@ -50,6 +53,20 @@ class ViewportStateProvider extends Provider {
                 || data.selectedSessionId
             ),
             isEmptyStore: data => !data.isLoading && data.totalTurns === 0,
+            sessionsCountLabel: data => {
+                if (data.isLoading) {
+                    return ''
+                }
+
+                let visible = Number(data.visibleSessionCount) || 0,
+                    matched = Number(data.matchedSessionCount) || 0;
+
+                if (matched > visible) {
+                    return `${visible} of ${matched} sessions`
+                }
+
+                return `${matched} ${matched === 1 ? 'session' : 'sessions'}`
+            },
             statusSummary: data => {
                 if (data.isLoading) {
                     return 'Loading local memories…'
@@ -57,13 +74,40 @@ class ViewportStateProvider extends Provider {
                 if (data.totalTurns === 0) {
                     return '0 sessions · 0 turns'
                 }
+
                 let sessionWord = data.totalSessions === 1 ? 'session' : 'sessions',
                     turnWord    = data.totalTurns === 1 ? 'turn' : 'turns',
-                    modeSuffix  = data.retrievalMode === 'lexical-fts5'
-                        ? ` · FTS5 (${data.visibleTurnCount})`
-                        : (data.selectedSessionId ? ` · ${data.selectedSessionId}` : '');
+                    parts       = [
+                        `${data.totalSessions} ${sessionWord}`,
+                        `${data.totalTurns} ${turnWord}`
+                    ];
 
-                return `${data.totalSessions} ${sessionWord} · ${data.totalTurns} ${turnWord}${modeSuffix}`
+                if (data.selectedSessionId) {
+                    parts.push(data.selectedSessionId)
+                }
+
+                if (data.retrievalMode === 'lexical-fts5') {
+                    let ftsLabel = data.matchedTurnCount > data.visibleTurnCount
+                        ? `FTS5 (${data.visibleTurnCount} of ${data.matchedTurnCount})`
+                        : `FTS5 (${data.visibleTurnCount})`;
+                    parts.push(ftsLabel)
+                }
+
+                return parts.join(' · ')
+            },
+            turnsCountLabel: data => {
+                if (data.isLoading) {
+                    return ''
+                }
+
+                let visible = Number(data.visibleTurnCount) || 0,
+                    matched = Number(data.matchedTurnCount) || 0;
+
+                if (matched > visible) {
+                    return `${visible} of ${matched} turns`
+                }
+
+                return `${matched} ${matched === 1 ? 'turn' : 'turns'}`
             }
         },
         /**

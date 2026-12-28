@@ -2,37 +2,32 @@ import Button              from '../../../../../node_modules/neo.mjs/src/button/
 import ComponentController from '../../../../../node_modules/neo.mjs/src/controller/Component.mjs';
 import Neo                 from '../../../../../node_modules/neo.mjs/src/Neo.mjs';
 
+const VALID_FACETS = ['all', 'decisions', 'failures', 'artifacts'];
+
 /**
  * @summary View controller for the standalone Memory Core Timeline & Search Explorer.
  *
- * Manages token capture + URL stripping, authenticated `/api/*` requests (`Authorization: Bearer`),
- * reactive filter configs (`activeHarness_`, `activeFacet_`, `searchQuery_`, `selectedTurnId_`),
- * monotone request-sequence + `AbortController` race guards, and clean teardown while requests
- * are in flight.
+ * Writes filter and selection state solely to {@link MemoryCoreExplorer.ViewportStateProvider},
+ * coalesces rapid filter/search updates via `static delayable` buffering, queries `/api/search`
+ * with every active filter combined, and guards stale/teardown responses with `AbortController`.
  *
  * @class MemoryCoreExplorer.ViewportController
  * @extends Neo.controller.Component
  */
 class ViewportController extends ComponentController {
+    /**
+     * Buffers interactive turns reloads so rapid typing and multi-filter resets coalesce cleanly.
+     * @member {Object} delayable
+     * @static
+     */
+    static delayable = {
+        queueLoadTurns: {
+            type : 'buffer',
+            timer: 120
+        }
+    }
+
     static config = {
-        /**
-         * Active structured facet filter (`'all'`, `'decisions'`, `'failures'`, or `'artifacts'`).
-         * @member {String} activeFacet_='all'
-         * @reactive
-         */
-        activeFacet_: 'all',
-        /**
-         * Active harness filter (`'all'` or a specific harness name such as `'claude-code'`).
-         * @member {String} activeHarness_='all'
-         * @reactive
-         */
-        activeHarness_: 'all',
-        /**
-         * Optional API origin prefix (empty string uses same-origin `/api/*` routes).
-         * @member {String} apiBaseUrl_=''
-         * @reactive
-         */
-        apiBaseUrl_: '',
         /**
          * Bearer token captured once from `?token=` on boot (or tab `sessionStorage` on reload).
          * @member {String|null} authToken_=null
@@ -48,95 +43,46 @@ class ViewportController extends ComponentController {
          * @member {String} className='MemoryCoreExplorer.ViewportController'
          * @protected
          */
-        className: 'MemoryCoreExplorer.ViewportController',
-        /**
-         * Optional injectable `fetch` implementation for deterministic race/teardown tests.
-         * @member {Function|null} fetchImpl_=null
-         * @reactive
-         */
-        fetchImpl_: null,
-        /**
-         * Active FTS5 search query string driven by `Neo.form.field.Search`'s `change` listener.
-         * @member {String} searchQuery_=''
-         * @reactive
-         */
-        searchQuery_: '',
-        /**
-         * Active session ID selected from `SessionList`, or `null` for cross-session timeline.
-         * @member {String|null} selectedSessionId_=null
-         * @reactive
-         */
-        selectedSessionId_: null,
-        /**
-         * Workspace key paired with {@link #selectedSessionId_} so cross-workspace sessions stay distinct.
-         * @member {String|null} selectedSessionWorkspace_=null
-         * @reactive
-         */
-        selectedSessionWorkspace_: null,
-        /**
-         * Active turn record ID currently inspected in `TurnInspector`, or `null`.
-         * @member {String|null} selectedTurnId_=null
-         * @reactive
-         */
-        selectedTurnId_: null
+        className: 'MemoryCoreExplorer.ViewportController'
     }
 
     /**
-     * Suppresses per-setter refresh fan-out while {@link #onResetFilters} applies a batched reset.
-     * @member {Boolean} batchingFilterReset=false
-     * @protected
-     */
-    batchingFilterReset = false
-    /**
      * Active `AbortController` instances keyed by request lane (`stats`, `sessions`, `turns`).
-     * @member {Object<String,(AbortController|null)>} inFlightControllers
+     * @member {Object<String,(AbortController|null)>} inFlight
      * @protected
      */
-    inFlightControllers = null
+    inFlight = null
     /**
      * Cached harness button keys currently materialized inside the left-rail harness toolbar.
      * @member {String[]} renderedHarnessKeys
      * @protected
      */
     renderedHarnessKeys = null
-    /**
-     * Monotone request sequence counters keyed by lane (`stats`, `sessions`, `turns`).
-     * @member {Object<String,Number>} requestSeqs
-     * @protected
-     */
-    requestSeqs = null
-    /**
-     * Monotone counter bumped whenever `stores.turns` reloads so bound views refresh same-ID turns.
-     * @member {Number} turnsRevision=0
-     * @protected
-     */
-    turnsRevision = 0
 
     /**
-     * @summary Initializes per-lane request sequence and abort-controller registries.
+     * @summary Initializes per-lane abort-controller and harness-button registries.
      * @param {Object} config
      */
     construct(config) {
         let me = this;
 
-        me.inFlightControllers = {stats: null, sessions: null, turns: null};
+        me.inFlight            = {stats: null, sessions: null, turns: null};
         me.renderedHarnessKeys = ['all'];
-        me.requestSeqs         = {stats: 0, sessions: 0, turns: 0};
 
         super.construct(config)
     }
 
     /**
-     * @summary Cancels all in-flight lane requests and invalidates sequence tokens before teardown.
+     * @summary Aborts any active request on `lane`.
      * @param {String} lane
      * @protected
      */
     abortLane(lane) {
         let me         = this,
-            controller = me.inFlightControllers?.[lane];
+            controller = me.inFlight?.[lane];
 
         if (controller) {
-            me.inFlightControllers[lane] = null;
+            me.inFlight[lane] = null;
             try {
                 controller.abort()
             } catch {}
@@ -144,194 +90,35 @@ class ViewportController extends ComponentController {
     }
 
     /**
-     * @summary Reacts to `activeFacet` changes by syncing provider state and refreshing turns.
-     * @param {String} value
-     * @param {String} oldValue
-     * @protected
-     */
-    afterSetActiveFacet(value, oldValue) {
-        let me = this;
-
-        if (oldValue === undefined || me.isDestroyed) {
-            return
-        }
-
-        me.setState({activeFacet: value});
-
-        if (!me.batchingFilterReset) {
-            me.loadTurns()
-        }
-    }
-
-    /**
-     * @summary Reacts to `activeHarness` changes by syncing provider state and refreshing sessions and turns.
-     * @param {String} value
-     * @param {String} oldValue
-     * @protected
-     */
-    afterSetActiveHarness(value, oldValue) {
-        let me = this;
-
-        if (oldValue === undefined || me.isDestroyed) {
-            return
-        }
-
-        me.setState({activeHarness: value});
-
-        if (!me.batchingFilterReset) {
-            me.loadSessions();
-            me.loadTurns()
-        }
-    }
-
-    /**
-     * @summary Reacts to `searchQuery` changes by syncing provider state and running live FTS5 / timeline reload.
-     * @param {String} value
-     * @param {String} oldValue
-     * @protected
-     */
-    afterSetSearchQuery(value, oldValue) {
-        let me = this;
-
-        if (oldValue === undefined || me.isDestroyed) {
-            return
-        }
-
-        me.setState({searchQuery: value});
-
-        if (!me.batchingFilterReset) {
-            me.loadTurns()
-        }
-    }
-
-    /**
-     * @summary Reacts to `selectedSessionId` changes by syncing provider state and loading session or global turns.
-     * @param {String|null} value
-     * @param {String|null} oldValue
-     * @protected
-     */
-    afterSetSelectedSessionId(value, oldValue) {
-        let me = this;
-
-        if (oldValue === undefined || me.isDestroyed) {
-            return
-        }
-
-        me.setState({
-            selectedSessionId       : value,
-            selectedSessionWorkspace: value ? me.selectedSessionWorkspace : null
-        });
-
-        if (!me.batchingFilterReset) {
-            me.loadTurns()
-        }
-    }
-
-    /**
-     * @summary Reacts to `selectedTurnId` changes by publishing the active turn ID to `ViewportStateProvider`.
-     * @param {String|null} value
-     * @param {String|null} oldValue
-     * @protected
-     */
-    afterSetSelectedTurnId(value, oldValue) {
-        let me = this;
-
-        if (oldValue === undefined || me.isDestroyed) {
-            return
-        }
-
-        let turnsStore = me.getStore('turns'),
-            record     = value ? turnsStore?.get(value) : null;
-
-        me.setState({
-            selectedTurnId: record ? record.id : null
-        })
-    }
-
-    /**
-     * @summary Normalizes `activeFacet_` to one of `'all'`, `'decisions'`, `'failures'`, or `'artifacts'`.
-     * @param {*} value
+     * @summary Builds an `/api/*` request URL with non-empty query parameters.
+     * @param {String} endpoint
+     * @param {Object} [params={}]
      * @returns {String}
      * @protected
      */
-    beforeSetActiveFacet(value) {
-        let normalized = String(value ?? 'all').trim().toLowerCase();
-        return ['all', 'decisions', 'failures', 'artifacts'].includes(normalized) ? normalized : 'all'
-    }
-
-    /**
-     * @summary Normalizes `activeHarness_` to `'all'` or a trimmed harness identifier.
-     * @param {*} value
-     * @returns {String}
-     * @protected
-     */
-    beforeSetActiveHarness(value) {
-        let normalized = String(value ?? 'all').trim();
-        return normalized.length > 0 ? normalized : 'all'
-    }
-
-    /**
-     * @summary Normalizes `searchQuery_` to a trimmed string (never `null` or `undefined`).
-     * @param {*} value
-     * @returns {String}
-     * @protected
-     */
-    beforeSetSearchQuery(value) {
-        return typeof value === 'string' ? value.trim() : ''
-    }
-
-    /**
-     * @summary Begins a new guarded request for `lane`, aborting any prior in-flight request on that lane.
-     * @param {String} lane
-     * @returns {{controller: (AbortController|null), seq: Number}}
-     * @protected
-     */
-    beginLaneRequest(lane) {
-        let me = this;
-
-        me.abortLane(lane);
-
-        let seq        = ++me.requestSeqs[lane],
-            Controller = globalThis.AbortController,
-            controller = typeof Controller === 'function' ? new Controller() : null;
-
-        me.inFlightControllers[lane] = controller;
-
-        return {controller, seq}
-    }
-
-    /**
-     * @summary Builds an authenticated `/api/*` request URL with non-empty query parameters.
-     * @param {Object} options
-     * @param {String} options.endpoint API pathname (e.g. `'/api/search'`).
-     * @param {Object} [options.params={}] Key-value query parameters.
-     * @returns {String}
-     * @protected
-     */
-    buildApiUrl({endpoint, params = {}}) {
+    buildApiUrl(endpoint, params = {}) {
         let searchParams = new URLSearchParams();
 
-        for (const [key, rawValue] of Object.entries(params)) {
-            if (rawValue !== undefined && rawValue !== null && String(rawValue).length > 0) {
-                searchParams.set(key, String(rawValue))
+        for (const [key, value] of Object.entries(params)) {
+            if (value !== undefined && value !== null && String(value).length > 0) {
+                searchParams.set(key, String(value))
             }
         }
 
         let query = searchParams.toString();
-        return `${this.apiBaseUrl}${endpoint}${query ? `?${query}` : ''}`
+        return `${endpoint}${query ? `?${query}` : ''}`
     }
 
     /**
-     * @summary Aborts all in-flight fetches and bumps every sequence token so settling promises perform zero mutations.
+     * @summary Aborts all in-flight fetches before teardown; `super.destroy()` cancels buffered loads.
      * @param {...*} args
      * @override
      */
     destroy(...args) {
         let me = this;
 
-        if (me.requestSeqs) {
-            for (const lane of Object.keys(me.requestSeqs)) {
-                me.requestSeqs[lane]++;
+        if (me.inFlight) {
+            for (const lane of Object.keys(me.inFlight)) {
                 me.abortLane(lane)
             }
         }
@@ -340,44 +127,69 @@ class ViewportController extends ComponentController {
     }
 
     /**
-     * @summary Executes a read-only authenticated JSON request against `/api/*` using `Authorization: Bearer <token>`.
-     * @param {Object} options
-     * @param {String} options.endpoint
-     * @param {Object} [options.params={}]
-     * @param {AbortSignal|null} [options.signal=null]
-     * @returns {Promise<Object>}
+     * @summary Executes an authenticated `GET` JSON request on `lane`, aborting any prior in-flight
+     * request on that lane and dropping late or post-destroy responses via `signal.aborted`.
+     * @param {String} lane
+     * @param {String} endpoint
+     * @param {Object} [params={}]
+     * @returns {Promise<Object|null>}
+     * @protected
      */
-    async fetchApiJson({endpoint, params = {}, signal = null}) {
-        let me      = this,
-            fetchFn = me.fetchImpl || globalThis.fetch,
-            url     = me.buildApiUrl({endpoint, params}),
-            headers = {Accept: 'application/json'};
+    async fetchLane(lane, endpoint, params = {}) {
+        let me = this;
 
-        if (typeof fetchFn !== 'function') {
-            throw new Error('ViewportController: no fetch implementation available')
-        }
+        me.abortLane(lane);
+
+        let controller = new AbortController(),
+            headers    = {Accept: 'application/json'},
+            url        = me.buildApiUrl(endpoint, params);
+
+        me.inFlight[lane] = controller;
 
         if (me.authToken) {
             headers.Authorization = `Bearer ${me.authToken}`
         }
 
-        let response = await fetchFn(url, {
-            method: 'GET',
-            headers,
-            ...(signal ? {signal} : {})
-        });
+        try {
+            let response = await globalThis.fetch(url, {
+                method: 'GET',
+                headers,
+                signal: controller.signal
+            });
 
-        if (!response || !response.ok) {
-            let status = response ? response.status : 'network';
-            throw new Error(`Memory Core API request failed (${status}) for ${endpoint}`)
+            if (controller.signal.aborted || me.isDestroyed || me.component?.isDestroyed) {
+                return null
+            }
+
+            if (!response || !response.ok) {
+                let status = response ? response.status : 'network';
+                throw new Error(`Memory Core API request failed (${status}) for ${endpoint}`)
+            }
+
+            let payload = await response.json();
+
+            if (controller.signal.aborted || me.isDestroyed || me.component?.isDestroyed) {
+                return null
+            }
+
+            return payload
+        } catch (error) {
+            if (controller.signal.aborted || error?.name === 'AbortError' || me.isDestroyed || me.component?.isDestroyed) {
+                return null
+            }
+
+            me.setState({errorMessage: error?.message || String(error)});
+            return null
+        } finally {
+            if (me.inFlight?.[lane] === controller) {
+                me.inFlight[lane] = null
+            }
         }
-
-        return response.json()
     }
 
     /**
-     * @summary Captures the `?token=` credential once on boot, strips it from `location` via
-     * `history.replaceState` / `AuthToken` addon, and falls back to tab `sessionStorage` on reload.
+     * @summary Captures `?token=` once on boot, strips it via `AuthToken` addon / `history.replaceState`,
+     * and falls back to tab `sessionStorage` on reload.
      * @returns {Promise<String|null>}
      */
     async initAuthToken() {
@@ -388,8 +200,7 @@ class ViewportController extends ComponentController {
             let search = Neo.config?.url?.search || globalThis.location?.search || '';
             if (search) {
                 try {
-                    let parsed = new URLSearchParams(search);
-                    token = parsed.get('token') || null
+                    token = new URLSearchParams(search).get('token') || null
                 } catch {}
             }
         }
@@ -408,17 +219,6 @@ class ViewportController extends ComponentController {
                     token = await addon.readSessionToken()
                 } catch {}
             }
-        } else if (globalThis.location && globalThis.history?.replaceState) {
-            try {
-                let parsed = new URL(globalThis.location.href);
-                if (parsed.searchParams.has('token')) {
-                    token = token || parsed.searchParams.get('token');
-                    parsed.searchParams.delete('token');
-                    let cleanSearch = parsed.searchParams.toString(),
-                        cleanUrl    = `${parsed.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${parsed.hash || ''}`;
-                    globalThis.history.replaceState(globalThis.history.state ?? null, '', cleanUrl)
-                }
-            } catch {}
         }
 
         if (!me.isDestroyed && token && me.authToken !== token) {
@@ -429,19 +229,7 @@ class ViewportController extends ComponentController {
     }
 
     /**
-     * @summary Returns true only when this controller and its view remain live and `seq` is still latest for `lane`.
-     * @param {String} lane
-     * @param {Number} seq
-     * @returns {Boolean}
-     * @protected
-     */
-    isCurrentRequest(lane, seq) {
-        let me = this;
-        return !me.isDestroyed && !me.component?.isDestroyed && me.requestSeqs?.[lane] === seq
-    }
-
-    /**
-     * @summary Loads `/api/stats`, `/api/sessions`, and initial turns concurrently once auth token boot completes.
+     * @summary Loads `/api/stats`, `/api/sessions`, and initial `/api/search` concurrently after token boot.
      * @returns {Promise<void>}
      */
     async loadInitialData() {
@@ -467,180 +255,116 @@ class ViewportController extends ComponentController {
     }
 
     /**
-     * @summary Loads workspace-scoped session summaries from `/api/sessions` into the Provider's `sessions` store.
+     * @summary Loads session summaries from `/api/sessions` into the Provider's `sessions` store.
      * @returns {Promise<Object|null>}
      */
     async loadSessions() {
-        let me                = this,
-            {controller, seq} = me.beginLaneRequest('sessions'),
-            params            = {limit: 200};
-
-        if (me.activeHarness !== 'all') {
-            params.harness = me.activeHarness
-        }
-
-        try {
-            let payload = await me.fetchApiJson({
-                endpoint: '/api/sessions',
-                params,
-                signal  : controller?.signal ?? null
+        let me            = this,
+            activeHarness = me.getState('activeHarness'),
+            payload       = await me.fetchLane('sessions', '/api/sessions', {
+                harness: activeHarness && activeHarness !== 'all' ? activeHarness : undefined,
+                limit  : 200
             });
 
-            if (!me.isCurrentRequest('sessions', seq)) {
-                return null
-            }
-
-            let rows = (Array.isArray(payload?.sessions) ? payload.sessions : []).map(item => ({
-                ...item,
-                id: `${item.workspace || ''}\0${item.sessionId || ''}`
-            }));
-
-            let sessionsStore = me.getStore('sessions');
-            if (sessionsStore) {
-                sessionsStore.data = rows
-            }
-
-            me.syncSessionListSelection();
-            return payload
-        } catch (error) {
-            if (!me.isCurrentRequest('sessions', seq) || error?.name === 'AbortError') {
-                return null
-            }
-
-            me.setState({errorMessage: error?.message || String(error)});
+        if (!payload) {
             return null
-        } finally {
-            if (me.inFlightControllers?.sessions === controller) {
-                me.inFlightControllers.sessions = null
-            }
         }
+
+        let rows = (Array.isArray(payload.sessions) ? payload.sessions : []).map(item => ({
+            ...item,
+            id: `${item.workspace || ''}\0${item.sessionId || ''}`
+        }));
+
+        let sessionsStore = me.getStore('sessions');
+        if (sessionsStore) {
+            sessionsStore.data = rows
+        }
+
+        me.setState({
+            matchedSessionCount: Number(payload.total) || rows.length,
+            visibleSessionCount: rows.length
+        });
+
+        me.syncSessionListSelection();
+        return payload
     }
 
     /**
-     * @summary Loads summary counts and harness breakdown from `/api/stats` and updates harness filter controls.
+     * @summary Loads store summary counts and harness breakdown from `/api/stats`.
      * @returns {Promise<Object|null>}
      */
     async loadStats() {
-        let me                = this,
-            {controller, seq} = me.beginLaneRequest('stats');
+        let me      = this,
+            payload = await me.fetchLane('stats', '/api/stats');
 
-        try {
-            let payload = await me.fetchApiJson({
-                endpoint: '/api/stats',
-                signal  : controller?.signal ?? null
-            });
-
-            if (!me.isCurrentRequest('stats', seq)) {
-                return null
-            }
-
-            let byHarness = payload?.byHarness && typeof payload.byHarness === 'object' ? payload.byHarness : {},
-                byFacet   = payload?.byFacet   && typeof payload.byFacet   === 'object'
-                    ? payload.byFacet
-                    : {decisions: 0, failures: 0, artifacts: 0};
-
-            me.setState({
-                byFacet,
-                byHarness,
-                totalSessions: Number(payload?.totalSessions) || 0,
-                totalTurns   : Number(payload?.totalTurns)    || 0
-            });
-
-            me.syncHarnessButtons(byHarness);
-            return payload
-        } catch (error) {
-            if (!me.isCurrentRequest('stats', seq) || error?.name === 'AbortError') {
-                return null
-            }
-
-            me.setState({errorMessage: error?.message || String(error)});
+        if (!payload) {
             return null
-        } finally {
-            if (me.inFlightControllers?.stats === controller) {
-                me.inFlightControllers.stats = null
-            }
         }
+
+        let byHarness = payload.byHarness && typeof payload.byHarness === 'object' ? payload.byHarness : {},
+            byFacet   = payload.byFacet   && typeof payload.byFacet   === 'object'
+                ? payload.byFacet
+                : {decisions: 0, failures: 0, artifacts: 0};
+
+        me.setState({
+            byFacet,
+            byHarness,
+            totalSessions: Number(payload.totalSessions) || 0,
+            totalTurns   : Number(payload.totalTurns)    || 0
+        });
+
+        me.syncHarnessButtons(byHarness);
+        return payload
     }
 
     /**
-     * @summary Loads turns from `/api/search` (or `/api/sessions/:id/turns` when viewing a session without search/facets)
-     * guarded by monotone request sequence and `AbortController` so late stale responses never overwrite newer queries.
+     * @summary Loads newest-first or FTS5-ranked turns from `/api/search` combining every active filter
+     * (session, workspace, harness, facet, and query) in one route.
      * @returns {Promise<Object|null>}
      */
     async loadTurns() {
-        let me                = this,
-            {controller, seq} = me.beginLaneRequest('turns'),
-            useSessionRoute   = Boolean(
-                me.selectedSessionId
-                && !me.searchQuery
-                && me.activeFacet === 'all'
-                && me.activeHarness === 'all'
-            ),
-            endpoint          = useSessionRoute
-                ? `/api/sessions/${encodeURIComponent(me.selectedSessionId)}/turns`
-                : '/api/search',
-            params            = useSessionRoute
-                ? {
-                    limit    : 100,
-                    workspace: me.selectedSessionWorkspace || undefined
-                }
-                : {
-                    facet  : me.activeFacet   !== 'all' ? me.activeFacet   : undefined,
-                    harness: me.activeHarness !== 'all' ? me.activeHarness : undefined,
-                    limit  : 100,
-                    q      : me.searchQuery || undefined
-                };
+        let me = this;
 
-        try {
-            let payload = await me.fetchApiJson({
-                endpoint,
-                params,
-                signal: controller?.signal ?? null
+        me.queueLoadTurns?.cancel?.();
+
+        let activeFacet   = me.getState('activeFacet'),
+            activeHarness = me.getState('activeHarness'),
+            searchQuery   = me.getState('searchQuery'),
+            sessionId     = me.getState('selectedSessionId'),
+            sessionWs     = me.getState('selectedSessionWorkspace'),
+            payload       = await me.fetchLane('turns', '/api/search', {
+                facet    : activeFacet   && activeFacet   !== 'all' ? activeFacet   : undefined,
+                harness  : activeHarness && activeHarness !== 'all' ? activeHarness : undefined,
+                limit    : 100,
+                q        : searchQuery || undefined,
+                session  : sessionId   || undefined,
+                workspace: sessionId && sessionWs ? sessionWs : undefined
             });
 
-            if (!me.isCurrentRequest('turns', seq)) {
-                return null
-            }
-
-            let rawRows       = useSessionRoute
-                    ? (Array.isArray(payload?.turns)   ? payload.turns   : [])
-                    : (Array.isArray(payload?.results) ? payload.results : []),
-                retrievalMode = useSessionRoute
-                    ? 'session-timeline'
-                    : (payload?.retrievalMode || (me.searchQuery ? 'lexical-fts5' : 'chronological'));
-
-            let turnsStore = me.getStore('turns');
-            if (turnsStore) {
-                turnsStore.data = rawRows
-            }
-
-            me.turnsRevision++;
-
-            me.setState({
-                errorMessage    : null,
-                retrievalMode,
-                turnsRevision   : me.turnsRevision,
-                visibleTurnCount: rawRows.length
-            });
-
-            me.syncTurnSelectionAfterLoad();
-            return payload
-        } catch (error) {
-            if (!me.isCurrentRequest('turns', seq) || error?.name === 'AbortError') {
-                return null
-            }
-
-            me.setState({errorMessage: error?.message || String(error)});
+        if (!payload) {
             return null
-        } finally {
-            if (me.inFlightControllers?.turns === controller) {
-                me.inFlightControllers.turns = null
-            }
         }
+
+        let rows       = Array.isArray(payload.results) ? payload.results : [],
+            turnsStore = me.getStore('turns');
+
+        if (turnsStore) {
+            turnsStore.data = rows
+        }
+
+        me.setState({
+            errorMessage    : null,
+            matchedTurnCount: Number(payload.total) || rows.length,
+            retrievalMode   : payload.retrievalMode || (searchQuery ? 'lexical-fts5' : 'chronological'),
+            visibleTurnCount: rows.length
+        });
+
+        me.syncTurnSelectionAfterLoad();
+        return payload
     }
 
     /**
-     * @summary Starts initial data hydration once the Viewport and its references are constructed.
+     * @summary Starts initial hydration once the Viewport and its references are constructed.
      */
     onComponentConstructed() {
         let me = this;
@@ -653,91 +377,84 @@ class ViewportController extends ComponentController {
     }
 
     /**
-     * @summary Declarative button handler (`handler: 'onFacetFilter'`) toggling the active facet filter.
+     * @summary Declarative button handler updating `activeFacet` in the state provider.
      * @param {Object} data
      */
     onFacetFilter(data) {
-        let facetKey = data?.component?.facetKey ?? 'all';
-        this.activeFacet = facetKey
+        let me         = this,
+            normalized = String(data?.component?.facetKey ?? 'all').trim().toLowerCase(),
+            facetKey   = VALID_FACETS.includes(normalized) ? normalized : 'all';
+
+        if (facetKey === me.getState('activeFacet')) {
+            return
+        }
+
+        me.setState({activeFacet: facetKey});
+        me.queueLoadTurns()
     }
 
     /**
-     * @summary Declarative button handler (`handler: 'onHarnessFilter'`) switching the active harness filter.
+     * @summary Declarative button handler updating `activeHarness` while preserving any chosen session.
      * @param {Object} data
      */
     onHarnessFilter(data) {
         let me         = this,
-            harnessKey = data?.component?.harnessKey ?? 'all';
+            normalized = String(data?.component?.harnessKey ?? 'all').trim(),
+            harnessKey = normalized.length > 0 ? normalized : 'all';
 
-        if (me.selectedSessionId && harnessKey !== me.activeHarness) {
-            me.batchingFilterReset = true;
-            try {
-                me.set({
-                    activeHarness           : harnessKey,
-                    selectedSessionId       : null,
-                    selectedSessionWorkspace: null
-                })
-            } finally {
-                me.batchingFilterReset = false
-            }
-
-            me.getReference('sessionList')?.selectionModel?.deselectAll();
-            me.loadSessions();
-            me.loadTurns();
+        if (harnessKey === me.getState('activeHarness')) {
             return
         }
 
-        me.activeHarness = harnessKey
+        me.setState({activeHarness: harnessKey});
+        me.loadSessions();
+        me.queueLoadTurns()
     }
 
     /**
-     * @summary Declarative button handler (`handler: 'onResetFilters'`) clearing all search, harness,
-     * facet, and session filters in one batched state update.
+     * @summary Declarative button handler resetting all search, harness, facet, and session filters.
      */
     onResetFilters() {
         let me          = this,
             searchField = me.getReference('searchField'),
             sessionList = me.getReference('sessionList');
 
-        me.batchingFilterReset = true;
-        try {
-            me.set({
-                activeFacet             : 'all',
-                activeHarness           : 'all',
-                searchQuery             : '',
-                selectedSessionId       : null,
-                selectedSessionWorkspace: null,
-                selectedTurnId          : null
-            });
+        me.setState({
+            activeFacet             : 'all',
+            activeHarness           : 'all',
+            searchQuery             : '',
+            selectedSessionId       : null,
+            selectedSessionWorkspace: null,
+            selectedTurnId          : null
+        });
 
-            if (searchField && searchField.value) {
-                searchField.value = ''
-            }
-        } finally {
-            me.batchingFilterReset = false
+        if (searchField && searchField.value) {
+            searchField.value = ''
         }
 
         sessionList?.selectionModel?.deselectAll();
         me.loadSessions();
-        me.loadTurns()
+        me.queueLoadTurns()
     }
 
     /**
-     * @summary Declarative `Neo.form.field.Search` `change` listener (`listeners: {change: 'onSearchChange'}`).
+     * @summary Declarative `Neo.form.field.Search` `change` listener writing `searchQuery` to the provider.
      * @param {Object} data
      */
     onSearchChange(data) {
-        let me = this;
+        let me    = this,
+            query = typeof data?.value === 'string' ? data.value.trim() : '';
 
-        if (me.batchingFilterReset) {
+        if (query === me.getState('searchQuery')) {
             return
         }
 
-        me.searchQuery = data?.value ?? ''
+        me.setState({searchQuery: query});
+        me.queueLoadTurns()
     }
 
     /**
-     * @summary Declarative `SessionList` `select` listener (`listeners: {select: 'onSessionSelect'}`).
+     * @summary Declarative `SessionList` `select` listener writing the active session to the provider.
      * @param {Object} data
      */
     onSessionSelect(data) {
@@ -748,33 +465,40 @@ class ViewportController extends ComponentController {
             return
         }
 
-        me.batchingFilterReset = true;
-        try {
-            me.set({
-                selectedSessionId       : record.sessionId,
-                selectedSessionWorkspace: record.workspace || null
-            })
-        } finally {
-            me.batchingFilterReset = false
+        let workspace = record.workspace || null;
+        if (
+            record.sessionId === me.getState('selectedSessionId')
+            && workspace === me.getState('selectedSessionWorkspace')
+        ) {
+            return
         }
 
         me.setState({
             selectedSessionId       : record.sessionId,
-            selectedSessionWorkspace: record.workspace || null
+            selectedSessionWorkspace: workspace
         });
-
-        me.loadTurns()
+        me.queueLoadTurns()
     }
 
     /**
-     * @summary Declarative `TurnList` `select` listener (`listeners: {select: 'onTurnSelect'}`).
+     * @summary Declarative `TurnList` `select` listener writing `selectedTurnId` to the provider.
      * @param {Object} data
      */
     onTurnSelect(data) {
-        let record = data?.record || data?.records?.[0] || null;
-        if (record) {
-            this.selectedTurnId = record.id
+        let me     = this,
+            record = data?.record || data?.records?.[0] || null;
+
+        if (record && record.id !== me.getState('selectedTurnId')) {
+            me.setState({selectedTurnId: record.id})
         }
+    }
+
+    /**
+     * @summary Buffered turns reload entry point configured via {@link #delayable}.
+     * @protected
+     */
+    queueLoadTurns() {
+        this.loadTurns()
     }
 
     /**
@@ -799,8 +523,7 @@ class ViewportController extends ComponentController {
             for (const item of toolbar.items || []) {
                 let key = item.harnessKey;
                 if (key && key !== 'all') {
-                    let count = byHarness[key] ?? 0;
-                    item.text = `${key} (${count})`
+                    item.text = `${key} (${byHarness[key] ?? 0})`
                 }
             }
             return
@@ -818,26 +541,26 @@ class ViewportController extends ComponentController {
     }
 
     /**
-     * @summary Keeps `SessionList`'s selection model aligned with {@link #selectedSessionId_}.
+     * @summary Keeps `SessionList`'s selection model aligned with the provider's selected session.
      * @protected
      */
     syncSessionListSelection() {
         let me            = this,
             sessionList   = me.getReference('sessionList'),
-            sessionsStore = me.getStore('sessions');
+            sessionsStore = me.getStore('sessions'),
+            sessionId     = me.getState('selectedSessionId'),
+            sessionWs     = me.getState('selectedSessionWorkspace');
 
         if (!sessionList || !sessionsStore) {
             return
         }
 
-        if (!me.selectedSessionId) {
+        if (!sessionId) {
             sessionList.selectionModel?.deselectAll();
             return
         }
 
-        let compositeId = `${me.selectedSessionWorkspace || ''}\0${me.selectedSessionId}`,
-            match       = sessionsStore.get(compositeId);
-
+        let match = sessionsStore.get(`${sessionWs || ''}\0${sessionId}`);
         if (match) {
             sessionList.selectionModel?.select(match)
         } else {
@@ -846,7 +569,7 @@ class ViewportController extends ComponentController {
     }
 
     /**
-     * @summary Aligns `TurnList`'s selection model and `TurnInspector` after a turns load settles.
+     * @summary Aligns `TurnList`'s selection model and `selectedTurnId` after a turns load settles.
      * @protected
      */
     syncTurnSelectionAfterLoad() {
@@ -858,20 +581,20 @@ class ViewportController extends ComponentController {
             return
         }
 
-        let target = me.selectedTurnId ? turnsStore.get(me.selectedTurnId) : null;
+        let currentId = me.getState('selectedTurnId'),
+            target    = currentId ? turnsStore.get(currentId) : null;
+
         if (!target && turnsStore.getCount() > 0) {
             target = turnsStore.getAt(0)
         }
 
         if (!target) {
             turnList?.selectionModel?.deselectAll();
-            me.selectedTurnId = null;
             me.setState({selectedTurnId: null});
             return
         }
 
         turnList?.selectionModel?.select(target);
-        me.selectedTurnId = target.id;
         me.setState({selectedTurnId: target.id})
     }
 }

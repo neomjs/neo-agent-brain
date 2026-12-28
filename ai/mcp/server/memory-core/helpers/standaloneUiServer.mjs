@@ -31,9 +31,11 @@ const DEFAULT_STATIC_DIR = path.resolve(path.dirname(__filename), '..', 'ui');
 export const LOOPBACK_HOST = '127.0.0.1';
 
 /**
- * HttpOnly SameSite=Strict loopback cookie minted on authenticated HTML shell boot so browser
- * ES module, stylesheet, and Web Worker subresources authenticate without exposing the token on URLs.
- * API routes (`/api/*`) never accept this cookie and strictly require `Authorization: Bearer` or `?token=`.
+ * HttpOnly SameSite=Strict loopback cookie minted on authenticated HTML shell boot with its own
+ * independent random 32-byte secret so browser ES module, stylesheet, and Web Worker subresources
+ * authenticate without exposing or sharing the `/api/*` bearer token across loopback ports.
+ * API routes (`/api/*`) strictly require `Authorization: Bearer <token>` or `?token=<token>` and
+ * refuse this cookie value everywhere.
  * @type {String}
  */
 export const UI_SESSION_COOKIE_NAME = 'neo_mc_ui_token';
@@ -69,7 +71,7 @@ const FALLBACK_INDEX_HTML = [
     '  <ul>',
     '    <li><code>GET /api/sessions</code></li>',
     '    <li><code>GET /api/sessions/:id/turns</code></li>',
-    '    <li><code>GET /api/search?q=&amp;agent=&amp;facet=&amp;limit=</code></li>',
+    '    <li><code>GET /api/search?q=&amp;session=&amp;agent=&amp;harness=&amp;facet=&amp;limit=</code></li>',
     '    <li><code>GET /api/stats</code></li>',
     '  </ul>',
     '</body>',
@@ -322,6 +324,7 @@ class StandaloneUiServer extends Base {
 
     baseUrl      = null
     closePromise = null
+    cookieToken  = null
     host         = LOOPBACK_HOST
     ownsIndex    = false
     server       = null
@@ -366,11 +369,11 @@ class StandaloneUiServer extends Base {
         const hasExplicitCredential = (typeof req.headers?.authorization === 'string' && req.headers.authorization.length > 0)
             || parsedUrl.searchParams.has('token');
         const explicitToken         = extractRequestToken(req, parsedUrl);
-        const presentedToken        = (isApiRoute || hasExplicitCredential)
-            ? explicitToken
-            : extractCookieToken(req);
+        const authorized            = (isApiRoute || hasExplicitCredential)
+            ? matchesLocalBearerToken(explicitToken, this.token)
+            : matchesLocalBearerToken(extractCookieToken(req), this.cookieToken);
 
-        if (!matchesLocalBearerToken(presentedToken, this.token)) {
+        if (!authorized) {
             writeEmptyResponse(res, 401);
             return;
         }
@@ -437,6 +440,7 @@ class StandaloneUiServer extends Base {
             const payload = activeIndex.searchUiMemories({
                 query    : params.get('q')       ?? '',
                 workspace: effectiveWorkspace,
+                session  : params.get('session') ?? undefined,
                 agent    : params.get('agent')   ?? undefined,
                 harness  : params.get('harness') ?? undefined,
                 facet    : params.get('facet')   ?? undefined,
@@ -475,7 +479,7 @@ class StandaloneUiServer extends Base {
         const relStaticPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
         const resolvedFile  = resolveSafeStaticFile(this.staticRoot, relStaticPath);
         const bootHeaders   = (pathname === '/' || pathname === '/index.html') && hasExplicitCredential
-            ? {'Set-Cookie': `${UI_SESSION_COOKIE_NAME}=${this.token}; HttpOnly; SameSite=Strict; Path=/`}
+            ? {'Set-Cookie': `${UI_SESSION_COOKIE_NAME}=${this.cookieToken}; HttpOnly; SameSite=Strict; Path=/`}
             : {};
 
         if (resolvedFile) {
@@ -526,7 +530,13 @@ class StandaloneUiServer extends Base {
             throw new TypeError('standaloneUiServer: token must be a canonical 32-byte unpadded-base64url local bearer token.');
         }
 
-        this.token = sessionToken;
+        let cookieToken = generateLocalBearerToken();
+        while (cookieToken === sessionToken) {
+            cookieToken = generateLocalBearerToken();
+        }
+
+        this.token       = sessionToken;
+        this.cookieToken = cookieToken;
 
         if (!this.sqliteIndex) {
             this.sqliteIndex = new StandaloneSqliteIndex({

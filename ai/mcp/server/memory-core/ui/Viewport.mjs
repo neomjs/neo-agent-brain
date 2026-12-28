@@ -143,14 +143,23 @@ class Viewport extends BaseViewport {
                                     layout: null,
                                     items : {
                                         heading: {
-                                            module: Component,
+                                            module: Container,
                                             cls   : ['mc-pane-heading'],
-                                            vdom  : {
-                                                cn: [{
-                                                    tag : 'h2',
-                                                    cls : ['mc-pane-title'],
-                                                    text: 'Harnesses & Sessions'
-                                                }]
+                                            layout: null,
+                                            items : {
+                                                title: {
+                                                    module: Component,
+                                                    cls   : ['mc-pane-title'],
+                                                    tag   : 'h2',
+                                                    text  : 'Harnesses & Sessions'
+                                                },
+                                                sessionsCount: {
+                                                    module   : Component,
+                                                    bind     : {text: data => data.sessionsCountLabel},
+                                                    cls      : ['mc-pane-count'],
+                                                    reference: 'sessions-count',
+                                                    tag      : 'span'
+                                                }
                                             }
                                         },
                                         harnessToolbar: {
@@ -189,14 +198,23 @@ class Viewport extends BaseViewport {
                                     layout: null,
                                     items : {
                                         heading: {
-                                            module: Component,
+                                            module: Container,
                                             cls   : ['mc-pane-heading'],
-                                            vdom  : {
-                                                cn: [{
-                                                    tag : 'h2',
-                                                    cls : ['mc-pane-title'],
-                                                    text: 'FTS5 Search & Timeline'
-                                                }]
+                                            layout: null,
+                                            items : {
+                                                title: {
+                                                    module: Component,
+                                                    cls   : ['mc-pane-title'],
+                                                    tag   : 'h2',
+                                                    text  : 'FTS5 Search & Timeline'
+                                                },
+                                                turnsCount: {
+                                                    module   : Component,
+                                                    bind     : {text: data => data.turnsCountLabel},
+                                                    cls      : ['mc-pane-count'],
+                                                    reference: 'turns-count',
+                                                    tag      : 'span'
+                                                }
                                             }
                                         },
                                         searchField: {
@@ -259,10 +277,9 @@ class Viewport extends BaseViewport {
                             module     : TurnInspector,
                             [mergeFrom]: 'inspectorConfig',
                             bind       : {
-                                isEmptyStore : data => data.isEmptyStore,
-                                store        : 'stores.turns',
-                                turnId       : data => data.selectedTurnId,
-                                turnsRevision: data => data.turnsRevision
+                                isEmptyStore: data => data.isEmptyStore,
+                                store       : 'stores.turns',
+                                turnId      : data => data.selectedTurnId
                             },
                             cls        : ['mc-pane', 'mc-inspector-zone'],
                             tag        : 'section'

@@ -104,7 +104,8 @@ html, body {
     display         : flex;
     flex            : 0 0 var(--mc-header-height);
     gap             : 12px;
-    padding         : 0 18px;
+    min-height      : var(--mc-header-height);
+    padding         : 8px 18px;
 }
 
 .mc-brand {
@@ -219,6 +220,13 @@ html, body {
     letter-spacing: 0.08em;
     margin        : 0;
     text-transform: uppercase;
+}
+
+.mc-pane-count {
+    color      : var(--mc-text-muted);
+    font-family: var(--mc-font-mono);
+    font-size  : 11px;
+    white-space: nowrap;
 }
 
 .neo-toolbar {

@@ -1,5 +1,6 @@
-import List from '../../../../../../node_modules/neo.mjs/src/list/Base.mjs';
-import Neo  from '../../../../../../node_modules/neo.mjs/src/Neo.mjs';
+import Format from '../util/Format.mjs';
+import List   from '../../../../../../node_modules/neo.mjs/src/list/Base.mjs';
+import Neo    from '../../../../../../node_modules/neo.mjs/src/Neo.mjs';
 
 /**
  * @summary Session list rendering workspace-scoped sessions, turn counts, harness tags,
@@ -73,7 +74,7 @@ class SessionList extends List {
                 }, {
                     tag : 'span',
                     cls : ['mc-timestamp'],
-                    text: me.formatTimestamp(record.lastTimestamp)
+                    text: Format.formatTimestamp(record.lastTimestamp, false)
                 }]
             }, {
                 cls : ['mc-session-summary'],
@@ -83,25 +84,6 @@ class SessionList extends List {
                 cn : badges
             }] : [])]
         }
-    }
-
-    /**
-     * @summary Formats an ISO-8601 timestamp into a compact UTC display string.
-     * @param {String} isoTimestamp
-     * @returns {String}
-     * @protected
-     */
-    formatTimestamp(isoTimestamp) {
-        if (typeof isoTimestamp !== 'string' || isoTimestamp.length === 0) {
-            return ''
-        }
-
-        let date = new Date(isoTimestamp);
-        if (Number.isNaN(date.getTime())) {
-            return isoTimestamp
-        }
-
-        return date.toISOString().replace('T', ' ').slice(0, 16) + 'Z'
     }
 
     /**
