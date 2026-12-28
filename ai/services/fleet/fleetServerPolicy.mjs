@@ -77,6 +77,7 @@ export const FLEET_S1_METHOD_POLICY = Object.freeze({
     fleetSeatFamilyDetail : 'ready',
     readTranscript        : 'awaiting-s5',
     listTranscripts       : 'awaiting-s5',
+    readSeatUsage         : 'awaiting-s5',
     listPermissionRequests: 'ready',
     answerPermission      : 'ready'
 });
@@ -158,6 +159,7 @@ export const FLEET_METHOD_SCOPE_CLASSES = Object.freeze({
     fleetSeatFamilyDetail : 'read-observe',
     readTranscript        : 'read-observe',
     listTranscripts       : 'read-observe',
+    readSeatUsage         : 'read-observe',
     listPermissionRequests: 'read-observe',
     answerPermission      : 'lifecycle-write'
 });

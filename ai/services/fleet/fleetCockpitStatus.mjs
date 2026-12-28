@@ -293,7 +293,9 @@ export function createFleetCockpitStatus({agents = [], fleetStatus = [], runtime
                         source    : FLEET_COCKPIT_SOURCES.throttle,
                         state     : throttle.throttle ?? 'unknown',
                         confidence: throttle.confidence ?? 'none',
-                        ...(throttle.reason != null && {reason: throttle.reason})
+                        ...(throttle.context  != null && {context : throttle.context}),
+                        ...(throttle.resetsAt != null && {resetsAt: throttle.resetsAt}),
+                        ...(throttle.reason   != null && {reason  : throttle.reason})
                     }
                     : {
                         source    : FLEET_COCKPIT_SOURCES.throttle,

@@ -1117,6 +1117,7 @@ test.describe('Fleet S1 wire policy', () => {
             fleetRecentTurns      : 'awaiting-s5',
             fleetMemoryCandidates : 'awaiting-s5',
             fleetMailboxMirror    : 'awaiting-s5',
+            readSeatUsage         : 'awaiting-s5',
             readTranscript        : 'awaiting-s5',
             listTranscripts       : 'awaiting-s5',
             connectTenant         : 'awaiting-c1',

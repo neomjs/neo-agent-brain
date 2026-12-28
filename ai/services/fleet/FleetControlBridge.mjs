@@ -2,8 +2,8 @@ import crypto            from 'node:crypto';
 import Base              from 'neo.mjs/src/core/Base.mjs';
 import AiConfig          from '../../config.mjs';
 import PermissionService from './acp/PermissionService.mjs';
-import {listSeatTranscriptsFromHost,
-        readSeatTranscriptFromHost}              from './acp/transcriptStore.mjs';
+import {listSeatTranscriptsFromHost, readSeatTranscriptFromHost} from './acp/transcriptStore.mjs';
+import {readSeatUsageFromHost}                                   from './acp/usageStore.mjs';
 import boundRosterRead                           from './boundRosterRead.mjs';
 import FleetManager, {resolveBoundPlaneEndpoint} from './FleetManager.mjs';
 import FleetRegistryService                      from './FleetRegistryService.mjs';
@@ -2393,6 +2393,13 @@ class FleetControlBridge extends Base {
             ? this.transcriptSource.readTranscript(params)
             : readSeatTranscriptFromHost(this.getRegistry().getAgentsRoot(), params)
     }
+
+    /**
+     * @summary READ-OBSERVE: reads persisted per-day token, cost, turn, and context usage lines for one seat.
+     * @param {Object} [params={}]
+     * @returns {Promise<Object>|Object}
+     */
+    readSeatUsage(params = {}) { return typeof this.usageSource?.readSeatUsage === 'function' ? this.usageSource.readSeatUsage(params) : readSeatUsageFromHost(this.getRegistry().getAgentsRoot(), params) }
 
     /**
      * @summary READ-OBSERVE: lists waiting ACP permission requests across seats operated by the

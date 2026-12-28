@@ -5,6 +5,103 @@ import {DatabaseSync} from 'node:sqlite';
 const WAL_SEGMENT_FILE_RE = /^wal-(\d{4}-\d{2}-\d{2})\.jsonl$/;
 
 /**
+ * Canonical optional structured facet names supported by explorer search and stats routes.
+ * @type {ReadonlyArray<String>}
+ */
+export const MEMORY_FACET_KEYS = Object.freeze(['decisions', 'failures', 'artifacts']);
+
+/**
+ * @summary Normalizes an optional facet list value into trimmed non-empty strings.
+ * @param {*} value Candidate facet array.
+ * @returns {String[]}
+ */
+function normalizeFacetArray(value) {
+    if (!Array.isArray(value)) {
+        return [];
+    }
+
+    return value
+        .filter(item => typeof item === 'string')
+        .map(item => item.trim())
+        .filter(Boolean);
+}
+
+/**
+ * @summary Extracts structured `decisions`, `failures`, and `artifacts` arrays from parsed turn metadata.
+ * @param {Object|null|undefined} metadata Parsed `metadata_json` object.
+ * @returns {{artifacts: String[], decisions: String[], failures: String[]}}
+ */
+export function extractMetadataFacets(metadata) {
+    const source = metadata && typeof metadata === 'object' ? metadata : {};
+    const nested = source.facets && typeof source.facets === 'object' ? source.facets : {};
+
+    return {
+        decisions: normalizeFacetArray(source.decisions ?? nested.decisions),
+        failures : normalizeFacetArray(source.failures  ?? nested.failures),
+        artifacts: normalizeFacetArray(source.artifacts ?? nested.artifacts)
+    };
+}
+
+/**
+ * @summary Resolves the display harness identifier for a stored standalone turn row.
+ * @param {Object} row Raw SQLite row from `memories`.
+ * @param {Object} metadata Parsed `metadata_json` object.
+ * @returns {String}
+ */
+export function resolveTurnHarness(row, metadata) {
+    const candidate = metadata?.harness ?? metadata?.clientName ?? row?.agent;
+    const trimmed   = typeof candidate === 'string' ? candidate.trim() : '';
+    return trimmed || 'unknown';
+}
+
+/**
+ * @summary Evaluates optional explorer `agent`, `harness`, and `facet` filters against a single row.
+ * @param {Object} row Raw SQLite row from `memories`.
+ * @param {Object} metadata Parsed `metadata_json` object.
+ * @param {{artifacts: String[], decisions: String[], failures: String[]}} facets Extracted facet arrays.
+ * @param {Object} [filters={}]
+ * @param {String} [filters.agent] Optional exact case-insensitive agent filter.
+ * @param {String} [filters.harness] Optional exact case-insensitive harness filter.
+ * @param {String} [filters.facet] Optional comma-separated facet filter (`decisions`, `failures`, `artifacts`).
+ * @returns {Boolean}
+ */
+function matchesExplorerFilters(row, metadata, facets, {agent, harness, facet} = {}) {
+    if (typeof agent === 'string' && agent.trim().length > 0) {
+        const expected = agent.trim().toLowerCase();
+        const actual   = String(row.agent ?? '').trim().toLowerCase();
+        if (actual !== expected) {
+            return false;
+        }
+    }
+
+    if (typeof harness === 'string' && harness.trim().length > 0) {
+        const expected = harness.trim().toLowerCase();
+        const actual   = resolveTurnHarness(row, metadata).toLowerCase();
+        if (actual !== expected) {
+            return false;
+        }
+    }
+
+    if (typeof facet === 'string' && facet.trim().length > 0) {
+        const requested = facet
+            .split(',')
+            .map(token => token.trim().toLowerCase())
+            .filter(Boolean);
+
+        if (requested.length > 0) {
+            const matchedAny = requested.some(
+                key => MEMORY_FACET_KEYS.includes(key) && facets[key].length > 0
+            );
+            if (!matchedAny) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+/**
  * @summary Parses JSON safely with a fallback value on malformed input.
  * @param {String|null|undefined} raw Raw JSON string.
  * @param {*} fallback Fallback value.
@@ -125,12 +222,14 @@ function normalizeTimestamp(rawTimestamp) {
  * @summary Derived `node:sqlite` WAL/FTS5 index over canonical Memory Core JSONL WAL segments.
  */
 export class StandaloneSqliteIndex {
+    #allWorkspaceStmt  = null;
     #countMemoriesStmt = null;
     #countSessionStmt  = null;
     #deleteFtsStmt     = null;
     #getMetaStmt       = null;
     #insertFtsStmt     = null;
     #listMetaStmt      = null;
+    #queryFtsAllStmt   = null;
     #queryFtsStmt      = null;
     #recentCursorStmt  = null;
     #recentHeadStmt    = null;
@@ -298,6 +397,23 @@ export class StandaloneSqliteIndex {
               AND (? = '*' OR workspace = ?)
             ORDER BY timestamp ASC, id ASC
             LIMIT ? OFFSET ?
+        `);
+
+        this.#allWorkspaceStmt = this.db.prepare(`
+            SELECT * FROM memories
+            WHERE (? = '*' OR workspace = ?)
+            ORDER BY timestamp DESC, id DESC
+        `);
+
+        this.#queryFtsAllStmt = this.db.prepare(`
+            SELECT
+                m.*,
+                bm25(memories_fts) AS bm25_score
+            FROM memories_fts
+            JOIN memories m ON m.id = memories_fts.id
+            WHERE memories_fts MATCH ?
+              AND (? = '*' OR m.workspace = ?)
+            ORDER BY bm25_score ASC, m.timestamp DESC, m.id DESC
         `);
     }
 
@@ -802,6 +918,291 @@ export class StandaloneSqliteIndex {
             limit    : clampedLimit,
             offset   : safeOffset,
             memories
+        };
+    }
+
+    /**
+     * @summary Lists distinct sessions ordered by latest turn timestamp for read-only explorer APIs.
+     * @param {Object} [options={}]
+     * @param {String} [options.workspace='*'] Workspace filter or `'*'` for all workspaces.
+     * @param {String} [options.agent] Optional exact case-insensitive agent filter.
+     * @param {String} [options.harness] Optional exact case-insensitive harness filter.
+     * @param {Number} [options.limit=100] Page size (`1..500`).
+     * @param {Number} [options.offset=0] Zero-based page offset.
+     * @returns {Object}
+     */
+    listSessions({
+        workspace = '*',
+        agent,
+        harness,
+        limit     = 100,
+        offset    = 0
+    } = {}) {
+        this.syncFromWalWatermark();
+
+        const effectiveWorkspace = typeof workspace === 'string' && workspace.trim() ? workspace.trim() : '*';
+        const clampedLimit       = Math.min(500, Math.max(1, Math.trunc(Number(limit) || 100)));
+        const safeOffset         = Math.max(0, Math.trunc(Number(offset) || 0));
+        const rows               = this.#allWorkspaceStmt.all(effectiveWorkspace, effectiveWorkspace);
+        const bySession          = new Map();
+
+        for (const row of rows) {
+            const metadata = safeParseJson(row.metadata_json, {});
+            const facets   = extractMetadataFacets(metadata);
+
+            if (!matchesExplorerFilters(row, metadata, facets, {agent, harness})) {
+                continue;
+            }
+
+            const turnHarness = resolveTurnHarness(row, metadata);
+            const sessionKey  = `${row.workspace}\0${row.session_id}`;
+            let   entry       = bySession.get(sessionKey);
+
+            if (!entry) {
+                entry = {
+                    sessionId     : row.session_id,
+                    workspace     : row.workspace,
+                    turnCount     : 0,
+                    firstTimestamp: row.iso_timestamp,
+                    lastTimestamp : row.iso_timestamp,
+                    firstEpochMs  : row.timestamp,
+                    lastEpochMs   : row.timestamp,
+                    latestSummary : buildDeterministicSummary({prompt: row.prompt, response: row.response}),
+                    agents        : new Set(),
+                    harnesses     : new Set()
+                };
+                bySession.set(sessionKey, entry);
+            }
+
+            entry.turnCount++;
+            if (row.timestamp < entry.firstEpochMs) {
+                entry.firstEpochMs   = row.timestamp;
+                entry.firstTimestamp = row.iso_timestamp;
+            }
+            if (row.timestamp > entry.lastEpochMs) {
+                entry.lastEpochMs   = row.timestamp;
+                entry.lastTimestamp = row.iso_timestamp;
+                entry.latestSummary = buildDeterministicSummary({prompt: row.prompt, response: row.response});
+            }
+            if (row.agent) {
+                entry.agents.add(row.agent);
+            }
+            entry.harnesses.add(turnHarness);
+        }
+
+        const allSessions = [...bySession.values()]
+            .sort((a, b) => (
+                (b.lastEpochMs - a.lastEpochMs)
+                || a.workspace.localeCompare(b.workspace)
+                || b.sessionId.localeCompare(a.sessionId)
+            ))
+            .map(entry => ({
+                sessionId     : entry.sessionId,
+                workspace     : entry.workspace,
+                turnCount     : entry.turnCount,
+                firstTimestamp: entry.firstTimestamp,
+                lastTimestamp : entry.lastTimestamp,
+                latestSummary : entry.latestSummary,
+                agents        : [...entry.agents].sort(),
+                harnesses     : [...entry.harnesses].sort()
+            }));
+
+        const page = allSessions.slice(safeOffset, safeOffset + clampedLimit);
+
+        return {
+            workspace: effectiveWorkspace,
+            count    : page.length,
+            total    : allSessions.length,
+            limit    : clampedLimit,
+            offset   : safeOffset,
+            sessions : page
+        };
+    }
+
+    /**
+     * @summary Searches or lists turns with optional agent, harness, and structured facet filters for read-only explorer APIs.
+     * @param {Object} [options={}]
+     * @param {String} [options.query=''] Optional FTS5 search query; empty lists reverse-chronologically.
+     * @param {String} [options.workspace='*'] Workspace filter or `'*'` for all workspaces.
+     * @param {String} [options.agent] Optional exact case-insensitive agent filter.
+     * @param {String} [options.harness] Optional exact case-insensitive harness filter.
+     * @param {String} [options.facet] Optional comma-separated facet filter (`decisions`, `failures`, `artifacts`).
+     * @param {Number} [options.limit=50] Page size (`1..200`).
+     * @param {Number} [options.offset=0] Zero-based page offset.
+     * @returns {Object}
+     */
+    searchUiMemories({
+        query     = '',
+        workspace = '*',
+        agent,
+        harness,
+        facet,
+        limit     = 50,
+        offset    = 0
+    } = {}) {
+        this.syncFromWalWatermark();
+
+        const rawQuery           = String(query ?? '').trim();
+        const effectiveWorkspace = typeof workspace === 'string' && workspace.trim() ? workspace.trim() : '*';
+        const clampedLimit       = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));
+        const safeOffset         = Math.max(0, Math.trunc(Number(offset) || 0));
+        const hasQuery           = rawQuery.length > 0;
+        let   rows;
+
+        if (hasQuery) {
+            const matchExpr = buildSafeFts5MatchExpression(rawQuery);
+            if (!matchExpr) {
+                return {
+                    query        : rawQuery,
+                    retrievalMode: 'lexical-fts5',
+                    workspace    : effectiveWorkspace,
+                    count        : 0,
+                    total        : 0,
+                    limit        : clampedLimit,
+                    offset       : safeOffset,
+                    results      : []
+                };
+            }
+            rows = this.#queryFtsAllStmt.all(matchExpr, effectiveWorkspace, effectiveWorkspace);
+        } else {
+            rows = this.#allWorkspaceStmt.all(effectiveWorkspace, effectiveWorkspace);
+        }
+
+        const matched = [];
+
+        for (const row of rows) {
+            const metadata = safeParseJson(row.metadata_json, {});
+            const facets   = extractMetadataFacets(metadata);
+
+            if (!matchesExplorerFilters(row, metadata, facets, {agent, harness, facet})) {
+                continue;
+            }
+
+            const excerpt = buildDeterministicSummary({prompt: row.prompt, response: row.response});
+            const item    = {
+                id             : row.id,
+                sessionId      : row.session_id,
+                timestamp      : row.iso_timestamp,
+                workspace      : row.workspace,
+                workspaceSource: row.workspace_source,
+                type           : row.type,
+                agent          : row.agent,
+                harness        : resolveTurnHarness(row, metadata),
+                model          : row.model,
+                prompt         : row.prompt,
+                decisionContext: row.thought,
+                thought        : row.thought,
+                response       : row.response,
+                miniSummary    : excerpt,
+                summaryFallback: true,
+                facets,
+                metadata
+            };
+
+            if (hasQuery) {
+                const rawBm25          = Number(row.bm25_score);
+                const bm25Score        = Object.is(rawBm25, -0) ? 0 : rawBm25;
+                const absBm25          = Math.abs(bm25Score);
+                item.bm25Score         = bm25Score;
+                item.lexicalRankScore  = bm25Score < 0
+                    ? Number((absBm25 / (1 + absBm25)).toFixed(6))
+                    : 0;
+            }
+
+            matched.push(item);
+        }
+
+        const page = matched.slice(safeOffset, safeOffset + clampedLimit);
+
+        return {
+            query        : rawQuery,
+            retrievalMode: hasQuery ? 'lexical-fts5' : 'chronological',
+            workspace    : effectiveWorkspace,
+            count        : page.length,
+            total        : matched.length,
+            limit        : clampedLimit,
+            offset       : safeOffset,
+            results      : page
+        };
+    }
+
+    /**
+     * @summary Computes read-only turn counts grouped by harness, agent, session, and structured facet.
+     * @param {Object} [options={}]
+     * @param {String} [options.workspace='*'] Workspace filter or `'*'` for all workspaces.
+     * @returns {Object}
+     */
+    getExplorerStats({workspace = '*'} = {}) {
+        this.syncFromWalWatermark();
+
+        const effectiveWorkspace = typeof workspace === 'string' && workspace.trim() ? workspace.trim() : '*';
+        const rows               = this.#allWorkspaceStmt.all(effectiveWorkspace, effectiveWorkspace);
+        const harnessCounts      = new Map();
+        const agentCounts        = new Map();
+        const sessionStats       = new Map();
+        const byFacet            = {decisions: 0, failures: 0, artifacts: 0};
+
+        for (const row of rows) {
+            const metadata = safeParseJson(row.metadata_json, {});
+            const facets   = extractMetadataFacets(metadata);
+            const harness  = resolveTurnHarness(row, metadata);
+            const agentKey = typeof row.agent === 'string' && row.agent.trim() ? row.agent.trim() : 'unknown';
+
+            harnessCounts.set(harness, (harnessCounts.get(harness) || 0) + 1);
+            agentCounts.set(agentKey, (agentCounts.get(agentKey) || 0) + 1);
+
+            for (const key of MEMORY_FACET_KEYS) {
+                if (facets[key].length > 0) {
+                    byFacet[key]++;
+                }
+            }
+
+            const sessionKey = `${row.workspace}\0${row.session_id}`;
+            let   session    = sessionStats.get(sessionKey);
+            if (!session) {
+                session = {
+                    sessionId    : row.session_id,
+                    workspace    : row.workspace,
+                    turnCount    : 0,
+                    lastTimestamp: row.iso_timestamp,
+                    lastEpochMs  : row.timestamp
+                };
+                sessionStats.set(sessionKey, session);
+            }
+            session.turnCount++;
+            if (row.timestamp > session.lastEpochMs) {
+                session.lastEpochMs   = row.timestamp;
+                session.lastTimestamp = row.iso_timestamp;
+            }
+        }
+
+        const toSortedRecord = map => Object.fromEntries(
+            [...map.entries()].sort(([a], [b]) => a.localeCompare(b))
+        );
+
+        const bySession = [...sessionStats.values()]
+            .sort((a, b) => (
+                (b.lastEpochMs - a.lastEpochMs)
+                || a.workspace.localeCompare(b.workspace)
+                || b.sessionId.localeCompare(a.sessionId)
+            ))
+            .slice(0, 100)
+            .map(({sessionId, workspace: sessionWorkspace, turnCount, lastTimestamp}) => ({
+                sessionId,
+                workspace: sessionWorkspace,
+                turnCount,
+                lastTimestamp
+            }));
+
+        return {
+            workspace    : effectiveWorkspace,
+            totalTurns   : rows.length,
+            totalSessions: sessionStats.size,
+            byHarness    : toSortedRecord(harnessCounts),
+            byAgent      : toSortedRecord(agentCounts),
+            byFacet,
+            bySession,
+            storage      : this.getStorageStats()
         };
     }
 
