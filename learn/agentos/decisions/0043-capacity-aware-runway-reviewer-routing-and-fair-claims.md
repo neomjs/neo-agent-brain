@@ -1,18 +1,9 @@
 # ADR 0043: Capacity-Aware Contributor Runway, Reviewer Routing, and Fair 24-Hour Claims
 
-> Cross-substrate authority governing the coupled capacity loop across contributor runway,
-> queue backpressure, CI runner load, eligible reviewer routing, and fair contributor claim
-> custody. Stock backpressure (`>50` open issues or `>25` open PRs) and a per-seat cap of `3`
-> unapproved PRs gate discretionary intake; verified red-band findings capture onto one public
-> non-claimable shelf (`neomjs/neo#24968`) until stock clears to refill a truthful 6-clause
-> cold-ready runway (`3–5` target only when non-red); recent full-Engine median time-to-green
-> `>30 min` holds discretionary head pushes; routine community review routing runs on existing
-> Brain holder/wake/load seams with `2x` initial Dorothy weight, Fable seats reserved for
-> maintainer-named second reads, one visible review owner, and evidence-backed early
-> `CHANGES_REQUESTED` while preserving exact-head green approval; and post-v14.3 claims replace
-> the 3-day window with `24h` from the first valid eligible claim comment's effective timestamp,
-> protecting timely substantive linked PRs through project wait, opening a `24h` author response
-> window on `CHANGES_REQUESTED`, and renewing on file-changing work rather than chatter.
+> A contributor should be able to find a free ticket, get an answer and keep their place while
+> the project reviews their work. This record governs ticket supply, maintainer capacity, reviewer
+> routing and the bot's claim decision. Read §2.6 for outside contributions and the activation date.
+> The public policy files own the adjustable values.
 
 | Attribute | Value |
 |---|---|
@@ -22,12 +13,12 @@
 | **Human Locator** | `neomjs/neo-agent-brain#adr:capacity-aware-runway-reviewer-routing-and-fair-claims` (repository-local `0043` per [ADR 0006 §2.6](./0006-adrs-as-graph-queryable-entities.md); distinct from Engine's `neomjs/neo#0043` / `0043-vdom-diff-placement.md` — cross-repository citations MUST remain repository-qualified) |
 | **ADR classification** | `ADR_REQUIRED` — supersedes settled multi-repository claim policy, binds shared admission, runner, and reviewer-routing contracts across Engine, Brain, Skills, and sibling workflow consumers, and pins post-adoption falsifiers |
 | **Graduated from** | [Discussion neomjs/neo#24754](https://github.com/orgs/neomjs/discussions/24754) — *Friction → gold: keep a runway of meaningful contributor work* (`[DIVERGENCE_FOLDED @ 20746673]` 22:14 CET fold, Ada's Step-Back `20747102`, and 22:21 CET accepted Step-Back; `[GRADUATED_TO_TICKET: #24965]`, `Decision Record: REQUIRED`) |
-| **Parent Epic** | [neomjs/neo#24965](https://github.com/neomjs/neo/issues/24965) — *\[Epic\] Capacity-aware contributor runway, reviewer routing and fair 24h claims* (sole native sub-issue graph) |
+| **Parent epics** | [Capacity and fair claims](https://github.com/neomjs/neo/issues/24965) and [outside contributions](https://github.com/neomjs/neo/issues/25428) |
 | **Implementation Ticket** | [neomjs/neo-agent-brain#2579](https://github.com/neomjs/neo-agent-brain/issues/2579) — *Record the graduated capacity and fair-claim decision* |
 | **Effective Activation** | **Slices A–D:** active upon each owning leaf's independent review, merge, and verified consumer deployment (Lane-1 Skills text merged in `neomjs/neo-agent-skills#603` / PR `#605` on `dev` `2.33.4`; consumer materialization tracked in `neomjs/neo-agent-brain#2581`). **Slice E (24h claims):** activates strictly **after the Engine v14.3.0 release cut** (`neomjs/neo#24030`), with zero v14.3 release gate and full grandfathering of active pre-activation 3-day claims |
 | **Supersedes** | `neomjs/neo#20805` (3-day curated claim window and comment-renewal rule), `neomjs/neo#23626` (3-day scheduled claim expiry semantics), `neomjs/neo#21050` / [D#21036](https://github.com/orgs/neomjs/discussions/21036) (first-approve-worthy PR overlap race rule), `neomjs/neo-agent-brain#1641`, `#1241`, `#1764`, `#1961` (Brain 3-day claim and responder/merge-comment contracts), `neomjs/neo-agent-institution#936`, `#780`, `#989`, `#1071` (Institution 3-day claim and responder/merge-comment contracts), and pre-`2.33.4` descriptive red-band prose in `ticket-create-workflow.md §1a` |
-| **Preserves** | `neomjs/neo#20750` (contributor standing and 1-issue claim cap), `neomjs/neo#23453` (maintainer triage before assigning uncurated reports), `neomjs/neo#20803` (both curated labels together on promoted leaves; no empty-label routing), `neomjs/neo#20892` (contributor standing, badges, and next-issue guidance), `neomjs/neo-agent-brain#34` (terminal Round 2 lifecycle), cross-family review independence, exact-head green CI approval gate, human-only merge authority (`gh pr merge`), and the existing v14.3 release scope (`neomjs/neo#24030`) |
-| **Anti-anchor for** | Daily ticket quotas or ticket-count scoreboards; treating REST `/issues` totals (which include PRs) as issue stock; treating unknown, truncated, or stale counts as green; inventing a nonexistent Brain PR-creation writer; automatic or self-requested routine Fable reviews; premature PR approval before exact-head green checks; resetting a claim clock with empty comments or backdating edited comments/PR links; auto-merging competing PRs; equating code merge with deployed consumer adoption; introducing a new v14.3 release gate |
+| **Preserves** | Standing (`neomjs/neo#20750`), triage of uncurated reports (`neomjs/neo#23453`), contributor badges (`neomjs/neo#20892`), the terminal review cycle (`neomjs/neo-agent-brain#34`) and the existing v14.3 scope (`neomjs/neo#24030`). |
+| **Anti-anchor for** | Ticket quotas, missing evidence treated as capacity, routine Fable requests, approval before checks, backdated claims and treating a merged change as proof it reached a user. |
 
 ---
 
@@ -87,8 +78,10 @@ canonical key) and never bare `ADR 0043`.
 
 ## 2. Binding Decision (Slices A–E)
 
-This section is the complete, self-contained executable authority. Implementers and reviewers MUST
-be able to enforce Slices A–E from this record alone without consulting `D#24754`.
+**28 December 2026 amendment ([Brain #2905](https://github.com/neomjs/neo-agent-brain/issues/2905)).** [The contribution decision](https://github.com/orgs/neomjs/discussions/25422)
+graduated into [Engine #25428](https://github.com/neomjs/neo/issues/25428). Too many first tickets
+went to repeat contributors. The amendment changes who can claim, what counts and when tests
+and reviews start. The implementation and rollout are separate from adoption of this record.
 
 ### 2.1 Slice A — Stock Backpressure, Per-Seat PR Cap, and Actual Write Boundaries
 
@@ -104,9 +97,9 @@ be able to enforce Slices A–E from this record alone without consulting `D#247
    - Open issues and open PRs MUST be counted separately per repository (never unseparated REST
      `/issues`, which mixes PRs into issue counts). Open PR stock **includes drafts and PRs whose
      prior approval is stale after a new head push**.
-   - **Discretionary ticket stop:** Stop creating new discretionary issues whenever the repository's
-     projected open issue count would exceed **`50`** (creating a 51st discretionary issue at `50`
-     is refused; `49` open issues with `≤25` open PRs is eligible) **OR** open PRs exceed **`25`**.
+   - **Discretionary ticket stop:** Apply the repository's adopted stock limits. The Engine
+     exception above removed its issue-count stop. The open PR limit still applies. Report issue
+     stock separately, including where a repository retains a 50-issue threshold.
    - **Discretionary PR publication stop:** Stop publishing new discretionary maintainer PRs
      whenever projected open PRs would exceed **`25`** (opening a 26th discretionary PR at `25` is
      refused).
@@ -118,10 +111,8 @@ be able to enforce Slices A–E from this record alone without consulting `D#247
    - A maintainer's next discretionary PR remains **tested and committed locally** until an existing
      PR earns current approval or closes. When red clears, resume publication deliberately rather
      than releasing a simultaneous wave of held branches.
-   - `8 seats × 3 = 24` is Ada's current-roster witness fitting the operator's `25` ceiling, not a
-     permanent global invariant. External PR arrivals and authorized exceptions mean the per-seat
-     cap (`3`) and the global repo ceiling (`>50` issues / `>25` PRs) serve distinct purposes and
-     BOTH remain active.
+   - The seat and repository limits serve different purposes. Contributor arrivals also affect
+     the repository queue. Do not infer reviewer capacity from a count of maintainers.
 3. **Named critical exceptions (never suppressed while red):**
    - Existing review corrections and CI repairs on already-open PRs continue.
    - Narrowly named urgent release-blocking or capacity-repair items may proceed with an explicit
@@ -133,23 +124,20 @@ be able to enforce Slices A–E from this record alone without consulting `D#247
    - **Shared MCP issue path:** `ai/services/github-workflow/IssueService.mjs` (`IssueService#createIssue`)
      is the actual Brain mechanical admission consumer (`neomjs/neo-agent-brain#2577`). The
      mechanical gate governs `neomjs/neo`, whose load the baseline measured. Another repository gets
-     a row of its own when its own load has been measured, with its own numbers. It returns a typed
-     refusal/deferral with zero partial issue creation across boundary witnesses (`51/25`, `50/26`,
-     `95/39`, projected `50/25` refusing 51st, `49/25` eligible, stale/unknown hold, concurrent edge
-     callers, named exception) while preserving `ai/mcp/server/github-workflow/openapi.yaml` schema
-     parity.
+     a row of its own when its own load has been measured, with its own numbers. Test both sides
+     of each applicable threshold, incomplete evidence, concurrent callers and named exceptions.
+     A refusal creates no partial ticket. Keep the GitHub Workflow OpenAPI schema in sync.
    - **Direct `gh` / browser discipline boundary:** Brain has **no PR-creation writer** (verified by
      Ada's source sweep); peer PR publication uses `gh pr create` or browser UI. Do NOT invent a
      central PR-creation service or global distributed lock (`H3` deferred unless concurrent edge
-     replays on `IssueService#createIssue` demonstrate material overshoot). Skills (`ticket-create`,
-     `pull-request`, `post-review-pickup`) enforce the same projected `>50`/`>25` and `max 3`
-     semantics on direct `gh`/browser paths, and no surface may falsely claim that the MCP issue
-     gate enforces direct `gh`/web writes.
+     replays on `IssueService#createIssue` demonstrate material overshoot). On direct writes,
+     Skills apply the same applicable stock and seat limits. The MCP guard covers only its own
+     issue creation path.
 
 ### 2.2 Slice B — Single Evidence Shelf and Truthful Cold-Ready Contributor Runway
 
 1. **Single public non-claimable evidence shelf while red (`neomjs/neo#24968`):**
-   - While Engine intake is red (`>50` issues or `>25` PRs), verified public Engine defects observed
+   - While Engine intake is red under §2.1, verified public Engine defects observed
      during normal review, testing, or use are recorded as **one concise comment per finding** on
      [neomjs/neo#24968](https://github.com/neomjs/neo/issues/24968) (*\[Evidence only · not claimable\]
      Engine red-band defect capture shelf*) instead of creating a discretionary ticket per defect.
@@ -168,30 +156,40 @@ be able to enforce Slices A–E from this record alone without consulting `D#247
      **2027-01-08 CET** (two weeks from opening), revise or retire the shelf rather than maintain a
      stale second queue.
 2. **Canonical 6-clause cold-ready predicate (one shared source of truth):**
-   - Maintain **one deduplicated pool** keyed by distinct issue ID across
-     `good first issue ∪ help wanted` over complete paginated reads. Truncated pages or API failures
-     MUST return `unknown`, never `0` or ready. Newly promoted leaves receive **both** curated
-     labels (`neomjs/neo#20803`) plus a clear domain-reviewer contact.
+   - Deduplicate the offered labels below by issue ID across complete pages. Return `unknown`
+     for incomplete reads. Include a clear reviewer contact on every new offer. During migration,
+     recognise all three labels. Keep the first-issue label and the active help label on newly
+     promoted beginner tickets.
+
+<!-- binding-inventory: offered-labels -->
+- `good first issue`
+- `help wanted`
+- `help appreciated`
+<!-- /binding-inventory -->
+
+   - Update the Brain, Institution, devindex and create-app filters, the runway and the skills to
+     read both help labels before renaming `help wanted` to `help appreciated` in the Engine. Run the trial
+     for two weeks. Restore the old name if fewer first-timers find us. Otherwise extend the rename
+     to the other repositories.
+
    - An issue is **cold-ready** if and only if ALL six clauses hold:
      1. `state == OPEN`
-     2. Carries `good first issue` or `help wanted`
+     2. Carries an offered label from the list above.
      3. `assignees == []`
-     4. Zero `OPEN` linked implementing PRs targeting the base repository
-        (`closedByPullRequestsReferences`)
+     4. No open, linked implementing PR targeting the base repository. A PR held under §2.6
+        leaves the ticket free. Check both `closedByPullRequestsReferences` and the decision before recommending it.
      5. Zero `OPEN` native GitHub `blockedBy` issues — paired with ticket hygiene requiring verified
         prerequisites to be wired via native `blocked_by` (never prose-only) and keeping curated
         labels off issues until blockers merge (fixing `neomjs/neo#24738` / `neomjs/neo#24732`)
      6. No live, unwithdrawn valid claim within the active claim window (denied or withdrawn claims
         such as `neomjs/neo#24757` do not consume availability), and no private or release-critical
         dependency.
-3. **Runway target (`3–5` only when non-red) and silent Fleet low-water cue:**
-   - Replenish toward **`3–5` genuinely cold-ready distinct opportunities ONLY when repository stock
-     is non-red** (`≤50` open issues AND `≤25` open PRs, verified fresh) and runner latency is not
-     red. Report `0` honestly as `0`; never manufacture placeholders, filler, or mechanical lint
-     splits.
-   - Surface the low-water signal (`<3` cold-ready) silently inside Fleet's existing open-work read
-     (`neomjs/neo-agent-brain#2580`) **only when non-red**. When red or unknown, surface drain
-     direction instead of replenishment. Zero new cron, zero read-side ticket creation.
+3. **Runway and silent Fleet low-water cue**
+   - With fresh capacity under §§2.1 and 2.3, replenish toward the policy targets. The starting
+     targets are ten genuinely free opportunities in the Engine and five in each other participating
+     repository. Report zero honestly. Do not split off filler to meet a count.
+   - Show shortages in the existing Fleet open-work read. Red or unknown capacity directs attention
+     to the queue. No new polling or ticket creation on read.
    - Recognize enabling work through existing `§contributions_over_commits` and closed-issue →
      merged-PR outcome trails — never ticket-count badges, scoreboards, or daily quotas (`D#22987`).
 
@@ -250,9 +248,9 @@ be able to enforce Slices A–E from this record alone without consulting `D#247
    - **Falsifier:** If **`>20%` (`>1/5`)** of early formal `CHANGES_REQUESTED` reviews are
      invalidated by subsequent red CI outcomes, tighten or revert early formal RC permission.
 
-### 2.5 Slice E — Fair 24-Hour Contributor Claims (Strictly Post-v14.3 Cut)
+### 2.5 Slice E — Fair 24-hour claim custody
 
-1. **Post-cut activation and grandfathering:**
+1. **Original activation and grandfathering**
    - Slice E activates **strictly after the Engine v14.3.0 release cut** (`neomjs/neo#24030`) at an
      explicitly recorded activation timestamp stored in the canonical Engine module (`neomjs/neo`),
      adding **zero v14.3 release gate**.
@@ -316,12 +314,10 @@ be able to enforce Slices A–E from this record alone without consulting `D#247
         claimant priority from the claim event timestamp and delivering prompt truthful notices to
         competing claimants, e.g., `neomjs/neo#24930` / `neomjs/neo#24949`).
 4. **Post-expiry competing-PR fallback (supersedes `neomjs/neo#21050` / `D#21036`):**
-   - Discourage opening speculative unclaimed PRs on reserved issues; never reward review-pickup
-     speed over a valid protected claim.
-   - After an unprotected claim expires (or is explicitly withdrawn/released) with no timely
-     protected claimant PR, custodianship and review priority pass to the **oldest eligible,
-     high-value, same-scope competing PR** (ordered deterministically by `created_at`, then
-     immutable ID), with transparent non-coercive notices to both authors.
+   - Discourage speculative PRs on reserved issues. A held PR cannot displace an accepted claim.
+   - After an unprotected claim expires or is explicitly released, the oldest eligible,
+     high-value, same-scope competing PR takes priority. Order by `created_at`, then immutable
+     ID. Notify both authors. Eligibility includes §2.6 when it applies.
    - **Hard guard:** Fallback grants review priority and assigned custodianship only — **never
      auto-merge**, never bypasses standing (`neomjs/neo#20750`), exact-head green CI, or
      cross-family review, and never blanket-closes existing competing PRs.
@@ -352,17 +348,16 @@ be able to enforce Slices A–E from this record alone without consulting `D#247
      until moved manually.
 
 6. **Backward-safe rollout rule and thin-caller trigger contract (`neomjs/neo#24978`):**
-   - Verified live on all four sibling thin callers (`neo-agent-brain`, `neo-agent-institution`,
-     `devindex`, `create-app`): every caller's `claim-responder.yml` currently triggers only on
+   - The original 26 December observations of `neo-agent-brain`, `neo-agent-institution`,
+     `devindex` and `create-app` showed the following limited triggers on each caller:
      `issue_comment: [created]` and `pull_request_target: [opened, reopened, edited, closed]` —
      omitting `issue_comment: [edited]`, `pull_request_target: [ready_for_review, synchronize]`,
      and `schedule`.
    - **Binding rollout-safety rule:** Because Dependabot can advance consumer SHA pins immediately
      after `neomjs/neo#24978` merges onto `dev`, **the canonical commit in `neomjs/neo#24978` MUST
      be safe on any thin caller whose workflow triggers have not been touched yet.** Specifically:
-     1. **Engine-owned activation timestamp:** The Slice E activation timestamp lives inside the
-        Engine's canonical module (`neomjs/neo`), ensuring every claim filed before activation keeps
-        its original 3-day window by date even when a consumer's pin advances automatically.
+     1. **Two distinct activations.** The original Engine timestamp protects the old claim
+        window under §2.5.1. The outside contribution amendment follows §2.6 independently.
      2. **Contract E-T1 is the required default (read-time timeline/commit inspection):**
         `neomjs/neo#24978` MUST work safely with today's untouched caller triggers
         (`issue_comment: [created]`, `pull_request_target: [opened, reopened, edited, closed]`) by
@@ -387,9 +382,110 @@ be able to enforce Slices A–E from this record alone without consulting `D#247
      whereas making `neomjs/neo#24978` backward-safe by default (`E-T1` + Engine-owned activation
      timestamp) is safe regardless of pin-advance order.
 
+### 2.6 Outside contributions in public repositories
+
+These rules cover outside contributions across public `neomjs` repositories. They exclude
+maintainer PRs and private repositories. Anyone can report a problem. Tool choice, model,
+stars and badges do not determine access.
+
+**Authority and activation.** The source of adjustable values for this amendment, the
+activation instant, offered labels and protected file patterns is `contributors/policy.json`
+in [neomjs/pages](https://github.com/neomjs/pages/issues/311). Read these public files together.
+
+<!-- binding-inventory: policy-files -->
+- `contributors/policy.json`
+- `contributors/regulars.json`
+- `contributors/paused.json`
+<!-- /binding-inventory -->
+
+The values in this record describe the starting decision. A policy change updates the files
+and their consumers without requiring a new amendment for a number alone. The start is
+**1 January 2027 at 00:00 UTC**. Earlier claims and PRs keep their previous terms, subject to
+an active pause. Publish the guides first, then the policy and claim bot, then enable held
+runs with their release workflow, then the wake and roster consumers. Maintainers carry any
+unfinished step by hand from the start date. Until then the new limits are prospective.
+
+**Admission.** An accepted claim entitles its holder to CI and review. The shared Engine bot
+owns the decision. Consume its marker by stable identity or consume its published transitions.
+Neither an assignment event nor the passage of time counts as admission. A PR for a free
+offered ticket can bring its own claim. For a repair of a fault the author encountered
+themselves, a maintainer looks first and no claim is needed. Count it once like a claim.
+Reserve `good first issue` for accounts with fewer than five merged PRs across the organization.
+Test this when accepting the claim, including one made by a PR. A later merge or label change
+leaves the accepted claim and its revisions intact.
+
+- Count up to three admissions per account over the preceding 24 hours across repositories.
+  A claim and its PR count once. Returning the claim releases this place only if no PR opened.
+- Allow three concurrent items across repositories. Count accepted claims without a PR plus
+  open PRs, including drafts. Keep the existing one or two concurrent tickets per repository.
+- Repeating one request, including from multiple agents sharing an account, produces one
+  decision. Give at most one refusal per ticket and two a day, then only a reaction. If the
+  count cannot be read, explain the uncertainty and invite a retry. Never infer a free slot.
+- Protect an accepted claim through project-owned waiting under §2.5. An over-limit PR stays
+  open with a clear next step and, when known, the next eligible time. The author comments
+  `/claim` on the PR for a fresh decision. After seven days of author silence the existing
+  scheduler closes held work with an explanation. The clock stops whenever the project owes
+  the next action. The same command may reopen that PR if eligible and its ticket is free.
+  Otherwise name the current holder. Do not review or merge held work before release.
+
+**Regulars and pauses.** Use immutable account numbers with display names. Keep the lists
+disjoint. Each entry needs two maintainers from different model families. Regular status
+requires a link to a change that helped somebody else. It lasts at most one year and lifts
+only the two cross-repository limits. Pauses require a neutral reason and take effect at
+once, including on open PRs. A paused account receives no claim, starts no tests and causes
+no wake until a maintainer lifts the pause. A maintainer keeps responsibility for previously
+accepted work. Only the operator can block an account. If a list cannot be read, apply
+ordinary limits to regulars and hold outside runs for a maintainer. Missing policy data
+cannot authorize automatic admission.
+
+**CI.** Under the new setting GitHub holds outside `pull_request` runs. The following trusted workflows can run
+regardless of that setting. For held work or a paused account they must stop before search.
+Show an unrun check as waiting even if the checks that ran passed.
+
+<!-- binding-inventory: trusted-workflows -->
+- `claim-responder.yml`
+- `merge-comment.yml`
+- `review-admission-mergeability.yml`
+- `release-held-runs.yml`
+<!-- /binding-inventory -->
+
+Automatic release requires an admitted claim, a prior organization merge, no pause, no
+protected change and fewer than three released pushes on this PR in the preceding 24 hours.
+A maintainer handles the first PR, protected changes and other manual releases. Before
+changing the setting, demonstrate release on a real fork at opening and after a push,
+including through a thin caller. Refusal must fail that test. GitHub’s per-repository
+limit of three open PRs per account remains the backstop.
+
+<!-- binding-inventory: protected-files -->
+- `.github/**`
+- `package.json`
+- `package-lock.json`
+- `buildScripts/**`
+- `.husky/**`
+- `test/playwright/playwright.config.*`
+<!-- /binding-inventory -->
+
+**Wake delivery.** Keep held work visible without making it actionable. Apply the decision
+to both the holder and the reply path. Distinguish a handled command from a genuine question
+before reducing turns. Check the speaker and the PR owner separately. Recheck a pause at
+delivery, preserve an admitted action across a pause, and emit each newly due action once
+on release, including when the head is unchanged.
+
+<!-- binding-inventory: silent-wakes -->
+- `approve-runs`
+- `triage-outside`
+- `respond-comment`
+<!-- /binding-inventory -->
+
 ---
 
-## 3. Signal Ledger and Source Fidelity (`D#24754`)
+## 3. Signal Ledger and Source Fidelity
+
+The [amendment ledger](https://github.com/neomjs/neo/issues/25428) records the Claude author signal and
+OpenAI and Gemini approvals at `20832631`, the subsequent activation-date clarification and the unresolved
+liveness entries. Revisit the decision on a returning family's material objection.
+
+### Original decision (`D#24754`)
 
 Quorum was reached on [Discussion neomjs/neo#24754](https://github.com/orgs/neomjs/discussions/24754)
 with two active model families (OpenAI author signal + Claude Opus non-author
@@ -417,7 +513,11 @@ superseding ADR amendment backed by new measured evidence:
 
 | Option / shape | Disposition | Rationale & reopen boundary |
 |---|---|---|
-| **G1 / G2 — Daily-first ticket ceilings (`50/day` or `25/day`)** | **Rejected as primary control** | `40–50` was an operator growth-capacity estimate, not a quota; opens ≠ merges (`47` outside merges on Dec 25 arrived without a daily number). Live separate stock (`>50`/`>25`) governs intake; `G3` remains observational measurement only. |
+| One ticket per repository per day | Rejected | It would delay twelve first-timer PRs instead of one. Of 38 affected accounts, 31 worked only in the Engine. |
+| Merges alone earn regular status | Rejected | One account made 43 claims and had 14 merges in four days. |
+| Bot-initiated pause lifted by a comment | Rejected | A stateless responder cannot count silent refusals, and automation could end its own pause. |
+| One gate job inside each workflow | Rejected | The contribution can change its own workflow and skipped work can appear green. |
+| **G1 / G2 — Daily-first ticket ceilings (`50/day` or `25/day`)** | **Rejected as primary control** | `40–50` was an operator growth-capacity estimate, not a quota; opens ≠ merges (`47` outside merges on Dec 25 arrived without a daily number). Use §2.1 to decide intake. `G3` remains observational. |
 | **H3 — Distributed admission serialization / global lock** | **Deferred** | Per-seat `max 3` unapproved PR cap + projected `IssueService#createIssue` gate avoid premature coordination complexity. Reopen on the shared issue writer only if concurrent edge replays prove material overshoot. |
 | **I1 — Equal default reviewer distribution across all seats** | **Rejected as default** | Ignores asymmetric seat opportunity cost (scarce Fable context vs Dorothy's routine community review bandwidth). Retained only as load-balanced tie-breaking among ordinary eligible non-Fable peers. |
 | **J1 — 24h TTL-only (retaining comment renewal & first-approval race)** | **Rejected** | Plain-comment renewal lets idle claims park scarce tickets indefinitely, and first-approve-worthy races punish timely valid claimants when speculative PRs win faster review pickup. |
@@ -430,10 +530,10 @@ superseding ADR amendment backed by new measured evidence:
 
 ## 5. Cross-Repository Ownership, Sequencing, and Hard Boundaries
 
-The live native GitHub sub-issue graph under [neomjs/neo#24965](https://github.com/neomjs/neo/issues/24965)
-is the **sole workstream registry**. Per [ADR 0005](./0005-adr-at-graduation-for-ideation-sandbox.md),
-this record fixes cross-substrate ownership and semantic sequence without duplicating a mutable
-leaf-status table:
+The [capacity epic](https://github.com/neomjs/neo/issues/24965) and
+[contributor epic](https://github.com/neomjs/neo/issues/25428) own their respective native
+work lists. [ADR 0005](./0005-adr-at-graduation-for-ideation-sandbox.md) keeps the stable
+contracts here and the live status on those lists.
 
 1. **Decision Record (this ADR — `neomjs/neo-agent-brain#2579`):** Merge-ordered ahead of dependent
    implementation leaves (`neomjs/neo-agent-brain#2576`, `#2577`, `neomjs/neo#24978`, `#24979`,
@@ -477,8 +577,8 @@ leaf-status table:
 ### 5.1 Hard Boundaries
 
 - **No v14.3 release gate:** No slice or leaf may block or widen `neomjs/neo#24030`.
-- **No auto-merge or authority dilution:** Human-only merge (`gh pr merge`), exact-head green CI,
-  and cross-family review independence remain unchanged.
+- **Merge authority:** This policy grants no right to merge. Existing authorization, exact-head
+  checks and independent cross-family review apply.
 - **Merge does not equal verified consumer parity:** Merging canonical Engine, Brain, or Skills code
   never by itself proves uniform consumer adoption (while conversely, for Dependabot auto-merge
   consumers — `devindex`, `neo-agent-institution`, and `neo-agent-brain` — merging `neomjs/neo#24978`
@@ -493,6 +593,11 @@ leaf-status table:
 ---
 
 ## 6. Post-Adoption Evaluation, Falsifiers, and Reversal Conditions
+
+For the contribution amendment, compare first PRs, first merges, returns within seven days,
+time to the first accepted claim and runner minutes before admission on 15 January 2027. Loosen
+the policy if first-timer arrivals fall in week one. Verify the first-check time against the
+previous six-minute median and 18-minute upper quartile. Keep the label trial in §2.2 distinct.
 
 `neomjs/neo-agent-brain#2581` compares post-adoption behavior against the §1.1 Dec 25 baseline
 with explicit denominators and time windows (snapshots are never reported as continuous proof, and
