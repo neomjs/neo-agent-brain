@@ -1,10 +1,12 @@
 import {spawn}                      from 'node:child_process';
+import {randomUUID}                 from 'node:crypto';
 import {once}                       from 'node:events';
 import {createRequire}              from 'node:module';
 import AiConfig                     from '../../../config.mjs';
 import Base                         from 'neo.mjs/src/core/Base.mjs';
 import Connection                   from './Connection.mjs';
 import Transcript                   from './Transcript.mjs';
+import Usage                        from './Usage.mjs';
 import {ERROR_CODES, protocolError} from './framing.mjs';
 import {
     formatPermissionPrompt,
@@ -130,6 +132,12 @@ class Seat extends Base {
          */
         permissionTimeoutMs: null,
         /**
+         * Optional presence writer `(payload) => Promise|Object` passed to {@link #usage} so live
+         * context fill and limit throttling land in `TurnPresenceService` with `source: 'acp'`.
+         * @member {Function|null} recordPresence=null
+         */
+        recordPresence: null,
+        /**
          * Seat MCP plan translated via `servers.mjs` against the agent's negotiated capabilities on session setup.
          * @member {Object|null} serverPlan=null
          */
@@ -163,6 +171,17 @@ class Seat extends Base {
          * @member {String|null} transcriptDir=null
          */
         transcriptDir: null,
+        /**
+         * Optional folder where this seat's {@link Neo.ai.services.fleet.acp.Usage} tracker persists
+         * per-day JSONL usage lines. When null, live usage stays in memory without writing to disk.
+         * @member {String|null} usageDir=null
+         */
+        usageDir: null,
+        /**
+         * Optional clock function `() => Date|Number|String` passed to {@link #usage} for deterministic tests.
+         * @member {Function|null} usageNow=null
+         */
+        usageNow: null,
         /**
          * Institutional working rules delivered once in the first prompt's embedded context for each session.
          * @member {String|null} workingRules=null
@@ -294,6 +313,11 @@ class Seat extends Base {
      * @protected
      */
     updateStream = null
+    /**
+     * Usage and cost tracker attached to this seat ({@link Neo.ai.services.fleet.acp.Usage}).
+     * @member {Neo.ai.services.fleet.acp.Usage|null} usage=null
+     */
+    usage = null
 
     /**
      * An idle seat flushes any deferred server reload first, then takes the next queued prompt.
@@ -377,6 +401,15 @@ class Seat extends Base {
                 seat   : this
             })
         }
+
+        this.usage = Neo.create(Usage, {
+            agentId       : this.agentId,
+            dir           : this.usageDir,
+            now           : this.usageNow,
+            persist       : Boolean(this.usageDir),
+            recordPresence: this.recordPresence,
+            seat          : this
+        })
     }
 
     /**
@@ -392,6 +425,8 @@ class Seat extends Base {
         this.connection?.destroy();
         this.transcript?.destroy();
         this.transcript = null;
+        this.usage?.destroy();
+        this.usage = null;
         super.destroy(...args)
     }
 
@@ -1085,9 +1120,14 @@ class Seat extends Base {
             }
         }
 
+        const
+            turnId    = `${me.sessionId ?? 'session'}:${randomUUID()}`,
+            nowFn     = typeof me.usageNow === 'function' ? me.usageNow : () => new Date(),
+            startedAt = new Date(nowFn()).toISOString();
+
         me.turn  = new AbortController();
         me.state = 'busy';
-        me.fire('turnStart', {content: me.redact(content), seat: me, sessionId: me.sessionId});
+        me.fire('turnStart', {content: me.redact(content), seat: me, sessionId: me.sessionId, startedAt, turnId});
 
         try {
             answer = await me.connection.request({method: 'session/prompt', params: {prompt: promptBlocks, sessionId: me.sessionId}});
@@ -1099,10 +1139,14 @@ class Seat extends Base {
 
             me.isDestroyed || me.fire('turnEnd', {
                 answer    : me.redact(answer),
+                endedAt   : new Date(nowFn()).toISOString(),
                 error     : null,
+                errorData : null,
                 seat      : me,
                 sessionId : me.sessionId,
+                startedAt,
                 stopReason: answer?.stopReason ?? null,
+                turnId,
                 usage     : answer?.usage ?? null
             });
 
@@ -1120,10 +1164,14 @@ class Seat extends Base {
 
             me.isDestroyed || me.fire('turnEnd', {
                 answer    : null,
+                endedAt   : new Date(nowFn()).toISOString(),
                 error     : scrubbed?.message ?? me.redact(String(error)),
+                errorData : error?.data ? me.redact(error.data) : null,
                 seat      : me,
                 sessionId : me.sessionId,
+                startedAt,
                 stopReason: 'error',
+                turnId,
                 usage     : null
             });
 
