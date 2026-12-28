@@ -23,6 +23,56 @@ export const STANDALONE_APPROVED_TOOLS = Object.freeze([
 ]);
 
 /**
+ * Canonical harness slugs for observed MCP `clientInfo.name` values (lowercased).
+ * Unrecognized non-empty client names are preserved verbatim rather than dropped.
+ * @type {Readonly<Record<String, String>>}
+ */
+export const WELL_KNOWN_HARNESS_NAMES = Object.freeze({
+    'antigravity-client'   : 'antigravity',
+    'claude-code'          : 'claude-code',
+    'claude-desktop'       : 'claude-desktop',
+    'codex-mcp-client'     : 'codex',
+    'cursor-vscode'        : 'cursor',
+    'gemini-cli-mcp-client': 'gemini-cli',
+    'opencode'             : 'opencode'
+});
+
+/**
+ * @summary Normalizes an MCP `clientInfo.name` to a canonical harness slug while preserving unknown non-empty names verbatim.
+ * @param {*} clientName Raw MCP client name from the `initialize` handshake.
+ * @returns {String|null}
+ */
+export function normalizeStandaloneHarnessName(clientName) {
+    if (typeof clientName !== 'string') {
+        return null;
+    }
+
+    const trimmed = clientName.trim();
+    if (!trimmed) {
+        return null;
+    }
+
+    const key = trimmed.toLowerCase();
+    return WELL_KNOWN_HARNESS_NAMES[key] ?? trimmed;
+}
+
+/**
+ * @summary Resolves both turn `harness` (always from MCP handshake `clientInfo.name` when present) and `agent`
+ * (explicit non-blank caller `agent` verbatim, falling back to `harness`, else `null`).
+ * @param {*} explicitAgent Caller-supplied `add_memory` `agent` argument.
+ * @param {{name?: String}|null} [clientInfo=null] MCP `clientInfo` returned by `server.getClientVersion()`.
+ * @returns {{agent: String|null, harness: String|null}}
+ */
+function resolveStandaloneTurnIdentity(explicitAgent, clientInfo = null) {
+    const harness = normalizeStandaloneHarnessName(clientInfo?.name);
+    const agent   = typeof explicitAgent === 'string' && explicitAgent.trim().length > 0
+        ? explicitAgent
+        : harness;
+
+    return {agent, harness};
+}
+
+/**
  * @summary Validates a required non-empty string field on `add_memory`.
  * @param {*} value Field value.
  * @param {String} fieldName Parameter name.
@@ -53,6 +103,7 @@ function throwStandalonePolicyRefused(toolName) {
  * @param {Function} options.getSqliteIndex Returns the active `StandaloneSqliteIndex` instance.
  * @param {Function} options.getWorkspaceInfo Returns `{workspace, workspaceSource}`.
  * @param {Function} options.runHealthcheck Returns the standalone healthcheck payload.
+ * @param {Function|null} [options.getClientInfo=null] Optional callback returning post-`initialize` `{name, version}` MCP client info.
  * @param {String} [options.defaultSessionId=crypto.randomUUID()] Per-process fallback session ID.
  * @returns {{buildToolCatalog: Function, callTool: Function, describeAdvertisedSurface: Function, destroy: Function, listTools: Function, surfaceDigestCarrierTool: String}}
  */
@@ -61,6 +112,7 @@ export function createStandaloneToolService({
     getSqliteIndex,
     getWorkspaceInfo,
     runHealthcheck,
+    getClientInfo    = null,
     defaultSessionId = crypto.randomUUID()
 }) {
     let toolService = null;
@@ -97,10 +149,12 @@ export function createStandaloneToolService({
             const decisionContext = requireNonEmptyString(args.decisionContext, 'decisionContext');
             const response        = requireNonEmptyString(args.response, 'response');
 
-            const config        = getConfig();
-            const sqliteIndex   = getSqliteIndex();
-            const workspaceInfo = getWorkspaceInfo();
-            const sessionId     = (typeof args.sessionId === 'string' && args.sessionId.trim().length > 0)
+            const config                 = getConfig();
+            const sqliteIndex            = getSqliteIndex();
+            const workspaceInfo          = getWorkspaceInfo();
+            const clientInfo       = typeof getClientInfo === 'function' ? getClientInfo() : null;
+            const {agent, harness} = resolveStandaloneTurnIdentity(args.agent, clientInfo);
+            const sessionId              = (typeof args.sessionId === 'string' && args.sessionId.trim().length > 0)
                 ? args.sessionId.trim()
                 : ((typeof config.sessionId === 'string' && config.sessionId.trim().length > 0)
                     ? config.sessionId.trim()
@@ -134,7 +188,8 @@ export function createStandaloneToolService({
                     type           : 'agent-interaction',
                     workspace      : workspaceInfo.workspace,
                     workspaceSource: workspaceInfo.workspaceSource,
-                    ...(args.agent ? {agent: args.agent} : {}),
+                    ...(agent ? {agent} : {}),
+                    ...(harness ? {harness} : {}),
                     ...(args.model ? {model: args.model} : {}),
                     ...(args.amountToolCalls !== undefined ? {amountToolCalls: args.amountToolCalls} : {}),
                     ...(args.toolsUsed !== undefined ? {

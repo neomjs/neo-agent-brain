@@ -210,6 +210,7 @@ class StandaloneServer extends BaseServer {
         };
 
         this.#toolFacade = createStandaloneToolService({
+            getClientInfo   : () => this.mcpServer?.server?.getClientVersion?.() ?? null,
             getConfig       : () => this.aiConfig,
             getSqliteIndex  : () => this.sqliteIndex,
             getWorkspaceInfo: () => this.workspaceInfo,

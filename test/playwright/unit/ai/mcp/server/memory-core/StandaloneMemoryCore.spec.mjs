@@ -2,21 +2,22 @@ import {setup}                        from '../../../../../setup.mjs';
 
 setup();
 
-import {test, expect}           from '@playwright/test';
-import * as acorn               from 'acorn';
-import {Client}                 from '@modelcontextprotocol/sdk/client/index.js';
-import {StdioClientTransport}   from '@modelcontextprotocol/sdk/client/stdio.js';
-import {execFileSync}           from 'node:child_process';
-import fs                       from 'node:fs';
-import os                       from 'node:os';
-import path                     from 'node:path';
-import {fileURLToPath}          from 'node:url';
-import Neo                      from 'neo.mjs/src/Neo.mjs';
-import * as core                from 'neo.mjs/src/core/_export.mjs';
-import InstanceManager          from 'neo.mjs/src/manager/Instance.mjs';
-import {derivePlaneMemberPaths} from '../../../../../../../ai/planeConfig.mjs';
-import {appendWalMemory}        from '../../../../../../../ai/services/memory-core/helpers/memoryWalStore.mjs';
-import StandaloneSqliteIndex    from '../../../../../../../ai/services/memory-core/helpers/standaloneSqliteIndex.mjs';
+import {test, expect}                  from '@playwright/test';
+import * as acorn                      from 'acorn';
+import {Client}                        from '@modelcontextprotocol/sdk/client/index.js';
+import {StdioClientTransport}          from '@modelcontextprotocol/sdk/client/stdio.js';
+import {InitializeRequestParamsSchema} from '@modelcontextprotocol/sdk/types.js';
+import {execFileSync, spawn}           from 'node:child_process';
+import fs                              from 'node:fs';
+import os                              from 'node:os';
+import path                            from 'node:path';
+import {fileURLToPath}                 from 'node:url';
+import Neo                             from 'neo.mjs/src/Neo.mjs';
+import * as core                       from 'neo.mjs/src/core/_export.mjs';
+import InstanceManager                 from 'neo.mjs/src/manager/Instance.mjs';
+import {derivePlaneMemberPaths}        from '../../../../../../../ai/planeConfig.mjs';
+import {appendWalMemory}               from '../../../../../../../ai/services/memory-core/helpers/memoryWalStore.mjs';
+import StandaloneSqliteIndex           from '../../../../../../../ai/services/memory-core/helpers/standaloneSqliteIndex.mjs';
 import {
     normalizeGitRemoteOrigin,
     resolveStandaloneWorkspaceKey
@@ -33,8 +34,12 @@ import StandaloneConfigBase, {
     createStandaloneConfig,
     defaultStandaloneDataRoot
 }                                     from '../../../../../../../ai/mcp/server/memory-core/standaloneConfigBase.mjs';
-import StandaloneServer            from '../../../../../../../ai/mcp/server/memory-core/standaloneServer.mjs';
-import {STANDALONE_APPROVED_TOOLS} from '../../../../../../../ai/mcp/server/memory-core/standaloneToolService.mjs';
+import StandaloneServer from '../../../../../../../ai/mcp/server/memory-core/standaloneServer.mjs';
+import {
+    STANDALONE_APPROVED_TOOLS,
+    createStandaloneToolService,
+    normalizeStandaloneHarnessName
+}                         from '../../../../../../../ai/mcp/server/memory-core/standaloneToolService.mjs';
 
 void core;
 void InstanceManager;
@@ -129,12 +134,14 @@ function collectTransitiveImportClosure(entryFiles) {
  * @param {String} options.dataRoot Isolated plane data root.
  * @param {String} [options.workspace='test-org/standalone-app'] Explicit workspace slug or path.
  * @param {String} [options.sessionId] Optional default session ID.
+ * @param {{name: String, version: String}} [options.clientInfo] MCP client identity sent during `initialize`.
  * @returns {Promise<{client: Client, close: Function, transport: StdioClientTransport}>}
  */
 async function connectStandaloneStdioClient({
     dataRoot,
-    workspace = 'test-org/standalone-app',
-    sessionId
+    workspace  = 'test-org/standalone-app',
+    sessionId,
+    clientInfo = {name: 'standalone-memory-core-spec-client', version: '1.0.0'}
 }) {
     const cliArgs = [STANDALONE_BIN, '--data-root', dataRoot, '--workspace', workspace];
     if (sessionId) {
@@ -148,10 +155,7 @@ async function connectStandaloneStdioClient({
         stderr : 'pipe'
     });
 
-    const client = new Client({
-        name   : 'standalone-memory-core-spec-client',
-        version: '1.0.0'
-    });
+    const client = new Client(clientInfo);
 
     await client.connect(transport);
 
@@ -820,6 +824,367 @@ test.describe('Standalone Memory Core MCP Server', () => {
                 expect(Number(rebuiltIndex.getIndexMeta().latestSegmentBytes)).toBe(fs.statSync(latestWalPath).size);
             } finally {
                 rebuiltIndex.close();
+            }
+        } finally {
+            fs.rmSync(dataRoot, {recursive: true, force: true});
+        }
+    });
+
+    test('AC-5 (#2835): stamps metadata.harness from MCP initialize clientInfo.name on every turn, uses it as agent fallback, preserves explicit agent and unknown client names, and groups cleanly in getExplorerStats()', async () => {
+        // 1. Harness normalization matrix: real MCP clientInfo.name values normalize; unknown non-empty names stay verbatim; blanks return null.
+        expect(normalizeStandaloneHarnessName('claude-code')).toBe('claude-code');
+        expect(normalizeStandaloneHarnessName('codex-mcp-client')).toBe('codex');
+        expect(normalizeStandaloneHarnessName('antigravity-client')).toBe('antigravity');
+        expect(normalizeStandaloneHarnessName('gemini-cli-mcp-client')).toBe('gemini-cli');
+        expect(normalizeStandaloneHarnessName('cursor-vscode')).toBe('cursor');
+        expect(normalizeStandaloneHarnessName('opencode')).toBe('opencode');
+        expect(normalizeStandaloneHarnessName('  custom-ide-harness  ')).toBe('custom-ide-harness');
+        expect(normalizeStandaloneHarnessName('   ')).toBeNull();
+        expect(normalizeStandaloneHarnessName(null)).toBeNull();
+
+        // 2. Protocol-rejected malformed initialize (missing clientInfo) fails at the MCP SDK schema boundary —
+        //    both in schema parsing and over live stdio JSON-RPC.
+        const parsedMalformed = InitializeRequestParamsSchema.safeParse({
+            protocolVersion: '2025-03-26',
+            capabilities   : {}
+        });
+        expect(parsedMalformed.success).toBe(false);
+
+        const dataRoot = makeTempDir('mc-standalone-ac5-');
+
+        try {
+            const malformedResponse = await new Promise((resolve, reject) => {
+                const child = spawn(process.execPath, [
+                    STANDALONE_BIN,
+                    '--data-root', dataRoot,
+                    '--workspace', 'org/harness-stamp'
+                ], {
+                    cwd  : REPO_ROOT,
+                    stdio: ['pipe', 'pipe', 'pipe']
+                });
+
+                let   stdout = '';
+                const timer  = setTimeout(() => {
+                    child.kill('SIGKILL');
+                    reject(new Error('Timed out waiting for malformed initialize JSON-RPC error response.'));
+                }, 15000);
+
+                child.stdout.on('data', chunk => {
+                    stdout += chunk.toString('utf8');
+                    const newlineIndex = stdout.indexOf('\n');
+                    if (newlineIndex !== -1) {
+                        clearTimeout(timer);
+                        const line = stdout.slice(0, newlineIndex).trim();
+                        child.kill('SIGTERM');
+                        resolve(JSON.parse(line));
+                    }
+                });
+
+                child.on('error', err => {
+                    clearTimeout(timer);
+                    reject(err);
+                });
+
+                child.stdin.write(`${JSON.stringify({
+                    jsonrpc: '2.0',
+                    id     : 1,
+                    method : 'initialize',
+                    params : {
+                        protocolVersion: '2025-03-26',
+                        capabilities   : {}
+                    }
+                })}\n`);
+            });
+
+            expect(malformedResponse.result).toBeUndefined();
+            expect(malformedResponse.error?.code).toBe(-32603);
+            expect(malformedResponse.error?.message).toMatch(/clientInfo/i);
+
+            // 3. Real stdio MCP clients against the same workspace using actual clientInfo.name values:
+            //    - claude-code: omitted agent, blank agent, and explicit agent ('@neo-gemini-julia')
+            //    - codex-mcp-client -> 'codex': omitted agent and explicit agent ('assistant')
+            //    - antigravity-client -> 'antigravity': omitted agent
+            //    - custom-ide-harness -> preserved verbatim: omitted agent
+            let claudeOmittedId;
+            let claudeBlankId;
+            let claudeExplicitId;
+            let codexOmittedId;
+            let codexExplicitId;
+            let antigravityId;
+            let customClientId;
+
+            const clientA = await connectStandaloneStdioClient({
+                dataRoot,
+                workspace : 'org/harness-stamp',
+                sessionId : 'session-harness-shared',
+                clientInfo: {name: 'claude-code', version: '2.1.212'}
+            });
+
+            try {
+                const r1 = await clientA.client.callTool({
+                    name     : 'add_memory',
+                    arguments: {
+                        prompt         : 'Harness stamp probe alpha omitted agent.',
+                        decisionContext: 'Verify handshake clientInfo.name stamps default agent and metadata.harness.',
+                        response       : 'Persisted with normalized claude-code stamp.'
+                    }
+                });
+                expect(r1.isError).toBeFalsy();
+                claudeOmittedId = r1.structuredContent.id;
+
+                const r2 = await clientA.client.callTool({
+                    name     : 'add_memory',
+                    arguments: {
+                        prompt         : 'Harness stamp probe beta blank whitespace agent.',
+                        decisionContext: 'Verify blank whitespace agent falls back to handshake clientInfo.',
+                        response       : 'Persisted with normalized claude-code stamp.',
+                        agent          : '   '
+                    }
+                });
+                expect(r2.isError).toBeFalsy();
+                claudeBlankId = r2.structuredContent.id;
+
+                const r3 = await clientA.client.callTool({
+                    name     : 'add_memory',
+                    arguments: {
+                        prompt         : 'Harness stamp probe gamma explicit caller agent.',
+                        decisionContext: 'Verify explicit agent stays verbatim while metadata.harness records claude-code.',
+                        response       : 'Persisted with explicit @neo-gemini-julia agent and claude-code harness.',
+                        agent          : '@neo-gemini-julia'
+                    }
+                });
+                expect(r3.isError).toBeFalsy();
+                claudeExplicitId = r3.structuredContent.id;
+            } finally {
+                await clientA.close();
+            }
+
+            const clientCodex = await connectStandaloneStdioClient({
+                dataRoot,
+                workspace : 'org/harness-stamp',
+                sessionId : 'session-harness-shared',
+                clientInfo: {name: 'codex-mcp-client', version: '0.180.0'}
+            });
+
+            try {
+                const rc1 = await clientCodex.client.callTool({
+                    name     : 'add_memory',
+                    arguments: {
+                        prompt         : 'Harness stamp probe codex omitted agent.',
+                        decisionContext: 'Verify codex-mcp-client normalizes to codex.',
+                        response       : 'Persisted with codex harness.'
+                    }
+                });
+                expect(rc1.isError).toBeFalsy();
+                codexOmittedId = rc1.structuredContent.id;
+
+                const rc2 = await clientCodex.client.callTool({
+                    name     : 'add_memory',
+                    arguments: {
+                        prompt         : 'Harness stamp probe codex explicit agent.',
+                        decisionContext: 'Verify explicit assistant agent still groups under codex harness.',
+                        response       : 'Persisted with assistant agent and codex harness.',
+                        agent          : 'assistant'
+                    }
+                });
+                expect(rc2.isError).toBeFalsy();
+                codexExplicitId = rc2.structuredContent.id;
+            } finally {
+                await clientCodex.close();
+            }
+
+            const clientAntigravity = await connectStandaloneStdioClient({
+                dataRoot,
+                workspace : 'org/harness-stamp',
+                sessionId : 'session-harness-shared',
+                clientInfo: {name: 'antigravity-client', version: '1.0.0'}
+            });
+
+            try {
+                const ra1 = await clientAntigravity.client.callTool({
+                    name     : 'add_memory',
+                    arguments: {
+                        prompt         : 'Harness stamp probe antigravity omitted agent.',
+                        decisionContext: 'Verify antigravity-client normalizes to antigravity.',
+                        response       : 'Persisted with antigravity harness.'
+                    }
+                });
+                expect(ra1.isError).toBeFalsy();
+                antigravityId = ra1.structuredContent.id;
+            } finally {
+                await clientAntigravity.close();
+            }
+
+            const clientB = await connectStandaloneStdioClient({
+                dataRoot,
+                workspace : 'org/harness-stamp',
+                sessionId : 'session-harness-shared',
+                clientInfo: {name: 'custom-ide-harness', version: '0.9.4'}
+            });
+
+            try {
+                const r4 = await clientB.client.callTool({
+                    name     : 'add_memory',
+                    arguments: {
+                        prompt         : 'Harness stamp probe delta unrecognized client name.',
+                        decisionContext: 'Verify unrecognized non-empty clientInfo.name is preserved verbatim.',
+                        response       : 'Persisted with custom-ide-harness stamp.'
+                    }
+                });
+                expect(r4.isError).toBeFalsy();
+                customClientId = r4.structuredContent.id;
+
+                // Readback check 1: query_recent_turns({detail: 'full'}) emits stamped agent; summary omits it.
+                const recentSummary = (await clientB.client.callTool({
+                    name     : 'query_recent_turns',
+                    arguments: {limit: 10, detail: 'summary'}
+                })).structuredContent;
+                expect(recentSummary.count).toBe(7);
+                expect(recentSummary.turns.every(turn => !('agent' in turn))).toBe(true);
+
+                const recentFull = (await clientB.client.callTool({
+                    name     : 'query_recent_turns',
+                    arguments: {limit: 10, detail: 'full'}
+                })).structuredContent;
+                const recentById = new Map(recentFull.turns.map(turn => [turn.id, turn]));
+                expect(recentById.get(claudeOmittedId)?.agent).toBe('claude-code');
+                expect(recentById.get(claudeBlankId)?.agent).toBe('claude-code');
+                expect(recentById.get(claudeExplicitId)?.agent).toBe('@neo-gemini-julia');
+                expect(recentById.get(codexOmittedId)?.agent).toBe('codex');
+                expect(recentById.get(codexExplicitId)?.agent).toBe('assistant');
+                expect(recentById.get(antigravityId)?.agent).toBe('antigravity');
+                expect(recentById.get(customClientId)?.agent).toBe('custom-ide-harness');
+
+                // Readback check 2: query_raw_memories returns stamped agent and metadata.harness without clientVersion.
+                const rawHits = (await clientB.client.callTool({
+                    name     : 'query_raw_memories',
+                    arguments: {query: 'Harness stamp probe', nResults: 10, detail: 'full'}
+                })).structuredContent;
+                const rawById = new Map(rawHits.results.map(item => [item.id, item]));
+                expect(rawById.get(claudeOmittedId)?.agent).toBe('claude-code');
+                expect(rawById.get(claudeOmittedId)?.metadata?.harness).toBe('claude-code');
+                expect(rawById.get(claudeOmittedId)?.metadata?.clientVersion).toBeUndefined();
+                expect(rawById.get(claudeBlankId)?.agent).toBe('claude-code');
+                expect(rawById.get(claudeBlankId)?.metadata?.harness).toBe('claude-code');
+                expect(rawById.get(claudeExplicitId)?.agent).toBe('@neo-gemini-julia');
+                expect(rawById.get(claudeExplicitId)?.metadata?.harness).toBe('claude-code');
+                expect(rawById.get(codexExplicitId)?.agent).toBe('assistant');
+                expect(rawById.get(codexExplicitId)?.metadata?.harness).toBe('codex');
+                expect(rawById.get(antigravityId)?.agent).toBe('antigravity');
+                expect(rawById.get(antigravityId)?.metadata?.harness).toBe('antigravity');
+                expect(rawById.get(customClientId)?.agent).toBe('custom-ide-harness');
+                expect(rawById.get(customClientId)?.metadata?.harness).toBe('custom-ide-harness');
+                expect(rawById.get(customClientId)?.metadata?.clientVersion).toBeUndefined();
+
+                // Readback check 3: get_session_memories returns stamped agent directly.
+                const sessionMem = (await clientB.client.callTool({
+                    name     : 'get_session_memories',
+                    arguments: {sessionId: 'session-harness-shared'}
+                })).structuredContent;
+                const sessionById = new Map(sessionMem.memories.map(item => [item.id, item]));
+                expect(sessionById.get(claudeOmittedId)?.agent).toBe('claude-code');
+                expect(sessionById.get(claudeExplicitId)?.agent).toBe('@neo-gemini-julia');
+                expect(sessionById.get(claudeExplicitId)?.metadata?.harness).toBe('claude-code');
+                expect(sessionById.get(customClientId)?.agent).toBe('custom-ide-harness');
+            } finally {
+                await clientB.close();
+            }
+
+            // Readback check 4: Explorer stats group explicit-agent turns under their handshake harness!
+            const explorerIdx = new StandaloneSqliteIndex({
+                indexPath: path.join(dataRoot, 'index.sqlite'),
+                walDir   : path.join(dataRoot, 'wal')
+            });
+            try {
+                const stats = explorerIdx.getExplorerStats({workspace: 'org/harness-stamp'});
+                expect(stats.totalTurns).toBe(7);
+                expect(stats.byHarness).toEqual({
+                    'antigravity'       : 1,
+                    'claude-code'       : 3,
+                    'codex'             : 2,
+                    'custom-ide-harness': 1
+                });
+            } finally {
+                explorerIdx.close();
+            }
+
+            // 4. Direct tool fixture without a captured clientInfo (and with blank clientInfo.name)
+            //    exercises the null absent-stamp fallback cleanly without confusing it with malformed initialize.
+            const directRoot = makeTempDir('mc-standalone-ac5-direct-');
+            const directCfg  = createStandaloneConfig({
+                envOverrides: standalonePlacement({dataRoot: directRoot, workspace: 'org/direct-fallback'})
+            });
+            const directIndex = new StandaloneSqliteIndex({
+                indexPath: directCfg.standaloneIndexPath,
+                walDir   : directCfg.memoryWal.dirProd
+            });
+            const noStampFacade = createStandaloneToolService({
+                getConfig       : () => directCfg,
+                getSqliteIndex  : () => directIndex,
+                getWorkspaceInfo: () => ({workspace: 'org/direct-fallback', workspaceSource: 'explicit-slug'}),
+                runHealthcheck  : async () => ({status: 'healthy'})
+            });
+            const blankFacade = createStandaloneToolService({
+                getClientInfo   : () => ({name: '   ', version: '1.0.0'}),
+                getConfig       : () => directCfg,
+                getSqliteIndex  : () => directIndex,
+                getWorkspaceInfo: () => ({workspace: 'org/direct-fallback', workspaceSource: 'explicit-slug'}),
+                runHealthcheck  : async () => ({status: 'healthy'})
+            });
+
+            try {
+                const noStampRes = await noStampFacade.callTool('add_memory', {
+                    prompt         : 'Direct fixture fallback absent clientInfo.',
+                    decisionContext: 'Verify null agent fallback when no handshake stamp exists.',
+                    response       : 'Persisted with null agent.',
+                    sessionId      : 'session-direct-fallback'
+                });
+                const blankRes = await blankFacade.callTool('add_memory', {
+                    prompt         : 'Direct fixture fallback blank clientInfo name.',
+                    decisionContext: 'Verify null agent fallback when clientInfo.name is whitespace.',
+                    response       : 'Persisted with null agent.',
+                    sessionId      : 'session-direct-fallback'
+                });
+                const explicitDirectRes = await noStampFacade.callTool('add_memory', {
+                    prompt         : 'Direct fixture fallback explicit caller agent.',
+                    decisionContext: 'Verify explicit agent survives even without handshake stamp.',
+                    response       : 'Persisted with direct-agent.',
+                    sessionId      : 'session-direct-fallback',
+                    agent          : 'direct-agent'
+                });
+
+                const directRecent = await noStampFacade.callTool('query_recent_turns', {
+                    limit : 10,
+                    detail: 'full'
+                });
+                const directById = new Map(directRecent.turns.map(turn => [turn.id, turn]));
+                expect(directById.get(noStampRes.id)?.agent).toBeNull();
+                expect(directById.get(blankRes.id)?.agent).toBeNull();
+                expect(directById.get(explicitDirectRes.id)?.agent).toBe('direct-agent');
+
+                const directRaw = await noStampFacade.callTool('query_raw_memories', {
+                    query   : 'Direct fixture fallback',
+                    nResults: 10,
+                    detail  : 'full'
+                });
+                const directRawById = new Map(directRaw.results.map(item => [item.id, item]));
+                expect(directRawById.get(noStampRes.id)?.agent).toBeNull();
+                expect(directRawById.get(blankRes.id)?.agent).toBeNull();
+                expect(directRawById.get(explicitDirectRes.id)?.agent).toBe('direct-agent');
+
+                const directSession = await noStampFacade.callTool('get_session_memories', {
+                    sessionId: 'session-direct-fallback'
+                });
+                const directSessionById = new Map(directSession.memories.map(item => [item.id, item]));
+                expect(directSessionById.get(noStampRes.id)?.agent).toBeNull();
+                expect(directSessionById.get(blankRes.id)?.agent).toBeNull();
+                expect(directSessionById.get(explicitDirectRes.id)?.agent).toBe('direct-agent');
+            } finally {
+                blankFacade.destroy();
+                noStampFacade.destroy();
+                directIndex.close();
+                directCfg.destroy();
+                fs.rmSync(directRoot, {recursive: true, force: true});
             }
         } finally {
             fs.rmSync(dataRoot, {recursive: true, force: true});
