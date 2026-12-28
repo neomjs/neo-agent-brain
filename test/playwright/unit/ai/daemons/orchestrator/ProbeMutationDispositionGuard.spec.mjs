@@ -26,11 +26,11 @@ const
      * Complete production census of every module under `ai/` that constructs `new AbortController()`
      * or arms `AbortSignal.timeout()`.
      *
-     * Keying on one spelling misses the other. Every module in this 35-module population is
+     * Keying on one spelling misses the other. Every module in this 36-module population is
      * accounted for here and partitioned into:
      * - `probeSurface: true` (12 modules): modules carrying probe / canary / liveness / readiness
      *   entry points that must declare `@probeDisposition` in `PROBE_POPULATION_CENSUS`.
-     * - `probeSurface: false` (23 modules): workload request transports, OAuth/PAT verification,
+     * - `probeSurface: false` (24 modules): workload request transports, OAuth/PAT verification,
      *   daemon lifecycle shutdown signals, or outbound delivery clients that are not probes.
      */
     ABORT_DEADLINE_MODULE_CENSUS = Object.freeze({
