@@ -528,14 +528,12 @@ class RegistryService extends Base {
             retryPauseMs = Math.min(FAILURE_RETRY_PAUSE_MS, maxAgeMs),
             urlChanged   = this.hasRegistryUrlChanged();
 
-        if (!urlChanged) {
-            if (this.lastCheckedAt !== null && nowMs - this.lastCheckedAt < maxAgeMs) {
-                return
-            }
+        if (this.lastError && this.lastAttemptAt !== null && nowMs - this.lastAttemptAt < retryPauseMs) {
+            return
+        }
 
-            if (this.lastError && this.lastAttemptAt !== null && nowMs - this.lastAttemptAt < retryPauseMs) {
-                return
-            }
+        if (!urlChanged && this.lastCheckedAt !== null && nowMs - this.lastCheckedAt < maxAgeMs) {
+            return
         }
 
         this.refresh().catch(() => {})
@@ -564,27 +562,25 @@ class RegistryService extends Base {
             retryPauseMs = Math.min(FAILURE_RETRY_PAUSE_MS, maxAgeMs),
             urlChanged   = this.hasRegistryUrlChanged();
 
-        if (!force && !urlChanged) {
-            if (this.lastCheckedAt !== null && nowMs - this.lastCheckedAt < maxAgeMs) {
-                return {
-                    changed  : false,
-                    error    : this.lastError,
-                    fetchedAt: this.fetchedAt,
-                    source   : this.source,
-                    stale    : this.isStale(),
-                    status   : 'fresh'
-                }
+        if (!force && this.lastError && this.lastAttemptAt !== null && nowMs - this.lastAttemptAt < retryPauseMs) {
+            return {
+                changed  : false,
+                error    : this.lastError,
+                fetchedAt: this.fetchedAt,
+                source   : this.source,
+                stale    : true,
+                status   : 'backoff'
             }
+        }
 
-            if (this.lastError && this.lastAttemptAt !== null && nowMs - this.lastAttemptAt < retryPauseMs) {
-                return {
-                    changed  : false,
-                    error    : this.lastError,
-                    fetchedAt: this.fetchedAt,
-                    source   : this.source,
-                    stale    : true,
-                    status   : 'backoff'
-                }
+        if (!force && !urlChanged && this.lastCheckedAt !== null && nowMs - this.lastCheckedAt < maxAgeMs) {
+            return {
+                changed  : false,
+                error    : this.lastError,
+                fetchedAt: this.fetchedAt,
+                source   : this.source,
+                stale    : this.isStale(),
+                status   : 'fresh'
             }
         }
 

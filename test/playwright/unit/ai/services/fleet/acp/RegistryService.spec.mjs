@@ -611,6 +611,48 @@ test.describe('Neo.ai.services.fleet.acp.RegistryService', () => {
             }
         }
 
+        // 4. A disk cache from another registryUrl when the new address is unreachable still honors the failure pause.
+        {
+            const otherOfflineDir = makeTempDataDir();
+            let   requests        = 0;
+
+            fs.writeFileSync(path.join(otherOfflineDir, 'acp-registry-cache.json'), JSON.stringify({
+                agents       : rawDoc.agents.slice(0, 2),
+                etag         : '"other-url-etag"',
+                fetchedAt    : new Date(clockMs).toISOString(),
+                lastCheckedAt: clockMs,
+                registryUrl  : 'https://other-registry.example.com/registry.json',
+                schemaVersion: 1,
+                version      : '1.0.0'
+            }, null, 2), 'utf8');
+
+            const service = createService({
+                dataDir  : otherOfflineDir,
+                fetchImpl: async () => {
+                    requests++;
+                    throw new Error('ENOTFOUND')
+                },
+                now: () => clockMs
+            });
+
+            try {
+                service.listAgents({arch: 'arm64', platform: 'darwin'});
+                await expect.poll(() => service.lastError !== null).toBe(true);
+                expect(requests).toBe(1);
+
+                for (let i = 0; i < 20; i++) {
+                    service.listAgents({arch: 'arm64', platform: 'darwin'});
+                    const res = await service.refresh();
+                    expect(res.status).toBe('backoff')
+                }
+
+                expect(requests).toBe(1)
+            } finally {
+                service.destroy();
+                fs.rmSync(otherOfflineDir, {force: true, recursive: true})
+            }
+        }
+
         fs.rmSync(dataDir, {force: true, recursive: true})
     });
 
