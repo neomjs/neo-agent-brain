@@ -1148,4 +1148,179 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             Neo.main.addon.AuthToken = origAddon;
         }
     });
+
+    test('blocks appends during fresh filter loads, ends paging on zero-new-row overlap pages, and clears errorMessage after session append recovery (#2901)', async () => {
+        const requests  = [];
+        const origFetch = globalThis.fetch;
+        const origAddon = Neo.main.addon.AuthToken;
+
+        Neo.main.addon.AuthToken = {
+            readSessionToken: async () => 'guard-token',
+            stripUrlToken   : async () => ({stripped: false, token: 'guard-token'})
+        };
+        globalThis.fetch = (url, options = {}) => {
+            const deferred = createDeferred();
+            requests.push({url: String(url), signal: options.signal ?? null, deferred});
+            return deferred.promise;
+        };
+
+        let viewport;
+        try {
+            viewport = Neo.create(Viewport, {
+                appName,
+                autoMount : false,
+                controller: {module: ViewportController, authToken: 'guard-token', autoLoad: false},
+                windowId  : 1
+            });
+
+            const controller          = viewport.getController();
+            const provider            = viewport.getStateProvider();
+            const sessStore           = provider.getStore('sessions');
+            const turnsStore          = provider.getStore('turns');
+            const loadMoreSessionsBtn = controller.getReference('loadMoreSessions');
+            const loadMoreTurnsBtn    = controller.getReference('loadMoreTurns');
+
+            sessStore.data = [{
+                id           : 'org/live\0sess-claude-1',
+                sessionId    : 'sess-claude-1',
+                workspace    : 'org/live',
+                harness      : 'claude-code',
+                turnCount    : 1,
+                lastTimestamp: '2026-12-28T12:00:00.000Z',
+                summary      : 'Claude session'
+            }];
+            turnsStore.data = [{
+                id             : 'turn-plain-1',
+                sessionId      : 'sess-claude-1',
+                timestamp      : '2026-12-28T12:00:00.000Z',
+                workspace      : 'org/live',
+                harness        : 'claude-code',
+                prompt         : 'Plain turn',
+                decisionContext: 'Plain ctx',
+                response       : 'Plain resp',
+                facets         : {decisions: [], failures: [], artifacts: []}
+            }];
+            provider.setData({
+                isLoading          : false,
+                matchedSessionCount: 10,
+                matchedTurnCount   : 10,
+                selectedTurnId     : 'turn-plain-1',
+                visibleSessionCount: 1,
+                visibleTurnCount   : 1
+            });
+
+            // Changing harness starts a fresh sessions fetch; calling loadMoreSessions() must NOT abort it
+            controller.onHarnessFilter({component: {harnessKey: 'codex-cli'}});
+            expect(requests).toHaveLength(1);
+            const freshSessionsReq = requests[0];
+            expect(freshSessionsReq.url).toContain('/api/sessions?');
+            expect(freshSessionsReq.url).toContain('harness=codex-cli');
+            expect(freshSessionsReq.url).not.toContain('offset=');
+
+            expect(await controller.loadMoreSessions()).toBeNull();
+            expect(freshSessionsReq.signal?.aborted).toBe(false);
+            expect(requests).toHaveLength(1);
+
+            // Calling loadMoreTurns() before the 120ms buffer fires must NOT issue an append
+            expect(await controller.loadMoreTurns()).toBeNull();
+            expect(requests).toHaveLength(1);
+
+            // Wait for buffered fresh turns request to go in flight; calling loadMoreTurns() must NOT abort it either
+            await expect.poll(() => requests.length).toBe(2);
+            const freshTurnsReq = requests[1];
+            expect(freshTurnsReq.url).toContain('/api/search?');
+            expect(freshTurnsReq.url).toContain('harness=codex-cli');
+            expect(freshTurnsReq.url).not.toContain('offset=');
+
+            expect(await controller.loadMoreTurns()).toBeNull();
+            expect(freshTurnsReq.signal?.aborted).toBe(false);
+            expect(requests).toHaveLength(2);
+
+            freshSessionsReq.deferred.resolve(createJsonResponse({
+                total   : 5,
+                sessions: [{
+                    sessionId    : 'sess-codex-1',
+                    workspace    : 'org/live',
+                    harness      : 'codex-cli',
+                    turnCount    : 1,
+                    lastTimestamp: '2026-12-28T12:10:00.000Z',
+                    summary      : 'Codex session'
+                }]
+            }));
+            freshTurnsReq.deferred.resolve(createJsonResponse({
+                total  : 5,
+                results: [{
+                    id             : 'turn-codex-1',
+                    sessionId      : 'sess-codex-1',
+                    timestamp      : '2026-12-28T12:10:00.000Z',
+                    workspace      : 'org/live',
+                    harness        : 'codex-cli',
+                    prompt         : 'Codex turn',
+                    decisionContext: 'Codex ctx',
+                    response       : 'Codex resp',
+                    facets         : {decisions: ['D-codex'], failures: [], artifacts: []}
+                }]
+            }));
+
+            await expect.poll(() => sessStore.items.map(s => s.sessionId)).toEqual(['sess-codex-1']);
+            await expect.poll(() => turnsStore.items.map(t => t.id)).toEqual(['turn-codex-1']);
+            expect(provider.getData('hasMoreSessions')).toBe(true);
+            expect(provider.getData('hasMoreTurns')).toBe(true);
+
+            // Failed loadMoreSessions sets errorMessage; subsequent successful loadMoreSessions clears it
+            const failedSessAppend = controller.loadMoreSessions();
+            await expect.poll(() => requests.length).toBe(3);
+            requests[2].deferred.resolve(createJsonResponse({error: 'boom'}, 500));
+            await failedSessAppend;
+            expect(provider.getData('errorMessage')).toContain('500');
+
+            // Sessions overlap page: server returns only already-loaded rows (e.g. live arrivals shifted offset) -> clamps & hides button + clears errorMessage
+            const dupSessAppend = controller.loadMoreSessions();
+            await expect.poll(() => requests.length).toBe(4);
+            requests[3].deferred.resolve(createJsonResponse({
+                total   : 5,
+                sessions: [{
+                    sessionId    : 'sess-codex-1',
+                    workspace    : 'org/live',
+                    harness      : 'codex-cli',
+                    turnCount    : 1,
+                    lastTimestamp: '2026-12-28T12:10:00.000Z',
+                    summary      : 'Codex session'
+                }]
+            }));
+            await dupSessAppend;
+            expect(sessStore.getCount()).toBe(1);
+            expect(provider.getData('matchedSessionCount')).toBe(1);
+            expect(provider.getData('hasMoreSessions')).toBe(false);
+            expect(loadMoreSessionsBtn.hidden).toBe(true);
+            expect(provider.getData('errorMessage')).toBeNull();
+
+            // Turns overlap page: server returns only already-loaded turns -> clamps matchedTurnCount & hides button
+            const dupTurnsAppend = controller.loadMoreTurns();
+            await expect.poll(() => requests.length).toBe(5);
+            requests[4].deferred.resolve(createJsonResponse({
+                total  : 5,
+                results: [{
+                    id             : 'turn-codex-1',
+                    sessionId      : 'sess-codex-1',
+                    timestamp      : '2026-12-28T12:10:00.000Z',
+                    workspace      : 'org/live',
+                    harness        : 'codex-cli',
+                    prompt         : 'Codex turn',
+                    decisionContext: 'Codex ctx',
+                    response       : 'Codex resp',
+                    facets         : {decisions: ['D-codex'], failures: [], artifacts: []}
+                }]
+            }));
+            await dupTurnsAppend;
+            expect(turnsStore.getCount()).toBe(1);
+            expect(provider.getData('matchedTurnCount')).toBe(1);
+            expect(provider.getData('hasMoreTurns')).toBe(false);
+            expect(loadMoreTurnsBtn.hidden).toBe(true);
+        } finally {
+            viewport?.destroy();
+            globalThis.fetch         = origFetch;
+            Neo.main.addon.AuthToken = origAddon;
+        }
+    });
 });

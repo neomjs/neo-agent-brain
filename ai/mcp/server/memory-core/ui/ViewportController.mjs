@@ -60,6 +60,12 @@ class ViewportController extends ComponentController {
      * @protected
      */
     renderedHarnessKeys = null
+    /**
+     * True while a filter/search change has a buffered fresh turns reload queued before `loadTurns()` starts.
+     * @member {Boolean} turnsReloadQueued=false
+     * @protected
+     */
+    turnsReloadQueued = false
 
     /**
      * @summary Initializes per-lane abort-controller and harness-button registries.
@@ -70,6 +76,7 @@ class ViewportController extends ComponentController {
 
         me.inFlight            = {stats: null, sessions: null, turns: null};
         me.renderedHarnessKeys = ['all'];
+        me.turnsReloadQueued   = false;
 
         super.construct(config)
     }
@@ -118,6 +125,8 @@ class ViewportController extends ComponentController {
      */
     destroy(...args) {
         let me = this;
+
+        me.turnsReloadQueued = false;
 
         if (me.inFlight) {
             for (const lane of Object.keys(me.inFlight)) {
@@ -231,16 +240,15 @@ class ViewportController extends ComponentController {
     }
 
     /**
-     * @summary Aborts any in-flight turns page append synchronously when a filter changes.
+     * @summary Cancels any in-flight turns append and marks a fresh buffered turns reload pending.
      * @protected
      */
-    cancelPendingTurnAppend() {
+    scheduleTurnsReload() {
         let me = this;
 
-        if (me.getState('isLoadingMoreTurns')) {
-            me.abortLane('turns');
-            me.setState({isLoadingMoreTurns: false})
-        }
+        me.cancelPendingTurnAppend();
+        me.turnsReloadQueued = true;
+        me.queueLoadTurns()
     }
 
     /**
@@ -329,7 +337,21 @@ class ViewportController extends ComponentController {
     }
 
     /**
+     * @summary Aborts any in-flight turns page append synchronously when a filter changes.
+     * @protected
+     */
+    cancelPendingTurnAppend() {
+        let me = this;
+
+        if (me.getState('isLoadingMoreTurns')) {
+            me.abortLane('turns');
+            me.setState({isLoadingMoreTurns: false})
+        }
+    }
+
+    /**
      * @summary Appends the next page of session summaries from `/api/sessions` using `offset = store.getCount()`.
+     * Ignores triggers while a sessions request is already in flight and clamps paging when a page adds no new rows.
      * @returns {Promise<Object|null>}
      */
     async loadMoreSessions() {
@@ -338,6 +360,7 @@ class ViewportController extends ComponentController {
 
         if (
             !sessionsStore
+            || me.inFlight?.sessions
             || me.getState('isLoading')
             || me.getState('isLoadingMoreSessions')
             || !me.getState('hasMoreSessions')
@@ -361,9 +384,10 @@ class ViewportController extends ComponentController {
             }
 
             let visible = sessionsStore.getCount(),
-                matched = rows.length === 0 ? visible : Math.max(Number(payload.total) || 0, visible);
+                matched = visible === offset ? visible : Math.max(Number(payload.total) || 0, visible);
 
             me.setState({
+                errorMessage       : null,
                 matchedSessionCount: matched,
                 visibleSessionCount: visible
             });
@@ -379,7 +403,8 @@ class ViewportController extends ComponentController {
 
     /**
      * @summary Appends the next page of turns from `/api/search` using `offset = store.getCount()`,
-     * preserving active filters, current `selectedTurnId`, and inspector state.
+     * preserving active filters, current `selectedTurnId`, and inspector state. Ignores triggers while a
+     * turns request or buffered filter reload is pending and clamps paging when a page adds no new rows.
      * @returns {Promise<Object|null>}
      */
     async loadMoreTurns() {
@@ -388,6 +413,8 @@ class ViewportController extends ComponentController {
 
         if (
             !turnsStore
+            || me.inFlight?.turns
+            || me.turnsReloadQueued
             || me.getState('isLoading')
             || me.getState('isLoadingMoreTurns')
             || !me.getState('hasMoreTurns')
@@ -411,7 +438,7 @@ class ViewportController extends ComponentController {
             }
 
             let visible = turnsStore.getCount(),
-                matched = rows.length === 0 ? visible : Math.max(Number(payload.total) || 0, visible);
+                matched = visible === offset ? visible : Math.max(Number(payload.total) || 0, visible);
 
             me.setState({
                 errorMessage    : null,
@@ -454,6 +481,7 @@ class ViewportController extends ComponentController {
         }
 
         me.setState({
+            errorMessage       : null,
             matchedSessionCount: Number(payload.total) || rows.length,
             visibleSessionCount: rows.length
         });
@@ -498,6 +526,7 @@ class ViewportController extends ComponentController {
     async loadTurns() {
         let me = this;
 
+        me.turnsReloadQueued = false;
         me.queueLoadTurns?.cancel?.();
         me.setState({isLoadingMoreTurns: false});
 
@@ -552,9 +581,8 @@ class ViewportController extends ComponentController {
             return
         }
 
-        me.cancelPendingTurnAppend();
         me.setState({activeFacet: facetKey});
-        me.queueLoadTurns()
+        me.scheduleTurnsReload()
     }
 
     /**
@@ -570,24 +598,9 @@ class ViewportController extends ComponentController {
             return
         }
 
-        me.cancelPendingTurnAppend();
         me.setState({activeHarness: harnessKey});
         me.loadSessions();
-        me.queueLoadTurns()
-    }
-
-    /**
-     * @summary Declarative button handler loading the next page of sessions.
-     */
-    onLoadMoreSessions() {
-        this.loadMoreSessions()
-    }
-
-    /**
-     * @summary Declarative button handler loading the next page of turns.
-     */
-    onLoadMoreTurns() {
-        this.loadMoreTurns()
+        me.scheduleTurnsReload()
     }
 
     /**
@@ -598,7 +611,6 @@ class ViewportController extends ComponentController {
             searchField = me.getReference('searchField'),
             sessionList = me.getReference('sessionList');
 
-        me.cancelPendingTurnAppend();
         me.setState({
             activeFacet             : 'all',
             activeHarness           : 'all',
@@ -614,7 +626,7 @@ class ViewportController extends ComponentController {
 
         sessionList?.selectionModel?.deselectAll();
         me.loadSessions();
-        me.queueLoadTurns()
+        me.scheduleTurnsReload()
     }
 
     /**
@@ -629,9 +641,8 @@ class ViewportController extends ComponentController {
             return
         }
 
-        me.cancelPendingTurnAppend();
         me.setState({searchQuery: query});
-        me.queueLoadTurns()
+        me.scheduleTurnsReload()
     }
 
     /**
@@ -654,12 +665,11 @@ class ViewportController extends ComponentController {
             return
         }
 
-        me.cancelPendingTurnAppend();
         me.setState({
             selectedSessionId       : record.sessionId,
             selectedSessionWorkspace: workspace
         });
-        me.queueLoadTurns()
+        me.scheduleTurnsReload()
     }
 
     /**

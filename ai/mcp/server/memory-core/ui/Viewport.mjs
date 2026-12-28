@@ -192,7 +192,7 @@ class Viewport extends BaseViewport {
                                     },
                                     cls    : ['mc-load-more-btn'],
                                     flex   : 'none',
-                                    handler: 'onLoadMoreSessions',
+                                    handler: 'loadMoreSessions',
                                     text   : 'Load more sessions'
                                 }
                             }
@@ -292,7 +292,7 @@ class Viewport extends BaseViewport {
                                     },
                                     cls    : ['mc-load-more-btn'],
                                     flex   : 'none',
-                                    handler: 'onLoadMoreTurns',
+                                    handler: 'loadMoreTurns',
                                     text   : 'Load more turns'
                                 }
                             }
