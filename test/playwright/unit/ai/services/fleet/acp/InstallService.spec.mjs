@@ -618,5 +618,208 @@ test.describe('Neo.ai.services.fleet.acp.InstallService (#2846)', () => {
         })).rejects.toMatchObject({code: 'aborted', step: 'download'});
 
         expect(fs.readdirSync(path.join(tempRoot, 'demo-agent'))).toEqual([])
+    });
+
+    test('binds requested version to the distribution across binary, npx, and uvx while keeping installed offline pins usable', async () => {
+        const
+            tar1     = buildTarGz([{content: makeAgentScript('agent-v1.0.0'), name: 'demo-agent'}]),
+            tar2     = buildTarGz([{content: makeAgentScript('agent-v2.0.0'), name: 'demo-agent'}]),
+            url1     = 'https://fixtures.invalid/demo-1.0.0.tar.gz',
+            url2     = 'https://fixtures.invalid/demo-2.0.0.tar.gz',
+            fixtures = new Map([[url1, tar1], [url2, tar2]]);
+
+        InstallService.fetchImpl = createFixtureFetch(fixtures).fetchImpl;
+
+        // Install 1.0.0 while 1.0.0 is available
+        const installedV1 = await InstallService.install({
+            entry: makeBinaryEntry({archive: url1, sha256: sha256Of(tar1), version: '1.0.0'}),
+            id   : 'demo-agent'
+        });
+
+        expect(installedV1.version).toBe('1.0.0');
+
+        // Registry now advances so it ONLY serves 2.0.0 entries across binary, npx, and uvx
+        const registryEntries = new Map([
+            ['demo-agent', makeBinaryEntry({archive: url2, id: 'demo-agent', sha256: sha256Of(tar2), version: '2.0.0'})],
+            ['uninstalled-bin', makeBinaryEntry({archive: url2, id: 'uninstalled-bin', sha256: sha256Of(tar2), version: '2.0.0'})],
+            ['npx-demo', {
+                distribution: {npx: {args: ['--acp'], package: 'npx-demo@2.0.0'}},
+                id          : 'npx-demo',
+                license     : 'MIT',
+                name        : 'NPX Demo',
+                version     : '2.0.0'
+            }],
+            ['uvx-demo', {
+                distribution: {uvx: {args: ['acp'], package: 'uvx-demo==2.0.0'}},
+                id          : 'uvx-demo',
+                license     : 'Apache-2.0',
+                name        : 'UVX Demo',
+                version     : '2.0.0'
+            }],
+            ['uvx-at-demo', {
+                distribution: {uvx: {args: ['acp'], package: 'uvx-at-demo@2.0.0'}},
+                id          : 'uvx-at-demo',
+                license     : 'Apache-2.0',
+                name        : 'UVX At Demo',
+                version     : '2.0.0'
+            }]
+        ]);
+
+        InstallService.registryService = {
+            getAgent: agentId => registryEntries.get(agentId) ?? null
+        };
+        InstallService.fetchImpl = async () => {
+            throw new Error('offline: network unavailable')
+        };
+
+        // Existing offline pin 1.0.0 remains inspectable and launchable after registry moves to 2.0.0
+        const pinnedPreview = await InstallService.inspect({id: 'demo-agent', probeSize: false, version: '1.0.0'});
+
+        expect(pinnedPreview).toMatchObject({
+            alreadyInstalled: true,
+            id              : 'demo-agent',
+            method          : 'binary',
+            sha256          : sha256Of(tar1),
+            source          : url1,
+            version         : '1.0.0'
+        });
+
+        const pinnedReuse = await InstallService.install({id: 'demo-agent', version: '1.0.0'});
+
+        expect(pinnedReuse.alreadyInstalled).toBe(true);
+        expect(pinnedReuse.version).toBe('1.0.0');
+        expect(pinnedReuse.receipt.source).toBe(url1);
+        expect(execFileSync(pinnedReuse.launch.command, {encoding: 'utf8'}).trim()).toBe('agent-v1.0.0');
+
+        // Requesting unavailable 1.0.0 when registry offers only 2.0.0 fails before installing across all 3 methods
+        for (const [agentId, expectedMethod] of [
+            ['uninstalled-bin', 'binary'],
+            ['npx-demo', 'npx'],
+            ['uvx-demo', 'uvx'],
+            ['uvx-at-demo', 'uvx']
+        ]) {
+            await expect(InstallService.inspect({id: agentId, probeSize: false, version: '1.0.0'})).rejects.toMatchObject({
+                availableVersion: '2.0.0',
+                code            : 'version-unavailable',
+                id              : agentId,
+                method          : expectedMethod,
+                requestedVersion: '1.0.0',
+                step            : 'resolve-entry'
+            });
+
+            await expect(InstallService.install({id: agentId, version: '1.0.0'})).rejects.toMatchObject({
+                availableVersion: '2.0.0',
+                code            : 'version-unavailable',
+                id              : agentId,
+                method          : expectedMethod,
+                requestedVersion: '1.0.0',
+                step            : 'resolve-entry'
+            });
+
+            expect(fs.existsSync(path.join(tempRoot, agentId))).toBe(false)
+        }
+
+        // Matching 2.0.0 preview agrees between version and artifact source across all methods
+        const binPreview = await InstallService.inspect({id: 'uninstalled-bin', probeSize: false, version: '2.0.0'});
+        const npxPreview = await InstallService.inspect({id: 'npx-demo', probeSize: false, version: '2.0.0'});
+        const uvxPreview = await InstallService.inspect({id: 'uvx-demo', probeSize: false, version: '2.0.0'});
+
+        expect(binPreview).toMatchObject({source: url2, version: '2.0.0'});
+        expect(npxPreview).toMatchObject({source: 'npm:npx-demo@2.0.0', version: '2.0.0'});
+        expect(uvxPreview).toMatchObject({source: 'pypi:uvx-demo==2.0.0', version: '2.0.0'})
+    });
+
+    test('preserves a real Python .venv console entry point through staging promotion and subsequent offline lookup', async () => {
+        const pythonCandidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+        let   hostPython       = null;
+
+        for (const candidate of pythonCandidates) {
+            try {
+                execFileSync(candidate, ['--version'], {stdio: 'ignore'});
+                hostPython = candidate;
+                break
+            } catch {
+                // Try next Python executable
+            }
+        }
+
+        expect(hostPython).not.toBeNull();
+
+        const runPromotionCase = async rootDir => {
+            InstallService.installRoot = rootDir;
+
+            let capturedStageDir = null;
+
+            InstallService.runCommandImpl = async (cmd, args, {cwd}) => {
+                expect(cmd).toBe('uv');
+
+                if (args[0] === 'venv') {
+                    capturedStageDir = cwd;
+                    execFileSync(hostPython, ['-m', 'venv', '--without-pip', args[1]], {stdio: 'pipe'});
+                    return {code: 0, stderr: '', stdout: ''}
+                }
+
+                if (args[0] === 'pip' && args[1] === 'install') {
+                    const
+                        binDirName = process.platform === 'win32' ? 'Scripts' : 'bin',
+                        binDir     = path.join(cwd, '.venv', binDirName),
+                        venvPython = path.join(binDir, process.platform === 'win32' ? 'python.exe' : 'python3'),
+                        scriptPath = path.join(binDir, 'py-acp-demo'),
+                        scriptBody = [
+                            `#!${venvPython}`,
+                            'import os, sys',
+                            'expected = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))',
+                            'actual = os.path.realpath(sys.prefix)',
+                            'assert actual == expected, f"venv prefix mismatch: {actual} != {expected}"',
+                            'print("demo-v2")'
+                        ].join('\n') + '\n';
+
+                    fs.writeFileSync(scriptPath, scriptBody, {mode: 0o755});
+                    return {code: 0, stderr: '', stdout: ''}
+                }
+
+                throw new Error(`unexpected command: ${cmd} ${args.join(' ')}`)
+            };
+
+            const uvxEntry = {
+                distribution: {uvx: {args: ['acp'], package: 'py-acp-demo==2.0.0'}},
+                id          : 'py-acp-demo',
+                license     : 'Apache-2.0',
+                name        : 'Python ACP Demo',
+                version     : '2.0.0'
+            };
+
+            const installed = await InstallService.install({entry: uvxEntry, id: 'py-acp-demo'});
+
+            // Staging directory must have disappeared after atomic promotion
+            expect(capturedStageDir).toBeTruthy();
+            expect(fs.existsSync(capturedStageDir)).toBe(false);
+
+            // Final promoted console script executes cleanly via the relocated .venv interpreter
+            expect(execFileSync(installed.launch.command, {encoding: 'utf8'}).trim()).toBe('demo-v2');
+
+            // Subsequent offline lookup still launches cleanly with network and package runner disabled
+            InstallService.fetchImpl = async () => {
+                throw new Error('offline: network unavailable')
+            };
+            InstallService.runCommandImpl = async () => {
+                throw new Error('offline: package runner must not run on lookup')
+            };
+
+            const offline = await InstallService.resolveInstalled({id: 'py-acp-demo', version: '2.0.0'});
+
+            expect(offline).not.toBeNull();
+            expect(offline.installDir).toBe(installed.installDir);
+            expect(execFileSync(offline.command, {encoding: 'utf8'}).trim()).toBe('demo-v2')
+        };
+
+        // 1. Standard install root
+        await runPromotionCase(tempRoot);
+
+        // 2. Deeply nested install root exceeding POSIX 127-byte #! limit (exercises polyglot wrapper)
+        const deepRoot = path.join(tempRoot, 'deep-nested-install-root-segment-alpha', 'deep-nested-install-root-segment-beta');
+
+        fs.mkdirSync(deepRoot, {recursive: true});
+        await runPromotionCase(deepRoot)
     })
 });

@@ -15,6 +15,7 @@ import {
     isPathInside,
     normalizeNpxPackageSpec,
     normalizeUvxPackageSpec,
+    relocateVenvScripts,
     resolveNpxBinCommand,
     resolveUvxBinCommand,
     scanNodeModulesLifecycleScripts,
@@ -305,9 +306,10 @@ class InstallService extends Base {
     }
 
     /**
-     * @summary Resolves the registry entry and distribution target for an install/inspect call.
+     * @summary Resolves the registry entry and distribution target for an install/inspect call,
+     * binding the requested version strictly to the artifact offered by the distribution.
      * @param {Object} options
-     * @returns {{entry: Object, method: String, spec: Object, target: String|null, version: String}}
+     * @returns {{entry: Object, method: String, packageSpec: Object|null, source: String, spec: Object, target: String|null, version: String}}
      * @protected
      */
     resolveDistribution({
@@ -319,9 +321,12 @@ class InstallService extends Base {
         version  = null
     }) {
         const
-            safeId   = validateInstallSegment(id ?? entry?.id, 'id'),
-            registry = this.registryService ?? RegistryService,
-            resolved = entry ?? registry.getAgent(safeId, {arch, platform});
+            safeId           = validateInstallSegment(id ?? entry?.id, 'id'),
+            requestedVersion = version !== null && version !== undefined
+                ? validateInstallSegment(version, 'version')
+                : null,
+            registry         = this.registryService ?? RegistryService,
+            resolved         = entry ?? registry.getAgent(safeId, {arch, platform});
 
         if (!resolved) {
             throw createInstallError(`unknown ACP agent "${safeId}"`, {
@@ -331,13 +336,34 @@ class InstallService extends Base {
         }
 
         const
-            safeVer      = validateInstallSegment(version ?? resolved.version, 'version'),
+            entryVersion = resolved.version !== null && resolved.version !== undefined
+                ? validateInstallSegment(resolved.version, 'version')
+                : null,
             dist         = resolved.distribution ?? {},
             {targets}    = resolvePlatformTargets(platform, arch),
             chosenMethod = method ?? (
                 dist.binary && targets.some(t => Object.hasOwn(dist.binary, t)) ? 'binary'
                     : (dist.npx ? 'npx' : (dist.uvx ? 'uvx' : null))
-            );
+            ),
+            bindVersion  = (artifactVersion, activeMethod) => {
+                const boundVersion = validateInstallSegment(artifactVersion, 'version');
+
+                if (requestedVersion && requestedVersion !== boundVersion) {
+                    throw createInstallError(
+                        `requested version "${requestedVersion}" for "${safeId}" is unavailable (registry offers "${boundVersion}")`,
+                        {
+                            availableVersion: boundVersion,
+                            code            : 'version-unavailable',
+                            id              : safeId,
+                            method          : activeMethod,
+                            requestedVersion,
+                            step            : 'resolve-entry'
+                        }
+                    )
+                }
+
+                return boundVersion
+            };
 
         if (!chosenMethod) {
             throw createInstallError(`no supported distribution for "${safeId}" on ${platform}-${arch}`, {
@@ -356,21 +382,51 @@ class InstallService extends Base {
                 })
             }
 
+            const
+                binarySpec   = dist.binary[matchedTarget],
+                boundVersion = bindVersion(entryVersion, 'binary');
+
             return {
-                entry  : resolved,
-                method : 'binary',
-                spec   : dist.binary[matchedTarget],
-                target : matchedTarget,
-                version: safeVer
+                entry      : resolved,
+                method     : 'binary',
+                packageSpec: null,
+                source     : binarySpec.archive,
+                spec       : binarySpec,
+                target     : matchedTarget,
+                version    : boundVersion
             }
         }
 
         if (chosenMethod === 'npx' && dist.npx) {
-            return {entry: resolved, method: 'npx', spec: dist.npx, target: null, version: safeVer}
+            const
+                parsed       = normalizeNpxPackageSpec(dist.npx.package, entryVersion),
+                boundVersion = bindVersion(parsed.version, 'npx');
+
+            return {
+                entry      : resolved,
+                method     : 'npx',
+                packageSpec: parsed,
+                source     : `npm:${parsed.spec}`,
+                spec       : dist.npx,
+                target     : null,
+                version    : boundVersion
+            }
         }
 
         if (chosenMethod === 'uvx' && dist.uvx) {
-            return {entry: resolved, method: 'uvx', spec: dist.uvx, target: null, version: safeVer}
+            const
+                parsed       = normalizeUvxPackageSpec(dist.uvx.package, entryVersion),
+                boundVersion = bindVersion(parsed.version, 'uvx');
+
+            return {
+                entry      : resolved,
+                method     : 'uvx',
+                packageSpec: parsed,
+                source     : `pypi:${parsed.spec}`,
+                spec       : dist.uvx,
+                target     : null,
+                version    : boundVersion
+            }
         }
 
         throw createInstallError(`distribution method "${chosenMethod}" not available for "${safeId}"`, {
@@ -403,17 +459,49 @@ class InstallService extends Base {
         signal    = null,
         version   = null
     }) {
+        if (version !== null && version !== undefined) {
+            const
+                safeId       = validateInstallSegment(id ?? entry?.id, 'id'),
+                requestedVer = validateInstallSegment(version, 'version'),
+                installedPin = await this.resolveInstalled({id: safeId, version: requestedVer});
+
+            if (installedPin && (!method || method === installedPin.receipt.method)) {
+                const
+                    registry = this.registryService ?? RegistryService,
+                    agent    = entry ?? registry.getAgent(safeId, {arch, platform}) ?? null,
+                    rec      = installedPin.receipt,
+                    hasSha   = Boolean(rec.sha256);
+
+                return {
+                    alreadyInstalled       : true,
+                    hasChecksum            : hasSha,
+                    id                     : safeId,
+                    installedPath          : installedPin.installDir,
+                    license                : rec.license ?? agent?.license ?? null,
+                    licenseUrl             : rec.licenseUrl ?? agent?.licenseUrl ?? null,
+                    method                 : rec.method,
+                    name                   : agent?.name ?? safeId,
+                    requiresChecksumConsent: false,
+                    sha256                 : rec.sha256 ?? null,
+                    sizeBytes              : null,
+                    sizeKnown              : false,
+                    source                 : rec.source,
+                    target                 : rec.target ?? null,
+                    version                : rec.version
+                }
+            }
+        }
+
         const
-            {entry: agent, method: chosenMethod, spec, target, version: resolvedVer} = this.resolveDistribution({
+            {entry: agent, method: chosenMethod, source, spec, target, version: resolvedVer} = this.resolveDistribution({
                 arch, entry, id, method, platform, version
             }),
             installed = await this.resolveInstalled({id: agent.id, version: resolvedVer}),
             fetchFn   = this.fetchImpl ?? globalThis.fetch;
 
-        let source, hasChecksum, sha256 = null, sizeBytes = null;
+        let hasChecksum, sha256 = null, sizeBytes = null;
 
         if (chosenMethod === 'binary') {
-            source      = spec.archive;
             sha256      = typeof spec.sha256 === 'string' && SHA256_RE.test(spec.sha256) ? spec.sha256.toLowerCase() : null;
             hasChecksum = Boolean(sha256);
 
@@ -436,15 +524,9 @@ class InstallService extends Base {
                 }
             }
         } else if (chosenMethod === 'npx') {
-            const parsed = normalizeNpxPackageSpec(spec.package, resolvedVer);
-
-            source      = `npm:${parsed.spec}`;
             hasChecksum = true;
             sizeBytes   = typeof spec.size === 'number' && Number.isFinite(spec.size) ? spec.size : null
         } else {
-            const parsed = normalizeUvxPackageSpec(spec.package, resolvedVer);
-
-            source      = `pypi:${parsed.spec}`;
             hasChecksum = false;
             sizeBytes   = typeof spec.size === 'number' && Number.isFinite(spec.size) ? spec.size : null
         }
@@ -515,20 +597,14 @@ class InstallService extends Base {
         signal                  = null,
         version                 = null
     }) {
-        const
-            {entry: agent, method: chosenMethod, spec, target, version: resolvedVer} = this.resolveDistribution({
-                arch, entry, id, method, platform, version
-            }),
-            existing = await this.resolveInstalled({id: agent.id, version: resolvedVer});
-
-        if (existing) {
+        const formatExisting = (agentId, ver, existing) => {
             this.emitProgress({
-                id     : agent.id,
+                id     : agentId,
                 message: 'already installed',
                 method : existing.receipt.method,
                 percent: 100,
                 phase  : 'done',
-                version: resolvedVer
+                version: ver
             });
 
             return {
@@ -538,7 +614,7 @@ class InstallService extends Base {
                 checksumProvided: existing.receipt.checksumProvided,
                 command         : existing.command,
                 env             : existing.env,
-                id              : agent.id,
+                id              : agentId,
                 installDir      : existing.installDir,
                 launch          : {args: existing.args, command: existing.command, env: existing.env},
                 method          : existing.receipt.method,
@@ -547,8 +623,29 @@ class InstallService extends Base {
                 sha256          : existing.receipt.sha256,
                 skippedScripts  : existing.receipt.skippedScripts ?? [],
                 target          : existing.receipt.target,
-                version         : resolvedVer
+                version         : ver
             }
+        };
+
+        if (version !== null && version !== undefined) {
+            const
+                safeId       = validateInstallSegment(id ?? entry?.id, 'id'),
+                requestedVer = validateInstallSegment(version, 'version'),
+                existingPin  = await this.resolveInstalled({id: safeId, version: requestedVer});
+
+            if (existingPin && (!method || method === existingPin.receipt.method)) {
+                return formatExisting(safeId, existingPin.receipt.version, existingPin)
+            }
+        }
+
+        const
+            {entry: agent, method: chosenMethod, packageSpec, spec, target, version: resolvedVer} = this.resolveDistribution({
+                arch, entry, id, method, platform, version
+            }),
+            existing = await this.resolveInstalled({id: agent.id, version: resolvedVer});
+
+        if (existing) {
+            return formatExisting(agent.id, resolvedVer, existing)
         }
 
         if (chosenMethod === 'binary') {
@@ -591,6 +688,7 @@ class InstallService extends Base {
                     agent,
                     allowScripts,
                     deadline,
+                    packageSpec,
                     spec,
                     stageDir,
                     version: resolvedVer
@@ -599,9 +697,11 @@ class InstallService extends Base {
                 installResult = await this.installUvxIntoStage({
                     agent,
                     deadline,
+                    packageSpec,
                     spec,
                     stageDir,
-                    version: resolvedVer
+                    version   : resolvedVer,
+                    versionDir
                 })
             }
 
@@ -923,9 +1023,9 @@ class InstallService extends Base {
      * @returns {Promise<Object>}
      * @protected
      */
-    async installNpxIntoStage({acceptWithoutScripts, agent, allowScripts, deadline, spec, stageDir, version}) {
+    async installNpxIntoStage({acceptWithoutScripts, agent, allowScripts, deadline, packageSpec = null, spec, stageDir, version}) {
         const
-            parsed     = normalizeNpxPackageSpec(spec.package, version),
+            parsed     = packageSpec ?? normalizeNpxPackageSpec(spec.package, version),
             runCommand = this.runCommandImpl ?? runChildCommand,
             npmCmd     = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 
@@ -1020,9 +1120,9 @@ class InstallService extends Base {
      * @returns {Promise<Object>}
      * @protected
      */
-    async installUvxIntoStage({agent, deadline, spec, stageDir, version}) {
+    async installUvxIntoStage({agent, deadline, packageSpec = null, spec, stageDir, version, versionDir = null}) {
         const
-            parsed     = normalizeUvxPackageSpec(spec.package, version),
+            parsed     = packageSpec ?? normalizeUvxPackageSpec(spec.package, version),
             runCommand = this.runCommandImpl ?? runChildCommand,
             venvDir    = path.join(stageDir, '.venv'),
             venvPython = process.platform === 'win32'
@@ -1050,6 +1150,10 @@ class InstallService extends Base {
         });
 
         await runCommand('uv', ['pip', 'install', '--python', venvPython, parsed.spec], {cwd: stageDir, signal: deadline});
+
+        if (versionDir) {
+            await relocateVenvScripts(stageDir, versionDir)
+        }
 
         const {relativeCmd} = await resolveUvxBinCommand(stageDir, parsed.name, spec.cmd ?? null);
 

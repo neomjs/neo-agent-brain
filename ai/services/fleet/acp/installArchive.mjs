@@ -1217,3 +1217,115 @@ export async function resolveUvxBinCommand(installDir, packageName, explicitCmd 
         step: 'verify-command'
     })
 }
+
+/**
+ * @summary Rewrites staging-directory interpreter paths embedded inside an isolated Python `.venv`
+ * (`pyvenv.cfg` and regular text console launchers under `.venv/bin` or `.venv/Scripts`) to the
+ * promoted version directory before atomic rename so console entry points launch cleanly after the
+ * staging directory disappears. Upgrades overlong or space-containing POSIX `#!` interpreter lines
+ * to the standard `#!/bin/sh` Python polyglot so kernels never reject deep install roots.
+ * @param {String} stageDir
+ * @param {String} finalVersionDir
+ * @returns {Promise<void>}
+ */
+export async function relocateVenvScripts(stageDir, finalVersionDir) {
+    const
+        resolvedStage  = path.resolve(stageDir),
+        realStage      = await fsPromises.realpath(stageDir),
+        realParent     = await fsPromises.realpath(path.dirname(finalVersionDir)),
+        canonicalFinal = path.join(realParent, path.basename(finalVersionDir)),
+        prefixes       = [...new Set([
+            realStage,
+            resolvedStage,
+            realStage.replace(/\\/g, '/'),
+            resolvedStage.replace(/\\/g, '/')
+        ])].filter(Boolean).sort((a, b) => b.length - a.length),
+        venvDir        = path.join(realStage, '.venv'),
+        rewriteText    = text => {
+            let updated = text;
+
+            for (const prefix of prefixes) {
+                if (updated.includes(prefix)) {
+                    const replacement = prefix.includes('/') && canonicalFinal.includes('\\')
+                        ? canonicalFinal.replace(/\\/g, '/')
+                        : canonicalFinal;
+
+                    updated = updated.split(prefix).join(replacement)
+                }
+            }
+
+            return updated
+        };
+
+    if (!fs.existsSync(venvDir)) return;
+
+    const pyvenvCfg = path.join(venvDir, 'pyvenv.cfg');
+
+    if (fs.existsSync(pyvenvCfg)) {
+        const stat = await fsPromises.lstat(pyvenvCfg);
+
+        if (stat.isFile()) {
+            const
+                raw     = await fsPromises.readFile(pyvenvCfg, 'utf8'),
+                updated = rewriteText(raw);
+
+            if (updated !== raw) {
+                await fsPromises.writeFile(pyvenvCfg, updated, 'utf8')
+            }
+        }
+    }
+
+    const
+        binDirs        = ['bin', 'Scripts'].map(name => path.join(venvDir, name)).filter(dir => fs.existsSync(dir)),
+        finalBinPrefix = `${canonicalFinal}/.venv/bin/`;
+
+    for (const binDir of binDirs) {
+        const dirents = await fsPromises.readdir(binDir, {withFileTypes: true});
+
+        for (const dirent of dirents) {
+            if (!dirent.isFile()) continue;
+
+            const
+                filePath = path.join(binDir, dirent.name),
+                rawBuf   = await fsPromises.readFile(filePath);
+
+            // Skip empty or binary executables (Mach-O/ELF/PE wrappers contain NUL bytes)
+            if (rawBuf.length === 0 || rawBuf.includes(0)) continue;
+
+            const raw     = rawBuf.toString('utf8');
+            let   updated = rewriteText(raw);
+
+            if (process.platform !== 'win32' && updated.startsWith('#!')) {
+                const
+                    nlIdx     = updated.indexOf('\n'),
+                    firstLine = (nlIdx === -1 ? updated : updated.slice(0, nlIdx)).replace(/\r$/, ''),
+                    rest      = nlIdx === -1 ? '' : updated.slice(nlIdx + 1),
+                    shebang   = firstLine.slice(2).trim();
+
+                if (shebang.startsWith(finalBinPrefix) &&
+                    (Buffer.byteLength(firstLine, 'utf8') > 120 || shebang.includes(' '))) {
+                    const
+                        afterPrefix = shebang.slice(finalBinPrefix.length),
+                        wsIdx       = afterPrefix.search(/\s/),
+                        exeName     = wsIdx === -1 ? afterPrefix : afterPrefix.slice(0, wsIdx),
+                        extraArgs   = wsIdx === -1 ? '' : afterPrefix.slice(wsIdx).trim(),
+                        execPath    = `${finalBinPrefix}${exeName}`,
+                        quotedExec  = `'${execPath.replace(/'/g, "'\\''")}'`,
+                        polyglot    = `#!/bin/sh\n'''exec' ${quotedExec}${extraArgs ? ` ${extraArgs}` : ''} "$0" "$@"\n' '''\n`;
+
+                    updated = `${polyglot}${rest}`
+                }
+            }
+
+            if (updated !== raw) {
+                const stat = await fsPromises.stat(filePath);
+
+                await fsPromises.writeFile(filePath, updated, {encoding: 'utf8', mode: stat.mode & 0o777});
+
+                if (process.platform !== 'win32') {
+                    await fsPromises.chmod(filePath, stat.mode & 0o777)
+                }
+            }
+        }
+    }
+}
