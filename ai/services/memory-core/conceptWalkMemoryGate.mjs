@@ -1,5 +1,6 @@
 import {matchesRequestedFacets} from './helpers/memoryFacets.mjs';
 import {projectBaseMemoryRow}   from './helpers/memoryReadProjection.mjs';
+import {SESSION_INIT_TURN_TYPE} from './helpers/turnDocumentText.mjs';
 
 /**
  * @module ai/services/memory-core/conceptWalkMemoryGate
@@ -43,8 +44,9 @@ const AGENT_MEMORY_LABEL = 'AGENT_MEMORY';
  * @param {String} options.policy `'private' | 'team' | 'legacy'`.
  * @param {String|null} [options.sessionId] Optional session pin — mirrors the flat query's `sessionId`
  *     `where` filter (which the direct `get` bypasses); a walk-reached record from another session is rejected.
- * @param {String|null} [options.minTrustTier] Optional minimum trust tier.
+ * @param {String|null} [options.minTrustTier] Optional minimum accepted trust tier.
  * @param {String[]|null} [options.facets=null] Optional normalized hard-inclusion facet filter.
+ * @param {Boolean} [options.includeBoilerplate=false] When true, allows marked `'session-init'` rows through the gate (archived rows stay excluded).
  * @param {String} options.sharedUserId The shared-commons sentinel userId.
  * @param {Function} options.resolveTrustTier `(metadata) => tier` — the flat path's tier resolver.
  * @param {Function} options.matchesMinTrustTier `(metadata, minTier) => Boolean` — the flat matcher.
@@ -57,6 +59,7 @@ export function buildMemoryResolveCandidate({
     sessionId = null,
     minTrustTier = null,
     facets = null,
+    includeBoilerplate = false,
     sharedUserId,
     resolveTrustTier,
     matchesMinTrustTier
@@ -79,6 +82,10 @@ export function buildMemoryResolveCandidate({
 
         if (!metadata || metadata.archivedAt) {
             return null // absent, or tombstoned (mirrors the flat path's unconditional archive drop)
+        }
+
+        if (!includeBoilerplate && metadata.type === SESSION_INIT_TURN_TYPE) {
+            return null // mirrors the flat path's default session-init exclusion
         }
 
         // Session-scope re-application — when the caller pins a session the flat path filters to it via

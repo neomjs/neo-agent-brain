@@ -1,5 +1,6 @@
-import {TRUST_TIER_ORDER}    from '../../../graph/trustTiers.mjs';
-import {extractMemoryFacets} from './memoryFacets.mjs';
+import {TRUST_TIER_ORDER}                           from '../../../graph/trustTiers.mjs';
+import {buildFacetChromaWhere, extractMemoryFacets} from './memoryFacets.mjs';
+import {SESSION_INIT_TURN_TYPE}                     from './turnDocumentText.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/memoryReadProjection
@@ -170,6 +171,34 @@ export function assertOneOf({value, allowed, message, ErrorClass = TypeError}) {
     if (!allowed.includes(value)) {
         throw new ErrorClass(message)
     }
+}
+
+/**
+ * @summary Composes the Chroma `where` filter for `MemoryService#queryMemories`, excluding marked `'session-init'` rows unless opted in.
+ * @param {Object} options
+ * @param {String|null} [options.sessionId] Optional session filter.
+ * @param {Object|null} [options.tenantScope] Optional tenant isolation where clause.
+ * @param {Set<String>|null} [options.authorVariants] Optional expanded author identity variants.
+ * @param {String[]|null} [options.facetFilter] Optional normalized facet filter list.
+ * @param {Boolean} [options.includeBoilerplate=false] Opt-in flag to include marked `'session-init'` rows.
+ * @returns {Object|undefined} Composed Chroma `where` clause, or `undefined` when unfiltered.
+ */
+export function buildMemoryQueryWhere({sessionId, tenantScope, authorVariants, facetFilter, includeBoilerplate = false} = {}) {
+    const whereClauses = [
+        sessionId ? {sessionId} : null,
+        tenantScope,
+        authorVariants !== null && authorVariants !== undefined
+            ? {agentIdentity: {$in: [...authorVariants].flatMap(v => [`@${v}`, v])}}
+            : null,
+        buildFacetChromaWhere(facetFilter),
+        includeBoilerplate ? null : {type: {$ne: SESSION_INIT_TURN_TYPE}}
+    ].filter(Boolean);
+
+    if (!whereClauses.length) {
+        return undefined;
+    }
+
+    return whereClauses.length === 1 ? whereClauses[0] : {$and: whereClauses};
 }
 
 /**

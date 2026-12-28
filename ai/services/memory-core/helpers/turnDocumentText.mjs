@@ -22,6 +22,31 @@ const READ_THOUGHT_LABEL     = 'Decision Context: ';
 const STORED_THOUGHT_LINE_RE = new RegExp(`(^|\\n)${STORED_THOUGHT_LABEL}`, 'g');
 
 /**
+ * Canonical Chroma / SQLite `type` value for normal conversational agent turns.
+ * @type {String}
+ */
+export const AGENT_INTERACTION_TURN_TYPE = 'agent-interaction';
+
+/**
+ * Canonical Chroma / SQLite `type` value for marked historical session-initialization turns.
+ * Retained intact in storage and chronological reads; excluded by default inside `query_raw_memories`.
+ * @type {String}
+ */
+export const SESSION_INIT_TURN_TYPE = 'session-init';
+
+const TURN_MEMORY_TYPES = new Set([AGENT_INTERACTION_TURN_TYPE, SESSION_INIT_TURN_TYPE]);
+
+/**
+ * @summary Whether a Chroma/WAL record `type` represents a per-turn memory whose canonical document
+ * reconstructs from its split `prompt`/`thought`/`response` metadata fields.
+ * @param {*} type Candidate `metadata.type` value.
+ * @returns {Boolean}
+ */
+export function isTurnMemoryType(type) {
+    return typeof type === 'string' && TURN_MEMORY_TYPES.has(type);
+}
+
+/**
  * @summary Composes the canonical turn-document text from a turn's split fields.
  *
  * Byte-identical to the inline construction it single-sources: the three fields are joined with the fixed
@@ -53,9 +78,9 @@ export function formatTurnDocumentForRead(text) {
 /**
  * @summary Resolves a memory's document text on READ — prefers the stored Chroma document, falling back to
  * reconstructing it from the split metadata fields when the redundant stored copy has been dropped (the
- * field↔document de-dup). A turn memory (`metadata.type === 'agent-interaction'`) reconstructs via
- * {@link composeTurnDocumentText}; a summary (or any non-turn / metadata-less record) has a DISTINCT
- * document shape and is NEVER reconstructed — it returns its stored document or `null`.
+ * field↔document de-dup). A turn memory ({@link isTurnMemoryType}: `'agent-interaction'` or `'session-init'`)
+ * reconstructs via {@link composeTurnDocumentText}; a summary (or any non-turn / metadata-less record) has a
+ * DISTINCT document shape and is NEVER reconstructed — it returns its stored document or `null`.
  *
  * The stored document, when present, ALWAYS wins (byte-exact, no reconstruction), so existing records are
  * behavior-preserved; reconstruction is the post-migration path for turns whose stored document was dropped.
@@ -70,7 +95,7 @@ export function resolveTurnDocumentForRead({documents, metadata} = {}) {
     const stored = Array.isArray(documents) ? documents[0] : undefined;
     if (stored) return stored;
 
-    if (metadata && metadata.type === 'agent-interaction') {
+    if (metadata && isTurnMemoryType(metadata.type)) {
         return composeTurnDocumentText({prompt: metadata.prompt, thought: metadata.thought, response: metadata.response});
     }
 
@@ -78,8 +103,8 @@ export function resolveTurnDocumentForRead({documents, metadata} = {}) {
 }
 
 /**
- * @summary Whether a turn's split fields can rebuild its document: the `agent-interaction` type AND all three
- * fields present as strings.
+ * @summary Whether a turn's split fields can rebuild its document: a turn memory type
+ * ({@link isTurnMemoryType}) AND all three fields present as strings.
  *
  * {@link composeTurnDocumentText} interpolates a missing field as `undefined`, so a type-only or partial turn
  * still composes a non-empty string. Recovery decisions (is this row re-embeddable?) ask this predicate, never
@@ -89,7 +114,7 @@ export function resolveTurnDocumentForRead({documents, metadata} = {}) {
  * @returns {Boolean}
  */
 export function isReconstructableTurn(metadata) {
-    return metadata?.type === 'agent-interaction' &&
+    return isTurnMemoryType(metadata?.type) &&
         ['prompt', 'thought', 'response'].every(field => typeof metadata[field] === 'string');
 }
 

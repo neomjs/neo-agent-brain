@@ -6489,6 +6489,10 @@ components:
             type: string
             enum: [decisions, failures, artifacts]
           example: ["decisions", "failures"]
+        includeBoilerplate:
+          type: boolean
+          default: false
+          description: "Opt-in: when true, includes marked 'session-init' rows in recall results (archived rows remain excluded). Default false excludes them inside the query."
 
     QueryMemoriesResponse:
       type: object

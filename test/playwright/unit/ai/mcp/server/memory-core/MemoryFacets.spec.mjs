@@ -547,9 +547,9 @@ test.describe('Memory Core Structured Facets (#2837)', () => {
 
             insertLegacyRow(turnA);
 
-            let interleaved = false;
-            const origExec  = upgradeConn.exec.bind(upgradeConn);
-            const hookedDb  = {
+            let   interleaved = false;
+            const origExec    = upgradeConn.exec.bind(upgradeConn);
+            const hookedDb    = {
                 prepare: sql => upgradeConn.prepare(sql),
                 exec   : sql => {
                     if (!interleaved && typeof sql === 'string' && sql.trim() === 'BEGIN IMMEDIATE') {
@@ -744,8 +744,8 @@ test.describe('Memory Core Structured Facets (#2837)', () => {
                 'plane-artifact-3'
             ]);
             expect(emptyFacets.results.map(r => r.id)).toEqual(unfiltered.results.map(r => r.id));
-            expect(observedQueries[0].where).toBeUndefined();
-            expect(observedQueries[1].where).toBeUndefined();
+            expect(observedQueries[0].where).toEqual({type: {$ne: 'session-init'}});
+            expect(observedQueries[1].where).toEqual({type: {$ne: 'session-init'}});
 
             // 3. Hard-inclusion single facet on both detail='full' and detail='summary':
             //    excludes higher-ranked 'plane-plain-top' (distance 0.05) and archived row!
@@ -764,7 +764,9 @@ test.describe('Memory Core Structured Facets (#2837)', () => {
                 expect(decRes.results[0].failures).toEqual([]);
                 expect(decRes.results[0].artifacts).toEqual([]);
             }
-            expect(observedQueries[2].where).toEqual({hasDecisions: true});
+            expect(observedQueries[2].where).toEqual({
+                $and: [{hasDecisions: true}, {type: {$ne: 'session-init'}}]
+            });
 
             // 4. Multi-facet union ['failures', 'artifacts'] returns exact IDs and emits $or Chroma where clause.
             const unionRes = await MemoryService.queryMemories({
@@ -777,7 +779,10 @@ test.describe('Memory Core Structured Facets (#2837)', () => {
             expect(unionRes.results[0].failures).toEqual(['plane-fail-beta']);
             expect(unionRes.results[1].artifacts).toEqual(['plane-art-gamma.mjs']);
             expect(observedQueries.at(-1).where).toEqual({
-                $or: [{hasFailures: true}, {hasArtifacts: true}]
+                $and: [
+                    {$or: [{hasFailures: true}, {hasArtifacts: true}]},
+                    {type: {$ne: 'session-init'}}
+                ]
             });
 
             // 5. Concept-walk candidate gate also enforces hard-inclusion facets.

@@ -61,6 +61,9 @@ function createSpyCollection() {
             if (value && typeof value === 'object' && '$in' in value) {
                 return Array.isArray(value.$in) && value.$in.includes(metadata?.[key]);
             }
+            if (value && typeof value === 'object' && '$ne' in value) {
+                return metadata?.[key] !== value.$ne;
+            }
             return metadata?.[key] === value;
         });
     };
@@ -263,14 +266,17 @@ test.describe('MemoryService — tenant isolation (#10000)', () => {
 
         const queryCall = spyCollection.queryCalls.at(-1);
         // read filter is additive — tenant's own records OR records tagged
-        // with SHARED_USER_ID. The sessionId filter remains the only query arg for legacy policy,
-        // since $exists: false is unsupported in ChromaDB and userId filtering happens in JS post-query.
+        // with SHARED_USER_ID. Under legacy policy, userId filtering happens in JS post-query while
+        // Chroma where carries sessionId and the default session-init exclusion.
         expect(queryCall.where).toEqual({
-            sessionId: 'session-a'
+            $and: [
+                {sessionId: 'session-a'},
+                {type: {$ne: 'session-init'}}
+            ]
         });
     });
 
-    test('queryMemories without a request context leaves the where clause at caller-provided sessionId only', async () => {
+    test('queryMemories without a request context leaves the where clause at caller-provided sessionId and default session-init exclusion', async () => {
         await MemoryService.queryMemories({
             query    : 'anything',
             nResults : 5,
@@ -278,7 +284,12 @@ test.describe('MemoryService — tenant isolation (#10000)', () => {
         });
 
         const queryCall = spyCollection.queryCalls.at(-1);
-        expect(queryCall.where).toEqual({sessionId: 'session-a'});
+        expect(queryCall.where).toEqual({
+            $and: [
+                {sessionId: 'session-a'},
+                {type: {$ne: 'session-init'}}
+            ]
+        });
     });
 });
 
@@ -397,7 +408,12 @@ test.describe('MemoryService — memorySharing policy (#10010)', () => {
         expect(view.results[0].prompt).toBe('a1');
 
         const queryCall = spyCollection.queryCalls.at(-1);
-        expect(queryCall.where).toEqual({userId: 'u-alice'});
+        expect(queryCall.where).toEqual({
+            $and: [
+                {userId: 'u-alice'},
+                {type: {$ne: 'session-init'}}
+            ]
+        });
     });
 
     test('queryMemories with memorySharing=team returns ALL records — deployment-wide, cross-author (#12527)', async () => {
@@ -416,16 +432,16 @@ test.describe('MemoryService — memorySharing policy (#10010)', () => {
         expect(view.count).toBe(4);
         expect(view.results.map(r => r.prompt).sort()).toEqual(['L1', 'a1', 'b1', 'pre-migration']);
 
-        // No restrictive userId filter is sent to Chroma under team.
+        // No restrictive userId filter is sent to Chroma under team; default session-init exclusion applies.
         const queryCall = spyCollection.queryCalls.at(-1);
-        expect(queryCall.where).toBeUndefined();
+        expect(queryCall.where).toEqual({type: {$ne: 'session-init'}});
     });
 
     test('queryMemories with memorySharing=legacy returns tenant-owned, team-tagged, and untagged records', async () => {
         spyCollection.rows.set('m-a1', {id: 'm-a1', metadata: {userId: 'u-alice', timestamp: 100, prompt: 'a1'}, document: 'a1'});
         spyCollection.rows.set('m-shared1', {id: 'm-shared1', metadata: {userId: 'shared', timestamp: 200, prompt: 'L1'}, document: 'L1'});
         // legacy policy allows untagged records (pre-migration) alongside tenant-owned and team-tagged.
-        // ChromaDB does not support {$exists: false}, so we fetch without a DB filter
+        // ChromaDB does not support {$exists: false}, so we fetch without a userId DB filter
         // and apply JS post-query filtering to drop other tenants' records while keeping untagged ones.
         spyCollection.rows.set('m-untagged', {id: 'm-untagged', metadata: {timestamp: 300, prompt: 'pre-migration'}, document: 'P'});
         spyCollection.rows.set('m-b1', {id: 'm-b1', metadata: {userId: 'u-bob', timestamp: 400, prompt: 'b1'}, document: 'b1'});
@@ -439,7 +455,7 @@ test.describe('MemoryService — memorySharing policy (#10010)', () => {
         expect(view.results.map(r => r.prompt).sort()).toEqual(['L1', 'a1', 'pre-migration']);
 
         const queryCall = spyCollection.queryCalls.at(-1);
-        expect(queryCall.where).toBeUndefined();
+        expect(queryCall.where).toEqual({type: {$ne: 'session-init'}});
     });
 });
 

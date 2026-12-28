@@ -1,19 +1,19 @@
-import Base                                                                                                                                                                                                                    from 'neo.mjs/src/core/Base.mjs';
-import StorageRouter                                                                                                                                                                                                           from './managers/StorageRouter.mjs';
-import {CHANNEL_SEPARATION_NOTICE, assertOneOf, buildDegradedQueryResponse, buildInvalidTrustTierResponse, buildLeaseYieldFields, buildUnavailableWriteVisibility, parsePositiveInt, projectBaseMemoryRow, projectQueryScores} from './helpers/memoryReadProjection.mjs';
-import {applyChromaFacetMetadata, buildFacetChromaWhere, extractMemoryFacets, matchesRequestedFacets, normalizeFacetFilter}                                                                                                    from './helpers/memoryFacets.mjs';
-import {matchesLegacyTenant, resolveSharingPolicy}                                                                                                                                                                             from './helpers/resolveSharingPolicy.mjs';
-import {canonicalRawMemoryGraphId, RAW_MEMORY_NODE_LABEL}                                                                                                                                                                      from './helpers/rawMemoryGraphIdentity.mjs';
-import {queryMiniSummariesMap, queryPendingMiniSummaryIds, restoreTimedOutArchives}                                                                                                                                            from './helpers/miniSummaryBacklog.mjs';
-import crypto                                                                                                                                                                                                                  from 'crypto';
-import GraphService                                                                                                                                                                                                            from './GraphService.mjs';
-import logger                                                                                                                                                                                                                  from '../../mcp/server/memory-core/logger.mjs';
-import SessionService                                                                                                                                                                                                          from './SessionService.mjs';
-import {readTenantFamilyRosterSource}                                                                                                                                                                                          from '../graph/tenantFamilyRoster.mjs';
-import SummaryService                                                                                                                                                                                                          from './SummaryService.mjs';
-import TurnPresenceService                                                                                                                                                                                                     from './TurnPresenceService.mjs';
-import {withTimeout, WITH_TIMEOUT_CODE}                                                                                                                                                                                        from './helpers/withTimeout.mjs';
-import {OPENAI_COMPATIBLE_REQUEST_TIMEOUT_CODE, PROVIDER_TIMEOUT_CODE}                                                                                                                                                         from '../../provider/createTimeoutError.mjs';
+import Base                                                                                                                                                                                                                                           from 'neo.mjs/src/core/Base.mjs';
+import StorageRouter                                                                                                                                                                                                                                  from './managers/StorageRouter.mjs';
+import {CHANNEL_SEPARATION_NOTICE, assertOneOf, buildDegradedQueryResponse, buildInvalidTrustTierResponse, buildLeaseYieldFields, buildMemoryQueryWhere, buildUnavailableWriteVisibility, parsePositiveInt, projectBaseMemoryRow, projectQueryScores} from './helpers/memoryReadProjection.mjs';
+import {applyChromaFacetMetadata, extractMemoryFacets, matchesRequestedFacets, normalizeFacetFilter}                                                                                                                                                  from './helpers/memoryFacets.mjs';
+import {matchesLegacyTenant, resolveSharingPolicy}                                                                                                                                                                                                    from './helpers/resolveSharingPolicy.mjs';
+import {canonicalRawMemoryGraphId, RAW_MEMORY_NODE_LABEL}                                                                                                                                                                                             from './helpers/rawMemoryGraphIdentity.mjs';
+import {queryMiniSummariesMap, queryPendingMiniSummaryIds, restoreTimedOutArchives}                                                                                                                                                                   from './helpers/miniSummaryBacklog.mjs';
+import crypto                                                                                                                                                                                                                                         from 'crypto';
+import GraphService                                                                                                                                                                                                                                   from './GraphService.mjs';
+import logger                                                                                                                                                                                                                                         from '../../mcp/server/memory-core/logger.mjs';
+import SessionService                                                                                                                                                                                                                                 from './SessionService.mjs';
+import {readTenantFamilyRosterSource}                                                                                                                                                                                                                 from '../graph/tenantFamilyRoster.mjs';
+import SummaryService                                                                                                                                                                                                                                 from './SummaryService.mjs';
+import TurnPresenceService                                                                                                                                                                                                                            from './TurnPresenceService.mjs';
+import {withTimeout, WITH_TIMEOUT_CODE}                                                                                                                                                                                                               from './helpers/withTimeout.mjs';
+import {OPENAI_COMPATIBLE_REQUEST_TIMEOUT_CODE, PROVIDER_TIMEOUT_CODE}                                                                                                                                                                                from '../../provider/createTimeoutError.mjs';
 
 import {
     appendWalGraphProjectionMarker,
@@ -2347,9 +2347,10 @@ class MemoryService extends Base {
      * @param {String} [options.detail='full'] `'full'` (default) or `'summary'` (omits prompt/decisionContext/response).
      * @param {String} [options.projection] `'public'` (omits decisionContext on full detail) or `'private'`.
      * @param {String[]} [options.facets] Optional hard-inclusion facet filter (`decisions`, `failures`, `artifacts`; OR union; omitted/`[]` unfiltered).
+     * @param {Boolean} [options.includeBoilerplate=false] Opt-in: when true, includes marked `'session-init'` rows (tombstoned `archivedAt` rows stay excluded).
      * @returns {Promise<{query: string, count: number, reRanked: boolean, results: Object[]}>}
      */
-    async queryMemories({query, nResults, sessionId, memorySharing, minTrustTier, conceptWalk, agentIdentity, detail = 'full', projection, facets}) {
+    async queryMemories({query, nResults, sessionId, memorySharing, minTrustTier, conceptWalk, agentIdentity, detail = 'full', projection, facets, includeBoilerplate = false}) {
         assertOneOf({value: detail, allowed: ['summary', 'full'], message: `Invalid detail "${detail}". Expected "summary" or "full".`});
 
         if (projection !== undefined) {
@@ -2385,15 +2386,10 @@ class MemoryService extends Base {
                 queryArgs.nResults = nResults * 5;
             }
 
-            const whereClauses = [
-                sessionId ? {sessionId} : null,
-                tenantScope,
-                authorVariants !== null ? {agentIdentity: {$in: [...authorVariants].flatMap(v => [`@${v}`, v])}} : null,
-                buildFacetChromaWhere(facetFilter)
-            ].filter(Boolean);
+            const where = buildMemoryQueryWhere({sessionId, tenantScope, authorVariants, facetFilter, includeBoilerplate});
 
-            if (whereClauses.length) {
-                queryArgs.where = whereClauses.length === 1 ? whereClauses[0] : {$and: whereClauses};
+            if (where) {
+                queryArgs.where = where;
             }
 
             const searchResult = await collection.query(queryArgs);
@@ -2517,6 +2513,7 @@ class MemoryService extends Base {
                         sessionId,
                         minTrustTier,
                         facets             : facetFilter,
+                        includeBoilerplate : Boolean(includeBoilerplate),
                         sharedUserId       : SHARED_USER_ID,
                         resolveTrustTier   : metadata      => this.constructor.resolveMemoryTrustTier(metadata, trustContext),
                         matchesMinTrustTier: (metadata, m) => this.constructor.matchesMinTrustTier(metadata, m, trustContext)

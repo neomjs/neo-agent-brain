@@ -52,6 +52,9 @@ function createSpyCollection() {
                 const exists = metadata && Object.prototype.hasOwnProperty.call(metadata, key);
                 return value.$exists ? exists : !exists;
             }
+            if (value && typeof value === 'object' && '$ne' in value) {
+                return metadata?.[key] !== value.$ne;
+            }
             return metadata?.[key] === value;
         });
     };

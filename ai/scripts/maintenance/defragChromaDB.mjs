@@ -14,7 +14,7 @@ import {
 import {chromaListCollectionNames, registerNeoChromaEmbeddingFunctions}                   from '../../services/shared/vector/chromaClientPrimitives.mjs';
 import {auditChromaVectorCoverage}                                                        from './checkChromaIntegrity.mjs';
 import {extractMemoryCoreCollectionData, truncateToEmbedTokenBudget}                      from './repairMemoryCoreStoredEmbeddings.mjs';
-import {toChromaRecordSets}                                                               from '../../services/memory-core/helpers/turnDocumentText.mjs';
+import {isTurnMemoryType, toChromaRecordSets}                                             from '../../services/memory-core/helpers/turnDocumentText.mjs';
 import {resolveAutonomousRepairExit}                                                      from '../../services/memory-core/helpers/acceptedLossSettlement.mjs';
 import {appendAutoAcceptedLoss, getAcceptedLossAuditFilePath, writeAutoAcceptedLossState} from '../../services/memory-core/helpers/acceptedLossAuditStore.mjs';
 import {isEntryModule}                                                                    from '../../services/shared/isEntryModule.mjs';
@@ -513,7 +513,7 @@ export async function addCollectionData({
                       metadata,
                       // A turn stored without its document stays without one; every other document,
                       // absent ones included, is sanitized as before.
-                      document : document == null && metadata?.type === 'agent-interaction' ? null : sanitizeDocuments([document])[0]
+                      document : document == null && isTurnMemoryType(metadata?.type) ? null : sanitizeDocuments([document])[0]
                   };
               });
 

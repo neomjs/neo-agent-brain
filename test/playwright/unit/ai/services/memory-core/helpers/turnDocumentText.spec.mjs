@@ -199,14 +199,22 @@ test.describe('formatTurnDocumentForRead — single-sourced read-label formatter
     })
 });
 
-test.describe('isReconstructableTurn (#128)', () => {
-    test('requires the turn type and all three split fields as strings', () => {
+test.describe('isReconstructableTurn (#128, #2839)', () => {
+    test('requires a turn memory type (agent-interaction or session-init) and all three split fields as strings', () => {
         expect(isReconstructableTurn({type: 'agent-interaction', prompt: 'p', thought: 't', response: 'r'})).toBe(true);
+        expect(isReconstructableTurn({type: 'session-init',      prompt: 'p', thought: 't', response: 'r'})).toBe(true);
         expect(isReconstructableTurn({type: 'agent-interaction', prompt: '',  thought: '',  response: ''})).toBe(true);
         expect(isReconstructableTurn({type: 'agent-interaction'})).toBe(false);
+        expect(isReconstructableTurn({type: 'session-init'})).toBe(false);
         expect(isReconstructableTurn({type: 'agent-interaction', prompt: 'p', thought: 't'})).toBe(false);
         expect(isReconstructableTurn({type: 'summary', prompt: 'p', thought: 't', response: 'r'})).toBe(false);
         expect(isReconstructableTurn(null)).toBe(false);
+    });
+
+    test('resolveTurnDocumentForRead reconstructs session-init turns identically when stored document is dropped', () => {
+        const meta = {type: 'session-init', prompt: 'Session Initialization', thought: 'Loaded context.', response: 'I am ready.'};
+        expect(resolveTurnDocumentForRead({documents: [], metadata: meta}))
+            .toBe(composeTurnDocumentText(meta));
     });
 });
 

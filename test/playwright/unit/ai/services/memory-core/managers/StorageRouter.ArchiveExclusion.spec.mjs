@@ -41,6 +41,9 @@ function createOrderedCollectionDouble(initialRows) {
             if (value && typeof value === 'object' && '$in' in value) {
                 return value.$in.includes(metadata?.[key]);
             }
+            if (value && typeof value === 'object' && '$ne' in value) {
+                return metadata?.[key] !== value.$ne;
+            }
             return metadata?.[key] === value;
         });
     };
