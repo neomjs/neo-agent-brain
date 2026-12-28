@@ -2,6 +2,7 @@ import Base                                                                     
 import StorageRouter                                                                                                                                                                                                           from './managers/StorageRouter.mjs';
 import {CHANNEL_SEPARATION_NOTICE, assertOneOf, buildDegradedQueryResponse, buildInvalidTrustTierResponse, buildLeaseYieldFields, buildUnavailableWriteVisibility, parsePositiveInt, projectBaseMemoryRow, projectQueryScores} from './helpers/memoryReadProjection.mjs';
 import {applyChromaFacetMetadata, buildFacetChromaWhere, extractMemoryFacets, matchesRequestedFacets, normalizeFacetFilter}                                                                                                    from './helpers/memoryFacets.mjs';
+import {orderNonBoilerplateIndices}                                                                                                                                                                                             from './helpers/boilerplateClassifier.mjs';
 import {matchesLegacyTenant, resolveSharingPolicy}                                                                                                                                                                             from './helpers/resolveSharingPolicy.mjs';
 import {canonicalRawMemoryGraphId, RAW_MEMORY_NODE_LABEL}                                                                                                                                                                      from './helpers/rawMemoryGraphIdentity.mjs';
 import {queryMiniSummariesMap, queryPendingMiniSummaryIds, restoreTimedOutArchives}                                                                                                                                            from './helpers/miniSummaryBacklog.mjs';
@@ -2347,9 +2348,10 @@ class MemoryService extends Base {
      * @param {String} [options.detail='full'] `'full'` (default) or `'summary'` (omits prompt/decisionContext/response).
      * @param {String} [options.projection] `'public'` (omits decisionContext on full detail) or `'private'`.
      * @param {String[]} [options.facets] Optional hard-inclusion facet filter (`decisions`, `failures`, `artifacts`; OR union; omitted/`[]` unfiltered).
+     * @param {Boolean} [options.includeBoilerplate=false] When `true`, disables default init/ack boilerplate de-ranking while keeping archived rows excluded.
      * @returns {Promise<{query: string, count: number, reRanked: boolean, results: Object[]}>}
      */
-    async queryMemories({query, nResults, sessionId, memorySharing, minTrustTier, conceptWalk, agentIdentity, detail = 'full', projection, facets}) {
+    async queryMemories({query, nResults, sessionId, memorySharing, minTrustTier, conceptWalk, agentIdentity, detail = 'full', projection, facets, includeBoilerplate = false}) {
         assertOneOf({value: detail, allowed: ['summary', 'full'], message: `Invalid detail "${detail}". Expected "summary" or "full".`});
 
         if (projection !== undefined) {
@@ -2373,17 +2375,15 @@ class MemoryService extends Base {
                 return {results: [], quarantined: true};
             }
 
-            const collection = await StorageRouter.getMemoryCollection();
-            const queryArgs  = {
-                queryTexts: [query],
-                nResults,
+            const collection    = await StorageRouter.getMemoryCollection();
+            const hasPostFilter = Boolean((userId && policy === 'legacy') || minTrustTier || facetFilter);
+            const queryArgs     = {
+                queryTexts        : [query],
+                nResults          : ((tenantScope === null && userId && policy === 'legacy') || minTrustTier || facetFilter) ? nResults * 5 : nResults,
+                includeBoilerplate: Boolean(includeBoilerplate),
                 // 'distances' is load-bearing — the Dual-Pass re-ranker's semantic score needs it (else topology-only).
-                include   : ['metadatas', 'distances']
+                include           : ['metadatas', 'distances']
             };
-
-            if ((tenantScope === null && userId && policy === 'legacy') || minTrustTier || facetFilter) {
-                queryArgs.nResults = nResults * 5;
-            }
 
             const whereClauses = [
                 sessionId ? {sessionId} : null,
@@ -2427,16 +2427,15 @@ class MemoryService extends Base {
             // Tombstone exclusion: archived rows (metadata.archivedAt set) are dropped from
             // recall. UNCONDITIONAL — the legacy/trust post-filter below only runs for some policies,
             // so the exclusion cannot live there. A dropped archived row reads as a genuine no-match.
-            if (metadatas.some(m => m?.archivedAt)) {
-                keepIndices(metadatas.flatMap((m, i) => m?.archivedAt ? [] : [i]));
-            }
+            if (metadatas.some(m => m?.archivedAt)) keepIndices(metadatas.flatMap((m, i) => m?.archivedAt ? [] : [i]));
+            if (!reRanked && !includeBoilerplate && metadatas.length > 1) keepIndices(orderNonBoilerplateIndices(metadatas, false));
 
             const trustContext = {
                 nodes        : readSafeAgentIdentityNodes(GraphService.db?.storage?.db),
                 confersFormer: formerLoginsConferTrust()
             };
 
-            if ((userId && policy === 'legacy') || minTrustTier || facetFilter) {
+            if (hasPostFilter) {
                 const filteredIndices = [];
                 for (let i = 0; i < metadatas.length; i++) {
                     const tenantMatch = !userId || policy !== 'legacy' || matchesLegacyTenant({ownerId: metadatas[i]?.userId, userId, sharedUserId: SHARED_USER_ID});
@@ -2449,7 +2448,7 @@ class MemoryService extends Base {
                     }
                 }
                 keepIndices(filteredIndices);
-            }
+            } else if (ids.length > nResults) keepIndices(ids.slice(0, nResults).map((_, i) => i));
 
             let   malformedTimestamps = 0;
             const miniSummaryById     = detail === 'summary' ? this._getMiniSummariesByIds(ids) : null;

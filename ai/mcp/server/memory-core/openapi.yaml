@@ -142,6 +142,10 @@ x-neo-exact-tool-profiles:
                 items:
                   type: string
                   enum: [decisions, failures, artifacts]
+              includeBoilerplate:
+                type: boolean
+                default: false
+                description: "When true, disables default init/ack boilerplate de-ranking and restores unpenalized lexical ordering."
         get_session_memories:
           inputSchema:
             type: object
@@ -6487,6 +6491,10 @@ components:
             type: string
             enum: [decisions, failures, artifacts]
           example: ["decisions", "failures"]
+        includeBoilerplate:
+          type: boolean
+          default: false
+          description: "When true, disables default init/ack boilerplate de-ranking and restores unpenalized ranking over eligible non-archived rows."
 
     QueryMemoriesResponse:
       type: object

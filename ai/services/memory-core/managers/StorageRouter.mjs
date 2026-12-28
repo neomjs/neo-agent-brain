@@ -3,6 +3,12 @@ import CollectionProxy from './CollectionProxy.mjs';
 import GraphService    from '../GraphService.mjs';
 import logger          from '../../../mcp/server/memory-core/logger.mjs';
 import aiConfig        from '../../../mcp/server/memory-core/config.mjs';
+import {
+    PROPOSED_PLANE_CANDIDATE_MULTIPLIER,
+    SHIPPED_PLANE_CANDIDATE_MULTIPLIER,
+    computePlaneCandidateLimit,
+    rankPlaneCandidates
+} from '../helpers/boilerplateClassifier.mjs';
 
 /**
  * How much closer a linked record counts than it is. Two neighbouring matches lie about 0.01 apart and the first thirty
@@ -196,15 +202,20 @@ class StorageRouter extends Base {
         const originalQuery = proxy.query.bind(proxy);
 
         proxy.query = async (args) => {
-            const originalNResults = args.nResults || 10;
-            const expandedNResults = originalNResults * 3;
+            const {
+                includeBoilerplate  = false,
+                candidateMultiplier = collectionType === 'memory' ? PROPOSED_PLANE_CANDIDATE_MULTIPLIER : SHIPPED_PLANE_CANDIDATE_MULTIPLIER,
+                ...chromaArgs
+            } = args || {};
+            const originalNResults = chromaArgs.nResults || 10;
+            const expandedNResults = computePlaneCandidateLimit(originalNResults, candidateMultiplier);
 
             // Pass 1: Semantic retrieval — wrapped in try/catch to prevent
             // embedding function failures from crashing the entire query pipeline.
             let searchResult;
 
             try {
-                const pass1Args = {...args, nResults: expandedNResults};
+                const pass1Args = {...chromaArgs, nResults: expandedNResults};
                 searchResult    = await originalQuery(pass1Args);
             } catch (e) {
                 // A populated-but-corrupt collection throws here (e.g. ChromaDB "Error finding id" on a
@@ -267,11 +278,12 @@ class StorageRouter extends Base {
                 };
             });
 
-            // Sort by composite score descending
-            rankedResults.sort((a, b) => b.compositeScore - a.compositeScore);
-
-            // Slice the requested top K
-            const topK = rankedResults.slice(0, originalNResults);
+            // Exclude archived rows before slicing and optionally de-rank pure init/ack
+            // boilerplate on raw memory queries while preserving exact input order on ties.
+            const topK = rankPlaneCandidates(rankedResults, {
+                nResults          : originalNResults,
+                includeBoilerplate: collectionType === 'memory' ? Boolean(includeBoilerplate) : true
+            });
 
             // Re-pack into ChromaDB format
             return {

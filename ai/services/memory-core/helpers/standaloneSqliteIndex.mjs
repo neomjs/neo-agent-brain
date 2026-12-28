@@ -11,6 +11,7 @@ import {
     normalizeFacetFilter,
     serializeFacetsToSqliteColumns
 } from './memoryFacets.mjs';
+import {computeStandaloneCandidateLimit, rankStandaloneCandidates} from './boilerplateClassifier.mjs';
 
 export {MEMORY_FACET_KEYS, extractMemoryFacets as extractMetadataFacets};
 
@@ -749,16 +750,18 @@ export class StandaloneSqliteIndex {
      * @param {('summary'|'full')} [options.detail='full'] Output detail level.
      * @param {('public'|'private')} [options.projection='private'] Field projection policy.
      * @param {String[]} [options.facets] Optional hard-inclusion facet filter (`decisions`, `failures`, `artifacts`; OR union; omitted/`[]` unfiltered).
+     * @param {Boolean} [options.includeBoilerplate=false] When `true`, disables default init/ack boilerplate de-ranking.
      * @returns {Object}
      */
     queryRawMemories({
         query,
-        workspace  = '*',
-        nResults   = 10,
+        workspace          = '*',
+        nResults           = 10,
         sessionId,
-        detail     = 'full',
-        projection = 'private',
-        facets
+        detail             = 'full',
+        projection         = 'private',
+        facets,
+        includeBoilerplate = false
     } = {}) {
         const facetFilter = normalizeFacetFilter(facets);
 
@@ -782,27 +785,20 @@ export class StandaloneSqliteIndex {
             ? sessionId.trim()
             : null;
 
-        let rows;
-        if (facetFilter) {
-            rows = this.#queryFtsAllStmt
+        const candidates = facetFilter
+            ? this.#queryFtsAllStmt
                 .all(matchExpr, effectiveWorkspace, effectiveWorkspace)
-                .filter(row => {
-                    if (sessionFilter && row.session_id !== sessionFilter) {
-                        return false;
-                    }
-                    return matchesRequestedFacets(extractSqliteRowFacets(row), facetFilter);
-                })
-                .slice(0, clampedResults);
-        } else {
-            rows = this.#queryFtsStmt.all(
-                matchExpr,
-                effectiveWorkspace,
-                effectiveWorkspace,
-                sessionFilter,
-                sessionFilter,
-                clampedResults
+                .filter(row => (!sessionFilter || row.session_id === sessionFilter) && matchesRequestedFacets(extractSqliteRowFacets(row), facetFilter))
+            : this.#queryFtsStmt.all(
+                matchExpr, effectiveWorkspace, effectiveWorkspace,
+                sessionFilter, sessionFilter,
+                computeStandaloneCandidateLimit(clampedResults)
             );
-        }
+        const rows = rankStandaloneCandidates(candidates, {
+            nResults          : clampedResults,
+            includeBoilerplate: Boolean(includeBoilerplate),
+            getRecord         : row => ({...row, ...extractSqliteRowFacets(row)})
+        });
 
         const results = rows.map(row => {
             const rawBm25          = Number(row.bm25_score);

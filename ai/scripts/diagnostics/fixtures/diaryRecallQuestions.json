@@ -1,0 +1,406 @@
+{
+  "schemaVersion": 1,
+  "createdAt": "2026-12-28",
+  "ticket": "neomjs/neo-agent-brain#2839",
+  "parentEpic": "neomjs/neo-agent-brain#2832",
+  "publicLimit": 5,
+  "scope": {
+    "workspace": "neo-diary-benchmark",
+    "sessionId": "diary-bench-session-01"
+  },
+  "graphTopology": {
+    "strategicNeighbors": [
+      {"id": "eng-01", "weight": 0.65},
+      {"id": "eng-02", "weight": 0.55},
+      {"id": "eng-07", "weight": 0.45},
+      {"id": "eng-14", "weight": 0.50},
+      {"id": "eng-22", "weight": 0.40}
+    ],
+    "nodeGravity": {
+      "eng-01": {"in_degree": 3, "out_degree": 2},
+      "eng-02": {"in_degree": 2, "out_degree": 1},
+      "eng-07": {"in_degree": 2, "out_degree": 2},
+      "eng-14": {"in_degree": 3, "out_degree": 1},
+      "eng-22": {"in_degree": 1, "out_degree": 2}
+    }
+  },
+  "corpus": [
+    {"id": "boot-01", "timestamp": "2026-01-27T14:09:27.862Z", "prompt": "Session Initialization", "thought": "Session initialized and ready.", "response": "Session initialized"},
+    {"id": "boot-02", "timestamp": "2026-02-05T14:29:41.636Z", "prompt": "Initialize session", "thought": "I have performed all required reading and checks. I am now saving the state to mark the end of the initialization turn.", "response": "I have completed the session initialization. I am ready to assist you."},
+    {"id": "boot-03", "timestamp": "2026-02-12T08:11:00.000Z", "prompt": "Initialize agent session", "thought": "Session startup acknowledged; standing by.", "response": "I have completed the session initialization steps, read the required documentation, and loaded recent session summaries. I am ready to assist you."},
+    {"id": "boot-04", "timestamp": "2026-02-18T10:00:00.000Z", "prompt": "Session initialization. Read and follow all instructions inside @AGENTS_STARTUP.md", "thought": "Acknowledged session initialization; ready.", "response": "I have completed the required session initialization steps, reviewed the core architecture documents, and loaded recent session summaries. I am ready to assist you."},
+    {"id": "boot-05", "timestamp": "2026-02-25T09:15:00.000Z", "prompt": "please follow the instructions inside @AGENTS.md first.", "thought": "The user wants me to follow the instructions in AGENTS.md. I have read the file and the other files mentioned in it. The memory server is running, so I have summarized previous sessions and generated a new session ID. I will now inform the user that I am ready.", "response": "I have finished the session initialization. The memory core is active. I am ready for your instructions."},
+    {"id": "boot-06", "timestamp": "2026-03-01T11:00:00.000Z", "prompt": "Session initialization", "thought": "Session initialized; standing by.", "response": "I am fully initialized, have loaded the Neo.mjs platform architecture context, and checked recent session summaries. I am ready to assist you."},
+    {"id": "boot-07", "timestamp": "2026-03-07T14:53:54.540Z", "prompt": "Initialization", "thought": "Session initialized.", "response": "I have completed the session initialization. I have read the core documentation, verified the memory core is active, and loaded the context of recent sessions. I am ready to assist you."},
+    {"id": "boot-08", "timestamp": "2026-03-13T10:56:36.179Z", "prompt": "Session Initialization", "thought": "Acknowledged.", "response": "Session initialized"},
+    {"id": "boot-09", "timestamp": "2026-03-17T09:47:04.835Z", "prompt": "Initialize agent session", "thought": "Ready to assist.", "response": "I have completed the session initialization steps, read the required documentation, and loaded recent session summaries. I am ready to assist you."},
+    {"id": "boot-10", "timestamp": "2026-03-20T07:30:00.000Z", "prompt": "[NEO_WAKE_V1:11111111-1111-4111-8111-111111111111] [WAKE]", "thought": "Wake acknowledged; no action needed.", "response": "[NEO_WAKE_RECEIVED:11111111-1111-4111-8111-111111111111]"},
+    {"id": "boot-11", "timestamp": "2026-03-22T08:00:00.000Z", "prompt": "[NEO_WAKE_V1:22222222-2222-4222-8222-222222222222] [WAKE]", "thought": "Heartbeat acknowledged; standing by.", "response": "[NEO_WAKE_RECEIVED:22222222-2222-4222-8222-222222222222]"},
+    {"id": "boot-12", "timestamp": "2026-03-25T12:00:00.000Z", "prompt": "Boot session", "thought": "Session booted and ready.", "response": "Session ready — awaiting instructions."},
+    {"id": "boot-13", "timestamp": "2026-03-29T13:00:00.000Z", "prompt": "Session Initialization", "thought": "Session started.", "response": "Session initialized"},
+    {"id": "boot-14", "timestamp": "2026-04-02T14:00:00.000Z", "prompt": "Start session", "thought": "Ack; standing by.", "response": "Ready to assist."},
+    {"id": "boot-15", "timestamp": "2026-04-05T15:00:00.000Z", "prompt": "Heartbeat", "thought": "Heartbeat ok.", "response": "Heartbeat acknowledged."},
+    {"id": "boot-16", "timestamp": "2026-04-08T16:00:00.000Z", "prompt": "Session Initialization", "thought": "Checked in and ready.", "response": "Session initialized"},
+
+    {"id": "sub-init-01", "timestamp": "2026-04-09T09:00:00.000Z", "prompt": "Session Initialization", "thought": "Decided to retain the prior SQLite index pending validation before triggering a full WAL rebuild; confirmed zero lost rows.", "response": "Session initialized"},
+    {"id": "sub-init-02", "timestamp": "2026-04-09T09:05:00.000Z", "prompt": "Session Initialization", "thought": "Recorded the recovery outcome after unclean container restart: WAL watermark replayed cleanly with all 14 session records intact.", "response": "Session initialized"},
+    {"id": "sub-init-03", "timestamp": "2026-04-09T09:10:00.000Z", "prompt": "Initialize session", "thought": "Fixed the session startup race where standalone memory-core opened a read-only database before schema migration completed.", "response": "I have completed the session initialization. I am ready to assist you."},
+
+    {"id": "eng-01", "timestamp": "2026-04-10T10:00:00.000Z", "prompt": "Can an agent build and mutate a live Neo app in the browser for a non-coder?", "thought": "Neural Link tools already allow an agent to create, patch, and inspect components inside a running Neo app for someone who does not write code; session initialization docs do not mention this capability.", "response": "Yes: an agent can change a running Neo app live in the browser via Neural Link component creation and config mutation tools.", "decisions": ["Reuse Neural Link runtime possession tools for live browser app editing"]},
+    {"id": "eng-02", "timestamp": "2026-06-15T11:00:00.000Z", "prompt": "Exporting a running Neo component tree: code workspace versus config JSON?", "thought": "Two distinct worlds apply: inside an agent harness the export target is an app as source code, whereas a deployed browser app only exports declarative component configs.", "response": "Harness mode exports runnable workspace source code; deployed browser apps export declarative toConfig JSON trees.", "decisions": ["Separate harness source-code export from deployed config-only export"]},
+    {"id": "eng-03", "timestamp": "2026-06-15T12:00:00.000Z", "prompt": "Step-by-step boundary of what an agent can build in a live browser app", "thought": "Documented where step-by-step live app construction succeeds (config composition, state providers, store wiring) and where build-time class authoring is required.", "response": "Live composition handles configs, layouts, and state providers; new custom class prototypes belong in workspace source files."},
+    {"id": "eng-04", "timestamp": "2026-07-08T09:30:00.000Z", "prompt": "Why does Neo prefer [mergeFrom] child descriptors over custom createItems overrides?", "thought": "Exposing child hooks via [isDescriptor] and [mergeFrom] lets subclasses and consumer apps customize nested items purely through config merging without overriding lifecycle methods.", "response": "Use keyed items with [mergeFrom] child descriptors so subclasses customize children declaratively."},
+    {"id": "eng-05", "timestamp": "2026-07-12T10:15:00.000Z", "prompt": "How does VDomUpdate batch multi-config writes on mounted Neo components?", "thought": "Calling component.set({...}) pauses EffectManager, runs coherent beforeSet/afterSet hooks, and flushes a single VDOM worker diff cycle instead of cascading per property.", "response": "Always batch live multi-config mutations through component.set({...}) for a single VDOM diff pass."},
+    {"id": "eng-06", "timestamp": "2026-07-19T14:20:00.000Z", "prompt": "Chroma HNSW corruption signature Error finding id during memory core queries", "thought": "When ChromaDB throws Error finding id on a desynced HNSW segment, StorageRouter stamps _degraded=true so MemoryService returns QUERY_PATH_DEGRADED instead of a silent empty page.", "response": "Degraded query envelopes keep corrupt Chroma segments distinguishable from genuine zero-hit searches.", "failures": ["Silent count:0 masked corrupt Chroma HNSW segments prior to _degraded envelope"]},
+    {"id": "eng-07", "timestamp": "2026-08-03T16:00:00.000Z", "prompt": "How do reversible identity archives exclude rows without deleting forensic history?", "thought": "archiveMemoriesByAgentIdentity stamps archivedAt in both Chroma metadata and the global ARCHIVED_AGENT_IDENTITY graph node so recall excludes tombstoned rows while preserving forensic data.", "response": "Tombstoning sets archivedAt reversibly; unarchiveMemoriesByAgentIdentity clears the marker to restore recall."},
+    {"id": "eng-08", "timestamp": "2026-08-14T11:45:00.000Z", "prompt": "Why must standalone memory-core keep /api/* Bearer-only while serving zero-build UI assets?", "thought": "Browser ES module imports cannot attach custom Authorization headers, so the standalone UI boots an HttpOnly SameSite=Strict cookie limited to static assets while JSON /api/* endpoints stay Bearer-only.", "response": "Static module assets use a scoped HttpOnly SameSite=Strict boot cookie; /api/* requires Authorization: Bearer."},
+    {"id": "eng-09", "timestamp": "2026-08-22T15:10:00.000Z", "prompt": "Why did FileSystemIngestor emit false coverage failures on unreadable .env paths?", "thought": "Pattern-based exclusions are path-only and type-independent, so evaluating isIgnoredRepositoryPattern before fs.promises.lstat prevents unreadable excluded entries from counting as coverage failures.", "response": "Check path-only ignore patterns and segments before lstat; keep extension filtering post-lstat."},
+    {"id": "eng-10", "timestamp": "2026-09-02T09:00:00.000Z", "prompt": "Post-restore hook filesystem-ingestor false acknowledgement bug", "thought": "dispatchPostRestoreHook previously discarded syncWorkspaceToGraph().status and returned ok:true even when GraphService.db was unmounted; now only status === completed succeeds.", "response": "Post-restore hook fails the named phase on unavailable, incomplete, missing, or unknown sync statuses."},
+    {"id": "eng-11", "timestamp": "2026-09-10T13:30:00.000Z", "prompt": "How does SQLite FTS5 standalone memory-core handle concurrent schema migrations?", "thought": "Wrapping ALTER TABLE facet migrations and index_meta version bumps inside BEGIN IMMEDIATE prevents two processes booting against the same SQLite index from racing on duplicate column errors.", "response": "Use an atomic BEGIN IMMEDIATE transaction when migrating standalone SQLite facet columns."},
+    {"id": "eng-12", "timestamp": "2026-09-18T17:00:00.000Z", "prompt": "What is the Neo.mjs two-hemisphere organism architecture?", "thought": "Body (/src/ multi-threaded engine and Possession Interface) connects to Brain (/ai/ Agent OS, Native Edge Graph, Dream Pipeline, Memory Core) through the Neural Link.", "response": "Neo spans Body and Brain hemispheres connected via Neural Link rather than being a single-thread UI framework."},
+    {"id": "eng-13", "timestamp": "2026-09-25T10:40:00.000Z", "prompt": "Why did ToolService strip undeclared query_raw_memories arguments in standalone mode?", "thought": "openapi.yaml defines two separate query_raw_memories schemas: x-standalone-overrides and QueryMemoriesRequest; Zod strips any flag absent from either schema.", "response": "Declare shared query parameters in both standalone override and plane QueryMemoriesRequest schemas."},
+    {"id": "eng-14", "timestamp": "2026-10-04T12:15:00.000Z", "prompt": "How does MemoryService preserve private decisionContext on public projections?", "thought": "When projection='public' is passed with detail='full', MemoryService omits decisionContext/thought from returned rows while retaining prompt and response.", "response": "Public projections strip private decisionContext on detail='full'; private projections preserve it."},
+    {"id": "eng-15", "timestamp": "2026-10-12T14:50:00.000Z", "prompt": "How does Neo.util.Function.resolveCallback route component controller handlers?", "thought": "Bare 'on...' handler strings resolve against the nearest ComponentController while 'up.on...' walks Component.parent up the view hierarchy.", "response": "Use bare onMethodName for ComponentController handlers and up.onMethodName for parent-delegated callbacks."},
+    {"id": "eng-16", "timestamp": "2026-10-19T08:30:00.000Z", "prompt": "How does grid header sort sync avoid feedback loops when store sorters change?", "thought": "grid.header.Button#syncSorting writes _isSorted directly and flushes aria-sort plus arrow classes via removeAddCls without invoking afterSetIsSorted back into the Store.", "response": "Project store sorters onto locked and center headers inside syncFilteredHeaders using Button#syncSorting."},
+    {"id": "eng-17", "timestamp": "2026-10-27T16:20:00.000Z", "prompt": "Why does standalone memory-core keep its WAL append-only while indexing SQLite?", "thought": "The append-only JSONL WAL is the durable source of truth; the SQLite FTS5 index is a derived read cache that rebuilds deterministically from WAL watermarks after crashes.", "response": "Never mutate or delete WAL records for ranking tweaks; rebuild or re-rank from the derived index."},
+    {"id": "eng-18", "timestamp": "2026-11-05T11:10:00.000Z", "prompt": "How does ADR-0019 govern AiConfig reactive provider ownership?", "thought": "Services read reactive AiConfig directly instead of threading config bags, reading process.env in leaf services, or mutating singleton config at runtime.", "response": "Follow ADR-0019: AiConfig is the reactive SSOT; forbid pass-along threading and scattered env reads."},
+    {"id": "eng-19", "timestamp": "2026-11-14T15:45:00.000Z", "prompt": "How do wake receiver records avoid polluting FileSystemIngestor graph nodes?", "thought": "Excluding contiguous directory sequences wake-receiver/records and wake-receiver/archive keeps runtime wake logs out of FILE nodes while preserving src/wake-receiver/README.md.", "response": "Use directory-sequence exclusions for runtime wake-receiver trees and segment exclusions for nested .git."},
+    {"id": "eng-20", "timestamp": "2026-11-22T09:55:00.000Z", "prompt": "Why must Chroma quarantine fences fail fast instead of serving partial vectors?", "thought": "During repair or defragmentation, isCollectionQuarantined returns quarantined:true immediately so callers never consume half-rebuilt vector indices.", "response": "Quarantined collections fail fast with quarantined:true until repair clears the fence."},
+    {"id": "eng-21", "timestamp": "2026-12-01T13:20:00.000Z", "prompt": "How does MemoryService stamp harness identity during standalone MCP initialize?", "thought": "StandaloneServer captures clientInfo.name during MCP initialize and passes it into add_memory metadata.harness so cross-harness turns record which client wrote them.", "response": "Capture clientInfo.name on initialize and persist metadata.harness on every standalone turn."},
+    {"id": "eng-22", "timestamp": "2026-12-10T10:00:00.000Z", "prompt": "How does concept-anchored retrieval enrich memory search without bypassing tenant guards?", "thought": "enrichWithConceptWalk appends concept-neighbor memories only after re-authorizing each candidate through buildMemoryResolveCandidate using the same tenant, tombstone, trust, and facet gates.", "response": "Concept walk augments top-k candidates while re-enforcing every tenant, tombstone, trust, and facet filter."},
+    {"id": "eng-23", "timestamp": "2026-12-18T14:00:00.000Z", "prompt": "Why does session initialization memory core active check run after WAL drain?", "thought": "Confirmed that session initialization steps must verify memory core active status against the WAL watermark so recent summaries are never missed on fresh boot.", "response": "Verify memory core active WAL watermark during startup diagnostics so recent session summaries load cleanly."},
+    {"id": "eng-24", "timestamp": "2026-12-22T18:00:00.000Z", "prompt": "Debugging AGENTS.md startup documentation drift in session summaries", "thought": "Found that stale AGENTS.md instructions caused agents to skip required reading of core architecture documents; consolidated turn-loaded rules into AGENTS_ATLAS.md.", "response": "Consolidated AGENTS.md core documentation pointers so session initialization reads authoritative architecture context."}
+  ],
+  "archivedCorpus": [
+    {"id": "arch-01", "timestamp": "2026-05-01T10:00:00.000Z", "archivedAt": "2026-12-20T00:00:00.000Z", "prompt": "Retired agent draft on live browser app export", "thought": "Archived draft superseded by June architecture decision.", "response": "Superseded live browser export proposal."},
+    {"id": "arch-02", "timestamp": "2026-05-02T10:00:00.000Z", "archivedAt": "2026-12-20T00:00:00.000Z", "prompt": "Retired agent note on Chroma HNSW recovery", "thought": "Archived old recovery workaround replaced by degraded envelope.", "response": "Superseded Chroma workaround."}
+  ],
+  "questions": [
+    {
+      "id": "Q01",
+      "category": "live-browser-export-grace-case",
+      "question": "agent builds a Neo app live in the browser, export the running component tree as a config or a workspace",
+      "standaloneQuery": "browser app export config workspace live",
+      "expectedIds": ["eng-01", "eng-02", "eng-03"],
+      "planeCandidates": [
+        {"id": "arch-01", "distance": 0.25},
+        {"id": "boot-01", "distance": 0.30},
+        {"id": "boot-02", "distance": 0.31},
+        {"id": "boot-03", "distance": 0.32},
+        {"id": "boot-04", "distance": 0.33},
+        {"id": "boot-05", "distance": 0.34},
+        {"id": "boot-06", "distance": 0.35},
+        {"id": "boot-07", "distance": 0.36},
+        {"id": "boot-08", "distance": 0.37},
+        {"id": "boot-09", "distance": 0.38},
+        {"id": "boot-10", "distance": 0.39},
+        {"id": "boot-11", "distance": 0.40},
+        {"id": "boot-12", "distance": 0.41},
+        {"id": "boot-13", "distance": 0.42},
+        {"id": "boot-14", "distance": 0.43},
+        {"id": "boot-15", "distance": 0.44},
+        {"id": "boot-16", "distance": 0.45},
+        {"id": "eng-01", "distance": 0.48},
+        {"id": "eng-02", "distance": 0.49},
+        {"id": "eng-03", "distance": 0.50}
+      ]
+    },
+    {
+      "id": "Q02",
+      "category": "identical-excerpt-recovery",
+      "question": "session initialization",
+      "standaloneQuery": "session initialization",
+      "expectedIds": ["sub-init-01", "sub-init-02"],
+      "planeCandidates": [
+        {"id": "boot-01", "distance": 0.20},
+        {"id": "boot-02", "distance": 0.21},
+        {"id": "boot-03", "distance": 0.22},
+        {"id": "boot-04", "distance": 0.23},
+        {"id": "boot-05", "distance": 0.24},
+        {"id": "boot-06", "distance": 0.25},
+        {"id": "sub-init-01", "distance": 0.26},
+        {"id": "sub-init-02", "distance": 0.27},
+        {"id": "sub-init-03", "distance": 0.28}
+      ]
+    },
+    {
+      "id": "Q03",
+      "category": "startup-memory-active",
+      "question": "session initialization memory core active",
+      "standaloneQuery": "session initialization memory core active",
+      "expectedIds": ["eng-23"],
+      "planeCandidates": [
+        {"id": "boot-05", "distance": 0.28},
+        {"id": "boot-07", "distance": 0.29},
+        {"id": "boot-02", "distance": 0.30},
+        {"id": "boot-03", "distance": 0.31},
+        {"id": "boot-04", "distance": 0.32},
+        {"id": "boot-06", "distance": 0.33},
+        {"id": "eng-23", "distance": 0.36}
+      ]
+    },
+    {
+      "id": "Q04",
+      "category": "startup-agents-docs",
+      "question": "AGENTS.md core architecture documents session summaries",
+      "standaloneQuery": "AGENTS core architecture documents session summaries",
+      "expectedIds": ["eng-24"],
+      "planeCandidates": [
+        {"id": "boot-03", "distance": 0.27},
+        {"id": "boot-04", "distance": 0.28},
+        {"id": "boot-05", "distance": 0.29},
+        {"id": "boot-06", "distance": 0.30},
+        {"id": "boot-07", "distance": 0.31},
+        {"id": "boot-09", "distance": 0.32},
+        {"id": "eng-24", "distance": 0.35}
+      ]
+    },
+    {
+      "id": "Q05",
+      "category": "startup-race-init",
+      "question": "initialize session standalone schema migration race",
+      "standaloneQuery": "initialize session",
+      "expectedIds": ["sub-init-03"],
+      "planeCandidates": [
+        {"id": "boot-02", "distance": 0.22},
+        {"id": "boot-03", "distance": 0.23},
+        {"id": "boot-09", "distance": 0.24},
+        {"id": "boot-01", "distance": 0.25},
+        {"id": "boot-06", "distance": 0.26},
+        {"id": "sub-init-03", "distance": 0.30},
+        {"id": "eng-11", "distance": 0.35}
+      ]
+    },
+    {
+      "id": "Q06",
+      "category": "chroma-degraded-with-archive",
+      "question": "ChromaDB Error finding id degraded query envelope",
+      "standaloneQuery": "Chroma Error finding degraded envelope",
+      "expectedIds": ["eng-06"],
+      "planeCandidates": [
+        {"id": "arch-02", "distance": 0.21},
+        {"id": "boot-01", "distance": 0.30},
+        {"id": "boot-02", "distance": 0.31},
+        {"id": "boot-03", "distance": 0.32},
+        {"id": "boot-04", "distance": 0.33},
+        {"id": "boot-05", "distance": 0.34},
+        {"id": "eng-06", "distance": 0.38},
+        {"id": "eng-20", "distance": 0.45}
+      ]
+    },
+    {
+      "id": "Q07",
+      "category": "archive-tombstone-recall",
+      "question": "reversible identity archive archivedAt tombstone recall",
+      "standaloneQuery": "archiveMemoriesByAgentIdentity archivedAt tombstone",
+      "expectedIds": ["eng-07"],
+      "planeCandidates": [
+        {"id": "boot-08", "distance": 0.29},
+        {"id": "boot-10", "distance": 0.30},
+        {"id": "boot-11", "distance": 0.31},
+        {"id": "boot-12", "distance": 0.32},
+        {"id": "boot-13", "distance": 0.33},
+        {"id": "eng-07", "distance": 0.37},
+        {"id": "eng-22", "distance": 0.46}
+      ]
+    },
+    {
+      "id": "Q08",
+      "category": "standalone-ui-auth",
+      "question": "standalone memory-core UI HttpOnly cookie Bearer api",
+      "standaloneQuery": "HttpOnly SameSite Bearer static module",
+      "expectedIds": ["eng-08"],
+      "planeCandidates": [
+        {"id": "boot-01", "distance": 0.31},
+        {"id": "boot-05", "distance": 0.32},
+        {"id": "boot-06", "distance": 0.33},
+        {"id": "boot-07", "distance": 0.34},
+        {"id": "boot-09", "distance": 0.35},
+        {"id": "eng-08", "distance": 0.39}
+      ]
+    },
+    {
+      "id": "Q09",
+      "category": "filesystem-ingestor-pre-lstat",
+      "question": "FileSystemIngestor ignore pattern before lstat coverage failure",
+      "standaloneQuery": "FileSystemIngestor isIgnoredRepositoryPattern lstat",
+      "expectedIds": ["eng-09"],
+      "planeCandidates": [
+        {"id": "boot-02", "distance": 0.30},
+        {"id": "boot-04", "distance": 0.31},
+        {"id": "boot-07", "distance": 0.32},
+        {"id": "boot-08", "distance": 0.33},
+        {"id": "boot-14", "distance": 0.34},
+        {"id": "eng-09", "distance": 0.38},
+        {"id": "eng-19", "distance": 0.44}
+      ]
+    },
+    {
+      "id": "Q10",
+      "category": "post-restore-hook-status",
+      "question": "dispatchPostRestoreHook filesystem-ingestor unmounted graph false acknowledgement",
+      "standaloneQuery": "dispatchPostRestoreHook syncWorkspaceToGraph unmounted",
+      "expectedIds": ["eng-10"],
+      "planeCandidates": [
+        {"id": "boot-01", "distance": 0.28},
+        {"id": "boot-02", "distance": 0.29},
+        {"id": "boot-03", "distance": 0.30},
+        {"id": "boot-04", "distance": 0.31},
+        {"id": "boot-05", "distance": 0.32},
+        {"id": "boot-06", "distance": 0.33},
+        {"id": "eng-10", "distance": 0.37}
+      ]
+    },
+    {
+      "id": "Q11",
+      "category": "sqlite-migration-locking",
+      "question": "SQLite BEGIN IMMEDIATE concurrent facet schema migration",
+      "standaloneQuery": "BEGIN IMMEDIATE facet migration SQLite",
+      "expectedIds": ["eng-11"],
+      "planeCandidates": [
+        {"id": "boot-10", "distance": 0.30},
+        {"id": "boot-11", "distance": 0.31},
+        {"id": "boot-12", "distance": 0.32},
+        {"id": "boot-13", "distance": 0.33},
+        {"id": "boot-14", "distance": 0.34},
+        {"id": "eng-11", "distance": 0.38},
+        {"id": "sub-init-03", "distance": 0.45}
+      ]
+    },
+    {
+      "id": "Q12",
+      "category": "openapi-dual-validator",
+      "question": "openapi.yaml x-standalone-overrides QueryMemoriesRequest ToolService strips parameter",
+      "standaloneQuery": "openapi QueryMemoriesRequest ToolService strips",
+      "expectedIds": ["eng-13"],
+      "planeCandidates": [
+        {"id": "boot-01", "distance": 0.32},
+        {"id": "boot-03", "distance": 0.33},
+        {"id": "boot-05", "distance": 0.34},
+        {"id": "boot-07", "distance": 0.35},
+        {"id": "boot-09", "distance": 0.36},
+        {"id": "eng-13", "distance": 0.40}
+      ]
+    },
+    {
+      "id": "Q13",
+      "category": "public-projection-privacy",
+      "question": "MemoryService public projection omits private decisionContext",
+      "standaloneQuery": "projection public decisionContext private",
+      "expectedIds": ["eng-14"],
+      "planeCandidates": [
+        {"id": "boot-02", "distance": 0.29},
+        {"id": "boot-04", "distance": 0.30},
+        {"id": "boot-06", "distance": 0.31},
+        {"id": "boot-08", "distance": 0.32},
+        {"id": "boot-15", "distance": 0.33},
+        {"id": "eng-14", "distance": 0.37}
+      ]
+    },
+    {
+      "id": "Q14",
+      "category": "wal-append-only-invariant",
+      "question": "standalone WAL append-only source of truth derived SQLite FTS5",
+      "standaloneQuery": "WAL append-only derived SQLite FTS5",
+      "expectedIds": ["eng-17"],
+      "planeCandidates": [
+        {"id": "boot-01", "distance": 0.27},
+        {"id": "boot-02", "distance": 0.28},
+        {"id": "boot-03", "distance": 0.29},
+        {"id": "boot-04", "distance": 0.30},
+        {"id": "boot-05", "distance": 0.31},
+        {"id": "eng-17", "distance": 0.35},
+        {"id": "sub-init-01", "distance": 0.42}
+      ]
+    },
+    {
+      "id": "Q15",
+      "category": "wake-receiver-exclusions",
+      "question": "wake receiver records excluded from FileSystemIngestor graph nodes",
+      "standaloneQuery": "wake-receiver records archive FileSystemIngestor",
+      "expectedIds": ["eng-19"],
+      "planeCandidates": [
+        {"id": "boot-10", "distance": 0.25},
+        {"id": "boot-11", "distance": 0.26},
+        {"id": "boot-15", "distance": 0.27},
+        {"id": "boot-12", "distance": 0.28},
+        {"id": "boot-14", "distance": 0.29},
+        {"id": "eng-19", "distance": 0.34},
+        {"id": "eng-09", "distance": 0.41}
+      ]
+    },
+    {
+      "id": "Q16",
+      "category": "clean-control-mergefrom",
+      "question": "Neo [mergeFrom] child descriptors versus createItems overrides",
+      "standaloneQuery": "mergeFrom child descriptors createItems",
+      "expectedIds": ["eng-04"],
+      "planeCandidates": [
+        {"id": "eng-04", "distance": 0.20},
+        {"id": "eng-05", "distance": 0.35},
+        {"id": "eng-15", "distance": 0.42},
+        {"id": "eng-12", "distance": 0.50},
+        {"id": "eng-16", "distance": 0.55}
+      ]
+    },
+    {
+      "id": "Q17",
+      "category": "clean-control-vdom-set",
+      "question": "VDomUpdate batch multi-config component.set EffectManager",
+      "standaloneQuery": "VDomUpdate EffectManager component set",
+      "expectedIds": ["eng-05"],
+      "planeCandidates": [
+        {"id": "eng-05", "distance": 0.19},
+        {"id": "eng-04", "distance": 0.38},
+        {"id": "eng-16", "distance": 0.44},
+        {"id": "eng-15", "distance": 0.49},
+        {"id": "eng-01", "distance": 0.53}
+      ]
+    },
+    {
+      "id": "Q18",
+      "category": "clean-control-grid-sort",
+      "question": "grid header Button syncSorting removeAddCls store sorters",
+      "standaloneQuery": "syncSorting removeAddCls syncFilteredHeaders",
+      "expectedIds": ["eng-16"],
+      "planeCandidates": [
+        {"id": "eng-16", "distance": 0.18},
+        {"id": "eng-05", "distance": 0.41},
+        {"id": "eng-15", "distance": 0.48},
+        {"id": "eng-04", "distance": 0.52},
+        {"id": "eng-12", "distance": 0.58}
+      ]
+    },
+    {
+      "id": "Q19",
+      "category": "clean-control-aiconfig",
+      "question": "ADR-0019 AiConfig reactive provider SSOT",
+      "standaloneQuery": "ADR-0019 AiConfig reactive SSOT",
+      "expectedIds": ["eng-18"],
+      "planeCandidates": [
+        {"id": "eng-18", "distance": 0.21},
+        {"id": "eng-12", "distance": 0.43},
+        {"id": "eng-21", "distance": 0.49},
+        {"id": "eng-20", "distance": 0.54},
+        {"id": "eng-13", "distance": 0.59}
+      ]
+    },
+    {
+      "id": "Q20",
+      "category": "multi-answer-standalone-harness-walk",
+      "question": "MCP initialize harness metadata and concept walk tenant gate",
+      "standaloneQuery": "clientInfo harness enrichWithConceptWalk buildMemoryResolveCandidate",
+      "expectedIds": ["eng-21", "eng-22"],
+      "planeCandidates": [
+        {"id": "boot-01", "distance": 0.29},
+        {"id": "boot-02", "distance": 0.30},
+        {"id": "boot-03", "distance": 0.31},
+        {"id": "boot-04", "distance": 0.32},
+        {"id": "boot-05", "distance": 0.33},
+        {"id": "eng-21", "distance": 0.36},
+        {"id": "eng-22", "distance": 0.37},
+        {"id": "eng-14", "distance": 0.44}
+      ]
+    }
+  ]
+}
