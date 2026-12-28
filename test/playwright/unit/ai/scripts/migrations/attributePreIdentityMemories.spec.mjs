@@ -56,7 +56,11 @@ test.describe('attributePreIdentityMemories — evidence-bound attribution of pr
             matches = (metadata, where) => !where
                 || (where.$and ? where.$and.every(clause => matches(metadata, clause))
                     : where.$or ? where.$or.some(clause => matches(metadata, clause))
-                        : Object.entries(where).every(([key, value]) => metadata[key] === value)),
+                        : Object.entries(where).every(([key, value]) =>
+                            value && typeof value === 'object' && '$ne' in value
+                                ? metadata[key] !== value.$ne
+                                : metadata[key] === value
+                        )),
             select  = where => [...store].filter(([, metadata]) => matches(metadata, where));
 
         let updated = 0;

@@ -363,7 +363,7 @@ export class StandaloneSqliteIndex {
             WHERE memories_fts MATCH ?
               AND (? = '*' OR m.workspace = ?)
               AND (? IS NULL OR m.session_id = ?)
-              AND (? = 1 OR m.type != '${SESSION_INIT_TURN_TYPE}')
+              AND (? = 1 OR m.type IS NOT '${SESSION_INIT_TURN_TYPE}')
             ORDER BY bm25_score ASC, m.timestamp DESC, m.id DESC
             LIMIT ?
         `);
@@ -396,7 +396,7 @@ export class StandaloneSqliteIndex {
             JOIN memories m ON m.id = memories_fts.id
             WHERE memories_fts MATCH ?
               AND (? = '*' OR m.workspace = ?)
-              AND (? = 1 OR m.type != '${SESSION_INIT_TURN_TYPE}')
+              AND (? = 1 OR m.type IS NOT '${SESSION_INIT_TURN_TYPE}')
             ORDER BY bm25_score ASC, m.timestamp DESC, m.id DESC
         `);
     }
