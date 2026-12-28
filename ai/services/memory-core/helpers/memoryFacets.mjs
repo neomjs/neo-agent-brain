@@ -228,3 +228,119 @@ export function composeFacetSearchText(facets = {}) {
         ...normalized.artifacts
     ].join('\n');
 }
+
+/**
+ * @summary Serializes normalized facet arrays into nullable JSON column strings for SQLite storage.
+ * @param {{decisions?: String[], failures?: String[], artifacts?: String[]}} [facets={}]
+ * @returns {{decisionsJson: (String|null), failuresJson: (String|null), artifactsJson: (String|null)}}
+ */
+export function serializeFacetsToSqliteColumns(facets = {}) {
+    const normalized = normalizeMemoryFacets(facets);
+    return {
+        decisionsJson: normalized.decisions.length > 0 ? JSON.stringify(normalized.decisions) : null,
+        failuresJson : normalized.failures.length  > 0 ? JSON.stringify(normalized.failures)  : null,
+        artifactsJson: normalized.artifacts.length > 0 ? JSON.stringify(normalized.artifacts) : null
+    };
+}
+
+/**
+ * @summary Extracts structured `decisions`, `failures`, and `artifacts` arrays from a SQLite row with `metadata_json` fallback.
+ * @param {Object} row Raw SQLite row from `memories`.
+ * @param {Object|null} [metadata=null] Optional already-parsed `metadata_json` object.
+ * @returns {{decisions: String[], failures: String[], artifacts: String[]}}
+ */
+export function extractSqliteRowFacets(row, metadata = null) {
+    let parsedMeta = metadata;
+    if (!parsedMeta && typeof row?.metadata_json === 'string' && row.metadata_json.length > 0) {
+        try {
+            parsedMeta = JSON.parse(row.metadata_json);
+        } catch {
+            parsedMeta = {};
+        }
+    }
+    return extractMemoryFacets({
+        ...(parsedMeta && typeof parsedMeta === 'object' ? parsedMeta : {}),
+        ...(row?.decisions_json ? {decisions_json: row.decisions_json} : {}),
+        ...(row?.failures_json  ? {failures_json:  row.failures_json}  : {}),
+        ...(row?.artifacts_json ? {artifacts_json: row.artifacts_json} : {})
+    });
+}
+
+/**
+ * @summary Idempotently upgrades pre-facet SQLite databases (`memories` columns + `memories_fts` `facets_text`) without data loss.
+ * @param {Object} db Open `node:sqlite` `DatabaseSync` instance.
+ */
+export function migrateSqliteFacetSchema(db) {
+    const memoryColumns = new Set(db.prepare('PRAGMA table_info(memories)').all().map(col => col.name));
+    let addedMemoryColumn = false;
+
+    for (const colName of ['decisions_json', 'failures_json', 'artifacts_json']) {
+        if (!memoryColumns.has(colName)) {
+            db.exec(`ALTER TABLE memories ADD COLUMN ${colName} TEXT`);
+            addedMemoryColumn = true;
+        }
+    }
+
+    const ftsColumns      = new Set(db.prepare('PRAGMA table_info(memories_fts)').all().map(col => col.name));
+    const needsFtsUpgrade = !ftsColumns.has('facets_text');
+
+    if (!addedMemoryColumn && !needsFtsUpgrade) {
+        return;
+    }
+
+    const existingRows = db.prepare(
+        'SELECT id, workspace, session_id, prompt, thought, response, metadata_json, decisions_json, failures_json, artifacts_json FROM memories'
+    ).all();
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+        if (needsFtsUpgrade) {
+            db.exec(`
+                DROP TABLE memories_fts;
+                CREATE VIRTUAL TABLE memories_fts USING fts5(
+                    id UNINDEXED,
+                    workspace UNINDEXED,
+                    session_id UNINDEXED,
+                    prompt,
+                    thought,
+                    response,
+                    facets_text,
+                    tokenize = 'unicode61'
+                );
+            `);
+        }
+
+        const updateFacetsStmt = db.prepare(
+            'UPDATE memories SET decisions_json = ?, failures_json = ?, artifacts_json = ? WHERE id = ?'
+        );
+        const insertFtsStmt = needsFtsUpgrade
+            ? db.prepare('INSERT INTO memories_fts (id, workspace, session_id, prompt, thought, response, facets_text) VALUES (?, ?, ?, ?, ?, ?, ?)')
+            : null;
+
+        for (const row of existingRows) {
+            const facets = extractSqliteRowFacets(row);
+            const {decisionsJson, failuresJson, artifactsJson} = serializeFacetsToSqliteColumns(facets);
+
+            updateFacetsStmt.run(decisionsJson, failuresJson, artifactsJson, row.id);
+
+            if (insertFtsStmt) {
+                insertFtsStmt.run(
+                    row.id,
+                    row.workspace,
+                    row.session_id,
+                    row.prompt,
+                    row.thought,
+                    row.response,
+                    composeFacetSearchText(facets)
+                );
+            }
+        }
+
+        db.exec('COMMIT');
+    } catch (error) {
+        try {
+            db.exec('ROLLBACK');
+        } catch {}
+        throw error;
+    }
+}

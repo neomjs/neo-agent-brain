@@ -35,7 +35,7 @@ import {
 import {buildMemoryResolveCandidate} from '../../../../../../../ai/services/memory-core/conceptWalkMemoryGate.mjs';
 import MemoryService                 from '../../../../../../../ai/services/memory-core/MemoryService.mjs';
 import StorageRouter                 from '../../../../../../../ai/services/memory-core/managers/StorageRouter.mjs';
-import aiConfig                      from '../../../../../../../ai/mcp/server/memory-core/config.mjs';
+import aiConfig                      from '../../../../../../../ai/mcp/server/memory-core/config.template.mjs';
 import {readPendingWalRecords}       from '../../../../../../../ai/services/memory-core/helpers/memoryWalStore.mjs';
 
 void core;
