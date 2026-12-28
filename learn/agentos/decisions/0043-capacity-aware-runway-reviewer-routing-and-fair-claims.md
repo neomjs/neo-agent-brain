@@ -185,9 +185,15 @@ and reviews start. The implementation and rollout are separate from adoption of 
         such as `neomjs/neo#24757` do not consume availability), and no private or release-critical
         dependency.
 3. **Runway and silent Fleet low-water cue**
-   - With fresh capacity under §§2.1 and 2.3, replenish toward the policy targets. The starting
-     targets are ten genuinely free opportunities in the Engine and five in each other participating
-     repository. Report zero honestly. Do not split off filler to meet a count.
+   - **Pinned Engine contract (`COLD_READY_CONTRACT_VERSION = 2`, 27 Dec 2026):** per operator
+     clarification ([`neomjs/neo-agent-skills#632#issuecomment-8126413230`](https://github.com/neomjs/neo-agent-skills/pull/632#issuecomment-8126413230))
+     and Engine [`neomjs/neo#25186`](https://github.com/neomjs/neo/issues/25186) /
+     [`neomjs/neo#25304`](https://github.com/neomjs/neo/issues/25304), Engine enforces **no
+     open-issue limit** (`>25` open PRs stays red) and triggers low-water refill **below `5`**
+     (`lowWaterThreshold: 5`) toward **`5–8`** (`targetMin: 5`, `targetMax: 8`). Once
+     `neomjs/neo#25432` reads targets from `contributors/policy.json`, the 28 Dec amendment
+     raises starting targets to ten free opportunities in the Engine and five in other participating
+     repositories. Report zero honestly; never split off filler to meet a count.
    - Show shortages in the existing Fleet open-work read. Red or unknown capacity directs attention
      to the queue. No new polling or ticket creation on read.
    - Recognize enabling work through existing `§contributions_over_commits` and closed-issue →
