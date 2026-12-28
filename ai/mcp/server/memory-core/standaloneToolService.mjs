@@ -22,6 +22,92 @@ export const STANDALONE_APPROVED_TOOLS = Object.freeze([
 ]);
 
 /**
+ * Canonical harness slugs for well-known MCP `clientInfo.name` aliases (lowercased, single-spaced).
+ * Unrecognized non-empty client names are preserved verbatim rather than dropped.
+ * @type {Readonly<Record<String, String>>}
+ */
+export const WELL_KNOWN_HARNESS_NAMES = Object.freeze({
+    'antigravity'       : 'antigravity',
+    'antigravity-ide'   : 'antigravity',
+    'claude'            : 'claude-code',
+    'claude code'       : 'claude-code',
+    'claude desktop'    : 'claude-desktop',
+    'claude-cli'        : 'claude-code',
+    'claude-code'       : 'claude-code',
+    'claude-desktop'    : 'claude-desktop',
+    'codeium-windsurf'  : 'windsurf',
+    'codex'             : 'codex',
+    'codex cli'         : 'codex',
+    'codex desktop'     : 'codex',
+    'codex-cli'         : 'codex',
+    'codex-desktop'     : 'codex',
+    'codex-mcp-client'  : 'codex',
+    'copilot'           : 'github-copilot',
+    'cursor'            : 'cursor',
+    'cursor ide'        : 'cursor',
+    'cursor-ide'        : 'cursor',
+    'cursor-vscode'     : 'cursor',
+    'gemini cli'        : 'gemini-cli',
+    'gemini-cli'        : 'gemini-cli',
+    'github copilot'    : 'github-copilot',
+    'github-copilot'    : 'github-copilot',
+    'google-antigravity': 'antigravity',
+    'kimi code'         : 'kimi-code',
+    'kimi-cli'          : 'kimi-code',
+    'kimi-code'         : 'kimi-code',
+    'open-code'         : 'opencode',
+    'openai-codex'      : 'codex',
+    'opencode'          : 'opencode',
+    'visual studio code': 'vscode',
+    'visual-studio-code': 'vscode',
+    'vscode'            : 'vscode',
+    'windsurf'          : 'windsurf',
+    'windsurf-ide'      : 'windsurf'
+});
+
+/**
+ * @summary Normalizes an MCP `clientInfo.name` to a canonical harness slug while preserving unknown non-empty names verbatim.
+ * @param {*} clientName Raw MCP client name from the `initialize` handshake.
+ * @returns {String|null}
+ */
+export function normalizeStandaloneHarnessName(clientName) {
+    if (typeof clientName !== 'string') {
+        return null;
+    }
+
+    const trimmed = clientName.trim();
+    if (!trimmed) {
+        return null;
+    }
+
+    const key = trimmed.toLowerCase().replace(/\s+/g, ' ');
+    return WELL_KNOWN_HARNESS_NAMES[key] ?? trimmed;
+}
+
+/**
+ * @summary Resolves the effective turn `agent` stamp: explicit non-blank caller `agent` wins verbatim, else normalized MCP client name, else `null`.
+ * @param {*} explicitAgent Caller-supplied `add_memory` `agent` argument.
+ * @param {{name?: String, version?: String}|null} [clientInfo=null] Captured MCP `clientInfo` metadata.
+ * @returns {{agent: String|null, clientVersion: String|null}}
+ */
+function resolveStandaloneAgentStamp(explicitAgent, clientInfo = null) {
+    if (typeof explicitAgent === 'string' && explicitAgent.trim().length > 0) {
+        return {agent: explicitAgent, clientVersion: null};
+    }
+
+    const normalizedAgent = normalizeStandaloneHarnessName(clientInfo?.name);
+    if (!normalizedAgent) {
+        return {agent: null, clientVersion: null};
+    }
+
+    const clientVersion = typeof clientInfo?.version === 'string' && clientInfo.version.trim().length > 0
+        ? clientInfo.version.trim()
+        : null;
+
+    return {agent: normalizedAgent, clientVersion};
+}
+
+/**
  * @summary Validates a required non-empty string field on `add_memory`.
  * @param {*} value Field value.
  * @param {String} fieldName Parameter name.
@@ -52,6 +138,7 @@ function throwStandalonePolicyRefused(toolName) {
  * @param {Function} options.getSqliteIndex Returns the active `StandaloneSqliteIndex` instance.
  * @param {Function} options.getWorkspaceInfo Returns `{workspace, workspaceSource}`.
  * @param {Function} options.runHealthcheck Returns the standalone healthcheck payload.
+ * @param {Function|null} [options.getClientInfo=null] Optional callback returning post-`initialize` `{name, version}` MCP client info.
  * @param {String} [options.defaultSessionId=crypto.randomUUID()] Per-process fallback session ID.
  * @returns {{buildToolCatalog: Function, callTool: Function, describeAdvertisedSurface: Function, destroy: Function, listTools: Function, surfaceDigestCarrierTool: String}}
  */
@@ -60,6 +147,7 @@ export function createStandaloneToolService({
     getSqliteIndex,
     getWorkspaceInfo,
     runHealthcheck,
+    getClientInfo    = null,
     defaultSessionId = crypto.randomUUID()
 }) {
     let toolService = null;
@@ -96,10 +184,12 @@ export function createStandaloneToolService({
             const decisionContext = requireNonEmptyString(args.decisionContext, 'decisionContext');
             const response        = requireNonEmptyString(args.response, 'response');
 
-            const config        = getConfig();
-            const sqliteIndex   = getSqliteIndex();
-            const workspaceInfo = getWorkspaceInfo();
-            const sessionId     = (typeof args.sessionId === 'string' && args.sessionId.trim().length > 0)
+            const config                 = getConfig();
+            const sqliteIndex            = getSqliteIndex();
+            const workspaceInfo          = getWorkspaceInfo();
+            const clientInfo             = typeof getClientInfo === 'function' ? getClientInfo() : null;
+            const {agent, clientVersion} = resolveStandaloneAgentStamp(args.agent, clientInfo);
+            const sessionId              = (typeof args.sessionId === 'string' && args.sessionId.trim().length > 0)
                 ? args.sessionId.trim()
                 : ((typeof config.sessionId === 'string' && config.sessionId.trim().length > 0)
                     ? config.sessionId.trim()
@@ -128,7 +218,8 @@ export function createStandaloneToolService({
                     type           : 'agent-interaction',
                     workspace      : workspaceInfo.workspace,
                     workspaceSource: workspaceInfo.workspaceSource,
-                    ...(args.agent ? {agent: args.agent} : {}),
+                    ...(agent ? {agent} : {}),
+                    ...(clientVersion ? {clientVersion} : {}),
                     ...(args.model ? {model: args.model} : {}),
                     ...(args.amountToolCalls !== undefined ? {amountToolCalls: args.amountToolCalls} : {}),
                     ...(args.toolsUsed !== undefined ? {
