@@ -120,9 +120,9 @@ class Viewport extends BaseViewport {
                         hidden: data => !data.errorMessage,
                         text  : data => data.errorMessage || ''
                     },
-                    cls   : ['mc-error-banner'],
-                    flex  : 'none',
-                    role  : 'alert'
+                    cls : ['mc-error-banner'],
+                    flex: 'none',
+                    role: 'alert'
                 },
                 workspace: {
                     module: Container,
@@ -182,6 +182,18 @@ class Viewport extends BaseViewport {
                                     bind       : {store: 'stores.sessions'},
                                     flex       : 1,
                                     listeners  : {select: 'onSessionSelect'}
+                                },
+                                loadMoreSessions: {
+                                    module: Button,
+                                    bind  : {
+                                        disabled: data => data.isLoadingMoreSessions,
+                                        hidden  : data => !data.hasMoreSessions,
+                                        text    : data => data.isLoadingMoreSessions ? 'Loading sessions…' : data.loadMoreSessionsLabel
+                                    },
+                                    cls    : ['mc-load-more-btn'],
+                                    flex   : 'none',
+                                    handler: 'loadMoreSessions',
+                                    text   : 'Load more sessions'
                                 }
                             }
                         },
@@ -234,8 +246,8 @@ class Viewport extends BaseViewport {
                                                 handler : 'onFacetFilter',
                                                 text    : 'All'
                                             }, {
-                                                module  : Button,
-                                                bind    : {
+                                                module: Button,
+                                                bind  : {
                                                     pressed: data => data.activeFacet === 'decisions',
                                                     text   : data => `Decisions (${data.byFacet?.decisions ?? 0})`
                                                 },
@@ -243,8 +255,8 @@ class Viewport extends BaseViewport {
                                                 handler : 'onFacetFilter',
                                                 text    : 'Decisions (0)'
                                             }, {
-                                                module  : Button,
-                                                bind    : {
+                                                module: Button,
+                                                bind  : {
                                                     pressed: data => data.activeFacet === 'failures',
                                                     text   : data => `Failures (${data.byFacet?.failures ?? 0})`
                                                 },
@@ -252,8 +264,8 @@ class Viewport extends BaseViewport {
                                                 handler : 'onFacetFilter',
                                                 text    : 'Failures (0)'
                                             }, {
-                                                module  : Button,
-                                                bind    : {
+                                                module: Button,
+                                                bind  : {
                                                     pressed: data => data.activeFacet === 'artifacts',
                                                     text   : data => `Artifacts (${data.byFacet?.artifacts ?? 0})`
                                                 },
@@ -270,6 +282,18 @@ class Viewport extends BaseViewport {
                                     bind       : {store: 'stores.turns'},
                                     flex       : 1,
                                     listeners  : {select: 'onTurnSelect'}
+                                },
+                                loadMoreTurns: {
+                                    module: Button,
+                                    bind  : {
+                                        disabled: data => data.isLoadingMoreTurns,
+                                        hidden  : data => !data.hasMoreTurns,
+                                        text    : data => data.isLoadingMoreTurns ? 'Loading turns…' : data.loadMoreTurnsLabel
+                                    },
+                                    cls    : ['mc-load-more-btn'],
+                                    flex   : 'none',
+                                    handler: 'loadMoreTurns',
+                                    text   : 'Load more turns'
                                 }
                             }
                         },
@@ -281,8 +305,8 @@ class Viewport extends BaseViewport {
                                 store       : 'stores.turns',
                                 turnId      : data => data.selectedTurnId
                             },
-                            cls        : ['mc-pane', 'mc-inspector-zone'],
-                            tag        : 'section'
+                            cls: ['mc-pane', 'mc-inspector-zone'],
+                            tag: 'section'
                         }
                     }
                 }
