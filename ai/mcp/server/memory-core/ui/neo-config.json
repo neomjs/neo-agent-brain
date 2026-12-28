@@ -1,0 +1,11 @@
+{
+    "appPath"         : "../../app.mjs",
+    "basePath"        : "./",
+    "environment"     : "development",
+    "mainPath"        : "./Main.mjs",
+    "mainThreadAddons": ["Navigator", "Stylesheet", "WS/AuthToken"],
+    "themes"          : [],
+    "useFontAwesome"  : false,
+    "useSharedWorkers": false,
+    "workerBasePath"  : "./node_modules/neo.mjs/src/worker/"
+}

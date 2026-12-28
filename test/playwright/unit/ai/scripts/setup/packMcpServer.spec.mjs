@@ -188,6 +188,18 @@ test.describe('ai/scripts/setup/packMcpServer', () => {
                 expect(tarballEntries.some(entry => entry.includes(forbidden))).toBe(false);
             }
             expect(tarballEntries.some(entry => /GraphService\.mjs|MemoryService\.mjs|SessionService\.mjs|\/storage\/SQLite\.mjs/.test(entry))).toBe(false);
+            for (const uiEntry of [
+                'package/ai/mcp/server/memory-core/ui/index.html',
+                'package/ai/mcp/server/memory-core/ui/neo-config.json',
+                'package/ai/mcp/server/memory-core/ui/app.mjs',
+                'package/ai/mcp/server/memory-core/ui/Viewport.mjs',
+                'package/ai/mcp/server/memory-core/ui/ViewportController.mjs',
+                'package/ai/mcp/server/memory-core/ui/ViewportStateProvider.mjs',
+                'package/ai/mcp/server/memory-core/ui/util/Format.mjs',
+                'package/ai/mcp/server/memory-core/ui/resources/css/explorer.css'
+            ]) {
+                expect(tarballEntries, `packed neo-memory-core tarball must include ${uiEntry}`).toContain(uiEntry);
+            }
 
             const pkgDir    = path.join(sandboxDir, 'package');
             const repoDir   = path.join(sandboxDir, 'repo');

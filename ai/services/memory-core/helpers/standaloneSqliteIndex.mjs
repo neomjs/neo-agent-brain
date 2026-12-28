@@ -29,17 +29,22 @@ export function resolveTurnHarness(row, metadata) {
 }
 
 /**
- * @summary Evaluates optional explorer `agent`, `harness`, and `facet` filters against a single row.
+ * @summary Evaluates optional explorer `session`, `agent`, `harness`, and `facet` filters against a single row.
  * @param {Object} row Raw SQLite row from `memories`.
  * @param {Object} metadata Parsed `metadata_json` object.
  * @param {{artifacts: String[], decisions: String[], failures: String[]}} facets Extracted facet arrays.
  * @param {Object} [filters={}]
+ * @param {String} [filters.session] Optional exact session identifier filter.
  * @param {String} [filters.agent] Optional exact case-insensitive agent filter.
  * @param {String} [filters.harness] Optional exact case-insensitive harness filter.
  * @param {String} [filters.facet] Optional comma-separated facet filter (`decisions`, `failures`, `artifacts`).
  * @returns {Boolean}
  */
-function matchesExplorerFilters(row, metadata, facets, {agent, harness, facet} = {}) {
+function matchesExplorerFilters(row, metadata, facets, {session, agent, harness, facet} = {}) {
+    if (typeof session === 'string' && session.trim().length > 0 && String(row.session_id ?? '').trim() !== session.trim()) {
+        return false;
+    }
+
     if (typeof agent === 'string' && agent.trim().length > 0) {
         const expected = agent.trim().toLowerCase();
         const actual   = String(row.agent ?? '').trim().toLowerCase();
@@ -1036,10 +1041,11 @@ export class StandaloneSqliteIndex {
     }
 
     /**
-     * @summary Searches or lists turns with optional agent, harness, and structured facet filters for read-only explorer APIs.
+     * @summary Searches or lists turns with optional session, agent, harness, and structured facet filters for read-only explorer APIs.
      * @param {Object} [options={}]
      * @param {String} [options.query=''] Optional FTS5 search query; empty lists reverse-chronologically.
      * @param {String} [options.workspace='*'] Workspace filter or `'*'` for all workspaces.
+     * @param {String} [options.session] Optional exact session identifier filter.
      * @param {String} [options.agent] Optional exact case-insensitive agent filter.
      * @param {String} [options.harness] Optional exact case-insensitive harness filter.
      * @param {String} [options.facet] Optional comma-separated facet filter (`decisions`, `failures`, `artifacts`).
@@ -1050,6 +1056,7 @@ export class StandaloneSqliteIndex {
     searchUiMemories({
         query     = '',
         workspace = '*',
+        session,
         agent,
         harness,
         facet,
@@ -1090,7 +1097,7 @@ export class StandaloneSqliteIndex {
             const metadata = safeParseJson(row.metadata_json, {});
             const facets   = extractSqliteRowFacets(row, metadata);
 
-            if (!matchesExplorerFilters(row, metadata, facets, {agent, harness, facet})) {
+            if (!matchesExplorerFilters(row, metadata, facets, {session, agent, harness, facet})) {
                 continue;
             }
 

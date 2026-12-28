@@ -30,6 +30,16 @@ const DEFAULT_STATIC_DIR = path.resolve(path.dirname(__filename), '..', 'ui');
  */
 export const LOOPBACK_HOST = '127.0.0.1';
 
+/**
+ * HttpOnly SameSite=Strict loopback cookie minted on authenticated HTML shell boot with its own
+ * independent random 32-byte secret so browser ES module, stylesheet, and Web Worker subresources
+ * authenticate without exposing or sharing the `/api/*` bearer token across loopback ports.
+ * API routes (`/api/*`) strictly require `Authorization: Bearer <token>` or `?token=<token>` and
+ * refuse this cookie value everywhere.
+ * @type {String}
+ */
+export const UI_SESSION_COOKIE_NAME = 'neo_mc_ui_token';
+
 const SECURITY_HEADERS = Object.freeze({
     'Cache-Control'         : 'no-store',
     'Referrer-Policy'       : 'no-referrer',
@@ -61,7 +71,7 @@ const FALLBACK_INDEX_HTML = [
     '  <ul>',
     '    <li><code>GET /api/sessions</code></li>',
     '    <li><code>GET /api/sessions/:id/turns</code></li>',
-    '    <li><code>GET /api/search?q=&amp;agent=&amp;facet=&amp;limit=</code></li>',
+    '    <li><code>GET /api/search?q=&amp;session=&amp;agent=&amp;harness=&amp;facet=&amp;limit=</code></li>',
     '    <li><code>GET /api/stats</code></li>',
     '  </ul>',
     '</body>',
@@ -106,6 +116,31 @@ export function extractRequestToken(req, parsedUrl) {
 
     const queryToken = parsedUrl.searchParams.get('token');
     return typeof queryToken === 'string' && queryToken.length > 0 ? queryToken : null;
+}
+
+/**
+ * @summary Extracts the loopback static-asset session token from `Cookie` headers, if present.
+ * @param {import('node:http').IncomingMessage} req HTTP request.
+ * @returns {String|null}
+ */
+export function extractCookieToken(req) {
+    const cookieHeader = req?.headers?.cookie;
+
+    if (typeof cookieHeader !== 'string' || cookieHeader.length === 0) {
+        return null;
+    }
+
+    const prefix = `${UI_SESSION_COOKIE_NAME}=`;
+
+    for (const part of cookieHeader.split(';')) {
+        const trimmed = part.trim();
+        if (trimmed.startsWith(prefix)) {
+            const value = trimmed.slice(prefix.length).trim();
+            return value.length > 0 ? value : null;
+        }
+    }
+
+    return null;
 }
 
 /**
@@ -212,14 +247,16 @@ function resolveSafeStaticFile(rootDir, relativePathname) {
  * @param {import('node:http').ServerResponse} res HTTP response.
  * @param {String} filePath Absolute verified file path.
  * @param {Boolean} isHead Whether the request method is `HEAD`.
+ * @param {Object<String,String>} [extraHeaders={}] Optional response headers (e.g. `Set-Cookie`).
  */
-function serveStaticFile(res, filePath, isHead) {
+function serveStaticFile(res, filePath, isHead, extraHeaders = {}) {
     const ext         = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     const body        = fs.readFileSync(filePath);
 
     res.writeHead(200, {
         ...SECURITY_HEADERS,
+        ...extraHeaders,
         'Content-Length': String(body.length),
         'Content-Type'  : contentType
     });
@@ -287,6 +324,7 @@ class StandaloneUiServer extends Base {
 
     baseUrl      = null
     closePromise = null
+    cookieToken  = null
     host         = LOOPBACK_HOST
     ownsIndex    = false
     server       = null
@@ -326,8 +364,16 @@ class StandaloneUiServer extends Base {
             return;
         }
 
-        const presentedToken = extractRequestToken(req, parsedUrl);
-        if (!matchesLocalBearerToken(presentedToken, this.token)) {
+        const pathname              = parsedUrl.pathname;
+        const isApiRoute            = pathname === '/api' || pathname.startsWith('/api/');
+        const hasExplicitCredential = (typeof req.headers?.authorization === 'string' && req.headers.authorization.length > 0)
+            || parsedUrl.searchParams.has('token');
+        const explicitToken         = extractRequestToken(req, parsedUrl);
+        const authorized            = (isApiRoute || hasExplicitCredential)
+            ? matchesLocalBearerToken(explicitToken, this.token)
+            : matchesLocalBearerToken(extractCookieToken(req), this.cookieToken);
+
+        if (!authorized) {
             writeEmptyResponse(res, 401);
             return;
         }
@@ -339,7 +385,6 @@ class StandaloneUiServer extends Base {
         }
 
         const isHead             = method === 'HEAD';
-        const pathname           = parsedUrl.pathname;
         const params             = parsedUrl.searchParams;
         const defaultWs          = typeof this.workspace === 'string' && this.workspace.trim() ? this.workspace.trim() : '*';
         const effectiveWorkspace = params.get('workspace')?.trim() || defaultWs;
@@ -395,6 +440,7 @@ class StandaloneUiServer extends Base {
             const payload = activeIndex.searchUiMemories({
                 query    : params.get('q')       ?? '',
                 workspace: effectiveWorkspace,
+                session  : params.get('session') ?? undefined,
                 agent    : params.get('agent')   ?? undefined,
                 harness  : params.get('harness') ?? undefined,
                 facet    : params.get('facet')   ?? undefined,
@@ -432,9 +478,12 @@ class StandaloneUiServer extends Base {
 
         const relStaticPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
         const resolvedFile  = resolveSafeStaticFile(this.staticRoot, relStaticPath);
+        const bootHeaders   = (pathname === '/' || pathname === '/index.html') && hasExplicitCredential
+            ? {'Set-Cookie': `${UI_SESSION_COOKIE_NAME}=${this.cookieToken}; HttpOnly; SameSite=Strict; Path=/`}
+            : {};
 
         if (resolvedFile) {
-            serveStaticFile(res, resolvedFile, isHead);
+            serveStaticFile(res, resolvedFile, isHead, bootHeaders);
             return;
         }
 
@@ -442,6 +491,7 @@ class StandaloneUiServer extends Base {
             const body = Buffer.from(FALLBACK_INDEX_HTML, 'utf8');
             res.writeHead(200, {
                 ...SECURITY_HEADERS,
+                ...bootHeaders,
                 'Content-Length': String(body.length),
                 'Content-Type'  : 'text/html; charset=utf-8'
             });
@@ -480,7 +530,13 @@ class StandaloneUiServer extends Base {
             throw new TypeError('standaloneUiServer: token must be a canonical 32-byte unpadded-base64url local bearer token.');
         }
 
-        this.token = sessionToken;
+        let cookieToken = generateLocalBearerToken();
+        while (cookieToken === sessionToken) {
+            cookieToken = generateLocalBearerToken();
+        }
+
+        this.token       = sessionToken;
+        this.cookieToken = cookieToken;
 
         if (!this.sqliteIndex) {
             this.sqliteIndex = new StandaloneSqliteIndex({

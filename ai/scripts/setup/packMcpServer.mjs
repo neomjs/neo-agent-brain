@@ -121,6 +121,14 @@ args    = ["-y", "${name}"]
 
 Workspaces created with \`npx neo-app --memory\` configure this server alongside Neural Link automatically.
 
+## Local Timeline & Search Explorer
+
+Inspect cross-harness sessions, FTS5 search results, and structured facets locally in your browser:
+
+\`\`\`bash
+npx -y ${name} ui
+\`\`\`
+
 ## Storage & promotion
 
 Turns are appended to \`~/.neo-ai/memory-core/wal/wal-YYYY-MM-DD.jsonl\` and indexed in
@@ -171,7 +179,8 @@ export const PACK_TARGETS = Object.freeze({
         ]),
         assets: Object.freeze([
             'ai/mcp/server/memory-core/openapi.yaml',
-            'ai/mcp/server/memory-core/server.json'
+            'ai/mcp/server/memory-core/server.json',
+            'ai/mcp/server/memory-core/ui'
         ]),
         scripts: null,
         readme : memoryCoreReadme
@@ -370,6 +379,43 @@ export function resolvePublishTarget({eventName, inputServer, changedFiles = []}
 }
 
 /**
+ * @summary Expands declared static asset files and directories into sorted root-relative file paths.
+ * @param {String} root Checkout root directory.
+ * @param {ReadonlyArray<String>} entries Declared relative file or directory asset paths.
+ * @returns {String[]}
+ */
+export function expandTargetAssets(root, entries) {
+    const resolved = [];
+
+    const walkDir = relDir => {
+        const absDir = path.join(root, relDir);
+        for (const entry of fs.readdirSync(absDir, {withFileTypes: true})) {
+            const childRel = path.posix.join(relDir, entry.name);
+            if (entry.isDirectory()) {
+                walkDir(childRel);
+            } else if (entry.isFile()) {
+                resolved.push(childRel);
+            }
+        }
+    };
+
+    for (const relEntry of entries) {
+        const absEntry = path.join(root, relEntry);
+        if (!fs.existsSync(absEntry)) {
+            throw new Error(`packMcpServer: declared asset "${relEntry}" does not exist under ${root}`);
+        }
+        const stat = fs.statSync(absEntry);
+        if (stat.isDirectory()) {
+            walkDir(relEntry);
+        } else if (stat.isFile()) {
+            resolved.push(relEntry);
+        }
+    }
+
+    return resolved.sort();
+}
+
+/**
  * @summary Assembles a standalone MCP server package directory (and optional npm tarball) for the named target.
  * @param {Object} options
  * @param {String} [options.target='neural-link'] Target key (`'neural-link'` | `'memory-core'`).
@@ -406,9 +452,11 @@ export async function packMcpServer({
 
     assertNoForbiddenDeps(target, packages, forbiddenDeps);
 
+    const expandedAssets = expandTargetAssets(root, spec.assets);
+
     fs.rmSync(out, {force: true, recursive: true});
 
-    for (const file of [...files, ...spec.assets]) {
+    for (const file of [...files, ...expandedAssets]) {
         fs.mkdirSync(path.dirname(path.join(out, file)), {recursive: true});
         fs.copyFileSync(path.join(root, file), path.join(out, file));
     }
@@ -428,7 +476,7 @@ export async function packMcpServer({
         engines    : brain.engines,
         bin        : {[npm.identifier]: `${spec.serverDir}/standalone.mjs`},
         ...(spec.scripts ? {scripts: {...spec.scripts}} : {}),
-        files       : [...new Set([...files, ...spec.assets].map(file => file.split('/')[0]))].sort(),
+        files       : [...new Set([...files, ...expandedAssets].map(file => file.split('/')[0]))].sort(),
         dependencies: Object.fromEntries(packages.map(name => [name, publishedRange(brain, name, root)]))
     };
 
