@@ -69,6 +69,11 @@ const
             deadlineSpellings: ['new AbortController()'],
             role             : 'Hook-to-MCP turn-presence beacon write transport.'
         },
+        'mcp/server/memory-core/ui/ViewportController.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['new AbortController()'],
+            role             : 'Read-only standalone explorer request lane cancellation on filter change or teardown.'
+        },
         'mcp/server/shared/services/AuthService.mjs': {
             probeSurface     : false,
             deadlineSpellings: ['AbortSignal.timeout()'],
@@ -1233,7 +1238,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(35);
+        expect(liveModules.length).toBe(36);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];
