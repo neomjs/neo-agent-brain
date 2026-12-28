@@ -518,12 +518,20 @@ export async function runUiCli(parsed, {
         effectiveWorkspace = resolved.workspace;
     }
 
+    let resolvedNodeModulesRoot = path.join(packageRoot, 'node_modules');
+    try {
+        const neoPkgDir = path.dirname(fileURLToPath(import.meta.resolve('neo.mjs/package.json')));
+        if (path.basename(neoPkgDir) === 'neo.mjs') {
+            resolvedNodeModulesRoot = path.dirname(neoPkgDir);
+        }
+    } catch {}
+
     const handle = await startStandaloneUiServer({
         indexPath      : placement.NEO_MC_STANDALONE_INDEX_PATH,
         walDir         : placement.NEO_MEMORY_WAL_DIR,
         workspace      : effectiveWorkspace,
         port           : parsed.port ?? 0,
-        nodeModulesRoot: path.join(packageRoot, 'node_modules')
+        nodeModulesRoot: resolvedNodeModulesRoot
     });
 
     stdout?.write?.(`${handle.url}\n`);

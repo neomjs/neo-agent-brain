@@ -30,6 +30,14 @@ const DEFAULT_STATIC_DIR = path.resolve(path.dirname(__filename), '..', 'ui');
  */
 export const LOOPBACK_HOST = '127.0.0.1';
 
+/**
+ * HttpOnly SameSite=Strict loopback cookie minted on authenticated HTML shell boot so browser
+ * ES module, stylesheet, and Web Worker subresources authenticate without exposing the token on URLs.
+ * API routes (`/api/*`) never accept this cookie and strictly require `Authorization: Bearer` or `?token=`.
+ * @type {String}
+ */
+export const UI_SESSION_COOKIE_NAME = 'neo_mc_ui_token';
+
 const SECURITY_HEADERS = Object.freeze({
     'Cache-Control'         : 'no-store',
     'Referrer-Policy'       : 'no-referrer',
@@ -106,6 +114,31 @@ export function extractRequestToken(req, parsedUrl) {
 
     const queryToken = parsedUrl.searchParams.get('token');
     return typeof queryToken === 'string' && queryToken.length > 0 ? queryToken : null;
+}
+
+/**
+ * @summary Extracts the loopback static-asset session token from `Cookie` headers, if present.
+ * @param {import('node:http').IncomingMessage} req HTTP request.
+ * @returns {String|null}
+ */
+export function extractCookieToken(req) {
+    const cookieHeader = req?.headers?.cookie;
+
+    if (typeof cookieHeader !== 'string' || cookieHeader.length === 0) {
+        return null;
+    }
+
+    const prefix = `${UI_SESSION_COOKIE_NAME}=`;
+
+    for (const part of cookieHeader.split(';')) {
+        const trimmed = part.trim();
+        if (trimmed.startsWith(prefix)) {
+            const value = trimmed.slice(prefix.length).trim();
+            return value.length > 0 ? value : null;
+        }
+    }
+
+    return null;
 }
 
 /**
@@ -212,14 +245,16 @@ function resolveSafeStaticFile(rootDir, relativePathname) {
  * @param {import('node:http').ServerResponse} res HTTP response.
  * @param {String} filePath Absolute verified file path.
  * @param {Boolean} isHead Whether the request method is `HEAD`.
+ * @param {Object<String,String>} [extraHeaders={}] Optional response headers (e.g. `Set-Cookie`).
  */
-function serveStaticFile(res, filePath, isHead) {
+function serveStaticFile(res, filePath, isHead, extraHeaders = {}) {
     const ext         = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     const body        = fs.readFileSync(filePath);
 
     res.writeHead(200, {
         ...SECURITY_HEADERS,
+        ...extraHeaders,
         'Content-Length': String(body.length),
         'Content-Type'  : contentType
     });
@@ -326,7 +361,15 @@ class StandaloneUiServer extends Base {
             return;
         }
 
-        const presentedToken = extractRequestToken(req, parsedUrl);
+        const pathname              = parsedUrl.pathname;
+        const isApiRoute            = pathname === '/api' || pathname.startsWith('/api/');
+        const hasExplicitCredential = (typeof req.headers?.authorization === 'string' && req.headers.authorization.length > 0)
+            || parsedUrl.searchParams.has('token');
+        const explicitToken         = extractRequestToken(req, parsedUrl);
+        const presentedToken        = (isApiRoute || hasExplicitCredential)
+            ? explicitToken
+            : extractCookieToken(req);
+
         if (!matchesLocalBearerToken(presentedToken, this.token)) {
             writeEmptyResponse(res, 401);
             return;
@@ -339,7 +382,6 @@ class StandaloneUiServer extends Base {
         }
 
         const isHead             = method === 'HEAD';
-        const pathname           = parsedUrl.pathname;
         const params             = parsedUrl.searchParams;
         const defaultWs          = typeof this.workspace === 'string' && this.workspace.trim() ? this.workspace.trim() : '*';
         const effectiveWorkspace = params.get('workspace')?.trim() || defaultWs;
@@ -432,9 +474,12 @@ class StandaloneUiServer extends Base {
 
         const relStaticPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
         const resolvedFile  = resolveSafeStaticFile(this.staticRoot, relStaticPath);
+        const bootHeaders   = (pathname === '/' || pathname === '/index.html') && hasExplicitCredential
+            ? {'Set-Cookie': `${UI_SESSION_COOKIE_NAME}=${this.token}; HttpOnly; SameSite=Strict; Path=/`}
+            : {};
 
         if (resolvedFile) {
-            serveStaticFile(res, resolvedFile, isHead);
+            serveStaticFile(res, resolvedFile, isHead, bootHeaders);
             return;
         }
 
@@ -442,6 +487,7 @@ class StandaloneUiServer extends Base {
             const body = Buffer.from(FALLBACK_INDEX_HTML, 'utf8');
             res.writeHead(200, {
                 ...SECURITY_HEADERS,
+                ...bootHeaders,
                 'Content-Length': String(body.length),
                 'Content-Type'  : 'text/html; charset=utf-8'
             });
