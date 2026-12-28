@@ -77,8 +77,8 @@ test.describe('claim-responder and merge-comment workflow caller contract', () =
         expect(condition).toContain("github.event.issue.state == 'open'");
         expect(condition).toContain("github.event.comment.user.type != 'Bot'");
         expect(condition).toContain('["COLLABORATOR","MEMBER","OWNER"]');
-        expect(condition).toContain("contains(github.event.issue.labels.*.name, 'good first issue')");
-        expect(condition).toContain("contains(github.event.issue.labels.*.name, 'help wanted')");
+        const labels = Array.from(condition.matchAll(/contains\(github\.event\.issue\.labels\.\*\.name, '([^']+)'\)/g), match => match[1]);
+        expect(labels.sort()).toEqual(['good first issue', 'help appreciated', 'help wanted']);
         expect(condition).toContain("github.event_name == 'pull_request_target'");
         expect(condition).toContain("github.event.pull_request.user.type != 'Bot'");
     });
