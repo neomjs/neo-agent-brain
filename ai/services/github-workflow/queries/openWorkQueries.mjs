@@ -59,7 +59,7 @@ function snapshotQuery(name, includeOutside = false) {
           author {
             __typename
             login
-            ${includeOutside ? '... on User { databaseId }' : ''}
+            ... on User { databaseId }
           }
           repository {
             nameWithOwner
@@ -153,12 +153,13 @@ function snapshotQuery(name, includeOutside = false) {
             }
             nodes {
               ${includeOutside ? 'id url body updatedAt' : ''}
+              fullDatabaseId
               createdAt
               authorAssociation
               author {
                 __typename
                 ${includeOutside ? '... on Node { id }' : ''}
-                ${includeOutside ? '... on User { databaseId }' : ''}
+                ... on User { databaseId }
                 login
               }
             }
@@ -172,6 +173,7 @@ function snapshotQuery(name, includeOutside = false) {
               authorAssociation
               author {
                 __typename
+                ... on User { databaseId }
                 login
               }
             }

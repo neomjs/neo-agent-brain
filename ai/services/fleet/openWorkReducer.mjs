@@ -307,21 +307,37 @@ function reviewerOf(reviewer, identities) {
 const MEMBERS = Object.freeze(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
 /**
+ * @summary Keep the account number independent of the display login. A bot never stands for a person.
+ * @param {Object} author GitHub author on the PR, a comment or a submitted review
+ * @returns {Number|null} Numeric GitHub user ID if observed
+ * @private
+ */
+function accountNumber(author) {
+    const id = author?.databaseId;
+    return author?.__typename === 'User' && Number.isSafeInteger(id) && id > 0 ? id : null
+}
+
+/**
  * @summary One comment or submitted review as a turn of the PR's conversation: when, by whom, and whether a
  * member (a seat or a repository member) or someone outside took it. A review never submitted has no time and
  * is no turn.
  * @param {Object} item A comment or review node.
  * @param {String|null} at Its `createdAt` or `submittedAt`.
  * @param {{byLogin: Function}} identities
- * @returns {{at: String, by: String|null, member: Boolean, bot?: true}|null}
+ * @param {String} [fullDatabaseId] Decimal issue-comment ID. Submitted reviews have a separate ID space.
+ * @returns {{at: String, by: String|null, member: Boolean, bot?: true, speakerId?: Number, commentId?: Number}|null}
  * @private
  */
-function turnOf(item, at, identities) {
+function turnOf(item, at, identities, fullDatabaseId) {
     if (typeof at !== 'string' || !at) return null;
 
-    const by = reviewerOf(item?.author, identities);
+    const by        = reviewerOf(item?.author, identities),
+          speakerId = accountNumber(item?.author),
+          commentId = Number(fullDatabaseId);
 
     return {at, by, member: Boolean(by?.startsWith('@')) || MEMBERS.includes(item?.authorAssociation),
+        ...(speakerId ? {speakerId} : {}),
+        ...(Number.isSafeInteger(commentId) && commentId > 0 && String(commentId) === fullDatabaseId ? {commentId} : {}),
         ...(item?.author?.__typename === 'Bot' ? {bot: true} : {})}
 }
 
@@ -362,6 +378,7 @@ export function normalizePullRequest(node, identities, {apiBase = null} = {}) {
     const
         repo            = node.repository?.nameWithOwner ?? null,
         owner           = ownerOf(node, identities),
+        authorId        = accountNumber(node.author),
         ownerAuthorName = AUTHOR_LINE.exec(node.body ?? '')?.[1]?.trim() ?? null,
         ownerComplete   = !(owner.kind === 'unowned' && Boolean(ownerAuthorName) && identities?.complete?.() === false),
         commit          = node.commits?.nodes?.[0]?.commit,
@@ -390,7 +407,7 @@ export function normalizePullRequest(node, identities, {apiBase = null} = {}) {
             return {...judged(item), at: item?.submittedAt ?? null, ...(reviewerId ? {reviewerId} : {})};
         }),
         // the conversation's latest comments and submitted reviews, oldest first
-        turns           = [...connectionOf(node.comments).nodes.map(item => turnOf(item, item?.createdAt, identities)),
+        turns           = [...connectionOf(node.comments).nodes.map(item => turnOf(item, item?.createdAt, identities, item?.fullDatabaseId)),
             ...connectionOf(node.reviews).nodes.map(item => turnOf(item, item?.submittedAt, identities))]
             .filter(Boolean).sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0),
         // an item naming no reviewer is unknown, so its list is known only as far as it resolves
@@ -464,6 +481,7 @@ export function normalizePullRequest(node, identities, {apiBase = null} = {}) {
         bot              : node.author?.__typename === 'Bot',
         runApproval,
         owner,
+        ...(authorId ? {authorId} : {}),
         ownerName        : ownerAuthorName,
         disclosedFamilies: outside ? disclosedFamiliesOf({
             body          : node.body ?? '',

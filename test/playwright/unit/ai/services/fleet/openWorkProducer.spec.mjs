@@ -477,7 +477,7 @@ test.describe('openWorkProducer — each seat reads its own work with its own PA
         await createOpenWorkProducer({readers: ada(query), repos: async () => ['acme/app'], identities,
             now: clock('2026-11-16T10:00:00Z')}).pulse();
         expect(calls.map(call => call.kind)).toEqual(['open', 'held', 'outside']);
-        const leanComments = /comments\s*\(last:\s*10\)\s*\{\s*pageInfo\s*\{\s*hasPreviousPage\s*\}\s*nodes\s*\{\s*createdAt\s+authorAssociation\s+author\s*\{\s*__typename\s+login\s*\}\s*\}\s*\}/;
+        const leanComments = /comments\s*\(last:\s*10\)\s*\{\s*pageInfo\s*\{\s*hasPreviousPage\s*\}\s*nodes\s*\{\s*fullDatabaseId\s+createdAt\s+authorAssociation\s+author\s*\{\s*__typename\s+\.\.\.\s+on\s+User\s*\{\s*databaseId\s*\}\s+login\s*\}\s*\}\s*\}/;
         for (const {document} of calls.filter(call => call.kind !== 'outside')) {
             expect(document).not.toMatch(/\bcontexts\s*\(/);
             expect(document.match(/\bcomments\s*\(/g)).toHaveLength(1);
@@ -487,7 +487,7 @@ test.describe('openWorkProducer — each seat reads its own work with its own PA
         const outside = calls.find(call => call.kind === 'outside').document;
         expect(outside).toMatch(/\bcontexts\s*\(/);
         expect(outside.match(/\bcomments\s*\(/g)).toHaveLength(1);
-        expect(outside).toMatch(/comments\s*\(last:\s*10\)\s*\{\s*pageInfo\s*\{\s*hasPreviousPage\s*\}\s*nodes\s*\{\s*id\s+url\s+body\s+updatedAt\s+createdAt\s+authorAssociation\s+author\s*\{\s*__typename\s+\.\.\.\s+on\s+Node\s*\{\s*id\s*\}\s+\.\.\.\s+on\s+User\s*\{\s*databaseId\s*\}\s+login\s*\}/);
+        expect(outside).toMatch(/comments\s*\(last:\s*10\)\s*\{\s*pageInfo\s*\{\s*hasPreviousPage\s*\}\s*nodes\s*\{\s*id\s+url\s+body\s+updatedAt\s+fullDatabaseId\s+createdAt\s+authorAssociation\s+author\s*\{\s*__typename\s+\.\.\.\s+on\s+Node\s*\{\s*id\s*\}\s+\.\.\.\s+on\s+User\s*\{\s*databaseId\s*\}\s+login\s*\}/);
         expect(outside).not.toBe(queryDocuments.OPEN_WORK_SNAPSHOT);
         expect(outside).toBe(queryDocuments.OPEN_WORK_OUTSIDE_SNAPSHOT);
     });
