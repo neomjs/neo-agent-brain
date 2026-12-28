@@ -81,6 +81,7 @@ import {
     verifyArchitectureDebtRoutes,
     verifyUpdatePrReviewDebt
 } from './shared/prReviewArchitectureDebt.mjs';
+import {parseSeatedReviewerState, reservedInvitations} from './shared/reviewerRequests.mjs';
 import {resolveRepositoryTarget} from './shared/repositoryTarget.mjs';
 import nullIfNotFound            from './shared/nullIfNotFound.mjs';
 
@@ -287,45 +288,6 @@ function normalizeRequestedReviewer(node) {
     }
 
     return {kind: 'unknown', login: null};
-}
-
-/**
- * @summary Reads the reviewer state GitHub actually seated out of a `requested_reviewers` REST response.
- *
- * The `POST`/`DELETE` `requested_reviewers` endpoints answer with the full pull-request object, whose
- * `requested_reviewers` / `requested_teams` arrays are the post-mutation truth. That makes the response
- * itself the verification channel — no follow-up read is needed, and none should be added: a second call
- * would open a window in which a concurrent change could make the read disagree with what this call did.
- *
- * Logins are lower-cased because GitHub treats them case-insensitively (a caller passing `Neo-GPT` is
- * seated as `neo-gpt`); comparing raw would report a seated reviewer as missing.
- *
- * @param {string} stdout Raw `gh api` stdout for the mutation.
- * @returns {{users: Set<string>, teams: Set<string>}|null} Seated logins/slugs, or `null` when the payload
- * does not carry the expected shape — an unverifiable result the caller must surface as a failure rather
- * than degrade into an echo of its own request.
- */
-function parseSeatedReviewerState(stdout) {
-    let parsed;
-
-    try {
-        parsed = JSON.parse(stdout);
-    } catch {
-        return null;
-    }
-
-    const {requested_reviewers: users, requested_teams: teams} = parsed || {};
-
-    // Both arrays must be present. A payload missing them proves nothing about who is seated, and
-    // treating "absent" as "empty" would silently resurrect the false-success this guard exists to stop.
-    if (!Array.isArray(users) || !Array.isArray(teams)) {
-        return null;
-    }
-
-    return {
-        users: new Set(users.map(user => user?.login?.toLowerCase()).filter(Boolean)),
-        teams: new Set(teams.map(team => team?.slug?.toLowerCase()).filter(Boolean))
-    };
 }
 
 /**
@@ -3420,6 +3382,7 @@ class PullRequestService extends Base {
      * @param {object}    options
      * @param {number}    options.pr_number          The number of the pull request.
      * @param {string[]}  [options.reviewers]        Array of GitHub user logins to add or remove as reviewers.
+     * @param {String}    [options.reviewPurpose]    Why a new reserved reviewer is needed for an expert read.
      * @param {string[]}  [options.team_reviewers]   Array of bare team slugs (no owner prefix — the REST endpoint takes slugs directly).
      * @param {string}    options.action             Either `'add'` or `'remove'`.
      * @param {String}    [options.repo]             Optional bare name or owner/name repository target.
@@ -3427,7 +3390,8 @@ class PullRequestService extends Base {
      * @param {Function}  [dependencies.execFn]      Shell execution seam.
      * @param {Function}  [dependencies.waitFn]      Retry-delay seam.
      * @param {Number}    [dependencies.mergeabilityAttempts] Maximum mergeability reads.
-     * @returns {Promise<object>} On success, a message plus `verifiedReviewers` / `verifiedTeamReviewers`
+     * @returns {Promise<object>} A new routine invitation to a reserved Neo reviewer returns `REVIEWER_RESERVED`
+     * before mutation. On success, a message plus `verifiedReviewers` / `verifiedTeamReviewers`
      * read out of GitHub's response — never echoed from the arguments. A requested login that GitHub did
      * not seat returns `REVIEWER_NOT_SEATED`, a `remove` whose target is still listed returns
      * `REVIEWER_STILL_REQUESTED` (both naming the targets under `unseated`), and a response that cannot be
@@ -3436,7 +3400,7 @@ class PullRequestService extends Base {
      * @see pull-request-workflow.md §6.1 (cross-family mandate — invitation layer cross-reference)
      */
     async managePrReviewers(
-        {pr_number, reviewers, team_reviewers, action, repo},
+        {pr_number, reviewers, team_reviewers, action, repo, reviewPurpose},
         {
             execFn               = execAsync,
             waitFn               = waitForReviewAdmissionMergeability,
@@ -3462,6 +3426,20 @@ class PullRequestService extends Base {
 
         try {
             if (action === 'add') {
+                const reserved = await reservedInvitations({
+                    owner: target.owner, reviewers: reviewerList, reviewPurpose,
+                    readReviewers: async () => (await execFn(
+                        `gh api repos/${target.fullName}/pulls/${pr_number}/reviews --paginate --jq '.[] | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "COMMENTED") | .user.login // empty'`,
+                        {cwd: aiConfig.projectRoot}
+                    )).stdout
+                });
+
+                if (reserved.length) {
+                    return failEnvelope('REVIEWER_RESERVED', 'Reserved reviewer',
+                        `${reserved.join(', ')} reserved for expert reads. Choose another eligible reviewer or wait. For a named expert read, state its purpose in reviewPurpose.`,
+                        {pr_number});
+                }
+
                 const admission = await admitMergeablePullRequest({
                     mode           : 'reviewers',
                     pr_number,

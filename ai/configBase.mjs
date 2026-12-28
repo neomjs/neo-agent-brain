@@ -738,6 +738,19 @@ class ConfigBase extends ConfigProvider {
                  */
                 acp: {
                     /**
+                     * Maximum duration in milliseconds for downloading or installing a single ACP agent
+                     * package or binary archive before aborting and cleaning up staging files.
+                     * @type {number}
+                     */
+                    downloadTimeoutMs: leaf(300000, 'NEO_FLEET_ACP_DOWNLOAD_TIMEOUT_MS', 'number'),
+                    /**
+                     * Per-version installation store for ACP agents downloaded from the registry
+                     * (`<installRoot>/<agentId>/<version>/`). Kept outside plane data so running seats
+                     * outlive plane resets and two versions run side by side without global mutation.
+                     * @type {string}
+                     */
+                    installRoot: leaf(path.resolve(os.homedir(), '.neo-ai', 'acp-agents'), 'NEO_FLEET_ACP_INSTALL_ROOT', 'string', {planeMember: false, planeMemberReason: 'installed ACP agent binaries and packages, not plane data — a seat started from one must outlive any plane, so every machine places the store explicitly'}),
+                    /**
                      * The longest line an agent may send, in characters. One message is one line, and a message
                      * can carry a whole file or a picture. Past it the connection closes.
                      * @type {number}

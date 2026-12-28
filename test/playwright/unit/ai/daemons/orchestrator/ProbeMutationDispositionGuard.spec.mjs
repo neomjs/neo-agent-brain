@@ -119,6 +119,11 @@ const
             deadlineSpellings: ['new AbortController()'],
             role             : 'Tells the handler of an agent\'s question that the agent withdrew it or the connection closed.'
         },
+        'services/fleet/acp/InstallService.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['AbortSignal.timeout()'],
+            role             : 'Bounds ACP agent download, inspection HEAD probe, and package install durations.'
+        },
         'services/fleet/acp/RegistryService.mjs': {
             probeSurface     : false,
             deadlineSpellings: ['AbortSignal.timeout()'],

@@ -13,7 +13,7 @@ Open the printed tokenized loopback URL (`http://127.0.0.1:<port>/?token=<token>
 ## Structure
 
 - `index.html`, `neo-config.json`, `app.mjs` — zero-build Neo.mjs boot shell.
-- `Viewport.mjs`, `ViewportController.mjs`, `ViewportStateProvider.mjs` — three-zone explorer shell, single-owner `Neo.state.Provider` filters/truncation counts, and `static delayable` + `AbortController` API loader.
+- `Viewport.mjs`, `ViewportController.mjs`, `ViewportStateProvider.mjs` — three-zone explorer shell, single-owner `Neo.state.Provider` filters/truncation counts (`hasMoreSessions` / `hasMoreTurns`), and `static delayable` + `AbortController` API loader with paginated Load More (`loadMoreSessions` / `loadMoreTurns` appending at `offset = store.getCount()`).
 - `model/{Session,Turn}.mjs`, `store/{Sessions,Turns}.mjs` — Provider-bound `Neo.data.Model` / `Neo.data.Store` layer.
 - `view/{SessionList,TurnList,TurnInspector}.mjs` — `Neo.list.Base` item renderers (`createItemContent`) and `[isDescriptor]`/`[mergeFrom]` turn detail inspector subscribing to the store's native `load` event.
 - `util/Format.mjs` — shared UTC timestamp formatting helper.

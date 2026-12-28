@@ -2,7 +2,9 @@ import Button              from '../../../../../node_modules/neo.mjs/src/button/
 import ComponentController from '../../../../../node_modules/neo.mjs/src/controller/Component.mjs';
 import Neo                 from '../../../../../node_modules/neo.mjs/src/Neo.mjs';
 
-const VALID_FACETS = ['all', 'decisions', 'failures', 'artifacts'];
+const SESSIONS_PAGE_SIZE = 200;
+const TURNS_PAGE_SIZE    = 100;
+const VALID_FACETS       = ['all', 'decisions', 'failures', 'artifacts'];
 
 /**
  * @summary View controller for the standalone Memory Core Timeline & Search Explorer.
@@ -58,6 +60,12 @@ class ViewportController extends ComponentController {
      * @protected
      */
     renderedHarnessKeys = null
+    /**
+     * True while a filter/search change has a buffered fresh turns reload queued before `loadTurns()` starts.
+     * @member {Boolean} turnsReloadQueued=false
+     * @protected
+     */
+    turnsReloadQueued = false
 
     /**
      * @summary Initializes per-lane abort-controller and harness-button registries.
@@ -68,6 +76,7 @@ class ViewportController extends ComponentController {
 
         me.inFlight            = {stats: null, sessions: null, turns: null};
         me.renderedHarnessKeys = ['all'];
+        me.turnsReloadQueued   = false;
 
         super.construct(config)
     }
@@ -116,6 +125,8 @@ class ViewportController extends ComponentController {
      */
     destroy(...args) {
         let me = this;
+
+        me.turnsReloadQueued = false;
 
         if (me.inFlight) {
             for (const lane of Object.keys(me.inFlight)) {
@@ -229,6 +240,72 @@ class ViewportController extends ComponentController {
     }
 
     /**
+     * @summary Cancels any in-flight turns append and marks a fresh buffered turns reload pending.
+     * @protected
+     */
+    scheduleTurnsReload() {
+        let me = this;
+
+        me.cancelPendingTurnAppend();
+        me.turnsReloadQueued = true;
+        me.queueLoadTurns()
+    }
+
+    /**
+     * @summary Builds `/api/sessions` query parameters from the current provider filters.
+     * @param {Number} [offset=0]
+     * @returns {Object}
+     * @protected
+     */
+    getSessionQueryParams(offset = 0) {
+        let activeHarness = this.getState('activeHarness');
+
+        return {
+            harness: activeHarness && activeHarness !== 'all' ? activeHarness : undefined,
+            limit  : SESSIONS_PAGE_SIZE,
+            offset : offset > 0 ? offset : undefined
+        }
+    }
+
+    /**
+     * @summary Builds `/api/search` query parameters combining every active provider filter.
+     * @param {Number} [offset=0]
+     * @returns {Object}
+     * @protected
+     */
+    getTurnQueryParams(offset = 0) {
+        let me            = this,
+            activeFacet   = me.getState('activeFacet'),
+            activeHarness = me.getState('activeHarness'),
+            searchQuery   = me.getState('searchQuery'),
+            sessionId     = me.getState('selectedSessionId'),
+            sessionWs     = me.getState('selectedSessionWorkspace');
+
+        return {
+            facet    : activeFacet   && activeFacet   !== 'all' ? activeFacet   : undefined,
+            harness  : activeHarness && activeHarness !== 'all' ? activeHarness : undefined,
+            limit    : TURNS_PAGE_SIZE,
+            offset   : offset > 0 ? offset : undefined,
+            q        : searchQuery || undefined,
+            session  : sessionId   || undefined,
+            workspace: sessionId && sessionWs ? sessionWs : undefined
+        }
+    }
+
+    /**
+     * @summary Normalizes `/api/sessions` rows with composite `(workspace, sessionId)` keys.
+     * @param {Object[]} [sessions]
+     * @returns {Object[]}
+     * @protected
+     */
+    mapSessionRows(sessions) {
+        return (Array.isArray(sessions) ? sessions : []).map(item => ({
+            ...item,
+            id: `${item.workspace || ''}\0${item.sessionId || ''}`
+        }))
+    }
+
+    /**
      * @summary Loads `/api/stats`, `/api/sessions`, and initial `/api/search` concurrently after token boot.
      * @returns {Promise<void>}
      */
@@ -241,7 +318,12 @@ class ViewportController extends ComponentController {
             return
         }
 
-        me.setState({errorMessage: null, isLoading: true});
+        me.setState({
+            errorMessage         : null,
+            isLoading            : true,
+            isLoadingMoreSessions: false,
+            isLoadingMoreTurns   : false
+        });
 
         await Promise.all([
             me.loadStats(),
@@ -255,32 +337,151 @@ class ViewportController extends ComponentController {
     }
 
     /**
+     * @summary Aborts any in-flight turns page append synchronously when a filter changes.
+     * @protected
+     */
+    cancelPendingTurnAppend() {
+        let me = this;
+
+        if (me.getState('isLoadingMoreTurns')) {
+            me.abortLane('turns');
+            me.setState({isLoadingMoreTurns: false})
+        }
+    }
+
+    /**
+     * @summary Appends the next page of session summaries from `/api/sessions` using `offset = store.getCount()`.
+     * Ignores triggers while a sessions request is already in flight and clamps paging when a page adds no new rows.
+     * @returns {Promise<Object|null>}
+     */
+    async loadMoreSessions() {
+        let me            = this,
+            sessionsStore = me.getStore('sessions');
+
+        if (
+            !sessionsStore
+            || me.inFlight?.sessions
+            || me.getState('isLoading')
+            || me.getState('isLoadingMoreSessions')
+            || !me.getState('hasMoreSessions')
+        ) {
+            return null
+        }
+
+        let offset = sessionsStore.getCount();
+        me.setState({isLoadingMoreSessions: true});
+
+        try {
+            let payload = await me.fetchLane('sessions', '/api/sessions', me.getSessionQueryParams(offset));
+
+            if (!payload) {
+                return null
+            }
+
+            let rows = me.mapSessionRows(payload.sessions);
+            if (rows.length > 0) {
+                sessionsStore.add(rows)
+            }
+
+            let visible = sessionsStore.getCount(),
+                matched = visible === offset ? visible : Math.max(Number(payload.total) || 0, visible);
+
+            me.setState({
+                errorMessage       : null,
+                matchedSessionCount: matched,
+                visibleSessionCount: visible
+            });
+
+            me.syncSessionListSelection();
+            return payload
+        } finally {
+            if (!me.isDestroyed && !me.component?.isDestroyed) {
+                me.setState({isLoadingMoreSessions: false})
+            }
+        }
+    }
+
+    /**
+     * @summary Appends the next page of turns from `/api/search` using `offset = store.getCount()`,
+     * preserving active filters, current `selectedTurnId`, and inspector state. Ignores triggers while a
+     * turns request or buffered filter reload is pending and clamps paging when a page adds no new rows.
+     * @returns {Promise<Object|null>}
+     */
+    async loadMoreTurns() {
+        let me         = this,
+            turnsStore = me.getStore('turns');
+
+        if (
+            !turnsStore
+            || me.inFlight?.turns
+            || me.turnsReloadQueued
+            || me.getState('isLoading')
+            || me.getState('isLoadingMoreTurns')
+            || !me.getState('hasMoreTurns')
+        ) {
+            return null
+        }
+
+        let offset = turnsStore.getCount();
+        me.setState({isLoadingMoreTurns: true});
+
+        try {
+            let payload = await me.fetchLane('turns', '/api/search', me.getTurnQueryParams(offset));
+
+            if (!payload) {
+                return null
+            }
+
+            let rows = Array.isArray(payload.results) ? payload.results : [];
+            if (rows.length > 0) {
+                turnsStore.add(rows)
+            }
+
+            let visible = turnsStore.getCount(),
+                matched = visible === offset ? visible : Math.max(Number(payload.total) || 0, visible);
+
+            me.setState({
+                errorMessage    : null,
+                matchedTurnCount: matched,
+                visibleTurnCount: visible
+            });
+
+            if (!me.getState('selectedTurnId') && visible > 0) {
+                me.syncTurnSelectionAfterLoad()
+            }
+
+            return payload
+        } finally {
+            if (!me.isDestroyed && !me.component?.isDestroyed) {
+                me.setState({isLoadingMoreTurns: false})
+            }
+        }
+    }
+
+    /**
      * @summary Loads session summaries from `/api/sessions` into the Provider's `sessions` store.
      * @returns {Promise<Object|null>}
      */
     async loadSessions() {
-        let me            = this,
-            activeHarness = me.getState('activeHarness'),
-            payload       = await me.fetchLane('sessions', '/api/sessions', {
-                harness: activeHarness && activeHarness !== 'all' ? activeHarness : undefined,
-                limit  : 200
-            });
+        let me = this;
+
+        me.setState({isLoadingMoreSessions: false});
+
+        let payload = await me.fetchLane('sessions', '/api/sessions', me.getSessionQueryParams(0));
 
         if (!payload) {
             return null
         }
 
-        let rows = (Array.isArray(payload.sessions) ? payload.sessions : []).map(item => ({
-            ...item,
-            id: `${item.workspace || ''}\0${item.sessionId || ''}`
-        }));
+        let rows          = me.mapSessionRows(payload.sessions),
+            sessionsStore = me.getStore('sessions');
 
-        let sessionsStore = me.getStore('sessions');
         if (sessionsStore) {
             sessionsStore.data = rows
         }
 
         me.setState({
+            errorMessage       : null,
             matchedSessionCount: Number(payload.total) || rows.length,
             visibleSessionCount: rows.length
         });
@@ -325,21 +526,12 @@ class ViewportController extends ComponentController {
     async loadTurns() {
         let me = this;
 
+        me.turnsReloadQueued = false;
         me.queueLoadTurns?.cancel?.();
+        me.setState({isLoadingMoreTurns: false});
 
-        let activeFacet   = me.getState('activeFacet'),
-            activeHarness = me.getState('activeHarness'),
-            searchQuery   = me.getState('searchQuery'),
-            sessionId     = me.getState('selectedSessionId'),
-            sessionWs     = me.getState('selectedSessionWorkspace'),
-            payload       = await me.fetchLane('turns', '/api/search', {
-                facet    : activeFacet   && activeFacet   !== 'all' ? activeFacet   : undefined,
-                harness  : activeHarness && activeHarness !== 'all' ? activeHarness : undefined,
-                limit    : 100,
-                q        : searchQuery || undefined,
-                session  : sessionId   || undefined,
-                workspace: sessionId && sessionWs ? sessionWs : undefined
-            });
+        let searchQuery = me.getState('searchQuery'),
+            payload     = await me.fetchLane('turns', '/api/search', me.getTurnQueryParams(0));
 
         if (!payload) {
             return null
@@ -390,7 +582,7 @@ class ViewportController extends ComponentController {
         }
 
         me.setState({activeFacet: facetKey});
-        me.queueLoadTurns()
+        me.scheduleTurnsReload()
     }
 
     /**
@@ -408,7 +600,7 @@ class ViewportController extends ComponentController {
 
         me.setState({activeHarness: harnessKey});
         me.loadSessions();
-        me.queueLoadTurns()
+        me.scheduleTurnsReload()
     }
 
     /**
@@ -434,7 +626,7 @@ class ViewportController extends ComponentController {
 
         sessionList?.selectionModel?.deselectAll();
         me.loadSessions();
-        me.queueLoadTurns()
+        me.scheduleTurnsReload()
     }
 
     /**
@@ -450,7 +642,7 @@ class ViewportController extends ComponentController {
         }
 
         me.setState({searchQuery: query});
-        me.queueLoadTurns()
+        me.scheduleTurnsReload()
     }
 
     /**
@@ -477,7 +669,7 @@ class ViewportController extends ComponentController {
             selectedSessionId       : record.sessionId,
             selectedSessionWorkspace: workspace
         });
-        me.queueLoadTurns()
+        me.scheduleTurnsReload()
     }
 
     /**
