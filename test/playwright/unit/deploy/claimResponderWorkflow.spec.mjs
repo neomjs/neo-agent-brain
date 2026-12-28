@@ -8,10 +8,11 @@ const
     claimWorkflowPath    = path.join(repoRoot, '.github/workflows/claim-responder.yml'),
     mergeWorkflowPath    = path.join(repoRoot, '.github/workflows/merge-comment.yml'),
     contributingPath     = path.join(repoRoot, 'CONTRIBUTING.md'),
-    CANONICAL_ENGINE_SHA = 'fd934244ed18b5d7a442ebd778f58c2d2fbe4991',
+    CANONICAL_ENGINE_SHA = 'e148d02139d389844896389746debe921e3516e4',
     LEGACY_ENGINE_SHA    = '049850eda36e203580f8f00bbce6943e86419311',
     PERMISSION_RANK      = Object.freeze({none: 0, read: 1, write: 2}),
     CALLED_CLAIM_PERMS   = Object.freeze({
+        actions        : 'write',
         checks         : 'read',
         contents       : 'read',
         issues         : 'write',
@@ -58,21 +59,33 @@ function findPermissionCeilingViolations(callerPermissions, calledPermissions) {
 }
 
 test.describe('claim-responder and merge-comment workflow caller contract', () => {
-    test('claim-responder declares dual E-T1 triggers, exact 5-scope permissions, and pre-runner event filters', () => {
+    test('claim-responder routes author returns and scheduled checks with only the required permissions', () => {
         const {doc} = readWorkflow(claimWorkflowPath);
 
         expect(doc.name).toBe('Claim responder');
-        expect(Object.keys(doc.on).sort()).toEqual(['issue_comment', 'pull_request_target']);
+        expect(Object.keys(doc.on).sort()).toEqual(['issue_comment', 'pull_request_target', 'schedule']);
+        expect(doc.on.schedule).toEqual([{cron: '17 */6 * * *'}]);
         expect(doc.on.issue_comment).toEqual({types: ['created']});
         expect(doc.on.pull_request_target).toEqual({types: ['opened', 'reopened', 'edited', 'closed']});
         expect(doc.permissions).toEqual(CALLED_CLAIM_PERMS);
         expect(findPermissionCeilingViolations(doc.permissions, CALLED_CLAIM_PERMS)).toEqual([]);
 
         const writeScopes = Object.entries(doc.permissions).filter(([, level]) => level === 'write').map(([scope]) => scope).sort();
-        expect(writeScopes).toEqual(['issues', 'pull-requests']);
+        expect(writeScopes).toEqual(['actions', 'issues', 'pull-requests']);
 
-        const condition = String(doc.jobs?.respond?.if ?? '');
-        expect(condition).toContain("github.event_name == 'issue_comment'");
+        const
+            condition = String(doc.jobs?.respond?.if ?? ''),
+            arms      = condition.replace(/\s+/g, ' ').split(' || ( ').map(arm => arm.replace(/ \)$/, ''));
+
+        // A PR author can return after closure. Only issue claims need the open-state check.
+        expect(arms).toContain("github.event_name == 'schedule'");
+        expect(arms).toContain([
+            "github.event_name == 'issue_comment'",
+            'github.event.issue.pull_request',
+            "github.event.comment.user.type == 'User'",
+            'github.event.comment.user.id == github.event.issue.user.id',
+            "contains(github.event.comment.body, '/claim')"
+        ].join(' && '));
         expect(condition).toContain('!github.event.issue.pull_request');
         expect(condition).toContain("github.event.issue.state == 'open'");
         expect(condition).toContain("github.event.comment.user.type != 'Bot'");
@@ -81,6 +94,25 @@ test.describe('claim-responder and merge-comment workflow caller contract', () =
         expect(labels.sort()).toEqual(['good first issue', 'help appreciated', 'help wanted']);
         expect(condition).toContain("github.event_name == 'pull_request_target'");
         expect(condition).toContain("github.event.pull_request.user.type != 'Bot'");
+    });
+
+    test('new pushes use the same pinned Engine evaluator without a local queue or manual inputs', () => {
+        const {doc} = readWorkflow(path.join(repoRoot, '.github/workflows/release-held-runs.yml'));
+
+        expect(doc.on).toEqual({pull_request_target: {types: ['opened', 'reopened', 'synchronize']}});
+        expect(doc.permissions).toEqual({
+            actions        : 'write',
+            contents       : 'read',
+            issues         : 'read',
+            'pull-requests': 'read'
+        });
+        expect(doc.concurrency).toBeUndefined();
+        expect(doc.jobs).toEqual({
+            release: {
+                if  : `github.event.pull_request.user.type != 'Bot' && !contains(fromJSON('["COLLABORATOR","MEMBER","OWNER"]'), github.event.pull_request.author_association)`,
+                uses: `neomjs/neo/.github/workflows/release-held-runs.yml@${CANONICAL_ENGINE_SHA}`
+            }
+        })
     });
 
     test('claim-responder and merge-comment pin the exact immutable canonical Engine SHA with zero local concurrency, inputs, or steps', () => {
@@ -98,6 +130,7 @@ test.describe('claim-responder and merge-comment workflow caller contract', () =
         expect(respond.concurrency).toBeUndefined();
         expect(respond.uses).toBe(`neomjs/neo/.github/workflows/claim-responder.yml@${CANONICAL_ENGINE_SHA}`);
         expect(respond.with).toBeUndefined();
+        expect(respond.secrets).toBeUndefined();
         expect(respond.steps).toBeUndefined();
         expect(respond['runs-on']).toBeUndefined();
         expect(claim.raw).not.toContain('actions/checkout');
@@ -125,6 +158,14 @@ test.describe('claim-responder and merge-comment workflow caller contract', () =
         expect(merge.raw).not.toContain(LEGACY_ENGINE_SHA);
     });
 
+    test('only read access to Actions cannot cover the nested held-run job', () => {
+        const {doc} = readWorkflow(claimWorkflowPath);
+
+        expect(findPermissionCeilingViolations({...doc.permissions, actions: 'read'}, CALLED_CLAIM_PERMS)).toEqual([
+            "actions: requested 'write', allowed 'read'"
+        ])
+    });
+
     test('permission-ceiling validator catches omitted read scopes before GitHub Actions rejects workflow_call at startup', () => {
         const legacyThreeScopeCaller = {
             contents       : 'read',
@@ -133,6 +174,7 @@ test.describe('claim-responder and merge-comment workflow caller contract', () =
         };
 
         expect(findPermissionCeilingViolations(legacyThreeScopeCaller, CALLED_CLAIM_PERMS)).toEqual([
+            "actions: requested 'write', allowed 'none'",
             "checks: requested 'read', allowed 'none'",
             "statuses: requested 'read', allowed 'none'"
         ]);
