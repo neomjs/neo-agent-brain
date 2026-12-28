@@ -364,13 +364,14 @@ export function startFleetBridgeServer({
             const
                 sessionId = parsedUrl.searchParams.get('sessionId'),
                 admitted  = seatStreamHub.openStream({
-                    after     : parsedAfter.after,
-                    corsOrigin: decision.corsOrigin,
+                    after          : parsedAfter.after,
+                    corsOrigin     : decision.corsOrigin,
+                    cursorSessionId: parsedAfter.cursorSessionId ?? null,
                     req,
                     res,
                     seatId,
                     sessionId,
-                    viewerKey : viewerContext.agentIdentityNodeId
+                    viewerKey      : viewerContext.agentIdentityNodeId
                 });
 
             if (!admitted.accepted && !res.headersSent && !res.destroyed) {

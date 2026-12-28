@@ -1,5 +1,5 @@
-import Base                               from 'neo.mjs/src/core/Base.mjs';
-import {listTranscripts, readTranscript}   from './transcriptStore.mjs';
+import Base                              from 'neo.mjs/src/core/Base.mjs';
+import {listTranscripts, readTranscript} from './transcriptStore.mjs';
 
 const
     DEFAULT_COALESCE_MS        = 50,
@@ -64,6 +64,12 @@ class SeatStream extends Base {
          * @member {String|null} corsOrigin=null
          */
         corsOrigin: null,
+        /**
+         * Optional session identifier parsed from a session-qualified cursor (`<sessionId>:<seq>`).
+         * Used to prevent applying a prior session's sequence number after a live seat rotates sessions.
+         * @member {String|null} cursorSessionId=null
+         */
+        cursorSessionId: null,
         /**
          * Quiet-stream keep-alive interval in milliseconds (default 20 s).
          * @member {Number} heartbeatMs=20000
@@ -138,6 +144,12 @@ class SeatStream extends Base {
      */
     catchingUp = false
     /**
+     * Resolver for an active catch-up backpressure wait, woken on response drain, overflow, or destroy.
+     * @member {Function|null} catchupDrainWake=null
+     * @protected
+     */
+    catchupDrainWake = null
+    /**
      * Approximate UTF-8 byte count accumulated in {@link #coalescedItems}.
      * @member {Number} coalescedBytes=0
      * @protected
@@ -168,10 +180,17 @@ class SeatStream extends Base {
      */
     heartbeatTimer = null
     /**
-     * Highest committed transcript sequence number emitted (or skipped via `after`).
+     * Highest committed transcript sequence number emitted (or skipped via `after`) for {@link #activeSessionId}.
      * @member {Number} lastSentSeq=0
      */
     lastSentSeq = 0
+    /**
+     * Per-session committed sequence watermarks so queued, replayed, and live frames stay
+     * strictly session-scoped across rotations.
+     * @member {Map<String, Number>} lastSentSeqBySession
+     * @protected
+     */
+    lastSentSeqBySession = null
     /**
      * Timestamp (ms) of the last byte written to {@link #res}.
      * @member {Number} lastWriteAt=0
@@ -228,9 +247,56 @@ class SeatStream extends Base {
 
         let me = this;
 
-        me.lastSentSeq     = Number.isInteger(me.after) && me.after > 0 ? me.after : 0;
-        me.onDrain         = me.onDrain.bind(me);
-        me.onResponseClose = me.onResponseClose.bind(me)
+        me.lastSentSeq          = Number.isInteger(me.after) && me.after > 0 ? me.after : 0;
+        me.lastSentSeqBySession = new Map();
+        me.onDrain              = me.onDrain.bind(me);
+        me.onResponseClose      = me.onResponseClose.bind(me)
+    }
+
+    /**
+     * @summary Formats one SSE `id:` value as `<sessionId>:<seq>` when a session id is known,
+     * falling back to bare `<seq>` only when no session id exists.
+     * @param {String|null} sessionId
+     * @param {Number}      seq
+     * @returns {String}
+     * @protected
+     */
+    formatEventId(sessionId, seq) {
+        return sessionId ? `${sessionId}:${seq}` : String(seq)
+    }
+
+    /**
+     * @summary Returns the highest sequence number already delivered (or skipped) for `sessionId`.
+     * @param {String|null} sessionId
+     * @returns {Number}
+     * @protected
+     */
+    getLastSentSeq(sessionId) {
+        if (!sessionId) return this.lastSentSeq;
+
+        return this.lastSentSeqBySession.get(sessionId) ?? 0
+    }
+
+    /**
+     * @summary Advances the per-session delivered sequence watermark monotonically.
+     * @param {String|null} sessionId
+     * @param {Number}      seq
+     * @protected
+     */
+    setLastSentSeq(sessionId, seq) {
+        if (!Number.isInteger(seq) || seq < 0) return;
+
+        if (sessionId) {
+            const current = this.lastSentSeqBySession.get(sessionId) ?? 0;
+
+            if (seq > current) {
+                this.lastSentSeqBySession.set(sessionId, seq)
+            }
+        }
+
+        if (!sessionId || sessionId === this.activeSessionId) {
+            this.lastSentSeq = sessionId ? (this.lastSentSeqBySession.get(sessionId) ?? 0) : Math.max(this.lastSentSeq, seq)
+        }
     }
 
     /**
@@ -281,13 +347,14 @@ class SeatStream extends Base {
      * @param {...*} args
      */
     destroy(...args) {
-        let me    = this,
+        let me         = this,
             {req, res} = me;
 
         if (me.isDestroyed) return;
 
         me.clearTimers();
         me.detachFromHub();
+        me.notifyCatchupDrain();
 
         me.coalescedItems    = [];
         me.coalescedBytes    = 0;
@@ -400,13 +467,13 @@ class SeatStream extends Base {
                     offset    : item.offset,
                     ...(item.replayed ? {replayed: true} : {}),
                     ...(item.reset    ? {reset: true}    : {}),
-                    role      : item.role,
-                    seatId    : me.seatId,
-                    sessionId : item.sessionId,
-                    text      : item.text,
-                    totalLen  : item.totalLen,
-                    turn      : item.turn
-                }, null, me.lastSentSeq + 1)
+                    role     : item.role,
+                    seatId   : me.seatId,
+                    sessionId: item.sessionId,
+                    text     : item.text,
+                    totalLen : item.totalLen,
+                    turn     : item.turn
+                }, null, me.getLastSentSeq(item.sessionId) + 1)
             } else if (item.type === 'toolProgress') {
                 me.sendEvent('tool', {
                     baseSeq  : item.baseSeq,
@@ -415,23 +482,23 @@ class SeatStream extends Base {
                     sessionId: item.sessionId,
                     tool     : item.tool,
                     turn     : item.turn
-                }, null, me.lastSentSeq + 1)
+                }, null, me.getLastSentSeq(item.sessionId) + 1)
             } else if (item.type === 'planProgress') {
                 me.sendEvent('plan', {
-                    baseSeq  : item.baseSeq,
-                    entries  : item.entries,
+                    baseSeq: item.baseSeq,
+                    entries: item.entries,
                     ...(item.replayed ? {replayed: true} : {}),
                     seatId   : me.seatId,
                     sessionId: item.sessionId,
                     turn     : item.turn
-                }, null, me.lastSentSeq + 1)
+                }, null, me.getLastSentSeq(item.sessionId) + 1)
             }
         }
     }
 
     /**
      * @summary Returns whether an incoming event's `sessionId` matches this stream's bound session.
-     * If the stream started before any session existed, binds to the first session observed.
+     * Unpinned streams accept rotations without clobbering prior sessions' sequence watermarks.
      * @param {String|null} sessionId
      * @returns {Boolean}
      * @protected
@@ -445,16 +512,13 @@ class SeatStream extends Base {
             return sessionId === me.sessionId
         }
 
-        if (!me.activeSessionId) {
-            me.activeSessionId = sessionId;
+        if (me.catchingUp) {
             return true
         }
 
-        if (sessionId !== me.activeSessionId) {
-            // Unpinned stream follows a live seat rotating to a fresh session.
+        if (!me.activeSessionId || sessionId !== me.activeSessionId) {
             me.activeSessionId = sessionId;
-            me.lastSentSeq     = 0;
-            return true
+            me.lastSentSeq     = me.getLastSentSeq(sessionId)
         }
 
         return true
@@ -492,6 +556,19 @@ class SeatStream extends Base {
                 return
             }
         }
+
+        me.notifyCatchupDrain()
+    }
+
+    /**
+     * @summary Wakes an active catch-up backpressure wait after socket drain, overflow, or teardown.
+     * @protected
+     */
+    notifyCatchupDrain() {
+        const wake = this.catchupDrainWake;
+
+        this.catchupDrainWake = null;
+        wake?.()
     }
 
     /**
@@ -518,16 +595,18 @@ class SeatStream extends Base {
         }
 
         const
-            text = typeof data.text === 'string' ? data.text : '',
-            last = me.coalescedItems.at(-1);
+            chunkSession = data.sessionId ?? me.activeSessionId,
+            chunkBaseSeq = data.baseSeq ?? me.getLastSentSeq(chunkSession),
+            text         = typeof data.text === 'string' ? data.text : '',
+            last         = me.coalescedItems.at(-1);
 
         if (
             last &&
             last.type      === 'chunk' &&
             last.kind      === data.kind &&
             last.role      === (data.role ?? null) &&
-            last.sessionId === (data.sessionId ?? me.activeSessionId) &&
-            last.baseSeq   === (data.baseSeq ?? me.lastSentSeq) &&
+            last.sessionId === chunkSession &&
+            last.baseSeq   === chunkBaseSeq &&
             last.replayed  === Boolean(data.replayed) &&
             !last.reset &&
             !data.reset
@@ -538,7 +617,7 @@ class SeatStream extends Base {
             if (data.block) last.blocks.push(data.block)
         } else {
             me.coalescedItems.push({
-                baseSeq   : data.baseSeq ?? me.lastSentSeq,
+                baseSeq   : chunkBaseSeq,
                 blocks    : data.block ? [data.block] : [],
                 chunkCount: 1,
                 kind      : data.kind ?? 'message',
@@ -546,7 +625,7 @@ class SeatStream extends Base {
                 replayed  : Boolean(data.replayed),
                 reset     : Boolean(data.reset),
                 role      : data.role ?? null,
-                sessionId : data.sessionId ?? me.activeSessionId,
+                sessionId : chunkSession,
                 text,
                 totalLen  : data.totalLen ?? text.length,
                 turn      : data.turn ?? 0,
@@ -578,13 +657,15 @@ class SeatStream extends Base {
             return
         }
 
-        if (entry.seq <= me.lastSentSeq) return;
+        const entrySession = entry.sessionId ?? me.activeSessionId;
+
+        if (entry.seq <= me.getLastSentSeq(entrySession)) return;
 
         const
             entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8'),
             last       = me.coalescedItems.at(-1);
 
-        if (last && last.type === 'entries' && last.sessionId === (entry.sessionId ?? me.activeSessionId)) {
+        if (last && last.type === 'entries' && last.sessionId === entrySession) {
             if (entry.seq > last.toSeq) {
                 last.entries.push(entry);
                 last.toSeq = entry.seq
@@ -593,7 +674,7 @@ class SeatStream extends Base {
             me.coalescedItems.push({
                 entries  : [entry],
                 fromSeq  : entry.seq,
-                sessionId: entry.sessionId ?? me.activeSessionId,
+                sessionId: entrySession,
                 toSeq    : entry.seq,
                 type     : 'entries'
             })
@@ -609,7 +690,7 @@ class SeatStream extends Base {
     }
 
     /**
-     * @summary Accepts one live in-flight plan update, collapsing repeats within the coalescing window.
+     * @summary Accepts one live in-flight plan update, collapsing repeats within the same session and window.
      * @param {Object} data
      */
     pushPlanProgress(data) {
@@ -623,17 +704,19 @@ class SeatStream extends Base {
             return
         }
 
-        const existingIndex = me.coalescedItems.findIndex(item => item.type === 'planProgress');
+        const
+            targetSession = data.sessionId ?? me.activeSessionId,
+            existingIndex = me.coalescedItems.findIndex(item => item.type === 'planProgress' && item.sessionId === targetSession);
 
         if (existingIndex !== -1) {
             me.coalescedItems.splice(existingIndex, 1)
         }
 
         me.coalescedItems.push({
-            baseSeq  : data.baseSeq ?? me.lastSentSeq,
+            baseSeq  : data.baseSeq ?? me.getLastSentSeq(targetSession),
             entries  : data.entries ?? [],
             replayed : Boolean(data.replayed),
-            sessionId: data.sessionId ?? me.activeSessionId,
+            sessionId: targetSession,
             turn     : data.turn ?? 0,
             type     : 'planProgress'
         });
@@ -643,7 +726,7 @@ class SeatStream extends Base {
     }
 
     /**
-     * @summary Accepts one live in-flight tool-call progress frame, collapsing repeats by `toolCallId`.
+     * @summary Accepts one live in-flight tool-call progress frame, collapsing repeats by `(sessionId, toolCallId)`.
      * @param {Object} data
      */
     pushToolProgress(data) {
@@ -658,17 +741,22 @@ class SeatStream extends Base {
         }
 
         const
+            targetSession = data.sessionId ?? me.activeSessionId,
             toolCallId    = data.tool.toolCallId,
-            existingIndex = me.coalescedItems.findIndex(item => item.type === 'toolProgress' && item.tool?.toolCallId === toolCallId);
+            existingIndex = me.coalescedItems.findIndex(item =>
+                item.type === 'toolProgress' &&
+                item.sessionId === targetSession &&
+                item.tool?.toolCallId === toolCallId
+            );
 
         if (existingIndex !== -1) {
             me.coalescedItems.splice(existingIndex, 1)
         }
 
         me.coalescedItems.push({
-            baseSeq  : data.baseSeq ?? me.lastSentSeq,
+            baseSeq  : data.baseSeq ?? me.getLastSentSeq(targetSession),
             replayed : Boolean(data.replayed),
-            sessionId: data.sessionId ?? me.activeSessionId,
+            sessionId: targetSession,
             tool     : data.tool,
             turn     : data.turn ?? 0,
             type     : 'toolProgress'
@@ -701,8 +789,59 @@ class SeatStream extends Base {
     }
 
     /**
-     * @summary Replays missed entries from the durable JSONL transcript on disk, then drains live
-     * arrivals strictly above `lastSentSeq` without gaps or duplicates.
+     * @summary Drains all persisted entries on disk for `sessionId` strictly above its watermark,
+     * yielding between storage pages and invoking `onBatch` for each delivered batch.
+     * @param {String}   sessionId
+     * @param {Function} [onBatch]
+     * @returns {Promise<void>}
+     * @protected
+     */
+    async catchupSessionFromDisk(sessionId, onBatch=null) {
+        let me  = this,
+            dir = me.transcriptDir;
+
+        if (!dir || !sessionId) return;
+
+        for (;;) {
+            if (me.isDestroyed || me.overflowed) return;
+
+            const
+                after = me.getLastSentSeq(sessionId),
+                page  = readTranscript({after, agentId: me.seatId, dir, sessionId}),
+                fresh = (page.entries ?? []).filter(entry => entry.seq > after);
+
+            if (fresh.length === 0) break;
+
+            onBatch?.(fresh);
+
+            const frames = me.splitEntriesFrames(fresh, sessionId);
+
+            for (const frame of frames) {
+                if (me.isDestroyed || me.overflowed) return;
+
+                const ready = await me.waitForCatchupCapacity(frame.bytes, frame.fromSeq, frame.allowOversizeSingle);
+
+                if (!ready || me.isDestroyed || me.overflowed) return;
+
+                const ok = me.writeRaw(frame.frameStr, frame.fromSeq, {allowOversizeSingle: frame.allowOversizeSingle});
+
+                if (!ok) return;
+
+                me.setLastSentSeq(sessionId, frame.toSeq)
+            }
+
+            if (me.isDestroyed || me.overflowed) return;
+            if (!page.hasMore) break;
+
+            await new Promise(resolve => setImmediate(resolve))
+        }
+    }
+
+    /**
+     * @summary Replays missed entries from the durable JSONL transcript on disk (including any unread
+     * tail of a prior session when an unpinned reader reconnects across a rotation), reconciles open
+     * in-flight text, tools, and plan from `openSnapshot`, and drains live arrivals strictly above
+     * each session's watermark without gaps or duplicates.
      * @param {Object|null} openSnapshot In-flight transcript snapshot captured at stream open.
      * @returns {Promise<void>}
      * @protected
@@ -712,34 +851,33 @@ class SeatStream extends Base {
 
         try {
             const
-                dir       = me.transcriptDir,
-                sessionId = me.activeSessionId;
+                initialSession   = me.activeSessionId,
+                committedToolIds = new Set(),
+                snapshotSession  = openSnapshot?.sessionId ?? null,
+                snapshotBaseSeq  = openSnapshot?.baseSeq ?? 0;
+            let committedPlanAfter = false;
 
-            if (dir && sessionId) {
-                for (;;) {
-                    if (me.isDestroyed || me.overflowed) return;
-
-                    const page = readTranscript({
-                        after  : me.lastSentSeq,
-                        agentId: me.seatId,
-                        dir,
-                        sessionId
-                    });
-
-                    const fresh = (page.entries ?? []).filter(entry => entry.seq > me.lastSentSeq);
-
-                    if (fresh.length === 0) break;
-
-                    me.sendEntriesFrame(fresh, sessionId);
-
-                    if (me.isDestroyed || me.overflowed) return;
-                    if (!page.hasMore) break;
-
-                    await new Promise(resolve => setImmediate(resolve))
-                }
+            // If an unpinned reader reconnected with a cursor from an earlier session A after the seat
+            // rotated to B, finish A's unread tail first so rotation while disconnected loses zero rows.
+            if (!me.sessionId && me.cursorSessionId && initialSession && me.cursorSessionId !== initialSession) {
+                await me.catchupSessionFromDisk(me.cursorSessionId);
+                if (me.isDestroyed || me.overflowed) return
             }
 
-            if (me.isDestroyed || me.overflowed) return;
+            if (initialSession) {
+                await me.catchupSessionFromDisk(initialSession, fresh => {
+                    if (initialSession !== snapshotSession) return;
+                    for (const entry of fresh) {
+                        if (entry.kind === 'tool_call' && entry.toolCallId) {
+                            committedToolIds.add(entry.toolCallId)
+                        }
+                        if (entry.kind === 'plan' && entry.seq > snapshotBaseSeq) {
+                            committedPlanAfter = true
+                        }
+                    }
+                });
+                if (me.isDestroyed || me.overflowed) return
+            }
 
             const queued = me.liveCatchupBuffer;
 
@@ -747,40 +885,89 @@ class SeatStream extends Base {
             me.liveCatchupBytes  = 0;
             me.catchingUp        = false;
 
-            // If an in-flight streaming message was already accumulating before this stream opened
-            // and no committed entry superseded it yet, send a reset chunk so the cockpit catches up live.
-            const supersededInQueue = openSnapshot
-                ? queued.some(item => item.type === 'entry' && item.entry.seq > openSnapshot.baseSeq)
-                : false;
+            // Reconcile open in-flight buffers (text stream, pending tools, pending plan) for the
+            // session captured at join, letting durable commits or newer queued progress win.
+            if (openSnapshot && snapshotSession && snapshotSession === initialSession) {
+                const
+                    supersededStream = me.getLastSentSeq(snapshotSession) > snapshotBaseSeq ||
+                        queued.some(item =>
+                            item.type === 'entry' &&
+                            (item.entry.sessionId ?? snapshotSession) === snapshotSession &&
+                            item.entry.seq > snapshotBaseSeq
+                        ),
+                    queuedToolIds    = new Set(),
+                    queuedPlanNewer  = committedPlanAfter || queued.some(item => {
+                        if (item.type === 'planProgress' && (item.data.sessionId ?? snapshotSession) === snapshotSession) return true;
+                        if (item.type === 'entry' && (item.entry.sessionId ?? snapshotSession) === snapshotSession &&
+                            item.entry.kind === 'plan' && item.entry.seq > snapshotBaseSeq) return true;
+                        return false
+                    });
 
-            if (
-                openSnapshot?.openStream &&
-                (openSnapshot.openStream.text || openSnapshot.openStream.blocks?.length) &&
-                openSnapshot.sessionId === me.activeSessionId &&
-                me.lastSentSeq <= openSnapshot.baseSeq &&
-                !supersededInQueue
-            ) {
-                me.sendEvent('chunk', {
-                    baseSeq   : openSnapshot.baseSeq,
-                    ...(openSnapshot.openStream.blocks?.length ? {blocks: openSnapshot.openStream.blocks} : {}),
-                    chunkCount: openSnapshot.openStream.chunkCount ?? 1,
-                    kind      : openSnapshot.openStream.kind,
-                    offset    : 0,
-                    ...(openSnapshot.openStream.replayed ? {replayed: true} : {}),
-                    reset     : true,
-                    role      : openSnapshot.openStream.role ?? null,
-                    seatId    : me.seatId,
-                    sessionId : openSnapshot.sessionId,
-                    text      : openSnapshot.openStream.text ?? '',
-                    totalLen  : (openSnapshot.openStream.text ?? '').length,
-                    turn      : openSnapshot.turn ?? 0
-                }, null, me.lastSentSeq + 1)
+                for (const item of queued) {
+                    if (item.type === 'toolProgress' && (item.data.sessionId ?? snapshotSession) === snapshotSession && item.data.tool?.toolCallId) {
+                        queuedToolIds.add(item.data.tool.toolCallId)
+                    } else if (item.type === 'entry' && (item.entry.sessionId ?? snapshotSession) === snapshotSession &&
+                        item.entry.kind === 'tool_call' && item.entry.toolCallId) {
+                        queuedToolIds.add(item.entry.toolCallId)
+                    }
+                }
+
+                if (openSnapshot.openStream && (openSnapshot.openStream.text || openSnapshot.openStream.blocks?.length) && !supersededStream) {
+                    me.sendEvent('chunk', {
+                        baseSeq   : snapshotBaseSeq,
+                        ...(openSnapshot.openStream.blocks?.length ? {blocks: openSnapshot.openStream.blocks} : {}),
+                        chunkCount: openSnapshot.openStream.chunkCount ?? 1,
+                        kind      : openSnapshot.openStream.kind,
+                        offset    : 0,
+                        ...(openSnapshot.openStream.replayed ? {replayed: true} : {}),
+                        reset    : true,
+                        role     : openSnapshot.openStream.role ?? null,
+                        seatId   : me.seatId,
+                        sessionId: snapshotSession,
+                        text     : openSnapshot.openStream.text ?? '',
+                        totalLen : (openSnapshot.openStream.text ?? '').length,
+                        turn     : openSnapshot.turn ?? 0
+                    }, null, me.getLastSentSeq(snapshotSession) + 1)
+                }
+
+                for (const tool of openSnapshot.openTools ?? []) {
+                    if (me.isDestroyed || me.overflowed) return;
+                    if (tool?.toolCallId && (committedToolIds.has(tool.toolCallId) || queuedToolIds.has(tool.toolCallId))) continue;
+
+                    me.sendEvent('tool', {
+                        baseSeq  : snapshotBaseSeq,
+                        ...(tool?.replayed ? {replayed: true} : {}),
+                        seatId   : me.seatId,
+                        sessionId: snapshotSession,
+                        tool,
+                        turn     : openSnapshot.turn ?? 0
+                    }, null, me.getLastSentSeq(snapshotSession) + 1)
+                }
+
+                if (openSnapshot.openPlan && !queuedPlanNewer) {
+                    me.sendEvent('plan', {
+                        baseSeq: snapshotBaseSeq,
+                        entries: openSnapshot.openPlan.entries ?? [],
+                        ...(openSnapshot.openPlan.replayed ? {replayed: true} : {}),
+                        seatId   : me.seatId,
+                        sessionId: snapshotSession,
+                        turn     : openSnapshot.turn ?? 0
+                    }, null, me.getLastSentSeq(snapshotSession) + 1)
+                }
             }
 
             for (const item of queued) {
                 if (me.isDestroyed || me.overflowed) return;
 
                 if (item.type === 'entry') {
+                    const entrySession = item.entry.sessionId ?? me.activeSessionId;
+
+                    if (entrySession && entrySession !== initialSession && item.entry.seq > me.getLastSentSeq(entrySession) + 1) {
+                        me.flushCoalesced();
+                        await me.catchupSessionFromDisk(entrySession);
+                        if (me.isDestroyed || me.overflowed) return
+                    }
+
                     me.pushEntry(item.entry)
                 } else if (item.type === 'chunk') {
                     me.pushChunk(item.data)
@@ -798,30 +985,89 @@ class SeatStream extends Base {
     }
 
     /**
-     * @summary Emits one deduplicated batch of committed entries, advancing {@link #lastSentSeq}.
+     * @summary Emits deduplicated committed entries for `sessionId` on the live push path, splitting
+     * batches by encoded SSE wire byte length and advancing the per-session watermark per emitted frame.
      * @param {Object[]}    entries
      * @param {String|null} sessionId
      * @protected
      */
     sendEntriesFrame(entries, sessionId) {
-        let me    = this,
-            fresh = entries.filter(entry => Number.isInteger(entry?.seq) && entry.seq > me.lastSentSeq);
+        let me            = this,
+            targetSession = sessionId ?? me.activeSessionId,
+            frames        = me.splitEntriesFrames(entries, targetSession);
 
-        if (fresh.length === 0) return;
+        for (const frame of frames) {
+            if (me.isDestroyed || me.overflowed) return;
+
+            const ok = me.writeRaw(frame.frameStr, frame.fromSeq, {allowOversizeSingle: frame.allowOversizeSingle});
+
+            if (!ok) return;
+
+            me.setLastSentSeq(targetSession, frame.toSeq)
+        }
+    }
+
+    /**
+     * @summary Splits deduplicated committed entries for `sessionId` into wire-bounded SSE `entries` frames
+     * (`<= min(DEFAULT_MAX_COALESCE_BYTES, maxBufferBytes / 2)`) while keeping any single oversize entry intact.
+     * @param {Object[]}    entries
+     * @param {String|null} sessionId
+     * @returns {Array<{allowOversizeSingle: Boolean, bytes: Number, frameStr: String, fromSeq: Number, toSeq: Number}>}
+     * @protected
+     */
+    splitEntriesFrames(entries, sessionId) {
+        let me            = this,
+            targetSession = sessionId ?? me.activeSessionId,
+            fresh         = entries.filter(entry => Number.isInteger(entry?.seq) && entry.seq > me.getLastSentSeq(targetSession));
+
+        if (fresh.length === 0) return [];
 
         const
-            fromSeq = fresh[0].seq,
-            toSeq   = fresh.at(-1).seq;
+            maxFrameBytes = Math.max(1024, Math.min(DEFAULT_MAX_COALESCE_BYTES, Math.floor(me.maxBufferBytes / 2))),
+            frames        = [],
+            pushBatch     = batch => {
+                if (batch.length === 0) return;
 
-        if (me.sendEvent('entries', {
-            entries  : fresh,
-            fromSeq,
-            seatId   : me.seatId,
-            sessionId: sessionId ?? me.activeSessionId,
-            toSeq
-        }, toSeq, fromSeq)) {
-            me.lastSentSeq = toSeq
+                const
+                    fromSeq = batch[0].seq,
+                    toSeq   = batch.at(-1).seq,
+                    id      = me.formatEventId(targetSession, toSeq),
+                    payload = {
+                        entries  : batch,
+                        fromSeq,
+                        seatId   : me.seatId,
+                        sessionId: targetSession,
+                        toSeq
+                    },
+                    frameStr = `id: ${id}\nevent: entries\ndata: ${JSON.stringify(payload)}\n\n`;
+
+                frames.push({
+                    allowOversizeSingle: batch.length === 1,
+                    bytes              : Buffer.byteLength(frameStr, 'utf8'),
+                    frameStr,
+                    fromSeq,
+                    toSeq
+                })
+            };
+
+        let batch      = [],
+            batchBytes = 0;
+
+        for (const entry of fresh) {
+            const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8') + 16;
+
+            if (batch.length > 0 && batchBytes + entryBytes + 256 > maxFrameBytes) {
+                pushBatch(batch);
+                batch      = [];
+                batchBytes = 0
+            }
+
+            batch.push(entry);
+            batchBytes += entryBytes
         }
+
+        pushBatch(batch);
+        return frames
     }
 
     /**
@@ -862,6 +1108,18 @@ class SeatStream extends Base {
         }
 
         me.activeSessionId = targetSession;
+
+        const initialAfter = Number.isInteger(me.after) && me.after > 0 ? me.after : 0;
+
+        if (me.cursorSessionId && targetSession && me.cursorSessionId !== targetSession) {
+            // Cursor belongs to a prior session; keep its watermark on that session and start the new session at 0.
+            me.setLastSentSeq(me.cursorSessionId, initialAfter);
+            me.lastSentSeq = 0
+        } else if (targetSession) {
+            me.setLastSentSeq(targetSession, initialAfter)
+        } else {
+            me.lastSentSeq = initialAfter
+        }
 
         try {
             const headers = {
@@ -930,6 +1188,7 @@ class SeatStream extends Base {
 
         me.clearTimers();
         me.detachFromHub();
+        me.notifyCatchupDrain();
 
         const
             res      = me.res,
@@ -966,13 +1225,75 @@ class SeatStream extends Base {
     }
 
     /**
+     * @summary Waits for socket drain capacity during asynchronous disk catch-up so healthy readers
+     * pace cleanly across large transcripts without tripping false slow-reader gaps, while stalled
+     * readers still trigger `gap` and evict once `stallEvictMs` expires.
+     * @param {Number}  frameBytes
+     * @param {Number}  fromSeq
+     * @param {Boolean} allowOversizeSingle
+     * @returns {Promise<Boolean>}
+     * @protected
+     */
+    async waitForCatchupCapacity(frameBytes, fromSeq, allowOversizeSingle) {
+        let me        = this,
+            timeoutMs = me.stallEvictMs > 0 ? me.stallEvictMs : DEFAULT_STALL_EVICT_MS,
+            deadline  = me.now() + timeoutMs;
+
+        for (;;) {
+            if (me.isDestroyed || me.overflowed || !me.res || me.res.destroyed || me.res.writableEnded) {
+                return false
+            }
+
+            const
+                buffered = responseBufferedBytes(me.res) + me.pendingBytes,
+                canWrite = !me.paused && (
+                    buffered + frameBytes <= me.maxBufferBytes ||
+                    (allowOversizeSingle && buffered === 0)
+                );
+
+            if (canWrite) return true;
+
+            const remaining = deadline - me.now();
+
+            if (remaining <= 0) {
+                me.triggerGap(fromSeq);
+                return false
+            }
+
+            await new Promise(resolve => {
+                let settled = false;
+
+                const
+                    socket = me.res?.socket,
+                    done   = () => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(timer);
+                        socket?.removeListener?.('drain', done);
+                        if (me.catchupDrainWake === done) me.catchupDrainWake = null;
+                        resolve()
+                    },
+                    timer  = setTimeout(done, Math.max(1, Math.min(20, remaining)));
+
+                timer.unref?.();
+                me.catchupDrainWake = done;
+                socket?.once?.('drain', done)
+            })
+        }
+    }
+
+    /**
      * @summary Writes one raw SSE frame string with strict per-stream buffer bounding.
+     * When `allowOversizeSingle` is true and the response is completely drained (`!paused && buffered === 0`),
+     * permits a single indivisible entry frame to write directly so healthy readers always make forward progress.
      * @param {String}      frameStr
      * @param {Number|null} fromSeq
+     * @param {Object}      [options={}]
+     * @param {Boolean}     [options.allowOversizeSingle=false]
      * @returns {Boolean}
      * @protected
      */
-    writeRaw(frameStr, fromSeq) {
+    writeRaw(frameStr, fromSeq, {allowOversizeSingle=false}={}) {
         let me    = this,
             {res} = me;
 
@@ -982,9 +1303,10 @@ class SeatStream extends Base {
 
         const
             bytes    = Buffer.byteLength(frameStr, 'utf8'),
-            buffered = responseBufferedBytes(res) + me.pendingBytes;
+            buffered = responseBufferedBytes(res) + me.pendingBytes,
+            exceeds  = buffered + bytes > me.maxBufferBytes;
 
-        if (buffered + bytes > me.maxBufferBytes) {
+        if (exceeds && !(allowOversizeSingle && !me.paused && buffered === 0)) {
             const firstQueued = me.pendingQueue.find(item => Number.isInteger(item.fromSeq))?.fromSeq;
 
             me.triggerGap(firstQueued ?? fromSeq ?? (me.lastSentSeq + 1));

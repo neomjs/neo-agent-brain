@@ -628,7 +628,8 @@ export async function createFleetServerApp({
         const
             sessionId = typeof req.query?.sessionId === 'string' ? req.query.sessionId : null,
             admitted  = seatHub.openStream({
-                after    : parsedAfter.after,
+                after          : parsedAfter.after,
+                cursorSessionId: parsedAfter.cursorSessionId ?? null,
                 req,
                 res,
                 seatId,

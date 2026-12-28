@@ -307,14 +307,18 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
         }
     });
 
-    test('parseSeatStreamAfter parses query cursors, Last-Event-ID fallback, and refuses malformed values', () => {
-        expect(parseSeatStreamAfter({})).toEqual({after: 0, ok: true});
-        expect(parseSeatStreamAfter({queryAfter: '42'})).toEqual({after: 42, ok: true});
-        expect(parseSeatStreamAfter({lastEventId: '17'})).toEqual({after: 17, ok: true});
-        expect(parseSeatStreamAfter({lastEventId: '17', queryAfter: '9'})).toEqual({after: 9, ok: true});
+    test('parseSeatStreamAfter parses query cursors, Last-Event-ID precedence, session-qualified cursors, and refuses malformed values', () => {
+        expect(parseSeatStreamAfter({})).toEqual({after: 0, cursorSessionId: null, ok: true});
+        expect(parseSeatStreamAfter({queryAfter: '42'})).toEqual({after: 42, cursorSessionId: null, ok: true});
+        expect(parseSeatStreamAfter({lastEventId: '17'})).toEqual({after: 17, cursorSessionId: null, ok: true});
+        expect(parseSeatStreamAfter({lastEventId: '17', queryAfter: '0'})).toEqual({after: 17, cursorSessionId: null, ok: true});
+        expect(parseSeatStreamAfter({lastEventId: 'sess-b:23', queryAfter: '0'})).toEqual({after: 23, cursorSessionId: 'sess-b', ok: true});
+        expect(parseSeatStreamAfter({lastEventId: 'ns:sess-b:7'})).toEqual({after: 7, cursorSessionId: 'ns:sess-b', ok: true});
+        expect(parseSeatStreamAfter({queryAfter: 'sess-a:4'})).toEqual({after: 4, cursorSessionId: 'sess-a', ok: true});
         expect(parseSeatStreamAfter({queryAfter: '-1'})).toMatchObject({ok: false});
         expect(parseSeatStreamAfter({queryAfter: 'abc'})).toMatchObject({ok: false});
         expect(parseSeatStreamAfter({queryAfter: '3.14'})).toMatchObject({ok: false});
+        expect(parseSeatStreamAfter({lastEventId: 'bad-id'})).toMatchObject({ok: false});
         expect(SeatStreamHub.config.heartbeatMs).toBe(20_000);
         expect(SeatStreamHub.config.coalesceMs).toBe(50);
         expect(SeatStreamHub.config.maxStreamsPerViewer).toBe(3);
@@ -871,44 +875,74 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
         }
     });
 
-    test('enforces max 3 streams per viewer, max 1 per seat, destroys on close, and sends quiet heartbeats', async () => {
-        const fleet = await startTestFleetServer({
-            agentsRoot         : tempDir,
-            authorizeSeatStream: () => true,
-            authMiddleware(req, _res, next) {
-                req.auth = {authProvider: 'github', providerUserId: '101', providerUsername: 'alice', source: 'github-pat', userId: 'alice'};
-                next()
-            },
-            hubOptions: {heartbeatMs: 50}
-        });
+    test('enforces max 3 streams per viewer, allows two viewers on one seat, replaces same viewer stream on reconnect, and sends quiet heartbeats', async () => {
+        const
+            seat1      = Neo.create(SeatStreamMockSeat, {sessionId: 'sess-shared'}),
+            transcript = Neo.create(Transcript, {
+                agentId: 'seat-1',
+                dir    : path.join(tempDir, 'seat-1', 'transcripts'),
+                seat   : seat1
+            }),
+            fleet      = await startTestFleetServer({
+                agentsRoot         : tempDir,
+                authorizeSeatStream: () => true,
+                authMiddleware(req, _res, next) {
+                    const who = String(req.headers['x-test-viewer'] || 'alice');
+                    req.auth  = {authProvider: 'github', providerUserId: who === 'bob' ? '202' : '101', providerUsername: who, source: 'github-pat', userId: who};
+                    next()
+                },
+                hubOptions: {coalesceMs: 10, heartbeatMs: 50}
+            });
 
         try {
+            fleet.hub.attachSeat('seat-1', {seat: seat1, transcript});
+
             const
                 s1 = await openSseClient(`${fleet.baseUrl}/fleet/seats/seat-1/stream`),
                 s2 = await openSseClient(`${fleet.baseUrl}/fleet/seats/seat-2/stream`),
                 s3 = await openSseClient(`${fleet.baseUrl}/fleet/seats/seat-3/stream`);
 
+            let s1Replaced = null,
+                bobStream  = null;
+
             try {
                 expect([s1.status, s2.status, s3.status]).toEqual([200, 200, 200]);
-                expect(fleet.hub.getStats()).toEqual({activeStreams: 3, attachedSeats: 0, viewers: 1});
+                expect(fleet.hub.getStats()).toEqual({activeStreams: 3, attachedSeats: 1, viewers: 1});
 
-                // 4th stream for the same viewer is refused (max 3 per viewer).
+                // 4th distinct seat for the same viewer is refused (max 3 per viewer).
                 const fourth = await fetch(`${fleet.baseUrl}/fleet/seats/seat-4/stream`);
 
                 expect(fourth.status).toBe(429);
 
-                // Closing seat-2 invokes SeatStream#destroy() and frees a viewer slot.
+                // A second viewer (bob) can watch the same seat-1 simultaneously alongside alice.
+                bobStream = await openSseClient(`${fleet.baseUrl}/fleet/seats/seat-1/stream`, {'x-test-viewer': 'bob'});
+                expect(bobStream.status).toBe(200);
+                expect(fleet.hub.getStats()).toEqual({activeStreams: 4, attachedSeats: 1, viewers: 2});
+
+                transcript.openSession('sess-shared');
+                transcript.writeEntry({kind: 'message', role: 'agent', text: 'shared-to-both'});
+
+                await expect.poll(() =>
+                    s1.frames.filter(f => f.event === 'entries').flatMap(f => f.json?.entries ?? []).map(e => e.text)
+                ).toEqual(['shared-to-both']);
+                await expect.poll(() =>
+                    bobStream.frames.filter(f => f.event === 'entries').flatMap(f => f.json?.entries ?? []).map(e => e.text)
+                ).toEqual(['shared-to-both']);
+
+                // Same viewer (alice) reconnecting to seat-1 replaces her prior stream without hitting 429,
+                // even while already at her 3-stream cap, and destroys the superseded stream cleanly.
+                s1Replaced = await openSseClient(`${fleet.baseUrl}/fleet/seats/seat-1/stream`);
+                expect(s1Replaced.status).toBe(200);
+                await s1.ended;
+                await expect.poll(() => fleet.hub.getStats()).toEqual({activeStreams: 4, attachedSeats: 1, viewers: 2});
+
+                // Closing seat-2 invokes SeatStream#destroy() and frees a viewer slot for alice.
                 s2.close();
                 await s2.ended;
-                await expect.poll(() => fleet.hub.getStats().activeStreams).toBe(2);
-
-                // Duplicate stream on seat-1 is still refused (max 1 per seat).
-                const dupSeat = await fetch(`${fleet.baseUrl}/fleet/seats/seat-1/stream`);
-
-                expect(dupSeat.status).toBe(429);
+                await expect.poll(() => fleet.hub.getStats().activeStreams).toBe(3);
 
                 // Quiet stream emits keep-alive `:hb` comments.
-                await expect.poll(() => s1.frames.some(frame => frame.comment), {timeout: 2000}).toBe(true);
+                await expect.poll(() => s1Replaced.frames.some(frame => frame.comment), {timeout: 2000}).toBe(true);
 
                 // Now seat-4 succeeds because seat-2 was destroyed.
                 const s4 = await openSseClient(`${fleet.baseUrl}/fleet/seats/seat-4/stream`);
@@ -917,15 +951,25 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
                 s4.close();
                 await s4.ended
             } finally {
+                bobStream?.close();
+                s1Replaced?.close();
                 s1.close();
                 s2.close();
                 s3.close();
-                await Promise.all([s1.ended, s2.ended, s3.ended])
+                await Promise.all([
+                    bobStream?.ended,
+                    s1Replaced?.ended,
+                    s1.ended,
+                    s2.ended,
+                    s3.ended
+                ].filter(Boolean))
             }
 
             await expect.poll(() => fleet.hub.getStats().activeStreams).toBe(0)
         } finally {
-            await fleet.close()
+            await fleet.close();
+            transcript.destroy();
+            seat1.destroy()
         }
     });
 
@@ -1100,6 +1144,348 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
             expect(growthBytes, `1,000-turn memory growth was ${(growthBytes / (1024 * 1024)).toFixed(2)} MB (limit 20 MB)`).toBeLessThan(20 * 1024 * 1024);
 
             client.req.destroy()
+        } finally {
+            await fleet.close();
+            transcript.destroy();
+            seat.destroy()
+        }
+    });
+
+    test('session rotation preserves session-scoped sequences in one coalescing window, during catch-up, and on reconnect with Last-Event-ID over unchanged ?after=0', async () => {
+        const
+            dir        = path.join(tempDir, 'seat-rot', 'transcripts'),
+            seat       = Neo.create(SeatStreamMockSeat, {sessionId: 'session-a'}),
+            transcript = Neo.create(Transcript, {agentId: 'seat-rot', dir, seat}),
+            fleet      = await startTestFleetServer({
+                agentsRoot         : tempDir,
+                authorizeSeatStream: () => true,
+                authMiddleware(req, _res, next) {
+                    req.auth = {authProvider: 'github', providerUserId: '101', providerUsername: 'alice', source: 'github-pat', userId: 'alice'};
+                    next()
+                },
+                hubOptions: {coalesceMs: 50}
+            });
+
+        try {
+            fleet.hub.attachSeat('seat-rot', {seat, transcript});
+
+            // 1. Live rotation inside one coalescing window: A1, A2 -> open B -> B1, B2, B3 delivers all five
+            const liveClient = await openSseClient(`${fleet.baseUrl}/fleet/seats/seat-rot/stream?after=0`);
+
+            await expect.poll(() => liveClient.frames.some(frame => frame.event === 'ready')).toBe(true);
+
+            transcript.openSession('session-a');
+            transcript.writeEntry({kind: 'message', role: 'agent', text: 'A1'});
+            transcript.writeEntry({kind: 'message', role: 'agent', text: 'A2'});
+            transcript.openSession('session-b');
+            transcript.writeEntry({kind: 'message', role: 'agent', text: 'B1'});
+            transcript.writeEntry({kind: 'message', role: 'agent', text: 'B2'});
+            transcript.writeEntry({kind: 'message', role: 'agent', text: 'B3'});
+
+            await expect.poll(() =>
+                liveClient.frames
+                    .filter(frame => frame.event === 'entries')
+                    .flatMap(frame => frame.json?.entries ?? [])
+                    .map(entry => `${entry.sessionId}:${entry.seq}:${entry.text}`)
+            ).toEqual([
+                'session-a:1:A1',
+                'session-a:2:A2',
+                'session-b:1:B1',
+                'session-b:2:B2',
+                'session-b:3:B3'
+            ]);
+
+            const lastDeliveredId = liveClient.frames.filter(frame => frame.event === 'entries').at(-1)?.id;
+
+            expect(lastDeliveredId).toBe('session-b:3');
+            liveClient.close();
+            await expect.poll(() => fleet.hub.getStats().activeStreams).toBe(0);
+
+            // 2. Reconnect on unchanged ?after=0 URL with Last-Event-ID resumes strictly once without duplicating B1..B3
+            transcript.writeEntry({kind: 'message', role: 'agent', text: 'B4'});
+
+            const resumeClient = await openSseClient(`${fleet.baseUrl}/fleet/seats/seat-rot/stream?after=0`, {
+                'Last-Event-ID': lastDeliveredId
+            });
+
+            await expect.poll(() =>
+                resumeClient.frames
+                    .filter(frame => frame.event === 'entries')
+                    .flatMap(frame => frame.json?.entries ?? [])
+                    .map(entry => `${entry.sessionId}:${entry.seq}:${entry.text}`)
+            ).toEqual(['session-b:4:B4']);
+            resumeClient.close();
+            await expect.poll(() => fleet.hub.getStats().activeStreams).toBe(0);
+
+            // 3. Reconnect with an older session cursor (session-a:1) after A2 committed and seat rotated to session-b
+            const oldCursorClient = await openSseClient(`${fleet.baseUrl}/fleet/seats/seat-rot/stream?after=0`, {
+                'Last-Event-ID': 'session-a:1'
+            });
+
+            await expect.poll(() =>
+                oldCursorClient.frames
+                    .filter(frame => frame.event === 'entries')
+                    .flatMap(frame => frame.json?.entries ?? [])
+                    .map(entry => `${entry.sessionId}:${entry.seq}:${entry.text}`)
+            ).toEqual([
+                'session-a:2:A2',
+                'session-b:1:B1',
+                'session-b:2:B2',
+                'session-b:3:B3',
+                'session-b:4:B4'
+            ]);
+            oldCursorClient.close();
+            await expect.poll(() => fleet.hub.getStats().activeStreams).toBe(0);
+
+            // 4. Rotation during async catch-up: rotate to session-c immediately after openStream handshake
+            const catchupRotClient = await openSseClient(`${fleet.baseUrl}/fleet/seats/seat-rot/stream?after=0`);
+
+            transcript.openSession('session-c');
+            transcript.writeEntry({kind: 'message', role: 'agent', text: 'C1'});
+            transcript.writeEntry({kind: 'message', role: 'agent', text: 'C2'});
+
+            await expect.poll(() =>
+                catchupRotClient.frames
+                    .filter(frame => frame.event === 'entries')
+                    .flatMap(frame => frame.json?.entries ?? [])
+                    .map(entry => `${entry.sessionId}:${entry.seq}:${entry.text}`)
+            ).toEqual([
+                'session-b:1:B1',
+                'session-b:2:B2',
+                'session-b:3:B3',
+                'session-b:4:B4',
+                'session-c:1:C1',
+                'session-c:2:C2'
+            ]);
+            catchupRotClient.close()
+        } finally {
+            await fleet.close();
+            transcript.destroy();
+            seat.destroy()
+        }
+    });
+
+    test('catch-up splits large storage pages by encoded wire size so healthy readers deliver from zero without false gaps', async () => {
+        const
+            dir        = path.join(tempDir, 'example', 'transcripts'),
+            seat       = Neo.create(SeatStreamMockSeat, {sessionId: 'c'}),
+            transcript = Neo.create(Transcript, {
+                agentId       : 'example',
+                dir,
+                maxEntryBytes : 64 * 1024,
+                resultMaxBytes: 64 * 1024,
+                seat
+            }),
+            fleet      = await startTestFleetServer({
+                agentsRoot         : tempDir,
+                authorizeSeatStream: () => true,
+                authMiddleware(req, _res, next) {
+                    req.auth = {authProvider: 'github', providerUserId: '101', providerUsername: 'alice', source: 'github-pat', userId: 'alice'};
+                    next()
+                },
+                hubOptions: {coalesceMs: 10, maxBufferBytes: 256 * 1024}
+            });
+
+        try {
+            transcript.openSession('c');
+            for (let i = 1; i <= 5; i++) {
+                transcript.writeEntry({kind: 'message', role: 'agent', text: `row-${i}-` + 'x'.repeat(52_000)})
+            }
+            transcript.writeEntry({kind: 'message', role: 'agent', text: 'row-6-' + 'y'.repeat(1_300)});
+
+            fleet.hub.attachSeat('example', {seat, transcript});
+
+            const client = await openSseClient(`${fleet.baseUrl}/fleet/seats/example/stream?after=0`);
+
+            await expect.poll(() =>
+                client.frames
+                    .filter(frame => frame.event === 'entries')
+                    .flatMap(frame => frame.json?.entries ?? [])
+                    .map(entry => entry.seq)
+            ).toEqual([1, 2, 3, 4, 5, 6]);
+
+            expect(client.frames.filter(frame => frame.event === 'gap')).toEqual([]);
+            // Large 262 KB storage page was split into multiple wire-bounded frames
+            const entryFrames = client.frames.filter(frame => frame.event === 'entries');
+
+            expect(entryFrames.length).toBeGreaterThanOrEqual(2);
+            client.close()
+        } finally {
+            await fleet.close();
+            transcript.destroy();
+            seat.destroy()
+        }
+    });
+
+    test('mid-turn join reconciles pending openTools and openPlan from getOpenSnapshot with later updates and durable commits winning', async () => {
+        const
+            dir        = path.join(tempDir, 'seat-join', 'transcripts'),
+            seat       = Neo.create(SeatStreamMockSeat, {sessionId: 'sess-join'}),
+            transcript = Neo.create(Transcript, {agentId: 'seat-join', dir, seat}),
+            fleet      = await startTestFleetServer({
+                agentsRoot         : tempDir,
+                authorizeSeatStream: () => true,
+                authMiddleware(req, _res, next) {
+                    req.auth = {authProvider: 'github', providerUserId: '101', providerUsername: 'alice', source: 'github-pat', userId: 'alice'};
+                    next()
+                },
+                hubOptions: {coalesceMs: 20}
+            });
+
+        try {
+            fleet.hub.attachSeat('seat-join', {seat, transcript});
+
+            seat.fire('turnStart', {content: 'run tool and plan', sessionId: 'sess-join'});
+            seat.fire('update', {
+                replay   : false,
+                seat,
+                seq      : 1,
+                sessionId: 'sess-join',
+                update   : {
+                    kind         : 'execute',
+                    sessionUpdate: 'tool_call',
+                    status       : 'in_progress',
+                    title        : 'Run unit tests',
+                    toolCallId   : 'tc-1'
+                }
+            });
+            seat.fire('update', {
+                replay   : false,
+                seat,
+                seq      : 2,
+                sessionId: 'sess-join',
+                update   : {
+                    entries      : [{content: 'Step 1', priority: 'high', status: 'in_progress'}],
+                    sessionUpdate: 'plan'
+                }
+            });
+
+            // Verify both are open in snapshot before the reader connects
+            const snap = transcript.getOpenSnapshot();
+
+            expect(snap.openTools.map(t => t.toolCallId)).toEqual(['tc-1']);
+            expect(snap.openPlan?.entries).toHaveLength(1);
+
+            const client = await openSseClient(`${fleet.baseUrl}/fleet/seats/seat-join/stream?after=0`);
+
+            await expect.poll(() => ({
+                plan: client.frames.filter(frame => frame.event === 'plan').map(frame => frame.json?.entries?.[0]?.status),
+                tool: client.frames.filter(frame => frame.event === 'tool').map(frame => frame.json?.tool?.status)
+            })).toEqual({
+                plan: ['in_progress'],
+                tool: ['in_progress']
+            });
+
+            // Later live progress update and durable commit win cleanly
+            seat.fire('update', {
+                replay   : false,
+                seat,
+                seq      : 3,
+                sessionId: 'sess-join',
+                update   : {
+                    entries      : [{content: 'Step 1', priority: 'high', status: 'completed'}],
+                    sessionUpdate: 'plan'
+                }
+            });
+            seat.fire('update', {
+                replay   : false,
+                seat,
+                seq      : 4,
+                sessionId: 'sess-join',
+                update   : {
+                    sessionUpdate: 'tool_call_update',
+                    status       : 'completed',
+                    toolCallId   : 'tc-1'
+                }
+            });
+            seat.fire('turnEnd', {sessionId: 'sess-join', stopReason: 'end_turn'});
+
+            await expect.poll(() =>
+                client.frames
+                    .filter(frame => frame.event === 'entries')
+                    .flatMap(frame => frame.json?.entries ?? [])
+                    .map(entry => entry.kind)
+            ).toEqual(['message', 'plan', 'tool_call', 'turn_end']);
+
+            const committedEntries = client.frames
+                .filter(frame => frame.event === 'entries')
+                .flatMap(frame => frame.json?.entries ?? []);
+
+            expect(committedEntries.find(entry => entry.kind === 'tool_call')?.status).toBe('completed');
+            expect(committedEntries.find(entry => entry.kind === 'plan')?.entries?.[0]?.status).toBe('completed');
+
+            // Verify race-suppression: if a tool/plan updates or commits while disk catch-up is still
+            // in flight, runCatchup skips the stale openSnapshot item so the newer update/commit wins.
+            seat.fire('turnStart', {content: 'race turn', sessionId: 'sess-join'});
+            seat.fire('update', {
+                replay   : false,
+                seat,
+                seq      : 5,
+                sessionId: 'sess-join',
+                update   : {
+                    kind         : 'execute',
+                    sessionUpdate: 'tool_call',
+                    status       : 'in_progress',
+                    title        : 'Build',
+                    toolCallId   : 'tc-race'
+                }
+            });
+            seat.fire('update', {
+                replay   : false,
+                seat,
+                seq      : 6,
+                sessionId: 'sess-join',
+                update   : {
+                    entries      : [{content: 'Build step', priority: 'high', status: 'in_progress'}],
+                    sessionUpdate: 'plan'
+                }
+            });
+
+            const raceRes  = new BackpressureResponse({pauseOnWrite: false});
+            const raceOpen = fleet.hub.openStream({
+                after    : 0,
+                res      : raceRes,
+                seatId   : 'seat-join',
+                viewerKey: 'viewer-race'
+            });
+
+            expect(raceOpen.accepted).toBe(true);
+
+            // Commit tool + advance plan synchronously before runCatchup's microtask executes.
+            seat.fire('update', {
+                replay   : false,
+                seat,
+                seq      : 7,
+                sessionId: 'sess-join',
+                update   : {
+                    sessionUpdate: 'tool_call_update',
+                    status       : 'completed',
+                    toolCallId   : 'tc-race'
+                }
+            });
+            seat.fire('update', {
+                replay   : false,
+                seat,
+                seq      : 8,
+                sessionId: 'sess-join',
+                update   : {
+                    entries      : [{content: 'Build step', priority: 'high', status: 'completed'}],
+                    sessionUpdate: 'plan'
+                }
+            });
+
+            await new Promise(resolve => setTimeout(resolve, 60));
+            raceOpen.stream.flushCoalesced();
+
+            const raceFrames = parseSseBuffer(raceRes.chunks.join('')).frames;
+
+            // Stale `in_progress` tool snapshot was suppressed because `tc-race` committed durably during catch-up.
+            expect(raceFrames.filter(f => f.event === 'tool')).toEqual([]);
+            // Stale `in_progress` plan snapshot was suppressed; only the newer `completed` plan progress emitted.
+            expect(raceFrames.filter(f => f.event === 'plan').map(f => JSON.parse(f.data).entries?.[0]?.status)).toEqual(['completed']);
+
+            raceOpen.stream.destroy();
+            client.close()
         } finally {
             await fleet.close();
             transcript.destroy();

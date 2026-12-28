@@ -17,48 +17,81 @@ export const SAFE_SEAT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 export const SEAT_STREAM_REFUSED_ERROR = 'fleet: seat stream not permitted';
 
 /**
- * @summary Parses an optional `after` cursor from query parameters or SSE `Last-Event-ID`.
- * Explicit malformed values return `{ok: false}`; absent values default to `{after: 0, ok: true}`.
- * @param {Object} [options={}]
- * @param {*}      [options.lastEventId=null]
- * @param {*}      [options.queryAfter=null]
- * @returns {{after?: Number, error?: String, ok: Boolean}}
+ * @summary Parses one raw cursor string or number: either a bare non-negative integer (`"5"` / `5`)
+ * or a session-qualified SSE event ID (`"<sessionId>:<nonNegInt>"`, splitting on the final colon).
+ * @param {*} raw
+ * @returns {{after?: Number, cursorSessionId?: String|null, error?: String, ok: Boolean}}
+ * @private
  */
-export function parseSeatStreamAfter({lastEventId=null, queryAfter=null}={}) {
-    const raw = queryAfter !== undefined && queryAfter !== null && queryAfter !== ''
-        ? queryAfter
-        : (lastEventId !== undefined && lastEventId !== null && lastEventId !== '' ? lastEventId : null);
-
-    if (raw === null) {
-        return {after: 0, ok: true}
-    }
-
+function parseSingleCursor(raw) {
     if (typeof raw === 'number') {
         return Number.isInteger(raw) && raw >= 0
-            ? {after: raw, ok: true}
+            ? {after: raw, cursorSessionId: null, ok: true}
             : {error: 'fleet: after must be a non-negative integer', ok: false}
     }
 
     const str = String(raw).trim();
 
-    if (!/^\d+$/.test(str)) {
-        return {error: 'fleet: after must be a non-negative integer', ok: false}
+    if (/^\d+$/.test(str)) {
+        const parsed = Number(str);
+
+        return Number.isSafeInteger(parsed) && parsed >= 0
+            ? {after: parsed, cursorSessionId: null, ok: true}
+            : {error: 'fleet: after must be a non-negative integer', ok: false}
     }
 
-    const parsed = Number(str);
+    const colon = str.lastIndexOf(':');
 
-    if (!Number.isSafeInteger(parsed) || parsed < 0) {
-        return {error: 'fleet: after must be a non-negative integer', ok: false}
+    if (colon > 0) {
+        const
+            sessionPart = str.slice(0, colon).trim(),
+            seqPart     = str.slice(colon + 1);
+
+        if (sessionPart && !/\s/.test(sessionPart) && /^\d+$/.test(seqPart)) {
+            const parsed = Number(seqPart);
+
+            if (Number.isSafeInteger(parsed) && parsed >= 0) {
+                return {after: parsed, cursorSessionId: sessionPart, ok: true}
+            }
+        }
     }
 
-    return {after: parsed, ok: true}
+    return {error: 'fleet: after must be a non-negative integer or <sessionId>:<seq> cursor', ok: false}
+}
+
+/**
+ * @summary Parses an optional `after` cursor from SSE `Last-Event-ID` or query parameters.
+ * `Last-Event-ID` takes precedence over `queryAfter` so standard SSE reconnects on an unchanged
+ * `?after=0` URL resume strictly once from the last delivered event. Explicit malformed values
+ * return `{ok: false}`; absent values default to `{after: 0, cursorSessionId: null, ok: true}`.
+ * @param {Object} [options={}]
+ * @param {*}      [options.lastEventId=null]
+ * @param {*}      [options.queryAfter=null]
+ * @returns {{after?: Number, cursorSessionId?: String|null, error?: String, ok: Boolean}}
+ */
+export function parseSeatStreamAfter({lastEventId=null, queryAfter=null}={}) {
+    const
+        hasLastEvent = lastEventId !== undefined && lastEventId !== null && String(lastEventId).trim() !== '',
+        hasQuery     = queryAfter !== undefined && queryAfter !== null && String(queryAfter).trim() !== '';
+
+    if (hasLastEvent) {
+        return parseSingleCursor(lastEventId)
+    }
+
+    if (hasQuery) {
+        return parseSingleCursor(queryAfter)
+    }
+
+    return {after: 0, cursorSessionId: null, ok: true}
 }
 
 /**
  * @summary Coordinates live ACP seat SSE streams across viewers and seats: attaches to live
- * {@link Neo.ai.services.fleet.acp.Transcript} instances, enforces per-viewer (max 3) and per-seat
- * (max 1) concurrency caps, resolves each seat's durable transcript folder for `?after=<n>` catch-up,
- * and cleans up every open {@link Neo.ai.services.fleet.acp.SeatStream} on shutdown.
+ * {@link Neo.ai.services.fleet.acp.Transcript} instances, enforces per-viewer (max 3 distinct seats)
+ * and per-viewer-per-seat (max 1; reconnecting replaces that viewer's prior stream for the seat,
+ * while multiple viewers may watch the same seat concurrently) concurrency bounds, resolves each
+ * seat's durable transcript folder for `?after=<n>` catch-up, and cleans up every open
+ * {@link Neo.ai.services.fleet.acp.SeatStream} on shutdown.
  *
  * Intentionally holds zero historical transcript entries in memory: durable history lives on disk in
  * `Transcript`, keeping service memory growth bounded across 1,000+ turns.
@@ -94,7 +127,8 @@ class SeatStreamHub extends Base {
          */
         maxBufferBytes: 256 * 1024,
         /**
-         * Maximum concurrent live streams permitted for one seat.
+         * Maximum concurrent live streams permitted per viewer for the same seat; reconnecting replaces
+         * that viewer's prior stream for the seat while separate viewers may watch the same seat concurrently.
          * @member {Number} maxStreamsPerSeat=1
          */
         maxStreamsPerSeat: 1,
@@ -285,6 +319,7 @@ class SeatStreamHub extends Base {
      * @param {Object}      options
      * @param {Number}      [options.after=0]
      * @param {String|null} [options.corsOrigin=null]
+     * @param {String|null} [options.cursorSessionId=null]
      * @param {Object|null} [options.req=null]
      * @param {Object}      options.res
      * @param {String}      options.seatId
@@ -292,7 +327,7 @@ class SeatStreamHub extends Base {
      * @param {String}      options.viewerKey
      * @returns {{accepted: true, stream: Neo.ai.services.fleet.acp.SeatStream}|{accepted: false, code: String, reason: String, status: Number}}
      */
-    openStream({after=0, corsOrigin=null, req=null, res, seatId, sessionId=null, viewerKey}={}) {
+    openStream({after=0, corsOrigin=null, cursorSessionId=null, req=null, res, seatId, sessionId=null, viewerKey}={}) {
         let me = this;
 
         if (me.isDestroyed) {
@@ -308,23 +343,19 @@ class SeatStreamHub extends Base {
         }
 
         const
-            viewerStreams = me.streamsByViewer.get(viewerKey),
-            seatStreams   = me.streamsBySeat.get(seatId);
+            viewerStreams         = me.streamsByViewer.get(viewerKey),
+            existingForViewerSeat = viewerStreams
+                ? [...viewerStreams].filter(stream => stream.seatId === seatId)
+                : [],
+            evictCount            = Math.max(0, existingForViewerSeat.length - me.maxStreamsPerSeat + 1),
+            toReplace             = existingForViewerSeat.slice(0, evictCount),
+            projectedViewerCount  = (viewerStreams?.size ?? 0) - toReplace.length;
 
-        if ((viewerStreams?.size ?? 0) >= me.maxStreamsPerViewer) {
+        if (projectedViewerCount >= me.maxStreamsPerViewer) {
             return {
                 accepted: false,
                 code    : 'viewer-cap',
                 reason  : `stream cap reached (at most ${me.maxStreamsPerViewer} streams per viewer)`,
-                status  : 429
-            }
-        }
-
-        if ((seatStreams?.size ?? 0) >= me.maxStreamsPerSeat) {
-            return {
-                accepted: false,
-                code    : 'seat-cap',
-                reason  : `stream cap reached (at most ${me.maxStreamsPerSeat} stream per seat)`,
                 status  : 429
             }
         }
@@ -337,17 +368,18 @@ class SeatStreamHub extends Base {
 
         const stream = Neo.create(SeatStream, {
             after,
-            coalesceMs    : me.coalesceMs,
+            coalesceMs     : me.coalesceMs,
             corsOrigin,
-            heartbeatMs   : me.heartbeatMs,
-            maxBufferBytes: me.maxBufferBytes,
-            now           : me.now,
-            onDetach      : target => me.unregisterStream(target),
+            cursorSessionId: typeof cursorSessionId === 'string' && cursorSessionId.trim() ? cursorSessionId.trim() : null,
+            heartbeatMs    : me.heartbeatMs,
+            maxBufferBytes : me.maxBufferBytes,
+            now            : me.now,
+            onDetach       : target => me.unregisterStream(target),
             req,
             res,
             seatId,
-            sessionId     : typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null,
-            stallEvictMs  : me.stallEvictMs,
+            sessionId      : typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null,
+            stallEvictMs   : me.stallEvictMs,
             transcriptDir,
             viewerKey
         });
@@ -356,14 +388,19 @@ class SeatStreamHub extends Base {
             return {accepted: false, code: 'handshake-failed', reason: 'stream rejected at handshake', status: 500}
         }
 
-        let vSet = viewerStreams;
+        // Replace prior stream(s) owned by this same viewer on this seat (never locking out a viewer on hang/reconnect).
+        for (const prior of toReplace) {
+            prior.destroy()
+        }
+
+        let vSet = me.streamsByViewer.get(viewerKey);
 
         if (!vSet) {
             vSet = new Set();
             me.streamsByViewer.set(viewerKey, vSet)
         }
 
-        let sSet = seatStreams;
+        let sSet = me.streamsBySeat.get(seatId);
 
         if (!sSet) {
             sSet = new Set();
