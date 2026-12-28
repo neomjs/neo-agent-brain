@@ -23,14 +23,19 @@ import {
     redactSecrets,
     summarizeServerUsage
 }                                                      from './servers.mjs';
-import {pickAmbientEnv}                                        from '../deriveHarnessLaunchSpec.mjs';
-import {normalizeSecureMcpEndpoint, planeMcpResources}         from '../mcpWireParsing.mjs';
-import {formatPrimaryWakeBatch, MAX_PRIMARY_WAKE_BATCH_EVENTS} from '../../../daemons/wake/primaryWakeBatch.mjs';
+import {
+    buildWakeStateSnapshot,
+    cancelQueuedWakes,
+    evaluateWakeDelivery,
+    isWakeProgressEvent,
+    partitionWakeBatch,
+    recordDeliveredWakeReceipt,
+    requeueAuthRequiredWakeBatch
+}                                                      from './seatWake.mjs';
+import {pickAmbientEnv}                                from '../deriveHarnessLaunchSpec.mjs';
+import {normalizeSecureMcpEndpoint, planeMcpResources} from '../mcpWireParsing.mjs';
 
-const
-    DEFAULT_PROTOCOL_VERSION = 1,
-    MAX_WAKE_BATCH_BYTES     = 16 * 1024,
-    WAKE_ACCEPT_ITEM_KINDS   = Object.freeze(new Set(['plan', 'thought', 'tool_call']));
+const DEFAULT_PROTOCOL_VERSION = 1;
 
 /**
  * @summary A seat for any agent that speaks the Agent Client Protocol: its process, its session, its turns.
@@ -495,21 +500,10 @@ class Seat extends Base {
     cancelPendingWakes(deliveryIds=[]) {
         let me = this;
 
-        if (!Array.isArray(deliveryIds) || deliveryIds.length === 0 || me.wakeQueue.length === 0) {
-            return 0
-        }
-
-        const
-            drop   = new Set(deliveryIds.filter(id => typeof id === 'string' && id.trim().length > 0).map(id => id.trim())),
-            before = me.wakeQueue.length;
-
-        if (drop.size === 0) return 0;
-
-        me.wakeQueue = me.wakeQueue.filter(item => !item.deliveryId || !drop.has(item.deliveryId));
-
-        const cleared = before - me.wakeQueue.length;
+        const {cleared, queue} = cancelQueuedWakes(me.wakeQueue, deliveryIds);
 
         if (cleared > 0) {
+            me.wakeQueue = queue;
             me.updateWakeState()
         }
 
@@ -562,102 +556,27 @@ class Seat extends Base {
      * @param {String[]|null} [options.sourceEventIds=null] Source event identifiers belonging to this digest.
      * @returns {Promise<Object>} Immediate non-blocking outcome `{accepted, status, ...}`.
      */
-    deliverWake({deliveryId=null, digest, envelope=null, sourceEventIds=null}={}) {
+    deliverWake(options={}) {
         let me = this;
 
-        if (typeof digest !== 'string' || digest.trim().length === 0) {
-            return Promise.resolve({accepted: false, reason: 'invalid-digest', state: me.state, status: 'refused'})
-        }
+        const {entry, immediate} = evaluateWakeDelivery(me, options);
 
-        const id = typeof deliveryId === 'string' && deliveryId.trim() ? deliveryId.trim() : null;
-
-        if (id && me.deliveredWakes.has(id)) {
-            const prior = me.deliveredWakes.get(id);
-
-            return Promise.resolve({
-                accepted      : true,
-                coalescedCount: prior.coalescedCount,
-                duplicate     : true,
-                promptId      : prior.promptId,
-                sessionId     : prior.sessionId,
-                status        : 'delivered'
-            })
-        }
-
-        if (id && me.activeWakeTurn?.deliveryIds.includes(id)) {
-            const batch = me.activeWakeTurn;
-
-            if (batch.settled) {
-                return Promise.resolve({
-                    accepted      : true,
-                    coalescedCount: batch.coalescedCount,
-                    duplicate     : true,
-                    promptId      : batch.promptId,
-                    sessionId     : batch.sessionId,
-                    status        : 'delivered'
-                })
-            }
-
-            return Promise.resolve({
-                accepted    : false,
-                duplicate   : true,
-                pendingWakes: me.pendingWakes,
-                reason      : 'in-flight',
-                state       : me.state,
-                status      : 'deferred'
-            })
-        }
-
-        if (me.child && me.ending) {
-            return Promise.resolve({accepted: false, reason: 'seat-ending', state: me.state, status: 'refused'})
-        }
-
-        if (me.state === 'failed') {
-            return Promise.resolve({accepted: false, reason: 'seat-failed', state: me.state, status: 'refused'})
-        }
-
-        if (!me.child || me.state === 'stopped') {
-            return Promise.resolve({accepted: false, reason: 'seat-stopped', state: me.state, status: 'refused'})
-        }
-
-        if (id && me.wakeQueue.some(item => item.deliveryId === id)) {
-            return Promise.resolve({
-                accepted    : false,
-                duplicate   : true,
-                pendingWakes: me.pendingWakes,
-                reason      : `seat-${me.state}`,
-                state       : me.state,
-                status      : 'deferred'
-            })
-        }
-
-        const
-            sources = Array.isArray(sourceEventIds) && sourceEventIds.length > 0
-                ? sourceEventIds
-                : (Array.isArray(envelope?.payload?.sourceEventIds) ? envelope.payload.sourceEventIds : []),
-            entry   = {deliveryId: id, digest, envelope, sourceEventIds: sources};
+        if (immediate) return Promise.resolve(immediate);
 
         me.wakeQueue.push(entry);
         me.updateWakeState();
 
-        if (me.state === 'idle' && !me.reloading && !me.pendingReload) {
-            me.flushWakeQueue();
+        const startedNow = me.state === 'idle' && !me.reloading && !me.pendingReload;
 
-            return Promise.resolve({
-                accepted    : false,
-                duplicate   : false,
-                pendingWakes: me.pendingWakes,
-                reason      : 'in-flight',
-                state       : me.state,
-                status      : 'deferred'
-            })
+        if (startedNow) {
+            me.flushWakeQueue()
         }
 
         return Promise.resolve({
             accepted    : false,
             duplicate   : false,
             pendingWakes: me.pendingWakes,
-            reason      : `seat-${me.state}`,
+            reason      : startedNow ? 'in-flight' : `seat-${me.state}`,
             state       : me.state,
             status      : 'deferred'
         })
@@ -788,57 +707,19 @@ class Seat extends Base {
             return
         }
 
-        const eligible = me.wakeQueue;
+        const {overflow, selected, text} = partitionWakeBatch(me.wakeQueue);
 
-        me.wakeQueue = [];
-
-        const
-            selected = [],
-            overflow = [],
-            canBatch = item => Boolean(item.envelope?.payload && Array.isArray(item.sourceEventIds) && item.sourceEventIds.length > 0),
-            format   = items => items.length === 1
-                ? items[0].digest
-                : (items.every(canBatch)
-                    ? formatPrimaryWakeBatch(items)
-                    : items.map(item => item.digest).join('\n\n---\n\n'));
-
-        let eventCount = 0;
-
-        for (const item of eligible) {
-            const
-                itemEvents = Math.max(1, item.sourceEventIds?.length || 1),
-                candidate  = [...selected, item];
-
-            if (selected.length > 0 && (
-                eventCount + itemEvents > MAX_PRIMARY_WAKE_BATCH_EVENTS ||
-                Buffer.byteLength(format(candidate), 'utf8') > MAX_WAKE_BATCH_BYTES
-            )) {
-                overflow.push(item);
-                continue
-            }
-
-            selected.push(item);
-            eventCount += itemEvents
-        }
-
-        if (overflow.length) {
-            me.wakeQueue.push(...overflow)
-        }
-
+        me.wakeQueue = overflow;
         me.updateWakeState();
 
-        const
-            text      = format(selected),
-            promptId  = `wake-prompt-${++me.wakePromptSeq}`,
-            sessionId = me.sessionId,
-            batch     = {
-                coalescedCount: selected.length,
-                deliveryIds   : selected.map(item => item.deliveryId).filter(Boolean),
-                items         : selected,
-                promptId,
-                sessionId,
-                settled       : false
-            };
+        const batch = {
+            coalescedCount: selected.length,
+            deliveryIds   : selected.map(item => item.deliveryId).filter(Boolean),
+            items         : selected,
+            promptId      : `wake-prompt-${++me.wakePromptSeq}`,
+            sessionId     : me.sessionId,
+            settled       : false
+        };
 
         me.activeWakeTurn = batch;
         me.runTurn({
@@ -1078,8 +959,7 @@ class Seat extends Base {
             me.activeWakeTurn &&
             !me.activeWakeTurn.settled &&
             sessionId === me.activeWakeTurn.sessionId &&
-            (event.type === 'item_appear' || event.type === 'item_change') &&
-            ((event.itemKind === 'message' && event.role === 'agent') || WAKE_ACCEPT_ITEM_KINDS.has(event.itemKind))
+            isWakeProgressEvent(event)
         ) {
             me.markActiveWakeAccepted(me.activeWakeTurn)
         }
@@ -1464,17 +1344,7 @@ class Seat extends Base {
      * @protected
      */
     recordDeliveredWake(deliveryId, receipt) {
-        let me  = this,
-            max = Math.max(1, me.maxDeliveredWakes ?? 512);
-
-        me.deliveredWakes.delete(deliveryId);
-        me.deliveredWakes.set(deliveryId, Object.freeze({...receipt}));
-
-        while (me.deliveredWakes.size > max) {
-            const oldestKey = me.deliveredWakes.keys().next().value;
-
-            me.deliveredWakes.delete(oldestKey)
-        }
+        recordDeliveredWakeReceipt(this.deliveredWakes, deliveryId, receipt, this.maxDeliveredWakes)
     }
 
     /**
@@ -1483,15 +1353,14 @@ class Seat extends Base {
      * @protected
      */
     updateWakeState() {
-        let me              = this,
-            pendingCount    = me.wakeQueue.length,
-            waitingForLogin = me.state === 'login' && pendingCount > 0;
+        let me           = this,
+            pendingCount = me.wakeQueue.length;
 
         me.pendingWakes = pendingCount;
-        me.wakeState    = Object.freeze({
+        me.wakeState    = buildWakeStateSnapshot({
             deliveredCount: me.deliveredWakes.size,
             pendingCount,
-            waitingForLogin
+            seatState     : me.state
         })
     }
 
@@ -1737,14 +1606,7 @@ class Seat extends Base {
                 authRequired = scrubbed?.code === ERROR_CODES.authRequired;
 
             if (authRequired) {
-                if (wakeBatch && !wakeBatch.settled && Array.isArray(wakeBatch.items)) {
-                    const queuedIds = new Set(me.wakeQueue.map(item => item.deliveryId).filter(Boolean));
-                    const requeued  = wakeBatch.items.filter(item => !item.deliveryId || !queuedIds.has(item.deliveryId));
-
-                    if (requeued.length) {
-                        me.wakeQueue.unshift(...requeued)
-                    }
-                }
+                requeueAuthRequiredWakeBatch(me.wakeQueue, wakeBatch);
 
                 if (!me.isDestroyed && !me.ending && me.child) {
                     me.turn  = null;
