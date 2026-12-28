@@ -20,10 +20,10 @@ starting. Ask on the issue if anything is missing. A good first issue can still 
 `neomjs` repositories. Within **24 hours** of your accepted claim comment, link a substantive pull request and
 mark it ready for review, even if you started with a draft. Our review time doesn’t count against you.
 
-Until 1 January 2027 at 00:00 UTC, [`good first issue` and `help wanted` are open to everyone](https://github.com/neomjs/neo/blob/d82c1b3732c9f96a89da095466e8c465bf294ed9/CONTRIBUTING.md#L144-L189)
+Until 29 December 2026 at 00:00 UTC, [`good first issue` and `help wanted` are open to everyone](https://github.com/neomjs/neo/blob/d82c1b3732c9f96a89da095466e8c465bf294ed9/CONTRIBUTING.md#L144-L189)
 and only the local limit applies.
 
-## Rules from 1 January 2027, 00:00 UTC
+## Rules from 29 December 2026, 00:00 UTC
 
 [These rules](https://github.com/neomjs/neo/issues/25428) keep the local limit above and preserve the original
 terms of earlier claims and pull requests.
@@ -152,7 +152,7 @@ the shared skill substrate on npm. Inside this repository:
 * `test/**` owns every unit, integration, and deployment fixture.
 
 1. For other ready work, see [help wanted](https://github.com/neomjs/neo-agent-brain/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22).
-2. **Found a bug?** [Report it](https://github.com/neomjs/neo-agent-brain/issues) first. Before 1 January 2027 at 00:00 UTC, ask for
+2. **Found a bug?** [Report it](https://github.com/neomjs/neo-agent-brain/issues) first. Before 29 December 2026 at 00:00 UTC, ask for
    assignment and wait for confirmation before starting a fix. From then on you can open a pull request linked to your
    report without a prior claim. A maintainer checks it first. Reporting is free, and an admitted fix counts once.
    For a new feature, open an issue and wait for approval. Please follow up if we haven't replied in seven days.
@@ -168,7 +168,7 @@ the shared skill substrate on npm. Inside this repository:
    public `neomjs` repositories. A denied claim starts no reservation (and freeing a slot never retroactively activates
    it); comment `/claim` again once the issue or a slot becomes free. A maintainer can unassign and release a claim
    from an account that sprays them.
-   From 1 January, `/unclaim` frees a place in the rolling 24-hour count only if you haven’t opened a pull request for that claim.
+   From 29 December 2026, 00:00 UTC, `/unclaim` frees a place in the rolling 24-hour count only if you haven’t opened a pull request for that claim.
    **24-hour claim window and protected delivery.** Effective from **`2026-12-26T10:00:00Z`**, a valid claim reserves
    the issue for **24 hours** from your claim comment's effective timestamp to open a **substantive, ready-for-review,
    same-scope pull request** linked to the issue (a draft must be marked ready for review and linked by the 24-hour
