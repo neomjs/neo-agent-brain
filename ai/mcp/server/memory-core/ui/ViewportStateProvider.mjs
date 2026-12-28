@@ -23,14 +23,18 @@ class ViewportStateProvider extends Provider {
          * @reactive
          */
         data: {
-            activeFacet             : 'all',
-            activeHarness           : 'all',
-            byFacet                 : {decisions: 0, failures: 0, artifacts: 0},
-            byHarness               : {},
-            errorMessage            : null,
-            isLoading               : true,
-            isLoadingMoreSessions   : false,
-            isLoadingMoreTurns      : false,
+            activeFacet          : 'all',
+            activeHarness        : 'all',
+            byFacet              : {decisions: 0, failures: 0, artifacts: 0},
+            byHarness            : {},
+            isLoading            : true,
+            isLoadingMoreSessions: false,
+            isLoadingMoreTurns   : false,
+            laneErrors           : {
+                sessions: null,
+                stats   : null,
+                turns   : null
+            },
             matchedSessionCount     : 0,
             matchedTurnCount        : 0,
             retrievalMode           : 'chronological',
@@ -48,6 +52,11 @@ class ViewportStateProvider extends Provider {
          * @reactive
          */
         formulas: {
+            errorMessage: data => {
+                let {sessions, stats, turns} = data.laneErrors || {};
+
+                return sessions || turns || stats || null
+            },
             hasActiveFilters: data => Boolean(
                 data.searchQuery
                 || data.activeHarness !== 'all'

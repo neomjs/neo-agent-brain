@@ -139,14 +139,17 @@ class ViewportController extends ComponentController {
 
     /**
      * @summary Executes an authenticated `GET` JSON request on `lane`, aborting any prior in-flight
-     * request on that lane and dropping late or post-destroy responses via `signal.aborted`.
-     * @param {String} lane
-     * @param {String} endpoint
-     * @param {Object} [params={}]
+     * request on that lane, dropping late or post-destroy responses via `signal.aborted`, and scoping
+     * error state to `laneErrors.<lane>` so one lane's success never clears another lane's failure.
+     * @param {String}   lane
+     * @param {String}   endpoint
+     * @param {Object}   [params={}]
+     * @param {Object}   [options={}]
+     * @param {Function} [options.onError] Invoked only on non-aborted failures while this request is still active
      * @returns {Promise<Object|null>}
      * @protected
      */
-    async fetchLane(lane, endpoint, params = {}) {
+    async fetchLane(lane, endpoint, params = {}, options = {}) {
         let me = this;
 
         me.abortLane(lane);
@@ -183,13 +186,20 @@ class ViewportController extends ComponentController {
                 return null
             }
 
+            me.setState({[`laneErrors.${lane}`]: null});
+
             return payload
         } catch (error) {
             if (controller.signal.aborted || error?.name === 'AbortError' || me.isDestroyed || me.component?.isDestroyed) {
                 return null
             }
 
-            me.setState({errorMessage: error?.message || String(error)});
+            me.setState({[`laneErrors.${lane}`]: error?.message || String(error)});
+
+            if (!me.isDestroyed && !me.component?.isDestroyed && me.inFlight?.[lane] === controller) {
+                options.onError?.(error)
+            }
+
             return null
         } finally {
             if (me.inFlight?.[lane] === controller) {
@@ -319,10 +329,14 @@ class ViewportController extends ComponentController {
         }
 
         me.setState({
-            errorMessage         : null,
             isLoading            : true,
             isLoadingMoreSessions: false,
-            isLoadingMoreTurns   : false
+            isLoadingMoreTurns   : false,
+            laneErrors           : {
+                sessions: null,
+                stats   : null,
+                turns   : null
+            }
         });
 
         await Promise.all([
@@ -387,7 +401,6 @@ class ViewportController extends ComponentController {
                 matched = visible === offset ? visible : Math.max(Number(payload.total) || 0, visible);
 
             me.setState({
-                errorMessage       : null,
                 matchedSessionCount: matched,
                 visibleSessionCount: visible
             });
@@ -441,7 +454,6 @@ class ViewportController extends ComponentController {
                 matched = visible === offset ? visible : Math.max(Number(payload.total) || 0, visible);
 
             me.setState({
-                errorMessage    : null,
                 matchedTurnCount: matched,
                 visibleTurnCount: visible
             });
@@ -460,6 +472,8 @@ class ViewportController extends ComponentController {
 
     /**
      * @summary Loads session summaries from `/api/sessions` into the Provider's `sessions` store.
+     * On a non-aborted failure, clears the sessions store and zeroes its counts so stale rows from
+     * a previous filter cannot be appended to; an aborted load leaves existing state untouched.
      * @returns {Promise<Object|null>}
      */
     async loadSessions() {
@@ -467,7 +481,22 @@ class ViewportController extends ComponentController {
 
         me.setState({isLoadingMoreSessions: false});
 
-        let payload = await me.fetchLane('sessions', '/api/sessions', me.getSessionQueryParams(0));
+        let payload = await me.fetchLane('sessions', '/api/sessions', me.getSessionQueryParams(0), {
+            onError: () => {
+                let sessionsStore = me.getStore('sessions');
+
+                if (sessionsStore) {
+                    sessionsStore.data = []
+                }
+
+                me.setState({
+                    matchedSessionCount: 0,
+                    visibleSessionCount: 0
+                });
+
+                me.syncSessionListSelection()
+            }
+        });
 
         if (!payload) {
             return null
@@ -481,7 +510,6 @@ class ViewportController extends ComponentController {
         }
 
         me.setState({
-            errorMessage       : null,
             matchedSessionCount: Number(payload.total) || rows.length,
             visibleSessionCount: rows.length
         });
@@ -520,7 +548,9 @@ class ViewportController extends ComponentController {
 
     /**
      * @summary Loads newest-first or FTS5-ranked turns from `/api/search` combining every active filter
-     * (session, workspace, harness, facet, and query) in one route.
+     * (session, workspace, harness, facet, and query) in one route. On a non-aborted failure, clears
+     * the turns store and zeroes its counts so stale rows from a previous filter cannot be appended to;
+     * an aborted load leaves existing state untouched.
      * @returns {Promise<Object|null>}
      */
     async loadTurns() {
@@ -531,7 +561,22 @@ class ViewportController extends ComponentController {
         me.setState({isLoadingMoreTurns: false});
 
         let searchQuery = me.getState('searchQuery'),
-            payload     = await me.fetchLane('turns', '/api/search', me.getTurnQueryParams(0));
+            payload     = await me.fetchLane('turns', '/api/search', me.getTurnQueryParams(0), {
+                onError: () => {
+                    let turnsStore = me.getStore('turns');
+
+                    if (turnsStore) {
+                        turnsStore.data = []
+                    }
+
+                    me.setState({
+                        matchedTurnCount: 0,
+                        visibleTurnCount: 0
+                    });
+
+                    me.syncTurnSelectionAfterLoad()
+                }
+            });
 
         if (!payload) {
             return null
@@ -545,7 +590,6 @@ class ViewportController extends ComponentController {
         }
 
         me.setState({
-            errorMessage    : null,
             matchedTurnCount: Number(payload.total) || rows.length,
             retrievalMode   : payload.retrievalMode || (searchQuery ? 'lexical-fts5' : 'chronological'),
             visibleTurnCount: rows.length

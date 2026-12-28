@@ -1323,4 +1323,296 @@ test.describe('Standalone Memory Core Zero-Build Neo.mjs Explorer', () => {
             Neo.main.addon.AuthToken = origAddon;
         }
     });
+
+    test('clears store and counts on failed fresh filter reloads while preserving state on aborted loads and recovering on next success', async () => {
+        const requests  = [];
+        const origFetch = globalThis.fetch;
+        const origAddon = Neo.main.addon.AuthToken;
+
+        Neo.main.addon.AuthToken = {
+            readSessionToken: async () => 'reload-err-token',
+            stripUrlToken   : async () => ({stripped: false, token: 'reload-err-token'})
+        };
+        globalThis.fetch = (url, options = {}) => {
+            const deferred = createDeferred();
+            requests.push({url: String(url), signal: options.signal ?? null, deferred});
+            return deferred.promise;
+        };
+
+        let viewport;
+        try {
+            viewport = Neo.create(Viewport, {
+                appName,
+                autoMount : false,
+                controller: {module: ViewportController, authToken: 'reload-err-token', autoLoad: false},
+                windowId  : 1
+            });
+
+            const controller          = viewport.getController();
+            const provider            = viewport.getStateProvider();
+            const sessStore           = provider.getStore('sessions');
+            const turnsStore          = provider.getStore('turns');
+            const loadMoreSessionsBtn = controller.getReference('loadMoreSessions');
+            const loadMoreTurnsBtn    = controller.getReference('loadMoreTurns');
+
+            sessStore.data = [{
+                id           : 'org/old\0sess-old-1',
+                sessionId    : 'sess-old-1',
+                workspace    : 'org/old',
+                harness      : 'claude-code',
+                turnCount    : 1,
+                lastTimestamp: '2026-12-28T12:00:00.000Z',
+                summary      : 'Old session'
+            }];
+            turnsStore.data = [{
+                id             : 'turn-old-1',
+                sessionId      : 'sess-old-1',
+                timestamp      : '2026-12-28T12:00:00.000Z',
+                workspace      : 'org/old',
+                harness        : 'claude-code',
+                prompt         : 'Old unfiltered turn',
+                decisionContext: 'Old ctx',
+                response       : 'Old resp',
+                facets         : {decisions: [], failures: [], artifacts: []}
+            }];
+            provider.setData({
+                isLoading          : false,
+                matchedSessionCount: 250,
+                matchedTurnCount   : 230,
+                selectedTurnId     : 'turn-old-1',
+                visibleSessionCount: 1,
+                visibleTurnCount   : 1
+            });
+
+            // 1. Aborted fresh turns reload must leave store, counts, and errorMessage alone
+            const abortedTurnLoad = controller.loadTurns();
+            const reqAbortedTurn  = requests.at(-1);
+            const secondTurnLoad  = controller.loadTurns();
+            const reqSecondTurn   = requests.at(-1);
+            expect(reqAbortedTurn.signal?.aborted).toBe(true);
+
+            reqAbortedTurn.deferred.resolve(createJsonResponse({error: 'stale-500'}, 500));
+            await abortedTurnLoad;
+            expect(turnsStore.getCount()).toBe(1);
+            expect(provider.getData('visibleTurnCount')).toBe(1);
+            expect(provider.getData('matchedTurnCount')).toBe(230);
+            expect(provider.getData('hasMoreTurns')).toBe(true);
+            expect(provider.getData('errorMessage')).toBeNull();
+
+            // Resolve second fresh turns load cleanly so baseline stays populated
+            reqSecondTurn.deferred.resolve(createJsonResponse({
+                total  : 230,
+                results: [{
+                    id             : 'turn-old-1',
+                    sessionId      : 'sess-old-1',
+                    timestamp      : '2026-12-28T12:00:00.000Z',
+                    workspace      : 'org/old',
+                    harness        : 'claude-code',
+                    prompt         : 'Old unfiltered turn',
+                    decisionContext: 'Old ctx',
+                    response       : 'Old resp',
+                    facets         : {decisions: [], failures: [], artifacts: []}
+                }]
+            }));
+            await secondTurnLoad;
+            expect(turnsStore.getCount()).toBe(1);
+            expect(provider.getData('hasMoreTurns')).toBe(true);
+
+            // 2. Filter changes and fresh turns reload returns 500 -> store empties, counts zero, hasMoreTurns false, errorMessage set
+            controller.onFacetFilter({component: {facetKey: 'decisions'}});
+            await expect.poll(() => requests.length).toBe(3);
+            const failedTurnsReq = requests[2];
+            expect(failedTurnsReq.url).toContain('facet=decisions');
+            failedTurnsReq.deferred.resolve(createJsonResponse({error: 'db unavailable'}, 500));
+
+            await expect.poll(() => provider.getData('errorMessage')).toContain('500');
+            expect(turnsStore.getCount()).toBe(0);
+            expect(provider.getData('visibleTurnCount')).toBe(0);
+            expect(provider.getData('matchedTurnCount')).toBe(0);
+            expect(provider.getData('hasMoreTurns')).toBe(false);
+            expect(provider.getData('selectedTurnId')).toBeNull();
+            expect(loadMoreTurnsBtn.hidden).toBe(true);
+            expect(await controller.loadMoreTurns()).toBeNull();
+            expect(requests).toHaveLength(3);
+
+            // 3. Aborted fresh sessions reload leaves sessions store and counts intact
+            const abortedSessLoad = controller.loadSessions();
+            const reqAbortedSess  = requests.at(-1);
+            const failedSessLoad  = controller.loadSessions();
+            const reqFailedSess   = requests.at(-1);
+            expect(reqAbortedSess.signal?.aborted).toBe(true);
+
+            reqAbortedSess.deferred.resolve(createJsonResponse({error: 'stale-500'}, 500));
+            await abortedSessLoad;
+            expect(sessStore.getCount()).toBe(1);
+            expect(provider.getData('visibleSessionCount')).toBe(1);
+            expect(provider.getData('matchedSessionCount')).toBe(250);
+            expect(provider.getData('hasMoreSessions')).toBe(true);
+
+            // 4. Failed fresh sessions reload (500) empties sessions store and zeroes counts
+            reqFailedSess.deferred.resolve(createJsonResponse({error: 'sessions down'}, 500));
+            await failedSessLoad;
+            expect(provider.getData('errorMessage')).toContain('500');
+            expect(sessStore.getCount()).toBe(0);
+            expect(provider.getData('visibleSessionCount')).toBe(0);
+            expect(provider.getData('matchedSessionCount')).toBe(0);
+            expect(provider.getData('hasMoreSessions')).toBe(false);
+            expect(loadMoreSessionsBtn.hidden).toBe(true);
+            expect(await controller.loadMoreSessions()).toBeNull();
+
+            // 5. Next successful loads fill both lists and clear the error banner
+            const recoverSessions = controller.loadSessions();
+            const reqRecSess      = requests.at(-1);
+            const recoverTurns    = controller.loadTurns();
+            const reqRecTurns     = requests.at(-1);
+
+            reqRecSess.deferred.resolve(createJsonResponse({
+                total   : 1,
+                sessions: [{
+                    sessionId    : 'sess-recovered',
+                    workspace    : 'org/new',
+                    harness      : 'codex-cli',
+                    turnCount    : 1,
+                    lastTimestamp: '2026-12-28T13:00:00.000Z',
+                    summary      : 'Recovered session'
+                }]
+            }));
+            reqRecTurns.deferred.resolve(createJsonResponse({
+                total  : 1,
+                results: [{
+                    id             : 'turn-recovered',
+                    sessionId      : 'sess-recovered',
+                    timestamp      : '2026-12-28T13:00:00.000Z',
+                    workspace      : 'org/new',
+                    harness        : 'codex-cli',
+                    prompt         : 'Recovered decision turn',
+                    decisionContext: 'Recovered ctx',
+                    response       : 'Recovered resp',
+                    facets         : {decisions: ['D-recovered'], failures: [], artifacts: []}
+                }]
+            }));
+
+            await Promise.all([recoverSessions, recoverTurns]);
+            expect(sessStore.items.map(s => s.sessionId)).toEqual(['sess-recovered']);
+            expect(turnsStore.items.map(t => t.id)).toEqual(['turn-recovered']);
+            expect(provider.getData('visibleSessionCount')).toBe(1);
+            expect(provider.getData('matchedSessionCount')).toBe(1);
+            expect(provider.getData('visibleTurnCount')).toBe(1);
+            expect(provider.getData('matchedTurnCount')).toBe(1);
+            expect(provider.getData('selectedTurnId')).toBe('turn-recovered');
+            expect(provider.getData('errorMessage')).toBeNull();
+        } finally {
+            viewport?.destroy();
+            globalThis.fetch         = origFetch;
+            Neo.main.addon.AuthToken = origAddon;
+        }
+    });
+
+    test('keeps the sessions failure banner visible when onHarnessFilter turns load succeeds and clears it once sessions recover', async () => {
+        const requests  = [];
+        const origFetch = globalThis.fetch;
+        const origAddon = Neo.main.addon.AuthToken;
+
+        Neo.main.addon.AuthToken = {
+            readSessionToken: async () => 'harness-err-token',
+            stripUrlToken   : async () => ({stripped: false, token: 'harness-err-token'})
+        };
+        globalThis.fetch = (url, options = {}) => {
+            const deferred = createDeferred();
+            requests.push({url: String(url), signal: options.signal ?? null, deferred});
+            return deferred.promise;
+        };
+
+        let viewport;
+        try {
+            viewport = Neo.create(Viewport, {
+                appName,
+                autoMount : false,
+                controller: {module: ViewportController, authToken: 'harness-err-token', autoLoad: false},
+                windowId  : 1
+            });
+
+            const controller = viewport.getController();
+            const provider   = viewport.getStateProvider();
+            const sessStore  = provider.getStore('sessions');
+            const turnsStore = provider.getStore('turns');
+            const banner     = viewport.items[1];
+
+            sessStore.data = [{
+                id           : 'org/old\0sess-old-1',
+                sessionId    : 'sess-old-1',
+                workspace    : 'org/old',
+                harness      : 'claude-code',
+                turnCount    : 1,
+                lastTimestamp: '2026-12-28T12:00:00.000Z',
+                summary      : 'Old session'
+            }];
+            provider.setData({
+                isLoading          : false,
+                matchedSessionCount: 10,
+                matchedTurnCount   : 10,
+                visibleSessionCount: 1,
+                visibleTurnCount   : 1
+            });
+
+            // Trigger harness filter: fires both /api/sessions and buffered /api/search
+            controller.onHarnessFilter({component: {harnessKey: 'codex-cli'}});
+            await expect.poll(() => requests.length).toBe(2);
+
+            const sessReq  = requests.find(r => r.url.includes('/api/sessions'));
+            const turnsReq = requests.find(r => r.url.includes('/api/search'));
+            expect(sessReq.url).toContain('harness=codex-cli');
+            expect(turnsReq.url).toContain('harness=codex-cli');
+
+            // Sessions fails with 500 first, then turns succeeds with 200
+            sessReq.deferred.resolve(createJsonResponse({error: 'sessions down'}, 500));
+            await expect.poll(() => provider.getData('errorMessage')).toContain('500');
+
+            turnsReq.deferred.resolve(createJsonResponse({
+                total  : 1,
+                results: [{
+                    id             : 'turn-codex-ok',
+                    sessionId      : 'sess-codex-ok',
+                    timestamp      : '2026-12-28T13:10:00.000Z',
+                    workspace      : 'org/codex',
+                    harness        : 'codex-cli',
+                    prompt         : 'Codex turn',
+                    decisionContext: 'Codex ctx',
+                    response       : 'Codex resp',
+                    facets         : {decisions: [], failures: [], artifacts: []}
+                }]
+            }));
+
+            await expect.poll(() => turnsStore.getCount()).toBe(1);
+            expect(sessStore.getCount()).toBe(0);
+            expect(provider.getData('sessionsCountLabel')).toBe('0 sessions');
+            expect(provider.getData('hasMoreSessions')).toBe(false);
+            expect(provider.getData('errorMessage')).toContain('500');
+            expect(provider.getData('errorMessage')).toContain('/api/sessions');
+            expect(banner.hidden).toBe(false);
+
+            // Recovery on sessions lane clears the banner once /api/sessions succeeds
+            const recoverSessions = controller.loadSessions();
+            const recSessReq      = requests.at(-1);
+            recSessReq.deferred.resolve(createJsonResponse({
+                total   : 1,
+                sessions: [{
+                    sessionId    : 'sess-codex-ok',
+                    workspace    : 'org/codex',
+                    harness      : 'codex-cli',
+                    turnCount    : 1,
+                    lastTimestamp: '2026-12-28T13:10:00.000Z',
+                    summary      : 'Recovered codex session'
+                }]
+            }));
+            await recoverSessions;
+            expect(sessStore.getCount()).toBe(1);
+            expect(provider.getData('errorMessage')).toBeNull();
+            expect(banner.hidden).toBe(true);
+        } finally {
+            viewport?.destroy();
+            globalThis.fetch         = origFetch;
+            Neo.main.addon.AuthToken = origAddon;
+        }
+    });
 });
