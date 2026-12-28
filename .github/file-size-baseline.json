@@ -5,6 +5,8 @@
 
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1381,
 
+    "ai/scripts/maintenance/restore.mjs": 1004,
+
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
 
     "ai/services/fleet/FleetLifecycleService.mjs": 1438,

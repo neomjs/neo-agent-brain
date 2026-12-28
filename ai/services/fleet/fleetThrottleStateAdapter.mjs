@@ -55,6 +55,8 @@ export const THROTTLE_SOURCE_LABEL = 'fleet:throttleState'
 export async function readFleetThrottleStateSnapshot({
     agents = [],
     resolveThrottleState = null,
+    resolveContext = null,
+    resolveResetsAt = null,
     capturedAt = new Date()
 } = {}) {
     const hasReader      = Boolean(resolveThrottleState),
@@ -77,11 +79,47 @@ export async function readFleetThrottleStateSnapshot({
             {allowedStates: THROTTLE_STATES, noReaderReason, counters}
         );
 
+        let context  = null,
+            resetsAt = null;
+
+        if (typeof resolveContext === 'function') {
+            try {
+                const candidate = await resolveContext(agent);
+
+                if (candidate && typeof candidate === 'object' &&
+                    Number.isFinite(candidate.used) && candidate.used >= 0 &&
+                    Number.isFinite(candidate.size) && candidate.size > 0) {
+                    context = {
+                        observedAt : typeof candidate.observedAt === 'string' ? candidate.observedAt : null,
+                        percentUsed: Number.isFinite(candidate.percentUsed) ? candidate.percentUsed : Math.min(100, Math.round((candidate.used / candidate.size) * 1000) / 10),
+                        size       : candidate.size,
+                        used       : candidate.used
+                    }
+                }
+            } catch {
+                context = null
+            }
+        }
+
+        if (throttle === 'rate-limited' && typeof resolveResetsAt === 'function') {
+            try {
+                const candidate = await resolveResetsAt(agent);
+
+                if (typeof candidate === 'string' && !Number.isNaN(Date.parse(candidate))) {
+                    resetsAt = new Date(candidate).toISOString()
+                }
+            } catch {
+                resetsAt = null
+            }
+        }
+
         const row = {
             agentId,
             throttle,
             confidence: throttle === 'unknown' ? 'none' : 'observed',
-            source    : THROTTLE_SOURCE_LABEL
+            source    : THROTTLE_SOURCE_LABEL,
+            ...(context  ? {context}  : {}),
+            ...(resetsAt ? {resetsAt} : {})
         }
 
         if (throttle === 'unknown') {

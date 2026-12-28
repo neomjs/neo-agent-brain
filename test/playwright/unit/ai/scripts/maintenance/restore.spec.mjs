@@ -31,7 +31,7 @@ import zlib            from 'zlib';
 test.describe.configure({mode: 'serial'});
 
 test.describe('restore.mjs orchestrator — bundle-aware substrate restore (#10871 AC-B)', () => {
-    let SDK, runRestore, validateBundle, parseArgs;
+    let SDK, runRestore, validateBundle, parseArgs, FileSystemIngestor;
     let KB_DatabaseService, Memory_DatabaseService, Memory_StorageRouter, Shared_DestructiveOperationGuard;
     let originalKbManageBackup, originalMcManageBackup;
     let originalMemColl, originalSumColl;
@@ -115,6 +115,9 @@ test.describe('restore.mjs orchestrator — bundle-aware substrate restore (#108
     test.beforeAll(async () => {
         SDK = await import('../../../../../../ai/services.mjs');
         ({runRestore, validateBundle, parseArgs} = await import('../../../../../../ai/scripts/maintenance/restore.mjs'));
+        // Same module instance the hook dispatcher lazy-imports, so stubbing its sync
+        // method exercises the real caller path without mounting a graph.
+        FileSystemIngestor = (await import('../../../../../../ai/services/memory-core/FileSystemIngestor.mjs')).default;
 
         KB_DatabaseService              = SDK.KB_DatabaseService;
         Memory_DatabaseService          = SDK.Memory_DatabaseService;
@@ -912,6 +915,110 @@ test.describe('restore.mjs orchestrator — bundle-aware substrate restore (#108
 
         expect(result.subsystems.ledgers.healAttempts.copied).toBe(true);
         expect(JSON.parse(fs.readFileSync(targets.healAttemptsFile, 'utf8')).survived).toBe(true);
+    });
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Post-restore hook through the caller (runRestore → CLI path)
+    //
+    // The ingestor singleton's sync method is stubbed per test and restored in
+    // teardown; every other service is already stubbed by the describe-level
+    // beforeEach, so no live graph, backup or credential is touched.
+    // ─────────────────────────────────────────────────────────────────────
+
+    test('post-restore hook: an incomplete filesystem-graph rebuild fails the run before the completion message', async () => {
+        // The caller contract: a hook that did not complete must surface through
+        // runRestore, so the CLI catch path (non-zero exit) runs and the completion
+        // line never prints. Earlier phases may already have completed — no rollback.
+        const bundleRoot = buildSyntheticBundle({bundleName: 'hook-incomplete', shared_topology: true}),
+              lines      = [],
+              logger     = {log: m => lines.push(String(m)), warn: () => {}, error: () => {}},
+              original   = FileSystemIngestor.syncWorkspaceToGraph;
+        let   hookCalls  = 0;
+
+        FileSystemIngestor.syncWorkspaceToGraph = async () => {
+            hookCalls++;
+            return {status: 'incomplete', pathNodesUpserted: 2, edgesCreated: 1, edgesVerified: 0, edgesDrifted: 0, edgesCulled: 0, edgesUnavailable: 1, coverageFailures: 1};
+        };
+
+        try {
+            await expect(runRestore({
+                expectedDimension     : 1,
+                bundleRoot,
+                conceptsTargetDir     : path.join(workRoot, 'hook-incomplete-targets', 'concepts'),
+                trajectoriesTargetFile: path.join(workRoot, 'hook-incomplete-targets', 'trajectories.jsonl'),
+                sentToCullTargetFile  : path.join(workRoot, 'hook-incomplete-targets', 'sent-to-cull.jsonl'),
+                postRestoreHook       : 'filesystem-ingestor',
+                logger
+            })).rejects.toThrow(/Post-restore hook 'filesystem-ingestor' failed/);
+
+            expect(hookCalls).toBe(1);
+            // Earlier phases ran and stayed completed...
+            expect(calls.kb).toHaveLength(1);
+            // ...but the run never reached its completion message (the CLI exit-0 path).
+            expect(lines.some(line => line.includes('[6/6] Restore complete.'))).toBe(false);
+        } finally {
+            FileSystemIngestor.syncWorkspaceToGraph = original;
+        }
+    });
+
+    test('post-restore hook: a completed rebuild reaches the completion message with its counters retained', async () => {
+        const bundleRoot = buildSyntheticBundle({bundleName: 'hook-completed', shared_topology: true}),
+              lines      = [],
+              logger     = {log: m => lines.push(String(m)), warn: () => {}, error: () => {}},
+              original   = FileSystemIngestor.syncWorkspaceToGraph;
+
+        FileSystemIngestor.syncWorkspaceToGraph = async () => ({
+            status           : 'completed',
+            pathNodesUpserted: 3,
+            edgesCreated     : 2,
+            edgesVerified    : 1,
+            edgesDrifted     : 0,
+            edgesCulled      : 0,
+            edgesUnavailable : 0,
+            coverageFailures : 0
+        });
+
+        try {
+            const result = await runRestore({
+                expectedDimension     : 1,
+                bundleRoot,
+                conceptsTargetDir     : path.join(workRoot, 'hook-completed-targets', 'concepts'),
+                trajectoriesTargetFile: path.join(workRoot, 'hook-completed-targets', 'trajectories.jsonl'),
+                sentToCullTargetFile  : path.join(workRoot, 'hook-completed-targets', 'sent-to-cull.jsonl'),
+                postRestoreHook       : 'filesystem-ingestor',
+                logger
+            });
+
+            expect(result.postRestoreHook.hook).toBe('filesystem-ingestor');
+            expect(result.postRestoreHook.result.ok).toBe(true);
+            expect(result.postRestoreHook.result.message).toBe('FileSystemIngestor.syncWorkspaceToGraph() completed');
+            expect(result.postRestoreHook.result.status).toBe('completed');
+            expect(result.postRestoreHook.result.pathNodesUpserted).toBe(3);
+            expect(result.postRestoreHook.result.edgesCreated).toBe(2);
+            expect(lines.some(line => line.includes('[6/6] Restore complete.'))).toBe(true);
+        } finally {
+            FileSystemIngestor.syncWorkspaceToGraph = original;
+        }
+    });
+
+    test('post-restore hook: omitting the hook keeps the former run result', async () => {
+        // Compatibility guard: no hook requested → no dispatch, null receipt, and the
+        // completion message exactly as before.
+        const bundleRoot = buildSyntheticBundle({bundleName: 'hook-omitted', shared_topology: true}),
+              lines      = [],
+              logger     = {log: m => lines.push(String(m)), warn: () => {}, error: () => {}};
+
+        const result = await runRestore({
+            expectedDimension     : 1,
+            bundleRoot,
+            conceptsTargetDir     : path.join(workRoot, 'hook-omitted-targets', 'concepts'),
+            trajectoriesTargetFile: path.join(workRoot, 'hook-omitted-targets', 'trajectories.jsonl'),
+            sentToCullTargetFile  : path.join(workRoot, 'hook-omitted-targets', 'sent-to-cull.jsonl'),
+            logger
+        });
+
+        expect(result.postRestoreHook).toBeNull();
+        expect(lines.some(line => line.includes('[6/6] Restore complete.'))).toBe(true);
     });
 });
 

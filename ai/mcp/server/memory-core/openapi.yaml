@@ -5933,8 +5933,7 @@ components:
           description: Optional bounded diagnostic note.
         capacity:
           type: object
-          description: Optional plan-capacity reading from the seat's harness, stored per seat apart from the turn interval. A report replaces only the windows it carries; a window without `resetsAt` keeps a stored reset that still lies ahead. A malformed reading refuses the call.
-          required: [windows]
+          description: Optional plan-capacity or context-window reading from the seat's harness, stored per seat apart from the turn interval. Supply at least one of `windows` or `context`; a malformed reading refuses the call.
           properties:
             observedAt:
               description: When the harness sampled the reading; the call's clock when omitted.
@@ -5952,6 +5951,17 @@ components:
             poolKey:
               type: string
               description: Opaque lowercase hex hash (16 to 64 characters) of the seat's account key; seats sharing one share a plan pool. Never the raw key.
+            context:
+              type: object
+              description: Optional live context-window fill reported by the agent (`used` tokens out of `size` total tokens).
+              required: [used, size]
+              properties:
+                used:
+                  type: number
+                size:
+                  type: number
+                percentUsed:
+                  type: number
             windows:
               type: array
               items:

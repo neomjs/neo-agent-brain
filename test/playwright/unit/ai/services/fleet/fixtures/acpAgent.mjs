@@ -161,6 +161,26 @@ const turns = {
         update(id, {kind: 'read', sessionUpdate: 'tool_call', status: 'pending', title: 'Read notes.txt', toolCallId: 'call-1'});
         update(id, {sessionUpdate: 'tool_call_update', status: 'completed', toolCallId: 'call-1'})
     },
+    'usage-json'(id, rawPayload) {
+        const payload = JSON.parse(rawPayload);
+
+        for (const frame of payload.updates ?? []) {
+            update(id, {sessionUpdate: 'usage_update', ...frame})
+        }
+
+        if (payload.say) {
+            say(id, payload.say)
+        }
+
+        if (payload.error) {
+            throw payload.error
+        }
+
+        return {
+            stopReason: payload.stopReason ?? 'end_turn',
+            ...(payload.usage ? {usage: payload.usage} : {})
+        }
+    },
     async wait(id) {
         say(id, 'waiting');
         await new Promise(resolve => cancels.set(id, resolve));
@@ -211,7 +231,11 @@ const methods = {
         session.said.push({role: 'user', value});
         write(sessionId, session);
 
-        return {stopReason: await turns[word](sessionId, rest) ?? 'end_turn'}
+        const outcome = await turns[word](sessionId, rest);
+
+        return outcome && typeof outcome === 'object'
+            ? {stopReason: outcome.stopReason ?? 'end_turn', ...(outcome.usage ? {usage: outcome.usage} : {})}
+            : {stopReason: outcome ?? 'end_turn'}
     },
     'session/resume'({sessionId}) {
         read(sessionId);

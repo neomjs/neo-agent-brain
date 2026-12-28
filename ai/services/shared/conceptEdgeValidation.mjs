@@ -173,14 +173,44 @@ function hasContiguousDirSequence(dirSegments, sequence) {
 }
 
 /**
+ * @summary Checks whether a normalized repository-relative path matches a path-only ignore rule.
+ *
+ * Path-only and type-independent: root-anchored `ignorePatterns` and any-depth `ignoreSegments`
+ * (such as nested `.git` internals and `.neo-ai` runtime state) never depend on the entry's
+ * filesystem type, so callers can decide them before any metadata read. This is the single source
+ * of truth for type-independent exclusion; {@link #isIgnoredRepositoryPath} builds on it.
+ * @param {String} relativePath
+ * @param {Object} [options={}]
+ * @param {String[]} [options.ignorePatterns=DEFAULT_FILESYSTEM_IGNORE_PATTERNS]
+ * @param {String[]} [options.ignoreSegments=DEFAULT_FILESYSTEM_IGNORE_SEGMENTS]
+ * @returns {Boolean}
+ */
+export function isIgnoredRepositoryPattern(
+    relativePath,
+    {
+        ignorePatterns = DEFAULT_FILESYSTEM_IGNORE_PATTERNS,
+        ignoreSegments = DEFAULT_FILESYSTEM_IGNORE_SEGMENTS
+    } = {}
+) {
+    const normalized = String(relativePath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const segments   = normalized ? normalized.split('/') : [];
+
+    if (ignorePatterns.some(pattern => normalized === pattern || normalized.startsWith(pattern + '/'))) {
+        return true;
+    }
+
+    return segments.some(segment => ignoreSegments.includes(segment));
+}
+
+/**
  * @summary Checks whether a normalized repository-relative path is excluded from filesystem projection.
  *
- * Enforces root-anchored `ignorePatterns`, any-depth `ignoreSegments` (such as nested `.git`
- * internals and `.neo-ai` runtime dirs), any-depth contiguous directory-only `ignoreDirSequences`
- * (such as `wake-receiver/records`, `wake-receiver/archive`, `wake-receiver-disabled/records`,
- * `wake-receiver-disabled/archive`, and `wake-receiver-records` bind mounts while preserving
- * ordinary directories like `src/wake-receiver/README.md` and files like `test/wake-receiver.spec.mjs`),
- * and binary `ignoreExts`.
+ * Combines type-independent rules (root-anchored `ignorePatterns` and any-depth `ignoreSegments`,
+ * see {@link #isIgnoredRepositoryPattern}) with directory-aware rules: any-depth contiguous
+ * directory-only `ignoreDirSequences` (such as `wake-receiver/records`, `wake-receiver/archive`,
+ * `wake-receiver-disabled/records`, `wake-receiver-disabled/archive`, and `wake-receiver-records`
+ * bind mounts while preserving ordinary directories like `src/wake-receiver/README.md` and files
+ * like `test/wake-receiver.spec.mjs`) and binary `ignoreExts`.
  * @param {String} relativePath
  * @param {Boolean} [isDirectory=false]
  * @param {Object} [options={}]
@@ -200,11 +230,7 @@ export function isIgnoredRepositoryPath(
     const segments    = normalized ? normalized.split('/') : [];
     const dirSegments = isDirectory ? segments : segments.slice(0, -1);
 
-    if (ignorePatterns.some(pattern => normalized === pattern || normalized.startsWith(pattern + '/'))) {
-        return true;
-    }
-
-    if (segments.some(segment => ignoreSegments.includes(segment))) {
+    if (isIgnoredRepositoryPattern(normalized, {ignorePatterns, ignoreSegments})) {
         return true;
     }
 

@@ -80,7 +80,7 @@ import {createPlaneFleetClient}                            from './planeFleetCli
 import {createPlaneMailboxClient}                          from './planeMailboxClient.mjs';
 import {createPlaneWakeIdentitiesReader,
         createPlaneWakeObservationsReader}                               from './planeWakeIdentitiesReader.mjs';
-import {createCapacityThrottleReader}     from './capacityThrottleState.mjs';
+import {createCapacityThrottleOptions}    from './capacityThrottleState.mjs';
 import {createFleetWakeSseConsumer}       from './fleetWakeSseConsumer.mjs';
 import {startFleetPrimaryWakePump}        from '../../daemons/wake/fleetPrimarySessionWake.mjs';
 import {createHostWhoIsOnlineReader}      from './hostWhoIsOnlineReader.mjs';
@@ -714,8 +714,8 @@ async function boot() {
 
     FleetManager.presenceStateOptions = createPresenceStateOptions({readPresence, emitTopic: emitFleetTopic});
 
-    // The throttle axis rides the same answer: each row's plan-capacity reading, joined like presence.
-    FleetManager.throttleStateOptions = {resolveThrottleState: createCapacityThrottleReader(readPresence)};
+    // The throttle axis rides the same answer: each row's plan-capacity reading and context fill, joined like presence.
+    FleetManager.throttleStateOptions = createCapacityThrottleOptions(readPresence);
 
     // The decomposed wake-routes verb rides the SAME per-mode truth the fused wake axis was bound
     // to above — one authority per axis, never a second source. Presence joins over the roster's
