@@ -12,18 +12,23 @@ import {
     ROTATION_APP_CLOSED,
     ROTATION_APP_SETTLE_MS,
     ROTATION_ATTEMPT_TIMED_OUT,
+    ROTATION_AWAITING_SESSION_START,
+    ROTATION_CONFIRM_WAIT_MS,
     ROTATION_EXPIRED,
     ROTATION_FRONT_LOST,
     ROTATION_MAX_ACTIVATION_LOSSES,
     ROTATION_MAX_AGE_MS,
     ROTATION_MAX_TIMEOUT_RETRIES,
     ROTATION_SCREEN_LOCKED,
+    ROTATION_SESSION_CONFIRMED_DELIVERED,
+    ROTATION_SESSION_NOT_STARTED,
     ROTATION_SUPERSEDED,
     ROTATION_TIMEOUT_CONFIRMED_DELIVERED,
     SESSION_ROTATE_EVENT_TYPE,
     admittedEventType,
     buildRotationEnvelope,
     decideRotation,
+    evaluateCleanRotationExit,
     evaluateGuiRotationDispatch,
     evaluateHumanInput,
     evaluateRotationAttemptTimeout,
@@ -1303,10 +1308,17 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
 
         try {
             await writeHolder('old-session');
-            const quick = rotationReceiver(
-                [{outcome: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT}, 'delivered'],
-                {appRetryMs: 20, listenerStateDir}
-            );
+            let   attempt = 0;
+            const quick   = rotationReceiver([], {
+                appRetryMs: 20,
+                listenerStateDir,
+                dispatch  : async record => {
+                    dispatched.push(record);
+                    if (++attempt === 1) return {outcome: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT};
+                    await writeHolder('new-session');
+                    return 'delivered'
+                }
+            });
 
             await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:r1', envelope: heldEnvelope()});
             await quick.drain();
@@ -1405,8 +1417,8 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
               listenerFile     = path.join(listenerStateDir, 'neo-opus-ada.json'),
               osascriptCalls   = [];
         let   releaseFirst, firstReturned;
-        const firstGate        = new Promise(resolve => { releaseFirst = resolve }),
-              firstSettled     = new Promise(resolve => { firstReturned = resolve });
+        const firstGate    = new Promise(resolve => { releaseFirst = resolve }),
+              firstSettled = new Promise(resolve => { firstReturned = resolve });
 
         try {
             await fs.writeFile(listenerFile, JSON.stringify({owner: {sessionId: 'old-session', session: {pid: 7}}}));
@@ -1635,6 +1647,151 @@ test.describe('ai/daemons/wake/sessionRotation — the receiver', () => {
             expect(expiredRecord).toMatchObject({state: 'failed', outcomeReason: ROTATION_EXPIRED, deferReason: ROTATION_ATTEMPT_TIMED_OUT});
             expect(readReceiverAnswer(expiredRecord).reason).toBe(`${ROTATION_EXPIRED}, it waited for: ${ROTATION_ATTEMPT_TIMED_OUT}`);
             expect(dispatched).toHaveLength(2)
+        } finally {
+            await fs.rm(listenerStateDir, {recursive: true, force: true})
+        }
+    });
+
+    test('clean GUI rotation exit confirms new session immediately, during 60s wait, or retries once and fails on second miss', async () => {
+        const listenerStateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-rotation-clean-confirm-')),
+              listenerFile     = path.join(listenerStateDir, 'neo-opus-ada.json'),
+              writeHolder      = (sessionId, pid = 7) => fs.writeFile(listenerFile, JSON.stringify({owner: {sessionId, session: {pid}}}));
+
+        try {
+            // Pure contract check on evaluateCleanRotationExit
+            expect(evaluateCleanRotationExit({baseline: null, holder: null})).toEqual({action: 'delivered', outcomeReason: null});
+            expect(evaluateCleanRotationExit({baseline: 'old#7', holder: 'new#8'})).toEqual({action: 'delivered', outcomeReason: ROTATION_SESSION_CONFIRMED_DELIVERED});
+            expect(evaluateCleanRotationExit({baseline: 'old#7', holder: 'old#7'})).toEqual({action: 'defer', outcomeReason: ROTATION_AWAITING_SESSION_START});
+            expect(ROTATION_CONFIRM_WAIT_MS).toBe(60_000);
+
+            // Arm 1 (AC-2): holder changed at once during script execution -> delivered immediately, 1 dispatch.
+            await writeHolder('old-1');
+            const k1     = getWakeRecordKey({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c1'}),
+                  calls1 = [];
+            const r1 = rotationReceiver([], {
+                listenerStateDir,
+                rotationRetryMs: 60_000,
+                dispatch       : async record => {
+                    calls1.push(record);
+                    await writeHolder('new-1', 8);
+                    return 'delivered'
+                }
+            });
+            await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c1', envelope: rotationEnvelope({eventId: 'session-rotate:MESSAGE:c1', payload: {...heldEnvelope().payload, receiptMessageId: 'MESSAGE:c1'}})});
+            await r1.drain();
+            expect(calls1).toHaveLength(1);
+            expect(await state.read(k1)).toMatchObject({state: 'delivered', outcomeReason: ROTATION_SESSION_CONFIRMED_DELIVERED});
+
+            // Arm 2 (AC-3): holder unchanged on exit, changes during 60s wait -> delivered without second attempt.
+            await writeHolder('old-2');
+            let   nowMs = Date.now();
+            const k2    = getWakeRecordKey({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c2'}),
+                  calls2 = [];
+            const r2 = rotationReceiver([], {
+                listenerStateDir,
+                clock                : () => nowMs,
+                rotationRetryMs      : 60_000,
+                rotationConfirmWaitMs: 60_000,
+                dispatch             : async record => { calls2.push(record); return 'delivered' }
+            });
+            await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c2', envelope: rotationEnvelope({eventId: 'session-rotate:MESSAGE:c2', payload: {...heldEnvelope().payload, receiptMessageId: 'MESSAGE:c2'}})});
+            await r2.drain();
+            expect(await state.read(k2)).toMatchObject({state: 'pending', deferReason: ROTATION_AWAITING_SESSION_START, seatHolder: 'old-2#7'});
+
+            nowMs += 15_000;
+            await r2.drain();
+            expect(await state.read(k2)).toMatchObject({state: 'pending', deferReason: ROTATION_AWAITING_SESSION_START});
+            expect(calls2).toHaveLength(1);
+
+            await writeHolder('new-2', 9);
+            nowMs += 5_000;
+            await r2.drain();
+            expect(calls2).toHaveLength(1);
+            expect(await state.read(k2)).toMatchObject({state: 'delivered', outcomeReason: ROTATION_SESSION_CONFIRMED_DELIVERED});
+
+            // Arm 3 (AC-1): holder unchanged across 60s -> retries once inside hold -> second miss fails ROTATION_SESSION_NOT_STARTED.
+            await writeHolder('old-3');
+            let   now3 = Date.now();
+            const k3   = getWakeRecordKey({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c3'}),
+                  calls3 = [];
+            const r3 = rotationReceiver([], {
+                listenerStateDir,
+                clock                : () => now3,
+                rotationRetryMs      : 60_000,
+                rotationConfirmWaitMs: 60_000,
+                dispatch             : async record => { calls3.push(record); return 'delivered' }
+            });
+            await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c3', envelope: rotationEnvelope({eventId: 'session-rotate:MESSAGE:c3', payload: {...heldEnvelope().payload, receiptMessageId: 'MESSAGE:c3'}})});
+            await r3.drain();
+            expect(calls3).toHaveLength(1);
+            expect(await state.read(k3)).toMatchObject({state: 'pending', deferReason: ROTATION_AWAITING_SESSION_START});
+
+            now3 += 59_000;
+            await r3.drain();
+            expect(calls3).toHaveLength(1);
+
+            // At 60s, second attempt dispatches cleanly and enters a second confirmation wait.
+            now3 += 1_000;
+            await r3.drain();
+            expect(calls3).toHaveLength(2);
+            expect(await state.read(k3)).toMatchObject({
+                state                : 'pending',
+                deferReason          : ROTATION_AWAITING_SESSION_START,
+                sessionStartMissCount: 1
+            });
+
+            // Second miss after 60s terminates failed (plane closes receipt on next run, zero 3rd dispatch).
+            now3 += 60_000;
+            await r3.drain();
+            expect(calls3).toHaveLength(2);
+            const failedRec = await state.read(k3);
+            expect(failedRec).toMatchObject({state: 'failed', outcomeReason: ROTATION_SESSION_NOT_STARTED});
+            expect(readReceiverAnswer(failedRec)).toMatchObject({answer: 'ended', state: 'failed', reason: ROTATION_SESSION_NOT_STARTED});
+
+            // Shared budget with timeout retry: after 1 timeout retry, a clean-exit miss ends failed with zero 3rd attempt.
+            await writeHolder('old-4');
+            let   now4 = Date.now(), step4 = 0;
+            const k4   = getWakeRecordKey({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c4'}),
+                  calls4 = [];
+            const r4 = rotationReceiver([], {
+                listenerStateDir,
+                clock                : () => now4,
+                appRetryMs           : 60_000,
+                rotationRetryMs      : 60_000,
+                rotationConfirmWaitMs: 60_000,
+                dispatch             : async record => {
+                    calls4.push(record);
+                    return ++step4 === 1 ? {outcome: 'unknown', outcomeReason: ROTATION_ATTEMPT_TIMED_OUT} : 'delivered'
+                }
+            });
+            await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c4', envelope: rotationEnvelope({eventId: 'session-rotate:MESSAGE:c4', payload: {...heldEnvelope().payload, receiptMessageId: 'MESSAGE:c4'}})});
+            await r4.drain();
+            expect(calls4).toHaveLength(1);
+            await r4.drain();
+            expect(calls4).toHaveLength(2);
+            expect(await state.read(k4)).toMatchObject({state: 'pending', deferReason: ROTATION_AWAITING_SESSION_START, attemptTimeoutCount: 1});
+            now4 += 60_000;
+            await r4.drain();
+            expect(calls4).toHaveLength(2);
+            expect(await state.read(k4)).toMatchObject({state: 'failed', outcomeReason: ROTATION_SESSION_NOT_STARTED});
+
+            // Arm 4 (AC-4): no holder record -> clean exit finishes delivered immediately (ends as today).
+            await fs.unlink(listenerFile);
+            const k5     = getWakeRecordKey({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c5'}),
+                  calls5 = [];
+            const r5 = rotationReceiver([], {
+                listenerStateDir,
+                rotationRetryMs: 60_000,
+                dispatch       : async record => { calls5.push(record); return 'delivered' }
+            });
+            await state.accept({subscriptionId: 'WAKE_SUB:rotate', eventId: 'session-rotate:MESSAGE:c5', envelope: rotationEnvelope({eventId: 'session-rotate:MESSAGE:c5', payload: {...heldEnvelope().payload, receiptMessageId: 'MESSAGE:c5'}})});
+            await r5.drain();
+            expect(calls5).toHaveLength(1);
+            expect(await state.read(k5)).toMatchObject({state: 'delivered'});
+
+            // Arm 5 (AC-5): AppleScript draft restore never pastes a draft equal to the rotation's own prompt back into the composer.
+            const rotArgs = buildOsascriptArgs({appName: 'Claude', digest: 'Sunset prompt', freshSessionShortcut: 'n', instancePid: 4242});
+            expect(rotArgs).toContain('  if userInput is not "" and userInput is not wakePayload then')
         } finally {
             await fs.rm(listenerStateDir, {recursive: true, force: true})
         }

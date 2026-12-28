@@ -1123,7 +1123,7 @@ export function buildOsascriptArgs({appName, digest, focusSeedKey, focusSeedSequ
         '-e', '      delay 1.0',
         '-e', '    end tell',
         '-e', '  end tell',
-        '-e', '  if userInput is not "" then',
+        '-e', '  if userInput is not "" and userInput is not wakePayload then',
         '-e', '    my assertTargetFrontmost(targetAppName, targetBundleId, targetProcessId, targetAutomationId, "before user input restore clipboard set")',
         '-e', '    set the clipboard to userInput',
         '-e', '    delay 0.2',

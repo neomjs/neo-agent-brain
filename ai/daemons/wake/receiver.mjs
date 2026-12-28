@@ -29,15 +29,15 @@ import {
     ROTATION_APP_CLOSED,
     ROTATION_APP_RETRY_MS,
     ROTATION_ATTEMPT_TIMED_OUT,
+    ROTATION_AWAITING_SESSION_START,
+    ROTATION_CONFIRM_WAIT_MS,
     ROTATION_EXPIRED,
     ROTATION_MAX_AGE_MS,
     ROTATION_RETRY_MS,
     ROTATION_SCREEN_LOCKED,
-    ROTATION_TIMEOUT_CONFIRMED_DELIVERED,
     SESSION_ROTATE_EVENT_TYPE,
     WAKE_DIGEST_EVENT_TYPE,
     evaluateGuiRotationDispatch,
-    evaluateRotationAttemptTimeout,
     evaluateRotationDeferredOutcome,
     evaluateRotationGuard,
     extractHolderSessionId,
@@ -45,6 +45,7 @@ import {
     isNewSeatSession,
     isRotationExpired,
     isSessionRotation,
+    resolveGuiRotationOutcome,
     routeAdmits,
     seatHolderKey
 } from './sessionRotation.mjs';
@@ -409,9 +410,10 @@ export function createWakeReceiver({
     onAccepted         = null,
     onStuck            = null,
     stepBoundsMs       = STEP_BOUNDS_MS,
-    watchdogIntervalMs = STEP_WATCHDOG_INTERVAL_MS,
-    rotationRetryMs    = ROTATION_RETRY_MS,
-    clock              = Date.now,
+    watchdogIntervalMs    = STEP_WATCHDOG_INTERVAL_MS,
+    rotationRetryMs       = ROTATION_RETRY_MS,
+    rotationConfirmWaitMs = ROTATION_CONFIRM_WAIT_MS,
+    clock                 = Date.now,
     readScreenLocked   = readHostScreenLocked,
     findSeatApp        = findRotationApp,
     appRetryMs         = ROTATION_APP_RETRY_MS,
@@ -576,6 +578,10 @@ export function createWakeReceiver({
      */
     const getParkedRotationRetryMs = async (record, lateEntry) => {
         if (isRotationExpired(record, clock())) return null;
+        if (record.deferReason === ROTATION_AWAITING_SESSION_START) {
+            return isNewSeatSession(record.seatHolder, readSeatHolder(record.envelope.agentIdentity)) ||
+                !(clock() - Date.parse(record.cleanExitAt) < rotationConfirmWaitMs) ? null : rotationRetryMs;
+        }
         if (lateEntry?.pending && !isNewSeatSession(record.seatHolder, readSeatHolder(record.envelope.agentIdentity))) return appRetryMs;
         if (record.attemptTimeoutCount > 0 && readSeatHolder(record.envelope.agentIdentity) !== record.seatHolder) return null;
         if (record.deferReason === ROTATION_SCREEN_LOCKED && readScreenLocked() === true) return rotationRetryMs;
@@ -747,12 +753,13 @@ export function createWakeReceiver({
                 if (osascriptRotation) {
                     const identity = dispatching.envelope.agentIdentity,
                           pre      = evaluateGuiRotationDispatch({
-                              record      : dispatching,
-                              holder      : readSeatHolder(identity),
-                              now         : clock(),
-                              screenLocked: readScreenLocked(),
-                              latePending : Boolean(lateEntry?.pending),
-                              lateOutcome : lateEntry?.pending === false ? lateEntry.result : null
+                              record       : dispatching,
+                              holder       : readSeatHolder(identity),
+                              now          : clock(),
+                              screenLocked : readScreenLocked(),
+                              latePending  : Boolean(lateEntry?.pending),
+                              lateOutcome  : lateEntry?.pending === false ? lateEntry.result : null,
+                              confirmWaitMs: rotationConfirmWaitMs
                           });
 
                     if (lateEntry && (!lateEntry.pending || pre.action !== 'defer')) lateRotations.delete(record.recordKey);
@@ -765,6 +772,10 @@ export function createWakeReceiver({
 
                     const holderPath = seatListenerPath(listenerStateDir, identity);
                     dispatching.seatHolder = pre.seatHolder;
+                    if (pre.sessionStartMissCount) {
+                        dispatching.sessionStartMissCount = pre.sessionStartMissCount;
+                        dispatching.cleanExitAt           = null;
+                    }
                     rotationGuard          = () => evaluateRotationGuard({baseline: pre.seatHolder, holder: readSeatHolder(identity), postTimeout: pre.postTimeout});
                     rotationHolder         = holderPath
                         ? {path: holderPath, sessionId: extractHolderSessionId(pre.seatHolder)}
@@ -926,21 +937,12 @@ export function createWakeReceiver({
                         outcome       = 'failed';
                     }
 
-                    if (osascriptRotation && (dispatching.attemptTimeoutCount || 0) > 0 && outcome !== 'delivered' &&
-                        isNewSeatSession(dispatching.seatHolder, readSeatHolder(dispatching.envelope.agentIdentity))) {
-                        outcome       = 'delivered';
-                        outcomeReason = ROTATION_TIMEOUT_CONFIRMED_DELIVERED;
-                    }
-
-                    if (osascriptRotation && outcome === 'unknown') {
-                        const decision = evaluateRotationAttemptTimeout({
-                            baseline      : dispatching.seatHolder,
-                            holder        : readSeatHolder(dispatching.envelope.agentIdentity),
-                            expired       : isRotationExpired(dispatching, clock()),
-                            timeoutRetries: dispatching.attemptTimeoutCount || 0
-                        });
-                        outcome       = decision.action === 'defer' ? 'deferred' : decision.action;
-                        outcomeReason = decision.outcomeReason;
+                    if (osascriptRotation) {
+                        ({outcome, outcomeReason} = resolveGuiRotationOutcome({
+                            record: dispatching, outcome, outcomeReason,
+                            holder: readSeatHolder(dispatching.envelope.agentIdentity),
+                            now   : clock()
+                        }));
                     }
 
                     if (outcome === 'deferred' && osascriptRotation) {
