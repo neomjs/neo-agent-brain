@@ -34,9 +34,13 @@ import {
 }                             from '../../../../../../../ai/services/memory-core/helpers/memoryWalStore.mjs';
 import {
     promoteStandaloneWal,
-    resolveRosteredPromotionOwner
-}                             from '../../../../../../../ai/services/memory-core/helpers/promoteStandaloneWal.mjs';
-import {composeTurnDocumentText} from '../../../../../../../ai/services/memory-core/helpers/turnDocumentText.mjs';
+    resolveRosteredPromotionOwner,
+    stampPromotedWalRecord
+}                                   from '../../../../../../../ai/services/memory-core/helpers/promoteStandaloneWal.mjs';
+import {createStandaloneToolService} from '../../../../../../../ai/mcp/server/memory-core/standaloneToolService.mjs';
+import {StandaloneSqliteIndex}       from '../../../../../../../ai/services/memory-core/helpers/standaloneSqliteIndex.mjs';
+import {drainWalOnce}                from '../../../../../../../ai/daemons/embed/drainCycle.mjs';
+import {composeTurnDocumentText}     from '../../../../../../../ai/services/memory-core/helpers/turnDocumentText.mjs';
 
 void Neo;
 void core;
@@ -684,6 +688,511 @@ test.describe('Neo.ai.services.memory-core.helpers.promoteStandaloneWal (#1717)'
             GraphService.db = originalDb;
             topologyDb?.close();
             requester.value = null;
+            fs.rmSync(sandbox, {recursive: true, force: true});
+        }
+    });
+
+    test('preserves structured facets and client harness provenance across full write -> restart -> promote -> replay -> query while separating unverified client agent from roster-validated owner', async () => {
+        const GraphService          = (await import('../../../../../../../ai/services/memory-core/GraphService.mjs')).default;
+        const MemoryService         = (await import('../../../../../../../ai/services/memory-core/MemoryService.mjs')).default;
+        const StorageRouter         = (await import('../../../../../../../ai/services/memory-core/managers/StorageRouter.mjs')).default;
+        const RequestContextService = (await import('../../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
+
+        /**
+         * @summary Evaluates Chroma scalar equality and logical `$and`/`$or`/`$in` `where` filters against row metadata.
+         * @param {Object} metadata Stored Chroma metadata row.
+         * @param {Object|null|undefined} where Chroma `where` filter clause.
+         * @returns {Boolean}
+         */
+        const matchesChromaWhere = (metadata, where) => {
+            if (!where) return true;
+            if (Array.isArray(where.$and)) return where.$and.every(clause => matchesChromaWhere(metadata, clause));
+            if (Array.isArray(where.$or))  return where.$or.some(clause => matchesChromaWhere(metadata, clause));
+
+            return Object.entries(where).every(([key, expected]) => {
+                const actual = metadata?.[key];
+                if (expected && typeof expected === 'object' && Array.isArray(expected.$in)) {
+                    return expected.$in.includes(actual);
+                }
+                return actual === expected;
+            });
+        };
+
+        /**
+         * @summary Strict Chroma-compatible in-memory collection rejecting non-scalar metadata values on `add`.
+         * @returns {{rows: Map, embed: Function, add: Function, get: Function, query: Function, delete: Function}}
+         */
+        const createStrictScalarChromaCollection = () => {
+            const rows = new Map();
+
+            return {
+                rows,
+                async embed(texts) {
+                    return texts.map(() => [0.25, 0.5, 0.75, 1.0]);
+                },
+                async add({ids, embeddings, metadatas, documents}) {
+                    ids.forEach((id, index) => {
+                        const metadata = metadatas[index] || {};
+                        for (const [key, value] of Object.entries(metadata)) {
+                            const valueType = typeof value;
+                            if (value === null || (valueType !== 'string' && valueType !== 'number' && valueType !== 'boolean')) {
+                                throw new Error(`Chroma metadata rejects non-scalar value for "${key}": ${JSON.stringify(value)}`);
+                            }
+                        }
+                        rows.set(id, {
+                            id,
+                            embedding: embeddings[index],
+                            metadata : {...metadata},
+                            document : documents ? documents[index] : null
+                        });
+                    });
+                },
+                async get({ids, where} = {}) {
+                    const selected = ids
+                        ? ids.map(id => rows.get(id)).filter(Boolean)
+                        : [...rows.values()].filter(row => matchesChromaWhere(row.metadata, where));
+
+                    return {
+                        ids       : selected.map(row => row.id),
+                        embeddings: selected.map(row => row.embedding),
+                        metadatas : selected.map(row => row.metadata),
+                        documents : selected.map(row => row.document)
+                    };
+                },
+                async query({nResults = 10, where} = {}) {
+                    const matched = [...rows.values()]
+                        .filter(row => matchesChromaWhere(row.metadata, where))
+                        .slice(0, nResults);
+
+                    return {
+                        ids      : [matched.map(row => row.id)],
+                        distances: [matched.map((_, idx) => Number((0.05 * (idx + 1)).toFixed(4)))],
+                        metadatas: [matched.map(row => row.metadata)]
+                    };
+                },
+                async delete({ids = []} = {}) {
+                    ids.forEach(id => rows.delete(id));
+                }
+            };
+        };
+
+        const originalDb                  = GraphService.db;
+        const originalGetMemoryCollection = StorageRouter.getMemoryCollection;
+        const requester                   = {value: null};
+        const sandbox                     = makeTempDir('mc-promote-facets-chain-');
+        let   topologyDb;
+        let   firstIndex;
+        let   restartedIndex;
+        let   toolService;
+
+        try {
+            const standaloneDataRoot = path.join(sandbox, 'standalone-data');
+            const standaloneWalDir   = path.join(standaloneDataRoot, 'wal');
+            const standaloneDbPath   = path.join(standaloneDataRoot, 'memory.sqlite');
+            const planeWalDir        = path.join(sandbox, 'plane-wal');
+            const graphDbPath        = path.join(sandbox, 'plane-graph.sqlite');
+            const workspaceKey       = 'github.com/neomjs/neo-agent-brain';
+            const sharedSessionId    = 'session-alpha-1';
+
+            createCustomGraphDb(graphDbPath, [
+                {id: '@neo-gemini-julia', label: 'AgentIdentity'},
+                {id: '@neo-opus-ada',     label: 'AgentIdentity'}
+            ]);
+
+            // 1. Standalone write via real `createStandaloneToolService` + `StandaloneSqliteIndex`.
+            let activeClientInfo = {name: 'codex-mcp-client', version: '1.0.0'};
+
+            firstIndex = new StandaloneSqliteIndex({indexPath: standaloneDbPath, walDir: standaloneWalDir});
+
+            toolService = createStandaloneToolService({
+                getConfig       : () => ({
+                    plane    : {id: DEFAULT_STANDALONE_PLANE_ID},
+                    memoryWal: {dirProd: standaloneWalDir}
+                }),
+                getSqliteIndex  : () => firstIndex,
+                getWorkspaceInfo: () => ({workspace: workspaceKey, workspaceSource: 'git-remote'}),
+                runHealthcheck  : () => ({status: 'healthy'}),
+                getClientInfo   : () => activeClientInfo
+            });
+
+            const turn1 = await toolService.callTool('add_memory', {
+                sessionId      : sharedSessionId,
+                prompt         : 'Preserve structured facets across standalone promotion',
+                decisionContext: 'Serialize standalone array facets into Chroma-safe scalar fields during promotion',
+                response       : 'Promoted records carry decisionsJson and hasDecisions flags',
+                decisions      : ['Keep standalone WAL append-only', 'Convert array facets to scalar metadata on promote'],
+                failures       : ['Chroma rejected raw array metadata'],
+                artifacts      : ['ai/services/memory-core/helpers/promoteStandaloneWal.mjs']
+            });
+
+            // Switch MCP client handshake to claude-code and pass a spoofed rostered handle as unverified client `agent`.
+            activeClientInfo = {name: 'claude-code', version: '2.0.0'};
+
+            const turn2 = await toolService.callTool('add_memory', {
+                sessionId      : sharedSessionId,
+                agent          : '@neo-opus-ada',
+                prompt         : 'Attempt to supply another maintainer handle as unverified standalone agent',
+                decisionContext: 'Promotion must keep unverified client agent separate from roster-validated owner',
+                response       : 'Client agent stays intact without overwriting canonicalOwner',
+                decisions      : ['Keep client agent separate from roster-validated agentIdentity']
+            });
+
+            // Append a legacy standalone WAL entry lacking facets and harness fields.
+            const legacyId = 'mem-legacy-no-facets';
+            await appendWalMemory(
+                buildStandaloneRecord({
+                    id       : legacyId,
+                    timestamp: Date.now() + 1000,
+                    workspace: workspaceKey,
+                    sessionId: sharedSessionId,
+                    agent    : 'legacy-cli'
+                }),
+                {dir: standaloneWalDir, planeId: DEFAULT_STANDALONE_PLANE_ID}
+            );
+
+            toolService.destroy();
+            toolService = null;
+            firstIndex.close();
+            firstIndex = null;
+
+            // 2. Cold restart: drop SQLite index and rebuild from standalone WAL alone.
+            fs.rmSync(standaloneDbPath, {force: true});
+            restartedIndex = new StandaloneSqliteIndex({indexPath: standaloneDbPath, walDir: standaloneWalDir});
+
+            const restartedFaceted = restartedIndex.queryRawMemories({
+                query    : 'promotion',
+                workspace: workspaceKey,
+                facets   : ['decisions']
+            });
+            expect(restartedFaceted.results.map(r => r.id).sort()).toEqual([turn1.id, turn2.id].sort());
+
+            const restartedSession = restartedIndex.getSessionMemories({
+                sessionId: sharedSessionId,
+                workspace: workspaceKey
+            });
+            expect(restartedSession.memories).toHaveLength(3);
+            expect(restartedSession.memories.find(m => m.id === turn1.id)).toMatchObject({
+                agent    : 'codex',
+                decisions: ['Keep standalone WAL append-only', 'Convert array facets to scalar metadata on promote'],
+                failures : ['Chroma rejected raw array metadata'],
+                artifacts: ['ai/services/memory-core/helpers/promoteStandaloneWal.mjs']
+            });
+
+            restartedIndex.close();
+            restartedIndex = null;
+
+            // 3. Promote into target plane WAL as rostered `@neo-gemini-julia` and verify idempotency.
+            const promoteFirst = await promoteStandaloneWal({
+                sourceWalDir : standaloneWalDir,
+                targetWalDir : planeWalDir,
+                targetGraphDb: graphDbPath,
+                owner        : '@neo-gemini-julia',
+                workspace    : workspaceKey
+            });
+            expect(promoteFirst).toMatchObject({
+                promotedCount        : 3,
+                skippedDuplicateCount: 0,
+                owner                : '@neo-gemini-julia',
+                userId               : 'neo-gemini-julia',
+                workspace            : workspaceKey
+            });
+
+            const promoteRepeat = await promoteStandaloneWal({
+                sourceWalDir : standaloneWalDir,
+                targetWalDir : planeWalDir,
+                targetGraphDb: graphDbPath,
+                owner        : '@neo-gemini-julia',
+                workspace    : workspaceKey
+            });
+            expect(promoteRepeat).toMatchObject({
+                promotedCount        : 0,
+                skippedDuplicateCount: 3,
+                segmentsTouched      : []
+            });
+
+            const pendingPromoted = await readPendingWalRecords({dir: planeWalDir, markerType: 'embed'});
+            expect(pendingPromoted).toHaveLength(3);
+
+            // Every promoted WAL metadata value must be a Chroma-safe scalar (no raw arrays).
+            for (const rec of pendingPromoted) {
+                for (const value of Object.values(rec.metadata)) {
+                    expect(['string', 'number', 'boolean']).toContain(typeof value);
+                }
+                expect('decisions' in rec.metadata).toBe(false);
+                expect('failures' in rec.metadata).toBe(false);
+                expect('artifacts' in rec.metadata).toBe(false);
+            }
+
+            const promotedLegacy = pendingPromoted.find(r => r.id === legacyId);
+            expect('decisionsJson' in promotedLegacy.metadata).toBe(false);
+            expect('hasDecisions' in promotedLegacy.metadata).toBe(false);
+            expect('harness' in promotedLegacy.metadata).toBe(false);
+            expect(promotedLegacy.metadata.agent).toBe('legacy-cli');
+            expect(promotedLegacy.metadata.agentIdentity).toBe('@neo-gemini-julia');
+
+            // 4. Plane WAL replay: embed drain into strict scalar Chroma collection + graph projection.
+            const strictCollection = createStrictScalarChromaCollection();
+            StorageRouter.getMemoryCollection = async () => strictCollection;
+
+            const drainSummary = await drainWalOnce({
+                dir              : planeWalDir,
+                collection       : strictCollection,
+                shouldPrune      : false,
+                batchSize        : 10,
+                maxRetries       : 1,
+                backoffBaseMs    : 1,
+                expectedDimension: 4
+            });
+            expect(drainSummary).toMatchObject({pending: 3, embedded: 3, failed: 0});
+            expect(strictCollection.rows.size).toBe(3);
+
+            GraphService.db = topologyDb = makeTopologyDb(requester);
+            GraphService.upsertGlobalNode({id: 'frontier', type: 'SYSTEM_ANCHOR', name: 'Frontier'});
+            GraphService.upsertGlobalNode({id: '@neo-gemini-julia', type: 'AgentIdentity', name: 'Julia'});
+            GraphService.upsertGlobalNode({id: '@neo-opus-ada',     type: 'AgentIdentity', name: 'Ada'});
+
+            for (const rec of pendingPromoted) {
+                const projectionOpts = MemoryService.constructor.prototype._graphProjectionOptionsFromWalRecord.call(
+                    MemoryService,
+                    rec
+                );
+                await MemoryService._projectMemoryToGraph({...projectionOpts, walDir: planeWalDir});
+            }
+
+            // Graph node for turn2 proves client `agent: '@neo-opus-ada'` never usurped roster-validated `AUTHORED_BY` / `agentIdentity`.
+            requester.value = '@neo-gemini-julia';
+            const turn2GraphRecord = GraphService.getNodeRecord({id: turn2.id});
+            expect(turn2GraphRecord.properties).toMatchObject({
+                agentIdentity: '@neo-gemini-julia',
+                userId       : 'neo-gemini-julia',
+                agent        : '@neo-opus-ada',
+                harness      : 'claude-code'
+            });
+            const turn2Edges = GraphService.getNeighbors({id: turn2.id, direction: 'outbound'}).neighbors;
+            expect(turn2Edges.some(n => n.id === '@neo-gemini-julia' && n.relationship === 'AUTHORED_BY')).toBe(true);
+            expect(turn2Edges.some(n => n.id === '@neo-opus-ada' && n.relationship === 'AUTHORED_BY')).toBe(false);
+
+            // 5. Plane queries: `query_raw_memories` (full + summary + facet filter + author filter) and `listMemories`.
+            await RequestContextService.run({agentIdentity: '@neo-gemini-julia', userId: 'neo-gemini-julia'}, async () => {
+                const fullDecisions = await MemoryService.queryMemories({
+                    query   : 'promotion',
+                    nResults: 10,
+                    facets  : ['decisions'],
+                    detail  : 'full'
+                });
+                expect(fullDecisions.count).toBe(2);
+                expect(fullDecisions.results.map(r => r.id).sort()).toEqual([turn1.id, turn2.id].sort());
+
+                const fullTurn1 = fullDecisions.results.find(r => r.id === turn1.id);
+                expect(fullTurn1).toMatchObject({
+                    agentIdentity: '@neo-gemini-julia',
+                    agent        : 'codex',
+                    harness      : 'codex',
+                    decisions    : ['Keep standalone WAL append-only', 'Convert array facets to scalar metadata on promote'],
+                    failures     : ['Chroma rejected raw array metadata'],
+                    artifacts    : ['ai/services/memory-core/helpers/promoteStandaloneWal.mjs']
+                });
+
+                const fullTurn2 = fullDecisions.results.find(r => r.id === turn2.id);
+                expect(fullTurn2).toMatchObject({
+                    agentIdentity: '@neo-gemini-julia',
+                    agent        : '@neo-opus-ada',
+                    harness      : 'claude-code',
+                    decisions    : ['Keep client agent separate from roster-validated agentIdentity'],
+                    failures     : [],
+                    artifacts    : []
+                });
+
+                const summaryFailures = await MemoryService.queryMemories({
+                    query   : 'promotion',
+                    nResults: 10,
+                    facets  : ['failures'],
+                    detail  : 'summary'
+                });
+                expect(summaryFailures.count).toBe(1);
+                expect(summaryFailures.results[0]).toMatchObject({
+                    id           : turn1.id,
+                    agentIdentity: '@neo-gemini-julia',
+                    agent        : 'codex',
+                    harness      : 'codex',
+                    decisions    : ['Keep standalone WAL append-only', 'Convert array facets to scalar metadata on promote'],
+                    failures     : ['Chroma rejected raw array metadata'],
+                    artifacts    : ['ai/services/memory-core/helpers/promoteStandaloneWal.mjs']
+                });
+
+                // Querying by the spoofed client `agent` handle returns zero hits because `agentIdentity` stays roster-validated.
+                const spoofedAuthorQuery = await MemoryService.queryMemories({
+                    query        : 'promotion',
+                    nResults     : 10,
+                    agentIdentity: '@neo-opus-ada',
+                    memorySharing: 'team'
+                });
+                expect(spoofedAuthorQuery.count).toBe(0);
+
+                const listed = await MemoryService.listMemories({sessionId: sharedSessionId, limit: 10});
+                expect(listed.count).toBe(3);
+                expect(listed.memories.find(m => m.id === turn1.id)).toMatchObject({
+                    agent    : 'codex',
+                    harness  : 'codex',
+                    decisions: ['Keep standalone WAL append-only', 'Convert array facets to scalar metadata on promote'],
+                    failures : ['Chroma rejected raw array metadata'],
+                    artifacts: ['ai/services/memory-core/helpers/promoteStandaloneWal.mjs']
+                });
+                expect(listed.memories.find(m => m.id === turn2.id)).toMatchObject({
+                    agent    : '@neo-opus-ada',
+                    harness  : 'claude-code',
+                    decisions: ['Keep client agent separate from roster-validated agentIdentity']
+                });
+                const listedLegacy = listed.memories.find(m => m.id === legacyId);
+                expect(listedLegacy).toMatchObject({
+                    agent    : 'legacy-cli',
+                    decisions: [],
+                    failures : [],
+                    artifacts: []
+                });
+                expect('harness' in listedLegacy).toBe(false);
+            });
+        } finally {
+            toolService?.destroy();
+            firstIndex?.close();
+            restartedIndex?.close();
+            StorageRouter.getMemoryCollection = originalGetMemoryCollection;
+            GraphService.db                   = originalDb;
+            topologyDb?.close();
+            requester.value                   = null;
+            fs.rmSync(sandbox, {recursive: true, force: true});
+        }
+    });
+
+    test('stampPromotedWalRecord overwrites spoofed identity fields while preserving client provenance and workspace-scoped shared sessionIds', async () => {
+        const spoofedRecord = {
+            ...buildStandaloneRecord({
+                id       : 'mem-spoof-check',
+                timestamp: DAY_UTC + 100,
+                workspace: 'github.com/neomjs/neo-agent-brain',
+                sessionId: 'session-alpha-1',
+                agent    : '@neo-opus-ada'
+            }),
+            agentIdentity: '@neo-opus-ada',
+            userId       : 'neo-opus-ada',
+            metadata     : {
+                ...buildStandaloneRecord({
+                    id       : 'mem-spoof-check',
+                    timestamp: DAY_UTC + 100,
+                    workspace: 'github.com/neomjs/neo-agent-brain',
+                    sessionId: 'session-alpha-1',
+                    agent    : '@neo-opus-ada'
+                }).metadata,
+                harness      : 'antigravity',
+                agentIdentity: '@neo-opus-ada',
+                userId       : 'neo-opus-ada',
+                decisions    : ['Ship clean boundary'],
+                failures     : [],
+                artifacts    : ['ai/services/memory-core/helpers/promoteStandaloneWal.mjs']
+            },
+            graphProjection: {
+                requestIdentity : '@neo-opus-ada',
+                memoryProperties: {
+                    sessionId    : 'session-alpha-1',
+                    timestamp    : new Date(DAY_UTC + 100).toISOString(),
+                    workspace    : 'github.com/neomjs/neo-agent-brain',
+                    agentIdentity: '@neo-opus-ada',
+                    userId       : 'neo-opus-ada'
+                }
+            }
+        };
+
+        const stamped = stampPromotedWalRecord(spoofedRecord, {
+            canonicalOwner: '@neo-gemini-julia',
+            resolvedUserId: 'neo-gemini-julia',
+            segmentKey    : '2026-11-15'
+        });
+
+        expect(stamped.agentIdentity).toBe('@neo-gemini-julia');
+        expect(stamped.userId).toBe('neo-gemini-julia');
+        expect(stamped.metadata.agentIdentity).toBe('@neo-gemini-julia');
+        expect(stamped.metadata.userId).toBe('neo-gemini-julia');
+        expect(stamped.metadata.agent).toBe('@neo-opus-ada');
+        expect(stamped.metadata.harness).toBe('antigravity');
+        expect(stamped.metadata.decisionsJson).toBe(JSON.stringify(['Ship clean boundary']));
+        expect(stamped.metadata.hasDecisions).toBe(true);
+        expect(stamped.metadata.artifactsJson).toBe(JSON.stringify(['ai/services/memory-core/helpers/promoteStandaloneWal.mjs']));
+        expect(stamped.metadata.hasArtifacts).toBe(true);
+        expect('failuresJson' in stamped.metadata).toBe(false);
+        expect('hasFailures' in stamped.metadata).toBe(false);
+        expect('decisions' in stamped.metadata).toBe(false);
+        expect(stamped.graphProjection.requestIdentity).toBe('@neo-gemini-julia');
+        expect(stamped.graphProjection.memoryProperties).toMatchObject({
+            agentIdentity: '@neo-gemini-julia',
+            userId       : 'neo-gemini-julia',
+            agent        : '@neo-opus-ada',
+            harness      : 'antigravity'
+        });
+
+        // Workspace-scoped promotion when two projects reuse the same non-UUID and UUID session IDs.
+        const sandbox       = makeTempDir('mc-promote-shared-sid-');
+        const sourceWalDir  = path.join(sandbox, 'source-wal');
+        const targetWalDir  = path.join(sandbox, 'target-wal');
+        const graphDbPath   = path.join(sandbox, 'graph.sqlite');
+        const uuidSessionId = '11111111-2222-4333-8444-555555555555';
+
+        try {
+            createCustomGraphDb(graphDbPath, [{id: '@neo-gemini-julia', label: 'AgentIdentity'}]);
+
+            for (const sessionId of ['session-alpha-1', uuidSessionId]) {
+                await appendWalMemory({
+                    ...buildStandaloneRecord({id: `${sessionId}-a1`, timestamp: DAY_UTC + 1000, workspace: 'github.com/neomjs/project-a', sessionId, agent: 'codex'}),
+                    metadata: {
+                        ...buildStandaloneRecord({id: `${sessionId}-a1`, timestamp: DAY_UTC + 1000, workspace: 'github.com/neomjs/project-a', sessionId, agent: 'codex'}).metadata,
+                        harness  : 'codex',
+                        decisions: ['A1 decision']
+                    }
+                }, {dir: sourceWalDir, planeId: DEFAULT_STANDALONE_PLANE_ID});
+
+                await appendWalMemory(
+                    buildStandaloneRecord({id: `${sessionId}-b1`, timestamp: DAY_UTC + 2000, workspace: 'github.com/neomjs/project-b', sessionId, agent: 'claude-code'}),
+                    {dir: sourceWalDir, planeId: DEFAULT_STANDALONE_PLANE_ID}
+                );
+
+                await appendWalMemory({
+                    ...buildStandaloneRecord({id: `${sessionId}-a2`, timestamp: DAY_UTC + 3000, workspace: 'github.com/neomjs/project-a', sessionId, agent: 'codex'}),
+                    metadata: {
+                        ...buildStandaloneRecord({id: `${sessionId}-a2`, timestamp: DAY_UTC + 3000, workspace: 'github.com/neomjs/project-a', sessionId, agent: 'codex'}).metadata,
+                        harness  : 'codex',
+                        artifacts: ['src/a2.mjs']
+                    }
+                }, {dir: sourceWalDir, planeId: DEFAULT_STANDALONE_PLANE_ID});
+            }
+
+            const firstPromote = await promoteStandaloneWal({
+                sourceWalDir,
+                targetWalDir,
+                targetGraphDb: graphDbPath,
+                owner        : '@neo-gemini-julia',
+                workspace    : 'github.com/neomjs/project-a'
+            });
+            expect(firstPromote).toMatchObject({promotedCount: 4, skippedDuplicateCount: 0, workspace: 'github.com/neomjs/project-a'});
+
+            const promotedA = await readPendingWalRecords({dir: targetWalDir, markerType: 'embed'});
+            expect(promotedA.map(r => r.id)).toEqual([
+                'session-alpha-1-a1',
+                'session-alpha-1-a2',
+                `${uuidSessionId}-a1`,
+                `${uuidSessionId}-a2`
+            ]);
+            expect(promotedA.every(r => r.workspace === 'github.com/neomjs/project-a')).toBe(true);
+            expect(promotedA.every(r => r.metadata.workspace === 'github.com/neomjs/project-a')).toBe(true);
+            expect(promotedA.every(r => r.metadata.harness === 'codex')).toBe(true);
+
+            const retryPromote = await promoteStandaloneWal({
+                sourceWalDir,
+                targetWalDir,
+                targetGraphDb: graphDbPath,
+                owner        : '@neo-gemini-julia',
+                workspace    : 'github.com/neomjs/project-a'
+            });
+            expect(retryPromote).toMatchObject({promotedCount: 0, skippedDuplicateCount: 4, segmentsTouched: []});
+        } finally {
             fs.rmSync(sandbox, {recursive: true, force: true});
         }
     });

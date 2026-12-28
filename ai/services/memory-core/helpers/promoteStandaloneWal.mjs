@@ -8,6 +8,8 @@ import {normalizeAgentIdentityNodeId}                                  from '../
 import {DEFAULT_STANDALONE_PLANE_ID, standalonePlacement}              from '../../../mcp/server/memory-core/standalone.mjs';
 import {isOpaquePlaneId}                                               from '../../../planeConfig.mjs';
 import {deleteReconciledWalSegmentCacheEntries, getWalRecordsFileName} from './memoryWalStore.mjs';
+import {applyChromaFacetMetadata, extractMemoryFacets}                 from './memoryFacets.mjs';
+import {projectClientProvenance}                                       from './memoryReadProjection.mjs';
 import {normalizeRawMemoryUserId}                                      from './rawMemoryGraphIdentity.mjs';
 import {resolveStandaloneWorkspaceKey}                                 from './standaloneWorkspaceKey.mjs';
 import {withAppendLock}                                                from './walAppendLock.mjs';
@@ -210,7 +212,7 @@ function resolveIsoTimestamp(record, metadata, memoryProperties) {
 }
 
 /**
- * @summary Stamps verified owner identity, RLS `userId`, and graph-projection metadata onto one promoted WAL record while preserving standalone provenance.
+ * @summary Stamps verified owner identity, RLS `userId`, Chroma-safe scalar facet metadata, and graph-projection metadata onto one promoted WAL record while preserving unverified client provenance (`agent`, `harness`) separately.
  * @param {Object} record Source standalone WAL record.
  * @param {Object} options
  * @param {String} options.canonicalOwner Verified `@<identity>` owner handle.
@@ -231,6 +233,35 @@ export function stampPromotedWalRecord(record, {canonicalOwner, resolvedUserId, 
     const resolvedSessionId = existingMemoryProps.sessionId ?? existingMeta.sessionId ?? record.sessionId;
     const resolvedWorkspace = record.workspace ?? existingMeta.workspace ?? existingMemoryProps.workspace;
     const isoTimestamp      = resolveIsoTimestamp(record, existingMeta, existingMemoryProps);
+    const facets            = extractMemoryFacets({...record, ...existingMeta});
+    const clientProvenance  = projectClientProvenance({...record, ...existingMeta});
+
+    // Standalone WAL records store facets as raw arrays, which Chroma metadata rejects and facet `where` filters miss.
+    // Strip array/stale facet keys before stamping Chroma-safe scalar `*Json` + `has*` metadata.
+    const {
+        decisions    : _dropDecisions,
+        failures     : _dropFailures,
+        artifacts    : _dropArtifacts,
+        decisionsJson: _dropDecisionsJson,
+        failuresJson : _dropFailuresJson,
+        artifactsJson: _dropArtifactsJson,
+        hasDecisions : _dropHasDecisions,
+        hasFailures  : _dropHasFailures,
+        hasArtifacts : _dropHasArtifacts,
+        agent        : _dropAgent,
+        harness      : _dropHarness,
+        ...baseMeta
+    } = existingMeta;
+
+    const promotedMetadata = {
+        ...baseMeta,
+        ...clientProvenance,
+        planeId      : isOpaquePlaneId(existingMeta.planeId) ? existingMeta.planeId : resolvedPlaneId,
+        agentIdentity: canonicalOwner,
+        userId       : resolvedUserId
+    };
+
+    applyChromaFacetMetadata(promotedMetadata, facets);
 
     return {
         ...record,
@@ -238,18 +269,14 @@ export function stampPromotedWalRecord(record, {canonicalOwner, resolvedUserId, 
         planeId      : resolvedPlaneId,
         agentIdentity: canonicalOwner,
         userId       : resolvedUserId,
-        metadata     : {
-            ...existingMeta,
-            planeId      : isOpaquePlaneId(existingMeta.planeId) ? existingMeta.planeId : resolvedPlaneId,
-            agentIdentity: canonicalOwner,
-            userId       : resolvedUserId
-        },
+        metadata     : promotedMetadata,
         graphProjectionVersion: 1,
         graphProjection       : {
             ...existingGraphProjection,
             requestIdentity : canonicalOwner,
             memoryProperties: {
                 ...existingMemoryProps,
+                ...clientProvenance,
                 ...(resolvedSessionId ? {sessionId: resolvedSessionId} : {}),
                 timestamp    : isoTimestamp,
                 ...(resolvedWorkspace ? {workspace: resolvedWorkspace} : {}),
