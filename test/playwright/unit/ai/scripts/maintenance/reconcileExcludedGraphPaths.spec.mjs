@@ -27,8 +27,11 @@ import {fileURLToPath} from 'node:url';
 import {
     auditExcludedGraphPaths,
     parseArgs,
+    parsePersistedPathNode,
     reconcileExcludedGraphPaths
 } from '../../../../../../ai/scripts/maintenance/reconcileExcludedGraphPaths.mjs';
+import FileSystemIngestor        from '../../../../../../ai/services/memory-core/FileSystemIngestor.mjs';
+import {isIgnoredRepositoryPath} from '../../../../../../ai/services/shared/conceptEdgeValidation.mjs';
 import {importGraphJsonl}     from '../../../../../../ai/services/memory-core/helpers/graphJsonlImport.mjs';
 
 const require    = createRequire(import.meta.url);
@@ -525,5 +528,77 @@ test.describe('reconcileExcludedGraphPaths maintenance primitive (#2841)', () =>
         expect(applyJson.certifiedClean).toBe(true);
         expect(applyJson.removed).toEqual({nodes: 4, edges: 5, incomingEdges: 3, outgoingEdges: 3});
         expect(applyJson.after.totals.excludedNodes).toBe(0);
+    });
+
+    test('preserves writer-significant leading and trailing spaces in persisted file paths through preview, apply, and repeat', () => {
+        const db = createGraphDb();
+
+        try {
+            const entries = [
+                {path: ' dist/readme.md',               edgeId: 'e-c-dist-space', excluded: false},
+                {path: 'src/data.png ',                 edgeId: 'e-c-png-space',  excluded: false},
+                {path: '.git/HEAD',                     edgeId: 'e-c-git-head',   excluded: true},
+                {path: 'src/keep.mjs',                  edgeId: 'e-c-keep',       excluded: false},
+                {path: 'src/wake-receiver/README.md',   edgeId: 'e-c-wr-doc',     excluded: false}
+            ];
+
+            seedNode(db, {id: 'concept-C', label: 'CONCEPT', properties: {name: 'Concept C'}});
+
+            for (const entry of entries) {
+                const nodeId = FileSystemIngestor.getRepositoryNodeId(entry.path);
+                expect(isIgnoredRepositoryPath(entry.path, false)).toBe(entry.excluded);
+                expect(parsePersistedPathNode({
+                    id  : nodeId,
+                    data: JSON.stringify({id: nodeId, label: 'FILE', properties: {path: entry.path}})
+                }).relativePath).toBe(entry.path);
+
+                seedNode(db, {id: nodeId, label: 'FILE', properties: {path: entry.path}});
+                seedEdge(db, {id: entry.edgeId, source: 'concept-C', target: nodeId, type: 'REFERENCES'});
+            }
+
+            const expectedRetained = {
+                nodeIds: [
+                    'concept-C',
+                    FileSystemIngestor.getRepositoryNodeId(' dist/readme.md'),
+                    FileSystemIngestor.getRepositoryNodeId('src/data.png '),
+                    FileSystemIngestor.getRepositoryNodeId('src/keep.mjs'),
+                    FileSystemIngestor.getRepositoryNodeId('src/wake-receiver/README.md')
+                ].sort(),
+                edgeIds: [
+                    'e-c-dist-space',
+                    'e-c-keep',
+                    'e-c-png-space',
+                    'e-c-wr-doc'
+                ]
+            };
+
+            const preview = reconcileExcludedGraphPaths(db, {apply: false});
+            expect(preview.certifiedClean).toBe(false);
+            expect(preview.audit.excludedNodeIds).toEqual([FileSystemIngestor.getRepositoryNodeId('.git/HEAD')]);
+            expect(preview.audit.incidentEdgeIds).toEqual(['e-c-git-head']);
+            expect(preview.audit.validControl).toEqual({
+                fileNodes         : 4,
+                directoryNodes    : 0,
+                containsEdges     : 0,
+                incomingReferences: 4
+            });
+
+            const applied = reconcileExcludedGraphPaths(db, {
+                apply              : true,
+                expectedFingerprint: preview.audit.selectionFingerprint
+            });
+            expect(applied.certifiedClean).toBe(true);
+            expect(applied.removed).toEqual({nodes: 1, edges: 1, incomingEdges: 1, outgoingEdges: 0});
+            expect(applied.after.excludedNodeIds).toEqual([]);
+            expect(applied.after.validControl.incomingReferences).toBe(4);
+            expect(readPersistedIds(db)).toEqual(expectedRetained);
+
+            const repeat = reconcileExcludedGraphPaths(db, {apply: true});
+            expect(repeat.certifiedClean).toBe(true);
+            expect(repeat.removed).toEqual({nodes: 0, edges: 0, incomingEdges: 0, outgoingEdges: 0});
+            expect(readPersistedIds(db)).toEqual(expectedRetained);
+        } finally {
+            db.close();
+        }
     });
 });

@@ -84,7 +84,7 @@ function classifyExcludedCategory(relativePath, isDirectory, ignoreConfig) {
 }
 
 /**
- * @summary Extracts normalized label and relative repository path from a persisted `Nodes` row.
+ * @summary Extracts label and writer-exact relative repository path from a persisted `Nodes` row without stripping significant whitespace.
  * @param {{id: String, data: String}} row
  * @returns {{id: String, label: String, isDirectory: Boolean, relativePath: String|null}}
  */
@@ -104,7 +104,7 @@ export function parsePersistedPathNode(row) {
     const
         label       = parsed?.label ?? parsed?.type ?? null,
         isDirectory = label === 'DIRECTORY',
-        propPath    = typeof parsed?.properties?.path === 'string' ? parsed.properties.path.trim() : '',
+        propPath    = typeof parsed?.properties?.path === 'string' && parsed.properties.path.length > 0 ? parsed.properties.path : '',
         rawPath     = propPath || (typeof row.id === 'string' && row.id.startsWith('file-') ? row.id.slice(5) : ''),
         slashed     = rawPath ? rawPath.replace(/\\/g, '/') : '',
         posixPath   = slashed ? path.posix.normalize(slashed).replace(/^\/+|\/+$/g, '').replace(/^(?:\.\/)+/, '') : '',
