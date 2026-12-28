@@ -593,14 +593,10 @@ test.describe.serial('Neo.ai.services.fleet.acp.WakeService & acp-session adapte
         await seat1.stop();
 
         // While host is down, both waiting digests remain durable and open in receiver state (never lost or failed)
-        const openWhileDown = [
-            ...await receiver.state.list('pending'),
-            ...await receiver.state.list('dispatching')
-        ];
+        const whileDown = await receiver.state.list();
 
-        expect(openWhileDown).toHaveLength(2);
-        expect(await receiver.state.list('delivered')).toEqual([]);
-        expect(await receiver.state.list('failed')).toEqual([]);
+        expect(whileDown).toHaveLength(2);
+        expect(whileDown.every(item => item.state === 'pending' || item.state === 'dispatching')).toBe(true);
 
         // Start a brand-new second host service and second Seat continuing the same session on the same port
         const seat2 = createSeat([], {sessionId});

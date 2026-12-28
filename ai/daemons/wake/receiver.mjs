@@ -8,7 +8,6 @@
  * path. Container Memory Core owns matching/coalescing/retry; this process owns only the local
  * final mile.
  */
-import crypto                from 'node:crypto';
 import fs                    from 'node:fs/promises';
 import http                  from 'node:http';
 import net                   from 'node:net';
@@ -16,9 +15,10 @@ import path                  from 'node:path';
 import {readFileSync, watch} from 'node:fs';
 import {format}              from 'node:util';
 
-import {WakeReceiverState}                       from './receiverState.mjs';
-import {createReceiverLiveness}                  from './receiverLiveness.mjs';
-import {evaluateContextGate, isIdleOnlyEnvelope} from './contextGatePolicy.mjs';
+import {ACP_SESSION_ADAPTER, acpSessionRetryDelayMs, acpSessionRouteAssertions, signWakePayload, verifyWakeSignature} from './acpSessionWake.mjs';
+import {WakeReceiverState}                                                                                            from './receiverState.mjs';
+import {createReceiverLiveness}                                                                                       from './receiverLiveness.mjs';
+import {evaluateContextGate, isIdleOnlyEnvelope}                                                                      from './contextGatePolicy.mjs';
 import {
     dispatchLocalWake,
     findRotationApp,
@@ -75,7 +75,7 @@ import {
     isUrgentWakeEnvelope
 } from '../../services/memory-core/wakeCoalescePolicy.mjs';
 
-export {SOURCE_EVENTS_HANDLED_REASON, WAKE_SETTLE_EVENT_TYPE};
+export {SOURCE_EVENTS_HANDLED_REASON, WAKE_SETTLE_EVENT_TYPE, signWakePayload, verifyWakeSignature};
 
 const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
 const CLEAR_HOLD             = Object.freeze({holdStartedAt: null, lastTranscriptGrowthAt: null});
@@ -334,16 +334,11 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs, log
             continue;
         }
 
-        const timeoutMs    = route.adapterConfig?.attemptTimeoutMs;
-        const gate         = route.adapterConfig?.contextGate;
-        const isWebhook    = metadata.addressType === 'webhookUrl';
-        const tmuxName     = metadata.addressType === 'tmuxSession' ? metadata.instanceAddress : metadata.tmuxSession;
-        const webhook      = isWebhook ? URL.parse(metadata.instanceAddress) : null;
-        const acpConfig    = route.adapterConfig?.acpSession || {};
-        const acpHostUrl   = acpConfig.hostUrl ?? metadata.hostUrl;
-        const acpParsedUrl = adapter === 'acp-session' && isNonEmptyString(acpHostUrl) ? URL.parse(acpHostUrl) : null;
-        const acpSeatId    = acpConfig.seatId ?? metadata.seatId;
-        const acpSessionId = acpConfig.sessionId !== undefined ? acpConfig.sessionId : metadata.sessionId;
+        const timeoutMs = route.adapterConfig?.attemptTimeoutMs;
+        const gate      = route.adapterConfig?.contextGate;
+        const isWebhook = metadata.addressType === 'webhookUrl';
+        const tmuxName  = metadata.addressType === 'tmuxSession' ? metadata.instanceAddress : metadata.tmuxSession;
+        const webhook   = isWebhook ? URL.parse(metadata.instanceAddress) : null;
         // A rotation opens a fresh session for one seat: either on an instance-addressed Claude osascript
         // route or on a host-admitted Antigravity primary-session route validated above.
         const validRotateRoute = adapter === 'primary-session' ||
@@ -360,11 +355,7 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs, log
             [adapter === 'codex-app-server' && (metadata.appName !== 'Codex' || !isNonEmptyString(route.adapterConfig?.codexBinary)),
                 'requires Codex app metadata and adapterConfig.codexBinary'],
             [adapter === 'primary-session' && !isValidPrimarySessionRoute(route, metadata), 'has invalid primary-session admission'],
-            [adapter === 'acp-session' && !isNonEmptyString(acpSeatId), 'acp-session requires a non-empty seatId'],
-            [adapter === 'acp-session' && (!acpParsedUrl || acpParsedUrl.protocol !== 'http:' || !LOOPBACK_HOSTS.has(acpParsedUrl.hostname)),
-                'acp-session requires a loopback http hostUrl'],
-            [adapter === 'acp-session' && acpSessionId !== undefined && acpSessionId !== null && !isNonEmptyString(acpSessionId),
-                'acp-session sessionId must be a non-empty string when provided'],
+            ...(adapter === ACP_SESSION_ADAPTER ? acpSessionRouteAssertions(route, metadata, LOOPBACK_HOSTS) : []),
             [adapter === 'tmux' && !isWebhook && !isNonEmptyString(tmuxName), 'requires an explicit tmux session'],
             [isWebhook && !webhook, 'requires a valid webhookUrl instanceAddress'],
             [isWebhook && webhook && !LOOPBACK_HOSTS.has(webhook.hostname), 'webhookUrl must stay loopback-only'],
@@ -374,38 +365,6 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs, log
     }
 
     return manifest;
-}
-
-/**
- * @summary Computes the hexadecimal HMAC-SHA256 Shape-B signature over exact raw body bytes.
- * @param {Buffer|String} rawBody
- * @param {String}        signingKey
- * @returns {String}
- */
-export function signWakePayload(rawBody, signingKey) {
-    if ((!Buffer.isBuffer(rawBody) && typeof rawBody !== 'string') || typeof signingKey !== 'string' || signingKey.length === 0) {
-        throw new Error('signWakePayload requires a body and non-empty signingKey');
-    }
-
-    return crypto.createHmac('sha256', signingKey).update(rawBody).digest('hex');
-}
-
-/**
- * @summary Compares an exact-body HMAC against the hexadecimal Shape-B signature header.
- * @param {Buffer} rawBody
- * @param {String} signingKey
- * @param {String} signature
- * @returns {Boolean}
- */
-export function verifyWakeSignature(rawBody, signingKey, signature) {
-    if (!Buffer.isBuffer(rawBody) || typeof signingKey !== 'string' || !/^[a-f0-9]{64}$/i.test(signature || '')) {
-        return false;
-    }
-
-    const expected = crypto.createHmac('sha256', signingKey).update(rawBody).digest();
-    const received = Buffer.from(signature, 'hex');
-
-    return received.length === expected.length && crypto.timingSafeEqual(received, expected);
 }
 
 /**
@@ -988,19 +947,10 @@ export function createWakeReceiver({
                     if (outcome === 'deferred') {
                         const deferCount = (dispatching.deferCount || 0) + 1;
 
-                        // ACP seats legitimately wait across multi-minute coding turns, login prompts, and
-                        // host-service restarts; keep the record durable in `pending` without failing at
-                        // the GUI `DEFER_BOUND` cap.
+                        // ACP seats wait across multi-minute turns, login prompts, and host-service restarts.
                         if (isAcpRoute) {
-                            const retryDelayMs = Math.min(rotationRetryMs * Math.min(deferCount, 5), 5000);
-
-                            await watched.transition(record.recordKey, 'dispatching', 'pending', {
-                                deferCount,
-                                deferredAt : new Date().toISOString(),
-                                deferReason: outcomeReason || 'acp-session:deferred',
-                                ...pendingGatePatch
-                            });
-                            scheduleRotationRetry(retryDelayMs);
+                            await parkPending(record.recordKey, 'dispatching', outcomeReason || 'acp-session:deferred', {deferCount, deferredAt: new Date().toISOString(), ...pendingGatePatch});
+                            scheduleRotationRetry(acpSessionRetryDelayMs(deferCount, rotationRetryMs));
                             continue;
                         }
 
