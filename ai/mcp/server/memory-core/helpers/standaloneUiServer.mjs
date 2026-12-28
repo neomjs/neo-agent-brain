@@ -8,15 +8,18 @@ import fs              from 'node:fs';
 import http            from 'node:http';
 import path            from 'node:path';
 import {fileURLToPath} from 'node:url';
+import Neo             from 'neo.mjs/src/Neo.mjs';
+import Base            from 'neo.mjs/src/core/Base.mjs';
+import 'neo.mjs/src/manager/Instance.mjs';
 import {
     generateLocalBearerToken,
     isLocalBearerToken,
     matchesLocalBearerToken
-}                                           from '../../shared/helpers/localBearer.mjs';
+}                                      from '../../shared/helpers/localBearer.mjs';
 import StandaloneSqliteIndex, {
     extractMetadataFacets,
     resolveTurnHarness
-}                                           from '../../../../services/memory-core/helpers/standaloneSqliteIndex.mjs';
+}                                      from '../../../../services/memory-core/helpers/standaloneSqliteIndex.mjs';
 
 const __filename         = fileURLToPath(import.meta.url);
 const DEFAULT_STATIC_DIR = path.resolve(path.dirname(__filename), '..', 'ui');
@@ -224,49 +227,92 @@ function serveStaticFile(res, filePath, isHead) {
 }
 
 /**
- * @summary Starts the opt-in read-only localhost HTTP server for `neo-memory-core ui`.
+ * @summary Replaceable Neo lifecycle owner for the opt-in `neo-memory-core ui` loopback HTTP server.
  *
- * Binds exclusively to `127.0.0.1` on an ephemeral free port (or explicit validated `--port`),
- * generates a fresh 32-byte per-start token via {@link generateLocalBearerToken}, and enforces exact
- * loopback `Host` checks (`403`), constant-time token checks (`401`), and `GET`/`HEAD`-only access (`405`)
- * across all JSON API and static asset routes.
+ * Owns the bound `node:http` server, optional self-created `StandaloneSqliteIndex`, per-start local
+ * bearer credential, and a single shared shutdown completion promise so concurrent `close()` callers
+ * all wait until the listener and owned SQLite handle have finished closing.
  *
- * @param {Object} [options={}]
- * @param {String} [options.indexPath] Absolute path to standalone `index.sqlite` (required when `sqliteIndex` is omitted).
- * @param {String} [options.walDir] Absolute path to standalone WAL directory (required when `sqliteIndex` is omitted).
- * @param {StandaloneSqliteIndex} [options.sqliteIndex] Optional pre-opened index instance (caller retains ownership).
- * @param {String} [options.workspace='*'] Default workspace filter when requests omit `?workspace=`.
- * @param {Number} [options.port=0] TCP port (`0` selects an ephemeral OS port).
- * @param {String} [options.token] Optional canonical 32-byte local bearer token for deterministic tests.
- * @param {String} [options.staticRoot] Optional UI static asset root (defaults to sibling `ui/` directory).
- * @param {String|null} [options.nodeModulesRoot=null] Optional `node_modules` directory exposing read-only `/node_modules/neo.mjs/*`.
- * @returns {Promise<{baseUrl: String, close: Function, host: String, port: Number, server: import('node:http').Server, sqliteIndex: StandaloneSqliteIndex, token: String, url: String}>}
+ * @class Neo.ai.mcp.server.memory-core.helpers.StandaloneUiServer
+ * @extends Neo.core.Base
  */
-export async function startStandaloneUiServer({
-    indexPath,
-    walDir,
-    sqliteIndex,
-    workspace       = '*',
-    port            = 0,
-    token,
-    staticRoot      = DEFAULT_STATIC_DIR,
-    nodeModulesRoot = null
-} = {}) {
-    if (!Number.isInteger(port) || port < 0 || port > 65535) {
-        throw new RangeError(`standaloneUiServer: port must be an integer between 0 and 65535; received "${port}".`);
+class StandaloneUiServer extends Base {
+    static config = {
+        /**
+         * @member {String} className='Neo.ai.mcp.server.memory-core.helpers.StandaloneUiServer'
+         * @protected
+         */
+        className: 'Neo.ai.mcp.server.memory-core.helpers.StandaloneUiServer',
+        /**
+         * Absolute path to standalone `index.sqlite` (used when `sqliteIndex` is not injected).
+         * @member {String|null} indexPath=null
+         */
+        indexPath: null,
+        /**
+         * Optional `node_modules` directory exposing read-only `/node_modules/neo.mjs/*`.
+         * @member {String|null} nodeModulesRoot=null
+         */
+        nodeModulesRoot: null,
+        /**
+         * Requested TCP port (`0` selects an ephemeral OS port on `127.0.0.1`).
+         * @member {Number} port=0
+         */
+        port: 0,
+        /**
+         * Optional caller-owned `StandaloneSqliteIndex` instance; left open on `close()`.
+         * @member {StandaloneSqliteIndex|null} sqliteIndex=null
+         */
+        sqliteIndex: null,
+        /**
+         * Static asset root for the local explorer shell.
+         * @member {String} staticRoot
+         */
+        staticRoot: DEFAULT_STATIC_DIR,
+        /**
+         * Optional canonical 32-byte local bearer token (generated automatically when omitted).
+         * @member {String|null} token=null
+         */
+        token: null,
+        /**
+         * Absolute path to standalone WAL directory (used when `sqliteIndex` is not injected).
+         * @member {String|null} walDir=null
+         */
+        walDir: null,
+        /**
+         * Default workspace filter when requests omit `?workspace=`.
+         * @member {String} workspace='*'
+         */
+        workspace: '*'
     }
 
-    const sessionToken = token ?? generateLocalBearerToken();
-    if (!isLocalBearerToken(sessionToken)) {
-        throw new TypeError('standaloneUiServer: token must be a canonical 32-byte unpadded-base64url local bearer token.');
+    baseUrl      = null
+    closePromise = null
+    host         = LOOPBACK_HOST
+    ownsIndex    = false
+    server       = null
+    startPromise = null
+    url          = null
+
+    /**
+     * @summary Creates the loopback HTTP server with `requireHostHeader: false` so omitted-Host requests reach the `403` guard.
+     * @returns {import('node:http').Server}
+     * @protected
+     */
+    createHttpServer() {
+        return http.createServer({requireHostHeader: false}, (req, res) => {
+            this.handleRequest(req, res);
+        });
     }
 
-    const ownsIndex   = !sqliteIndex;
-    const activeIndex = sqliteIndex ?? new StandaloneSqliteIndex({indexPath, walDir});
-    const defaultWs   = typeof workspace === 'string' && workspace.trim() ? workspace.trim() : '*';
-    let   boundPort   = port;
+    /**
+     * @summary Enforces loopback `Host` (`403`), bearer/query token (`401`), `GET`/`HEAD` (`405`), and dispatches read-only routes.
+     * @param {import('node:http').IncomingMessage} req Incoming request.
+     * @param {import('node:http').ServerResponse} res Outgoing response.
+     * @protected
+     */
+    handleRequest(req, res) {
+        const boundPort = this.port;
 
-    const server = http.createServer({requireHostHeader: false}, (req, res) => {
         if (!isValidLoopbackHostHeader(req.headers?.host, boundPort)) {
             writeEmptyResponse(res, 403);
             return;
@@ -281,7 +327,7 @@ export async function startStandaloneUiServer({
         }
 
         const presentedToken = extractRequestToken(req, parsedUrl);
-        if (!matchesLocalBearerToken(presentedToken, sessionToken)) {
+        if (!matchesLocalBearerToken(presentedToken, this.token)) {
             writeEmptyResponse(res, 401);
             return;
         }
@@ -295,7 +341,9 @@ export async function startStandaloneUiServer({
         const isHead             = method === 'HEAD';
         const pathname           = parsedUrl.pathname;
         const params             = parsedUrl.searchParams;
+        const defaultWs          = typeof this.workspace === 'string' && this.workspace.trim() ? this.workspace.trim() : '*';
         const effectiveWorkspace = params.get('workspace')?.trim() || defaultWs;
+        const activeIndex        = this.sqliteIndex;
 
         if (pathname === '/api/sessions') {
             const payload = activeIndex.listSessions({
@@ -370,8 +418,8 @@ export async function startStandaloneUiServer({
             return;
         }
 
-        if (nodeModulesRoot && pathname.startsWith('/node_modules/neo.mjs/')) {
-            const neoRoot  = path.join(nodeModulesRoot, 'neo.mjs');
+        if (this.nodeModulesRoot && pathname.startsWith('/node_modules/neo.mjs/')) {
+            const neoRoot  = path.join(this.nodeModulesRoot, 'neo.mjs');
             const relPath  = pathname.slice('/node_modules/neo.mjs/'.length);
             const resolved = resolveSafeStaticFile(neoRoot, relPath);
             if (resolved) {
@@ -383,7 +431,7 @@ export async function startStandaloneUiServer({
         }
 
         const relStaticPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-        const resolvedFile  = resolveSafeStaticFile(staticRoot, relStaticPath);
+        const resolvedFile  = resolveSafeStaticFile(this.staticRoot, relStaticPath);
 
         if (resolvedFile) {
             serveStaticFile(res, resolvedFile, isHead);
@@ -402,56 +450,140 @@ export async function startStandaloneUiServer({
         }
 
         writeEmptyResponse(res, 404);
-    });
-
-    try {
-        await new Promise((resolve, reject) => {
-            server.once('error', reject);
-            server.listen(port, LOOPBACK_HOST, () => {
-                server.off('error', reject);
-                resolve();
-            });
-        });
-    } catch (error) {
-        if (ownsIndex) {
-            activeIndex.close();
-        }
-        throw error;
     }
 
-    const address = server.address();
-    boundPort     = typeof address === 'object' && address ? address.port : port;
-
-    const baseUrl = `http://${LOOPBACK_HOST}:${boundPort}`;
-    const url     = `${baseUrl}/?token=${sessionToken}`;
-    let   closed  = false;
-
-    const close = async () => {
-        if (closed) {
-            return;
+    /**
+     * @summary Opens an owned index if needed, binds strictly to `127.0.0.1`, and cleans up on startup failure.
+     * @returns {Promise<StandaloneUiServer>}
+     */
+    start() {
+        if (this.startPromise) {
+            return this.startPromise;
         }
-        closed = true;
 
-        await new Promise(resolve => {
-            server.closeAllConnections?.();
-            server.close(() => resolve());
-        });
+        this.startPromise = this.performStart();
+        return this.startPromise;
+    }
 
-        if (ownsIndex) {
-            activeIndex.close();
+    /**
+     * @summary Internal startup sequence invoked once by {@link #start}.
+     * @returns {Promise<StandaloneUiServer>}
+     * @protected
+     */
+    async performStart() {
+        if (!Number.isInteger(this.port) || this.port < 0 || this.port > 65535) {
+            throw new RangeError(`standaloneUiServer: port must be an integer between 0 and 65535; received "${this.port}".`);
         }
-    };
 
-    return {
-        baseUrl,
-        close,
-        host       : LOOPBACK_HOST,
-        port       : boundPort,
-        server,
-        sqliteIndex: activeIndex,
-        token      : sessionToken,
-        url
-    };
+        const sessionToken = this.token ?? generateLocalBearerToken();
+        if (!isLocalBearerToken(sessionToken)) {
+            throw new TypeError('standaloneUiServer: token must be a canonical 32-byte unpadded-base64url local bearer token.');
+        }
+
+        this.token = sessionToken;
+
+        if (!this.sqliteIndex) {
+            this.sqliteIndex = new StandaloneSqliteIndex({
+                indexPath: this.indexPath,
+                walDir   : this.walDir
+            });
+            this.ownsIndex = true;
+        }
+
+        const server = this.createHttpServer();
+        this.server  = server;
+
+        try {
+            await new Promise((resolve, reject) => {
+                server.once('error', reject);
+                server.listen(this.port, LOOPBACK_HOST, () => {
+                    server.off('error', reject);
+                    resolve();
+                });
+            });
+        } catch (error) {
+            this.server = null;
+            if (this.ownsIndex && this.sqliteIndex) {
+                this.sqliteIndex.close();
+                this.sqliteIndex = null;
+                this.ownsIndex   = false;
+            }
+            throw error;
+        }
+
+        const address = server.address();
+        this.port     = typeof address === 'object' && address ? address.port : this.port;
+        this.baseUrl  = `http://${LOOPBACK_HOST}:${this.port}`;
+        this.url      = `${this.baseUrl}/?token=${this.token}`;
+
+        return this;
+    }
+
+    /**
+     * @summary Closes the HTTP listener and any server-owned SQLite handle, sharing one completion promise across concurrent callers.
+     * @returns {Promise<void>}
+     */
+    close() {
+        if (this.closePromise) {
+            return this.closePromise;
+        }
+
+        this.closePromise = this.performClose();
+        return this.closePromise;
+    }
+
+    /**
+     * @summary Internal shutdown sequence invoked once by {@link #close}.
+     * @returns {Promise<void>}
+     * @protected
+     */
+    async performClose() {
+        const activeServer = this.server;
+        this.server        = null;
+
+        if (activeServer) {
+            await new Promise(resolve => {
+                activeServer.closeAllConnections?.();
+                activeServer.close(() => resolve());
+            });
+        }
+
+        if (this.ownsIndex && this.sqliteIndex) {
+            this.sqliteIndex.close();
+            this.sqliteIndex = null;
+            this.ownsIndex   = false;
+        }
+    }
+
+    /**
+     * @summary Releases listener and owned SQLite resources when the Neo instance is destroyed.
+     * @param {...*} args
+     * @override
+     */
+    destroy(...args) {
+        this.close().catch(() => {});
+        super.destroy(...args);
+    }
 }
 
-export default startStandaloneUiServer;
+const RegisteredStandaloneUiServer = Neo.setupClass(StandaloneUiServer);
+
+/**
+ * @summary Thin factory constructing and starting one {@link StandaloneUiServer} lifecycle owner.
+ * @param {Object} [options={}] Configuration forwarded to {@link StandaloneUiServer}, plus optional `ServerClass` override.
+ * @returns {Promise<StandaloneUiServer>}
+ */
+export async function startStandaloneUiServer({ServerClass = RegisteredStandaloneUiServer, ...config} = {}) {
+    const instance = Neo.create(ServerClass, config);
+
+    try {
+        await instance.start();
+        return instance;
+    } catch (error) {
+        instance.destroy();
+        throw error;
+    }
+}
+
+export {RegisteredStandaloneUiServer as StandaloneUiServer};
+export default RegisteredStandaloneUiServer;

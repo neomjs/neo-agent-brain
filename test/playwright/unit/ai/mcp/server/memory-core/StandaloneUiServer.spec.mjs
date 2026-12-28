@@ -7,6 +7,7 @@ import http                   from 'node:http';
 import os                     from 'node:os';
 import path                   from 'node:path';
 import {fileURLToPath}        from 'node:url';
+import Neo                    from 'neo.mjs/src/Neo.mjs';
 import {appendWalMemory}      from '../../../../../../../ai/services/memory-core/helpers/memoryWalStore.mjs';
 import StandaloneSqliteIndex  from '../../../../../../../ai/services/memory-core/helpers/standaloneSqliteIndex.mjs';
 import {
@@ -16,6 +17,7 @@ import {
 }                                     from '../../../../../../../ai/mcp/server/memory-core/standalone.mjs';
 import {
     LOOPBACK_HOST,
+    StandaloneUiServer,
     extractRequestToken,
     isValidLoopbackHostHeader,
     startStandaloneUiServer
@@ -530,6 +532,233 @@ test.describe('Standalone Memory Core UI Server', () => {
                 directIdx.close();
             }
         } finally {
+            fs.rmSync(tempRoot, {force: true, recursive: true});
+        }
+    });
+
+    test('keeps session summaries and stats distinct by workspace and session ID when the same session name spans two workspaces', async () => {
+        const tempRoot  = makeTempDir('mc-ui-shared-session-');
+        const walDir    = path.join(tempRoot, 'wal');
+        const indexPath = path.join(tempRoot, 'index.sqlite');
+        const baseTs    = Date.UTC(2026, 11, 27, 14, 0, 0);
+
+        // Three-turn chronological fixture: A1 (org/A), B1 (org/B), A2 (org/A) sharing sessionId
+        await appendWalMemory({
+            id             : 'A1',
+            timestamp      : baseTs,
+            workspace      : 'org/A',
+            workspaceSource: 'explicit-slug',
+            metadata       : {
+                sessionId: 'session-alpha-1',
+                agent    : 'claude-code',
+                prompt   : 'First org/A turn for shared session name.',
+                thought  : 'Workspace A initial step.',
+                response : 'Recorded A1.'
+            },
+            document              : 'First org/A turn for shared session name.',
+            graphProjectionVersion: 1
+        }, {dir: walDir, planeId: DEFAULT_STANDALONE_PLANE_ID});
+
+        await appendWalMemory({
+            id             : 'B1',
+            timestamp      : baseTs + 60_000,
+            workspace      : 'org/B',
+            workspaceSource: 'explicit-slug',
+            metadata       : {
+                sessionId: 'session-alpha-1',
+                agent    : 'codex-cli',
+                prompt   : 'Single org/B turn reusing session-alpha-1.',
+                thought  : 'Workspace B step.',
+                response : 'Recorded B1.'
+            },
+            document              : 'Single org/B turn reusing session-alpha-1.',
+            graphProjectionVersion: 1
+        }, {dir: walDir, planeId: DEFAULT_STANDALONE_PLANE_ID});
+
+        await appendWalMemory({
+            id             : 'A2',
+            timestamp      : baseTs + 120_000,
+            workspace      : 'org/A',
+            workspaceSource: 'explicit-slug',
+            metadata       : {
+                sessionId: 'session-alpha-1',
+                agent    : 'claude-code',
+                prompt   : 'Second org/A turn for shared session name.',
+                thought  : 'Workspace A follow-up.',
+                response : 'Recorded A2.'
+            },
+            document              : 'Second org/A turn for shared session name.',
+            graphProjectionVersion: 1
+        }, {dir: walDir, planeId: DEFAULT_STANDALONE_PLANE_ID});
+
+        const handle = await startStandaloneUiServer({indexPath, walDir});
+
+        try {
+            const headers = {
+                Host         : `127.0.0.1:${handle.port}`,
+                Authorization: `Bearer ${handle.token}`
+            };
+
+            // Default all-workspace list returns two distinct (workspace, sessionId) rows
+            const listJson = JSON.parse((await rawLoopbackRequest({
+                port: handle.port,
+                path: '/api/sessions',
+                headers
+            })).body);
+            expect(listJson.total).toBe(2);
+            expect(listJson.sessions.map(s => ({workspace: s.workspace, sessionId: s.sessionId, turnCount: s.turnCount}))).toEqual([
+                {workspace: 'org/A', sessionId: 'session-alpha-1', turnCount: 2},
+                {workspace: 'org/B', sessionId: 'session-alpha-1', turnCount: 1}
+            ]);
+
+            // Pagination over the all-workspace list stays deterministic
+            const page1 = JSON.parse((await rawLoopbackRequest({
+                port: handle.port,
+                path: '/api/sessions?limit=1&offset=0',
+                headers
+            })).body);
+            const page2 = JSON.parse((await rawLoopbackRequest({
+                port: handle.port,
+                path: '/api/sessions?limit=1&offset=1',
+                headers
+            })).body);
+            expect(page1.total).toBe(2);
+            expect(page1.sessions.map(s => s.workspace)).toEqual(['org/A']);
+            expect(page2.total).toBe(2);
+            expect(page2.sessions.map(s => s.workspace)).toEqual(['org/B']);
+
+            // Stats match the exact same two workspace-scoped session entries
+            const statsJson = JSON.parse((await rawLoopbackRequest({
+                port: handle.port,
+                path: '/api/stats',
+                headers
+            })).body);
+            expect(statsJson.totalTurns).toBe(3);
+            expect(statsJson.totalSessions).toBe(2);
+            expect(statsJson.bySession.map(s => ({workspace: s.workspace, sessionId: s.sessionId, turnCount: s.turnCount}))).toEqual([
+                {workspace: 'org/A', sessionId: 'session-alpha-1', turnCount: 2},
+                {workspace: 'org/B', sessionId: 'session-alpha-1', turnCount: 1}
+            ]);
+
+            // Opening each returned (workspace, sessionId) pair matches its exact turn count and IDs
+            for (const row of listJson.sessions) {
+                const detail = JSON.parse((await rawLoopbackRequest({
+                    port: handle.port,
+                    path: `/api/sessions/${encodeURIComponent(row.sessionId)}/turns?workspace=${encodeURIComponent(row.workspace)}`,
+                    headers
+                })).body);
+                expect(detail.total).toBe(row.turnCount);
+                expect(detail.turns.map(t => t.id)).toEqual(row.workspace === 'org/A' ? ['A1', 'A2'] : ['B1']);
+            }
+
+            // Explicit scoped list queries still agree
+            const scopedA = JSON.parse((await rawLoopbackRequest({
+                port: handle.port,
+                path: '/api/sessions?workspace=org%2FA',
+                headers
+            })).body);
+            const scopedB = JSON.parse((await rawLoopbackRequest({
+                port: handle.port,
+                path: '/api/sessions?workspace=org%2FB',
+                headers
+            })).body);
+            expect(scopedA.sessions.map(s => s.turnCount)).toEqual([2]);
+            expect(scopedB.sessions.map(s => s.turnCount)).toEqual([1]);
+
+            // Explicit all-workspace recall still returns all 3 turns in chronological order
+            const allTurns = JSON.parse((await rawLoopbackRequest({
+                port: handle.port,
+                path: '/api/sessions/session-alpha-1/turns',
+                headers
+            })).body);
+            expect(allTurns.total).toBe(3);
+            expect(allTurns.turns.map(t => t.id)).toEqual(['A1', 'B1', 'A2']);
+        } finally {
+            await handle.close();
+            fs.rmSync(tempRoot, {force: true, recursive: true});
+        }
+    });
+
+    test('gives StandaloneUiServer one Neo lifecycle owner, shared concurrent close completion, startup-failure cleanup, and lazy CLI import', async () => {
+        const tempRoot = makeTempDir('mc-ui-lifecycle-');
+        const walDir   = path.join(tempRoot, 'wal');
+        const ownedIdx = path.join(tempRoot, 'owned.sqlite');
+        const injIdx   = path.join(tempRoot, 'injected.sqlite');
+
+        await seedSampleMemories(walDir);
+
+        // Preserve optional lazy-import boundary in standalone.mjs (no top-level static UI or http import)
+        const standaloneSrc = fs.readFileSync(STANDALONE_BIN, 'utf8');
+        expect(standaloneSrc).not.toMatch(/^\s*import\s+.*standaloneUiServer/m);
+        expect(standaloneSrc).not.toMatch(/^\s*import\s+.*['"](?:node:)?http['"]/m);
+
+        const injectedIndex = new StandaloneSqliteIndex({indexPath: injIdx, walDir});
+
+        try {
+            // 1. Server-owned index: concurrent close() shares one promise and closes owned index before either caller resolves
+            const ownedHandle = await startStandaloneUiServer({indexPath: ownedIdx, walDir});
+            expect(ownedHandle).toBeInstanceOf(StandaloneUiServer);
+            expect(ownedHandle.className).toBe('Neo.ai.mcp.server.memory-core.helpers.StandaloneUiServer');
+
+            const capturedOwnedIndex = ownedHandle.sqliteIndex;
+            const firstClose         = ownedHandle.close();
+            const secondClose        = ownedHandle.close();
+            expect(secondClose).toBe(firstClose);
+
+            await secondClose;
+            expect(capturedOwnedIndex.db).toBeNull();
+            expect(() => capturedOwnedIndex.getIndexMeta()).toThrow();
+            await firstClose;
+
+            // 2. Injected index: concurrent close() shares one promise while keeping caller-owned index usable
+            const injectedHandle = await startStandaloneUiServer({sqliteIndex: injectedIndex});
+            const injCloseA      = injectedHandle.close();
+            const injCloseB      = injectedHandle.close();
+            expect(injCloseB).toBe(injCloseA);
+
+            await injCloseB;
+            expect(injectedIndex.db).not.toBeNull();
+            expect(injectedIndex.getStorageStats().memoryCount).toBe(3);
+            await injCloseA;
+
+            // 3. Startup failure on occupied port cleans up owned index without closing an injected index
+            const blocker = await startStandaloneUiServer({sqliteIndex: injectedIndex});
+            try {
+                let capturedFailedOwned = null;
+
+                class CapturingUiServer extends StandaloneUiServer {
+                    static config = {
+                        className: 'Neo.ai.mcp.server.memory-core.helpers.CapturingUiServer'
+                    }
+
+                    createHttpServer() {
+                        capturedFailedOwned = this.sqliteIndex;
+                        return super.createHttpServer();
+                    }
+                }
+
+                const RegisteredCapturingUiServer = Neo.setupClass(CapturingUiServer);
+
+                await expect(startStandaloneUiServer({
+                    ServerClass: RegisteredCapturingUiServer,
+                    indexPath  : path.join(tempRoot, 'fail-owned.sqlite'),
+                    walDir,
+                    port       : blocker.port
+                })).rejects.toThrow();
+
+                expect(capturedFailedOwned).not.toBeNull();
+                expect(capturedFailedOwned.db).toBeNull();
+
+                await expect(startStandaloneUiServer({
+                    sqliteIndex: injectedIndex,
+                    port       : blocker.port
+                })).rejects.toThrow();
+                expect(injectedIndex.db).not.toBeNull();
+            } finally {
+                await blocker.close();
+            }
+        } finally {
+            injectedIndex.close();
             fs.rmSync(tempRoot, {force: true, recursive: true});
         }
     });

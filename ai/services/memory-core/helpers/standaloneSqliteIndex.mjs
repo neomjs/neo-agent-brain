@@ -955,22 +955,23 @@ export class StandaloneSqliteIndex {
             }
 
             const turnHarness = resolveTurnHarness(row, metadata);
-            let   entry       = bySession.get(row.session_id);
+            const sessionKey  = `${row.workspace}\0${row.session_id}`;
+            let   entry       = bySession.get(sessionKey);
 
             if (!entry) {
                 entry = {
-                    sessionId      : row.session_id,
-                    workspace      : row.workspace,
-                    turnCount      : 0,
-                    firstTimestamp : row.iso_timestamp,
-                    lastTimestamp  : row.iso_timestamp,
-                    firstEpochMs   : row.timestamp,
-                    lastEpochMs    : row.timestamp,
-                    latestSummary  : buildDeterministicSummary({prompt: row.prompt, response: row.response}),
-                    agents         : new Set(),
-                    harnesses      : new Set()
+                    sessionId     : row.session_id,
+                    workspace     : row.workspace,
+                    turnCount     : 0,
+                    firstTimestamp: row.iso_timestamp,
+                    lastTimestamp : row.iso_timestamp,
+                    firstEpochMs  : row.timestamp,
+                    lastEpochMs   : row.timestamp,
+                    latestSummary : buildDeterministicSummary({prompt: row.prompt, response: row.response}),
+                    agents        : new Set(),
+                    harnesses     : new Set()
                 };
-                bySession.set(row.session_id, entry);
+                bySession.set(sessionKey, entry);
             }
 
             entry.turnCount++;
@@ -990,7 +991,11 @@ export class StandaloneSqliteIndex {
         }
 
         const allSessions = [...bySession.values()]
-            .sort((a, b) => (b.lastEpochMs - a.lastEpochMs) || b.sessionId.localeCompare(a.sessionId))
+            .sort((a, b) => (
+                (b.lastEpochMs - a.lastEpochMs)
+                || a.workspace.localeCompare(b.workspace)
+                || b.sessionId.localeCompare(a.sessionId)
+            ))
             .map(entry => ({
                 sessionId     : entry.sessionId,
                 workspace     : entry.workspace,
@@ -1152,7 +1157,8 @@ export class StandaloneSqliteIndex {
                 }
             }
 
-            let session = sessionStats.get(row.session_id);
+            const sessionKey = `${row.workspace}\0${row.session_id}`;
+            let   session    = sessionStats.get(sessionKey);
             if (!session) {
                 session = {
                     sessionId    : row.session_id,
@@ -1161,7 +1167,7 @@ export class StandaloneSqliteIndex {
                     lastTimestamp: row.iso_timestamp,
                     lastEpochMs  : row.timestamp
                 };
-                sessionStats.set(row.session_id, session);
+                sessionStats.set(sessionKey, session);
             }
             session.turnCount++;
             if (row.timestamp > session.lastEpochMs) {
@@ -1175,7 +1181,11 @@ export class StandaloneSqliteIndex {
         );
 
         const bySession = [...sessionStats.values()]
-            .sort((a, b) => (b.lastEpochMs - a.lastEpochMs) || b.sessionId.localeCompare(a.sessionId))
+            .sort((a, b) => (
+                (b.lastEpochMs - a.lastEpochMs)
+                || a.workspace.localeCompare(b.workspace)
+                || b.sessionId.localeCompare(a.sessionId)
+            ))
             .slice(0, 100)
             .map(({sessionId, workspace: sessionWorkspace, turnCount, lastTimestamp}) => ({
                 sessionId,
