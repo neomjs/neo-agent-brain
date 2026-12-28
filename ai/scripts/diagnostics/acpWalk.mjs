@@ -37,9 +37,10 @@ const
         listeners: {
             step: ({name, note, result, seconds}) => console.log(`${name.padEnd(12)}${result.padEnd(9)}${`${seconds} s`.padStart(8)}  ${note}`)
         },
-        loginFn      : waitForLogin,
-        only         : options.only ?? null,
-        turnTimeoutMs: options.turn * 60000
+        loginFn        : waitForLogin,
+        only           : options.only ?? null,
+        protocolVersion: options.protocol,
+        turnTimeoutMs  : options.turn * 60000
     });
 
 /**
@@ -51,6 +52,19 @@ function minutes(value) {
     if (!(value.trim() && Number(value) >= 0)) throw new InvalidArgumentError('Expected a number of minutes.');
 
     return Number(value)
+}
+
+/**
+ * @summary Reads the ACP protocol version (`1` or `2`) from the command line.
+ * @param {String} value
+ * @returns {Number}
+ */
+function protocol(value) {
+    const version = Number(value);
+
+    if (version !== 1 && version !== 2) throw new InvalidArgumentError('Expected protocol version 1 or 2.');
+
+    return version
 }
 
 /**
@@ -80,6 +94,7 @@ function parse(argv) {
             return names
         })
         .option('--out <file>', 'where the report goes, as JSON')
+        .option('--protocol <version>', 'ACP protocol version to offer (1 or 2)', protocol, 1)
         .option('--turn <minutes>', 'how long one turn may take; a model on your own machine may need more', minutes, 3)
         .parse(argv);
 

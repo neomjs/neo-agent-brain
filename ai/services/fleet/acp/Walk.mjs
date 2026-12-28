@@ -105,6 +105,11 @@ class Walk extends Base {
          */
         only: null,
         /**
+         * ACP protocol version offered by the walk's seat (`1` or `2`).
+         * @member {Number} protocolVersion=1
+         */
+        protocolVersion: 1,
+        /**
          * How long one turn may take, in milliseconds.
          * @member {Number} turnTimeoutMs=180000
          */
@@ -140,6 +145,13 @@ class Walk extends Base {
      */
     text = ''
     /**
+     * Agent message text accumulated by message ID during the running turn so replacements update
+     * in place rather than duplicating text.
+     * @member {Map<String, String>} turnMessages
+     * @protected
+     */
+    turnMessages = new Map()
+    /**
      * @member {String} word
      * @protected
      */
@@ -161,6 +173,7 @@ class Walk extends Base {
         await me.ready();
 
         me.text = '';
+        me.turnMessages.clear();
 
         try {
             answer = await Promise.race([
@@ -308,8 +321,25 @@ class Walk extends Base {
      * @param {Object} data
      * @protected
      */
-    onUpdate({replay, update}) {
-        if (!replay && update.sessionUpdate === 'agent_message_chunk') this.text += update.content?.text ?? ''
+    onUpdate({event, replay, update}) {
+        if (replay) return;
+
+        if (event) {
+            if (event.itemKind === 'message' && event.role === 'agent') {
+                const
+                    key  = event.id ?? '__anon__',
+                    prev = this.turnMessages.get(key) ?? '',
+                    next = event.replace
+                        ? (event.item?.text ?? '')
+                        : (event.contentChanged === false ? prev : `${prev}${event.deltaText ?? ''}`);
+
+                this.turnMessages.set(key, next);
+                this.text = [...this.turnMessages.values()].join('')
+            }
+            return
+        }
+
+        if (update?.sessionUpdate === 'agent_message_chunk') this.text += update.content?.text ?? ''
     }
 
     /**
@@ -366,16 +396,17 @@ class Walk extends Base {
             {agent} = me.seat;
 
         return Walk.scrub({
-            agent       : {id: me.agentId, name: agent?.info?.title ?? agent?.info?.name ?? null, version: agent?.info?.version ?? null},
-            authMethods : (agent?.authMethods ?? []).map(({id, name}) => ({id, name})),
-            capabilities: agent?.capabilities ?? null,
-            date        : new Date().toISOString().slice(0, 10),
-            env         : Object.keys(me.env ?? {}),
-            home        : me.freshHome ? 'empty' : "the person's",
-            source      : me.command ? 'installed' : 'registry',
+            agent          : {id: me.agentId, name: agent?.info?.title ?? agent?.info?.name ?? null, version: agent?.info?.version ?? null},
+            authMethods    : (agent?.authMethods ?? []).map(({id, methodId, name}) => ({id: id ?? methodId, name})),
+            capabilities   : agent?.capabilities ?? null,
+            date           : new Date().toISOString().slice(0, 10),
+            env            : Object.keys(me.env ?? {}),
+            home           : me.freshHome ? 'empty' : "the person's",
+            protocolVersion: me.seat.protocolVersion ?? me.protocolVersion,
+            source         : me.command ? 'installed' : 'registry',
             steps,
-            system      : `${process.platform} ${process.arch}, Node.js ${process.versions.node}`,
-            walk        : 1
+            system         : `${process.platform} ${process.arch}, Node.js ${process.versions.node}`,
+            walk           : 1
         }, [
             [me.root,      '<walk>'],
             [os.homedir(), '~'],
@@ -392,9 +423,10 @@ class Walk extends Base {
         let me             = this,
             {seat}         = me,
             {capabilities} = seat.agent,
-            quiet          = Boolean(capabilities.sessionCapabilities?.resume);
+            quiet          = Boolean(seat.agent.supportsResume ?? capabilities.sessionCapabilities?.resume),
+            canLoad        = Boolean(seat.agent.supportsLoad ?? capabilities.loadSession);
 
-        if (!quiet && !capabilities.loadSession) return {note: "it can't continue a conversation", result: 'missing'};
+        if (!quiet && !canLoad) return {note: "it can't continue a conversation", result: 'missing'};
 
         await me.ask(`Remember this word for later: ${me.word}. Do not use any tool. Answer with OK.`);
 
@@ -435,12 +467,13 @@ class Walk extends Base {
         fs.mkdirSync(path.join(me.root, 'work'));
 
         me.seat = Neo.create(Seat, {
-            args      : me.args,
-            command   : me.command,
-            cwd       : path.join(me.root, 'work'),
-            env       : {...me.freshHome && {HOME: path.join(me.root, 'home')}, ...me.env},
-            listeners : {scope: me, update: me.onUpdate},
-            mcpServers: [await me.server.listen()]
+            allowProtocolV2: me.protocolVersion === 2,
+            args           : me.args,
+            command        : me.command,
+            cwd            : path.join(me.root, 'work'),
+            env            : {...me.freshHome && {HOME: path.join(me.root, 'home')}, ...me.env},
+            listeners      : {scope: me, update: me.onUpdate},
+            mcpServers     : [await me.server.listen()]
         });
 
         for (name of Walk.steps) {
@@ -496,7 +529,7 @@ class Walk extends Base {
     async servers() {
         let me = this;
 
-        if (!me.seat.agent.capabilities.mcpCapabilities?.http) return {note: 'it takes no servers over HTTP', result: 'missing'};
+        if (!(me.seat.agent.supportsHttpMcp ?? me.seat.agent.capabilities.mcpCapabilities?.http)) return {note: 'it takes no servers over HTTP', result: 'missing'};
 
         me.seat.permissionFn = ({options}) => options.find(({kind}) => kind === 'allow_once' || kind === 'allow_always')?.optionId;
 

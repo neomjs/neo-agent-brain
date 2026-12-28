@@ -89,6 +89,12 @@ class Transcript extends Base {
     }
 
     /**
+     * Agent-assigned `messageId` for the current turn's accepted user prompt, when reported.
+     * @member {String|null} activePromptMessageId=null
+     * @protected
+     */
+    activePromptMessageId = null
+    /**
      * Active session's open append-only file descriptor, `null` until a session opens.
      * @member {Number|null} fd=null
      * @protected
@@ -100,6 +106,13 @@ class Transcript extends Base {
      * @protected
      */
     filePath = null
+    /**
+     * Agent-assigned `messageId` of a user prompt already flushed in the current turn so late
+     * duplicate acknowledgments do not write a second user entry.
+     * @member {String|null} flushedPromptMessageId=null
+     * @protected
+     */
+    flushedPromptMessageId = null
     /**
      * Whether the active session file already had recorded entries when opened, so `session/load`
      * replays skip without duplicating persisted history.
@@ -114,11 +127,11 @@ class Transcript extends Base {
      */
     inReplay = false
     /**
-     * Buffered latest `plan` update awaiting flush.
-     * @member {Object|null} openPlan=null
+     * Buffered latest `plan` updates keyed by `planId` (or `__default__` for legacy plans) awaiting flush.
+     * @member {Map<String, Object>} openPlans
      * @protected
      */
-    openPlan = null
+    openPlans = new Map()
     /**
      * Buffered streaming message or thought awaiting completion.
      * @member {Object|null} openStream=null
@@ -193,13 +206,16 @@ class Transcript extends Base {
             me.fd = null
         }
 
-        me.filePath        = null;
-        me.hasPriorEntries = false;
-        me.inReplay        = false;
-        me.sessionId       = null;
-        me.seq             = 0;
-        me.turn            = 0;
-        me.turnOpen        = false
+        me.activePromptMessageId  = null;
+        me.filePath               = null;
+        me.flushedPromptMessageId = null;
+        me.hasPriorEntries        = false;
+        me.inReplay               = false;
+        me.openPlans.clear();
+        me.sessionId              = null;
+        me.seq                    = 0;
+        me.turn                   = 0;
+        me.turnOpen               = false
     }
 
     /**
@@ -215,11 +231,12 @@ class Transcript extends Base {
 
         if (seat) {
             seat.on({
-                permission: me.onPermission,
-                scope     : me,
-                turnEnd   : me.onTurnEnd,
-                turnStart : me.onTurnStart,
-                update    : me.onUpdate
+                permission    : me.onPermission,
+                promptAccepted: me.onPromptAccepted,
+                scope         : me,
+                turnEnd       : me.onTurnEnd,
+                turnStart     : me.onTurnStart,
+                update        : me.onUpdate
             });
 
             me.unobservers.push(
@@ -241,11 +258,12 @@ class Transcript extends Base {
 
         if (seat && !seat.isDestroyed) {
             seat.un({
-                permission: me.onPermission,
-                scope     : me,
-                turnEnd   : me.onTurnEnd,
-                turnStart : me.onTurnStart,
-                update    : me.onUpdate
+                permission    : me.onPermission,
+                promptAccepted: me.onPromptAccepted,
+                scope         : me,
+                turnEnd       : me.onTurnEnd,
+                turnStart     : me.onTurnStart,
+                update        : me.onUpdate
             })
         }
 
@@ -312,23 +330,36 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Flushes a buffered `plan` update as one JSONL line.
+     * @summary Flushes all buffered `plan` updates as JSONL lines.
      * @protected
      */
     flushPlan() {
         let me = this;
 
-        if (!me.openPlan) return;
+        if (!me.openPlans.size) return;
 
-        const plan = me.openPlan;
+        const plans = [...me.openPlans.values()];
 
-        me.openPlan = null;
+        me.openPlans.clear();
 
-        const payload = {entries: plan.entries, kind: 'plan'};
+        for (const plan of plans) {
+            const payload = plan.planType === 'markdown'
+                ? {
+                    content: plan.content ?? '',
+                    kind   : 'plan',
+                    ...(plan.path != null ? {path: plan.path} : {}),
+                    ...(plan.planId != null ? {planId: plan.planId} : {}),
+                    planType: 'markdown'
+                }
+                : {
+                    entries: plan.entries ?? [],
+                    kind   : 'plan'
+                };
 
-        if (plan.replayed) payload.replayed = true;
+            if (plan.replayed) payload.replayed = true;
 
-        me.writeEntry(payload)
+            me.writeEntry(payload)
+        }
     }
 
     /**
@@ -347,6 +378,10 @@ class Transcript extends Base {
             me.openStream = null
         }
 
+        if (stream.turnPrompt && stream.id != null) {
+            me.flushedPromptMessageId = stream.id
+        }
+
         if (!stream.text && !stream.blocks.length) return;
 
         const payload = {
@@ -354,10 +389,10 @@ class Transcript extends Base {
             text: stream.text
         };
 
-        if (stream.role)          payload.role        = stream.role;
-        if (stream.blocks.length) payload.blocks      = stream.blocks;
-        if (interrupted)          payload.interrupted = true;
-        if (stream.replayed)      payload.replayed    = true;
+        if (stream.role)                            payload.role        = stream.role;
+        if (stream.blocks.length)                   payload.blocks      = stream.blocks;
+        if (interrupted && !stream.turnPrompt)      payload.interrupted = true;
+        if (stream.replayed)                        payload.replayed    = true;
 
         me.writeEntry(payload)
     }
@@ -503,13 +538,13 @@ class Transcript extends Base {
      * @param {Object} data
      * @protected
      */
-    onTurnEnd({error=null, sessionId, stopReason='end_turn', usage=null}={}) {
+    onTurnEnd({background=false, error=null, sessionId, stopReason='end_turn', usage=null}={}) {
         let me          = this,
             interrupted = Boolean(error) || stopReason === 'cancelled';
 
         if (!me.ensureSession(sessionId)) return;
 
-        me.flushAll({interrupted});
+        me.flushAll({includeTools: !background || interrupted, interrupted});
         me.inReplay = false;
         me.turnOpen = false;
 
@@ -527,7 +562,28 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Begins a new turn and records the user prompt content sent to the agent.
+     * @summary Associates the agent-assigned `messageId` from a prompt acceptance response with the
+     * active turn's buffered user message so incoming `user_message` updates reconcile in either order.
+     * @param {Object} data
+     * @param {String} data.messageId
+     * @param {String} [data.sessionId]
+     * @protected
+     */
+    onPromptAccepted({messageId, sessionId}={}) {
+        let me = this;
+
+        if (!messageId || (sessionId && me.sessionId && sessionId !== me.sessionId)) return;
+
+        me.activePromptMessageId = messageId;
+
+        if (me.openStream?.turnPrompt && me.openStream.id === null) {
+            me.openStream.id = messageId
+        }
+    }
+
+    /**
+     * @summary Begins a new turn and buffers the user prompt content sent to the agent so an agent
+     * that also emits a canonical `user_message` update reconciles into one user entry by `messageId`.
      * @param {Object} data
      * @protected
      */
@@ -537,9 +593,11 @@ class Transcript extends Base {
         if (!me.ensureSession(sessionId)) return;
 
         me.flushAll({interrupted: false});
-        me.inReplay = false;
+        me.activePromptMessageId  = null;
+        me.flushedPromptMessageId = null;
+        me.inReplay               = false;
         me.turn++;
-        me.turnOpen = true;
+        me.turnOpen               = true;
 
         const
             blocks = Array.isArray(content) ? content : [{text: String(content ?? ''), type: 'text'}],
@@ -547,11 +605,17 @@ class Transcript extends Base {
             extras = blocks.filter(block => block?.type !== 'text');
 
         if (text || extras.length) {
-            const payload = {kind: 'message', role: 'user', text};
-
-            if (extras.length) payload.blocks = extras;
-
-            me.writeEntry(payload)
+            me.openStream = {
+                blocks       : extras,
+                chunkCount   : 1,
+                fromTurnStart: true,
+                id           : null,
+                kind         : 'message',
+                replayed     : false,
+                role         : 'user',
+                text,
+                turnPrompt   : true
+            }
         }
     }
 
@@ -563,12 +627,196 @@ class Transcript extends Base {
      * @param {Object} data
      * @protected
      */
-    onUpdate({replay=false, sessionId, update}={}) {
+    onUpdate({event=null, replay=false, sessionId, update}={}) {
         let me = this;
 
-        if (!update || typeof update !== 'object') return;
+        if (!event && (!update || typeof update !== 'object')) return;
         if (!me.ensureSession(sessionId)) return;
         if (replay && me.hasPriorEntries) return;
+
+        if (event) {
+            if (event.type === 'dropped' || event.type === 'turn_start' || event.type === 'turn_end' || event.type === 'foreground_state') return;
+
+            if (event.type === 'replay_complete') {
+                if (me.inReplay) {
+                    me.flushAll({interrupted: false});
+                    me.inReplay = false
+                }
+                return
+            }
+
+            if (replay) {
+                me.inReplay = true
+            } else if (me.inReplay) {
+                me.flushAll({interrupted: false});
+                me.inReplay = false
+            }
+
+            if (event.type === 'unknown') {
+                if (me.turn === 0) me.turn = 1;
+                me.flushStream();
+                me.flushPlan();
+                me.flushUsage();
+
+                const payload = {
+                    ...(event.payload ?? {}),
+                    kind: 'unknown',
+                    ...(event.updateKind ? {updateKind: event.updateKind} : {})
+                };
+
+                if (replay) payload.replayed = true;
+
+                me.writeEntry(payload);
+                return
+            }
+
+            if (event.itemKind === 'message' || event.itemKind === 'thought') {
+                const
+                    isUser         = event.itemKind === 'message' && event.role === 'user',
+                    adoptingPrompt = isUser && !replay && Boolean(me.openStream?.fromTurnStart) &&
+                        (me.openStream.id === null || event.id == null || me.openStream.id === event.id),
+                    sameKindAndRole = Boolean(me.openStream && me.openStream.kind === event.itemKind && me.openStream.role === event.role),
+                    sameId          = event.id == null || me.openStream?.id == null || me.openStream.id === event.id,
+                    continuing      = sameKindAndRole && sameId;
+
+                if (adoptingPrompt) {
+                    me.openStream.fromTurnStart = false;
+
+                    if (event.id != null) {
+                        me.openStream.id         = event.id;
+                        me.activePromptMessageId = event.id
+                    }
+
+                    if (event.contentChanged !== false) {
+                        me.openStream.text   = event.item?.text ?? event.deltaText ?? '';
+                        me.openStream.blocks = [...(event.item?.blocks ?? event.blocks ?? [])]
+                    }
+
+                    return
+                }
+
+                if (isUser && !replay && event.id != null && event.id === me.flushedPromptMessageId) {
+                    return
+                }
+
+                if (isUser && !continuing) {
+                    me.flushAll({interrupted: false});
+                    me.turn++
+                } else {
+                    if (me.turn === 0) me.turn = 1;
+                    me.flushPlan();
+                    me.flushUsage()
+                }
+
+                if (me.openStream && !continuing) {
+                    me.flushStream()
+                }
+
+                if (continuing && me.openStream) {
+                    if (event.replace) {
+                        me.openStream.text   = event.item?.text ?? '';
+                        me.openStream.blocks = [...(event.item?.blocks ?? [])]
+                    } else if (event.contentChanged !== false) {
+                        me.openStream.text += event.deltaText ?? '';
+                        if (event.blocks?.length) me.openStream.blocks.push(...event.blocks)
+                    }
+
+                    if (event.id != null) me.openStream.id = event.id;
+                    if (replay) me.openStream.replayed = true;
+                    return
+                }
+
+                me.openStream = {
+                    blocks       : [...(event.replace ? (event.item?.blocks ?? []) : (event.blocks ?? []))],
+                    chunkCount   : 1,
+                    fromTurnStart: false,
+                    id           : event.id ?? null,
+                    kind         : event.itemKind,
+                    replayed     : Boolean(replay),
+                    role         : event.role ?? null,
+                    text         : event.replace ? (event.item?.text ?? '') : (event.deltaText ?? ''),
+                    turnPrompt   : false
+                };
+                return
+            }
+
+            if (me.turn === 0) me.turn = 1;
+
+            if (event.itemKind === 'tool_call') {
+                me.flushStream();
+                me.flushPlan();
+
+                const
+                    id     = event.id ?? event.wireUpdate?.toolCallId ?? `call-${me.seq + 1}`,
+                    merged = event.replace
+                        ? {
+                            content   : event.item?.content   ?? null,
+                            locations : event.item?.locations ?? null,
+                            rawInput  : event.item?.rawInput  ?? null,
+                            rawOutput : event.item?.rawOutput ?? null,
+                            status    : event.item?.status    ?? 'pending',
+                            title     : event.item?.title     ?? null,
+                            toolCallId: id,
+                            toolKind  : event.item?.kind      ?? null
+                        }
+                        : mergeToolCallUpdate(me.openTools.get(id) ?? null, {...event.wireUpdate, toolCallId: id});
+
+                if (replay) merged.replayed = true;
+
+                if (TERMINAL_TOOL_STATUSES.has(merged.status)) {
+                    me.openTools.delete(id);
+                    me.writeToolCall(merged, {interrupted: merged.status === 'cancelled', replayed: Boolean(merged.replayed)})
+                } else {
+                    me.openTools.set(id, merged)
+                }
+
+                return
+            }
+
+            if (event.itemKind === 'plan') {
+                me.flushStream();
+
+                const planKey = event.id ?? '__default__';
+
+                if (event.removed) {
+                    if (me.openPlans.has(planKey)) {
+                        me.openPlans.delete(planKey)
+                    } else {
+                        const payload = {kind: 'plan_removed', planId: event.id ?? null};
+
+                        if (replay) payload.replayed = true;
+
+                        me.writeEntry(payload)
+                    }
+                } else {
+                    me.openPlans.set(planKey, {
+                        ...(event.item ?? {entries: [], planType: 'items'}),
+                        replayed: Boolean(replay)
+                    })
+                }
+                return
+            }
+
+            if (event.itemKind === 'usage') {
+                me.openUsage = {payload: event.item?.usage ?? {}, replayed: Boolean(replay)};
+                return
+            }
+
+            if (event.itemKind === 'session_info') {
+                const title = event.item?.title;
+
+                if (typeof title === 'string' && title.trim()) {
+                    me.flushStream();
+
+                    const payload = {kind: 'session_info', title: title.trim()};
+
+                    if (replay) payload.replayed = true;
+
+                    me.writeEntry(payload)
+                }
+                return
+            }
+        }
 
         const kind = update.sessionUpdate;
 
@@ -668,11 +916,14 @@ class Transcript extends Base {
 
         if (kind === 'plan') {
             me.flushStream();
-            me.openPlan = {entries: update.entries ?? [], replayed: Boolean(replay)};
+            const plan = {entries: update.entries ?? [], planType: 'items', replayed: Boolean(replay)};
+
+            me.openPlans.set('__default__', plan);
             me.fire('planProgress', {
                 agentId   : me.agentId ?? null,
                 baseSeq   : me.seq,
-                entries   : me.redactLive(me.openPlan.entries),
+                entries   : me.redactLive(plan.entries),
+                planType  : 'items',
                 replayed  : Boolean(replay),
                 sessionId : me.sessionId,
                 transcript: me,

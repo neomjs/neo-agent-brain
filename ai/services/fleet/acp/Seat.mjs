@@ -26,7 +26,7 @@ import {
 import {pickAmbientEnv}                                from '../deriveHarnessLaunchSpec.mjs';
 import {normalizeSecureMcpEndpoint, planeMcpResources} from '../mcpWireParsing.mjs';
 
-const PROTOCOL_VERSION = 1;
+const DEFAULT_PROTOCOL_VERSION = 1;
 
 /**
  * @summary A seat for any agent that speaks the Agent Client Protocol: its process, its session, its turns.
@@ -84,6 +84,12 @@ class Seat extends Base {
          */
         agentosRuntimeRoot: null,
         /**
+         * Whether {@link #hello} offers protocol version 2 when starting the agent. When false, the seat
+         * negotiates version 1 only; when true, it offers version 2 and accepts version 1 or 2 in response.
+         * @member {Boolean} allowProtocolV2=false
+         */
+        allowProtocolV2: false,
+        /**
          * @member {String[]|null} args=null
          */
         args: null,
@@ -131,6 +137,12 @@ class Seat extends Base {
          * @member {Number|null} permissionTimeoutMs=null
          */
         permissionTimeoutMs: null,
+        /**
+         * Negotiated ACP protocol version: `null` before the first hello, then the version agreed last (`1` or `2`).
+         * @member {Number|null} protocolVersion_=null
+         * @reactive
+         */
+        protocolVersion_: null,
         /**
          * Optional presence writer `(payload) => Promise|Object` passed to {@link #usage} so live
          * context fill and limit throttling land in `TurnPresenceService` with `source: 'acp'`.
@@ -196,7 +208,7 @@ class Seat extends Base {
      */
     activeSecrets = new Set()
     /**
-     * What the agent said about itself: `{authMethods, capabilities, info}`, `null` before its first hello.
+     * What the agent said about itself: `{authMethods, capabilities, info, protocolVersion}`, `null` before its first hello.
      * @member {Object|null} agent=null
      */
     agent = null
@@ -308,6 +320,13 @@ class Seat extends Base {
      */
     turn = null
     /**
+     * Deferred completion resolver for protocols whose `session/prompt` resolves on acceptance and
+     * completes asynchronously via a canonical `turn_end` event.
+     * @member {Object|null} turnDone=null
+     * @protected
+     */
+    turnDone = null
+    /**
      * Active streaming text-chunk redactor and frame metadata held across consecutive `session/update` chunks.
      * @member {Object|null} updateStream=null
      * @protected
@@ -318,6 +337,27 @@ class Seat extends Base {
      * @member {Neo.ai.services.fleet.acp.Usage|null} usage=null
      */
     usage = null
+
+    /**
+     * @summary Runs the negotiated protocol's authentication RPC (`authenticate` or `auth/login`).
+     * @param {Object} [params={}]
+     * @returns {Promise<*>}
+     */
+    authenticate(params={}) {
+        let me = this;
+
+        if (!me.connection) {
+            return Promise.reject(protocolError('authenticate', {message: `the seat is ${me.state}`}))
+        }
+
+        const {method, params: wireParams} = me.connection.encodeAuthenticate(params);
+
+        return me.connection.request({
+            method,
+            params: wireParams,
+            signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)
+        })
+    }
 
     /**
      * An idle seat flushes any deferred server reload first, then takes the next queued prompt.
@@ -364,9 +404,17 @@ class Seat extends Base {
      * @protected
      */
     canContinueSession() {
-        const capabilities = this.agent?.capabilities;
+        const
+            agent        = this.agent,
+            capabilities = agent?.capabilities;
 
-        return Boolean(capabilities?.sessionCapabilities?.resume || capabilities?.loadSession)
+        return Boolean(
+            agent?.supportsResume ||
+            agent?.supportsLoad ||
+            capabilities?.sessionCapabilities?.resume ||
+            capabilities?.loadSession ||
+            capabilities?.session != null
+        )
     }
 
     /**
@@ -379,7 +427,9 @@ class Seat extends Base {
 
         if (me.state !== 'busy' && me.state !== 'asks') return false;
 
-        me.connection.notify('session/cancel', {sessionId: me.sessionId});
+        const {method, params} = me.connection.encodeCancel({sessionId: me.sessionId});
+
+        me.connection.notify(method, params);
         me.turn.abort();
 
         return true
@@ -545,52 +595,63 @@ class Seat extends Base {
         const text = stream.redactor.flush();
 
         if (text && !me.isDestroyed) {
-            const update = stream.isStringContent
-                ? {...stream.template, content: text}
-                : {...stream.template, content: {...stream.template.content, text}};
+            const event = me.replaceStreamEventText(stream.event, text);
 
             me.fire('update', {
+                event,
                 replay   : stream.replay,
                 seat     : me,
                 seq      : ++me.seq,
                 sessionId: stream.sessionId,
-                update
+                update   : event.wireUpdate ?? null
             })
         }
     }
 
     /**
-     * @summary Says hello and learns what the agent can do.
+     * @summary Says hello, negotiates the protocol version (falling back to version 1 when offered
+     * version 2 is answered with version 1 or refused by a v1-only agent), and configures the
+     * connection's translator.
      * @returns {Promise<void>}
      * @protected
      */
     async hello() {
-        let me     = this,
-            answer = await me.connection.request({
-                method: 'initialize',
-                params: {
-                    clientCapabilities: {},
-                    clientInfo        : {
-                        name   : 'neo-fleet',
-                        title  : 'Neo Fleet',
-                        version: createRequire(import.meta.url)('../../../../package.json').version
-                    },
-                    protocolVersion   : PROTOCOL_VERSION
-                },
+        let me       = this,
+            offered  = me.allowProtocolV2 ? Connection.maxProtocolVersion : DEFAULT_PROTOCOL_VERSION,
+            accepted = me.allowProtocolV2 ? Connection.supportedProtocolVersions : [DEFAULT_PROTOCOL_VERSION],
+            version  = createRequire(import.meta.url)('../../../../package.json').version,
+            info     = {
+                name : 'neo-fleet',
+                title: 'Neo Fleet',
+                version
+            },
+            send     = protocolVersion => me.connection.request({
+                ...me.connection.encodeInitialize({capabilities: {}, info, protocolVersion}),
                 signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)
-            });
+            }),
+            answer;
 
-        if (answer?.protocolVersion !== PROTOCOL_VERSION) {
+        try {
+            answer = await send(offered)
+        } catch (error) {
+            // A v1-only agent may reject a v2 hello instead of answering with protocolVersion: 1.
+            // Retry once with version 1 on the same live connection without restarting the process.
+            if (offered > DEFAULT_PROTOCOL_VERSION && me.connection && !me.connection.closeReason && error?.code !== ERROR_CODES.cancelled) {
+                answer = await send(DEFAULT_PROTOCOL_VERSION)
+            } else {
+                throw error
+            }
+        }
+
+        if (!accepted.includes(answer?.protocolVersion)) {
             throw protocolError('initialize', {
-                message: `the agent speaks version ${answer?.protocolVersion} of the protocol, the seat speaks ${PROTOCOL_VERSION}`
+                message: `the agent speaks version ${answer?.protocolVersion} of the protocol, the seat speaks ${accepted.join(' or ')}`
             })
         }
 
-        me.agent = {
-            authMethods : answer.authMethods       ?? [],
-            capabilities: answer.agentCapabilities ?? {},
-            info        : answer.agentInfo         ?? null
-        }
+        me.connection.protocolVersion = answer.protocolVersion;
+        me.protocolVersion            = answer.protocolVersion;
+        me.agent                      = me.connection.decodeInitialize(answer)
     }
 
     /**
@@ -611,10 +672,10 @@ class Seat extends Base {
 
         Object.assign(me, {
             child,
-            connection: Neo.create(Connection, {
+            connection    : Neo.create(Connection, {
                 handlers : {'session/request_permission': me.onPermissionRequest.bind(me)},
                 input    : child.stdin,
-                listeners: {close: me.onConnectionClose, notification: me.onNotification, scope: me},
+                listeners: {close: me.onConnectionClose, event: me.onProtocolEvent, scope: me},
                 output   : child.stdout
             }),
             endState    : 'failed',
@@ -622,6 +683,7 @@ class Seat extends Base {
             exit        : Promise.withResolvers(),
             exitReason  : null,
             stderrRedactor,
+            turnDone    : null,
             updateStream: null
         });
 
@@ -671,8 +733,8 @@ class Seat extends Base {
      * @protected
      */
     onExit(message) {
-        let me                                       = this,
-            {connection, exit, pendingReload, queue} = me;
+        let me                                                 = this,
+            {connection, exit, pendingReload, queue, turnDone} = me;
 
         me.flushStderrStream();
         me.flushUpdateStream();
@@ -685,6 +747,7 @@ class Seat extends Base {
             queue         : [],
             stderrRedactor: null,
             turn          : null,
+            turnDone      : null,
             updateStream  : null
         });
 
@@ -695,98 +758,150 @@ class Seat extends Base {
         connection.close(new Error(me.exitReason));
         connection.destroy();
         exit.resolve(true);
+        turnDone?.reject(protocolError('session/prompt', {message: me.exitReason}));
         queue.forEach(({reject}) => reject(protocolError('session/prompt', {message: me.exitReason})));
         pendingReload?.waiters.forEach(({reject}) => reject(protocolError('session/load', {message: me.exitReason})))
     }
 
     /**
-     * @param {Object} data
-     * @param {String} data.method
-     * @param {Object} data.params
+     * @summary Handles one canonical inner protocol event produced by {@link #connection}'s translator.
+     * Applies streaming secret redaction and handed-over MCP server call tracking before firing `update`.
+     * @param {Object}  data
+     * @param {Object}  data.event
+     * @param {Boolean} data.replay
+     * @param {String}  data.sessionId
      * @protected
      */
-    onNotification({method, params}) {
+    onProtocolEvent({event, replay, sessionId}) {
         let me = this;
 
-        if (method === 'session/update' && params?.update) {
-            const
-                replay       = me.connection.isWaitingFor('session/load'),
-                rawUpdate    = params.update,
-                kind         = rawUpdate.sessionUpdate,
-                isTextStream = (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk' || kind === 'user_message_chunk') && (
-                    typeof rawUpdate.content === 'string' ||
-                    (rawUpdate.content?.type === 'text' && typeof rawUpdate.content.text === 'string')
-                );
+        if (!event) return;
 
-            if (isTextStream) {
-                const
-                    isStringContent = typeof rawUpdate.content === 'string',
-                    rawText         = isStringContent ? rawUpdate.content : rawUpdate.content.text,
-                    sameStream      = Boolean(
-                        me.updateStream &&
-                        me.updateStream.sessionUpdate === kind &&
-                        me.updateStream.sessionId === params.sessionId &&
-                        me.updateStream.replay === replay &&
-                        me.updateStream.isStringContent === isStringContent
-                    );
+        const ownSession = sessionId == null || me.sessionId == null || sessionId === me.sessionId;
 
-                if (!sameStream) {
-                    me.flushUpdateStream();
-                    me.updateStream = {
-                        isStringContent,
-                        redactor     : createSecretStreamRedactor(() => me.activeSecrets),
-                        replay,
-                        sessionId    : params.sessionId,
-                        sessionUpdate: kind,
-                        template     : me.redact(rawUpdate)
-                    }
-                } else {
-                    me.updateStream.template = me.redact(rawUpdate)
-                }
+        if (event.type === 'turn_start') {
+            if (replay || !ownSession) return;
 
-                const emitted = me.updateStream.redactor.push(rawText);
-
-                if (!emitted) return;
-
-                const update = isStringContent
-                    ? {...me.updateStream.template, content: emitted}
-                    : {...me.updateStream.template, content: {...me.updateStream.template.content, text: emitted}};
-
-                me.fire('update', {
-                    replay,
-                    seat     : me,
-                    seq      : ++me.seq,
-                    sessionId: params.sessionId,
-                    update
-                });
-                return
+            if (me.turnDone && me.turnDone.sessionId === (sessionId ?? me.sessionId)) {
+                me.turnDone.active = true
             }
+
+            return
+        }
+
+        if (event.type === 'foreground_state') {
+            if (replay || !ownSession) return;
+
+            if (event.state === 'requires_action' && me.turnDone && me.turnDone.sessionId === (sessionId ?? me.sessionId)) {
+                me.turnDone.active = true
+            }
+
+            return
+        }
+
+        if (event.type === 'turn_end') {
+            if (replay || !ownSession) return;
 
             me.flushUpdateStream();
 
-            const update = me.redact(rawUpdate);
+            if (me.turnDone && me.turnDone.active && me.turnDone.sessionId === (sessionId ?? me.sessionId)) {
+                const pending = me.turnDone;
 
-            if (!replay) {
-                const serverName = matchCalledMcpServer(update, me.handedOverServers);
+                me.turnDone = null;
 
-                if (serverName) {
-                    const callId = update.toolCallId;
-
-                    if (!callId || !me.calledToolCallIds.has(callId)) {
-                        callId && me.calledToolCallIds.add(callId);
-                        me.recordServerCall(serverName)
-                    }
+                if (event.stopReason === 'error' && event.error) {
+                    pending.reject(protocolError('session/prompt', me.redact(event.error)))
+                } else {
+                    pending.resolve({
+                        ...(event.background ? {background: true} : {}),
+                        stopReason: event.stopReason ?? 'end_turn',
+                        ...(event.usage ? {usage: event.usage} : {})
+                    })
                 }
             }
 
-            me.fire('update', {
-                replay,
-                seat     : me,
-                seq      : ++me.seq,
-                sessionId: params.sessionId,
-                update
-            })
+            return
         }
+
+        const isTextDelta = Boolean(
+            me.activeSecrets.size > 0 &&
+            (event.type === 'item_change' || event.type === 'item_appear') &&
+            (event.itemKind === 'message' || event.itemKind === 'thought') &&
+            typeof event.deltaText === 'string' &&
+            event.deltaText.length > 0 &&
+            !(event.blocks?.length) &&
+            !event.replace
+        );
+
+        if (isTextDelta) {
+            const sameStream = Boolean(
+                me.updateStream &&
+                me.updateStream.itemKind === event.itemKind &&
+                me.updateStream.role === (event.role ?? null) &&
+                me.updateStream.id === (event.id ?? null) &&
+                me.updateStream.sessionId === sessionId &&
+                me.updateStream.replay === replay
+            );
+
+            if (!sameStream) {
+                me.flushUpdateStream();
+                me.updateStream = {
+                    event   : me.redact(event),
+                    id      : event.id ?? null,
+                    itemKind: event.itemKind,
+                    redactor: createSecretStreamRedactor(() => me.activeSecrets),
+                    replay,
+                    role    : event.role ?? null,
+                    sessionId
+                }
+            } else {
+                me.updateStream.event = me.redact(event)
+            }
+
+            const emitted = me.updateStream.redactor.push(event.deltaText);
+
+            if (!emitted) return;
+
+            const safeEvent = me.replaceStreamEventText(me.updateStream.event, emitted);
+
+            me.fire('update', {
+                event : safeEvent,
+                replay,
+                seat  : me,
+                seq   : ++me.seq,
+                sessionId,
+                update: safeEvent.wireUpdate ?? null
+            });
+            return
+        }
+
+        me.flushUpdateStream();
+
+        const
+            safeEvent  = me.activeSecrets.size > 0 ? me.redact(event) : event,
+            safeUpdate = safeEvent.wireUpdate ?? null;
+
+        if (!replay && safeUpdate) {
+            const serverName = matchCalledMcpServer(safeUpdate, me.handedOverServers);
+
+            if (serverName) {
+                const callId = safeUpdate.toolCallId ?? safeEvent.id;
+
+                if (!callId || !me.calledToolCallIds.has(callId)) {
+                    callId && me.calledToolCallIds.add(callId);
+                    me.recordServerCall(serverName)
+                }
+            }
+        }
+
+        me.fire('update', {
+            event : safeEvent,
+            replay,
+            seat  : me,
+            seq   : ++me.seq,
+            sessionId,
+            update: safeUpdate
+        })
     }
 
     /**
@@ -800,27 +915,31 @@ class Seat extends Base {
      * @protected
      */
     async onPermissionRequest(params, {signal}) {
-        let me         = this,
-            options    = params?.options ?? [],
-            turnSignal = me.turn?.signal ?? null,
+        let me           = this,
+            question     = me.connection?.translateRequest({method: 'session/request_permission', params}) ?? null,
+            options      = question?.options ?? params?.options ?? [],
+            toolCall     = question?.toolCall ?? params?.toolCall ?? null,
+            reqSessionId = question?.sessionId ?? params?.sessionId ?? me.sessionId,
+            hookParams   = toolCall !== params?.toolCall ? {...params, options, sessionId: reqSessionId, toolCall} : params,
+            turnSignal   = me.turn?.signal ?? null,
             chosen, decisionObj, optionId, rawResult, reason;
 
         me.flushUpdateStream();
 
         const
-            scrubbedToolCall   = me.redact(params?.toolCall ?? null),
+            scrubbedToolCall   = me.redact(toolCall),
             scrubbedRawOptions = options.map(option => (
                 option && typeof option === 'object'
                     ? {...option, ...(typeof option.name === 'string' ? {name: me.redact(option.name)} : {})}
                     : option
             )),
-            scrubbedParams     = params && typeof params === 'object'
+            scrubbedParams     = hookParams && typeof hookParams === 'object'
                 ? {
-                    ...params,
-                    ...(Object.hasOwn(params, 'options')  ? {options : scrubbedRawOptions} : {}),
-                    ...(Object.hasOwn(params, 'toolCall') ? {toolCall: scrubbedToolCall}   : {})
+                    ...hookParams,
+                    ...(Object.hasOwn(hookParams, 'options')  || options.length ? {options : scrubbedRawOptions} : {}),
+                    ...(Object.hasOwn(hookParams, 'toolCall') || toolCall != null ? {toolCall: scrubbedToolCall} : {})
                 }
-                : params;
+                : hookParams;
 
         signal = AbortSignal.any([signal, turnSignal].filter(Boolean));
         me.pendingPermissions++;
@@ -923,7 +1042,7 @@ class Seat extends Base {
             reason,
             requestId: decisionObj?.requestId ?? null,
             seat     : me,
-            sessionId: params?.sessionId ?? me.sessionId,
+            sessionId: reqSessionId,
             toolCall : scrubbedToolCall
         });
 
@@ -934,22 +1053,26 @@ class Seat extends Base {
      * @summary Opens the session, or continues the one {@link #sessionId} names, without a repetition where the agent
      * can do that. An agent that can't continue at all gets a new session, and `sessionId` changes. {@link #start}
      * calls it; call it again once a login is done or after {@link #updateServers}.
+     * @param {Object}      [options={}]
+     * @param {Object|null} [options.replayFrom=null] Optional protocol v2 history replay cursor passed to `session/resume`.
      * @returns {Promise<String>} The state it led to: `idle`, or `login` if the agent still wants one.
      */
-    async openSession() {
+    async openSession({replayFrom=null}={}) {
         let me               = this,
             {capabilities}   = me.agent,
             {cwd, sessionId} = me,
             mcpServers       = me.resolveSessionServers(),
-            method           = 'session/new',
-            params           = {cwd, mcpServers},
+            {method, params} = me.connection.encodeSessionOpen({
+                capabilities,
+                cwd,
+                mcpServers,
+                replayFrom,
+                sessionId
+            }),
             state            = 'idle',
             answer, nextSessionId;
 
-        if (sessionId && me.canContinueSession()) {
-            method           = capabilities.sessionCapabilities?.resume ? 'session/resume' : 'session/load';
-            params.sessionId = sessionId
-        }
+        me.connection.resetTranslatorState();
 
         try {
             answer        = await me.connection.request({method, params, signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)});
@@ -1051,6 +1174,43 @@ class Seat extends Base {
     }
 
     /**
+     * @summary Replaces streamed text inside a redacted canonical `item_delta` event and its `wireUpdate`.
+     * @param {Object} templateEvent
+     * @param {String} text
+     * @returns {Object}
+     * @protected
+     */
+    replaceStreamEventText(templateEvent, text) {
+        const
+            wire = templateEvent.wireUpdate,
+            item = templateEvent.item;
+        let nextWire = wire,
+            nextItem = item;
+
+        if (wire && typeof wire === 'object') {
+            if (typeof wire.content === 'string') {
+                nextWire = {...wire, content: text}
+            } else if (wire.content && typeof wire.content === 'object' && !Array.isArray(wire.content) && typeof wire.content.text === 'string') {
+                nextWire = {...wire, content: {...wire.content, text}}
+            }
+        }
+
+        if (item && typeof item === 'object') {
+            let nextContent = item.content;
+
+            if (typeof nextContent === 'string') {
+                nextContent = text
+            } else if (nextContent && typeof nextContent === 'object' && !Array.isArray(nextContent) && typeof nextContent.text === 'string') {
+                nextContent = {...nextContent, text}
+            }
+
+            nextItem = {...item, content: nextContent, text}
+        }
+
+        return {...templateEvent, deltaText: text, ...(nextItem ? {item: nextItem} : {}), wireUpdate: nextWire}
+    }
+
+    /**
      * @summary Resolve remote plane MCP resource URLs directly from `AiConfig.fleet.{planeBase,localPlaneBase}`
      * at the use site, returning `null` when no plane base is configured.
      * @returns {Object<String, {url: String}>|null}
@@ -1130,7 +1290,37 @@ class Seat extends Base {
         me.fire('turnStart', {content: me.redact(content), seat: me, sessionId: me.sessionId, startedAt, turnId});
 
         try {
-            answer = await me.connection.request({method: 'session/prompt', params: {prompt: promptBlocks, sessionId: me.sessionId}});
+            const {completesOnResponse, method, params} = me.connection.encodePrompt({content: promptBlocks, sessionId: me.sessionId});
+
+            if (completesOnResponse) {
+                answer = await me.connection.request({method, params})
+            } else {
+                const
+                    deferred = Promise.withResolvers(),
+                    pending  = me.turnDone = {
+                        ...deferred,
+                        active   : false,
+                        sessionId: me.sessionId
+                    };
+
+                pending.promise.catch(Neo.emptyFn);
+                const accepted = await me.connection.request({method, params});
+
+                if (accepted?.messageId && !me.isDestroyed) {
+                    me.fire('promptAccepted', {
+                        messageId: accepted.messageId,
+                        seat     : me,
+                        sessionId: me.sessionId
+                    })
+                }
+
+                answer = await pending.promise;
+
+                if (accepted?.messageId && answer && typeof answer === 'object' && answer.messageId == null) {
+                    answer = {...answer, messageId: accepted.messageId}
+                }
+            }
+
             me.flushUpdateStream();
 
             if (deliverRules) {
@@ -1139,6 +1329,7 @@ class Seat extends Base {
 
             me.isDestroyed || me.fire('turnEnd', {
                 answer    : me.redact(answer),
+                background: Boolean(answer?.background),
                 endedAt   : new Date(nowFn()).toISOString(),
                 error     : null,
                 errorData : null,
@@ -1152,6 +1343,7 @@ class Seat extends Base {
 
             resolve(answer)
         } catch (error) {
+            me.turnDone = null;
             me.flushUpdateStream();
 
             if (me.connection?.closeReason) {

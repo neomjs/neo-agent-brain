@@ -1,6 +1,13 @@
 import AiConfig                                                            from '../../../config.mjs';
 import Base                                                                from 'neo.mjs/src/core/Base.mjs';
 import {ERROR_CODES, encodeMessage, protocolError, readMessage, takeLines} from './framing.mjs';
+import * as protocolV1                                                     from './protocolV1.mjs';
+import * as protocolV2                                                     from './protocolV2.mjs';
+
+const TRANSLATORS = Object.freeze({
+    1: protocolV1,
+    2: protocolV2
+});
 
 /**
  * @summary One side of a conversation in the Agent Client Protocol, over the two pipes of an agent's process.
@@ -15,16 +22,29 @@ import {ERROR_CODES, encodeMessage, protocolError, readMessage, takeLines} from 
  *
  * What an agent writes is foreign text. A line that is no message is counted in {@link #foreignLines} and never kept.
  *
- * Events: `notification` `{connection, method, params}` in the order of arrival, and `close` `{connection, reason}`.
+ * Events: `notification` `{connection, method, params}` in the order of arrival, `event` `{connection, event, replay,
+ * sessionId}` for each translated inner protocol event, and `close` `{connection, reason}`.
  * @class Neo.ai.services.fleet.acp.Connection
  * @extends Neo.core.Base
  */
 class Connection extends Base {
     /**
+     * Highest ACP protocol version supported by this connection.
+     * @member {Number} maxProtocolVersion=2
+     * @static
+     */
+    static maxProtocolVersion = 2
+    /**
      * @member {Boolean} observable=true
      * @static
      */
     static observable = true
+    /**
+     * ACP protocol versions supported by this connection.
+     * @member {Number[]} supportedProtocolVersions=[1, 2]
+     * @static
+     */
+    static supportedProtocolVersions = [1, 2]
 
     static config = {
         /**
@@ -48,7 +68,20 @@ class Connection extends Base {
          * The agent's standard output.
          * @member {stream.Readable|null} output=null
          */
-        output: null
+        output: null,
+        /**
+         * Negotiated ACP protocol version (`1` or `2`). Updating it selects the matching pure translator in
+         * {@link #translator} and resets per-connection translator state.
+         * @member {Number} protocolVersion_=1
+         * @reactive
+         */
+        protocolVersion_: 1,
+        /**
+         * Active pure protocol translator selected from {@link #protocolVersion}.
+         * @member {Object|null} translator_=null
+         * @reactive
+         */
+        translator_: null
     }
 
     /**
@@ -84,6 +117,104 @@ class Connection extends Base {
      * @protected
      */
     rest = ''
+    /**
+     * Per-connection state owned by {@link #translator}.
+     * @member {Object|null} translatorState=null
+     * @protected
+     */
+    translatorState = null
+
+    /**
+     * @summary Selects the matching pure protocol translator whenever {@link #protocolVersion} changes.
+     * @param {Number} value
+     * @protected
+     */
+    afterSetProtocolVersion(value) {
+        this.translator      = TRANSLATORS[value];
+        this.translatorState = this.translator.createState()
+    }
+
+    /**
+     * @summary Validates that {@link #protocolVersion} names a supported translator version.
+     * @param {Number} value
+     * @param {Number} oldValue
+     * @returns {Number}
+     * @protected
+     */
+    beforeSetProtocolVersion(value, oldValue) {
+        if (!Object.hasOwn(TRANSLATORS, value)) {
+            throw new RangeError(`Unsupported ACP protocol version: ${value}`)
+        }
+
+        return value
+    }
+
+    /**
+     * @summary Decodes an `initialize` response using the matching version translator.
+     * @param {Object} answer
+     * @returns {Object}
+     */
+    decodeInitialize(answer) {
+        const version = answer?.protocolVersion;
+
+        if (!Object.hasOwn(TRANSLATORS, version)) {
+            throw new RangeError(`Unsupported ACP protocol version: ${version}`)
+        }
+
+        return TRANSLATORS[version].decodeInitialize(answer)
+    }
+
+    /**
+     * @summary Encodes an authentication call using the negotiated protocol translator.
+     * @param {Object} [params={}]
+     * @returns {{method: String, params: Object}}
+     */
+    encodeAuthenticate(params={}) {
+        return this.translator.encodeAuthenticate(params)
+    }
+
+    /**
+     * @summary Encodes a turn cancellation notification using the negotiated protocol translator.
+     * @param {Object} options
+     * @returns {{method: String, params: Object}}
+     */
+    encodeCancel(options) {
+        return this.translator.encodeCancel(options)
+    }
+
+    /**
+     * @summary Encodes an `initialize` request for `protocolVersion` using that version's wire fields.
+     * @param {Object} options
+     * @param {Object} [options.capabilities={}]
+     * @param {Object} options.info
+     * @param {Number} [options.protocolVersion=this.protocolVersion]
+     * @returns {{method: String, params: Object}}
+     */
+    encodeInitialize({capabilities={}, info, protocolVersion=this.protocolVersion}) {
+        if (!Object.hasOwn(TRANSLATORS, protocolVersion)) {
+            throw new RangeError(`Unsupported ACP protocol version: ${protocolVersion}`)
+        }
+
+        return TRANSLATORS[protocolVersion].encodeInitialize({capabilities, info})
+    }
+
+    /**
+     * @summary Encodes a prompt turn using the negotiated protocol translator.
+     * @param {Object} options
+     * @returns {{completesOnResponse: Boolean, method: String, params: Object}}
+     */
+    encodePrompt(options) {
+        return this.translator.encodePrompt(options)
+    }
+
+    /**
+     * @summary Encodes a session open/resume/load call using the negotiated protocol translator.
+     * @param {Object} options
+     * @returns {{method: String, params: Object}}
+     */
+    encodeSessionOpen(options) {
+        return this.translator.encodeSessionOpen(options)
+    }
 
     /**
      * @param {Object} config
@@ -117,10 +248,13 @@ class Connection extends Base {
         me.input.off('error', me.onEnd).on('error', Neo.emptyFn);
         me.output.off('data', me.onData).off('end', me.onEnd).off('error', me.onEnd).on('error', Neo.emptyFn);
 
-        outgoing = [...me.outgoing.values()];
+        outgoing = [...me.outgoing.entries()];
 
         me.outgoing.clear();
-        outgoing.forEach(({method, reject}) => reject(reason === Neo.isDestroyed ? reason : protocolError(method, reason)));
+        outgoing.forEach(([id, {method, params, reject}]) => {
+            me.translator?.onRequestEnd?.({error: reason, id, method, params}, me.translatorState);
+            reject(reason === Neo.isDestroyed ? reason : protocolError(method, reason))
+        });
         me.incoming.forEach(controller => controller.abort());
 
         me.fire('close', {connection: me, reason})
@@ -149,6 +283,26 @@ class Connection extends Base {
     }
 
     /**
+     * @summary Reports whether a notification arriving now is a history replay for the negotiated protocol.
+     * @param {Object} [params]
+     * @returns {Boolean}
+     */
+    isReplayNotification(params) {
+        return this.translator.isReplayNotification(this, params, this.translatorState)
+    }
+
+    /**
+     * @summary Translates an incoming agent request using the negotiated protocol translator.
+     * @param {Object} message
+     * @param {String} message.method
+     * @param {Object} [message.params]
+     * @returns {Object|null}
+     */
+    translateRequest({method, params}) {
+        return this.translator.translateRequest({method, params})
+    }
+
+    /**
      * @summary Whether a question of ours with this method still waits for its answer. It changes with the line that
      * brings the answer, before the asker's promise settles, so it tells what an update belongs to.
      * @param {String} method
@@ -156,6 +310,13 @@ class Connection extends Base {
      */
     isWaitingFor(method) {
         return [...this.outgoing.values()].some(request => request.method === method)
+    }
+
+    /**
+     * @summary Resets per-connection translator state (for example when switching to a fresh session).
+     */
+    resetTranslatorState() {
+        this.translatorState = this.translator.createState()
     }
 
     /**
@@ -222,9 +383,27 @@ class Connection extends Base {
         let me = this;
 
         if (method === '$/cancel_request') {
-            me.incoming.get(params?.requestId)?.abort()
-        } else {
-            me.fire('notification', {connection: me, method, params})
+            me.incoming.get(params?.requestId)?.abort();
+            return
+        }
+
+        me.fire('notification', {connection: me, method, params});
+
+        if (me.isDestroyed || me.closeReason) return;
+
+        const
+            replay = me.isReplayNotification(params),
+            events = me.translator.translateNotification({method, params}, me.translatorState);
+
+        for (const event of events) {
+            if (me.isDestroyed || me.closeReason) return;
+
+            me.fire('event', {
+                connection: me,
+                event,
+                replay,
+                sessionId : event.sessionId ?? params?.sessionId ?? null
+            })
         }
     }
 
@@ -282,6 +461,7 @@ class Connection extends Base {
 
         if (request) {
             me.outgoing.delete(id);
+            me.translator?.onRequestEnd?.({error, id, method: request.method, params: request.params, result}, me.translatorState);
             error ? request.reject(protocolError(request.method, error)) : request.resolve(result)
         }
     }
@@ -307,12 +487,14 @@ class Connection extends Base {
             return await new Promise((resolve, reject) => {
                 withdraw = () => {
                     me.outgoing.delete(id);
+                    me.translator?.onRequestEnd?.({error: {code: ERROR_CODES.cancelled}, id, method, params}, me.translatorState);
                     me.notify('$/cancel_request', {requestId: id});
                     reject(cancelled())
                 };
 
                 signal?.addEventListener('abort', withdraw, {once: true});
-                me.outgoing.set(id, {method, reject, resolve});
+                me.outgoing.set(id, {method, params, reject, resolve});
+                me.translator?.onRequestStart?.({id, method, params}, me.translatorState);
                 me.send({id, method, params})
             })
         } finally {
