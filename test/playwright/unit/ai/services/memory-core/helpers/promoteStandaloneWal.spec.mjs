@@ -699,7 +699,7 @@ test.describe('Neo.ai.services.memory-core.helpers.promoteStandaloneWal (#1717)'
         const RequestContextService = (await import('../../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
 
         /**
-         * @summary Evaluates Chroma scalar equality and logical `$and`/`$or`/`$in` `where` filters against row metadata.
+         * @summary Evaluates Chroma scalar equality and logical `$and`/`$or`/`$in`/`$ne` `where` filters against row metadata.
          * @param {Object} metadata Stored Chroma metadata row.
          * @param {Object|null|undefined} where Chroma `where` filter clause.
          * @returns {Boolean}
@@ -713,6 +713,9 @@ test.describe('Neo.ai.services.memory-core.helpers.promoteStandaloneWal (#1717)'
                 const actual = metadata?.[key];
                 if (expected && typeof expected === 'object' && Array.isArray(expected.$in)) {
                     return expected.$in.includes(actual);
+                }
+                if (expected && typeof expected === 'object' && '$ne' in expected) {
+                    return actual !== undefined && actual !== expected.$ne;
                 }
                 return actual === expected;
             });
