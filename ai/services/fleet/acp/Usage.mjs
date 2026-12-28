@@ -1,6 +1,6 @@
-import path      from 'node:path';
-import AiConfig  from '../../../config.mjs';
-import Base      from 'neo.mjs/src/core/Base.mjs';
+import path     from 'node:path';
+import AiConfig from '../../../config.mjs';
+import Base     from 'neo.mjs/src/core/Base.mjs';
 import {
     computeCostDelta,
     detectAcpLimitSignal,
@@ -288,8 +288,8 @@ class Usage extends Base {
                 cost   : me.totalCost,
                 tokens : me.sessionTokens
             }),
-            tokens     : me.sessionTokens ? {...me.sessionTokens} : null,
-            turns      : me.turns.map(turn => ({...turn}))
+            tokens: me.sessionTokens ? {...me.sessionTokens} : null,
+            turns : me.turns.map(turn => ({...turn}))
         }
     }
 
@@ -349,12 +349,12 @@ class Usage extends Base {
         let me = this;
 
         const
-            endIso        = me.currentIso(endedAt),
-            startIso      = startedAt ? toIsoTimestamp(startedAt) : (me.activeTurn?.startedAt ?? endIso),
-            resolvedId    = turnId ?? me.activeTurn?.turnId ?? `${sessionId ?? 'session'}:${startIso}`,
-            resolvedSess  = sessionId ?? me.activeTurn?.sessionId ?? null,
-            durationMs    = Math.max(0, Date.parse(endIso) - Date.parse(startIso)),
-            costDeltas    = [...me.pendingTurnCostDeltas];
+            endIso       = me.currentIso(endedAt),
+            startIso     = startedAt ? toIsoTimestamp(startedAt) : (me.activeTurn?.startedAt ?? endIso),
+            resolvedId   = turnId ?? me.activeTurn?.turnId ?? `${sessionId ?? 'session'}:${startIso}`,
+            resolvedSess = sessionId ?? me.activeTurn?.sessionId ?? null,
+            durationMs   = Math.max(0, Date.parse(endIso) - Date.parse(startIso)),
+            costDeltas   = [...me.pendingTurnCostDeltas];
 
         me.activeTurn            = null;
         me.pendingTurnCostDeltas = [];
@@ -394,23 +394,31 @@ class Usage extends Base {
 
             me.emitPresence({action: 'capacity', capacity, now: endIso})
         } else {
-            const cleanCompletion = !error && stopReason !== 'cancelled' && stopReason !== 'max_tokens';
-
-            if (cleanCompletion && me.limitState?.limited) {
-                me.limitState = null;
-                me.emitPresence({action: 'terminal', now: endIso, source: 'acp', terminalState: 'completed'})
-            }
-
-            if (contextChanged && me.context) {
-                me.emitPresence({
-                    action  : 'capacity',
-                    capacity: {
+            const
+                cleanCompletion = !error && stopReason !== 'cancelled' && stopReason !== 'max_tokens',
+                contextCapacity = contextChanged && me.context
+                    ? {
                         context   : {percentUsed: me.context.percentUsed, size: me.context.size, used: me.context.used},
                         observedAt: endIso,
                         source    : 'acp',
                         windows   : []
-                    },
-                    now: endIso
+                    }
+                    : null;
+
+            if (cleanCompletion) {
+                me.limitState = null;
+                me.emitPresence({
+                    action       : 'terminal',
+                    ...(contextCapacity ? {capacity: contextCapacity} : {}),
+                    now          : endIso,
+                    source       : 'acp',
+                    terminalState: 'completed'
+                })
+            } else if (contextCapacity) {
+                me.emitPresence({
+                    action  : 'capacity',
+                    capacity: contextCapacity,
+                    now     : endIso
                 })
             }
         }
@@ -485,7 +493,7 @@ class Usage extends Base {
         if (replay || !update || update.sessionUpdate !== 'usage_update') return;
 
         const
-            observedAt                 = me.currentIso(),
+            observedAt                  = me.currentIso(),
             {contextChanged, costDelta} = me.ingestUsagePayload(update, sessionId, observedAt);
 
         if (costDelta && costDelta.amount > 0) {
@@ -496,10 +504,10 @@ class Usage extends Base {
             me.emitPresence({
                 action  : 'capacity',
                 capacity: {
-                    context   : {percentUsed: me.context.percentUsed, size: me.context.size, used: me.context.used},
+                    context: {percentUsed: me.context.percentUsed, size: me.context.size, used: me.context.used},
                     observedAt,
-                    source    : 'acp',
-                    windows   : []
+                    source : 'acp',
+                    windows: []
                 },
                 now: observedAt
             })

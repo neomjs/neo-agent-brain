@@ -5,18 +5,18 @@ setup({
     appConfig: {name: 'AcpUsageTest'}
 });
 
-import {test, expect}         from '@playwright/test';
-import fs                     from 'node:fs';
-import os                     from 'node:os';
-import path                   from 'node:path';
-import {fileURLToPath}        from 'node:url';
-import * as yaml              from 'js-yaml';
-import Neo                    from 'neo.mjs/src/Neo.mjs';
-import * as core              from 'neo.mjs/src/core/_export.mjs';
-import RequestContextService  from '../../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
-import {buildZodSchema}       from '../../../../../../../ai/mcp/validation/openApiValidator.mjs';
-import Seat                   from '../../../../../../../ai/services/fleet/acp/Seat.mjs';
-import Usage, {NOT_REPORTED}  from '../../../../../../../ai/services/fleet/acp/Usage.mjs';
+import {test, expect}        from '@playwright/test';
+import fs                    from 'node:fs';
+import os                    from 'node:os';
+import path                  from 'node:path';
+import {fileURLToPath}       from 'node:url';
+import * as yaml             from 'js-yaml';
+import Neo                   from 'neo.mjs/src/Neo.mjs';
+import * as core             from 'neo.mjs/src/core/_export.mjs';
+import RequestContextService from '../../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
+import {buildZodSchema}      from '../../../../../../../ai/mcp/validation/openApiValidator.mjs';
+import Seat                  from '../../../../../../../ai/services/fleet/acp/Seat.mjs';
+import Usage, {NOT_REPORTED} from '../../../../../../../ai/services/fleet/acp/Usage.mjs';
 import {
     computeCostDelta,
     detectAcpLimitSignal,
@@ -30,8 +30,8 @@ import {
     exhaustedUntil,
     throttleStateFromCapacity
 } from '../../../../../../../ai/services/fleet/capacityThrottleState.mjs';
-import {dispatchFleetRequest}            from '../../../../../../../ai/services/fleet/dispatchFleetRequest.mjs';
-import {createFleetCockpitStatus}        from '../../../../../../../ai/services/fleet/fleetCockpitStatus.mjs';
+import {dispatchFleetRequest}     from '../../../../../../../ai/services/fleet/dispatchFleetRequest.mjs';
+import {createFleetCockpitStatus} from '../../../../../../../ai/services/fleet/fleetCockpitStatus.mjs';
 import {
     FLEET_METHOD_SCOPE_CLASSES,
     FLEET_S1_METHOD_POLICY
@@ -62,13 +62,13 @@ test.describe('Neo.ai.services.fleet.acp.Usage', () => {
     const createSeat = ({agentId = 'acp-seat', flags = [], now = null, recordPresence = null, sessionId = null, usageDir = null} = {}) => {
         const seat = Neo.create(Seat, {
             agentId,
-            args          : [AGENT, ...flags],
-            command       : process.execPath,
+            args    : [AGENT, ...flags],
+            command : process.execPath,
             cwd,
             recordPresence,
             sessionId,
             usageDir,
-            usageNow      : now
+            usageNow: now
         });
 
         seats.push(seat);
@@ -108,7 +108,7 @@ test.describe('Neo.ai.services.fleet.acp.Usage', () => {
 
     test('AC-1: handles agents reporting everything, only context, only at turn end, and nothing (not reported)', async () => {
         const
-            presenceCalls = [],
+            presenceCalls  = [],
             recordPresence = payload => { presenceCalls.push(payload) };
 
         // 1. Reports everything: streaming usage_update (context + cost) and PromptResponse.usage (tokens)
@@ -277,17 +277,18 @@ test.describe('Neo.ai.services.fleet.acp.Usage', () => {
         expect(dup.deduped).toBe(true);
 
         // Restart into the same session (session/load replays history) and run one more turn
+        // without touching any internal seat counter — real turns across restarts must get distinct IDs.
         const seat2 = createSeat({agentId: 'seat-restart', now: clock, sessionId, usageDir: dir});
 
         await seat2.start();
-
-        // Advance turnSeq past prior turns to simulate a fresh turn after restart
-        seat2.turnSeq = 2;
 
         await seat2.prompt(`usage-json ${JSON.stringify({
             updates: [{cost: {amount: 0.30, currency: 'USD'}, size: 200000, used: 60000}],
             usage  : {inputTokens: 300, outputTokens: 100, totalTokens: 400}
         })}`);
+
+        expect(seat2.usage.turns).toHaveLength(1);
+        expect(seat2.usage.turns[0].turnId).not.toBe(firstRecordedTurnId);
 
         // File must contain exactly one JSON line for the day
         const rawLines = fs.readFileSync(usageLedgerPath(dir), 'utf8').trim().split('\n');
@@ -316,23 +317,31 @@ test.describe('Neo.ai.services.fleet.acp.Usage', () => {
             claudeId   = '@claude-parity-seat',
             acpId      = '@acp-parity-seat';
 
-        // 1. Validate the OpenAPI schema accepts context-only and context+seat-quota ACP capacity payloads
+        // 1. Validate the OpenAPI schema accepts context-only, terminal recovery, and context+seat-quota ACP payloads
         const contextPayload = {
-            action  : 'capacity',
-            capacity: {context: {percentUsed: 24, size: 200000, used: 48000}, observedAt, source: 'acp', windows: []},
-            now     : observedAt
-        };
+                  action  : 'capacity',
+                  capacity: {context: {percentUsed: 24, size: 200000, used: 48000}, observedAt, source: 'acp', windows: []},
+                  now     : observedAt
+              },
+              recoveryPayload = {
+                  action       : 'terminal',
+                  capacity     : {context: {percentUsed: 26, size: 200000, used: 52000}, observedAt: '2026-12-27T18:10:00.000Z', source: 'acp', windows: []},
+                  now          : '2026-12-27T18:10:00.000Z',
+                  source       : 'acp',
+                  terminalState: 'completed'
+              };
 
         expect(presenceInputZod.parse(contextPayload)).toMatchObject(contextPayload);
+        expect(presenceInputZod.parse(recoveryPayload)).toMatchObject(recoveryPayload);
 
         // 2. Write Claude seat capacity directly into TurnPresenceService
         await asIdentity(claudeId, () => TurnPresenceService.recordTurnPresence({
             action  : 'capacity',
             capacity: {
-                context   : {size: 200000, used: 48000},
+                context: {size: 200000, used: 48000},
                 observedAt,
-                source    : 'claude-desktop-usage-history',
-                windows   : [{kind: 'seat-quota', percentUsed: 100, resetsAt}]
+                source : 'claude-desktop-usage-history',
+                windows: [{kind: 'seat-quota', percentUsed: 100, resetsAt}]
             },
             now: observedAt
         }));
@@ -405,19 +414,104 @@ test.describe('Neo.ai.services.fleet.acp.Usage', () => {
             resetsAt: null
         });
 
-        // 6. A later clean completed turn retires the seat-quota window while keeping context intact
-        const afterIso = '2026-12-27T18:10:00.000Z';
+        // 6. Stop and destroy the first Seat after the limit, seed an unrelated plan window, then recreate
+        // a fresh Seat for the same session and identity: a clean completed turn retires the prior
+        // seat-local quota even across process restart while preserving unrelated plan windows.
+        const
+            acpSessionId  = acpSeat.sessionId,
+            planResetsAt  = '2026-12-27T21:00:00.000Z',
+            recordAcpPres = payload => asIdentity(acpId, () => TurnPresenceService.recordTurnPresence(payload));
 
-        acpSeat.usage.now = () => afterIso;
-        await acpSeat.prompt(`usage-json ${JSON.stringify({
-            say    : 'recovered',
+        await recordAcpPres({
+            action  : 'capacity',
+            capacity: {
+                observedAt,
+                source : 'acp',
+                windows: [{kind: 'five-hour', percentUsed: 40, resetsAt: planResetsAt}]
+            },
+            now: observedAt
+        });
+
+        await acpSeat.stop();
+        acpSeat.destroy();
+
+        const afterIso = '2026-12-27T18:10:00.000Z',
+              acpSeat2 = createSeat({
+                  agentId       : 'acp-parity-seat',
+                  now           : () => afterIso,
+                  recordPresence: recordAcpPres,
+                  sessionId     : acpSessionId
+              });
+
+        await acpSeat2.start();
+        await acpSeat2.prompt(`usage-json ${JSON.stringify({
+            say    : 'recovered-after-restart',
             updates: [{size: 200000, used: 52000}]
         })}`);
 
-        const recovered = TurnPresenceService.getCapacity(acpId, Date.parse('2026-12-27T18:11:00.000Z'));
+        const
+            checkRecoveredMs = Date.parse('2026-12-27T18:11:00.000Z'),
+            recovered        = TurnPresenceService.getCapacity(acpId, checkRecoveredMs);
 
-        expect(recovered.windows).toEqual([]);
-        expect(recovered.context).toMatchObject({percentUsed: 26, size: 200000, used: 52000})
+        expect(recovered.context).toMatchObject({percentUsed: 26, size: 200000, used: 52000});
+        expect(recovered.windows.find(w => w.kind === 'seat-quota')).toBeUndefined();
+        expect(recovered.windows.find(w => w.kind === 'five-hour')).toMatchObject({kind: 'five-hour', percentUsed: 40, resetsAt: planResetsAt});
+        expect(throttleStateFromCapacity(recovered, checkRecoveredMs)).toBe('none');
+
+        const
+            acpAgents       = [{githubUsername: 'acp-parity-seat', harnessType: 'acp', id: 'acp-parity-seat'}],
+            postRestartSnap = await readFleetThrottleStateSnapshot({
+                agents    : acpAgents,
+                capturedAt: new Date(checkRecoveredMs),
+                ...createCapacityThrottleOptions(async () => ({
+                    agents: [{capacity: recovered, identity: acpId}],
+                    pools : {}
+                }), {now: () => checkRecoveredMs})
+            }),
+            postRestartCockpit = createFleetCockpitStatus({
+                agents        : acpAgents,
+                throttleStatus: postRestartSnap.states
+            }),
+            postRestartRow     = postRestartCockpit.rows.find(row => row.id === 'acp-parity-seat');
+
+        expect(postRestartRow.throttle).toMatchObject({
+            confidence: 'observed',
+            context   : {observedAt: afterIso, percentUsed: 26, size: 200000, used: 52000},
+            state     : 'none'
+        });
+        expect(postRestartRow.throttle.resetsAt).toBeUndefined();
+
+        // 7. A newer seat-quota limit observation (after a clean turn's timestamp) is preserved, never erased by an older clean turn.
+        const newerLimitIso = '2026-12-27T18:15:00.000Z',
+              newerResetIso = '2026-12-27T23:00:00.000Z';
+
+        await recordAcpPres({
+            action  : 'capacity',
+            capacity: {
+                observedAt: newerLimitIso,
+                source    : 'acp',
+                windows   : [{kind: 'seat-quota', percentUsed: 100, resetsAt: newerResetIso}]
+            },
+            now: newerLimitIso
+        });
+
+        // An out-of-order older clean turn (18:12 < 18:15) must not retire the newer 18:15 seat-quota window
+        await recordAcpPres({
+            action       : 'terminal',
+            now          : '2026-12-27T18:12:00.000Z',
+            source       : 'acp',
+            terminalState: 'completed'
+        });
+
+        const afterOlderClean = TurnPresenceService.getCapacity(acpId, Date.parse('2026-12-27T18:16:00.000Z'));
+
+        expect(afterOlderClean.windows.find(w => w.kind === 'seat-quota')).toMatchObject({
+            kind       : 'seat-quota',
+            observedAt : newerLimitIso,
+            percentUsed: 100,
+            resetsAt   : newerResetIso
+        });
+        expect(throttleStateFromCapacity(afterOlderClean, Date.parse('2026-12-27T18:16:00.000Z'))).toBe('rate-limited')
     });
 
     test('AC-5 & Fleet wire verb: a session crossing midnight splits by turns and is read by readSeatUsage', async () => {

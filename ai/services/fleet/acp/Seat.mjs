@@ -1,4 +1,5 @@
 import {spawn}                      from 'node:child_process';
+import {randomUUID}                 from 'node:crypto';
 import {once}                       from 'node:events';
 import {createRequire}              from 'node:module';
 import AiConfig                     from '../../../config.mjs';
@@ -306,12 +307,6 @@ class Seat extends Base {
      * @protected
      */
     turn = null
-    /**
-     * Monotonic turn counter for this seat instance, used to stamp stable turn identifiers.
-     * @member {Number} turnSeq=0
-     * @protected
-     */
-    turnSeq = 0
     /**
      * Active streaming text-chunk redactor and frame metadata held across consecutive `session/update` chunks.
      * @member {Object|null} updateStream=null
@@ -1126,7 +1121,7 @@ class Seat extends Base {
         }
 
         const
-            turnId    = `${me.sessionId ?? 'session'}:t${++me.turnSeq}`,
+            turnId    = `${me.sessionId ?? 'session'}:${randomUUID()}`,
             nowFn     = typeof me.usageNow === 'function' ? me.usageNow : () => new Date(),
             startedAt = new Date(nowFn()).toISOString();
 
