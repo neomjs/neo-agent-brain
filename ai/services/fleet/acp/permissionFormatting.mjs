@@ -39,13 +39,12 @@ const
 
 /**
  * @summary Reports whether one Unicode code point is invisible, control, format, direction-changing,
- * or a non-ASCII whitespace character that must be rendered visibly inside permission prompts.
+ * or a non-ASCII whitespace character that must be stripped or revealed in foreign/permission text.
  * @param {String} char Single Unicode scalar (may be a surrogate pair for astral code points).
- * @param {Number} cp   Numeric Unicode code point.
+ * @param {Number} [cp=char.codePointAt(0)] Numeric Unicode code point.
  * @returns {Boolean}
- * @private
  */
-function isHiddenCodePoint(char, cp) {
+export function isHiddenCodePoint(char, cp = char.codePointAt(0)) {
     if (cp === 0x20) return false;
     if (cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)) return true;
     if (cp >= 0x2000 && cp <= 0x200F) return true;
