@@ -68,7 +68,7 @@ export function standalonePlacement({
 /**
  * @summary Parses standalone CLI flags without external argument-parser overhead on the launcher path.
  * @param {String[]} [argv=process.argv.slice(2)] Raw CLI arguments.
- * @returns {{configFile: (String|null), dataRoot: (String|undefined), debug: Boolean, help: Boolean, mode: ('launch'|'promote'|'serve'), owner: (String|undefined), sessionId: (String|undefined), sourceWalDir: (String|undefined), targetGraphDb: (String|undefined), targetWalDir: (String|undefined), userId: (String|undefined), version: Boolean, workspace: (String|undefined)}}
+ * @returns {{configFile: (String|null), dataRoot: (String|undefined), debug: Boolean, help: Boolean, mode: ('launch'|'promote'|'serve'|'ui'), owner: (String|undefined), port: (Number|undefined), sessionId: (String|undefined), sourceWalDir: (String|undefined), targetGraphDb: (String|undefined), targetWalDir: (String|undefined), userId: (String|undefined), version: Boolean, workspace: (String|undefined)}}
  */
 export function parseStandaloneArgs(argv = process.argv.slice(2)) {
     const parsed = {
@@ -78,6 +78,7 @@ export function parseStandaloneArgs(argv = process.argv.slice(2)) {
         help         : false,
         mode         : 'launch',
         owner        : undefined,
+        port         : undefined,
         sessionId    : undefined,
         sourceWalDir : undefined,
         targetGraphDb: undefined,
@@ -95,11 +96,27 @@ export function parseStandaloneArgs(argv = process.argv.slice(2)) {
         return next;
     };
 
+    const parsePort = raw => {
+        const text = String(raw).trim();
+        if (!/^\d+$/.test(text)) {
+            throw new Error(`Invalid --port value "${raw}": expected an integer between 0 and 65535.`);
+        }
+        const value = Number(text);
+        if (!Number.isInteger(value) || value < 0 || value > 65535) {
+            throw new Error(`Invalid --port value "${raw}": expected an integer between 0 and 65535.`);
+        }
+        return value;
+    };
+
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
 
         if (arg === 'promote' && i === 0) {
             parsed.mode = 'promote';
+            continue;
+        }
+        if (arg === 'ui' && i === 0) {
+            parsed.mode = 'ui';
             continue;
         }
         if (arg === '--serve') {
@@ -116,6 +133,14 @@ export function parseStandaloneArgs(argv = process.argv.slice(2)) {
         }
         if (arg === '-d' || arg === '--debug') {
             parsed.debug = true;
+            continue;
+        }
+        if (arg === '--port') {
+            parsed.port = parsePort(readValue(arg, i++));
+            continue;
+        }
+        if (arg.startsWith('--port=')) {
+            parsed.port = parsePort(arg.slice('--port='.length));
             continue;
         }
         if (arg === '--workspace') {
@@ -190,8 +215,8 @@ export function parseStandaloneArgs(argv = process.argv.slice(2)) {
             parsed.userId = arg.slice('--user-id='.length);
             continue;
         }
-        if (parsed.mode === 'promote') {
-            throw new Error(`Unknown promote argument: ${arg}`);
+        if (parsed.mode === 'promote' || parsed.mode === 'ui') {
+            throw new Error(`Unknown ${parsed.mode} argument: ${arg}`);
         }
     }
 
@@ -205,6 +230,7 @@ export function parseStandaloneArgs(argv = process.argv.slice(2)) {
 export function formatStandaloneHelp() {
     return [
         'Usage: neo-memory-core [options]',
+        '       neo-memory-core ui [options]',
         '       neo-memory-core promote --target-wal-dir <dir> --target-graph-db <path> --owner <agentIdentity> [options]',
         '',
         'Standalone zero-daemon Neo.mjs Memory Core MCP server (JSONL WAL + node:sqlite FTS5).',
@@ -218,6 +244,11 @@ export function formatStandaloneHelp() {
         '  -d, --debug                 Mirror INFO/DEBUG logs to stderr',
         '  -V, --version               Print version and exit',
         '  -h, --help                  Print help and exit',
+        '',
+        'UI options:',
+        '  --port <port>               Bind loopback port on 127.0.0.1 (default: 0 for an ephemeral free port)',
+        '  --data-root <dir>           Relocate standalone plane root (default: ~/.neo-ai/memory-core)',
+        '  --workspace <slug-or-path>  Scope default UI queries to one workspace slug or path',
         '',
         'Promote options:',
         '  --target-wal-dir <dir>      Target full-plane Memory Core WAL directory (required)',
@@ -451,9 +482,75 @@ export async function runPromoteCli(parsed, {
     return result;
 }
 
+/**
+ * @summary Starts the opt-in `neo-memory-core ui` read-only localhost HTTP server and prints its tokenized URL.
+ * @param {Object} parsed Parsed CLI options from {@link parseStandaloneArgs}.
+ * @param {Object} [options={}]
+ * @param {String} [options.cwd=process.cwd()] Working directory for path-shaped `--workspace` resolution.
+ * @param {Function} [options.execGit] Injectable git runner forwarded to workspace resolution.
+ * @param {String} [options.homedir=os.homedir()] Home directory used when `--data-root` is omitted.
+ * @param {Object} [options.stdout=process.stdout] Writable stdout stream for the startup tokenized URL.
+ * @param {Object|null} [options.proc=null] Optional process handle on which SIGINT/SIGTERM clean shutdown is registered.
+ * @returns {Promise<Object>} Running UI server handle (`{baseUrl, close, host, port, server, sqliteIndex, token, url}`).
+ */
+export async function runUiCli(parsed, {
+    cwd     = process.cwd(),
+    execGit,
+    homedir = os.homedir(),
+    stdout  = process.stdout,
+    proc    = null
+} = {}) {
+    const {startStandaloneUiServer} = await import('./helpers/standaloneUiServer.mjs');
+    const placement                 = standalonePlacement({
+        homedir,
+        dataRoot : parsed.dataRoot,
+        workspace: parsed.workspace
+    });
+
+    let effectiveWorkspace = '*';
+    if (typeof parsed.workspace === 'string' && parsed.workspace.trim().length > 0) {
+        const {resolveStandaloneWorkspaceKey} = await import('../../../services/memory-core/helpers/standaloneWorkspaceKey.mjs');
+        const resolved                        = resolveStandaloneWorkspaceKey({
+            explicitWorkspace: parsed.workspace,
+            cwd,
+            ...(execGit ? {execGit} : {})
+        });
+        effectiveWorkspace = resolved.workspace;
+    }
+
+    const handle = await startStandaloneUiServer({
+        indexPath      : placement.NEO_MC_STANDALONE_INDEX_PATH,
+        walDir         : placement.NEO_MEMORY_WAL_DIR,
+        workspace      : effectiveWorkspace,
+        port           : parsed.port ?? 0,
+        nodeModulesRoot: path.join(packageRoot, 'node_modules')
+    });
+
+    stdout?.write?.(`${handle.url}\n`);
+
+    if (proc) {
+        let   shuttingDown = false;
+        const shutdown     = () => {
+            if (shuttingDown) {
+                return;
+            }
+            shuttingDown = true;
+            handle.close().finally(() => proc.exit(0));
+        };
+
+        proc.once('SIGINT', shutdown);
+        proc.once('SIGTERM', shutdown);
+    }
+
+    return handle;
+}
+
 if (isEntryModule(import.meta.url)) {
     const handleFatal = error => {
-        const prefix = process.argv[2] === 'promote' ? 'Promotion error' : 'Fatal startup error';
+        const subcmd = process.argv[2];
+        const prefix = subcmd === 'promote'
+            ? 'Promotion error'
+            : (subcmd === 'ui' ? 'UI server error' : 'Fatal startup error');
         process.stderr.write(`[neo-memory-core] ${prefix}: ${error?.stack || error?.message || String(error)}\n`);
         process.exit(1);
     };
@@ -474,6 +571,8 @@ if (isEntryModule(import.meta.url)) {
                 () => process.exit(0),
                 handleFatal
             );
+        } else if (parsed.mode === 'ui') {
+            runUiCli(parsed, {proc: process}).catch(handleFatal);
         } else if (parsed.mode === 'serve') {
             startServeMode(parsed).catch(handleFatal);
         } else {
