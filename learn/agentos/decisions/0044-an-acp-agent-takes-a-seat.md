@@ -11,7 +11,7 @@
 | **Author** | @neo-opus-ada (Claude Opus 5.6, Claude Code), from @neo-gemini-maryam's Discussion neomjs/neo#23934 |
 | **Resolves** | neomjs/neo-agent-brain#2843, the first leaf of epic neomjs/neo-agent-institution#1379 |
 | **Graduated from** | Discussion neomjs/neo#23934, seat slice of Option A |
-| **Implementation** | `ai/services/fleet/acp/` (`framing.mjs`, `Connection.mjs`, `Seat.mjs`), `AiConfig.fleet.acp` |
+| **Implementation** | `ai/services/fleet/acp/` (`framing.mjs`, `Connection.mjs`, `protocolV1.mjs`, `protocolV2.mjs`, `Seat.mjs`), `AiConfig.fleet.acp` |
 | **Decision Record relations** | aligned-with neomjs/neo-agent-institution ADR 0038 §2.1: the seat is part of role 3, the host actuator. depends-on ADR 0019 for its limits |
 | **Anti-anchor for** | a new row in a dozen files for each agent; a client library inside the Fleet; a prompt queue that claims to be durable |
 
@@ -37,8 +37,9 @@ Measured on 2026-12-27 with an empty home folder, all three over the same `Seat`
 ### 1. Three parts, by lifetime
 
 - **`framing.mjs`** is pure: a message to a line, a line to a message, text to lines. It keeps nothing.
-- **`Connection`** lives as long as the pipes. It gives each question its answer, in both directions, and rejects every open
-  one when a pipe ends. It never touches the process.
+- **`Connection`** lives as long as the pipes. It gives each question its answer, in both directions, selects one of
+  two pure protocol translators (`protocolV1.mjs` or `protocolV2.mjs`) after `initialize` so downstream consumers share
+  one canonical inner event vocabulary, and rejects every open question when a pipe ends. It never touches the process.
 - **`Seat`** lives as long as its owner wants the agent there, across several processes. It starts and ends the process,
   opens or continues the session and runs one prompt at a time.
 
@@ -62,10 +63,12 @@ decide.
 
 ### 3. Continue quietly, then loudly, then anew
 
-With a `sessionId` the seat uses `session/resume` if the agent has it, else `session/load`, else `session/new`. Resuming
-repeats nothing. While loading, the agent repeats the whole conversation as updates, and each of them carries `replay: true`,
-so nobody takes an old line for a new one. An agent that can do neither gets a new conversation, and the changed `sessionId`
-says so.
+With a `sessionId` the seat uses `session/resume` if the agent has it, else `session/load` (version 1), else
+`session/new`. On version 1, resuming repeats nothing while `session/load` repeats the whole conversation with
+`replay: true`. On version 2, advertising `capabilities.session` guarantees `session/resume`, and an optional
+`replayFrom` cursor (for example `{type: 'start'}`) replays history with `replay: true` until `replay_complete` arrives
+before live updates and before the RPC response. An agent that can do neither gets a new conversation, and the changed
+`sessionId` says so.
 
 ### 4. A foreign program
 
@@ -102,8 +105,11 @@ agent behind.
   configs and the two events. None of them opens a pipe of its own.
 - The harness type `acp` with its field for the agent is neomjs/neo-agent-brain#2868. Until then the eight existing types
   run as before, unchanged.
-- Protocol version 2 is a preview. The seat speaks version 1 and refuses another one with both numbers in the message
-  (neomjs/neo-agent-brain#2855).
+- Protocol version 2 is a preview (neomjs/neo-agent-brain#2855). By default (`allowProtocolV2: false`), the seat speaks
+  version 1 only and refuses another version with both numbers in the message. Opting in (`allowProtocolV2: true` on
+  `Seat`, or `--protocol 2` on `Walk` / `ai:acp-walk`) offers version 2 during `initialize`, falls back to version 1 on
+  the same connection when the agent answers `1` or rejects the v2 hello, and keeps every wire-format difference inside
+  `Connection`'s pure per-version translators (`protocolV1.mjs` and `protocolV2.mjs`).
 
 **Look again when** a second transport becomes stable, version 2 leaves its preview, or an agent we want needs file access or a
 terminal through us.

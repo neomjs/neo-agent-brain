@@ -89,6 +89,12 @@ class Transcript extends Base {
     }
 
     /**
+     * Agent-assigned `messageId` for the current turn's accepted user prompt, when reported.
+     * @member {String|null} activePromptMessageId=null
+     * @protected
+     */
+    activePromptMessageId = null
+    /**
      * Active session's open append-only file descriptor, `null` until a session opens.
      * @member {Number|null} fd=null
      * @protected
@@ -100,6 +106,14 @@ class Transcript extends Base {
      * @protected
      */
     filePath = null
+    /**
+     * Snapshot of a turn user prompt flushed early by a structural barrier (`tool_call`, `plan`,
+     * `permission`) so identical late echoes do not duplicate it while genuine post-barrier
+     * content corrections are still preserved in the same turn.
+     * @member {Object|null} flushedPrompt=null
+     * @protected
+     */
+    flushedPrompt = null
     /**
      * Whether the active session file already had recorded entries when opened, so `session/load`
      * replays skip without duplicating persisted history.
@@ -114,17 +128,19 @@ class Transcript extends Base {
      */
     inReplay = false
     /**
-     * Buffered latest `plan` update awaiting flush.
-     * @member {Object|null} openPlan=null
+     * Buffered latest `plan` updates keyed by `planId` (or `__default__` for legacy plans) awaiting flush.
+     * @member {Map<String, Object>} openPlans
      * @protected
      */
-    openPlan = null
+    openPlans = new Map()
     /**
-     * Buffered streaming message or thought awaiting completion.
-     * @member {Object|null} openStream=null
+     * Insertion-ordered open streaming messages and thoughts awaiting flush. Id-keyed entries
+     * remain open across interleaved updates to other message IDs so replacement and chunk
+     * appends survive active-message switches.
+     * @member {Object[]} openStreams=[]
      * @protected
      */
-    openStream = null
+    openStreams = []
     /**
      * In-flight tool calls keyed by `toolCallId`, coalescing intermediate progress frames.
      * @member {Map<String, Object>} openTools
@@ -193,13 +209,17 @@ class Transcript extends Base {
             me.fd = null
         }
 
-        me.filePath        = null;
-        me.hasPriorEntries = false;
-        me.inReplay        = false;
-        me.sessionId       = null;
-        me.seq             = 0;
-        me.turn            = 0;
-        me.turnOpen        = false
+        me.activePromptMessageId = null;
+        me.filePath              = null;
+        me.flushedPrompt         = null;
+        me.hasPriorEntries       = false;
+        me.inReplay              = false;
+        me.openPlans.clear();
+        me.openStreams           = [];
+        me.sessionId             = null;
+        me.seq                    = 0;
+        me.turn                   = 0;
+        me.turnOpen               = false
     }
 
     /**
@@ -215,11 +235,12 @@ class Transcript extends Base {
 
         if (seat) {
             seat.on({
-                permission: me.onPermission,
-                scope     : me,
-                turnEnd   : me.onTurnEnd,
-                turnStart : me.onTurnStart,
-                update    : me.onUpdate
+                permission    : me.onPermission,
+                promptAccepted: me.onPromptAccepted,
+                scope         : me,
+                turnEnd       : me.onTurnEnd,
+                turnStart     : me.onTurnStart,
+                update        : me.onUpdate
             });
 
             me.unobservers.push(
@@ -241,11 +262,12 @@ class Transcript extends Base {
 
         if (seat && !seat.isDestroyed) {
             seat.un({
-                permission: me.onPermission,
-                scope     : me,
-                turnEnd   : me.onTurnEnd,
-                turnStart : me.onTurnStart,
-                update    : me.onUpdate
+                permission    : me.onPermission,
+                promptAccepted: me.onPromptAccepted,
+                scope         : me,
+                turnEnd       : me.onTurnEnd,
+                turnStart     : me.onTurnStart,
+                update        : me.onUpdate
             })
         }
 
@@ -287,7 +309,40 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Flushes every open buffer (stream, plan, usage, and optionally open tool calls).
+     * @summary Finds an open buffered stream matching an id-keyed `(kind, role, id)` tuple or, for
+     * un-id'd streaming protocols, the active trailing un-id'd stream of the same `(kind, role)`.
+     * @param {Object}      criteria
+     * @param {String|null} [criteria.id=null]
+     * @param {String}      criteria.kind
+     * @param {String|null} [criteria.role=null]
+     * @returns {Object|null}
+     * @protected
+     */
+    findOpenStream({id=null, kind, role=null}) {
+        const normalizedRole = role ?? null;
+
+        if (id !== null) {
+            return this.openStreams.find(
+                stream => stream.id === id && stream.kind === kind && stream.role === normalizedRole
+            ) ?? null
+        }
+
+        const tail = this.openStreams.at(-1);
+
+        return tail && tail.id === null && tail.kind === kind && tail.role === normalizedRole ? tail : null
+    }
+
+    /**
+     * @summary Returns the open user prompt stream for the current turn, if not yet flushed.
+     * @returns {Object|null}
+     * @protected
+     */
+    findTurnPromptStream() {
+        return this.openStreams.find(stream => stream.turnPrompt) ?? null
+    }
+
+    /**
+     * @summary Flushes every open buffer (streams, plan, usage, and optionally open tool calls).
      * @param {Object}  [options={}]
      * @param {Boolean} [options.includeTools=true]
      * @param {Boolean} [options.interrupted=false]
@@ -296,7 +351,7 @@ class Transcript extends Base {
     flushAll({includeTools=true, interrupted=false}={}) {
         let me = this;
 
-        me.flushStream({interrupted});
+        me.flushStreams({interrupted});
         me.flushPlan();
         me.flushUsage();
 
@@ -312,54 +367,80 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Flushes a buffered `plan` update as one JSONL line.
+     * @summary Flushes all buffered `plan` updates as JSONL lines.
      * @protected
      */
     flushPlan() {
         let me = this;
 
-        if (!me.openPlan) return;
+        if (!me.openPlans.size) return;
 
-        const plan = me.openPlan;
+        const plans = [...me.openPlans.values()];
 
-        me.openPlan = null;
+        me.openPlans.clear();
 
-        const payload = {entries: plan.entries, kind: 'plan'};
+        for (const plan of plans) {
+            const payload = plan.planType === 'markdown'
+                ? {
+                    content: plan.content ?? '',
+                    kind   : 'plan',
+                    ...(plan.path != null ? {path: plan.path} : {}),
+                    ...(plan.planId != null ? {planId: plan.planId} : {}),
+                    planType: 'markdown'
+                }
+                : {
+                    entries: plan.entries ?? [],
+                    kind   : 'plan'
+                };
 
-        if (plan.replayed) payload.replayed = true;
+            if (plan.replayed) payload.replayed = true;
 
-        me.writeEntry(payload)
+            me.writeEntry(payload)
+        }
     }
 
     /**
-     * @summary Flushes the currently open streaming message or thought into one JSONL line.
+     * @summary Flushes one specified stream or every open stream in insertion order.
      * @param {Object}  [options={}]
      * @param {Boolean} [options.interrupted=false]
-     * @param {Object}  [options.stream=this.openStream]
+     * @param {Object}  [options.stream=null]
      * @protected
      */
-    flushStream({interrupted=false, stream=this.openStream}={}) {
+    flushStream({interrupted=false, stream=null}={}) {
         let me = this;
 
-        if (!stream) return;
-
-        if (stream === me.openStream) {
-            me.openStream = null
+        if (!stream) {
+            me.flushStreams({interrupted});
+            return
         }
 
-        if (!stream.text && !stream.blocks.length) return;
+        const index = me.openStreams.indexOf(stream);
 
-        const payload = {
-            kind: stream.kind,
-            text: stream.text
-        };
+        if (index !== -1) {
+            me.openStreams.splice(index, 1)
+        }
 
-        if (stream.role)          payload.role        = stream.role;
-        if (stream.blocks.length) payload.blocks      = stream.blocks;
-        if (interrupted)          payload.interrupted = true;
-        if (stream.replayed)      payload.replayed    = true;
+        me.writeStream(stream, {interrupted})
+    }
 
-        me.writeEntry(payload)
+    /**
+     * @summary Flushes all open streaming messages and thoughts in their insertion order.
+     * @param {Object}  [options={}]
+     * @param {Boolean} [options.interrupted=false]
+     * @protected
+     */
+    flushStreams({interrupted=false}={}) {
+        let me = this;
+
+        if (!me.openStreams.length) return;
+
+        const streams = me.openStreams;
+
+        me.openStreams = [];
+
+        for (const stream of streams) {
+            me.writeStream(stream, {interrupted})
+        }
     }
 
     /**
@@ -399,17 +480,85 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Returns a redacted shallow snapshot of any currently open in-flight streaming buffers
-     * (`openStream`, `openTools`, `openPlan`) so a newly attached live SSE stream can sync immediately.
-     * @returns {{baseSeq: Number, openPlan: Object|null, openStream: Object|null, openTools: Object[], sessionId: String|null, turn: Number}}
+     * @summary Emits one live redacted `chunk` event for an open streaming message or thought.
+     * @param {Object}   stream
+     * @param {Object}   [options={}]
+     * @param {Object[]} [options.blocks=[]]
+     * @param {Number}   [options.offset=0]
+     * @param {Boolean}  [options.reset=false]
+     * @param {String}   [options.text='']
+     * @protected
+     */
+    emitChunk(stream, {blocks=[], offset=0, reset=false, text=''}={}) {
+        let me             = this,
+            chunkText      = text ? me.redactLive(text) : '',
+            redactedBlocks = blocks.length ? me.redactLive(blocks) : [];
+
+        if (!chunkText && !redactedBlocks.length && !reset) return;
+
+        me.fire('chunk', {
+            agentId: me.agentId ?? null,
+            baseSeq: me.seq,
+            block  : redactedBlocks[0] ?? null,
+            ...(redactedBlocks.length ? {blocks: redactedBlocks} : {}),
+            ...(stream.id != null ? {id: stream.id} : {}),
+            kind    : stream.kind,
+            offset,
+            replayed: Boolean(stream.replayed),
+            ...(reset ? {reset: true} : {}),
+            role      : stream.role ?? null,
+            sessionId : me.sessionId,
+            text      : chunkText,
+            totalLen  : stream.text.length,
+            transcript: me,
+            turn      : me.turn
+        })
+    }
+
+    /**
+     * @summary Emits one live redacted `planProgress` event for an open plan update.
+     * @param {Object} plan
+     * @protected
+     */
+    emitPlanProgress(plan) {
+        let me       = this,
+            planType = plan.planType ?? 'items';
+
+        me.fire('planProgress', {
+            agentId: me.agentId ?? null,
+            baseSeq: me.seq,
+            ...(planType === 'markdown'
+                ? {
+                    content: me.redactLive(plan.content ?? ''),
+                    ...(plan.path != null ? {path: me.redactLive(plan.path)} : {})
+                }
+                : {entries: me.redactLive(plan.entries ?? [])}),
+            ...(plan.planId != null ? {planId: plan.planId} : {}),
+            planType,
+            replayed  : Boolean(plan.replayed),
+            sessionId : me.sessionId,
+            transcript: me,
+            turn      : me.turn
+        })
+    }
+
+    /**
+     * @summary Returns a redacted shallow snapshot of all currently open in-flight streaming buffers
+     * (`openStreams`, `openTools`, `openPlans`, plus legacy singular `openStream`/`openPlan`) so a
+     * newly attached live SSE stream can sync every active ID and plan immediately.
+     * @returns {{baseSeq: Number, openPlan: Object|null, openPlans: Object[], openStream: Object|null, openStreams: Object[], openTools: Object[], sessionId: String|null, turn: Number}}
      */
     getOpenSnapshot() {
-        let me = this;
+        let me          = this,
+            openPlans   = [...me.openPlans.values()].map(plan => me.redactLive(plan)),
+            openStreams = me.openStreams.map(stream => me.redactLive(stream));
 
         return {
             baseSeq   : me.seq,
-            openPlan  : me.openPlan ? me.redactLive(me.openPlan) : null,
-            openStream: me.openStream ? me.redactLive(me.openStream) : null,
+            openPlan  : openPlans.at(-1) ?? null,
+            openPlans,
+            openStream: openStreams.at(-1) ?? null,
+            openStreams,
             openTools : [...me.openTools.values()].map(tool => me.redactLive(tool)),
             sessionId : me.sessionId,
             turn      : me.turn
@@ -503,13 +652,13 @@ class Transcript extends Base {
      * @param {Object} data
      * @protected
      */
-    onTurnEnd({error=null, sessionId, stopReason='end_turn', usage=null}={}) {
+    onTurnEnd({background=false, error=null, sessionId, stopReason='end_turn', usage=null}={}) {
         let me          = this,
             interrupted = Boolean(error) || stopReason === 'cancelled';
 
         if (!me.ensureSession(sessionId)) return;
 
-        me.flushAll({interrupted});
+        me.flushAll({includeTools: !background || interrupted, interrupted});
         me.inReplay = false;
         me.turnOpen = false;
 
@@ -527,7 +676,32 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Begins a new turn and records the user prompt content sent to the agent.
+     * @summary Associates the agent-assigned `messageId` from a prompt acceptance response with the
+     * active turn's buffered user message so incoming `user_message` updates reconcile in either order.
+     * @param {Object} data
+     * @param {String} data.messageId
+     * @param {String} [data.sessionId]
+     * @protected
+     */
+    onPromptAccepted({messageId, sessionId}={}) {
+        let me = this;
+
+        if (!messageId || (sessionId && me.sessionId && sessionId !== me.sessionId)) return;
+
+        me.activePromptMessageId = messageId;
+
+        const promptStream = me.findTurnPromptStream();
+
+        if (promptStream && promptStream.id === null) {
+            promptStream.id = messageId
+        } else if (!promptStream && me.flushedPrompt && me.flushedPrompt.id === null) {
+            me.flushedPrompt.id = messageId
+        }
+    }
+
+    /**
+     * @summary Begins a new turn and buffers the user prompt content sent to the agent so an agent
+     * that also emits a canonical `user_message` update reconciles into one user entry by `messageId`.
      * @param {Object} data
      * @protected
      */
@@ -537,9 +711,11 @@ class Transcript extends Base {
         if (!me.ensureSession(sessionId)) return;
 
         me.flushAll({interrupted: false});
-        me.inReplay = false;
+        me.activePromptMessageId = null;
+        me.flushedPrompt         = null;
+        me.inReplay              = false;
         me.turn++;
-        me.turnOpen = true;
+        me.turnOpen              = true;
 
         const
             blocks = Array.isArray(content) ? content : [{text: String(content ?? ''), type: 'text'}],
@@ -547,11 +723,17 @@ class Transcript extends Base {
             extras = blocks.filter(block => block?.type !== 'text');
 
         if (text || extras.length) {
-            const payload = {kind: 'message', role: 'user', text};
-
-            if (extras.length) payload.blocks = extras;
-
-            me.writeEntry(payload)
+            me.openStreams.push({
+                blocks       : extras,
+                chunkCount   : 1,
+                fromTurnStart: true,
+                id           : null,
+                kind         : 'message',
+                replayed     : false,
+                role         : 'user',
+                text,
+                turnPrompt   : true
+            })
         }
     }
 
@@ -563,12 +745,288 @@ class Transcript extends Base {
      * @param {Object} data
      * @protected
      */
-    onUpdate({replay=false, sessionId, update}={}) {
+    onUpdate({event=null, replay=false, sessionId, update}={}) {
         let me = this;
 
-        if (!update || typeof update !== 'object') return;
+        if (!event && (!update || typeof update !== 'object')) return;
         if (!me.ensureSession(sessionId)) return;
         if (replay && me.hasPriorEntries) return;
+
+        if (event) {
+            if (event.type === 'dropped' || event.type === 'turn_start' || event.type === 'turn_end' || event.type === 'foreground_state') return;
+
+            if (event.type === 'replay_complete') {
+                if (me.inReplay) {
+                    me.flushAll({interrupted: false});
+                    me.inReplay = false
+                }
+                return
+            }
+
+            if (replay) {
+                me.inReplay = true
+            } else if (me.inReplay) {
+                me.flushAll({interrupted: false});
+                me.inReplay = false
+            }
+
+            if (event.type === 'unknown') {
+                if (me.turn === 0) me.turn = 1;
+                me.flushStream();
+                me.flushPlan();
+                me.flushUsage();
+
+                const payload = {
+                    ...(event.payload ?? {}),
+                    kind: 'unknown',
+                    ...(event.updateKind ? {updateKind: event.updateKind} : {})
+                };
+
+                if (replay) payload.replayed = true;
+
+                me.writeEntry(payload);
+                return
+            }
+
+            if (event.itemKind === 'message' || event.itemKind === 'thought') {
+                const
+                    eventId      = event.id ?? null,
+                    eventRole    = event.role ?? null,
+                    isUser       = event.itemKind === 'message' && eventRole === 'user',
+                    promptStream = isUser && !replay ? me.findTurnPromptStream() : null,
+                    adopting     = Boolean(
+                        promptStream?.fromTurnStart &&
+                        (promptStream.id === null || eventId === null || promptStream.id === eventId)
+                    );
+
+                if (adopting) {
+                    promptStream.fromTurnStart = false;
+
+                    if (eventId !== null) {
+                        promptStream.id          = eventId;
+                        me.activePromptMessageId = eventId
+                    }
+
+                    if (event.contentChanged !== false) {
+                        promptStream.text   = event.item?.text ?? event.deltaText ?? '';
+                        promptStream.blocks = [...(event.item?.blocks ?? event.blocks ?? [])];
+                        me.emitChunk(promptStream, {
+                            blocks: promptStream.blocks,
+                            offset: 0,
+                            reset : true,
+                            text  : promptStream.text
+                        })
+                    }
+
+                    return
+                }
+
+                const existing = me.findOpenStream({id: eventId, kind: event.itemKind, role: eventRole});
+
+                if (existing) {
+                    if (eventId !== null) existing.id = eventId;
+                    if (replay) existing.replayed = true;
+
+                    if (event.replace) {
+                        existing.text   = event.item?.text ?? '';
+                        existing.blocks = [...(event.item?.blocks ?? [])];
+                        me.emitChunk(existing, {
+                            blocks: existing.blocks,
+                            offset: 0,
+                            reset : true,
+                            text  : existing.text
+                        })
+                    } else if (event.contentChanged !== false) {
+                        const deltaText = event.deltaText ?? '';
+
+                        existing.text += deltaText;
+                        if (event.blocks?.length) existing.blocks.push(...event.blocks);
+                        me.emitChunk(existing, {
+                            blocks: event.blocks ?? [],
+                            offset: existing.text.length - deltaText.length,
+                            reset : false,
+                            text  : deltaText
+                        })
+                    }
+
+                    return
+                }
+
+                if (isUser && !replay && eventId !== null && me.flushedPrompt && eventId === me.flushedPrompt.id) {
+                    const
+                        nextText   = event.item?.text ?? event.deltaText ?? '',
+                        nextBlocks = event.item?.blocks ?? event.blocks ?? [],
+                        unchanged  = event.contentChanged === false || (
+                            nextText === me.flushedPrompt.text &&
+                            JSON.stringify(nextBlocks) === JSON.stringify(me.flushedPrompt.blocks)
+                        );
+
+                    if (unchanged) return;
+
+                    me.flushedPrompt = {blocks: [...nextBlocks], id: eventId, text: nextText};
+                    const stream = {
+                        blocks       : [...nextBlocks],
+                        chunkCount   : 1,
+                        fromTurnStart: false,
+                        id           : eventId,
+                        kind         : event.itemKind,
+                        replayed     : false,
+                        role         : eventRole,
+                        text         : nextText,
+                        turnPrompt   : true
+                    };
+
+                    me.openStreams.push(stream);
+                    me.emitChunk(stream, {
+                        blocks: stream.blocks,
+                        offset: 0,
+                        reset : true,
+                        text  : stream.text
+                    });
+                    return
+                }
+
+                if (isUser) {
+                    me.flushAll({interrupted: false});
+                    me.activePromptMessageId = eventId;
+                    me.flushedPrompt         = null;
+                    me.turn++
+                } else {
+                    if (me.turn === 0) me.turn = 1;
+
+                    if (me.openPlans.size > 0) {
+                        me.flushStreams();
+                        me.flushPlan();
+                        me.flushUsage()
+                    } else {
+                        if (eventId === null && me.openStreams.length) {
+                            me.flushStreams()
+                        }
+
+                        if (!me.openStreams.length) {
+                            me.flushUsage()
+                        }
+                    }
+                }
+
+                const stream = {
+                    blocks       : [...(event.replace ? (event.item?.blocks ?? []) : (event.blocks ?? []))],
+                    chunkCount   : 1,
+                    fromTurnStart: false,
+                    id           : eventId,
+                    kind         : event.itemKind,
+                    replayed     : Boolean(replay),
+                    role         : eventRole,
+                    text         : event.replace ? (event.item?.text ?? '') : (event.deltaText ?? ''),
+                    turnPrompt   : isUser && !replay
+                };
+
+                me.openStreams.push(stream);
+                me.emitChunk(stream, {
+                    blocks: stream.blocks,
+                    offset: 0,
+                    reset : false,
+                    text  : stream.text
+                });
+                return
+            }
+
+            if (me.turn === 0) me.turn = 1;
+
+            if (event.itemKind === 'tool_call') {
+                const
+                    id     = event.id ?? event.wireUpdate?.toolCallId ?? `call-${me.seq + 1}`,
+                    merged = event.replace
+                        ? {
+                            content   : event.item?.content   ?? null,
+                            locations : event.item?.locations ?? null,
+                            rawInput  : event.item?.rawInput  ?? null,
+                            rawOutput : event.item?.rawOutput ?? null,
+                            status    : event.item?.status    ?? 'pending',
+                            title     : event.item?.title     ?? null,
+                            toolCallId: id,
+                            toolKind  : event.item?.kind      ?? null
+                        }
+                        : mergeToolCallUpdate(me.openTools.get(id) ?? null, {...event.wireUpdate, toolCallId: id});
+
+                if (replay) merged.replayed = true;
+
+                if (TERMINAL_TOOL_STATUSES.has(merged.status)) {
+                    me.flushStreams();
+                    me.flushPlan();
+                    me.openTools.delete(id);
+                    me.writeToolCall(merged, {interrupted: merged.status === 'cancelled', replayed: Boolean(merged.replayed)})
+                } else {
+                    if (me.openStreams.length && me.openStreams.every(stream => stream.id === null && !stream.turnPrompt)) {
+                        me.flushStreams()
+                    }
+
+                    me.openTools.set(id, merged);
+                    me.fire('toolProgress', {
+                        agentId   : me.agentId ?? null,
+                        baseSeq   : me.seq,
+                        replayed  : Boolean(replay),
+                        sessionId : me.sessionId,
+                        tool      : me.redactLive(merged),
+                        transcript: me,
+                        turn      : me.turn
+                    })
+                }
+
+                return
+            }
+
+            if (event.itemKind === 'plan') {
+                const planKey = event.id ?? '__default__';
+
+                if (event.removed) {
+                    if (me.openPlans.has(planKey)) {
+                        me.openPlans.delete(planKey)
+                    } else {
+                        me.flushStreams();
+
+                        const payload = {kind: 'plan_removed', planId: event.id ?? null};
+
+                        if (replay) payload.replayed = true;
+
+                        me.writeEntry(payload)
+                    }
+                } else {
+                    if (me.openStreams.length && me.openStreams.every(stream => stream.id === null && !stream.turnPrompt)) {
+                        me.flushStreams()
+                    }
+
+                    const plan = {
+                        ...(event.item ?? {entries: [], planType: 'items'}),
+                        replayed: Boolean(replay)
+                    };
+
+                    me.openPlans.set(planKey, plan);
+                    me.emitPlanProgress(plan)
+                }
+                return
+            }
+
+            if (event.itemKind === 'usage') {
+                me.openUsage = {payload: event.item?.usage ?? {}, replayed: Boolean(replay)};
+                return
+            }
+
+            if (event.itemKind === 'session_info') {
+                const title = event.item?.title;
+
+                if (typeof title === 'string' && title.trim()) {
+                    me.flushStream();
+
+                    const payload = {kind: 'session_info', title: title.trim()};
+
+                    if (replay) payload.replayed = true;
+
+                    me.writeEntry(payload)
+                }
+                return
+            }
+        }
 
         const kind = update.sessionUpdate;
 
@@ -584,27 +1042,37 @@ class Transcript extends Base {
         const descriptor = describeStreamChunk(kind);
 
         if (descriptor) {
-            const continuingUser = descriptor.kind === 'message' && descriptor.role === 'user' &&
-                me.openStream?.kind === 'message' && me.openStream?.role === 'user';
+            const
+                tail           = me.openStreams.at(-1) ?? null,
+                continuingUser = descriptor.kind === 'message' && descriptor.role === 'user' &&
+                    tail?.kind === 'message' && tail?.role === 'user' && tail?.id === null;
 
             if (descriptor.kind === 'message' && descriptor.role === 'user' && !continuingUser) {
                 me.flushAll({interrupted: false});
+                me.activePromptMessageId = null;
+                me.flushedPrompt         = null;
                 me.turn++
             } else {
                 if (me.turn === 0) me.turn = 1;
-                me.flushPlan();
-                me.flushUsage()
+
+                if (!me.openStreams.length) {
+                    me.flushPlan();
+                    me.flushUsage()
+                }
             }
 
-            const {flushed, open} = joinStreamChunk(me.openStream, update);
+            const
+                current         = tail && tail.id === null ? me.openStreams.pop() : null,
+                {flushed, open} = joinStreamChunk(current, update);
 
-            if (flushed) me.flushStream({stream: flushed});
+            if (flushed) me.writeStream(flushed);
             if (replay)  open.replayed = true;
-            me.openStream = open;
+            open.id = null;
+            me.openStreams.push(open);
 
             const
-                content   = update.content,
-                rawText   = typeof content === 'string'
+                content = update.content,
+                rawText = typeof content === 'string'
                     ? content
                     : (content && typeof content === 'object' && content.type === 'text' && typeof content.text === 'string'
                         ? content.text
@@ -631,7 +1099,6 @@ class Transcript extends Base {
                     turn      : me.turn
                 })
             }
-
             return
         }
 
@@ -668,11 +1135,14 @@ class Transcript extends Base {
 
         if (kind === 'plan') {
             me.flushStream();
-            me.openPlan = {entries: update.entries ?? [], replayed: Boolean(replay)};
+            const plan = {entries: update.entries ?? [], planType: 'items', replayed: Boolean(replay)};
+
+            me.openPlans.set('__default__', plan);
             me.fire('planProgress', {
                 agentId   : me.agentId ?? null,
                 baseSeq   : me.seq,
-                entries   : me.redactLive(me.openPlan.entries),
+                entries   : me.redactLive(plan.entries),
+                planType  : 'items',
                 replayed  : Boolean(replay),
                 sessionId : me.sessionId,
                 transcript: me,
@@ -944,6 +1414,42 @@ class Transcript extends Base {
         });
 
         return entry
+    }
+
+    /**
+     * @summary Serializes one completed streaming message or thought into a JSONL line and records
+     * a snapshot when flushing the current turn's user prompt.
+     * @param {Object}  stream
+     * @param {Object}  [options={}]
+     * @param {Boolean} [options.interrupted=false]
+     * @protected
+     */
+    writeStream(stream, {interrupted=false}={}) {
+        let me = this;
+
+        if (!stream) return;
+
+        if (stream.turnPrompt) {
+            me.flushedPrompt = {
+                blocks: [...stream.blocks],
+                id    : stream.id ?? null,
+                text  : stream.text
+            }
+        }
+
+        if (!stream.text && !stream.blocks.length) return;
+
+        const payload = {
+            kind: stream.kind,
+            text: stream.text
+        };
+
+        if (stream.role)                       payload.role        = stream.role;
+        if (stream.blocks.length)              payload.blocks      = stream.blocks;
+        if (interrupted && !stream.turnPrompt) payload.interrupted = true;
+        if (stream.replayed)                   payload.replayed    = true;
+
+        me.writeEntry(payload)
     }
 
     /**
