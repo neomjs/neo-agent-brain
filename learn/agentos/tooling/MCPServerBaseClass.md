@@ -28,7 +28,8 @@ Every subclass MUST override:
 Subclasses MAY override these to augment behavior:
 - `getDependentServices()`: Array of singleton services to await `.ready()` on during bootstrap. Default: `[]`.
 - `getHealthService()`: Returns the health service. If `null` (default), the health gate is disabled.
-- `getHealthExemptTools()`: Array of tool names allowed to bypass the health gate. Default: `['healthcheck']`.
+- `getEmbeddingTools()`: Array of tool names that cannot work without the embedding model. While the model is busy or off, the health gate refuses only these, as long as the storage is healthy. Default: `[]`.
+- `getHealthExemptTools()`: Array of tool names allowed to bypass the health gate, whatever the health check says. Default: `['healthcheck']`.
 - `wrapDispatch(dispatch)`: Wraps the tool invocation (e.g., memory-core uses this to apply `RequestContextService.run()`).
 - `beforeToolDispatch(context)`: Fires **before** the health check in `CallTool`. Throwing here aborts the call as a tool error (e.g., identity spoof validation).
 - `onHealthGateFailure(context)`: Fires when the health check rejects a call. Useful for telemetry (e.g., knowledge-base logging blocked dispatches).

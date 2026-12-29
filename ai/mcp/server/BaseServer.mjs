@@ -54,6 +54,7 @@ function bindSessionProjection(session, requested) {
  *
  * Subclasses MAY override:
  * - `getDependentServices()` — return array of singleton services with a `ready()` method to await.
+ * - `getEmbeddingTools()` — return array of tool names that cannot work without the embedding model.
  * - `getHealthExemptTools()` — return array of tool names exempt from the healthcheck gate.
  * - `getHealthService()` — return per-server `HealthService` (with `healthcheck()` and optional `ensureHealthy()`).
  *   Default `null` means "no health gate"; appropriate for file-system-style minimal servers.
@@ -178,6 +179,17 @@ class BaseServer extends Base {
      * @returns {Array<Object>}
      */
     getDependentServices() {
+        return [];
+    }
+
+    /**
+     * @summary Override: tool names that cannot work without the embedding model.
+     *
+     * Every other tool passes the health gate while the model is busy or off, as long as the storage is
+     * healthy. A tool missing here runs and reports the model's own error.
+     * @returns {Array<String>}
+     */
+    getEmbeddingTools() {
         return [];
     }
 
@@ -472,9 +484,10 @@ class BaseServer extends Base {
     setupRequestHandlers(mcpServer, sessionProjection) {
         if (!mcpServer) return;
 
-        const toolService   = this.getToolService();
-        const healthService = this.getHealthService();
-        const exemptTools   = this.getHealthExemptTools();
+        const toolService    = this.getToolService();
+        const healthService  = this.getHealthService();
+        const embeddingTools = this.getEmbeddingTools();
+        const exemptTools    = this.getHealthExemptTools();
 
         const projectionFor = async context =>
             bindSessionProjection(sessionProjection, await this.buildToolProjectionContext(context));
@@ -523,7 +536,7 @@ class BaseServer extends Base {
                 if (healthService && name !== 'get_mcp_tool_handbook' && !exemptTools.includes(name)) {
                     try {
                         if (healthService.ensureHealthy) {
-                            await healthService.ensureHealthy();
+                            await healthService.ensureHealthy({needsEmbedding: embeddingTools.includes(name)});
                         } else {
                             const health = await healthService.healthcheck();
                             if (health.status !== 'healthy') {

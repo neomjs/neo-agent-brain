@@ -455,10 +455,10 @@ services:
       - NEO_GEMINI_MODEL=${NEO_GEMINI_MODEL:-}
       - NEO_GEMINI_EMBEDDING_MODEL=${NEO_GEMINI_EMBEDDING_MODEL:-}
       # Provider-readiness coordinates, all four consumed here: ConfiguredTaskDefinitionsService,
-      # DreamService and DeploymentStateBridgeService. NOT shipped: the three
-      # NEO_ORCHESTRATOR_STUCK_RUNNER_* leaves - they are RESERVED with zero consumers anywhere in
-      # ai/, and shipping them would advertise knobs that read nothing, which is the same defect
-      # this block exists to close.
+      # DreamService and DeploymentStateBridgeService. NOT shipped: the two
+      # NEO_ORCHESTRATOR_STUCK_RUNNER_* leaves - only the LM Studio lane reads them, on the host edge
+      # and never in this container. Shipping them would advertise knobs that read nothing, which is
+      # the same defect this block exists to close.
       - NEO_ORCHESTRATOR_PROVIDER_READY_ATTEMPTS=${NEO_ORCHESTRATOR_PROVIDER_READY_ATTEMPTS:-}
       - NEO_ORCHESTRATOR_PROVIDER_READY_DELAY_MS=${NEO_ORCHESTRATOR_PROVIDER_READY_DELAY_MS:-}
       - NEO_ORCHESTRATOR_PROVIDER_READY_TIMEOUT_MS=${NEO_ORCHESTRATOR_PROVIDER_READY_TIMEOUT_MS:-}

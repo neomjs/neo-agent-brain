@@ -2024,3 +2024,161 @@ test.describe('warmOllamaRoleModel body-read failure semantics (#2643)', () => {
         });
     });
 });
+
+/**
+ * On 28 December 2026 a reloaded chat model took 3,228 requests in 29 hours and finished none. `lms ps` listed it as
+ * loaded, with the right context and one slot. These rows have the fields it had then.
+ */
+test.describe('a resident that never leaves its prompt is replaced (#3048)', () => {
+    const LIMIT = 30 * 60_000,
+          MODEL = 'google/gemma-4-26b-a4b';
+
+    let createLmsStallClock, ensureLmsModelsLoaded, fetchLmsLoadedModels, commands, lastUsedTime, now, resident, status;
+
+    test.beforeAll(async () => {
+        ({createLmsStallClock, ensureLmsModelsLoaded, fetchLmsLoadedModels} = await import('../../../../../../ai/services/graph/providerReadinessHelper.mjs'))
+    });
+
+    test.beforeEach(() => {
+        commands     = [];
+        lastUsedTime = null;
+        now          = 1_798_500_000_000;
+        resident     = true;
+        status       = 'processingPrompt'
+    });
+
+    /** One readiness pass of the host edge, on a `lms` that answers like the real one. */
+    const createPass = settings => {
+        const stallClock = createLmsStallClock({enabled: true, now: () => now, stalledPromptMs: LIMIT, ...settings}),
+              execFileFn = (bin, args, options, callback) => {
+                  if (args[0] !== 'ps') {
+                      commands.push(args.join(' '));
+                      resident = args[0] === 'load'
+                  }
+
+                  callback(null, JSON.stringify(resident ? [{
+                      type: 'llm', modelKey: MODEL, identifier: MODEL, ttlMs: null, lastUsedTime, contextLength: 131072, status, queued: 1, parallel: 1
+                  }] : []), '')
+              };
+
+        return () => ensureLmsModelsLoaded({
+            allowPartial        : true,
+            attempts            : 1,
+            contextLengths      : {[MODEL]: 131072},
+            delayMs             : 0,
+            execFileFn,
+            fetchLoadedModels   : options => fetchLmsLoadedModels({...options, execFileFn}),
+            fetchModelIds       : async () => [MODEL],
+            host                : 'http://127.0.0.1:1234',
+            log                 : {info() {}, warn() {}},
+            models              : [MODEL],
+            parallels           : {[MODEL]: 1},
+            replacementStatePath: null,
+            roleByModel         : {[MODEL]: 'chat'},
+            stallClock,
+            timeoutMs           : 1000
+        })
+    };
+
+    /** Passes every 15 s for this long. Answers the results. */
+    async function watch(pass, ms) {
+        const results = [];
+
+        for (const end = now + ms; now < end; now += 15_000) results.push(await pass());
+
+        return results
+    }
+
+    test('after 30 observed minutes it is unloaded and loaded once, and the receipt names the stall', async () => {
+        const pass = createPass();
+
+        expect((await watch(pass, LIMIT)).every(({ready, status}) => ready && status === undefined)).toBe(true);
+        expect(commands).toEqual([]);
+
+        const result = await pass();
+
+        expect(commands).toEqual([`unload ${MODEL}`, `load ${MODEL} --context-length 131072 --parallel 1 --identifier ${MODEL}`]);
+        expect(result).toMatchObject({ready: true, status: 'replaced'});
+        expect(result.operatorDiagnostic.summary).toBe(
+            `LM Studio healed role 'chat': unloaded '${MODEL}' (30 min in one prompt) and loaded '${MODEL}' (context 131072, parallel 1)`
+        );
+
+        // The new one reads a prompt right away. It gets its own 30 minutes.
+        await watch(pass, LIMIT - 15_000);
+        expect(commands).toHaveLength(2);
+    });
+
+    test('a busy model stays: another status starts the count again, and so does an answer that no pass has seen', async () => {
+        const pass = createPass();
+
+        for (const seen of ['generating', 'idle']) {
+            await watch(pass, LIMIT - 15_000);
+            status = seen;
+            await pass();
+            status = 'processingPrompt';
+        }
+
+        await watch(pass, LIMIT - 15_000);
+        lastUsedTime = now;
+        await watch(pass, LIMIT - 15_000);
+        expect(commands).toEqual([])
+    });
+
+    test('a host that slept adds a minute, not the night', async () => {
+        const pass = createPass();
+
+        await watch(pass, 60_000);
+        now += 8 * 3_600_000;
+        await watch(pass, LIMIT - 180_000);
+        expect(commands).toEqual([])
+    });
+
+    test('a model that somebody unloaded in between starts again', async () => {
+        const pass = createPass();
+
+        await watch(pass, LIMIT - 15_000);
+        resident = false;
+        await watch(pass, LIMIT - 15_000);
+        expect(commands).toEqual([`load ${MODEL} --context-length 131072 --parallel 1 --identifier ${MODEL}`])
+    });
+
+    test('nothing is replaced for a stall when the setting is off', async () => {
+        await watch(createPass({enabled: false}), 2 * LIMIT);
+        expect(commands).toEqual([])
+    });
+
+    test('without a clock of its own, a caller gets the one that follows the settings', async () => {
+        // The unload refuses, and the process knows no `lms`: nothing here reaches a real LM Studio.
+        const script = `
+            import 'neo.mjs/src/Neo.mjs';
+            import 'neo.mjs/src/core/_export.mjs';
+            const {ensureLmsModelsLoaded} = await import('./ai/services/graph/providerReadinessHelper.mjs'),
+                  unloads                 = [];
+            for (let pass = 0; pass < 2; pass++) {
+                await ensureLmsModelsLoaded({
+                    allowPartial: true, attempts: 1, delayMs: 0, host: 'http://127.0.0.1:9', log: {info() {}, warn() {}},
+                    fetchLoadedModels   : async () => [{id: 'chat', lastUsedTime: null, status: 'processingPrompt'}],
+                    fetchModelIds       : async () => ['chat'],
+                    models              : ['chat'],
+                    replacementStatePath: null,
+                    timeoutMs           : 100,
+                    unloadModel         : async id => { unloads.push(id); throw new Error('refused') }
+                });
+                await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            console.log(JSON.stringify(unloads));
+            process.exit(0)`;
+
+        const run = env => new Promise((resolve, reject) => execFile(process.execPath, ['--input-type=module', '-e', script], {
+            env: {...process.env, HOME: os.tmpdir(), PATH: '', UNIT_TEST_MODE: 'true', ...env}
+        }, (error, stdout) => error ? reject(error) : resolve(JSON.parse(stdout.trim().split('\n').at(-1)))));
+
+        const [soon, off, shipped] = await Promise.all([
+            run({NEO_ORCHESTRATOR_STUCK_RUNNER_STALLED_PROMPT_MS: '1'}),
+            run({NEO_ORCHESTRATOR_STUCK_RUNNER_STALLED_PROMPT_MS: '1', NEO_ORCHESTRATOR_STUCK_RUNNER_ENABLED: 'false'}),
+            run({})
+        ]);
+
+        expect({off, shipped, soon}).toEqual({off: [], shipped: [], soon: ['chat']})
+    });
+});

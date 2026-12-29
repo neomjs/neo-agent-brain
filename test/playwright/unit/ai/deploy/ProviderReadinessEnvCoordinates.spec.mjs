@@ -32,11 +32,9 @@ import {load as yamlLoad} from 'js-yaml';
  * orchestrator alone and leave the processes that actually wait on the provider unable to raise
  * their own deadline — which is the defect this guard closes.
  *
- * **The reserved leaves are the inverse trap.** The three `NEO_ORCHESTRATOR_STUCK_RUNNER_*` leaves
- * have ZERO consumers anywhere in `ai/` — deliberately, per their own declaration: *"No current
- * consumer may interpret `canaryTimeoutMs` as permission to dispatch or abort inference."* Requiring
- * them would advertise three knobs that read nothing, which is the same class of harm as an
- * unreachable knob and arguably worse: the operator sets it, believes a bound exists, and none does.
+ * **The stuck-runner leaves are the inverse trap.** Only the `lms` lane reads them, and it runs where LM Studio runs:
+ * on the host edge, in no service here. Requiring them would advertise two knobs that read nothing, which is the same
+ * class of harm as an unreachable knob and arguably worse: the operator sets it, believes a bound exists, and none does.
  * They are dispositioned absent below rather than omitted silently.
  */
 
@@ -56,9 +54,8 @@ const
     TES         = 'ai/services/memory-core/TextEmbeddingService.mjs',
     ILS         = 'ai/services/memory-core/lifecycle/InferenceLifecycleService.mjs',
     CTDS        = 'ai/daemons/orchestrator/services/ConfiguredTaskDefinitionsService.mjs',
-    RESERVED    = 'reserved policy coordinate: ZERO consumers anywhere in ai/. Its own declaration ' +
-                  'states no consumer may interpret it as permission to dispatch or abort inference. ' +
-                  'Shipping it would advertise a knob that reads nothing.';
+    HOST_EDGE   = 'read by the `lms` lane only (providerReadinessHelper), which runs beside LM Studio on the host ' +
+                  'edge and in no service here. Shipping it would advertise a knob that reads nothing.';
 
 /**
  * @summary Coordinates the deployment must ship, each with the consumer that makes it required.
@@ -120,9 +117,8 @@ const REQUIRED = [{
  */
 const NOT_REQUIRED = [
     ...SERVICES.flatMap(service => [
-        {service, env: 'NEO_ORCHESTRATOR_STUCK_RUNNER_ENABLED',             why: RESERVED},
-        {service, env: 'NEO_ORCHESTRATOR_STUCK_RUNNER_CONSECUTIVE_FAILURES', why: RESERVED},
-        {service, env: 'NEO_ORCHESTRATOR_STUCK_RUNNER_CANARY_TIMEOUT_MS',    why: RESERVED}
+        {service, env: 'NEO_ORCHESTRATOR_STUCK_RUNNER_ENABLED',           why: HOST_EDGE},
+        {service, env: 'NEO_ORCHESTRATOR_STUCK_RUNNER_STALLED_PROMPT_MS', why: HOST_EDGE}
     ]),
     {
         service: 'kb-server',
@@ -163,7 +159,7 @@ function normalize(text) {
 /**
  * @summary The readiness env names declared as leaves, read from the config source.
  *
- * Derived rather than listed: adding an eighth leaf fails the coverage test below until its
+ * Derived rather than listed: adding another leaf fails the coverage test below until its
  * disposition is decided per service, instead of shipping unwired. This is the property that makes
  * the guard survive the next family member — the failure mode it exists to prevent.
  * @returns {String[]}
@@ -258,6 +254,6 @@ test.describe('provider-readiness env coordinates', () => {
             'or record why it is absent').toEqual([]);
 
         expect(declared.length, 'the declared readiness leaf set changed; re-check both tables')
-            .toBe(7)
+            .toBe(6)
     })
 });

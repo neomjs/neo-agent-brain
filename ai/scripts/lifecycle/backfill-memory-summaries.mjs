@@ -16,7 +16,7 @@
  * makes no repair writes. Unit/CI receipts do not certify deployment or repair of live incident rows.
  *
  * Exit codes:
- *  - 0: batch completed (including successful no-op or fail-soft deferred rows)
+ *  - 0: batch ran to its end; the printed result says whether it achieved something
  *  - 1: lifecycle or storage failure prevented the batch from running
  *
  * @see ai/services/memory-core/MemoryService.backfillMiniSummaries
@@ -74,6 +74,25 @@ export async function runMemorySummaryTask(reconciliation, acquisition) {
         MemoryService.backfillMiniSummaries(controls);
 }
 
+/**
+ * @summary Tells the supervisor what one run achieved. A run that tried turns and summarized none has failed. In an
+ * outage of the chat model this is the first task to see it: turns arrive all day, sessions end now and then.
+ * @param {Object} result The service outcome.
+ * @returns {Object}
+ */
+export function buildBackfillOutcome(result) {
+    // The supervisor recognizes a boolean deferred envelope. Preserve the backfill's numeric
+    // failure tally separately so a cooperative yield cannot be reported as a completed run.
+    if (result.yielded) {
+        const {deferred, ...rest} = result;
+        return {success: true, ...rest, deferredRows: deferred, deferred: true}
+    }
+
+    const nothing = result.processed > 0 && result.updated === 0 && result.missingContent === 0;
+
+    return {...result, ...(nothing ? {success: false, reason: 'no-turn-summarized'} : {success: true})}
+}
+
 /** @summary Holds the existing maintenance lease and prints the selected task's result. */
 async function main() {
     const reconciliation = parseReconciliationArgs(process.argv.slice(2));
@@ -104,15 +123,7 @@ async function main() {
         process.exit(0)
     }
 
-    const result = outcome.result || {};
-    // The supervisor recognizes a boolean deferred envelope. Preserve the backfill's numeric
-    // failure tally separately so a cooperative yield cannot be reported as a completed run.
-    if (result.yielded) {
-        const {deferred, ...rest} = result;
-        console.log(JSON.stringify({success: true, ...rest, deferredRows: deferred, deferred: true}));
-    } else {
-        console.log(JSON.stringify({success: true, ...result}));
-    }
+    console.log(JSON.stringify(buildBackfillOutcome(outcome.result || {})));
     process.exit(0)
 }
 

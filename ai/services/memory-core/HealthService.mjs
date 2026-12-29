@@ -1477,16 +1477,12 @@ class HealthService extends BaseHealthService {
     }
 
     /**
-     * @summary Overlays current canary truth onto a health payload — EVERY return path, no exceptions.
-     *
-     * Delegates to {@link applyEmbeddingProbeOverlay} so healthy non-slow reads preserve cached
-     * payload identity (zero clone) while degraded/fault states return non-mutating copies.
-     *
-     * @param {Object} payload Health payload under construction or from cache.
-     * @returns {Object} The same payload (healthy canary) or a projected copy.
-     * @private
+     * @summary Lays the embedding write-canary's current state over the storage's answer.
+     * @param {Object} payload What the storage check found, possibly shared or cached.
+     * @returns {Object} The same payload while the canary is healthy, else a copy.
+     * @protected
      */
-    #applyEmbeddingWriteCanary(payload) {
+    applyEmbeddingState(payload) {
         return applyEmbeddingProbeOverlay(payload, this.#embeddingWriteCanaryProducer.readState(), {
             prefix                 : 'Embedding write canary',
             formatUnavailableReason: () =>
@@ -1618,7 +1614,7 @@ class HealthService extends BaseHealthService {
               failUnhealthy = detail => {
                   payload.status = 'unhealthy';
                   payload.details.push(detail);
-                  return this.#applyEmbeddingWriteCanary(payload);
+                  return payload;
               };
 
         // Step 1: Check Database connectivity
@@ -1669,7 +1665,7 @@ class HealthService extends BaseHealthService {
             );
         }
 
-        return this.#applyEmbeddingWriteCanary(payload);
+        return payload;
     }
 
     /**
@@ -1702,7 +1698,7 @@ class HealthService extends BaseHealthService {
         freshObservability   = true,
         chromaProbeTimeoutMs = aiConfig.healthcheck.chromaProbeTimeoutMs
     } = {}) {
-        if (!freshObservability) return this.#applyEmbeddingWriteCanary(cached);
+        if (!freshObservability) return cached;
 
         let collectionsCheck;
         try {
@@ -1718,7 +1714,7 @@ class HealthService extends BaseHealthService {
         const database   = cached.database || {},
               connection = database.connection || {};
 
-        return this.#applyEmbeddingWriteCanary({
+        return {
             ...cached,
             timestamp       : new Date(now).toISOString(),
             runtimeFreshness: await this.resolveRuntimeFreshness(),
@@ -1729,17 +1725,17 @@ class HealthService extends BaseHealthService {
                     collections: {memories: {...collectionsCheck.memories}, summaries: {...collectionsCheck.summaries}}
                 }
             }
-        });
+        };
     }
 
     /**
-     * @summary Returns a structured unhealthy payload carrying current canary state on unexpected errors.
+     * @summary Returns a structured unhealthy payload on unexpected errors.
      * @param {Error} error Unexpected healthcheck failure.
      * @returns {Object}
      * @protected
      */
     onHealthCheckError(error) {
-        return this.#applyEmbeddingWriteCanary(this.buildUnexpectedHealthError(error, true));
+        return this.buildUnexpectedHealthError(error, true);
     }
 
     /**

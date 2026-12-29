@@ -392,8 +392,8 @@ services:
       NEO_KB_EMBEDDING_BATCH_SIZE: ${NEO_KB_EMBEDDING_BATCH_SIZE:-}
       NEO_KB_EMBEDDING_BATCH_DELAY_MS: ${NEO_KB_EMBEDDING_BATCH_DELAY_MS:-}
       NEO_KB_EMBEDDING_MAX_RETRIES: ${NEO_KB_EMBEDDING_MAX_RETRIES:-}
-      # Provider-readiness coordinates, all four consumed here. NOT shipped: the three
-      # NEO_ORCHESTRATOR_STUCK_RUNNER_* leaves - reserved, zero consumers anywhere in ai/.
+      # Provider-readiness coordinates, all four consumed here. NOT shipped: the two
+      # NEO_ORCHESTRATOR_STUCK_RUNNER_* leaves - only the LM Studio lane on the host edge reads them.
       NEO_ORCHESTRATOR_PROVIDER_READY_ATTEMPTS: ${NEO_ORCHESTRATOR_PROVIDER_READY_ATTEMPTS:-}
       NEO_ORCHESTRATOR_PROVIDER_READY_DELAY_MS: ${NEO_ORCHESTRATOR_PROVIDER_READY_DELAY_MS:-}
       NEO_ORCHESTRATOR_PROVIDER_READY_TIMEOUT_MS: ${NEO_ORCHESTRATOR_PROVIDER_READY_TIMEOUT_MS:-}

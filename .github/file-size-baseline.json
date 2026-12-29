@@ -15,7 +15,7 @@
 
     "ai/services/github-workflow/PullRequestService.mjs": 2266,
 
-    "ai/services/graph/providerReadinessHelper.mjs": 1354,
+    "ai/services/graph/providerReadinessHelper.mjs": 1343,
 
     "ai/services/knowledge-base/IngestionService.mjs": 1260,
 

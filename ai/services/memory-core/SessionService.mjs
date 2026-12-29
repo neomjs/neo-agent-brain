@@ -1433,10 +1433,12 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      * Note: If the current active sessionId is explicitly passed, it WILL be summarized.
      * @param {Object}  options
      * @param {String}  [options.sessionId]  A specific session ID to summarize.
-     * @returns {Promise<{processed: number, sessions: object[]}|{error: string, message: string, code: string}>}
+     * @returns {Promise<{processed: number, sessions: object[], failed: number|undefined, backoff: number|undefined}|{error: string, message: string, code: string}>}
+     *     A sweep also counts what it leaves open: sessions that failed now, and those still waiting out an earlier failure.
      */
     async summarizeSessions({ sessionId } = {}) {
         try {
+            let   open                    = {};
             const processed               = [],
                   leaseToken              = crypto.randomUUID(),
                   runClaimedSummarization = async (id, {claimOptions, onCompleted, onFailed, onSkipped} = {}) => {
@@ -1521,9 +1523,10 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
                 }
 
                 console.error(`[INFO] [SessionService] session summarization drift complete: candidates=${total}; processed=${processed.length}; failed=${failedCount}; skippedClaims=${skippedClaims}; backoff=${backoffCount}; unverifiedReceipts=${unverified}`);
+                open = {backoff: backoffCount, failed: failedCount};
             }
 
-            return {processed: processed.length, sessions: processed};
+            return {processed: processed.length, sessions: processed, ...open};
 
         } catch (error) {
             logger.error('[SessionService] Error during session summarization:', error);
