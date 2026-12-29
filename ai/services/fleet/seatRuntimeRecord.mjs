@@ -127,6 +127,7 @@ export function isSeatRuntimeRecord(value) {
  */
 export function createSeatRuntimeRecord({record, identity, plan, env = {}, owners = {}, profile = null, leaseRequired}) {
     if (!Array.isArray(plan)) throw new Error('Original runtime Start requires its prepared plan.');
+    if (profile?.version === 4) throw new Error('Retired OpenCode launch profile bindings cannot create a new Start.');
     const runtime = runtimeGenerationPin(record.runtimeGeneration);
     const value   = {
         version          : 2, agentId: record.id, identity, harnessType: record.harnessType,

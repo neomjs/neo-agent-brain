@@ -504,7 +504,8 @@ export function spawnEnvForLaunchAdmission(env, launchAdmission, bridgeTokenEnvV
 }
 
 /**
- * @summary Validates the closed Claude JSON (v1), Antigravity invoker (v2) or Codex TOML (v3) binding without file access.
+ * @summary Validates the closed Claude JSON (v1), Antigravity invoker (v2), Codex TOML (v3) or retired legacy
+ * OpenCode JSONC (v4, read-only snapshot compatibility) binding without file access.
  * @param {*} value Candidate non-secret original-Start profile metadata.
  * @returns {Boolean} Unknown fields, formats, paths and server sets refuse.
  */
@@ -518,6 +519,10 @@ export function isLaunchProfileBinding(value) {
     if (value.version === 3) {
         return exact(value, ['version', 'kind', 'identity', 'issuer', 'codexHome', 'workspaceRoot', 'projectionSha256', 'grants']) &&
             value.kind === 'codex' && absolute(value.codexHome) && absolute(value.workspaceRoot) && isHash(value.projectionSha256)
+    }
+    if (value.version === 4) {
+        return exact(value, ['version', 'kind', 'identity', 'issuer', 'opencodeConfigDir', 'workspaceRoot', 'projectionSha256', 'grants']) &&
+            value.kind === 'opencode' && absolute(value.opencodeConfigDir) && absolute(value.workspaceRoot) && isHash(value.projectionSha256)
     }
     return Boolean(value.version === 2 && exact(value, ['version', 'kind', 'identity', 'issuer', 'instanceHome', 'workspaceRoot', 'workspaceSha256', 'invokerSha256', 'grants']) &&
         value.kind === 'antigravity' && absolute(value.instanceHome) && absolute(value.workspaceRoot) && isHash(value.workspaceSha256) &&
@@ -666,7 +671,11 @@ export async function recoverLaunchProfileGrants({managedRoot, instanceHome, wor
                     if (Object.keys(binding.grants).some(key => Object.hasOwn(named, PREFIX + key))) throw refuse('workspace-mismatch');
                 }
             }
-        } else {
+        } else if (binding.version === 4) {
+            // Retired legacy OpenCode profile bindings stay readable in historical handoff snapshots
+            // so upgrades complete before ACP registry normalization, but never recover launch grants.
+            throw refuse('retired-profile')
+        } else if (binding.version === 2) {
             if (home !== binding.instanceHome || workspaceRoot !== binding.workspaceRoot ||
                 await fileSystem.realpath(workspaceRoot) !== workspaceRoot) throw refuse('profile-binding-mismatch');
             const invokers      = path.join(home, ANTIGRAVITY_MCP_DIRECTORY);
@@ -692,6 +701,8 @@ export async function recoverLaunchProfileGrants({managedRoot, instanceHome, wor
                 name.startsWith(PREFIX) && serverKeys.has(name.slice(PREFIX.length))));
             if (digest(canonicalJson(owned)) !== binding.workspaceSha256) throw refuse('workspace-mismatch');
             if (canonicalJson((await fileSystem.readdir(invokers)).sort()) !== canonicalJson(expectedNames)) throw refuse('invoker-set-mismatch');
+        } else {
+            throw refuse('invalid-binding')
         }
         for (const {file, stat, handle} of files) {
             if (!sameFile(stat, await handle.stat({bigint: true})) || !sameFile(stat, await fileSystem.lstat(file, {bigint: true}))) throw refuse('file-changed');
