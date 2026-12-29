@@ -58,7 +58,12 @@ export function buildDimensionConsistencyDiagnosis({samples, observedAt, service
             type                 : 'vector-dimension-mismatch',
             collection           : sample.collection,
             expectedDimension    : sample.expectedDimension,
-            mismatchedVectorCount: sample.mismatchedVectorCount
+            mismatchedVectorCount: sample.mismatchedVectorCount,
+            ...(Number.isFinite(sample.sampledCount) ? {sampledCount: sample.sampledCount} : {}),
+            ...(sample.incomplete === true ? {
+                incomplete: true,
+                ...(Number.isFinite(sample.requestedCount) ? {requestedCount: sample.requestedCount} : {})
+            } : {})
         })),
         observedAt,
         source : 'data-integrity-dimension-monitor',

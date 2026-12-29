@@ -20,20 +20,77 @@ import {createRecoveryDiagnosisEvent} from '../../../services/memory-core/helper
  * @summary Tells what a coverage audit proves about each collection. A gap leads to a diagnosis. An unreadable index or
  * extra vectors alone prove neither damage nor health, so nothing is said about such a collection.
  *
+ * Also extracts per-collection measured sizes (`collectionSizes` from `metadataRowCount`), drifted gap counts
+ * (`missingCountsByCollection`), and strictly transient in-memory bounded gap ids (`gapIdsByCollection`) so the
+ * sweep's document-presence gatherer can probe surviving source text without persisting any row ids into
+ * diagnostic facts or durable records.
+ *
  * @param {Object} options
  * @param {Object[]} options.collections The rows of `auditChromaVectorCoverage()`.
  * @param {Number} options.observedAt Epoch milliseconds when the audit was observed.
  * @param {String} options.serviceId The Memory Core compose-service identifier.
- * @returns {{diagnosis: Object|null, measuredCollections: String[], probe: Object}} `measuredCollections` names those
- *     whose coverage is known, with a gap or without one.
+ * @param {Number} [options.maxGapSampleSize=100] Maximum transient gap ids retained per drifted collection.
+ * @returns {{
+ *   diagnosis                : Object|null,
+ *   measuredCollections      : String[],
+ *   collectionSizes          : Object,
+ *   missingCountsByCollection: Object,
+ *   gapIdsByCollection       : Object,
+ *   probe                    : Object
+ * }} `measuredCollections` names those whose coverage is known, with a gap or without one.
  */
-export function interpretCoverageAudit({collections, observedAt, serviceId}) {
-    const measured   = collections.filter(({ok, error, indexFileAbsent, missingFromVectorCount: missing, extraInVectorCount: extra}) => {
+export function interpretCoverageAudit({collections, observedAt, serviceId, maxGapSampleSize = 100}) {
+    const rows     = Array.isArray(collections) ? collections : [],
+          measured = rows.filter(({ok, error, indexFileAbsent, missingFromVectorCount: missing, extraInVectorCount: extra}) => {
               if (ok === true) return error == null;
               if (ok !== false || (error != null && indexFileAbsent !== true)) return false;
               return (Number.isSafeInteger(missing) && missing > 0) || (indexFileAbsent === true && missing === 0 && extra === 0);
           }),
-          unresolved = collections.filter(row => !measured.includes(row)).map(({name}) => name);
+          unresolved = rows.filter(row => !measured.includes(row)).map(({name}) => name),
+          nameCounts = rows.reduce((map, row) => {
+              if (typeof row?.name === 'string' && row.name.length > 0) {
+                  map.set(row.name, (map.get(row.name) ?? 0) + 1);
+              }
+              return map;
+          }, new Map()),
+          collectionSizes           = {},
+          missingCountsByCollection = {},
+          gapIdsByCollection        = {},
+          gapCap                    = Number.isFinite(maxGapSampleSize) && maxGapSampleSize > 0
+              ? Math.floor(maxGapSampleSize)
+              : 100;
+
+    for (const row of measured) {
+        const name        = row?.name,
+              unambiguous = typeof name === 'string' &&
+                  name.length > 0 &&
+                  !unresolved.includes(name) &&
+                  row.duplicateCollectionName !== true &&
+                  nameCounts.get(name) === 1;
+
+        if (!unambiguous) {
+            continue;
+        }
+
+        if (Number.isSafeInteger(row.metadataRowCount) && row.metadataRowCount >= 0) {
+            collectionSizes[name] = row.metadataRowCount;
+        }
+
+        if (Number.isSafeInteger(row.missingFromVectorCount) && row.missingFromVectorCount > 0) {
+            missingCountsByCollection[name] = row.missingFromVectorCount;
+
+            const candidateIds = Array.isArray(row.missingVectorIds)
+                ? row.missingVectorIds
+                : (Array.isArray(row.missingFromVectorSample) ? row.missingFromVectorSample : null);
+
+            if (candidateIds) {
+                const uniqueGapIds = [...new Set(candidateIds.filter(id => typeof id === 'string' && id.length > 0))].slice(0, gapCap);
+                if (uniqueGapIds.length > 0) {
+                    gapIdsByCollection[name] = uniqueGapIds;
+                }
+            }
+        }
+    }
 
     return {
         diagnosis: buildDataIntegrityCoverageDiagnosis({
@@ -43,6 +100,9 @@ export function interpretCoverageAudit({collections, observedAt, serviceId}) {
         }),
         // Chroma can hold a name twice. It counts as measured only if both are.
         measuredCollections: measured.map(({name}) => name).filter(name => !unresolved.includes(name)),
+        collectionSizes,
+        missingCountsByCollection,
+        gapIdsByCollection,
         probe              : unresolved.length ? {status: 'probe-unavailable', probeError: 'Unresolved vector coverage'} : {status: 'ok'}
     }
 }

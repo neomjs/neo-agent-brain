@@ -80,4 +80,20 @@ test.describe('buildDimensionConsistencyDiagnosis — embedding-dimension consis
         expect(() => buildDimensionConsistencyDiagnosis({samples: [], observedAt: 1})).toThrow('serviceId');
         expect(() => buildDimensionConsistencyDiagnosis({samples: [], serviceId: 'mc'})).toThrow('observedAt');
     });
+
+    test('preserves sampledCount and incomplete metadata on vector-dimension-mismatch facts when present (#3047)', () => {
+        const diag = buildDimensionConsistencyDiagnosis({
+            samples: [
+                {collection: 'neo-agent-memory',   expectedDimension: 4096, mismatchedVectorCount: 1, sampledCount: 4},
+                {collection: 'neo-agent-sessions', expectedDimension: 4096, mismatchedVectorCount: 1, sampledCount: 1, requestedCount: 4, incomplete: true}
+            ],
+            observedAt: 1000,
+            serviceId : 'mc-server'
+        });
+
+        expect(diag.evidenceFacts).toEqual([
+            {type: 'vector-dimension-mismatch', collection: 'neo-agent-memory',   expectedDimension: 4096, mismatchedVectorCount: 1, sampledCount: 4},
+            {type: 'vector-dimension-mismatch', collection: 'neo-agent-sessions', expectedDimension: 4096, mismatchedVectorCount: 1, sampledCount: 1, incomplete: true, requestedCount: 4}
+        ]);
+    });
 });

@@ -17,17 +17,6 @@ import {isEntryModule}         from '../../services/shared/isEntryModule.mjs';
 import {isReconstructableTurn} from '../../services/memory-core/helpers/turnDocumentText.mjs';
 
 /**
- * @summary Whether a row carries the text a re-embed re-drives from: a non-empty stored document, or a turn
- * stored without one whose split fields can rebuild it.
- * @param {*} document The stored Chroma document (`null` when absent).
- * @param {Object|null} metadata The row's metadata.
- * @returns {Boolean}
- */
-function hasSourceText(document, metadata) {
-    return (typeof document === 'string' && document.length > 0) || isReconstructableTurn(metadata);
-}
-
-/**
  * @summary On-demand Chroma integrity diagnostic for unified-store SQLite and API read paths.
  *
  * This script is intentionally outside KB/MC healthcheck hot paths. It copies
@@ -789,36 +778,151 @@ export async function probeStoredEmbeddingExportability({
 }
 
 /**
+ * @summary Formats a privacy-safe diagnostic summary of response-alignment defects without leaking row ids.
+ * @param {String} prefix
+ * @param {Object} counts
+ * @param {Number} counts.requestedCount
+ * @param {Number} [counts.missingIdCount=0]
+ * @param {Number} [counts.unmeasuredCount=0]
+ * @param {Number} [counts.duplicateCount=0]
+ * @param {Number} [counts.foreignCount=0]
+ * @returns {String}
+ */
+function formatIncompleteAuditError(prefix, {
+    requestedCount,
+    missingIdCount  = 0,
+    unmeasuredCount = 0,
+    duplicateCount  = 0,
+    foreignCount    = 0,
+    malformedCount  = 0
+}) {
+    const issues = [];
+
+    if (missingIdCount > 0)  issues.push(`missing ${missingIdCount} of ${requestedCount} requested ids`);
+    if (unmeasuredCount > 0) issues.push(`${unmeasuredCount} missing/non-array embeddings`);
+    if (duplicateCount > 0)  issues.push(`${duplicateCount} duplicate ids`);
+    if (foreignCount > 0)    issues.push(`${foreignCount} foreign ids`);
+    if (malformedCount > 0)  issues.push(`${malformedCount} malformed or unverified entries`);
+
+    return `${prefix}: ${issues.join(', ') || 'incomplete response'}`;
+}
+
+/**
+ * @summary Binds returned Chroma row ids to a unique requested id set, separating valid unique indices
+ * from foreign, duplicate, and omitted ids without leaking any row identifiers.
+ * @param {String[]} requestedIds
+ * @param {Array} returnedIds
+ * @returns {{uniqueIndices: Number[], missingIdCount: Number, duplicateCount: Number, foreignCount: Number}}
+ */
+function bindReturnedAuditRows(requestedIds, returnedIds) {
+    const requestedSet  = new Set(requestedIds),
+          idCounts      = new Map(),
+          duplicateIds  = new Set(),
+          uniqueIndices = [];
+
+    for (const id of returnedIds) {
+        if (typeof id === 'string' && requestedSet.has(id)) {
+            idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+        }
+    }
+
+    let foreignCount = 0;
+
+    for (let i = 0; i < returnedIds.length; i++) {
+        const id = returnedIds[i];
+
+        if (typeof id !== 'string' || !requestedSet.has(id)) {
+            foreignCount++;
+        } else if (idCounts.get(id) > 1) {
+            duplicateIds.add(id);
+        } else {
+            uniqueIndices.push(i);
+        }
+    }
+
+    return {uniqueIndices, missingIdCount: requestedIds.length - idCounts.size, duplicateCount: duplicateIds.size, foreignCount};
+}
+
+/**
  * @summary Audits a Chroma collection's stored-vector dimensions — the data-integrity dimension fact-gatherer
  * the diagnostics runner imports to feed `buildDimensionConsistencyDiagnosis`. Samples up to `sampleSize`
- * stored vectors and counts those whose dimension differs from the configured `expectedDimension`. A *missing*
- * embedding is NOT a dimension mismatch — that is index-coverage's domain (`auditChromaVectorCoverage`); only a
- * present vector of the wrong length counts. Returns the producer's per-collection `samples` element shape, 1:1.
- * A probe failure surfaces as an `error` field with a zero count — it never throws into the runner.
+ * stored vectors, strictly binding returned `ids` and `embeddings` to the unique requested ids, and counts
+ * those whose dimension differs from the configured `expectedDimension`. A *missing* (`null`) or non-array
+ * embedding is NOT a dimension mismatch and NOT a measured vector — that is index-coverage's domain
+ * (`auditChromaVectorCoverage`); only a present array vector of the wrong length counts.
+ * Returns `{collection, expectedDimension, mismatchedVectorCount, sampledCount}` on a complete reply, and
+ * surfaces `incomplete: true`, `requestedCount`, and `error` when any requested id is unmeasured, omitted,
+ * duplicated, foreign, or misaligned. A probe failure surfaces as an `error` field with zero counts — it
+ * never throws into the runner.
  *
  * @param {Object} options
  * @param {Object} options.collection Chroma collection handle (`.get({ids, limit, include})`).
  * @param {String} options.collectionName The collection's name (carried into the sample for the diagnosis).
  * @param {Number} options.expectedDimension The configured embedding dimension every stored vector must match.
  * @param {Number} [options.sampleSize=100] Maximum stored vectors to sample.
- * @returns {Promise<Object>} `{collection, expectedDimension, mismatchedVectorCount, sampledCount}` (+ `error` on probe failure).
+ * @returns {Promise<Object>} `{collection, expectedDimension, mismatchedVectorCount, sampledCount}` (+ `requestedCount`, `incomplete`, `error` when incomplete/failed).
  */
 export async function auditCollectionVectorDimensions({collection, collectionName, expectedDimension, sampleSize = 100} = {}) {
-    try {
-        const {ids = []} = await collection.get({limit: sampleSize, include: []});
+    const base = {collection: collectionName, expectedDimension, mismatchedVectorCount: 0, sampledCount: 0};
 
-        if (ids.length === 0) {
-            return {collection: collectionName, expectedDimension, mismatchedVectorCount: 0, sampledCount: 0};
+    try {
+        const listResponse = await collection.get({limit: sampleSize, include: []});
+
+        if (!Array.isArray(listResponse?.ids)) {
+            return {...base, incomplete: true, error: 'Malformed id list response: ids must be an array'};
+        }
+        if (listResponse.ids.length === 0) return base;
+
+        const seenListIds = new Set();
+
+        for (const id of listResponse.ids) {
+            if (typeof id !== 'string' || id.length === 0 || seenListIds.has(id)) {
+                return {...base, requestedCount: listResponse.ids.length, incomplete: true, error: 'invalid-id-list'};
+            }
+            seenListIds.add(id);
         }
 
-        const {embeddings = []} = await collection.get({ids, include: ['embeddings']}),
-              // A present vector whose length ≠ expectedDimension is corruption; a missing (null) embedding is
-              // index-coverage's domain (auditChromaVectorCoverage), not a dimension mismatch.
-              mismatchedVectorCount = embeddings.filter(embedding => Array.isArray(embedding) && embedding.length !== expectedDimension).length;
+        const uniqueRequestedIds             = [...seenListIds],
+              {ids: returnedIds, embeddings} = (await collection.get({ids: uniqueRequestedIds, include: ['embeddings']})) || {};
 
-        return {collection: collectionName, expectedDimension, mismatchedVectorCount, sampledCount: ids.length};
-    } catch (error) {
-        return {collection: collectionName, expectedDimension, mismatchedVectorCount: 0, sampledCount: 0, error: error.message};
+        if (!Array.isArray(returnedIds) || !Array.isArray(embeddings) || returnedIds.length !== embeddings.length) {
+            return {...base, requestedCount: uniqueRequestedIds.length, incomplete: true, error: 'Malformed embedding response: ids and embeddings must be equal-length arrays'};
+        }
+
+        const {uniqueIndices, missingIdCount, duplicateCount, foreignCount} = bindReturnedAuditRows(uniqueRequestedIds, returnedIds);
+
+        let sampledCount          = 0,
+            mismatchedVectorCount = 0,
+            unmeasuredCount       = 0;
+
+        for (const i of uniqueIndices) {
+            const embedding = embeddings[i];
+
+            // A present array vector whose length ≠ expectedDimension is corruption; a missing (null) or
+            // non-array embedding is NOT a dimension mismatch and NOT a measured vector.
+            if (!Array.isArray(embedding)) {
+                unmeasuredCount++;
+                continue;
+            }
+
+            sampledCount++;
+            if (embedding.length !== expectedDimension) mismatchedVectorCount++;
+        }
+
+        const incomplete = sampledCount < uniqueRequestedIds.length || duplicateCount > 0 || foreignCount > 0 || missingIdCount > 0 || unmeasuredCount > 0;
+
+        if (!incomplete) return {collection: collectionName, expectedDimension, mismatchedVectorCount, sampledCount};
+
+        return {
+            collection    : collectionName, expectedDimension, mismatchedVectorCount, sampledCount,
+            requestedCount: uniqueRequestedIds.length,
+            incomplete    : true,
+            error         : formatIncompleteAuditError('Incomplete embedding response', {
+                requestedCount: uniqueRequestedIds.length, missingIdCount, unmeasuredCount, duplicateCount, foreignCount
+            })
+        };
+    } catch {
+        return {...base, error: 'read-failed'};
     }
 }
 
@@ -826,37 +930,84 @@ export async function auditCollectionVectorDimensions({collection, collectionNam
  * @summary Audits document-presence for a set of Chroma row ids — the data-integrity gatherer that lets the
  * recovery classifier separate a re-embeddable WAL-stall (documents present, vectors missing) from an
  * unrecoverable wipe (documents also gone). Given the gutted ids (metadata present, vector absent — the
- * `missingFromVector` set surfaced by `auditChromaVectorCoverage`), samples up to `sampleSize` and counts
+ * `missingFromVector` set surfaced by `auditChromaVectorCoverage`), samples up to `sampleSize`, strictly
+ * binds returned `ids`, `documents`, and optional `metadatas` to the unique requested ids, and counts
  * those with source text: a non-empty stored document, or for a turn stored without one, all three split
- * fields to rebuild it from (`isReconstructableTurn`). That text is what a lossless re-embed re-drives from; a
- * row with neither, a type-only or partial turn included, is unrecoverable from documents alone. A read-only `.get` does not invoke
- * the embedder, so this is NOT gated by the embed canary. Returns the producer's per-collection sample element
- * shape, 1:1. A probe failure surfaces as an `error` field with a zero count — it never throws into the runner.
+ * fields to rebuild it from (`isReconstructableTurn`). Verified absences (`documentsAbsentCount`) are tracked
+ * strictly on valid returned unique requested rows so omitted, duplicate, foreign, or misaligned rows NEVER
+ * prove absence (`wipe`). A read-only `.get` does not invoke the embedder, so this is NOT gated by the embed
+ * canary. A probe failure surfaces as an `error` field with zero counts — it never throws into the runner.
  *
  * @param {Object} options
  * @param {Object} options.collection Chroma collection handle (`.get({ids, include})`).
  * @param {String} options.collectionName The collection's name (carried into the sample for the diagnosis).
  * @param {String[]} [options.ids=[]] The row ids to probe — the missing-from-vector / gutted ids.
  * @param {Number} [options.sampleSize=100] Maximum ids to sample.
- * @returns {Promise<Object>} `{collection, documentsPresentCount, sampledCount}` (+ `error` on probe failure).
+ * @returns {Promise<Object>} `{collection, documentsPresentCount, sampledCount}` (+ `documentsAbsentCount`, `requestedCount`, `incomplete`, `error` when incomplete/failed).
  */
 export async function auditCollectionDocumentPresence({collection, collectionName, ids = [], sampleSize = 100} = {}) {
-    const sampledIds = ids.slice(0, sampleSize);
+    const rawIds = Array.isArray(ids) ? ids : [],
+          base   = {collection: collectionName, documentsPresentCount: 0, sampledCount: 0};
 
     // No gutted ids to probe → nothing to recover from, never a probe (and never a false zero-with-error).
+    if (rawIds.length === 0) return base;
+
+    const sampledIds = [...new Set(rawIds.filter(id => typeof id === 'string' && id.length > 0))].slice(0, sampleSize);
+
     if (sampledIds.length === 0) {
-        return {collection: collectionName, documentsPresentCount: 0, sampledCount: 0};
+        return {...base, documentsAbsentCount: 0, requestedCount: 0, incomplete: true, error: 'Malformed document-presence request: no valid string ids'};
     }
 
     try {
-        const {documents = [], metadatas = []} = await collection.get({ids: sampledIds, include: ['documents', 'metadatas']}),
-              // Source text is what a lossless re-embed re-drives from (WAL-stall); a row with neither a document
-              // nor a reconstructable turn is unrecoverable from documents alone (wipe).
-              documentsPresentCount = documents.filter((document, index) => hasSourceText(document, metadatas[index])).length;
+        const {ids: returnedIds, documents, metadatas} = (await collection.get({ids: sampledIds, include: ['documents', 'metadatas']})) || {},
+              hasMetadatas                             = metadatas !== undefined && metadatas !== null;
 
-        return {collection: collectionName, documentsPresentCount, sampledCount: sampledIds.length};
-    } catch (error) {
-        return {collection: collectionName, documentsPresentCount: 0, sampledCount: 0, error: error.message};
+        if (!Array.isArray(returnedIds) || !Array.isArray(documents) || returnedIds.length !== documents.length || (hasMetadatas && (!Array.isArray(metadatas) || metadatas.length !== returnedIds.length))) {
+            return {...base, documentsAbsentCount: 0, requestedCount: sampledIds.length, incomplete: true, error: 'Malformed document-presence response: ids, documents, and metadatas must align'};
+        }
+
+        const {uniqueIndices, missingIdCount, duplicateCount, foreignCount} = bindReturnedAuditRows(sampledIds, returnedIds);
+
+        let documentsPresentCount = 0,
+            documentsAbsentCount  = 0,
+            sampledCount          = 0,
+            malformedCount        = 0;
+
+        for (const i of uniqueIndices) {
+            const doc = documents[i];
+
+            if (typeof doc === 'string' && doc.length > 0) {
+                sampledCount++;
+                documentsPresentCount++;
+            } else if (doc === null || doc === '') {
+                const meta      = hasMetadatas ? metadatas[i] : undefined,
+                      validMeta = hasMetadatas && (meta === null || (typeof meta === 'object' && !Array.isArray(meta)));
+
+                if (!validMeta) {
+                    malformedCount++;
+                } else {
+                    sampledCount++;
+                    if (isReconstructableTurn(meta)) documentsPresentCount++; else documentsAbsentCount++;
+                }
+            } else {
+                malformedCount++;
+            }
+        }
+
+        const incomplete = sampledCount < sampledIds.length || duplicateCount > 0 || foreignCount > 0 || missingIdCount > 0 || malformedCount > 0;
+
+        if (!incomplete) return {collection: collectionName, documentsPresentCount, sampledCount};
+
+        return {
+            collection    : collectionName, documentsPresentCount, documentsAbsentCount, sampledCount,
+            requestedCount: sampledIds.length,
+            incomplete    : true,
+            error         : formatIncompleteAuditError('Incomplete document-presence response', {
+                requestedCount: sampledIds.length, missingIdCount, duplicateCount, foreignCount, malformedCount
+            })
+        };
+    } catch {
+        return {...base, error: 'read-failed'};
     }
 }
 

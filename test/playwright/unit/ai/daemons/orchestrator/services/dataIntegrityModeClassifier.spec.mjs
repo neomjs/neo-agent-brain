@@ -199,4 +199,100 @@ test.describe('dataIntegrityModeClassifier', () => {
         expect(DEFAULT_FALSE_STORM_RATE).toBeGreaterThan(0);
         expect(DEFAULT_FALSE_STORM_RATE).toBeLessThanOrEqual(1);
     });
+
+    test('dimension classification uses dimensionSampledCount (not full-store rowCount) and fails safe on incomplete/zero denominators (#3047)', () => {
+        // 1/4 < 0.5 -> dimension-targeted (re-embed-rows)
+        expect(classifyDataIntegrityMode({
+            collection           : 'neo-agent-memory',
+            rowCount             : 4,
+            mismatchedVectorCount: 1,
+            dimensionSampledCount: 4
+        })).toMatchObject({mode: 'dimension-targeted', terminalAction: DataIntegrityTerminal.REEMBED_ROWS});
+
+        // 2/4 >= 0.5 -> dimension-systemic (freeze) even when full-store rowCount is huge
+        expect(classifyDataIntegrityMode({
+            collection           : 'neo-agent-memory',
+            rowCount             : 10_000,
+            mismatchedVectorCount: 2,
+            dimensionSampledCount: 4
+        })).toMatchObject({mode: 'dimension-systemic', terminalAction: DataIntegrityTerminal.FREEZE});
+
+        // 4/4 >= 0.5 -> dimension-systemic (freeze)
+        expect(classifyDataIntegrityMode({
+            collection           : 'neo-agent-memory',
+            rowCount             : 4,
+            mismatchedVectorCount: 4,
+            dimensionSampledCount: 4
+        })).toMatchObject({mode: 'dimension-systemic', terminalAction: DataIntegrityTerminal.FREEZE});
+
+        // Short/incomplete dimension reply (1 of 4 returned, or 3 of 4 returned with 1 mismatch) -> fail-safe freeze, NEVER dimension-targeted
+        expect(classifyDataIntegrityMode({
+            collection               : 'neo-agent-memory',
+            rowCount                 : 4,
+            mismatchedVectorCount    : 1,
+            dimensionSampledCount    : 1,
+            dimensionSampleIncomplete: true
+        })).toMatchObject({mode: 'dimension-systemic', terminalAction: DataIntegrityTerminal.FREEZE});
+
+        expect(classifyDataIntegrityMode({
+            collection               : 'neo-agent-memory',
+            rowCount                 : 4,
+            mismatchedVectorCount    : 1,
+            dimensionSampledCount    : 3,
+            dimensionSampleIncomplete: true
+        })).toMatchObject({mode: 'dimension-systemic', terminalAction: DataIntegrityTerminal.FREEZE});
+
+        // Unknown / zero denominator -> fail-safe freeze
+        expect(classifyDataIntegrityMode({
+            collection           : 'neo-agent-memory',
+            rowCount             : null,
+            mismatchedVectorCount: 1,
+            dimensionSampledCount: null
+        })).toMatchObject({mode: 'dimension-systemic', terminalAction: DataIntegrityTerminal.FREEZE});
+    });
+
+    test('coverage-gap classification distinguishes complete wal-stall, verified wipe, and unverified containment (#3047)', () => {
+        // Complete presence -> wal-stall
+        expect(classifyDataIntegrityMode({
+            collection              : 'neo-agent-memory',
+            missingFromVectorCount  : 4,
+            documentsPresentCount   : 4,
+            documentsAbsentCount    : 0,
+            documentsVerifiedCount  : 4,
+            documentPresenceComplete: true,
+            documentPresenceBounded : false
+        })).toMatchObject({mode: 'wal-stall', terminalAction: DataIntegrityTerminal.REEMBED_MISSING});
+
+        // Verified absence on >= 1 row (even when bounded or incomplete) -> wipe
+        expect(classifyDataIntegrityMode({
+            collection              : 'neo-agent-memory',
+            missingFromVectorCount  : 150,
+            documentsPresentCount   : 99,
+            documentsAbsentCount    : 1,
+            documentsVerifiedCount  : 100,
+            documentPresenceComplete: false,
+            documentPresenceBounded : true
+        })).toMatchObject({mode: 'wipe', terminalAction: DataIntegrityTerminal.QUARANTINE});
+
+        // Bounded sample < missing with zero verified absences -> coverage-gap-unverified (quarantine, NOT wipe, NOT wal-stall)
+        expect(classifyDataIntegrityMode({
+            collection              : 'neo-agent-memory',
+            missingFromVectorCount  : 150,
+            documentsPresentCount   : 100,
+            documentsAbsentCount    : 0,
+            documentsVerifiedCount  : 100,
+            documentPresenceComplete: false,
+            documentPresenceBounded : true
+        })).toMatchObject({mode: 'coverage-gap-unverified', terminalAction: DataIntegrityTerminal.QUARANTINE});
+
+        // Failed / omitted / unmeasured presence -> coverage-gap-unverified (quarantine, NOT wipe, NOT wal-stall)
+        for (const evidence of [
+            {missingFromVectorCount: 4, documentsPresentCount: null, documentsAbsentCount: 0, documentsVerifiedCount: 0, documentPresenceComplete: false},
+            {missingFromVectorCount: 4, documentsPresentCount: 3, documentsAbsentCount: 0, documentsVerifiedCount: 3, documentPresenceComplete: false},
+            {missingFromVectorCount: 4, documentsPresentCount: null}
+        ]) {
+            expect(classifyDataIntegrityMode({collection: 'neo-agent-memory', ...evidence}))
+                .toMatchObject({mode: 'coverage-gap-unverified', terminalAction: DataIntegrityTerminal.QUARANTINE});
+        }
+    });
 });

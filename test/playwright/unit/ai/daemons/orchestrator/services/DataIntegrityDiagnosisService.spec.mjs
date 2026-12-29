@@ -122,7 +122,7 @@ test.describe('Neo.ai.daemons.services.DataIntegrityDiagnosisService', () => {
 
         const decision = await service.gatherAndDiagnose();
 
-        expect(decision.status).toBe('healed');
+        expect(decision.status).toBe('unresolved');
         expect(decision.heals).toHaveLength(2);
         const memHeal = decision.heals.find(h => h.collection === 'neo-agent-memory');
         expect(memHeal.outcome).toMatchObject({status: 'failed'});
@@ -374,5 +374,134 @@ test.describe('Neo.ai.daemons.services.DataIntegrityDiagnosisService', () => {
         expect(actuator.calls.applyHeal).toEqual([
             expect.objectContaining({action: 'defrag', collection: 'neo-knowledge-base', now: OBSERVED_AT})
         ]);
+    });
+
+    test('deferred actionable heal stays visibly unresolved (never healed), preserves serving fence, and never closes half-open circuit (#3047)', async () => {
+        const events = [],
+              lifts  = [],
+              service = createService({
+                  evidenceGatherer   : async () => [
+                      {collection: 'neo-agent-memory', rowCount: 4, mismatchedVectorCount: 1, dimensionSampledCount: 4}
+                  ],
+                  liftQuarantine     : async collection => { lifts.push(collection); return true; },
+                  systemicCircuitGate: async () => ({open: false, status: 'half-open-probe'}),
+                  recordCircuitEvent : async event => { events.push(event.type); },
+                  recoveryActuator   : {
+                      async applyHeal({action, collection}) {
+                          return {action, collection, status: 'deferred', detail: `no heal operation wired for '${action}'`, healedAt: OBSERVED_AT};
+                      }
+                  }
+              });
+
+        const decision = await service.gatherAndDiagnose();
+
+        expect(decision.status).toBe('deferred');
+        expect(decision.status).not.toBe('healed');
+        expect(decision.classifications).toEqual([
+            expect.objectContaining({collection: 'neo-agent-memory', mode: 'dimension-targeted', terminalAction: 're-embed-rows'})
+        ]);
+        expect(decision.heals).toEqual([
+            expect.objectContaining({collection: 'neo-agent-memory', action: 're-embed-rows', outcome: expect.objectContaining({status: 'deferred'})})
+        ]);
+        expect(lifts).toEqual([]);
+        expect(events).toEqual([]);
+    });
+
+    test('all-failed or gate-held actionable heals report unresolved rather than healed (#3047)', async () => {
+        const service = createService({
+            evidenceGatherer: async () => [walStall()],
+            recoveryActuator: {
+                async applyHeal({action, collection}) {
+                    return {action, collection, status: 'rate-limited', detail: 'rate limit hit', healedAt: OBSERVED_AT};
+                }
+            }
+        });
+
+        const decision = await service.gatherAndDiagnose();
+
+        expect(decision.status).toBe('unresolved');
+        expect(decision.status).not.toBe('healed');
+    });
+
+    test('preserves containment via fallback quarantine when confirmed repair is deferred/failed without masking unresolved status', async () => {
+        const calls   = [],
+              service = createService({
+                  evidenceGatherer: async () => [
+                      {collection: 'neo-agent-memory', rowCount: 4, mismatchedVectorCount: 1, dimensionSampledCount: 4}
+                  ],
+                  recoveryActuator: {
+                      async applyHeal(req) {
+                          calls.push(req);
+                          if (req.action === 'quarantine') {
+                              return {action: 'quarantine', collection: req.collection, status: 'quarantined', healedAt: OBSERVED_AT};
+                          }
+                          return {action: req.action, collection: req.collection, status: 'deferred', healedAt: OBSERVED_AT};
+                      }
+                  }
+              });
+
+        const decision = await service.gatherAndDiagnose();
+
+        expect(decision.status).toBe('deferred');
+        expect(decision.classifications).toEqual([
+            expect.objectContaining({collection: 'neo-agent-memory', mode: 'dimension-targeted', terminalAction: 're-embed-rows'})
+        ]);
+        expect(calls.map(c => c.action)).toEqual(['re-embed-rows', 'quarantine']);
+        expect(decision.heals).toEqual([
+            expect.objectContaining({
+                collection : 'neo-agent-memory',
+                action     : 're-embed-rows',
+                mode       : 'dimension-targeted',
+                outcome    : expect.objectContaining({status: 'deferred'}),
+                containment: expect.objectContaining({action: 'quarantine', status: 'quarantined'})
+            })
+        ]);
+    });
+
+    test('preserves unresolved aggregate status when 1/4 targeted is deferred alongside a quarantined sibling', async () => {
+        const service = createService({
+            evidenceGatherer: async () => [
+                {collection: 'neo-agent-memory',   rowCount: 4, mismatchedVectorCount: 1, dimensionSampledCount: 4},
+                {collection: 'neo-agent-sessions', rowCount: 4, missingFromVectorCount: 4, documentsPresentCount: 0, documentsAbsentCount: 4, documentsVerifiedCount: 4, documentPresenceComplete: true}
+            ],
+            recoveryActuator: {
+                async applyHeal({action, collection}) {
+                    if (action === 're-embed-rows') {
+                        return {action, collection, status: 'deferred', healedAt: OBSERVED_AT};
+                    }
+                    return {action, collection, status: 'quarantined', healedAt: OBSERVED_AT};
+                }
+            }
+        });
+
+        const decision = await service.gatherAndDiagnose();
+
+        expect(decision.status).toBe('deferred');
+        expect(decision.status).not.toBe('healed');
+        expect(decision.heals.map(h => [h.collection, h.action, h.outcome.status])).toEqual([
+            ['neo-agent-memory',   're-embed-rows', 'deferred'],
+            ['neo-agent-sessions', 'quarantine',    'quarantined']
+        ]);
+    });
+
+    test('never reports clean alongside an unavailable dimension probe when no verified row exists', async () => {
+        const service = createService({
+            evidenceGatherer: async () => ({
+                rows  : [],
+                probes: {
+                    coverage        : {status: 'ok'},
+                    dimensions      : {status: 'probe-unavailable', probeError: 'neo-agent-memory: incomplete-response', incompleteCollections: ['neo-agent-memory']},
+                    documentPresence: {status: 'ok'},
+                    kbDeadElements  : {status: 'clean'}
+                }
+            }),
+            recoveryActuator: fakeActuator()
+        });
+
+        const decision = await service.gatherAndDiagnose();
+
+        expect(decision.status).toBe('probe-unavailable');
+        expect(decision.status).not.toBe('clean');
+        expect(decision.probes.dimensions.status).toBe('probe-unavailable');
     });
 });

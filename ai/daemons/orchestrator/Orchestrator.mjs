@@ -75,9 +75,10 @@ import {
     appendRestoreTargetSetTransition,
     readRestoreTargetSetTransitions
 } from '../../services/memory-core/helpers/restoreTargetSetStateStore.mjs';
-import {interpretCoverageAudit}                 from './services/dataIntegrityCoverageDiagnosis.mjs';
-import {assembleDataIntegrityEvidence}          from './services/dataIntegrityEvidenceAssembler.mjs';
-import {createLiveDimensionConsistencyGatherer} from './services/dimensionConsistencyGatherer.mjs';
+import {
+    createDataIntegrityEvidenceGatherer,
+    DEFAULT_DOCUMENT_PRESENCE_SAMPLE_SIZE
+} from './services/dataIntegrityEvidenceGatherer.mjs';
 import {
     createLiveKbDeadElementGatherer,
     readLiveKbDeadElements
@@ -1332,8 +1333,8 @@ export class Orchestrator extends OrchestratorBase {
     get dataIntegrityServiceId() { return 'mc-server'; }
     /**
      * @summary Builds the read-only Chroma vector-coverage gatherer for the data-integrity sweep, bound
-     * to the unified Chroma persist dir (AiConfig SSOT leaf, read here at the use-site per the config-SSOT
-     * discipline) over the Memory Core collections.
+     * to the unified Chroma persist dir and configured Memory Core collections (AiConfig SSOT leaves read
+     * here at the use-site).
      * @returns {Function} `() => Promise<{collections:Object[]}>`
      */
     get dataIntegrityCoverageGatherer() {
@@ -1341,9 +1342,12 @@ export class Orchestrator extends OrchestratorBase {
         return () => auditChromaVectorCoverage({
             snapshotPath   : path.join(dataDir, 'chroma.sqlite3'),
             persistDir     : dataDir,
-            collectionNames: ['neo-agent-memory', 'neo-agent-sessions']
+            collectionNames: [memoryCoreConfig.collections.memory, memoryCoreConfig.collections.session],
+            sampleSize     : DEFAULT_DOCUMENT_PRESENCE_SAMPLE_SIZE
         });
     }
+    /** @summary Storage router seam for the data-integrity sweep probes (overridable in unit tests). */
+    get dataIntegrityStorageRouter() { return StorageRouter; }
     /** @summary Durable state file tracking in-flight autonomous KB `defrag` heal attempts. */
     get kbDefragHealStatePath() {
         return path.join(this.dataDir, 'defrag-state', 'knowledge-base-heal.json');
@@ -1380,43 +1384,17 @@ export class Orchestrator extends OrchestratorBase {
      * @returns {Function} `async () => Promise<{rows: Object[], probes: Object}>`
      */
     get dataIntegrityEvidenceGatherer() {
-        const serviceId         = this.dataIntegrityServiceId,
-              dimensionGatherer = createLiveDimensionConsistencyGatherer({
-                  storageRouter    : StorageRouter,
-                  expectedDimension: AiConfig.vectorDimension,
-                  serviceId
-              });
-        return async () => {
-            const observedAt = Date.now();
-            let   coverage;
-
-            try {
-                coverage = interpretCoverageAudit({...await this.dataIntegrityCoverageGatherer(), observedAt, serviceId});
-            } catch (error) {
-                coverage = {measuredCollections: [], probe: {status: 'probe-unavailable', probeError: error?.message ?? String(error)}};
-            }
-
-            const [dimensionDiagnosis, kbOutcome] = await Promise.all([
-                dimensionGatherer(observedAt),
-                this.dataIntegrityKbDeadElementGatherer(observedAt)
-            ]);
-
-            const {diagnosis: kbDiagnosis = null, ...kbProbe} = kbOutcome || {
-                status: 'probe-unavailable', probeError: 'kb dead-element gatherer returned no outcome'
-            };
-
-            const {measuredCollections, probe: coverageProbe} = coverage,
-                  diagnoses = [coverage.diagnosis, dimensionDiagnosis, kbDiagnosis].filter(Boolean);
-
-            if (!diagnoses.length && !measuredCollections.length && coverageProbe.status !== 'ok' && kbProbe.status !== 'clean') {
-                throw new Error(`${coverageProbe.probeError}; kbDeadElements: ${kbProbe.probeError || kbProbe.reason || kbProbe.status}`);
-            }
-
-            return {
-                rows  : assembleDataIntegrityEvidence({diagnoses, measuredCollections, serviceId}),
-                probes: {coverage: coverageProbe, kbDeadElements: kbProbe}
-            };
-        };
+        return createDataIntegrityEvidenceGatherer({
+            serviceId        : this.dataIntegrityServiceId,
+            expectedDimension: AiConfig.vectorDimension,
+            storageRouter    : this.dataIntegrityStorageRouter ?? StorageRouter,
+            collectionNames  : {
+                memory : memoryCoreConfig.collections.memory,
+                session: memoryCoreConfig.collections.session
+            },
+            gatherCoverage      : () => this.dataIntegrityCoverageGatherer(),
+            gatherKbDeadElements: observedAt => this.dataIntegrityKbDeadElementGatherer(observedAt)
+        });
     }
     get graphLogCompactionEnabled()      { return AiConfig.orchestrator.graphLogCompaction.enabled;      }
     // local-only lane: the aggregation reads checkout-bound sources (resources/content, git log origin/dev,

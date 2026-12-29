@@ -607,7 +607,8 @@ test.describe('kbDeadElementGatherer — read-only Chroma 1.5.9 observation & is
 
         const decision = await service.gatherAndDiagnose();
 
-        expect(decision.status).toBe('healed');
+        // Unavailable (`deferred`) heal stays visibly unresolved — never certified as `healed`.
+        expect(decision.status).toBe('deferred');
         expect(decision.probes).toMatchObject({
             coverage      : {status: 'probe-unavailable', probeError: 'spawn sqlite3 ENOENT'},
             kbDeadElements: {

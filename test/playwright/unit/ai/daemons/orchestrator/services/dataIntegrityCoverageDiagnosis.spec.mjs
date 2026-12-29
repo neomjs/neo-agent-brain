@@ -1,7 +1,7 @@
-import {test, expect}                        from '@playwright/test';
-import Neo                                   from 'neo.mjs/src/Neo.mjs';
-import * as core                             from 'neo.mjs/src/core/_export.mjs';
-import {buildDataIntegrityCoverageDiagnosis} from '../../../../../../../ai/daemons/orchestrator/services/dataIntegrityCoverageDiagnosis.mjs';
+import {test, expect}                                                from '@playwright/test';
+import Neo                                                           from 'neo.mjs/src/Neo.mjs';
+import * as core                                                     from 'neo.mjs/src/core/_export.mjs';
+import {buildDataIntegrityCoverageDiagnosis, interpretCoverageAudit} from '../../../../../../../ai/daemons/orchestrator/services/dataIntegrityCoverageDiagnosis.mjs';
 
 // Pure detect-producer (no I/O). Turns a Chroma vector-coverage audit into a data-integrity
 // recovery-diagnosis when a collection is "up but data-gutted"; returns null when clean.
@@ -67,5 +67,42 @@ test.describe('buildDataIntegrityCoverageDiagnosis — data-integrity coverage-d
     test('rejects missing serviceId / non-finite observedAt', () => {
         expect(() => buildDataIntegrityCoverageDiagnosis({coverageResult: {collections: []}, observedAt: 1})).toThrow('serviceId');
         expect(() => buildDataIntegrityCoverageDiagnosis({coverageResult: {collections: []}, serviceId: 'mc'})).toThrow('observedAt');
+    });
+
+    test('interpretCoverageAudit surfaces measured collectionSizes and transient bounded gapIdsByCollection without leaking ids into diagnosis (#3047)', () => {
+        const result = interpretCoverageAudit({
+            collections: [
+                {
+                    name                   : 'neo-agent-memory',
+                    ok                     : false,
+                    metadataRowCount       : 42,
+                    missingFromVectorCount : 3,
+                    extraInVectorCount     : 0,
+                    missingFromVectorSample: ['secret-id-1', 'secret-id-2', 'secret-id-3']
+                },
+                {
+                    name                   : 'neo-agent-sessions',
+                    ok                     : true,
+                    metadataRowCount       : 10,
+                    missingFromVectorCount : 0,
+                    extraInVectorCount     : 0
+                }
+            ],
+            observedAt      : 1000,
+            serviceId       : 'mc-server',
+            maxGapSampleSize: 2
+        });
+
+        expect(result.measuredCollections).toEqual(['neo-agent-memory', 'neo-agent-sessions']);
+        expect(result.collectionSizes).toEqual({'neo-agent-memory': 42, 'neo-agent-sessions': 10});
+        expect(result.missingCountsByCollection).toEqual({'neo-agent-memory': 3});
+        expect(result.gapIdsByCollection).toEqual({'neo-agent-memory': ['secret-id-1', 'secret-id-2']});
+        expect(result.probe).toEqual({status: 'ok'});
+
+        // Privacy: no gap ids ever enter the persisted diagnosis event
+        const serialized = JSON.stringify(result.diagnosis);
+        expect(serialized).not.toContain('secret-id-1');
+        expect(serialized).not.toContain('secret-id-2');
+        expect(serialized).not.toContain('secret-id-3');
     });
 });
