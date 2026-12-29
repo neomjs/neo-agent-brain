@@ -53,6 +53,7 @@ import {
     createDiagnosticError,
     createDeploymentStateSnapshot,
     foldDockerDeathEvents,
+    foldDockerDeathWindow,
     hasLookupFailure,
     hasPositiveRestartSettlementEvidence,
     isAppliedRestartSettlementCandidate,
@@ -285,8 +286,7 @@ export class DeploymentStateBridgeService extends Base {
     writeInFlight         = false
     statsSamplesByService = new Map()
     engineDiskSamples     = []
-    eventCursorByService  = new Map()
-    recentDeathsByService = new Map()
+    deathWindowByService  = new Map()
 
     /**
      * Startup-log heads, keyed by `serviceKey`, holding `{startedAt, record}`.
@@ -770,13 +770,13 @@ export class DeploymentStateBridgeService extends Base {
                       events      = await read('events', eventWindow);
 
                 if (events !== null) {
-                    deaths = foldDockerDeathEvents(
-                        events.events,
-                        this.recentDeathsByService.get(serviceKey),
-                        bridgeConfig.recentDeathLimit
-                    );
-                    this.recentDeathsByService.set(serviceKey, deaths);
-                    this.eventCursorByService.set(serviceKey, events.appliedUntil || eventWindow.until);
+                    const until    = events.appliedUntil || eventWindow.until,
+                          previous = this.deathWindowByService.get(serviceKey),
+                          next     = foldDockerDeathWindow(events.events, previous, bridgeConfig.recentDeathLimit,
+                              Date.parse(until) - bridgeConfig.eventLookbackMs);
+
+                    this.deathWindowByService.set(serviceKey, {...next, until});
+                    deaths = next.deaths;
                     deathRead = makeDeathRead('available');
                 } else {
                     deathRead = makeDeathRead('unavailable', errors.find(entry => entry?.operation === 'events')?.reason || 'event-read-failed');
@@ -1467,7 +1467,7 @@ export class DeploymentStateBridgeService extends Base {
         const
             lookbackMs = AiConfig.orchestrator.deploymentStateBridge.eventLookbackMs,
             now        = Number.isFinite(observedAt) ? observedAt : this.now(),
-            cursorMs   = Date.parse(this.eventCursorByService.get(serviceKey) || ''),
+            cursorMs   = Date.parse(this.deathWindowByService.get(serviceKey)?.until || ''),
             sinceMs    = Number.isFinite(cursorMs)
                 ? Math.max(0, cursorMs - 1000)
                 : now - lookbackMs;
