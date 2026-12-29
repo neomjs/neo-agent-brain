@@ -818,6 +818,7 @@ test.describe('deferencePhraseMatch completed headed-run stop confirmation carve
         for (const text of [
             completedStop,
             completedScreenStop,
+            'I have stopped all my headed runs. I’ll use headless testing exclusively unless you explicitly request otherwise.',
             'I stopped all headed browser tests and will stick to headless mode unless you explicitly request otherwise.',
             'All visible Playwright windows have been closed. Running headless exclusively unless you ask for headed runs.',
             '- All my headed runs are stopped\n- I’ll use headless testing exclusively unless you explicitly request otherwise'
@@ -846,6 +847,13 @@ test.describe('deferencePhraseMatch completed headed-run stop confirmation carve
             ['mere intention to switch without completed stop', 'I’ll switch to headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
             ['planned stop is not completed (I will)', 'I’ll stop all headed runs and use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
             ['planned stop is not completed (my plan)', 'My plan is to stop all headed runs and use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['conditional future Once clause is not completed', 'Once all my headed runs are stopped, I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['conditional future After clause is not completed', 'After I have stopped my headed runs, I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['conditional future When clause is not completed', 'When all my headed runs are stopped, I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['conditional If clause is not completed', 'If all my headed runs are stopped, I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['unanswered question Have I stopped is not an asserted stop', 'Have I stopped all my headed runs? I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['unanswered question Are all stopped is not an asserted stop', 'Are all my headed runs stopped? I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['declarative question mark is not an asserted stop', 'All my headed runs are stopped? I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
             ['negated stop does not carve', 'My headed runs are not stopped yet. I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
             ['contracted negated stop does not carve', "My headed runs aren't stopped yet. I’ll use headless testing exclusively unless you explicitly request otherwise.", 'unless you'],
             ['blanket testing without headless commitment', '**All my headed runs are stopped.** I’ll keep testing unless you explicitly request otherwise.', 'unless you'],
