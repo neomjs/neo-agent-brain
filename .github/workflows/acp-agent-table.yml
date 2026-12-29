@@ -1,0 +1,235 @@
+name: ACP Agent Compatibility Table
+
+# Nightly check of ACP registry agents (`install` + `hello`) split across two isolated jobs:
+# - Job 1 (`walk`): runs foreign agent programs inside a clean Node container with `permissions: {}`,
+#   `persist-credentials: false`, and zero secrets, uploading only scrubbed JSON reports.
+# - Job 2 (`publish`): runs zero foreign agent code; merges automated + manual reports, opens or
+#   updates a PR targeting `dev` only when semantic table state changes, and reconciles green<->red
+#   regression issues.
+#
+# Pull requests touching this surface run a fast offline fixture smoke check across both jobs
+# (Job 1 in the isolated container, Job 2 in `--dry-run` mode) without touching the public internet.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      agents:
+        description: 'Optional comma-separated agent IDs to walk (leave blank for all Linux-runnable entries)'
+        required: false
+        type: string
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/acp-agent-table.yml'
+      - 'ai/services/fleet/acp/agentTable.mjs'
+      - 'ai/services/fleet/acp/Seat.mjs'
+      - 'ai/services/fleet/acp/Walk.mjs'
+      - 'ai/services/fleet/acp/registrySnapshot.json'
+      - 'ai/scripts/diagnostics/acpWalk.mjs'
+      - 'ai/scripts/diagnostics/runAcpWalkBatch.mjs'
+      - 'ai/scripts/diagnostics/updateAcpAgentTable.mjs'
+      - 'learn/agentos/agents/**'
+
+permissions: {}
+
+concurrency:
+  group: acp-agent-table-${{ github.event_name == 'pull_request' && github.ref || 'nightly' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  walk:
+    name: walk (isolated)
+    runs-on: ubuntu-latest
+    container:
+      image: node:24
+    permissions: {}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository without credentials
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Materialize local Brain config template
+        run: npm run prepare
+
+      - name: Run offline fixture smoke batch (pull_request)
+        if: github.event_name == 'pull_request'
+        run: |
+          mkdir -p acp-walk-out/reports
+          node -e '
+            const fs = require("node:fs");
+            const registry = {
+              version: "1.0.0",
+              agents: [
+                {id: "fixture-pass", name: "Fixture Pass", version: "1.0.0", distribution: {npx: {package: "fixture-pass"}}},
+                {id: "fixture-timeout", name: "Fixture Timeout", version: "1.0.0", distribution: {npx: {package: "fixture-timeout"}}},
+                {id: "fixture-noise", name: "Fixture Noise", version: "1.0.0", distribution: {npx: {package: "fixture-noise"}}},
+                {
+                  id: "fixture-broken-archive",
+                  name: "Fixture Broken Archive",
+                  version: "1.0.0",
+                  distribution: {
+                    binary: {
+                      "linux-x86_64": {archive: "https://127.0.0.1:1/broken.tar.gz", cmd: "./agent"},
+                      "linux-aarch64": {archive: "https://127.0.0.1:1/broken.tar.gz", cmd: "./agent"}
+                    }
+                  }
+                }
+              ]
+            };
+            fs.writeFileSync("acp-walk-out/registry.json", JSON.stringify(registry, null, 2) + "\n");
+          '
+          node ./ai/scripts/diagnostics/runAcpWalkBatch.mjs \
+            --registry-file acp-walk-out/registry.json \
+            --agents fixture-pass,fixture-timeout,fixture-noise,fixture-broken-archive \
+            --concurrency 4 \
+            --agent-timeout 15 \
+            --start-timeout-ms 1000 \
+            --fixture-command "fixture-pass=node ${PWD}/test/playwright/unit/ai/services/fleet/fixtures/acpAgent.mjs" \
+            --fixture-command "fixture-timeout=node -e setTimeout(()=>{},60000)" \
+            --fixture-command "fixture-noise=node -e console.log('banner')" \
+            --out-dir acp-walk-out/reports
+
+      - name: Run nightly ACP registry walk batch
+        if: github.event_name != 'pull_request'
+        env:
+          INPUT_AGENTS: ${{ inputs.agents }}
+        run: |
+          mkdir -p acp-walk-out/reports
+          EXTRA_ARGS=()
+          if [ -n "$INPUT_AGENTS" ]; then
+            EXTRA_ARGS+=(--agents "$INPUT_AGENTS")
+          fi
+          node ./ai/scripts/diagnostics/runAcpWalkBatch.mjs \
+            --fetch-registry https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json \
+            --resolved-registry-out acp-walk-out/registry.json \
+            --out-dir acp-walk-out/reports \
+            --concurrency 10 \
+            --agent-timeout 90 \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Upload scrubbed JSON walk reports
+        uses: actions/upload-artifact@v7
+        with:
+          name: acp-walk-reports
+          path: |
+            acp-walk-out/registry.json
+            acp-walk-out/reports/*.json
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: publish table
+    needs: [walk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && '' || 'dev' }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Download scrubbed JSON reports
+        uses: actions/download-artifact@v8
+        with:
+          name: acp-walk-reports
+          path: acp-walk-out
+
+      - name: Verify fixture table pipeline in dry-run (pull_request)
+        if: github.event_name == 'pull_request'
+        run: |
+          node ./ai/scripts/diagnostics/updateAcpAgentTable.mjs \
+            --registry-file acp-walk-out/registry.json \
+            --auto-dir acp-walk-out/reports \
+            --manual-dir acp-walk-out/no-manual \
+            --state-file acp-walk-out/no-state.json \
+            --summary-out acp-walk-out/summary.json \
+            --dry-run
+          node -e '
+            const fs = require("node:fs");
+            const summary = JSON.parse(fs.readFileSync("acp-walk-out/summary.json", "utf8"));
+            const byId = Object.fromEntries(summary.rows.map(row => [row.id, row.starts]));
+            const expected = {
+              "fixture-pass": "passed",
+              "fixture-timeout": "no answer",
+              "fixture-noise": "stdout noise",
+              "fixture-broken-archive": "broken archive"
+            };
+            for (const [id, label] of Object.entries(expected)) {
+              if (byId[id] !== label) {
+                console.error(`Smoke mismatch for ${id}: got ${JSON.stringify(byId[id])}, expected ${JSON.stringify(label)}`);
+                process.exit(1);
+              }
+            }
+            console.log("PR fixture smoke verified:", byId);
+          '
+
+      - name: Update ACP agent compatibility table and reconcile issues
+        if: github.event_name != 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node ./ai/scripts/diagnostics/updateAcpAgentTable.mjs \
+            --registry-file acp-walk-out/registry.json \
+            --auto-dir acp-walk-out/reports \
+            --summary-out acp-walk-out/summary.json \
+            --reconcile-issues \
+            --repo "${{ github.repository }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+      - name: Open or update pull request when semantic table state changed
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CHANGED="$(node -e 'const s = JSON.parse(require("node:fs").readFileSync("acp-walk-out/summary.json", "utf8")); console.log(s.changed ? "true" : "false")')"
+          if [ "$CHANGED" != "true" ]; then
+            echo "No semantic ACP agent table changes; skipping commit and pull request."
+            exit 0
+          fi
+
+          COMMIT_MSG="$(node -e 'const s = JSON.parse(require("node:fs").readFileSync("acp-walk-out/summary.json", "utf8")); process.stdout.write(s.commitMessage)')"
+          BRANCH="automation/acp-agent-table"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add learn/agentos/agents/README.md learn/agentos/agents/state.json
+
+          if git diff --cached --quiet; then
+            echo "No file changes staged; skipping commit."
+            exit 0
+          fi
+
+          git commit -m "$COMMIT_MSG"
+          git push --force-with-lease origin "$BRANCH"
+
+          EXISTING_PR="$(gh pr list --base dev --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --body "$COMMIT_MSG"
+          else
+            gh pr create \
+              --base dev \
+              --head "$BRANCH" \
+              --title "docs(acp): update ACP agent compatibility table" \
+              --body "$COMMIT_MSG"
+          fi

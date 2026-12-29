@@ -1,5 +1,5 @@
 import {execFile}            from 'node:child_process';
-import {randomInt}           from 'node:crypto';
+import crypto, {randomInt}   from 'node:crypto';
 import fs                    from 'node:fs';
 import os                    from 'node:os';
 import path                  from 'node:path';
@@ -8,7 +8,16 @@ import AiConfig              from '../../../config.mjs';
 import Base                  from 'neo.mjs/src/core/Base.mjs';
 import Seat                  from './Seat.mjs';
 import WalkServer            from './WalkServer.mjs';
+import {
+    detectArchiveFormat,
+    extractArchiveSafe,
+    verifyExtractedCommand
+}                             from './installArchive.mjs';
 import {applyAcpAgentQuirks} from './quirks/index.mjs';
+import {
+    parseRegistryDocument,
+    resolvePlatformTargets
+}                             from './registrySchema.mjs';
 import {resolveExecutable}   from '../ambientPath.mjs';
 import {pickAmbientEnv}      from '../deriveHarnessLaunchSpec.mjs';
 import {redactCredentials}   from '../redactCredentials.mjs';
@@ -87,6 +96,11 @@ class Walk extends Base {
          */
         env: null,
         /**
+         * Optional `fetch` override for deterministic offline unit tests. Production leaves `null`.
+         * @member {Function|null} fetchImpl=null
+         */
+        fetchImpl: null,
+        /**
          * An empty home folder for the agent, instead of the person's with its logins and settings.
          * @member {Boolean} freshHome=false
          */
@@ -111,6 +125,11 @@ class Walk extends Base {
          * @member {Number} protocolVersion=1
          */
         protocolVersion: 1,
+        /**
+         * Optional local ACP registry JSON file to read instead of fetching the public registry URL.
+         * @member {String|null} registryFile=null
+         */
+        registryFile: null,
         /**
          * How long one turn may take, in milliseconds.
          * @member {Number} turnTimeoutMs=180000
@@ -255,7 +274,15 @@ class Walk extends Base {
         try {
             await seat.start()
         } catch (error) {
-            if (!seat.agent) throw error;
+            if (!seat.agent) {
+                const foreignLines = seat.connection?.foreignLines ?? seat.lastForeignLines ?? 0;
+
+                if (foreignLines > 0) {
+                    throw new Error(`${error.message} (non-JSON stdout before first ACP message: ${foreignLines} line${foreignLines === 1 ? '' : 's'})`)
+                }
+
+                throw error
+            }
 
             me.sessionError = error
         }
@@ -264,14 +291,16 @@ class Walk extends Base {
     }
 
     /**
-     * @summary Checks the supplied executable without starting it, or prepares the registry package.
+     * @summary Checks the supplied executable without starting it, or prepares the registry package
+     * or platform binary archive inside the walk's temporary folder.
      * The hello step verifies that the launched program speaks ACP.
      * @returns {Promise<String|{note: String, result: String}>}
      * @protected
      */
     async install() {
-        let me = this,
-            agent, npx, response;
+        let me      = this,
+            fetchFn = me.fetchImpl ?? globalThis.fetch,
+            agent, binaryTarget, npx, registryDoc, response;
 
         if (me.command != null) {
             const
@@ -288,10 +317,104 @@ class Walk extends Base {
             return 'the executable is available'
         }
 
-        response = await fetch(AiConfig.fleet.acp.registryUrl, {signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)});
-        agent    = (await response.json()).agents.find(({id}) => id === me.agentId);
+        if (me.registryFile) {
+            const parsed = parseRegistryDocument(JSON.parse(fs.readFileSync(me.registryFile, 'utf8')));
+
+            if (!parsed.ok) {
+                throw new Error(`Invalid ACP registry file: ${parsed.reason}`)
+            }
+
+            registryDoc = parsed
+        } else {
+            response    = await fetchFn(AiConfig.fleet.acp.registryUrl, {signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)});
+            registryDoc = await response.json()
+        }
+
+        agent = registryDoc.agents.find(({id}) => id === me.agentId);
 
         if (!agent) throw new Error(`the registry has no agent "${me.agentId}"`);
+
+        const {targets} = resolvePlatformTargets();
+
+        binaryTarget = agent.distribution?.binary
+            ? targets.find(key => Object.prototype.hasOwnProperty.call(agent.distribution.binary, key))
+            : null;
+
+        if (binaryTarget) {
+            const
+                spec       = agent.distribution.binary[binaryTarget],
+                archiveUrl = spec.archive;
+
+            if (typeof archiveUrl !== 'string' || !/^https:\/\//i.test(archiveUrl)) {
+                throw new Error(`broken archive URL must use https: "${archiveUrl}"`)
+            }
+
+            let archiveResponse;
+
+            try {
+                archiveResponse = await fetchFn(archiveUrl, {signal: AbortSignal.timeout(me.turnTimeoutMs)})
+            } catch (error) {
+                throw new Error(`download failed for archive: ${error.message}`)
+            }
+
+            if (!archiveResponse || !archiveResponse.ok) {
+                throw new Error(`download failed with HTTP ${archiveResponse?.status ?? 'unknown'} for archive`)
+            }
+
+            const
+                archiveBuffer = Buffer.from(await archiveResponse.arrayBuffer()),
+                actualSha     = crypto.createHash('sha256').update(archiveBuffer).digest('hex'),
+                expectedSha   = typeof spec.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(spec.sha256)
+                    ? spec.sha256.toLowerCase()
+                    : null;
+
+            if (expectedSha) {
+                const
+                    actualBuf   = Buffer.from(actualSha, 'hex'),
+                    expectedBuf = Buffer.from(expectedSha, 'hex');
+
+                if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+                    throw new Error(`sha256 checksum mismatch for archive (expected ${expectedSha}, got ${actualSha})`)
+                }
+            }
+
+            const
+                installDir  = path.join(me.root, 'install'),
+                format      = detectArchiveFormat(archiveUrl),
+                tempArchive = (format === 'tar.bz2' || format === 'tar.xz')
+                    ? path.join(me.root, `download.${format}`)
+                    : null;
+
+            fs.mkdirSync(installDir, {recursive: true});
+
+            try {
+                if (tempArchive) {
+                    fs.writeFileSync(tempArchive, archiveBuffer)
+                }
+
+                await extractArchiveSafe({
+                    archiveBuffer,
+                    archivePath: tempArchive,
+                    cmd        : spec.cmd,
+                    format,
+                    targetDir  : installDir
+                })
+            } finally {
+                if (tempArchive) {
+                    fs.rmSync(tempArchive, {force: true})
+                }
+            }
+
+            const {command: resolvedCommand} = await verifyExtractedCommand(installDir, spec.cmd);
+
+            me.seat.set({
+                args   : Array.isArray(spec.args) ? [...spec.args] : [],
+                command: resolvedCommand,
+                env    : {...spec.env, ...me.seat.env}
+            });
+
+            return `${binaryTarget} archive`
+        }
 
         ({npx} = agent.distribution);
 

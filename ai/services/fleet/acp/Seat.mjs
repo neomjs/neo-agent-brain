@@ -429,6 +429,12 @@ class Seat extends Base {
      */
     serverCalls = new Map()
     /**
+     * Number of non-JSON stdout lines observed on the last exited connection.
+     * @member {Number} lastForeignLines=0
+     * @protected
+     */
+    lastForeignLines = 0
+    /**
      * Streaming secret redactor bound to the active child process's stderr pipe.
      * @member {{flush: Function, hasPending: Function, push: Function, reset: Function}|null} stderrRedactor=null
      * @protected
@@ -980,13 +986,14 @@ class Seat extends Base {
                 listeners: {close: me.onConnectionClose, event: me.onProtocolEvent, scope: me},
                 output   : child.stdout
             }),
-            endState    : 'failed',
-            ending      : null,
-            exit        : Promise.withResolvers(),
-            exitReason  : null,
+            endState        : 'failed',
+            ending          : null,
+            exit            : Promise.withResolvers(),
+            exitReason      : null,
+            lastForeignLines: 0,
             stderrRedactor,
-            turnDone    : null,
-            updateStream: null
+            turnDone        : null,
+            updateStream    : null
         });
 
         child.on('error', Neo.emptyFn);
@@ -1038,16 +1045,17 @@ class Seat extends Base {
         me.flushUpdateStream();
 
         Object.assign(me, {
-            child         : null,
-            connection    : null,
-            exitReason    : me.redact(me.endState === 'stopped' ? 'the seat was stopped' : message),
-            pendingReload : null,
-            queue         : preservingForReconnect ? queue : [],
-            stderrRedactor: null,
-            turn          : null,
-            turnDone      : null,
-            updateStream  : null,
-            wakeQueue     : preservingForReconnect ? me.wakeQueue : []
+            child           : null,
+            connection      : null,
+            exitReason      : me.redact(me.endState === 'stopped' ? 'the seat was stopped' : message),
+            lastForeignLines: connection?.foreignLines ?? 0,
+            pendingReload   : null,
+            queue           : preservingForReconnect ? queue : [],
+            stderrRedactor  : null,
+            turn            : null,
+            turnDone        : null,
+            updateStream    : null,
+            wakeQueue       : preservingForReconnect ? me.wakeQueue : []
         });
 
         me.pendingPermissions = 0;
