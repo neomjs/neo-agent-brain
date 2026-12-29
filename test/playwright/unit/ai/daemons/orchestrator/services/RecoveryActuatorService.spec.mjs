@@ -2120,6 +2120,28 @@ test.describe('Neo.ai.daemons.services.RecoveryActuatorService', () => {
             expect(result.error).toContain('missing context');
             expect(runtimeCalls).toEqual([]);
         });
+
+        test('AC-5: reconfigure fails closed on both V8 heap ceiling knobs for missing runtime facts before any override write or restart', async () => {
+            for (const {serviceKey, knob, leaf, proposedMb} of [
+                {serviceKey: 'kb-server', knob: 'kb-server-heap-ceiling', leaf: 'deploy.kbServer.heapCeilingMb', proposedMb: 1152},
+                {serviceKey: 'mc-server', knob: 'mc-server-heap-ceiling', leaf: 'deploy.mcServer.heapCeilingMb', proposedMb: 1280}
+            ]) {
+                const overrideDir             = path.join(tmpDir, `reconfigure-heap-${serviceKey}`),
+                      {service, runtimeCalls} = createService({serviceConfig: {recoveryOverrideDir: overrideDir}});
+
+                const result = await service.apply(serviceKey, 'reconfigure', {
+                    knob,
+                    knobValues    : {[leaf]: proposedMb},
+                    now           : 100_000,
+                    targetIdentity: {kind: 'compose-service', id: serviceKey}
+                });
+
+                expect(result, serviceKey).toMatchObject({status: 'failed', reasonCode: 'executor-failed'});
+                expect(result.error, serviceKey).toContain('missing context');
+                expect(runtimeCalls, serviceKey).toEqual([]);
+                expect(existsSync(path.join(overrideDir, RECOVERY_OVERRIDE_FILENAME)), serviceKey).toBe(false);
+            }
+        });
     });
 
     test.describe('the futility breaker, WIRED — a heal that cannot work must stop, not slow down', () => {

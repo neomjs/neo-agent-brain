@@ -1,22 +1,38 @@
 #!/usr/bin/env node
-import {execFile}               from 'node:child_process';
-import {createHash, randomUUID} from 'node:crypto';
-import * as fs                  from 'node:fs/promises';
-import os                       from 'node:os';
-import path                     from 'node:path';
-import {promisify}              from 'node:util';
+import {execFile}   from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import * as fs      from 'node:fs/promises';
+import os           from 'node:os';
+import path         from 'node:path';
+import {promisify}  from 'node:util';
 
 import {
     admitLedgerPrescriptions,
     LEDGER_REFUSALS
 } from '../../services/memory-core/helpers/deploymentPrescriptionLedger.mjs';
 import {renderPrescribedEnvironment} from '../../services/memory-core/helpers/deploymentPrescriptionEnvironment.mjs';
-import {writeFileAtomic}             from '../../services/shared/atomicFileWrite.mjs';
+import {
+    buildFinalizedSidecarRecord,
+    buildWriteAheadSidecarRecord,
+    carrierStatIdentity,
+    deliveredSidecarPath,
+    digestContent,
+    MATERIALIZATION_RECORD_TYPE,
+    OWNERSHIP_SCHEMA_VERSION,
+    readDeliveredSidecar,
+    RECEIPT_RECORD_TYPE,
+    resolvePriorDeliveredOwnership,
+    scanEnvironmentStatements,
+    SHA256_PATTERN,
+    sortDeliveredMap
+} from '../../services/memory-core/helpers/deploymentPrescriptionOwnership.mjs';
+import {writeFileAtomic} from '../../services/shared/atomicFileWrite.mjs';
 import {
     appendDeploymentPrescription,
     readDeploymentPrescriptions,
     validateDeploymentPrescriptionLedger
 } from '../../services/memory-core/helpers/deploymentPrescriptionStore.mjs';
+import {parseDeclaredHeapCeilingMb}      from '../../daemons/orchestrator/services/containerHealthEvaluators.mjs';
 import {knobEnvBindings, RECOVERY_KNOBS} from '../../services/memory-core/helpers/recoveryKnobRegistry.mjs';
 import {isEntryModule}                   from '../../services/shared/isEntryModule.mjs';
 
@@ -40,10 +56,14 @@ import {isEntryModule}                   from '../../services/shared/isEntryModu
  */
 
 const
-    execFileAsync  = promisify(execFile),
-    SCHEMA_VERSION = 1,
-    RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
-    DEFAULT_ROOT   = process.env.NEO_HOST_DEPLOYMENT_PRESCRIPTION_ROOT
+    execFileAsync              = promisify(execFile),
+    SCHEMA_VERSION             = OWNERSHIP_SCHEMA_VERSION,
+    RUN_ID_PATTERN             = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    HEAP_CEILING_KNOB_SERVICES = Object.freeze({
+        'kb-server-heap-ceiling': 'kb-server',
+        'mc-server-heap-ceiling': 'mc-server'
+    }),
+    DEFAULT_ROOT               = process.env.NEO_HOST_DEPLOYMENT_PRESCRIPTION_ROOT
         || path.join(os.homedir(), '.neo-ai', 'deployment-prescriptions');
 
 /**
@@ -88,59 +108,52 @@ export function assertNoAmbientPrescribedEnvironment(
 }
 
 /**
- * @summary Locates the end of one quoted Compose value without expanding it. An escaped quote
- * belongs to the value, as do line breaks and any apparent assignments before the closing quote.
- * @param {String} content
- * @param {Number} start Index immediately after the opening quote.
- * @param {String} quote
- * @returns {Number} First offset after the closing quote.
+ * @summary Extracts deployment-owned keys present in the rendered prescription block.
+ * @param {String} renderedContent
+ * @param {Set<String>} ownedKeys
+ * @returns {Set<String>}
  * @private
  */
-function quotedValueEnd(content, start, quote) {
-    for (let i = start; i < content.length; i++) {
-        if (content[i] === quote) return i + 1;
-        if (content[i] === '\\') i++
+function extractRenderedKeys(renderedContent, ownedKeys) {
+    const keys = new Set();
+
+    for (const line of String(renderedContent ?? '').split(/\r\n?|\n/)) {
+        const match = /^[^\S\r\n]*(?:export[^\S\r\n]+)?([^\s#:=]+)[^\S\r\n]*[:=]/.exec(line);
+
+        if (match && ownedKeys.has(match[1])) {
+            keys.add(match[1])
+        }
     }
 
-    throw new Error('Unterminated quoted value in deployment environment')
+    return keys
 }
 
 /**
- * @summary Removes whole assignments by their registry keys. A quoted value can span lines or
- * end before another assignment on the same line. Unquoted values and comments run to line end.
+ * @summary Removes whole assignments replaced by an active prescription or retired from prior
+ * ledger delivery, keeping operator-authored overrides and unrelated bytes verbatim. A quoted value
+ * can span lines or end before another assignment on the same line; unquoted values and comments run
+ * to line end.
  * @param {String} content
  * @param {Set<String>} ownedKeys
+ * @param {Set<String>} replacedKeys
+ * @param {Object<String, String|Number>} deliveredValues
  * @returns {String} Original content outside the removed assignments.
  * @private
  */
-function stripOwnedAssignments(content, ownedKeys) {
+function stripOwnedAssignments(content, ownedKeys, replacedKeys, deliveredValues) {
     const
-        assignment = /[^\S\r\n]*(?:export[^\S\r\n]+)?([^\s#:=]+)[^\S\r\n]*[:=][^\S\r\n]*(["']?)/y,
-        kept       = [],
-        line       = /[^\r\n]*(?:\r\n?|\n|$)/y,
-        tail       = /[^\S\r\n]*(?:#[^\r\n]*)?(?:\r\n?|\n|$)/y;
+        delivered = deliveredValues && typeof deliveredValues === 'object' ? deliveredValues : {},
+        kept      = [];
 
-    let offset = 0;
+    for (const {statement, key} of scanEnvironmentStatements(content)) {
+        const
+            owned   = Boolean(key && ownedKeys.has(key)),
+            retired = owned && !replacedKeys.has(key)
+                && Object.hasOwn(delivered, key)
+                && statement.replace(/(?:\r\n?|\n)$/, '') === `${key}=${String(delivered[key])}`,
+            remove  = owned && (replacedKeys.has(key) || retired);
 
-    while (offset < content.length) {
-        assignment.lastIndex = offset;
-        const match = assignment.exec(content),
-              quote = match?.[2];
-        let end;
-
-        if (quote) {
-            end = quotedValueEnd(content, assignment.lastIndex, quote);
-            tail.lastIndex = end;
-            if (tail.test(content)) end = tail.lastIndex
-        } else {
-            line.lastIndex = offset;
-            line.test(content);
-            end = line.lastIndex
-        }
-
-        const statement = content.slice(offset, end);
-
-        if (!match || !ownedKeys.has(match[1])) {
+        if (!remove) {
             kept.push(statement)
         } else if (kept.length && !/[\r\n]$/.test(kept.at(-1))) {
             // A preceding quoted assignment still owns this line's terminator.
@@ -148,31 +161,36 @@ function stripOwnedAssignments(content, ownedKeys) {
 
             if (ending) kept.push(ending[0])
         }
-        offset = end
     }
 
     return kept.join('')
 }
 
 /**
- * @summary Replaces only registry-owned env assignments while preserving every unrelated byte.
+ * @summary Replaces actively prescribed deployment-owned keys and removes retired ledger-delivered
+ * lines while preserving operator overrides and every unrelated byte verbatim.
  *
- * All previous occurrences of an owned key are removed before the sorted renderer output is appended;
- * this prevents a stale duplicate later in the operator file from overriding the admitted value. An
- * empty active set removes stale owned lines, while comments, blank lines, quoting, secrets, and all
- * unowned assignments retain their exact bytes and order.
+ * All previous occurrences of a key present in `renderedContent` are removed before the sorted
+ * renderer output is appended, so no stale duplicate can override an active prescription. Owned keys
+ * absent from `renderedContent` are removed only when the exact line matches the value previously
+ * delivered by this materializer (`deliveredValues`); operator-authored or operator-edited overrides
+ * survive byte for byte.
  * @param {String} existingContent Existing operator/persistent env content.
  * @param {String} renderedContent Registry-admitted renderer output.
  * @param {Set<String>} [ownedKeys]
+ * @param {Object<String, String|Number>} [deliveredValues]
  * @returns {String} Merged env content.
  * @throws {Error} An unterminated quoted value has no safe assignment boundary.
  */
 export function mergePrescribedEnvironment(
     existingContent,
     renderedContent,
-    ownedKeys = prescribedEnvironmentKeys()
+    ownedKeys = prescribedEnvironmentKeys(),
+    deliveredValues = {}
 ) {
-    const retained = stripOwnedAssignments(String(existingContent ?? ''), ownedKeys);
+    const
+        replacedKeys = extractRenderedKeys(renderedContent, ownedKeys),
+        retained     = stripOwnedAssignments(String(existingContent ?? ''), ownedKeys, replacedKeys, deliveredValues);
 
     if (!renderedContent) return retained;
 
@@ -489,16 +507,6 @@ function isAlreadyApplied(refusal) {
 }
 
 /**
- * @summary Creates a stable SHA-256 digest for exact carrier-byte provenance.
- * @param {String} content
- * @returns {String}
- * @private
- */
-function digest(content) {
-    return createHash('sha256').update(content).digest('hex')
-}
-
-/**
  * @summary Resolves the current runtime context required to revalidate one active deployment knob.
  *
  * The stored `validatedAgainst.context` proves why the operator's append was valid THEN. It cannot
@@ -527,38 +535,92 @@ export async function resolveDeploymentRuntimeContext(record, {
 
     if (requirements.length === 0) return {};
 
-    if (requirements.length !== 1 || requirements[0] !== 'runtime.chroma.liveMemoryLimitBytes'
-        || record.targetIdentity?.id !== 'chroma') {
+    const
+        serviceKey = record.targetIdentity?.id,
+        isChroma   = record?.knob === 'container-memory-ceiling'
+            && serviceKey === 'chroma'
+            && requirements.length === 1
+            && requirements[0] === 'runtime.chroma.liveMemoryLimitBytes',
+        heapService = Object.hasOwn(HEAP_CEILING_KNOB_SERVICES, record?.knob)
+            ? HEAP_CEILING_KNOB_SERVICES[record.knob]
+            : null,
+        isHeapKnob  = Boolean(heapService)
+            && serviceKey === heapService
+            && requirements.length === 2
+            && requirements[0] === `runtime.${heapService}.liveMemoryLimitBytes`
+            && requirements[1] === `runtime.${heapService}.declaredHeapCeilingMb`;
+
+    if (!isChroma && !isHeapKnob) {
         throw new Error(`no runtime-context resolver is declared for knob '${record?.knob}'`)
     }
 
     const listed = await execFileImpl('docker', [
         'ps', '-a',
         '--filter', `label=com.docker.compose.project=${composeProject}`,
-        '--filter', `label=com.docker.compose.service=${record.targetIdentity.id}`,
+        '--filter', `label=com.docker.compose.service=${serviceKey}`,
         '--format', '{{.ID}}'
     ], {encoding: 'utf8'}),
           ids = listed.stdout.split('\n').map(value => value.trim()).filter(Boolean);
 
     if (ids.length !== 1) {
         throw new Error(
-            `runtime-context resolution expected one '${record.targetIdentity.id}' container in ` +
+            `runtime-context resolution expected one '${serviceKey}' container in ` +
             `Compose project '${composeProject}', found ${ids.length}`
         )
     }
 
+    if (isChroma) {
+        const inspected = await execFileImpl(
+            'docker',
+            ['inspect', ids[0], '--format', '{{.HostConfig.Memory}}'],
+            {encoding: 'utf8'}
+        ),
+              liveMemoryLimitBytes = Number(inspected.stdout.trim());
+
+        if (!Number.isFinite(liveMemoryLimitBytes) || liveMemoryLimitBytes <= 0) {
+            throw new Error(`runtime-context resolution returned no finite positive memory limit for '${ids[0]}'`)
+        }
+
+        return {'runtime.chroma.liveMemoryLimitBytes': liveMemoryLimitBytes}
+    }
+
     const inspected = await execFileImpl(
         'docker',
-        ['inspect', ids[0], '--format', '{{.HostConfig.Memory}}'],
+        ['inspect', ids[0], '--format', '{{json .HostConfig.Memory}}\n{{json .Config.Cmd}}'],
         {encoding: 'utf8'}
     ),
-          liveMemoryLimitBytes = Number(inspected.stdout.trim());
+          lines = inspected.stdout.replace(/\r\n?/g, '\n').trim().split('\n');
 
-    if (!Number.isFinite(liveMemoryLimitBytes) || liveMemoryLimitBytes <= 0) {
+    if (lines.length !== 2) {
+        throw new Error(`runtime-context resolution returned malformed inspect output for '${ids[0]}'`)
+    }
+
+    let liveMemoryLimitBytes, cmd;
+
+    try {
+        liveMemoryLimitBytes = JSON.parse(lines[0]);
+        cmd                  = JSON.parse(lines[1])
+    } catch (cause) {
+        throw new Error(`runtime-context resolution returned invalid inspect JSON for '${ids[0]}': ${cause.message}`)
+    }
+
+    if (typeof liveMemoryLimitBytes !== 'number' || !Number.isFinite(liveMemoryLimitBytes) || liveMemoryLimitBytes <= 0) {
         throw new Error(`runtime-context resolution returned no finite positive memory limit for '${ids[0]}'`)
     }
 
-    return {'runtime.chroma.liveMemoryLimitBytes': liveMemoryLimitBytes}
+    const declaredHeapCeilingMb = parseDeclaredHeapCeilingMb(cmd);
+
+    if (typeof declaredHeapCeilingMb !== 'number' || !Number.isFinite(declaredHeapCeilingMb) || declaredHeapCeilingMb <= 0) {
+        throw new Error(
+            `runtime-context resolution returned no positive declared heap ceiling for '${ids[0]}' ` +
+            `(observed ${JSON.stringify(declaredHeapCeilingMb)})`
+        )
+    }
+
+    return {
+        [`runtime.${heapService}.liveMemoryLimitBytes`] : liveMemoryLimitBytes,
+        [`runtime.${heapService}.declaredHeapCeilingMb`]: declaredHeapCeilingMb
+    }
 }
 
 /**
@@ -606,7 +668,11 @@ export async function materializeDeploymentPrescriptions({
     const
         resolvedStatePath = statePath || path.join(path.dirname(path.resolve(envPath)), 'materialized-state.json'),
         observation       = await inspectProjectEnvironment(projectEnvPath, envPath, fsModule),
-        persistentContent = await readOptionalFile(envPath, fsModule);
+        persistentStatRaw = await lstatOptional(envPath, fsModule),
+        persistentContent = persistentStatRaw ? await readOptionalFile(envPath, fsModule) : null,
+        persistentStat    = persistentStatRaw && persistentContent !== null
+            ? carrierStatIdentity(persistentStatRaw)
+            : null;
 
     if (observation.kind === 'regular' && !adoptExistingEnv) {
         throw new Error('project env is a regular file; pass --adopt-existing-env to preserve and adopt it')
@@ -619,6 +685,7 @@ export async function materializeDeploymentPrescriptions({
 
     const
         baseContent = observation.kind === 'regular' ? observation.content : (persistentContent ?? ''),
+        sidecar     = await readDeliveredSidecar(envPath, fsModule),
         records     = await readDeploymentPrescriptions(ledgerPath, fsModule);
 
     // Parsing JSONL is not an authority check. This audit verifies the sink-owned schema, producer
@@ -670,12 +737,27 @@ export async function materializeDeploymentPrescriptions({
     }
 
     const
-        merged             = mergePrescribedEnvironment(baseContent, rendered.content),
-        materializedDigest = digest(merged),
+        ownedKeys      = prescribedEnvironmentKeys(),
+        replacedKeys   = extractRenderedKeys(rendered.content, ownedKeys),
+        priorDelivered = await resolvePriorDeliveredOwnership({
+            envPath,
+            resolvedStatePath,
+            persistentContent,
+            persistentStat,
+            sidecar,
+            ownedKeys,
+            replacedKeys,
+            fsModule
+        }),
+        merged             = mergePrescribedEnvironment(baseContent, rendered.content, ownedKeys, priorDelivered),
+        materializedDigest = digestContent(merged),
         materializedAt     = new Date(now()).toISOString(),
+        nextDelivered      = sortDeliveredMap(rendered.rendered),
+        carrierChanged     = persistentContent === null || merged !== persistentContent,
+        sidecarPath        = deliveredSidecarPath(envPath),
         state              = {
             schemaVersion      : SCHEMA_VERSION,
-            recordType         : 'deployment-prescription-materialization',
+            recordType         : MATERIALIZATION_RECORD_TYPE,
             deploymentRunId,
             materializedAt,
             materializedDigest,
@@ -695,14 +777,35 @@ export async function materializeDeploymentPrescriptions({
         fsModule
     });
 
-    try {
-        await writeAtomicFile(envPath, merged, fsModule)
-    } catch (error) {
-        await rollbackProjectEnvironmentLink(linkTransaction, projectEnvPath, envPath, fsModule);
-        throw error
+    if (carrierChanged) {
+        const writeAheadRecord = buildWriteAheadSidecarRecord({
+            previousCarrierDigest: persistentContent === null ? null : digestContent(persistentContent),
+            previousCarrierStat  : persistentStat,
+            priorDelivered,
+            nextCarrierDigest    : materializedDigest,
+            nextDelivered
+        });
+
+        try {
+            await writeAtomicFile(sidecarPath, `${JSON.stringify(writeAheadRecord, null, 2)}\n`, fsModule);
+            await writeAtomicFile(envPath, merged, fsModule)
+        } catch (error) {
+            await rollbackProjectEnvironmentLink(linkTransaction, projectEnvPath, envPath, fsModule);
+            throw error
+        }
     }
 
     await commitProjectEnvironmentLink(linkTransaction, fsModule);
+
+    const
+        committedStat   = carrierChanged ? carrierStatIdentity(await fsModule.lstat(envPath)) : persistentStat,
+        finalizedRecord = buildFinalizedSidecarRecord({
+            carrierDigest: materializedDigest,
+            carrierStat  : committedStat,
+            delivered    : nextDelivered
+        });
+
+    await writeAtomicFile(sidecarPath, `${JSON.stringify(finalizedRecord, null, 2)}\n`, fsModule);
     await writeAtomicFile(resolvedStatePath, `${JSON.stringify(state, null, 2)}\n`, fsModule);
 
     return {
@@ -747,20 +850,20 @@ export async function writeDeploymentPrescriptionReceipt({
           content = await fsModule.readFile(envPath, 'utf8');
 
     if (state?.schemaVersion !== SCHEMA_VERSION
-        || state?.recordType !== 'deployment-prescription-materialization'
+        || state?.recordType !== MATERIALIZATION_RECORD_TYPE
         || state?.deploymentRunId !== deploymentRunId
         || !Array.isArray(state.activePrescriptions)
-        || !/^[0-9a-f]{64}$/.test(state.materializedDigest ?? '')) {
+        || !SHA256_PATTERN.test(state.materializedDigest ?? '')) {
         throw new Error('materialization state is malformed; refusing a delivery receipt')
     }
 
-    if (digest(content) !== state.materializedDigest) {
+    if (digestContent(content) !== state.materializedDigest) {
         throw new Error('persistent env changed after materialization; refusing a false delivery receipt')
     }
 
     const receipt = {
         schemaVersion      : SCHEMA_VERSION,
-        recordType         : 'deployment-prescription-delivery-receipt',
+        recordType         : RECEIPT_RECORD_TYPE,
         status             : 'delivered',
         deploymentRunId,
         deliveredAt        : new Date(now()).toISOString(),
