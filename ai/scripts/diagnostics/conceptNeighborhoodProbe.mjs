@@ -6,11 +6,8 @@
  * Usage:
  *   node ai/scripts/diagnostics/conceptNeighborhoodProbe.mjs [--out learn/agentos/measurements/concept-neighborhood-probe-YYYY-MM-DD.md]
  *
- * Opens the SQLite store READONLY (diagnostics idiom: analyzeNlTelemetry.mjs) and adapts the
- * handle to the seams `conceptNeighborhoodProbe.mjs` consumes. The probe itself performs zero
- * writes by contract; the readonly connection makes that mechanical. Sample = the locked plan
- * from the ticket: the Discussion's specimen concept + the two known alias clusters + N curated
- * (verifiedAt set) + N auto (verifiedAt null) drawn live.
+ * Opens SQLite read-only and samples the specimen concept, two known alias clusters,
+ * N curated concepts (verifiedAt set) and N automatic concepts (verifiedAt null).
  */
 
 import Neo             from 'neo.mjs/src/Neo.mjs';
