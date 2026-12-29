@@ -107,7 +107,7 @@ function normalizeText(value) {
  * @private
  */
 function escapeCell(value) {
-    return normalizeText(value).replace(/\|/g, '\\|')
+    return normalizeText(value).replace(/\\/g, '\\\\').replace(/\|/g, '\\|')
 }
 
 /**

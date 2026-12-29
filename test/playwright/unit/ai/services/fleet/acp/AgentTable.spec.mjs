@@ -499,19 +499,21 @@ test.describe('ACP Agent Compatibility Table (#2858)', () => {
             registryAgents: [
                 {id: 'zeta',      name: 'Zeta',      version: '1.0.0'},
                 {id: 'beta-b',    name: 'Beta',      version: '1.0.0'},
-                {id: 'alpha',     name: 'alpha',     version: '1.0.0'},
-                {id: 'beta-a',    name: 'beta',      version: '1.0.0'},
-                {id: 'pipe-name', name: 'Pipe | AI', version: '1.0.0'}
+                {id: 'alpha',      name: 'alpha',         version: '1.0.0'},
+                {id: 'beta-a',     name: 'beta',          version: '1.0.0'},
+                {id: 'pipe-name',  name: 'Pipe | AI',     version: '1.0.0'},
+                {id: 'slash-pipe', name: 'Slash \\ | AI', version: '1.0.0'}
             ]
         });
 
-        expect(merged.rows.map(row => row.id)).toEqual(['alpha', 'beta-a', 'beta-b', 'pipe-name', 'zeta']);
+        expect(merged.rows.map(row => row.id)).toEqual(['alpha', 'beta-a', 'beta-b', 'pipe-name', 'slash-pipe', 'zeta']);
 
         const markdown = renderAgentTableMarkdown({rows: merged.rows});
 
         expect(markdown).toContain(`| ${TABLE_COLUMNS.join(' | ')} |`);
         expect(markdown).toContain('no rankings, scores, or quality judgments');
         expect(markdown).toContain('| Pipe \\| AI | 1.0.0 | not tried | not tried | not tried | not tried | not tried | — | — |');
+        expect(markdown).toContain('| Slash \\\\ \\| AI | 1.0.0 | not tried | not tried | not tried | not tried | not tried | — | — |');
 
         // Every table row has exact column count and concise mobile-friendly labels
         const tableLines = markdown.split('\n').filter(line => line.startsWith('| '));
