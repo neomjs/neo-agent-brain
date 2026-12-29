@@ -114,18 +114,20 @@ function printUsage() {
 }
 
 /**
- * @summary Reads one JSON ingestion envelope from a stream.
+ * @summary Reads one JSON ingestion envelope, preserving UTF-8 sequences across byte chunks.
+ * Invalid or incomplete byte sequences fail before a path or file body can be submitted.
  * @param {ReadableStream} input Stream containing one JSON object.
  * @returns {Promise<Object>}
  */
 async function readJsonPayload(input) {
-    let text = '';
+    const decoder = new TextDecoder('utf-8', {fatal: true});
+    let   text    = '';
 
     for await (const chunk of input) {
-        text += chunk;
+        text += typeof chunk === 'string' ? decoder.decode() + chunk : decoder.decode(chunk, {stream: true});
     }
 
-    const trimmed = text.trim();
+    const trimmed = (text + decoder.decode()).trim();
 
     if (!trimmed) {
         throw new Error('No JSON payload provided.');

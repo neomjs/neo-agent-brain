@@ -138,6 +138,31 @@ test.describe('ai/scripts/maintenance/kbPushClient — repo-push MCP client (#11
         });
     });
 
+    test('stdin preserves UTF-8 paths, content and tombstones across every byte boundary', async () => {
+        const envelope = {files: [{sourcePath: 'données.md', content: 'hello 🌍'}], deleted: [{sourcePath: '日本語.md'}]},
+              bytes    = Buffer.from(JSON.stringify(envelope));
+
+        for (let i = 1; i < bytes.length; i++) {
+            const input = Readable.from([bytes.subarray(0, i), bytes.subarray(i)]);
+            expect(await readJsonPayload(input), 'split at byte ' + i).toEqual(envelope);
+        }
+    });
+
+    test('stdin rejects malformed or truncated bytes before opening a client', async () => {
+        const prefix = Buffer.from('{"files":[{"content":"'), suffix = Buffer.from('"}]}');
+        let   opened = false;
+
+        for (const chunks of [[prefix, Buffer.from([0xff]), suffix], [prefix, Buffer.from([0xe2, 0x82])]]) {
+            await expect(runPush({
+                args         : {},
+                input        : Readable.from(chunks),
+                clientConfig : {data: {mcpServers: {}}},
+                clientFactory: () => { opened = true; throw new Error('unexpected client creation') }
+            })).rejects.toThrow(/utf-?8/i);
+        }
+        expect(opened).toBe(false);
+    });
+
     test('applyEnvelopeDefaults adds tenant and repo defaults without overwriting explicit payload fields', () => {
         const normalized = applyEnvelopeDefaults({
             tenantId        : 'payload-tenant',
