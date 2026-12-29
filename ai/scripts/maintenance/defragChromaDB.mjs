@@ -1,6 +1,6 @@
 import {program}           from 'commander';
 import {ChromaClient}      from 'chromadb';
-import {execSync}          from 'child_process';
+import {execFileSync}      from 'child_process';
 import crypto              from 'crypto';
 import fs                  from 'fs-extra';
 import path                from 'path';
@@ -13,7 +13,7 @@ import {
     withHeavyMaintenanceLease
 } from '../../daemons/orchestrator/services/HeavyMaintenanceLeaseService.mjs';
 import {chromaListCollectionNames, registerNeoChromaEmbeddingFunctions}                   from '../../services/shared/vector/chromaClientPrimitives.mjs';
-import {auditChromaVectorCoverage}                                                        from './checkChromaIntegrity.mjs';
+import {auditChromaVectorCoverage, inspectDefragStore}                                    from './checkChromaIntegrity.mjs';
 import {extractMemoryCoreCollectionData, truncateToEmbedTokenBudget}                      from './repairMemoryCoreStoredEmbeddings.mjs';
 import {isTurnMemoryType, toChromaRecordSets}                                             from '../../services/memory-core/helpers/turnDocumentText.mjs';
 import {resolveAutonomousRepairExit}                                                      from '../../services/memory-core/helpers/acceptedLossSettlement.mjs';
@@ -384,7 +384,7 @@ async function getDirSize(dir) {
 }
 
 /**
- * Runs the SQLite VACUUM command on the chroma.sqlite3 file.
+ * @summary Runs the SQLite VACUUM command on the chroma.sqlite3 file.
  * This is critical for reclaiming disk space after mass deletions.
  *
  * @param {String} dbDir - The directory containing chroma.sqlite3.
@@ -394,7 +394,7 @@ function vacuumSqlite(dbDir) {
     if (fs.existsSync(sqlitePath)) {
         console.log(`   🧹 Running SQLite VACUUM on ${sqlitePath}...`);
         try {
-            execSync(`sqlite3 "${sqlitePath}" "VACUUM;"`, {stdio: 'inherit'});
+            execFileSync('sqlite3', [sqlitePath, 'VACUUM;'], {stdio: 'inherit'});
             console.log(`   ✅ VACUUM complete.`);
         } catch (e) {
             console.warn(`   ⚠️  VACUUM failed (sqlite3 CLI might be missing?): ${e.message}`);
@@ -405,7 +405,7 @@ function vacuumSqlite(dbDir) {
 }
 
 /**
- * Resolves the set of live Chroma segment ids registered in a persist dir's
+ * @summary Resolves the set of live Chroma segment ids registered in a persist dir's
  * `chroma.sqlite3`. On-disk UUID directories are named by *segment* id (VECTOR /
  * METADATA), which is a disjoint UUID space from *collection* id — so the segment
  * registry, not recreated collection ids, is the authoritative keep-set for physical
@@ -414,17 +414,17 @@ function vacuumSqlite(dbDir) {
  *
  * @param {Object} options
  * @param {String} options.dbPath Persist dir containing `chroma.sqlite3`.
- * @param {Function} [options.execFn=execSync] `child_process.execSync` seam (testing).
+ * @param {Function} [options.execFn=execFileSync] SQLite invocation seam.
  * @returns {Set<String>} Live segment ids; empty when no sqlite is present.
  */
-export function resolveLiveSegmentIds({dbPath, execFn = execSync} = {}) {
+export function resolveLiveSegmentIds({dbPath, execFn = execFileSync} = {}) {
     const sqlitePath = path.join(dbPath, 'chroma.sqlite3');
 
     if (!fs.existsSync(sqlitePath)) {
         return new Set();
     }
 
-    const raw = execFn(`sqlite3 "${sqlitePath}" "SELECT id FROM segments;"`, {
+    const raw = execFn('sqlite3', ['-readonly', sqlitePath, 'SELECT id FROM segments;'], {
         encoding : 'utf8',
         maxBuffer: 64 * 1024 * 1024
     });
@@ -433,7 +433,7 @@ export function resolveLiveSegmentIds({dbPath, execFn = execSync} = {}) {
 }
 
 /**
- * Removes orphaned segment directories: on-disk UUID dirs whose name is not a live
+ * @summary Removes orphaned segment directories: on-disk UUID dirs whose name is not a live
  * segment id. Preserves every live segment dir (across all collections) and any
  * non-UUID entry. This is the unified-store-safe keep-set; the prior collection-id
  * keep-set matched zero segment dirs and deleted live HNSW indices on next restart.
@@ -444,19 +444,21 @@ export function resolveLiveSegmentIds({dbPath, execFn = execSync} = {}) {
  * @param {Object} [options.fsModule=fs] `fs-extra` seam (testing).
  * @param {Function} [options.log=console.log] Log seam (testing).
  * @returns {Promise<{kept: String[], removed: String[]}>}
+ * @throws {Error} If the registry supplied no live segments.
  */
 export async function cleanOrphanedSegmentDirs({dbPath, liveSegmentIds, fsModule = fs, log = console.log}) {
-    const kept    = [];
-    const removed = [];
-    const entries = await fsModule.readdir(dbPath, {withFileTypes: true});
+    if (!liveSegmentIds.size) throw new Error('Empty live segment set. Refusing physical cleanup.');
+
+    const kept       = [], removed = [],
+          registered = new Set([...liveSegmentIds].map(id => id.toLowerCase())),
+          entries    = await fsModule.readdir(dbPath, {withFileTypes: true});
 
     for (const entry of entries) {
-        // UUIDv4 heuristic (36 chars, contains hyphen) guards non-segment system entries.
-        if (!entry.isDirectory() || entry.name.length !== 36 || !entry.name.includes('-')) {
+        if (!entry.isDirectory() || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(entry.name)) {
             continue;
         }
 
-        if (liveSegmentIds.has(entry.name)) {
+        if (registered.has(entry.name.toLowerCase())) {
             kept.push(entry.name);
             log(`   ✨ Keeping live segment: ${entry.name}`);
         } else {
@@ -1526,19 +1528,9 @@ async function extractCollectionChunk({collection, chunk, appendRows}) {
 }
 
 /**
- * Main execution function for the defragmentation process.
- *
- * It orchestrates the Snapshot -> Extract -> Shadow Load -> Promote -> Cleanup pipeline.
- *
- * Key details:
- * - Uses a dummy embedding function to bypass ChromaDB's validation when moving raw embeddings.
- * - Fails closed for Memory Core until safe multi-collection promotion exists.
- * - Implements batch processing for memory efficiency during the restore phase.
- * - Uses heuristics (UUIDv4 pattern matching) to identify orphaned directories safely.
- *
- * @async
+ * @summary Checks the local registry before snapshot and rewrite. Only the KB path proceeds
+ * to physical cleanup, after rechecking the post-promotion registry and sibling segments.
  * @returns {Promise<void>}
- * @keywords chromadb, maintenance, defragmentation, memory-core, knowledge-base, optimization
  */
 async function defragChromaDB() {
     program
@@ -1570,24 +1562,17 @@ async function defragChromaDB() {
             ] : []
         });
 
-        const DB_PATH = config.path;
-
-        if (!DB_PATH) {
-            throw new Error(`Config for ${targetName} is missing a valid 'path' property.`);
-        }
+        const DB_PATH = config.path,
+              client  = new ChromaClient({host: config.host, port: config.port}),
+              dummyEf = AiConfig.dummyEmbeddingFunction,
+              store   = {client, dbPath: DB_PATH, collectionNames: config.collections, embeddingFunction: dummyEf};
 
         console.log(`   📂 Database Path: ${DB_PATH}`);
         console.log(`   🔌 Host: ${config.host}:${config.port}`);
         console.log(`   📚 Collections: ${config.collections.join(', ')}`);
 
-        // 0. Validation
-        if (!await fs.pathExists(DB_PATH)) {
-            console.error(`❌ Database path not found: ${DB_PATH}`);
-            process.exit(1);
-        }
-
-        // 0.1 Initial Size Check
-        const initialSize = await getDirSize(DB_PATH);
+        const previous    = await inspectDefragStore(store),
+              initialSize = await getDirSize(DB_PATH);
         console.log(`   📊 Initial Size: ${formatMb(initialSize)} MB`);
 
         // 1. Pre-Nuke Snapshot (Defrag-Internal Safety)
@@ -1606,20 +1591,7 @@ async function defragChromaDB() {
         // 1.1 Cleanup Old Backups
         await cleanOldBackups(backupRoot, resolveDefragSnapshotRetention());
 
-        // 2. Connect
-        console.log(`\n2️⃣  Connecting to ChromaDB...`);
-        const client = new ChromaClient({host: config.host, port: config.port});
-
-        // Dummy embedding function — single source of truth: Tier-1 AiConfig.dummyEmbeddingFunction.
-        // Satisfies the Chroma client for raw embeddings without re-generating via a provider.
-        const dummyEf = AiConfig.dummyEmbeddingFunction;
-
-        // 2.5 Memory Core repair-defrag path (explicit --allow-memory-core opt-in).
-        // MC cannot use the KB extract/promote below — its missing-vector rows throw on stored-embedding
-        // export — so it runs the dedicated full-enumeration repair (extract intact + re-embed missing)
-        // against the pre-nuke snapshot, then shadow-promotes the recovered data. The orchestration clears the
-        // defrag state marker on clean success (or rewrites an explicit aborted marker on a partial repair)
-        // before this branch returns ahead of the KB path.
+        // Memory Core uses the snapshot to enumerate IDs without fetching missing embeddings.
         if (targetName === 'memory-core') {
             const dryRun = options.dryRun === true;
 
@@ -1750,15 +1722,10 @@ async function defragChromaDB() {
             process.exit(1);
         }
 
-        await clearDefragState({statePath});
-
-        // 5. Cleanup (Physical)
-        // Keep-set is the authoritative live-SEGMENT-id registry, not the recreated
-        // collection ids: on-disk UUID dirs are segment-named (disjoint from collection
-        // ids), and the unified store shares one persist dir across subsystems, so a
-        // collection-id / single-target keep-set deletes live data.
-        console.log(`\n5️⃣  Cleaning up orphaned segment directories...`);
+        // The pre-copy view still names the retired target. Recheck the whole store before cleanup.
         const liveSegmentIds = resolveLiveSegmentIds({dbPath: DB_PATH});
+        await inspectDefragStore({...store, previous, liveSegmentIds});
+        await clearDefragState({statePath});
         console.log(`   Live segments: ${liveSegmentIds.size}`);
 
         const {kept, removed} = await cleanOrphanedSegmentDirs({dbPath: DB_PATH, liveSegmentIds});

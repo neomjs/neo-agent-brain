@@ -244,6 +244,69 @@ export function parseSqliteJsonRows(stdout) {
 }
 
 /**
+ * @summary Checks a writable local store against the current endpoint before copying and
+ * again before KB cleanup. A physical clone can match. Callers still need an owned store
+ * and quiescent writers throughout maintenance.
+ * @param {Object} options
+ * @param {String} options.dbPath Local Chroma persist directory.
+ * @param {Object} options.client Client for the intended endpoint.
+ * @param {String[]} options.collectionNames Collections selected for this run.
+ * @param {Object} [options.embeddingFunction] Raw-vector client adapter.
+ * @param {Object} [options.previous] Pre-copy observation when checking the promoted registry.
+ * @param {Set<String>} [options.liveSegmentIds] Whole-store keep-set about to be used for cleanup.
+ * @returns {Promise<Object>} File identity and sibling segments that must survive the rewrite.
+ */
+export async function inspectDefragStore({dbPath, client, collectionNames, embeddingFunction, previous, liveSegmentIds}) {
+    if (!dbPath || !collectionNames.length) throw new Error('Defrag needs a local store and at least one target collection.');
+
+    const snapshotPath = path.join(dbPath, 'chroma.sqlite3'),
+          dir          = await fs.lstat(dbPath),
+          file         = await fs.lstat(snapshotPath, {bigint: true});
+
+    if (!dir.isDirectory() || !file.isFile() || !file.size || file.nlink !== 1n) {
+        throw new Error('Defrag needs a local Chroma directory and a regular, unshared SQLite registry.');
+    }
+
+    if (previous && (previous.dev !== file.dev || previous.ino !== file.ino)) {
+        throw new Error('Defrag registry file changed during the rewrite.');
+    }
+
+    await fs.access(dbPath, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    await fs.access(snapshotPath, fs.constants.R_OK | fs.constants.W_OK);
+
+    const rows = await readCollectionSegmentRows({
+              snapshotPath,
+              execFn: (command, args, options) => execFileAsync(command, ['-readonly', ...args], options)
+          }),
+          targets = new Set();
+
+    for (const name of collectionNames) {
+        const {id}    = await client.getCollection({name, embeddingFunction}),
+              matches = rows.filter(row => row.collectionId === id && row.collectionName === name);
+
+        if (!id || matches.length !== 1) {
+            throw new Error(`Defrag registry does not match the endpoint for '${name}'.`);
+        }
+        targets.add(id);
+    }
+
+    const siblings = new Set();
+    for (const row of rows) {
+        for (const segment of [row.metadataSegmentId, row.vectorSegmentId]) {
+            if (!segment) throw new Error('Incomplete collection in defrag registry.');
+            if (previous && !liveSegmentIds.has(segment)) throw new Error('Incomplete live segment set.');
+            if (!targets.has(row.collectionId)) siblings.add(segment);
+        }
+    }
+
+    if (previous && [...previous.siblings].some(segment => !siblings.has(segment))) {
+        throw new Error('Defrag registry lost sibling segments.');
+    }
+
+    return {dev: file.dev, ino: file.ino, siblings}
+}
+
+/**
  * @summary Reads configured collection rows and their metadata/vector segment ids from a SQLite snapshot.
  * @param {Object} options
  * @param {String} options.snapshotPath
