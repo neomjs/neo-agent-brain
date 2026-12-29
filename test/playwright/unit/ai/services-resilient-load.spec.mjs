@@ -11,47 +11,25 @@ setup({
     }
 });
 
-import {test, expect}  from '@playwright/test';
-import fs              from 'fs';
-import path            from 'path';
-import {fileURLToPath} from 'url';
+import {test, expect} from '@playwright/test';
+import fs             from 'fs';
 
 import Neo                                              from 'neo.mjs/src/Neo.mjs';
 import * as core                                        from 'neo.mjs/src/core/_export.mjs';
 import {NeuralLink_DockService, safeLoadYaml, makeSafe} from '../../../../ai/services.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname  = path.dirname(__filename);
-const scratchDir = path.join(__dirname, 'scratch');
-
 test.describe('Neo.ai.services resilient eager-loading', () => {
-    test.beforeAll(() => {
-        if (!fs.existsSync(scratchDir)) {
-            fs.mkdirSync(scratchDir, { recursive: true });
-        }
-    });
-
-    test.afterAll(() => {
-        if (fs.existsSync(scratchDir)) {
-            fs.rmSync(scratchDir, { recursive: true, force: true });
-        }
-    });
-
-    test('safeLoadYaml gracefully handles malformed YAML', async () => {
-        const badYamlPath = path.join(scratchDir, 'bad.yaml');
+    test('safeLoadYaml gracefully handles malformed YAML', async ({}, testInfo) => {
+        const badYamlPath = testInfo.outputPath('bad.yaml');
         fs.writeFileSync(badYamlPath, 'this: is: invalid: yaml: [', 'utf8');
 
-        // Should not throw, should return null
-        const result = safeLoadYaml(badYamlPath);
-        expect(result).toBeNull();
+        expect(safeLoadYaml(badYamlPath)).toBeNull();
     });
 
-    test('safeLoadYaml gracefully handles missing file', async () => {
-        const missingPath = path.join(scratchDir, 'missing.yaml');
+    test('safeLoadYaml gracefully handles missing file', async ({}, testInfo) => {
+        const missingPath = testInfo.outputPath('missing.yaml');
 
-        // Should not throw, should return null
-        const result = safeLoadYaml(missingPath);
-        expect(result).toBeNull();
+        expect(safeLoadYaml(missingPath)).toBeNull();
     });
 
     test('makeSafe degrades gracefully when spec is null', async () => {
