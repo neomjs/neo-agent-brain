@@ -121,7 +121,9 @@ async function* readJsonlRecords(input) {
  * @param {Object}        options
  * @param {AsyncIterable} options.records  Async iterable of `readJsonlRecords` entries.
  * @param {Number}        options.batchSize Records per `ingestFn` call.
- * @param {Function}      options.ingestFn `async (files) => summary` — ingests one batch.
+ * @param {Function}      options.ingestFn `async (files, controls) => summary` — ingests one batch.
+ * On yield, `controls.onYieldedRecords(records, inputCount)` supplies parsed records for replay
+ * and the number of distinct batch entries with unsettled work.
  * @param {Function}     [options.onBatch] `(batchNumber, summary) => void` progress callback.
  * @param {Function}     [options.shouldYield] Lease vote, also forwarded to the ingestion service.
  * @returns {Promise<Object>} Totals; a yield retains a private `resume` iterator and incomplete
@@ -145,24 +147,20 @@ async function runIngest({records, batchSize, ingestFn, onBatch, shouldYield}) {
 
         totals.batches++;
         const pending = batch;
-        let incomplete;
-        let summary;
+        let incomplete, incompleteInputCount, summary;
         try {
             summary = await ingestFn(pending, {
                 shouldYield,
-                onYieldedRecords: records => { incomplete = records }
+                onYieldedRecords: (records, inputCount) => {
+                    incomplete = records;
+                    incompleteInputCount = inputCount;
+                }
             });
         } catch {
             summary = {errors: [{code: 'KB_INGEST_CLI_BATCH_FAILED',
                 message: 'Batch ingestion failed without a complete settlement receipt; original input retained for retry.'}]};
         }
 
-        // Accepted chunks are not completed work on a yielded call. Preserve the producer's
-        // settlement count, and fail closed if it did not retain the original replay records.
-        if (summary.yielded && (!Array.isArray(incomplete) || !Number.isSafeInteger(summary.remaining) ||
-            summary.remaining < 0 || !Number.isSafeInteger(summary.settled) || summary.settled < 0)) {
-            throw new Error('Yielded ingestion omitted replay records or settlement counts');
-        }
         totals.ingested            += summary.ingested || 0;
         totals.embeddingsGenerated += summary.embeddingsGenerated || 0;
         totals.deleted             += summary.deleted             || 0;
@@ -171,19 +169,30 @@ async function runIngest({records, batchSize, ingestFn, onBatch, shouldYield}) {
             totals[field] = totals[field] !== null && Number.isSafeInteger(value) && value >= 0
                 ? totals[field] + value : null;
         }
-        totals.completedInputRecords = totals.completedInputRecords !== null && !summary.errors?.length
-            ? totals.completedInputRecords + pending.length - (incomplete?.length || 0) : null;
-
-        if (summary.errors?.length) {
-            totals.errors.push(...summary.errors);
-        }
-
         onBatch?.(totals.batches, summary);
         batch = [];
-        if (summary.yielded) return yielded(incomplete, summary.remaining);
-        // Stop on an errored batch before a later yield could discard it. Its settlement may
-        // be unknown, so retain the batch conservatively; replay skips any landed children.
-        return summary.errors?.length ? {...totals, failed: true, resume: {pendingRecords: pending, iterator}} : null;
+
+        // A service error takes precedence even when a simultaneous yield lacks replay details.
+        // Retry the whole batch. The incremental diff skips children that already landed.
+        if (summary.errors?.length) {
+            totals.errors.push(...summary.errors);
+            return {...totals, completedInputRecords: null, failed: true, resume: {pendingRecords: pending, iterator}};
+        }
+
+        if (summary.yielded) {
+            if (!Array.isArray(incomplete) || !Number.isSafeInteger(incompleteInputCount) ||
+                incompleteInputCount < 0 || incompleteInputCount > Math.min(pending.length, incomplete.length) ||
+                !Number.isSafeInteger(summary.remaining) || summary.remaining < 0 ||
+                !Number.isSafeInteger(summary.settled) || summary.settled < 0 ||
+                Boolean(incompleteInputCount) !== Boolean(incomplete.length) ||
+                Boolean(incompleteInputCount) !== Boolean(summary.remaining)) {
+                throw new Error('Yielded ingestion omitted replay records or settlement counts');
+            }
+            totals.completedInputRecords += pending.length - incompleteInputCount;
+            return yielded(incomplete, summary.remaining);
+        }
+        totals.completedInputRecords += pending.length;
+        return null;
     };
 
     // Calling iterator.return() at a yield would destroy stdin. The outer lease owner hands
@@ -309,6 +318,8 @@ export async function removeIngestResume({fromFile, planeRoot, tenantId}) {
 
 /**
  * @summary Prints the terminal CLI receipt and returns its process exit status.
+ * A settled input entry can expand into many parsed records. The resume file counts its own
+ * valid entries, so the two counts need not sum to the original input length.
  * @param {Object} options
  * @param {Object} options.args Validated CLI arguments.
  * @param {Object} options.totals Ingestion summary; private continuation is omitted from output.
@@ -325,7 +336,7 @@ export function reportIngestOutcome({args, totals, retained, log = console.log})
             status                  : totals.yielded ? 'yielded' : 'failed', tenantId: args.tenantId, ...counts, ...retained,
             acceptedNormalizedChunks: totals.ingested,
             ingested                : totals.completedInputRecords,
-            countsUnit              : 'original-input-records',
+            countsUnit              : {completedInputRecords: 'input-jsonl-entries', remainingInputRecords: 'resume-jsonl-entries'},
             // Unread input has not passed parsing/expansion admission, so its embedding-chunk
             // population is unknown. Keep that separate from the measured active-batch remainder.
             remainingEmbeddingChunks           : retained.unreadInputRecords > 0 ? null : remainingChunks ?? null,

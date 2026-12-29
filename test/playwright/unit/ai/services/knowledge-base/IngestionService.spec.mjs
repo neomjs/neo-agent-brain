@@ -467,6 +467,27 @@ test.describe('IngestionService.ingestSourceFiles', () => {
         })).rejects.toThrow('retention failed')
     });
 
+    test('yield custody counts distinct source entries across wrappers, server parsing and shared IDs', async () => {
+        const parts = ['a', 'b', 'c'].map(name => validParsedChunk({name, content: name})),
+              raw   = {parserId: 'parts', content: 'abc', sourcePath: 'src/parts.txt'};
+        Service.sourceRegistry = {getParserIds: () => ['parts'], getParsers: () => [{parseIngestionFile: () => parts}]};
+        Service.vectorService.embed = async (file, options) => {
+            const records = (await fs.readFile(file, 'utf8')).trim().split('\n').map(JSON.parse);
+            await options.onYieldedInputIds([records[1].id, records[2].id]);
+            return {embedded: 1, settled: 1, remaining: records.length - 1, yielded: true}
+        };
+        for (const files of [parts, [{parsedChunks: parts}], [{chunks: parts}], [raw], [raw, {...parts[1]}]]) {
+            const seen = [], summary = await Service.ingestSourceFiles({tenantId: 'tenant-a', files}, {
+                onYieldedRecords: (records, count) => seen.push({records, count})
+            });
+            expect(summary.errors).toEqual([]);
+            expect(seen).toEqual([{
+                records: files.length === 2 ? [parts[1], parts[1], parts[2]] : parts.slice(1),
+                count  : files.length === 1 ? 1 : 2
+            }])
+        }
+    });
+
     test('custody maps an accepted ingestion split back to its original record', async () => {
         const original = validParsedChunk({name: 'split', content: 'whole'}), seen = [],
             previous   = Service.evaluateEmbeddingInputBudget;
@@ -485,10 +506,10 @@ test.describe('IngestionService.ingestSourceFiles', () => {
                 return {embedded: 1, settled: 1, remaining: 1, yielded: true}
             };
             const summary = await Service.ingestSourceFiles({tenantId: 'tenant-a', files: [original]}, {
-                onYieldedRecords: async records => seen.push(records)
+                onYieldedRecords: async (records, count) => seen.push({records, count})
             });
             expect(summary.yielded).toBe(true);
-            expect(seen).toEqual([[original]])
+            expect(seen).toEqual([{records: [original], count: 1}])
         } finally {
             Service.evaluateEmbeddingInputBudget = previous
         }
