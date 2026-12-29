@@ -87,7 +87,8 @@ test.describe('ingest_source_files MCP facade — work-volume gate (#11634)', ()
         expect(result.threshold).toBe(5);
         expect(result.bulkPath).toBe(null);
         expect('error' in result).toBe(true);
-        expect(result.message).toContain('exceeds');
+        expect(result.message).toMatch(/exceeds.*split.*at most 5/i);
+        expect(result.message).toMatch(/cloud operator.*ai:ingest-tenant.*JSONL/i);
         expect(dispatched, 'service must not be dispatched when the gate fires').toBe(false);
     });
 

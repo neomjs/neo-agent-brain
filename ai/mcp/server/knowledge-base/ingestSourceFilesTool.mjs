@@ -85,9 +85,8 @@ const ingestSourceFilesViaMcp = async args => {
     if (batchSize > threshold) {
         return {
             error  : 'KB ingest work volume exceeds MCP-callable threshold',
-            message: `Batch volume ${batchSize} exceeds the MCP-synchronous threshold ${threshold}. ` +
-                       `Re-invoke ingest_source_files with at most ${threshold} files/chunks per call; ` +
-                       `a tenant-scoped bulk ingestion facade is planned (Phase 2C).`,
+            message: `Batch volume ${batchSize} exceeds the MCP limit. Split into calls of at most ${threshold} raw files or parsed chunks. ` +
+                     'For backfills, ask the cloud operator to run ai:ingest-tenant with one element of the files array per JSONL line.',
             code    : 'KB_INGEST_VOLUME_EXCEEDED',
             bulkPath: null,
             batchSize,
