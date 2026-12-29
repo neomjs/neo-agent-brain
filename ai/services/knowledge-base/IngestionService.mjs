@@ -1610,7 +1610,8 @@ class IngestionService extends Base {
     }
 
     /**
-     * @summary Resolves raw file payloads into parsed-chunk-v1 records.
+     * @summary Resolves uploads into parsed-chunk-v1 records. Raw files with an explicit parser ID
+     * require a callable parser. Pre-parsed records bypass server-side dispatch.
      * @param {Object} options
      * @returns {Promise<Array<Object>>}
      * @protected
@@ -1652,19 +1653,18 @@ class IngestionService extends Base {
         const parser = await this.resolveTenantParser({parserId, tenantContext}) ?? this.resolveParser(parserId);
 
         if (file.parserId && !parser) {
-            throw createCodedError('KB_PARSER_NOT_REGISTERED', `Parser '${file.parserId}' is not registered.`);
+            throw createCodedError('KB_PARSER_NOT_REGISTERED', `Parser '${parserId}' is not registered.`);
         }
 
-        if (parser?.parseIngestionFile) {
-            return await parser.parseIngestionFile(file, {tenantContext});
-        }
+        if (typeof parser?.parseIngestionFile === 'function') return parser.parseIngestionFile(file, {tenantContext});
 
-        if (parser?.parse) {
+        if (typeof parser?.parse === 'function') {
             const legacyChunks = await parser.parse(file.content, file.sourcePath, file.type || 'external-source', file.hierarchy || {});
 
             return legacyChunks.map(chunk => this.legacyChunkToParsedRecord({chunk, file, parserId, tenantContext}));
         }
 
+        if (file.parserId) assertDispatchableParser(parser, `Parser '${parserId}' is registered`);
         return [this.rawFileToParsedRecord({file, fileIndex, parserId, tenantContext})];
     }
 

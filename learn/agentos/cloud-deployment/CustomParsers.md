@@ -57,7 +57,7 @@ The tenant runs the parser in its **own** environment and pushes already-formed 
 - `ingest_source_files` — a `files` entry of the shape `{sourcePath, parsedChunks: [ /* parsed-chunk-v1 */ ]}`, or a `files` entry that *is itself* a `parsed-chunk-v1` record (`schemaVersion: "1.0.0"`).
 - `ai:ingest-tenant` — one `parsed-chunk-v1` record per JSONL line.
 
-This is the **only** path for a non-JS source format: a tenant with C++, Python, or `.proto` files writes a parser in whatever language and tooling it likes (tree-sitter, a language-native AST library, a regex pass), emits `parsed-chunk-v1` JSON, and pushes it. The deployment never executes the tenant's parser — it only validates and embeds the records. Non-JS parser *distribution* is therefore a tenant-side concern; Neo's substrate sees only the JSON output.
+For C++, Python or `.proto` files you can use your preferred tooling locally and send only the resulting records. The deployment validates and embeds them without executing your parser. An operator can also install a JavaScript parser for those formats, as in the [Protobuf example](../../../ai/examples/cloud-deployment/minimal-external-workspace/README.md).
 
 ### Server-side (operator-gated)
 
@@ -70,9 +70,9 @@ A parser has a stable `parserId`. Two declaration modes exist:
 - **Legacy/global:** list a live `ParserClass` in JS `aiConfig.customParsers`, or call `SourceRegistry.registerParser` for the full-corpus/push compatibility path.
 - **Tenant-local:** store `{parserId, parserModule, exportName?}` in the tenant's graph/YAML config and pin `tenantParserRoot` at deployment level. The loaded value is cached by tenant plus full declaration and never registered globally.
 
-`aiConfig.useDefaultParsers` (default `true`) controls whether Neo's built-in parsers are present; a deployment serving only non-Neo content can set it `false`.
+Check registration with a file whose expected units you know. The [startup registry](../../../ai/services/knowledge-base/source/_export.mjs) reads `customParsers` for global registrations. Setting `useDefaultParsers` alone does not register a parser ID.
 
-A registered parser implements one of two methods — the ingestion service (`resolveFileChunks`) dispatches on whichever is present:
+When you select a parser for an upload, `resolveFileChunks` calls the first callable method in this order.
 
 1. **`parseIngestionFile(file, {tenantContext})` → `parsed-chunk-v1[]`** *(recommended for new parsers).* Receives the push envelope's `files` entry plus the resolved tenant context (`tenantId`, `repoSlug`, `visibility`, …), and returns `parsed-chunk-v1` records directly — no adapter, no signature ambiguity.
 2. **`parse(content, sourcePath, type, hierarchy)` → legacy chunks** *(the contract Neo's built-in `SourceParser` uses).* Returns chunks of the legacy `{type, kind, name, content, source, …}` shape; the ingestion service adapts each into `parsed-chunk-v1` via `legacyChunkToParsedRecord` (it defaults `rootKind: 'external-source'` and `hashInputs: ['kind','name','content','sourcePath','parserId','parserVersion']`).
@@ -83,9 +83,9 @@ A registered parser implements one of two methods — the ingestion service (`re
 - a **constructor carrying `static` methods**;
 - a plain **object literal** with the methods on it.
 
-The shape that fails is a plain, non-singleton class whose parse method sits on the prototype: the constructor is what gets registered, nothing instantiates it, and the method is unreachable. That parser used to fall through to `raw-text` — which *ingests successfully*, leaving whole-file chunks, no error, and a plausible chunk count with nothing to notice. A tenant-declared parser in that shape is now refused with `KB_TENANT_PARSER_NOT_DISPATCHABLE` instead.
+A class with only instance methods needs an instance. If you register the constructor itself, the uploader cannot call those methods. An explicitly selected global or tenant parser with neither callable method produces `KB_TENANT_PARSER_NOT_DISPATCHABLE` for that file. Other valid files in the batch can still produce chunks.
 
-If a pushed file names a `parserId` that is not registered, the ingestion service returns `KB_PARSER_NOT_REGISTERED` for that file. A raw file with no `parserId` falls through to the built-in `raw-text` handling — the whole file becomes a single chunk.
+An unknown `parserId` produces `KB_PARSER_NOT_REGISTERED`. Omit the ID for ordinary whole-file ingestion. Try both paths with the [sample schema](../../../ai/examples/cloud-deployment/minimal-external-workspace/proto/example.proto). The default `raw-text` path yields one chunk. With the example parser registered and `parserId: "proto"`, you get distinct chunks for `Product`, `Warehouse` and `InventoryService`.
 
 Pull-mode compatibility uses the same failure semantics. An absent repository profile with a declared `parserId` synthesizes a `ParserSource` route whose canonical options contain exactly `parserId` and `parserVersion`. An unresolvable parser throws `KB_PARSER_NOT_REGISTERED`; it never silently relabels a `RawRepoSource` whole-file chunk as parser output.
 

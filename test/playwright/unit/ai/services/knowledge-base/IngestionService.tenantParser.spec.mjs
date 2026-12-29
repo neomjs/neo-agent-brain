@@ -423,11 +423,7 @@ test.describe('IngestionService — a tenant-declared parser reaches dispatch (#
         expect(chunks[0].producedBy).toBe('SingletonParser')
     });
 
-    test('the GLOBAL registry path still dispatches — the control that is not vacuous', async () => {
-        // A control that drives a file with no `parserId` never reaches the global registry at all,
-        // so it cannot detect the guard widening into that path. This one registers a parser there
-        // and dispatches THROUGH it, which is the only way the assertion can fail if the boundary
-        // moves.
+    test('a callable global parser handles an explicit selection without a tenant override', async () => {
         class GlobalParser {
             static async parseIngestionFile(file) {
                 return [{producedBy: 'GlobalParser', sourcePath: file.sourcePath}]
@@ -448,12 +444,59 @@ test.describe('IngestionService — a tenant-declared parser reaches dispatch (#
                 tenantContext: {tenantId: 'tenant-a'}
             });
 
-            expect(chunks[0].producedBy, 'the global path dispatches, unchanged by the tenant guard').toBe('GlobalParser')
+            expect(chunks[0].producedBy).toBe('GlobalParser')
         } finally {
-            Service.sourceRegistry._parsers.delete('ac-global')
+            Service.sourceRegistry.unregisterParser('ac-global')
         }
 
         expect(Service.sourceRegistry.getParserIds()).toEqual(registryIdsBefore)
+    });
+
+    test('a mixed upload refuses unusable global parsers without mislabeling a raw file', async () => {
+        class PrototypeOnly {
+            parseIngestionFile() { return [] }
+        }
+
+        const registry      = Service.sourceRegistry,
+              previous      = registry.getParserIds(),
+              tenantContext = Service.resolveTenantContext({tenantId: 'tenant-a', repoSlug: 'fixture'}),
+              summary       = Service.createSummary({startedAt: Date.now()}),
+              entries       = [
+                  ['global-prototype', PrototypeOnly],
+                  ['global-invalid', {parse: true}],
+                  ['global-legacy', {parseIngestionFile: true, parse: () => [{kind: 'function', content: 'parsed unit'}]}]
+              ];
+
+        await Service.setTenantConfig({tenantId: 'tenant-a', config: {customParsers: []}});
+
+        for (const [parserId] of entries) expect(previous).not.toContain(parserId);
+        try {
+            for (const [parserId, parser] of entries) registry.registerParser(parser, {parserId});
+
+            const files = ['global-prototype', 'global-invalid', 'global-absent', undefined, 'global-legacy']
+                .map((parserId, i) => sourceFile({parserId, sourcePath: `src/${i}.js`}));
+            const chunks = await Service.collectParsedChunks({files, tenantContext, summary});
+
+            expect(summary.errors.map(({code, details}) => [code, details.fileIndex, details.sourcePath])).toEqual([
+                ['KB_TENANT_PARSER_NOT_DISPATCHABLE', 0, 'src/0.js'],
+                ['KB_TENANT_PARSER_NOT_DISPATCHABLE', 1, 'src/1.js'],
+                ['KB_PARSER_NOT_REGISTERED', 2, 'src/2.js']
+            ]);
+            expect(chunks.map(({parserId, sourcePath, content}) => [parserId, sourcePath, content])).toEqual([
+                ['raw-text', 'src/3.js', files[3].content],
+                ['global-legacy', 'src/4.js', 'parsed unit']
+            ]);
+
+            await Service.setTenantConfig({
+                tenantId: 'tenant-a',
+                config  : {customParsers: [{parserId: 'global-prototype', parserModule: 'ParserOne.mjs'}]}
+            });
+            const override = await Service.resolveFileChunks({file: files[0], fileIndex: 0, tenantContext});
+            expect(override[0].producedBy).toBe('ParserOne');
+        } finally {
+            for (const [parserId] of entries) registry.unregisterParser(parserId);
+        }
+        expect(registry.getParserIds()).toEqual(previous);
     });
 
     test('NEGATIVE CONTROL: with no tenant declaration the registry is untouched and the global path answers', async () => {
