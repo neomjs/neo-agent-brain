@@ -34,6 +34,32 @@ import {
 
 const lineBreaksRegex = /[\r\n]+/g;
 
+/**
+ * @summary Qualifies public references from other repositories. A null result omits the entire
+ * event, including its actor, when the source cannot be attributed safely.
+ * @param {Object} event GitHub CrossReferencedEvent.
+ * @returns {String|null}
+ */
+function formatCrossReference({isCrossRepository, source}) {
+    if (typeof isCrossRepository !== 'boolean') return null;
+    if (!source) return isCrossRepository ? null : 'cross-referenced by (deleted)';
+
+    const {__typename, number, repository} = source;
+
+    if (!['Issue', 'PullRequest'].includes(__typename) || !Number.isSafeInteger(number) || number < 1) return null;
+
+    let origin = '';
+
+    if (isCrossRepository) {
+        if (repository?.isPrivate !== false) return null;
+
+        origin = repository.nameWithOwner;
+        if (typeof origin !== 'string' || !/^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/.test(origin)) return null;
+    }
+
+    return `cross-referenced by ${__typename === 'PullRequest' ? 'PR ' : ''}${origin}#${number}`;
+}
+
 const TIMELINE_EVENT_FORMATTERS = Object.freeze({
     LabeledEvent           : e => `added the \`${e.label?.name || '(deleted label)'}\` label`,
     UnlabeledEvent         : e => `removed the \`${e.label?.name || '(deleted label)'}\` label`,
@@ -45,7 +71,7 @@ const TIMELINE_EVENT_FORMATTERS = Object.freeze({
     MilestonedEvent        : e => `added this to the **${e.milestoneTitle}** milestone`,
     DemilestonedEvent      : e => `removed this from the **${e.milestoneTitle}** milestone`,
     ReferencedEvent        : e => `referenced in commit \`${e.commit?.oid?.substring(0, 7) || '(deleted commit)'}\` - "${e.commit?.message?.split('\\n')[0] || '(no message)'}"`,
-    CrossReferencedEvent   : e => `cross-referenced by ${e.source ? (e.source.__typename === 'Issue' ? `#${e.source.number}` : `PR #${e.source.number}`) : '(deleted)'}`,
+    CrossReferencedEvent   : formatCrossReference,
     SubIssueAddedEvent     : e => `added sub-issue #${e.subIssue?.number ?? '?'}`,
     SubIssueRemovedEvent   : e => `removed sub-issue #${e.subIssue?.number ?? '?'}`,
     ParentIssueAddedEvent  : e => `added parent issue #${e.parent?.number ?? '?'}`,
@@ -306,7 +332,7 @@ class IssueSyncer extends Base {
         const formatter = TIMELINE_EVENT_FORMATTERS[event.__typename];
         const details   = formatter ? formatter(event) : `performed a "${event.__typename}" event`;
 
-        return `- ${event.createdAt} @${actor} ${details}\n`;
+        return details === null ? '' : `- ${event.createdAt} @${actor} ${details}\n`;
     }
 
     /**
