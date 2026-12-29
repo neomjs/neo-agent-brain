@@ -190,7 +190,7 @@ test.describe('MailboxService ↔ WakeSubscriptionService ↔ createWakeReceiver
         const counts = await asRecipient(() => MailboxService.listMessages({status: 'unread', projection: 'counts'}));
         expect(counts.unreadCount).toBe(1);
 
-        expect((await state.read(mixed.recordKey)).state).toBe('pending');
+        await expect.poll(async () => (await state.read(mixed.recordKey)).state).toBe('pending');
         expect(MailboxService._resolveHandledWakeSources([c.messageId], RECIPIENT).size).toBe(0);
         await asRecipient(() => MailboxService.markRead({messageId: c.messageId}));
         await expect.poll(async () => (await state.read(mixed.recordKey)).state).toBe('skipped');
