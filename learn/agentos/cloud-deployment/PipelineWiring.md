@@ -161,9 +161,11 @@ node ai/scripts/maintenance/materializeDeploymentPrescriptions.mjs propose-heap 
 Set `SNAPSHOT` to the published deployment-state JSON file. The other supported target is
 `mc-server`. A successful check prints `status: "proposed"` and a proposal naming the
 diagnosis, observation time, service, knob, values and checked bounds. It writes nothing.
-A refusal exits with code 1 and a reason. Check that the inspection, logs and memory
-limit refer to the same stopped container. A kernel kill, a running replacement or a
-stale diagnosis cannot justify this change.
+A refusal exits with code 1 and a reason. Check that the inspection and logs refer
+to the same stopped container. The snapshot must include `inspect.memoryLimitBytes`,
+the configured limit from Docker’s `HostConfig.Memory`. An older snapshot without this
+field or an unlimited container cannot establish the bound. A kernel kill, a running
+replacement or a stale diagnosis cannot justify a change.
 
 Review the proposal before using the separate `append` command. Use one stable
 `--id` for retries of the same approved intent. Copy `diagnosisId` to `--diagnosis-id`,

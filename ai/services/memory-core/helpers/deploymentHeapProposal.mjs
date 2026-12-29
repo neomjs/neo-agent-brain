@@ -24,11 +24,11 @@ function unique(rows, matches) {
     return found.length === 1 ? found[0] : null
 }
 
-/** @summary Verify that inspect, logs and the memory limit describe the same Compose container. */
+/** @summary Verify the inspection and bounded logs came from the same Compose container. */
 function sameContainer(service, matchesTarget, fresh) {
     let containerId;
 
-    for (const operation of ['inspect', 'logs', 'stats']) {
+    for (const operation of ['inspect', 'logs']) {
         const proof = unique(service.proofs, row => row?.operation === operation),
               id    = proof?.target?.containerId;
 
@@ -130,7 +130,7 @@ export async function proposeDeploymentHeap({snapshot: filePath, target, heapMb}
     const reason = checkHeapDeath(service, diagnosis);
     if (reason) return refuse(reason);
 
-    const limit   = service.stats?.memoryLimitBytes,
+    const limit   = service.inspect.memoryLimitBytes,
           ceiling = service.inspect.declaredHeapCeilingMb;
 
     if (!Number.isSafeInteger(limit) || limit <= 0 || !Number.isSafeInteger(ceiling) || ceiling <= 0) {

@@ -24,15 +24,17 @@ const
     sentinel = 'private-fixture-text';
 
 /** @summary Build the published receipt with production diagnosis, log bounds and runtime proof metadata. */
-function fixture(serviceKey = 'kb-server', observedAt = Date.now() - 2000) {
-    const target     = {serviceKey, containerId: 'fixture-one', composeProject: 'fixture'},
+function fixture(serviceKey = 'kb-server', {memory = (serviceKey === 'kb-server' ? 1536 : 2048) * 1024 ** 2, memoryStats = {}} = {}) {
+    const observedAt = Date.now() - 2000,
+          target     = {serviceKey, containerId: 'fixture-one', composeProject: 'fixture'},
           startedAt  = new Date(observedAt - 60000).toISOString(),
           finishedAt = new Date(observedAt - 1000).toISOString().replace('Z', '123456Z'),
           inspect    = {
-              Config: {Cmd: ['node', '--max-old-space-size=768', 'server.mjs']},
-              State : {Status: 'exited', OOMKilled: false, ExitCode: 134, StartedAt: startedAt, FinishedAt: finishedAt}
+              Config    : {Cmd: ['node', '--max-old-space-size=768', 'server.mjs']},
+              HostConfig: {Memory: memory},
+              State     : {Status: 'exited', OOMKilled: false, ExitCode: 134, StartedAt: startedAt, FinishedAt: finishedAt}
           },
-          stats     = {memory_stats: {limit: (serviceKey === 'kb-server' ? 1536 : 2048) * 1024 ** 2}},
+          stats     = {memory_stats: memoryStats},
           summary   = summarizeInspect(inspect, () => null),
           logs      = summarizeLogs({
               logs        : sentinel + '\nFATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory',
@@ -97,6 +99,8 @@ test.describe('host heap proposal', () => {
                   service  = snapshot.services[0],
                   key      = target === 'kb-server' ? 'deploy.kbServer.heapCeilingMb' : 'deploy.mcServer.heapCeilingMb';
 
+            expect(service.stats.memoryLimitBytes).toBeNull();
+            expect(service.inspect.memoryLimitBytes).toBe((target === 'kb-server' ? 1536 : 2048) * 1024 ** 2);
             expect(result.status, result.stderr).toBe(0);
             expect(JSON.parse(result.stdout)).toEqual({
                 status  : 'proposed',
@@ -104,11 +108,33 @@ test.describe('host heap proposal', () => {
                     diagnosisId     : service.diagnosis.diagnosis.diagnosisId,
                     targetIdentity  : service.targetIdentity, knob: target + '-heap-ceiling', values: {[key]: 1152},
                     validatedAgainst: {observedAt: service.observedAt, context: {
-                        ['runtime.' + target + '.liveMemoryLimitBytes'] : service.stats.memoryLimitBytes,
+                        ['runtime.' + target + '.liveMemoryLimitBytes'] : service.inspect.memoryLimitBytes,
                         ['runtime.' + target + '.declaredHeapCeilingMb']: 768
                     }}
                 }
             })
+        }
+    });
+
+    test('a stopped server needs a configured container limit even if stats report host RAM', async ({}, info) => {
+        const memoryStats = {limit: 47 * 1024 ** 3},
+              stopped     = fixture(),
+              unlimited   = fixture('kb-server', {memory: 0, memoryStats}),
+              legacy      = fixture('kb-server', {memoryStats});
+
+        stopped.services[0].stats = null;
+        stopped.services[0].proofs = stopped.services[0].proofs.filter(row => row.operation !== 'stats');
+        expect((await propose(info.outputDir, stopped)).status).toBe(0);
+
+        expect(unlimited.services[0].inspect.memoryLimitBytes).toBeNull();
+        delete legacy.services[0].inspect.memoryLimitBytes;
+
+        for (const snapshot of [unlimited, legacy]) {
+            expect(snapshot.services[0].stats.memoryLimitBytes).toBe(memoryStats.limit);
+            const result = await propose(info.outputDir, snapshot);
+
+            expect(result.status).toBe(1);
+            expect(JSON.parse(result.stdout)).toEqual({status: 'refused', reason: 'missing-runtime-bounds'})
         }
     });
 
@@ -125,7 +151,7 @@ test.describe('host heap proposal', () => {
             ['different log host',  row => row.proofs[1].target.containerId = 'other'],
             ['prior run proof',     row => row.proofs[0].observedAt = row.observedAt - 10000],
             ['duplicate log proof', row => row.proofs.push(row.proofs[1])],
-            ['different limit',     row => row.proofs[2].target.containerId = 'other'],
+            ['duplicate inspect',   row => row.proofs.push(row.proofs[0])],
             ['missing inspect',     row => row.proofs.shift()],
             ['unbounded tail',      row => row.logs.incarnationBounded = false],
             ['earlier log run',     row => row.logs.appliedUntil = row.logs.appliedUntil.replace('123456Z', '123455Z')],
@@ -133,8 +159,8 @@ test.describe('host heap proposal', () => {
             ['recovered',           row => row.inspect.currentRun.status = 'running'],
             ['missing ceiling',     row => row.inspect.declaredHeapCeilingMb = null],
             ['changed ceiling',     row => row.inspect.declaredHeapCeilingMb = 896],
-            ['no stats',            row => row.stats = null],
-            ['unlimited',           row => row.stats.memoryLimitBytes = 0],
+            ['no limit',            row => row.inspect.memoryLimitBytes = null],
+            ['zero limit',          row => row.inspect.memoryLimitBytes = 0],
             ['ambiguous service',   (row, snapshot) => snapshot.services.push(row)],
             ['different service',   row => row.targetIdentity.id = 'mc-server'],
             ['wrong diagnosis',     row => row.diagnosis.diagnosis.targetIdentity.id = 'mc-server'],
