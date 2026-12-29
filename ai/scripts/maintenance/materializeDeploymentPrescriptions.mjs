@@ -88,25 +88,70 @@ export function assertNoAmbientPrescribedEnvironment(
 }
 
 /**
- * @summary Splits env-file content without changing any retained byte, including CRLF and blank lines.
+ * @summary Locates the end of one quoted Compose value without expanding it. An escaped quote
+ * belongs to the value, as do line breaks and any apparent assignments before the closing quote.
  * @param {String} content
- * @returns {String[]} Segments including their original line terminators.
+ * @param {Number} start Index immediately after the opening quote.
+ * @param {String} quote
+ * @returns {Number} First offset after the closing quote.
  * @private
  */
-function splitLinesPreservingTerminators(content) {
-    return String(content ?? '').match(/[^\r\n]*(?:\r\n|\n|\r|$)/g)?.filter(Boolean) ?? []
+function quotedValueEnd(content, start, quote) {
+    for (let i = start; i < content.length; i++) {
+        if (content[i] === quote) return i + 1;
+        if (content[i] === '\\') i++
+    }
+
+    throw new Error('Unterminated quoted value in deployment environment')
 }
 
 /**
- * @summary Extracts an env assignment key without interpreting or reserializing its value.
- * @param {String} line
- * @returns {String|null}
+ * @summary Removes whole assignments by their registry keys. A quoted value can span lines or
+ * end before another assignment on the same line. Unquoted values and comments run to line end.
+ * @param {String} content
+ * @param {Set<String>} ownedKeys
+ * @returns {String} Original content outside the removed assignments.
  * @private
  */
-function envAssignmentKey(line) {
-    const match = line.replace(/(?:\r\n|\n|\r)$/, '').match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/);
+function stripOwnedAssignments(content, ownedKeys) {
+    const
+        assignment = /[^\S\r\n]*(?:export[^\S\r\n]+)?([^\s#:=]+)[^\S\r\n]*[:=][^\S\r\n]*(["']?)/y,
+        kept       = [],
+        line       = /[^\r\n]*(?:\r\n?|\n|$)/y,
+        tail       = /[^\S\r\n]*(?:#[^\r\n]*)?(?:\r\n?|\n|$)/y;
 
-    return match?.[1] ?? null
+    let offset = 0;
+
+    while (offset < content.length) {
+        assignment.lastIndex = offset;
+        const match = assignment.exec(content),
+              quote = match?.[2];
+        let end;
+
+        if (quote) {
+            end = quotedValueEnd(content, assignment.lastIndex, quote);
+            tail.lastIndex = end;
+            if (tail.test(content)) end = tail.lastIndex
+        } else {
+            line.lastIndex = offset;
+            line.test(content);
+            end = line.lastIndex
+        }
+
+        const statement = content.slice(offset, end);
+
+        if (!match || !ownedKeys.has(match[1])) {
+            kept.push(statement)
+        } else if (kept.length && !/[\r\n]$/.test(kept.at(-1))) {
+            // A preceding quoted assignment still owns this line's terminator.
+            const ending = statement.match(/(?:\r\n?|\n)$/);
+
+            if (ending) kept.push(ending[0])
+        }
+        offset = end
+    }
+
+    return kept.join('')
 }
 
 /**
@@ -120,15 +165,14 @@ function envAssignmentKey(line) {
  * @param {String} renderedContent Registry-admitted renderer output.
  * @param {Set<String>} [ownedKeys]
  * @returns {String} Merged env content.
+ * @throws {Error} An unterminated quoted value has no safe assignment boundary.
  */
 export function mergePrescribedEnvironment(
     existingContent,
     renderedContent,
     ownedKeys = prescribedEnvironmentKeys()
 ) {
-    const retained = splitLinesPreservingTerminators(existingContent)
-        .filter(line => !ownedKeys.has(envAssignmentKey(line)))
-        .join('');
+    const retained = stripOwnedAssignments(String(existingContent ?? ''), ownedKeys);
 
     if (!renderedContent) return retained;
 
