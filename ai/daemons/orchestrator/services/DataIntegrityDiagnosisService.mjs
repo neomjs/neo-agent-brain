@@ -101,8 +101,8 @@ export class DataIntegrityDiagnosisService extends Base {
      * autonomous heal.
      *
      * `healed` records dispatch. Each entry in `heals` carries the actual outcome. Unavailable evidence
-     * triggers no action. A clean half-open audit closes the circuit. An inconclusive trial leaves its
-     * original opening intact so the next sweep can retry one action without resetting the cooldown.
+     * triggers no action. Only a complete clean audit can close a half-open circuit without a trial.
+     * Inconclusive trials keep the original opening and cooldown so the next sweep can retry one action.
      *
      * @param {Object} [options]
      * @param {Number} [options.observedAt=this.now()] Epoch milliseconds for the observation.
@@ -151,12 +151,15 @@ export class DataIntegrityDiagnosisService extends Base {
 
         // Half-open allows EXACTLY ONE actionable probe heal — not the full batch, which would re-storm a
         // still-down embedder. Clean re-audit fence-lifts are exempt from the cap (cheap, non-storm).
-        const heals = await this.applyHeals({
-            rows, classifications, now: observedAt,
-            maxActionableHeals: circuit.status === 'half-open-probe' ? 1 : Infinity
-        });
+        const halfOpen     = circuit.status === 'half-open-probe',
+              inconclusive = halfOpen && !firstAction && probes &&
+                  Object.values(probes).some(probe => !['clean', 'ok'].includes(probe?.status)),
+              heals        = await this.applyHeals({
+                  rows, classifications, now: observedAt,
+                  maxActionableHeals: halfOpen ? 1 : Infinity
+              });
 
-        if (circuit.status === 'half-open-probe' && typeof this.recordCircuitEvent === 'function') {
+        if (halfOpen && !inconclusive && typeof this.recordCircuitEvent === 'function') {
             // A clean collection can lift its fence alongside the trial, regardless of the trial's outcome.
             const status = heals.find(heal => heal.action === firstAction)?.outcome?.status;
 
@@ -177,7 +180,7 @@ export class DataIntegrityDiagnosisService extends Base {
         return this.createDecision({
             serviceId: this.serviceId,
             observedAt,
-            status   : firstAction ? 'healed' : 'clean',
+            status   : firstAction ? 'healed' : inconclusive ? 'probe-unavailable' : 'clean',
             classifications,
             heals,
             circuit,
