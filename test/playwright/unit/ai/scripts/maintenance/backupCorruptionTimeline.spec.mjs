@@ -1,10 +1,15 @@
-import {test, expect} from '@playwright/test';
+import {execFileSync}  from 'node:child_process';
+import fs              from 'node:fs/promises';
+import path            from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {test, expect}  from '@playwright/test';
 import {
     analyzeSubsystem,
     buildCoverageTimeline,
     buildReport,
     classifyBackup,
     extractBackupCounts,
+    formatReport,
     readArtifactSizes,
     readBackupEntries
 } from '../../../../../../ai/scripts/maintenance/backupCorruptionTimeline.mjs';
@@ -29,6 +34,45 @@ const claimMeta = (memories, chunks = 30000, graph = 100000) => ({
 // artifacts: bytes per ARTIFACT_SPECS key. The incident shape = mcMemory 0 bytes despite a positive claim.
 const falseGreenArtifacts = {mcMemory: 0,      mcSummaries: 5622247, kb: 1688668103, graph: 72821271};
 const verifiedArtifacts   = {mcMemory: 500000, mcSummaries: 5622247, kb: 1688668103, graph: 72821271};
+
+test('the CLI scans the writer’s root unless the reader selects another archive', async ({}, testInfo) => {
+    const root       = testInfo.outputPath('timeline'),
+          home       = path.join(root, 'home'),
+          defaultDir = path.join(home, '.neo-ai', 'backups'),
+          configured = path.join(root, 'configured'),
+          legacy     = path.join(root, '.neo-ai-data', 'backups'),
+          checkout   = fileURLToPath(new URL('../../../../../../', import.meta.url)),
+          script     = 'ai/scripts/maintenance/backupCorruptionTimeline.mjs',
+          cli        = path.join(root, script),
+          env        = {HOME: home, USERPROFILE: home, NEO_PLANE_DATA_ROOT: path.join(root, 'plane')},
+          scan       = (settings, ...args) => JSON.parse(execFileSync(process.execPath, [cli, '--json', ...args], {
+              cwd: home, encoding: 'utf8', env: {...env, ...settings}
+          }));
+
+    // A regression to a package-relative path must only reach our decoy, never a developer's backups.
+    await fs.mkdir(path.dirname(cli), {recursive: true});
+    await fs.copyFile(path.join(checkout, script), cli);
+    for (const dir of ['node_modules', 'ai/services']) {
+        await fs.symlink(path.join(checkout, dir), path.join(root, dir), 'junction')
+    }
+
+    const template = new URL('../../../../../../ai/config.template.mjs', import.meta.url);
+
+    await fs.writeFile(path.join(root, 'ai/config.mjs'), `export {default} from '${template.href}'`);
+    for (const [dir, content] of [[defaultDir, '{}\n'], [configured, '']]) {
+        const bundle = path.join(dir, 'backup-2026-06-18');
+
+        await fs.mkdir(path.join(bundle, 'mc'), {recursive: true});
+        await fs.writeFile(path.join(bundle, 'bundle-meta.json'), JSON.stringify(claimMeta(1)));
+        await fs.writeFile(path.join(bundle, 'mc/memory-backup-1.jsonl'), content)
+    }
+
+    expect(scan({})).toMatchObject({backupsDir: defaultDir, totalBackups: 1, artifactVerifiedClean: 1});
+    expect(scan({NEO_BACKUP_PATH: configured})).toMatchObject({backupsDir: configured, totalBackups: 1, manifestFalseGreen: 1});
+
+    await fs.unlink(path.join(root, 'ai/config.mjs'));
+    expect(scan({NEO_BACKUP_PATH: configured}, '--backups', legacy)).toMatchObject({backupsDir: legacy, totalBackups: 0})
+});
 
 test.describe('backupCorruptionTimeline — extractBackupCounts (manifest claim only)', () => {
     test('parses mc / kb / graph counts from a manifest', () => {
@@ -176,5 +220,7 @@ test.describe('backupCorruptionTimeline — buildReport', () => {
         expect(report.manifestFalseGreen).toBe(1);
         expect(report.exportFailed).toBe(1);
         expect(report.perSubsystem.mcMemory.noRecoverableBackup).toBe(true);
+        expect(formatReport(report)).toContain('No verified file found in this directory.');
+        expect(formatReport(report)).toContain('A clean memory file alone cannot prove a restore.');
     });
 });

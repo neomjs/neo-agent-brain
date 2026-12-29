@@ -1,16 +1,14 @@
 import {program}         from 'commander';
 import fs                from 'fs-extra';
 import path              from 'path';
-import {fileURLToPath}   from 'url';
-import Neo               from 'neo.mjs/src/Neo.mjs';
 import {isBundlePayload} from '../../services/shared/bundlePayload.mjs';
 import {isEntryModule}   from '../../services/shared/isEntryModule.mjs';
 
 /**
  * @summary Read-only backup-corruption timeline diagnostic — artifact-verified, not manifest-trusted.
  *
- * Walks `.neo-ai-data/backups/backup-*&#47;`, and for each backup compares the `bundle-meta.json`
- * CLAIM (per-subsystem export counts) against the actual exported JSONL ARTIFACT (its byte size).
+ * Walks the writer's configured backup directory or the archive selected by `--backups`.
+ * Compares each bundle's export counts in `bundle-meta.json` with the sizes of its JSONL files.
  * A manifest is treated as ONE signal, never as proof of a recoverable backup: a backup whose
  * manifest claims `N > 0` records while the matching artifact is 0 bytes / missing is classified
  * `manifest-false-green`, NOT `clean`. The output exposes both the manifest count and the artifact
@@ -38,16 +36,6 @@ import {isEntryModule}   from '../../services/shared/isEntryModule.mjs';
  * @see ai/scripts/maintenance/checkChromaIntegrity.mjs
  * @see learn/agentos/tooling/RestorationRunbook.md
  */
-void Neo;
-
-const __dirname  = path.dirname(fileURLToPath(import.meta.url));
-const neoRootDir = path.resolve(__dirname, '../../../');
-
-/**
- * @summary Default backups directory (the layout `backup.mjs` writes; verified during live-store triage).
- * @type {String}
- */
-export const DEFAULT_BACKUPS_DIR = path.resolve(neoRootDir, '.neo-ai-data/backups');
 
 /**
  * @summary Per-subsystem artifact specs: which backup subdir + filename prefix holds the JSONL whose
@@ -186,7 +174,7 @@ export function buildCoverageTimeline(entries = []) {
  *
  * Reports verified-clean vs false-green counts, the last artifact-verified-clean backup, the
  * false-green span (first→last manifest-claimed-but-empty), and the first manifest-absent backup.
- * A subsystem with zero verified-clean backups has NO recoverable retained backup.
+ * With zero verified files, the timeline cannot establish recovery coverage for this subsystem.
  *
  * @param {Array<Object>} timeline From {@link buildCoverageTimeline}.
  * @param {String}        specKey  An {@link ARTIFACT_SPECS} `key`.
@@ -291,7 +279,8 @@ export function buildReport(timeline, backupsDir) {
  */
 export function formatReport(report) {
     const lines = [
-        `Backup-corruption timeline (artifact-verified) — ${report.backupsDir}`,
+        `Backup-corruption timeline — ${report.backupsDir}`,
+        'Checks manifest claims against file sizes. A clean memory file alone cannot prove a restore.',
         `${report.totalBackups} backups: ${report.artifactVerifiedClean} artifact-verified-clean, ${report.manifestFalseGreen} manifest-false-green, ${report.exportFailed} export-failed`,
         '',
         'DATE                     | STATUS               | MC mem claim → bytes',
@@ -312,7 +301,7 @@ export function formatReport(report) {
         const a = report.perSubsystem[spec.key];
 
         if (a.noRecoverableBackup && a.falseGreen > 0) {
-            lines.push(`⛔ ${spec.label}: NO artifact-verified-clean backup retained — ${a.falseGreen} manifest-false-green (claim>0, 0-byte artifact)${a.falseGreenSpan ? ` spanning ${a.falseGreenSpan.from} → ${a.falseGreenSpan.to}` : ''}. Backup-based recovery is NOT possible from the retained series.`)
+            lines.push(`⛔ ${spec.label}: ${a.falseGreen} manifest-false-green (missing or empty file)${a.falseGreenSpan ? ` spanning ${a.falseGreenSpan.from} → ${a.falseGreenSpan.to}` : ''}. No verified file found in this directory.`)
         } else if (a.falseGreen > 0) {
             lines.push(`⚠️  ${spec.label}: ${a.verifiedClean} verified-clean, ${a.falseGreen} false-green; last verified-clean ${a.lastVerifiedClean || 'none'}.`)
         } else if (a.verifiedClean > 0) {
@@ -329,16 +318,36 @@ export function formatReport(report) {
     return lines.join('\n')
 }
 
+/**
+ * @summary Read the same root as the backup writer. An explicit archive can be inspected
+ * even in a checkout without a generated config.
+ * @returns {Promise<String>} Configured backup directory.
+ * @private
+ */
+async function configuredBackupDirectory() {
+    await import('neo.mjs/src/Neo.mjs');
+    await import('neo.mjs/src/core/_export.mjs');
+    const {default: AiConfig} = await import('../../config.mjs');
+
+    return AiConfig.backupPath
+}
+
+/**
+ * @summary Print the coverage timeline for a single selected backup directory.
+ * @returns {Promise<void>}
+ * @private
+ */
 async function main() {
     program
-        .option('--backups <dir>', 'Backups directory to scan', DEFAULT_BACKUPS_DIR)
+        .option('--backups <dir>', 'Directory to scan instead of the configured backup path')
         .option('--json', 'Emit JSON instead of the human table', false)
         .parse();
 
-    const opts     = program.opts(),
-          entries  = await readBackupEntries({backupsDir: opts.backups}),
-          timeline = buildCoverageTimeline(entries),
-          report   = buildReport(timeline, opts.backups);
+    const opts       = program.opts(),
+          backupsDir = opts.backups ?? await configuredBackupDirectory(),
+          entries    = await readBackupEntries({backupsDir}),
+          timeline   = buildCoverageTimeline(entries),
+          report     = buildReport(timeline, backupsDir);
 
     process.stdout.write((opts.json ? JSON.stringify(report, null, 2) : formatReport(report)) + '\n')
 }
