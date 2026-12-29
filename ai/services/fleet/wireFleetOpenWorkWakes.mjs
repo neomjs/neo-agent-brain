@@ -15,8 +15,9 @@ import {OPEN_WORK_FAILED_CHECKS}                                             fro
 import {absentOf, familiesOf, fileStore, rotationPresenceOf, seatReaders}    from './wireFleetOpenWorkSource.mjs';
 import {HOLDER_SILENT_MS, planOpenWorkWakes, ROTATION_SILENT_MS, wakeGateOf} from './openWorkWakes.mjs';
 import {REVIEW_ADMISSION_CONTEXT}                                            from './openWorkReducer.mjs';
-import {ciRepairEvidenceOf, mergeLineOf}                                     from './openWorkHolder.mjs';
+import {ciRepairEvidenceOf, isEligibleOutsidePullRequest, mergeLineOf, replyTurns} from './openWorkHolder.mjs';
 import {isOpenWorkCiRepair, isOpenWorkFailedChecks, OPEN_WORK_HOLDER_KINDS, OPEN_WORK_REQUEST_REVIEWER_KINDS} from './openWorkWakeMessage.mjs';
+import OpenWorkAdmission                                                      from './openWorkAdmission.mjs';
 import {openWorkFreshness}                                                   from './openWorkFreshness.mjs';
 
 const
@@ -233,6 +234,8 @@ function validateLedger(ledger, now) {
                 !validCertification(ledger.activation.certification, Date.parse(ledger.activation.at))) ||
         ledger.certificationRefusal != null && !REFUSAL_CODES.has(ledger.certificationRefusal) ||
         Object.entries(ledger.holding).some(([slot, entry]) => !object(entry) || !wake(entry.wake) || entry.wake.kind === 'closeout' ||
+            Object.hasOwn(entry, 'admissionId') && (!Number.isSafeInteger(entry.admissionId) || entry.admissionId < 1 ||
+                entry.wake.role !== 'rotation' || !['approve-runs', 'triage-outside'].includes(entry.wake.kind)) ||
             Object.hasOwn(entry, 'ciRepairEvidenceKey') && !(entry.wake.role === 'rotation' && entry.wake.kind === 'repair-ci' &&
                 isOpenWorkCiRepair({evidenceKey: entry.ciRepairEvidenceKey, kind: 'mechanical'})) ||
             Object.hasOwn(entry, 'ciRepairDisposition') && !(entry.wake.role === 'rotation' && entry.wake.kind === 'repair-ci' &&
@@ -309,6 +312,7 @@ function freshWake(wake, state, now) {
  * erase it or pending actions. The enablement getter still guards every submission boundary.
  * @param {Object} options
  * @param {{load: Function, save: Function}} options.store Durable ledger; only absence returns null.
+ * @param {Function} [options.readPaused] Read the active account IDs immediately before delivery.
  * @param {Function} options.admitWake `(observation) → Promise`: the same verified plane's open-work intake,
  *     injected by the entrypoint. The plane composes the wake and sends it as `@system`.
  * @param {Function} [options.readUndeliverable] Seat-to-nullable-reason map; membership means unreachable.
@@ -343,11 +347,27 @@ function freshWake(wake, state, now) {
  * @param {Object} [options.log] Bounded diagnostics; sender error contents are never logged.
  * @returns {Function} Post-pulse callback with an async stop() method; persistence errors reject.
  */
-export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = async () => null, readExhausted = async () => null,
+export function createOpenWorkWakeRound({store, admitWake, readPaused = null, readUndeliverable = async () => null, readExhausted = async () => null,
     readAbsent = async () => null, readSeatPresence = async () => null, readFamilies = async () => null, readReviewLoad = async () => null,
     routineWeights = null, reservedSeats = null, githubRoutedSeats, now = Date.now, routesTtlMs = ROUTES_TTL_MS, gateOf = wakeGateOf, isEnabled = () => true,
     rotationSeats, readFailedChecks = null, readDelivery = null, log = console}) {
     let running = null, queued = null, stopped = false, routes = null;
+
+    /** @summary Only current public evidence can stop a reserved send. Never forward account IDs to the plane. */
+    const pausedAtSend = async (wake, row) => {
+        if (!readPaused || !row?.contribution) return false;
+        const outside = isEligibleOutsidePullRequest(row);
+        if (!outside && wake.kind !== 'respond-comment') return false;
+        try {
+            const ids = await readPaused(wake);
+            if (outside && ids?.has(row.authorId)) return true;
+            if (wake.kind !== 'respond-comment' || !ids?.size) return false;
+            const speaker = replyTurns(row).find(turn => !turn.member && turn.by && Date.parse(turn.at) >= Date.parse(wake.episode));
+            return ids.has(speaker?.speakerId)
+        } catch {
+            return false
+        }
+    };
 
     /** @summary A failed names read is names-unknown, never a lost wake. */
     const failedChecksFor = async wake => {
@@ -511,6 +531,7 @@ export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = a
         let sendErrors = 0, disabled = false;
         const
             receipts = new Map(),
+            paused   = new Set(),
             failed   = new Set(),
             slotOf   = new Map(Object.values(plan.ledger.holding).map(entry => [entry.wake.key, entry]));
 
@@ -519,6 +540,10 @@ export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = a
             const repair     = Object.hasOwn(wake, 'ciRepair') ? repairSnapshotOf(wake, state) : null,
                 failedChecks = wake.kind === 'repair-ci' && isEnabled() === true
                     ? repair ? repair.failedChecks : await failedChecksFor(wake) : null;
+            if (isEnabled() === true && await pausedAtSend(wake, state.snapshot.rows[wake.pr])) {
+                paused.add(wake.key);
+                continue
+            }
             if (isEnabled() !== true) {
                 disabled = true;
                 break
@@ -544,21 +569,24 @@ export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = a
 
         // One save keeps every receipt on its admitted slot, the id its delivery is read back by, and re-arms each failed
         // submission until its attempts are spent: a holding slot as pending, a merge wake among the pending merges
-        if (receipts.size || failed.size) {
+        if (receipts.size || failed.size || paused.size) {
             const merges = plan.wakes.filter(wake => failed.has(wake.key) && !slotOf.has(wake.key))
                 .map(wake => failedOnce(wake)).filter(wake => wake.attempts < RETRY_LIMIT);
 
             await persist(withCertification({
                 ...plan.ledger,
-                holding: Object.fromEntries(Object.entries(plan.ledger.holding).map(([slot, entry]) => [slot,
-                    receipts.has(entry.wake.key) ? {...entry, messageId: receipts.get(entry.wake.key)} :
-                        failed.has(entry.wake.key) ? failedOnce(entry, {status: 'pending'}) : entry])),
+                holding: Object.fromEntries(Object.entries(plan.ledger.holding).flatMap(([slot, entry]) => {
+                    // Undo only an unsent reservation. In a handoff, the previous recipient still owns the receipt.
+                    if (paused.has(entry.wake.key)) return ledger?.holding[slot] ? [[slot, ledger.holding[slot]]] : [];
+                    return [[slot, receipts.has(entry.wake.key) ? {...entry, messageId: receipts.get(entry.wake.key)} :
+                        failed.has(entry.wake.key) ? failedOnce(entry, {status: 'pending'}) : entry]]
+                })),
                 pendingMerges: {...plan.ledger.pendingMerges,
                     ...Object.fromEntries(merges.map(wake => [wake.kind === 'post-merge' ? wake.episode : wake.key, wake]))}
             }))
         }
 
-        return {admitted: plan.wakes.length, expired, sendErrors, quiet: !activation, reason: certificationRefusal,
+        return {admitted: plan.wakes.length - paused.size, expired, sendErrors, quiet: !activation, reason: certificationRefusal,
             ...(disabled ? {disabled: true} : {})}
     }
 
@@ -593,16 +621,11 @@ export function createOpenWorkWakeRound({store, admitWake, readUndeliverable = a
 /**
  * @summary Read a `repair-ci` wake's failing checks as its author seat, with that seat's own PAT from the
  * producer's {@link seatReaders}: one {@link OPEN_WORK_FAILED_CHECKS} request per call.
- * @param {Object} options
- * @param {Function} options.listDefinitions `() → Object[]`, the registry's definitions.
- * @param {Function} options.resolveCredential `(agentId) → String|null`, the seat's PAT.
- * @param {Function} [options.createQuery] `(token) → query`; the GitHub call by default.
+ * @param {Function} readers The same per-seat readers used for the last pause check.
  * @returns {Function} `(wake) → Promise<String[]|null>`; null for a seat without a readable PAT.
  * @private
  */
-function failedChecksReader({listDefinitions, resolveCredential, createQuery}) {
-    const readers = seatReaders({listDefinitions, resolveCredential, ...(createQuery ? {createQuery} : {})});
-
+function failedChecksReader(readers) {
     return async ({to, repo, head}) => {
         const
             query         = (await readers()).find(reader => reader.seat === to)?.query,
@@ -679,15 +702,20 @@ export function reviewLoadOf(presence) {
 export function wireFleetOpenWorkWakes({registry, admitWake, readPresence, readDelivery, now, gateOf, isEnabled, rotationSeats, routineWeights, reservedSeats, githubRoutedSeats, createQuery, log} = {}) {
     if (typeof registry?.getDataDir !== 'function' || typeof admitWake !== 'function') return null;
     let presence = null;
+    const readers = seatReaders({
+        listDefinitions  : () => registry.listAgents?.() ?? [],
+        resolveCredential: id => registry.resolveCredential?.(id) ?? null,
+        ...(createQuery ? {createQuery, createRest: null} : {})
+    });
     // The refresh asks every reader at once, so one answer serves them all; the next refresh reads fresh
     const answer = () => presence ??= Promise.resolve().then(readPresence).finally(() => setTimeout(() => { presence = null }, 0));
     return createOpenWorkWakeRound({
         store           : fileStore(path.join(registry.getDataDir(), 'open-work-wakes.json')),
-        readFailedChecks: failedChecksReader({
-            listDefinitions  : () => registry.listAgents?.() ?? [],
-            resolveCredential: id => registry.resolveCredential?.(id) ?? null,
-            createQuery
-        }),
+        readPaused      : async ({to}) => {
+            const reader = (await readers()).find(item => item.seat === to);
+            return (await OpenWorkAdmission.read(reader, new Date((now ?? Date.now)()).toISOString()))?.ids
+        },
+        readFailedChecks: failedChecksReader(readers),
         ...(typeof readPresence === 'function' ? {
             readUndeliverable: async () => undeliverableOf(await answer()),
             readExhausted    : async () => exhaustedUntilOf(await answer(), (now ?? Date.now)()),

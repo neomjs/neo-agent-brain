@@ -561,7 +561,9 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
     const rotate = (row, kind, holder = null, {episode: explicitEpisode = null, baseline: rowBaseline = false} = {}) => {
         const
             slot     = rotationSlot(row, kind, holder),
-            previous = explicitEpisode && holding[slot]?.wake?.episode !== explicitEpisode ? undefined : holding[slot],
+            admissionId = kind === 'approve-runs' || kind === 'triage-outside' ? row.contribution?.admissionId : null,
+            previous = (explicitEpisode && holding[slot]?.wake?.episode !== explicitEpisode ||
+                admissionId && holding[slot]?.admissionId && holding[slot].admissionId !== admissionId) ? undefined : holding[slot],
             settled  = explicitEpisode && !previous
                 ? Object.values(holding).find(({wake}) =>
                     wake.pr === row.key && wake.role === 'rotation' && wake.kind === kind && wake.episode === explicitEpisode)
@@ -668,6 +670,7 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
 
                 return holding[slot] = {wake: wakeOf(row, seat, 'rotation', kind, episode, holder, ciRepair, requestReviewer), status,
                     ...repairRecord,
+                    ...(admissionId ? {admissionId} : {}),
                     ...(prior?.attempts ? {attempts: prior.attempts} : {}),
                     ...(handedFrom.length ? {handedFrom} : {})}
             };
@@ -691,7 +694,7 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
                 // A new recipient is a new wake, so its submissions count afresh
                 holding[slot] = {
                     wake  : wakeOf(row, next.to, 'rotation', kind, episode, holder, ciRepair, next.requestReviewer),
-                    status: 'admitted', ...repairRecord, handedFrom
+                    status: 'admitted', ...repairRecord, ...(admissionId ? {admissionId} : {}), handedFrom
                 };
                 wakes.push(holding[slot].wake);
                 if (isRoutineCommunityReview) recordHandedOutLoad(next.requestReviewer ?? next.to, row)
@@ -905,6 +908,14 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
             keepAsked(row)
         }
 
+        // A pause suspends an existing obligation. Do not spend the first opportunity
+        // of a row that arrived paused, or discard the receipt of one already sent.
+        if (row.contribution?.paused || row.contribution?.pausedSpeakers?.length) {
+            for (const [slot, {wake}] of Object.entries(holding)) {
+                if (wake.pr !== row.key) continue;
+                if (wake.kind === 'respond-comment' || row.contribution.paused && wake.head === row.head) current.add(slot)
+            }
+        }
         if (!incomplete) respond(row, rowBaseline)
     }
 

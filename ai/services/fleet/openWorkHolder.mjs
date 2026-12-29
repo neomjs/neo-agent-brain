@@ -242,7 +242,7 @@ export function decidableRow(row, now) {
 }
 
 /** @summary The holders whose PR is not on its way to a merge, so it holds no place for the rows behind it. */
-const releasesLine = holder => holder.role === 'unknown' || holder.kind === 'address-changes' || holder.kind === 'await-prerequisite';
+const releasesLine = holder => holder.waiting || holder.role === 'unknown' || holder.kind === 'address-changes' || holder.kind === 'await-prerequisite';
 
 /**
  * @summary The merge line: per repository and base branch, the open, non-draft rows a seat approved, oldest standing
@@ -378,19 +378,23 @@ export function activeCiRepairClassification(row) {
  *     GitHub-routed reviewer seats whose known model families merge beneath `seatFamilies` for cross-family checks.
  * @returns {{role: 'rotation'|'author'|'reviewer'|'operator'|'none'|'unknown',
  *     kind: 'approve-runs'|'triage-outside'|'repair-ci'|'address-changes'|'rebase'|'await-merge-turn'|'review'|'route-review'|'await-prerequisite'|'merge'|null,
- *     ids: String[], targets?: String[], ahead?: String}} `targets` names the still-blocked issues an `await-prerequisite`
+ *     ids: String[], targets?: String[], ahead?: String, waiting?: Boolean, reviewAfter?: String|null}} `targets` names the still-blocked issues an `await-prerequisite`
  *     PR closes; `ahead`, the PR an `await-merge-turn` PR waits for.
  */
-export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = null, draft, owner, authorAssociation = null, bot = false, authorType = null, runApproval = null, partial = false, requested = [], reviews = [], opinions, reviewRecords = null, disclosedFamilies = [], outsideRepair = null, blockedTargets = [], targetsComplete = false,
+export function holderOf({ci, contribution, reviewAdmission = null, mergeable, mergeState = null, draft, owner, authorAssociation = null, bot = false, authorType = null, runApproval = null, partial = false, requested = [], reviews = [], opinions, reviewRecords = null, disclosedFamilies = [], outsideRepair = null, blockedTargets = [], targetsComplete = false,
     repo, number, head, headDisputed = false, ciRepairEvidence = null, ciRepairClassification = null, ciRepairRead = null}, {seatFamilies = null, line = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
     if (headDisputed) return {role: 'unknown', kind: null, ids: []};
+
+    const eligible = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation});
+    if (eligible && (contribution?.held || contribution?.paused)) {
+        return {role: 'none', kind: null, ids: [], waiting: true, reviewAfter: contribution.reviewAfter ?? null}
+    }
 
     const baseIncomplete = partial || !Array.isArray(requested) || !Array.isArray(reviews) || !Array.isArray(opinions);
     requested = Array.isArray(requested) ? requested : [];
     reviews = Array.isArray(reviews) ? reviews : [];
     opinions = Array.isArray(opinions) ? opinions : [];
     const
-        eligible           = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation}),
         effectiveRequested = eligible
             ? requested.filter(seat => !isSelfRequestedRoutineFable(seat, {reviews, opinions, reviewRecords}, reservedSeats))
             : requested,
@@ -546,6 +550,8 @@ export function holderOf({ci, reviewAdmission = null, mergeable, mergeState = nu
 export function operatorMergeVisibility(row, {holder = null, seatFamilies = null, unclassifiedSeats = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
     const decided = holder ?? holderOf(row, {seatFamilies, reservedSeats, githubRoutedSeats});
 
+    if (decided.waiting) return {visible: false, familyVerification: null};
+
     if (decided.role === 'operator') {
         return {visible: true, familyVerification: 'verified'}
     }
@@ -590,6 +596,18 @@ export function operatorMergeVisibility(row, {holder = null, seatFamilies = null
 }
 
 /**
+ * @summary Ignore only the bot-handled issue comment by this PR's author. A review shares
+ * neither its identifier space nor its disposition, even at the exact same instant.
+ * @param {Object} row Current conversation and verified account evidence.
+ * @returns {Object[]} Remaining turns in conversation order.
+ */
+export function replyTurns({turns, authorId, contribution}) {
+    return turns.filter(turn => !turn.bot && Number.isFinite(Date.parse(turn.at)) && (turn.member ||
+        !(turn.commentId && turn.commentId === contribution?.handledCommandId && turn.speakerId === authorId) &&
+        !contribution?.pausedSpeakers?.includes(turn.speakerId)))
+}
+
+/**
  * @summary The reply an outside comment is owed, and the seat that owes it. The owed turn is the earliest outside
  * comment or review after the conversation's latest member turn; its time is the episode, so a member's reply ends
  * it and the next outside turn opens another. An outside turn needs an author GitHub still names: a bot's turn, or
@@ -611,11 +629,11 @@ export function operatorMergeVisibility(row, {holder = null, seatFamilies = null
  *     Configured GitHub-routed reviewer seats excluded from direct plane reply custody on eligible outside PRs.
  * @returns {{role: 'author'|'reviewer'|'rotation', kind: 'respond-comment', ids: String[], episode: String}|null}
  */
-export function responderOf({draft, owner, bot = false, authorType = null, authorAssociation = null, requested = [], reviews = [], opinions = [], reviewRecords = null, turns}, {held = null, since = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
-    if (draft || bot || authorType === 'Bot' || !Array.isArray(turns)) return null;
+export function responderOf({draft, owner, authorId, contribution, bot = false, authorType = null, authorAssociation = null, requested = [], reviews = [], opinions = [], reviewRecords = null, turns}, {held = null, since = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
+    if (draft || bot || authorType === 'Bot' || !Array.isArray(turns) || contribution?.held || contribution?.paused) return null;
 
     const
-        people = turns.filter(turn => !turn.bot && Number.isFinite(Date.parse(turn.at))),
+        people = replyTurns({turns, authorId, contribution}),
         last   = people.findLast(turn => turn.member),
         after  = Math.max(last ? Date.parse(last.at) : -Infinity, since ? Date.parse(since) : -Infinity),
         owed   = people.find(turn => !turn.member && turn.by && Date.parse(turn.at) > after);

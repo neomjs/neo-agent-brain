@@ -48,6 +48,7 @@ function snapshotQuery(name, includeOutside = false) {
           number
           title
           isDraft
+          createdAt
           headRefOid
           baseRefName
           ${includeOutside ? 'baseRefOid' : ''}
@@ -59,10 +60,11 @@ function snapshotQuery(name, includeOutside = false) {
           author {
             __typename
             login
-            ${includeOutside ? '... on User { databaseId }' : ''}
+            ... on User { databaseId }
           }
           repository {
             nameWithOwner
+            visibility
           }
           closingIssuesReferences(first: 10) {
             pageInfo {
@@ -153,12 +155,13 @@ function snapshotQuery(name, includeOutside = false) {
             }
             nodes {
               ${includeOutside ? 'id url body updatedAt' : ''}
+              fullDatabaseId
               createdAt
               authorAssociation
               author {
                 __typename
                 ${includeOutside ? '... on Node { id }' : ''}
-                ${includeOutside ? '... on User { databaseId }' : ''}
+                ... on User { databaseId }
                 login
               }
             }
@@ -172,6 +175,7 @@ function snapshotQuery(name, includeOutside = false) {
               authorAssociation
               author {
                 __typename
+                ... on User { databaseId }
                 login
               }
             }
@@ -489,20 +493,18 @@ export const OPEN_WORK_FAILED_CHECKS = `
  * blocked issues each, and two lists on each of those: round((1 + 10 + 500 + 500) / 100) = 10, which a
  * live read measured too. The gate also uses measured maxima.
  *
- * The third entry prices the previous published snapshot document. The wake gate looks up every retained pulse's
- * hash over its 24-hour window, and refuses a failed call it cannot price, so an upgrade would otherwise
- * hold a not-yet-activated producer for a day. It keeps one generation: the next change to the snapshot
- * replaces this hash with the then-current one rather than adding another.
+ * The wake gate prices failed calls retained across a 24-hour upgrade window. When either snapshot
+ * changes, replace its previous hash with the outgoing document's hash. Keep one prior version per query.
  * @see https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api
  * @type {Object[]}
  */
 export const OPEN_WORK_QUERY_COSTS = Object.freeze([
     Object.freeze({queryHash: createHash('sha256').update(OPEN_WORK_SNAPSHOT).digest('hex'), formulaCost: 5}),
     Object.freeze({queryHash: createHash('sha256').update(OPEN_WORK_TERMINAL).digest('hex'), formulaCost: 1}),
-    Object.freeze({queryHash: 'b5ff22d235e6f55be3d305f2684aeb8102789e434bd2f5f739b407614f68b4f0', formulaCost: 5}),
+    Object.freeze({queryHash: '6a18aaaed1fdcc22664ffb3c9a3a120b43b6a30bfda405c007cf42a606be6571', formulaCost: 5}),
     Object.freeze({queryHash: createHash('sha256').update(OPEN_WORK_UNBLOCKED).digest('hex'), formulaCost: 10}),
     Object.freeze({queryHash: createHash('sha256').update(OPEN_WORK_OUTSIDE_SNAPSHOT).digest('hex'), formulaCost: 6}),
-    Object.freeze({queryHash: 'afe241fc4aa193f8055fa3387cf08269ddbbacc6c94071dcd932fb1a53f0154f', formulaCost: 6}),
+    Object.freeze({queryHash: 'd28f0a5affe711c3cdb1e29f8d4b4ea67fceba8591e633c71f732025fa904743', formulaCost: 6}),
     Object.freeze({queryHash: createHash('sha256').update(OPEN_WORK_CLOSEOUT).digest('hex'), formulaCost: 1})
 ]);
 

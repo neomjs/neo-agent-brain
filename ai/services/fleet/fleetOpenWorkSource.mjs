@@ -74,7 +74,7 @@ function emptySeatWork() {
  * @param {String[]|null} [options.absentSeats=null] Seats the presence read shows no sign of acting: a row ahead in
  *     the merge line whose author is one of them holds no place, as in the wake round.
  * @returns {{state: 'ok'|'stale'|'unavailable', observedAt: String|null, coverage: String, reason: String|null,
- *     detail: String|null, unobserved: Number, seats: Object<String, {authored: Object[], reviewing: Object[], credentialRefusal: Object|null, tokenExpiresAt: String|null}>, awaitingMerge: Object[]}}
+ *     detail: String|null, unobserved: Number, seats: Object<String, {authored: Object[], reviewing: Object[], credentialRefusal: Object|null, tokenExpiresAt: String|null}>, awaitingMerge: Object[], waiting?: Object[]}}
  */
 export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unavailableAfterMs = UNAVAILABLE_AFTER_MS, seatFamilies = null, unclassifiedSeats = null, familyResolver = null, absentSeats = null}) {
     const
@@ -88,6 +88,7 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
         freshness     = freshnessOf(state?.observedAt),
         seats         = {},
         awaitingMerge = [],
+        waiting       = [],
         seat          = id => seats[id] ??= emptySeatWork();
 
     for (const [id, readState] of Object.entries(state?.seatReads ?? {})) {
@@ -140,6 +141,7 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
             familyVerificationDegraded = true
         }
 
+        if (summary.holder.waiting) waiting.push(summary);
         row.owner?.seat && seat(row.owner.seat).authored.push(summary);
         row.requested.filter(id => id.startsWith('@')).forEach(id => seat(id).reviewing.push(summary));
         visibility.visible && awaitingMerge.push(
@@ -164,6 +166,7 @@ export function projectOpenWork(state, {now, staleAfterMs = STALE_AFTER_MS, unav
         unobserved,
         seats,
         awaitingMerge,
+        ...(waiting.length ? {waiting} : {}),
         ...(runway ? {runway} : {})
     }
 }
@@ -289,6 +292,7 @@ export function mergeOpenWorkProjections(primary, secondaryState, options) {
         unobserved,
         seats,
         awaitingMerge,
+        ...(primary.waiting ? {waiting: primary.waiting} : {}),
         ...(primary.runway ? {runway: primary.runway} : {})
     }
 }

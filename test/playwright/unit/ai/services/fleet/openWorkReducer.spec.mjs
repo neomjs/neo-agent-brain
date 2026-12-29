@@ -696,6 +696,52 @@ test.describe('openWorkReducer — the owner is the body line, never a silent lo
 });
 
 test.describe('openWorkReducer — the conversation a row carries (#1630)', () => {
+    test('a handled claim, another author’s question and a review keep distinct account and comment numbers', () => {
+        const
+            author   = {__typename: 'User', databaseId: 77001, login: 'author'},
+            speaker  = {__typename: 'User', databaseId: 77002, login: 'speaker'},
+            at       = '2027-01-03T08:00:00Z',
+            supplied = {
+                ...node({login: 'author', reviewers: [], body: ''}),
+                author,
+                comments: {pageInfo: {hasPreviousPage: false}, nodes: [
+                    {author, createdAt: at, fullDatabaseId: '8800123', body: '/claim'},
+                    {author: speaker, createdAt: at, fullDatabaseId: '8151183732', body: 'Which test should I run?'}
+                ]},
+                reviews: {nodes: [{author: speaker, submittedAt: at, fullDatabaseId: '8800123'}]}
+            },
+            row = normalizePullRequest(supplied, identities);
+
+        expect(row.authorId).toBe(77001);
+        expect(row.turns).toEqual([
+            {at, by: 'login:author', member: false, speakerId: 77001, commentId: 8800123},
+            {at, by: 'login:speaker', member: false, speakerId: 77002, commentId: 8151183732},
+            {at, by: 'login:speaker', member: false, speakerId: 77002}
+        ]);
+        expect(JSON.stringify(row.turns)).not.toContain('Which test');
+        for (const query of [OPEN_WORK_SNAPSHOT, OPEN_WORK_OUTSIDE_SNAPSHOT]) {
+            const comments = query.slice(query.indexOf('comments(last:'), query.indexOf('reviews(last:')),
+                  reviews  = query.slice(query.indexOf('reviews(last:'), query.indexOf('timelineItems('));
+            expect(comments).toContain('fullDatabaseId');
+            expect(comments).toContain('... on User { databaseId }');
+            expect(reviews).toContain('... on User { databaseId }')
+        }
+    });
+
+    test('incomplete author identities and opaque, unsafe or padded IDs never become comment numbers', () => {
+        const author = {__typename: 'Bot', databaseId: 77001, login: 'github-actions'},
+              nodes  = ['0', '01', '9007199254740993', 'IC_12345', null].map(fullDatabaseId => ({
+                  createdAt: '2027-01-03T08:00:00Z', id: 'IC_8800123', author, fullDatabaseId
+              })),
+              row = normalizePullRequest({...node(), author, comments: {nodes}}, identities);
+
+        expect(row.authorId).toBeUndefined();
+        for (const turn of row.turns) {
+            expect(turn).toMatchObject({bot: true});
+            expect(turn).not.toHaveProperty('speakerId');
+            expect(turn).not.toHaveProperty('commentId')
+        }
+    });
     test('comments and submitted reviews become one oldest-first list of turns: a member by seat or association, a bot marked, an unsubmitted review dropped', () => {
         const
             user = (login, authorAssociation) => ({authorAssociation, author: {__typename: 'User', login}}),

@@ -309,6 +309,31 @@ function normalizeRestIssueComment(comment) {
 }
 
 /**
+ * @summary Lazily share one bounded, complete PR thread between independent evidence readers.
+ * A truncated prefix cannot establish the latest decision. No comment body enters the snapshot.
+ * @param {Object} options GitHub REST reader and PR identity.
+ * @returns {Function} Read raw REST comments or null on an incomplete read.
+ */
+export function outsideCommentReader({rest, owner, repo, number}) {
+    let pending;
+
+    /** @summary Stop at the same page ceiling used for assistance evidence. */
+    async function read() {
+        if (typeof rest !== 'function' || !owner || !repo || !Number.isSafeInteger(number) || number < 1) return null;
+        const comments = [];
+        for (let page = 1; page <= MAX_COMMENT_PAGES; page++) {
+            const items = await rest(`/repos/${owner}/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
+            if (!Array.isArray(items)) return null;
+            comments.push(...items);
+            if (items.length < 100) return comments
+        }
+        return null
+    }
+
+    return () => pending ??= read().catch(() => null)
+}
+
+/**
  * @summary Enriches outside PR assistance receipts via paginated REST issue comments ONLY when a
  * non-member PR has non-opener commits AND its GraphQL `comments(last: N)` window was truncated.
  * Ordinary untouched or non-truncated PRs pay zero REST calls; incomplete or errored pagination
@@ -323,6 +348,7 @@ export async function enrichOutsideAssistanceReceipts({
     commits,
     commitsComplete = false,
     fallbackReceipts = null,
+    readComments = null,
     mode = 'admitted',
     number = null,
     opener,
@@ -342,38 +368,10 @@ export async function enrichOutsideAssistanceReceipts({
         };
     }
 
-    if (typeof rest !== 'function' || !owner || !repo || !Number.isSafeInteger(number) || number < 1) {
-        return {
-            assistanceReceipts         : initialReceipts,
-            assistanceReceiptsTruncated: true
-        };
-    }
-
-    const allComments = [];
-    try {
-        for (let page = 1; page <= MAX_COMMENT_PAGES; page++) {
-            const items = await rest(`/repos/${owner}/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
-            if (!Array.isArray(items)) {
-                return {assistanceReceipts: initialReceipts, assistanceReceiptsTruncated: true};
-            }
-            for (const item of items) allComments.push(normalizeRestIssueComment(item));
-            if (items.length < 100) {
-                return {
-                    assistanceReceipts         : collectAssistancePushRecords(allComments),
-                    assistanceReceiptsTruncated: false
-                };
-            }
-        }
-    } catch {
-        return {
-            assistanceReceipts         : initialReceipts,
-            assistanceReceiptsTruncated: true
-        };
-    }
-
+    const all = await (readComments ?? outsideCommentReader({rest, owner, repo, number}))();
     return {
-        assistanceReceipts         : initialReceipts,
-        assistanceReceiptsTruncated: true
+        assistanceReceipts         : all ? collectAssistancePushRecords(all.map(normalizeRestIssueComment)) : initialReceipts,
+        assistanceReceiptsTruncated: !all
     };
 }
 
