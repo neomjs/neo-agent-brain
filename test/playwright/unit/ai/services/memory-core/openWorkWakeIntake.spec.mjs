@@ -199,7 +199,12 @@ test.describe('openWorkWakeIntake', () => {
             },
             states    = () => Object.fromEntries(Object.entries(notices).map(([name, {task}]) => [name, task.state]));
 
-        MailboxService.transitionTask = async () => { throw new Error('locked') };
+        let attempts = 0;
+
+        MailboxService.transitionTask = async function(...args) {
+            if (++attempts === 1) throw new Error('locked');
+            return move.apply(this, args)
+        };
 
         try {
             expect((await admitted(merged(31, '2026-11-11T20:00:00.000Z'))).task.state).toBe('Submitted')
@@ -207,7 +212,8 @@ test.describe('openWorkWakeIntake', () => {
             MailboxService.transitionTask = move
         }
 
-        expect(new Set(Object.values(states()))).toEqual(new Set(['Submitted']));
+        // the one that failed stays open, the other one doesn't have to wait for it
+        expect([states().review, states().older].sort()).toEqual(['Canceled', 'Submitted']);
 
         await admitted(merged(31, '2026-11-11T20:01:00.000Z'));
         await admitted(merged(33, '2026-11-11T20:01:00.000Z'));
