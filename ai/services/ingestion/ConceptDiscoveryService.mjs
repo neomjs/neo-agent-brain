@@ -21,6 +21,10 @@ import {
 } from '../shared/conceptIdentity.mjs';
 import {assertTestWriteIsolated} from '../shared/storeWriteGuard.mjs';
 import {readSecretCarrier}       from '../shared/secretCarrier.mjs';
+import {
+    assertAbsentConceptStoreAllowed,
+    loadConceptStoreForGraph
+} from './helpers/conceptStoreBoundary.mjs';
 
 const FORBIDDEN_REPOSITORY_SINK_SEGMENTS = new Set([
     '.agents',
@@ -337,7 +341,11 @@ class ConceptDiscoveryService extends Base {
      */
     getKnownConceptNameKeys({tenant = null} = {}) {
         if (!ConceptService.loaded) {
-            ConceptService.loadGraph();
+            loadConceptStoreForGraph({
+                caller        : 'ConceptDiscoveryService',
+                conceptService: ConceptService,
+                graphService  : GraphService
+            });
         }
 
         const
@@ -900,15 +908,20 @@ class ConceptDiscoveryService extends Base {
 
     /**
      * @summary Runs the scheduled process/MX message-concept drainer after reloading the active concept store.
-     * Reloads `ConceptService.loadGraph()` unconditionally before scanning messages so cross-batch
-     * dedupe sees prior writes and partial stores fail before marking any message harvested.
+     * Reloads the active store unconditionally before scanning messages so cross-batch dedupe sees
+     * prior writes, and partial stores or absent stores with existing projected graph concepts fail
+     * before writing any file or marking any message harvested.
      * @param {Object} [options]
      * @param {Object[]} [options.messages] Optional message fixture/test seam.
      * @param {Boolean} [options.markHarvested=true] Persist `conceptHarvested` markers.
      * @returns {Promise<Object>} Harvest stats and candidates.
      */
     async runMessageConceptHarvest({messages, markHarvested = true, tenant = null, repoSlug = null} = {}) {
-        ConceptService.loadGraph();
+        loadConceptStoreForGraph({
+            caller        : 'ConceptDiscoveryService',
+            conceptService: ConceptService,
+            graphService  : GraphService
+        });
 
         const messageBatch = messages || this.loadUnharvestedMessages();
         const report       = this.buildMessageConceptFrequencyReport(messageBatch);
@@ -961,7 +974,11 @@ class ConceptDiscoveryService extends Base {
      * @returns {Promise<Object>} `{candidatesAdded, candidates}`
      */
     async runDiscoveryCycle({tenant = null, repoSlug = null} = {}) {
-        ConceptService.loadGraph();
+        loadConceptStoreForGraph({
+            caller        : 'ConceptDiscoveryService',
+            conceptService: ConceptService,
+            graphService  : GraphService
+        });
 
         const epicCandidates = await this.mineFromEpics({tenant, repoSlug});
         const prCandidates   = await this.mineFromPullRequests({tenant, repoSlug});
@@ -1019,9 +1036,11 @@ class ConceptDiscoveryService extends Base {
     }
 
     /**
-     * @summary Appends candidate concept nodes to `nodes.jsonl`, initializing an empty `edges.jsonl` on brand-new stores, refusing partial stores, and reloading `ConceptService` when targeting the active store.
-     * Pure filesystem operation — does not touch the graph. The next `ConceptIngestor.syncConceptsToGraph`
-     * picks them up.
+     * @summary Appends mined candidate concepts to `nodes.jsonl` after verifying store-pair integrity.
+     * Pure filesystem operation — does not touch the graph. Initializes an empty `edges.jsonl` on
+     * brand-new stores, refuses partial stores (and absent active stores when the graph already
+     * holds projected concepts), and reloads `ConceptService` when targeting the active directory.
+     * The next `ConceptIngestor.syncConceptsToGraph` picks them up.
      *
      * Each candidate serializes one per line matching the tenant-qualified provenance schema
      * (`{id, name, tenant, origin, discoveredFrom, discoveredAt, tier, description, uniqueToNeo, tags, aliases, validated, verifiedAt, source, reasoning}`),
@@ -1032,8 +1051,9 @@ class ConceptDiscoveryService extends Base {
      * @param {Object} [options]
      * @param {String|null} [options.conceptsDir=null] Optional isolated concepts directory override.
      * @throws {Error} `STORE_WRITE_GUARD` when invoked from a test-runner context against a
-     *   non-disposable concepts dir, when the resolved sink targets a repository path, or when
-     *   only one half of the `nodes.jsonl`/`edges.jsonl` store pair exists.
+     *   non-disposable concepts dir, when the resolved sink targets a repository path, when
+     *   only one half of the `nodes.jsonl`/`edges.jsonl` store pair exists, or when the active
+     *   store pair is absent while the graph already holds projected concepts.
      * @protected
      */
     async appendCandidates(candidates, {conceptsDir: overrideDir = null} = {}) {
@@ -1061,6 +1081,24 @@ class ConceptDiscoveryService extends Base {
             );
         }
 
+        let isActiveStore = !overrideDir;
+
+        if (!isActiveStore) {
+            try {
+                isActiveStore = conceptsDir === path.resolve(ConceptService.getConceptsDir());
+            } catch {
+                isActiveStore = false;
+            }
+        }
+
+        if (!nodesExisted && !edgesExisted && isActiveStore) {
+            assertAbsentConceptStoreAllowed({
+                caller      : 'ConceptDiscoveryService',
+                conceptsDir,
+                graphService: GraphService
+            });
+        }
+
         if (!Array.isArray(candidates) || candidates.length === 0) {
             return;
         }
@@ -1086,16 +1124,6 @@ class ConceptDiscoveryService extends Base {
                 if (error?.code !== 'EEXIST') {
                     throw error;
                 }
-            }
-        }
-
-        let isActiveStore = !overrideDir;
-
-        if (!isActiveStore) {
-            try {
-                isActiveStore = conceptsDir === path.resolve(ConceptService.getConceptsDir());
-            } catch {
-                isActiveStore = false;
             }
         }
 

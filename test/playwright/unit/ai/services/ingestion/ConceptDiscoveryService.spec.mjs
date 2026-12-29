@@ -838,4 +838,93 @@ test.describe('Neo.ai.daemons.services.ConceptDiscoveryService', () => {
         ]);
         expect(new Set(ids).size).toBe(ids.length);
     });
+
+    test('absent store pair is allowed with unprojected CONCEPT stubs but refused when graph holds a projected CONCEPT or degraded graph init', async () => {
+        const
+            {Memory_GraphService: GraphService} = await import('../../../../../../ai/services.mjs'),
+            originalDb                          = GraphService.db,
+            originalInitError                   = GraphService.graphInitError,
+            validHash                           = 'a'.repeat(64);
+
+        const makeMessages = () => [
+            {
+                id            : 'MESSAGE:boundary-1',
+                subject       : '[boundary-signal] one',
+                taggedConcepts: ['boundary-signal'],
+                properties    : {subject: '[boundary-signal] one', taggedConcepts: ['boundary-signal']}
+            },
+            {
+                id            : 'MESSAGE:boundary-2',
+                subject       : '[boundary-signal] two',
+                taggedConcepts: ['boundary-signal'],
+                properties    : {subject: '[boundary-signal] two', taggedConcepts: ['boundary-signal']}
+            }
+        ];
+
+        llmResponses = [{
+            candidates: [{
+                id         : 'boundary-signal',
+                name       : 'Boundary Signal',
+                description: 'Allowed only when no projected concept exists.',
+                reasoning  : 'Verifies 64-hex payloadHash projection check.',
+                aliases    : []
+            }]
+        }];
+
+        try {
+            // 1. Degraded graph startup (db=null + graphInitError) fails closed on absent pair.
+            GraphService.db             = null;
+            GraphService.graphInitError = new Error('sqlite locked');
+
+            await expect(
+                ConceptDiscoveryService.runMessageConceptHarvest({messages: makeMessages(), markHarvested: false})
+            ).rejects.toThrow(/GraphService unavailable.*sqlite locked/);
+            expect(fs.readdirSync(tmpConceptsDir)).toEqual([]);
+            expect(llmCallCount).toBe(0);
+
+            // 2. Projected CONCEPT (label: CONCEPT + 64-hex payloadHash) in graph refuses absent pair.
+            GraphService.graphInitError = null;
+            GraphService.db             = {
+                nodes: {
+                    items: [{
+                        id        : 'concept:neo-shared::curated',
+                        label     : 'CONCEPT',
+                        properties: {payloadHash: validHash}
+                    }]
+                }
+            };
+
+            await expect(
+                ConceptDiscoveryService.runMessageConceptHarvest({messages: makeMessages(), markHarvested: false})
+            ).rejects.toThrow(/Concept store is missing.*projected CONCEPT/);
+            await expect(ConceptDiscoveryService.runDiscoveryCycle()).rejects.toThrow(
+                /Concept store is missing.*projected CONCEPT/
+            );
+            expect(fs.readdirSync(tmpConceptsDir)).toEqual([]);
+            expect(llmCallCount).toBe(0);
+
+            // 3. Unprojected CONCEPT stub (no 64-hex payloadHash) still allows genuine new-store initialization.
+            GraphService.db = {
+                nodes: {
+                    items: [{
+                        id        : 'concept:neo-shared::stub-only',
+                        label     : 'CONCEPT',
+                        properties: {isConceptEdgeStub: true}
+                    }]
+                }
+            };
+
+            const result = await ConceptDiscoveryService.runMessageConceptHarvest({
+                messages     : makeMessages(),
+                markHarvested: false
+            });
+
+            expect(result.candidatesAdded).toBe(1);
+            expect(fs.existsSync(path.join(tmpConceptsDir, 'nodes.jsonl'))).toBe(true);
+            expect(fs.existsSync(path.join(tmpConceptsDir, 'edges.jsonl'))).toBe(true);
+        } finally {
+            GraphService.db             = originalDb;
+            GraphService.graphInitError = originalInitError;
+        }
+    });
 });
