@@ -255,6 +255,51 @@ test.describe('projectWakeDelivery — per-subscription delivery outcome', () =>
         expect(projected.consecutiveFailures).toBe(0);
     });
 
+    test('pending freezes the verdict and streaks while older records still supply last-known facts', () => {
+        const minute    = n => new Date(Date.UTC(2026, 8, 25, 0, n)).toISOString(),
+              delivered = at('delivered', {dispatchFinishedAt: minute(1)}),
+              failed    = at('failed', {dispatchFinishedAt: minute(2), outcomeReason: 'refused'}),
+              skipped   = at('skipped', {dispatchFinishedAt: minute(3), outcomeReason: 'held'}),
+              pending   = at('pending', {dispatchFinishedAt: null, updatedAt: minute(4)}),
+              newer     = at('failed', {dispatchFinishedAt: minute(5), outcomeReason: 'timeout'}),
+              route     = 'WAKE_SUB:sub-a';
+
+        for (const [rows, attempted, lastDelivery, reason, failures, skips] of [
+            [[pending], null, null, null, 0, 0],
+            [[delivered, pending], minute(1), minute(1), null, 0, 0],
+            [[failed, pending], minute(2), null, 'refused', 0, 0],
+            [[skipped, pending], minute(3), null, null, 0, 0],
+            [[delivered, failed, skipped, pending], minute(3), minute(1), 'refused', 0, 0],
+            [[delivered, failed, pending, newer], minute(5), minute(1), 'timeout', 1, 0],
+            [[failed, pending, {...newer, state: 'delivered'}], minute(5), minute(5), 'refused', 0, 0],
+            [[{...failed, state: 'unknown'}, skipped, pending, {...newer, state: 'skipped'}], minute(5), null, 'refused', 0, 1]
+        ]) {
+            for (const input of [rows, [...rows].reverse()]) {
+                const verdicts = projectWakeDelivery([...input, {...newer, state: 'delivered', subscriptionId: 'other'}]);
+                expect(verdicts[route]).toEqual({
+                    state              : 'unknown',
+                    consecutiveFailures: failures,
+                    consecutiveSkips   : skips,
+                    lastAttemptedAt    : attempted,
+                    lastDeliveredAt    : lastDelivery,
+                    lastOutcomeReason  : reason
+                });
+                expect(projectIdentityWakeReachability([{id: route}], verdicts)).toEqual({state: 'unknown'});
+            }
+        }
+    });
+
+    test('an unrecognized state stops even the history scan behind pending', () => {
+        for (const state of [null, 'unrecognized']) {
+            const verdict = projectWakeDelivery([
+                at('delivered'),
+                at(state, {dispatchFinishedAt: '2026-09-25T00:01:00.000Z'}),
+                at('pending', {dispatchFinishedAt: null, updatedAt: '2026-09-25T00:02:00.000Z'})
+            ])['WAKE_SUB:sub-a'];
+            expect(verdict).toMatchObject({state: 'unknown', lastDeliveredAt: null, lastAttemptedAt: null})
+        }
+    });
+
     test('a malformed record degrades to unknown rather than being counted or trusted', () => {
         // The receiver's own reader refuses to guess a malformed record into a replayable state.
         // A projection that silently dropped one would under-report a real streak; one that
