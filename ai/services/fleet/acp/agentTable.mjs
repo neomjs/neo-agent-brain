@@ -522,7 +522,8 @@ export function mergeAgentStatus({
                 autoEntry?.agentVersion ||
                 manualEntry?.agentVersion ||
                 '—'
-            );
+            ),
+            matchesRelease = triedVersion => !currentVersion || Boolean(triedVersion && triedVersion === currentVersion);
 
         let startsInfo    = {label: CELL_LABELS.notTried, reason: '', status: 'unknown'},
             startsVersion = null;
@@ -530,7 +531,7 @@ export function mergeAgentStatus({
         if (autoEntry) {
             const triedVersion = autoEntry.agentVersion;
 
-            if (!triedVersion || !currentVersion || triedVersion === currentVersion) {
+            if (matchesRelease(triedVersion)) {
                 startsInfo    = classifyWalkFailure(autoEntry.report, autoEntry.meta);
                 startsVersion = startsInfo.status !== 'unknown'
                     ? (triedVersion || currentVersion || null)
@@ -539,7 +540,7 @@ export function mergeAgentStatus({
         } else if (prev && prev.starts && prev.starts !== CELL_LABELS.notTried) {
             const prevStartsVersion = normalizeText(prev.startsVersion ?? prev.version ?? '') || null;
 
-            if (!currentVersion || !prevStartsVersion || prevStartsVersion === currentVersion) {
+            if (matchesRelease(prevStartsVersion)) {
                 startsInfo    = {label: prev.starts, reason: '', status: prev.startsStatus || 'unknown'};
                 startsVersion = prevStartsVersion || currentVersion || null
             }
@@ -547,10 +548,7 @@ export function mergeAgentStatus({
 
         const
             manualTriedVersion = manualEntry?.agentVersion ?? null,
-            manualApplies      = Boolean(
-                manualEntry &&
-                (!manualTriedVersion || !currentVersion || manualTriedVersion === currentVersion)
-            ),
+            manualApplies      = Boolean(manualEntry && matchesRelease(manualTriedVersion)),
             manualSteps        = manualApplies ? (manualEntry?.report?.steps ?? null) : null,
             servers            = classifyManualStep(findStep(manualSteps, 'servers')),
             permission         = classifyManualStep(findStep(manualSteps, 'permission')),

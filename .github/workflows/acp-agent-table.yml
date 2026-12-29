@@ -236,13 +236,21 @@ jobs:
           git checkout -B "$BRANCH"
           git add learn/agentos/agents/README.md learn/agentos/agents/state.json
 
+          EXPECTED_OID="$(git rev-parse --verify "refs/remotes/origin/$BRANCH" 2>/dev/null || true)"
+
           if git diff --cached --quiet; then
-            echo "No file changes staged; skipping commit."
+            EXISTING_PR="$(gh pr list --base dev --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+            if [ -n "$EXISTING_PR" ]; then
+              gh pr close "$EXISTING_PR" --comment "ACP agent table recovered to match dev; closing superseded pending PR."
+            fi
+            if [ -n "$EXPECTED_OID" ]; then
+              git push --force-with-lease="refs/heads/$BRANCH:$EXPECTED_OID" origin ":$BRANCH"
+            fi
+            echo "No file changes staged against dev; reconciled pending branch/PR if present."
             exit 0
           fi
 
           git commit -m "$COMMIT_MSG"
-          EXPECTED_OID="$(git rev-parse --verify "refs/remotes/origin/$BRANCH" 2>/dev/null || true)"
           git push --force-with-lease="refs/heads/$BRANCH:$EXPECTED_OID" origin "$BRANCH"
 
           EXISTING_PR="$(gh pr list --base dev --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"

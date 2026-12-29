@@ -927,6 +927,11 @@ test.describe('ACP Agent Compatibility Table (#2858)', () => {
             `  fs.appendFileSync(log, JSON.stringify({action: 'edit', args}) + '\\n');\n` +
             `  process.exit(0);\n` +
             `}\n` +
+            `if (args[0] === 'pr' && args[1] === 'close') {\n` +
+            `  if (fs.existsSync(state)) fs.unlinkSync(state);\n` +
+            `  fs.appendFileSync(log, JSON.stringify({action: 'close', args}) + '\\n');\n` +
+            `  process.exit(0);\n` +
+            `}\n` +
             `process.exit(1);\n`,
             {mode: 0o755}
         );
@@ -1035,9 +1040,15 @@ test.describe('ACP Agent Compatibility Table (#2858)', () => {
                 }
             });
 
-            const {stdout: remoteSha} = await execFileAsync('git', ['rev-parse', `refs/heads/${branch}`], {cwd: bareRepo, env: gitEnv});
+            let remoteSha = null;
+            try {
+                const {stdout} = await execFileAsync('git', ['rev-parse', `refs/heads/${branch}`], {cwd: bareRepo, env: gitEnv});
+                remoteSha = stdout.trim()
+            } catch {
+                remoteSha = null
+            }
 
-            return {remoteSha: remoteSha.trim(), summary}
+            return {remoteSha, summary}
         };
 
         // (a) Night 1: green -> red creates automation branch, pushes with --force-with-lease, opens 1 issue & 1 PR
@@ -1064,7 +1075,18 @@ test.describe('ACP Agent Compatibility Table (#2858)', () => {
         expect(issueEvents.map(([kind]) => kind)).toEqual(['open', 'comment']);
 
         const ghCallsAfterNight3 = fs.readFileSync(ghLogFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-        expect(ghCallsAfterNight3.map(c => c.action)).toEqual(['create', 'edit'])
+        expect(ghCallsAfterNight3.map(c => c.action)).toEqual(['create', 'edit']);
+
+        // (d) Night 4: agent RECOVERS to green (matching dev) before the pending red PR merges ->
+        // closes issue, closes superseded pending PR, and deletes remote automation branch with --force-with-lease
+        const night4 = await runNight('4-recovered-green', {note: 'OpenCode 1.0.0', result: 'passed', seconds: 0.4});
+        expect(night4.summary.changed).toBe(true);
+        expect(night4.remoteSha).toBeNull();
+        expect(issueEvents.map(([kind]) => kind)).toEqual(['open', 'comment', 'close']);
+        expect(fs.existsSync(ghStateFile)).toBe(false);
+
+        const ghCallsAfterNight4 = fs.readFileSync(ghLogFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+        expect(ghCallsAfterNight4.map(c => c.action)).toEqual(['create', 'edit', 'close'])
     });
 
     test('RA-3 (real updater CLI): subset preservation, manual-command preservation, version bump invalidation, fallback non-removal, and authoritative removal', async ({}, testInfo) => {
@@ -1204,6 +1226,47 @@ test.describe('ACP Agent Compatibility Table (#2858)', () => {
         });
         expect(afterBump['agent-b'].starts).toBe('no answer');
 
+        // 3b. Manual installed-command report with agent.version: null and omitted registryVersion
+        // MUST NOT be credited to versioned registry entry 2.0.0
+        const unknownManualReport = makeWalkReport({
+            date      : '2026-12-29',
+            id        : 'agent-a',
+            name      : 'Agent A',
+            permission: {note: 'asked 1 time', result: 'passed', seconds: 1},
+            restart   : {note: 'with session/resume', result: 'passed', seconds: 1},
+            servers   : {note: 'over HTTP', result: 'passed', seconds: 1},
+            version   : null,
+            wake      : {note: 'after 10 minutes', result: 'passed', seconds: 1}
+        });
+        delete unknownManualReport.registryVersion;
+        unknownManualReport.source = 'installed';
+        fs.writeFileSync(path.join(manualDir, 'agent-a.json'), JSON.stringify({
+            ...unknownManualReport,
+            triedBy: '@bob'
+        }));
+
+        await execFileAsync(process.execPath, [
+            UPDATE_CLI,
+            '--registry-file', regV2,
+            '--manual-dir', manualDir,
+            '--state-file', stateFile,
+            '--readme-file', readmeFile,
+            '--summary-out', summaryFile,
+            '--now', '2026-12-29'
+        ]);
+
+        summary = JSON.parse(fs.readFileSync(summaryFile, 'utf8'));
+        const afterUnknownManual = Object.fromEntries(summary.rows.map(r => [r.id, r]));
+        expect(afterUnknownManual['agent-a']).toMatchObject({
+            date      : '—',
+            permission: 'not tried',
+            restart   : 'not tried',
+            servers   : 'not tried',
+            triedBy   : '—',
+            version   : '2.0.0',
+            wake      : 'not tried'
+        });
+
         // 4. Fallback / incomplete registry MUST NOT declare missing agents as removed
         const fallbackLocal = testInfo.outputPath('fallback-incomplete.json');
         fs.writeFileSync(fallbackLocal, JSON.stringify({
@@ -1334,9 +1397,9 @@ test.describe('ACP Agent Compatibility Table (#2858)', () => {
 
             const merged = mergeAgentStatus({
                 autoReports: {
-                    'banner-fail-agent': bannerFailReport,
-                    'banner-pass-agent': bannerPassReport,
-                    'clean-agent'      : cleanReport
+                    'banner-fail-agent': {meta: {agentVersion: '1.0.0'}, report: bannerFailReport},
+                    'banner-pass-agent': {meta: {agentVersion: '1.0.0'}, report: bannerPassReport},
+                    'clean-agent'      : {meta: {agentVersion: '1.0.0'}, report: cleanReport}
                 },
                 registryAgents: [
                     {id: 'clean-agent',       name: 'Clean Agent',       version: '1.0.0'},
