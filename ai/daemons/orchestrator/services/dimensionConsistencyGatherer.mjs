@@ -17,11 +17,57 @@
 import {auditCollectionVectorDimensions}    from '../../../scripts/maintenance/checkChromaIntegrity.mjs';
 import {buildDimensionConsistencyDiagnosis} from './dimensionConsistencyDiagnosis.mjs';
 
+const SAFE_DIMENSION_PROBE_REASONS = new Set([
+    'storage-not-ready',
+    'handle-unavailable',
+    'collection-mismatch',
+    'read-failed',
+    'invalid-id-list',
+    'invalid-response',
+    'incomplete-response'
+]);
+
+/**
+ * @summary Normalizes any dimension-probe error to a bounded safe reason code so raw provider error text
+ * never leaks into diagnostic records or scheduler task details.
+ * @param {Object} sample
+ * @returns {String}
+ */
+function toSafeDimensionReason(sample) {
+    if (typeof sample?.error === 'string' && SAFE_DIMENSION_PROBE_REASONS.has(sample.error)) {
+        return sample.error;
+    }
+    return sample?.incomplete === true ? 'incomplete-response' : 'read-failed';
+}
+
+/**
+ * @summary Validates a resolved collection handle against the requested collection identity.
+ * Rejects missing/malformed handles and handles whose `name` belongs to a different collection.
+ * @param {Object|null} collection
+ * @param {String} collectionName
+ * @param {Object} [options]
+ * @param {Boolean} [options.requireGet=false]
+ * @returns {String|null} Safe error reason when invalid, else `null`.
+ */
+function validateCollectionHandle(collection, collectionName, {requireGet = false} = {}) {
+    if (!collection || typeof collection !== 'object') {
+        return 'handle-unavailable';
+    }
+    if (requireGet && typeof collection.get !== 'function') {
+        return 'handle-unavailable';
+    }
+    if (collection.name !== undefined && (typeof collection.name !== 'string' || collection.name !== collectionName)) {
+        return 'collection-mismatch';
+    }
+    return null;
+}
+
 /**
  * @summary Summarizes per-collection dimension-audit outcomes into structured probe status without
- * leaking row ids or vectors. A collection whose probe threw or returned a short/malformed/duplicate/foreign
- * sample is surfaced in `failedCollections` / `incompleteCollections` so healthy siblings and independent
- * probes remain intact while incomplete collections never certify clean or targeted repair.
+ * leaking row ids, vectors, or raw provider errors. A collection whose probe threw or returned a
+ * short/malformed/duplicate/foreign/mismatched-handle sample is surfaced in `failedCollections` /
+ * `incompleteCollections` so healthy siblings and independent probes remain intact while incomplete
+ * collections never certify clean or targeted repair.
  *
  * @param {Object[]} samples Per-collection dimension audit samples.
  * @returns {{probe: Object, failedCollections: String[], incompleteCollections: String[]}}
@@ -36,10 +82,10 @@ function summarizeDimensionSamples(samples = []) {
 
         if (sample?.incomplete === true) {
             incompleteCollections.push(name);
-            errors.push(`${name}: ${sample.error || 'incomplete dimension sample'}`);
+            errors.push(`${name}: ${toSafeDimensionReason(sample)}`);
         } else if (sample?.error) {
             failedCollections.push(name);
-            errors.push(`${name}: ${sample.error}`);
+            errors.push(`${name}: ${toSafeDimensionReason(sample)}`);
         }
     }
 
@@ -87,18 +133,33 @@ export async function gatherDimensionConsistencyOutcome({
     sampleSize       = 100,
     auditFn          = auditCollectionVectorDimensions
 } = {}) {
-    const samples = [];
+    const samples    = [],
+          requireGet = auditFn === auditCollectionVectorDimensions;
 
     for (const {collection, collectionName} of collections) {
-        try {
-            samples.push(await auditFn({collection, collectionName, expectedDimension, sampleSize}));
-        } catch (error) {
+        const handleError = validateCollectionHandle(collection, collectionName, {requireGet});
+
+        if (handleError) {
             samples.push({
                 collection           : collectionName,
                 expectedDimension,
                 mismatchedVectorCount: 0,
                 sampledCount         : 0,
-                error                : error?.message ?? String(error)
+                incomplete           : true,
+                error                : handleError
+            });
+            continue;
+        }
+
+        try {
+            samples.push(await auditFn({collection, collectionName, expectedDimension, sampleSize}));
+        } catch {
+            samples.push({
+                collection           : collectionName,
+                expectedDimension,
+                mismatchedVectorCount: 0,
+                sampledCount         : 0,
+                error                : 'read-failed'
             });
         }
     }
@@ -161,45 +222,70 @@ export function createLiveDimensionConsistencyOutcomeGatherer({
     return async observedAt => {
         try {
             await storageRouter.ready();
-        } catch (error) {
-            const probeError        = error?.message ?? String(error),
-                  failedCollections = targets.map(target => target.collectionName);
+        } catch {
+            const failedCollections = targets.map(target => target.collectionName);
 
             return {
                 diagnosis            : null,
-                probe                : {status: 'probe-unavailable', probeError, failedCollections},
+                probe                : {status: 'probe-unavailable', probeError: 'storage-not-ready', failedCollections},
                 failedCollections,
                 incompleteCollections: []
             };
         }
 
-        const samples = [];
+        const samples    = [],
+              requireGet = auditFn === auditCollectionVectorDimensions;
 
         for (const {getter, collectionName} of targets) {
-            let collection;
-
-            try {
-                collection = await storageRouter[getter]();
-            } catch (error) {
+            if (typeof storageRouter?.[getter] !== 'function') {
                 samples.push({
                     collection           : collectionName,
                     expectedDimension,
                     mismatchedVectorCount: 0,
                     sampledCount         : 0,
-                    error                : error?.message ?? String(error)
+                    error                : 'handle-unavailable'
+                });
+                continue;
+            }
+
+            let collection;
+
+            try {
+                collection = await storageRouter[getter]();
+            } catch {
+                samples.push({
+                    collection           : collectionName,
+                    expectedDimension,
+                    mismatchedVectorCount: 0,
+                    sampledCount         : 0,
+                    error                : 'handle-unavailable'
+                });
+                continue;
+            }
+
+            const handleError = validateCollectionHandle(collection, collectionName, {requireGet});
+
+            if (handleError) {
+                samples.push({
+                    collection           : collectionName,
+                    expectedDimension,
+                    mismatchedVectorCount: 0,
+                    sampledCount         : 0,
+                    incomplete           : true,
+                    error                : handleError
                 });
                 continue;
             }
 
             try {
                 samples.push(await auditFn({collection, collectionName, expectedDimension, sampleSize}));
-            } catch (error) {
+            } catch {
                 samples.push({
                     collection           : collectionName,
                     expectedDimension,
                     mismatchedVectorCount: 0,
                     sampledCount         : 0,
-                    error                : error?.message ?? String(error)
+                    error                : 'read-failed'
                 });
             }
         }

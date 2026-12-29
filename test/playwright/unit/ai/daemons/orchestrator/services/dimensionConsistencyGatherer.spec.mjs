@@ -101,9 +101,9 @@ test.describe('createLiveDimensionConsistencyGatherer', () => {
     });
 
     test('outcome gatherer surfaces structured probe errors without swallowing router or sibling failures (#3047)', async () => {
-        // Router ready() throws -> structured probe-unavailable naming both configured collections
+        // Router ready() throws -> structured probe-unavailable with bounded safe reason (no raw provider text)
         const downRouter = {
-            ready               : async () => { throw new Error('chroma connection refused'); },
+            ready               : async () => { throw new Error('SYNTHETIC_READY_MARKER chroma connection refused'); },
             getMemoryCollection : async () => ({id: 'mem'}),
             getSummaryCollection: async () => ({id: 'sum'})
         };
@@ -115,14 +115,15 @@ test.describe('createLiveDimensionConsistencyGatherer', () => {
         expect(downOutcome.diagnosis).toBeNull();
         expect(downOutcome.probe).toMatchObject({
             status           : 'probe-unavailable',
-            probeError       : 'chroma connection refused',
+            probeError       : 'storage-not-ready',
             failedCollections: ['neo-agent-memory', 'neo-agent-sessions']
         });
+        expect(JSON.stringify(downOutcome)).not.toContain('SYNTHETIC_READY_MARKER');
 
-        // Memory handle throws, summary handle succeeds with mismatch -> sibling mismatch survives + probe flags memory
+        // Memory handle throws, summary handle succeeds with mismatch -> sibling mismatch survives + bounded safe reason
         const partialRouter = {
             ready               : async () => {},
-            getMemoryCollection : async () => { throw new Error('memory handle failed'); },
+            getMemoryCollection : async () => { throw new Error('SYNTHETIC_HANDLE_MARKER memory handle failed'); },
             getSummaryCollection: async () => ({id: 'sum'})
         };
         const partialOutcome = await createLiveDimensionConsistencyOutcomeGatherer({
@@ -142,8 +143,49 @@ test.describe('createLiveDimensionConsistencyGatherer', () => {
         expect(partialOutcome.failedCollections).toEqual(['neo-agent-memory']);
         expect(partialOutcome.probe).toMatchObject({
             status           : 'probe-unavailable',
+            probeError       : 'neo-agent-memory: handle-unavailable',
             failedCollections: ['neo-agent-memory']
         });
+        expect(JSON.stringify(partialOutcome)).not.toContain('SYNTHETIC_HANDLE_MARKER');
+
+        // Memory getter returning a handle named for sessions is rejected as collection-mismatch while sibling still succeeds
+        const auditedCollections = [],
+              mismatchedRouter   = {
+                  ready               : async () => {},
+                  getMemoryCollection : async () => ({name: 'neo-agent-sessions', get: async () => ({ids: [], embeddings: []})}),
+                  getSummaryCollection: async () => ({name: 'neo-agent-sessions', get: async () => ({ids: [], embeddings: []})})
+              },
+              mismatchedOutcome  = await createLiveDimensionConsistencyOutcomeGatherer({
+                  storageRouter    : mismatchedRouter,
+                  expectedDimension: 1024,
+                  serviceId        : 'mc-server',
+                  auditFn          : async ({collectionName, expectedDimension}) => {
+                      auditedCollections.push(collectionName);
+                      return {collection: collectionName, expectedDimension, mismatchedVectorCount: 0, sampledCount: 4};
+                  }
+              })(1000);
+        expect(auditedCollections).toEqual(['neo-agent-sessions']);
+        expect(mismatchedOutcome.incompleteCollections).toEqual(['neo-agent-memory']);
+        expect(mismatchedOutcome.probe).toMatchObject({
+            status               : 'probe-unavailable',
+            probeError           : 'neo-agent-memory: collection-mismatch',
+            incompleteCollections: ['neo-agent-memory']
+        });
+
+        // Thrown read error containing a synthetic marker maps to bounded safe reason 'read-failed'
+        const readThrowOutcome = await gatherDimensionConsistencyOutcome({
+            collections      : [{collection: {name: 'c1'}, collectionName: 'c1'}],
+            expectedDimension: 1024,
+            serviceId        : 'mc-server',
+            observedAt       : 1000,
+            auditFn          : async () => { throw new Error('SYNTHETIC_READ_MARKER raw vector leak'); }
+        });
+        expect(readThrowOutcome.probe).toMatchObject({
+            status           : 'probe-unavailable',
+            probeError       : 'c1: read-failed',
+            failedCollections: ['c1']
+        });
+        expect(JSON.stringify(readThrowOutcome)).not.toContain('SYNTHETIC_READ_MARKER');
 
         // Short/incomplete reply surfaces incompleteCollections in probe AND incomplete on diagnosis fact
         const shortOutcome = await gatherDimensionConsistencyOutcome({

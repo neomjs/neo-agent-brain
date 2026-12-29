@@ -794,23 +794,68 @@ test.describe('auditCollectionVectorDimensions — data-integrity dimension fact
             .toEqual({collection: 'c', expectedDimension: 4096, mismatchedVectorCount: 0, sampledCount: 0});
     });
 
-    test('a .get failure surfaces as an error with a zero count — never throws into the runner', async () => {
-        const collection = makeDimCollection({ids: ['a'], embeddings: [[]], failOn: true});
+    test('rejects duplicate or invalid ids in the original list response before certifying clean', async () => {
+        let secondGetCalled = false;
+
+        const dupListRes = await auditCollectionVectorDimensions({
+            collection: {
+                get: async ({ids}) => {
+                    if (!ids) return {ids: ['A', 'A', 'B']};
+                    secondGetCalled = true;
+                    return {ids, embeddings: ids.map(() => new Array(4096).fill(0))};
+                }
+            },
+            collectionName   : 'neo-agent-memory',
+            expectedDimension: 4096
+        });
+
+        expect(secondGetCalled).toBe(false);
+        expect(dupListRes).toMatchObject({
+            collection           : 'neo-agent-memory',
+            expectedDimension    : 4096,
+            mismatchedVectorCount: 0,
+            sampledCount         : 0,
+            requestedCount       : 3,
+            incomplete           : true,
+            error                : 'invalid-id-list'
+        });
+
+        const badListRes = await auditCollectionVectorDimensions({
+            collection: {
+                get: async ({ids}) => !ids ? {ids: ['A', '', 'B']} : {ids, embeddings: []}
+            },
+            collectionName   : 'neo-agent-memory',
+            expectedDimension: 4096
+        });
+        expect(badListRes).toMatchObject({
+            mismatchedVectorCount: 0,
+            sampledCount         : 0,
+            requestedCount       : 3,
+            incomplete           : true,
+            error                : 'invalid-id-list'
+        });
+    });
+
+    test('a .get failure surfaces as a bounded safe error with a zero count — never throws or leaks provider text', async () => {
+        const collection = {
+            get: async () => { throw new Error('SYNTHETIC_DIM_PROVIDER_MARKER sensitive detail'); }
+        };
 
         const result = await auditCollectionVectorDimensions({collection, collectionName: 'c', expectedDimension: 4096});
         expect(result.mismatchedVectorCount).toBe(0);
         expect(result.sampledCount).toBe(0);
-        expect(result.error).toBe('chroma unavailable');
+        expect(result.error).toBe('read-failed');
+        expect(JSON.stringify(result)).not.toContain('SYNTHETIC_DIM_PROVIDER_MARKER');
     });
 });
 
 test.describe('auditCollectionDocumentPresence — data-integrity WAL-stall-vs-wipe discriminator', () => {
-    // mock collection: the by-ids `get` returns documents positionally aligned to the requested ids.
-    function makeDocCollection({documents, failOn}) {
+    // mock collection: the by-ids `get` returns documents (and optional metadatas) positionally aligned to the requested ids.
+    function makeDocCollection({documents, metadatas = documents.map(() => ({})), failOn}) {
         return {
             get: async ({ids: reqIds} = {}) => {
-                if (failOn) throw new Error('chroma unavailable');
-                return {ids: reqIds, documents};
+                if (failOn) throw new Error('SYNTHETIC_DOC_PROVIDER_MARKER sensitive detail');
+                return {ids: reqIds, documents, ...(metadatas !== undefined ? {metadatas} : {})};
             }
         };
     }
@@ -902,13 +947,90 @@ test.describe('auditCollectionDocumentPresence — data-integrity WAL-stall-vs-w
         expect(probed).toBe(false);
     });
 
-    test('a .get failure surfaces as an error with a zero count — never throws into the runner', async () => {
+    test('a .get failure surfaces as a bounded safe error with a zero count — never throws or leaks provider text', async () => {
         const collection = makeDocCollection({documents: [], failOn: true});
 
         const result = await auditCollectionDocumentPresence({collection, collectionName: 'c', ids: ['a']});
         expect(result.documentsPresentCount).toBe(0);
         expect(result.sampledCount).toBe(0);
-        expect(result.error).toBe('chroma unavailable');
+        expect(result.error).toBe('read-failed');
+        expect(JSON.stringify(result)).not.toContain('SYNTHETIC_DOC_PROVIDER_MARKER');
+    });
+
+    test('preserves unknown when requested metadata is missing or document/metadata entries are malformed (never certifies wipe)', async () => {
+        // Expected ID + null document + omitted metadatas -> cannot exclude split-turn text -> unknown (NOT wipe)
+        const noMetaRes = await auditCollectionDocumentPresence({
+            collection    : {get: async ({ids}) => ({ids, documents: [null]})},
+            collectionName: 'neo-agent-memory',
+            ids           : ['a']
+        });
+        expect(noMetaRes).toMatchObject({
+            collection           : 'neo-agent-memory',
+            documentsPresentCount: 0,
+            documentsAbsentCount : 0,
+            sampledCount         : 0,
+            requestedCount       : 1,
+            incomplete           : true
+        });
+
+        // Malformed numeric document -> unknown (NOT wipe) even when metadatas is present
+        const numericDocRes = await auditCollectionDocumentPresence({
+            collection    : {get: async ({ids}) => ({ids, documents: [12345], metadatas: [{kind: 'note'}]})},
+            collectionName: 'neo-agent-memory',
+            ids           : ['a']
+        });
+        expect(numericDocRes).toMatchObject({
+            documentsPresentCount: 0,
+            documentsAbsentCount : 0,
+            sampledCount         : 0,
+            requestedCount       : 1,
+            incomplete           : true
+        });
+
+        // Malformed metadata entry alongside null document -> unknown (NOT wipe)
+        for (const badMeta of [42, 'corrupt', undefined, []]) {
+            const badMetaRes = await auditCollectionDocumentPresence({
+                collection    : {get: async ({ids}) => ({ids, documents: [null], metadatas: [badMeta]})},
+                collectionName: 'neo-agent-memory',
+                ids           : ['a']
+            });
+            expect(badMetaRes).toMatchObject({
+                documentsPresentCount: 0,
+                documentsAbsentCount : 0,
+                sampledCount         : 0,
+                requestedCount       : 1,
+                incomplete           : true
+            });
+        }
+
+        // Controls: verified absence (with plain/null metadata) and complete split turn
+        const verifiedAbsentRes = await auditCollectionDocumentPresence({
+            collection    : {get: async ({ids}) => ({ids, documents: [null, ''], metadatas: [{kind: 'note'}, null]})},
+            collectionName: 'neo-agent-memory',
+            ids           : ['a', 'b']
+        });
+        expect(verifiedAbsentRes).toEqual({
+            collection           : 'neo-agent-memory',
+            documentsPresentCount: 0,
+            sampledCount         : 2
+        });
+
+        const completeSplitTurnRes = await auditCollectionDocumentPresence({
+            collection    : {
+                get: async ({ids}) => ({
+                    ids,
+                    documents: [null],
+                    metadatas: [{type: 'agent-interaction', prompt: 'p', thought: 't', response: 'r'}]
+                })
+            },
+            collectionName: 'neo-agent-memory',
+            ids           : ['a']
+        });
+        expect(completeSplitTurnRes).toEqual({
+            collection           : 'neo-agent-memory',
+            documentsPresentCount: 1,
+            sampledCount         : 1
+        });
     });
 
     test('distinguishes verified absences from omitted, duplicate, foreign, and length-mismatched rows (#3047)', async () => {

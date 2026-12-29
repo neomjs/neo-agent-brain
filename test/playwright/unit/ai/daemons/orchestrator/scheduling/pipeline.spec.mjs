@@ -1505,6 +1505,150 @@ test.describe('orchestrator/scheduling/pipeline — data-integrity-sweep never-f
         });
     });
 
+    test('carries deferred, unresolved, and unavailable-probe states through the scheduler summary as failed outcomes', async () => {
+        // Case 1: 1/4 targeted deferred + sibling quarantined -> decision.status === 'deferred' -> failed summary
+        const deferredRun = runSweep({
+            gatherAndDiagnose: async () => ({
+                status         : 'deferred',
+                classifications: [
+                    {collection: 'neo-agent-memory',   mode: 'dimension-targeted', terminalAction: 're-embed-rows'},
+                    {collection: 'neo-agent-sessions', mode: 'wipe',               terminalAction: 'quarantine'}
+                ],
+                heals: [
+                    {collection: 'neo-agent-memory',   action: 're-embed-rows', outcome: {status: 'deferred'}, containment: {status: 'quarantined'}},
+                    {collection: 'neo-agent-sessions', action: 'quarantine',    outcome: {status: 'quarantined'}}
+                ]
+            })
+        });
+        await flush();
+
+        expect(deferredRun.outcomes.at(-1)).toMatchObject({
+            status : 'failed',
+            details: {status: 'deferred', classificationCount: 2, healCount: 2}
+        });
+
+        // Case 2: unresolved failure -> failed summary
+        const unresolvedRun = runSweep({
+            gatherAndDiagnose: async () => ({
+                status         : 'unresolved',
+                classifications: [{collection: 'neo-agent-memory', mode: 'wal-stall', terminalAction: 're-embed-missing'}],
+                heals          : [{collection: 'neo-agent-memory', action: 're-embed-missing', outcome: {status: 'failed'}, containment: {status: 'quarantined'}}]
+            })
+        });
+        await flush();
+
+        expect(unresolvedRun.outcomes.at(-1)).toMatchObject({
+            status : 'failed',
+            details: {status: 'unresolved', classificationCount: 1, healCount: 1}
+        });
+    });
+
+    test('keeps thrown synthetic source markers out of scheduler task details for both probes and preserves successful controls', async () => {
+        const MARKER = 'SYNTHETIC_PIPELINE_LEAK_MARKER_7731';
+        await import('neo.mjs/src/Neo.mjs');
+        await import('neo.mjs/src/core/_export.mjs');
+        const Neo = (await import('neo.mjs/src/Neo.mjs')).default;
+        const {DataIntegrityDiagnosisService}       = await import('../../../../../../../ai/daemons/orchestrator/services/DataIntegrityDiagnosisService.mjs');
+        const {createDataIntegrityEvidenceGatherer} = await import('../../../../../../../ai/daemons/orchestrator/services/dataIntegrityEvidenceGatherer.mjs');
+
+        // Thrown markers on BOTH documentPresence and dimensions reads
+        const throwingService = Neo.create(DataIntegrityDiagnosisService, {
+            serviceId       : 'mc-server',
+            nowFn           : () => 1_750_000_000_000,
+            evidenceGatherer: createDataIntegrityEvidenceGatherer({
+                serviceId        : 'mc-server',
+                expectedDimension: 4,
+                storageRouter    : {
+                    ready               : async () => {},
+                    getMemoryCollection : async () => ({
+                        name: 'neo-agent-memory',
+                        get : async () => { throw new Error(`sensitive source text: ${MARKER}`); }
+                    }),
+                    getSummaryCollection: async () => ({name: 'neo-agent-sessions', get: async () => ({ids: [], embeddings: []})})
+                },
+                gatherCoverage: async () => ({
+                    collections: [{
+                        name                  : 'neo-agent-memory',
+                        ok                    : false,
+                        metadataRowCount      : 1,
+                        missingFromVectorCount: 1,
+                        extraInVectorCount    : 0,
+                        missingVectorIds      : ['row-1']
+                    }]
+                }),
+                gatherKbDeadElements: async () => ({status: 'clean'}),
+                nowFn               : () => 1_750_000_000_000
+            }),
+            recoveryActuator: {
+                async applyHeal({action, collection}) {
+                    return {action, collection, status: 'quarantined'};
+                }
+            }
+        });
+
+        try {
+            const thrownRun = runSweep({gatherAndDiagnose: () => throwingService.gatherAndDiagnose()});
+            await flush();
+
+            const thrownOutcome = thrownRun.outcomes.at(-1);
+            expect(thrownOutcome.details.probes.documentPresence).toMatchObject({
+                status    : 'probe-unavailable',
+                probeError: 'neo-agent-memory: read-failed'
+            });
+            expect(thrownOutcome.details.probes.dimensions).toMatchObject({
+                status    : 'probe-unavailable',
+                probeError: 'neo-agent-memory: read-failed'
+            });
+            expect(JSON.stringify(thrownOutcome)).not.toContain(MARKER);
+        } finally {
+            throwingService.destroy();
+        }
+
+        // Successful-response control through the scheduler summary
+        const cleanService = Neo.create(DataIntegrityDiagnosisService, {
+            serviceId       : 'mc-server',
+            nowFn           : () => 1_750_000_000_000,
+            evidenceGatherer: createDataIntegrityEvidenceGatherer({
+                serviceId        : 'mc-server',
+                expectedDimension: 4,
+                storageRouter    : {
+                    ready               : async () => {},
+                    getMemoryCollection : async () => ({
+                        name: 'neo-agent-memory',
+                        get : async ({ids}) => !ids ? {ids: ['row-1']} : {ids, embeddings: [[1, 2, 3, 4]]}
+                    }),
+                    getSummaryCollection: async () => ({name: 'neo-agent-sessions', get: async () => ({ids: [], embeddings: []})})
+                },
+                gatherCoverage: async () => ({
+                    collections: [{name: 'neo-agent-memory', ok: true, metadataRowCount: 1, missingFromVectorCount: 0, extraInVectorCount: 0}]
+                }),
+                gatherKbDeadElements: async () => ({status: 'clean'}),
+                nowFn               : () => 1_750_000_000_000
+            }),
+            recoveryActuator: {async applyHeal() { return {status: 'healed'}; }}
+        });
+
+        try {
+            const cleanRun = runSweep({gatherAndDiagnose: () => cleanService.gatherAndDiagnose()});
+            await flush();
+
+            expect(cleanRun.outcomes.at(-1)).toMatchObject({
+                status : 'completed',
+                details: {
+                    status: 'clean',
+                    probes: {
+                        coverage        : {status: 'ok'},
+                        dimensions      : {status: 'ok'},
+                        documentPresence: {status: 'ok'},
+                        kbDeadElements  : {status: 'clean'}
+                    }
+                }
+            });
+        } finally {
+            cleanService.destroy();
+        }
+    });
+
     test('a throwing gatherAndDiagnose degrades to markFailed and NEVER rethrows (the never-fail guarantee)', async () => {
         const {calls, outcomes, state} = runSweep({
             gatherAndDiagnose: async () => { throw new Error('runner boom'); }

@@ -17,17 +17,6 @@ import {isEntryModule}         from '../../services/shared/isEntryModule.mjs';
 import {isReconstructableTurn} from '../../services/memory-core/helpers/turnDocumentText.mjs';
 
 /**
- * @summary Whether a row carries the text a re-embed re-drives from: a non-empty stored document, or a turn
- * stored without one whose split fields can rebuild it.
- * @param {*} document The stored Chroma document (`null` when absent).
- * @param {Object|null} metadata The row's metadata.
- * @returns {Boolean}
- */
-function hasSourceText(document, metadata) {
-    return (typeof document === 'string' && document.length > 0) || isReconstructableTurn(metadata);
-}
-
-/**
  * @summary On-demand Chroma integrity diagnostic for unified-store SQLite and API read paths.
  *
  * This script is intentionally outside KB/MC healthcheck hot paths. It copies
@@ -804,7 +793,8 @@ function formatIncompleteAuditError(prefix, {
     missingIdCount  = 0,
     unmeasuredCount = 0,
     duplicateCount  = 0,
-    foreignCount    = 0
+    foreignCount    = 0,
+    malformedCount  = 0
 }) {
     const issues = [];
 
@@ -812,8 +802,45 @@ function formatIncompleteAuditError(prefix, {
     if (unmeasuredCount > 0) issues.push(`${unmeasuredCount} missing/non-array embeddings`);
     if (duplicateCount > 0)  issues.push(`${duplicateCount} duplicate ids`);
     if (foreignCount > 0)    issues.push(`${foreignCount} foreign ids`);
+    if (malformedCount > 0)  issues.push(`${malformedCount} malformed or unverified entries`);
 
     return `${prefix}: ${issues.join(', ') || 'incomplete response'}`;
+}
+
+/**
+ * @summary Binds returned Chroma row ids to a unique requested id set, separating valid unique indices
+ * from foreign, duplicate, and omitted ids without leaking any row identifiers.
+ * @param {String[]} requestedIds
+ * @param {Array} returnedIds
+ * @returns {{uniqueIndices: Number[], missingIdCount: Number, duplicateCount: Number, foreignCount: Number}}
+ */
+function bindReturnedAuditRows(requestedIds, returnedIds) {
+    const requestedSet  = new Set(requestedIds),
+          idCounts      = new Map(),
+          duplicateIds  = new Set(),
+          uniqueIndices = [];
+
+    for (const id of returnedIds) {
+        if (typeof id === 'string' && requestedSet.has(id)) {
+            idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+        }
+    }
+
+    let foreignCount = 0;
+
+    for (let i = 0; i < returnedIds.length; i++) {
+        const id = returnedIds[i];
+
+        if (typeof id !== 'string' || !requestedSet.has(id)) {
+            foreignCount++;
+        } else if (idCounts.get(id) > 1) {
+            duplicateIds.add(id);
+        } else {
+            uniqueIndices.push(i);
+        }
+    }
+
+    return {uniqueIndices, missingIdCount: requestedIds.length - idCounts.size, duplicateCount: duplicateIds.size, foreignCount};
 }
 
 /**
@@ -836,81 +863,40 @@ function formatIncompleteAuditError(prefix, {
  * @returns {Promise<Object>} `{collection, expectedDimension, mismatchedVectorCount, sampledCount}` (+ `requestedCount`, `incomplete`, `error` when incomplete/failed).
  */
 export async function auditCollectionVectorDimensions({collection, collectionName, expectedDimension, sampleSize = 100} = {}) {
+    const base = {collection: collectionName, expectedDimension, mismatchedVectorCount: 0, sampledCount: 0};
+
     try {
         const listResponse = await collection.get({limit: sampleSize, include: []});
 
         if (!Array.isArray(listResponse?.ids)) {
-            return {
-                collection           : collectionName,
-                expectedDimension,
-                mismatchedVectorCount: 0,
-                sampledCount         : 0,
-                incomplete           : true,
-                error                : 'Malformed id list response: ids must be an array'
-            };
+            return {...base, incomplete: true, error: 'Malformed id list response: ids must be an array'};
+        }
+        if (listResponse.ids.length === 0) return base;
+
+        const seenListIds = new Set();
+
+        for (const id of listResponse.ids) {
+            if (typeof id !== 'string' || id.length === 0 || seenListIds.has(id)) {
+                return {...base, requestedCount: listResponse.ids.length, incomplete: true, error: 'invalid-id-list'};
+            }
+            seenListIds.add(id);
         }
 
-        if (listResponse.ids.length === 0) {
-            return {collection: collectionName, expectedDimension, mismatchedVectorCount: 0, sampledCount: 0};
-        }
-
-        const uniqueRequestedIds = [...new Set(listResponse.ids.filter(id => typeof id === 'string' && id.length > 0))];
-
-        if (uniqueRequestedIds.length === 0) {
-            return {
-                collection           : collectionName,
-                expectedDimension,
-                mismatchedVectorCount: 0,
-                sampledCount         : 0,
-                requestedCount       : listResponse.ids.length,
-                incomplete           : true,
-                error                : 'Malformed id list response: no valid string ids'
-            };
-        }
-
-        const response = await collection.get({ids: uniqueRequestedIds, include: ['embeddings']}),
-              {ids: returnedIds, embeddings} = response || {};
+        const uniqueRequestedIds             = [...seenListIds],
+              {ids: returnedIds, embeddings} = (await collection.get({ids: uniqueRequestedIds, include: ['embeddings']})) || {};
 
         if (!Array.isArray(returnedIds) || !Array.isArray(embeddings) || returnedIds.length !== embeddings.length) {
-            return {
-                collection           : collectionName,
-                expectedDimension,
-                mismatchedVectorCount: 0,
-                sampledCount         : 0,
-                requestedCount       : uniqueRequestedIds.length,
-                incomplete           : true,
-                error                : 'Malformed embedding response: ids and embeddings must be equal-length arrays'
-            };
+            return {...base, requestedCount: uniqueRequestedIds.length, incomplete: true, error: 'Malformed embedding response: ids and embeddings must be equal-length arrays'};
         }
 
-        const requestedSet = new Set(uniqueRequestedIds),
-              idCounts     = new Map(),
-              duplicateIds = new Set();
-
-        for (const id of returnedIds) {
-            if (typeof id === 'string' && requestedSet.has(id)) {
-                idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
-            }
-        }
+        const {uniqueIndices, missingIdCount, duplicateCount, foreignCount} = bindReturnedAuditRows(uniqueRequestedIds, returnedIds);
 
         let sampledCount          = 0,
             mismatchedVectorCount = 0,
-            foreignCount          = 0,
             unmeasuredCount       = 0;
 
-        for (let i = 0; i < returnedIds.length; i++) {
-            const id        = returnedIds[i],
-                  embedding = embeddings[i];
-
-            if (typeof id !== 'string' || !requestedSet.has(id)) {
-                foreignCount++;
-                continue;
-            }
-
-            if (idCounts.get(id) > 1) {
-                duplicateIds.add(id);
-                continue;
-            }
+        for (const i of uniqueIndices) {
+            const embedding = embeddings[i];
 
             // A present array vector whose length ≠ expectedDimension is corruption; a missing (null) or
             // non-array embedding is NOT a dimension mismatch and NOT a measured vector.
@@ -920,40 +906,23 @@ export async function auditCollectionVectorDimensions({collection, collectionNam
             }
 
             sampledCount++;
-            if (embedding.length !== expectedDimension) {
-                mismatchedVectorCount++;
-            }
+            if (embedding.length !== expectedDimension) mismatchedVectorCount++;
         }
 
-        const duplicateCount = duplicateIds.size,
-              missingIdCount = uniqueRequestedIds.length - idCounts.size,
-              incomplete     = sampledCount < uniqueRequestedIds.length ||
-                  duplicateCount > 0 ||
-                  foreignCount > 0 ||
-                  missingIdCount > 0 ||
-                  unmeasuredCount > 0;
+        const incomplete = sampledCount < uniqueRequestedIds.length || duplicateCount > 0 || foreignCount > 0 || missingIdCount > 0 || unmeasuredCount > 0;
 
-        if (!incomplete) {
-            return {collection: collectionName, expectedDimension, mismatchedVectorCount, sampledCount};
-        }
+        if (!incomplete) return {collection: collectionName, expectedDimension, mismatchedVectorCount, sampledCount};
 
         return {
-            collection           : collectionName,
-            expectedDimension,
-            mismatchedVectorCount,
-            sampledCount,
-            requestedCount       : uniqueRequestedIds.length,
-            incomplete           : true,
-            error                : formatIncompleteAuditError('Incomplete embedding response', {
-                requestedCount: uniqueRequestedIds.length,
-                missingIdCount,
-                unmeasuredCount,
-                duplicateCount,
-                foreignCount
+            collection    : collectionName, expectedDimension, mismatchedVectorCount, sampledCount,
+            requestedCount: uniqueRequestedIds.length,
+            incomplete    : true,
+            error         : formatIncompleteAuditError('Incomplete embedding response', {
+                requestedCount: uniqueRequestedIds.length, missingIdCount, unmeasuredCount, duplicateCount, foreignCount
             })
         };
-    } catch (error) {
-        return {collection: collectionName, expectedDimension, mismatchedVectorCount: 0, sampledCount: 0, error: error.message};
+    } catch {
+        return {...base, error: 'read-failed'};
     }
 }
 
@@ -977,114 +946,68 @@ export async function auditCollectionVectorDimensions({collection, collectionNam
  * @returns {Promise<Object>} `{collection, documentsPresentCount, sampledCount}` (+ `documentsAbsentCount`, `requestedCount`, `incomplete`, `error` when incomplete/failed).
  */
 export async function auditCollectionDocumentPresence({collection, collectionName, ids = [], sampleSize = 100} = {}) {
-    const rawIds = Array.isArray(ids) ? ids : [];
+    const rawIds = Array.isArray(ids) ? ids : [],
+          base   = {collection: collectionName, documentsPresentCount: 0, sampledCount: 0};
 
     // No gutted ids to probe → nothing to recover from, never a probe (and never a false zero-with-error).
-    if (rawIds.length === 0) {
-        return {collection: collectionName, documentsPresentCount: 0, sampledCount: 0};
-    }
+    if (rawIds.length === 0) return base;
 
     const sampledIds = [...new Set(rawIds.filter(id => typeof id === 'string' && id.length > 0))].slice(0, sampleSize);
 
     if (sampledIds.length === 0) {
-        return {
-            collection           : collectionName,
-            documentsPresentCount: 0,
-            documentsAbsentCount : 0,
-            sampledCount         : 0,
-            requestedCount       : 0,
-            incomplete           : true,
-            error                : 'Malformed document-presence request: no valid string ids'
-        };
+        return {...base, documentsAbsentCount: 0, requestedCount: 0, incomplete: true, error: 'Malformed document-presence request: no valid string ids'};
     }
 
     try {
-        const response                                  = await collection.get({ids: sampledIds, include: ['documents', 'metadatas']}),
-              {ids: returnedIds, documents, metadatas}  = response || {},
-              hasMetadatas                              = metadatas !== undefined && metadatas !== null;
+        const {ids: returnedIds, documents, metadatas} = (await collection.get({ids: sampledIds, include: ['documents', 'metadatas']})) || {},
+              hasMetadatas                             = metadatas !== undefined && metadatas !== null;
 
-        if (
-            !Array.isArray(returnedIds) ||
-            !Array.isArray(documents) ||
-            returnedIds.length !== documents.length ||
-            (hasMetadatas && (!Array.isArray(metadatas) || metadatas.length !== returnedIds.length))
-        ) {
-            return {
-                collection           : collectionName,
-                documentsPresentCount: 0,
-                documentsAbsentCount : 0,
-                sampledCount         : 0,
-                requestedCount       : sampledIds.length,
-                incomplete           : true,
-                error                : 'Malformed document-presence response: ids, documents, and metadatas must align'
-            };
+        if (!Array.isArray(returnedIds) || !Array.isArray(documents) || returnedIds.length !== documents.length || (hasMetadatas && (!Array.isArray(metadatas) || metadatas.length !== returnedIds.length))) {
+            return {...base, documentsAbsentCount: 0, requestedCount: sampledIds.length, incomplete: true, error: 'Malformed document-presence response: ids, documents, and metadatas must align'};
         }
 
-        const requestedSet = new Set(sampledIds),
-              idCounts     = new Map(),
-              duplicateIds = new Set();
-
-        for (const id of returnedIds) {
-            if (typeof id === 'string' && requestedSet.has(id)) {
-                idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
-            }
-        }
+        const {uniqueIndices, missingIdCount, duplicateCount, foreignCount} = bindReturnedAuditRows(sampledIds, returnedIds);
 
         let documentsPresentCount = 0,
             documentsAbsentCount  = 0,
             sampledCount          = 0,
-            foreignCount          = 0;
+            malformedCount        = 0;
 
-        for (let i = 0; i < returnedIds.length; i++) {
-            const id = returnedIds[i];
+        for (const i of uniqueIndices) {
+            const doc = documents[i];
 
-            if (typeof id !== 'string' || !requestedSet.has(id)) {
-                foreignCount++;
-                continue;
-            }
-
-            if (idCounts.get(id) > 1) {
-                duplicateIds.add(id);
-                continue;
-            }
-
-            sampledCount++;
-            // Source text is what a lossless re-embed re-drives from (WAL-stall); a verified returned row
-            // with neither a document nor a reconstructable turn is unrecoverable from documents alone (wipe).
-            if (hasSourceText(documents[i], hasMetadatas ? metadatas[i] : undefined)) {
+            if (typeof doc === 'string' && doc.length > 0) {
+                sampledCount++;
                 documentsPresentCount++;
+            } else if (doc === null || doc === '') {
+                const meta      = hasMetadatas ? metadatas[i] : undefined,
+                      validMeta = hasMetadatas && (meta === null || (typeof meta === 'object' && !Array.isArray(meta)));
+
+                if (!validMeta) {
+                    malformedCount++;
+                } else {
+                    sampledCount++;
+                    if (isReconstructableTurn(meta)) documentsPresentCount++; else documentsAbsentCount++;
+                }
             } else {
-                documentsAbsentCount++;
+                malformedCount++;
             }
         }
 
-        const duplicateCount = duplicateIds.size,
-              missingIdCount = sampledIds.length - idCounts.size,
-              incomplete     = sampledCount < sampledIds.length ||
-                  duplicateCount > 0 ||
-                  foreignCount > 0 ||
-                  missingIdCount > 0;
+        const incomplete = sampledCount < sampledIds.length || duplicateCount > 0 || foreignCount > 0 || missingIdCount > 0 || malformedCount > 0;
 
-        if (!incomplete) {
-            return {collection: collectionName, documentsPresentCount, sampledCount};
-        }
+        if (!incomplete) return {collection: collectionName, documentsPresentCount, sampledCount};
 
         return {
-            collection           : collectionName,
-            documentsPresentCount,
-            documentsAbsentCount,
-            sampledCount,
-            requestedCount       : sampledIds.length,
-            incomplete           : true,
-            error                : formatIncompleteAuditError('Incomplete document-presence response', {
-                requestedCount: sampledIds.length,
-                missingIdCount,
-                duplicateCount,
-                foreignCount
+            collection    : collectionName, documentsPresentCount, documentsAbsentCount, sampledCount,
+            requestedCount: sampledIds.length,
+            incomplete    : true,
+            error         : formatIncompleteAuditError('Incomplete document-presence response', {
+                requestedCount: sampledIds.length, missingIdCount, duplicateCount, foreignCount, malformedCount
             })
         };
-    } catch (error) {
-        return {collection: collectionName, documentsPresentCount: 0, sampledCount: 0, error: error.message};
+    } catch {
+        return {...base, error: 'read-failed'};
     }
 }
 

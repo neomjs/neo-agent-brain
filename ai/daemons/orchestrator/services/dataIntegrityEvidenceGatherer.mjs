@@ -14,9 +14,9 @@
  * @see ai/daemons/orchestrator/services/dataIntegrityEvidenceAssembler.mjs
  */
 
-import {auditCollectionDocumentPresence}             from '../../../scripts/maintenance/checkChromaIntegrity.mjs';
-import {interpretCoverageAudit}                      from './dataIntegrityCoverageDiagnosis.mjs';
-import {assembleDataIntegrityEvidence}               from './dataIntegrityEvidenceAssembler.mjs';
+import {auditCollectionDocumentPresence}               from '../../../scripts/maintenance/checkChromaIntegrity.mjs';
+import {interpretCoverageAudit}                        from './dataIntegrityCoverageDiagnosis.mjs';
+import {assembleDataIntegrityEvidence}                 from './dataIntegrityEvidenceAssembler.mjs';
 import {createLiveDimensionConsistencyOutcomeGatherer} from './dimensionConsistencyGatherer.mjs';
 
 /**
@@ -25,6 +25,32 @@ import {createLiveDimensionConsistencyOutcomeGatherer} from './dimensionConsiste
  * @type {Number}
  */
 export const DEFAULT_DOCUMENT_PRESENCE_SAMPLE_SIZE = 100;
+
+const SAFE_DOCUMENT_PRESENCE_REASONS = new Set([
+    'storage-not-ready',
+    'missing-gap-ids',
+    'unbound-collection',
+    'handle-unavailable',
+    'collection-mismatch',
+    'read-failed',
+    'invalid-request',
+    'invalid-response',
+    'incomplete-response'
+]);
+
+/**
+ * @summary Normalizes any document-presence error to a bounded safe reason code so raw provider errors
+ * never reach diagnostic records or scheduler task details.
+ * @param {*} rawError
+ * @param {Boolean} [incomplete=false]
+ * @returns {String}
+ */
+function toSafeDocumentPresenceReason(rawError, incomplete = false) {
+    if (typeof rawError === 'string' && SAFE_DOCUMENT_PRESENCE_REASONS.has(rawError)) {
+        return rawError;
+    }
+    return incomplete ? 'incomplete-response' : 'read-failed';
+}
 
 /**
  * @summary Resolves the exact matching collection handle from `storageRouter` for `collectionName`.
@@ -44,21 +70,21 @@ async function resolveBoundCollectionHandle({storageRouter, collectionName, coll
     } else if (collectionName === collectionNames.session) {
         getter = 'getSummaryCollection';
     } else {
-        return {collection: null, error: `No storage router binding for collection '${collectionName}'`};
+        return {collection: null, error: 'unbound-collection'};
     }
 
     if (typeof storageRouter?.[getter] !== 'function') {
-        return {collection: null, error: `Storage router missing '${getter}' for collection '${collectionName}'`};
+        return {collection: null, error: 'handle-unavailable'};
     }
 
     const collection = await storageRouter[getter]();
 
     if (!collection || typeof collection.get !== 'function') {
-        return {collection: null, error: `Invalid collection handle for '${collectionName}'`};
+        return {collection: null, error: 'handle-unavailable'};
     }
 
-    if (typeof collection.name === 'string' && collection.name.length > 0 && collection.name !== collectionName) {
-        return {collection: null, error: `Collection handle mismatch for '${collectionName}'`};
+    if (collection.name !== undefined && (typeof collection.name !== 'string' || collection.name !== collectionName)) {
+        return {collection: null, error: 'collection-mismatch'};
     }
 
     return {collection, error: null};
@@ -105,9 +131,7 @@ export async function gatherDocumentPresence({
 
     try {
         await storageRouter.ready();
-    } catch (error) {
-        const probeError = error?.message ?? String(error);
-
+    } catch {
         for (const name of driftedNames) {
             observationsByCollection[name] = {
                 documentsPresentCount : null,
@@ -122,8 +146,8 @@ export async function gatherDocumentPresence({
         return {
             observationsByCollection,
             probe: {
-                status: 'probe-unavailable',
-                probeError,
+                status    : 'probe-unavailable',
+                probeError: 'storage-not-ready',
                 unverifiedCollections
             }
         };
@@ -146,7 +170,7 @@ export async function gatherDocumentPresence({
                 bounded               : false
             };
             unverifiedCollections.push(name);
-            errors.push(`${name}: missing gap ids for document-presence audit`);
+            errors.push(`${name}: missing-gap-ids`);
             continue;
         }
 
@@ -154,8 +178,8 @@ export async function gatherDocumentPresence({
 
         try {
             handle = await resolveBoundCollectionHandle({storageRouter, collectionName: name, collectionNames});
-        } catch (error) {
-            handle = {collection: null, error: error?.message ?? String(error)};
+        } catch {
+            handle = {collection: null, error: 'handle-unavailable'};
         }
 
         if (handle.error || !handle.collection) {
@@ -167,7 +191,7 @@ export async function gatherDocumentPresence({
                 bounded               : false
             };
             unverifiedCollections.push(name);
-            errors.push(`${name}: ${handle.error || 'collection handle unavailable'}`);
+            errors.push(`${name}: ${toSafeDocumentPresenceReason(handle.error || 'handle-unavailable')}`);
             continue;
         }
 
@@ -181,12 +205,12 @@ export async function gatherDocumentPresence({
                 ids           : auditedIds,
                 sampleSize    : boundedSampleSize
             });
-        } catch (error) {
+        } catch {
             auditResult = {
                 collection           : name,
                 documentsPresentCount: 0,
                 sampledCount         : 0,
-                error                : error?.message ?? String(error)
+                error                : 'read-failed'
             };
         }
 
@@ -201,7 +225,7 @@ export async function gatherDocumentPresence({
                 bounded
             };
             unverifiedCollections.push(name);
-            errors.push(`${name}: ${auditResult.error}`);
+            errors.push(`${name}: ${toSafeDocumentPresenceReason(auditResult.error, false)}`);
             continue;
         }
 
@@ -224,7 +248,7 @@ export async function gatherDocumentPresence({
 
         if (incomplete) {
             unverifiedCollections.push(name);
-            errors.push(`${name}: ${auditResult?.error || 'incomplete document-presence response'}`);
+            errors.push(`${name}: ${toSafeDocumentPresenceReason(auditResult?.error, true)}`);
         } else if (bounded || isBounded) {
             boundedCollections.push(name);
         }

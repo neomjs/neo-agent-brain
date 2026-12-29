@@ -9,6 +9,17 @@ import {classifyDataIntegrityMode, DataIntegrityTerminal} from './dataIntegrityM
 const RESOLVED_HEAL_STATUSES = new Set(['healed', 'quarantined', 'frozen']);
 
 /**
+ * @summary Corruption-repair actions that must fall back to non-mutating containment (`quarantine`)
+ * whenever the primary repair is unavailable, deferred, failed, no-op, or gate-held so a confirmed
+ * gap or dimension mismatch never continues serving unquarantined from a clean start.
+ * @type {Set<String>}
+ */
+const CONTAINMENT_FALLBACK_ACTIONS = new Set([
+    DataIntegrityTerminal.REEMBED_MISSING,
+    DataIntegrityTerminal.REEMBED_ROWS
+]);
+
+/**
  * @module ai/daemons/orchestrator/services/DataIntegrityDiagnosisService
  * @summary The data-integrity self-heal runner — the integration leaf of the data-integrity detect-signal
  * class. It gathers per-collection raw evidence, classifies the corruption MODE, and routes each finding to
@@ -185,12 +196,16 @@ export class DataIntegrityDiagnosisService extends Base {
             ? await this.chronicUnsafeInputDetector({now: observedAt})
             : [];
 
-        const actionableHeals = heals.filter(heal => heal.action !== 'unquarantine'),
-              hasResolved     = actionableHeals.some(heal => RESOLVED_HEAL_STATUSES.has(heal.outcome?.status)),
-              hasDeferred     = actionableHeals.some(heal => heal.outcome?.status === 'deferred'),
-              decisionStatus  = firstAction
-                  ? (hasResolved ? 'healed' : (hasDeferred ? 'deferred' : 'unresolved'))
-                  : (inconclusive ? 'probe-unavailable' : 'clean');
+        const actionableHeals                = heals.filter(heal => heal.action !== 'unquarantine'),
+              hasDeferred                    = actionableHeals.some(heal => heal.outcome?.status === 'deferred'),
+              hasOtherUnresolved             = actionableHeals.some(heal => !RESOLVED_HEAL_STATUSES.has(heal.outcome?.status) && heal.outcome?.status !== 'deferred'),
+              allResolved                    = actionableHeals.length > 0 && !hasDeferred && !hasOtherUnresolved,
+              hasUnavailableMeasurementProbe = Boolean(
+                  probes && ['dimensions', 'documentPresence'].some(key => probes[key] && !['clean', 'ok'].includes(probes[key].status))
+              ),
+              decisionStatus                 = firstAction
+                  ? (allResolved ? 'healed' : (hasOtherUnresolved ? 'unresolved' : 'deferred'))
+                  : ((inconclusive || hasUnavailableMeasurementProbe) ? 'probe-unavailable' : 'clean');
 
         return this.createDecision({
             serviceId: this.serviceId,
@@ -263,7 +278,37 @@ export class DataIntegrityDiagnosisService extends Base {
                 outcome = {status: 'failed', error: error.message};
             }
 
-            heals.push({collection: classification.collection, action: classification.terminalAction, mode: classification.mode, outcome});
+            let containment = null;
+
+            // Preserve/establish serving containment whenever a confirmed gap or dimension mismatch selects
+            // a repair action that did not resolve (unavailable/deferred/failed/no-op/rate-limited).
+            if (
+                CONTAINMENT_FALLBACK_ACTIONS.has(classification.terminalAction) &&
+                !RESOLVED_HEAL_STATUSES.has(outcome?.status)
+            ) {
+                try {
+                    containment = await this.recoveryActuator.applyHeal({
+                        action    : DataIntegrityTerminal.QUARANTINE,
+                        collection: classification.collection,
+                        evidence  : {
+                            ...rows[i],
+                            mode      : classification.mode,
+                            reasonCode: `${classification.mode}:${outcome?.status ?? 'unresolved'}`
+                        },
+                        now
+                    });
+                } catch (error) {
+                    containment = {status: 'failed', error: error.message};
+                }
+            }
+
+            heals.push({
+                collection: classification.collection,
+                action    : classification.terminalAction,
+                mode      : classification.mode,
+                outcome,
+                ...(containment ? {containment} : {})
+            });
         }
 
         return heals;

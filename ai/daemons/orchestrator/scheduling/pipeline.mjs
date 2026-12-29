@@ -584,7 +584,7 @@ function executeServiceRunnerCandidate(options) {
     if (!runner) return false;
 
     const {candidate, activeHeavyTask, services, runtime} = options;
-    const executeFn = (taskName, reason, onSuccess, taskOptions) => runner({
+    const executeFn                                       = (taskName, reason, onSuccess, taskOptions) => runner({
         baseArgs: {
             taskName,
             reason,
@@ -606,7 +606,7 @@ function executeInProcessCandidate(options) {
     if (!entry) return false;
 
     const {candidate, activeHeavyTask, services, runtime} = options;
-    const executeFn = (taskName, reason) => {
+    const executeFn                                       = (taskName, reason) => {
         const invocation = {taskName, reason, services, runtime};
         return entry.tracked === false ? entry.run(invocation) : runTrackedTask(invocation, entry);
     };
@@ -1279,10 +1279,10 @@ async function runRemConsolidationLivenessWatchdogTask({taskName, reason, servic
  * DataIntegrityDiagnosisService runner, recorded as a passive health signal. Never throws.
  *
  * The runner self-routes each finding to the actuator's AUTONOMOUS heal sink (`applyHeal`) — there is no
- * escalate/operator path. This wrapper records the passive health signal (`completed` on a clean store OR
- * after autonomous heals; `failed` only when the evidence probe was unavailable — the `status`/`probeError`
- * details distinguish them) and the never-fail guarantee: any error degrades to a recorded fault and never
- * breaks the scheduling loop.
+ * escalate/operator path. This wrapper records the passive health signal (`completed` on a verified clean
+ * store OR after all autonomous heals resolve; `failed` when a probe was unavailable or any finding stayed
+ * deferred/unresolved — the `status`/`probeError`/`probes` details distinguish them) and the never-fail
+ * guarantee: any error degrades to a recorded fault and never breaks the scheduling loop.
  *
  * @param {Object} options
  * @param {String} options.taskName
@@ -1313,9 +1313,9 @@ async function runDataIntegritySweepTask({taskName, reason, services, runtime}) 
         runtime.writeLog?.('WARN', `[Orchestrator] chronic unsafe-input mis-wire: ${decision.chronicUnsafeInput.map(c => `${c.action}/${c.collection}×${c.count}`).join(', ')} — a heal is silently never executing`);
     }
 
-    // Self-heal semantics: a clean store AND an autonomously-healed store are both healthy outcomes (the
-    // immune system worked). Only an unavailable probe is a not-healthy signal — there is no escalate state.
-    const notHealthy = decision.status === 'probe-unavailable';
+    // Self-heal semantics: only a verified clean or fully resolved autonomous-heal sweep is healthy.
+    // Unavailable probes, deferred repairs, and unresolved outcomes stay visibly failed in the scheduler summary.
+    const notHealthy = ['probe-unavailable', 'deferred', 'unresolved'].includes(decision.status);
     services.healthService?.recordTaskOutcome?.(taskName, notHealthy ? 'failed' : 'completed', details);
 }
 

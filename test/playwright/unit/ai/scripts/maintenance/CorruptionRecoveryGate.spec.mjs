@@ -700,20 +700,27 @@ test.describe('release gate — unmeasured recovery inputs never collapse to zer
         kbGatherer              = async () => ({status: 'clean'}),
         reEmbedMissingOverride  = null,
         defragOverride          = null,
+        embedFn                 = null,
         coverageSampleSize      = 100
     }) {
         const orchestrator = Object.create(Orchestrator.prototype, {
             dataDir                           : {value: tmpDir},
             dataIntegrityStorageRouter        : {value: storageRouter},
             dataIntegrityCoverageGatherer     : {
-                value: () => auditChromaVectorCoverage({
+                value: ({
+                    collectionNames = [collection, sessionCollection],
+                    sampleSize      = coverageSampleSize,
+                    includeFullIds  = false
+                } = {}) => auditChromaVectorCoverage({
                     snapshotPath,
-                    persistDir     : path.dirname(snapshotPath),
-                    collectionNames: [collection, sessionCollection],
-                    sampleSize     : coverageSampleSize
+                    persistDir: path.dirname(snapshotPath),
+                    collectionNames,
+                    sampleSize,
+                    includeFullIds
                 })
             },
             dataIntegrityKbDeadElementGatherer: {value: kbGatherer},
+            ...(embedFn ? {dataIntegrityEmbedFn: {value: embedFn}} : {}),
             probeFrozenCollectionHealth       : {value: async () => ({dimensionConsistent: true, embedderHealthy: true})}
         });
 
@@ -739,13 +746,15 @@ test.describe('release gate — unmeasured recovery inputs never collapse to zer
         get: async () => ({ids: [], documents: [], metadatas: [], embeddings: []})
     });
 
-    test('coverage gaps classify intact text and complete split turns as wal-stall via real sweep', async () => {
+    test('coverage gaps with intact text and complete split turns classify as wal-stall, contain on failed/unavailable repair from a clean start, and release only after verified recovery', async () => {
         for (const [label, rowBuilder] of [
-            ['intact text',          id => ({document: `SENTINEL_SECRET_DOC_TEXT ${id}`, metadata: {kind: 'note'}})],
-            ['complete split turn',  () => ({document: null, metadata: {type: 'agent-interaction', prompt: 'SENTINEL_PROMPT_SECRET', thought: 't', response: 'r'}})]
+            ['intact text',         id => ({document: `SENTINEL_SECRET_DOC_TEXT ${id}`, metadata: {kind: 'note'}})],
+            ['complete split turn', () => ({document: null, metadata: {type: 'agent-interaction', prompt: 'SENTINEL_PROMPT_SECRET', thought: 't', response: 'r'}})]
         ]) {
-            const caseDir      = path.join(tmpDir, label.replaceAll(' ', '-'));
+            const caseDir = path.join(tmpDir, label.replaceAll(' ', '-'));
             await fs.ensureDir(caseDir);
+            await fs.remove(getQuarantineFilePath(fenceDir));
+
             const snapshotPath = await seedSqlite(caseDir, [{
                       collectionId     : 'col-mem',
                       name             : collection,
@@ -754,10 +763,10 @@ test.describe('release gate — unmeasured recovery inputs never collapse to zer
                       ids              : FOUR_IDS,
                       writeVectorPickle: false
                   }]),
-                  reEmbedCalls = [],
+                  upsertCalls  = [],
                   memDouble    = {
-                      name: collection,
-                      get : async ({ids, include = []}) => {
+                      name  : collection,
+                      get   : async ({ids, include = []}) => {
                           if (!ids) return {ids: []};
                           if (include.includes('embeddings')) return {ids, embeddings: ids.map(() => GOOD_VEC)};
                           return {
@@ -765,43 +774,127 @@ test.describe('release gate — unmeasured recovery inputs never collapse to zer
                               documents: ids.map(id => rowBuilder(id).document),
                               metadatas: ids.map(id => rowBuilder(id).metadata)
                           };
-                      }
+                      },
+                      upsert: async recordSet => { upsertCalls.push(recordSet); }
                   },
+                  // Clean start (NO preinstalled fence, NO successful repair stub): real `re-embed-missing`
+                  // runs the live second SQLite coverage audit and fails on embedder outage -> fallback quarantine!
                   {orchestrator, actuator, service} = createSweepHarness({
                       snapshotPath,
-                      storageRouter         : makeControlledRouter({memoryCollection: memDouble, summaryCollection: emptyCollection(sessionCollection)}),
-                      reEmbedMissingOverride: async call => {
-                          reEmbedCalls.push(call);
-                          return {status: 'healed', detail: {collection: call.collection}};
-                      }
+                      storageRouter: makeControlledRouter({memoryCollection: memDouble, summaryCollection: emptyCollection(sessionCollection)}),
+                      embedFn      : async () => { throw new Error('embedder unavailable'); }
                   });
 
             try {
-                const decision = await service.gatherAndDiagnose({observedAt: now += 3_600_000});
+                expect(await isFenced(collection)).toBe(false);
 
-                expect(decision.status).toBe('healed');
-                expect(decision.classifications).toEqual([
+                const failedDecision = await service.gatherAndDiagnose({observedAt: now += 3_600_000});
+
+                expect(failedDecision.status).toBe('unresolved');
+                expect(failedDecision.status).not.toBe('healed');
+                expect(failedDecision.classifications).toEqual([
                     expect.objectContaining({collection, mode: 'wal-stall', terminalAction: 're-embed-missing'})
                 ]);
-                expect(decision.probes.documentPresence).toEqual({status: 'ok'});
-                expect(reEmbedCalls).toHaveLength(1);
-                expect(reEmbedCalls[0].collection).toBe(collection);
+                expect(failedDecision.heals).toEqual([
+                    expect.objectContaining({
+                        collection,
+                        action     : 're-embed-missing',
+                        mode       : 'wal-stall',
+                        outcome    : expect.objectContaining({status: 'failed'}),
+                        containment: expect.objectContaining({action: 'quarantine', status: 'quarantined'})
+                    })
+                ]);
+                expect(failedDecision.probes.documentPresence).toEqual({status: 'ok'});
+                expect(upsertCalls).toHaveLength(0);
+                expect(await isFenced(collection)).toBe(true);
+                expect(await MemoryService.queryMemories(query)).toEqual(fenced);
 
-                // Privacy: persisted heal ledger & decision must not carry row ids, source text, metadata, or raw vectors.
+                // Repeat sweep while gap remains still keeps the fence closed (no premature release).
+                await service.gatherAndDiagnose({observedAt: now += 3_600_000});
+                expect(await isFenced(collection)).toBe(true);
+                expect(await MemoryService.queryMemories(query)).toEqual(fenced);
+
+                // Privacy: probes and classifications carry zero row ids; full decision & persisted heal
+                // ledger carry zero source text, metadata payloads, or raw vectors.
                 const ledgerDir  = orchestrator.getHealLedgerDir(),
                       ledgerDump = await fs.pathExists(ledgerDir)
                           ? (await Promise.all((await fs.readdir(ledgerDir)).map(f => fs.readFile(path.join(ledgerDir, f), 'utf8')))).join('\n')
                           : '',
-                      dumped     = `${JSON.stringify(decision)}\n${ledgerDump}`;
+                      dumped     = `${JSON.stringify(failedDecision)}\n${ledgerDump}`;
 
-                expect(dumped).not.toContain('SENTINEL_ROW_ID_');
+                expect(JSON.stringify({
+                    classifications: failedDecision.classifications,
+                    probes         : failedDecision.probes
+                })).not.toContain('SENTINEL_ROW_ID_');
                 expect(dumped).not.toContain('SENTINEL_SECRET_DOC_TEXT');
                 expect(dumped).not.toContain('SENTINEL_PROMPT_SECRET');
                 expect(dumped).not.toContain('0.987654321');
+
+                // Once vectors are verified recovered on disk, the next clean audit lifts the fence.
+                await writeVectorIndexPickle(path.join(caseDir, 'vec-mem'), FOUR_IDS);
+                const recoveredDecision = await service.gatherAndDiagnose({observedAt: now += 3_600_000});
+                expect(recoveredDecision.status).toBe('clean');
+                expect(recoveredDecision.heals).toContainEqual(expect.objectContaining({
+                    collection,
+                    action : 'unquarantine',
+                    outcome: {status: 'unquarantined'}
+                }));
+                expect(await isFenced(collection)).toBe(false);
             } finally {
                 service.destroy();
                 actuator.destroy();
             }
+        }
+
+        // Surviving-source gap on sessions collection: real `re-embed-missing` returns `no-op` -> contained from clean start!
+        const sessDir = path.join(tmpDir, 'wal-stall-sessions-noop');
+        await fs.ensureDir(sessDir);
+        await fs.remove(getQuarantineFilePath(fenceDir));
+
+        const sessSnapshot = await seedSqlite(sessDir, [{
+                  collectionId     : 'col-sess',
+                  name             : sessionCollection,
+                  metaSegId        : 'meta-sess',
+                  vecSegId         : 'vec-sess',
+                  ids              : ['sess-1', 'sess-2'],
+                  writeVectorPickle: false
+              }]),
+              sessHarness  = createSweepHarness({
+                  snapshotPath : sessSnapshot,
+                  storageRouter: makeControlledRouter({
+                      memoryCollection : emptyCollection(collection),
+                      summaryCollection: {
+                          name: sessionCollection,
+                          get : async ({ids, include = []}) => {
+                              if (!ids) return {ids: []};
+                              if (include.includes('embeddings')) return {ids, embeddings: ids.map(() => GOOD_VEC)};
+                              return {ids, documents: ids.map(() => 'intact session summary'), metadatas: ids.map(() => ({kind: 'summary'}))};
+                          }
+                      }
+                  })
+              });
+
+        try {
+            expect(await isFenced(sessionCollection)).toBe(false);
+            const sessDecision = await sessHarness.service.gatherAndDiagnose({observedAt: now += 3_600_000});
+
+            expect(sessDecision.status).toBe('unresolved');
+            expect(sessDecision.classifications).toEqual([
+                expect.objectContaining({collection: sessionCollection, mode: 'wal-stall', terminalAction: 're-embed-missing'})
+            ]);
+            expect(sessDecision.heals).toEqual([
+                expect.objectContaining({
+                    collection : sessionCollection,
+                    action     : 're-embed-missing',
+                    outcome    : expect.objectContaining({status: 'no-op'}),
+                    containment: expect.objectContaining({action: 'quarantine', status: 'quarantined'})
+                })
+            ]);
+            expect(await isFenced(sessionCollection)).toBe(true);
+            expect(await SummaryService.querySummaries(query)).toEqual(fenced);
+        } finally {
+            sessHarness.service.destroy();
+            sessHarness.actuator.destroy();
         }
     });
 
@@ -887,6 +980,18 @@ test.describe('release gate — unmeasured recovery inputs never collapse to zer
                 docReply  : async ({ids}) => ({ids: [ids[0], ids[1], ids[2], 'foreign-row'], documents: ['t1', 't2', 't3', null], metadatas: [{}, {}, {}, {}]})
             },
             {
+                label     : 'missing-metadata-with-null-doc',
+                ids       : FOUR_IDS,
+                sampleSize: 100,
+                docReply  : async ({ids}) => ({ids, documents: ids.map(() => null)})
+            },
+            {
+                label     : 'malformed-numeric-doc',
+                ids       : FOUR_IDS,
+                sampleSize: 100,
+                docReply  : async ({ids}) => ({ids, documents: ids.map(() => 12345), metadatas: ids.map(() => ({kind: 'note'}))})
+            },
+            {
                 label     : 'bounded-sample',
                 ids       : Array.from({length: 105}, (_, idx) => `BOUNDED_ID_${idx}`),
                 sampleSize: 100,
@@ -948,8 +1053,12 @@ test.describe('release gate — unmeasured recovery inputs never collapse to zer
             writeVectorPickle: true
         }]);
 
-        // 1/4 wrong dimension -> dimension-targeted -> re-embed-rows deferred (visibly unresolved, prior fence preserved)
-        await quarantineCollection(collection, {dir: fenceDir, now, reason: 'prior-fence'});
+        // 1/4 wrong dimension from a CLEAN unfenced start (NO preinstalled fence, NO repair stub) ->
+        // dimension-targeted -> re-embed-rows deferred + fallback quarantine containment -> releases ONLY after verified clean!
+        await fs.remove(getQuarantineFilePath(fenceDir));
+        expect(await isFenced(collection)).toBe(false);
+
+        let oneOfFourVectors = [BAD_VEC, GOOD_VEC, GOOD_VEC, GOOD_VEC];
         const oneOfFour = createSweepHarness({
             snapshotPath,
             storageRouter: makeControlledRouter({
@@ -957,7 +1066,7 @@ test.describe('release gate — unmeasured recovery inputs never collapse to zer
                     name: collection,
                     get : async ({ids}) => !ids
                         ? {ids: FOUR_IDS}
-                        : {ids, embeddings: [BAD_VEC, GOOD_VEC, GOOD_VEC, GOOD_VEC]}
+                        : {ids, embeddings: oneOfFourVectors}
                 },
                 summaryCollection: emptyCollection(sessionCollection)
             })
@@ -971,10 +1080,31 @@ test.describe('release gate — unmeasured recovery inputs never collapse to zer
                 expect.objectContaining({collection, mode: 'dimension-targeted', terminalAction: 're-embed-rows'})
             ]);
             expect(decision.heals).toEqual([
-                expect.objectContaining({collection, action: 're-embed-rows', outcome: expect.objectContaining({status: 'deferred'})})
+                expect.objectContaining({
+                    collection,
+                    action     : 're-embed-rows',
+                    outcome    : expect.objectContaining({status: 'deferred'}),
+                    containment: expect.objectContaining({action: 'quarantine', status: 'quarantined'})
+                })
             ]);
             expect(await isFenced(collection)).toBe(true);
             expect(await MemoryService.queryMemories(query)).toEqual(fenced);
+
+            // Repeat sweep while 1/4 mismatch remains -> stays contained!
+            await oneOfFour.service.gatherAndDiagnose({observedAt: now += 3_600_000});
+            expect(await isFenced(collection)).toBe(true);
+            expect(await MemoryService.queryMemories(query)).toEqual(fenced);
+
+            // Once all 4 vectors verify at expectedDim, the clean audit releases the fence.
+            oneOfFourVectors = [GOOD_VEC, GOOD_VEC, GOOD_VEC, GOOD_VEC];
+            const cleanDecision = await oneOfFour.service.gatherAndDiagnose({observedAt: now += 3_600_000});
+            expect(cleanDecision.status).toBe('clean');
+            expect(cleanDecision.heals).toContainEqual(expect.objectContaining({
+                collection,
+                action : 'unquarantine',
+                outcome: {status: 'unquarantined'}
+            }));
+            expect(await isFenced(collection)).toBe(false);
         } finally {
             oneOfFour.service.destroy();
             oneOfFour.actuator.destroy();
@@ -1119,6 +1249,235 @@ test.describe('release gate — unmeasured recovery inputs never collapse to zer
         } finally {
             harness.service.destroy();
             harness.actuator.destroy();
+        }
+    });
+
+    test('duplicate original dimension id list and mismatched collection handle stay incomplete, preserve affected fence, and process healthy sibling', async () => {
+        const snapshotPath = await seedSqlite(tmpDir, [
+            {
+                collectionId     : 'col-mem',
+                name             : collection,
+                metaSegId        : 'meta-mem',
+                vecSegId         : 'vec-mem',
+                ids              : ['A', 'B'],
+                writeVectorPickle: true
+            },
+            {
+                collectionId     : 'col-sess',
+                name             : sessionCollection,
+                metaSegId        : 'meta-sess',
+                vecSegId         : 'vec-sess',
+                ids              : ['sess-1', 'sess-2'],
+                writeVectorPickle: true
+            }
+        ]);
+
+        const scenarios = [
+            {
+                label        : 'duplicate-list-A-A-B',
+                expectedError: `${collection}: invalid-id-list`,
+                memoryDouble : {
+                    name: collection,
+                    get : async ({ids}) => !ids
+                        ? {ids: ['A', 'A', 'B']}
+                        : {ids, embeddings: ids.map(() => GOOD_VEC)}
+                }
+            },
+            {
+                label        : 'mismatched-handle-named-for-sessions',
+                expectedError: `${collection}: collection-mismatch`,
+                memoryDouble : {
+                    name: sessionCollection,
+                    get : async ({ids}) => !ids
+                        ? {ids: ['A', 'B']}
+                        : {ids, embeddings: ids.map(() => GOOD_VEC)}
+                }
+            }
+        ];
+
+        for (const scenario of scenarios) {
+            await fs.remove(getQuarantineFilePath(fenceDir));
+            await quarantineCollection(collection,        {dir: fenceDir, now, reason: 'prior-mem'});
+            await quarantineCollection(sessionCollection, {dir: fenceDir, now, reason: 'prior-sess'});
+
+            const harness = createSweepHarness({
+                snapshotPath,
+                storageRouter: makeControlledRouter({
+                    memoryCollection : scenario.memoryDouble,
+                    summaryCollection: {
+                        name: sessionCollection,
+                        get : async ({ids}) => !ids
+                            ? {ids: ['sess-1', 'sess-2']}
+                            : {ids, embeddings: [GOOD_VEC, GOOD_VEC]}
+                    }
+                })
+            });
+
+            try {
+                const decision = await harness.service.gatherAndDiagnose({observedAt: now += 3_600_000});
+
+                expect(decision.status, scenario.label).toBe('probe-unavailable');
+                expect(decision.probes.dimensions, scenario.label).toMatchObject({
+                    status               : 'probe-unavailable',
+                    probeError           : scenario.expectedError,
+                    incompleteCollections: [collection]
+                });
+                // Affected collection fence stays closed; healthy sibling lifts its fence!
+                expect(await isFenced(collection), scenario.label).toBe(true);
+                expect(await MemoryService.queryMemories(query), scenario.label).toEqual(fenced);
+                expect(await isFenced(sessionCollection), scenario.label).toBe(false);
+                expect(decision.heals, scenario.label).toContainEqual(expect.objectContaining({
+                    collection: sessionCollection,
+                    action    : 'unquarantine',
+                    outcome   : {status: 'unquarantined'}
+                }));
+            } finally {
+                harness.service.destroy();
+                harness.actuator.destroy();
+            }
+        }
+    });
+
+    test('preserves unresolved aggregate status for 1/4 targeted deferred + sibling quarantined AND for short clean-looking reply with no verified row', async () => {
+        // Case 1: 1/4 targeted deferred on memory + wipe quarantined on sessions -> status === 'deferred' (NOT 'healed')
+        const mixedDir = path.join(tmpDir, 'mixed-deferred-and-quarantined');
+        await fs.ensureDir(mixedDir);
+        await fs.remove(getQuarantineFilePath(fenceDir));
+
+        const mixedSnapshot = await seedSqlite(mixedDir, [
+                  {
+                      collectionId     : 'col-mem',
+                      name             : collection,
+                      metaSegId        : 'meta-mem',
+                      vecSegId         : 'vec-mem',
+                      ids              : FOUR_IDS,
+                      writeVectorPickle: true
+                  },
+                  {
+                      collectionId     : 'col-sess',
+                      name             : sessionCollection,
+                      metaSegId        : 'meta-sess',
+                      vecSegId         : 'vec-sess',
+                      ids              : ['sess-1', 'sess-2'],
+                      writeVectorPickle: false
+                  }
+              ]),
+              mixedHarness  = createSweepHarness({
+                  snapshotPath : mixedSnapshot,
+                  storageRouter: makeControlledRouter({
+                      memoryCollection : {
+                          name: collection,
+                          get : async ({ids}) => !ids
+                              ? {ids: FOUR_IDS}
+                              : {ids, embeddings: [BAD_VEC, GOOD_VEC, GOOD_VEC, GOOD_VEC]}
+                      },
+                      summaryCollection: {
+                          name: sessionCollection,
+                          get : async ({ids, include = []}) => {
+                              if (!ids) return {ids: []};
+                              if (include.includes('embeddings')) return {ids, embeddings: []};
+                              return {ids, documents: ids.map(() => null), metadatas: ids.map(() => ({kind: 'summary'}))};
+                          }
+                      }
+                  })
+              });
+
+        try {
+            const decision = await mixedHarness.service.gatherAndDiagnose({observedAt: now += 3_600_000});
+
+            expect(decision.status).toBe('deferred');
+            expect(decision.status).not.toBe('healed');
+            expect(await isFenced(collection)).toBe(true);
+            expect(await isFenced(sessionCollection)).toBe(true);
+        } finally {
+            mixedHarness.service.destroy();
+            mixedHarness.actuator.destroy();
+        }
+
+        // Case 2: short clean-looking reply (1 of 4 valid vectors, 0 mismatched) + no verified row -> probe-unavailable (NOT 'clean')
+        const shortDir = path.join(tmpDir, 'short-clean-looking');
+        await fs.ensureDir(shortDir);
+        await fs.remove(getQuarantineFilePath(fenceDir));
+        await quarantineCollection(collection, {dir: fenceDir, now, reason: 'prior-fence'});
+
+        const shortSnapshot = await seedSqlite(shortDir, [{
+                  collectionId     : 'col-mem',
+                  name             : collection,
+                  metaSegId        : 'meta-mem',
+                  vecSegId         : 'vec-mem',
+                  ids              : FOUR_IDS,
+                  writeVectorPickle: true
+              }]),
+              shortHarness  = createSweepHarness({
+                  snapshotPath : shortSnapshot,
+                  storageRouter: makeControlledRouter({
+                      memoryCollection : {
+                          name: collection,
+                          get : async ({ids}) => !ids
+                              ? {ids: FOUR_IDS}
+                              : {ids: [ids[0]], embeddings: [GOOD_VEC]}
+                      },
+                      summaryCollection: emptyCollection(sessionCollection)
+                  })
+              });
+
+        try {
+            const decision = await shortHarness.service.gatherAndDiagnose({observedAt: now += 3_600_000});
+
+            expect(decision.status).toBe('probe-unavailable');
+            expect(decision.status).not.toBe('clean');
+            expect(decision.probes.dimensions).toMatchObject({
+                status               : 'probe-unavailable',
+                incompleteCollections: [collection]
+            });
+            expect(await isFenced(collection)).toBe(true);
+        } finally {
+            shortHarness.service.destroy();
+            shortHarness.actuator.destroy();
+        }
+    });
+
+    test('keeps thrown synthetic source markers out of decision diagnostic records on both probes', async () => {
+        const MARKER   = 'SYNTHETIC_PROVIDER_LEAK_MARKER_8842',
+              leakDir  = path.join(tmpDir, 'provider-error-sanitization');
+        await fs.ensureDir(leakDir);
+        await fs.remove(getQuarantineFilePath(fenceDir));
+
+        const leakSnapshot = await seedSqlite(leakDir, [{
+                  collectionId     : 'col-mem',
+                  name             : collection,
+                  metaSegId        : 'meta-mem',
+                  vecSegId         : 'vec-mem',
+                  ids              : FOUR_IDS,
+                  writeVectorPickle: false
+              }]),
+              leakHarness  = createSweepHarness({
+                  snapshotPath : leakSnapshot,
+                  storageRouter: makeControlledRouter({
+                      memoryCollection : {
+                          name: collection,
+                          get : async () => { throw new Error(`provider failed while reading ${MARKER}`); }
+                      },
+                      summaryCollection: emptyCollection(sessionCollection)
+                  })
+              });
+
+        try {
+            const decision = await leakHarness.service.gatherAndDiagnose({observedAt: now += 3_600_000});
+
+            expect(decision.probes.documentPresence).toMatchObject({
+                status    : 'probe-unavailable',
+                probeError: `${collection}: read-failed`
+            });
+            expect(decision.probes.dimensions).toMatchObject({
+                status    : 'probe-unavailable',
+                probeError: `${collection}: read-failed`
+            });
+            expect(JSON.stringify(decision)).not.toContain(MARKER);
+            expect(await isFenced(collection)).toBe(true);
+        } finally {
+            leakHarness.service.destroy();
+            leakHarness.actuator.destroy();
         }
     });
 });

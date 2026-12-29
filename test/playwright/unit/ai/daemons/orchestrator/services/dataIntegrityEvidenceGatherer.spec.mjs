@@ -119,4 +119,130 @@ test.describe('dataIntegrityEvidenceGatherer — bounded document presence & swe
         expect(classifyDataIntegrityMode(rows[1])).toMatchObject({collection: 'neo-knowledge-base', mode: 'store-bloat', terminalAction: 'defrag'});
         expect(DEFAULT_DOCUMENT_PRESENCE_SAMPLE_SIZE).toBe(100);
     });
+
+    test('uses bounded safe reasons for readiness, handle, and read failures on both probes without leaking thrown source markers', async () => {
+        const MARKER = 'SYNTHETIC_SOURCE_MARKER_9912';
+
+        // 1. Readiness failure on both probes
+        const readyOutcome = await createDataIntegrityEvidenceGatherer({
+            serviceId        : 'mc-server',
+            expectedDimension: 4,
+            storageRouter    : {
+                ready               : async () => { throw new Error(`provider fail: ${MARKER}`); },
+                getMemoryCollection : async () => ({name: 'neo-agent-memory', get: async () => ({ids: [], documents: [], metadatas: []})}),
+                getSummaryCollection: async () => ({name: 'neo-agent-sessions', get: async () => ({ids: [], documents: [], metadatas: []})})
+            },
+            gatherCoverage: async () => ({
+                collections: [{
+                    name                  : 'neo-agent-memory',
+                    ok                    : false,
+                    metadataRowCount      : 1,
+                    missingFromVectorCount: 1,
+                    extraInVectorCount    : 0,
+                    missingVectorIds      : ['row-1']
+                }]
+            }),
+            gatherKbDeadElements: async () => ({status: 'clean'}),
+            nowFn               : () => 1_750_000_000_000
+        })();
+
+        expect(readyOutcome.probes.dimensions.probeError).toBe('storage-not-ready');
+        expect(readyOutcome.probes.documentPresence.probeError).toBe('storage-not-ready');
+        expect(JSON.stringify(readyOutcome)).not.toContain(MARKER);
+
+        // 2. Handle failure on both probes
+        const handleOutcome = await createDataIntegrityEvidenceGatherer({
+            serviceId        : 'mc-server',
+            expectedDimension: 4,
+            storageRouter    : {
+                ready               : async () => {},
+                getMemoryCollection : async () => { throw new Error(`handle leak: ${MARKER}`); },
+                getSummaryCollection: async () => ({name: 'neo-agent-sessions', get: async () => ({ids: [], embeddings: []})})
+            },
+            gatherCoverage: async () => ({
+                collections: [{
+                    name                  : 'neo-agent-memory',
+                    ok                    : false,
+                    metadataRowCount      : 1,
+                    missingFromVectorCount: 1,
+                    extraInVectorCount    : 0,
+                    missingVectorIds      : ['row-1']
+                }]
+            }),
+            gatherKbDeadElements: async () => ({status: 'clean'}),
+            nowFn               : () => 1_750_000_000_000
+        })();
+
+        expect(handleOutcome.probes.dimensions.probeError).toBe('neo-agent-memory: handle-unavailable');
+        expect(handleOutcome.probes.documentPresence.probeError).toBe('neo-agent-memory: handle-unavailable');
+        expect(JSON.stringify(handleOutcome)).not.toContain(MARKER);
+
+        // 3. Read failure on both probes
+        const readOutcome = await createDataIntegrityEvidenceGatherer({
+            serviceId        : 'mc-server',
+            expectedDimension: 4,
+            storageRouter    : {
+                ready               : async () => {},
+                getMemoryCollection : async () => ({
+                    name: 'neo-agent-memory',
+                    get : async () => { throw new Error(`read leak: ${MARKER}`); }
+                }),
+                getSummaryCollection: async () => ({name: 'neo-agent-sessions', get: async () => ({ids: [], embeddings: []})})
+            },
+            gatherCoverage: async () => ({
+                collections: [{
+                    name                  : 'neo-agent-memory',
+                    ok                    : false,
+                    metadataRowCount      : 1,
+                    missingFromVectorCount: 1,
+                    extraInVectorCount    : 0,
+                    missingVectorIds      : ['row-1']
+                }]
+            }),
+            gatherKbDeadElements: async () => ({status: 'clean'}),
+            nowFn               : () => 1_750_000_000_000
+        })();
+
+        expect(readOutcome.probes.dimensions.probeError).toBe('neo-agent-memory: read-failed');
+        expect(readOutcome.probes.documentPresence.probeError).toBe('neo-agent-memory: read-failed');
+        expect(JSON.stringify(readOutcome)).not.toContain(MARKER);
+
+        // 4. Successful-response control
+        const okOutcome = await createDataIntegrityEvidenceGatherer({
+            serviceId        : 'mc-server',
+            expectedDimension: 4,
+            storageRouter    : {
+                ready               : async () => {},
+                getMemoryCollection : async () => ({
+                    name: 'neo-agent-memory',
+                    get : async ({ids, include = []}) => {
+                        if (!ids) return {ids: ['row-1']};
+                        if (include.includes('embeddings')) return {ids, embeddings: [[1, 2, 3, 4]]};
+                        return {ids, documents: ['intact source text'], metadatas: [{kind: 'note'}]};
+                    }
+                }),
+                getSummaryCollection: async () => ({name: 'neo-agent-sessions', get: async () => ({ids: [], embeddings: []})})
+            },
+            gatherCoverage: async () => ({
+                collections: [{
+                    name                  : 'neo-agent-memory',
+                    ok                    : false,
+                    metadataRowCount      : 1,
+                    missingFromVectorCount: 1,
+                    extraInVectorCount    : 0,
+                    missingVectorIds      : ['row-1']
+                }]
+            }),
+            gatherKbDeadElements: async () => ({status: 'clean'}),
+            nowFn               : () => 1_750_000_000_000
+        })();
+
+        expect(okOutcome.probes.dimensions).toEqual({status: 'ok'});
+        expect(okOutcome.probes.documentPresence).toEqual({status: 'ok'});
+        expect(classifyDataIntegrityMode(okOutcome.rows[0])).toMatchObject({
+            collection    : 'neo-agent-memory',
+            mode          : 'wal-stall',
+            terminalAction: 're-embed-missing'
+        });
+    });
 });
