@@ -1492,7 +1492,7 @@ paths:
 
   /memories/history:
     get:
-      summary: "Use for cited history over a time window or to list observed sessions for one identity with sessionsOnly."
+      summary: "Summarize turns or list observed sessions with sessionsOnly; use when checking activity across a time window."
       operationId: explore_memory_history
       x-neo-tool-tier: read
       x-pass-as-object: true
