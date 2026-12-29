@@ -197,6 +197,13 @@ function harness(options = {}) {
     }
 }
 
+/** @summary End a classification case as soon as its fake peer has supplied the relevant observation. */
+async function expectRefusalAfterRead(fixture, counter, timeoutMs, code) {
+    const now = () => fixture.behavior[counter] ? timeoutMs : 0;
+    await expect(fixture.run({timeoutMs, now})).rejects.toMatchObject({code});
+    expect(fixture.behavior[counter]).toBe(1)
+}
+
 test.describe('bindAntigravityProject', () => {
     test('reads only the profile endpoint, proves ownership/capability, routes one renderer and confirms its native marker', async () => {
         const fixture = harness(), result = await fixture.run(), socket = fixture.behavior.sockets[0];
@@ -299,35 +306,32 @@ test.describe('bindAntigravityProject', () => {
     });
 
     test('reports the last observed refusal when the deadline lands on the final inter-poll sleep or an in-flight poll step', async () => {
-        const makeFinalSleepClock = isSecondPollComplete => {
+        /** @summary Exercise two polls and let the last sleep reach the deadline. */
+        function runThroughFinalSleep(fixture, isSecondPollComplete) {
             let sleepStartedAt = null;
-
-            return () => {
+            /** @summary Give a competing deadline timer 15 ms during the final 20 ms sleep. */
+            function now() {
                 if (!isSecondPollComplete()) return 1_000;
                 if (sleepStartedAt === null) {
                     sleepStartedAt = Date.now();
                     return 1_160
                 }
-                // A synchronous second read (such as a competing deadline timer) sees 15 ms remaining
-                // against the 20 ms sleep; once the sleep timer fires, the clock reaches the 1_180 deadline.
+                // The next poll sees the deadline after the sleep timer fires.
                 return Date.now() - sleepStartedAt < 10 ? 1_165 : 1_180
             }
-        };
+            return fixture.run({timeoutMs: 180, now})
+        }
 
         const missingPort = harness({portFileMissingReads: 10});
 
-        await expect(missingPort.run({
-            timeoutMs: 180,
-            now      : makeFinalSleepClock(() => missingPort.observed.portStatReads >= 2)
-        })).rejects.toMatchObject({code: 'endpoint-missing'});
+        await expect(runThroughFinalSleep(missingPort, () => missingPort.observed.portStatReads >= 2))
+            .rejects.toMatchObject({code: 'endpoint-missing'});
         expect(missingPort.observed.portStatReads).toBe(2);
 
         const unreadyListener = harness({listenerUnreadyReads: 10});
 
-        await expect(unreadyListener.run({
-            timeoutMs: 180,
-            now      : makeFinalSleepClock(() => unreadyListener.observed.listenerChecks >= 2)
-        })).rejects.toMatchObject({code: 'listener-unproven'});
+        await expect(runThroughFinalSleep(unreadyListener, () => unreadyListener.observed.listenerChecks >= 2))
+            .rejects.toMatchObject({code: 'listener-unproven'});
         expect(unreadyListener.observed.listenerChecks).toBe(2);
 
         let   inFlightClock = 1_000;
@@ -346,18 +350,14 @@ test.describe('bindAntigravityProject', () => {
 
         const unreadyRenderer = harness({behavior: {rendererUnpublishedReads: 10}});
 
-        await expect(unreadyRenderer.run({
-            timeoutMs: 180,
-            now      : makeFinalSleepClock(() => (unreadyRenderer.behavior.targetReadCount ?? 0) >= 2)
-        })).rejects.toMatchObject({code: 'renderer-unproven'});
+        await expect(runThroughFinalSleep(unreadyRenderer, () => (unreadyRenderer.behavior.targetReadCount ?? 0) >= 2))
+            .rejects.toMatchObject({code: 'renderer-unproven'});
         expect(unreadyRenderer.behavior.targetReadCount).toBe(2);
 
         const missingMarker = harness({behavior: {marker: 'Select project, current: Another Project'}});
 
-        await expect(missingMarker.run({
-            timeoutMs: 180,
-            now      : makeFinalSleepClock(() => (missingMarker.behavior.axReadCount ?? 0) >= 2)
-        })).rejects.toMatchObject({code: 'marker-mismatch'});
+        await expect(runThroughFinalSleep(missingMarker, () => (missingMarker.behavior.axReadCount ?? 0) >= 2))
+            .rejects.toMatchObject({code: 'marker-mismatch'});
         expect(missingMarker.behavior.axReadCount).toBe(2);
 
         const rendererSleepAbort = new AbortController(),
@@ -456,7 +456,7 @@ test.describe('bindAntigravityProject', () => {
     test('rejects a non-loopback renderer rather than attaching to another page', async () => {
         const fixture = harness({behavior: {targets: [{targetId: 'foreign', type: 'page', url: 'https://example.test/'}]}});
 
-        await expect(fixture.run()).rejects.toMatchObject({code: 'renderer-unproven'});
+        await expectRefusalAfterRead(fixture, 'targetReadCount', 500, 'renderer-unproven');
         expect(fixture.behavior.sockets[0].commands.some(({method}) => method === 'Target.attachToTarget')).toBe(false)
     });
 
@@ -515,7 +515,7 @@ test.describe('bindAntigravityProject', () => {
                   ignored: false, role: {value: 'combobox'}, name: {value: `Select project, current: ${PROJECT.name}`}
               }))}});
 
-        await expect(hidden.run({timeoutMs: 150})).rejects.toMatchObject({code: 'marker-mismatch'});
+        await expectRefusalAfterRead(hidden, 'axReadCount', 150, 'marker-mismatch');
         await expect(duplicate.run()).rejects.toMatchObject({code: 'marker-ambiguous'});
     });
 
@@ -540,7 +540,7 @@ test.describe('bindAntigravityProject', () => {
               wrongMarker = harness({verifyNativeCapability, behavior: {marker: 'Select project, current: Another Project'}});
 
         await expect(wrongRoute.run()).rejects.toMatchObject({code: 'route-mismatch'});
-        await expect(wrongMarker.run({timeoutMs: 150})).rejects.toMatchObject({code: 'marker-mismatch'});
+        await expectRefusalAfterRead(wrongMarker, 'axReadCount', 150, 'marker-mismatch');
         expect(wrongMarker.behavior.sockets[0].closed).toBe(true)
     });
 });
