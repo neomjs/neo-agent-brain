@@ -50,7 +50,7 @@ export function classifySample(sample, activeCpuThreshold) {
 }
 
 /**
- * Aggregates one role's sample stream into the duty-cycle figures the results doc publishes.
+ * @summary Aggregates one role's samples. Duty requires covered time and active CPU mean requires an active sample.
  *
  * Gap accounting: any inter-sample interval exceeding `expectedIntervalMs * gapFactor` counts
  * as a coverage gap — its duration is EXCLUDED from phase time (never guessed into idle), and
@@ -69,8 +69,8 @@ export function classifySample(sample, activeCpuThreshold) {
  * @param {Object} [options.windowBounds] The REQUESTED sampling window `{startMs, endMs}`.
  * @returns {{
  *     activeMs: Number, idleMs: Number, coveredMs: Number, windowStartMs: Number, windowEndMs: Number,
- *     dutyCycle: Number, sampleCount: Number, gapCount: Number, gapMs: Number,
- *     rssHighWaterBytes: Number, rssMeanBytes: Number, cpuMeanPercent: Number, cpuActiveMeanPercent: Number,
+ *     dutyCycle: Number|null, sampleCount: Number, gapCount: Number, gapMs: Number,
+ *     rssHighWaterBytes: Number, rssMeanBytes: Number, cpuMeanPercent: Number, cpuActiveMeanPercent: Number|null,
  *     leadingUnavailableMs: Number|null, trailingUnavailableMs: Number|null, nominalWindowMs: Number|null, coverageRatio: Number|null
  * }}
  */
@@ -133,49 +133,35 @@ export function aggregateWindow(samples, {activeCpuThreshold, expectedIntervalMs
         phase === 'active' ? (activeMs += intervalMs) : (idleMs += intervalMs)
     });
 
-    const coveredMs     = activeMs + idleMs,
-          firstSampleMs = samples[0].atMs,
-          lastSampleMs  = samples[samples.length - 1].atMs;
-
-    let coverageRatio         = null,
-        leadingUnavailableMs  = null,
-        nominalWindowMs       = null,
-        trailingUnavailableMs = null;
-
-    if (windowBounds !== null) {
-        nominalWindowMs       = windowBounds.endMs - windowBounds.startMs;
-        leadingUnavailableMs  = Math.max(0, firstSampleMs - windowBounds.startMs);
-        trailingUnavailableMs = Math.max(0, windowBounds.endMs - lastSampleMs);
-        coverageRatio         = coveredMs / nominalWindowMs
-    }
+    const coveredMs       = activeMs + idleMs,
+          firstSampleMs   = samples[0].atMs,
+          lastSampleMs    = samples[samples.length - 1].atMs,
+          nominalWindowMs = windowBounds ? windowBounds.endMs - windowBounds.startMs : null;
 
     return {
         activeMs,
-        coverageRatio,
+        coverageRatio        : windowBounds ? coveredMs / nominalWindowMs : null,
         coveredMs,
-        cpuActiveMeanPercent: activeSampleHits > 0 ? cpuActiveSum / activeSampleHits : 0,
-        cpuMeanPercent      : cpuSum / samples.length,
-        dutyCycle           : coveredMs > 0 ? activeMs / coveredMs : 0,
+        cpuActiveMeanPercent : activeSampleHits > 0 ? cpuActiveSum / activeSampleHits : null,
+        cpuMeanPercent       : cpuSum / samples.length,
+        dutyCycle            : coveredMs > 0 ? activeMs / coveredMs : null,
         gapCount,
         gapMs,
         idleMs,
-        leadingUnavailableMs,
+        leadingUnavailableMs : windowBounds ? Math.max(0, firstSampleMs - windowBounds.startMs) : null,
         nominalWindowMs,
-        rssHighWaterBytes   : rssHighWater,
-        rssMeanBytes        : rssSum / samples.length,
-        sampleCount         : samples.length,
-        trailingUnavailableMs,
-        windowEndMs         : lastSampleMs,
-        windowStartMs       : firstSampleMs
+        rssHighWaterBytes    : rssHighWater,
+        rssMeanBytes         : rssSum / samples.length,
+        sampleCount          : samples.length,
+        trailingUnavailableMs: windowBounds ? Math.max(0, windowBounds.endMs - lastSampleMs) : null,
+        windowEndMs          : lastSampleMs,
+        windowStartMs        : firstSampleMs
     }
 }
 
 /**
- * Shapes one role's aggregate into the `METRIC` property bags the business schema accepts —
- * identity fields for `createMetricId`, plus the full required-property set with the
- * falsifying re-run command and the heuristic disclaimer. Emits one bag per published figure
- * (duty cycle, rss high-water, active-phase cpu mean) so each number is independently
- * falsifiable and independently ingestible.
+ * @summary Emits a `METRIC` bag for each measured figure. A null ratio is unavailable and has no bag.
+ * Retain measured zeroes, including a zero duty cycle when all covered time was idle.
  *
  * This module does NOT write the graph: the bags flow to the tenant-ingestion path, and the
  * schema's own `validateBusinessProperties` remains the gate — a bag this function produces
@@ -233,5 +219,5 @@ export function buildMetricBags(aggregate, identity) {
         bag(`${identity.role}.rssHighWater`,         aggregate.rssHighWaterBytes,    'bytes'),
         bag(`${identity.role}.cpuActiveMean`,        aggregate.cpuActiveMeanPercent, 'pcpu-percent'),
         bag(`${identity.role}.coveredWindow`,        aggregate.coveredMs,            'ms')
-    ]
+    ].filter(({properties}) => properties.value !== null)
 }
