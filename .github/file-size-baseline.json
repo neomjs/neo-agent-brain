@@ -17,9 +17,9 @@
 
     "ai/services/graph/providerReadinessHelper.mjs": 1354,
 
-    "ai/services/knowledge-base/IngestionService.mjs": 1263,
+    "ai/services/knowledge-base/IngestionService.mjs": 1260,
 
-    "ai/services/knowledge-base/VectorService.mjs": 1341,
+    "ai/services/knowledge-base/VectorService.mjs": 1340,
 
     "ai/services/memory-core/GraphService.mjs": 1232,
 

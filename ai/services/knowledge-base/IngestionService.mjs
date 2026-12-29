@@ -24,8 +24,8 @@ import {createBundlePayloadWriteStream, endBundlePayload} from '../shared/bundle
 import {resolveEmbeddingAdmissionBand}                    from '../../embeddingSafeBand.mjs';
 import {buildPoisonedChunkError, buildReturnedEmbedFailureError, buildThrownEmbedFailureError}
                                                           from './helpers/embedFailureClassification.mjs';
-import {FILE_PROFILE_FORBIDDEN_FIELDS, PROFILE_PROVENANCE_KEYS, createChunkHash, legacyChunkToParsedRecord, rawFileToParsedRecord}
-                                                          from './helpers/chunkRowMetadata.mjs';
+import {FILE_PROFILE_FORBIDDEN_FIELDS, PROFILE_PROVENANCE_KEYS, createChunkHash, legacyChunkToParsedRecord, rawFileToParsedRecord} from './helpers/chunkRowMetadata.mjs';
+import {assertAllowedTenantRepoSlug, createReservedRepoSlugError, isConceptProjectionRow, isReservedInternalRepoSlug}              from './helpers/conceptKbProjection.mjs';
 import VectorService                                                    from './VectorService.mjs';
 import {buildEmbeddingInputText}                                        from './helpers/embeddingInputFormat.mjs';
 import aiConfig                                                         from '../../mcp/server/knowledge-base/config.mjs';
@@ -494,16 +494,13 @@ class IngestionService extends Base {
 
             for (const tombstone of tombstones) {
                 if (!tombstone?.sourcePath) {
-                    this.pushSummaryError(summary, {
-                        code   : 'KB_TOMBSTONE_INVALID',
-                        message: 'Tombstone entries require `sourcePath`.',
-                        details: {tombstone}
-                    });
+                    this.pushSummaryError(summary, {code: 'KB_TOMBSTONE_INVALID', message: 'Tombstone entries require `sourcePath`.', details: {tombstone}});
                     continue;
                 }
 
                 const repoSlug = tombstone.repoSlug || tenantContext.repoSlug;
-                collectIds(rows, row => row.metadata.repoSlug === repoSlug && row.metadata.sourcePath === tombstone.sourcePath);
+                if (isReservedInternalRepoSlug(repoSlug)) { this.pushSummaryError(summary, createReservedRepoSlugError(repoSlug, {tombstone})); continue; }
+                collectIds(rows, row => row.metadata.repoSlug === repoSlug && row.metadata.sourcePath === tombstone.sourcePath && !isConceptProjectionRow(row.metadata));
             }
         }
 
@@ -511,7 +508,7 @@ class IngestionService extends Base {
 
         if (normalizedManifest) {
             const livePaths = new Set(normalizedManifest.pathsAfterPush);
-            collectIds(await loadTenantRows(), row => row.metadata.repoSlug === normalizedManifest.repoSlug && !livePaths.has(row.metadata.sourcePath));
+            collectIds(await loadTenantRows(), row => row.metadata.repoSlug === normalizedManifest.repoSlug && !livePaths.has(row.metadata.sourcePath) && !isConceptProjectionRow(row.metadata));
         }
 
         if (ids.size === 0) return 0;
@@ -685,13 +682,13 @@ class IngestionService extends Base {
             const file = files[fileIndex];
 
             try {
+                assertAllowedTenantRepoSlug(file?.repoSlug);
                 const parsed = await this.resolveFileChunks({file, fileIndex, tenantContext, trustedProfileEnvelope});
 
                 for (let chunkIndex = 0; chunkIndex < parsed.length; chunkIndex++) {
-                    const record     = parsed[chunkIndex],
-                          normalized = await this.validateAndNormalizeParsedChunk({
-                              record, fileIndex, chunkIndex, tenantContext, summary, trustedProfileEnvelope
-                          });
+                    const record = parsed[chunkIndex];
+                    if (isReservedInternalRepoSlug(record?.repoSlug)) { this.pushSummaryError(summary, createReservedRepoSlugError(record.repoSlug, {fileIndex, chunkIndex})); continue; }
+                    const normalized = await this.validateAndNormalizeParsedChunk({record, fileIndex, chunkIndex, tenantContext, summary, trustedProfileEnvelope});
 
                     if (normalized) {
                         ancestry?.set(normalized, {record, fileIndex});
@@ -1382,10 +1379,10 @@ class IngestionService extends Base {
      * @protected
      */
     normalizeManifestSnapshot(options = {}) {
-        return normalizeManifestSnapshot({
-            ...options,
-            onError: error => this.pushSummaryError(options.summary, error)
-        });
+        const normalized = normalizeManifestSnapshot({...options, onError: error => this.pushSummaryError(options.summary, error)});
+        return normalized && isReservedInternalRepoSlug(normalized.repoSlug)
+            ? this.pushSummaryError(options.summary, createReservedRepoSlugError(normalized.repoSlug), null)
+            : normalized;
     }
 
     /**
@@ -1857,7 +1854,7 @@ class IngestionService extends Base {
 
         return {
             tenantId           : activeTenant || requestedTenant || aiConfig.defaultTenantId,
-            repoSlug           : payload.repoSlug || this.resolvePayloadRepoSlug(payload) || aiConfig.defaultRepoSlug,
+            repoSlug           : assertAllowedTenantRepoSlug(payload.repoSlug || this.resolvePayloadRepoSlug(payload) || aiConfig.defaultRepoSlug),
             visibility         : payload.visibility || aiConfig.defaultVisibility,
             originAgentIdentity: this.requestContextService.getAgentIdentityNodeId?.() || payload.originAgentIdentity
         };

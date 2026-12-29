@@ -22,6 +22,7 @@ import {
     CORPUS_PROJECTION_CONSUMER,
     evaluateCorpusProjectionAdmission
 } from '../../ai/services/graph/corpusProjectionContract.mjs';
+import {summarizeConceptKbProjectionPhaseOutcome} from '../../ai/services/knowledge-base/helpers/conceptKbProjection.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -263,6 +264,7 @@ class RemDigestion extends Base {
         logger_                       : null,
         adrIngestor_                  : null,
         conceptIngestor_              : null,
+        conceptKbProjector_           : null,
         fileSystemIngestor_           : null,
         gapInferenceEngine_           : null,
         graphMaintenanceService_      : null,
@@ -537,6 +539,24 @@ class RemDigestion extends Base {
                         error: toErrorMessage(e)
                     }));
                     throw e;
+                }
+
+                // Phase 0c: Best-effort KB projection of admitted plane concepts.
+                if (this.conceptKbProjector) {
+                    const conceptKbProjectStart = this.nowFn();
+                    try {
+                        const projectionResult = typeof this.conceptKbProjector === 'function'
+                            ? await this.conceptKbProjector()
+                            : await this.conceptKbProjector.projectConceptsToKnowledgeBase();
+                        const {phaseStatus, warningMessage, details} = summarizeConceptKbProjectionPhaseOutcome(projectionResult);
+                        if (warningMessage) this.logger.warn(warningMessage);
+                        perPhaseStates.push(this.finishPhase('conceptKbProjection', conceptKbProjectStart, phaseStatus, details));
+                    } catch (e) {
+                        this.logger.warn(`[RemDigestion] Best-effort concept KB projection failed; continuing REM pipeline: ${toErrorMessage(e)}`);
+                        perPhaseStates.push(this.finishPhase('conceptKbProjection', conceptKbProjectStart, 'failed', {
+                            error: toErrorMessage(e)
+                        }));
+                    }
                 }
 
                 // Phase 1: Ingest Live Workspace Files for Gap Analysis context mapping

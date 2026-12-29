@@ -170,6 +170,9 @@ test.describe('TenantRepoAccessContract (#11787)', () => {
         expect(() => normalizeRepoSlug('token@github.com/neomjs/neo')).toThrow(/clean repository identity/u);
         expect(() => normalizeRepoSlug('github.com:token/neomjs/neo')).toThrow(/clean repository identity/u);
         expect(() => normalizeRepoSlug('github.com/neomjs/../neo')).toThrow(/clean repository identity/u);
+        // Reserved colon-scoped internal KB projections cannot be claimed by ordinary tenant repos.
+        expect(() => normalizeRepoSlug('plane:concepts')).toThrow(/clean repository identity/u);
+        expect(normalizeRepoSlug('plane-concepts.git')).toBe('plane-concepts');
     });
 
     test('redacts URL userinfo and explicit secret hints from nested log payloads', () => {

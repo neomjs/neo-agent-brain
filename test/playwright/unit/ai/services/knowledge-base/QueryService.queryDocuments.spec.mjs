@@ -934,4 +934,182 @@ test.describe('Neo.ai.services.knowledge-base.QueryService#queryDocuments', () =
         });
         expect(guideRescues.find(item => item.source === identityAdrRel)).toBeUndefined();
     });
+
+    test('excludes validated:false concept rows while keeping legacy omitted-validated and distinct projected concept sources (#3017)', async () => {
+        const capture = {};
+        const rows    = [
+            {
+                source          : 'learn/concepts/off-main-thread.md',
+                type            : 'concept',
+                name            : 'Off-Main-Thread',
+                content         : 'Legacy #419 seed without validated flag.',
+                tenantId        : 'neo-shared',
+                repoSlug        : 'neo',
+                inheritanceChain: '[]'
+            },
+            {
+                source          : 'plane-concepts/neo-shared/concept:neo-shared::off-main-thread',
+                type            : 'concept',
+                name            : 'Off-Main-Thread',
+                content         : 'Shared plane concept projection.',
+                validated       : true,
+                tenantId        : 'neo-shared',
+                repoSlug        : 'plane:concepts',
+                rootKind        : 'plane-concept-store',
+                inheritanceChain: '[]'
+            },
+            {
+                source          : 'plane-concepts/tenant-a/concept:tenant-a::unvalidated',
+                type            : 'concept',
+                name            : 'Unvalidated Candidate',
+                content         : 'Must be filtered out.',
+                validated       : false,
+                tenantId        : 'tenant-a',
+                repoSlug        : 'plane:concepts',
+                rootKind        : 'plane-concept-store',
+                inheritanceChain: '[]'
+            },
+            {
+                source          : 'plane-concepts/tenant-a/concept:tenant-a::unvalidated-str',
+                type            : 'concept',
+                name            : 'Unvalidated String Candidate',
+                content         : 'Must also be filtered out.',
+                validated       : 'false',
+                tenantId        : 'tenant-a',
+                repoSlug        : 'plane:concepts',
+                rootKind        : 'plane-concept-store',
+                inheritanceChain: '[]'
+            }
+        ];
+
+        installQueryStub(rows, capture);
+
+        const result = await QueryService.queryDocuments({
+            query          : 'off main thread',
+            type           : 'concept',
+            limit          : 10,
+            includeMetadata: true
+        });
+
+        expect(result.results.map(item => item.source).sort()).toEqual([
+            'learn/concepts/off-main-thread.md',
+            'plane-concepts/neo-shared/concept:neo-shared::off-main-thread'
+        ]);
+
+        // findDocBySource also blocks validated:false concept rows while allowing omitted validated.
+        ChromaManager.getKnowledgeBaseCollection = async () => ({
+            get: async ({where}) => {
+                const target = JSON.stringify(where);
+                if (target.includes('unvalidated')) {
+                    return {metadatas: [{source: 'plane-concepts/tenant-a/concept:tenant-a::unvalidated', type: 'concept', validated: false}]};
+                }
+                return {metadatas: [{source: 'learn/concepts/off-main-thread.md', type: 'concept'}]};
+            }
+        });
+
+        expect(await QueryService.findDocBySource('plane-concepts/tenant-a/concept:tenant-a::unvalidated', 'concept')).toBeNull();
+        expect((await QueryService.findDocBySource('learn/concepts/off-main-thread.md', 'concept'))?.source)
+            .toBe('learn/concepts/off-main-thread.md');
+    });
+
+    test('applies concept admission before deduplication and findDocBySource paging in both row orders with shared metadata', async () => {
+        const RequestContextService = (await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
+        const sharedBase            = {
+            source          : 'plane-concepts/tenant-a/concept:tenant-a::shared-source',
+            type            : 'concept',
+            name            : 'Shared Concept',
+            content         : 'Identical shared concept body.',
+            tenantId        : 'tenant-a',
+            repoSlug        : 'plane:concepts',
+            rootKind        : 'plane-concept-store',
+            inheritanceChain: '[]'
+        };
+        const deniedRow             = {...sharedBase, validated: false};
+        const admittedRow           = {...sharedBase};
+        const foreignRow            = {
+            ...sharedBase,
+            source   : 'plane-concepts/tenant-b/concept:tenant-b::shared-source',
+            tenantId : 'tenant-b',
+            validated: true
+        };
+
+        for (const orderedRows of [
+            [deniedRow, admittedRow],
+            [admittedRow, deniedRow]
+        ]) {
+            const capture = {};
+            installQueryStub(orderedRows, capture);
+
+            const queryResult = await RequestContextService.run({userId: 'tenant-a'}, () =>
+                QueryService.queryDocuments({
+                    query          : 'shared concept',
+                    type           : 'concept',
+                    limit          : 10,
+                    includeMetadata: true
+                })
+            );
+
+            expect(queryResult.results.map(item => item.source)).toEqual([sharedBase.source]);
+            expect(queryResult.results[0].metadata.validated).not.toBe(false);
+
+            const pagedRows = orderedRows.map((metadata, idx) => ({id: `row-${idx}`, metadata}));
+            ChromaManager.getKnowledgeBaseCollection = async () => ({
+                get: async ({limit = 25, offset = 0}) => {
+                    const slice = pagedRows.slice(offset, offset + limit);
+                    return {
+                        ids      : slice.map(row => row.id),
+                        metadatas: slice.map(row => row.metadata)
+                    };
+                }
+            });
+
+            const docResult = await RequestContextService.run({userId: 'tenant-a'}, () =>
+                QueryService.findDocBySource(sharedBase.source, 'concept')
+            );
+            expect(docResult?.source).toBe(sharedBase.source);
+            expect(docResult?.metadata?.validated).not.toBe(false);
+        }
+
+        // Paging control: findDocBySource advances past a full page of denied rows to find the admitted row on page 2.
+        const multiPageRows = [
+            ...Array.from({length: 26}, (_, i) => ({id: `denied-${i}`, metadata: {...sharedBase, validated: false}})),
+            {id: 'admitted-page-2', metadata: {...sharedBase, validated: true}}
+        ];
+        ChromaManager.getKnowledgeBaseCollection = async () => ({
+            get: async ({limit = 25, offset = 0}) => {
+                const slice = multiPageRows.slice(offset, offset + limit);
+                return {
+                    ids      : slice.map(row => row.id),
+                    metadatas: slice.map(row => row.metadata)
+                };
+            }
+        });
+
+        const pagedDoc = await RequestContextService.run({userId: 'tenant-a'}, () =>
+            QueryService.findDocBySource(sharedBase.source, 'concept')
+        );
+        expect(pagedDoc?.source).toBe(sharedBase.source);
+        expect(pagedDoc?.metadata?.validated).toBe(true);
+
+        // Denied-only and cross-tenant controls.
+        const deniedCapture = {};
+        installQueryStub([deniedRow], deniedCapture);
+        const deniedOnly = await RequestContextService.run({userId: 'tenant-a'}, () =>
+            QueryService.queryDocuments({query: 'shared concept', type: 'concept', limit: 10})
+        );
+        expect(deniedOnly.results).toBeUndefined();
+
+        ChromaManager.getKnowledgeBaseCollection = async () => ({
+            get: async ({where}) => {
+                const allowed = JSON.stringify(where).includes('tenant-b') ? [foreignRow] : [deniedRow];
+                return {ids: allowed.map((_, i) => `id-${i}`), metadatas: allowed};
+            }
+        });
+        expect(await RequestContextService.run({userId: 'tenant-a'}, () =>
+            QueryService.findDocBySource(sharedBase.source, 'concept')
+        )).toBeNull();
+        expect(await RequestContextService.run({userId: 'tenant-a'}, () =>
+            QueryService.findDocBySource(foreignRow.source, 'concept', {tenantId: 'tenant-b'})
+        )).toBeNull();
+    });
 });

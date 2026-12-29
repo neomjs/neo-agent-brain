@@ -174,7 +174,11 @@ class QueryService extends Base {
         const sourceScores                = {};
         const sourceMetadata              = {};
         const sourceChunks                = {};
-        const metadatas                   = this.dedupeCandidateMetadatas(queryResults.flatMap(result => result.metadatas?.[0] || []));
+        const metadatas                   = this.dedupeCandidateMetadatas(
+            queryResults
+                .flatMap(result => result.metadatas?.[0] || [])
+                .filter(metadata => this.isAdmittedMetadata(metadata))
+        );
         const queryWords                  = this.getQueryWords(queryLower);
         const seenBaseBonusSources        = new Set();
         const seenInheritanceChildSources = new Set();
@@ -184,6 +188,7 @@ class QueryService extends Base {
 
         metadatas.forEach((metadata, index) => {
             if (!metadata.source || metadata.source === 'unknown') return;
+            if (!this.isAdmittedMetadata(metadata)) return;
 
             let   score           = (metadatas.length - index) * queryScoreWeights.baseIncrement;
             const sourcePath      = metadata.source;
@@ -473,6 +478,18 @@ class QueryService extends Base {
     }
 
     /**
+     * @summary Returns true when a KB metadata row passes concept admission checks.
+     * @param {Object|null|undefined} metadata Chroma row metadata.
+     * @returns {Boolean} True when the row is non-empty and not an unvalidated concept candidate.
+     */
+    isAdmittedMetadata(metadata) {
+        return Boolean(
+            metadata
+            && !(metadata.type === 'concept' && (metadata.validated === false || metadata.validated === 'false'))
+        );
+    }
+
+    /**
      * @summary Removes exact duplicate Chroma candidates returned by overlapping pools.
      *
      * The broad fallback lane intentionally queries without a type predicate, so it can return
@@ -638,18 +655,45 @@ class QueryService extends Base {
             ? [[{sourcePath: source}, {rootKind: 'neo-workspace'}], [{source}]]
             : [[{source}]];
 
-        for (const pathFilter of paths) {
-            const clauses  = [...filter, ...pathFilter],
-                  where    = clauses.length === 1 ? clauses[0] : {$and: clauses},
-                  result   = await collection.get({where, limit: 1, include: ['metadatas']}),
-                  metadata = result?.metadatas?.[0];
+        const pageLimit = 25;
 
-            if (metadata) {
-                return {
-                    name  : source.split('/').pop(),
-                    source: metadata.source || source,
-                    score : null,
-                    metadata
+        for (const pathFilter of paths) {
+            const clauses = [...filter, ...pathFilter],
+                  where   = clauses.length === 1 ? clauses[0] : {$and: clauses},
+                  seenIds = new Set();
+
+            for (let offset = 0; ; offset += pageLimit) {
+                const getOptions = offset === 0
+                    ? {where, limit: pageLimit, include: ['metadatas']}
+                    : {where, limit: pageLimit, offset, include: ['metadatas']};
+                const result    = await collection.get(getOptions),
+                      metadatas = Array.isArray(result?.metadatas) ? result.metadatas : [],
+                      ids       = Array.isArray(result?.ids) ? result.ids : [],
+                      metadata  = metadatas.find(item => this.isAdmittedMetadata(item));
+
+                if (metadata) {
+                    return {
+                        name  : source.split('/').pop(),
+                        source: metadata.source || source,
+                        score : null,
+                        metadata
+                    }
+                }
+
+                if (metadatas.length < pageLimit || ids.length === 0) {
+                    break;
+                }
+
+                let newIdsCount = 0;
+                for (const id of ids) {
+                    if (!seenIds.has(id)) {
+                        seenIds.add(id);
+                        newIdsCount++;
+                    }
+                }
+
+                if (newIdsCount === 0) {
+                    break;
                 }
             }
         }
