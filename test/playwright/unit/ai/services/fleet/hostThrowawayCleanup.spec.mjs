@@ -15,6 +15,7 @@ import {
     parseThrowawayExpiryDate,
     probeOpenFilesInDir,
     safeRemoveSubtree,
+    summarizeKeptReasons,
     sweepHostThrowawayFolders
 } from '../../../../../../ai/services/fleet/hostThrowawayCleanup.mjs';
 import {reconcileHostDiskPressure} from '../../../../../../ai/services/fleet/hostDiskPressure.mjs';
@@ -42,14 +43,17 @@ function makeTempRoot(prefix) {
  * @param {Number} mtimeMs
  */
 function ageTree(targetPath, mtimeMs = AGED_MS) {
-    const stat = fs.lstatSync(targetPath);
-    if (stat.isSymbolicLink()) return;
+    const stat = fs.lstatSync(targetPath),
+          sec  = mtimeMs / 1000;
+    if (stat.isSymbolicLink()) {
+        fs.lutimesSync(targetPath, sec, sec);
+        return
+    }
     if (stat.isDirectory()) {
         for (const entry of fs.readdirSync(targetPath)) {
             ageTree(path.join(targetPath, entry), mtimeMs)
         }
     }
-    const sec = mtimeMs / 1000;
     fs.utimesSync(targetPath, sec, sec)
 }
 
@@ -819,6 +823,285 @@ test.describe('hostThrowawayCleanup — host automatic throwaway-folder reclamat
             expect(reconcileRanAfterError).toBe(true);
             expect(errRes.action).toBe('healthy');
             expect(errLog.warnings.some(w => w.includes('boom'))).toBe(true)
+        } finally {
+            fs.rmSync(root, {recursive: true, force: true})
+        }
+    });
+
+    test('late throwaway root .lock during probe and late bucket .lock/write during final pressure read preserve entire affected set with zero removal calls and matching dry-run preview', async () => {
+        const
+            root       = makeTempRoot('throwaway-late-locks-'),
+            agentsRoot = path.join(root, 'agents'),
+            seatRoot   = path.join(agentsRoot, 'neo-opus-vega'),
+            twRoot     = path.join(seatRoot, 'throwaway'),
+            expOne     = path.join(twRoot, '2026-12-20'),
+            expTwo     = path.join(twRoot, '2026-12-21'),
+            presOne    = path.join(twRoot, '2027-01-03'),
+            presTwo    = path.join(twRoot, '2027-01-04'),
+            log        = captureLog();
+
+        try {
+            // Case 1: Late root `.lock` created during first probe preserves both expired AND pressure buckets
+            // in live mode (0 unlink/rmdir calls) and produces the exact same dry-run preview.
+            for (const dir of [expOne, expTwo, presOne, presTwo]) {
+                writeSizedFile(path.join(dir, 'data.bin'), 4096)
+            }
+            ageTree(twRoot);
+
+            for (const dryRun of [true, false]) {
+                const rootLock = path.join(twRoot, '.lock');
+                if (fs.existsSync(rootLock)) fs.unlinkSync(rootLock);
+
+                let removalCalls = 0, probeCount = 0;
+                const result = await sweepHostThrowawayFolders({
+                    volumePath    : agentsRoot,
+                    seats         : [{id: 'neo-opus-vega', githubUsername: 'neo-opus-vega', rootPath: seatRoot}],
+                    minFreeBytes  : MIN_FREE,
+                    dryRun,
+                    now           : NOW_MS,
+                    measureVolume : async () => ({freeBytes: 40 * GIB, totalBytes: 1800 * GIB}),
+                    probeOpenFiles: async () => {
+                        probeCount += 1;
+                        if (probeCount === 1) {
+                            writeSizedFile(rootLock, 0, AGED_MS)
+                        }
+                        return {ok: true, open: false, reason: null, holders: []}
+                    },
+                    unlinkFn      : async () => { removalCalls += 1 },
+                    rmdirFn       : async () => { removalCalls += 1 },
+                    log
+                });
+
+                expect(removalCalls).toBe(0);
+                expect(result.removed).toEqual([]);
+                expect(result.kept.map(k => `${k.label}:${k.reason}`)).toEqual([
+                    'vega/private/2026-12-20:lock-file',
+                    'vega/private/2026-12-21:lock-file',
+                    'vega/private/2027-01-03:lock-file',
+                    'vega/private/2027-01-04:lock-file'
+                ]);
+                expect(probeCount).toBe(1)
+            }
+
+            // Case 2: Late bucket `.lock` and late fresh write created during the FINAL pressure measureVolume
+            // preserve each affected bucket with zero removal calls in live mode and match in dry-run preview.
+            fs.unlinkSync(path.join(twRoot, '.lock'));
+            fs.rmSync(expOne, {recursive: true, force: true});
+            fs.rmSync(expTwo, {recursive: true, force: true});
+
+            for (const dryRun of [true, false]) {
+                const
+                    bLockFile  = path.join(presOne, '.lock'),
+                    bFreshFile = path.join(presTwo, 'fresh.bin');
+                if (fs.existsSync(bLockFile)) fs.unlinkSync(bLockFile);
+                if (fs.existsSync(bFreshFile)) fs.unlinkSync(bFreshFile);
+                ageTree(twRoot);
+
+                let removalCalls = 0, measureCalls = 0;
+                const result = await sweepHostThrowawayFolders({
+                    volumePath    : agentsRoot,
+                    seats         : [{id: 'neo-opus-vega', githubUsername: 'neo-opus-vega', rootPath: seatRoot}],
+                    minFreeBytes  : MIN_FREE,
+                    dryRun,
+                    now           : NOW_MS,
+                    measureVolume : async () => {
+                        measureCalls += 1;
+                        if (measureCalls === 2) {
+                            writeSizedFile(bLockFile, 0, AGED_MS)
+                        } else if (measureCalls === 3) {
+                            writeSizedFile(bFreshFile, 1024, NOW_MS - 1000)
+                        }
+                        return {freeBytes: 40 * GIB, totalBytes: 1800 * GIB}
+                    },
+                    probeOpenFiles: async () => ({ok: true, open: false, reason: null, holders: []}),
+                    unlinkFn      : async () => { removalCalls += 1 },
+                    rmdirFn       : async () => { removalCalls += 1 },
+                    log
+                });
+
+                expect(removalCalls).toBe(0);
+                expect(result.removed).toEqual([]);
+                expect(result.kept.map(k => `${k.label}:${k.reason}`)).toEqual([
+                    'vega/private/2027-01-03:lock-file',
+                    'vega/private/2027-01-04:recently-written'
+                ])
+            }
+        } finally {
+            fs.rmSync(root, {recursive: true, force: true})
+        }
+    });
+
+    test('volume device check enforces measured volume across seat, shared, and throwaway roots (same-device vs changed-device vs unknown-device controls)', async () => {
+        const
+            root       = makeTempRoot('throwaway-device-'),
+            agentsRoot = path.join(root, 'agents'),
+            sharedRoot = path.join(root, 'shared'),
+            seatRoot   = path.join(agentsRoot, 'neo-opus-vega'),
+            sharedSeat = path.join(sharedRoot, 'vega'),
+            privTw     = path.join(seatRoot, 'throwaway'),
+            sharedTw   = path.join(sharedSeat, 'throwaway'),
+            privBucket = path.join(privTw, '2026-12-20'),
+            shBucket   = path.join(sharedTw, '2026-12-21'),
+            log        = captureLog();
+
+        const makeWrappedLstat = overrideDev => async targetPath => {
+            const real = await fs.promises.lstat(targetPath);
+            const dev  = overrideDev(targetPath, real.dev);
+            return Object.assign(Object.create(Object.getPrototypeOf(real)), real, {dev})
+        };
+
+        try {
+            writeSizedFile(path.join(privBucket, 'a.bin'), 4096);
+            writeSizedFile(path.join(shBucket,   'b.bin'), 4096);
+            ageTree(privTw);
+            ageTree(sharedTw);
+
+            // Control 1: Same device across volume, seat, sharedRoot, throwaway, and buckets -> both accepted
+            let calls = 0;
+            const sameDev = await sweepHostThrowawayFolders({
+                volumePath    : agentsRoot,
+                seats         : [{id: 'neo-opus-vega', githubUsername: 'neo-opus-vega', rootPath: seatRoot}],
+                sharedRoot,
+                minFreeBytes  : MIN_FREE,
+                dryRun        : false,
+                now           : NOW_MS,
+                measureVolume : async () => ({freeBytes: 90 * GIB, totalBytes: 1800 * GIB}),
+                probeOpenFiles: async () => ({ok: true, open: false, reason: null, holders: []}),
+                lstatFn       : makeWrappedLstat((_p, dev) => dev),
+                unlinkFn      : async () => { calls += 1 },
+                rmdirFn       : async () => { calls += 1 },
+                log
+            });
+            expect(sameDev.removed.map(r => r.label)).toEqual(['vega/private/2026-12-20', 'vega/shared/2026-12-21']);
+            expect(calls).toBe(4);
+
+            // Control 2: Throwaway root (and descendants) report a different device while measured volume is unchanged -> refused
+            calls = 0;
+            const twCross = await sweepHostThrowawayFolders({
+                volumePath    : agentsRoot,
+                seats         : [{id: 'neo-opus-vega', githubUsername: 'neo-opus-vega', rootPath: seatRoot}],
+                sharedRoot,
+                minFreeBytes  : MIN_FREE,
+                dryRun        : false,
+                now           : NOW_MS,
+                measureVolume : async () => ({freeBytes: 90 * GIB, totalBytes: 1800 * GIB}),
+                probeOpenFiles: async () => ({ok: true, open: false, reason: null, holders: []}),
+                lstatFn       : makeWrappedLstat((p, dev) =>
+                    (p === privTw || p.startsWith(privTw + path.sep) || p === sharedRoot || p.startsWith(sharedRoot + path.sep))
+                        ? dev + 999
+                        : dev
+                ),
+                unlinkFn      : async () => { calls += 1 },
+                rmdirFn       : async () => { calls += 1 },
+                log
+            });
+            expect(calls).toBe(0);
+            expect(twCross.removed).toEqual([]);
+            expect(twCross.kept.map(k => `${k.label}:${k.reason}`)).toEqual([
+                'vega/private/throwaway:mount-crossing',
+                'vega/shared/throwaway:mount-crossing'
+            ]);
+
+            // Control 3: Seat directory above throwaway reports a different device -> refused
+            calls = 0;
+            const seatCross = await sweepHostThrowawayFolders({
+                volumePath    : agentsRoot,
+                seats         : [{id: 'neo-opus-vega', githubUsername: 'neo-opus-vega', rootPath: seatRoot}],
+                minFreeBytes  : MIN_FREE,
+                dryRun        : false,
+                now           : NOW_MS,
+                measureVolume : async () => ({freeBytes: 90 * GIB, totalBytes: 1800 * GIB}),
+                probeOpenFiles: async () => ({ok: true, open: false, reason: null, holders: []}),
+                lstatFn       : makeWrappedLstat((p, dev) =>
+                    (p === seatRoot || p.startsWith(seatRoot + path.sep)) ? dev + 777 : dev
+                ),
+                unlinkFn      : async () => { calls += 1 },
+                rmdirFn       : async () => { calls += 1 },
+                log
+            });
+            expect(calls).toBe(0);
+            expect(seatCross.removed).toEqual([]);
+            expect(seatCross.kept.map(k => `${k.label}:${k.reason}`)).toEqual(['vega/private/throwaway:mount-crossing']);
+
+            // Control 4: Unknown/missing device on measured volume -> refuses all throwaway roots fail-closed
+            calls = 0;
+            const unknownDev = await sweepHostThrowawayFolders({
+                volumePath    : agentsRoot,
+                seats         : [{id: 'neo-opus-vega', githubUsername: 'neo-opus-vega', rootPath: seatRoot}],
+                sharedRoot,
+                minFreeBytes  : MIN_FREE,
+                dryRun        : false,
+                now           : NOW_MS,
+                measureVolume : async () => ({freeBytes: 90 * GIB, totalBytes: 1800 * GIB}),
+                probeOpenFiles: async () => ({ok: true, open: false, reason: null, holders: []}),
+                lstatFn       : makeWrappedLstat((p, dev) => p === agentsRoot ? undefined : dev),
+                unlinkFn      : async () => { calls += 1 },
+                rmdirFn       : async () => { calls += 1 },
+                log
+            });
+            expect(calls).toBe(0);
+            expect(unknownDev.removed).toEqual([]);
+            expect(unknownDev.kept.map(k => `${k.label}:${k.reason}`)).toEqual([
+                'vega/private/throwaway:unknown-volume-device',
+                'vega/shared/throwaway:unknown-volume-device'
+            ])
+        } finally {
+            fs.rmSync(root, {recursive: true, force: true})
+        }
+    });
+
+    test('one-line persisted receipt stays bounded past eight entries, retains late refusal-reason counts, and sanitizes multiline labels', async () => {
+        const
+            root       = makeTempRoot('throwaway-receipt-'),
+            agentsRoot = path.join(root, 'agents'),
+            seatRoot   = path.join(agentsRoot, 'neo-opus-vega'),
+            twRoot     = path.join(seatRoot, 'throwaway'),
+            lockedDir  = path.join(twRoot, '2026-12-20'),
+            log        = captureLog();
+
+        let persisted = null;
+
+        try {
+            // Create 10 unrecognized names (including one with an embedded newline) plus 1 locked expired bucket (11th entry)
+            for (let i = 1; i <= 9; i++) {
+                writeSizedFile(path.join(twRoot, `misc-${String(i).padStart(2, '0')}`, 'x.txt'), 128)
+            }
+            writeSizedFile(path.join(twRoot, 'bad\nline-name', 'x.txt'), 128);
+            writeSizedFile(path.join(lockedDir, '.lock'), 0);
+            writeSizedFile(path.join(lockedDir, 'data.bin'), 4096);
+            ageTree(twRoot);
+
+            const controller = wireFleetHostDiskPressure({
+                registry: {
+                    getAgentsRoot: () => agentsRoot,
+                    listAgents   : () => [{id: 'neo-opus-vega', githubUsername: 'neo-opus-vega'}]
+                },
+                store    : {load: () => persisted, save: next => { persisted = next }},
+                admitWake: async () => ({messageId: 'MESSAGE:none'}),
+                now      : () => NOW_MS,
+                log,
+                sweepThrowaway: args => sweepHostThrowawayFolders({
+                    ...args,
+                    dryRun       : true,
+                    measureVolume: async () => ({freeBytes: 90 * GIB, totalBytes: 1800 * GIB})
+                }),
+                reconcile: async () => ({action: 'healthy', state: {active: false}})
+            });
+
+            const res     = await controller.pulse(),
+                  receipt = persisted?.lastThrowawaySweep;
+
+            expect(res.throwaway.kept).toHaveLength(11);
+            expect(res.throwaway.keptReasonCounts).toEqual({'lock-file': 1, 'unrecognized-name': 10});
+            expect(summarizeKeptReasons(res.throwaway.kept)).toEqual({'lock-file': 1, 'unrecognized-name': 10});
+
+            expect(receipt).toBeTruthy();
+            expect(receipt.keptCount).toBe(11);
+            expect(receipt.keptReasonCounts).toEqual({'lock-file': 1, 'unrecognized-name': 10});
+            expect(receipt.summaryLine).not.toMatch(/[\r\n\u2028\u2029]/);
+            expect(receipt.summaryLine).toContain('kept=11 {lock-file=1, unrecognized-name=10}');
+            expect(receipt.summaryLine).toContain('+3 more');
+            expect(res.throwaway.kept.every(k => !/[\r\n\u2028\u2029]/.test(k.label))).toBe(true)
         } finally {
             fs.rmSync(root, {recursive: true, force: true})
         }

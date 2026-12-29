@@ -1,8 +1,8 @@
-import path                        from 'node:path';
-import AiConfig                    from '../../config.mjs';
-import {reconcileHostDiskPressure} from './hostDiskPressure.mjs';
-import {sweepHostThrowawayFolders} from './hostThrowawayCleanup.mjs';
-import {presenceIdentityForAgent}  from './fleetPresenceStateAdapter.mjs';
+import path                                              from 'node:path';
+import AiConfig                                          from '../../config.mjs';
+import {reconcileHostDiskPressure}                       from './hostDiskPressure.mjs';
+import {summarizeKeptReasons, sweepHostThrowawayFolders} from './hostThrowawayCleanup.mjs';
+import {presenceIdentityForAgent}                        from './fleetPresenceStateAdapter.mjs';
 
 /**
  * @module ai/services/fleet/wireFleetHostDiskPressure
@@ -124,6 +124,7 @@ export function wireFleetHostDiskPressure({
                         estimatedRemovedBytes: throwawayResult.estimatedRemovedBytes,
                         removedCount         : throwawayResult.removed?.length ?? 0,
                         keptCount            : throwawayResult.kept?.length ?? 0,
+                        keptReasonCounts     : throwawayResult.keptReasonCounts ?? summarizeKeptReasons(throwawayResult.kept ?? []),
                         summaryLine          : throwawayResult.summaryLine
                     } : null,
                     episodeChanged = Boolean(result?.state && (result.persistedProgress || ['opened', 'updated', 'recovered'].includes(result.action)));

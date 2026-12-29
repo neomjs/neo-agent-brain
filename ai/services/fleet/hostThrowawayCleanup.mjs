@@ -34,9 +34,60 @@ const
     DEFAULT_LSOF_TIMEOUT   = 5000,
     DEFAULT_MIN_QUIET_MS   = 60 * 60 * 1000,
     MAX_SUMMARY_ITEMS      = 8,
+    MAX_LABEL_LENGTH       = 120,
     BYTES_PER_KIB          = 1024,
     BYTES_PER_MIB          = 1024 * 1024,
     BYTES_PER_GIB          = 1024 * 1024 * 1024;
+
+/**
+ * @summary Validates a filesystem device identifier returned by `lstat`.
+ * @param {*} dev Candidate `stat.dev` value.
+ * @returns {Boolean}
+ * @private
+ */
+function isValidDeviceId(dev) {
+    return (typeof dev === 'number' && Number.isFinite(dev) && Number.isInteger(dev)) ||
+        typeof dev === 'bigint'
+}
+
+/**
+ * @summary Normalizes a receipt label or token onto a single bounded printable line.
+ * @param {*} value Raw string or token.
+ * @param {Number} [maxLen=MAX_LABEL_LENGTH] Maximum length after sanitization.
+ * @returns {String}
+ * @private
+ */
+function sanitizeSingleLine(value, maxLen = MAX_LABEL_LENGTH) {
+    const clean = String(value ?? '')
+        .replace(/[\r\n\u2028\u2029]+/g, ' ')
+        .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, Math.max(1, maxLen - 3))}...`
+}
+
+/**
+ * @summary Tallies kept/refused entries by refusal reason across the complete kept list in sorted key order.
+ * @param {Array<Object>} [kept=[]] Kept bucket or root records.
+ * @returns {Object<String, Number>} Deterministic map of `{[reason]: count}`.
+ */
+export function summarizeKeptReasons(kept = []) {
+    const counts = {};
+
+    for (const item of Array.isArray(kept) ? kept : []) {
+        const reason = sanitizeSingleLine(item?.reason || 'unknown', 64) || 'unknown';
+        counts[reason] = (counts[reason] ?? 0) + 1
+    }
+
+    const sorted = {};
+    for (const key of Object.keys(counts).sort()) {
+        sorted[key] = counts[key]
+    }
+
+    return sorted
+}
 
 /**
  * @summary Formats a non-negative byte count into a compact human-readable GiB/MiB/KiB/B token.
@@ -232,6 +283,10 @@ async function inspectBucketSubtree(bucketPath, {
 }) {
     if (signal?.aborted) return {safe: false, reason: 'aborted', bytes: 0, maxMtimeMs: 0};
 
+    if (!isValidDeviceId(expectedDev)) {
+        return {safe: false, reason: 'unknown-volume-device', bytes: 0, maxMtimeMs: 0}
+    }
+
     let rootStat;
     try {
         rootStat = await lstatFn(bucketPath)
@@ -243,7 +298,15 @@ async function inspectBucketSubtree(bucketPath, {
         return {safe: false, reason: 'symlink-bucket', bytes: 0, maxMtimeMs: 0}
     }
 
-    if (rootStat.dev !== expectedDev || rootStat.ino !== expectedIno) {
+    if (!isValidDeviceId(rootStat.dev)) {
+        return {safe: false, reason: 'unknown-volume-device', bytes: 0, maxMtimeMs: 0}
+    }
+
+    if (rootStat.dev !== expectedDev) {
+        return {safe: false, reason: 'mount-crossing', bytes: 0, maxMtimeMs: 0}
+    }
+
+    if (rootStat.ino !== expectedIno) {
         return {safe: false, reason: 'identity-changed', bytes: 0, maxMtimeMs: 0}
     }
 
@@ -279,6 +342,7 @@ async function inspectBucketSubtree(bucketPath, {
             if (stat.isSymbolicLink?.()) continue;
 
             if (stat.isDirectory?.()) {
+                if (!isValidDeviceId(stat.dev)) return 'unknown-volume-device';
                 if (stat.dev !== expectedDev) return 'mount-crossing';
                 const problem = await walk(childPath);
                 if (problem) return problem
@@ -307,13 +371,76 @@ async function inspectBucketSubtree(bucketPath, {
 }
 
 /**
- * @summary Removes a verified throwaway bucket bottom-up without ever following symlinks or crossing mount points.
- * Regular files and symlink entries inside the bucket are unlinked directly (symlink targets outside the bucket are
- * never opened or touched); directories are device-checked and removed via `rmdir`.
+ * @summary Re-verifies that the seat base and `throwaway/` parent remain real directories on the measured volume
+ * without a root-level `.lock` sentinel.
+ * @param {Object} candidate Candidate descriptor carrying `seatBasePath`, `seatBaseIno`, `throwawayPath`, `throwawayIno`, and `dev`.
+ * @param {Object} options
+ * @param {Function} [options.readdirFn=fs.promises.readdir]
+ * @param {Function} [options.lstatFn=fs.promises.lstat]
+ * @param {AbortSignal|null} [options.signal=null]
+ * @returns {Promise<{safe: Boolean, reason: String|null}>}
+ * @private
+ */
+async function verifyThrowawayRootSafe(candidate, {
+    readdirFn = fs.promises.readdir,
+    lstatFn   = fs.promises.lstat,
+    signal    = null
+}) {
+    if (signal?.aborted) return {safe: false, reason: 'aborted'};
+    if (!isValidDeviceId(candidate.dev)) return {safe: false, reason: 'unknown-volume-device'};
+
+    if (candidate.seatBasePath) {
+        let baseStat;
+        try {
+            baseStat = await lstatFn(candidate.seatBasePath)
+        } catch {
+            return {safe: false, reason: 'unreadable-throwaway'}
+        }
+        if (baseStat.isSymbolicLink?.() || !baseStat.isDirectory?.()) return {safe: false, reason: 'symlink-ancestor'};
+        if (!isValidDeviceId(baseStat.dev)) return {safe: false, reason: 'unknown-volume-device'};
+        if (baseStat.dev !== candidate.dev) return {safe: false, reason: 'mount-crossing'};
+        if (candidate.seatBaseIno !== undefined && baseStat.ino !== candidate.seatBaseIno) {
+            return {safe: false, reason: 'identity-changed'}
+        }
+    }
+
+    let twStat;
+    try {
+        twStat = await lstatFn(candidate.throwawayPath)
+    } catch {
+        return {safe: false, reason: 'unreadable-throwaway'}
+    }
+    if (twStat.isSymbolicLink?.() || !twStat.isDirectory?.()) return {safe: false, reason: 'symlink-ancestor'};
+    if (!isValidDeviceId(twStat.dev)) return {safe: false, reason: 'unknown-volume-device'};
+    if (twStat.dev !== candidate.dev) return {safe: false, reason: 'mount-crossing'};
+    if (candidate.throwawayIno !== undefined && twStat.ino !== candidate.throwawayIno) {
+        return {safe: false, reason: 'identity-changed'}
+    }
+
+    let entries;
+    try {
+        entries = await readdirFn(candidate.throwawayPath, {withFileTypes: true})
+    } catch {
+        return {safe: false, reason: 'unreadable-throwaway'}
+    }
+
+    if (entries.some(entry => entry.name === LOCK_SENTINEL_NAME)) {
+        return {safe: false, reason: 'lock-file'}
+    }
+
+    return {safe: true, reason: null}
+}
+
+/**
+ * @summary Removes a verified throwaway bucket bottom-up without ever following symlinks, honoring late `.lock`
+ * sentinels, or crossing mount points. Regular files and symlink entries inside the bucket are unlinked directly
+ * (symlink targets outside the bucket are never opened or touched); directories are device-checked and removed via `rmdir`.
  * @param {String} bucketPath Absolute path to the `<YYYY-MM-DD>` directory.
  * @param {Object} options
- * @param {Number} options.expectedDev Expected `lstat.dev`.
+ * @param {Number} options.expectedDev Expected `lstat.dev` matching the measured volume.
  * @param {Number} options.expectedIno Expected `lstat.ino`.
+ * @param {String|null} [options.throwawayPath=null] Optional parent `throwaway/` root to recheck for late `.lock`.
+ * @param {Number|null} [options.expectedThrowawayIno=null] Optional expected `lstat.ino` of `throwawayPath`.
  * @param {Function} [options.readdirFn=fs.promises.readdir]
  * @param {Function} [options.lstatFn=fs.promises.lstat]
  * @param {Function} [options.unlinkFn=fs.promises.unlink]
@@ -324,19 +451,37 @@ async function inspectBucketSubtree(bucketPath, {
 export async function safeRemoveSubtree(bucketPath, {
     expectedDev,
     expectedIno,
-    readdirFn = fs.promises.readdir,
-    lstatFn   = fs.promises.lstat,
-    unlinkFn  = fs.promises.unlink,
-    rmdirFn   = fs.promises.rmdir,
-    signal    = null
+    throwawayPath        = null,
+    expectedThrowawayIno = null,
+    readdirFn            = fs.promises.readdir,
+    lstatFn              = fs.promises.lstat,
+    unlinkFn             = fs.promises.unlink,
+    rmdirFn              = fs.promises.rmdir,
+    signal               = null
 }) {
     if (signal?.aborted) throw new Error('aborted');
+    if (!isValidDeviceId(expectedDev)) throw new Error('unknown-volume-device');
+
+    if (throwawayPath) {
+        const rootCheck = await verifyThrowawayRootSafe({
+            throwawayPath,
+            throwawayIno: expectedThrowawayIno ?? undefined,
+            dev         : expectedDev
+        }, {readdirFn, lstatFn, signal});
+        if (!rootCheck.safe) throw new Error(rootCheck.reason || 'unreadable-throwaway')
+    }
 
     const rootStat = await lstatFn(bucketPath);
     if (rootStat.isSymbolicLink?.() || !rootStat.isDirectory?.()) {
         throw new Error('symlink-bucket')
     }
-    if (rootStat.dev !== expectedDev || rootStat.ino !== expectedIno) {
+    if (!isValidDeviceId(rootStat.dev)) {
+        throw new Error('unknown-volume-device')
+    }
+    if (rootStat.dev !== expectedDev) {
+        throw new Error('mount-crossing')
+    }
+    if (rootStat.ino !== expectedIno) {
         throw new Error('identity-changed')
     }
 
@@ -344,6 +489,10 @@ export async function safeRemoveSubtree(bucketPath, {
         if (signal?.aborted) throw new Error('aborted');
 
         const entries = await readdirFn(dirPath, {withFileTypes: true});
+        if (entries.some(entry => entry.name === LOCK_SENTINEL_NAME)) {
+            throw new Error('lock-file')
+        }
+
         for (const entry of entries) {
             if (signal?.aborted) throw new Error('aborted');
 
@@ -357,6 +506,7 @@ export async function safeRemoveSubtree(bucketPath, {
             }
 
             if (stat.isDirectory?.()) {
+                if (!isValidDeviceId(stat.dev)) throw new Error('unknown-volume-device');
                 if (stat.dev !== expectedDev) throw new Error('mount-crossing');
                 await removeDir(childPath)
             } else {
@@ -383,19 +533,28 @@ function formatItemList(items) {
 }
 
 /**
- * @summary Formats one concise structured summary line describing what went, how much came back, and what stayed and why.
+ * @summary Formats one concise bounded single-line summary describing what went, how much came back,
+ * every refusal-reason count across all kept entries, and a bounded sample of kept labels.
  * @param {Object} report Sweep outcome record.
  * @returns {String}
  */
 export function formatThrowawaySummaryLine(report) {
     const
         mode          = report.mode === 'live' ? 'live' : 'dry-run',
-        removedTokens = (report.removed ?? []).map(item => `${item.label}(${item.phase})`),
-        keptTokens    = (report.kept ?? []).map(item => `${item.label}:${item.reason}`);
+        removedTokens = (report.removed ?? []).map(item => `${sanitizeSingleLine(item.label)}(${sanitizeSingleLine(item.phase, 32)})`),
+        keptList      = report.kept ?? [],
+        keptTokens    = keptList.map(item => `${sanitizeSingleLine(item.label)}:${sanitizeSingleLine(item.reason, 64)}`),
+        reasonCounts  = report.keptReasonCounts && Object.keys(report.keptReasonCounts).length > 0
+            ? report.keptReasonCounts
+            : summarizeKeptReasons(keptList),
+        reasonPairs   = Object.entries(reasonCounts).map(([reason, count]) => `${sanitizeSingleLine(reason, 64)}=${count}`),
+        keptSegment   = keptTokens.length > 0
+            ? `kept=${keptTokens.length} {${reasonPairs.join(', ')}} [${formatItemList(keptTokens)}]`
+            : 'kept=0 [none]';
 
     if (mode === 'dry-run') {
         const freeToken = Number.isFinite(report.freeBeforeBytes) ? formatBytes(report.freeBeforeBytes) : 'unknown';
-        return `[fleet:host-throwaway] mode=dry-run free=${freeToken} would-remove=${removedTokens.length} [${formatItemList(removedTokens)}] est-reclaim=${formatBytes(report.estimatedRemovedBytes)} kept=${keptTokens.length} [${formatItemList(keptTokens)}]`
+        return `[fleet:host-throwaway] mode=dry-run free=${freeToken} would-remove=${removedTokens.length} [${formatItemList(removedTokens)}] est-reclaim=${formatBytes(report.estimatedRemovedBytes)} ${keptSegment}`
     }
 
     const
@@ -408,14 +567,15 @@ export function formatThrowawaySummaryLine(report) {
             ? 'unknown'
             : `${deltaBytes >= 0 ? '+' : '-'}${formatBytes(Math.abs(deltaBytes))}`;
 
-    return `[fleet:host-throwaway] mode=live free=${beforeToken}->${afterToken} (${deltaToken}, est-removed=${formatBytes(report.estimatedRemovedBytes)}) removed=${removedTokens.length} [${formatItemList(removedTokens)}] kept=${keptTokens.length} [${formatItemList(keptTokens)}]`
+    return `[fleet:host-throwaway] mode=live free=${beforeToken}->${afterToken} (${deltaToken}, est-removed=${formatBytes(report.estimatedRemovedBytes)}) removed=${removedTokens.length} [${formatItemList(removedTokens)}] ${keptSegment}`
 }
 
 /**
  * @summary Discovers valid `<seatBase>/throwaway` roots across both private seat roots and the optional shared root,
+ * enforcing measured-volume device membership at `volumePath`, `sharedRoot`, seat base, and `throwaway/` while
  * rejecting symlinks at every ancestor and deduplicating by canonical `realpath`.
  * @param {Object} options
- * @returns {Promise<{roots: Array<Object>, kept: Array<Object>}>}
+ * @returns {Promise<{roots: Array<Object>, kept: Array<Object>, volumeDev: Number|BigInt|null}>}
  * @private
  */
 async function discoverThrowawayRoots({
@@ -451,18 +611,38 @@ async function discoverThrowawayRoots({
             id,
             identity,
             rootPath,
-            shortName: sharedSeatNameOf({id, identity}) || id || identity.replace(/^@/, '')
+            shortName: sanitizeSingleLine(sharedSeatNameOf({id, identity}) || id || identity.replace(/^@/, ''), 64)
         })
     }
 
+    let volumeReal = null, volumeDev = null;
+    if (typeof volumePath === 'string' && volumePath.trim()) {
+        try {
+            const vStat = await lstatFn(volumePath);
+            if (vStat.isDirectory?.() && !vStat.isSymbolicLink?.()) {
+                volumeReal = await realpathFn(volumePath);
+                if (isValidDeviceId(vStat.dev)) {
+                    volumeDev = vStat.dev
+                }
+            }
+        } catch {
+            volumeReal = null;
+            volumeDev  = null
+        }
+    }
+
     // Resolve real directory entries directly under sharedRoot once (case-insensitive match on shortName).
-    let sharedRootReal = null;
+    let sharedRootReal = null, sharedRootDev = null, sharedRootCrossDevice = false;
     if (!signal?.aborted && typeof sharedRoot === 'string' && sharedRoot.trim()) {
         try {
             const srStat = await lstatFn(sharedRoot);
             if (srStat.isDirectory?.() && !srStat.isSymbolicLink?.()) {
                 sharedRootReal = await realpathFn(sharedRoot);
-                const entries  = await readdirFn(sharedRoot, {withFileTypes: true});
+                if (isValidDeviceId(srStat.dev)) {
+                    sharedRootDev         = srStat.dev;
+                    sharedRootCrossDevice = isValidDeviceId(volumeDev) && srStat.dev !== volumeDev
+                }
+                const entries = await readdirFn(sharedRoot, {withFileTypes: true});
                 for (const entry of entries) {
                     if (entry.name.startsWith('.')) continue;
                     const key = entry.name.toLowerCase();
@@ -487,7 +667,7 @@ async function discoverThrowawayRoots({
         }
 
         if (baseStat.isSymbolicLink?.()) {
-            kept.push({label: `${seat.shortName}/${scope}`, path: seatBasePath, phase: 'discovery', reason: 'symlink-ancestor', bytes: 0});
+            kept.push({label: sanitizeSingleLine(`${seat.shortName}/${scope}`), path: seatBasePath, phase: 'discovery', reason: 'symlink-ancestor', bytes: 0});
             return
         }
 
@@ -501,7 +681,7 @@ async function discoverThrowawayRoots({
         }
 
         if (containerReal && !isStrictlyContained(containerReal, baseReal)) {
-            kept.push({label: `${seat.shortName}/${scope}`, path: seatBasePath, phase: 'discovery', reason: 'symlink-escape', bytes: 0});
+            kept.push({label: sanitizeSingleLine(`${seat.shortName}/${scope}`), path: seatBasePath, phase: 'discovery', reason: 'symlink-escape', bytes: 0});
             return
         }
 
@@ -513,8 +693,10 @@ async function discoverThrowawayRoots({
             return
         }
 
+        const twLabel = sanitizeSingleLine(`${seat.shortName}/${scope}/${THROWAWAY_SEGMENT}`);
+
         if (twStat.isSymbolicLink?.()) {
-            kept.push({label: `${seat.shortName}/${scope}/${THROWAWAY_SEGMENT}`, path: throwawayPath, phase: 'discovery', reason: 'symlink-ancestor', bytes: 0});
+            kept.push({label: twLabel, path: throwawayPath, phase: 'discovery', reason: 'symlink-ancestor', bytes: 0});
             return
         }
 
@@ -528,7 +710,18 @@ async function discoverThrowawayRoots({
         }
 
         if (!isStrictlyContained(baseReal, twReal)) {
-            kept.push({label: `${seat.shortName}/${scope}/${THROWAWAY_SEGMENT}`, path: throwawayPath, phase: 'discovery', reason: 'symlink-escape', bytes: 0});
+            kept.push({label: twLabel, path: throwawayPath, phase: 'discovery', reason: 'symlink-escape', bytes: 0});
+            return
+        }
+
+        if (!isValidDeviceId(volumeDev) || !isValidDeviceId(baseStat.dev) || !isValidDeviceId(twStat.dev) ||
+            (scope === 'shared' && !isValidDeviceId(sharedRootDev))) {
+            kept.push({label: twLabel, path: throwawayPath, phase: 'discovery', reason: 'unknown-volume-device', bytes: 0});
+            return
+        }
+
+        if ((scope === 'shared' && sharedRootCrossDevice) || baseStat.dev !== volumeDev || twStat.dev !== volumeDev) {
+            kept.push({label: twLabel, path: throwawayPath, phase: 'discovery', reason: 'mount-crossing', bytes: 0});
             return
         }
 
@@ -538,22 +731,13 @@ async function discoverThrowawayRoots({
         roots.push({
             seat,
             scope,
+            seatBasePath,
+            seatBaseIno  : baseStat.ino,
             throwawayPath,
             throwawayReal: twReal,
-            dev          : twStat.dev
+            throwawayIno : twStat.ino,
+            dev          : volumeDev
         })
-    }
-
-    let volumeReal = null;
-    if (typeof volumePath === 'string' && volumePath.trim()) {
-        try {
-            const vStat = await lstatFn(volumePath);
-            if (vStat.isDirectory?.() && !vStat.isSymbolicLink?.()) {
-                volumeReal = await realpathFn(volumePath)
-            }
-        } catch {
-            volumeReal = null
-        }
     }
 
     for (const seat of normalized) {
@@ -564,7 +748,7 @@ async function discoverThrowawayRoots({
         }
     }
 
-    return {roots, kept}
+    return {roots, kept, volumeDev}
 }
 
 /**
@@ -627,6 +811,7 @@ export async function sweepHostThrowawayFolders({
             estimatedRemovedBytes: 0,
             removed,
             kept,
+            keptReasonCounts     : {},
             summaryLine          : null
         }
     }
@@ -680,7 +865,7 @@ export async function sweepHostThrowawayFolders({
 
             const
                 childPath = path.join(root.throwawayPath, entry.name),
-                label     = `${root.seat.shortName}/${root.scope}/${entry.name}`;
+                label     = sanitizeSingleLine(`${root.seat.shortName}/${root.scope}/${entry.name}`);
 
             let stat;
             try {
@@ -710,6 +895,11 @@ export async function sweepHostThrowawayFolders({
                 continue
             }
 
+            if (!isValidDeviceId(stat.dev)) {
+                kept.push({label, path: childPath, phase: 'discovery', reason: 'unknown-volume-device', bytes: 0});
+                continue
+            }
+
             if (stat.dev !== root.dev) {
                 kept.push({label, path: childPath, phase: 'discovery', reason: 'mount-crossing', bytes: 0});
                 continue
@@ -730,15 +920,19 @@ export async function sweepHostThrowawayFolders({
 
             const candidate = {
                 label,
-                seat       : root.seat.identity,
-                scope      : root.scope,
-                bucketPath : childPath,
-                realPath   : bucketReal,
-                isoDate    : parsed.isoDate,
-                expiresAtMs: parsed.expiresAtMs,
-                dev        : stat.dev,
-                ino        : stat.ino,
-                mtimeMs    : Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0
+                seat         : root.seat.identity,
+                scope        : root.scope,
+                seatBasePath : root.seatBasePath,
+                seatBaseIno  : root.seatBaseIno,
+                throwawayPath: root.throwawayPath,
+                throwawayIno : root.throwawayIno,
+                bucketPath   : childPath,
+                realPath     : bucketReal,
+                isoDate      : parsed.isoDate,
+                expiresAtMs  : parsed.expiresAtMs,
+                dev          : stat.dev,
+                ino          : stat.ino,
+                mtimeMs      : Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0
             };
 
             if (parsed.isoDate < todayUtc) {
@@ -769,6 +963,7 @@ export async function sweepHostThrowawayFolders({
             estimatedRemovedBytes: 0,
             removed,
             kept,
+            keptReasonCounts     : {},
             summaryLine          : null
         }
     }
@@ -784,6 +979,23 @@ export async function sweepHostThrowawayFolders({
 
     async function processBucket(candidate, phase) {
         if (signal?.aborted) return {removed: false, stopPressure: false};
+
+        // Re-verify parent throwaway root before probing so a pause created while processing an earlier
+        // bucket immediately preserves the rest of that root's set without probing or unlinking.
+        const rootBefore = await verifyThrowawayRootSafe(candidate, {readdirFn, lstatFn, signal});
+        if (signal?.aborted) return {removed: false, stopPressure: true};
+        if (!rootBefore.safe) {
+            if (rootBefore.reason !== 'aborted') {
+                kept.push({
+                    label : candidate.label,
+                    path  : candidate.bucketPath,
+                    phase,
+                    reason: rootBefore.reason,
+                    bytes : 0
+                })
+            }
+            return {removed: false, stopPressure: false}
+        }
 
         const inspection = await inspectBucketSubtree(candidate.bucketPath, {
             expectedDev: candidate.dev,
@@ -833,8 +1045,35 @@ export async function sweepHostThrowawayFolders({
             return {removed: false, stopPressure: false}
         }
 
-        // Last-responsible-moment recheck closing the gap between open-file probing and removal:
-        // verify identity, absence of newly dropped `.lock`, mount stability, and quiet-window freshness.
+        // In pressure phase, perform the final live volume check BEFORE the last-responsible-moment lock/quiet
+        // recheck so neither live removal nor dry-run preview can race a late lock or write arriving during statfs.
+        if (phase === 'pressure') {
+            currentVolume = await measureVolume(volumePath, {log});
+            const effectiveFree = dryRun
+                ? (currentVolume ? currentVolume.freeBytes + estimatedRemovedBytes : null)
+                : currentVolume?.freeBytes;
+            if (signal?.aborted || !currentVolume || effectiveFree >= minFreeBytes) {
+                return {removed: false, stopPressure: true}
+            }
+        }
+
+        // Last-responsible-moment recheck after every async check (open-file probe and final pressure read):
+        // verify parent throwaway pause/identity, bucket identity, bucket `.lock`, mount stability, and quiet window.
+        const rootAfter = await verifyThrowawayRootSafe(candidate, {readdirFn, lstatFn, signal});
+        if (signal?.aborted) return {removed: false, stopPressure: true};
+        if (!rootAfter.safe) {
+            if (rootAfter.reason !== 'aborted') {
+                kept.push({
+                    label : candidate.label,
+                    path  : candidate.bucketPath,
+                    phase,
+                    reason: rootAfter.reason,
+                    bytes : inspection.bytes
+                })
+            }
+            return {removed: false, stopPressure: false}
+        }
+
         const finalInspection = await inspectBucketSubtree(candidate.bucketPath, {
             expectedDev: candidate.dev,
             expectedIno: candidate.ino,
@@ -881,21 +1120,14 @@ export async function sweepHostThrowawayFolders({
             return {removed: true, stopPressure: false}
         }
 
-        // In pressure phase, re-verify live volume space at the last responsible moment before unlinking:
-        // if another process freed space or statfs became unreadable while lsof ran, do not delete on stale data.
-        if (phase === 'pressure') {
-            currentVolume = await measureVolume(volumePath, {log});
-            if (signal?.aborted || !currentVolume || currentVolume.freeBytes >= minFreeBytes) {
-                return {removed: false, stopPressure: true}
-            }
-        }
-
         if (signal?.aborted) return {removed: false, stopPressure: true};
 
         try {
             await safeRemoveSubtree(candidate.bucketPath, {
-                expectedDev: candidate.dev,
-                expectedIno: candidate.ino,
+                expectedDev         : candidate.dev,
+                expectedIno         : candidate.ino,
+                throwawayPath       : candidate.throwawayPath,
+                expectedThrowawayIno: candidate.throwawayIno,
                 readdirFn,
                 lstatFn,
                 unlinkFn,
@@ -913,9 +1145,13 @@ export async function sweepHostThrowawayFolders({
             return {removed: true, stopPressure: false}
         } catch (error) {
             if (signal?.aborted || error?.message === 'aborted') return {removed: false, stopPressure: true};
-            const reason = error?.code === 'EPERM' || error?.code === 'EACCES' || error?.code === 'EBUSY'
-                ? 'locked-or-permission'
-                : 'remove-failed';
+            const
+                knownReasons = new Set(['lock-file', 'mount-crossing', 'unknown-volume-device', 'identity-changed', 'symlink-bucket', 'symlink-ancestor', 'unreadable-throwaway']),
+                reason       = knownReasons.has(error?.message)
+                    ? error.message
+                    : (error?.code === 'EPERM' || error?.code === 'EACCES' || error?.code === 'EBUSY'
+                        ? 'locked-or-permission'
+                        : 'remove-failed');
             kept.push({
                 label : candidate.label,
                 path  : candidate.bucketPath,
@@ -970,6 +1206,7 @@ export async function sweepHostThrowawayFolders({
                 ? Math.max(0, freeAfterBytes - freeBeforeBytes)
                 : 0),
         hasActivity     = removed.length > 0 || kept.length > 0,
+        keptReasonCounts = summarizeKeptReasons(kept),
         report          = {
             mode,
             at                   : isoNow,
@@ -980,6 +1217,7 @@ export async function sweepHostThrowawayFolders({
             estimatedRemovedBytes,
             removed,
             kept,
+            keptReasonCounts,
             summaryLine          : null
         };
 
