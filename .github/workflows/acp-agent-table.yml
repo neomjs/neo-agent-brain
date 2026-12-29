@@ -137,7 +137,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'pull_request' && '' || 'dev' }}
+          ref: ${{ github.event_name == 'pull_request' && github.sha || 'dev' }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
