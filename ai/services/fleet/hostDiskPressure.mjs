@@ -2,6 +2,7 @@ import {execFile}                                                from 'node:chil
 import fs                                                        from 'node:fs';
 import path                                                      from 'node:path';
 import {promisify}                                               from 'node:util';
+import {THROWAWAY_SEGMENT}                                       from './deriveAgentRepoPath.mjs';
 import {presenceIdentityForAgent, sleepOf}                       from './fleetPresenceStateAdapter.mjs';
 import {HOST_DISK_LIMITS, isBoundedDiskToken, isIsoInstantToken} from './openWorkWakeMessage.mjs';
 
@@ -453,7 +454,7 @@ export async function listSeatExtraWorktrees(seatRoot, {
 
     for (const org of orgDirs) {
         if (signal?.aborted) return [];
-        if (org.name === 'harness' || org.name === 'memory' || org.name.startsWith('.')) continue;
+        if (org.name === 'harness' || org.name === 'memory' || org.name === THROWAWAY_SEGMENT || org.name.startsWith('.')) continue;
 
         const orgPath = path.join(seatRoot, org.name);
         let orgStat;

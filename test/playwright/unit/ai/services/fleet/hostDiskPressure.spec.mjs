@@ -537,15 +537,16 @@ test.describe('hostDiskPressure — host volume probe, worktree census, and epis
                 githubQueries  = 0;
 
             const disk = wireFleetHostDiskPressure({
-                registry: {
+                registry      : {
                     getAgentsRoot: () => '/fixture/agents',
                     listAgents   : () => [{id: 'neo-gpt-emmy', githubUsername: 'neo-gpt-emmy'}]
                 },
-                store    : {load: () => persisted, save: next => { persisted = next }},
-                admitWake: async () => ({messageId: 'MESSAGE:wired'}),
-                isEnabled: () => true,
-                now      : () => nowMs,
-                reconcile: async args => {
+                store         : {load: () => persisted, save: next => { persisted = next }},
+                admitWake     : async () => ({messageId: 'MESSAGE:wired'}),
+                isEnabled     : () => true,
+                now           : () => nowMs,
+                sweepThrowaway: null,
+                reconcile     : async args => {
                     diskCalls++;
                     observedSignal = args.signal;
                     expect(args.volumePath).toBe('/fixture/agents');
@@ -634,11 +635,12 @@ test.describe('hostDiskPressure — host volume probe, worktree census, and epis
                 // Shutdown stop() aborts and drains any active scan and refuses further starts
                 let releaseStop;
                 const stoppingDisk = wireFleetHostDiskPressure({
-                    registry : {getAgentsRoot: () => '/fixture/agents', listAgents: () => [{id: 'neo-gpt-emmy', githubUsername: 'neo-gpt-emmy'}]},
-                    store    : {load: () => null, save: () => {}},
-                    admitWake: async () => ({messageId: 'MESSAGE:stop'}),
-                    now      : () => nowMs,
-                    reconcile: async ({signal}) => {
+                    registry      : {getAgentsRoot: () => '/fixture/agents', listAgents: () => [{id: 'neo-gpt-emmy', githubUsername: 'neo-gpt-emmy'}]},
+                    store         : {load: () => null, save: () => {}},
+                    admitWake     : async () => ({messageId: 'MESSAGE:stop'}),
+                    now           : () => nowMs,
+                    sweepThrowaway: null,
+                    reconcile     : async ({signal}) => {
                         await new Promise(resolve => {
                             releaseStop = resolve;
                             signal?.addEventListener('abort', resolve, {once: true})

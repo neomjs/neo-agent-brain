@@ -51,7 +51,7 @@ test.describe('deriveAgentRepoPath (Fleet Manager repo-provisioning path derivat
         refuse('a'.repeat(101), 'neomjs/neo', /'agentId'/);
     });
 
-    test('the slug is <owner>/<repo> or deeper, and the owners `harness` and `memory` are reserved for the seat', () => {
+    test('the slug is <owner>/<repo> or deeper, and the owners `harness`, `memory`, and `throwaway` are reserved for the seat', () => {
         for (const repoSlug of ['neo', '/neo', 'neomjs/', 'group//project', '../../root', undefined]) {
             expect(() => deriveAgentRepoPath({managedRoot: '/srv/agents', agentId: 'ada', repoSlug})).toThrow();
         }
@@ -64,6 +64,8 @@ test.describe('deriveAgentRepoPath (Fleet Manager repo-provisioning path derivat
             .toThrow(/'harness' is reserved for an agent's harness homes/);
         expect(() => deriveAgentRepoPath({managedRoot: '/srv/agents', agentId: 'ada', repoSlug: 'memory/notes'}))
             .toThrow(/'memory' is reserved for an agent's memory/);
+        expect(() => deriveAgentRepoPath({managedRoot: '/srv/agents', agentId: 'ada', repoSlug: 'throwaway/2027-01-05'}))
+            .toThrow(/'throwaway' is reserved for an agent's throwaway outputs/);
     });
 
     test('the managed root is honored verbatim — same agent/repo under different roots diverges', () => {
