@@ -9,6 +9,7 @@ import AiConfig                        from '../../../../../../../ai/config.temp
 import kbConfig                        from '../../../../../../../ai/mcp/server/knowledge-base/config.template.mjs';
 import {Orchestrator}                  from '../../../../../../../ai/daemons/orchestrator/Orchestrator.mjs';
 import {DataIntegrityDiagnosisService} from '../../../../../../../ai/daemons/orchestrator/services/DataIntegrityDiagnosisService.mjs';
+import {auditChromaVectorCoverage}     from '../../../../../../../ai/scripts/maintenance/checkChromaIntegrity.mjs';
 import {
     CHROMA_159_MIGRATIONS,
     HNSW_HEADER_BYTE_LENGTH,
@@ -78,7 +79,8 @@ async function seedChroma159Store(rootDir, {
             CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT NOT NULL, dimension INTEGER, database_id TEXT NOT NULL);
             CREATE TABLE segments (id TEXT PRIMARY KEY, type TEXT NOT NULL, scope TEXT NOT NULL, collection TEXT NOT NULL);
             CREATE TABLE max_seq_id (segment_id TEXT PRIMARY KEY, seq_id BLOB NOT NULL);
-            CREATE TABLE embeddings_queue (seq_id INTEGER PRIMARY KEY, topic TEXT NOT NULL, id TEXT NOT NULL);
+            CREATE TABLE embeddings_queue (seq_id INTEGER PRIMARY KEY, topic TEXT NOT NULL, id TEXT NOT NULL, operation INTEGER DEFAULT 0, vector BLOB DEFAULT x'01');
+            CREATE TABLE embeddings (segment_id TEXT, embedding_id TEXT);
         `);
 
         const insertMig = db.prepare('INSERT INTO migrations (dir, version) VALUES (?, ?)');
@@ -467,7 +469,7 @@ test.describe('kbDeadElementGatherer — read-only Chroma 1.5.9 observation & is
             for (const row of [
                 extra,
                 {...extra, extraInVectorCount: 0, error: 'failed index read'},
-                {...extra, missingFromVectorCount: 4, error: 'missing index'}
+                {...extra, missingFromVectorCount: 4, error: 'spawn python3 ENOENT'}
             ]) {
                 collections = [row];
                 const result = await service.gatherAndDiagnose();
@@ -504,6 +506,53 @@ test.describe('kbDeadElementGatherer — read-only Chroma 1.5.9 observation & is
             service.destroy();
         }
     });
+
+    for (const [state, queuedTailRows, expected] of [
+        ['absent with a gap', 1, 'quarantine'],
+        ['absent with complete queue', 2, 'circuit-close'],
+        ['unreadable', 1, 'probe-unavailable']
+    ]) {
+        test(`index metadata ${state} reaches the sweep through the coverage audit`, async () => {
+            const {sqlitePath, segmentDir} = await seedChroma159Store(tmpDir, {collectionName: 'neo-agent-memory', queuedTailRows}),
+                  db                       = new Database(sqlitePath);
+
+            try {
+                db.exec("INSERT INTO embeddings VALUES ('meta-seg-1', 'doc-1'), ('meta-seg-1', 'doc-2')");
+            } finally {
+                db.close();
+            }
+            if (state === 'unreadable') await fs.writeFile(path.join(segmentDir, 'index_metadata.pickle'), 'truncated');
+
+            const events = [],
+                  gather = Object.getOwnPropertyDescriptor(Orchestrator.prototype, 'dataIntegrityEvidenceGatherer').get.call({
+                      dataIntegrityServiceId            : 'mc-server',
+                      dataIntegrityCoverageGatherer     : () => auditChromaVectorCoverage({snapshotPath: sqlitePath, persistDir: tmpDir}),
+                      dataIntegrityKbDeadElementGatherer: async () => ({status: 'clean'})
+                  }),
+                  service = Neo.create(DataIntegrityDiagnosisService, {
+                      serviceId          : 'mc-server',
+                      evidenceGatherer   : gather,
+                      systemicCircuitGate: async () => ({open: false, status: 'half-open-probe'}),
+                      recordCircuitEvent : async event => events.push(event.type),
+                      liftQuarantine     : async () => events.push('lift'),
+                      recoveryActuator   : {
+                          async applyHeal({action}) {
+                              events.push(action);
+                              return {status: 'deferred'};
+                          }
+                      }
+                  });
+
+            try {
+                const result = await service.gatherAndDiagnose();
+                expect(result.probes.coverage.status).toBe(expected === 'probe-unavailable' ? expected : 'ok');
+                expect(events).toEqual(expected === 'probe-unavailable' ? [] : [expected]);
+                expect(result.classifications.map(row => row.collection)).toEqual(expected === 'quarantine' ? ['neo-agent-memory'] : []);
+            } finally {
+                service.destroy();
+            }
+        });
+    }
 
     test('AC-5: coverage probe failure (sqlite3 ENOENT) does not block KB dead-element defrag classification and runs zero coverage-class heals', async () => {
         await seedChroma159Store(tmpDir, {curElementCount: 253_743n});

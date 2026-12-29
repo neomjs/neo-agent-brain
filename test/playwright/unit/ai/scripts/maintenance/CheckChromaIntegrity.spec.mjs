@@ -20,6 +20,7 @@ import {
     printHuman,
     probeCollection,
     probeStoredEmbeddingExportability,
+    readVectorIndexIds,
     readVectorQueueTail,
     resolveCollectionNames,
     resolveSqlitePath
@@ -275,6 +276,19 @@ test.describe('checkChromaIntegrity maintenance helpers', () => {
         ]);
     });
 
+    test('only an absent index file establishes an empty persisted map', async () => {
+        const options = {persistDir: '/virtual', vectorSegmentId: 'vec'},
+              denied  = async () => { throw Object.assign(new Error('access denied'), {code: 'EACCES'}); },
+              missing = async () => { throw Object.assign(new Error('no python3'), {code: 'ENOENT'}); };
+
+        const lookup = await readVectorIndexIds({...options, fsModule: {lstat: denied}}),
+              reader = await readVectorIndexIds({...options, fsModule: {lstat: async () => ({})}, execFn: missing});
+
+        expect(lookup).toMatchObject({ok: false, indexFileAbsent: false, error: 'access denied'});
+        expect(reader).toMatchObject({ok: false, error: 'no python3'});
+        expect(reader.indexFileAbsent).not.toBe(true);
+    });
+
     test('audits exact vector coverage with duplicate collection rows and missing pickle files', async () => {
         const tmpDir     = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-chroma-coverage-')),
               sqlitePath = path.join(tmpDir, 'chroma.sqlite3'),
@@ -371,6 +385,7 @@ test.describe('checkChromaIntegrity maintenance helpers', () => {
 
             const missing = result.collections.find(row => row.collectionId === 'collection-b');
             expect(missing).toMatchObject({
+                indexFileAbsent        : true,
                 duplicateCollectionName: true,
                 ok                     : false,
                 metadataRowCount       : 1,
@@ -460,7 +475,7 @@ test.describe('checkChromaIntegrity maintenance helpers', () => {
             sampleSize     : 2,
             includeFullIds : true,
             execFn         : fixtureExecFn,
-            fsModule       : {pathExists: async () => true}
+            fsModule       : {lstat: async () => ({})}
         });
 
         expect(execCoverage.failedCollections).toBe(1);

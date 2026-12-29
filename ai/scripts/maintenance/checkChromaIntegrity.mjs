@@ -377,6 +377,7 @@ export async function readMetadataEmbeddingIds({
 
 /**
  * @summary Reads Chroma's persisted HNSW id map from `index_metadata.pickle` for one vector segment.
+ * Only a missing file is a known empty index. Failure to start the reader can also report ENOENT.
  * @param {Object} options
  * @param {String} options.persistDir
  * @param {String} options.vectorSegmentId
@@ -394,14 +395,21 @@ export async function readVectorIndexIds({
         ? path.join(persistDir, vectorSegmentId, 'index_metadata.pickle')
         : null;
 
-    if (!metadataPath || !await fsModule.pathExists(metadataPath)) {
+    if (!metadataPath) {
+        return {ok: false, path: null, ids: [], error: 'Vector segment id missing'}
+    }
+
+    try {
+        await fsModule.lstat(metadataPath);
+    } catch (error) {
+        const indexFileAbsent = error.code === 'ENOENT';
+
         return {
+            indexFileAbsent,
             ok   : false,
             path : metadataPath,
             ids  : [],
-            error: metadataPath
-                ? `Vector index metadata file not found: ${metadataPath}`
-                : 'Vector segment id missing'
+            error: indexFileAbsent ? `Vector index metadata file not found: ${metadataPath}` : error.message
         }
     }
 
@@ -618,6 +626,7 @@ export function applyVectorQueueTail({
 /**
  * @summary Audits collection-level metadata row coverage against persisted HNSW vector index ids plus
  * any durable `embeddings_queue` tail above the vector segment's `max_seq_id`.
+ * A missing file stays visible to diagnostics. `indexFileAbsent` lets the sweep use the queue alone.
  * @param {Object} options
  * @param {String} options.snapshotPath
  * @param {String} options.persistDir
@@ -696,6 +705,7 @@ export async function auditChromaVectorCoverage({
             metadataSegmentId      : row.metadataSegmentId,
             vectorSegmentId        : row.vectorSegmentId,
             vectorMetadataPath     : vectorResult.path,
+            indexFileAbsent        : vectorResult.indexFileAbsent === true,
             duplicateCollectionName: duplicateNames.has(row.collectionName),
             ok,
             error                  : vectorResult.ok ? null : vectorResult.error,
