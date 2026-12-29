@@ -155,6 +155,32 @@ test.describe('registry-owned env merge', () => {
         )
     });
 
+    test('preserves assignment-like lines inside quoted values, including escaped quotes', () => {
+        const literal = [
+            "# ignored='\n",
+            "export EXAMPLE: 'operator\\'s example\r\n",
+            `${ENV_KEY}=11g'\r\n`,
+            'OTHER="a \\"quoted\\" value\n',
+            `export ${ENV_KEY}: 9g" # tail\n`,
+            'PLAIN=unquoted "text\n\n'
+        ].join('');
+
+        expect(mergePrescribedEnvironment(literal + ENV_KEY + '=8g', '')).toBe(literal)
+    });
+
+    test('removes whole owned statements with either delimiter and keeps adjacent assignments', () => {
+        const input = `export ${ENV_KEY} : 'old\nvalue'\r\n${ENV_KEY}:11g\nKEEP="v" ${ENV_KEY}="9g" NEXT=ok`;
+
+        expect(mergePrescribedEnvironment(input, '')).toBe('KEEP="v" NEXT=ok');
+        expect(mergePrescribedEnvironment(input, 'NEW=1\n')).toBe('KEEP="v" NEXT=ok\nNEW=1\n')
+    });
+
+    test('keeps the line ending of a surviving assignment when the last one is removed', () => {
+        const input = `DOC="one" ${ENV_KEY}="9g" ${ENV_KEY}: 11g\r\nNEXT=two\n`;
+
+        expect(mergePrescribedEnvironment(input, '')).toBe('DOC="one"\r\nNEXT=two\n')
+    });
+
     test('an empty active set removes a stale owned line without touching the rest', () => {
         expect(mergePrescribedEnvironment(`KEEP=1\n${ENV_KEY}=12g\n# tail`, ''))
             .toBe('KEEP=1\n# tail')
@@ -162,6 +188,24 @@ test.describe('registry-owned env merge', () => {
 });
 
 test.describe('persistent carrier and authority gates', () => {
+    test('refuses unterminated quotes without disclosing values or replacing files', async () => {
+        for (const linked of [false, true]) {
+            const paths = pathsFor(linked ? 'linked' : 'regular'),
+                  input = `KEEP='private fixture\n${ENV_KEY}=11g\n`;
+
+            await fs.ensureDir(path.dirname(paths.projectEnvPath));
+            await fs.writeFile(linked ? paths.envPath : paths.projectEnvPath, input);
+            if (linked) await fs.symlink(paths.envPath, paths.projectEnvPath);
+
+            await expect(materializeDeploymentPrescriptions({...paths, adoptExistingEnv: true}))
+                .rejects.toThrow(/^Unterminated quoted value in deployment environment$/);
+            expect((await fs.lstat(paths.projectEnvPath)).isSymbolicLink()).toBe(linked);
+            expect(await fs.readFile(paths.projectEnvPath, 'utf8')).toBe(input);
+            expect(await fs.pathExists(paths.envPath)).toBe(linked);
+            expect(await fs.pathExists(paths.statePath)).toBe(false)
+        }
+    });
+
     test('explicitly adopts a regular project .env, preserves it, and installs the durable symlink', async () => {
         const paths = pathsFor('adopt');
 
@@ -461,8 +505,15 @@ test.describe('operator append through exact delivery receipt', () => {
     test('the host-produced carrier changes the real Compose container limit; empty ledger resolves the default', async () => {
         test.skip(!composeConfigAvailable(), 'docker compose CLI unavailable');
 
-        const active = pathsFor('compose-active'),
-              empty  = pathsFor('compose-empty');
+        const active  = pathsFor('compose-active'),
+              empty   = pathsFor('compose-empty'),
+              literal = `HELP='Sample override:\n${ENV_KEY}=11g'\n`;
+
+        for (const paths of [active, empty]) {
+            await fs.ensureDir(path.dirname(paths.projectEnvPath));
+            await fs.writeFile(paths.projectEnvPath, `${literal}${ENV_KEY}: 10g\n`);
+            expect(resolvedChromaMemory(paths.projectEnvPath)).toBe(String(10 * 1024 ** 3))
+        }
 
         await appendDeploymentPrescription({
             ledgerPath  : active.ledgerPath,
@@ -471,6 +522,9 @@ test.describe('operator append through exact delivery receipt', () => {
         });
         await materializeDeploymentPrescriptions({...active, adoptExistingEnv: true, resolveContext: liveContext});
         await materializeDeploymentPrescriptions({...empty, adoptExistingEnv: true});
+
+        expect(await fs.readFile(empty.envPath, 'utf8')).toBe(literal);
+        expect(await fs.readFile(active.envPath, 'utf8')).toBe(`${literal}${ENV_KEY}=${PRESCRIBED}\n`);
 
         const baseline = resolvedChromaMemory(null);
 
