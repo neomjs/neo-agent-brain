@@ -8,9 +8,13 @@ import MailboxService, {
 import WakeSubscriptionService                                              from './WakeSubscriptionService.mjs';
 import {SYSTEM_SENDER}                                                      from '../../graph/mailboxRoots.mjs';
 import {normalizeAgentIdentityNodeId}                                       from '../../graph/normalizeAgentIdentityNodeId.mjs';
-import {composeOpenWorkWake, deploymentTaskId, validateOpenWorkObservation} from '../fleet/openWorkWakeMessage.mjs';
+import {
+    composeOpenWorkWake, deploymentTaskId, OPEN_WORK_SETTLED_BY_MERGE_KINDS, validateOpenWorkObservation
+} from '../fleet/openWorkWakeMessage.mjs';
 import {ownOpenWorkOf, writeOpenWorkCopy}                                   from './openWorkCopyStore.mjs';
 import {writeHostAxes}                                                      from './hostAxesStore.mjs';
+import {parseOpenWorkWakeIdentity}                                          from './wakeCoalescePolicy.mjs';
+import logger                                                               from '../../mcp/server/memory-core/logger.mjs';
 
 /**
  * @module ai/services/memory-core/openWorkWakeIntake
@@ -97,10 +101,45 @@ async function admitDeploymentUpdate(message) {
 }
 
 /**
+ * @summary Cancels the plane's unanswered notices to people that a merge has settled
+ * ({@link OPEN_WORK_SETTLED_BY_MERGE_KINDS}). Such a notice counts as an open question until somebody moves its Task.
+ * Never throws: the merge's own wake is already stored, and what stays open here still ends at its deadline.
+ * @param {Object} db
+ * @param {Object} observation The admitted `post-merge` observation.
+ * @returns {Promise<void>}
+ * @private
+ */
+async function cancelMergedNotices(db, {number, repo}) {
+    const failed = error => logger.error('[open-work] A notice about a merged pull request stays open:', error);
+
+    try {
+        const notices = db.storage.db.prepare(`
+            SELECT m.id, json_extract(m.data, '$.properties') AS properties
+            FROM Nodes h
+                JOIN Edges e ON e.target = h.id AND e.type = 'SENT_TO'
+                JOIN Nodes m ON m.id = e.source
+            WHERE json_extract(h.data, '$.label') = 'AgentIdentity'
+                AND json_extract(h.data, '$.properties.accountType') = 'human'
+                AND json_extract(m.data, '$.properties.task.state') = 'Submitted'
+        `).all();
+
+        for (const {id, properties} of notices) {
+            const about = parseOpenWorkWakeIdentity({properties: JSON.parse(properties)});
+
+            if (about?.repo === repo && about.number === number && OPEN_WORK_SETTLED_BY_MERGE_KINDS.has(about.kind)) {
+                await MailboxService.transitionTask({expectedCurrentState: 'Submitted', newState: 'Canceled', taskId: id}).catch(failed)
+            }
+        }
+    } catch (error) {
+        failed(error)
+    }
+}
+
+/**
  * @summary Admits one open-work observation from the Fleet's human operator, composes its wake and sends it as
  * `@system`. The caller, the observation and the recipient are all checked before anything is written. The caller
  * is recorded as `task.observedBy`, read from the verified request identity, never from the arguments. A repeat of
- * the same wake answers the first receipt.
+ * the same wake answers the first receipt. A merge also ends the open notices to people about it.
  * @param {Object} args `{repo, number, head, kind, episode, to, failedChecks, ciRepair, unblocks, holder}`, per `validateOpenWorkObservation`.
  * @returns {Promise<Object>} The `addMessage` receipt; its `messageId` is what {@link readOpenWorkWakeDelivery} answers for.
  */
@@ -136,7 +175,10 @@ export async function admitOpenWorkWake(args) {
         {agentIdentityNodeId: SYSTEM_SENDER.id, principalClass: 'system', sessionId: 'open-work-wakes'},
         () => deployment
             ? withFileMutex(db.storage.db.name + '.deployment-update', () => admitDeploymentUpdate(payload)).then(({result}) => result)
-            : MailboxService.addMessage(payload, {deferProjection: true})
+            : MailboxService.addMessage(payload, {deferProjection: true}).then(async receipt => {
+                observation.kind === 'post-merge' && await cancelMergedNotices(db, observation);
+                return receipt
+            })
     );
 
     admissions.set(admissionKey, admission);
