@@ -471,12 +471,17 @@ export function buildTaskDefinitions({
         // One-shot KB defrag spawned by the chroma max-runtime recycle once the
         // freshly-restarted daemon is connection-ready. Unified-store-safe (rebuilds the KB
         // collection, preserves Memory Core segment dirs). NOT a continuousTask.
+        // Another task can take the lease after readiness. Exit 0 alone cannot prove work.
         chromaDefrag: {
-            label          : 'chroma defrag (knowledge-base)',
-            command        : nodeBin,
-            args           : [path.join(scriptDir, 'maintenance', 'defragChromaDB.mjs'), '--target', 'knowledge-base'],
-            pidFileName    : 'chroma-defrag.pid',
-            expectedCommand: 'defragChromaDB.mjs'
+            label                   : 'chroma defrag (knowledge-base)',
+            command                 : nodeBin,
+            args                    : [path.join(scriptDir, 'maintenance', 'defragChromaDB.mjs'), '--target', 'knowledge-base', '--json'],
+            pidFileName             : 'chroma-defrag.pid',
+            expectedCommand         : 'defragChromaDB.mjs',
+            captureStdoutJson       : true,
+            requireCompletionDetails: true,
+            completionDetailFields  : ['status'],
+            completionDetailValues  : {status: ['completed']}
         },
         'primary-dev-sync': {
             label          : 'primary checkout dev sync',

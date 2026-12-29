@@ -1,4 +1,4 @@
-import {program}           from 'commander';
+import {Command}           from 'commander';
 import {ChromaClient}      from 'chromadb';
 import {execFileSync}      from 'child_process';
 import crypto              from 'crypto';
@@ -142,20 +142,21 @@ export const TARGETS = {
 };
 
 /**
- * Dynamically loads and adapts the configuration for the specified target.
+ * @summary Dynamically loads and adapts the configuration for the specified target.
  *
  * @param {String} targetName - The name of the target (e.g., 'knowledge-base').
+ * @param {Function} log CLI progress sink.
  * @returns {Promise<Object>} The adapted configuration object {host, path, port, collections}.
  * @throws {Error} If the target is unknown or the config cannot be loaded.
  */
-async function loadConfig(targetName) {
+async function loadConfig(targetName, log) {
     const targetDef = TARGETS[targetName];
     if (!targetDef) {
         throw new Error(`Unknown target: ${targetName}. Valid targets: ${Object.keys(TARGETS).join(', ')}`);
     }
 
     const configAbsPath = path.resolve(__dirname, targetDef.configPath);
-    console.log(`📖 Loading config from: ${configAbsPath}`);
+    log(`📖 Loading config from: ${configAbsPath}`);
 
     try {
         const module = await import(configAbsPath);
@@ -333,15 +334,16 @@ export async function discardAbortedShadow({client, statePath, fsModule = fs} = 
 }
 
 /**
- * Manages backup retention.
+ * @summary Manages backup retention.
  * Policy: Keep the newest `keepMinimum` snapshots, delete older extras after `maxDays`.
  *
  * @param {String} backupDir - The directory containing backups.
  * @param {Object} [retention] Retention policy.
  * @param {Number} [retention.keepMinimum=3] Newest snapshots retained unconditionally.
  * @param {Number} [retention.maxDays=7] Extra snapshots older than this are removed.
+ * @param {Function} [log=console.log] Progress sink.
  */
-export async function cleanOldBackups(backupDir, retention = resolveDefragSnapshotRetention()) {
+export async function cleanOldBackups(backupDir, retention = resolveDefragSnapshotRetention(), log = console.log) {
     try {
         if (!await fs.pathExists(backupDir)) return;
 
@@ -357,7 +359,7 @@ export async function cleanOldBackups(backupDir, retention = resolveDefragSnapsh
 
         for (const backup of backups.slice(keepMinimum)) {
             if (backup.time < cutoff) {
-                console.log(`   🗑️  Removing old backup: ${backup.name}`);
+                log(`   🗑️  Removing old backup: ${backup.name}`);
                 await fs.remove(backup.path);
             }
         }
@@ -388,19 +390,22 @@ async function getDirSize(dir) {
  * This is critical for reclaiming disk space after mass deletions.
  *
  * @param {String} dbDir - The directory containing chroma.sqlite3.
+ * @param {Object} options
+ * @param {Function} options.log CLI progress sink.
+ * @param {Boolean} [options.json] Reserve stdout for the completion record.
  */
-function vacuumSqlite(dbDir) {
+function vacuumSqlite(dbDir, {log, json}) {
     const sqlitePath = path.join(dbDir, 'chroma.sqlite3');
     if (fs.existsSync(sqlitePath)) {
-        console.log(`   🧹 Running SQLite VACUUM on ${sqlitePath}...`);
+        log(`   🧹 Running SQLite VACUUM on ${sqlitePath}...`);
         try {
-            execFileSync('sqlite3', [sqlitePath, 'VACUUM;'], {stdio: 'inherit'});
-            console.log(`   ✅ VACUUM complete.`);
+            execFileSync('sqlite3', [sqlitePath, 'VACUUM;'], {stdio: json ? ['ignore', 'ignore', 'inherit'] : 'inherit'});
+            log(`   ✅ VACUUM complete.`);
         } catch (e) {
             console.warn(`   ⚠️  VACUUM failed (sqlite3 CLI might be missing?): ${e.message}`);
         }
     } else {
-        console.log(`   ℹ️  No chroma.sqlite3 found to vacuum.`);
+        log(`   ℹ️  No chroma.sqlite3 found to vacuum.`);
     }
 }
 
@@ -1502,14 +1507,15 @@ function formatMemoryCoreResultStatus(result, dryRun) {
  * @param {Object} options.collection Chroma collection handle.
  * @param {String[]} options.chunk Batch of IDs to fetch.
  * @param {Function} options.appendRows Accumulator callback receiving Chroma get payloads.
+ * @param {Function} options.log CLI progress sink.
  * @returns {Promise<void>}
  */
-async function extractCollectionChunk({collection, chunk, appendRows}) {
+async function extractCollectionChunk({collection, chunk, appendRows, log}) {
     try {
         appendRows(await collection.get({ids: chunk, include: FETCH_INCLUDE}));
-        console.log('ok');
+        log('ok');
     } catch (e) {
-        console.log(`\n     ⚠️ Chunk failed (${e.message}). Falling back to item-by-item extraction...`);
+        log(`\n     ⚠️ Chunk failed (${e.message}). Falling back to item-by-item extraction...`);
         let rescued = 0;
 
         for (const id of chunk) {
@@ -1523,33 +1529,41 @@ async function extractCollectionChunk({collection, chunk, appendRows}) {
                 // Silently skip corrupted ghost entries to avoid log spam
             }
         }
-        console.log(`     ✅ Rescued ${rescued} items. Skipped ${chunk.length - rescued} corrupted ghost entries.`);
+        log(`     ✅ Rescued ${rescued} items. Skipped ${chunk.length - rescued} corrupted ghost entries.`);
     }
 }
 
 /**
- * @summary Checks the local registry before snapshot and rewrite. Only the KB path proceeds
- * to physical cleanup, after rechecking the post-promotion registry and sibling segments.
- * @returns {Promise<void>}
+ * @summary Builds a fresh parser so the output format is known even if the lease denies entry.
+ * @returns {Command}
  */
-async function defragChromaDB() {
-    program
+export function createDefragCommand() {
+    return new Command()
         .name('defragChromaDB')
         .description('Defragment ChromaDB instances by rewriting data and cleaning orphaned files.')
         .requiredOption('-t, --target <name>', 'Database target (knowledge-base, memory-core)')
         .option('--allow-memory-core', 'Opt in to the Memory Core repair-defrag path (default: fails closed)')
         .option('--dry-run', 'For memory-core, run full enumeration/extraction report without shadow promotion')
-        .parse(process.argv);
+        .option('--json', 'Print one JSON outcome instead of progress for supervised defrag');
+}
 
-    const options    = program.opts();
-    const targetName = options.target;
+/**
+ * @summary Checks the local registry before snapshot and rewrite. Only the KB path proceeds
+ * to physical cleanup, after rechecking the post-promotion registry and sibling segments.
+ * @param {Object} [options] Parsed command options.
+ * @returns {Promise<void>}
+ */
+async function defragChromaDB(options = createDefragCommand().parse().opts()) {
+    const targetName    = options.target,
+          log           = options.json ? () => {} : console.log,
+          writeProgress = options.json ? log : text => process.stdout.write(text);
 
-    console.log(`🧹 Starting Defragmentation for target: ${targetName}`);
+    log(`🧹 Starting Defragmentation for target: ${targetName}`);
 
     try {
         await loadTopLevelAiConfig();
 
-        const config    = await loadConfig(targetName);
+        const config    = await loadConfig(targetName, log);
         const statePath = resolveDefragStatePath({targetName});
 
         assertDefragTargetSupported({targetName, allowMemoryCore: options.allowMemoryCore});
@@ -1567,13 +1581,13 @@ async function defragChromaDB() {
               dummyEf = AiConfig.dummyEmbeddingFunction,
               store   = {client, dbPath: DB_PATH, collectionNames: config.collections, embeddingFunction: dummyEf};
 
-        console.log(`   📂 Database Path: ${DB_PATH}`);
-        console.log(`   🔌 Host: ${config.host}:${config.port}`);
-        console.log(`   📚 Collections: ${config.collections.join(', ')}`);
+        log(`   📂 Database Path: ${DB_PATH}`);
+        log(`   🔌 Host: ${config.host}:${config.port}`);
+        log(`   📚 Collections: ${config.collections.join(', ')}`);
 
         const previous    = await inspectDefragStore(store),
               initialSize = await getDirSize(DB_PATH);
-        console.log(`   📊 Initial Size: ${formatMb(initialSize)} MB`);
+        log(`   📊 Initial Size: ${formatMb(initialSize)} MB`);
 
         // 1. Pre-Nuke Snapshot (Defrag-Internal Safety)
         // Fast physical copy preserving exact HNSW index state. This is defrag-exclusive —
@@ -1583,19 +1597,19 @@ async function defragChromaDB() {
               backupRoot = path.resolve(PROJECT_ROOT, 'dist', 'chromadb-backups', targetName),
               backupPath = path.join(backupRoot, `backup-${timestamp}`);
 
-        console.log(`\n1️⃣  Creating pre-nuke snapshot at ${backupPath}...`);
+        log(`\n1️⃣  Creating pre-nuke snapshot at ${backupPath}...`);
         await fs.ensureDir(backupRoot);
         await fs.copy(DB_PATH, backupPath);
-        console.log(`   ✅ Pre-nuke snapshot created (defrag-exclusive, not the canonical backup).`);
+        log(`   ✅ Pre-nuke snapshot created (defrag-exclusive, not the canonical backup).`);
 
         // 1.1 Cleanup Old Backups
-        await cleanOldBackups(backupRoot, resolveDefragSnapshotRetention());
+        await cleanOldBackups(backupRoot, resolveDefragSnapshotRetention(), log);
 
         // Memory Core uses the snapshot to enumerate IDs without fetching missing embeddings.
         if (targetName === 'memory-core') {
             const dryRun = options.dryRun === true;
 
-            console.log(dryRun
+            log(dryRun
                 ? `\n3️⃣  Memory Core repair-defrag DRY-RUN: full-enumeration extract + re-embed report (no shadow promotion)...`
                 : `\n3️⃣  Memory Core repair-defrag: full-enumeration extract + re-embed + shadow-promote...`);
             const {default: TextEmbeddingService} = await import('../../services/memory-core/TextEmbeddingService.mjs');
@@ -1604,7 +1618,7 @@ async function defragChromaDB() {
             // falling out of recovery as unrecoverable. The safe-budget leaf is read at the use site.
             const embedBudgetTokens = AiConfig.localModels.embedding.safeProcessingLimitTokens;
             const {results}         = await repairMemoryCoreCollectionsViaFullEnumeration({
-                client,
+                client, log,
                 collections      : config.collections,
                 snapshotPath     : path.join(backupPath, 'chroma.sqlite3'),
                 persistDir       : backupPath,
@@ -1616,8 +1630,8 @@ async function defragChromaDB() {
                 resumeState
             });
 
-            results.forEach(result => console.log(formatMemoryCoreResultStatus(result, dryRun)));
-            console.log(`   📊 Final Size: ${formatMb(await getDirSize(DB_PATH))} MB`);
+            results.forEach(result => log(formatMemoryCoreResultStatus(result, dryRun)));
+            log(`   📊 Final Size: ${formatMb(await getDirSize(DB_PATH))} MB`);
 
             // Fail loud at the operator boundary: non-clean repair work is NOT a successful repair
             // (mirrors the KB extractionErrors / hasRestoreErrors -> process.exit(1) discipline below).
@@ -1634,7 +1648,7 @@ async function defragChromaDB() {
                               results, statePath, auditDir,
                               provider     : config.embeddingProvider,
                               contextBudget: embedBudgetTokens,
-                              writeLog     : settledCount => console.log(`   ♻️  Autonomous accepted-loss: all ${settledCount} non-clean collection(s) held only bounded, deterministically-terminal residue — settled + recorded to ${path.join(auditDir, 'auto-accepted-loss.jsonl')} and ${path.join(auditDir, 'auto-accepted-loss-state.json')}, and the defrag marker cleared so the next run is unblocked. No operator page; zero ack.`)
+                              writeLog     : settledCount => log(`   ♻️  Autonomous accepted-loss: all ${settledCount} non-clean collection(s) held only bounded, deterministically-terminal residue — settled + recorded to ${path.join(auditDir, 'auto-accepted-loss.jsonl')} and ${path.join(auditDir, 'auto-accepted-loss-state.json')}, and the defrag marker cleared so the next run is unblocked. No operator page; zero ack.`)
                           });
 
                     if (settlement.settled) return;
@@ -1650,29 +1664,29 @@ async function defragChromaDB() {
         }
 
         // 3. Extract All Data (Multi-Collection)
-        console.log(`\n3️⃣  Fetching data from all collections...`);
+        log(`\n3️⃣  Fetching data from all collections...`);
         const buffer           = {};
         let   extractionErrors = false;
 
         for (const colName of config.collections) {
-            console.log(`   Processing collection: ${colName}`);
+            log(`   Processing collection: ${colName}`);
             try {
                 const collection = await client.getCollection({name: colName, embeddingFunction: dummyEf});
-                console.log(`     Found ${await collection.count()} items.`);
+                log(`     Found ${await collection.count()} items.`);
 
                 const colData    = {ids: [], embeddings: [], metadatas: [], documents: []},
                       appendRows = src => ['ids', ...FETCH_INCLUDE].forEach(key => colData[key].push(...src[key])),
                       // 3.1 Fetch all IDs first (avoids HNSW index to prevent "Error finding id")
                       allIds     = await listCollectionIds({collection});
 
-                console.log(`     Fetched ${allIds.length} IDs. Now extracting data...`);
+                log(`     Fetched ${allIds.length} IDs. Now extracting data...`);
 
                 // 3.2 Fetch full data in chunks, with graceful fallback for corrupted embeddings
                 const chunkSize = 500;
                 for (let i = 0; i < allIds.length; i += chunkSize) {
                     const chunk = allIds.slice(i, i + chunkSize);
-                    process.stdout.write(`     Extracting data for IDs ${i} to ${i + chunk.length}... `);
-                    await extractCollectionChunk({collection, chunk, appendRows});
+                    writeProgress(`     Extracting data for IDs ${i} to ${i + chunk.length}... `);
+                    await extractCollectionChunk({collection, chunk, appendRows, log});
                 }
 
                 buffer[colName] = colData;
@@ -1691,25 +1705,25 @@ async function defragChromaDB() {
         // 4. Shadow Load + Promote
         // Load a replacement collection first, then perform the bounded live->parking /
         // shadow->canonical rename pair. The canonical collection is never deleted up-front.
-        console.log(`\n4️⃣  Rewriting Collections via Shadow Promotion...`);
+        log(`\n4️⃣  Rewriting Collections via Shadow Promotion...`);
         let hasRestoreErrors = false;
 
         for (const colName of config.collections) {
             try {
                 const data = buffer[colName];
                 if (!data || data.ids.length === 0) {
-                    console.log(`   Skipping ${colName} (No data)`);
+                    log(`   Skipping ${colName} (No data)`);
                     continue;
                 }
 
-                console.log(`   Rewriting ${colName}...`);
+                log(`   Rewriting ${colName}...`);
                 const result = await rewriteCollectionViaShadowPromotion({
-                    client, collectionName: colName, data, embeddingFunction: dummyEf, statePath,
+                    client, collectionName: colName, data, embeddingFunction: dummyEf, statePath, log, writeProgress,
                     stateBase: {targetName, dbPath: DB_PATH, snapshotPath: backupPath, startedAt: new Date(timestamp).toISOString()}
                 });
 
-                console.log(`     Promoted ${result.shadowName} to ${colName}.`);
-                if (result.parkingDeleted) console.log(`     Deleted parked pre-defrag collection ${result.parkingName}.`);
+                log(`     Promoted ${result.shadowName} to ${colName}.`);
+                if (result.parkingDeleted) log(`     Deleted parked pre-defrag collection ${result.parkingName}.`);
                 else console.warn(`     Parked pre-defrag collection remains for manual cleanup: ${result.parkingName}.`);
             } catch (e) {
                 console.error(`❌ Failed to restore ${colName}: ${e.message}`);
@@ -1726,25 +1740,25 @@ async function defragChromaDB() {
         const liveSegmentIds = resolveLiveSegmentIds({dbPath: DB_PATH});
         await inspectDefragStore({...store, previous, liveSegmentIds});
         await clearDefragState({statePath});
-        console.log(`   Live segments: ${liveSegmentIds.size}`);
+        log(`   Live segments: ${liveSegmentIds.size}`);
 
-        const {kept, removed} = await cleanOrphanedSegmentDirs({dbPath: DB_PATH, liveSegmentIds});
-        console.log(`   Kept ${kept.length} live segment dirs; removed ${removed.length} orphans.`);
+        const {kept, removed} = await cleanOrphanedSegmentDirs({dbPath: DB_PATH, liveSegmentIds, log});
+        log(`   Kept ${kept.length} live segment dirs; removed ${removed.length} orphans.`);
 
         // 6. Vacuum (SQLite)
-        console.log(`\n6️⃣  Vacuuming SQLite Database...`);
-        vacuumSqlite(DB_PATH);
+        log(`\n6️⃣  Vacuuming SQLite Database...`);
+        vacuumSqlite(DB_PATH, {log, json: options.json});
 
-        console.log(`\n🎉 Defragmentation Complete!`);
+        log(`\n🎉 Defragmentation Complete!`);
 
         // Final Size Check & Reporting
         const finalSize        = await getDirSize(DB_PATH),
               reduction        = initialSize - finalSize,
               reductionPercent = initialSize > 0 ? (reduction / initialSize) * 100 : 0;
 
-        console.log(`   📉 Initial Size : ${formatMb(initialSize)} MB`);
-        console.log(`   📉 Final Size   : ${formatMb(finalSize)} MB`);
-        console.log(`   🔥 Reduction    : ${formatMb(reduction)} MB (${reductionPercent.toFixed(1)}%)`);
+        log(`   📉 Initial Size : ${formatMb(initialSize)} MB`);
+        log(`   📉 Final Size   : ${formatMb(finalSize)} MB`);
+        log(`   🔥 Reduction    : ${formatMb(reduction)} MB (${reductionPercent.toFixed(1)}%)`);
 
     } catch (e) {
         console.error(`\n❌ Fatal Error: ${e.message}`);
@@ -1754,13 +1768,14 @@ async function defragChromaDB() {
 }
 
 /**
- * Runs the standalone defrag CLI under the shared heavy-maintenance lease.
+ * @summary Runs defrag under the shared heavy-maintenance lease. A held lease reports a skip to the supervisor.
  *
  * The exported defrag implementation remains lease-free for tests and controlled
  * module callers. Only direct CLI execution acquires the cross-process lease, so a
  * manually started defrag is visible to the orchestrator before other heavy tasks run.
  *
  * @param {Object} options
+ * @param {String[]} [options.argv] CLI arguments including the Node and script paths.
  * @param {Function} [options.runDefrag=defragChromaDB] Defrag implementation seam.
  * @param {Function} [options.withLease=withHeavyMaintenanceLease] Lease wrapper seam.
  * @param {Object} [options.output=console] Terminal sink.
@@ -1768,16 +1783,18 @@ async function defragChromaDB() {
  * @returns {Promise<*>}
  */
 export async function runDefragChromaDBCli({
+    argv,
     runDefrag = defragChromaDB,
     withLease = withHeavyMaintenanceLease,
     output    = console,
     exit      = code => process.exit(code)
 } = {}) {
-    let outcome;
+    const options = argv && createDefragCommand().parse(argv).opts();
+    let   outcome;
 
     try {
         outcome = await withLease(
-            () => runDefrag(),
+            () => runDefrag(options),
             {
                 leasePath   : resolveHeavyMaintenanceLeasePath({dataDir: AiConfig.orchestrator.dataDir}),
                 owner       : 'defrag',
@@ -1791,16 +1808,21 @@ export async function runDefragChromaDBCli({
         return exit(1)
     }
 
-    if (outcome?.status === 'held') {
+    if (options?.json) {
+        output.log(JSON.stringify(outcome.status === 'held'
+            ? {deferred: true, reason: 'heavy-maintenance-lease-held'}
+            : {status: 'completed'}));
+    } else if (outcome?.status === 'held') {
         const held = outcome.lease;
-        output.log(`⏸️  Deferred: heavy-maintenance lease held by '${held.owner}' (reason='${held.reason}', pid=${held.pid}, acquiredAt=${held.acquiredAt}).`);
+        output.log(held
+            ? `⏸️  Deferred: heavy-maintenance lease held by '${held.owner}' (reason='${held.reason}', pid=${held.pid}, acquiredAt=${held.acquiredAt}).`
+            : '⏸️  Deferred: heavy-maintenance lease unavailable during handoff.');
         output.log('   This script will not run while another heavy-maintenance task is active. Re-invoke once the active owner completes.');
-        return exit(0)
     }
 
     return exit(0)
 }
 
 if (isEntryModule(import.meta.url)) {
-    runDefragChromaDBCli();
+    runDefragChromaDBCli({argv: process.argv});
 }

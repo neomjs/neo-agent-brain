@@ -1,5 +1,6 @@
-import 'neo.mjs/src/Neo.mjs';
+import Neo from 'neo.mjs/src/Neo.mjs';
 import 'neo.mjs/src/core/_export.mjs';
+import {EventEmitter}          from 'node:events';
 import {test, expect}          from '@playwright/test';
 import {mkdtemp, readFile, rm} from 'fs/promises';
 import os                      from 'os';
@@ -10,6 +11,7 @@ import {
     applyAutonomousSettlement,
     assertDefragTargetSupported,
     assertNoIncompleteDefragState,
+    createDefragCommand,
     createUnrecoverablePreview,
     formatMemoryCoreRepairProgress,
     formatUnrecoverablePreview,
@@ -22,6 +24,9 @@ import {
     writeDefragState
 } from '../../../../../../ai/scripts/maintenance/defragChromaDB.mjs';
 import {extractMemoryCoreCollectionData} from '../../../../../../ai/scripts/maintenance/repairMemoryCoreStoredEmbeddings.mjs';
+import {buildTaskDefinitions}            from '../../../../../../ai/daemons/orchestrator/taskDefinitions.mjs';
+import {ProcessSupervisorService}        from '../../../../../../ai/daemons/orchestrator/services/ProcessSupervisorService.mjs';
+import {TaskStateService}                from '../../../../../../ai/daemons/orchestrator/services/TaskStateService.mjs';
 import AiConfig                          from '../../../../../../ai/mcp/server/memory-core/config.template.mjs';
 
 test('addCollectionData keeps a turn stored without its document without one and sanitizes every other document (#128)', async () => {
@@ -532,6 +537,94 @@ test.describe('repairMemoryCoreCollectionViaResumableShadow (#14020)', () => {
 });
 
 test.describe('runDefragChromaDBCli (#14020)', () => {
+    test('the CLI reserves JSON for explicit requests and retains target validation', () => {
+        const command = args => createDefragCommand().exitOverride()
+            .configureOutput({writeOut() {}, writeErr() {}})
+            .parse(args, {from: 'user'}).opts();
+
+        expect(command(['--target', 'knowledge-base'])).toEqual({target: 'knowledge-base'});
+        expect(command(['-t', 'memory-core', '--allow-memory-core', '--dry-run'])).toEqual({
+            target: 'memory-core', allowMemoryCore: true, dryRun: true
+        });
+        expect(() => command(['--target', 'knowledge-base', '--unknown'])).toThrow(/unknown option/);
+        expect(() => command(['--target'])).toThrow(/argument missing/);
+        expect(() => command(['--json'])).toThrow(/required option/);
+        expect(createDefragCommand().helpInformation()).toContain('--json');
+    });
+
+    test('a supervised defrag records a held lease as skipped and preserves both clocks on disk', async () => {
+        const dataDir         = await mkdtemp(path.join(os.tmpdir(), 'neo-defrag-child-')),
+              stateFile       = path.join(dataDir, 'state.json'),
+              {chromaDefrag}  = buildTaskDefinitions(),
+              taskDefinitions = {chromaDefrag},
+              options         = {stateFile, taskDefinitions, writeLogFn: () => {}},
+              ledger          = Neo.create(TaskStateService, options),
+              events          = [],
+              supervisor      = Neo.create(ProcessSupervisorService, {
+                  dataDir, taskDefinitions, taskStateService: ledger,
+                  healthService: {recordTaskOutcome: (name, status, details) => events.push({status, details})},
+                  spawnFn      : () => child,
+                  writeLog     : () => {}
+              });
+        let child;
+
+        try {
+            ledger.configure(options);
+            const invalid = ['', 'not-json', 'x'.repeat(65537), '{}', '[]', '0', '{"deferred":true}', '{"status":"failed"}'];
+
+            for (const mode of ['held', 'completed', 'held', 'failed', ...invalid]) {
+                ledger.markFailed('chromaDefrag', 1);
+                const before = ledger.readState().chromaDefrag,
+                      stdout = [];
+
+                let runs = 0;
+                child = Object.assign(new EventEmitter(), {stdout: new EventEmitter()});
+                expect(supervisor.runTask('chromaDefrag', 'chroma-recycle-defrag')).toBe(true);
+
+                const code = await runDefragChromaDBCli({
+                    argv     : [chromaDefrag.command, ...chromaDefrag.args],
+                    runDefrag: async () => {
+                        runs++;
+                        if (mode === 'failed') throw new Error('test failure');
+                    },
+                    withLease: async task => mode === 'held'
+                        ? {status: 'held', lease: {owner: 'backup'}}
+                        : {status: 'completed', result: await task()},
+                    output: {log: line => stdout.push(line), error: () => {}},
+                    exit  : value => value
+                });
+                expect(runs).toBe(mode === 'held' ? 0 : 1);
+                expect(code).toBe(mode === 'failed' ? 1 : 0);
+
+                if (mode === 'completed') expect(stdout).toEqual(['{"status":"completed"}']);
+                if (mode === 'held') expect(stdout).toEqual(['{"deferred":true,"reason":"heavy-maintenance-lease-held"}']);
+
+                const raw = invalid.includes(mode) ? mode : stdout.join('\n');
+                child.stdout.emit('data', raw);
+                child.emit('close', code);
+                const saved = JSON.parse(await readFile(stateFile, 'utf8')).chromaDefrag;
+
+                if (mode === 'completed') {
+                    expect(saved.lastSuccessAt).toBeTruthy();
+                    expect(saved.lastCompletion).toEqual({status: 'completed'});
+                    expect(saved.failureStreakStartedAt).toBeNull();
+                    expect(events.at(-1).status).toBe('completed');
+                } else {
+                    expect(saved.lastSuccessAt).toBe(before.lastSuccessAt);
+                    expect(saved.failureStreakStartedAt).toBe(before.failureStreakStartedAt);
+                    expect(saved.lastExitCode).toBe(mode === 'failed' ? 1 : null);
+                }
+                if (mode === 'held') {
+                    expect(events.at(-1)).toMatchObject({status: 'skipped', details: {reasonCode: 'heavy-maintenance-lease-held'}});
+                }
+            }
+        } finally {
+            supervisor.destroy();
+            ledger.destroy();
+            await rm(dataDir, {recursive: true, force: true});
+        }
+    });
+
     test('runs standalone defrag inside the shared heavy-maintenance lease', async () => {
         const calls = {
             lease: [],
@@ -564,6 +657,19 @@ test.describe('runDefragChromaDBCli (#14020)', () => {
             metadata    : {script: 'ai/scripts/maintenance/defragChromaDB.mjs'}
         }]);
         expect(calls.exit).toEqual([0]);
+    });
+
+    test('a contended lease can defer before the owner is readable', async () => {
+        const logs = [];
+        const code = await runDefragChromaDBCli({
+            withLease: async () => ({status: 'held', guardContended: true, lease: null}),
+            runDefrag: async () => { throw new Error('unexpected defrag'); },
+            output   : {log: line => logs.push(line)},
+            exit     : result => result
+        });
+
+        expect(code).toBe(0);
+        expect(logs[0]).toContain('Deferred: heavy-maintenance lease unavailable');
     });
 
     test('defers without running defrag when another heavy task holds the lease', async () => {
