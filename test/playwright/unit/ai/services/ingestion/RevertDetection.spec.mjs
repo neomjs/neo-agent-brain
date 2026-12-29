@@ -2,20 +2,25 @@ import {test, expect}                   from '@playwright/test';
 import {parseRevertTrailer, isRevertOf} from '../../../../../../ai/services/ingestion/RevertDetection.mjs';
 
 test.describe('ai/services/ingestion/RevertDetection', () => {
-    const merge   = 'aa77b99d059a5cf932d8fa1fe6536dba7a65e461',
-          parent  = '6107629dcdc0f14c2615cfe76eb0f95234058453',
-          trailer = `This reverts commit ${merge}, reversing\nchanges made to ${parent}.`;
+    const merge  = 'aa77b99d059a5cf932d8fa1fe6536dba7a65e461',
+          parent = '6107629dcdc0f14c2615cfe76eb0f95234058453',
+          first  = `This reverts commit ${merge}, reversing`,
+          second = `changes made to ${parent}.`;
 
     test('a merge revert targets the merge alone, never its retained parent', () => {
-        for (const body of [trailer, trailer.replace('\n', '\r\n')]) {
-            expect(parseRevertTrailer(`Revert "Merge"\n\n${body}\nThis reverts commit ABC1234.`)).toEqual([merge, 'abc1234']);
+        for (const eol of ['\n', '\r\n']) {
+            const body = ['Revert "Merge"', '', first, second, 'This reverts commit ABC1234.'].join(eol);
+
+            expect(parseRevertTrailer(body)).toEqual([merge, 'abc1234']);
             expect(isRevertOf(body, merge)).toBe(true);
             expect(isRevertOf(body, parent)).toBe(false);
         }
     });
 
     test('rejects incomplete or quoted merge reversals', () => {
-        for (const body of [trailer.split('\n')[0], trailer.replace(parent, 'broken'), '> ' + trailer, trailer + ' discussed']) {
+        const trailer = `${first}\n${second}`;
+
+        for (const body of [first, `${first}\nchanges made to broken.`, '> ' + trailer, trailer + ' discussed']) {
             expect(parseRevertTrailer(body)).toEqual([]);
         }
     });
