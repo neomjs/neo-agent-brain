@@ -18,7 +18,7 @@ The fork between them is the [#10572](https://github.com/neomjs/neo/issues/10572
 
 ## Transport and auth model
 
-The KB MCP server runs dual-transport (`ai/mcp/server/knowledge-base/Server.mjs`): `stdio` for a local single-repo deployment, or `streamable-http` for a cloud deployment serving remote tenants — selected by `aiConfig.transport` with `aiConfig.mcpHttpPort`. `ingest_source_files` is transport-gated: it is listed and callable only when the KB server runs with `transport === 'streamable-http'`. Local `stdio` clients do not see it and direct calls fail closed with guidance to use the local CLI/service path instead. The `ai:ingest-tenant` CLI is **not** a remote facade — it imports the KB services directly and runs on the deployment host.
+The [full-plane KB server](../../../ai/mcp/server/knowledge-base/Server.mjs) exposes `ingest_source_files` over `streamable-http`. The cloud operator runs `ai:ingest-tenant` on the deployment host, where the CLI imports the KB services directly.
 
 The deployable repo-push path is `npm run ai:kb-push-client`. It is a tenant-side MCP client wrapper around `ingest_source_files`:
 
@@ -108,13 +108,13 @@ This client is the current #11743 MCP-over-StreamableHTTP answer. A non-MCP HTTP
 
 ## The bulk facade — `npm run ai:ingest-tenant`
 
-For the volume the gate rejects, the Phase 2C CLI streams a JSONL file into the ingestion service:
+One raw file and a second file with 50 parsed chunks count as 51 units. At the default limit of 50, the hook can split the push into two calls. For a backfill, the cloud operator can instead run the following command from the [cloud package](https://github.com/neomjs/neo-agent-brain/blob/dev/cloud/package.json) on the deployment host.
 
 ```bash
-npm run ai:ingest-tenant -- <tenantId> (--from-file <path.jsonl> | --from-stdin) [--batch-size <n>]
+npm run ai:ingest-tenant -- <tenantId> --from-file <path.jsonl> [--batch-size <n>]
 ```
 
-- **Input** — JSONL, one ingestion `files` entry per line: a `parsed-chunk-v1` record, or a raw `{sourcePath, content}` payload the server will parse. A line that fails `JSON.parse` is counted as a `KB_INGEST_CLI_JSONL_PARSE_FAILED` error and skipped — one malformed line never aborts the stream.
+- **Input** — Write one `files` entry per JSONL line. The example takes two lines, one for the raw `{sourcePath, content}` object and one for the object containing `parsedChunks`. A single `parsed-chunk-v1` record also works. Use `--from-stdin` in place of `--from-file <path.jsonl>` to read a stream. The CLI skips malformed lines and records `KB_INGEST_CLI_JSONL_PARSE_FAILED`.
 - **`--batch-size`** — records per `ingestSourceFiles` call (default 500); the stream is flushed batch-by-batch, so a multi-thousand-record import never materializes the whole corpus in memory.
 - **Heavy-maintenance lease** — the run holds the shared heavy-maintenance lease so a bulk import cannot collide with `ai:sync-kb` or the orchestrator's `kbSync` task on the unified `knowledge-base` collection. If another holder has the lease, the run prints `Deferred: heavy-maintenance lease held by '<owner>'` and exits 0 — re-invoke once the holder completes.
 
@@ -161,7 +161,7 @@ The example combines **tombstones + revision-boundary** — the precise-but-chea
 
 `ingestSourceFiles` does not throw for per-file problems. It returns a summary whose `errors` array accumulates structured `{code, message}` entries — a non-empty array does **not** imply total failure (sibling files in the same batch may have ingested cleanly). A caller should:
 
-- treat `KB_INGEST_VOLUME_EXCEEDED` as "split the batch / use the bulk CLI", not as a failure;
+- handle `KB_INGEST_VOLUME_EXCEEDED` as a refused push. The push client exits with status 1. Split the batch and retry, or arrange a bulk import for the file entries.
 - surface a non-empty `errors` array to the developer — fail the hook — so a malformed file or an unregistered parser is not silently dropped;
 - treat the bulk CLI's non-zero exit code the same way — it exits non-zero whenever `errors` is non-empty.
 

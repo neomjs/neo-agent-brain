@@ -304,9 +304,8 @@ paths:
 
         **Volume gate:** when the batch volume exceeds `mcpSyncMaxChunks`
         (default 50) this tool refuses up-front and returns a `KB_INGEST_VOLUME_EXCEEDED`
-        payload instead of embedding synchronously — split the batch into smaller
-        `ingest_source_files` calls. Batch volume = the summed `parsedChunks` length
-        across `files`, counting each raw (un-parsed) file as 1.
+        payload. Split the batch or ask the cloud operator to run `ai:ingest-tenant`
+        for a backfill. Each raw file counts once and each `parsedChunks` entry counts once.
 
         **Maintenance gate:** while a heavy-maintenance lease with KB-write exclusion is
         active, this tool refuses without writing to ChromaDB and returns a retryable
@@ -1466,9 +1465,7 @@ components:
         bulkPath:
           type: string
           nullable: true
-          description: |
-            Runnable bulk-ingestion command. Currently `null` — the tenant-scoped bulk
-            ingestion facade is Phase 2C; until it ships, split the batch (see `message`).
+          description: Null. The cloud operator supplies the tenant and input for `ai:ingest-tenant`.
         batchSize:
           type: integer
           description: The computed batch volume that exceeded the threshold.
