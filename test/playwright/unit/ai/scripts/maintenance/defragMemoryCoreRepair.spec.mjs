@@ -21,7 +21,8 @@ import {
     validateLoadedCollection,
     writeDefragState
 } from '../../../../../../ai/scripts/maintenance/defragChromaDB.mjs';
-import AiConfig                     from '../../../../../../ai/mcp/server/memory-core/config.template.mjs';
+import {extractMemoryCoreCollectionData} from '../../../../../../ai/scripts/maintenance/repairMemoryCoreStoredEmbeddings.mjs';
+import AiConfig                          from '../../../../../../ai/mcp/server/memory-core/config.template.mjs';
 
 test('addCollectionData keeps a turn stored without its document without one and sanitizes every other document (#128)', async () => {
     const adds = [];
@@ -178,6 +179,7 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
             ['live-id', new Error('page failed'), [row], /page failed/],
             ['live-id', ['a', 'b'], [{...row, collectionId: null}], /none match live collection id/],
             ['live-id', ['a', 'b'], [{...row, allIds: 'ab'}], /metadata ids/],
+            ['live-id', ['a', 'b'], [{...row, allIds: {}}], /metadata ids/],
             ['live-id', ['a', 'b'], [{...row, allIds: ['a', 'a']}], /metadata ids/]
         ]) {
             for (const mode of [{dryRun: true}, {}, {resumeState}]) {
@@ -363,196 +365,140 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
 });
 
 test.describe('repairMemoryCoreCollectionViaResumableShadow (#14020)', () => {
-    const embeddingFunction = {name: 'dummy'},
-          embedFn           = async docs => docs.map(() => [0.1, 0.2]);
+    const embedFn = async docs => docs.map(() => [0.1, 0.2]);
 
-    function createCollection({name, ids = []}) {
-        const rows = new Map(ids.map(id => [id, {
-            embedding: [1],
-            metadata : {},
-            document : `doc-${id}`
-        }]));
-
+    function fixture({saved = [], allIds = ['a', 'b'], missingVectorIds = ['b'], resume = true} = {}) {
+        const name       = 'mc-memory', shadowName = 'mc-memory-shadow-resume',
+              states     = [], promotions = [], added = [], created = [], reads = [], effects = [],
+              rows       = new Map(allIds.map(id => [id, {document: `doc-${id}`, metadata: {n: 1}, embedding: [1]}])),
+              staged     = new Map(saved.map(id => [id, structuredClone(rows.get(id))])),
+              collection = (source, id) => ({
+                  id, name: id,
+                  count: async () => source.size,
+                  async get({ids, include, limit, offset = 0}) {
+                      if (!ids) return {ids: [...source.keys()].slice(offset, offset + limit)};
+                      reads.push({id, ids, include});
+                      const keys = ids.filter(k => source.has(k));
+                      if (source === staged) keys.reverse();
+                      if (source === rows && include.includes('embeddings') && ids.some(k => missingVectorIds.includes(k))) {
+                          throw new Error('Tried to read a missing source vector');
+                      }
+                      const result = {ids: keys};
+                      for (const field of include) result[field] = keys.map(k => source.get(k)[field.slice(0, -1)]);
+                      return result
+                  },
+                  async add(data) {
+                      added.push(...data.ids);
+                      data.ids.forEach((key, i) => staged.set(key, {
+                          document: data.documents?.[i] ?? null, metadata: data.metadatas[i], embedding: data.embeddings[i]
+                      }));
+                  }
+              }),
+              live = collection(rows, name), shadow = collection(staged, shadowName),
+              client = {
+                  getCollection   : async ({name: key}) => key === name ? live : shadow,
+                  createCollection: async ({name: key}) => { created.push(key); return shadow }
+              },
+              options = {
+                  client, collectionName: name, collection: live, allIds, missingVectorIds,
+                  statePath      : '/state', stateBase: {targetName: 'memory-core'}, embeddingFunction: {name: 'dummy'},
+                  timestamp      : 123, uuidFactory: () => 'uuid-1', log: () => {},
+                  embedFn        : async docs => { effects.push('provider'); return embedFn(docs) },
+                  resumeState    : resume ? {phase: 'memory-core-repair-shadow-loading', collectionName: name, shadowName} : null,
+                  writeStateFn   : async ({state}) => states.push(state),
+                  promoteLoadedFn: async args => {
+                      promotions.push(args);
+                      return {shadowName: args.shadowName, parkingName: 'mc-memory-parking', parkingDeleted: args.deleteParking !== false}
+                  }
+              };
         return {
-            name,
-            rows,
-            calls: {
-                add: [],
-                get: []
-            },
-            async add(payload) {
-                this.calls.add.push(payload);
-
-                for (let i = 0; i < payload.ids.length; i++) {
-                    rows.set(payload.ids[i], {
-                        embedding: payload.embeddings[i],
-                        metadata : payload.metadatas[i],
-                        document : payload.documents[i]
-                    });
-                }
-            },
-            async count() {
-                return rows.size;
-            },
-            async get({ids, limit, offset = 0, include = []} = {}) {
-                this.calls.get.push({ids, limit, offset, include});
-
-                if (ids) {
-                    return {ids: ids.filter(id => rows.has(id))};
-                }
-
-                return {ids: Array.from(rows.keys()).slice(offset, offset + limit)};
-            }
-        };
-    }
-
-    function createClient(collections = {}) {
-        const registry = new Map(Object.entries(collections));
-        const created  = [];
-
-        return {
-            created,
-            async createCollection({name}) {
-                const collection = createCollection({name});
-                registry.set(name, collection);
-                created.push(collection);
-                return collection;
-            },
-            async getCollection({name}) {
-                const collection = registry.get(name);
-
-                if (!collection) {
-                    throw new Error(`Collection ${name} not found`);
-                }
-
-                return collection;
-            }
-        };
+            live, rows, staged, shadow, states, promotions, reads, added, created, effects,
+            run : overrides => repairMemoryCoreCollectionViaResumableShadow({...options, ...overrides}),
+            full: dryRun => repairMemoryCoreCollectionsViaFullEnumeration({
+                ...options, dryRun, collections: [name],
+                clearStateFn      : async () => effects.push('clear'),
+                auditFn           : async () => ({collections: [{name, collectionId: name, allIds, missingVectorIds}]}),
+                repairCollectionFn: args => repairMemoryCoreCollectionViaResumableShadow({...args, promoteLoadedFn: options.promoteLoadedFn})
+            })
+        }
     }
 
     test('streams recovered batches into a shadow collection and checkpoints loaded count', async () => {
-        const states       = [];
-        const promoteCalls = [];
-        const extractCalls = [];
-        const client       = createClient();
-        const live         = createCollection({name: 'mc-memory'});
-
-        const result = await repairMemoryCoreCollectionViaResumableShadow({
-            client,
-            collectionName  : 'mc-memory',
-            collection      : live,
-            allIds          : ['a', 'b'],
-            missingVectorIds: ['b'],
-            embedFn,
-            embeddingFunction,
-            statePath       : '/state',
-            stateBase       : {targetName: 'memory-core'},
-            extractFn       : async args => {
-                extractCalls.push(args);
-                await args.onDataBatch({ids: ['a'], embeddings: [[1]], documents: ['doc-a'], metadatas: [{}]});
-                await args.onDataBatch({ids: ['b'], embeddings: [[2]], documents: ['doc-b'], metadatas: [{}]});
-                return {unrecoverable: [], counts: {total: 2, intact: 1, reEmbedded: 1, unrecoverable: 0}};
-            },
-            promoteLoadedFn: async args => {
-                promoteCalls.push(args);
-                return {shadowName: args.shadowName, sourceCount: args.sourceIds.length, parkingDeleted: true};
-            },
-            writeStateFn: async args => states.push(args.state),
-            timestamp   : 123,
-            uuidFactory : () => 'uuid-1',
-            log         : () => {}
-        });
-
-        expect(client.created).toHaveLength(1);
-        expect(client.created[0].rows.size).toBe(2);
-        expect(extractCalls[0].collectData).toBe(false);
-        expect(extractCalls[0].skipIds).toEqual([]);
-        expect(states.filter(state => state.phase === 'memory-core-repair-shadow-loading').map(state => state.loadedCount))
-            .toEqual([0, 1, 2]);
-        expect(promoteCalls[0].sourceIds).toEqual(['a', 'b']);
-        expect(result.promotion).toEqual({shadowName: 'mc-memory-shadow-123-uuid-1', sourceCount: 2, parkingDeleted: true});
+        const f = fixture({resume: false}), result = await f.run({extractFn: args => {
+            expect(args.collectData).toBe(false);
+            expect(args.skipIds).toEqual([]);
+            return extractMemoryCoreCollectionData(args)
+        }});
+        expect(f.created).toEqual(['mc-memory-shadow-123-uuid-1']);
+        expect(f.added).toEqual(['a', 'b']);
+        expect(f.states.filter(s => s.phase === 'memory-core-repair-shadow-loading').map(s => s.loadedCount)).toEqual([0, 1, 2]);
+        expect(f.promotions.map(p => p.sourceIds)).toEqual([['a', 'b']]);
+        expect(result.promotion).toMatchObject({shadowName: f.created[0], parkingDeleted: true});
     });
 
-    test('resumes from an existing shadow and skips already loaded ids', async () => {
-        const states       = [];
-        const extractCalls = [];
-        const shadow       = createCollection({name: 'mc-memory-shadow-resume', ids: ['a']});
-        const client       = createClient({'mc-memory-shadow-resume': shadow});
-        const live         = createCollection({name: 'mc-memory'});
+    test('resumes across reordered batches without reading missing vectors or repeating provider work', async () => {
+        const saved = Array.from({length: 1001}, (_, i) => 'row-' + i),
+              f     = fixture({saved, allIds: [...saved, 'last'], missingVectorIds: [saved[0]]});
+        const fields = {type: 'agent-interaction', prompt: 'p', thought: 't', response: 'r'};
+        Object.assign(f.rows.get(saved[0]), {document: null, metadata: fields});
+        Object.assign(f.staged.get(saved[0]), {document: null, metadata: {...fields}, embedding: [2]});
+        f.rows.get(saved[1]).metadata = {x: 1, y: 2};
+        f.staged.get(saved[1]).metadata = {y: 2, x: 1};
+        // Real cosine-store round trip. Exact numeric equality would reject this intact copy.
+        f.rows.get(saved[2]).embedding   = [1, 0.0014000001, 1.2];
+        f.staged.get(saved[2]).embedding = [1, 0.0014000002, 1.2];
+        const dry = await f.full(true);
+        expect(dry.results[0].counts).toMatchObject({resumedExisting: saved.length, intact: 1});
+        expect(f).toMatchObject({states: [], effects: [], added: []});
+        const {counts} = await f.run();
+        expect(counts).toMatchObject({resumedExisting: saved.length, intact: 1});
+        expect(f.created).toEqual([]);
+        expect(f.added).toEqual(['last']);
+        expect(f.effects).toEqual([]);
+        expect(Math.max(...f.reads.map(r => r.ids.length))).toBeLessThan(1000);
+        expect(f.states.filter(s => s.phase === 'memory-core-repair-shadow-loading').map(s => s.loadedCount)).toEqual([1001, 1002]);
+    });
 
-        await repairMemoryCoreCollectionViaResumableShadow({
-            client,
-            collectionName  : 'mc-memory',
-            collection      : live,
-            allIds          : ['a', 'b'],
-            missingVectorIds: ['b'],
-            embedFn,
-            embeddingFunction,
-            statePath       : '/state',
-            resumeState     : {
-                phase     : 'memory-core-repair-shadow-loading',
-                shadowName: 'mc-memory-shadow-resume'
-            },
-            extractFn: async args => {
-                extractCalls.push(args);
-                await args.onDataBatch({ids: ['b'], embeddings: [[2]], documents: ['doc-b'], metadatas: [{}]});
-                return {unrecoverable: [], counts: {total: 2, intact: 0, reEmbedded: 1, unrecoverable: 0, resumedExisting: 1}};
-            },
-            promoteLoadedFn: async () => ({promoted: true}),
-            writeStateFn   : async args => states.push(args.state),
-            log            : () => {}
-        });
-
-        expect(client.created).toHaveLength(0);
-        expect(extractCalls[0].skipIds).toEqual(['a']);
-        expect(shadow.rows.has('a')).toBe(true);
-        expect(shadow.rows.has('b')).toBe(true);
-        expect(states.filter(state => state.phase === 'memory-core-repair-shadow-loading').map(state => state.loadedCount))
-            .toEqual([1, 2]);
+    test('both dry run and repair refuse stale shadow rows without touching the marker or collections', async () => {
+        for (const change of [
+            f => f.rows.get('a').document = 'edited',
+            f => f.rows.get('a').metadata.n++,
+            f => f.rows.get('a').embedding = [1.000001],
+            f => f.rows.get('a').embedding = [1, 0],
+            f => { f.rows.get('a').embedding = [0]; f.staged.get('a').embedding = [1e-12] },
+            f => f.rows.get('b').metadata.response = 'later',
+            f => f.staged.get('b').embedding = [],
+            f => f.staged.get('b').embedding = [NaN],
+            f => f.shadow.id = f.live.id,
+            f => f.shadow.id = null,
+            f => f.shadow.count = async () => 3,
+            f => f.staged.get('b').document = 'reconstructed',
+            f => f.staged.set('extra', f.staged.get('a')),
+            f => f.shadow.get = async () => ({ids: ['a', 'a']}),
+            f => f.shadow.get = async ({ids}) => ids ? {ids} : {ids: ['a', 'b']},
+            f => f.shadow.get = async ({ids}) => ids ? {ids: []} : {ids: ['a', 'b']},
+            f => f.shadow.get = async ({ids}) => { if (ids) throw Error('read failed'); return {ids: ['a', 'b']} }
+        ]) {
+            for (const dryRun of [true, false]) {
+                const f        = fixture({saved: ['a', 'b'], allIds: ['a', 'b', 'c'], missingVectorIds: ['b', 'c']}),
+                      metadata = {type: 'session-init', prompt: 'p', thought: 't', response: 'before'};
+                for (const rows of [f.rows, f.staged]) Object.assign(rows.get('b'), {document: null, metadata: {...metadata}});
+                change(f);
+                await expect(f.full(dryRun)).rejects.toThrow(/shadow|read failed/i);
+                expect(f).toMatchObject({states: [], promotions: [], created: [], effects: [], added: []});
+            }
+        }
     });
 
     test('partially promotes recovered shadow rows and retains parked source on unrecoverable rows', async () => {
-        const states       = [];
-        const promoteCalls = [];
-        const client       = createClient();
-        const live         = createCollection({name: 'mc-memory'});
-
-        const result = await repairMemoryCoreCollectionViaResumableShadow({
-            client,
-            collectionName  : 'mc-memory',
-            collection      : live,
-            allIds          : ['a', 'b'],
-            missingVectorIds: ['b'],
-            embedFn,
-            embeddingFunction,
-            statePath       : '/state',
-            stateBase       : {targetName: 'memory-core'},
-            extractFn       : async args => {
-                await args.onDataBatch({ids: ['a'], embeddings: [[1]], documents: ['doc-a'], metadatas: [{}]});
-                return {unrecoverable: ['b'], counts: {total: 2, intact: 1, reEmbedded: 0, unrecoverable: 1}};
-            },
-            promoteLoadedFn: async args => {
-                promoteCalls.push(args);
-                return {shadowName: args.shadowName, parkingName: 'mc-memory-parking', parkingDeleted: false};
-            },
-            writeStateFn: async args => states.push(args.state),
-            timestamp   : 123,
-            uuidFactory : () => 'uuid-1',
-            log         : () => {}
-        });
-
-        expect(promoteCalls).toHaveLength(1);
-        expect(promoteCalls[0].sourceIds).toEqual(['a']);
-        expect(promoteCalls[0].deleteParking).toBe(false);
-        expect(result.partialPromoted).toBe(true);
-        expect(result.recoveredCount).toBe(1);
-        expect(result.unrecoverable).toEqual(['b']);
-        expect(states.some(state => state.phase === 'memory-core-repair-aborted')).toBe(false);
-        expect(states.find(state => state.partial === true)).toMatchObject({
-            phase             : 'memory-core-repair-shadow-loaded',
-            recoveredCount    : 1,
-            unrecoverableCount: 1,
-            unrecoverable     : ['b']
+        const f = fixture({resume: false});
+        f.rows.get('b').document = '';
+        const result = await f.run();
+        expect(f.promotions).toMatchObject([{sourceIds: ['a'], deleteParking: false}]);
+        expect(result).toMatchObject({partialPromoted: true, recoveredCount: 1, promotion: {parkingDeleted: false}});
+        expect(f.states.some(s => s.phase === 'memory-core-repair-aborted')).toBe(false);
+        expect(f.states.find(s => s.partial)).toMatchObject({
+            phase: 'memory-core-repair-shadow-loaded', recoveredCount: 1, unrecoverableCount: 1, unrecoverable: [{id: 'b'}]
         });
     });
 
@@ -576,27 +522,12 @@ test.describe('repairMemoryCoreCollectionViaResumableShadow (#14020)', () => {
 
     test('malformed id page after a full page stops extraction before any promotion', async () => {
         const fullPage = Array.from({length: 2000}, (_, index) => `id-${index}`);
-        let   extracts = 0, promotes = 0;
-
         for (const badPage of [{ids: null}, {}]) {
-            const shadow = {async get({offset}) { return offset === 0 ? {ids: fullPage} : badPage }};
-
-            await expect(repairMemoryCoreCollectionViaResumableShadow({
-                client        : createClient({'mc-memory-shadow-resume': shadow}),
-                collectionName: 'mc-memory',
-                collection    : createCollection({name: 'mc-memory'}),
-                allIds        : fullPage,
-                embedFn, embeddingFunction, statePath: '/state',
-                resumeState    : {phase: 'memory-core-repair-shadow-loading', shadowName: 'mc-memory-shadow-resume'},
-                extractFn      : async () => { extracts++; return {unrecoverable: [], counts: {}} },
-                promoteLoadedFn: async () => { promotes++; return {promoted: true} },
-                writeStateFn   : async () => {},
-                log            : () => {}
-            })).rejects.toThrow(TypeError);
+            const f = fixture({allIds: fullPage});
+            f.shadow.get = async ({offset}) => offset === 0 ? {ids: fullPage} : badPage;
+            await expect(f.run()).rejects.toThrow(TypeError);
+            expect(f).toMatchObject({states: [], promotions: [], added: [], reads: [], effects: []});
         }
-
-        expect(extracts).toBe(0);
-        expect(promotes).toBe(0);
     });
 });
 

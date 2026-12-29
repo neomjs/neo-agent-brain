@@ -1,12 +1,13 @@
-import {program}       from 'commander';
-import {ChromaClient}  from 'chromadb';
-import {execSync}      from 'child_process';
-import crypto          from 'crypto';
-import fs              from 'fs-extra';
-import path            from 'path';
-import {fileURLToPath} from 'url';
-import Neo             from 'neo.mjs/src/Neo.mjs';
-import AiConfig        from '../../config.mjs';
+import {program}           from 'commander';
+import {ChromaClient}      from 'chromadb';
+import {execSync}          from 'child_process';
+import crypto              from 'crypto';
+import fs                  from 'fs-extra';
+import path                from 'path';
+import {fileURLToPath}     from 'url';
+import {isDeepStrictEqual} from 'node:util';
+import Neo                 from 'neo.mjs/src/Neo.mjs';
+import AiConfig            from '../../config.mjs';
 import {
     resolveHeavyMaintenanceLeasePath,
     withHeavyMaintenanceLease
@@ -84,7 +85,10 @@ const MEMORY_CORE_UNSAFE_MESSAGE  =
     'MC is an irreplaceable store; use backup/restore or a purpose-built repair lane instead of delete/recreate defrag.';
 const ACCEPTED_LOSS_STATE_SCHEMA_VERSION = 1;
 const FETCH_INCLUDE                      = ['embeddings', 'metadatas', 'documents'];
-const formatMb                           = bytes => (bytes / 1024 / 1024).toFixed(2);
+// A cosine-store round trip can change the last bits. Use four float32 epsilons relative
+// to each original coordinate, with no absolute allowance that could erase a small value.
+const VECTOR_RELATIVE_TOLERANCE = 4 * 2 ** -23;
+const formatMb                  = bytes => (bytes / 1024 / 1024).toFixed(2);
 
 registerNeoChromaEmbeddingFunctions({
     dummyEmbeddingFunction: AiConfig.dummyEmbeddingFunction
@@ -480,6 +484,16 @@ export function sanitizeDocuments(documents = []) {
 }
 
 /**
+ * @summary Preserves a documentless turn while normalizing other missing documents for Chroma.
+ * @param {*} document Stored document.
+ * @param {Object|null} metadata Stored metadata.
+ * @returns {String|null}
+ */
+function copyDocument(document, metadata) {
+    return document == null && isTurnMemoryType(metadata?.type) ? null : sanitizeDocuments([document])[0]
+}
+
+/**
  * Adds extracted collection data into a replacement collection in batches.
  *
  * @param {Object} options
@@ -501,19 +515,12 @@ export async function addCollectionData({
 
     for (let i = 0; i < total; i += batchSize) {
         const end  = Math.min(i + batchSize, total),
-              rows = data.ids.slice(i, end).map((id, offset) => {
-                  const document = data.documents[i + offset],
-                        metadata = data.metadatas[i + offset];
-
-                  return {
-                      id,
-                      embedding: data.embeddings[i + offset],
-                      metadata,
-                      // A turn stored without its document stays without one; every other document,
-                      // absent ones included, is sanitized as before.
-                      document : document == null && isTurnMemoryType(metadata?.type) ? null : sanitizeDocuments([document])[0]
-                  };
-              });
+              rows = data.ids.slice(i, end).map((id, offset) => ({
+                  id,
+                  embedding: data.embeddings[i + offset],
+                  metadata : data.metadatas[i + offset],
+                  document : copyDocument(data.documents[i + offset], data.metadatas[i + offset])
+              }));
 
         writeProgress(`     Upserting ${i} to ${end}... `);
 
@@ -900,7 +907,7 @@ async function verifyMemoryCoreRepairSource({collectionName, coverageRows, colle
 
     const {allIds}  = matches[0],
           liveIds   = await listCollectionIds({collection}),
-          remaining = new Set(allIds);
+          remaining = new Set(Array.isArray(allIds) ? allIds : []);
 
     if (!Array.isArray(allIds) || remaining.size !== allIds.length ||
         liveIds.length !== allIds.length || liveIds.some(key => !remaining.delete(key))) {
@@ -910,34 +917,6 @@ async function verifyMemoryCoreRepairSource({collectionName, coverageRows, colle
     return matches[0]
 }
 
-/**
- * @summary Repairs one Memory Core collection through a resumable shadow-load phase.
- *
- * Recovered batches are added to the shadow collection immediately, then the state marker records
- * the loaded count. If the process crashes, the next run lists the shadow ids and skips them during
- * extraction/re-embedding instead of starting the provider work from zero.
- *
- * @param {Object} options
- * @param {Object} options.client Chroma client.
- * @param {String} options.collectionName Canonical collection name.
- * @param {Object} options.collection Live canonical collection handle.
- * @param {String[]} options.allIds Full source ids from metadata enumeration.
- * @param {String[]} options.missingVectorIds Ids missing from the vector index.
- * @param {Function} options.embedFn Re-embedder.
- * @param {Object} options.embeddingFunction Chroma embedding function.
- * @param {String} options.statePath Durable defrag state path.
- * @param {Object} [options.stateBase={}] Stable state fields.
- * @param {Object|null} [options.resumeState=null] Previously allowed resumable state.
- * @param {Function} [options.extractFn=extractMemoryCoreCollectionData] Extraction seam.
- * @param {Function} [options.addDataFn=addCollectionData] Shadow add seam.
- * @param {Function} [options.listIdsFn=listCollectionIds] Collection id listing seam.
- * @param {Function} [options.promoteLoadedFn=promoteLoadedShadowCollection] Promotion seam.
- * @param {Function} [options.writeStateFn=writeDefragState] State writer seam.
- * @param {Number} [options.timestamp=Date.now()] Stable run timestamp.
- * @param {Function} [options.uuidFactory=crypto.randomUUID] Unique id factory.
- * @param {Function} [options.log=console.log] Log sink.
- * @returns {Promise<Object>} Repair result.
- */
 /**
  * @summary Partitions per-collection repair results into name buckets by outcome class.
  * @param {Object[]} results Per-collection repair results.
@@ -984,6 +963,106 @@ function buildNonCleanRepairState({
     }
 }
 
+/**
+ * @summary Reads one bounded batch by ID, requiring a complete response even if Chroma reorders rows.
+ * @param {Object} collection Chroma collection.
+ * @param {String[]} ids Distinct requested IDs.
+ * @param {Boolean} vectors Whether the stored vectors must be readable.
+ * @returns {Promise<Map>} Stored fields by ID.
+ */
+async function readRepairBatch(collection, ids, vectors) {
+    const include = vectors ? FETCH_INCLUDE : ['documents', 'metadatas'],
+          data    = await collection.get({ids, include}),
+          pending = new Set(ids),
+          rows    = new Map();
+
+    if (['ids', ...include].some(key => !Array.isArray(data?.[key]) || data[key].length !== ids.length)) {
+        throw new Error('Incomplete shadow repair read.');
+    }
+
+    for (const [i, id] of data.ids.entries()) {
+        const document = data.documents[i],
+              metadata = data.metadatas[i],
+              vector   = vectors ? data.embeddings[i] : null;
+
+        if (!pending.delete(id) || document === undefined || metadata === undefined ||
+            (vectors && (!Array.isArray(vector) || !vector.length || vector.includes(undefined) || !vector.every(Number.isFinite)))) {
+            throw new Error('Invalid shadow repair row.');
+        }
+        rows.set(id, {document, metadata, vector});
+    }
+
+    return rows
+}
+
+/**
+ * @summary Verifies saved work before it can exempt a row from extraction. A missing source
+ * vector cannot be exported, but its original document and metadata must still match.
+ * @param {Object} source Canonical collection and its audited ID lists.
+ * @param {Object} shadow Staged collection to reuse.
+ * @param {Function} listIdsFn ID-only reader.
+ * @returns {Promise<String[]>} Verified IDs to skip.
+ */
+async function verifiedShadowIds({collection, allIds, missingVectorIds}, shadow, listIdsFn = listCollectionIds) {
+    const saved   = await listIdsFn({collection: shadow}),
+          source  = new Set(allIds),
+          missing = new Set(missingVectorIds);
+
+    if (!shadow.id || collection.id === shadow.id || saved.some(id => !source.delete(id)) || saved.length !== await shadow.count()) {
+        throw new Error('Inconsistent shadow IDs. Refusing ambiguous resume.');
+    }
+
+    for (const missingVector of [false, true]) {
+        const group = saved.filter(id => missing.has(id) === missingVector);
+
+        for (let i = 0; i < group.length; i += 128) {
+            const ids     = group.slice(i, i + 128),
+                  current = await readRepairBatch(collection, ids, !missingVector),
+                  staged  = await readRepairBatch(shadow, ids, true);
+
+            for (const [id, {document, metadata, vector}] of current) {
+                const row           = staged.get(id),
+                      changedVector = vector && (vector.length !== row.vector.length ||
+                          vector.some((v, j) => Math.abs(v - row.vector[j]) > VECTOR_RELATIVE_TOLERANCE * Math.abs(v)));
+
+                if (changedVector || row.document !== copyDocument(document, metadata) || !isDeepStrictEqual(row.metadata, metadata)) {
+                    throw new Error('Saved shadow differs from its source. Refusing stale repair data.');
+                }
+            }
+        }
+    }
+
+    return saved
+}
+
+/**
+ * @summary Repairs one Memory Core collection through a resumable shadow-load phase.
+ *
+ * Recovered batches are added to the shadow collection immediately, then the state marker records
+ * the loaded count. If the process crashes, the next run verifies saved rows against the source
+ * before skipping them during extraction and re-embedding.
+ *
+ * @param {Object} options
+ * @param {Object} options.client Chroma client.
+ * @param {String} options.collectionName Canonical collection name.
+ * @param {Object} options.collection Live canonical collection handle.
+ * @param {String[]} options.allIds Full source ids from metadata enumeration.
+ * @param {String[]} options.missingVectorIds Ids missing from the vector index.
+ * @param {Function} options.embedFn Re-embedder.
+ * @param {Object} options.embeddingFunction Chroma embedding function.
+ * @param {String} options.statePath Durable defrag state path.
+ * @param {Object} [options.stateBase={}] Stable state fields.
+ * @param {Object|null} [options.resumeState=null] Previously allowed resumable state.
+ * @param {Function} [options.extractFn=extractMemoryCoreCollectionData] Extraction seam.
+ * @param {Function} [options.addDataFn=addCollectionData] Shadow add seam.
+ * @param {Function} [options.listIdsFn=listCollectionIds] Collection id listing seam.
+ * @param {Function} [options.promoteLoadedFn=promoteLoadedShadowCollection] Promotion seam.
+ * @param {Function} [options.writeStateFn=writeDefragState] State writer seam.
+ * @param {Number} [options.timestamp=Date.now()] Stable run timestamp.
+ * @param {Function} [options.uuidFactory=crypto.randomUUID] Unique id factory.
+ * @param {Function} [options.log=console.log] Log sink.
+ * @returns {Promise<Object>} Repair result.
+ */
 export async function repairMemoryCoreCollectionViaResumableShadow({
     client, collectionName, collection, allIds = [], missingVectorIds = [],
     embedFn, embeddingFunction, statePath, stateBase = {}, resumeState = null,
@@ -995,14 +1074,14 @@ export async function repairMemoryCoreCollectionViaResumableShadow({
     const sourceCount = allIds.length,
           baseState   = {...stateBase, collectionName, sourceCount};
 
-    let shadowName       = resumeState?.shadowName,
-        shadowCollection = null;
+    let shadowName = resumeState?.shadowName, shadowCollection, skipIds = [];
 
     const markState = extra => writeStateFn({statePath, state: {...baseState, ...extra, shadowName}});
 
     if (shadowName) {
         log(`   ♻️  '${collectionName}': resuming shadow load from '${shadowName}' (${resumeState.phase}).`);
         shadowCollection = await client.getCollection({name: shadowName, embeddingFunction});
+        skipIds = await verifiedShadowIds({collection, allIds, missingVectorIds}, shadowCollection, listIdsFn);
     } else {
         shadowName = createSwapCollectionName(collectionName, 'shadow', {timestamp, uuid: uuidFactory()});
         await markState({phase: 'memory-core-repair-shadow-creating'});
@@ -1011,16 +1090,7 @@ export async function repairMemoryCoreCollectionViaResumableShadow({
         });
     }
 
-    const shadowIds = await listIdsFn({collection: shadowCollection}),
-          sourceSet = new Set(allIds),
-          extraIds  = shadowIds.filter(id => !sourceSet.has(id));
-
-    if (extraIds.length > 0) {
-        throw new Error(`repairMemoryCoreCollectionViaResumableShadow: shadow '${shadowName}' contains ${extraIds.length} id(s) not present in source '${collectionName}' (first: '${extraIds[0]}') — refusing ambiguous resume.`);
-    }
-
-    const skipIds     = shadowIds.filter(id => sourceSet.has(id));
-    let   loadedCount = skipIds.length;
+    let loadedCount = skipIds.length;
 
     await markState({phase: 'memory-core-repair-shadow-loading', loadedCount});
 
@@ -1085,27 +1155,14 @@ export async function repairMemoryCoreCollectionViaResumableShadow({
  * @summary Repairs Memory Core collections' missing stored-embeddings via FULL (uncapped) enumeration,
  * then promotes the recovered data through the existing shadow-promotion path.
  *
- * MC cannot use the KB extract path — `collection.get({include:['embeddings']})` throws "Error finding id"
- * for the missing-vector rows. This orchestration instead, per MC collection:
- *   1. enumerates the FULL metadata-id vs vector-index-id drift (uncapped — `auditChromaVectorCoverage`
- *      with `includeFullIds`, NOT the sampled coverage audit);
- *   2. extracts intact rows with their stored vectors and RE-EMBEDS the missing-vector rows from their
- *      still-materializing documents (`extractMemoryCoreCollectionData`);
- *   3. streams recovered batches into a resumable shadow collection, then promotes that loaded shadow.
- *
- * Fail-loud: a collection with unrecoverable rows promotes recovered rows only when the shadow already
- * contains recoverable data, retains the parked source, and returns a non-clean partial result. It aborts
- * only when there is no recoverable shadow to promote. The seams (`auditFn` / `extractFn` /
- * `repairCollectionFn` / `clearStateFn` / `writeStateFn`) are injectable for unit isolation.
- *
- * State-marker lifecycle: the mutating repair writes durable per-phase markers, so a fully successful repair
- * CLEARS the marker (`clearStateFn`) before returning — else the next run aborts as DEFRAG_INCOMPLETE_STATE.
- * An aborted repair rewrites an explicit `memory-core-repair-aborted` marker (`writeStateFn`) with the active
- * shadow name. A partial-promoted repair rewrites `memory-core-repair-partial-promoted` with the retained
- * parking collection and full unrecoverable manifest.
+ * Intact rows copy their stored vectors. Rows missing vectors must be read without requesting
+ * embeddings, then re-embedded. If some rows cannot be recovered, retain the parked source
+ * and record the full manifest. No recovered rows means no promotion. Clear the durable marker
+ * only when every collection finishes cleanly.
  *
  * The opt-in CLI requires quiescent writers throughout. Check every pending source before the first
- * extraction or shadow write. Membership at that instant cannot exclude later writes.
+ * extraction or shadow write. Both modes also verify staged rows before skipping them on resume.
+ * These reads cannot exclude later writes.
  *
  * @param {Object} options
  * @param {Object} options.client Chroma client.
@@ -1143,7 +1200,7 @@ export async function repairMemoryCoreCollectionsViaFullEnumeration({
     log(`   ✅ Coverage enumeration complete (${coverage.collections.length} coverage row(s)).`);
     const results = [];
 
-    if (!dryRun && resumeState && (!resumeState.collectionName || !resumeState.shadowName)) {
+    if (resumeState && (!resumeState.collectionName || !resumeState.shadowName)) {
         throw new Error(`repairMemoryCoreCollectionsViaFullEnumeration: resumable state phase '${resumeState.phase}' is missing collectionName or shadowName; manual recovery is required before rerun.`);
     }
 
@@ -1170,18 +1227,25 @@ export async function repairMemoryCoreCollectionsViaFullEnumeration({
             throw new Error(`repairMemoryCoreCollectionsViaFullEnumeration: no coverage row for '${collectionName}' — refusing to promote a collection the enumeration never saw.`);
         }
 
-        const cov = await verifyMemoryCoreRepairSource({collectionName, coverageRows, collection});
-        sources.push({collectionName, collection, cov});
+        const cov     = await verifyMemoryCoreRepairSource({collectionName, coverageRows, collection});
+        let   skipIds = [];
+
+        if (dryRun && resumeState?.collectionName === collectionName) {
+            const shadow = await client.getCollection({name: resumeState.shadowName, embeddingFunction});
+            skipIds = await verifiedShadowIds({collection, allIds: cov.allIds, missingVectorIds: cov.missingVectorIds}, shadow);
+        }
+
+        sources.push({collectionName, collection, cov, skipIds});
     }
 
-    for (const {collectionName, collection, cov} of sources) {
+    for (const {collectionName, collection, cov, skipIds} of sources) {
         const extractBase = {collection, allIds: cov.allIds, missingVectorIds: cov.missingVectorIds, embedFn};
 
         log(`   📦 '${collectionName}': metadata=${cov.metadataRowCount ?? cov.allIds?.length ?? 0}, vector=${cov.vectorIndexIdCount ?? cov.vectorIds?.length ?? 0}, missing=${cov.missingFromVectorCount ?? cov.missingVectorIds?.length ?? 0}, extra=${cov.extraInVectorCount ?? cov.extraVectorIds?.length ?? 0}`);
 
         if (dryRun) {
             const {unrecoverable, counts} = await extractFn({
-                ...extractBase,
+                ...extractBase, skipIds,
                 onProgress: event => log(formatMemoryCoreRepairProgress({collectionName, event}))
             });
 
