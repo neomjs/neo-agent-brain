@@ -1,14 +1,18 @@
 import 'neo.mjs/src/Neo.mjs';
 import 'neo.mjs/src/core/_export.mjs';
-import fs                                     from 'node:fs/promises';
-import path                                   from 'node:path';
-import process                                from 'node:process';
-import {execFile}                             from 'node:child_process';
-import {promisify}                            from 'node:util';
-import {Command, InvalidArgumentError}        from 'commander';
-import githubWorkflowConfig                   from '../../mcp/server/github-workflow/config.mjs';
-import {classifyDiscussionRoutingDisposition} from '../../services/github-workflow/shared/discussionRoutingDisposition.mjs';
-import {isEntryModule}                        from '../../services/shared/isEntryModule.mjs';
+import fs                              from 'node:fs/promises';
+import path                            from 'node:path';
+import process                         from 'node:process';
+import {execFile}                      from 'node:child_process';
+import {promisify}                     from 'node:util';
+import {Command, InvalidArgumentError} from 'commander';
+import {JSON_SCHEMA, load as loadYaml} from 'js-yaml';
+import githubWorkflowConfig            from '../../mcp/server/github-workflow/config.mjs';
+import {isEntryModule}                 from '../../services/shared/isEntryModule.mjs';
+import {
+    classifyDiscussionRoutingDisposition,
+    normalizeDiscussionRoutingProjection
+} from '../../services/github-workflow/shared/discussionRoutingDisposition.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -69,83 +73,23 @@ const CANDIDATE_ORDER = {
 const FAIL_ON_CHOICES = ['none', 'all', 'graduated-open', 'resolved-only-review', 'stale-open'];
 
 /**
- * @param {String} value
- * @returns {String}
- */
-function stripYamlScalar(value) {
-    const trimmed = String(value || '').trim();
-
-    if (
-        (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
-        (trimmed.startsWith('"') && trimmed.endsWith('"'))
-    ) {
-        return trimmed.slice(1, -1)
-    }
-
-    return trimmed
-}
-
-/**
- * Parses the small frontmatter subset the synced Discussion corpus needs for lifecycle audits. The
- * CLI uses the shared commander dependency, but this keeps markdown parsing independent of a YAML
- * package.
- *
- * @param {String} raw Markdown file contents.
+ * @summary Reads the writer's YAML without coercing ISO timestamp strings into Dates.
+ * @param {String} raw Synced Markdown.
  * @returns {{data: Object, body: String}}
  */
 function parseFrontmatter(raw) {
-    if (!raw.startsWith('---\n')) {
+    const header = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+
+    if (!header) {
         return {data: {}, body: raw}
     }
 
-    const end = raw.indexOf('\n---', 4);
+    const data = loadYaml(header[1], {schema: JSON_SCHEMA}) ?? {};
 
-    if (end === -1) {
-        return {data: {}, body: raw}
-    }
+    // Only raw fixtures can supply authorTrust. Synced files carry the writer's routing tuple.
+    delete data.authorTrust;
 
-    const
-        block = raw.slice(4, end),
-        body  = raw.slice(end + 4).replace(/^\r?\n/, ''),
-        data  = {};
-
-    const lines = block.split(/\r?\n/);
-
-    for (let i = 0; i < lines.length; i++) {
-        const line  = lines[i];
-        const match = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
-
-        if (!match) {
-            continue
-        }
-
-        const
-            key   = match[1],
-            value = stripYamlScalar(match[2]);
-
-        if (/^[>|]/.test(value)) {
-            const blockLines = [];
-
-            while (i + 1 < lines.length && /^\s+/.test(lines[i + 1])) {
-                blockLines.push(lines[++i].trim());
-            }
-
-            data[key] = blockLines.join(' ');
-            continue
-        }
-
-        if (value === 'true') {
-            data[key] = true;
-        } else if (value === 'false') {
-            data[key] = false;
-        } else if (/^\d+$/.test(value)) {
-            data[key] = Number(value);
-        } else {
-            data[key] = value;
-        }
-    }
-
-    return {data, body}
+    return {data, body: raw.slice(header[0].length)}
 }
 
 /**
@@ -184,31 +128,38 @@ function getAgeDays(updatedAt, now) {
 }
 
 /**
+ * @summary Validates the whole routing tuple. Only raw inputs with explicit trust can use
+ * the source classifier. Comments never supply root evidence.
  * @param {Object} discussion
  * @param {Object} options
  * @param {Date} options.now
  * @param {Number} options.staleDays
+ * @param {Map<String, String>|Object|null} [options.trustByLogin=null]
  * @returns {Object|null}
  */
 function classifyDiscussion(discussion, {now, staleDays, trustByLogin = null}) {
-    const
-        category = normalizeCategory(discussion.category),
-        closed   = isTruthyClosed(discussion.closed) || String(discussion.state || '').toLowerCase() === 'closed',
-        // Synced Markdown appends comments after the authoritative root body. Comments remain
-        // diagnostic evidence only and cannot mutate the source-owned lifecycle projection.
-        body     = String(discussion.body || '').split(/\n## Comments\s*\n/)[0],
-        ageDays  = getAgeDays(discussion.updatedAt || discussion.createdAt, now),
-        routing  = classifyDiscussionRoutingDisposition({
-            author     : discussion.author,
-            authorTrust: discussion.authorTrust,
-            trustByLogin,
-            body,
-            closed
-        });
-
-    if (category !== 'Ideas' || closed) {
+    if (normalizeCategory(discussion.category) !== 'Ideas' || isTruthyClosed(discussion.closed) ||
+        String(discussion.state).toLowerCase() === 'closed') {
         return null
     }
+
+    const
+        ageDays = getAgeDays(discussion.updatedAt || discussion.createdAt, now),
+        raw     = (trustByLogin || discussion.authorTrust) &&
+            !Object.keys(discussion).some(key => key.startsWith('routingDisposition')),
+        routing = raw
+            ? classifyDiscussionRoutingDisposition({
+                author     : discussion.author,
+                authorTrust: discussion.authorTrust,
+                body       : String(discussion.body || '').split(/^## Comments\s*$/m)[0],
+                trustByLogin
+            })
+            : normalizeDiscussionRoutingProjection({
+                schemaVersion: discussion.routingDispositionSchemaVersion,
+                disposition  : discussion.routingDisposition,
+                reasonCode   : discussion.routingDispositionReason,
+                evidence     : discussion.routingDispositionEvidence
+            });
 
     const base = {
         number   : discussion.number,
@@ -222,8 +173,8 @@ function classifyDiscussion(discussion, {now, staleDays, trustByLogin = null}) {
         return {
             ...base,
             kind  : 'graduated-open',
-            action: 'close RESOLVED',
-            reason: 'Discussion contains [GRADUATED_TO_TICKET] but is still open.'
+            action: 'check remaining scope on GitHub and close as RESOLVED only if none remains',
+            reason: 'The synced Discussion records a graduation and is still open.'
         }
     }
 
@@ -367,29 +318,21 @@ function groupCandidates(candidates) {
 }
 
 /**
- * @summary Determines when the local Discussion snapshot was last refreshed.
- *
- * **This guard reads a synced snapshot, not live GitHub, so every verdict it emits is only as
- * current as that snapshot.** Close six Discussions on GitHub and re-run, and it still reports all
- * six until the data-sync pipeline re-ingests — a stale verdict wearing the shape of a current
- * finding. A maintainer who acts on one, discovers the work is already done, and concludes the tool
- * is wrong has been taught to distrust it, which is worse than not having it.
- *
- * The commit that last touched the snapshot directory is the honest source. File mtimes are not:
- * git does not preserve them, so on any fresh checkout they read as "just now" and would report a
- * year-old snapshot as fresh — the exact failure this exists to prevent, arriving through the
- * instrument.
+ * @summary Dates the selected corpus by its last directory commit. File mtimes reflect checkout
+ * time. Run Git there without the caller's repository overrides, even when invoked from a hook.
  *
  * @param {Object} options
  * @param {String} options.discussionsDir
  * @param {Function} options.execFileFn Promise-returning `execFile` seam.
- * @param {String} options.now ISO instant to measure age against.
+ * @param {Date} options.now Reference instant for the snapshot age.
  * @returns {Promise<{ingestedAt: String|null, ageHours: Number|null, source: String, reason: String|null}>}
  */
 async function resolveSnapshotFreshness({discussionsDir, execFileFn, now}) {
     try {
-        const {stdout} = await execFileFn('git', ['log', '-1', '--format=%cI', '--', discussionsDir], {
+        const {stdout} = await execFileFn('git', ['log', '-1', '--format=%cI', '--', '.'], {
+            cwd     : discussionsDir,
             encoding: 'utf8',
+            env     : {PATH: process.env.PATH},
             timeout : 5000
         });
 
@@ -418,8 +361,6 @@ async function resolveSnapshotFreshness({discussionsDir, execFileFn, now}) {
             source  : 'git'
         }
     } catch (error) {
-        // Unknown is reported as unknown. Defaulting to "fresh" would let an unreadable history
-        // silently certify every verdict below it.
         return {
             ageHours  : null,
             ingestedAt: null,
@@ -430,6 +371,7 @@ async function resolveSnapshotFreshness({discussionsDir, execFileFn, now}) {
 }
 
 /**
+ * @summary Presents freshness before the first finding or returns the complete machine report.
  * @param {{scanned: Number, candidates: Object[], snapshot: Object}} result
  * @param {Object} options
  * @param {Boolean} options.json
@@ -445,14 +387,7 @@ function formatReport(result, {json = false, maxSnapshotAgeHours = DEFAULT_MAX_S
           snapshot = result.snapshot ?? {ageHours: null, ingestedAt: null, reason: 'not measured'},
           lines    = [];
 
-    // Stated FIRST, before any finding. A reader who sees the candidate list before the freshness
-    // caveat has already begun acting on it.
-    //
-    // The discriminator is `ageHours`, NOT `ingestedAt`. Both unknown paths agree on a null age; only
-    // one of them nulls the timestamp. An unparsable commit date returns the raw string WITH
-    // `ageHours: null`, so keying on `ingestedAt` let that case fall through to the reassuring branch
-    // and render as `snapshot refreshed <garbage> (nullh ago)` — the producer and this formatter
-    // disagreeing about which field means "unknown". Found in review by @neo-opus-vega.
+    // An invalid timestamp stays in the diagnostic. Only a measured age can establish freshness.
     if (snapshot.ageHours === null) {
         lines.push(
             `[discussion-lifecycle-audit] SNAPSHOT AGE UNKNOWN — ${snapshot.reason}.` +

@@ -199,6 +199,35 @@ test.describe('Neo.ai.services.github-workflow.sync.DiscussionSyncer', () => {
         await expect(fs.pathExists(wrong)).resolves.toBe(false)
     });
 
+    test('the audit reads the writer’s graduation without granting trust to another author', async () => {
+        const nodes = ['reviewer', 'visitor'].map((login, index) => ({
+            ...buildDiscussion(24007 + index, {category: 'Ideas'}),
+            author: {login},
+            body  : '[GRADUATED_TO_TICKET: #123]\nA second track remains open.'
+        }));
+
+        GraphqlService.query = async () => ({
+            repository: {discussions: {nodes, pageInfo: {hasNextPage: false, endCursor: null}}}
+        });
+        await DiscussionSyncer.syncDiscussions({discussions: {}}, {trustByLogin: new Map([['reviewer', 'peer-trusted']])});
+
+        const {auditDiscussions, parseFrontmatter} = await import('../../../../../../ai/scripts/diagnostics/audit-discussion-lifecycle.mjs');
+
+        const discussions = await Promise.all(nodes.map(async ({number}) => {
+            const file         = path.join(aiConfig.issueSync.discussionsDir, 'chunk-1', `discussion-${number}.md`),
+                  {data, body} = parseFrontmatter(await fs.readFile(file, 'utf8'));
+
+            return {...data, body}
+        }));
+
+        const result = auditDiscussions(discussions, {now: new Date('2026-05-03'), staleDays: 90});
+
+        expect(discussions.map(item => item.routingDispositionEvidence)).toEqual([['marker:GRADUATED_TO_TICKET'], []]);
+        expect(result.candidates).toEqual([
+            expect.objectContaining({number: 24007, kind: 'graduated-open', action: expect.stringMatching(/scope/i)})
+        ])
+    });
+
     test('projects trusted lifecycle markers into typed source-owned routing frontmatter', async () => {
         const discussion = buildDiscussion(24007, {category: 'Ideas'});
         discussion.author = {login: 'neo-gpt-euclid'};

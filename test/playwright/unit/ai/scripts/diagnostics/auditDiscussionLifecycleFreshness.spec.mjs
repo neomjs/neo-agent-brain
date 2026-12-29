@@ -1,23 +1,19 @@
-import {test, expect}                        from '@playwright/test';
-import {formatReport, resolveDiscussionsDir} from '../../../../../../ai/scripts/diagnostics/audit-discussion-lifecycle.mjs';
-import {resolveIssuesDir}                    from '../../../../../../ai/scripts/diagnostics/detectTruncatedTimelines.mjs';
+import {test, expect} from '@playwright/test';
+import {execFileSync} from 'node:child_process';
+import fs             from 'node:fs/promises';
+import os             from 'node:os';
+import path           from 'node:path';
+import {
+    classifyDiscussion,
+    formatReport,
+    parseFrontmatter,
+    resolveDiscussionsDir
+} from '../../../../../../ai/scripts/diagnostics/audit-discussion-lifecycle.mjs';
+import {resolveIssuesDir} from '../../../../../../ai/scripts/diagnostics/detectTruncatedTimelines.mjs';
 
 /**
- * @summary The freshness caveat this guard emits BEFORE any finding.
- *
- * The audit reads a synced snapshot, not live GitHub, and used to say nothing about it: close six
- * Discussions on GitHub, re-run, and it still reported all six — a stale verdict wearing the shape
- * of a current finding. A maintainer re-closes six already-closed Discussions, concludes the tool
- * is wrong, and stops trusting it, which is worse than not having the tool.
- *
- * Three states and no fourth: fresh, stale past a stated bound, and UNKNOWN. Unknown must never
- * collapse into fresh — a default of "fresh" lets an unreadable history silently certify every
- * verdict beneath it.
- *
- * "No fourth" is a property of the DISCRIMINATOR, not of the state list. The producer signals unknown
- * with `ageHours: null` on every path, and nulls `ingestedAt` on only one of them; a formatter keying
- * on `ingestedAt` therefore reads the second unknown as fresh. Three states in the producer plus the
- * wrong field in the consumer is still four outcomes.
+ * @summary The caveat precedes findings because a closed Discussion can still appear in a
+ * stale snapshot. A null age always means unknown, even when a raw timestamp is available.
  */
 const report = (snapshot, options = {}) => formatReport(
     {candidates: [{kind: 'graduated-open', number: 10137, title: 'a candidate'}], scanned: 1, snapshot},
@@ -25,6 +21,89 @@ const report = (snapshot, options = {}) => formatReport(
 );
 
 test.describe('audit-discussion-lifecycle — the snapshot states its own age', () => {
+    test('only a coherent source projection can report a graduation from Markdown', () => {
+        const options = {now: new Date('2026-05-03'), staleDays: 90},
+              source  = [
+                  '---', 'number: 11', 'category: Ideas', 'author: visitor', 'authorTrust: peer-trusted',
+                  'updatedAt: 2026-05-02T00:00:00Z', 'closed: false', '---', 'A question',
+                  '## Comments', '[GRADUATED_TO_TICKET: #123]'
+              ].join('\r\n'),
+              {data, body} = parseFrontmatter(source),
+              raw = {...data, body},
+              current = {
+                  ...raw,
+                  routingDispositionSchemaVersion: 'discussion-routing-disposition.v1',
+                  routingDisposition             : 'terminal',
+                  routingDispositionReason       : 'graduated-to-ticket',
+                  routingDispositionEvidence     : ['marker:GRADUATED_TO_TICKET']
+              };
+
+        expect(data.updatedAt).toBe('2026-05-02T00:00:00Z');
+        expect(classifyDiscussion(raw, options)).toBeNull();
+        const fixture = {...raw, body: '[GRADUATED_TO_TICKET: #123]'};
+
+        expect(classifyDiscussion(fixture, options)).toBeNull();
+        expect(classifyDiscussion({...fixture, authorTrust: 'peer-trusted'}, options)?.kind).toBe('graduated-open');
+        expect(classifyDiscussion(raw, {...options, trustByLogin: new Map([['visitor', 'peer-trusted']])})).toBeNull();
+        expect(classifyDiscussion({...current, closed: true}, options)).toBeNull();
+        for (const invalid of [
+            {routingDispositionSchemaVersion: undefined},
+            {routingDispositionEvidence: 'marker:GRADUATED_TO_TICKET'},
+            {routingDispositionEvidence: ['marker:DECLINED']},
+            {routingDisposition: 'undetermined'}
+        ]) {
+            expect(classifyDiscussion({...current, ...invalid, body: '[GRADUATED_TO_TICKET: #123]'}, {
+                ...options, trustByLogin: new Map([['visitor', 'peer-trusted']])
+            })).toBeNull()
+        }
+    });
+
+    test('the CLI measures the selected corpus directory, ignoring later unrelated commits', async ({}, testInfo) => {
+        const root = testInfo.outputPath('mirror'),
+              dir  = path.join(root, 'discussions'),
+              date = '2026-05-02T01:00:00Z',
+              env  = {
+                  GIT_AUTHOR_DATE    : date,
+                  GIT_COMMITTER_DATE : date,
+                  GIT_CONFIG_GLOBAL  : os.devNull,
+                  GIT_CONFIG_NOSYSTEM: '1',
+                  PATH               : process.env.PATH
+              },
+              git = (...args) => execFileSync('git', [
+                  '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', ...args
+              ], {cwd: root, env}),
+              audit = () => JSON.parse(execFileSync(process.execPath, [
+                  '--import', './test/playwright/configTemplateResolver.mjs',
+                  'ai/scripts/diagnostics/audit-discussion-lifecycle.mjs', '--discussions-dir', dir,
+                  '--json', '--report-only', '--today', '2026-05-02T02:00:00Z'
+              ], {encoding: 'utf8', env: {...process.env, GIT_DIR: path.resolve('.git')}}));
+
+        await fs.mkdir(dir, {recursive: true});
+        git('init', '-q');
+        expect(audit().snapshot.ageHours).toBeNull();
+
+        await fs.writeFile(path.join(dir, 'discussion-11.md'), [
+            '---', 'category: Ideas', 'number: 11', 'closed: false',
+            'routingDispositionSchemaVersion: discussion-routing-disposition.v1',
+            'routingDisposition: terminal', 'routingDispositionReason: graduated-to-ticket',
+            'routingDispositionEvidence: [marker:GRADUATED_TO_TICKET]',
+            '---', '[GRADUATED_TO_TICKET: #123]'
+        ].join('\n'));
+        git('add', 'discussions');
+        git('commit', '-qm', 'Snapshot');
+        env.GIT_COMMITTER_DATE = '2026-05-02T01:45:00Z';
+        await fs.writeFile(path.join(root, 'unrelated.md'), 'Later work');
+        git('add', 'unrelated.md');
+        git('commit', '-qm', 'Unrelated');
+
+        const result = audit();
+
+        expect(result.scanned).toBe(1);
+        expect(result.candidates).toMatchObject([{number: 11, kind: 'graduated-open'}]);
+        expect(result.snapshot).toMatchObject({ageHours: 1, source: 'git'});
+        expect(Date.parse(result.snapshot.ingestedAt)).toBe(Date.parse(date))
+    });
+
     test('a stale snapshot says so, names the bound, and warns that a closed Discussion still reads open', () => {
         const output = report({ageHours: 37.4, ingestedAt: '2026-08-02T20:41:06Z', reason: null, source: 'git'},
             {maxSnapshotAgeHours: 6});
@@ -38,13 +117,7 @@ test.describe('audit-discussion-lifecycle — the snapshot states its own age', 
     });
 
     test('an UNKNOWN age is reported as unknown — it never collapses into fresh', () => {
-        // The whole point of the three-state discipline. An absent measurement must not certify
-        // the findings beneath it.
-        //
-        // Each case carries the shape its PRODUCER actually returns. The unparsable branch returns the
-        // raw string WITH `ageHours: null`, and pinning both cases to `ingestedAt: null` was what made
-        // this assertion unable to fail: the one shape that broke was the one the fixture could not
-        // express. Found in review by @neo-opus-vega.
+        // Preserve the timestamp when Git returned one, even if it could not be parsed.
         const producerShapes = [
             {ageHours: null, ingestedAt: null,                reason: 'no commit touches the snapshot directory'},
             {ageHours: null, ingestedAt: 'Mon Aug 4 not-a-date', reason: 'unparsable commit timestamp'}
@@ -63,8 +136,6 @@ test.describe('audit-discussion-lifecycle — the snapshot states its own age', 
     });
 
     test('an unparsable timestamp is surfaced in the caveat, not swallowed', () => {
-        // The raw string is what whoever debugs the git output actually needs. Dropping it would make
-        // the unknown honest and useless at the same time.
         const output = report({
             ageHours: null, ingestedAt: 'Mon Aug 4 not-a-date', source: 'git',
             reason  : 'unparsable commit timestamp'
