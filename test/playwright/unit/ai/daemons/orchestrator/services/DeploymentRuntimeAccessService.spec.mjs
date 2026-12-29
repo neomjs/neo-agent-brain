@@ -970,22 +970,35 @@ test.describe('Neo.ai.daemons.services.DeploymentRuntimeAccessService', () => {
             }
         });
 
-        test('a service NO ceiling knob declares is refused — the registry closed set IS the target list', async () => {
+        test('a service NO container-memory ceiling knob declares is refused — v8-heap ceiling knobs stay unreachable from update-memory-limit (AC-5)', async () => {
             // The bypass the review caught: under flat allowlists the raw op could resize a transient
-            // service, skipping everything the knob enforces one layer up. The boundary now consults
-            // the same closed registry, so mc-server — allowlisted for lifecycle, declared by no
-            // ceiling knob — cannot be addressed at all, and no Docker read runs beyond identity.
-            const {service, calls} = createService({config: UPDATE_CONFIG});
+            // service, skipping everything the knob enforces one layer up. Both kb-server and mc-server
+            // now declare `resource: 'v8-heap'` ceiling knobs in RECOVERY_KNOBS; because this boundary
+            // requires `resource === 'container-memory'`, neither can be addressed by update-memory-limit,
+            // and no Docker read runs beyond identity.
+            for (const serviceKey of ['kb-server', 'mc-server']) {
+                const {service, calls} = createService({
+                    config    : UPDATE_CONFIG,
+                    containers: [makeContainer({
+                        Id    : `${serviceKey}-abc`,
+                        Names : [`/neo-${serviceKey}-1`],
+                        Labels: {
+                            'com.docker.compose.service': serviceKey,
+                            'com.docker.compose.project': 'neo'
+                        }
+                    })]
+                });
 
-            const error = await service.applyLifecycle({
-                serviceKey      : 'mc-server',
-                operation       : 'update-memory-limit',
-                memoryLimitBytes: 8 * GIB
-            }).catch(e => e);
+                const error = await service.applyLifecycle({
+                    serviceKey,
+                    operation       : 'update-memory-limit',
+                    memoryLimitBytes: 8 * GIB
+                }).catch(e => e);
 
-            expect(error.reason).toBe('runtime-memory-limit-unsanctioned-target');
-            expect(calls).toHaveLength(1);
-            expect(calls.some(call => String(call.path).endsWith('/update'))).toBe(false);
+                expect(error.reason, serviceKey).toBe('runtime-memory-limit-unsanctioned-target');
+                expect(calls, serviceKey).toHaveLength(1);
+                expect(calls.some(call => String(call.path).endsWith('/update')), serviceKey).toBe(false);
+            }
         });
 
         test('every container-memory ceiling leaf declares a FINITE band — an unbanded one would delete the cap', () => {
@@ -1292,7 +1305,7 @@ test.describe('engine disk observation & bounded build-cache prune (#1430)', () 
     test('readObserve system-df normalizes /df and statfs into the engine-scoped disk breakdown', async () => {
         const calls       = [],
               statfsPaths = [];
-        const service     = Neo.create(DeploymentRuntimeAccessService, {
+        const service = Neo.create(DeploymentRuntimeAccessService, {
             runtimeAccessConfig: ENGINE_CONFIG,
             nowFn              : () => 1710000000000,
             statfsFn           : async mountPath => {

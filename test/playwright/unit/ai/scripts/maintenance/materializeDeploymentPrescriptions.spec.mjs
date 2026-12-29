@@ -6,6 +6,7 @@ import path            from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 import {
+    assertNoAmbientPrescribedEnvironment,
     materializeDeploymentPrescriptions,
     mergePrescribedEnvironment,
     prescribedEnvironmentKeys,
@@ -35,6 +36,13 @@ const
     KNOB         = 'container-memory-ceiling',
     LEAF         = 'deploy.chroma.memoryCeilingBytes',
     ENV_KEY      = 'NEO_CHROMA_MEMORY_LIMIT',
+    KB_KNOB      = 'kb-server-heap-ceiling',
+    KB_LEAF      = 'deploy.kbServer.heapCeilingMb',
+    KB_ENV_KEY   = 'NEO_KB_SERVER_HEAP_MB',
+    MC_KNOB      = 'mc-server-heap-ceiling',
+    MC_LEAF      = 'deploy.mcServer.heapCeilingMb',
+    MC_ENV_KEY   = 'NEO_MC_SERVER_HEAP_MB',
+    MIB          = 1024 * 1024,
     LIVE_BYTES   = 8 * 1024 ** 3,
     PRESCRIBED   = 12 * 1024 ** 3,
     SECOND_VALUE = 14 * 1024 ** 3,
@@ -111,31 +119,51 @@ function composeConfigAvailable() {
 }
 
 /**
- * @summary Resolves the real Chroma memory field through production Compose interpolation.
+ * @summary Evaluates the production Compose config as JSON with an optional env file.
  * @param {String|null} envFilePath
- * @returns {String|null}
+ * @returns {Object}
  */
-function resolvedChromaMemory(envFilePath) {
+function resolvedComposeConfig(envFilePath) {
     const args = ['compose', '-f', COMPOSE_FILE];
 
     envFilePath && args.push('--env-file', envFilePath);
     args.push('config', '--format', 'json');
 
-    const config = JSON.parse(execFileSync('docker', args, {
+    return JSON.parse(execFileSync('docker', args, {
         cwd     : repoRoot,
         encoding: 'utf8',
         stdio   : ['ignore', 'pipe', 'ignore']
-    }));
+    }))
+}
 
-    return config?.services?.chroma?.deploy?.resources?.limits?.memory ?? null
+/**
+ * @summary Resolves the real Chroma memory field through production Compose interpolation.
+ * @param {String|null} envFilePath
+ * @returns {String|null}
+ */
+function resolvedChromaMemory(envFilePath) {
+    return resolvedComposeConfig(envFilePath)?.services?.chroma?.deploy?.resources?.limits?.memory ?? null
+}
+
+/**
+ * @summary Flattens a Compose service `command` (array or string) to searchable text.
+ * @param {Object} config
+ * @param {String} serviceKey
+ * @returns {String}
+ */
+function resolvedServiceCommand(config, serviceKey) {
+    const command = config?.services?.[serviceKey]?.command;
+
+    return Array.isArray(command) ? command.join(' ') : (typeof command === 'string' ? command : '')
 }
 
 test.describe('registry-owned env merge', () => {
-    test('preserves unrelated bytes and removes every stale deployment-owned occurrence', () => {
+    test('preserves unrelated bytes and operator overrides while replacing every stale occurrence of active keys', () => {
         const existing = [
             '# operator comment\r\n',
             'TOKEN="s==x"\r\n',
             `${ENV_KEY}=8g\r\n`,
+            `${MC_ENV_KEY}=1280\r\n`,
             'UNOWNED=1\n',
             // This is an actuator-local knob with no deployment service; the materializer must not
             // claim or erase it merely because the shared registry has an env binding.
@@ -145,10 +173,11 @@ test.describe('registry-owned env merge', () => {
 
         const merged = mergePrescribedEnvironment(existing, `${ENV_KEY}=${PRESCRIBED}\n`);
 
-        expect(prescribedEnvironmentKeys()).toEqual(new Set([ENV_KEY]));
+        expect(prescribedEnvironmentKeys()).toEqual(new Set([ENV_KEY, KB_ENV_KEY, MC_ENV_KEY]));
         expect(merged).toBe(
             '# operator comment\r\n' +
             'TOKEN="s==x"\r\n' +
+            `${MC_ENV_KEY}=1280\r\n` +
             'UNOWNED=1\n' +
             'NEO_MC_GENERATE_MINI_SUMMARY_TIMEOUT_MS=12345\n' +
             `${ENV_KEY}=${PRESCRIBED}\n`
@@ -165,25 +194,53 @@ test.describe('registry-owned env merge', () => {
             'PLAIN=unquoted "text\n\n'
         ].join('');
 
-        expect(mergePrescribedEnvironment(literal + ENV_KEY + '=8g', '')).toBe(literal)
+        expect(mergePrescribedEnvironment(literal + ENV_KEY + '=8g', `${ENV_KEY}=${PRESCRIBED}\n`))
+            .toBe(`${literal}${ENV_KEY}=${PRESCRIBED}\n`);
+        expect(mergePrescribedEnvironment(literal + `${ENV_KEY}=${PRESCRIBED}`, '', undefined, {[ENV_KEY]: String(PRESCRIBED)}))
+            .toBe(literal)
     });
 
-    test('removes whole owned statements with either delimiter and keeps adjacent assignments', () => {
+    test('removes whole replaced statements with either delimiter and keeps adjacent assignments', () => {
         const input = `export ${ENV_KEY} : 'old\nvalue'\r\n${ENV_KEY}:11g\nKEEP="v" ${ENV_KEY}="9g" NEXT=ok`;
 
-        expect(mergePrescribedEnvironment(input, '')).toBe('KEEP="v" NEXT=ok');
-        expect(mergePrescribedEnvironment(input, 'NEW=1\n')).toBe('KEEP="v" NEXT=ok\nNEW=1\n')
+        expect(mergePrescribedEnvironment(input, `${ENV_KEY}=${PRESCRIBED}\n`))
+            .toBe(`KEEP="v" NEXT=ok\n${ENV_KEY}=${PRESCRIBED}\n`);
+        // Without an active prescription or prior ledger ownership, operator-authored forms survive verbatim.
+        expect(mergePrescribedEnvironment(input, '')).toBe(input)
     });
 
-    test('keeps the line ending of a surviving assignment when the last one is removed', () => {
+    test('keeps the line ending of a surviving assignment when the last replaced one is removed', () => {
         const input = `DOC="one" ${ENV_KEY}="9g" ${ENV_KEY}: 11g\r\nNEXT=two\n`;
 
-        expect(mergePrescribedEnvironment(input, '')).toBe('DOC="one"\r\nNEXT=two\n')
+        expect(mergePrescribedEnvironment(input, `${ENV_KEY}=${PRESCRIBED}\n`))
+            .toBe(`DOC="one"\r\nNEXT=two\n${ENV_KEY}=${PRESCRIBED}\n`)
     });
 
-    test('an empty active set removes a stale owned line without touching the rest', () => {
-        expect(mergePrescribedEnvironment(`KEEP=1\n${ENV_KEY}=12g\n# tail`, ''))
-            .toBe('KEEP=1\n# tail')
+    test('keeps operator overrides byte-for-byte on empty active set and removes only exact retired ledger lines', () => {
+        const operatorEnv = `KEEP=1\n${ENV_KEY}=12g\n${KB_ENV_KEY}=1024\n${MC_ENV_KEY}=1280\n# tail`;
+
+        expect(mergePrescribedEnvironment(operatorEnv, '')).toBe(operatorEnv);
+
+        // Exact previously-delivered line retires; operator-authored and operator-edited lines survive.
+        const withDelivered = [
+            'KEEP=1\n',
+            `${ENV_KEY}=${PRESCRIBED}\n`,
+            `${KB_ENV_KEY}=1024\n`,
+            `${MC_ENV_KEY}=1280 # operator pinned\n`,
+            '# tail'
+        ].join('');
+
+        expect(mergePrescribedEnvironment(
+            withDelivered,
+            '',
+            undefined,
+            {[ENV_KEY]: String(PRESCRIBED), [KB_ENV_KEY]: '1152', [MC_ENV_KEY]: '1280'}
+        )).toBe(
+            'KEEP=1\n' +
+            `${KB_ENV_KEY}=1024\n` +
+            `${MC_ENV_KEY}=1280 # operator pinned\n` +
+            '# tail'
+        )
     })
 });
 
@@ -206,24 +263,122 @@ test.describe('persistent carrier and authority gates', () => {
         }
     });
 
-    test('explicitly adopts a regular project .env, preserves it, and installs the durable symlink', async () => {
+    test('explicitly adopts a regular project .env, preserves operator overrides, and installs the durable symlink', async () => {
         const paths = pathsFor('adopt');
 
         await fs.ensureDir(path.dirname(paths.projectEnvPath));
-        await fs.writeFile(paths.projectEnvPath, `TOKEN=keep-me\n${ENV_KEY}=operator-old\n`);
+        await fs.writeFile(paths.projectEnvPath, `TOKEN=keep-me\n${ENV_KEY}=operator-old\n${MC_ENV_KEY}=1280\n`);
 
         const result = await materializeDeploymentPrescriptions({...paths, adoptExistingEnv: true});
 
         expect(result.status).toBe('materialized');
         expect(result.activeCount).toBe(0);
-        expect(await fs.readFile(paths.envPath, 'utf8')).toBe('TOKEN=keep-me\n');
+        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(`TOKEN=keep-me\n${ENV_KEY}=operator-old\n${MC_ENV_KEY}=1280\n`);
         expect((await fs.lstat(paths.projectEnvPath)).isSymbolicLink()).toBe(true);
         expect(await fs.realpath(paths.projectEnvPath)).toBe(await fs.realpath(paths.envPath));
+        expect(await fs.readJson(`${paths.envPath}.delivered.json`)).toEqual({
+            schemaVersion: 1,
+            recordType   : 'deployment-prescription-delivered',
+            delivered    : {}
+        });
 
         const state = await fs.readJson(paths.statePath);
 
         expect(state.activePrescriptions).toEqual([]);
         expect(state.materializedDigest).toMatch(/^[0-9a-f]{64}$/)
+    });
+
+    test('retires previously ledger-delivered lines across runs while keeping operator overrides and operator edits intact', async () => {
+        const paths = pathsFor('retire-vs-operator');
+
+        await fs.ensureDir(path.dirname(paths.projectEnvPath));
+        await fs.writeFile(paths.projectEnvPath, `TOKEN=keep\n${MC_ENV_KEY}=1280\n`);
+
+        await appendDeploymentPrescription({
+            ledgerPath  : paths.ledgerPath,
+            prescription: {
+                prescriptionId          : 'P:kb-1',
+                supersedesPrescriptionId: null,
+                knob                    : KB_KNOB,
+                targetIdentity          : {kind: 'compose-service', id: 'kb-server'},
+                values                  : {[KB_LEAF]: 1152},
+                validatedAgainst        : {
+                    context   : {
+                        'runtime.kb-server.liveMemoryLimitBytes' : 1536 * MIB,
+                        'runtime.kb-server.declaredHeapCeilingMb': 768
+                    },
+                    observedAt: 1_000
+                }
+            },
+            now: 1_500
+        });
+
+        await materializeDeploymentPrescriptions({
+            ...paths,
+            adoptExistingEnv: true,
+            resolveContext  : async () => ({
+                'runtime.kb-server.liveMemoryLimitBytes' : 1536 * MIB,
+                'runtime.kb-server.declaredHeapCeilingMb': 768
+            })
+        });
+
+        expect(await fs.readFile(paths.envPath, 'utf8'))
+            .toBe(`TOKEN=keep\n${MC_ENV_KEY}=1280\n${KB_ENV_KEY}=1152\n`);
+        expect(await fs.readJson(`${paths.envPath}.delivered.json`)).toEqual({
+            schemaVersion: 1,
+            recordType   : 'deployment-prescription-delivered',
+            delivered    : {[KB_ENV_KEY]: '1152'}
+        });
+
+        // Second run with empty ledger retires the ledger-delivered KB line while keeping operator MC intact.
+        await fs.remove(paths.ledgerPath);
+        await materializeDeploymentPrescriptions({...paths});
+
+        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(`TOKEN=keep\n${MC_ENV_KEY}=1280\n`);
+        expect(await fs.readJson(`${paths.envPath}.delivered.json`)).toEqual({
+            schemaVersion: 1,
+            recordType   : 'deployment-prescription-delivered',
+            delivered    : {}
+        });
+
+        // If the operator edits a previously-delivered key before retirement, the operator edit survives.
+        const edited = pathsFor('operator-edited-delivered');
+
+        await fs.ensureDir(path.dirname(edited.projectEnvPath));
+        await fs.writeFile(edited.projectEnvPath, `TOKEN=keep\n`);
+        await appendDeploymentPrescription({
+            ledgerPath  : edited.ledgerPath,
+            prescription: semanticPrescription(),
+            now         : 2_000
+        });
+        await materializeDeploymentPrescriptions({...edited, adoptExistingEnv: true, resolveContext: liveContext});
+        await fs.writeFile(edited.envPath, `TOKEN=keep\n${ENV_KEY}=10g\n`);
+        await fs.remove(edited.ledgerPath);
+        await materializeDeploymentPrescriptions({...edited});
+
+        expect(await fs.readFile(edited.envPath, 'utf8')).toBe(`TOKEN=keep\n${ENV_KEY}=10g\n`)
+    });
+
+    test('a malformed delivered-ownership sidecar fails closed before mutating the carrier or state', async () => {
+        for (const [name, payload] of [
+            ['bad-json', '{not json'],
+            ['bad-schema', JSON.stringify({schemaVersion: 99, recordType: 'deployment-prescription-delivered', delivered: {}})],
+            ['bad-type', JSON.stringify({schemaVersion: 1, recordType: 'other', delivered: {}})],
+            ['bad-delivered', JSON.stringify({schemaVersion: 1, recordType: 'deployment-prescription-delivered', delivered: []})],
+            ['bad-entry', JSON.stringify({schemaVersion: 1, recordType: 'deployment-prescription-delivered', delivered: {[KB_ENV_KEY]: '1152\nINJECT=1'}})]
+        ]) {
+            const paths = pathsFor(`malformed-sidecar-${name}`);
+
+            await fs.ensureDir(paths.root);
+            await fs.writeFile(paths.envPath, 'KEEP=untouched\n');
+            await fs.writeFile(`${paths.envPath}.delivered.json`, payload);
+            await fs.ensureDir(path.dirname(paths.projectEnvPath));
+            await fs.symlink(paths.envPath, paths.projectEnvPath);
+
+            await expect(materializeDeploymentPrescriptions(paths), name).rejects.toThrow(/delivered ownership sidecar/);
+            expect(await fs.readFile(paths.envPath, 'utf8'), name).toBe('KEEP=untouched\n');
+            expect(await fs.pathExists(paths.statePath), name).toBe(false)
+        }
     });
 
     test('a regular project .env refuses without explicit adoption and remains untouched', async () => {
@@ -279,21 +434,26 @@ test.describe('persistent carrier and authority gates', () => {
         expect(await fs.pathExists(paths.statePath)).toBe(false)
     });
 
-    test('an exported deployment-owned key refuses before changing the carrier', async () => {
-        const paths = pathsFor('ambient-precedence');
+    test('an exported deployment-owned key refuses before changing the carrier (chroma, kb-server, mc-server)', async () => {
+        for (const [key, value] of [[ENV_KEY, '13g'], [KB_ENV_KEY, '1152'], [MC_ENV_KEY, '1280']]) {
+            expect(() => assertNoAmbientPrescribedEnvironment({[key]: value}))
+                .toThrow(`must be unset before materialization: ${key}`);
 
-        await fs.ensureDir(paths.root);
-        await fs.writeFile(paths.envPath, 'KEEP=previous\n');
-        await fs.ensureDir(path.dirname(paths.projectEnvPath));
-        await fs.symlink(paths.envPath, paths.projectEnvPath);
+            const paths = pathsFor(`ambient-${key}`);
 
-        await expect(materializeDeploymentPrescriptions({
-            ...paths,
-            ambientEnvironment: {[ENV_KEY]: '13g'}
-        })).rejects.toThrow(`must be unset before materialization: ${ENV_KEY}`);
+            await fs.ensureDir(paths.root);
+            await fs.writeFile(paths.envPath, 'KEEP=previous\n');
+            await fs.ensureDir(path.dirname(paths.projectEnvPath));
+            await fs.symlink(paths.envPath, paths.projectEnvPath);
 
-        expect(await fs.readFile(paths.envPath, 'utf8')).toBe('KEEP=previous\n');
-        expect(await fs.pathExists(paths.statePath)).toBe(false)
+            await expect(materializeDeploymentPrescriptions({
+                ...paths,
+                ambientEnvironment: {[key]: value}
+            })).rejects.toThrow(`must be unset before materialization: ${key}`);
+
+            expect(await fs.readFile(paths.envPath, 'utf8')).toBe('KEEP=previous\n');
+            expect(await fs.pathExists(paths.statePath)).toBe(false)
+        }
     });
 
     test('a tampered sink record aborts before changing the existing carrier or manifest', async () => {
@@ -363,6 +523,127 @@ test.describe('persistent carrier and authority gates', () => {
         expect(result.status).toBe('materialized');
         expect(result.activeCount).toBe(1);
         expect(await fs.readFile(paths.envPath, 'utf8')).toBe(`${ENV_KEY}=${PRESCRIBED}\n`)
+    });
+
+    test('AC-4: an already-applied heap ceiling remains idempotently deployable and refuses when container memory shrinks', async () => {
+        for (const {knob, serviceKey, leaf, envKey, limitMb, raisedMb, shrunkMb} of [
+            {knob: KB_KNOB, serviceKey: 'kb-server', leaf: KB_LEAF, envKey: KB_ENV_KEY, limitMb: 1536, raisedMb: 1152, shrunkMb: 1400},
+            {knob: MC_KNOB, serviceKey: 'mc-server', leaf: MC_LEAF, envKey: MC_ENV_KEY, limitMb: 2048, raisedMb: 1280, shrunkMb: 1700}
+        ]) {
+            const paths = pathsFor(`already-applied-${serviceKey}`);
+
+            await appendDeploymentPrescription({
+                ledgerPath  : paths.ledgerPath,
+                prescription: {
+                    prescriptionId          : `P:${serviceKey}-raise`,
+                    supersedesPrescriptionId: null,
+                    knob,
+                    targetIdentity          : {kind: 'compose-service', id: serviceKey},
+                    values                  : {[leaf]: raisedMb},
+                    validatedAgainst        : {
+                        context   : {
+                            [`runtime.${serviceKey}.liveMemoryLimitBytes`] : limitMb * MIB,
+                            [`runtime.${serviceKey}.declaredHeapCeilingMb`]: 768
+                        },
+                        observedAt: 1_000
+                    }
+                },
+                now: 2_000
+            });
+
+            // After create, the live container now declares `raisedMb`: redeploying succeeds idempotently.
+            const redeployed = await materializeDeploymentPrescriptions({
+                ...paths,
+                resolveContext: async () => ({
+                    [`runtime.${serviceKey}.liveMemoryLimitBytes`] : limitMb * MIB,
+                    [`runtime.${serviceKey}.declaredHeapCeilingMb`]: raisedMb
+                })
+            });
+
+            expect(redeployed.status).toBe('materialized');
+            expect(redeployed.activeCount).toBe(1);
+            expect(await fs.readFile(paths.envPath, 'utf8')).toBe(`${envKey}=${raisedMb}\n`);
+
+            // If the container memory limit shrinks below (raisedMb + nonHeapMb), redeploy refuses fail-closed.
+            await expect(materializeDeploymentPrescriptions({
+                ...paths,
+                resolveContext: async () => ({
+                    [`runtime.${serviceKey}.liveMemoryLimitBytes`] : shrunkMb * MIB,
+                    [`runtime.${serviceKey}.declaredHeapCeilingMb`]: raisedMb
+                })
+            })).rejects.toThrow('current runtime revalidation')
+        }
+    });
+
+    test('the production resolver inspects both HostConfig.Memory and Config.Cmd for kb-server and mc-server heap knobs', async () => {
+        for (const {knob, serviceKey, limitBytes, cmd} of [
+            {
+                knob      : KB_KNOB,
+                serviceKey: 'kb-server',
+                limitBytes: 1536 * MIB,
+                cmd       : ['sh', '-c', 'node --max-old-space-size=768 "$SERVER_ENTRYPOINT"']
+            },
+            {
+                knob      : MC_KNOB,
+                serviceKey: 'mc-server',
+                limitBytes: 2048 * MIB,
+                cmd       : ['sh', '-c', 'if [ -f "$o" ]; then node --max-old-space-size=768 "$S"; else node --max-old-space-size=768 "$S"; fi']
+            }
+        ]) {
+            const calls   = [],
+                  context = await resolveDeploymentRuntimeContext({
+                      knob,
+                      targetIdentity: {kind: 'compose-service', id: serviceKey}
+                  }, {
+                      composeProject: 'plane-a',
+                      execFileImpl  : async (command, args) => {
+                          calls.push({command, args});
+
+                          return args[0] === 'ps'
+                              ? {stdout: `${serviceKey}-123\n`}
+                              : {stdout: `${JSON.stringify(limitBytes)}\n${JSON.stringify(cmd)}\n`}
+                      }
+                  });
+
+            expect(context).toEqual({
+                [`runtime.${serviceKey}.liveMemoryLimitBytes`] : limitBytes,
+                [`runtime.${serviceKey}.declaredHeapCeilingMb`]: 768
+            });
+            expect(calls).toEqual([
+                {
+                    command: 'docker',
+                    args   : [
+                        'ps', '-a',
+                        '--filter', 'label=com.docker.compose.project=plane-a',
+                        '--filter', `label=com.docker.compose.service=${serviceKey}`,
+                        '--format', '{{.ID}}'
+                    ]
+                },
+                {
+                    command: 'docker',
+                    args   : ['inspect', `${serviceKey}-123`, '--format', '{{json .HostConfig.Memory}}\n{{json .Config.Cmd}}']
+                }
+            ])
+        }
+
+        // Fail-closed refusals: missing/multiple containers, unlimited limit, undeclared, diverging branches, zero heap.
+        for (const [label, psOut, inspectOut] of [
+            ['missing-container', '', ''],
+            ['ambiguous-containers', 'c1\nc2\n', ''],
+            ['unlimited-memory', 'c1\n', `0\n${JSON.stringify(['node', '--max-old-space-size=768', 'index.mjs'])}\n`],
+            ['undeclared-heap', 'c1\n', `${1536 * MIB}\n${JSON.stringify(['node', 'index.mjs'])}\n`],
+            ['diverging-branches', 'c1\n', `${2048 * MIB}\n${JSON.stringify(['sh', '-c', 'node --max-old-space-size=768 a; node --max-old-space-size=1024 b'])}\n`],
+            ['zero-heap', 'c1\n', `${1536 * MIB}\n${JSON.stringify(['node', '--max-old-space-size=0', 'index.mjs'])}\n`],
+            ['malformed-inspect', 'c1\n', 'only-one-line\n']
+        ]) {
+            await expect(resolveDeploymentRuntimeContext({
+                knob          : MC_KNOB,
+                targetIdentity: {kind: 'compose-service', id: 'mc-server'}
+            }, {
+                composeProject: 'plane-a',
+                execFileImpl  : async (_cmd, args) => ({stdout: args[0] === 'ps' ? psOut : inspectOut})
+            }), label).rejects.toThrow()
+        }
     });
 
     test('the production resolver binds Docker reads to exact project and service labels', async () => {
@@ -502,7 +783,7 @@ test.describe('operator append through exact delivery receipt', () => {
         expect(await fs.pathExists(paths.receiptPath)).toBe(false)
     });
 
-    test('the host-produced carrier changes the real Compose container limit; empty ledger resolves the default', async () => {
+    test('the host-produced carrier changes the real Compose container limit; retiring a delivered key restores the default while keeping operator overrides', async () => {
         test.skip(!composeConfigAvailable(), 'docker compose CLI unavailable');
 
         const active  = pathsFor('compose-active'),
@@ -523,7 +804,8 @@ test.describe('operator append through exact delivery receipt', () => {
         await materializeDeploymentPrescriptions({...active, adoptExistingEnv: true, resolveContext: liveContext});
         await materializeDeploymentPrescriptions({...empty, adoptExistingEnv: true});
 
-        expect(await fs.readFile(empty.envPath, 'utf8')).toBe(literal);
+        // Unadopted operator override in `empty` survives verbatim; active prescription replaces it in `active`.
+        expect(await fs.readFile(empty.envPath, 'utf8')).toBe(`${literal}${ENV_KEY}: 10g\n`);
         expect(await fs.readFile(active.envPath, 'utf8')).toBe(`${literal}${ENV_KEY}=${PRESCRIBED}\n`);
 
         const baseline = resolvedChromaMemory(null);
@@ -531,7 +813,78 @@ test.describe('operator append through exact delivery receipt', () => {
         expect(baseline, 'the control must differ from the probe').not.toBe(String(PRESCRIBED));
         expect(resolvedChromaMemory(active.envPath), 'store -> admission -> carrier -> production Compose')
             .toBe(String(PRESCRIBED));
-        expect(resolvedChromaMemory(empty.envPath), 'no ledger retains the production default')
+        expect(resolvedChromaMemory(empty.envPath), 'operator override stays intact without an active prescription')
+            .toBe(String(10 * 1024 ** 3));
+
+        // Retiring the active ledger prescription removes the ledger-delivered line and returns Compose to default.
+        await fs.remove(active.ledgerPath);
+        await materializeDeploymentPrescriptions({...active});
+
+        expect(await fs.readFile(active.envPath, 'utf8')).toBe(literal);
+        expect(resolvedChromaMemory(active.envPath), 'retired ledger delivery returns to the production default')
             .toBe(baseline)
+    });
+
+    test('AC-1: materializing kb-server-heap-ceiling raises kb-server in Compose while keeping operator NEO_MC_SERVER_HEAP_MB across both mc-server branches', async () => {
+        test.skip(!composeConfigAvailable(), 'docker compose CLI unavailable');
+
+        const paths = pathsFor('compose-heap-ceilings');
+
+        await fs.ensureDir(path.dirname(paths.projectEnvPath));
+        await fs.writeFile(paths.projectEnvPath, `# operator settings\n${MC_ENV_KEY}=1280\n`);
+
+        const baselineConfig = resolvedComposeConfig(null);
+
+        expect(resolvedServiceCommand(baselineConfig, 'kb-server')).toContain('--max-old-space-size=768');
+        expect(resolvedServiceCommand(baselineConfig, 'mc-server').match(/--max-old-space-size=768/g)).toHaveLength(2);
+
+        await appendDeploymentPrescription({
+            ledgerPath  : paths.ledgerPath,
+            prescription: {
+                prescriptionId          : 'P:kb-heap-1152',
+                supersedesPrescriptionId: null,
+                knob                    : KB_KNOB,
+                targetIdentity          : {kind: 'compose-service', id: 'kb-server'},
+                values                  : {[KB_LEAF]: 1152},
+                validatedAgainst        : {
+                    context   : {
+                        'runtime.kb-server.liveMemoryLimitBytes' : 1536 * MIB,
+                        'runtime.kb-server.declaredHeapCeilingMb': 768
+                    },
+                    observedAt: 1_000
+                }
+            },
+            now: 2_000
+        });
+
+        await materializeDeploymentPrescriptions({
+            ...paths,
+            adoptExistingEnv: true,
+            resolveContext  : async () => ({
+                'runtime.kb-server.liveMemoryLimitBytes' : 1536 * MIB,
+                'runtime.kb-server.declaredHeapCeilingMb': 768
+            })
+        });
+
+        expect(await fs.readFile(paths.envPath, 'utf8'))
+            .toBe(`# operator settings\n${MC_ENV_KEY}=1280\n${KB_ENV_KEY}=1152\n`);
+
+        const renderedConfig = resolvedComposeConfig(paths.envPath),
+              kbCommand      = resolvedServiceCommand(renderedConfig, 'kb-server'),
+              mcCommand      = resolvedServiceCommand(renderedConfig, 'mc-server');
+
+        expect(kbCommand).toContain('--max-old-space-size=1152');
+        expect(kbCommand).not.toContain('--max-old-space-size=768');
+        expect(mcCommand.match(/--max-old-space-size=1280/g)).toHaveLength(2);
+        expect(mcCommand).not.toContain('--max-old-space-size=768');
+
+        // Retiring the KB prescription restores KB's default while leaving operator MC=1280 untouched.
+        await fs.remove(paths.ledgerPath);
+        await materializeDeploymentPrescriptions({...paths});
+
+        const retiredConfig = resolvedComposeConfig(paths.envPath);
+
+        expect(resolvedServiceCommand(retiredConfig, 'kb-server')).toContain('--max-old-space-size=768');
+        expect(resolvedServiceCommand(retiredConfig, 'mc-server').match(/--max-old-space-size=1280/g)).toHaveLength(2)
     })
 });

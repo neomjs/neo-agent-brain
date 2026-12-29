@@ -17,6 +17,7 @@ import {
     readDeploymentPrescriptions,
     validateDeploymentPrescriptionLedger
 } from '../../services/memory-core/helpers/deploymentPrescriptionStore.mjs';
+import {parseDeclaredHeapCeilingMb}      from '../../daemons/orchestrator/services/containerHealthEvaluators.mjs';
 import {knobEnvBindings, RECOVERY_KNOBS} from '../../services/memory-core/helpers/recoveryKnobRegistry.mjs';
 import {isEntryModule}                   from '../../services/shared/isEntryModule.mjs';
 
@@ -40,10 +41,15 @@ import {isEntryModule}                   from '../../services/shared/isEntryModu
  */
 
 const
-    execFileAsync  = promisify(execFile),
-    SCHEMA_VERSION = 1,
-    RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
-    DEFAULT_ROOT   = process.env.NEO_HOST_DEPLOYMENT_PRESCRIPTION_ROOT
+    execFileAsync              = promisify(execFile),
+    SCHEMA_VERSION             = 1,
+    DELIVERED_RECORD_TYPE      = 'deployment-prescription-delivered',
+    RUN_ID_PATTERN             = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    HEAP_CEILING_KNOB_SERVICES = Object.freeze({
+        'kb-server-heap-ceiling': 'kb-server',
+        'mc-server-heap-ceiling': 'mc-server'
+    }),
+    DEFAULT_ROOT               = process.env.NEO_HOST_DEPLOYMENT_PRESCRIPTION_ROOT
         || path.join(os.homedir(), '.neo-ai', 'deployment-prescriptions');
 
 /**
@@ -106,16 +112,42 @@ function quotedValueEnd(content, start, quote) {
 }
 
 /**
- * @summary Removes whole assignments by their registry keys. A quoted value can span lines or
- * end before another assignment on the same line. Unquoted values and comments run to line end.
+ * @summary Extracts deployment-owned keys present in the rendered prescription block.
+ * @param {String} renderedContent
+ * @param {Set<String>} ownedKeys
+ * @returns {Set<String>}
+ * @private
+ */
+function extractRenderedKeys(renderedContent, ownedKeys) {
+    const keys = new Set();
+
+    for (const line of String(renderedContent ?? '').split(/\r\n?|\n/)) {
+        const match = /^[^\S\r\n]*(?:export[^\S\r\n]+)?([^\s#:=]+)[^\S\r\n]*[:=]/.exec(line);
+
+        if (match && ownedKeys.has(match[1])) {
+            keys.add(match[1])
+        }
+    }
+
+    return keys
+}
+
+/**
+ * @summary Removes whole assignments replaced by an active prescription or retired from prior
+ * ledger delivery, keeping operator-authored overrides and unrelated bytes verbatim. A quoted value
+ * can span lines or end before another assignment on the same line; unquoted values and comments run
+ * to line end.
  * @param {String} content
  * @param {Set<String>} ownedKeys
+ * @param {Set<String>} replacedKeys
+ * @param {Object<String, String|Number>} deliveredValues
  * @returns {String} Original content outside the removed assignments.
  * @private
  */
-function stripOwnedAssignments(content, ownedKeys) {
+function stripOwnedAssignments(content, ownedKeys, replacedKeys, deliveredValues) {
     const
         assignment = /[^\S\r\n]*(?:export[^\S\r\n]+)?([^\s#:=]+)[^\S\r\n]*[:=][^\S\r\n]*(["']?)/y,
+        delivered  = deliveredValues && typeof deliveredValues === 'object' ? deliveredValues : {},
         kept       = [],
         line       = /[^\r\n]*(?:\r\n?|\n|$)/y,
         tail       = /[^\S\r\n]*(?:#[^\r\n]*)?(?:\r\n?|\n|$)/y;
@@ -138,9 +170,16 @@ function stripOwnedAssignments(content, ownedKeys) {
             end = line.lastIndex
         }
 
-        const statement = content.slice(offset, end);
+        const
+            statement = content.slice(offset, end),
+            key       = match?.[1],
+            owned     = Boolean(key && ownedKeys.has(key)),
+            retired   = owned && !replacedKeys.has(key)
+                && Object.hasOwn(delivered, key)
+                && statement.replace(/(?:\r\n?|\n)$/, '') === `${key}=${String(delivered[key])}`,
+            remove    = owned && (replacedKeys.has(key) || retired);
 
-        if (!match || !ownedKeys.has(match[1])) {
+        if (!remove) {
             kept.push(statement)
         } else if (kept.length && !/[\r\n]$/.test(kept.at(-1))) {
             // A preceding quoted assignment still owns this line's terminator.
@@ -155,24 +194,30 @@ function stripOwnedAssignments(content, ownedKeys) {
 }
 
 /**
- * @summary Replaces only registry-owned env assignments while preserving every unrelated byte.
+ * @summary Replaces actively prescribed deployment-owned keys and removes retired ledger-delivered
+ * lines while preserving operator overrides and every unrelated byte verbatim.
  *
- * All previous occurrences of an owned key are removed before the sorted renderer output is appended;
- * this prevents a stale duplicate later in the operator file from overriding the admitted value. An
- * empty active set removes stale owned lines, while comments, blank lines, quoting, secrets, and all
- * unowned assignments retain their exact bytes and order.
+ * All previous occurrences of a key present in `renderedContent` are removed before the sorted
+ * renderer output is appended, so no stale duplicate can override an active prescription. Owned keys
+ * absent from `renderedContent` are removed only when the exact line matches the value previously
+ * delivered by this materializer (`deliveredValues`); operator-authored or operator-edited overrides
+ * survive byte for byte.
  * @param {String} existingContent Existing operator/persistent env content.
  * @param {String} renderedContent Registry-admitted renderer output.
  * @param {Set<String>} [ownedKeys]
+ * @param {Object<String, String|Number>} [deliveredValues]
  * @returns {String} Merged env content.
  * @throws {Error} An unterminated quoted value has no safe assignment boundary.
  */
 export function mergePrescribedEnvironment(
     existingContent,
     renderedContent,
-    ownedKeys = prescribedEnvironmentKeys()
+    ownedKeys = prescribedEnvironmentKeys(),
+    deliveredValues = {}
 ) {
-    const retained = stripOwnedAssignments(String(existingContent ?? ''), ownedKeys);
+    const
+        replacedKeys = extractRenderedKeys(renderedContent, ownedKeys),
+        retained     = stripOwnedAssignments(String(existingContent ?? ''), ownedKeys, replacedKeys, deliveredValues);
 
     if (!renderedContent) return retained;
 
@@ -489,6 +534,56 @@ function isAlreadyApplied(refusal) {
 }
 
 /**
+ * @summary Returns the carrier-bound sidecar path tracking exact ledger-delivered env values.
+ * @param {String} envPath
+ * @returns {String}
+ * @private
+ */
+function deliveredSidecarPath(envPath) {
+    return `${envPath}.delivered.json`
+}
+
+/**
+ * @summary Reads and validates the carrier-bound delivered-ownership sidecar, failing closed if malformed.
+ * @param {String} envPath
+ * @param {Object} fsModule
+ * @returns {Promise<Object<String, String>>}
+ * @private
+ */
+async function readDeliveredOwnership(envPath, fsModule) {
+    const raw = await readOptionalFile(deliveredSidecarPath(envPath), fsModule);
+
+    if (raw === null) return {};
+
+    let parsed;
+
+    try {
+        parsed = JSON.parse(raw)
+    } catch (cause) {
+        throw new Error(`delivered ownership sidecar is malformed JSON: ${cause.message}`)
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+        || parsed.schemaVersion !== SCHEMA_VERSION
+        || parsed.recordType !== DELIVERED_RECORD_TYPE
+        || !parsed.delivered || typeof parsed.delivered !== 'object' || Array.isArray(parsed.delivered)) {
+        throw new Error('delivered ownership sidecar is malformed; refusing to guess carrier ownership')
+    }
+
+    const delivered = {};
+
+    for (const [key, value] of Object.entries(parsed.delivered)) {
+        if (!/^[A-Z][A-Z0-9_]*$/.test(key) || typeof value !== 'string' || !value.length || /[\r\n]/.test(value)) {
+            throw new Error(`delivered ownership sidecar carries invalid entry for '${key}'`)
+        }
+
+        delivered[key] = value
+    }
+
+    return delivered
+}
+
+/**
  * @summary Creates a stable SHA-256 digest for exact carrier-byte provenance.
  * @param {String} content
  * @returns {String}
@@ -527,38 +622,92 @@ export async function resolveDeploymentRuntimeContext(record, {
 
     if (requirements.length === 0) return {};
 
-    if (requirements.length !== 1 || requirements[0] !== 'runtime.chroma.liveMemoryLimitBytes'
-        || record.targetIdentity?.id !== 'chroma') {
+    const
+        serviceKey = record.targetIdentity?.id,
+        isChroma   = record?.knob === 'container-memory-ceiling'
+            && serviceKey === 'chroma'
+            && requirements.length === 1
+            && requirements[0] === 'runtime.chroma.liveMemoryLimitBytes',
+        heapService = Object.hasOwn(HEAP_CEILING_KNOB_SERVICES, record?.knob)
+            ? HEAP_CEILING_KNOB_SERVICES[record.knob]
+            : null,
+        isHeapKnob  = Boolean(heapService)
+            && serviceKey === heapService
+            && requirements.length === 2
+            && requirements[0] === `runtime.${heapService}.liveMemoryLimitBytes`
+            && requirements[1] === `runtime.${heapService}.declaredHeapCeilingMb`;
+
+    if (!isChroma && !isHeapKnob) {
         throw new Error(`no runtime-context resolver is declared for knob '${record?.knob}'`)
     }
 
     const listed = await execFileImpl('docker', [
         'ps', '-a',
         '--filter', `label=com.docker.compose.project=${composeProject}`,
-        '--filter', `label=com.docker.compose.service=${record.targetIdentity.id}`,
+        '--filter', `label=com.docker.compose.service=${serviceKey}`,
         '--format', '{{.ID}}'
     ], {encoding: 'utf8'}),
           ids = listed.stdout.split('\n').map(value => value.trim()).filter(Boolean);
 
     if (ids.length !== 1) {
         throw new Error(
-            `runtime-context resolution expected one '${record.targetIdentity.id}' container in ` +
+            `runtime-context resolution expected one '${serviceKey}' container in ` +
             `Compose project '${composeProject}', found ${ids.length}`
         )
     }
 
+    if (isChroma) {
+        const inspected = await execFileImpl(
+            'docker',
+            ['inspect', ids[0], '--format', '{{.HostConfig.Memory}}'],
+            {encoding: 'utf8'}
+        ),
+              liveMemoryLimitBytes = Number(inspected.stdout.trim());
+
+        if (!Number.isFinite(liveMemoryLimitBytes) || liveMemoryLimitBytes <= 0) {
+            throw new Error(`runtime-context resolution returned no finite positive memory limit for '${ids[0]}'`)
+        }
+
+        return {'runtime.chroma.liveMemoryLimitBytes': liveMemoryLimitBytes}
+    }
+
     const inspected = await execFileImpl(
         'docker',
-        ['inspect', ids[0], '--format', '{{.HostConfig.Memory}}'],
+        ['inspect', ids[0], '--format', '{{json .HostConfig.Memory}}\n{{json .Config.Cmd}}'],
         {encoding: 'utf8'}
     ),
-          liveMemoryLimitBytes = Number(inspected.stdout.trim());
+          lines = inspected.stdout.replace(/\r\n?/g, '\n').trim().split('\n');
 
-    if (!Number.isFinite(liveMemoryLimitBytes) || liveMemoryLimitBytes <= 0) {
+    if (lines.length !== 2) {
+        throw new Error(`runtime-context resolution returned malformed inspect output for '${ids[0]}'`)
+    }
+
+    let liveMemoryLimitBytes, cmd;
+
+    try {
+        liveMemoryLimitBytes = JSON.parse(lines[0]);
+        cmd                  = JSON.parse(lines[1])
+    } catch (cause) {
+        throw new Error(`runtime-context resolution returned invalid inspect JSON for '${ids[0]}': ${cause.message}`)
+    }
+
+    if (typeof liveMemoryLimitBytes !== 'number' || !Number.isFinite(liveMemoryLimitBytes) || liveMemoryLimitBytes <= 0) {
         throw new Error(`runtime-context resolution returned no finite positive memory limit for '${ids[0]}'`)
     }
 
-    return {'runtime.chroma.liveMemoryLimitBytes': liveMemoryLimitBytes}
+    const declaredHeapCeilingMb = parseDeclaredHeapCeilingMb(cmd);
+
+    if (typeof declaredHeapCeilingMb !== 'number' || !Number.isFinite(declaredHeapCeilingMb) || declaredHeapCeilingMb <= 0) {
+        throw new Error(
+            `runtime-context resolution returned no positive declared heap ceiling for '${ids[0]}' ` +
+            `(observed ${JSON.stringify(declaredHeapCeilingMb)})`
+        )
+    }
+
+    return {
+        [`runtime.${heapService}.liveMemoryLimitBytes`] : liveMemoryLimitBytes,
+        [`runtime.${heapService}.declaredHeapCeilingMb`]: declaredHeapCeilingMb
+    }
 }
 
 /**
@@ -618,8 +767,9 @@ export async function materializeDeploymentPrescriptions({
     }
 
     const
-        baseContent = observation.kind === 'regular' ? observation.content : (persistentContent ?? ''),
-        records     = await readDeploymentPrescriptions(ledgerPath, fsModule);
+        baseContent    = observation.kind === 'regular' ? observation.content : (persistentContent ?? ''),
+        priorDelivered = await readDeliveredOwnership(envPath, fsModule),
+        records        = await readDeploymentPrescriptions(ledgerPath, fsModule);
 
     // Parsing JSONL is not an authority check. This audit verifies the sink-owned schema, producer
     // stamp, global monotonic sequence, per-competition predecessor CAS, and observation watermark
@@ -670,9 +820,18 @@ export async function materializeDeploymentPrescriptions({
     }
 
     const
-        merged             = mergePrescribedEnvironment(baseContent, rendered.content),
+        merged             = mergePrescribedEnvironment(baseContent, rendered.content, prescribedEnvironmentKeys(), priorDelivered),
         materializedDigest = digest(merged),
         materializedAt     = new Date(now()).toISOString(),
+        deliveredRecord    = {
+            schemaVersion: SCHEMA_VERSION,
+            recordType   : DELIVERED_RECORD_TYPE,
+            delivered    : Object.fromEntries(
+                Object.entries(rendered.rendered)
+                    .sort(([a], [b]) => a.localeCompare(b))
+                    .map(([key, value]) => [key, String(value)])
+            )
+        },
         state              = {
             schemaVersion      : SCHEMA_VERSION,
             recordType         : 'deployment-prescription-materialization',
@@ -703,6 +862,7 @@ export async function materializeDeploymentPrescriptions({
     }
 
     await commitProjectEnvironmentLink(linkTransaction, fsModule);
+    await writeAtomicFile(deliveredSidecarPath(envPath), `${JSON.stringify(deliveredRecord, null, 2)}\n`, fsModule);
     await writeAtomicFile(resolvedStatePath, `${JSON.stringify(state, null, 2)}\n`, fsModule);
 
     return {

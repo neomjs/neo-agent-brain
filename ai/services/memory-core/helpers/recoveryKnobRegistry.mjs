@@ -1,3 +1,5 @@
+import {totalServiceNonHeapMb} from '../../shared/serviceNonHeapMb.mjs';
+
 /**
  * @module ai/services/memory-core/helpers/recoveryKnobRegistry
  * @summary The closed set of configuration knobs the recovery actuator may turn.
@@ -54,8 +56,120 @@ const MINISUMMARY_MIN_ITEMS_PER_SWEEP = 4;
  */
 const CONTAINER_MEMORY_CEILING_MIN_BYTES = 8  * 1024 ** 3;
 const CONTAINER_MEMORY_CEILING_MAX_BYTES = 16 * 1024 ** 3;
+const BYTES_PER_MIB                      = 1024 * 1024;
+
+/**
+ * @summary Builds a closed V8 heap-ceiling knob descriptor for one API server.
+ *
+ * No fixed `min`/`max` and no `selectAutomaticValues`: the floor is the container's live declared
+ * heap ceiling (strict raise-only) and the upper bound is the container's live cgroup memory limit
+ * minus the service's measured non-heap RSS footprint (`SERVICE_NON_HEAP_MB`), so both bounds move
+ * with live deployment state rather than freezing today's numbers. Operator-authored only.
+ * @param {Object} options
+ * @param {String} options.serviceKey Compose service key (`'kb-server'` or `'mc-server'`).
+ * @param {String} options.leafPath Dotted leaf path for the prescription value in MiB.
+ * @param {String} options.env Compose environment key interpolated into `--max-old-space-size`.
+ * @returns {Object} Frozen knob descriptor.
+ * @private
+ */
+function serviceHeapCeilingKnob({serviceKey, leafPath, env}) {
+    const
+        liveLimitKey = `runtime.${serviceKey}.liveMemoryLimitBytes`,
+        declaredKey  = `runtime.${serviceKey}.declaredHeapCeilingMb`;
+
+    return Object.freeze({
+        description: `Raise ${serviceKey}'s V8 old-space heap ceiling at its next container create. ` +
+                     'Values are whole MiB interpolated into `--max-old-space-size`; both the floor ' +
+                     '(live declared ceiling) and the upper bound (live cgroup memory limit minus ' +
+                     'measured non-heap RSS) are evaluated against fresh container state rather than ' +
+                     'fixed constants.',
+        serviceKey,
+        requires: Object.freeze([liveLimitKey, declaredKey]),
+        leaves  : Object.freeze([
+            Object.freeze({
+                path    : leafPath,
+                env,
+                role    : 'ceiling',
+                resource: 'v8-heap',
+                type    : 'number'
+            })
+        ]),
+        /**
+         * @summary Distinguishes idempotent redeploy equality (while still fitting under the live
+         * cgroup limit with non-heap headroom) from a stale or unsafe prescription.
+         * @param {Object} values
+         * @param {Object} [context]
+         * @returns {Boolean}
+         */
+        matchesCurrentDeployment: (values, context = {}) => {
+            const
+                proposed       = values?.[leafPath],
+                declared       = context[declaredKey],
+                liveLimitBytes = context[liveLimitKey],
+                nonHeapMb      = totalServiceNonHeapMb(serviceKey);
+
+            return Number.isFinite(declared)
+                && declared > 0
+                && Number.isFinite(liveLimitBytes)
+                && liveLimitBytes > 0
+                && Number.isFinite(nonHeapMb)
+                && nonHeapMb >= 0
+                && Number.isInteger(proposed)
+                && proposed === declared
+                && (proposed + nonHeapMb) * BYTES_PER_MIB <= liveLimitBytes
+        },
+        invariants: Object.freeze([
+            Object.freeze({
+                id    : 'raise-not-lower',
+                reason: `Lowering or keeping ${serviceKey}'s V8 heap ceiling at or below its live ` +
+                        'declared `--max-old-space-size` is not a raise, and an unreadable or ' +
+                        'divergent declared ceiling refuses rather than guessing. Values must be ' +
+                        'whole MiB integers strictly above the live declared ceiling.',
+                holds : (values, context = {}) => {
+                    const
+                        declared = context[declaredKey],
+                        proposed = values[leafPath];
+
+                    return Number.isFinite(declared)
+                        && declared > 0
+                        && Number.isInteger(proposed)
+                        && proposed > declared
+                }
+            }),
+            Object.freeze({
+                id    : 'headroom-for-non-heap-rss',
+                reason: `Raising ${serviceKey}'s V8 heap ceiling must leave room for its measured ` +
+                        'non-heap RSS (V8 overhead + native + healthcheck probe) inside the live ' +
+                        'cgroup memory limit; otherwise heap growth ends in a silent kernel OOM-kill. ' +
+                        'An unlimited or unreadable live memory limit refuses fail-closed.',
+                holds : (values, context = {}) => {
+                    const
+                        liveLimitBytes = context[liveLimitKey],
+                        nonHeapMb      = totalServiceNonHeapMb(serviceKey),
+                        proposed       = values[leafPath];
+
+                    return Number.isFinite(liveLimitBytes)
+                        && liveLimitBytes > 0
+                        && Number.isFinite(nonHeapMb)
+                        && nonHeapMb >= 0
+                        && (proposed + nonHeapMb) * BYTES_PER_MIB <= liveLimitBytes
+                }
+            })
+        ])
+    })
+}
 
 export const RECOVERY_KNOBS = Object.freeze({
+    'kb-server-heap-ceiling': serviceHeapCeilingKnob({
+        serviceKey: 'kb-server',
+        leafPath  : 'deploy.kbServer.heapCeilingMb',
+        env       : 'NEO_KB_SERVER_HEAP_MB'
+    }),
+    'mc-server-heap-ceiling': serviceHeapCeilingKnob({
+        serviceKey: 'mc-server',
+        leafPath  : 'deploy.mcServer.heapCeilingMb',
+        env       : 'NEO_MC_SERVER_HEAP_MB'
+    }),
     'container-memory-ceiling': Object.freeze({
         description: 'Raise a store-backed service\'s memory ceiling. For a store the corpus IS the ' +
                      'workload — resident memory tracks rows already persisted — so shedding relieves ' +
@@ -363,7 +477,7 @@ export function validateKnobTransaction({knob, values, context} = {}) {
                 violations.push(`'${leaf.path}' must be a finite number, received ${JSON.stringify(value)}`);
                 continue
             }
-            if (value < leaf.min || value > leaf.max) {
+            if ((Number.isFinite(leaf.min) && value < leaf.min) || (Number.isFinite(leaf.max) && value > leaf.max)) {
                 violations.push(`'${leaf.path}' must be within ${leaf.min}..${leaf.max}, received ${value}`);
             }
         }
