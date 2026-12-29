@@ -75,7 +75,7 @@ import {
     appendRestoreTargetSetTransition,
     readRestoreTargetSetTransitions
 } from '../../services/memory-core/helpers/restoreTargetSetStateStore.mjs';
-import {buildDataIntegrityCoverageDiagnosis}    from './services/dataIntegrityCoverageDiagnosis.mjs';
+import {interpretCoverageAudit}                 from './services/dataIntegrityCoverageDiagnosis.mjs';
 import {assembleDataIntegrityEvidence}          from './services/dataIntegrityEvidenceAssembler.mjs';
 import {createLiveDimensionConsistencyGatherer} from './services/dimensionConsistencyGatherer.mjs';
 import {
@@ -1388,30 +1388,12 @@ export class Orchestrator extends OrchestratorBase {
               });
         return async () => {
             const observedAt = Date.now();
-
-            let coverageDiagnosis   = null,
-                coverageProbe       = {status: 'ok'},
-                measuredCollections = [];
+            let   coverage;
 
             try {
-                const {collections} = await this.dataIntegrityCoverageGatherer(),
-                      measured      = collections.filter(({ok, error, indexFileAbsent, missingFromVectorCount: count, extraInVectorCount: extra}) => {
-                          if (ok === true) return error == null;
-                          if (ok !== false || (error != null && indexFileAbsent !== true)) return false;
-                          return (Number.isSafeInteger(count) && count > 0) || (indexFileAbsent === true && count === 0 && extra === 0);
-                      }),
-                      gaps          = measured.filter(row => row.missingFromVectorCount > 0),
-                      unresolved    = collections.filter(row => !measured.includes(row)).map(({name}) => name);
-
-                // An unreadable index or extra vectors alone cannot prove missing rows or a clean re-audit.
-                if (unresolved.length) {
-                    coverageProbe = {status: 'probe-unavailable', probeError: 'Unresolved vector coverage'};
-                }
-                // Chroma can hold a name twice. It counts as measured only if both are.
-                measuredCollections = measured.map(({name}) => name).filter(name => !unresolved.includes(name));
-                coverageDiagnosis = buildDataIntegrityCoverageDiagnosis({coverageResult: {collections: gaps}, observedAt, serviceId});
+                coverage = interpretCoverageAudit({...await this.dataIntegrityCoverageGatherer(), observedAt, serviceId});
             } catch (error) {
-                coverageProbe = {status: 'probe-unavailable', probeError: error?.message ?? String(error)};
+                coverage = {measuredCollections: [], probe: {status: 'probe-unavailable', probeError: error?.message ?? String(error)}};
             }
 
             const [dimensionDiagnosis, kbOutcome] = await Promise.all([
@@ -1423,7 +1405,8 @@ export class Orchestrator extends OrchestratorBase {
                 status: 'probe-unavailable', probeError: 'kb dead-element gatherer returned no outcome'
             };
 
-            const diagnoses = [coverageDiagnosis, dimensionDiagnosis, kbDiagnosis].filter(Boolean);
+            const {measuredCollections, probe: coverageProbe} = coverage,
+                  diagnoses = [coverage.diagnosis, dimensionDiagnosis, kbDiagnosis].filter(Boolean);
 
             if (!diagnoses.length && !measuredCollections.length && coverageProbe.status !== 'ok' && kbProbe.status !== 'clean') {
                 throw new Error(`${coverageProbe.probeError}; kbDeadElements: ${kbProbe.probeError || kbProbe.reason || kbProbe.status}`);

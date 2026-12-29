@@ -17,6 +17,37 @@ import {createRecoveryDiagnosisEvent} from '../../../services/memory-core/helper
  */
 
 /**
+ * @summary Tells what a coverage audit proves about each collection. A gap leads to a diagnosis. An unreadable index or
+ * extra vectors alone prove neither damage nor health, so nothing is said about such a collection.
+ *
+ * @param {Object} options
+ * @param {Object[]} options.collections The rows of `auditChromaVectorCoverage()`.
+ * @param {Number} options.observedAt Epoch milliseconds when the audit was observed.
+ * @param {String} options.serviceId The Memory Core compose-service identifier.
+ * @returns {{diagnosis: Object|null, measuredCollections: String[], probe: Object}} `measuredCollections` names those
+ *     whose coverage is known, with a gap or without one.
+ */
+export function interpretCoverageAudit({collections, observedAt, serviceId}) {
+    const measured   = collections.filter(({ok, error, indexFileAbsent, missingFromVectorCount: missing, extraInVectorCount: extra}) => {
+              if (ok === true) return error == null;
+              if (ok !== false || (error != null && indexFileAbsent !== true)) return false;
+              return (Number.isSafeInteger(missing) && missing > 0) || (indexFileAbsent === true && missing === 0 && extra === 0);
+          }),
+          unresolved = collections.filter(row => !measured.includes(row)).map(({name}) => name);
+
+    return {
+        diagnosis: buildDataIntegrityCoverageDiagnosis({
+            coverageResult: {collections: measured.filter(row => row.missingFromVectorCount > 0)},
+            observedAt,
+            serviceId
+        }),
+        // Chroma can hold a name twice. It counts as measured only if both are.
+        measuredCollections: measured.map(({name}) => name).filter(name => !unresolved.includes(name)),
+        probe              : unresolved.length ? {status: 'probe-unavailable', probeError: 'Unresolved vector coverage'} : {status: 'ok'}
+    }
+}
+
+/**
  * @summary Builds a data-integrity `recovery-diagnosis` from a Chroma vector-coverage audit result.
  *
  * Pure — no I/O. Returns a diagnosis when ANY collection's coverage `ok === false` (drift); returns
