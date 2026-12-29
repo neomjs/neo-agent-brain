@@ -1,17 +1,32 @@
 #!/usr/bin/env node
-import {execFile}               from 'node:child_process';
-import {createHash, randomUUID} from 'node:crypto';
-import * as fs                  from 'node:fs/promises';
-import os                       from 'node:os';
-import path                     from 'node:path';
-import {promisify}              from 'node:util';
+import {execFile}   from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import * as fs      from 'node:fs/promises';
+import os           from 'node:os';
+import path         from 'node:path';
+import {promisify}  from 'node:util';
 
 import {
     admitLedgerPrescriptions,
     LEDGER_REFUSALS
 } from '../../services/memory-core/helpers/deploymentPrescriptionLedger.mjs';
 import {renderPrescribedEnvironment} from '../../services/memory-core/helpers/deploymentPrescriptionEnvironment.mjs';
-import {writeFileAtomic}             from '../../services/shared/atomicFileWrite.mjs';
+import {
+    buildFinalizedSidecarRecord,
+    buildWriteAheadSidecarRecord,
+    carrierStatIdentity,
+    deliveredSidecarPath,
+    digestContent,
+    MATERIALIZATION_RECORD_TYPE,
+    OWNERSHIP_SCHEMA_VERSION,
+    readDeliveredSidecar,
+    RECEIPT_RECORD_TYPE,
+    resolvePriorDeliveredOwnership,
+    scanEnvironmentStatements,
+    SHA256_PATTERN,
+    sortDeliveredMap
+} from '../../services/memory-core/helpers/deploymentPrescriptionOwnership.mjs';
+import {writeFileAtomic} from '../../services/shared/atomicFileWrite.mjs';
 import {
     appendDeploymentPrescription,
     readDeploymentPrescriptions,
@@ -42,8 +57,7 @@ import {isEntryModule}                   from '../../services/shared/isEntryModu
 
 const
     execFileAsync              = promisify(execFile),
-    SCHEMA_VERSION             = 1,
-    DELIVERED_RECORD_TYPE      = 'deployment-prescription-delivered',
+    SCHEMA_VERSION             = OWNERSHIP_SCHEMA_VERSION,
     RUN_ID_PATTERN             = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
     HEAP_CEILING_KNOB_SERVICES = Object.freeze({
         'kb-server-heap-ceiling': 'kb-server',
@@ -94,24 +108,6 @@ export function assertNoAmbientPrescribedEnvironment(
 }
 
 /**
- * @summary Locates the end of one quoted Compose value without expanding it. An escaped quote
- * belongs to the value, as do line breaks and any apparent assignments before the closing quote.
- * @param {String} content
- * @param {Number} start Index immediately after the opening quote.
- * @param {String} quote
- * @returns {Number} First offset after the closing quote.
- * @private
- */
-function quotedValueEnd(content, start, quote) {
-    for (let i = start; i < content.length; i++) {
-        if (content[i] === quote) return i + 1;
-        if (content[i] === '\\') i++
-    }
-
-    throw new Error('Unterminated quoted value in deployment environment')
-}
-
-/**
  * @summary Extracts deployment-owned keys present in the rendered prescription block.
  * @param {String} renderedContent
  * @param {Set<String>} ownedKeys
@@ -146,38 +142,16 @@ function extractRenderedKeys(renderedContent, ownedKeys) {
  */
 function stripOwnedAssignments(content, ownedKeys, replacedKeys, deliveredValues) {
     const
-        assignment = /[^\S\r\n]*(?:export[^\S\r\n]+)?([^\s#:=]+)[^\S\r\n]*[:=][^\S\r\n]*(["']?)/y,
-        delivered  = deliveredValues && typeof deliveredValues === 'object' ? deliveredValues : {},
-        kept       = [],
-        line       = /[^\r\n]*(?:\r\n?|\n|$)/y,
-        tail       = /[^\S\r\n]*(?:#[^\r\n]*)?(?:\r\n?|\n|$)/y;
+        delivered = deliveredValues && typeof deliveredValues === 'object' ? deliveredValues : {},
+        kept      = [];
 
-    let offset = 0;
-
-    while (offset < content.length) {
-        assignment.lastIndex = offset;
-        const match = assignment.exec(content),
-              quote = match?.[2];
-        let end;
-
-        if (quote) {
-            end = quotedValueEnd(content, assignment.lastIndex, quote);
-            tail.lastIndex = end;
-            if (tail.test(content)) end = tail.lastIndex
-        } else {
-            line.lastIndex = offset;
-            line.test(content);
-            end = line.lastIndex
-        }
-
+    for (const {statement, key} of scanEnvironmentStatements(content)) {
         const
-            statement = content.slice(offset, end),
-            key       = match?.[1],
-            owned     = Boolean(key && ownedKeys.has(key)),
-            retired   = owned && !replacedKeys.has(key)
+            owned   = Boolean(key && ownedKeys.has(key)),
+            retired = owned && !replacedKeys.has(key)
                 && Object.hasOwn(delivered, key)
                 && statement.replace(/(?:\r\n?|\n)$/, '') === `${key}=${String(delivered[key])}`,
-            remove    = owned && (replacedKeys.has(key) || retired);
+            remove  = owned && (replacedKeys.has(key) || retired);
 
         if (!remove) {
             kept.push(statement)
@@ -187,7 +161,6 @@ function stripOwnedAssignments(content, ownedKeys, replacedKeys, deliveredValues
 
             if (ending) kept.push(ending[0])
         }
-        offset = end
     }
 
     return kept.join('')
@@ -534,66 +507,6 @@ function isAlreadyApplied(refusal) {
 }
 
 /**
- * @summary Returns the carrier-bound sidecar path tracking exact ledger-delivered env values.
- * @param {String} envPath
- * @returns {String}
- * @private
- */
-function deliveredSidecarPath(envPath) {
-    return `${envPath}.delivered.json`
-}
-
-/**
- * @summary Reads and validates the carrier-bound delivered-ownership sidecar, failing closed if malformed.
- * @param {String} envPath
- * @param {Object} fsModule
- * @returns {Promise<Object<String, String>>}
- * @private
- */
-async function readDeliveredOwnership(envPath, fsModule) {
-    const raw = await readOptionalFile(deliveredSidecarPath(envPath), fsModule);
-
-    if (raw === null) return {};
-
-    let parsed;
-
-    try {
-        parsed = JSON.parse(raw)
-    } catch (cause) {
-        throw new Error(`delivered ownership sidecar is malformed JSON: ${cause.message}`)
-    }
-
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
-        || parsed.schemaVersion !== SCHEMA_VERSION
-        || parsed.recordType !== DELIVERED_RECORD_TYPE
-        || !parsed.delivered || typeof parsed.delivered !== 'object' || Array.isArray(parsed.delivered)) {
-        throw new Error('delivered ownership sidecar is malformed; refusing to guess carrier ownership')
-    }
-
-    const delivered = {};
-
-    for (const [key, value] of Object.entries(parsed.delivered)) {
-        if (!/^[A-Z][A-Z0-9_]*$/.test(key) || typeof value !== 'string' || !value.length || /[\r\n]/.test(value)) {
-            throw new Error(`delivered ownership sidecar carries invalid entry for '${key}'`)
-        }
-
-        delivered[key] = value
-    }
-
-    return delivered
-}
-
-/**
- * @summary Creates a stable SHA-256 digest for exact carrier-byte provenance.
- * @param {String} content
- * @returns {String}
- * @private
- */
-function digest(content) {
-    return createHash('sha256').update(content).digest('hex')
-}
-
-/**
  * @summary Resolves the current runtime context required to revalidate one active deployment knob.
  *
  * The stored `validatedAgainst.context` proves why the operator's append was valid THEN. It cannot
@@ -755,7 +668,11 @@ export async function materializeDeploymentPrescriptions({
     const
         resolvedStatePath = statePath || path.join(path.dirname(path.resolve(envPath)), 'materialized-state.json'),
         observation       = await inspectProjectEnvironment(projectEnvPath, envPath, fsModule),
-        persistentContent = await readOptionalFile(envPath, fsModule);
+        persistentStatRaw = await lstatOptional(envPath, fsModule),
+        persistentContent = persistentStatRaw ? await readOptionalFile(envPath, fsModule) : null,
+        persistentStat    = persistentStatRaw && persistentContent !== null
+            ? carrierStatIdentity(persistentStatRaw)
+            : null;
 
     if (observation.kind === 'regular' && !adoptExistingEnv) {
         throw new Error('project env is a regular file; pass --adopt-existing-env to preserve and adopt it')
@@ -767,9 +684,9 @@ export async function materializeDeploymentPrescriptions({
     }
 
     const
-        baseContent    = observation.kind === 'regular' ? observation.content : (persistentContent ?? ''),
-        priorDelivered = await readDeliveredOwnership(envPath, fsModule),
-        records        = await readDeploymentPrescriptions(ledgerPath, fsModule);
+        baseContent = observation.kind === 'regular' ? observation.content : (persistentContent ?? ''),
+        sidecar     = await readDeliveredSidecar(envPath, fsModule),
+        records     = await readDeploymentPrescriptions(ledgerPath, fsModule);
 
     // Parsing JSONL is not an authority check. This audit verifies the sink-owned schema, producer
     // stamp, global monotonic sequence, per-competition predecessor CAS, and observation watermark
@@ -820,21 +737,27 @@ export async function materializeDeploymentPrescriptions({
     }
 
     const
-        merged             = mergePrescribedEnvironment(baseContent, rendered.content, prescribedEnvironmentKeys(), priorDelivered),
-        materializedDigest = digest(merged),
+        ownedKeys      = prescribedEnvironmentKeys(),
+        replacedKeys   = extractRenderedKeys(rendered.content, ownedKeys),
+        priorDelivered = await resolvePriorDeliveredOwnership({
+            envPath,
+            resolvedStatePath,
+            persistentContent,
+            persistentStat,
+            sidecar,
+            ownedKeys,
+            replacedKeys,
+            fsModule
+        }),
+        merged             = mergePrescribedEnvironment(baseContent, rendered.content, ownedKeys, priorDelivered),
+        materializedDigest = digestContent(merged),
         materializedAt     = new Date(now()).toISOString(),
-        deliveredRecord    = {
-            schemaVersion: SCHEMA_VERSION,
-            recordType   : DELIVERED_RECORD_TYPE,
-            delivered    : Object.fromEntries(
-                Object.entries(rendered.rendered)
-                    .sort(([a], [b]) => a.localeCompare(b))
-                    .map(([key, value]) => [key, String(value)])
-            )
-        },
+        nextDelivered      = sortDeliveredMap(rendered.rendered),
+        carrierChanged     = persistentContent === null || merged !== persistentContent,
+        sidecarPath        = deliveredSidecarPath(envPath),
         state              = {
             schemaVersion      : SCHEMA_VERSION,
-            recordType         : 'deployment-prescription-materialization',
+            recordType         : MATERIALIZATION_RECORD_TYPE,
             deploymentRunId,
             materializedAt,
             materializedDigest,
@@ -854,15 +777,35 @@ export async function materializeDeploymentPrescriptions({
         fsModule
     });
 
-    try {
-        await writeAtomicFile(envPath, merged, fsModule)
-    } catch (error) {
-        await rollbackProjectEnvironmentLink(linkTransaction, projectEnvPath, envPath, fsModule);
-        throw error
+    if (carrierChanged) {
+        const writeAheadRecord = buildWriteAheadSidecarRecord({
+            previousCarrierDigest: persistentContent === null ? null : digestContent(persistentContent),
+            previousCarrierStat  : persistentStat,
+            priorDelivered,
+            nextCarrierDigest    : materializedDigest,
+            nextDelivered
+        });
+
+        try {
+            await writeAtomicFile(sidecarPath, `${JSON.stringify(writeAheadRecord, null, 2)}\n`, fsModule);
+            await writeAtomicFile(envPath, merged, fsModule)
+        } catch (error) {
+            await rollbackProjectEnvironmentLink(linkTransaction, projectEnvPath, envPath, fsModule);
+            throw error
+        }
     }
 
     await commitProjectEnvironmentLink(linkTransaction, fsModule);
-    await writeAtomicFile(deliveredSidecarPath(envPath), `${JSON.stringify(deliveredRecord, null, 2)}\n`, fsModule);
+
+    const
+        committedStat   = carrierChanged ? carrierStatIdentity(await fsModule.lstat(envPath)) : persistentStat,
+        finalizedRecord = buildFinalizedSidecarRecord({
+            carrierDigest: materializedDigest,
+            carrierStat  : committedStat,
+            delivered    : nextDelivered
+        });
+
+    await writeAtomicFile(sidecarPath, `${JSON.stringify(finalizedRecord, null, 2)}\n`, fsModule);
     await writeAtomicFile(resolvedStatePath, `${JSON.stringify(state, null, 2)}\n`, fsModule);
 
     return {
@@ -907,20 +850,20 @@ export async function writeDeploymentPrescriptionReceipt({
           content = await fsModule.readFile(envPath, 'utf8');
 
     if (state?.schemaVersion !== SCHEMA_VERSION
-        || state?.recordType !== 'deployment-prescription-materialization'
+        || state?.recordType !== MATERIALIZATION_RECORD_TYPE
         || state?.deploymentRunId !== deploymentRunId
         || !Array.isArray(state.activePrescriptions)
-        || !/^[0-9a-f]{64}$/.test(state.materializedDigest ?? '')) {
+        || !SHA256_PATTERN.test(state.materializedDigest ?? '')) {
         throw new Error('materialization state is malformed; refusing a delivery receipt')
     }
 
-    if (digest(content) !== state.materializedDigest) {
+    if (digestContent(content) !== state.materializedDigest) {
         throw new Error('persistent env changed after materialization; refusing a false delivery receipt')
     }
 
     const receipt = {
         schemaVersion      : SCHEMA_VERSION,
-        recordType         : 'deployment-prescription-delivery-receipt',
+        recordType         : RECEIPT_RECORD_TYPE,
         status             : 'delivered',
         deploymentRunId,
         deliveredAt        : new Date(now()).toISOString(),

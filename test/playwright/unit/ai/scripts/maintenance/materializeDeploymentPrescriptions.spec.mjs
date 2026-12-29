@@ -1,5 +1,6 @@
 import {test, expect}  from '@playwright/test';
 import {execFileSync}  from 'node:child_process';
+import {createHash}    from 'node:crypto';
 import fs              from 'fs-extra';
 import os              from 'node:os';
 import path            from 'node:path';
@@ -103,6 +104,85 @@ function semanticPrescription(overrides = {}) {
  */
 async function liveContext() {
     return {'runtime.chroma.liveMemoryLimitBytes': LIVE_BYTES}
+}
+
+/**
+ * @summary Computes SHA-256 hex digest matching the materializer's carrier digest.
+ * @param {String} content
+ * @returns {String}
+ */
+function sha256(content) {
+    return createHash('sha256').update(content).digest('hex')
+}
+
+/**
+ * @summary Creates a KB heap-ceiling prescription at 1152 MiB against a 1536 MiB / 768 MiB container.
+ * @param {Object} [overrides]
+ * @returns {Object}
+ */
+function kbHeapPrescription(overrides = {}) {
+    return {
+        prescriptionId          : 'P:kb-1152',
+        supersedesPrescriptionId: null,
+        knob                    : KB_KNOB,
+        targetIdentity          : {kind: 'compose-service', id: 'kb-server'},
+        values                  : {[KB_LEAF]: 1152},
+        validatedAgainst        : {
+            context   : {
+                'runtime.kb-server.liveMemoryLimitBytes' : 1536 * MIB,
+                'runtime.kb-server.declaredHeapCeilingMb': 768
+            },
+            observedAt: 1_000
+        },
+        ...overrides
+    }
+}
+
+/**
+ * @summary Supplies the live KB container context matching {@link kbHeapPrescription}.
+ * @returns {Promise<Object>}
+ */
+async function kbLiveContext() {
+    return {
+        'runtime.kb-server.liveMemoryLimitBytes' : 1536 * MIB,
+        'runtime.kb-server.declaredHeapCeilingMb': 768
+    }
+}
+
+/**
+ * @summary Creates an `fs` proxy that fails the Nth atomic `rename` targeting `targetPath`.
+ * @param {String} targetPath
+ * @param {Number} failOnCall 1-based match count to fail.
+ * @returns {Object}
+ */
+function fsFailingRenameOn(targetPath, failOnCall = 1) {
+    const resolvedTarget = path.resolve(targetPath);
+    let   hits           = 0;
+
+    return new Proxy(fs, {
+        get(target, property) {
+            if (property === 'rename') {
+                return async (source, destination) => {
+                    if (path.resolve(destination) === resolvedTarget) {
+                        hits += 1;
+
+                        if (hits === failOnCall) {
+                            const error = new Error(`injected rename failure on ${destination}`);
+
+                            error.code = 'EIO';
+                            throw error
+                        }
+                    }
+
+                    return fs.rename(source, destination)
+                }
+            }
+
+            const value = target[property];
+
+            return typeof value === 'function' ? value.bind(target) : value
+        }
+    })
 }
 
 /**
@@ -271,21 +351,25 @@ test.describe('persistent carrier and authority gates', () => {
 
         const result = await materializeDeploymentPrescriptions({...paths, adoptExistingEnv: true});
 
+        const adoptedContent = `TOKEN=keep-me\n${ENV_KEY}=operator-old\n${MC_ENV_KEY}=1280\n`;
+
         expect(result.status).toBe('materialized');
         expect(result.activeCount).toBe(0);
-        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(`TOKEN=keep-me\n${ENV_KEY}=operator-old\n${MC_ENV_KEY}=1280\n`);
+        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(adoptedContent);
         expect((await fs.lstat(paths.projectEnvPath)).isSymbolicLink()).toBe(true);
         expect(await fs.realpath(paths.projectEnvPath)).toBe(await fs.realpath(paths.envPath));
-        expect(await fs.readJson(`${paths.envPath}.delivered.json`)).toEqual({
+        expect(await fs.readJson(`${paths.envPath}.delivered.json`)).toMatchObject({
             schemaVersion: 1,
             recordType   : 'deployment-prescription-delivered',
-            delivered    : {}
+            carrierDigest: sha256(adoptedContent),
+            delivered    : {},
+            pending      : null
         });
 
         const state = await fs.readJson(paths.statePath);
 
         expect(state.activePrescriptions).toEqual([]);
-        expect(state.materializedDigest).toMatch(/^[0-9a-f]{64}$/)
+        expect(state.materializedDigest).toBe(sha256(adoptedContent))
     });
 
     test('retires previously ledger-delivered lines across runs while keeping operator overrides and operator edits intact', async () => {
@@ -296,49 +380,40 @@ test.describe('persistent carrier and authority gates', () => {
 
         await appendDeploymentPrescription({
             ledgerPath  : paths.ledgerPath,
-            prescription: {
-                prescriptionId          : 'P:kb-1',
-                supersedesPrescriptionId: null,
-                knob                    : KB_KNOB,
-                targetIdentity          : {kind: 'compose-service', id: 'kb-server'},
-                values                  : {[KB_LEAF]: 1152},
-                validatedAgainst        : {
-                    context   : {
-                        'runtime.kb-server.liveMemoryLimitBytes' : 1536 * MIB,
-                        'runtime.kb-server.declaredHeapCeilingMb': 768
-                    },
-                    observedAt: 1_000
-                }
-            },
-            now: 1_500
+            prescription: kbHeapPrescription({prescriptionId: 'P:kb-1'}),
+            now         : 1_500
         });
 
         await materializeDeploymentPrescriptions({
             ...paths,
             adoptExistingEnv: true,
-            resolveContext  : async () => ({
-                'runtime.kb-server.liveMemoryLimitBytes' : 1536 * MIB,
-                'runtime.kb-server.declaredHeapCeilingMb': 768
-            })
+            resolveContext  : kbLiveContext
         });
 
-        expect(await fs.readFile(paths.envPath, 'utf8'))
-            .toBe(`TOKEN=keep\n${MC_ENV_KEY}=1280\n${KB_ENV_KEY}=1152\n`);
-        expect(await fs.readJson(`${paths.envPath}.delivered.json`)).toEqual({
+        const deliveredContent = `TOKEN=keep\n${MC_ENV_KEY}=1280\n${KB_ENV_KEY}=1152\n`;
+
+        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(deliveredContent);
+        expect(await fs.readJson(`${paths.envPath}.delivered.json`)).toMatchObject({
             schemaVersion: 1,
             recordType   : 'deployment-prescription-delivered',
-            delivered    : {[KB_ENV_KEY]: '1152'}
+            carrierDigest: sha256(deliveredContent),
+            delivered    : {[KB_ENV_KEY]: '1152'},
+            pending      : null
         });
 
         // Second run with empty ledger retires the ledger-delivered KB line while keeping operator MC intact.
         await fs.remove(paths.ledgerPath);
         await materializeDeploymentPrescriptions({...paths});
 
-        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(`TOKEN=keep\n${MC_ENV_KEY}=1280\n`);
-        expect(await fs.readJson(`${paths.envPath}.delivered.json`)).toEqual({
+        const retiredContent = `TOKEN=keep\n${MC_ENV_KEY}=1280\n`;
+
+        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(retiredContent);
+        expect(await fs.readJson(`${paths.envPath}.delivered.json`)).toMatchObject({
             schemaVersion: 1,
             recordType   : 'deployment-prescription-delivered',
-            delivered    : {}
+            carrierDigest: sha256(retiredContent),
+            delivered    : {},
+            pending      : null
         });
 
         // If the operator edits a previously-delivered key before retirement, the operator edit survives.
@@ -360,12 +435,19 @@ test.describe('persistent carrier and authority gates', () => {
     });
 
     test('a malformed delivered-ownership sidecar fails closed before mutating the carrier or state', async () => {
+        const keepDigest = sha256('KEEP=untouched\n');
+
         for (const [name, payload] of [
             ['bad-json', '{not json'],
-            ['bad-schema', JSON.stringify({schemaVersion: 99, recordType: 'deployment-prescription-delivered', delivered: {}})],
-            ['bad-type', JSON.stringify({schemaVersion: 1, recordType: 'other', delivered: {}})],
-            ['bad-delivered', JSON.stringify({schemaVersion: 1, recordType: 'deployment-prescription-delivered', delivered: []})],
-            ['bad-entry', JSON.stringify({schemaVersion: 1, recordType: 'deployment-prescription-delivered', delivered: {[KB_ENV_KEY]: '1152\nINJECT=1'}})]
+            ['bad-schema', JSON.stringify({schemaVersion: 99, recordType: 'deployment-prescription-delivered', carrierDigest: keepDigest, delivered: {}, pending: null})],
+            ['bad-type', JSON.stringify({schemaVersion: 1, recordType: 'other', carrierDigest: keepDigest, delivered: {}, pending: null})],
+            ['bad-delivered', JSON.stringify({schemaVersion: 1, recordType: 'deployment-prescription-delivered', carrierDigest: keepDigest, delivered: [], pending: null})],
+            ['bad-entry', JSON.stringify({schemaVersion: 1, recordType: 'deployment-prescription-delivered', carrierDigest: keepDigest, delivered: {[KB_ENV_KEY]: '1152\nINJECT=1'}, pending: null})],
+            ['missing-carrier-digest', JSON.stringify({schemaVersion: 1, recordType: 'deployment-prescription-delivered', delivered: {}, pending: null})],
+            ['bad-pending', JSON.stringify({schemaVersion: 1, recordType: 'deployment-prescription-delivered', carrierDigest: keepDigest, delivered: {}, pending: {carrierDigest: 'short', delivered: {}}})],
+            ['missing-stat-on-pending', JSON.stringify({schemaVersion: 1, recordType: 'deployment-prescription-delivered', carrierDigest: keepDigest, carrierStat: null, delivered: {}, pending: {carrierDigest: 'b'.repeat(64), delivered: {}}})],
+            ['stat-on-absent-prewrite', JSON.stringify({schemaVersion: 1, recordType: 'deployment-prescription-delivered', carrierDigest: null, carrierStat: {dev: 1, ino: 1, mode: 1, size: 1, mtimeMs: 1, ctimeMs: 1}, delivered: {}, pending: {carrierDigest: 'b'.repeat(64), delivered: {}}})],
+            ['bad-carrier-stat', JSON.stringify({schemaVersion: 1, recordType: 'deployment-prescription-delivered', carrierDigest: keepDigest, carrierStat: {dev: 'bad'}, delivered: {}, pending: null})]
         ]) {
             const paths = pathsFor(`malformed-sidecar-${name}`);
 
@@ -886,5 +968,430 @@ test.describe('operator append through exact delivery receipt', () => {
 
         expect(resolvedServiceCommand(retiredConfig, 'kb-server')).toContain('--max-old-space-size=768');
         expect(resolvedServiceCommand(retiredConfig, 'mc-server').match(/--max-old-space-size=1280/g)).toHaveLength(2)
+    })
+});
+
+test.describe('write-ahead ownership recovery and pre-sidecar upgrade (RA-1 / RA-2)', () => {
+    test('RA-1 seq 1: interrupted delivery final sidecar rename recovers ownership so retirement restores KB default while keeping MC and quoted controls', async () => {
+        const
+            paths       = pathsFor('ra1-interrupted-delivery'),
+            sidecarPath = `${paths.envPath}.delivered.json`,
+            operatorEnv = `# operator settings\nHELP='quoted example:\n${KB_ENV_KEY}=1152'\n${MC_ENV_KEY}=1280\n`;
+
+        await fs.ensureDir(path.dirname(paths.projectEnvPath));
+        await fs.writeFile(paths.projectEnvPath, operatorEnv);
+        await appendDeploymentPrescription({
+            ledgerPath  : paths.ledgerPath,
+            prescription: kbHeapPrescription(),
+            now         : 2_000
+        });
+
+        // Write 1 to sidecar is write-ahead; fail ONLY write 2 (the final sidecar rename after active.env succeeded).
+        await expect(materializeDeploymentPrescriptions({
+            ...paths,
+            adoptExistingEnv: true,
+            resolveContext  : kbLiveContext,
+            fsModule        : fsFailingRenameOn(sidecarPath, 2)
+        })).rejects.toThrow('injected rename failure');
+
+        const deliveredEnv = `${operatorEnv}${KB_ENV_KEY}=1152\n`;
+
+        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(deliveredEnv);
+        expect(await fs.readJson(sidecarPath)).toMatchObject({
+            schemaVersion: 1,
+            recordType   : 'deployment-prescription-delivered',
+            carrierDigest: null,
+            delivered    : {},
+            pending      : {
+                carrierDigest: sha256(deliveredEnv),
+                delivered    : {[KB_ENV_KEY]: '1152'}
+            }
+        });
+
+        // Retire KB and retry: write-ahead pending digest matches active.env -> KB retires back to 768 while MC and quoted control survive.
+        await fs.remove(paths.ledgerPath);
+        await materializeDeploymentPrescriptions({...paths});
+
+        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(operatorEnv);
+        expect(await fs.readJson(sidecarPath)).toMatchObject({
+            schemaVersion: 1,
+            recordType   : 'deployment-prescription-delivered',
+            carrierDigest: sha256(operatorEnv),
+            delivered    : {},
+            pending      : null
+        });
+
+        if (composeConfigAvailable()) {
+            const retiredConfig = resolvedComposeConfig(paths.envPath);
+
+            expect(resolvedServiceCommand(retiredConfig, 'kb-server')).toContain('--max-old-space-size=768');
+            expect(resolvedServiceCommand(retiredConfig, 'mc-server').match(/--max-old-space-size=1280/g)).toHaveLength(2)
+        }
+    });
+
+    test('RA-1 seq 1b: interrupted delivery before carrier write recovers untouched pre-write carrier cleanly', async () => {
+        const
+            paths       = pathsFor('ra1-interrupted-before-carrier'),
+            sidecarPath = `${paths.envPath}.delivered.json`,
+            operatorEnv = `# operator settings\n${MC_ENV_KEY}=1280\n`;
+
+        await fs.ensureDir(path.dirname(paths.projectEnvPath));
+        await fs.writeFile(paths.projectEnvPath, operatorEnv);
+        await materializeDeploymentPrescriptions({...paths, adoptExistingEnv: true});
+
+        await appendDeploymentPrescription({
+            ledgerPath  : paths.ledgerPath,
+            prescription: kbHeapPrescription(),
+            now         : 2_500
+        });
+
+        // Write-ahead sidecar succeeds, then active.env atomic rename fails.
+        await expect(materializeDeploymentPrescriptions({
+            ...paths,
+            resolveContext: kbLiveContext,
+            fsModule      : fsFailingRenameOn(paths.envPath, 1)
+        })).rejects.toThrow('injected rename failure');
+
+        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(operatorEnv);
+        expect((await fs.readJson(sidecarPath)).pending).not.toBeNull();
+
+        // Retry after retiring KB: untouched carrier matches pre-write digest and stat -> recovers cleanly.
+        await fs.remove(paths.ledgerPath);
+        await materializeDeploymentPrescriptions({...paths});
+
+        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(operatorEnv);
+        expect(await fs.readJson(sidecarPath)).toMatchObject({
+            carrierDigest: sha256(operatorEnv),
+            delivered    : {},
+            pending      : null
+        })
+    });
+
+    test('RA-1 seq 2: interrupted retirement recovers cleanly on matching carrier and refuses fail-closed when operator re-enters the same KB value', async () => {
+        // Branch A: interrupted retirement without operator edit recovers cleanly, and a later operator re-entry survives.
+        const
+            clean        = pathsFor('ra1-interrupted-retire-clean'),
+            cleanSidecar = `${clean.envPath}.delivered.json`,
+            baseEnv      = `# operator settings\n${MC_ENV_KEY}=1280\n`;
+
+        await fs.ensureDir(path.dirname(clean.projectEnvPath));
+        await fs.writeFile(clean.projectEnvPath, baseEnv);
+        await appendDeploymentPrescription({
+            ledgerPath  : clean.ledgerPath,
+            prescription: kbHeapPrescription({prescriptionId: 'P:kb-clean'}),
+            now         : 2_000
+        });
+        await materializeDeploymentPrescriptions({...clean, adoptExistingEnv: true, resolveContext: kbLiveContext});
+
+        await fs.remove(clean.ledgerPath);
+        await expect(materializeDeploymentPrescriptions({
+            ...clean,
+            fsModule: fsFailingRenameOn(cleanSidecar, 2)
+        })).rejects.toThrow('injected rename failure');
+
+        expect(await fs.readFile(clean.envPath, 'utf8')).toBe(baseEnv);
+        expect((await fs.readJson(cleanSidecar)).pending).toEqual({
+            carrierDigest: sha256(baseEnv),
+            delivered    : {}
+        });
+
+        await materializeDeploymentPrescriptions({...clean});
+        expect(await fs.readJson(cleanSidecar)).toMatchObject({
+            carrierDigest: sha256(baseEnv),
+            delivered    : {},
+            pending      : null
+        });
+
+        await fs.appendFile(clean.envPath, `${KB_ENV_KEY}=1152\n`);
+        await materializeDeploymentPrescriptions({...clean});
+        expect(await fs.readFile(clean.envPath, 'utf8')).toBe(`${baseEnv}${KB_ENV_KEY}=1152\n`);
+
+        // Branch B: interrupted retirement + operator immediately re-enters exact KB=1152 (identical pre-retirement bytes!).
+        const
+            reentered        = pathsFor('ra1-interrupted-retire-reentered'),
+            reenteredSidecar = `${reentered.envPath}.delivered.json`,
+            withKbEnv        = `${baseEnv}${KB_ENV_KEY}=1152\n`;
+
+        await fs.ensureDir(path.dirname(reentered.projectEnvPath));
+        await fs.writeFile(reentered.projectEnvPath, baseEnv);
+        await appendDeploymentPrescription({
+            ledgerPath  : reentered.ledgerPath,
+            prescription: kbHeapPrescription({prescriptionId: 'P:kb-reentered'}),
+            now         : 2_000
+        });
+        await materializeDeploymentPrescriptions({...reentered, adoptExistingEnv: true, resolveContext: kbLiveContext});
+        expect(await fs.readFile(reentered.envPath, 'utf8')).toBe(withKbEnv);
+
+        await fs.remove(reentered.ledgerPath);
+        await expect(materializeDeploymentPrescriptions({
+            ...reentered,
+            fsModule: fsFailingRenameOn(reenteredSidecar, 2)
+        })).rejects.toThrow('injected rename failure');
+
+        expect(await fs.readFile(reentered.envPath, 'utf8')).toBe(baseEnv);
+
+        // Operator writes the exact same KB=1152 line back, reproducing the pre-retirement byte digest on the new inode.
+        await fs.appendFile(reentered.envPath, `${KB_ENV_KEY}=1152\n`);
+        expect(await fs.readFile(reentered.envPath, 'utf8')).toBe(withKbEnv);
+        await fs.remove(reentered.statePath);
+
+        await expect(materializeDeploymentPrescriptions({...reentered}))
+            .rejects.toThrow(/ambiguous interrupted carrier ownership/);
+
+        // Fail-closed: operator's re-entered KB=1152 is NOT stripped and no new state is written.
+        expect(await fs.readFile(reentered.envPath, 'utf8')).toBe(withKbEnv);
+        expect(await fs.pathExists(reentered.statePath)).toBe(false);
+
+        // Documented resolution: operator seeds active.env.delivered.json to claim KB=1152 as an operator override.
+        await fs.writeJson(reenteredSidecar, {
+            schemaVersion: 1,
+            recordType   : 'deployment-prescription-delivered',
+            carrierDigest: sha256(withKbEnv),
+            delivered    : {},
+            pending      : null
+        });
+
+        await materializeDeploymentPrescriptions({...reentered});
+        expect(await fs.readFile(reentered.envPath, 'utf8')).toBe(withKbEnv);
+        expect(await fs.readJson(reenteredSidecar)).toMatchObject({
+            carrierDigest: sha256(withKbEnv),
+            delivered    : {},
+            pending      : null
+        });
+
+        if (composeConfigAvailable()) {
+            const resolved = resolvedComposeConfig(reentered.envPath);
+
+            expect(resolvedServiceCommand(resolved, 'kb-server')).toContain('--max-old-space-size=1152');
+            expect(resolvedServiceCommand(resolved, 'mc-server').match(/--max-old-space-size=1280/g)).toHaveLength(2)
+        }
+    });
+
+    test('RA-1 seq 3: stale sidecar from a moved-aside carrier never strips a freshly adopted regular project .env', async () => {
+        const
+            paths       = pathsFor('ra1-fresh-adoption-stale-sidecar'),
+            sidecarPath = `${paths.envPath}.delivered.json`,
+            freshEnv    = `# fresh operator env\nHELP='quoted:\n${KB_ENV_KEY}=1152'\n${MC_ENV_KEY}=1280\n${KB_ENV_KEY}=1152\n`;
+
+        await fs.ensureDir(path.dirname(paths.projectEnvPath));
+        await fs.writeFile(paths.projectEnvPath, `# prior carrier\n${MC_ENV_KEY}=1280\n`);
+        await appendDeploymentPrescription({
+            ledgerPath  : paths.ledgerPath,
+            prescription: kbHeapPrescription({prescriptionId: 'P:kb-prior'}),
+            now         : 2_000
+        });
+        await materializeDeploymentPrescriptions({...paths, adoptExistingEnv: true, resolveContext: kbLiveContext});
+
+        expect((await fs.readJson(sidecarPath)).delivered).toEqual({[KB_ENV_KEY]: '1152'});
+
+        // Retire ledger and move active.env + project symlink aside, leaving stale active.env.delivered.json behind.
+        await fs.remove(paths.ledgerPath);
+        await fs.move(paths.envPath, `${paths.envPath}.aside`);
+        await fs.remove(paths.projectEnvPath);
+
+        // Create a fresh regular project .env declaring operator KB=1152 and adopt it.
+        await fs.writeFile(paths.projectEnvPath, freshEnv);
+        await materializeDeploymentPrescriptions({...paths, adoptExistingEnv: true});
+
+        expect(await fs.readFile(paths.envPath, 'utf8')).toBe(freshEnv);
+        expect(await fs.readJson(sidecarPath)).toMatchObject({
+            carrierDigest: sha256(freshEnv),
+            delivered    : {},
+            pending      : null
+        });
+
+        if (composeConfigAvailable()) {
+            const resolved = resolvedComposeConfig(paths.envPath);
+
+            expect(resolvedServiceCommand(resolved, 'kb-server')).toContain('--max-old-space-size=1152');
+            expect(resolvedServiceCommand(resolved, 'mc-server').match(/--max-old-space-size=1280/g)).toHaveLength(2)
+        }
+    });
+
+    test('RA-2 seq 4: pre-sidecar Chroma 12 GiB upgrade recovers from digest-matched runs/<id> evidence, keeps operator MC and quoted controls, and fails closed when ambiguous', async () => {
+        // Case A: pre-sidecar delivery with digest-matched runs/<runId>/ state + receipt retires Chroma 12 GiB -> 8 GiB
+        // while keeping operator MC=1280 and quoted Chroma literal verbatim.
+        const
+            upgraded      = pathsFor('ra2-pre-sidecar-evidence'),
+            quotedControl = `HELP='Sample override:\n${ENV_KEY}=11g'\n`,
+            preSidecarEnv = `${quotedControl}${MC_ENV_KEY}=1280\n${ENV_KEY}=${PRESCRIBED}\n`,
+            preDigest     = sha256(preSidecarEnv),
+            priorRunDir   = path.join(upgraded.root, 'runs', '33333333-3333-4333-8333-333333333333'),
+            nextStatePath = path.join(upgraded.root, 'runs', '44444444-4444-4444-8444-444444444444', 'materialized-state.json');
+
+        await fs.ensureDir(priorRunDir);
+        await fs.ensureDir(path.dirname(upgraded.projectEnvPath));
+        await fs.writeFile(upgraded.envPath, preSidecarEnv);
+        await fs.symlink(upgraded.envPath, upgraded.projectEnvPath);
+
+        // No active.env.delivered.json exists (pre-sidecar 38155540 state).
+        await fs.writeJson(path.join(priorRunDir, 'materialized-state.json'), {
+            schemaVersion      : 1,
+            recordType         : 'deployment-prescription-materialization',
+            deploymentRunId    : '33333333-3333-4333-8333-333333333333',
+            materializedAt     : '2026-12-28T00:00:00.000Z',
+            materializedDigest : preDigest,
+            activePrescriptions: [{
+                prescriptionId: 'P:pre-sidecar-chroma',
+                sequence      : 1,
+                knob          : KNOB,
+                targetIdentity: {kind: 'compose-service', id: 'chroma'}
+            }]
+        });
+        await fs.writeJson(path.join(priorRunDir, 'delivery-receipt.json'), {
+            schemaVersion      : 1,
+            recordType         : 'deployment-prescription-delivery-receipt',
+            status             : 'delivered',
+            deploymentRunId    : '33333333-3333-4333-8333-333333333333',
+            deliveredAt        : '2026-12-28T00:01:00.000Z',
+            deployedRevision   : DEPLOYED_SHA,
+            materializedAt     : '2026-12-28T00:00:00.000Z',
+            materializedDigest : preDigest,
+            activePrescriptions: [{
+                prescriptionId: 'P:pre-sidecar-chroma',
+                sequence      : 1,
+                knob          : KNOB,
+                targetIdentity: {kind: 'compose-service', id: 'chroma'}
+            }]
+        });
+        // Unrelated JSON in the same run directory (like activation-receipt.json) must be ignored cleanly.
+        await fs.writeJson(path.join(priorRunDir, 'activation-receipt.json'), {
+            schemaVersion: 1,
+            recordType   : 'activation-receipt',
+            verdict      : 'RESTORABLE'
+        });
+
+        // Retire Chroma (empty ledger) and materialize with a fresh run statePath.
+        await materializeDeploymentPrescriptions({
+            ...upgraded,
+            statePath      : nextStatePath,
+            deploymentRunId: '44444444-4444-4444-8444-444444444444'
+        });
+
+        const expectedRetiredEnv = `${quotedControl}${MC_ENV_KEY}=1280\n`;
+
+        expect(await fs.readFile(upgraded.envPath, 'utf8')).toBe(expectedRetiredEnv);
+        expect(await fs.readJson(`${upgraded.envPath}.delivered.json`)).toMatchObject({
+            schemaVersion: 1,
+            recordType   : 'deployment-prescription-delivered',
+            carrierDigest: sha256(expectedRetiredEnv),
+            delivered    : {},
+            pending      : null
+        });
+
+        if (composeConfigAvailable()) {
+            const baseline      = resolvedChromaMemory(null),
+                  retiredConfig = resolvedComposeConfig(upgraded.envPath);
+
+            expect(resolvedChromaMemory(upgraded.envPath)).toBe(baseline);
+            expect(resolvedServiceCommand(retiredConfig, 'mc-server').match(/--max-old-space-size=1280/g)).toHaveLength(2)
+        }
+
+        // Case B: pre-sidecar carrier containing ONLY a quoted Chroma string (no top-level owned assignment) upgrades cleanly.
+        const quotedOnly = pathsFor('ra2-pre-sidecar-quoted-only');
+
+        await fs.ensureDir(path.dirname(quotedOnly.projectEnvPath));
+        await fs.writeFile(quotedOnly.envPath, quotedControl);
+        await fs.symlink(quotedOnly.envPath, quotedOnly.projectEnvPath);
+
+        await materializeDeploymentPrescriptions({...quotedOnly});
+        expect(await fs.readFile(quotedOnly.envPath, 'utf8')).toBe(quotedControl);
+        expect(await fs.readJson(`${quotedOnly.envPath}.delivered.json`)).toMatchObject({
+            carrierDigest: sha256(quotedControl),
+            delivered    : {},
+            pending      : null
+        });
+
+        // Case C: pre-sidecar carrier WITHOUT digest-matched evidence fails closed (neither keeps silently nor strips blindly)
+        // and supports both documented resolutions (seed sidecar to keep as operator override, or remove line to retire).
+        const
+            ambiguousKeep    = pathsFor('ra2-pre-sidecar-ambiguous-keep'),
+            ambiguousRetire  = pathsFor('ra2-pre-sidecar-ambiguous-retire'),
+            ambiguousContent = `TOKEN=keep\n${ENV_KEY}=${PRESCRIBED}\n`;
+
+        for (const target of [ambiguousKeep, ambiguousRetire]) {
+            await fs.ensureDir(path.dirname(target.projectEnvPath));
+            await fs.writeFile(target.envPath, ambiguousContent);
+            await fs.symlink(target.envPath, target.projectEnvPath);
+            // A state file for a DIFFERENT digest cannot authorize stripping this carrier.
+            await fs.writeJson(path.join(target.root, 'materialized-state.json'), {
+                schemaVersion      : 1,
+                recordType         : 'deployment-prescription-materialization',
+                deploymentRunId    : RUN_ID,
+                materializedAt     : '2026-12-28T00:00:00.000Z',
+                materializedDigest : sha256('TOKEN=other\n'),
+                activePrescriptions: [{
+                    prescriptionId: 'P:stale',
+                    sequence      : 1,
+                    knob          : KNOB,
+                    targetIdentity: {kind: 'compose-service', id: 'chroma'}
+                }]
+            });
+
+            await expect(materializeDeploymentPrescriptions({
+                ...target,
+                statePath: path.join(target.root, 'next-state.json')
+            })).rejects.toThrow(/ambiguous pre-sidecar carrier ownership for NEO_CHROMA_MEMORY_LIMIT/);
+
+            expect(await fs.readFile(target.envPath, 'utf8')).toBe(ambiguousContent);
+            expect(await fs.pathExists(`${target.envPath}.delivered.json`)).toBe(false);
+            expect(await fs.pathExists(path.join(target.root, 'next-state.json'))).toBe(false)
+        }
+
+        // Documented resolution 1: seed active.env.delivered.json to preserve operator value.
+        await fs.writeJson(`${ambiguousKeep.envPath}.delivered.json`, {
+            schemaVersion: 1,
+            recordType   : 'deployment-prescription-delivered',
+            carrierDigest: sha256(ambiguousContent),
+            delivered    : {},
+            pending      : null
+        });
+        await materializeDeploymentPrescriptions({...ambiguousKeep});
+        expect(await fs.readFile(ambiguousKeep.envPath, 'utf8')).toBe(ambiguousContent);
+
+        // Documented resolution 2: remove the retired key from active.env to return to Compose default.
+        await fs.writeFile(ambiguousRetire.envPath, 'TOKEN=keep\n');
+        await materializeDeploymentPrescriptions({...ambiguousRetire});
+        expect(await fs.readFile(ambiguousRetire.envPath, 'utf8')).toBe('TOKEN=keep\n');
+        if (composeConfigAvailable()) {
+            expect(resolvedChromaMemory(ambiguousRetire.envPath)).toBe(resolvedChromaMemory(null))
+        }
+
+        // Case D: conflicting pre-sidecar evidence for the same digest fails closed.
+        const conflicting = pathsFor('ra2-pre-sidecar-conflicting');
+
+        await fs.ensureDir(path.dirname(conflicting.projectEnvPath));
+        await fs.writeFile(conflicting.envPath, ambiguousContent);
+        await fs.symlink(conflicting.envPath, conflicting.projectEnvPath);
+        await fs.writeJson(path.join(conflicting.root, 'materialized-state.json'), {
+            schemaVersion      : 1,
+            recordType         : 'deployment-prescription-materialization',
+            deploymentRunId    : RUN_ID,
+            materializedAt     : '2026-12-28T00:00:00.000Z',
+            materializedDigest : sha256(ambiguousContent),
+            activePrescriptions: [{
+                prescriptionId: 'P:chroma',
+                sequence      : 1,
+                knob          : KNOB,
+                targetIdentity: {kind: 'compose-service', id: 'chroma'}
+            }]
+        });
+        await fs.writeJson(path.join(conflicting.root, 'last-delivery-receipt.json'), {
+            schemaVersion      : 1,
+            recordType         : 'deployment-prescription-delivery-receipt',
+            status             : 'delivered',
+            deploymentRunId    : RUN_ID,
+            deliveredAt        : '2026-12-28T00:01:00.000Z',
+            deployedRevision   : DEPLOYED_SHA,
+            materializedAt     : '2026-12-28T00:00:00.000Z',
+            materializedDigest : sha256(ambiguousContent),
+            activePrescriptions: []
+        });
+
+        await expect(materializeDeploymentPrescriptions({
+            ...conflicting,
+            statePath: path.join(conflicting.root, 'next-state.json')
+        })).rejects.toThrow(/conflicting pre-sidecar delivery evidence/);
+        expect(await fs.readFile(conflicting.envPath, 'utf8')).toBe(ambiguousContent)
     })
 });
