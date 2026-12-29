@@ -972,18 +972,24 @@ test.describe('wakeGateOf — elapsed coverage and issuer quota evidence (#761)'
         expect(gate(observed)).toMatchObject({holds: false, reason: expect.stringContaining('query')});
     });
 
-    test('a retained failed call under the previous snapshot document is still priced, so certification does not wait out the window (#1629)', () => {
+    test('retained failed seat and outside calls from the previous release both count toward certification', () => {
         const
-            previous = OPEN_WORK_QUERY_COSTS.find(entry => ![snapshotHash, terminalHash, outsideHash].includes(entry.queryHash)),
+            previous = [
+                {queryHash: '6a18aaaed1fdcc22664ffb3c9a3a120b43b6a30bfda405c007cf42a606be6571', formulaCost: 5},
+                {queryHash: 'd28f0a5affe711c3cdb1e29f8d4b4ea67fceba8591e633c71f732025fa904743', formulaCost: 6}
+            ],
             observed = history(), item = observed.pulses[100], base = item.quota[0];
 
-        expect(previous).toEqual({queryHash: 'b5ff22d235e6f55be3d305f2684aeb8102789e434bd2f5f739b407614f68b4f0', formulaCost: 5});
         item.quota = [
             classified(base),
-            classified({...base, cost: 0, calls: 1, failed: 1, unknown: true}, {queryHash: previous.queryHash, reported: false, maxMeasuredCost: null, firstOrdinal: 4, lastOrdinal: 4})
+            ...previous.map(({queryHash}, index) => classified({...base, cost: 0, calls: 1, failed: 1, unknown: true},
+                {queryHash, reported: false, maxMeasuredCost: null, firstOrdinal: 4 + index, lastOrdinal: 4 + index}))
         ];
         item.costUnknown = true;
-        expect(gate(observed).holds).toBe(true);
+        const result = gate(observed);
+        expect(result).toMatchObject({holds: true});
+        expect(result.certification.buckets.find(row => row.resetAt === base.resetAt)).toMatchObject({estimated: 11, estimatedCalls: 2});
+        expect(OPEN_WORK_QUERY_COSTS).toEqual(expect.arrayContaining(previous));
         item.quota[1].queryHash = 'f'.repeat(64);
         expect(gate(observed)).toMatchObject({holds: false, reason: expect.stringContaining('query')})
     });
