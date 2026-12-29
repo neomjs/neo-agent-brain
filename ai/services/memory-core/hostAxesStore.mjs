@@ -281,14 +281,14 @@ export const COMPOSED_HOST_AXES = Object.freeze(['throttle', 'lifecycle', 'liven
  * One envelope per axis, so a degraded source never paints a healthy one, and an axis nothing has published names no
  * `source`: it has no producer.
  * @param {String} capturedAt Projection observation bound (ISO).
- * @param {Object} reviewTrail `{available, reason?}` from the review-lifecycle trail read.
+ * @param {Object} reviewLoad Current roster coverage and observation time from the Fleet copy.
  * @param {Object} [wake={available: false, reason: 'not read'}] `{available, reason?}` from wake reachability.
  * @param {Object} [seatsAxes] Result of {@link readHostSeatsAxes}.
  * @returns {Object} `{presence, load, wake, seats, throttle, lifecycle, liveness}` capability envelopes.
  */
 export function buildComposedAxesEnvelope(
     capturedAt,
-    reviewTrail,
+    reviewLoad,
     wake      = {available: false, reason: 'not read'},
     seatsAxes = {
         state      : 'absent',
@@ -309,27 +309,17 @@ export function buildComposedAxesEnvelope(
         }
     });
 
-    const loadCapability = reviewTrail.available
-        ? {
-            source    : 'memory-core:whoIsOnline',
-            plane     : 'container',
-            signal    : 'a2a-review-lifecycle',
-            state     : 'wired',
-            confidence: 'observed',
-            capturedAt,
-            reason    : 're-review obligations counted from the plane-resident A2A ' +
-                        'review-lifecycle ping trail — a review that never pinged is ' +
-                        'invisible here, and loops age out past the declared trail horizon'
-        }
-        : {
-            source    : 'memory-core:whoIsOnline',
-            plane     : 'container',
-            signal    : 'a2a-review-lifecycle',
-            state     : 'degraded',
-            confidence: 'none',
-            capturedAt,
-            reason    : reviewTrail.reason
-        };
+    const loadCapability = {
+        source    : 'fleet:openWork',
+        plane     : 'host',
+        signal    : 'fleet-open-work',
+        state     : reviewLoad.complete ? 'wired' : 'degraded',
+        confidence: reviewLoad.complete ? 'observed' : 'none',
+        capturedAt: reviewLoad.capturedAt,
+        reason    : reviewLoad.complete
+            ? 'Fleet review requests and standing change requests, counted once per pull request'
+            : 'missing or incomplete Fleet coverage — only identities with a fresh measured count are reported'
+    };
 
     return {
         presence: {

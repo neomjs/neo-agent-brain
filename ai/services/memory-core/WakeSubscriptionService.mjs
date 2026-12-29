@@ -20,7 +20,6 @@ import {trustTierOf}                                                            
 import {createTenantFamilyResolver, readTenantFamilyRosterSource}                               from '../graph/tenantFamilyRoster.mjs';
 import {projectCapacityRoster}                                                                  from './helpers/capacityProjection.mjs';
 import {PRESENCE_STATES}                                                                        from '../fleet/fleetPresenceStateAdapter.mjs';
-import {deriveReviewLoad, REVIEW_LOAD_TRAIL_HORIZON_MS}                                         from './helpers/reviewLoadProjection.mjs';
 import {
     readActiveWakeSubscriptionObservations,
     readWakeRoutesByIdentity
@@ -29,8 +28,8 @@ import {
     projectIdentityWakeReachability,
     projectPullRouteVerdict
 } from './wakeDeliveryProjection.mjs';
-import {readWakeDelivery} from './wakeDeliveryReader.mjs';
-import {ownOpenWorkOf}    from './openWorkCopyStore.mjs';
+import {readWakeDelivery}              from './wakeDeliveryReader.mjs';
+import {ownOpenWorkOf, readReviewLoad} from './openWorkCopyStore.mjs';
 import {
     COMPOSED_HOST_AXES,
     buildComposedAxesEnvelope,
@@ -682,8 +681,7 @@ class WakeSubscriptionService extends Base {
      * indistinguishable from absence on this signal, and a fresh write says a turn ENDED recently,
      * not that the seat is free. The payload says so itself: every return carries an `axes`
      * surface. Terse holds the `presence` envelope (wired/observed, proxy declared), the `load`
-     * envelope (the second owned axis — re-review obligations counted from the plane-resident A2A
-     * review-lifecycle trail, wired/observed, its blind class named), plus a compact `unobserved`
+     * envelope (fresh Fleet review requests and standing changes), plus a compact `unobserved`
      * marker naming the host-originated axes (`throttle`, `lifecycle`, `liveness`);
      * verbose serves each host axis as its full `degraded/none` envelope until the fleet publishes
      * its observations into the plane, and each verbose row carries those axes as `unknown`. The
@@ -710,8 +708,8 @@ class WakeSubscriptionService extends Base {
      *   now), `idle` (stale but inside the idle cutoff), `dark` (stale beyond it), `neverConnected`
      *   (rostered but never observed on THIS deployment), `benched` (participationStatus gate).
      *   `windows` carries the resolved `{activityFreshMs, idleCutoffMs}` so the counts are
-     *   interpretable without reading source. `reviewLoad` is the sparse load map — identity →
-     *   open re-review loop count, only seats holding at least one; absent IS the counted zero.
+     *   interpretable without reading source. `reviewLoad` maps measured identities to counts.
+     *   An explicit zero means no obligations. An omitted identity has unknown load.
      *   Terse `axes` carries ONLY what the default answer needs (the tool is terse-by-default —
      *   diagnostics live behind `verbose`, never bloat the context window): the full `presence`,
      *   `load`, `wake`, and host-published `seats` capability envelopes with their plane
@@ -726,8 +724,8 @@ class WakeSubscriptionService extends Base {
      *   per-row `seats` is `Array<{seatId, harnessType}>` sorted by `seatId` (including `[]` when a
      *   fresh snapshot positively reports zero seats) or `null` when `axes.seats` is degraded/stale
      *   (omitted in terse mode), per-row `axes` holds the remaining host-originated axes as `unknown`
-     *   until the fleet publishes, and per-row `reviewLoad` is `{open, returned, loops[]}` (loops
-     *   oldest-first, so the stalest obligation surfaces at the head). A row whose GitHub identity is
+     *   until the fleet publishes. Per-row `reviewLoad` is null without a complete current read,
+     *   otherwise `{observedAt, open, returned, loops[]}`. A row whose GitHub identity is
      *   currently admitted from the validation cache additionally carries
      *   `{validationState: 'stale-validated', since}`; both fields disappear on the first projection
      *   after fresh provider validation.
@@ -739,16 +737,16 @@ class WakeSubscriptionService extends Base {
         const generatedAt                     = new Date(nowMs).toISOString(),
               operatorPresence                = OperatorPresenceService.getOperatorPresence(nowMs),
               {asleep, details: sleepDetails} = this._sleepingSeats(nowMs) || {},
-              reviewTrail                     = this._readReviewLifecycleLoad(nowMs),
               wake                            = await this._readWakeReachability({now: nowMs}),
               seatsAxes                       = readHostSeatsAxes({now: nowMs, ttlMs: AiConfig.whoIsOnline.hostAxesTtlMs}),
-              axes                            = buildComposedAxesEnvelope(generatedAt, reviewTrail, wake, seatsAxes),
               validationByLogin               = new Map(
                   [...getAuthValidationStaleness().values()].map(entry => [normalizeGithubLogin(entry?.user), entry]).filter(([login]) => login)
               );
 
         const nodes                    = this._listAgentIdentityNodes(family, familyResolver),
               projected                = nodes.map(node => this._projectAgentLiveness(node, nowMs, validationByLogin, familyResolver)),
+              load                     = readReviewLoad(projected.map(row => row.identity), nowMs),
+              axes                     = buildComposedAxesEnvelope(generatedAt, load, wake, seatsAxes),
               capacityByIdentity       = new Map(projected.map(row => [row.identity, TurnPresenceService.getCapacity(row.identity, nowMs)])),
               {pools, quotaProjection} = projectCapacityRoster(capacityByIdentity, nowMs),
               baseHeader               = {generatedAt, operatorPresence, asleep, ...quotaProjection};
@@ -772,7 +770,7 @@ class WakeSubscriptionService extends Base {
                         trustTier : trustTierOf(nodes[index]),
                         axes      : unobservedComposedAxes(),
                         seats     : hostSeatsForIdentity(seatsAxes, row.identity),
-                        reviewLoad: reviewTrail.available ? (reviewTrail.byReviewer.get(row.identity) ?? {loops: [], open: 0, returned: 0}) : null,
+                        reviewLoad: load.byReviewer.get(row.identity) ?? null,
                         wake      : wake.available ? (wakeSeat ?? {state: 'unsubscribed'})
                             : (wakeSeat?.state ?? 'unknown') !== 'unknown' ? wakeSeat : {state: 'unknown', reason: wake.reason},
                         capacity: capacityByIdentity.get(row.identity),
@@ -791,7 +789,7 @@ class WakeSubscriptionService extends Base {
             axes   : {presence: axes.presence, load: axes.load, wake: axes.wake, seats: axes.seats, unobserved: [...COMPOSED_HOST_AXES]},
             summary: `${PRESENCE_STATES.map(state => `${buckets[state].length} ${state === 'neverConnected' ? 'never-connected' : state}`).join(' · ')} (online ≤ ${formatWindow(windows.activityFreshMs)}, idle ≤ ${formatWindow(windows.idleCutoffMs)})`,
             windows,
-            ...(reviewTrail.available ? {reviewLoad: projectSparseIdentityMap(reviewTrail.byReviewer, load => load.open > 0 ? load.open : undefined)} : {}),
+            ...(load.byReviewer.size ? {reviewLoad: projectSparseIdentityMap(load.byReviewer, entry => entry.open)} : {}),
             ...(wakeEntries ? {
                 undeliverable: projectSparseIdentityMap(wakeEntries, seat => seat?.state === 'undeliverable' ? (seat.reason ?? null) : undefined),
                 withdrawn    : projectSparseIdentityMap(wakeEntries, seat => seat?.state === 'withdrawn'     ? (seat.reason ?? null) : undefined)
@@ -887,52 +885,6 @@ class WakeSubscriptionService extends Base {
         });
 
         return merged
-    }
-
-    /**
-     * @summary Reads the plane-resident A2A review-lifecycle trail and derives each rostered
-     * peer's open re-review load. The mailbox lives in the same graph store the roster read
-     * already uses, so the trail scan adds no transport and no second authority: the derivation
-     * itself is pure ({@link module:ai/services/memory-core/helpers/reviewLoadProjection}), and the
-     * served envelope names the trail's blind class — a review that never pinged is invisible here.
-     *
-     * The read is BOUND at the SQL layer to the projection's own horizon (`deriveReviewLoad` drops
-     * older rows before any loop state exists, so nothing it derives changes), and it reads the four
-     * fields the derivation needs from `idx_nodes_review_trail` (`SQLite.mjs`) alone, without opening
-     * a message. Availability is tri-state by construction: a missing
-     * store handle or a thrown read returns `{available: false, reason}` rather than an empty
-     * derivation, because absence of observation must never render as a counted zero — and a
-     * failed trail read never takes the roster answer down with it.
-     * @param {Number} nowMs The projection's observation bound (epoch ms).
-     * @returns {Object} `{available: true, byReviewer: Map}` or
-     *     `{available: false, byReviewer: Map, reason: String}`.
-     * @protected
-     */
-    _readReviewLifecycleLoad(nowMs) {
-        const unavailable = reason => ({available: false, byReviewer: new Map(), reason});
-
-        const sqlite = GraphService.db?.storage?.db;
-        if (!sqlite) return unavailable('the review-lifecycle trail store is not readable on this deployment');
-
-        let messages;
-
-        try {
-            // A label predicate here is redundant: MailboxService alone writes `MESSAGE:` ids
-            messages = sqlite.prepare(`
-                SELECT json_extract(data, '$.properties.from')    AS "from",
-                       json_extract(data, '$.properties.sentAt')  AS sentAt,
-                       json_extract(data, '$.properties.subject') AS subject,
-                       json_extract(data, '$.properties.to')      AS "to"
-                FROM Nodes INDEXED BY idx_nodes_review_trail
-                WHERE id LIKE 'MESSAGE:%'
-                  AND json_extract(data, '$.properties.sentAt') >= ?
-            `).all(new Date(nowMs - REVIEW_LOAD_TRAIL_HORIZON_MS).toISOString());
-        } catch (error) {
-            logger.warn(`[WakeSubscription] who_is_online: review-lifecycle trail read failed: ${error?.message ?? error}`);
-            return unavailable(`the review-lifecycle trail read failed: ${error?.message ?? error}`)
-        }
-
-        return {available: true, byReviewer: deriveReviewLoad(messages, {now: nowMs})}
     }
 
     /**

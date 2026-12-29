@@ -11,6 +11,7 @@ import 'neo.mjs/src/manager/Instance.mjs';
 import RequestContextService from '../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
 import {
     ownOpenWorkOf,
+    readReviewLoad,
     resetOpenWorkCopy,
     writeOpenWorkCopy
 } from '../../../../../../ai/services/memory-core/openWorkCopyStore.mjs';
@@ -70,6 +71,35 @@ test.describe('openWorkCopyStore', () => {
         expect(answer).toEqual({publishedAt: new Date(NOW).toISOString(), tracked: 1, refused: [{seat: '@tobiu', reason: 'not a registered agent identity'}]});
         expect(read('@tobiu').state).toBe('untracked');
         expect(read('@ada').authored).toHaveLength(1)
+    });
+
+    test('review evidence ages by publisher observation and stays out of the private digest', () => {
+        const seat = '@ada',
+              fact = {repo: 'acme/one', number: 7, requested: false, standing: true, since: minutes(6)},
+              emit = (publisher, evidence, options = {}) => publish(publisher, {
+                  tracked: [seat], unobserved: 0, seats: {[seat]: {reviewEvidence: evidence}}, ...options
+              }),
+              load = () => readReviewLoad([seat], NOW).byReviewer.get(seat);
+
+        emit('@one', [fact]);
+        expect(load()).toMatchObject({open: 1, returned: 0, observedAt: minutes(1)});
+        expect(read(seat)).not.toHaveProperty('reviewEvidence');
+        expect(readReviewLoad([], NOW).byReviewer.size).toBe(0);
+        expect(readReviewLoad([seat], NOW + 61 * 60000).byReviewer.size).toBe(0);
+
+        for (const invalid of [[fact, fact], [null], [{...fact, standing: false}], [{...fact, requested: 'yes'}], Array(101).fill(fact)]) {
+            expect(() => emit('@one', invalid)).toThrow(/review/i);
+            expect(load().open).toBe(1)
+        }
+
+        emit('@two', [], {observedAt: minutes(2)});
+        expect(load().open).toBe(1);
+        emit('@two', [], {observedAt: minutes(0), unobserved: 1});
+        expect(load()).toBeUndefined();
+        emit('@two', [], {observedAt: minutes(0)});
+        expect(load().open).toBe(0);
+        resetOpenWorkCopy();
+        expect(load()).toBeUndefined()
     });
 
     test('a malformed publication writes nothing: the previous copy stays and ages by its own observation (AC-2)', () => {

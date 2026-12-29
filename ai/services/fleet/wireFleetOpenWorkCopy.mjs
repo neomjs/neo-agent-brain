@@ -1,4 +1,6 @@
-import {projectOpenWork} from './fleetOpenWorkSource.mjs';
+import {projectOpenWork}     from './fleetOpenWorkSource.mjs';
+import {reviewObligations}   from '../memory-core/helpers/reviewLoadProjection.mjs';
+import {fitsOpenWorkCopy}    from '../memory-core/openWorkCopyStore.mjs';
 
 /**
  * @module ai/services/fleet/wireFleetOpenWorkCopy
@@ -78,6 +80,37 @@ function seatAuthoredComplete(state, projection, seat) {
 }
 
 /**
+ * @summary Publish load only for a complete pulse. Carried rows and missing opinions cannot
+ * prove a reviewer is free. The digest's reviewing list stays limited to actual requests.
+ * @param {Object} state Fleet producer state.
+ * @param {Object} projection Per-seat projection of that pulse.
+ * @returns {Map|null} Bounded review facts by seat, or null without complete evidence.
+ * @private
+ */
+function reviewEvidenceOf(state, projection) {
+    const {snapshot, observedAt} = state;
+
+    if (projection.state !== 'ok' || projection.coverage !== 'complete' || projection.unobserved ||
+        !snapshot?.complete || !snapshot.rows || snapshot.missed?.length || snapshot.searches?.disputedHeads) return null;
+
+    const bySeat = new Map();
+
+    for (const row of Object.values(snapshot.rows)) {
+        if (row.observedAt !== observedAt || row.headDisputed || !row.requestsComplete || !row.opinionsComplete ||
+            !Array.isArray(row.requested) || !Array.isArray(row.opinions)) return null;
+
+        for (const [seat, facts] of reviewObligations(row)) {
+            const rows = bySeat.get(seat) ?? [];
+
+            rows.push({repo: row.repo, number: row.number, ...facts});
+            bySeat.set(seat, rows)
+        }
+    }
+
+    return bySeat
+}
+
+/**
  * @summary The publication for one producer state: every seat the projection holds is tracked, each with its own rows.
  * A projection that is unavailable publishes nothing, so the plane's copy ages on its own.
  * @param {Object|null} state The producer's state.
@@ -93,7 +126,9 @@ export function openWorkPublicationOf(state, {now, seatFamilies, unclassifiedSea
 
     if (projection.state === 'unavailable') return null;
 
-    return {
+    const evidence = reviewEvidenceOf(state, projection);
+
+    const publication = {
         observedAt: projection.observedAt,
         coverage  : projection.coverage,
         reason    : projection.reason,
@@ -104,9 +139,19 @@ export function openWorkPublicationOf(state, {now, seatFamilies, unclassifiedSea
             [seat, {
                 authoredComplete: seatAuthoredComplete(state, projection, seat),
                 authored        : work.authored.map(digestRowOf),
-                reviewing       : work.reviewing.map(digestRowOf)
+                reviewing       : work.reviewing.map(digestRowOf),
+                ...(evidence && !work.credentialRefusal && state.seatReads?.[seat]?.observedAt === state.observedAt
+                    && !state.snapshot.searches?.missedReviewers?.includes(seat)
+                    ? {reviewEvidence: evidence.get(seat) ?? []} : {})
             }]))
+    };
+
+    // Optional evidence must never crowd out the digest or silently truncate an obligation.
+    if (evidence && !fitsOpenWorkCopy(publication)) {
+        for (const work of Object.values(publication.seats)) delete work.reviewEvidence
     }
+
+    return publication
 }
 
 /**
