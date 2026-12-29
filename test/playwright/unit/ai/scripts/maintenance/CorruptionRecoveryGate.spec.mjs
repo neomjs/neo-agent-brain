@@ -17,6 +17,10 @@ import {getQuarantineFilePath,
         isCollectionQuarantined,
         quarantineCollection,
         storeFenceTargets}         from '../../../../../../ai/services/memory-core/helpers/quarantineStore.mjs';
+import {getFreezeRecordsFilePath}  from '../../../../../../ai/services/memory-core/helpers/freezeRecordStore.mjs';
+import {buildDimensionConsistencyDiagnosis} from '../../../../../../ai/daemons/orchestrator/services/dimensionConsistencyDiagnosis.mjs';
+import {interpretCoverageAudit}    from '../../../../../../ai/daemons/orchestrator/services/dataIntegrityCoverageDiagnosis.mjs';
+import {assembleDataIntegrityEvidence} from '../../../../../../ai/daemons/orchestrator/services/dataIntegrityEvidenceAssembler.mjs';
 import {classifyDataIntegrityMode} from '../../../../../../ai/daemons/orchestrator/services/dataIntegrityModeClassifier.mjs';
 import {createReEmbedMissingHeal,
         createReEmbedMissingHealOperation} from '../../../../../../ai/services/memory-core/helpers/reEmbedMissingHeal.mjs';
@@ -463,6 +467,47 @@ test.describe('release gate — a fence ends once the collection is healthy (#30
         expect(await isFenced(collection)).toBe(false);
         expect(await isFenced(memoryCoreConfig.collections.session)).toBe(false);
     });
+
+    // Nobody can tell what else is frozen, so nothing opens. The order matters: a freeze that rewrote the file first
+    // would make it readable for the release that follows.
+    for (const names of [['memory', 'session'], ['session', 'memory']]) {
+        test(`an unreadable freeze file keeps every fence, checked in the order ${names.join(', ')}`, async () => {
+            const {memory, session} = memoryCoreConfig.collections,
+                  damaged           = '{"mc-server": {"frozenAt"',
+                  recordsFile       = getFreezeRecordsFilePath(orchestrator.getFreezeRecordsDir()),
+                  serviceId         = orchestrator.dataIntegrityServiceId;
+
+            await quarantineCollection(session, {dir: fenceDir, now, reason: 'wipe'});
+            await fs.outputFile(recordsFile, damaged);
+
+            service.evidenceGatherer = async () => ({
+                rows: assembleDataIntegrityEvidence({
+                    diagnoses: [buildDimensionConsistencyDiagnosis({
+                        observedAt: now,
+                        samples   : [{collection: memory, expectedDimension: 4096, mismatchedVectorCount: 4}],
+                        serviceId
+                    })],
+                    measuredCollections: interpretCoverageAudit({
+                        collections: names.map(name => ({
+                            extraInVectorCount    : 0,
+                            missingFromVectorCount: 0,
+                            name                  : memoryCoreConfig.collections[name],
+                            ok                    : true
+                        })),
+                        observedAt: now,
+                        serviceId
+                    }).measuredCollections,
+                    serviceId
+                })
+            });
+
+            for (let run = 0; run < 2; run++) {
+                expect(Object.fromEntries(await sweep())).toEqual({freeze: 'failed', unquarantine: 'failed'});
+                expect(await fs.readFile(recordsFile, 'utf8')).toBe(damaged);
+                expect([await isFenced(memory), await isFenced(session)]).toEqual([true, true]);
+            }
+        });
+    }
 });
 
 /*

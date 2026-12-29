@@ -1,5 +1,6 @@
-import {mkdir, readFile, writeFile} from 'fs/promises';
-import path                         from 'path';
+import {readFile}        from 'fs/promises';
+import {writeFileAtomic} from '../../shared/atomicFileWrite.mjs';
+import path              from 'path';
 
 /**
  * @module ai/services/memory-core/helpers/freezeRecordStore
@@ -8,7 +9,8 @@ import path                         from 'path';
  * was frozen for, and the mutable re-probe bookkeeping (`unfreezeAttempts`, `lastProbeAt`) that
  * `decideFreezeReprobe` consumes to drive the bounded back-off + anti-thrash cap. A single small JSON map under
  * the gitignored `.neo-ai-data` tree (read-modify-write the whole map — the frozen set is tiny). Fail-safe: a
- * missing or corrupt file reads as an empty set, never crashing the recovery loop.
+ * missing or corrupt file reads as an empty set, never crashing the recovery loop. A writer is stricter: it never
+ * replaces a corrupt file, because that would forget every freeze the file still stands for.
  *
  * This is OPERATIONAL state (mutable, keyed), distinct from the append-only heal-event ledger (the telemetry
  * sink an operator reviews asynchronously): a freeze is recorded here so the re-probe loop can find it and
@@ -42,6 +44,16 @@ function serializeFreezeRecordWrite(mutate) {
 }
 
 /**
+ * @summary Writes the whole freeze-record map in one step, so a killed process can't leave half a file behind.
+ * @param {String} dir
+ * @param {Object} records
+ * @returns {Promise<String>} The path written.
+ */
+function writeFreezeRecords(dir, records) {
+    return writeFileAtomic(getFreezeRecordsFilePath(dir), `${JSON.stringify(records, null, 2)}\n`, {mode: 0o644});
+}
+
+/**
  * @summary The freeze-records JSON path within a state directory.
  * @param {String} dir
  * @returns {String}
@@ -59,7 +71,7 @@ export function getFreezeRecordsFilePath(dir) {
  * @param {Object} options
  * @param {String} options.dir State directory.
  * @param {Boolean} [options.strict=false] Throws for a file that exists but can't be read. For whoever opens a
- *     fence: there "unreadable" must not pass for "nothing is frozen".
+ *     fence or adds a freeze: there "unreadable" must not pass for "nothing is frozen".
  * @returns {Promise<Object>} The keyed freeze-record map.
  */
 export async function readFreezeRecords({dir, strict = false} = {}) {
@@ -101,7 +113,7 @@ export async function getFreezeRecord({dir, collectionName} = {}) {
  * @param {Number} [options.lastProbeAt] Epoch ms of the last re-probe (the back-off clock).
  * @param {Number} [options.containedAt] Epoch ms the collection became contained (thrash-cap terminal) — set once on transition so the `contained` heal-event ledgers exactly once, not every poll.
  * @param {Number} [options.unfrozenAt] Epoch ms of the last successful auto-unfreeze — marks the record a RELEASED tombstone (no longer frozen, not re-probed) that lingers only so a re-freeze within the flap window can inherit its climbing `unfreezeAttempts`. Cleared (re-activated) on re-freeze.
- * @returns {Promise<Object>} The written record.
+ * @returns {Promise<Object>} The written record. Rejects when the existing file can't be read, and leaves it as it is.
  *
  * Set-or-clear per field: `undefined` PRESERVES the prior value (a partial update), an explicit `null` DELETES the
  * field, and any other value sets it. The null-clear is what lets a re-freeze re-activate a released tombstone
@@ -113,7 +125,7 @@ export async function upsertFreezeRecord({dir, collectionName, faultFingerprint,
     }
 
     return serializeFreezeRecordWrite(async () => {
-        const records  = await readFreezeRecords({dir}),
+        const records  = await readFreezeRecords({dir, strict: true}),
               existing = Object.hasOwn(records, collectionName) && records[collectionName] && typeof records[collectionName] === 'object'
                   ? records[collectionName] : {},
               merged   = {...existing, collectionName},
@@ -133,8 +145,7 @@ export async function upsertFreezeRecord({dir, collectionName, faultFingerprint,
 
         records[collectionName] = merged;
 
-        await mkdir(dir, {recursive: true});
-        await writeFile(getFreezeRecordsFilePath(dir), `${JSON.stringify(records, null, 2)}\n`, 'utf8');
+        await writeFreezeRecords(dir, records);
 
         return merged;
     });
@@ -161,8 +172,7 @@ export async function removeFreezeRecord({dir, collectionName} = {}) {
 
         delete records[collectionName];
 
-        await mkdir(dir, {recursive: true});
-        await writeFile(getFreezeRecordsFilePath(dir), `${JSON.stringify(records, null, 2)}\n`, 'utf8');
+        await writeFreezeRecords(dir, records);
 
         return true;
     });

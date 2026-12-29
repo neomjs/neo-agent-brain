@@ -46,6 +46,37 @@ test.describe('freezeRecordStore — durable mutable freeze-state', () => {
         await fs.rm(dir, {recursive: true, force: true});
     });
 
+    test('a new freeze never replaces a file that nobody can read', async () => {
+        const dir  = await tmpDir(),
+              file = getFreezeRecordsFilePath(dir);
+
+        for (const damaged of ['{"c1": {"frozenAt"', JSON.stringify(['array-not-map'])]) {
+            await fs.writeFile(file, damaged, 'utf8');
+            await expect(upsertFreezeRecord({dir, collectionName: 'c2', faultFingerprint: 'fp2'})).rejects.toThrow();
+            expect(await fs.readFile(file, 'utf8')).toBe(damaged);
+        }
+
+        await fs.rm(dir, {recursive: true, force: true});
+    });
+
+    test('a write replaces the file in one step, so a killed process never leaves half of it', async () => {
+        const dir   = await tmpDir(),
+              inode = async () => (await fs.stat(getFreezeRecordsFilePath(dir))).ino,
+              seen  = new Set();
+
+        await upsertFreezeRecord({dir, collectionName: 'c1', faultFingerprint: 'fp1'});
+        seen.add(await inode());
+        await upsertFreezeRecord({dir, collectionName: 'c2', faultFingerprint: 'fp2'});
+        seen.add(await inode());
+        await removeFreezeRecord({dir, collectionName: 'c1'});
+        seen.add(await inode());
+
+        expect(seen.size).toBeGreaterThan(1);
+        expect(Object.keys(await readFreezeRecords({dir}))).toEqual(['c2']);
+        expect(await fs.readdir(dir)).toHaveLength(1); // no scratch file stays behind
+        await fs.rm(dir, {recursive: true, force: true});
+    });
+
     test('upsert merges — a partial update preserves prior fields (bump lastProbeAt, keep frozenAt)', async () => {
         const dir = await tmpDir();
         await upsertFreezeRecord({dir, collectionName: 'c1', faultFingerprint: 'fp', frozenAt: 100, unfreezeAttempts: 0, lastProbeAt: 100});
