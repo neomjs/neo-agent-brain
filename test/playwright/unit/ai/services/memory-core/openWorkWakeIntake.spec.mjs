@@ -173,6 +173,7 @@ test.describe('openWorkWakeIntake', () => {
 
     test('a merge ends the open notices to people about that pull request, and nothing else (#3062)', async () => {
         const
+            {mergeEpisodeOf, unblockedEpisodeOf} = await import('../../../../../../ai/services/fleet/openWorkWakeMessage.mjs'),
             about     = {failedChecks: undefined, kind: 'review', to: operator},
             merged    = (number, at, to = seat) => observation({
                 episode: `acme/app#${number}@${HEAD}:merged:open->merged#${at}`, failedChecks: undefined, kind: 'post-merge', number, to
@@ -189,6 +190,10 @@ test.describe('openWorkWakeIntake', () => {
                 otherPull : await admitted(observation({...about, number: 32})),
                 otherRepo : await admitted(observation({...about, number: 31, repo: 'acme/lib'})),
                 toSeat    : await admitted(observation({...about, number: 31, to: seat})),
+                unblocked : await admitted(observation({
+                    episode: unblockedEpisodeOf(mergeEpisodeOf({head: HEAD, number: 31, repo: 'acme/app'}, '2026-11-11T20:01:00.000Z'), 'acme/app#9'),
+                    failedChecks: null, kind: 'unblocked', number: 31, to: operator, unblocks: 'acme/app#9'
+                })),
                 ownMerge  : await admitted(merged(33, '2026-11-10T09:00:00.000Z', operator)),
                 fromPeer  : GraphService.db.nodes.get(await ask(seat, {subject: '[open-work:review] acme/app#31: a peer asks'})).properties
             },
@@ -208,12 +213,42 @@ test.describe('openWorkWakeIntake', () => {
         await admitted(merged(33, '2026-11-11T20:01:00.000Z'));
 
         expect(states()).toEqual({
-            review: 'Canceled', older: 'Canceled', otherPull: 'Submitted', otherRepo: 'Submitted', toSeat: 'Submitted', ownMerge: 'Submitted', fromPeer: 'Submitted'
+            review: 'Canceled', older: 'Canceled', otherPull: 'Submitted', otherRepo: 'Submitted', toSeat: 'Submitted', unblocked: 'Submitted', ownMerge: 'Submitted', fromPeer: 'Submitted'
         });
 
         const {messages} = await as(operator, () => MailboxService.listMessages({box: 'inbox', limit: 50, status: 'all', taskStates: ['Submitted', 'Working', 'InputRequired']}));
 
-        expect(messages.filter(({subject}) => subject.includes('[open-work:review] acme/app#31')).map(({from}) => from)).toEqual([seat])
+        expect(messages.filter(({subject}) => subject.includes('[open-work:review] acme/app#31')).map(({from}) => from)).toEqual([seat]);
+        expect(messages.filter(({subject}) => subject.includes('[open-work:unblocked] acme/app#9'))).toHaveLength(1)
+    });
+
+    test('a merge notice that is stored stays accepted when the lookup of older notices fails, and a retry stores no second one', async () => {
+        const
+            sqlite  = GraphService.db.storage.db,
+            args    = observation({
+                episode: `acme/app#34@${HEAD}:merged:open->merged#2026-11-11T20:01:00.000Z`, failedChecks: undefined, kind: 'post-merge', number: 34
+            }),
+            {prepare} = sqlite;
+
+        sqlite.prepare = function(sql) {
+            if (sql.includes("JOIN Edges e ON e.target = h.id")) throw new Error('database is locked');
+            return prepare.call(this, sql)
+        };
+
+        try {
+            const
+                first = await as(operator, () => admitOpenWorkWake(args)),
+                retry = await as(operator, () => admitOpenWorkWake(args));
+
+            owned.add(first.messageId);
+            owned.add(retry.messageId);
+            expect(retry.messageId).toBe(first.messageId);
+            await MailboxService.drainPendingMessageGraphProjections({ids: [first.messageId]})
+        } finally {
+            delete sqlite.prepare
+        }
+
+        expect(sqlite.prepare(`SELECT count(*) AS n FROM Nodes WHERE id LIKE 'MESSAGE:%' AND json_extract(data, '$.properties.subject') LIKE '[open-work:post-merge] acme/app#34:%'`).get().n).toBe(1)
     });
 
     test('only the operator\'s own session is admitted: an agent, an external human and a non-operator human are refused', async () => {

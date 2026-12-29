@@ -59,6 +59,16 @@ export const OPEN_WORK_HOLDER_KINDS = new Set(['holder-unreachable', 'holder-sil
  */
 export const OPEN_WORK_REQUEST_REVIEWER_KINDS = new Set(['triage-outside', 'review']);
 
+/**
+ * @summary The kinds that ask for something only an open pull request can use, so a merge settles them. Not here:
+ * `respond-comment`, whose reply is still owed, and what a merge itself asks for (`post-merge`, `unblocked`).
+ * @member {Set<String>} OPEN_WORK_SETTLED_BY_MERGE_KINDS
+ */
+export const OPEN_WORK_SETTLED_BY_MERGE_KINDS = new Set([
+    'address-changes', 'approve-runs', 'await-prerequisite', 'holder-silent', 'holder-unreachable', 'rebase', 'repair-ci',
+    'review', 'route-review', 'triage-outside', 'unowned'
+]);
+
 /** @summary Closed diagnostic vocabulary for the producer reads that did not establish complete coverage. */
 export const OPEN_WORK_CI_INCOMPLETE_READS = Object.freeze([
     'comments', 'reviews', 'review-requests', 'commits', 'check-suites', 'checks', 'legacy-coverage'
