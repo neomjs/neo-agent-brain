@@ -13,6 +13,15 @@ import {isLocalEndpoint, parseWindow, portFromHostUrl, resolveRolePorts, resolve
 test.describe('serving-cost meter core (the pure measurement transforms)', () => {
     const sample = (atMs, cpuPercent, rssBytes = 1000, role = 'chat-model') => ({atMs, cpuPercent, role, rssBytes});
 
+    const identity = {
+        activeCpuThreshold: 5,
+        hardwareId        : 'ref-mac-m2ultra',
+        periodStart       : '2026-07-10',
+        rerunCommand      : 'node ai/scripts/benchmark/serving-cost-meter.mjs --window 24h --hardware ref-mac-m2ultra',
+        role              : 'chat-model',
+        windowSemantics   : 'institution-day-rolling'
+    };
+
     test('phase classification is the documented threshold heuristic — inclusive at the boundary, fail-closed on garbage', () => {
         expect(classifySample(sample(0, 4.9), 5)).toBe('idle');
         expect(classifySample(sample(0, 5),   5)).toBe('active');   // inclusive: >= threshold
@@ -74,12 +83,7 @@ test.describe('serving-cost meter core (the pure measurement transforms)', () =>
 
         // the disclaimer carries the boundary truth into every published figure
         const bags = buildMetricBags(aggregate, {
-            activeCpuThreshold: 5,
-            hardwareId        : 'ref',
-            periodStart       : '2026-07-11',
-            rerunCommand      : 'rerun',
-            role              : 'chat-model',
-            windowSemantics   : 'rolling-window-1h'
+            ...identity, windowSemantics: 'rolling-window-1h', rerunCommand: identity.rerunCommand.replace('24h', '1h')
         });
 
         expect(bags[0].properties.confoundDisclaimer).toContain('leading/trailing unavailable 3590000ms/0ms');
@@ -105,19 +109,32 @@ test.describe('serving-cost meter core (the pure measurement transforms)', () =>
             .toThrow('expectedIntervalMs')
     });
 
+    test('a missing denominator withholds only its own metric and preserves measured zeros', () => {
+        const read = (duration, cpu) => aggregateWindow([sample(0, cpu), sample(duration, cpu)],
+                  {activeCpuThreshold: 5, expectedIntervalMs: 5000}),
+              idle = read(5000, 1),
+              gap  = read(20000, 1),
+              busy = read(20000, 25);
+
+        expect(idle).toMatchObject({coveredMs: 5000, dutyCycle: 0, cpuActiveMeanPercent: null});
+        expect(gap).toMatchObject({coveredMs: 0, dutyCycle: null, cpuActiveMeanPercent: null});
+        expect(busy).toMatchObject({coveredMs: 0, dutyCycle: null, cpuActiveMeanPercent: 25});
+
+        const values = aggregate => buildMetricBags(aggregate, identity).map(({metricName, properties}) => {
+            expect(validateBusinessProperties(properties).valid).toBe(true);
+            expect(properties.falsifyingQuery).toBe(identity.rerunCommand);
+            return [metricName, properties.value]
+        });
+
+        expect(values(idle)).toEqual([['chat-model.dutyCycle', 0], ['chat-model.rssHighWater', 1000], ['chat-model.coveredWindow', 5000]]);
+        expect(values(gap)).toEqual([['chat-model.rssHighWater', 1000], ['chat-model.coveredWindow', 0]]);
+        expect(values(busy)).toEqual([['chat-model.rssHighWater', 1000], ['chat-model.cpuActiveMean', 25], ['chat-model.coveredWindow', 0]])
+    });
+
     test('every published figure is born schema-valid: falsifier + disclaimer mandatory, identity deterministic, provenance non-optional', () => {
         const aggregate = aggregateWindow([
             sample(0, 1), sample(1000, 50), sample(2000, 1)
         ], {activeCpuThreshold: 5, expectedIntervalMs: 1000});
-
-        const identity = {
-            activeCpuThreshold: 5,
-            hardwareId        : 'ref-mac-m2ultra',
-            periodStart       : '2026-07-10',
-            rerunCommand      : 'node ai/scripts/benchmark/serving-cost-meter.mjs --window 24h --hardware ref-mac-m2ultra',
-            role              : 'chat-model',
-            windowSemantics   : 'institution-day-rolling'
-        };
 
         const bags = buildMetricBags(aggregate, identity);
 
@@ -136,21 +153,9 @@ test.describe('serving-cost meter core (the pure measurement transforms)', () =>
             expect(b.properties.confoundDisclaimer).toContain('cpu-threshold heuristic');
             expect(b.properties.confoundDisclaimer).toContain('0 gaps');
 
-            // deterministic idempotent identity: recomputation lands on the SAME node
-            const id = createMetricId({
-                metricName     : b.metricName,
-                periodStart    : b.periodStart,
-                source         : b.source,
-                windowSemantics: b.windowSemantics
-            });
-            expect(id).toBe(createMetricId({
-                metricName     : b.metricName,
-                periodStart    : b.periodStart,
-                source         : b.source,
-                windowSemantics: b.windowSemantics
-            }));
-            expect(id.startsWith('metric-')).toBe(true)
+            expect(createMetricId(b).startsWith('metric-')).toBe(true)
         }
+        expect(buildMetricBags(aggregate, identity).map(createMetricId)).toEqual(bags.map(createMetricId));
 
         // provenance is not optional — a missing identity field throws, never defaults
         expect(() => buildMetricBags(aggregate, {...identity, hardwareId: ''}))
