@@ -1,5 +1,5 @@
-import {test, expect}          from '@playwright/test';
-import {defectNoteFingerprint} from '../../../../../../../ai/services/memory-core/helpers/defectObservationFold.mjs';
+import {test, expect}                                  from '@playwright/test';
+import {defectNoteFingerprint, foldDefectObservations} from '../../../../../../../ai/services/memory-core/helpers/defectObservationFold.mjs';
 import {
     buildDigestBody,
     collectSuppressedFingerprints,
@@ -73,6 +73,49 @@ test.describe('defectObservationTriggers — the defect-ledger observer layer', 
         })).toHaveLength(0);
         // An empty qualifying set selects nothing — the digest's no-message case is decided here.
         expect(selectDigestRecords({records: []})).toHaveLength(0);
+    });
+
+    test('dispositions neither create sightings nor change the priority of a real sighting', () => {
+        const now      = Date.parse('2026-08-15T10:00:00Z'),
+              sighting = {subject: NOTE, from: '@a', sentAt: '2026-08-15T08:00:00Z', priority: 'high'},
+              original = foldDefectObservations([sighting], {now});
+
+        expect(original).toMatchObject([{count: 1, priority: 'high'}]);
+        expect(selectDigestRecords({records: original})).toEqual(original);
+
+        for (const [marker, from, suppresses] of [
+            ['[promoted #9]', '@b', true],
+            ['[dismissed]', '@tobiu', true],
+            ['[promoted]', '@b', false],
+            ['[dismissed]', '@b', false]
+        ]) {
+            const decision = {
+                from,
+                priority: 'high',
+                sentAt  : '2026-08-15T09:00:00Z',
+                subject : NOTE.replace('defect-note:', 'defect-note: ' + marker)
+            };
+
+            expect(foldDefectObservations([decision], {now})).toEqual([]);
+            for (const rows of [[sighting, decision], [decision, sighting]]) {
+                const records                = foldDefectObservations(rows, {now}),
+                      suppressedFingerprints = collectSuppressedFingerprints(rows);
+
+                expect(records).toEqual(original);
+                expect(selectDigestRecords({records, suppressedFingerprints})).toEqual(suppresses ? [] : original);
+            }
+        }
+    });
+
+    test('a high-priority bare promotion cannot escalate an ordinary observation', () => {
+        const rows = [
+            {subject: NOTE, from: '@a', sentAt: '2026-08-15T08:00:00Z'},
+            {subject: NOTE.replace('defect-note:', 'defect-note: [promoted]'), from: '@b', priority: 'high', sentAt: '2026-08-15T09:00:00Z'}
+        ];
+        const records = foldDefectObservations(rows, {now: Date.parse('2026-08-15T10:00:00Z')});
+
+        expect(records).toMatchObject([{count: 1, priority: 'normal'}]);
+        expect(selectDigestRecords({records, suppressedFingerprints: collectSuppressedFingerprints(rows)})).toEqual([]);
     });
 
     test('suppression: any seat promotes, only the operator dismisses, recovery never suppresses', () => {
